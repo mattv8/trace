@@ -98,7 +98,8 @@ function noteFor(picture: FieldPicture | null, layers: string[]): string {
 /** A result over KiCad's traces, for Layout and for the board in Lab. It fills a positioned canvas element. */
 export function FieldTraces(props: FieldTracesProps) {
   const { field, picture, assets, layout, viewport, selectedNet, isOlder, revisionNote } = props
-  const { data, clock, display } = field
+  const { clock, display } = field
+  const data = field.shown?.data ?? null
   const stage = useRef<HTMLDivElement>(null)
   const size = useSize(stage)
   const summaryId = useId()

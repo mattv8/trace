@@ -1,13 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import type { FieldCode, FieldRunState } from './fieldApi'
 import type { FieldPlace } from './fieldData'
-import { testSummary } from './fieldTestView'
+import { testShown, testSummary } from './fieldTestView'
 import {
   announcement, endedAtLimit, isRepeatedPress, limitedText, placeQuantity, placeValue, shownProgress, spokenNext, statusLine, type Heard, type StatusInput, type Viewpoint,
 } from './fieldTexts'
 
 const input = (state: FieldRunState | null, more: Partial<StatusInput> = {}): StatusInput => ({
-  state, code: '', reason: '', endedBy: null, needsS: null, elapsedS: 0, limitS: 600, projectLimitS: 600, ahead: null, isStopping: false, summary: null, dataFailed: false, ...more,
+  state, code: '', reason: '', endedBy: null, needsS: null, elapsedS: 0, limitS: 600, projectLimitS: 600, ahead: null, isStopping: false, shown: null, dataFailed: false, ...more,
 })
 const line = (state: FieldRunState | null, more: Partial<StatusInput> = {}, view: Partial<Viewpoint> = {}) => statusLine(input(state, more), { canRun: true, ...view })
 const plain = (text: string) => text.replaceAll('\u00a0', ' ')
@@ -95,10 +95,10 @@ describe('statusLine during a calculation', () => {
 })
 
 describe('statusLine with fields', () => {
-  const limited = { summary: summaryAt({ limited_by: 'time', error_pct: 7.94321 }) }
-  const unknown = { summary: summaryAt({ limited_by: 'time', error_pct: null }) }
+  const limited = { shown: testShown({ summary: summaryAt({ limited_by: 'time', error_pct: 7.94321 }) }) }
+  const unknown = { shown: testShown({ summary: summaryAt({ limited_by: 'time', error_pct: null }) }) }
   const more = { does: 'raise', label: 'Recalculate with 20 minutes', limitS: 1200 }
-  const ended = 'Fields ready. The 10 minute limit ended the calculation.'
+  const ended = 'Fields cut short by the 10 minute limit,'
   it.each<[string, Partial<StatusInput>, string, object | null]>([
     ['stopped recalculation', { code: 'STOPPED', reason: WHY }, 'Fields ready. The last recalculation was stopped. Calculated, not measured.', null],
     ['failed recalculation', { code: 'CRASHED', reason: WHY }, `Fields ready. The last recalculation failed: ${WHY} Calculated, not measured.`, null],
@@ -106,16 +106,29 @@ describe('statusLine with fields', () => {
     ['refused recalculation', { code: 'NOT_FILLED', reason: WHY }, `Fields ready. The last recalculation failed: ${WHY} Calculated, not measured.`, null],
     ['replaced recalculation', { code: 'REPLACED', reason: WHY }, 'Fields ready. The last recalculation did not run, because a newer request took its place. Calculated, not measured.', null],
     ['recalculation whose simulation met the limit', { code: 'RECORDING', reason: WHY, endedBy: 'LIMIT', needsS: 1428 }, `Fields ready. The last recalculation failed: ${WHY} Calculated, not measured.`, { does: 'raise', label: 'Recalculate with 30 minutes', limitS: 1800 }],
-    ['ended at the limit', limited, `${ended} Values may be wrong by up to 7.94 %. Calculated, not measured.`, more],
-    ['error unknown', unknown, `${ended} How wrong the values may be is unknown. Calculated, not measured.`, more],
-    ['ended at the limit, then stopped', { ...limited, code: 'STOPPED', reason: WHY }, `${ended} Values may be wrong by up to 7.94 %. Calculated, not measured.`, more],
-    ['ended at the limit, then failed', { ...limited, code: 'CRASHED', reason: WHY }, `Fields ready. The last recalculation failed: ${WHY} Values may be wrong by up to 7.94 %. Calculated, not measured.`, more],
+    ['ended at the limit', limited, `${ended} up to 7.94 % off. Calculated, not measured.`, more],
+    ['error unknown', unknown, `${ended} accuracy unknown. Calculated, not measured.`, more],
+    ['ended at the limit, then stopped', { ...limited, code: 'STOPPED', reason: WHY }, `${ended} up to 7.94 % off. Calculated, not measured.`, more],
+    ['ended at the limit, then failed', { ...limited, code: 'CRASHED', reason: WHY }, `Fields ready. The last recalculation failed: ${WHY} These were cut short by the 10 minute limit, up to 7.94 % off. Calculated, not measured.`, more],
   ])('%s', (_name, given, text, action) => {
     const member = line('ready', given)
     expect(plain(member.text)).toBe(text)
     expect(member.action).toEqual(action)
     expect(plain(line('ready', given, { canRun: false }).text)).toBe(action ? `${text} Viewers cannot recalculate the fields.` : text)
     expect(line('ready', given, { canRun: false }).action).toBeNull()
+  })
+  it('puts a warning in front of those only that the limit cut short', () => {
+    expect([limited, unknown, { ...limited, code: 'CRASHED' }].map(given => line('ready', given).isWarning)).toEqual([true, true, true])
+    expect([{}, { code: 'CRASHED' }, { shown: testShown() }].map(given => line('ready', given).isWarning)).toEqual([false, false, false])
+  })
+  it('names the limit that the shown fields had, not that of the calculation that failed', () => {
+    const shown = { ...limited.shown, limitS: 600 }
+    expect(line('ready', { shown, limitS: 1200, code: 'CRASHED', reason: WHY }).text).toContain('cut short by the 10 minute limit')
+  })
+  it('says that new fields are being loaded while the earlier ones are still shown', () => {
+    const shown = testShown({ ...limited.shown, isEarlier: true })
+    expect(line('ready', { shown })).toMatchObject({ text: 'Fields: loading…', isBusy: true, action: null })
+    expect(line('ready', { shown, dataFailed: true })).toMatchObject({ text: 'Could not load the fields.', action: { does: 'load' } })
   })
   it('offers the limit of the project where it is higher already', () => {
     expect(line('ready', { ...limited, projectLimitS: 2700 }).action).toMatchObject({ label: 'Recalculate with 45 minutes', limitS: 2700 })
@@ -125,7 +138,7 @@ describe('statusLine with fields', () => {
     expect(endedAtLimit(null)).toBeNull()
     for (const by of ['agreement', 'memory', 'finest', undefined]) expect(endedAtLimit(summaryAt({ limited_by: by, error_pct: 3 }))).toBeNull()
     expect(plain(limitedText(7.94321))).toBe('Up to 7.94 % off')
-    expect(limitedText(null)).toBe('Error unknown')
+    expect(limitedText(null)).toBe('Accuracy unknown')
   })
 })
 

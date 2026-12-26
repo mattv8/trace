@@ -53,12 +53,13 @@ export function resultBadges(summary: { status: string | null; checks: Checks; f
 }
 
 const FIELD_WORDS: Record<FieldRunState, string> = {
-  none: 'No fields yet', waiting: 'Fields waiting', recording: 'Calculating fields', calculating: 'Calculating fields',
+  none: 'No fields', waiting: 'Fields waiting', recording: 'Calculating fields', calculating: 'Calculating fields',
   ready: '', failed: 'Fields failed', refused: 'No fields',
 }
 
 /** What the list says about the fields of a result. Nothing when they are ready or cannot exist. */
-export function fieldWords({ status, fields }: { status: string | null; fields?: FieldRunState }): string {
+export function fieldWords({ status, fields, fields_code: code }: { status: string | null; fields?: FieldRunState; fields_code?: string | null }): string {
+  if (fields === 'none' && code === 'STOPPED') return 'Fields stopped'
   return fields && status !== 'unavailable' ? FIELD_WORDS[fields] : ''
 }
 

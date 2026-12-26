@@ -262,7 +262,7 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   useLayoutEffect(() => selectResult(shownResult), [selectResult, shownResult])
   const hasBench = general && !!report && report.status !== 'unavailable'
   const canHaveFields = !!displayedId || !!expected
-  const shownList = (expected ? withExpected(list, expected) : list).map(item => item.id === field.result?.id && field.state ? { ...item, fields: field.state } : item)
+  const shownList = (expected ? withExpected(list, expected) : list).map(item => item.id === field.result?.id && field.state ? { ...item, fields: field.state, fields_code: field.code || null } : item)
   const noBenches = general && !info.benches?.length
   const notice = noticeState?.identity === identity ? noticeState.text : ''
   const reportIsCurrent = !report || report.revision === revision

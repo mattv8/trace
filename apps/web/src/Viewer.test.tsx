@@ -5,11 +5,10 @@ import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { parseFieldData } from './fieldData'
 import { FieldBoard } from './FieldBoard'
 import { FieldTraces, olderNote } from './FieldTraces'
-import { testView } from './fieldTestView'
+import { testView, type TestView } from './fieldTestView'
 import { testLayout } from './layoutTestView'
 import type { Project } from './types'
 import type { Assets } from './useLayerAssets'
-import type { FieldView } from './useFieldView'
 import Viewer from './Viewer'
 
 vi.mock('./webGl', () => ({ hasWebGl: () => true }))
@@ -23,9 +22,9 @@ const project = { name: 'p', revision: 'v2', history: ['v2', 'v1'], jobs: [], de
 const withRenders = { ...project, jobs: [{ id: 'j', revision: 'v2', kind: 'preview', status: 'ready', files: ['pcb.svg'] }] } as unknown as Project
 const older = 'Fields from revision v1, before the latest design change.'
 const shared = { project, selected: '', onSelect: () => {}, load: () => new Promise<Blob>(() => {}), selectedNet: '', chosenNet: '', onNet: () => {}, onConnectGenerator: () => {}, onOpenResults: () => {}, canRun: true }
-const viewer = (tab: string, more: Partial<FieldView> = {}, layers = testLayout().layers, shown = project) =>
+const viewer = (tab: string, more: TestView = {}, layers = testLayout().layers, shown = project) =>
   renderToStaticMarkup(<Viewer {...shared} project={shown} tab={tab} latest layout={testLayout({ layers })} field={testView({ data, ...more })} />)
-const board = (more: Partial<FieldView> = {}) => renderToStaticMarkup(<FieldBoard {...shared} field={testView({ data, ...more })} layout={testLayout({ layers: [] })} visible mode="traces" onMode={() => {}} onPlaceNet={() => {}} onOpen={() => {}} onChangeLimit={() => {}} placesHost={null} />)
+const board = (more: TestView = {}) => renderToStaticMarkup(<FieldBoard {...shared} field={testView({ data, ...more })} layout={testLayout({ layers: [] })} visible mode="traces" onMode={() => {}} onPlaceNet={() => {}} onOpen={() => {}} onChangeLimit={() => {}} placesHost={null} />)
 const times = (html: string, text: string) => html.split(text).length - 1
 
 describe('a result of an older revision', () => {
@@ -54,6 +53,13 @@ describe('a result of an older revision', () => {
     expect(times(board(), older)).toBe(1)
     expect(board()).not.toContain('No renders for this revision')
     expect(board({ data: null, state: 'waiting' })).toContain('No renders for this revision')
+  })
+  it('says from the beginning, above the board and once, that there are no renders', () => {
+    const result = { ...testView().result!, revision: 'v2' }
+    for (const more of [{ result }, { result, data: null, summary: null, state: 'waiting' as const }]) {
+      expect(board(more)).toMatch(/<p class="banner field-board-note" data-tone="info">No renders for this revision/)
+      expect(times(board(more), 'No renders for this revision')).toBe(1)
+    }
   })
   it('offers no track, pad or via of the shown board as a target', () => {
     const newBoard = { tracks: [{ net: 'NEW', layer: 'F.Cu', width: 0.3, d: 'M1 1L9 1' }], pads: [{ ref: 'J9', number: '1', net: 'NEW', layers: ['F.Cu'], x: 20, y: 5, d: 'M7 7' }], vias: [], parts: [], zones: [] }

@@ -374,7 +374,11 @@ button for its form.
 - The time limit is always in minutes. `#lab-run-announce` speaks for own runs only, once each. Clock, reached value and
   percent are never announced. After Stop the focus is on the entry, never on Run again.
 - The line of the fields stays one line, as high with a button as without. Below 480px of its own width it leaves out
-  `.field-status-extra`. While the fields of a result are calculated again, Places in Lab keep their height.
+  `.field-status-extra`. Fields that the limit cut short have a warning dot in front.
+- Everything on display (picture, legend, Places, readings, probes, impedance, validity) belongs to one finished calculation:
+  `field.shown`. While others are calculated or loaded, it stays at full strength with the neutral tag "Earlier fields" in
+  the legend, and changes in one step. Only the line with Stop and the choices in Detail, Layer stack and Connections belong
+  to the calculation that goes on; in Layout and 3D View that line stands above the legend.
 - Lab checks, backends, package steps and blockers: `.record-row`, with a badge close to the name.
   The Lab models table is `.data-table`; "Not modeled" is a neutral badge.
 - Key and value pairs: `.kv` on a `dl`, with `overflow-wrap: anywhere`.

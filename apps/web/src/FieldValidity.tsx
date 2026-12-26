@@ -1,5 +1,5 @@
-import { useRef, useState } from 'react'
-import type { FieldStackOption, FieldSummary } from './fieldApi'
+import { useState } from 'react'
+import type { FieldOptions, FieldStackOption, FieldSummary } from './fieldApi'
 import { Icon } from './EditorShell'
 import { layerNames, stackFromDraft, stackGaps, stackToDraft, typicalStack, type StackDraft } from './fieldStack'
 import { threeDigits } from './fieldTexts'
@@ -37,31 +37,18 @@ export function meshText({ pitch_mm: pitch, error_pct: error, limited_by: limit,
   return parts.length ? `${parts.join(', ')}.` : ''
 }
 
-/** A new calculation of the same result has no summary yet; the earlier one stays, so that the section does not close under the hand. */
-function useKnownSummary({ result, summary }: FieldView): FieldSummary | null {
-  const known = useRef<{ result: string; summary: FieldSummary }>(undefined)
-  const id = result?.id ?? ''
-  if (summary) known.current = { result: id, summary }
-  return known.current?.result === id ? known.current.summary : null
-}
-
-export function FieldValidity(props: Props & LimitProps) {
-  const summary = useKnownSummary(props.field)
-  return summary && <KnownValidity {...props} summary={summary} />
-}
-
-export function KnownValidity({ summary, field, canRun, ...limit }: Props & LimitProps & { summary: FieldSummary }) {
+export function FieldValidity({ field, canRun, ...limit }: Props & LimitProps) {
+  const summary = field.shown?.summary
+  if (!summary) return null
   const { highest_hz: highest, reproduction_error_pct: error, notes, mesh } = summary.limits
-  // After a new calculation was asked for, the summary is that of the earlier one. Only its stack stays, for the form.
-  const isEarlier = !field.summary || areFieldsPending(field.state)
-  const rest = isEarlier ? [] : otherNotes(notes)
-  const without = isEarlier ? [] : Object.entries(summary.nets).filter(([, net]) => net.state === 'missing')
+  const rest = otherNotes(notes)
+  const without = Object.entries(summary.nets).filter(([, net]) => net.state === 'missing')
   return <details id="field-validity" className="field-fold">
     <summary>Validity and stack <Icon name="Chevron" /></summary>
     <div className="field-validity">
       <p>Not release evidence. No radiation and no antenna effects.</p>
-      {isNumber(highest) && !isEarlier && <p>Valid up to {formatSi(threeDigits(highest), 'Hz')} on this board.</p>}
-      {isNumber(error) && !isEarlier && <p>The fields repeat the circuit simulation within {Number(error.toPrecision(2))}{'\u00a0'}%. A real board can differ more: models, layer stack and temperature are not measured.</p>}
+      {isNumber(highest) && <p>Valid up to {formatSi(threeDigits(highest), 'Hz')} on this board.</p>}
+      {isNumber(error) && <p>The fields repeat the circuit simulation within {Number(error.toPrecision(2))}{'\u00a0'}%. A real board can differ more: models, layer stack and temperature are not measured.</p>}
       <p>Electric stress ranks copper on the same layer only. The insulation between layers is not ranked.</p>
       {rest.length > 0 && <ul aria-label="Notes">{rest.map(note => <li key={note}>{note}</li>)}</ul>}
       {without.length > 0 && <section data-field-missing>
@@ -69,9 +56,22 @@ export function KnownValidity({ summary, field, canRun, ...limit }: Props & Limi
         <ul>{without.map(([net, { reason }]) => <li key={net}><span className="mono">{net}</span>{reason && `: ${reason}`}</li>)}</ul>
       </section>}
       <Stack stack={summary.stack} field={field} canRun={canRun} />
-      <Mesh used={isEarlier ? '' : meshText(mesh ?? {})} isEarlier={isEarlier} field={field} canRun={canRun} {...limit} />
+      <Mesh used={meshText(mesh ?? {})} field={field} canRun={canRun} {...limit} />
     </div>
   </details>
+}
+
+const isStack = (asked: FieldStackOption | Record<string, never>): asked is FieldStackOption => 'layers' in asked
+const isOwnStack = (options: FieldOptions | null) => !!Object.keys(options?.stack ?? {}).length
+
+/** The stack to change: the one asked for last, and that of the shown fields where the calculation chooses. */
+function stackAsked(shown: FieldSummary['stack'], options: FieldOptions | null): FieldSummary['stack'] {
+  const asked = options?.stack
+  return asked && isStack(asked) ? { ...asked, assumed: false } : shown
+}
+
+function isAnotherAsked({ state, shown, options }: FieldView): boolean {
+  return areFieldsPending(state) && JSON.stringify(shown?.options.stack ?? {}) !== JSON.stringify(options?.stack ?? {})
 }
 
 function Stack({ stack, field, canRun }: Props & { stack: FieldSummary['stack'] }) {
@@ -94,8 +94,9 @@ function Stack({ stack, field, canRun }: Props & { stack: FieldSummary['stack'] 
         <td>{gaps[index] === undefined ? '' : `${Number(gaps[index].toFixed(3))}\u00a0mm${stack.permittivity ? `, εr\u00a0${stack.permittivity[index]}` : ''}`}</td>
       </tr>)}</tbody>
     </table>
+    {isAnotherAsked(field) && <p className="muted">The fields are being calculated with {isOwnStack(field.options) ? 'another' : 'the automatic'} stack.</p>}
     {!canRun ? <p className="muted">Viewers cannot change the stack.</p>
-      : isChanging ? <StackForm stack={stack} isOwn={!!Object.keys(field.options?.stack ?? {}).length} onUse={send} onCancel={() => setIsChanging(false)} />
+      : isChanging ? <StackForm stack={stackAsked(stack, field.options)} isOwn={isOwnStack(field.options)} onUse={send} onCancel={() => setIsChanging(false)} />
         : <button type="button" className="btn" data-variant="secondary" onClick={() => setIsChanging(true)}>Change stack</button>}
   </section>
 }
@@ -138,19 +139,16 @@ function StackForm({ stack, isOwn, onUse, onCancel }: {
   </form>
 }
 
+const nameOf = (detail: Detail) => detail === 'fine' ? 'Fine' : 'Standard'
+
 export function detailNote(detail: Detail, inUse: Detail): string {
-  if (detail === inUse) return `These fields already use ${inUse === 'fine' ? 'Fine' : 'Standard'}.`
+  if (detail === inUse) return `These fields already use ${nameOf(inUse)}.`
   return detail === 'fine' ? 'Fine uses a finer mesh and takes longer, within the time limit.' : 'Standard uses a coarser mesh and is usually quicker.'
 }
 
-/** The note while no calculation has the detail asked for. */
-function askedNote(detail: Detail, isPending: boolean): string {
-  const name = detail === 'fine' ? 'Fine' : 'Standard'
-  return isPending ? `Calculating with ${name}.` : `The last calculation was asked to use ${name}.`
-}
-
-function Mesh({ used, isEarlier, field, canRun, changeLabel, onChangeLimit }: Props & LimitProps & { used: string; isEarlier: boolean }) {
+function Mesh({ used, field, canRun, changeLabel, onChangeLimit }: Props & LimitProps & { used: string }) {
   const inUse = field.options?.detail ?? 'standard'
+  const isPending = areFieldsPending(field.state)
   const [chosen, setChosen] = useState<Detail | null>(null)
   const detail = chosen ?? inUse
   return <section id="field-mesh" aria-labelledby="field-mesh-title">
@@ -163,7 +161,7 @@ function Mesh({ used, isEarlier, field, canRun, changeLabel, onChangeLimit }: Pr
         <button type="button" className="btn" data-variant="secondary" disabled={detail === inUse} aria-describedby="field-mesh-note"
           onClick={() => { field.calculate({ detail }); setChosen(null) }}>Recalculate</button>
       </div>
-      <p id="field-mesh-note" className="muted">{isEarlier && detail === inUse ? askedNote(inUse, areFieldsPending(field.state)) : detailNote(detail, inUse)}</p>
+      <p id="field-mesh-note" className="muted">{isPending && detail === inUse ? `Calculating with ${nameOf(inUse)}.` : detailNote(detail, inUse)}</p>
     </> : <p className="muted">Viewers cannot recalculate the fields.</p>}
     {field.projectLimitS !== null && <p id="field-limit">Time limit: {minutesText(field.projectLimitS)} for this project.{canRun && <>{' '}
       <button id="field-limit-change" type="button" className="btn" data-variant="link" onClick={onChangeLimit}>{changeLabel}<span className="sr-only">, time limit</span></button></>}</p>}

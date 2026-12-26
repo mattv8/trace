@@ -125,7 +125,7 @@ export type LabReport = {
   coverage?: LabCoverage
 }
 
-export type LabResultSummary = { id: string; revision: string; created: string; source: 'page' | 'agent' | 'cli'; status: LabReport['status'] | null; engine: string | null; axis: string | null; settings: LabSettings | null; checks: { pass: number; fail: number; unknown: number }; check_status: Record<string, 'pass' | 'fail' | 'unknown'>; traces: string[]; points: number; waveform_sha256: string | null; fault_case?: string; stimulus_sha256?: string | null; fields?: FieldRunState; run_seconds?: number }
+export type LabResultSummary = { id: string; revision: string; created: string; source: 'page' | 'agent' | 'cli'; status: LabReport['status'] | null; engine: string | null; axis: string | null; settings: LabSettings | null; checks: { pass: number; fail: number; unknown: number }; check_status: Record<string, 'pass' | 'fail' | 'unknown'>; traces: string[]; points: number; waveform_sha256: string | null; fault_case?: string; stimulus_sha256?: string | null; fields?: FieldRunState; fields_code?: string | null; run_seconds?: number }
 export type LabStoredResult = { id: string; revision: string; created: string; source: LabResultSummary['source']; report: LabReport; additional_diagnostics?: LabDiagnostic[] }
 
 export type LabRunState = 'waiting' | 'running' | 'done' | 'stopped' | 'limit' | 'memory' | 'failed' | 'interrupted'

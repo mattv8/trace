@@ -1,12 +1,27 @@
 import { ApiError, isUnreachable } from './api'
 import type { createApi } from './api'
-import type { FieldAnswer, FieldCode, FieldMoment, FieldOptions, FieldRunState, FieldSamples, FieldSummary, FieldTrace } from './fieldApi'
+import type { EarlierFields, FieldAnswer, FieldCode, FieldMoment, FieldOptions, FieldRunState, FieldSamples, FieldSummary, FieldTrace } from './fieldApi'
 import { parseFieldData, type FieldData } from './fieldData'
 import { fieldTrace } from './fieldPicture'
 import { within } from './within'
 
 export type FieldSessionApi = Pick<ReturnType<typeof createApi>, 'labFields' | 'labFieldsRun' | 'labFieldsStop' | 'labLimit' | 'labFieldsData' | 'labTraces' | 'labTrace'>
 
+/** The fields on display. All of it belongs to one finished calculation, whatever is being calculated meanwhile. */
+export interface ShownFields {
+  /** Names their data. */
+  id: string
+  options: FieldOptions
+  summary: FieldSummary | null
+  /** The limit they were calculated with. */
+  limitS: number | null
+  /** Null until it has been loaded. */
+  data: FieldData | null
+  /** Others are on their way: still being calculated, or being loaded. */
+  isEarlier: boolean
+}
+
+/** What goes on with the fields of a result, and apart from it in `shown` what there is to see. */
 export interface FieldSessionState {
   /** The result the rest belongs to. */
   result: string | null
@@ -27,9 +42,9 @@ export interface FieldSessionState {
   isFollowed: boolean
   /** Stop was pressed and the calculation has not ended yet. */
   isStopping: boolean
+  /** What the last calculation was asked for, also while it goes on. */
   options: FieldOptions | null
-  summary: FieldSummary | null
-  data: FieldData | null
+  shown: ShownFields | null
   dataFailed: boolean
   traces: FieldTrace[]
   moments: FieldMoment[]
@@ -74,14 +89,20 @@ export const isActive = (state: FieldRunState | null) => ACTIVE.includes(state)
 
 export const emptySession: FieldSessionState = {
   result: null, state: null, code: '', reason: '', endedBy: null, needsS: null, elapsedS: 0, progress: 0,
-  limitS: null, projectLimitS: null, ahead: null, isFollowed: false, isStopping: false, options: null, summary: null,
-  data: null, dataFailed: false, traces: [], moments: [], tracesState: 'loading', tracesReason: '', recordAxis: null, record: 0,
+  limitS: null, projectLimitS: null, ahead: null, isFollowed: false, isStopping: false, options: null, shown: null,
+  dataFailed: false, traces: [], moments: [], tracesState: 'loading', tracesReason: '', recordAxis: null, record: 0,
 }
 
 /** What the currents of the pads depend on. */
 const placementKey = (options: FieldOptions) => JSON.stringify(Object.entries(options.placement ?? {}).sort())
 
 const message = (error: unknown) => error instanceof Error ? error.message : 'Request failed'
+
+/** The fields that can be seen by now: the finished ones, or those from before the calculation that goes on. */
+function readableFields({ state, data_id: id, options, summary, limit_s: limitS, earlier }: FieldAnswer): EarlierFields | null {
+  if (state === 'ready' && id !== null) return { data_id: id, options, summary, limit_s: limitS }
+  return isActive(state) && earlier ? earlier : null
+}
 
 function probeSamples(data: FieldData | null, id: string): FieldSamples {
   const [kind, place] = id.split(':')
@@ -103,7 +124,8 @@ export function createFieldSession(api: FieldSessionApi, project: string, onErro
   /** The placement of the traces that were asked for last. */
   let tracesPlacement: string | null = null
   let timer: ReturnType<typeof setTimeout> | undefined
-  let loaded: { id: string; data: FieldData } | null = null
+  /** What the server has to show by its last answer. */
+  let readable: EarlierFields | null = null
   /** The data sets that are on their way, that could not be loaded, and that the server no longer had when it was asked for them. */
   let loadingId: string | null = null, failedId: string | null = null, goneId: string | null = null
   /** Ends the downloads of a result once another one is open. */
@@ -139,12 +161,13 @@ export function createFieldSession(api: FieldSessionApi, project: string, onErro
   }
   function ask(): Promise<void> {
     return follow(result => within(ANSWER_TIMEOUT_MS, signal => api.labFields(project, result, signal))).catch(error => {
-      if (isUnreachable(error)) later(RETRY_MS)
-      else {
+      // The server could not decide the state just now and may know it the next time.
+      const isUndecided = error instanceof ApiError && error.status === 409
+      if (!isUnreachable(error) && !(isUndecided && state.shown)) {
+        readable = null
         change({ ...emptySession, result: state.result, isFollowed: state.isFollowed, state: 'failed', reason: message(error), tracesState: 'failed' })
-        // The server could not decide the state just now and may know it the next time.
-        if (error instanceof ApiError && error.status === 409) later(RETRY_MS)
       }
+      if (isUnreachable(error) || isUndecided) later(RETRY_MS)
     })
   }
   function start(options: FieldOptions, failed: (error: unknown) => void) {
@@ -170,34 +193,49 @@ export function createFieldSession(api: FieldSessionApi, project: string, onErro
   function accept(result: string, answer: FieldAnswer) {
     if (isActive(answer.state)) started.add(result)
     if (answer.state === 'none' && answer.code !== 'STOPPED' && startOnce(result)) return
-    const ready = answer.state === 'ready', newState = answer.state !== state.state
-    const id = answer.data_id
-    if (!ready) {
+    const isNewState = answer.state !== state.state
+    readable = readableFields(answer)
+    const id = readable?.data_id ?? null
+    if (id !== loadingId) {
       dataAsked++
       loadingId = null
     }
     change({
       state: answer.state, code: answer.code ?? '', reason: answer.reason ?? '', endedBy: answer.ended_by, needsS: answer.needs_seconds,
       elapsedS: answer.elapsed_s ?? 0, progress: answer.progress, limitS: answer.limit_s, projectLimitS: answer.project_limit_s, ahead: answer.ahead,
-      isStopping: state.isStopping && isActive(answer.state), options: answer.options, summary: answer.summary,
-      isFollowed: state.isFollowed || isActive(answer.state), data: loaded && loaded.id === id ? loaded.data : null, dataFailed: state.dataFailed && id === failedId,
+      isStopping: state.isStopping && isActive(answer.state), options: answer.options, shown: shownBeside(readable, answer.state),
+      isFollowed: state.isFollowed || isActive(answer.state), dataFailed: state.dataFailed && id === failedId,
     })
     if (isActive(answer.state)) later(ASK_AGAIN_MS)
     else if (mayStartLate(result)) later(RETRY_MS)
-    if (id !== null && !state.data && !state.dataFailed && id !== loadingId) void loadData(result, id)
-    if (answer.state === 'waiting' || answer.state === 'recording') return
-    const placement = placementKey(answer.options)
-    if (placement === tracesPlacement && !(newState && !state.traces.length)) return
-    tracesPlacement = placement
-    void loadTraces(result)
+    if (readable && !hasShown(readable) && !state.dataFailed && id !== loadingId) void loadData(result, readable)
+    if (state.shown && state.shown.id !== id) return // Its traces come together with its data.
+    if (!readable && (answer.state === 'waiting' || answer.state === 'recording')) return
+    const options = readable?.options ?? answer.options
+    if (hasTracesOf(options) && !(isNewState && !state.traces.length)) return
+    tracesPlacement = placementKey(options)
+    void loadTraces(result, id)
   }
+  const hasTracesOf = (options: FieldOptions) => placementKey(options) === tracesPlacement
+  const hasShown = ({ data_id: id }: EarlierFields) => state.shown?.id === id && !!state.shown.data
+
+  /** Fields with a picture stay until the data of others has been loaded, so that the board is never empty between the two. */
+  function shownBeside(fields: EarlierFields | null, newState: FieldRunState): ShownFields | null {
+    if (!fields) return null
+    const { shown } = state
+    if (shown?.data && shown.id !== fields.data_id) return { ...shown, isEarlier: true }
+    return shownFrom(fields, shown?.id === fields.data_id ? shown.data : null, newState)
+  }
+  const shownFrom = ({ data_id: id, options, summary, limit_s: limitS }: EarlierFields, data: FieldData | null, newState: FieldRunState | null): ShownFields =>
+    ({ id, options, summary, limitS, data, isEarlier: newState !== 'ready' })
+
   function startOnce(result: string): boolean {
     if (!mayStart || started.has(result)) return false
     start({}, () => { /* The state that is asked for next offers to start it by hand. */ })
     return true
   }
 
-  async function loadData(result: string, id: string) {
+  async function loadData(result: string, { data_id: id, options }: EarlierFields) {
     const number = ++dataAsked
     loadingId = id
     const fail = (more: Partial<FieldSessionState> = {}) => {
@@ -205,14 +243,22 @@ export function createFieldSession(api: FieldSessionApi, project: string, onErro
       change({ dataFailed: true, ...more })
     }
     try {
-      const parsed = parseFieldData(await download(signal => api.labFieldsData(project, result, id, signal)))
+      const bringsTraces = !!state.shown?.data && !hasTracesOf(options)
+      const [buffer, traces] = await Promise.all([
+        download(signal => api.labFieldsData(project, result, id, signal)),
+        bringsTraces ? readTraces(result, id) : null,
+      ])
       if (number !== dataAsked) return
-      if (parsed.ok) {
-        loaded = { id, data: parsed.data }
-        return change({ data: parsed.data })
+      const parsed = parseFieldData(buffer)
+      if (!parsed.ok) {
+        console.error(parsed.error)
+        return fail({ reason: parsed.error })
       }
-      console.error(parsed.error)
-      fail({ reason: parsed.error })
+      const shown = shownFrom(readable!, parsed.data, state.state)
+      if (!traces) return change({ shown })
+      tracesAsked++
+      tracesPlacement = placementKey(options)
+      replaceTraces(traces, { shown })
     } catch (error) {
       if (number !== dataAsked) return
       const isGone = error instanceof ApiError && error.status === 404
@@ -223,28 +269,33 @@ export function createFieldSession(api: FieldSessionApi, project: string, onErro
       if (number === dataAsked) loadingId = null
     }
   }
-  async function loadTraces(result: string) {
-    const number = ++tracesAsked
+  type Traces = Pick<FieldSessionState, 'traces' | 'moments' | 'tracesState' | 'tracesReason'>
+  async function readTraces(result: string, dataId: string | null | undefined): Promise<Traces> {
     try {
-      const { traces, moments, reason } = await download(signal => api.labTraces(project, result, signal))
-      if (number === tracesAsked) replaceTraces({ traces, moments, tracesState: 'ready', tracesReason: reason ?? '' })
+      const { traces, moments, reason } = await download(signal => api.labTraces(project, result, dataId, signal))
+      return { traces, moments, tracesState: 'ready', tracesReason: reason ?? '' }
     } catch {
-      if (number === tracesAsked) replaceTraces({ traces: [], moments: [], tracesState: 'failed', tracesReason: '' })
+      return { traces: [], moments: [], tracesState: 'failed', tracesReason: '' }
     }
   }
-  function replaceTraces(next: Pick<FieldSessionState, 'traces' | 'moments' | 'tracesState' | 'tracesReason'>) {
+  async function loadTraces(result: string, dataId: string | null | undefined) {
+    const number = ++tracesAsked
+    const traces = await readTraces(result, dataId)
+    if (number === tracesAsked) replaceTraces(traces)
+  }
+  function replaceTraces(next: Traces, more: Pick<FieldSessionState, 'shown'> | null = null) {
     samples.clear()
-    change({ ...next, record: state.record + 1 })
+    change({ ...next, ...more, record: state.record + 1 })
   }
 
   function trace(id: string): Promise<FieldSamples> {
     const { result } = state
-    if (id.startsWith('b:') || id.startsWith('e:')) return new Promise(resolve => resolve(probeSamples(state.data, id)))
+    if (id.startsWith('b:') || id.startsWith('e:')) return new Promise(resolve => resolve(probeSamples(state.shown?.data ?? null, id)))
     const known = state.traces.find(item => item.id === id)
     if (!result || !known) return Promise.reject(new Error('This result has no such trace.'))
     const cached = samples.get(id)
     if (cached) return cached
-    const loading = download(signal => api.labTrace(project, result, known, signal))
+    const loading = download(signal => api.labTrace(project, result, known, state.shown?.id, signal))
     samples.set(id, loading)
     loading.then(
       ({ x }) => { if (samples.get(id) === loading && !state.recordAxis) change({ recordAxis: x }) },
@@ -286,9 +337,9 @@ export function createFieldSession(api: FieldSessionApi, project: string, onErro
       downloads.abort()
       downloads = new AbortController()
       loadingId = failedId = goneId = null
+      readable = null
       samples.clear()
       tracesPlacement = null
-      loaded = null
       change({ ...emptySession, result })
       void ask()
     },
@@ -307,7 +358,7 @@ export function createFieldSession(api: FieldSessionApi, project: string, onErro
     },
     // The data may be gone because newer results took its room, so ask for the state first.
     retryData: () => { goneId = null; change({ dataFailed: false }); void ask() },
-    retryTraces: () => { if (state.result) { change({ tracesState: 'loading' }); void loadTraces(state.result) } },
+    retryTraces: () => { if (state.result) { change({ tracesState: 'loading' }); void loadTraces(state.result, state.shown?.id) } },
     trace,
   }
 }

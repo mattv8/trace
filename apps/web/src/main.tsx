@@ -521,7 +521,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       if ((tab === 'PCB' || tab === '3D') && hasResults(field)) {
         const quantity = fieldQuantities[Number(event.key) - 1]
         if (quantity) { field.setQuantity(quantity); field.setShownIn(tab, true); return }
-        const places = field.data?.header.places
+        const places = field.shown?.data?.header.places
         if (event.key.toLowerCase() === 'n' && places) {
           const next = placeBeside(places, field.place, event.shiftKey ? -1 : 1)
           if (next) { field.setShownIn(tab, true); choosePlace(field, next); markPlaceNet(next.net) }
@@ -750,7 +750,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         selectedNet={selectedNet} nets={nets} comparisonRevision={comparisonRevision}
         onClose={() => setInspectorOpen(false)} onClear={() => { setSelected(''); setSelectedNet('') }}
         onNet={selectNet} onSelect={selectRef} onCompare={setComparisonRevision} onFiles={tab !== 'Files' ? () => activateTab('Files') : undefined} onRevision={chooseRevision}
-        fieldDetails={(tab === 'PCB' || tab === '3D') && field.shownIn(tab) ? { field, tab, canRun: canWrite, onPlaceNet: markPlaceNet, onOpenLab: () => activateTab('Lab'), onChangeLimit: changeLimit } : undefined} />}
+        fieldDetails={(tab === 'PCB' || tab === '3D') && field.shownIn(tab) ? { field, canRun: canWrite, onPlaceNet: markPlaceNet, onOpenLab: () => activateTab('Lab'), onChangeLimit: changeLimit } : undefined} />}
       {!inspectorOpen && canvasActive && project && <button id="inspector-peek" className="icon-btn" aria-label="Open inspector" onClick={() => setInspectorOpen(true)}><Icon name="Inspect" /> <MetaRow items={[project.name, `${project.design.width} × ${project.design.height} mm`, `${project.design.layers} layers`]} /></button>}
     </main>
   </div>

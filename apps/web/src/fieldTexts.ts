@@ -3,9 +3,10 @@ import type { FieldPlace, FieldPlaceKind } from './fieldData'
 import { fieldResults } from './fieldPicture'
 import { formatSi } from './labScope'
 import { clockText, limitName, minutesText, nextLimit } from './openRunTexts'
+import type { ShownFields } from './fieldSession'
 import type { FieldView } from './useFieldView'
 
-export type StatusInput = Pick<FieldView, 'state' | 'code' | 'reason' | 'endedBy' | 'needsS' | 'elapsedS' | 'limitS' | 'projectLimitS' | 'ahead' | 'isStopping' | 'summary' | 'dataFailed'>
+export type StatusInput = Pick<FieldView, 'state' | 'code' | 'reason' | 'endedBy' | 'needsS' | 'elapsedS' | 'limitS' | 'projectLimitS' | 'ahead' | 'isStopping' | 'dataFailed'> & { shown: Pick<ShownFields, 'summary' | 'limitS' | 'isEarlier'> | null }
 
 export interface Viewpoint {
   canRun: boolean
@@ -13,7 +14,7 @@ export interface Viewpoint {
   isStarting?: boolean
 }
 
-export interface StatusPiece {
+interface StatusPiece {
   text: string
   /** Left out where the line is narrow, so that it stays one line. */
   isExtra?: true
@@ -25,6 +26,8 @@ export type StatusAction =
   | { does: 'raise'; label: string; limitS: number }
 
 export interface StatusLine {
+  /** With a dot in front: the fields can be seen, but they are not as good as they should be. */
+  isWarning: boolean
   /** All pieces. */
   text: string
   pieces: StatusPiece[]
@@ -56,7 +59,7 @@ const CODE_LINES: Partial<Record<FieldCode, CodeLine>> = {
 }
 
 const lineOf = (pieces: StatusPiece[], action: StatusAction | null = null, isBusy = false): StatusLine =>
-  ({ text: pieces.map(piece => piece.text).join(''), pieces, action, isBusy })
+  ({ text: pieces.map(piece => piece.text).join(''), pieces, action, isBusy, isWarning: false })
 const said = (text: string, action: StatusAction | null = null) => lineOf([{ text }], action)
 const extra = (text: string): StatusPiece => ({ text, isExtra: true })
 
@@ -71,7 +74,7 @@ export function endedAtLimit(summary: Pick<FieldSummary, 'limits'> | null): { er
 
 /** For the tag at the legend. */
 export function limitedText(errorPct: number | null): string {
-  return errorPct === null ? 'Error unknown' : `Up to ${threeDigits(errorPct)}\u00a0% off`
+  return errorPct === null ? 'Accuracy unknown' : `Up to ${threeDigits(errorPct)}\u00a0% off`
 }
 
 /** Offers more time. Where the project already allows more, that number counts. */
@@ -96,23 +99,23 @@ function workingPieces({ state, elapsedS, limitS }: StatusInput): StatusPiece[] 
 
 /** Fields that are shown, and what became of a later calculation. */
 function readyLine(input: StatusInput, canRun: boolean): StatusLine {
-  const { code, reason, summary, limitS, projectLimitS, endedBy } = input
-  const limited = endedAtLimit(summary)
+  const { code, reason, shown, limitS, projectLimitS, endedBy } = input
+  const limited = endedAtLimit(shown?.summary ?? null)
   const wasStopped = code === 'STOPPED', wasReplaced = code === 'REPLACED'
   const hasFailed = !!code && !wasStopped && !wasReplaced
+  const limit = limitName(shown?.limitS ?? limitS ?? 0)
+  const accuracy = limited && (limited.errorPct === null ? 'accuracy unknown' : `up to ${threeDigits(limited.errorPct)}\u00a0% off`)
   const sentences = [
-    'Fields ready.',
-    hasFailed ? `The last recalculation failed: ${failure(code, reason)}`
-      : limited ? `The ${limitName(limitS ?? 0)} ended the calculation.`
-        : wasStopped ? 'The last recalculation was stopped.'
-          : wasReplaced && 'The last recalculation did not run, because a newer request took its place.',
-    limited && (limited.errorPct === null ? 'How wrong the values may be is unknown.' : `Values may be wrong by up to ${threeDigits(limited.errorPct)}\u00a0%.`),
+    hasFailed ? `Fields ready. The last recalculation failed: ${failure(code, reason)}${limited ? ` These were cut short by the ${limit}, ${accuracy}.` : ''}`
+      : limited ? `Fields cut short by the ${limit}, ${accuracy}.`
+        : wasStopped ? 'Fields ready. The last recalculation was stopped.'
+          : wasReplaced ? 'Fields ready. The last recalculation did not run, because a newer request took its place.' : 'Fields ready.',
     NOT_MEASURED,
-  ].filter(Boolean)
+  ]
   const neededMore = hasFailed && endedBy === 'LIMIT'
-  if (!limited && !neededMore) return said(sentences.join(' '))
-  if (!canRun) return said([...sentences, 'Viewers cannot recalculate the fields.'].join(' '))
-  return said(sentences.join(' '), raise(neededMore ? projectLimitS : limitS, input))
+  const action = !limited && !neededMore ? null : raise(neededMore ? projectLimitS : limitS, input)
+  if (action && !canRun) sentences.push('Viewers cannot recalculate the fields.')
+  return { ...said(sentences.join(' '), canRun ? action : null), isWarning: !!limited }
 }
 
 function failedLine(input: StatusInput, canRun: boolean): StatusLine {
@@ -136,11 +139,17 @@ export function statusLine(input: StatusInput, { canRun, isStarting = false }: V
   const { state } = input
   if (isStarting && (state === null || state === 'waiting')) return lineOf([{ text: 'Fields: starting…' }], null, true)
   if (state === null) return said('Checking for fields…')
-  if (state === 'ready') return input.dataFailed ? said('Could not load the fields.', { does: 'load', label: TRY_AGAIN }) : readyLine(input, canRun)
+  if (state === 'ready') return input.dataFailed ? said('Could not load the fields.', { does: 'load', label: TRY_AGAIN })
+    : isComing(input) ? lineOf([{ text: 'Fields: loading…' }], null, true) : readyLine(input, canRun)
   if (state !== 'waiting' && state !== 'recording' && state !== 'calculating') return endedLine(input, canRun)
   const stop: StatusAction | null = canRun ? { does: 'stop', label: 'Stop', isPressed: input.isStopping } : null
   if (input.isStopping) return lineOf([{ text: 'Fields: stopping…' }], stop, true)
   return state === 'waiting' ? lineOf(waitingPieces(input), stop) : lineOf(workingPieces(input), stop, true)
+}
+
+/** Whether the new fields are finished, but the page still shows those from before them. */
+export function isComing({ state, shown, dataFailed }: Pick<StatusInput, 'state' | 'shown' | 'dataFailed'>): boolean {
+  return state === 'ready' && !!shown?.isEarlier && !dataFailed
 }
 
 /** 0 to 1 while a bar has something to show. */

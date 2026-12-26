@@ -74,13 +74,13 @@ export default function Viewer({ tab, project, selected, onSelect, onMark = onSe
   const layers = useLayerAssets({ project, jobId: layoutOpened.current || showsResults ? job?.id : undefined, files: job?.files ?? [], view: layout, load, resolvedTheme: resolved })
   const isOlder = showsResults && field.result!.revision !== project.revision
   // A result brings its own copper, so it needs no renders.
-  const hasTraces = tab === 'PCB' && showsResults && !!field.data
+  const hasTraces = tab === 'PCB' && showsResults && !!field.shown?.data
   const picture = useFieldPicture(hasTraces || isOlder ? field : null, selectedNet)
   const [padTarget, setPadTarget] = useState<PadTarget | null>(null)
-  useEffect(() => { setPadTarget(null) }, [tab, field?.data])
+  useEffect(() => { setPadTarget(null) }, [tab, field?.shown?.data])
   const modelNets = useNetChoice({ components: project.design.components, onNet, scope: `${tab} ${field?.result?.id}` })
   const board = layers.board
-  const fieldData = field?.data
+  const fieldData = field?.shown?.data
   const tracks = useMemo(() => board && !isOlder ? boardTracks(board) : resultTracks(fieldData?.header.impedance ?? []), [board, fieldData, isOlder])
   const [failedModel, setFailedModel] = useState<{ key: string; message: string }>()
   const modelKey = `${project.name}:${project.revision}:${job?.id ?? ''}`
@@ -175,7 +175,7 @@ export default function Viewer({ tab, project, selected, onSelect, onMark = onSe
     }))
   }, [selected, layered, moveViewport])
 
-  const place = hasTraces && field.isPlaceChosen ? field.data!.header.places.find(item => item.id === field.place) : undefined
+  const place = hasTraces && field.isPlaceChosen ? field.shown!.data!.header.places.find(item => item.id === field.place) : undefined
   const visitedPlace = useRef<typeof place>(undefined)
   useEffect(() => {
     const canvas = canvasRef.current
@@ -226,7 +226,7 @@ export default function Viewer({ tab, project, selected, onSelect, onMark = onSe
   const drawsResults = hasTraces || showsResults && showAsset && file === 'board.glb'
   const hidesKicad = tab === '3D' ? drawsResults && !!picture && !picture.missing : hasTraces && layered
   const revisionNote = isOlder ? olderNote(field.result!.revision, project, hidesKicad) : undefined
-  const source = [...(drawsResults && isOlder ? [] : kicadSource), ...(field?.data && drawsResults ? ['Calculated, not measured', ...(field.data.header.stack.assumed ? ['Stack assumed'] : [])] : [])]
+  const source = [...(drawsResults && isOlder ? [] : kicadSource), ...(field?.shown?.data && drawsResults ? ['Calculated, not measured', ...(field.shown.data.header.stack.assumed ? ['Stack assumed'] : [])] : [])]
   const componentClass = (ref: string) => ['viewer-component', showSelection && (selected === ref || highlightedRefs.includes(ref)) && 'selected', showSelection && (selected || highlightedRefs.length > 0) && selected !== ref && !highlightedRefs.includes(ref) && 'dimmed'].filter(Boolean).join(' ')
   const fit = () => {
     if (tab === '3D' && modelControls.current) { modelControls.current.fit(); return }

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, createApi, NetworkError } from './api'
-import type { FieldAnswer, FieldRunState, FieldTrace } from './fieldApi'
+import type { FieldAnswer, FieldOptions, FieldRunState, FieldTrace } from './fieldApi'
 import type { FieldData } from './fieldData'
 import { createFieldSession, type FieldSessionApi } from './fieldSession'
 
@@ -61,7 +61,7 @@ describe('asking for the state', () => {
     await vi.advanceTimersByTimeAsync(60_000)
     expect(api.labFields).toHaveBeenCalledTimes(4)
     expect(api.labTraces).toHaveBeenCalledTimes(1)
-    expect(session.get()).toMatchObject({ state: 'ready', data: readable })
+    expect(session.get()).toMatchObject({ state: 'ready', shown: { data: readable } })
   })
 
   it.each(['ready', 'failed', 'refused', 'none'] as const)('does not ask again in state %s', async state => {
@@ -95,7 +95,7 @@ describe('asking for the state', () => {
     api.labFields.mockRejectedValueOnce(new ApiError(404, 'Not found'))
     session.select('gone')
     await vi.advanceTimersByTimeAsync(60_000)
-    expect(session.get()).toMatchObject({ state: 'failed', reason: 'Not found', data: null })
+    expect(session.get()).toMatchObject({ state: 'failed', reason: 'Not found', shown: null })
     expect(api.labFields).toHaveBeenCalledTimes(3)
   })
 
@@ -106,7 +106,7 @@ describe('asking for the state', () => {
     await settle()
     expect(session.get().state).toBe('failed')
     await vi.advanceTimersByTimeAsync(5000)
-    expect(session.get()).toMatchObject({ state: 'ready', data: readable, tracesState: 'ready' })
+    expect(session.get()).toMatchObject({ state: 'ready', shown: { data: readable }, tracesState: 'ready' })
   })
 })
 
@@ -120,7 +120,7 @@ describe('a request that never answers', () => {
     await wait(1000 + 10_000)
     expect(session.get()).toMatchObject({ state: 'calculating', progress: 0.4 })
     await wait(5000)
-    expect(session.get()).toMatchObject({ state: 'ready', data: readable })
+    expect(session.get()).toMatchObject({ state: 'ready', shown: { data: readable } })
     expect(onError).not.toHaveBeenCalled()
   })
 
@@ -296,7 +296,7 @@ describe('a request that never answers', () => {
     session.retryData()
     session.retryTraces()
     await settle()
-    expect(session.get()).toMatchObject({ data: readable, tracesState: 'ready' })
+    expect(session.get()).toMatchObject({ shown: { data: readable }, tracesState: 'ready' })
     api.labTrace.mockImplementationOnce(never)
     const failure = expect(session.trace('v:J2.1')).rejects.toThrow(NetworkError)
     await wait(60_000)
@@ -327,7 +327,7 @@ describe('changing the result', () => {
     const failure = expect(session.trace('v:J2.1')).rejects.toThrow()
     api.labTraces.mockImplementationOnce(never)
     session.retryTraces()
-    const earlier = [api.labTrace.mock.lastCall![3]!, api.labTraces.mock.lastCall![2]!]
+    const earlier = [api.labTrace.mock.lastCall![4]!, api.labTraces.mock.lastCall![3]!]
     session.select('two')
     api.labFieldsData.mockImplementationOnce(never)
     await settle()
@@ -336,7 +336,7 @@ describe('changing the result', () => {
     session.select('three')
     await settle()
     expect(earlier.map(({ aborted }) => aborted)).toEqual([true, true, true])
-    expect(session.get()).toMatchObject({ data: readable, dataFailed: false, tracesState: 'ready' })
+    expect(session.get()).toMatchObject({ shown: { data: readable }, dataFailed: false, tracesState: 'ready' })
     await failure
   })
 
@@ -344,16 +344,16 @@ describe('changing the result', () => {
     const { api, session } = setup()
     session.select('one')
     await settle()
-    expect(session.get().data).toBe(readable)
+    expect(session.get().shown?.data).toBe(readable)
     const late = deferred<FieldAnswer>()
     api.labFields.mockReturnValueOnce(late.promise).mockResolvedValueOnce(answer('refused'))
     session.select('two')
-    expect(session.get()).toMatchObject({ result: 'two', state: null, data: null, traces: [], tracesState: 'loading' })
+    expect(session.get()).toMatchObject({ result: 'two', state: null, shown: null, traces: [], tracesState: 'loading' })
     session.select('three')
     await settle()
     late.resolve(answer('ready'))
     await vi.advanceTimersByTimeAsync(5000)
-    expect(session.get()).toMatchObject({ result: 'three', state: 'refused', data: null })
+    expect(session.get()).toMatchObject({ result: 'three', state: 'refused', shown: null })
     expect(api.labFieldsData).toHaveBeenCalledTimes(1)
   })
 
@@ -369,7 +369,7 @@ describe('changing the result', () => {
     data.resolve(new ArrayBuffer(8))
     traces.resolve({ traces: [pad('v:J1.1')], moments: [] })
     await settle()
-    expect(session.get()).toMatchObject({ result: null, data: null, traces: [] })
+    expect(session.get()).toMatchObject({ result: null, shown: null, traces: [] })
   })
 })
 
@@ -462,7 +462,7 @@ describe('starting', () => {
     session.calculate({ placement: {}, remember: ['placement'] })
     await settle()
     expect(api.labFieldsRun).toHaveBeenCalledWith('board', 'one', { detail: 'fine', placement: {}, stack: {}, remember: ['placement'] }, aSignal)
-    expect(session.get()).toMatchObject({ state: 'waiting', data: null })
+    expect(session.get()).toMatchObject({ state: 'waiting', shown: null })
   })
 
   it('reports a refused option and keeps the picture', async () => {
@@ -474,7 +474,99 @@ describe('starting', () => {
     session.calculate({ mesh_mm: 0 })
     await settle()
     expect(onError).toHaveBeenCalledWith(refused)
-    expect(session.get()).toMatchObject({ state: 'ready', data: readable })
+    expect(session.get()).toMatchObject({ state: 'ready', shown: { data: readable } })
+  })
+})
+
+describe('earlier fields during a recalculation', () => {
+  const [standard, fine] = [{ detail: 'standard' }, { detail: 'fine' }] as const
+  const summaryOf = (bytes: number) => ({ bytes }) as FieldAnswer['summary']
+  const before = { data_id: 'data 1', options: standard, summary: summaryOf(1), limit_s: 60 }
+  const readyAs = (id: string, options: FieldOptions, bytes: number) => answer('ready', { data_id: id, options, summary: summaryOf(bytes) })
+  const during = (options: FieldOptions, more: Partial<FieldAnswer> = {}) => answer('calculating', { options, earlier: before, ...more })
+  const shownBefore = { id: 'data 1', options: standard, summary: summaryOf(1) }
+
+  it('stay with their own options, summary and data until the new ones have been loaded', async () => {
+    const { api, session } = setup([readyAs('data 1', standard, 1), during(fine), during(fine), readyAs('data 2', fine, 2)])
+    session.select('one')
+    await settle()
+    const seen: string[] = []
+    session.subscribe(() => {
+      const { shown, options } = session.get()
+      seen.push(`${shown?.id} ${shown?.options.detail} ${shown?.summary?.bytes} ${shown?.data === readable} ${shown?.isEarlier} ${options?.detail}`)
+    })
+    const download = deferred<ArrayBuffer>()
+    api.labFieldsData.mockReturnValueOnce(download.promise)
+    session.calculate(fine)
+    await wait(3000)
+    expect(session.get()).toMatchObject({ state: 'ready', options: fine, shown: { ...shownBefore, data: readable, isEarlier: true } })
+    download.resolve(new ArrayBuffer(8))
+    await settle()
+    expect(session.get().shown).toMatchObject({ id: 'data 2', options: fine, summary: summaryOf(2), data: readable, isEarlier: false })
+    expect(new Set(seen)).toEqual(new Set(['data 1 standard 1 true false fine', 'data 1 standard 1 true true fine', 'data 2 fine 2 true false fine']))
+    expect(api.labFieldsData.mock.calls.map(call => call[2])).toEqual(['data 1', 'data 2'])
+  })
+
+  it('are loaded with their traces after a reload in the middle', async () => {
+    const { api, session } = setup([during(fine, { state: 'waiting' })])
+    session.select('one')
+    await settle()
+    expect(session.get()).toMatchObject({ state: 'waiting', options: fine, shown: { ...shownBefore, limitS: 60, data: readable, isEarlier: true }, traces: [pad('v:J2.1')] })
+    expect(api.labFieldsData).toHaveBeenCalledExactlyOnceWith('board', 'one', 'data 1', aSignal)
+    expect(api.labTraces).toHaveBeenCalledExactlyOnceWith('board', 'one', 'data 1', aSignal)
+    await session.trace('v:J2.1')
+    expect(api.labTrace).toHaveBeenLastCalledWith('board', 'one', pad('v:J2.1'), 'data 1', aSignal)
+    await wait(5000)
+    expect(api.labFieldsData).toHaveBeenCalledTimes(1)
+  })
+
+  it('keep their pads until those of another placement arrive together with the new fields', async () => {
+    const placement = { supply: ['C1', '1'] as [string, string] }
+    const { api, session } = setup([readyAs('data 1', standard, 1), during({ placement }), during({ placement }), answer('ready', { data_id: 'data 2', options: { placement } })])
+    session.select('one')
+    await settle()
+    const pairs = new Set<string>()
+    session.subscribe(() => pairs.add(`${session.get().shown?.id} ${session.get().traces[0]?.id}`))
+    api.labTraces.mockResolvedValue({ traces: [pad('v:C1.1')], moments: [] })
+    session.calculate({ placement })
+    await wait(3000)
+    expect([...pairs]).toEqual(['data 1 v:J2.1', 'data 2 v:C1.1'])
+    expect(api.labTraces).toHaveBeenCalledTimes(2)
+    expect(api.labTraces).toHaveBeenLastCalledWith('board', 'one', 'data 2', aSignal)
+  })
+
+  it.each(['STOPPED', 'CRASHED'] as const)('are the fields again after %s, without another download', async code => {
+    const { api, session } = setup([readyAs('data 1', standard, 1), during(fine), answer('ready', { ...before, code })])
+    session.select('one')
+    await settle()
+    session.calculate(fine)
+    await wait(2000)
+    expect(session.get()).toMatchObject({ state: 'ready', code, options: standard, shown: { ...shownBefore, data: readable, isEarlier: false } })
+    expect(api.labFieldsData).toHaveBeenCalledTimes(1)
+  })
+
+  it('stay on display when the new ones cannot be loaded, which can be tried again', async () => {
+    const { api, session } = setup([readyAs('data 1', standard, 1), during(fine), readyAs('data 2', fine, 2)])
+    session.select('one')
+    await settle()
+    api.labFieldsData.mockRejectedValueOnce(new NetworkError('offline'))
+    session.calculate(fine)
+    await wait(5000)
+    expect(session.get()).toMatchObject({ state: 'ready', dataFailed: true, shown: { ...shownBefore, data: readable, isEarlier: true } })
+    session.retryData()
+    await settle()
+    expect(session.get()).toMatchObject({ dataFailed: false, shown: { id: 'data 2', data: readable, isEarlier: false } })
+  })
+
+  it('stay while the server cannot tell the state for a moment', async () => {
+    const { api, session } = setup([during(fine)])
+    session.select('one')
+    await settle()
+    api.labFields.mockRejectedValueOnce(new ApiError(409, 'Request could not be completed'))
+    await wait(1000)
+    expect(session.get()).toMatchObject({ state: 'calculating', shown: { ...shownBefore, data: readable } })
+    await wait(5000)
+    expect(api.labFields).toHaveBeenCalledTimes(3)
   })
 })
 
@@ -525,30 +617,13 @@ describe('stopping', () => {
     expect(session.get()).toMatchObject({ state: 'calculating', isStopping: false })
   })
 
-  it('has the earlier picture back at once, without loading it again', async () => {
-    const earlier = { options: { detail: 'standard' }, summary: { bytes: 7 } } as unknown as Partial<FieldAnswer>
-    const { api, session } = setup([answer('ready', earlier), answer('waiting', { options: { detail: 'fine' } }), answer('ready', { ...earlier, code: 'STOPPED' })])
-    session.select('one')
-    await settle()
-    session.calculate({ detail: 'fine' })
-    await settle()
-    expect(session.get()).toMatchObject({ state: 'waiting', data: null })
-    const seen: boolean[] = []
-    session.subscribe(() => { if (session.get().state === 'ready') seen.push(!!session.get().data) })
-    session.stop()
-    await settle()
-    expect(session.get()).toMatchObject({ state: 'ready', code: 'STOPPED', options: { detail: 'standard' }, data: readable })
-    expect(seen).not.toContain(false)
-    expect(api.labFieldsData).toHaveBeenCalledTimes(1)
-  })
-
   it('loads the picture when it is another one than before', async () => {
     const { api, session } = setup([answer('ready'), answer('waiting'), answer('ready', { data_id: 'data 2', code: 'STOPPED' })])
     session.select('one')
     await settle()
     session.calculate({ detail: 'fine' })
     await vi.advanceTimersByTimeAsync(5000)
-    expect(session.get()).toMatchObject({ state: 'ready', data: readable })
+    expect(session.get()).toMatchObject({ state: 'ready', shown: { data: readable } })
     expect(api.labFieldsData).toHaveBeenCalledTimes(2)
   })
 })
@@ -621,11 +696,11 @@ describe('the published data', () => {
     const { api, session } = setup([answer('ready', { options: { detail: 'standard' } }), answer('ready', { data_id: 'data 2', options: { detail: 'fine' } })])
     api.labFieldsData.mockRejectedValueOnce(gone)
     const pairs: string[] = []
-    session.subscribe(() => { if (session.get().data) pairs.push(session.get().options!.detail!) })
+    session.subscribe(() => { if (session.get().shown?.data) pairs.push(session.get().shown!.options.detail!) })
     session.select('one')
     await settle()
     expect(api.labFieldsData.mock.calls.map(call => call[2])).toEqual(['data 1', 'data 2'])
-    expect(session.get()).toMatchObject({ options: { detail: 'fine' }, data: readable, dataFailed: false })
+    expect(session.get()).toMatchObject({ options: { detail: 'fine' }, shown: { data: readable }, dataFailed: false })
     expect(new Set(pairs)).toEqual(new Set(['fine']))
   })
 
@@ -639,7 +714,7 @@ describe('the published data', () => {
     api.labFieldsData.mockResolvedValue(new ArrayBuffer(8))
     session.retryData()
     await settle()
-    expect(session.get()).toMatchObject({ data: readable, dataFailed: false })
+    expect(session.get()).toMatchObject({ shown: { data: readable }, dataFailed: false })
   })
 
   it('is loaded when another calculation is published after a failed download', async () => {
@@ -651,7 +726,7 @@ describe('the published data', () => {
     expect(session.get().dataFailed).toBe(true)
     session.calculate()
     await wait(10_000)
-    expect(session.get()).toMatchObject({ data: readable, dataFailed: false })
+    expect(session.get()).toMatchObject({ shown: { data: readable }, dataFailed: false })
   })
 })
 
@@ -696,10 +771,10 @@ describe('loading', () => {
     api.labFieldsData.mockImplementationOnce(load)
     session.select('one')
     await settle()
-    expect(session.get()).toMatchObject({ data: null, dataFailed: true })
+    expect(session.get()).toMatchObject({ shown: { data: null }, dataFailed: true })
     session.retryData()
     await settle()
-    expect(session.get()).toMatchObject({ data: readable, dataFailed: false })
+    expect(session.get()).toMatchObject({ shown: { data: readable }, dataFailed: false })
   })
 
   it('says and logs why a file cannot be read', async () => {

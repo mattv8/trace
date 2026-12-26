@@ -1,5 +1,5 @@
 import type { Component, Finding, Job, Project, ProjectNote, ProjectSummary } from './types'
-import type { LabInfo, LabReport, LabResultSummary, LabRun, LabRunAnswer, LabRunDetail, LabRunList, LabRunRequest, LabSettings, LabStoredResult } from './lab'
+import type { LabInfo, LabResultSummary, LabRun, LabRunAnswer, LabRunDetail, LabRunList, LabRunRequest, LabStoredResult } from './lab'
 import type { FirmwareEvidenceView, PinTraceView } from './labFirmware'
 import { parseFirmwareEvidence, parsePinTrace } from './labFirmwareGuard'
 import { decodeTrace } from './fieldApi'
@@ -139,6 +139,7 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
     return answer
   }
   const projectPath = (name: string) => `/api/projects/${encodeURIComponent(name)}`
+  const withData = (dataId?: string | null, sign: '?' | '&' = '?') => dataId ? `${sign}data_id=${encodeURIComponent(dataId)}` : ''
   const resultPath = (name: string, id: string) => `${projectPath(name)}/lab/results/${encodeURIComponent(id)}`
   return {
     notes: async (name: string): Promise<ProjectNote[]> => ((await (await request(`${projectPath(name)}/notes`)).json()) as { notes: ProjectNote[] }).notes,
@@ -166,11 +167,12 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
     labFieldsRun: async (name: string, id: string, options: FieldOptions, signal?: AbortSignal): Promise<FieldAnswer> => (await request(`${resultPath(name, id)}/fields`, { method: 'POST', body: JSON.stringify(options), signal })).json(),
     labFieldsStop: async (name: string, id: string, signal?: AbortSignal): Promise<FieldAnswer> => (await request(`${resultPath(name, id)}/fields/stop`, { method: 'POST', signal })).json(),
     /** 404 once the state names other data than this. */
-    labFieldsData: async (name: string, id: string, dataId: string, signal?: AbortSignal): Promise<ArrayBuffer> => (await request(`${resultPath(name, id)}/fields/data?data_id=${encodeURIComponent(dataId)}`, { signal })).arrayBuffer(),
-    labTraces: async (name: string, id: string, signal?: AbortSignal): Promise<FieldTraceList> => (await request(`${resultPath(name, id)}/traces`, { signal })).json(),
-    labTrace: async (name: string, id: string, trace: Pick<FieldTrace, 'id' | 'points' | 'complex'>, signal?: AbortSignal): Promise<FieldSamples> => decodeTrace(await (await request(`${resultPath(name, id)}/traces/${encodeURIComponent(trace.id)}`, { signal })).arrayBuffer(), trace),
-    labImpedance: async (name: string, id: string, net: string): Promise<ImpedanceAnswer> => (await request(`${resultPath(name, id)}/impedance?net=${encodeURIComponent(net)}`)).json(),
-    labImpedanceRun: async (name: string, id: string, net: string): Promise<ImpedanceAnswer> => (await request(`${resultPath(name, id)}/impedance?net=${encodeURIComponent(net)}`, { method: 'POST' })).json(),
+    labFieldsData: async (name: string, id: string, dataId: string, signal?: AbortSignal): Promise<ArrayBuffer> => (await request(`${resultPath(name, id)}/fields/data${withData(dataId)}`, { signal })).arrayBuffer(),
+    /** With a data id those of the fields it names, like the calls below. Without one those of the last request. */
+    labTraces: async (name: string, id: string, dataId?: string | null, signal?: AbortSignal): Promise<FieldTraceList> => (await request(`${resultPath(name, id)}/traces${withData(dataId)}`, { signal })).json(),
+    labTrace: async (name: string, id: string, trace: Pick<FieldTrace, 'id' | 'points' | 'complex'>, dataId?: string | null, signal?: AbortSignal): Promise<FieldSamples> => decodeTrace(await (await request(`${resultPath(name, id)}/traces/${encodeURIComponent(trace.id)}${withData(dataId)}`, { signal })).arrayBuffer(), trace),
+    labImpedance: async (name: string, id: string, net: string, dataId?: string | null): Promise<ImpedanceAnswer> => (await request(`${resultPath(name, id)}/impedance?net=${encodeURIComponent(net)}${withData(dataId, '&')}`)).json(),
+    labImpedanceRun: async (name: string, id: string, net: string, dataId?: string | null): Promise<ImpedanceAnswer> => (await request(`${resultPath(name, id)}/impedance?net=${encodeURIComponent(net)}${withData(dataId, '&')}`, { method: 'POST' })).json(),
     labFirmware: async (name: string, revision: string): Promise<FirmwareEvidenceView | null> => parseFirmwareEvidence(await (await request(`${projectPath(name)}/lab/firmware?revision=${encodeURIComponent(revision)}`)).json()),
     labPinTrace: async (name: string, sha256: string, revision?: string): Promise<PinTraceView> => parsePinTrace(await (await request(`${projectPath(name)}/lab/pin-traces/${encodeURIComponent(sha256)}${revision ? `?revision=${encodeURIComponent(revision)}` : ''}`)).json()),
     firmwareQualification: async (name: string, revision: string): Promise<FirmwareQualification> => (await request(`${projectPath(name)}/firmware/qualification?revision=${encodeURIComponent(revision)}`)).json(),

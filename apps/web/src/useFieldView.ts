@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { createApi } from './api'
 import { fieldQuantities } from './fieldApi'
-import type { FieldAnswer, FieldChannel, FieldMoment, FieldOptions, FieldPin, FieldQuantity, FieldRunState, FieldSamples, FieldScale, FieldSummary, FieldTab, FieldTrace, ImpedanceAnswer } from './fieldApi'
+import type { FieldAnswer, FieldChannel, FieldMoment, FieldOptions, FieldPin, FieldQuantity, FieldRunState, FieldSamples, FieldScale, FieldTab, FieldTrace, ImpedanceAnswer } from './fieldApi'
 import { createFieldClock, type FieldClock } from './fieldClock'
 import type { FieldData, FieldPlace } from './fieldData'
 import { fieldHeights } from './fieldPicture'
-import { createFieldSession, emptySession, isActive, type FieldSession, type FieldSessionState } from './fieldSession'
+import { createFieldSession, emptySession, isActive, type FieldSession, type FieldSessionState, type ShownFields } from './fieldSession'
 import type { LabResultSummary } from './lab'
 import { kisiKey, kisiNets, remembered, withKisi, type KisiPieces, type KisiQuality } from './fieldKisi'
 import { placeQuantity } from './fieldTexts'
@@ -60,9 +60,10 @@ export interface FieldView {
   projectLimitS: number | null
   ahead: number | null
   isStopping: boolean
+  /** What the last calculation was asked for, also while it goes on. The fields on display have their own in `shown`. */
   options: FieldOptions | null
-  summary: FieldSummary | null
-  data: FieldData | null
+  /** What there is to see: one finished calculation, or null. */
+  shown: ShownFields | null
   dataFailed: boolean
   retryData(): void
   /** Keeps the options in use unless replaced. */
@@ -80,9 +81,9 @@ export interface FieldView {
   retryTraces(): void
   /** The full record, cached per result. "b:" and "e:" ids come from the data set; "diff:" ids are rejected. Another function once the records are others. */
   trace(id: string): Promise<FieldSamples>
-  /** Nets whose pieces in `data` are kisi's. All others have those of the calculation, from the formula. */
+  /** Nets whose pieces in the shown data are kisi's. All others have those of the calculation, from the formula. */
   kisiNets: Record<string, KisiQuality>
-  /** kisi's values for a net of the shown result. Its pieces go into `data` where they count. Rejects without a result. */
+  /** kisi's values for a net of the shown result. Its pieces go into the shown data where they count. Rejects without a result. */
   impedance(net: string): Promise<ImpedanceAnswer>
   /** Asks for the precise values. */
   impedanceRun(net: string): Promise<ImpedanceAnswer>
@@ -204,10 +205,10 @@ export function withProbe(channels: FieldChannel[], trace: string, traces: Field
   return free ? putChannel(channels, channelFor(free, trace, traces, channels)) : null
 }
 
-function shownId(session: FieldSession): string {
-  const { result } = session.get()
+function shownResult(session: FieldSession) {
+  const { result, shown } = session.get()
   if (!result) throw new Error('No result is shown.')
-  return result
+  return { result, shown }
 }
 
 /** Whether Layout and 3D View have something to offer: a result with fields, or one that gets them. */
@@ -341,28 +342,30 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, lay
 
   // The session follows after this render. Until then nothing of the earlier result may show.
   const server = answered.result === wantedId ? answered : emptySession
-  const result = useMemo(() => wanted && (wanted.axis || !server.data ? wanted : { ...wanted, axis: dataAxis(server.data) }), [wanted, server.data])
+  const ownData = server.shown?.data ?? null, summary = server.shown?.summary ?? null
+  const result = useMemo(() => wanted && (wanted.axis || !ownData ? wanted : { ...wanted, axis: dataAxis(ownData) }), [wanted, ownData])
   const id = result?.id ?? null
   const [ofResult, setOfResult] = useState(() => fresh(null))
   if (ofResult.id !== id) setOfResult(fresh(id))
 
   const [kisi, setKisi] = useState<KisiPieces | null>(null)
-  const key = useMemo(() => kisiKey(name, server.result, server.summary), [name, server.result, server.summary])
-  const data = useMemo(() => server.data && withKisiData(server.data, kisi, key), [server.data, kisi, key])
-  const fromKisi = useMemo(() => kisiNets(server.data?.header.impedance ?? [], kisi, key), [server.data, kisi, key])
+  const key = useMemo(() => kisiKey(name, server.result, summary), [name, server.result, summary])
+  const data = useMemo(() => ownData && withKisiData(ownData, kisi, key), [ownData, kisi, key])
+  const shown = useMemo(() => server.shown && { ...server.shown, data }, [server.shown, data])
+  const fromKisi = useMemo(() => kisiNets(ownData?.header.impedance ?? [], kisi, key), [ownData, kisi, key])
 
-  const places = data?.header.places ?? server.summary?.places
+  const places = data?.header.places ?? summary?.places
   const start = result?.axis?.from ?? 0
   // Another calculation of the same result leaves the time where it is until its own first moment is known.
   const opened = useRef<{ id: string | null; at: number | undefined }>({ id, at: undefined })
   if (opened.current.id !== id) opened.current = { id, at: undefined }
-  opened.current.at = firstMoment({ state: server.state, moments: server.moments, places }) ?? opened.current.at
+  opened.current.at = firstMoment({ state: shown ? 'ready' : server.state, moments: server.moments, places }) ?? opened.current.at
   const suggested = opened.current.at ?? start
   useEffect(() => { clock.reset(0) }, [clock, id])
   useEffect(() => {
-    const axis = server.recordAxis ?? server.data?.axis ?? Float64Array.from(result?.axis ? [result.axis.from, result.axis.to] : [])
+    const axis = server.recordAxis ?? ownData?.axis ?? Float64Array.from(result?.axis ? [result.axis.from, result.axis.to] : [])
     clock.follow(axis, result?.axis?.unit === 'Hz')
-  }, [clock, id, server.recordAxis, server.data, result?.axis])
+  }, [clock, id, server.recordAxis, ownData, result?.axis])
   useEffect(() => { clock.suggest(suggested) }, [clock, id, suggested])
 
   const bench = result?.bench ?? null
@@ -385,9 +388,9 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, lay
   const chosenSlice = settings.slices[sliceKey(quantity)]
   const sliceMm = tab === 'PCB' ? viewedSlice(chosenSlice, flipped, data ? fieldHeights(data, quantity) : []) : chosenSlice
   const askKisi = useCallback(async (ask: typeof api.labImpedance, net: string) => {
-    const result = shownId(session)
-    const asked = kisiKey(name, result, session.get().summary)
-    const answer = await ask(name, result, net)
+    const { result, shown } = shownResult(session)
+    const asked = kisiKey(name, result, shown?.summary ?? null)
+    const answer = await ask(name, result, net, shown?.id)
     if (asked) setKisi(known => remembered(known, asked, answer))
     return answer
   }, [name, session])
@@ -413,7 +416,7 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, lay
     ...actions, trace, result, clock,
     state: server.state, code: server.code, reason: server.reason, endedBy: server.endedBy, needsS: server.needsS, elapsedS: server.elapsedS, progress: server.progress,
     limitS: server.limitS, projectLimitS: server.projectLimitS, ahead: server.ahead, isStopping: server.isStopping,
-    options: server.options, summary: server.summary, data, kisiNets: fromKisi, dataFailed: server.dataFailed,
+    options: server.options, shown, kisiNets: fromKisi, dataFailed: server.dataFailed,
     traces: server.traces, moments: server.moments, tracesState: server.tracesState, tracesReason: server.tracesReason,
     quantity, scale: settings.scale, peak: settings.peak, sliceMm, pointed: ofResult.pointed,
     setSliceMm: height => setSettings(previous => ({ ...previous, slices: { ...previous.slices, [sliceKey(quantity)]: height } })),
@@ -441,5 +444,5 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, lay
     window: ofResult.window,
     shownIn: view => view === 'Lab' || fieldDisplay[savedAs[view]],
     setShownIn: (view, shown) => setFieldDisplay({ [savedAs[view]]: shown }),
-  }), [actions, trace, result, clock, server, data, fromKisi, settings, quantity, sliceMm, fieldDisplay, setFieldDisplay, ofResult, places, channels, setChannels])
+  }), [actions, trace, result, clock, server, shown, fromKisi, settings, quantity, sliceMm, fieldDisplay, setFieldDisplay, ofResult, places, channels, setChannels])
 }

@@ -275,7 +275,7 @@ test('asks for open runs, stops them and changes the time limit', async () => {
     () => api.labRunStart('a/b', { id: 'x', revision: 'r', settings: {} }, 1, signal), () => api.labOpenRun('a/b', 'x', signal), () => api.labRunStop('a/b', 'x', signal),
     () => api.labLimit('a/b', { max_seconds: 60 }, signal), () => api.labResults('a/b', signal), () => api.labResult('a/b', 'x', signal),
     () => api.labFields('a/b', 'x', signal), () => api.labFieldsRun('a/b', 'x', {}, signal), () => api.labFieldsStop('a/b', 'x', signal),
-    () => api.labFieldsData('a/b', 'x', 'data', signal), () => api.labTraces('a/b', 'x', signal),
+    () => api.labFieldsData('a/b', 'x', 'data', signal), () => api.labTraces('a/b', 'x', null, signal),
   ]) {
     await ask()
     expect(fetcher).toHaveBeenLastCalledWith(expect.any(String), expect.objectContaining({ signal }))

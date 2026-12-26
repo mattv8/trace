@@ -9,7 +9,6 @@ import './FieldDetails.css'
 
 export interface FieldDetailsProps {
   field: FieldView
-  tab: 'PCB' | '3D'
   canRun: boolean
   selectedNet: string
   /** Selects the net of a chosen place. */
@@ -30,7 +29,7 @@ export function FieldDetails({ field, canRun, selectedNet, onPlaceNet, onOpenLab
       </div>
       <ShownFieldsNote field={field} canRun={canRun} />
       <FieldPlaces field={field} selectedNet={selectedNet} onNet={onPlaceNet} />
-      {field.quantity === 'impedance' && field.state === 'ready' && selectedNet && <FieldImpedance field={field} net={selectedNet} canRun={canRun} />}
+      {field.quantity === 'impedance' && field.shown && selectedNet && <FieldImpedance field={field} net={selectedNet} canRun={canRun} />}
       <FieldConnections field={field} canRun={canRun} />
       <FieldValidity field={field} canRun={canRun} changeLabel="Change in Lab" onChangeLimit={onChangeLimit} />
     </div>
@@ -39,8 +38,8 @@ export function FieldDetails({ field, canRun, selectedNet, onPlaceNet, onOpenLab
 
 /** The strip shows the picture in place of its status line. So what is wrong with the fields in it, or became of a later calculation, stands here. */
 function ShownFieldsNote({ field, canRun }: Pick<FieldDetailsProps, 'field' | 'canRun'>) {
-  if (field.state !== 'ready') return null
-  const isLimited = !!endedAtLimit(field.summary)
+  if (field.state !== 'ready' || field.shown?.isEarlier) return null
+  const isLimited = !!endedAtLimit(field.shown?.summary ?? null)
   if (!isLimited && !field.code) return null
   return <div id={isLimited ? 'field-limited' : 'field-last-calculation'}><FieldStatus field={field} canRun={canRun} heir="field-name" /></div>
 }

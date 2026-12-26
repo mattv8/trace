@@ -13,25 +13,19 @@ export interface FieldConnectionsProps {
   canRun: boolean
 }
 
-/** A new calculation of the same result has no connections yet; the earlier ones stay, so the list does not vanish under the hand. */
-function useKnownConnections(field: FieldView): FieldConnection[] {
-  const known = useRef<{ result: string; connections: FieldConnection[] }>(undefined)
-  const connections = field.data?.header.connections ?? field.summary?.connections
-  const result = field.result?.id ?? ''
-  if (connections) known.current = { result, connections }
-  return known.current?.result === result ? known.current.connections : []
-}
-
 /** With so few the first link can already say what it is for. */
 const FEW_CONNECTIONS = 2
 
 export function FieldConnections({ field, canRun }: FieldConnectionsProps) {
   const [isOpen, setIsOpen] = useState(false)
   const [showsFixed, setShowsFixed] = useState(false)
-  const connections = useKnownConnections(field)
-  if (!connections.length) return null
+  const { shown } = field
+  const connections = shown?.data?.header.connections ?? shown?.summary?.connections
+  if (!connections?.length) return null
+  // The list has the choices for the calculation that goes on. The sentence is about the fields on display.
   const rows = connectionRows(connections, field.options?.placement)
-  const ends = sentenceEnds(rows)
+  const shownRows = connectionRows(connections, shown!.options.placement)
+  const ends = sentenceEnds(shownRows)
   const changeable = rows.filter(row => row.canChange), fixed = rows.filter(row => !row.canChange)
   const canChange = changeable.length > 0
   const openLabel = canRun && canChange && rows.length <= FEW_CONNECTIONS ? 'Change' : 'Show'
@@ -40,7 +34,7 @@ export function FieldConnections({ field, canRun }: FieldConnectionsProps) {
     <p>
       {ends
         ? <>Current {ends.enters && <End verb="enters" at={ends.enters} />}{ends.enters && ends.leaves && ' and '}{ends.leaves && <End verb="leaves" at={ends.leaves} />}.</>
-        : `${connectionSummary(rows)}.`}
+        : `${connectionSummary(shownRows)}.`}
       {(canChange || !ends) && <>{' '}<button type="button" className="btn" data-variant="link" aria-expanded={isOpen} aria-controls="field-connection-list"
         onClick={() => setIsOpen(!isOpen)}>{isOpen ? 'Close' : openLabel}<span className="sr-only"> connections</span></button></>}
     </p>

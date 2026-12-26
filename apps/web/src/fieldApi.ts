@@ -83,7 +83,11 @@ export interface FieldAnswer {
   summary: FieldSummary | null
   /** Names the published data while `ready`. Another calculation has another one, and earlier fields come back with theirs. */
   data_id: string | null
+  /** While a calculation waits or runs: the fields of this result from before it, which stay readable until the new ones are published. */
+  earlier?: EarlierFields | null
 }
+
+export type EarlierFields = { data_id: string } & Pick<FieldAnswer, 'options' | 'summary' | 'limit_s'>
 
 export interface FieldTrace {
   id: string

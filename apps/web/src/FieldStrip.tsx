@@ -3,7 +3,7 @@ import type { FieldSamples } from './fieldApi'
 import { axisPosition } from './fieldData'
 import { fieldResults, heightText, legendGradient, peakRange, readFieldColours, type FieldGround, type FieldPicture } from './fieldPicture'
 import { FieldStatus } from './FieldStatus'
-import { announcement, endedAtLimit, limitedText, spokenNext, statusLine, threeDigits, type Heard } from './fieldTexts'
+import { announcement, endedAtLimit, isComing, limitedText, spokenNext, statusLine, threeDigits, type Heard } from './fieldTexts'
 import { stepTarget, timeParts, timeText, wavePath, type TimeRange } from './fieldTime'
 import { formatSi } from './labScope'
 import { useTheme } from './theme'
@@ -24,7 +24,7 @@ export interface FieldStripProps {
 
 export function FieldStrip({ field, tab, selectedNet, canRun = false, onOpenResults, ground = tab === '3D' ? 'model' : 'canvas' }: FieldStripProps) {
   if (!field.result) return null
-  if (!field.shownIn(tab)) return field.state === 'ready' && tab !== 'Lab' ? <ResultsOffer label={field.result.label} onShow={() => field.setShownIn(tab, true)} /> : null
+  if (!field.shownIn(tab)) return field.shown && tab !== 'Lab' ? <ResultsOffer label={field.result.label} onShow={() => field.setShownIn(tab, true)} /> : null
   return <ShownStrip field={field} tab={tab} selectedNet={selectedNet} canRun={canRun} onOpenResults={onOpenResults} ground={ground} />
 }
 
@@ -36,21 +36,22 @@ function ResultsOffer({ label, onShow }: { label: string; onShow: () => void }) 
 }
 
 function ShownStrip({ field, tab, selectedNet, canRun, onOpenResults, ground }: Required<FieldStripProps>) {
-  const { data, quantity } = field
+  const { shown, quantity, dataFailed } = field
   const picture = useFieldPicture(field, selectedNet)
   const { name } = fieldResults[quantity]
   // Lab names the state in the header of its result, and its scope needs the time before the fields are there.
-  const showsStatus = tab !== 'Lab' && !data
+  const status = tab !== 'Lab' && <div id="field-status"><FieldStatus field={field} canRun={canRun} heir="field-name" /></div>
   return <section id="field-strip" className="field-strip" aria-label="Simulation result">
-    <div className="field-strip-row">
+    {shown?.data && (shown.isEarlier || dataFailed) && status}
+    <div className="field-strip-row" data-field-legend-row>
       {tab === 'Lab'
         ? <span className="field-strip-name">{name}</span>
         : <button id="field-name" type="button" className="field-strip-name" aria-label={`${name}, choose a result`} onClick={onOpenResults}>{name}</button>}
       {picture && <Legend picture={picture} field={field} selectedNet={selectedNet} ground={ground} />}
-      {field.dataFailed && field.reason && <span className="field-strip-note">{field.reason}</span>}
+      {dataFailed && field.reason && <span className="field-strip-note">{field.reason}</span>}
     </div>
     <div className="field-strip-row">
-      {showsStatus ? <div id="field-status"><FieldStatus field={field} canRun={canRun} heir="field-name" /></div> : <TimeRow field={field} still={picture?.still ?? null} />}
+      {status && !shown?.data ? status : <TimeRow field={field} still={picture?.still ?? null} />}
     </div>
     <Announcer field={field} canRun={canRun} />
   </section>
@@ -72,7 +73,7 @@ function Legend({ picture, field, selectedNet, ground }: { picture: FieldPicture
   }, [picture, resolved, ground])
   if (missing) return <span id="field-legend" className="field-strip-note">{MISSING[missing]}</span>
   const isUndecided = picture.isShared && !selectedNet
-  const limited = endedAtLimit(field.summary)
+  const limited = endedAtLimit(field.shown?.summary ?? null)
   return <div id="field-legend" className="field-legend">
     <LegendEnd full={legend.low} short={legend.short.low} />
     <span className="sr-only"> to </span>
@@ -81,6 +82,7 @@ function Legend({ picture, field, selectedNet, ground }: { picture: FieldPicture
     </span>
     <LegendEnd full={legend.high} short={legend.short.high} />
     {legend.mark?.text.endsWith('Ω') && <span className="field-strip-note num">usual {legend.mark.text}</span>}
+    {field.shown?.isEarlier && <span className="badge" data-variant="tag" data-status="neutral" data-field-earlier>Earlier fields</span>}
     {limited
       ? <span className="badge" data-variant="tag" data-status="warning" data-field-limited>{limitedText(limited.errorPct)}</span>
       : picture.approximate && <span className="badge" data-variant="tag" data-status="neutral">Approximate</span>}
@@ -102,10 +104,10 @@ function LegendEnd({ full, short }: { full: string; short: string }) {
 }
 
 /** The whole record of channel 1, drawn behind the time control. Its samples are the steps of the control. */
-function useFirstChannel({ channels, trace, result, data }: FieldView): FieldSamples | null {
+function useFirstChannel({ channels, trace, result, shown }: FieldView): FieldSamples | null {
   const id = channels.find(channel => channel.number === 1 && channel.shown && !channel.trace.startsWith('diff:'))?.trace
   const isCalculated = !!id && /^[be]:/.test(id)
-  const source = isCalculated ? data : null
+  const source = isCalculated ? shown?.data : null
   const key = `${result?.id} ${id}`
   const [loaded, setLoaded] = useState<{ key: string; trace: FieldView['trace']; samples: FieldSamples } | null>(null)
   useEffect(() => {
@@ -122,7 +124,8 @@ const evenSteps = (from: number, to: number) => Float64Array.from({ length: EVEN
 const valueAt = (axis: Float64Array, position: number) => axis[Math.min(axis.length - 1, Math.max(0, Math.round(position)))]
 
 function useTimeAxis(field: FieldView, wave: FieldSamples | null): { samples: Float64Array; range: TimeRange } | null {
-  const { result, data, summary } = field
+  const { result, shown } = field
+  const data = shown?.data, summary = shown?.summary
   const axis = result?.axis ?? null
   return useMemo(() => {
     if (!axis) return null
@@ -150,7 +153,7 @@ function TimeControl({ field, samples, range, wave }: { field: FieldView; sample
   const last = samples.length - 1
   const position = () => axisPosition(samples, clock.get().value)
   const shown = timeParts(range, clock.get())
-  const peakText = `Highest ${peakRange(field.data)}`
+  const peakText = `Highest ${peakRange(field.shown?.data ?? null)}`
 
   // The clock changes up to 60 times a second, so it writes to the elements and not through React.
   useLayoutEffect(() => {
@@ -195,11 +198,12 @@ function TimeControl({ field, samples, range, wave }: { field: FieldView; sample
 }
 
 function heard(field: FieldView, canRun: boolean): Heard {
-  const { result, state, data, summary, clock, place } = field
+  const { result, state, shown, clock, place } = field
+  const data = shown?.data, summary = shown?.summary
   const places = data?.header.places ?? summary?.places
   const analysis = data?.header.analysis ?? 'tran'
   return {
-    result: result?.id ?? '', state, status: statusLine(field, { canRun }).text, dataFailed: field.dataFailed, name: fieldResults[field.quantity].name,
+    result: result?.id ?? '', state: isComing(field) ? 'calculating' : state, status: statusLine(field, { canRun }).text, dataFailed: field.dataFailed, name: fieldResults[field.quantity].name,
     place: places?.find(item => item.id === place)?.text ?? null, channels: field.channels, tracesReady: field.tracesState === 'ready',
     playing: clock.get().playing, time: result?.axis ? timeText({ analysis, ...result.axis }, clock.get()) : '',
   }

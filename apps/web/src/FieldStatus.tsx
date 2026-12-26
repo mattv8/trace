@@ -14,11 +14,11 @@ export interface FieldStatusProps {
 
 export function FieldStatus({ field, canRun, isStarting, heir }: FieldStatusProps) {
   const line = useRef<HTMLParagraphElement>(null)
-  const { pieces, action, isBusy } = statusLine(field, { canRun, isStarting })
+  const { pieces, action, isBusy, isWarning } = statusLine(field, { canRun, isStarting })
   const progress = shownProgress(field)
   const button = useButtonFocus(!!action, () => heir ? document.getElementById(heir) : line.current)
   return <p ref={line} className="field-status" tabIndex={-1}>
-    <span key="text">{pieces.map(({ text, isExtra }, position) => <span key={position} className={isExtra && 'field-status-extra'}>{text}</span>)}</span>
+    <span key="text" className={isWarning ? 'badge' : undefined} data-status={isWarning ? 'warning' : undefined}>{pieces.map(({ text, isExtra }, position) => <span key={position} className={isExtra && 'field-status-extra'}>{text}</span>)}</span>
     {isBusy && progress === null && <span key="spinner" className="spinner" aria-hidden="true" />}
     {(progress !== null || action) && <span key="end" className="field-status-end">
       {progress !== null && <progress key="bar" className="progress" aria-label="Progress of the field calculation" max={1} value={progress} />}

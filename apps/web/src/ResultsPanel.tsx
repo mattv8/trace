@@ -37,7 +37,8 @@ const MARKS = [['flow', 'Current flow'], ['places', 'Places'], ['probes', 'Probe
 
 /** The six results and what is drawn with them. They are no KiCad layers, so presets and focus leave them alone. */
 export function ResultRows({ field, tab }: { field: FieldView; tab: Tab }) {
-  const { data, display } = field
+  const { display } = field
+  const data = field.shown?.data
   const available = data ? availableQuantities(data) : fieldQuantities
   const isShown = field.shownIn(tab)
   function choose(quantity: FieldQuantity) {
@@ -63,7 +64,8 @@ const FIELD_PICTURES: readonly FieldQuantity[] = ['magnetic-field', 'electric-st
 
 /** How strong KiCad's own picture stays under a result, the scale, and the height of a field picture. */
 export function ResultSettings({ field, tab, hasKicad }: { field: FieldView; tab: Tab; hasKicad: boolean }) {
-  const { data, display, quantity, sliceMm, scale } = field
+  const { display, quantity, sliceMm, scale } = field
+  const data = field.shown?.data
   const key: keyof FieldDisplay = tab === 'PCB' ? 'kicadOpacity' : 'modelOpacity'
   const isFlipped = tab === 'PCB' && sliceMm < 0
   const heights = data ? fieldHeights(data, quantity).filter(height => tab === '3D' || (isFlipped ? height < 0 : height >= 0)) : []

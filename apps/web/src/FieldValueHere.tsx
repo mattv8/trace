@@ -33,7 +33,8 @@ export function valueHere({ x, values }: SampledRecord, unit: string, moment: { 
 }
 
 export function ValueHere({ field, trace, heightMm }: Props) {
-  const { clock, result, data, peak, trace: load } = field
+  const { clock, result, peak, trace: load } = field
+  const data = field.shown?.data ?? null
   const [record, setRecord] = useState<SampledRecord | null>(null)
   useEffect(() => {
     if (!trace) return
