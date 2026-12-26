@@ -246,6 +246,17 @@ def test_fields_are_stopped_through_their_store(client, monkeypatch):
     assert client.post(f"{URL}/results/xyz/fields/stop").status_code == 404
 
 
+def test_field_data_can_be_asked_for_by_its_id(client, monkeypatch):
+    def data(_store, _name, _result, data_id):
+        if data_id not in (None, "present"):
+            raise FileNotFoundError
+        return b"fields"
+
+    monkeypatch.setattr(field_store, "data", data)
+    url = f"{URL}/results/{'a' * 64}/fields/data"
+    assert [client.get(url + query).status_code for query in ("", "?data_id=present", "?data_id=earlier")] == [200, 200, 404]
+
+
 def test_forty_waiting_requests_and_forty_waiting_agents_hold_nobody_up(store, solver, monkeypatch):
     shared = []
     run_sync = to_thread.run_sync
