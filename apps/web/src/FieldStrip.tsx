@@ -197,7 +197,7 @@ function TimeControl({ field, samples, range, wave }: { field: FieldView; sample
   </>
 }
 
-function heard(field: FieldView, canRun: boolean): Heard {
+export function heard(field: FieldView, canRun: boolean): Heard {
   const { result, state, shown, clock, place } = field
   const data = shown?.data, summary = shown?.summary
   const places = data?.header.places ?? summary?.places

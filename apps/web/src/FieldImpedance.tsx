@@ -39,7 +39,7 @@ export function crosstalkNote([first]: ImpedanceAnswer['crosstalk']): string {
   return `Share of the other net's swing${first.edge_ps === undefined ? '' : ` for an edge of ${first.edge_ps}\u00a0ps`}. Slower edges couple less.`
 }
 
-function useImpedance({ result, shown, impedance, impedanceRun }: FieldView, net: string) {
+export function useImpedance({ result, shown, impedance, impedanceRun }: Pick<FieldView, 'result' | 'shown' | 'impedance' | 'impedanceRun'>, net: string) {
   const key = `${result?.id} ${shown?.id} ${net}`
   const [known, setKnown] = useState<{ key: string; answer: ImpedanceAnswer | null; failed: string; asked: number }>({ key, answer: null, failed: '', asked: 0 })
   const current = known.key === key ? known : { key, answer: null, failed: '', asked: 0 }

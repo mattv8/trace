@@ -30,6 +30,12 @@ describe('FieldStatus', () => {
     expect(at(0.4)).not.toContain('spinner')
     expect(text(at(0.429))).toBe('Fields: calculating… 0:05, limit 10 minutes42 %Stop')
   })
+  it('has a warning dot for fields that the limit cut short', () => {
+    const limits = { ...testSummary.limits, mesh: { limited_by: 'time', error_pct: null } }
+    const line = (more: TestView) => renderToStaticMarkup(<FieldStatus field={testView(more)} canRun />)
+    expect(line({ summary: { ...testSummary, limits } })).toContain('<span class="badge" data-status="warning">')
+    expect(line({})).not.toMatch(/badge|data-status/)
+  })
   it('keeps Stop, without effect, until the calculation has ended', () => {
     const stopping = renderToStaticMarkup(<FieldStatus field={testView({ state: 'calculating', progress: 0.4, isStopping: true })} canRun />)
     expect(stopping).toMatch(/<button[^>]*data-field-action="stop" aria-disabled="true"[^>]*>Stop<\/button>/)
@@ -125,6 +131,15 @@ describe('FieldDetails', () => {
     const stopped = details(true, { code: 'STOPPED' })
     expect(stopped).toContain('id="field-last-calculation"')
     expect(text(stopped)).toContain('The last recalculation was stopped.')
+  })
+  it('leaves the line to the strip while others are calculated or loaded, and keeps the impedance of the shown fields', () => {
+    const limits = { ...testSummary.limits, mesh: { limited_by: 'time', error_pct: null } }
+    const shown = testShown({ summary: { ...testSummary, limits }, isEarlier: true })
+    for (const state of ['calculating', 'ready'] as const) {
+      const html = details(true, { shown, state, quantity: 'impedance' })
+      expect(html).not.toContain('id="field-limited"')
+      expect(html).toContain('id="field-precise"')
+    }
   })
   it('names the time limit of the project and leads members to it', () => {
     expect(text(details(true, { limitS: 60, projectLimitS: 900 }))).toContain('Time limit: 15 minutes for this project. Change in Lab, time limit')

@@ -5,7 +5,7 @@ import { beforeAll, describe, expect, it } from 'vitest'
 import type { FieldAnalysis, FieldData } from './fieldData'
 import { parseFieldData } from './fieldData'
 import { fieldPicture, preparePicture } from './fieldPicture'
-import { FieldStrip, type FieldStripProps } from './FieldStrip.tsx'
+import { FieldStrip, heard, type FieldStripProps } from './FieldStrip.tsx'
 import { placeQuantity, placeValue } from './fieldTexts'
 import { testShown, testSummary, testView, type TestView } from './fieldTestView'
 
@@ -58,6 +58,12 @@ describe('FieldStrip', () => {
   it('keeps the accuracy of the earlier fields beside their tag', () => {
     const summary = { ...testSummary, limits: { ...testSummary.limits, mesh: { limited_by: 'time', error_pct: null } } }
     expect(text(render({ shown: testShown({ data, summary, isEarlier: true }), state: 'waiting' }))).toContain('Earlier fieldsAccuracy unknown')
+  })
+  it('counts new fields as ready for the announcement only once they are shown', () => {
+    const stateWhile = (more: TestView) => heard(testView({ data, ...more }), true).state
+    expect(stateWhile({ shown: testShown({ data, isEarlier: true }) })).toBe('calculating')
+    expect(stateWhile({ shown: testShown({ data, isEarlier: true }), dataFailed: true })).toBe('ready')
+    expect(stateWhile({})).toBe('ready')
   })
   it('offers to load new fields again above the earlier ones', () => {
     const html = text(render({ shown: testShown({ data, isEarlier: true }), dataFailed: true }))
