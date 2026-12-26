@@ -135,7 +135,9 @@ def replay(stage, contents, scenario, pins, cuts):
         assert recorder.reached_ns == clock_ns
         events += more
         serial += text
-        assert stage.freed == {name: size for name, size in written.items() if size}
+        assert stage.freed.get("uart.log", 0) == written["uart.log"]
+        for name in NAMES[:2]:
+            assert stage.freed.get(name, 0) >= offsets[name][bisect.bisect_left(times[name], clock_ns)]
     for name in NAMES:
         stage.write(name, contents[name][written[name]:])
     stage.now = scenario.end_ns
@@ -170,24 +172,44 @@ def test_looking_all_the_time_gives_the_same_record(stage, tmp_path):
     assert recorder.restarted and recorder.inconclusive_feedback
 
 
-def test_a_clock_that_stands_still_does_not_hold_back_the_reading(stage):
-    scenario = Scenario(id="s", end_ns=LONGEST_NS)
-    stage.write("lab.events", b"trace-lab 1\n")
+def peak_of(work):
+    """What this work needs at most, beside what was there."""
+    tracemalloc.start()
+    try:
+        work()
+        return tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize("tied", [True, False])
+def test_events_that_have_to_wait_stay_in_the_file(stage, tied):
+    """The clock stands still while megabytes arrive, or everything happens at one instant."""
+    size, at_ns = 220_000, 5
+    stage.write("lab.events", b"trace-lab 1\nI %d 19 1\nI %d 19 0\n" % (at_ns, at_ns))
     stage.write("tap.txt", b"trace-tap 1\n" + initial_pads(g4="L N").encode() + b"R 0 f 1 1\n")
-    stage.now = 5
-    recorder = Recorder(stage, scenario, {4})
-    assert [event["at_ns"] for event in drain(recorder)[0]] == [0]
-    line = b"P %d 4 %b N gpio p\n"
-    lines = [line % (5 + number // 7, b"HL"[number % 2:number % 2 + 1]) for number in range(220_000)]
-    burst = b"".join(lines)
-    assert len(burst) > 4 * 1024 * 1024
+    stage.now = at_ns
+    recorder = Recorder(stage, Scenario(id="s", end_ns=LONGEST_NS), {4, 19})
+    assert [event["at_ns"] for event in drain(recorder)[0]] == [0, 0]
+    burst = b"".join(b"P %d 4 %b N gpio p\n" % (at_ns + (0 if tied else number // 7), b"HL"[number % 2:number % 2 + 1])
+                     for number in range(size))
+    assert len(burst) > 3 * 1024 * 1024
     stage.write("tap.txt", burst)
-    assert drain(recorder) == ([], b"")
-    assert stage.freed["tap.txt"] == (stage.path / "tap.txt").stat().st_size
+    assert peak_of(lambda: [recorder.poll() for _ in range(5)]) < 4 * 1024 * 1024
+    assert recorder.reached_ns == at_ns and recorder.poll() == ([], b"")
     stage.now = LONGEST_NS
-    events, _ = drain(recorder)
-    assert [(event["at_ns"], event["level"]) for event in events] == [
-        (5 + number // 7, 1 - number % 2) for number in range(220_000)]
+    chip = ((at_ns + (0 if tied else number // 7), "gpio", 1 - number % 2) for number in range(size))
+    expected = itertools.chain(itertools.islice(chip, size if tied else 7), [(at_ns, "input", 1), (at_ns, "input", 0)], chip)
+
+    def read_on():
+        while batch := recorder.poll()[0]:
+            assert len(batch) <= MAX_BATCH_EVENTS
+            for event in batch:
+                assert (event["at_ns"], event["kind"], event["level"]) == next(expected)
+
+    assert peak_of(read_on) < 8 * 1024 * 1024
+    assert next(expected, None) is None
+    assert stage.freed["tap.txt"] == (stage.path / "tap.txt").stat().st_size
 
 
 def test_batches_are_bounded_also_when_everything_happens_at_once(stage):

@@ -126,7 +126,7 @@ class _Lines:
         self.end_ns = end_ns
         self.waiting: deque[tuple[int, object]] = deque()
         self.last_ns = 0
-        self.is_read = False  # To its end, at the last look.
+        self.is_read = False  # To its end, during this look.
         self._rest = b""
         self._has_header = False
 
@@ -160,9 +160,14 @@ class _Lines:
             raise ValueError("trace event outside run")
         self.last_ns = at_ns
 
-    def complete_until(self, clock_ns: int) -> int:
-        """Every event before this time is here."""
-        return clock_ns if self.is_read else min(clock_ns, self.last_ns)
+    def fetch(self) -> None:
+        """Have the next event here, unless there is none. No more than one piece of the file is ever kept."""
+        while not self.waiting and not self.is_read:
+            self.read()
+
+    def next_ns(self, otherwise: int) -> int:
+        """The time of the next event. After `fetch`, no event before `otherwise` is missing if there is none."""
+        return self.waiting[0][0] if self.waiting else otherwise
 
     def check_complete(self) -> None:
         if not self._has_header or self._rest:
@@ -443,37 +448,26 @@ class Recorder:
         return events, serial
 
     def _events(self, clock_ns: int) -> list[dict]:
-        """Read on until a batch is full or everything is read. So a held emulator can always be drained, and one that
-        writes faster than the ledger stores fills its own volume, not this memory."""
+        """What cannot be handed out yet stays in the files. So neither an emulator that writes faster than the ledger
+        stores nor many events at one instant fill this memory."""
         events: list[dict] = []
-        self._tap.is_read = self._lab.is_read = False
+        tap, lab = self._tap, self._lab
+        tap.is_read = lab.is_read = False
         room = MAX_BATCH_EVENTS - 1  # The last one is for the note about serial output.
         while True:
-            until = min(self._tap.complete_until(clock_ns), self._lab.complete_until(clock_ns))
-            self._take(events, until, room)
-            if len(events) >= room:
-                break
-            behind = [lines for lines in (self._tap, self._lab) if not lines.is_read]
-            if not behind:
-                break
-            min(behind, key=lambda lines: lines.last_ns).read()
-        self.has_more = len(events) >= room
-        following = [lines.waiting[0][0] for lines in (self._tap, self._lab) if lines.waiting]
-        self.reached_ns = max(self.reached_ns, min([until, *following]))
-        return events
-
-    def _take(self, events: list[dict], until: int, room: int) -> None:
-        tap, lab = self._tap.waiting, self._lab.waiting
-        while len(events) < room:
-            tap_ns = tap[0][0] if tap else until
-            lab_ns = lab[0][0] if lab else until
-            if min(tap_ns, lab_ns) >= until:
-                return
+            tap.fetch()
+            lab.fetch()
+            tap_ns, lab_ns = tap.next_ns(clock_ns), lab.next_ns(clock_ns)
+            next_ns = min(tap_ns, lab_ns, clock_ns)
+            self.has_more = next_ns < clock_ns and len(events) >= room
+            if next_ns == clock_ns or self.has_more:
+                self.reached_ns = max(self.reached_ns, next_ns)
+                return events
             if tap_ns <= lab_ns:
-                event = tap.popleft()[1]
+                event = tap.waiting.popleft()[1]
                 self._expected.drive(event)
             else:
-                event, output = lab.popleft()[1]
+                event, output = lab.waiting.popleft()[1]
                 self._expected.apply(event, output)
                 if event.get("gpio", event.get("pin")) not in self.pins:
                     continue
