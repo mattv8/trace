@@ -163,6 +163,10 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
                         return JSONResponse({"detail": "Unauthorized"}, status_code=401,
                                             headers={"WWW-Authenticate": oauth.challenge(request)})
                     return JSONResponse({"detail": ACCOUNT_SIGN_IN_REQUIRED}, status_code=401)
+                # Tabs share one session: a page of one account must not act for another that signed in later.
+                account = request.headers.get("x-trace-account")
+                if account is not None and (principal is None or account != principal.user_id):
+                    return JSONResponse({"detail": ACCOUNT_SIGN_IN_REQUIRED}, status_code=401)
                 with bind(principal):
                     response = await call_next(request)
                     response.headers["Cache-Control"] = "no-store"

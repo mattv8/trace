@@ -118,6 +118,18 @@ def test_system_notes_http_and_hosted_mcp_are_account_scoped(identity_db, tmp_pa
         bob_agent = call(bob, "system_notes", {})
         assert bob_agent["text"] == "" and "versions" not in bob_agent
         assert bob_browser.post("/api/system-notes", json={"text": "bob", "version": 0}).status_code == 200
+        mismatch = {"X-Trace-Account": alice}
+        for path in ("/api/system-notes", "/api/system-notes/versions/1"):
+            response = bob_browser.get(path, headers=mismatch)
+            assert response.status_code == 401
+            assert response.json() == {"detail": "Sign in to Trace in the browser. Agents use the MCP tools instead, which need no key."}
+        response = bob_browser.post("/api/system-notes", headers=mismatch, json={"text": "wrong", "version": 1})
+        assert response.status_code == 401
+        assert bob_browser.get("/api/system-notes").json()["text"] == "bob"
+        correct = {"X-Trace-Account": bob}
+        assert bob_browser.get("/api/system-notes", headers=correct).status_code == 200
+        assert bob_browser.get("/api/system-notes/versions/1", headers=correct).status_code == 200
+        assert bob_browser.post("/api/system-notes", headers=correct, json={"text": "bob", "version": 1}).status_code == 200
         assert call(bob, "system_notes", {})["text"] == "bob"
         changed = call(bob, "system_notes_save", {"version": 1, "text": "bob agent"})
         assert changed["writer"] == {"kind": "agent", "client": "Agent App"}
