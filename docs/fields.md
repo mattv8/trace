@@ -117,10 +117,10 @@ the header, and a value is the stored number times the scale.
 - Tracks have the triangles of the calculation if these fit half of the 8 MiB. If not, every net gets on every layer as many as its current needs: the
   fewest first, then more where the picture is furthest off.
 - Voltages have 16 bits per pattern, or 32 where 16 could round away more than 1 % of a net's drop. `limits.voltage_error_v` adds up this rounding, what the patterns
-  miss, and how far the voltages can be off between the moments shown.
+  miss, and how far the voltages can be off between the moments shown. The last two are the largest values at pads, over the samples used, not over all copper.
 - A board whose copper needs more than 60 % of the 8 MiB even so gets as many patterns as fit. If not even 4 do, it is refused.
 - `electric_surface` is the field along the board beside the upper copper. It is zero on copper.
-- `highest` values and `nets.<net>.drop_range` cover all samples used and equal the first places of their kind. For `ac` they and all places cover
+- `highest` values and `nets.<net>.drop_range` cover all samples used and equal the first places of their kind. A drop below 0.1 mV has a range but no place. For `ac` they and all places cover
   the samples up to `limits.highest_hz`. If no sample lies there, they cover the whole sweep, and a note says that nothing in it is covered.
 - `highest` of copper is the mean over 0.04 mm² (on planes at least 0.4 mm away from every edge, pad and hole), because a sharp corner has no finite density.
 - Heat (`loss`) is that of one moment. For `ac` it is the mean over a period, half of amplitude squared times resistance.
