@@ -6,7 +6,7 @@ import { chipRun } from './labOpenRunsTestRuns'
 import type { RunEnding } from './labRuns'
 
 const run: FirmwareRun = { id: 'r', kind: 'qualification', status: 'pass', revision: 'new', ref: 'U1', target: 'esp', image: 'abcdef1234567890', origin: 'hosted', scenario: { id: 'scenario', end_ns: 1, inputs: [], feedback: [], pulls: {} }, checks: [{ status: 'pass', detail: 'good' }, { status: 'fail', detail: 'bad' }, { status: 'unknown', detail: 'unknown' }] }
-const ending: RunEnding = { code: undefined, limitS: 600, canRun: true, isCurrentRevision: true, isStarting: false, onAgain: () => {} }
+const ending: RunEnding = { code: undefined, limitS: 600, canRun: true, isCurrentRevision: true, isStarting: false, problem: '', onAgain: () => {} }
 const props = { open: null, ending, run, now: new Date('2025-01-01T00:01:00Z'), revision: 'new', history: ['new', 'old'], problem: '', onRetry: () => {}, io: <div>io-node</div>, serial: <div>serial-node</div>, pins: <div>pins-node</div>, experiment: <div>experiment-node</div>, serialReadable: true }
 
 test('renders checks and content in order', () => {
@@ -20,7 +20,7 @@ test('shows session end and hides checks for live and start', () => {
   const times = { submitted: null, started: '2025-01-01T00:00:00Z', finished: '2025-01-01T00:00:34Z' }
   const html = renderToStaticMarkup(<LabRunDetail {...props} times={times} run={{ ...run, kind: 'live', checks: [{ status: 'unknown', kind: 'session', detail: 'stopped', elapsed_ms: 34000 }] }} />)
   expect(html).toContain('Switched off after 0:34.')
-  expect(html).toContain('just now')
+  expect(html).toContain('>Ended just now</time>')
   expect(html).toContain('dateTime="2025-01-01T00:00:34Z"')
   expect(html).not.toContain('firmware-checks')
   const start = renderToStaticMarkup(<LabRunDetail {...props} run={{ ...run, kind: 'start' }} />)
@@ -101,6 +101,19 @@ describe('the end of a run', () => {
   it('does not say that an experiment had no checks when it was only cut short', () => {
     expect(render({ kind: 'experiment' })).toContain('Not checked, because the run ended early.')
     expect(render({ kind: 'experiment', work: null }, { code: undefined })).toContain('No checks reported.')
+  })
+  it('says at its button why a new start was refused', () => {
+    const html = render({}, { problem: 'You already have as many open runs.' })
+    expect(html.indexOf('role="alert"')).toBeGreaterThan(html.indexOf('data-run-action="again"'))
+    expect(html).toMatch(/role="alert"[^>]*>You already have as many open runs\.</)
+    expect(render()).not.toContain('role="alert"')
+  })
+  it('has its checks only when it has ended', () => {
+    const working = (more: object) => renderToStaticMarkup(<LabRunDetail {...props} run={{ ...recording, kind: 'experiment', status: 'running' }} ending={ending} {...more} />)
+    for (const html of [working({ open: chipRun() }), working({ open: null })]) {
+      expect(html).toContain('Checked when the run has ended.')
+      expect(html).not.toContain('No checks reported.')
+    }
   })
   it('has the badge of the open run while it works', () => {
     const html = (more: object) => renderToStaticMarkup(<LabRunDetail {...props} run={recording} ending={ending} open={chipRun(more)} />)

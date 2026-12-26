@@ -10,7 +10,9 @@ import { problemText, START_UNKNOWN, type LabAction } from './labProblems'
 import { chipTimeRequest } from './labRecord'
 import { within } from './within'
 
-export type DeviceNote = { busy: '' | 'upload' | 'power' | 'run' | 'reuse'; problem: string; notice: string; uploadProblem: string; uploadOpen: boolean }
+/** The button that was refused: one of the device card, Record, or one in the record of a run. */
+export type ProblemPlace = 'device' | 'record' | `again ${string}` | `experiment ${string}`
+export type DeviceNote = { busy: '' | 'upload' | 'power' | 'run' | 'reuse'; problem: string; problemAt: ProblemPlace; notice: string; uploadProblem: string; uploadOpen: boolean }
 type Options = { api: ReturnType<typeof createApi>; name: string; revision: string; visible(): boolean; onUnauthorized(error: unknown): void }
 type Context = {
   api: Options['api']; name: string; revision: string; active: boolean
@@ -20,11 +22,17 @@ type Context = {
   closed: AbortController
   capabilitiesRequest: number; historyRequest: number
 }
-const EMPTY_NOTE: DeviceNote = { busy: '', problem: '', notice: '', uploadProblem: '', uploadOpen: false }
+const EMPTY_NOTE: DeviceNote = { busy: '', problem: '', problemAt: 'device', notice: '', uploadProblem: '', uploadOpen: false }
 const POLL_MS = 3000
 const ANSWER_TIMEOUT_MS = 10_000
 /** The server may have to wait for the books of the owner before it takes a run. */
 const START_TIMEOUT_MS = 20_000
+
+/** What to say at a button. */
+export const problemAt = ({ problem, problemAt: place }: Pick<DeviceNote, 'problem' | 'problemAt'>, button: ProblemPlace): string => place === button ? problem : ''
+
+type StartOptions = { place?: ProblemPlace; prepare?: () => Promise<void> }
+type Task = { ref: string; action: Extract<LabAction, 'upload' | 'run' | 'reuse'>; place?: ProblemPlace }
 
 export function useFirmwareLab(options: Options) {
   const { api, name, revision } = options
@@ -112,11 +120,11 @@ export function useFirmwareLab(options: Options) {
     return () => { context.active = false; context.closed.abort(); if (timer) clearTimeout(timer) }
   }, [api, name, revision])
 
-  async function perform<T>(ref: string, action: Extract<LabAction, 'upload' | 'run' | 'reuse'>, task: (context: Context) => Promise<T>, success: (context: Context, result: T) => Promise<void>): Promise<T | null> {
+  async function perform<T>({ ref, action, place = 'device' }: Task, task: (context: Context) => Promise<T>, success: (context: Context, result: T) => Promise<void>): Promise<T | null> {
     const context = contextRef.current
     if (!context || !valid(context) || context.busy.has(ref) || notesRef.current[ref]?.busy) return null
     context.busy.add(ref)
-    updateNote(context, ref, { busy: action, problem: '', notice: '', ...(action === 'upload' ? { uploadProblem: '' } : {}) })
+    updateNote(context, ref, { busy: action, problem: '', problemAt: place, notice: '', ...(action === 'upload' ? { uploadProblem: '' } : {}) })
     try {
       const result = await task(context)
       if (!valid(context)) return null
@@ -135,7 +143,7 @@ export function useFirmwareLab(options: Options) {
   }
 
   async function upload(ref: string, payload: UploadPayload): Promise<boolean> {
-    const result = await perform(ref, 'upload', context => 'flash' in payload
+    const result = await perform({ ref, action: 'upload' }, context => 'flash' in payload
       ? context.api.firmwareRegister(context.name, { expected: context.revision, ref, ...payload })
       : context.api.firmwareBuild(context.name, { expected: context.revision, ref, ...payload }), async context => {
       updateNote(context, ref, { uploadOpen: false })
@@ -152,11 +160,11 @@ export function useFirmwareLab(options: Options) {
     }
     return null
   }
-  /** Null if nothing was started, which stands beside the device then. The device stays busy until this is certain. */
-  function start(request: StartRequest, send: (context: Context, body: { expected: string; ref: string }, signal: AbortSignal) => Promise<FirmwareRun>, prepare = async () => {}): Promise<FirmwareRun | null> {
+  /** Null if nothing was started, which stands at the button then. The device stays busy until this is certain. */
+  function start(request: StartRequest, send: (context: Context, body: { expected: string; ref: string }, signal: AbortSignal) => Promise<FirmwareRun>, { place, prepare }: StartOptions = {}): Promise<FirmwareRun | null> {
     const { ref } = request
-    return perform(ref, 'run', async context => {
-      await prepare()
+    return perform({ ref, action: 'run', place }, async context => {
+      await prepare?.()
       const before = new Set(context.known)
       return startFirmware({
         send: () => within(START_TIMEOUT_MS, signal => send(context, { expected: context.revision, ref }, signal)),
@@ -169,23 +177,24 @@ export function useFirmwareLab(options: Options) {
       rememberIn(context, run)
     })
   }
-  const record = (ref: string, endNs: number, prepare?: () => Promise<void>) =>
-    start({ ref, kind: 'start', endNs }, ({ api, name }, body, signal) => api.firmwareStart(name, { ...body, ...chipTimeRequest(capabilities?.limits, endNs) }, signal), prepare)
-  const qualify = (ref: string, scenarioId: string, prepare?: () => Promise<void>) =>
-    start({ ref, kind: 'qualification', scenarioId }, ({ api, name }, body, signal) => api.firmwareRun(name, { ...body, scenario_id: scenarioId }, signal), prepare)
-  const experiment = (ref: string, scenarioId: string, { source, prepare }: { source?: string; prepare?: () => Promise<void> } = {}) =>
+  const record = (ref: string, endNs: number, options: StartOptions = { place: 'record' }) =>
+    start({ ref, kind: 'start', endNs }, ({ api, name }, body, signal) => api.firmwareStart(name, { ...body, ...chipTimeRequest(capabilities?.limits, endNs) }, signal), options)
+  const qualify = (ref: string, scenarioId: string, options?: StartOptions) =>
+    start({ ref, kind: 'qualification', scenarioId }, ({ api, name }, body, signal) => api.firmwareRun(name, { ...body, scenario_id: scenarioId }, signal), options)
+  const experiment = (ref: string, scenarioId: string, { source, ...options }: StartOptions & { source?: string } = {}) =>
     start({ ref, kind: 'experiment', scenarioId }, ({ api, name }, body, signal) =>
-      api.firmwareExperiment(name, { ...body, scenario_id: scenarioId, kind: 'experiment', ...(source ? { source_run: source } : {}) }, signal), prepare)
+      api.firmwareExperiment(name, { ...body, scenario_id: scenarioId, kind: 'experiment', ...(source ? { source_run: source } : {}) }, signal), options)
   /** Starts an ended run again from power-on, with its own chip time or scenario. `prepare` comes before it. */
   function repeat({ id, ref, kind, scenario }: FirmwareRun, prepare: () => Promise<void>): Promise<FirmwareRun | null> {
-    if (kind === 'start') return record(ref, scenario.end_ns, prepare)
-    return kind === 'qualification' ? qualify(ref, scenario.id, prepare) : experiment(ref, scenario.id, { source: id, prepare })
+    const options: StartOptions = { place: `again ${id}`, prepare }
+    if (kind === 'start') return record(ref, scenario.end_ns, options)
+    return kind === 'qualification' ? qualify(ref, scenario.id, options) : experiment(ref, scenario.id, { source: id, ...options })
   }
   async function reuse(ref: string): Promise<boolean> {
     const context = contextRef.current
     const from = context?.history?.reusable[ref]?.revision
     if (!from) return false
-    const result = await perform(ref, 'reuse', current => current.api.firmwareReuse(current.name, { expected: current.revision, ref, from_revision: from }), async (current, answer) => {
+    const result = await perform({ ref, action: 'reuse' }, current => current.api.firmwareReuse(current.name, { expected: current.revision, ref, from_revision: from }), async (current, answer) => {
       updateNote(current, ref, { notice: reuseNotice(answer, from) })
       await Promise.all([refreshCapabilities(current), refreshHistory(current)])
     })

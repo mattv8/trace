@@ -82,6 +82,11 @@ export function endedRuns(runs: FirmwareRun[], open: LabFirmwareRun[]): Firmware
   const inProgress = new Set(open.filter(isOpen).map(({ firmware }) => firmware.run))
   return runs.filter(run => !isActive(run) && !inProgress.has(run.id))
 }
+/** The rows in the order of the age they show: that of the end, or of the start where no end is known. */
+export function newestEndFirst(ended: FirmwareRun[], times: Record<string, FirmwareTimes>): FirmwareRun[] {
+  const ageOf = ({ id }: FirmwareRun) => timeOf(times[id]?.finished ?? times[id]?.started ?? times[id]?.submitted) || 0
+  return [...ended].sort((a, b) => ageOf(b) - ageOf(a))
+}
 /** A run of the list of open ones in the form of the others, for one that they leave out. */
 function listedRun({ revision, source, firmware }: LabFirmwareRun, origin: FirmwareRun['origin']): FirmwareRun {
   return {
@@ -164,9 +169,8 @@ export function liveBadge(run: LabFirmwareRun, session: Pick<LiveSession, 'runId
 const MS_PER_S = 1000
 
 function awaitedText(listed: LabFirmwareRun | undefined, places: number | null): string {
-  // Until the worker has named another cause.
-  const cause = awaitedByText({ waits_for: listed?.waits_for ?? 'emulator', mine: listed?.mine ?? true })
-  return `${cause}…${places === 1 ? ' This server has one.' : ''}`
+  const cause = listed?.waits_for ?? null
+  return `${awaitedByText({ waits_for: cause, mine: listed?.mine ?? true })}…${cause === 'emulator' && places === 1 ? ' This server has one.' : ''}`
 }
 
 type DevicePowerInput = {

@@ -9,13 +9,17 @@ type Props = {
   runs: FirmwareRun[]; older: FirmwareRun[]
   times: Record<string, FirmwareTimes>; endings: FirmwareEndings; selected: string; fresh: ReadonlySet<string>; now: Date; onSelect(id: string): void
   limit: ReactNode
+  hasOpenRuns: boolean
   /** The runs in progress. They stand above the ended ones, also while these are folded. */
   children: ReactNode
 }
 
-export function LabRuns({ runs, older, times, endings, selected, fresh, now, onSelect, limit, children }: Props) {
+export function LabRuns({ runs, older, times, endings, selected, fresh, now, onSelect, limit, hasOpenRuns, children }: Props) {
   const [expanded, setExpanded] = useState(false)
   const toggle = useRef<HTMLButtonElement>(null)
+  const count = runs.length + older.length
+  // Beside a run in progress it would be wrong to say that there are none.
+  const showsEnded = count > 0 || !hasOpenRuns
   const selectedRun = [...runs, ...older].find(run => run.id === selected)
   // Closing the folded list hides the row that has the focus; `offsetParent` is null while the button itself is hidden.
   function choose(id: string) {
@@ -40,13 +44,14 @@ export function LabRuns({ runs, older, times, endings, selected, fresh, now, onS
     </button>
   }
   return <section id="firmware-run-list" className="panel" aria-label="Firmware runs">
-    <div className="pane-header lab-runs-header"><h3>Runs</h3><span className="badge" data-status="neutral" data-variant="count">{runs.length + older.length}</span></div>
+    <div className="pane-header lab-runs-header"><h3>Runs</h3>{showsEnded && <span className="badge" data-status="neutral" data-variant="count">{count}</span>}</div>
     {limit}
     <div className="lab-run-scroll">
     {children}
+    {showsEnded && <>
     <div className="lab-run-list-toggle" data-run-list-toggle>
-      {selectedRun ? heading(selectedRun) : !runs.length && !older.length ? <span>No runs yet.</span> : <span />}
-      <button ref={toggle} type="button" className="btn" data-variant="secondary" aria-expanded={expanded} aria-controls="firmware-run-list-items" onClick={() => setExpanded(!expanded)}>Runs ({runs.length + older.length})</button>
+      {selectedRun ? heading(selectedRun) : !count ? <span>No runs yet.</span> : <span />}
+      <button ref={toggle} type="button" className="btn" data-variant="secondary" aria-expanded={expanded} aria-controls="firmware-run-list-items" onClick={() => setExpanded(!expanded)}>Runs ({count})</button>
     </div>
     <div id="firmware-run-list-items" className="lab-run-list-items" data-expanded={expanded}>
     <h3 className="section-title">This revision</h3>
@@ -56,6 +61,7 @@ export function LabRuns({ runs, older, times, endings, selected, fresh, now, onS
       {older.map(run => row(run, true))}
     </details>}
     </div>
+    </>}
     </div>
   </section>
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { absentDevicePower, activeLive, devicePower, devices, endedBeyond, endedRuns, firstSelection, freshRunIds, knownRuns, lastSessionText, liveBadge, newestEnded, notYetListed, pinLabels, reuseNotice, runEndings, runTimes, scenarioRows, shownRun, withRun } from './labFirmwareState'
+import { absentDevicePower, activeLive, devicePower, devices, endedBeyond, endedRuns, firstSelection, freshRunIds, knownRuns, lastSessionText, liveBadge, newestEnded, newestEndFirst, notYetListed, pinLabels, reuseNotice, runEndings, runTimes, scenarioRows, shownRun, withRun } from './labFirmwareState'
 import type { FirmwareCapabilities, FirmwareRun, FirmwareReuse, HumanIoPart } from './firmwareLive'
 import { firmwareEntries } from './labOpenRuns'
 import { chipRun } from './labOpenRunsTestRuns'
@@ -170,8 +170,11 @@ describe('device power', () => {
   })
   it('says what it waits for', () => {
     const waiting = { ...session, phase: 'waiting' as const }
-    expect(devicePower({ ...input, session: waiting }).status).toBe('Waiting for a free emulator…')
-    expect(devicePower({ ...input, session: waiting, places: 1 }).status).toBe('Waiting for a free emulator… This server has one.')
+    const status = (more: object) => devicePower({ ...input, session: waiting, ...more }).status
+    const listed = chipRun({ waits_for: 'emulator' })
+    for (const unknown of [undefined, chipRun({ waits_for: null })]) expect(status({ listed: unknown, places: 1 })).toBe('Waiting to start…')
+    expect(status({ listed })).toBe('Waiting for a free emulator…')
+    expect(status({ listed, places: 1 })).toBe('Waiting for a free emulator… This server has one.')
     expect(devicePower({ ...input, session: waiting, listed: chipRun({ waits_for: 'qualification' }) }).status).toBe('Waiting until a qualification run ends…')
   })
   it('needs firmware and a server that runs it, and does not mind a recording', () => {
@@ -190,6 +193,19 @@ describe('shown run', () => {
     expect(shown('older')).toBe(older)
     expect(shown('gone')).toBe(newest)
     expect(shown('', [older])).toBeUndefined()
+  })
+})
+
+describe('the rows', () => {
+  const at = (hour: number) => `2026-12-25T${hour}:00:00Z`
+  const times = {
+    long: { submitted: at(10), started: at(10), finished: at(15) }, short: { submitted: at(12), started: at(12), finished: at(13) },
+    old: { submitted: at(11), started: at(14), finished: null },
+  }
+  it('stand in the order of their end, without one of their start, and the top one opens', () => {
+    const rows = newestEndFirst([run('none'), run('short'), run('old'), run('long')], times)
+    expect(rows.map(({ id }) => id)).toEqual(['long', 'old', 'short', 'none'])
+    expect(shownRun('', rows, { entries: [], revision: 'r' })?.id).toBe('long')
   })
 })
 

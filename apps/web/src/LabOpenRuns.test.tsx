@@ -130,6 +130,15 @@ describe('LabOpenRuns with runs of the chip', () => {
     expect(html).toContain('data-run-kind="live"')
     expect(html).not.toContain('data-run-action')
   })
+  it('says whose a live view is, unless it is this person\'s own', () => {
+    expect(text(chip(chipRun({ mine: false, by: 'Anna Berg', firmware: { kind: 'live' } })))).toBe('In progress Power-on session From Anna Berg On')
+  })
+  it('says that a run of others is paused, instead of a clock that stands still', () => {
+    const paused = { ...place, mine: false, by: 'Maria Weber', state: 'waiting' as const }
+    expect(text(chip(chipRun(paused)))).toContain('34 % From Maria Weber Paused Chip time')
+    expect(text(chip(chipRun(paused)))).not.toContain('2:12')
+    expect(text(chip(chipRun({ ...paused, state: 'running' })))).toContain('From Maria Weber 2:12')
+  })
   it('switches off a live view whose device has no power bar, and says there what went wrong', () => {
     const live = chipRun({ firmware: { kind: 'live' } })
     const absent = { run: 'one', power: { label: 'Power off' as const, disabled: false }, problem: '', onPowerOff: vi.fn() }

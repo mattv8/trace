@@ -26,9 +26,11 @@ type Props = { api: ReturnType<typeof createApi>; name: string; revision: string
   open: LabFirmwareRun | null
   ending: RunEnding
   /** Starts an experiment from this run, and shows it or says why it could not start. */
-  onRepeat(run: FirmwareRun): Promise<void> }
+  onRepeat(run: FirmwareRun): Promise<void>
+  /** Why that was refused. */
+  repeatProblem: string }
 
-export function LabRunView({ api, name, revision, history, now, current, canWrite, runId, listed, times, capabilities, labels, live, board, visible, onCreated, onUnauthorized, open, ending, onRepeat }: Props) {
+export function LabRunView({ api, name, revision, history, now, current, canWrite, runId, listed, times, capabilities, labels, live, board, visible, onCreated, onUnauthorized, open, ending, onRepeat, repeatProblem }: Props) {
   const followed = live.session?.runId === runId ? live.session : null
   const following = !!followed && followed.phase !== 'off'
   const loaded = useFirmwareRun({ api, name, runId: following ? '' : runId, canReadSerial: canWrite, visible, onUnauthorized })
@@ -36,7 +38,7 @@ export function LabRunView({ api, name, revision, history, now, current, canWrit
   const run = { ...listed, ...(data ? data.run : followed ? { status: followed.status, checks: followed.checks } : {}), work: data?.run.work ?? listed.work }
   const [chosen, setChosen] = useState<{ runId: string; position: number | null; partNs: number }>({ runId, position: null, partNs: 0 })
   const { position, partNs } = chosen.runId === runId ? chosen : { position: null, partNs: 0 }
-  const { placeNs, ...pins } = useRunPins({ api, name, run, record: data?.record ?? null, session: followed, position, partNs })
+  const { placeNs, ...pins } = useRunPins({ api, name, run, record: data?.record ?? null, hasFailed: !!loaded.problem, session: followed, position, partNs })
   const partCount = serialParts(data?.serial ?? null, run)
   const serialPart = useSerialPart({ api, name, runId, count: partCount })
   const [view, setView] = useState<'tiles' | 'board'>('tiles')
@@ -112,9 +114,9 @@ export function LabRunView({ api, name, revision, history, now, current, canWrit
   return <LabRunDetail run={run} times={times} now={now} revision={revision} history={history} problem={loaded.problem ? problemText(loaded.problem, 'run') : ''} onRetry={loaded.retry} serialReadable={canWrite} open={open} ending={ending}
     io={sameRevision ? <LabHumanIo {...boardState} board={board?.(boardState) ?? null} view={view} onView={setView} problem={pressProblem} /> : null}
     serial={partCount > 1
-      ? <LabSerial text={serialPart.text} live={false} caption="Not on the time axis" pages={serialPart.pages} allowed={canWrite} resolvedTheme={resolved} />
-      : <LabSerial {...serial} allowed={canWrite} resolvedTheme={resolved} />}
+      ? <LabSerial key={runId} text={serialPart.text} live={false} caption="Not on the time axis" pages={serialPart.pages} allowed={canWrite} resolvedTheme={resolved} />
+      : <LabSerial key={runId} {...serial} allowed={canWrite} resolvedTheme={resolved} />}
     pins={<LabPins key={runId} {...pins} position={position} onPosition={value => choose({ position: value !== null && value < pins.reachedNs ? value : null })} partNs={partNs} onPart={value => choose({ partNs: value })} labels={sameRevision ? labels : {}} />}
-    experiment={<LabExperiment run={run} pins={capabilities.mcus.find(mcu => mcu.ref === run.ref)?.pins ?? {}} current={current} canWrite={canWrite} unavailable={firmwareUnavailableReason(capabilities)} busy={actionState.busy} notice={actionState.notice} problem={actionState.problem} onStart={() => void perform(repeat)} onInject={(gpio, level) => void perform(() => inject(gpio, level))} />}
+    experiment={<LabExperiment run={run} pins={capabilities.mcus.find(mcu => mcu.ref === run.ref)?.pins ?? {}} current={current} canWrite={canWrite} unavailable={firmwareUnavailableReason(capabilities)} busy={actionState.busy} notice={actionState.notice} problem={actionState.problem || repeatProblem} onStart={() => void perform(repeat)} onInject={(gpio, level) => void perform(() => inject(gpio, level))} />}
   />
 }

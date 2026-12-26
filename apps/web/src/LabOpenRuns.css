@@ -18,6 +18,7 @@
 /* A very long chip time goes below the clock instead of hiding it. */
 #firmware-run-list .lab-open-run-line { flex-wrap: wrap; row-gap: 0; }
 .lab-open-run-open.btn { justify-content: flex-start; white-space: normal; text-align: start; }
+.lab-open-run-origin { display: block; }
 .lab-open-run-ref { margin-inline-start: var(--space-2); }
 .lab-open-run:has([data-firmware-run][aria-current='true']) { background: var(--color-accent-soft); box-shadow: inset 2px 0 var(--color-accent); }
 .lab-open-run:has([data-firmware-run][aria-current='true']) .lab-open-run-open { color: var(--color-text-strong); }

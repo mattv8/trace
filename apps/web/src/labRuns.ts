@@ -1,4 +1,4 @@
-import type { FirmwareRun } from './firmwareLive'
+import type { FirmwareRun, FirmwareTimes } from './firmwareLive'
 import type { LabFirmwareRun, LabRunReasonCode } from './lab'
 import { againWithTime, OTHER_REVISION } from './openRunTexts'
 
@@ -12,6 +12,7 @@ const MS_PER_MINUTE = SECONDS_PER_MINUTE * MS_PER_SECOND
 const MS_PER_HOUR = MINUTES_PER_HOUR * MS_PER_MINUTE
 const MS_PER_DAY = HOURS_PER_DAY * MS_PER_HOUR
 const SESSION_RESULT = 'session'
+const YESTERDAY = 'Yesterday'
 
 /** What the summary of an ended run needs to say how it ended and to offer a new start. */
 export type RunEnding = {
@@ -22,6 +23,8 @@ export type RunEnding = {
   canRun: boolean
   isCurrentRevision: boolean
   isStarting: boolean
+  /** Why the new start was refused. */
+  problem: string
   /** The limit in seconds that the project gets before the new start, null to leave it. */
   onAgain(run: FirmwareRun, limitS: number | null): void
 }
@@ -143,8 +146,15 @@ export function relativeTime(iso: string | null | undefined, now: Date): string 
   if (elapsed < MS_PER_MINUTE) return 'just now'
   if (elapsed < MS_PER_HOUR) return `${Math.floor(elapsed / MS_PER_MINUTE)} min ago`
   if (elapsed < MS_PER_DAY) return `${Math.floor(elapsed / MS_PER_HOUR)} h ago`
-  if (isCalendarDayBefore(new Date(time), now)) return 'Yesterday'
+  if (isCalendarDayBefore(new Date(time), now)) return YESTERDAY
   return new Date(time).toLocaleDateString()
+}
+
+/** What a run did last, and how long ago: "Ended 4 min ago". Null while no time is known. */
+export function lastStep(times: FirmwareTimes | undefined, now: Date): { date: string; text: string } | null {
+  const [word, date] = times?.finished ? ['Ended', times.finished] : times?.started ? ['Started', times.started] : ['Added', times?.submitted]
+  const age = relativeTime(date, now)
+  return date && age ? { date, text: `${word} ${age === YESTERDAY ? age.toLowerCase() : age}` } : null
 }
 
 function isCalendarDayBefore(day: Date, now: Date): boolean {

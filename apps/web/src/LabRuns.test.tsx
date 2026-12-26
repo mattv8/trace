@@ -7,7 +7,7 @@ const run = (id: string, kind: FirmwareRun['kind'], status: string): FirmwareRun
   id, kind, status, revision: 'abcdef1234567890', ref: 'U1', target: 'esp', image: 'image', origin: 'hosted',
   scenario: { id: 'scenario', end_ns: 10e9, inputs: [], feedback: [], pulls: {} }, checks: [],
 })
-const base = { limit: null, children: null, endings: {}, times: {}, selected: '', fresh: new Set<string>(), now: new Date('2025-01-01T00:05:00Z'), onSelect: () => {} }
+const base = { limit: null, hasOpenRuns: false, children: null, endings: {}, times: {}, selected: '', fresh: new Set<string>(), now: new Date('2025-01-01T00:05:00Z'), onSelect: () => {} }
 
 test('shows the empty state and all run titles, badges and selection', () => {
   expect(renderToStaticMarkup(<LabRuns {...base} runs={[]} older={[]} />)).toContain('No runs yet.')
@@ -18,6 +18,15 @@ test('shows the empty state and all run titles, badges and selection', () => {
   expect(html).toContain('Runs (5)')
   expect(html).toContain('aria-expanded="false"')
   expect(html).toContain('aria-controls="firmware-run-list-items"')
+})
+
+test('does not say that there are no runs beside one in progress', () => {
+  const html = renderToStaticMarkup(<LabRuns {...base} hasOpenRuns runs={[]} older={[]}><i>open</i></LabRuns>)
+  expect(html).toContain('<h3>Runs</h3>')
+  expect(html).toContain('<i>open</i>')
+  for (const text of ['No runs yet.', 'This revision', 'data-run-list-toggle', 'data-variant="count"']) expect(html).not.toContain(text)
+  for (const rows of [{ runs: [run('a', 'start', 'unknown')], older: [] }, { runs: [], older: [run('a', 'start', 'unknown')] }])
+    expect(renderToStaticMarkup(<LabRuns {...base} hasOpenRuns {...rows} />)).toContain('Runs (1)')
 })
 
 test('folds older runs except when selected', () => {

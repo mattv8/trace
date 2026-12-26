@@ -3,9 +3,12 @@ import type { PowerView } from './labPower'
 import { minutesText } from './openRunTexts'
 import './LabPower.css'
 
-type Props = { mcuRef: string; power: PowerView; onPower(action: 'on' | 'off'): void; onAllow(seconds: number): void }
+type Props = { mcuRef: string; power: PowerView
+  /** Why the last press failed. */
+  problem: string
+  onPower(action: 'on' | 'off'): void; onAllow(seconds: number): void }
 
-export function LabPower({ mcuRef, power, onPower, onAllow }: Props) {
+export function LabPower({ mcuRef, power, problem, onPower, onAllow }: Props) {
   const powerButton = useRef<HTMLButtonElement>(null)
   const allowHadFocus = useRef(false)
   const on = power.action === 'off' || power.label === 'Power off'
@@ -22,5 +25,6 @@ export function LabPower({ mcuRef, power, onPower, onAllow }: Props) {
     {allowS !== null && <button type="button" className="btn" data-variant="secondary" data-power-allow
       onFocus={() => { allowHadFocus.current = true }} onBlur={({ relatedTarget }) => { if (relatedTarget) allowHadFocus.current = false }} onClick={() => onAllow(allowS)}>Allow {minutesText(allowS)}</button>}
     <span className="mono lab-power-ref">{mcuRef}</span>
+    {problem && <p role="alert" className="lab-field-error lab-power-problem">{problem}</p>}
   </div>
 }

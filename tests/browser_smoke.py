@@ -1019,8 +1019,8 @@ def exercise_firmware(page: Page, label: str) -> None:
     power.click()
     expect(bar.locator("[data-power-status]")).to_have_text("On")
     states = page.evaluate("window.smokePowerStates")
-    assert [state for state in states if state in ("Waiting for a free emulator…", "Starting…", "On")] == [
-        "Waiting for a free emulator…", "Starting…", "On"
+    assert [state for state in states if state in ("Waiting to start…", "Starting…", "On")] == [
+        "Waiting to start…", "Starting…", "On"
     ], states
     assert fake.requests.count("/live") == 1
     expect(bar).to_contain_text(re.compile(r"0:0[1-9] of 10:00"))
@@ -1165,7 +1165,7 @@ def exercise_firmware_lost_start(page: Page, fake: FirmwareFake) -> None:
     page.reload(wait_until="domcontentloaded")
     open_view(page, "Lab")
     seconds = page.locator("#lab-record-seconds-U1")
-    device = page.locator('[data-mcu-ref="U1"]')
+    refusal = page.locator('[data-record-for="U1"]')
     record = page.locator("[data-record-button]")
     entry = page.locator("#lab-open-runs [data-lab-run]")
     title = page.locator("#firmware-run-title")
@@ -1192,7 +1192,7 @@ def exercise_firmware_lost_start(page: Page, fake: FirmwareFake) -> None:
     page.route(f"{fake.base}/start", lose_answer(True))
     seconds.fill("1300")
     seconds.press("Enter")
-    expect(device).to_contain_text(checking)
+    expect(refusal).to_contain_text(checking)
     expect(record).to_have_attribute("aria-disabled", "true")
     seconds.press("Enter")
     seconds.press("Enter")
@@ -1203,7 +1203,7 @@ def exercise_firmware_lost_start(page: Page, fake: FirmwareFake) -> None:
         route.fallback()
     expect(title).to_have_text("Recorded start, 1300 s")
     expect(entry).to_have_count(1)
-    expect(device).not_to_contain_text(checking)
+    expect(refusal).not_to_contain_text(checking)
     expect(record).to_have_attribute("aria-disabled", "false")
     seconds.press("Enter")
     expect(entry.locator(".lab-open-run-open")).to_be_focused()
@@ -1214,7 +1214,7 @@ def exercise_firmware_lost_start(page: Page, fake: FirmwareFake) -> None:
     page.route(f"{fake.base}/start", lose_answer(True, mine=False, by="Maria Weber"))
     seconds.fill("1400")
     seconds.press("Enter")
-    expect(device).to_contain_text(lost)
+    expect(refusal).to_contain_text(lost)
     expect(record).to_have_attribute("aria-disabled", "false")
     expect(title).to_have_text("Recorded start, 1300 s")
     page.unroute(f"{fake.base}/start")
@@ -1222,12 +1222,12 @@ def exercise_firmware_lost_start(page: Page, fake: FirmwareFake) -> None:
     page.route(f"{fake.base}/start", lose_answer(False))
     seconds.fill("1500")
     seconds.press("Enter")
-    expect(device).to_contain_text(checking)
-    expect(device).to_contain_text(lost)
+    expect(refusal).to_contain_text(checking)
+    expect(refusal).to_contain_text(lost)
     page.unroute(f"{fake.base}/start")
     seconds.press("Enter")
     expect(title).to_have_text("Recorded start, 1500 s")
-    expect(device).not_to_contain_text(lost)
+    expect(refusal).not_to_contain_text(lost)
     assert starts()[before:] == [1300, 1400, 1500, 1500]
     expect_unique_ids(page)
 
@@ -1284,7 +1284,7 @@ def exercise_firmware_older_server(page: Page, fake: FirmwareFake) -> None:
     asked = []
     page.route(f"{fake.base}/start", lambda route: (asked.append(route.request.post_data_json), route.fulfill(status=409, json={"detail": "Not now"})))
     record.get_by_role("button", name="Record").press("Enter")
-    expect(page.locator('[data-mcu-ref="U1"]').get_by_role("alert")).to_be_visible()
+    expect(record.get_by_role("alert")).to_be_visible()
     assert asked == [{"expected": fake.revision, "ref": "U1"}]
     page.unroute(f"{fake.base}/start")
     fake.capabilities["limits"] = limits

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { chipSecondsText, clock, endedBadge, evidenceLine, isNew, relativeTime, runBadge, runTitle, sessionEnd } from './labRuns'
+import { chipSecondsText, clock, endedBadge, evidenceLine, isNew, lastStep, relativeTime, runBadge, runTitle, sessionEnd } from './labRuns'
 
 const NOW = new Date('2026-12-23T12:00:00')
 
@@ -120,5 +120,19 @@ describe('relative time', () => {
     ['five days ago', '2026-12-18T12:00:00', new Date('2026-12-18T12:00:00').toLocaleDateString()],
   ])('%s', (_label, iso, expected) => {
     expect(relativeTime(iso, NOW)).toBe(expected)
+  })
+})
+
+describe('the time in the head of a record', () => {
+  const at = (minute: number) => new Date(NOW.getTime() - minute * 60_000).toISOString()
+  it.each([
+    [{ submitted: at(9), started: at(8), finished: at(4) }, 'Ended 4 min ago'],
+    [{ submitted: at(9), started: at(8), finished: null }, 'Started 8 min ago'],
+    [{ submitted: at(9), started: null, finished: null }, 'Added 9 min ago'],
+    [{ submitted: at(2000), started: at(1999), finished: at(1500) }, 'Ended yesterday'],
+  ])('says what it means: %#', (times, expected) => { expect(lastStep(times, NOW)?.text).toBe(expected) })
+  it('is left out while none is known', () => {
+    expect(lastStep(undefined, NOW)).toBeNull()
+    expect(lastStep({ submitted: null, started: null, finished: null }, NOW)).toBeNull()
   })
 })

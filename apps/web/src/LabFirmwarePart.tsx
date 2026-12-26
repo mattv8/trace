@@ -11,7 +11,7 @@ import { LabPower } from './LabPower.tsx'
 import { LabRecord } from './LabRecord.tsx'
 import type { FirmwareLoad, OpenTrace } from './labFirmware'
 import { LabFirmware } from './LabFirmware.tsx'
-import { absentDevicePower, activeLive, devicePower, devices, endedRuns, freshRunIds, knownRuns, liveBadge, pinLabels, runEndings, runTimes, scenarioRows, shownRun, type ScenarioRow } from './labFirmwareState'
+import { absentDevicePower, activeLive, devicePower, devices, endedRuns, freshRunIds, knownRuns, liveBadge, newestEndFirst, pinLabels, runEndings, runTimes, scenarioRows, shownRun, type ScenarioRow } from './labFirmwareState'
 import { firmwareEntries, isOpen } from './labOpenRuns'
 import { readLabState, writeLabState } from './labPart'
 import { blockedReason } from './labPower'
@@ -24,7 +24,7 @@ import { GUTTER_PX, labFirmwareBenchBounds, labFirmwareRunsBounds } from './pane
 import { ResizeHandle } from './ResizeHandle'
 import type { UploadPayload } from './labUpload'
 import type { Project } from './types'
-import { useFirmwareLab } from './useFirmwareLab'
+import { problemAt, useFirmwareLab } from './useFirmwareLab'
 import { useLiveSession } from './useLiveSession'
 import { useResizablePane } from './useResizablePane'
 import './LabFirmwarePart.css'
@@ -84,12 +84,13 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
   })
   const times = runTimes(runs, lab.times)
   const endings = runEndings(runs, lab.endings)
-  const ended = endedRuns(runs, open.firmware)
+  const ended = newestEndFirst(endedRuns(runs, open.firmware), times)
   const rows = ended.filter(run => run.revision === revision)
   const olderRows = ended.filter(run => run.revision !== revision)
   // Both lists decide what is shown first.
   const isEveryListKnown = !!capabilities && (open.limitS !== null || open.isOffline)
-  const shown = isEveryListKnown ? shownRun(chosen, runs, { entries, revision }) : undefined
+  // The rows first, because the top one opens if there is nothing better.
+  const shown = isEveryListKnown ? shownRun(chosen, [...ended, ...runs.filter(run => !ended.includes(run))], { entries, revision }) : undefined
   const shownEntry = open.firmware.find(run => run.firmware.run === shown?.id && isOpen(run)) ?? null
   const running = activeLive(runs)
   const found = capabilities && devices(capabilities)
@@ -143,6 +144,12 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
     take(run, { intent: ++lastIntent.current })
   }
 
+  function editChipTime(ref: string, text: string) {
+    onChipTime(ref, text)
+    const note = lab.note(ref)
+    if (!note.busy && problemAt(note, 'record')) lab.setNote(ref, { problem: '' })
+  }
+
   async function power(ref: string, action: 'on' | 'off') {
     setPowered(ref)
     if (action === 'on') lab.setNote(ref, { notice: '' })
@@ -154,6 +161,11 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
     take(run, { intent })
   }
 
+  function restart() {
+    setPowered(live.session?.ref ?? '')
+    return live.restart()
+  }
+
   async function showCreated(request: Promise<FirmwareRun | null>, focus?: { takesFocus: boolean }) {
     const intent = ++lastIntent.current
     const run = await request
@@ -161,6 +173,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
   }
 
   function record(ref: string, endNs: number) {
+    lab.setNote(ref, { problem: '' })
     const same = entries.find(({ run, kind }) => kind === 'own' && run.revision === revision && 'firmware' in run &&
       run.firmware.kind === 'start' && run.firmware.ref === ref && run.firmware.end_ns === endNs)?.run as LabFirmwareRun | undefined
     if (same) session.pointAt(same)
@@ -174,7 +187,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
     showCreated(lab.repeat(run, async () => { if (limitS !== null) await session.raiseProject(limitS) }), { takesFocus: true })
 
   /** Runs the scenario of a stored record again, as an experiment. */
-  const repeatRecord = async ({ id, ref, scenario }: FirmwareRun) => showCreated(lab.experiment(ref, scenario.id, { source: id }), { takesFocus: true })
+  const repeatRecord = async ({ id, ref, scenario }: FirmwareRun) => showCreated(lab.experiment(ref, scenario.id, { source: id, place: `experiment ${id}` }), { takesFocus: true })
 
   async function upload(ref: string, payload: UploadPayload) {
     if (await lab.upload(ref, payload)) root.current?.querySelector<HTMLElement>(`[data-power-for="${CSS.escape(ref)}"] [data-power-button]`)?.focus()
@@ -184,7 +197,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
     if (await lab.reuse(ref)) root.current?.querySelector<HTMLElement>(`[data-power-for="${CSS.escape(ref)}"] [data-power-button]`)?.focus()
   }
 
-  const powerProblemOf = (ref: string) => live.problem && (live.session?.ref ?? powered) === ref ? problemText(live.problem, 'power') : ''
+  const powerProblemOf = (ref: string) => live.problem && powered === ref ? problemText(live.problem, 'power') : ''
   const listedLive = open.firmware.find(run => run.firmware.run === live.session?.runId)
   const absentPower = capabilities && absentDevicePower({ capabilities, session: live.session, listed: listedLive, places: open.places, busy: !!live.busy, canWrite, current, now: now.getTime() })
 
@@ -194,7 +207,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
     return <LabDevice key={ref} mcu={mcu} flashBytes={loaded.flash?.[mcu.target] ?? 0}
       assignment={loaded.assignments?.[ref]} upload={loaded.uploads?.[ref]} scenarios={scenarioRows({ ...loaded, runs, endings }, ref)} reusable={history?.reusable[ref]}
       unavailable={firmwareUnavailableReason(loaded)} canWrite={canWrite} current={current} now={now} projectName={name}
-      busy={live.busy && powered === ref ? 'power' : note.busy} problem={powerProblemOf(ref) || note.problem} notice={note.notice}
+      busy={live.busy && powered === ref ? 'power' : note.busy} problem={problemAt(note, 'device')} notice={note.notice}
       uploadProblem={note.uploadProblem} uploadOpen={note.uploadOpen} onUploadOpen={open => lab.setNote(ref, { uploadOpen: open, uploadProblem: '' })}
       onUpload={payload => void upload(ref, payload)}
       onRun={scenario => void runScenario(ref, scenario)} onReuse={() => void reuse(ref)} />
@@ -210,9 +223,9 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
     const longestNs = longestChipTime(loaded.limits)
     const isBlocked = blockedReason({ issues: mcu.issues, current, available: loaded.available !== false, hasFirmware: !!loaded.assignments?.[ref] }) !== null
     return <Fragment key={ref}>
-      <LabPower mcuRef={ref} power={powerView} onPower={action => void power(ref, action)} onAllow={seconds => { if (liveSession) void session.raise(firmwareRunId(liveSession.runId), seconds) }} />
-      {canWrite && <LabRecord mcuRef={ref} text={longestNs === null ? DEFAULT_CHIP_SECONDS : chipTimes[ref] ?? DEFAULT_CHIP_SECONDS} onText={text => onChipTime(ref, text)} longestNs={longestNs}
-        isBlocked={isBlocked} isBusy={!!note.busy} isOn={liveSession?.ref === ref && liveSession.phase !== 'off'} places={open.places} onRecord={endNs => record(ref, endNs)} />}
+      <LabPower mcuRef={ref} power={powerView} problem={powerProblemOf(ref)} onPower={action => void power(ref, action)} onAllow={seconds => { if (liveSession) void session.raise(firmwareRunId(liveSession.runId), seconds) }} />
+      {canWrite && <LabRecord mcuRef={ref} text={longestNs === null ? DEFAULT_CHIP_SECONDS : chipTimes[ref] ?? DEFAULT_CHIP_SECONDS} onText={text => editChipTime(ref, text)} longestNs={longestNs}
+        isBlocked={isBlocked} isBusy={!!note.busy} isOn={liveSession?.ref === ref && liveSession.phase !== 'off'} places={open.places} refusal={problemAt(note, 'record')} onRecord={endNs => record(ref, endNs)} />}
     </Fragment>
   }
 
@@ -242,7 +255,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
         value={runsSplit.value} defaultValue={runsSplit.defaultValue} min={runsSplit.min} max={runsSplit.max} valueUnit="pixels"
         onResize={runsSplit.onResize} onResizeTo={runsSplit.onResizeTo} onResizeEnd={runsSplit.onResizeEnd} onResizeCancel={runsSplit.onResizeCancel} onResizeReset={runsSplit.onResizeReset} />}
       <LabRuns runs={rows} older={olderRows} times={times} endings={endings} selected={shown?.id ?? ''} fresh={freshRunIds(ended, times, seen, lab.started)} now={now} onSelect={choose}
-        limit={limit}>{runList}</LabRuns>
+        limit={limit} hasOpenRuns={entries.length > 0}>{runList}</LabRuns>
       </div>
       {benchSplit.active && <ResizeHandle id="lab-firmware-bench-resize" controls="lab-firmware-bench" direction="horizontal" ariaLabel="Resize Bench and Instrument"
         value={benchSplit.value} defaultValue={benchSplit.defaultValue} min={benchSplit.min} max={benchSplit.max} valueUnit="pixels"
@@ -251,8 +264,8 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
       {found?.map(mcu => renderPower(mcu, capabilities))}
       {shown ? <LabRunView api={api} name={name} revision={revision} history={project.history} current={current} canWrite={canWrite}
         runId={shown.id} listed={shown} now={now} times={times[shown.id]} capabilities={capabilities} labels={pinLabels(capabilities, shown.ref)}
-        live={live} board={board} visible={visible} onCreated={show} onRepeat={repeatRecord} onUnauthorized={onError} open={shownEntry}
-        ending={{ code: endings[shown.id], limitS: open.limitS, canRun: canWrite, isCurrentRevision: current && shown.revision === revision, isStarting: lab.isStarting, onAgain: (run, limitS) => void repeat(run, limitS) }} /> : found?.length ? <section id="lab-firmware-idle" className="panel"><p className="empty-state" data-inline>Power on {found[0].ref} for a live session, or run a scenario.</p></section> : null}
+        live={{ ...live, restart }} board={board} visible={visible} onCreated={show} onRepeat={repeatRecord} repeatProblem={problemAt(lab.note(shown.ref), `experiment ${shown.id}`)} onUnauthorized={onError} open={shownEntry}
+        ending={{ code: endings[shown.id], limitS: open.limitS, canRun: canWrite, isCurrentRevision: current && shown.revision === revision, isStarting: lab.isStarting, problem: problemAt(lab.note(shown.ref), `again ${shown.id}`), onAgain: (run, limitS) => void repeat(run, limitS) }} /> : found?.length ? <section id="lab-firmware-idle" className="panel"><p className="empty-state" data-inline>Power on {found[0].ref} for a live session, or run a scenario.</p></section> : null}
       </div>
     </div>}
     <StoredRecords firmware={firmware} opened={!!openTrace}>

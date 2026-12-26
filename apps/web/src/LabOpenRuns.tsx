@@ -3,7 +3,7 @@ import type { ReactNode, RefObject } from 'react'
 import { Icon } from './EditorShell'
 import { isFirmwareRun } from './lab'
 import type { LabAnyRun, LabFirmwareRun, LabRun } from './lab'
-import { entryTitles, focusAfter, visibleEntries } from './labOpenRuns'
+import { entryTitles, focusAfter, isFromThisPerson, visibleEntries } from './labOpenRuns'
 import type { FocusTarget, RunEntry } from './labOpenRuns'
 import type { PowerView } from './labPower'
 import type { LabRunSession, LabRunSessionState } from './labRunSession'
@@ -107,13 +107,13 @@ function RunName(props: NameProps) {
 }
 
 /** The name of a run of the chip opens its record, which grows while the run works. */
-function OpeningName(props: NameProps) {
+function OpeningName({ children, ...props }: NameProps & { children?: ReactNode }) {
   const { run, title, firmware } = props
   if (!firmware || !isFirmwareRun(run)) return <RunName {...props} />
   const { firmware: { run: id } } = run
   return <span className="lab-open-run-name">
     <button type="button" className="btn lab-open-run-open" data-variant="link" data-firmware-run={id} aria-current={firmware.shown === id ? 'true' : undefined} onClick={() => firmware.onShow(run)}>{title}</button>
-    <DeviceOf {...props} /><RevisionOf {...props} />
+    <DeviceOf {...props} /><RevisionOf {...props} />{children}
   </span>
 }
 
@@ -123,7 +123,8 @@ function LiveView(props: EntryProps<LabFirmwareRun>) {
   const badge = firmware!.liveBadge(run)
   const absent = firmware!.absent?.run === run.firmware.run ? firmware!.absent : null
   return <>
-    <OpeningName {...props} /><span className="badge" data-status={badge.tone}>{badge.word}</span>
+    <OpeningName {...props}>{!isFromThisPerson(run) && <span className="muted lab-open-run-origin">{originText(run)}</span>}</OpeningName>
+    <span className="badge" data-status={badge.tone}>{badge.word}</span>
     {absent && <button type="button" className="btn lab-open-run-action" data-variant="link" data-run-action="power" aria-label={`${absent.power.label} ${title}, ${run.firmware.ref}`}
       aria-disabled={absent.power.disabled || undefined} onClick={() => { if (!absent.power.disabled) absent.onPowerOff() }}>{absent.power.label}</button>}
     {absent?.problem && <p role="alert" className="lab-field-error lab-open-run-problem">{absent.problem}</p>}
@@ -172,7 +173,8 @@ function OtherRun(props: EntryProps) {
 function FoldedState({ lines, isWaiting, ...props }: EntryProps & { lines: OpenRunLines; isWaiting: boolean }) {
   if (lines.warning) return <span className="badge" data-status="warning">Limit too low</span>
   if (props.state.isOffline) return lines.state
-  return isWaiting ? null : <Clock {...props} />
+  if (isWaiting) return null
+  return props.run.state === 'waiting' ? 'Paused' : <Clock {...props} />
 }
 
 function EndedRun(props: EntryProps<LabRun>) {

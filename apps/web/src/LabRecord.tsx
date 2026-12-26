@@ -15,16 +15,20 @@ type Props = {
   isBusy: boolean
   isOn: boolean
   places: number | null
+  /** Why the server did not start it, or that this is not known yet. */
+  refusal: string
   onRecord(endNs: number): void
 }
 
-export function LabRecord({ mcuRef, text, onText, longestNs: longestChoiceNs, isBlocked, isBusy, isOn, places, onRecord }: Props) {
+export function LabRecord({ mcuRef, text, onText, longestNs: longestChoiceNs, isBlocked, isBusy, isOn, places, refusal, onRecord }: Props) {
   const longestNs = longestChoiceNs ?? Infinity
   const input = useRef<HTMLInputElement>(null)
   const [problem, setProblem] = useState('')
   const [notedNs, setNotedNs] = useState(() => readChipSeconds(text, longestNs).ns ?? 0)
   const inputId = `lab-record-seconds-${mcuRef}`
   const noteId = `lab-record-note-${mcuRef}`
+  const wrong = problem || refusal
+  const hasNote = !!wrong || !isBlocked
 
   function edit(next: string) {
     onText(next)
@@ -43,12 +47,12 @@ export function LabRecord({ mcuRef, text, onText, longestNs: longestChoiceNs, is
   }
 
   return <form className="toolbar lab-record" data-record-for={mcuRef} noValidate onSubmit={record}>
-    <button type="submit" className="btn" data-variant="secondary" data-record-button aria-disabled={isBlocked || isBusy} aria-describedby={isBlocked ? undefined : noteId}>Record</button>
+    <button type="submit" className="btn" data-variant="secondary" data-record-button aria-disabled={isBlocked || isBusy} aria-describedby={hasNote ? noteId : undefined}>Record</button>
     {longestChoiceNs !== null && <span className="lab-record-field"><label htmlFor={inputId}>Chip time</label>
       <input ref={input} id={inputId} className="num lab-record-seconds" inputMode="decimal" autoComplete="off" value={text} aria-invalid={!!problem || undefined}
-        aria-describedby={isBlocked && !problem ? undefined : noteId} onChange={event => edit(event.target.value)} /> s</span>}
+        aria-describedby={hasNote ? noteId : undefined} onChange={event => edit(event.target.value)} /> s</span>}
     <span className="mono lab-power-ref">{mcuRef}</span>
-    {problem ? <p key="problem" id={noteId} role="alert" className="lab-field-error">{problem}</p>
+    {wrong ? <p key="problem" id={noteId} role="alert" className="lab-field-error">{wrong}</p>
       : !isBlocked && <p key="note" id={noteId} className="muted">{recordNote(notedNs, { isOn, places })}</p>}
   </form>
 }
