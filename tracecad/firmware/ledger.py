@@ -36,6 +36,7 @@ INTERACTIVE = ("experiment", "live")
 MAX_SESSIONS = 50
 MAX_ENDED = 20  # In a list, of the runs that did not end by themselves.
 KEPT_SECONDS = 24 * 60 * 60
+LOCKED_SECONDS = 30  # So long everybody waits for a writer.
 PURGE_ROWS = 5000
 LEAST_GAP_SECONDS = 0.15  # SQLite looks every 0.1 s whether it can go on, so everybody who waits gets a look in each gap.
 LONG_SERIAL_BYTES = 4 * 1024 * 1024
@@ -219,8 +220,8 @@ class Ledger:
                 db.execute("ALTER TABLE runs ADD COLUMN submitted REAL")
 
     @contextmanager
-    def _db(self):
-        db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+    def _db(self, timeout: float = LOCKED_SECONDS):
+        db = sqlite3.connect(self.path, timeout=timeout, isolation_level=None)
         db.row_factory = sqlite3.Row
         try:
             db.execute("BEGIN IMMEDIATE")
@@ -235,7 +236,7 @@ class Ledger:
             db.close()
 
     def _read(self):
-        return _reading(self.path, timeout=30)
+        return _reading(self.path, timeout=LOCKED_SECONDS)
 
     @staticmethod
     def _run(row):
@@ -466,11 +467,12 @@ class Ledger:
             rows = db.execute("SELECT * FROM runs WHERE origin=? AND status='queued' ORDER BY seq", (origin,)).fetchall()
             return [_followed(db, row) for row in rows]
 
-    def claim(self, origin: str, run_id: str | None = None) -> dict | None:
-        """Begin the oldest run that may begin, or this one if it may."""
+    def claim(self, origin: str, run_id: str | None = None, *, timeout: float = LOCKED_SECONDS) -> dict | None:
+        """Begin the oldest run that may begin, or this one if it may. Raises sqlite3.OperationalError, and begins none, if
+        the ledger stays locked for longer than `timeout` seconds."""
         if origin not in ("hosted", "local"):
             raise ValueError("invalid origin")
-        with self._db() as db:
+        with self._db(timeout) as db:
             row = db.execute(
                 """SELECT candidate.* FROM runs candidate
                    WHERE candidate.origin=:origin AND candidate.status='queued'

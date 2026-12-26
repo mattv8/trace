@@ -70,6 +70,17 @@ def test_claim_takes_exactly_the_run_that_is_named(ledger):
     assert ledger.claim("local")["id"] == first
 
 
+def test_claim_waits_for_a_locked_ledger_no_longer_than_it_may(ledger):
+    run_id = queue(ledger)
+    with ledger._db():
+        began = time.monotonic()
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            ledger.claim("local", run_id, timeout=0.1)
+        assert time.monotonic() - began < 10  # By itself it waits for 30 s.
+    assert ledger.get(run_id)["status"] == "queued"
+    assert ledger.claim("local", run_id, timeout=0.1)["id"] == run_id
+
+
 def test_claim_by_name_never_begins_an_equal_qualification_beside_another(ledger):
     first, second = queue(ledger, "qualification"), queue(ledger, "qualification")
     assert ledger.claim("local", second)["id"] == second
