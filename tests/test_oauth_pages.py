@@ -35,6 +35,7 @@ def test_consent_escapes_interpolated_values_and_marks_loopback():
 
 def test_consent_omits_signed_in_and_loopback_text():
     page = consent_page("Example", "client.example", False, None, "token")
+    assert "Read and change every project you can open, and your system notes, as you" in page
     assert 'id="oauth-signed-in"' not in page
     assert " on this computer" not in page
 

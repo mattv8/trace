@@ -19,6 +19,7 @@ interface NotesProps {
   canWrite: boolean
   api: NotesApi
   onRevision: (revision: string) => void
+  onSettings: () => void
 }
 
 interface ViewProps {
@@ -28,10 +29,11 @@ interface ViewProps {
   viewed?: string
   canWrite: boolean
   onRevision: (revision: string) => void
+  onSettings: () => void
   now: Date
 }
 
-export function Notes({ name, change, history, viewed, canWrite, api, onRevision }: NotesProps): ReactElement {
+export function Notes({ name, change, history, viewed, canWrite, api, onRevision, onSettings }: NotesProps): ReactElement {
   const revisionHandler = useRef(onRevision)
   revisionHandler.current = onRevision
   const openRevision = useCallback((revision: string) => revisionHandler.current(revision), [])
@@ -60,7 +62,7 @@ export function Notes({ name, change, history, viewed, canWrite, api, onRevision
     if (target && target.offsetParent !== null) target.focus()
     store.focused()
   }, [state.focusId, store])
-  return <NotesView state={state} store={store} history={history} viewed={viewed} canWrite={canWrite} onRevision={openRevision} now={new Date()} />
+  return <NotesView state={state} store={store} history={history} viewed={viewed} canWrite={canWrite} onRevision={openRevision} onSettings={onSettings} now={new Date()} />
 }
 
 function NoteBody({ note }: { note: ProjectNote }) {
@@ -80,7 +82,7 @@ function NoteBody({ note }: { note: ProjectNote }) {
     return () => observer.disconnect()
   }, [note.text])
   return <div className="notes-body-wrap">
-    <div id={`note-body-${note.id}`} ref={body} className="notes-body" data-collapsed={long && !expanded || undefined}
+    <div id={`note-body-${note.id}`} ref={body} className="notes-body note-text" data-collapsed={long && !expanded || undefined}
       onFocusCapture={() => { if (long) setExpanded(true) }}><NoteText text={note.text} /></div>
     {long && <button type="button" className="btn" data-variant="link" aria-expanded={expanded}
       aria-controls={`note-body-${note.id}`} onClick={() => setExpanded(!expanded)}>{expanded ? 'Show less' : 'Show more'}</button>}
@@ -193,7 +195,7 @@ function NotesList(props: ViewProps & { add: ReactElement }) {
     if (state.loadFailed) return <div id="notes-load-error" className="empty-state" data-inline><strong className="empty-state-title">Couldn't load notes</strong><p>Check the connection and try again.</p><button className="btn" data-variant="secondary" type="button" onClick={() => { void store.retry() }}>Retry</button></div>
     return <div id="notes-loading" className="empty-state" data-inline><span className="spinner" aria-hidden="true" />Loading notes…</div>
   }
-  if (!state.notes.length && !state.form?.note) return <div id="notes-empty" className="empty-state" data-inline><strong className="empty-state-title">No notes yet</strong><p>Agents and people leave notes here: what was tried, why something was chosen, and what comes next. Notes don't change the design.</p>{canWrite && !state.form && add}{!canWrite && <p id="notes-read-only" className="muted">Viewers cannot add or change notes.</p>}</div>
+  if (!state.notes.length && !state.form?.note) return <div id="notes-empty" className="empty-state" data-inline><strong className="empty-state-title">No notes yet</strong><p>Agents and people leave notes here: what was tried, why something was chosen, and what comes next. Notes don't change the design.</p>{canWrite && !state.form && add}{!canWrite && <p id="notes-read-only" className="muted">Viewers cannot add or change notes.</p>}<p>Parts and preferences for all your projects are in Settings. <button id="notes-open-settings" className="btn" data-variant="link" type="button" onClick={props.onSettings}>Open Settings</button></p></div>
   const notes = visibleNotes(state)
   if (!notes.length) return <div id="notes-no-match" className="empty-state" data-inline>No notes match "{state.search}". <button className="btn" data-variant="link" type="button" onClick={() => { store.search(''); document.getElementById('notes-search')?.focus() }}>Clear search</button></div>
   return <ol id="notes-list" className="record-list notes-list">{notes.map(note => <NoteRecord key={note.id} note={note} editState={state.form?.note?.id === note.id ? state : null} removal={state.removal?.id === note.id ? state.removal : null} formOpen={!!state.form} store={store} revisionAvailable={!props.history.length || props.history.includes(note.revision)} canWrite={canWrite} onRevision={props.onRevision} minute={Math.floor(props.now.getTime() / 60_000)} />)}</ol>

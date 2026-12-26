@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
+from tracecad import system_notes
 from tracecad.api import create_app
 from tracecad.cli import example
 from tracecad.identity.context import Principal, bind
@@ -60,6 +61,142 @@ def test_real_hosted_mcp(tmp_path, monkeypatch):
                 assert preview.content[0].text == "https://trace.example/#/projects/led-circuit"
 
     anyio.run(run)
+
+
+def test_system_notes_http_and_hosted_mcp_are_account_scoped(identity_db, tmp_path, monkeypatch):
+    from mcp_sign_in import access_token
+
+    from tracecad.identity.auth import bootstrap
+    from tracecad.identity.snapshot_tickets import issue
+
+    monkeypatch.setenv("TRACE_PUBLIC_URL", "http://localhost")
+    alice = bootstrap(identity_db, "alice@example.com", "secure password", "Alice")
+    store = Store(tmp_path)
+    system_notes.save(store, "workspace", 0, agent=False)
+    app = create_app(store, None, identity_db=identity_db)
+    with TestClient(app, base_url="http://localhost") as browser:
+        assert browser.get("/api/system-notes").status_code == 401
+        assert browser.get("/api/system-notes", headers={"X-Trace-Ticket": issue(alice, "demo", "a" * 32)}).status_code == 401
+        headers = {"X-Trace-Request": "1"}
+        assert browser.post("/api/auth/login", json={"email": "alice@example.com", "password": "secure password"},
+                            headers=headers).status_code == 200
+        invite = browser.post("/api/admin/invitations", json={"email": "bob@example.com"}, headers=headers).json()
+        bob_browser = TestClient(app, base_url="http://localhost", headers=headers)
+        assert bob_browser.post("/api/auth/accept", json={
+            "token": invite["token"], "password": "secure password", "display_name": "Bob",
+        }).status_code == 200
+        assert bob_browser.post("/api/auth/login", json={
+            "email": "bob@example.com", "password": "secure password",
+        }).status_code == 200
+        bob = bob_browser.get("/api/auth/me").json()["user"]["id"]
+        assert browser.post("/api/snapshots", json={"design": example("led-circuit"), "expected": None},
+                            headers=headers).status_code == 200
+        assert browser.post("/api/projects/led-circuit/members",
+                            json={"email": "bob@example.com", "role": "viewer"}, headers=headers).status_code == 200
+        assert bob_browser.get("/api/projects/led-circuit").status_code == 200
+        assert browser.get("/api/system-notes").json()["text"] == ""
+        assert bob_browser.get("/api/system-notes").json()["text"] == ""
+        assert browser.post("/api/system-notes", json={"text": "person", "version": 0}).status_code == 403
+        saved = browser.post("/api/system-notes", json={"text": "person", "version": 0}, headers=headers).json()
+        assert saved["writer"] == {"kind": "person", "client": None}
+        agents = {}
+        for user in (alice, bob):
+            token = access_token(identity_db, user)
+            agents[user] = TestClient(app, base_url="http://localhost", headers={"Authorization": f"Bearer {token}"})
+
+        def call(user, name, arguments):
+            response = agents[user].post("/mcp", headers={"Accept": "application/json, text/event-stream"}, json={
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            })
+            return json.loads(response.json()["result"]["content"][0]["text"])
+
+        assert call(alice, "system_notes", {})["text"] == "person"
+        bob_empty = bob_browser.get("/api/system-notes").json()
+        assert bob_empty["text"] == "" and bob_empty["versions"] == []
+        assert bob_browser.get("/api/system-notes/versions/1").status_code == 404
+        bob_agent = call(bob, "system_notes", {})
+        assert bob_agent["text"] == "" and "versions" not in bob_agent
+        assert bob_browser.post("/api/system-notes", json={"text": "bob", "version": 0}).status_code == 200
+        mismatch = {"X-Trace-Account": alice}
+        for path in ("/api/system-notes", "/api/system-notes/versions/1"):
+            response = bob_browser.get(path, headers=mismatch)
+            assert response.status_code == 401
+            assert response.json() == {"detail": "Sign in to Trace in the browser. Agents use the MCP tools instead, which need no key."}
+        response = bob_browser.post("/api/system-notes", headers=mismatch, json={"text": "wrong", "version": 1})
+        assert response.status_code == 401
+        assert bob_browser.get("/api/system-notes").json()["text"] == "bob"
+        correct = {"X-Trace-Account": bob}
+        assert bob_browser.get("/api/system-notes", headers=correct).status_code == 200
+        assert bob_browser.get("/api/system-notes/versions/1", headers=correct).status_code == 200
+        assert bob_browser.post("/api/system-notes", headers=correct, json={"text": "bob", "version": 1}).status_code == 200
+        assert call(bob, "system_notes", {})["text"] == "bob"
+        changed = call(bob, "system_notes_save", {"version": 1, "text": "bob agent"})
+        assert changed["writer"] == {"kind": "agent", "client": "Agent App"}
+        assert bob_browser.get("/api/system-notes").json()["text"] == "bob agent"
+        assert browser.get("/api/system-notes").json()["text"] == "person"
+        assert browser.get("/api/system-notes/versions/1").json()["text"] == "person"
+        changed = call(alice, "system_notes_save", {"version": 1, "text": "alice agent"})
+        assert changed["writer"] == {"kind": "agent", "client": "Agent App"}
+        assert browser.get("/api/system-notes").json()["text"] == "alice agent"
+        assert bob_browser.get("/api/system-notes").json()["text"] == "bob agent"
+    assert system_notes.read(store)["text"] == "workspace"
+
+
+def test_system_notes_tools_run_in_worker_with_principal(tmp_path, monkeypatch):
+    import threading
+
+    from tracecad import mcp_server
+    from tracecad.identity.context import current
+
+    seen = []
+    for name in ("for_agents", "save"):
+        original = getattr(mcp_server.own_notes, name)
+
+        def record(*args, _original=original, **kwargs):
+            seen.append((threading.current_thread().name, current().user_id))
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(mcp_server.own_notes, name, record)
+    server = create_server(ScopedStore(Store(tmp_path)), hosted=True)
+    user = "a" * 32
+    _call_as(server, "", user, "system_notes")
+    _call_as(server, "", user, "system_notes_save", version=0, text="diodes")
+    assert len(seen) == 2
+    assert all(principal == user and thread != threading.current_thread().name for thread, principal in seen)
+
+
+def test_system_notes_prompts_over_hosted_http(tmp_path):
+    from tracecad.system_notes_guide import ADD_PARTS_PROMPT, SETUP_PROMPT
+
+    app = create_app(Store(tmp_path), "shared")
+    headers = {"Authorization": "Bearer shared", "Accept": "application/json, text/event-stream"}
+    with TestClient(app, base_url="http://localhost") as client:
+        def request(method, params):
+            response = client.post("/mcp", headers=headers,
+                                   json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+            return response.json()["result"]
+
+        names = {prompt["name"] for prompt in request("prompts/list", {})["prompts"]}
+        assert {"system_notes_setup", "system_notes_add_parts"} <= names
+        for name, text in (("system_notes_setup", SETUP_PROMPT), ("system_notes_add_parts", ADD_PARTS_PROMPT)):
+            assert request("prompts/get", {"name": name})["messages"][0]["content"]["text"] == text
+
+
+def test_invalid_system_notes_edit_over_mcp(tmp_path):
+    store = Store(tmp_path)
+    system_notes.save(store, "diodes", 0, agent=False)
+    app = create_app(store, "shared")
+    with TestClient(app, base_url="http://localhost") as client:
+        response = client.post("/mcp", headers={"Authorization": "Bearer shared",
+                                                "Accept": "application/json, text/event-stream"}, json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "system_notes_save",
+                       "arguments": {"version": 1, "edits": [{"find": "diodes", "extra": "x"}]}},
+        })
+        assert response.json()["result"]["isError"]
+    assert system_notes.read(store)["text"] == "diodes"
+    assert system_notes.read(store)["version"] == 1
 
 
 def test_real_note_requests_use_channel_and_token_identity(identity_db, tmp_path, monkeypatch):

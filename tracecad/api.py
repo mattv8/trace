@@ -55,7 +55,7 @@ class LabLimit(BaseModel):
 
 
 def create_app(store: "Store", token: str | None, *, identity_db: str | None = None) -> FastAPI:
-    from tracecad import field_store, project_notes
+    from tracecad import field_store, project_notes, system_notes
     from tracecad.firmware import owners, runs
     from tracecad.hosted_mcp import create_hosted_mcp
     from tracecad.identity import routes
@@ -162,6 +162,10 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
                     if is_mcp:
                         return JSONResponse({"detail": "Unauthorized"}, status_code=401,
                                             headers={"WWW-Authenticate": oauth.challenge(request)})
+                    return JSONResponse({"detail": ACCOUNT_SIGN_IN_REQUIRED}, status_code=401)
+                # Tabs share one session: a page of one account must not act for another that signed in later.
+                account = request.headers.get("x-trace-account")
+                if account is not None and (principal is None or account != principal.user_id):
                     return JSONResponse({"detail": ACCOUNT_SIGN_IN_REQUIRED}, status_code=401)
                 with bind(principal):
                     response = await call_next(request)
@@ -538,6 +542,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
 
     install_git_tracking(app, store)
     project_notes.install(app, store)
+    system_notes.install(app, store)
     install_firmware(app, store, "hosted" if token is not None or identity_db is not None else "local",
                      identity_db is not None, lookup=lookup)
     if identity_db is not None:

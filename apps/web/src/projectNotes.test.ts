@@ -4,6 +4,12 @@ import { createNotesStore, formConflict, visibleNotes, lengthHint, writerLabel, 
 import type { NotesApi } from './projectNotes'
 import type { ProjectNote } from './types'
 
+test('length hint supports a custom limit and threshold', () => {
+  expect(lengthHint('abc', 10, 6)).toBeNull()
+  expect(lengthHint('abcd', 10, 6)).toBe('6 characters left')
+  expect(lengthHint('😀😀', 1, 2)).toBe('1 character over the limit')
+})
+
 const note = (id: string, text = id, version = 1): ProjectNote => ({
   id, text, version, revision: 'revision', created: `2026-01-0${id}T00:00:00Z`, edited: null,
   author: { kind: 'person', client: null, name: 'Dana', mine: false }, editor: null,

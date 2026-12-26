@@ -333,10 +333,10 @@ docker compose -p rehearsal run --rm -T --no-deps web tar -C /data -xf - < proje
 docker compose -p rehearsal up -d --wait
 ```
 
-Check sign-in, membership, the current revision and an artifact, then delete
-the rehearsal and its volumes with `docker compose -p rehearsal down -v`. The
-emulators have no data of their own; a firmware run in the rehearsal is
-optional.
+Check sign-in, membership, the current revision, an artifact and your system
+notes with an earlier version, then delete the rehearsal and its volumes with
+`docker compose -p rehearsal down -v`. The emulators have no data of their own; a
+firmware run in the rehearsal is optional.
 
 ### Restore the live site
 
@@ -419,6 +419,10 @@ put `identity.sql` and `gateway` back before starting it. Don't run the old imag
 against a migrated database.
 
 ## Move an existing workspace to accounts
+
+Accounts start without system notes. If the workspace has some, copy their text
+from **Settings…** before you stop `web`, and paste it there after you have signed
+in. The old text stays in `system-notes/workspace` and accounts don't read it.
 
 Stop web and worker, back up `trace-data`, and keep the same Compose project
 name. Remove `TRACE_TOKEN` and `TRACE_TOKEN_FILE`, then follow the Quick Start
@@ -628,6 +632,10 @@ store, so they include the live serial output and the simulation results.
 
 Project notes are stored in the project folder, in `notes`: up to 500 notes per
 project, each of at most 8,000 characters. The backups include them.
+
+System notes are kept outside the projects, in `system-notes`: one text per
+account, or one for the whole store without accounts, of at most 32,000
+characters, with its last 50 versions. The backups include them.
 
 Without an emulator, a run is refused with "Firmware runs are not available on
 this server." Everything else keeps working. A run that waits ends as an error once no

@@ -121,7 +121,7 @@ def consent_page(client_name: str, host: str, loopback: bool, signed_in_as: str 
         f'<h2 id="oauth-title" class="page-title">Allow {client} to use your Trace account?</h2>'
         f"{signed_in}"
         '<dl id="oauth-details" class="kv">'
-        '<dt>Access</dt><dd>Read and change every project you can open, as you</dd>'
+        '<dt>Access</dt><dd>Read and change every project you can open, and your system notes, as you</dd>'
         f'<dt>Returns to</dt><dd><span class="mono">{escape(host, quote=True)}</span>{location}</dd></dl>'
         '<p id="oauth-caution" class="account-hint">Trace doesn\'t verify the name an application reports. '
         f'Allow only if you just started connecting {client}. '

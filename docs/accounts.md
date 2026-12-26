@@ -121,6 +121,13 @@ archived screen, or restore it later from **Account** under **Archived projects*
 Restoring from the archived screen opens the project. Restoring from Account
 leaves you on the current page. Members regain their previous access.
 
+## Your system notes
+
+Every account has its own [system notes](system-notes.md), set up under
+**Settings…**. Other members, project owners and administrators can't open them
+in Trace. Agents use the notes of the account that connected them, also in
+projects that others share with you.
+
 ## Manage sign-ins and AI clients
 
 Open **Account** to review sessions, change your password or disconnect an MCP
@@ -131,8 +138,8 @@ An administrator disabling your account also disconnects them.
 For [Streamable HTTP MCP](byoh.md), connect to `/mcp`, sign in and review the
 client before allowing access. Trace supports authorization code with S256
 PKCE, dynamic client registration and rotating refresh tokens. Clients act
-with your current project permissions and have to sign in again after about 30
-days without use.
+with your current project permissions, can read and change your system notes, and
+have to sign in again after about 30 days without use.
 
 ## Usage limits
 

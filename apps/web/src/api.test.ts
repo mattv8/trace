@@ -4,6 +4,39 @@ import type { Project } from './types'
 import { openRun } from './labOpenRunsTestRuns'
 import { pinTrace } from './labFirmware.fixtures.test-utils'
 
+test('binds only system notes requests to the current account', async () => {
+  const fetcher = vi.fn().mockImplementation(() => Promise.resolve(new Response('{}')))
+  vi.stubGlobal('fetch', fetcher)
+  const api = createApi('', () => false, true, 'alice')
+  await api.systemNotes()
+  await api.systemNotesVersion(2)
+  await api.saveSystemNotes('parts', 2)
+  for (const [, init] of fetcher.mock.calls) expect(new Headers(init.headers).get('X-Trace-Account')).toBe('alice')
+  await api.projects()
+  expect(new Headers(fetcher.mock.lastCall![1].headers).has('X-Trace-Account')).toBe(false)
+  await createApi('').systemNotes()
+  await createApi('').systemNotesVersion(2)
+  await createApi('').saveSystemNotes('parts', 2)
+  for (const [, init] of fetcher.mock.calls.slice(-3)) expect(new Headers(init.headers).has('X-Trace-Account')).toBe(false)
+})
+
+test('reads and saves personal system notes even for a project viewer', async () => {
+  const fetcher = vi.fn().mockImplementation(() => Promise.resolve(new Response('{}')))
+  vi.stubGlobal('fetch', fetcher)
+  const api = createApi('', () => false)
+  await api.systemNotes()
+  expect(fetcher).toHaveBeenLastCalledWith('/api/system-notes', { headers: {} })
+  const controller = new AbortController()
+  await api.systemNotes(controller.signal)
+  expect(fetcher).toHaveBeenLastCalledWith('/api/system-notes', { headers: {}, signal: controller.signal })
+  await api.systemNotesVersion(3)
+  expect(fetcher).toHaveBeenLastCalledWith('/api/system-notes/versions/3', { headers: {} })
+  await api.saveSystemNotes('parts', 3)
+  expect(fetcher).toHaveBeenLastCalledWith('/api/system-notes', {
+    method: 'POST', body: '{"text":"parts","version":3}', headers: { 'Content-Type': 'application/json', 'X-Trace-Request': '1' },
+  })
+})
+
 test('uses the project notes endpoints with encoded names and mutation headers', async () => {
   const fetcher = vi.fn().mockImplementation(() => Promise.resolve(new Response('{"total":1,"notes":[{"id":"one"}]}')))
   vi.stubGlobal('fetch', fetcher)

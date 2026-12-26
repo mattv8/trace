@@ -17,6 +17,12 @@ export interface Gate {
 }
 export interface Job { id: string; revision: string; kind: string; status: 'queued' | 'running' | 'ready' | 'partial' | 'failed'; created_at?: string; findings: Finding[]; files: string[]; gate?: Gate }
 export interface NoteWriter { kind: 'agent' | 'person'; client: string | null; name: string | null; mine: boolean }
+export type SystemNotesWriter = Pick<NoteWriter, 'kind' | 'client'>
+export interface SystemNotesVersion { version: number; saved: string; writer: SystemNotesWriter }
+export interface SystemNotesText extends SystemNotesVersion { text: string }
+export interface SystemNotesTopic { id: string; title: string; hint: string }
+export interface SystemNotesGuide { topics: SystemNotesTopic[]; setup_prompt: string; add_parts_prompt: string }
+export interface SystemNotes { version: number; saved: string | null; writer: SystemNotesWriter | null; text: string; versions: SystemNotesVersion[]; guide: SystemNotesGuide }
 export interface ProjectNote { id: string; text: string; revision: string; version: number; created: string; edited: string | null; author: NoteWriter; editor: NoteWriter | null }
 export interface NotesSummary { count: number; change: number }
 export interface Project { name: string; revision: string; design: { name: string; width: number; height: number; layers: number; components: Component[]; constraints?: Record<string, unknown>; notes?: string[] }; findings: Finding[]; history: string[]; jobs: Job[]; project_notes?: NotesSummary }
