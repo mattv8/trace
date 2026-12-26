@@ -91,17 +91,25 @@ class Lease:
         if self.held:
             return
         self._directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        while True:
+        while not self.held:
             temporary = self._directory / f".{uuid.uuid4().hex}.tmp"
             descriptor = os.open(temporary, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                os.close(descriptor)
-                continue
-            if _same_file(temporary, descriptor):
-                break
-            os.close(descriptor)
+                self._publish(temporary, descriptor)
+            finally:
+                if not self.held:
+                    os.close(descriptor)
+                    with suppress(OSError):
+                        os.unlink(temporary)
+
+    def _publish(self, temporary: Path, descriptor: int) -> None:
+        """Somebody who removes stale files may have taken this one just before it was locked. Then nothing is held."""
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        if not _same_file(temporary, descriptor):
+            return
         os.write(descriptor, str(self._places).encode("ascii"))
         path = self._directory / f"{self._shown_as}.{uuid.uuid4().hex}.lock"
         os.rename(temporary, path)
@@ -110,10 +118,13 @@ class Lease:
     def release(self) -> None:
         if not self.held:
             return
-        with suppress(FileNotFoundError):
-            os.unlink(self._path)
-        os.close(self._descriptor)
+        descriptor, path = self._descriptor, self._path
         self._descriptor = self._path = None
+        try:
+            with suppress(FileNotFoundError):
+                os.unlink(path)
+        finally:
+            os.close(descriptor)
 
     def remove_stale(self) -> None:
         """Remove lock files of this origin, and leftovers of locks being created, that no live worker holds."""

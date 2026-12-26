@@ -76,9 +76,12 @@ class Upkeep:
         """Evidence has its clock in the back end."""
 
     def settle(self, code: str) -> str:
-        """Decide the end of a run whose emulator is gone. What is still read and written takes none of its time."""
+        """Decide the end of a run whose emulator is gone. What is still read and written takes none of its time.
+
+        A run that gets more time in this moment has no emulator to go on with, so it ends as an error."""
         self._stop_clock()
-        self.ending = self.ledger.settle(self.run_id, code, self.seconds()) or code
+        self.ending = (self.ledger.settle(self.run_id, code, self.seconds())
+                       or self.ledger.settle(self.run_id, work.CRASHED, self.seconds()))
         return self.ending
 
     def write_progress(self) -> dict:
@@ -106,7 +109,10 @@ class Upkeep:
         self._max_seconds = asked["max_seconds"]
         code = asked["ending"] or self._due(asked)
         if code is not None and self.ending is None:
-            self.ending = self.ledger.settle(self.run_id, code, self.seconds())
+            self._decide(code)
+
+    def _decide(self, code: str) -> None:
+        self.ending = self.ledger.settle(self.run_id, code, self.seconds())
 
     def _due(self, asked: dict) -> str | None:
         if asked["stop_by"] is not None:
@@ -127,7 +133,9 @@ class RunAllowance(Upkeep):
         self._is_accepted = False
         self._awaits_start = False
         self._is_overdue = False
+        self.engine = ""  # What accepted it.
         self._has_ended = False
+        self._deciding = threading.Lock()  # The end of the emulator against an end that somebody else decides.
         self._clock: tuple[float, float | None] = 0.0, None  # Seconds before, and since when it works. Two threads read it.
 
     def launched(self) -> None:
@@ -135,8 +143,9 @@ class RunAllowance(Upkeep):
         self._awaits_start = True
         self._run_clock(True)
 
-    def accepted(self) -> None:
+    def accepted(self, engine: str = "") -> None:
         """An emulator has taken the run."""
+        self.engine = engine
         self._awaits_start = False
         self._is_accepted = True
         self._let_work()
@@ -164,8 +173,14 @@ class RunAllowance(Upkeep):
 
     def emulator_ended(self) -> None:
         """From here on only Stop ends the run: what is left to read and to check takes none of its time."""
-        self._has_ended = True
-        self._run_clock(False)
+        with self._deciding:
+            self._has_ended = True
+            self._run_clock(False)
+
+    def _decide(self, code: str) -> None:
+        with self._deciding:
+            if not self._has_ended or code in (work.STOPPED, work.INTERRUPTED):
+                super()._decide(code)
 
     def look(self) -> None:
         """Raise Ended once the end of the run is decided. Also for the time after its emulator has ended."""
@@ -194,10 +209,7 @@ class RunAllowance(Upkeep):
         return max(LEAST_PAUSE_SECONDS, min(EXCHANGE_SECONDS, self._max_seconds - self.seconds()))
 
     def _due(self, asked: dict) -> str | None:
-        code = super()._due(asked)
-        if self._has_ended:
-            return code if code in (work.STOPPED, work.INTERRUPTED) else None
-        if code is not None:
+        if (code := super()._due(asked)) is not None:
             return code
         if self._live is not None and self._is_unattended():
             return work.UNATTENDED

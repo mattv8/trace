@@ -2,6 +2,7 @@
 
 import hashlib
 import sqlite3
+import sys
 import threading
 import time
 
@@ -505,6 +506,129 @@ def test_nothing_follows_a_batch_that_the_disk_had_no_room_for(tmp_path, monkeyp
     followed = Reader(ledger.root).followed(run)
     assert followed["work"]["reached_ns"] == 10
     assert all(event["at_ns"] < 10 for event in ledger.trace(run)["events"])
+
+
+@pytest.mark.parametrize(("failure", "end"), [("disk", ("unknown", "DISK")), ("ledger", ("error", "CRASHED")), ("decoder", ("error", "CRASHED"))])
+def test_a_run_with_a_lost_batch_is_never_done(tmp_path, monkeypatch, failure, end):
+    """The emulator ended before its back end heard that the last reading had failed."""
+    store, ledger, run = prepared(tmp_path, "start")
+    checked = []
+    monkeypatch.setattr(checking, "check", lambda *_: checked.append(1) or {"status": "pass", "checks": []})
+
+    def full(*_):
+        raise sqlite3.OperationalError("disk is full")
+
+    def execute(root, image, end_ns, pump, *_):
+        trace(root, lab="", clock_ns=10)
+        pump()
+        with (root.path / "tap.txt").open("a") as output:
+            output.write("nonsense\n" if failure == "decoder" else EDGE.format(at=20, level="L"))
+        write_clock(root, 100)
+        with monkeypatch.context() as patch:
+            if failure == "disk":
+                patch.setattr(allowances, "SMALL_RECORD_BYTES", 1)
+                patch.setattr(allowances, "DISK_RESERVE_BYTES", 1 << 62)
+            elif failure == "ledger":
+                patch.setattr(Ledger, "record", full)
+            with pytest.raises((Ended, sqlite3.OperationalError, ValueError)):
+                pump()
+        return "engine"
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    assert (ledger.get(run)["status"], ending(ledger, run)) == end
+    assert not checked
+
+
+def test_the_limit_does_not_end_a_run_whose_emulator_ended_meanwhile(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner.lab_runs, "limit", lambda *_: 0.1)
+    store, ledger, run = prepared(tmp_path, "start")
+    looks = []
+
+    def slow_look(allowance):
+        looks.append(1)
+        allowance.emulator_ended()
+        return False
+
+    monkeypatch.setattr(allowances.RunAllowance, "_gets_saved_limit", slow_look)
+
+    def execute(root, image, end_ns, pump, *_, allowance):
+        trace(root, lab="")
+        allowance.accepted()
+        until = time.monotonic() + 10
+        while not looks:
+            assert time.monotonic() < until
+            time.sleep(0.005)
+        time.sleep(0.1)
+        return "engine"
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    assert ending(ledger, run) == "DONE"
+
+
+def test_a_run_that_gets_more_time_without_an_emulator_ends_as_an_error(tmp_path):
+    store, ledger, run = prepared(tmp_path, "start")
+
+    def execute(root, image, end_ns, pump, *_):
+        trace(root, lab="")
+        raise Ended("LIMIT")
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    result = ledger.get(run)
+    assert (result["status"], ending(ledger, run)) == ("error", "CRASHED")
+    assert result["checks"] == [{"status": "error", "detail": "worker execution failed"}]
+
+
+def test_an_early_end_keeps_what_accepted_the_run(tmp_path):
+    store, ledger, run = prepared(tmp_path)
+
+    def execute(root, image, end_ns, pump, *_, allowance):
+        trace(root)
+        allowance.accepted("emulator:abc")
+        ledger.ask_to_stop(run, "B")
+        until_ended(allowance, pump)
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    assert ledger.get(run)["engine"] == "emulator:abc"
+
+
+def test_a_run_that_waits_for_its_checks_holds_no_flash(tmp_path, monkeypatch):
+    store, _, _ = prepared(tmp_path, "start")
+    flash = b"y" * (4 * 1024 * 1024)
+    monkeypatch.setattr(runner, "read_image", lambda *_: flash)
+    before, meanwhile = sys.getrefcount(flash), []
+    monkeypatch.setattr(checking, "check", lambda *_: meanwhile.append(sys.getrefcount(flash)) or {"status": "unknown", "checks": []})
+    assert run_one(store, "test", "local", FakeBackend(lambda root, *_: trace(root, lab="") or "engine"))
+    assert meanwhile == [before]
+
+
+def test_a_failure_is_written_before_somebody_may_take_the_run_for_abandoned(tmp_path, monkeypatch):
+    store, ledger, run = prepared(tmp_path, "start")
+    markers = []
+    finish = Ledger.finish
+
+    def finishing(self, *args, **kwargs):
+        markers.append((ledger.root / ("trace-firmware-" + run)).exists())
+        finish(self, *args, **kwargs)
+
+    def fail(*_):
+        raise ValueError("private")
+
+    monkeypatch.setattr(Ledger, "finish", finishing)
+    assert run_one(store, "test", "local", FakeBackend(fail))
+    assert markers == [True]
+    assert not (ledger.root / ("trace-firmware-" + run)).exists()
+
+
+@pytest.mark.parametrize("kind", ["start", "live"])
+def test_a_container_that_could_not_be_removed_keeps_its_marker(tmp_path, kind):
+    store, ledger, run = prepared(tmp_path, kind)
+
+    def fail(*_):
+        raise execution.ContainerCleanupError("private")
+
+    assert run_one(store, "test", "local", FakeBackend(fail))
+    assert ledger.get(run)["status"] == "error"
+    assert (ledger.root / ("trace-firmware-" + run)).exists()
 
 
 def test_recordings_are_paced_and_qualifications_are_not(tmp_path, monkeypatch):

@@ -32,6 +32,31 @@ def test_a_worker_says_how_many_emulators_it_serves_as_long_as_it_lives(tmp_path
     assert presence.places(tmp_path, "hosted") == 0
 
 
+@pytest.mark.parametrize("step", ["write", "rename"])
+def test_a_full_disk_leaves_neither_a_file_nor_an_open_lock(tmp_path, monkeypatch, step):
+    lease = presence.Lease(tmp_path, "hosted")
+    before = len(os.listdir("/dev/fd"))
+    with monkeypatch.context() as patch:
+        patch.setattr(presence.os, step, lambda *_: (_ for _ in ()).throw(OSError(28, "full")))
+        for _ in range(3):
+            with pytest.raises(OSError, match="full"):
+                lease.hold()
+    assert not lease.held
+    assert not list((tmp_path / "firmware-workers").iterdir())
+    assert len(os.listdir("/dev/fd")) == before
+    lease.hold()
+    assert presence.available(tmp_path, "hosted")
+
+
+def test_a_lock_is_free_even_if_its_file_cannot_be_removed(tmp_path, monkeypatch):
+    lease = presence.Lease(tmp_path, "hosted")
+    lease.hold()
+    monkeypatch.setattr(presence.os, "unlink", lambda *_: (_ for _ in ()).throw(PermissionError("private")))
+    with pytest.raises(PermissionError):
+        lease.release()
+    assert not lease.held and not presence.available(tmp_path, "hosted")
+
+
 def test_lock_is_released_when_the_holder_process_dies(tmp_path):
     code = (
         "import sys, time\n"

@@ -207,10 +207,17 @@ def test_a_short_run_never_keeps_a_live_view_waiting_while_a_place_is_free(count
 
 
 def test_a_short_run_borrows_a_place_for_long_runs_only_while_nobody_waits_for_it():
-    slow, short = play(4, 8, Run("A", "short", 0), Run("B", "short", 1, 10), until=50)
+    slow, short = play(5, 8, Run("A", "short", 0), Run("B", "short", 1, 10), until=50)
     assert begins_at_once(slow) and begins_at_once(short)
-    runs = play(4, 8, Run("A", "short", 0), Run("A", "live", 0), Run("B", "live", 0), Run("C", "live", 1), Run("D", "short", 2, 10), until=50)
-    assert runs[4].began is None and runs[4].job.waits_for is WaitsFor.EMULATOR
+    runs = play(5, 8, Run("A", "short", 0), *(Run(who, "live", 0) for who in "ABC"), Run("E", "live", 1), Run("D", "short", 2, 10), until=50)
+    assert runs[-1].began is None and runs[-1].job.waits_for is WaitsFor.EMULATOR
+
+
+def test_a_short_run_borrows_no_place_that_its_member_needs_for_a_live_view():
+    """D14, T1, when the place for short runs is taken by somebody else."""
+    runs = play(7, 16, Run("A", "long", 0), Run("A", "long", 0), Run("B", "short", 1), Run("A", "short", 2), Run("A", "live", 5), until=50)
+    assert runs[3].began is None and runs[3].job.waits_for is WaitsFor.EMULATOR
+    assert begins_at_once(runs[4])
 
 
 @pytest.mark.parametrize(("count", "cores", "at_once"), [(7, 4, False), (6, 9, False), (6, 10, True), (7, 10, False), (7, 11, True), (8, 11, False), (8, 12, True)])
@@ -312,6 +319,12 @@ def test_a_free_place_goes_to_the_member_who_has_fewest():
     for run in (first, second, other):
         scheduler.enter(run)
     assert scheduler.update(scheduler.places[:2], 3) == [first, other]
+
+
+def test_all_places_of_a_member_count_when_he_waits_for_one_more():
+    runs = play(7, 16, Run("A", "long", 0), Run("A", "long", 0), Run("C", "live", 0, 30), Run("D", "live", 0),
+                Run("A", "live", 5), Run("B", "live", 6), until=100)
+    assert runs[5].began is not None and runs[4].began is None
 
 
 @pytest.mark.parametrize("count", (1, 2))

@@ -140,10 +140,10 @@ class Scheduler:
     # Places
 
     def _in_order(self) -> list[Job]:
-        """The queue as it is served: the member who has fewest runs of the kind, then who has waited longest."""
-        held = Counter((job.member, job.kind) for job in self._placed)
+        """The queue as it is served: the member who holds fewest places, then who has waited longest."""
+        held = Counter(job.member for job in self._placed)
         long_last = len(self.places) < 3
-        return sorted(self._queue, key=lambda job: (long_last and job.kind is Kind.LONG, held[job.member, job.kind], job.requested))
+        return sorted(self._queue, key=lambda job: (long_last and job.kind is Kind.LONG, held[job.member], job.requested))
 
     def _gets_place(self, job: Job, ready: Collection["Place"], now: float) -> bool:
         job.waits_for = self._obstacle(job)
@@ -201,8 +201,9 @@ class Scheduler:
         return next(iter(free), None)
 
     def _may_borrow(self, job: Job) -> bool:
-        """Whether a short run may use a place for long runs and live views: none of these waits for it."""
-        return (len(self._own_on_long_places(job)) < self._most_of_member
+        """Whether a short run may use a place for long runs and live views: none of these waits for it, and its member
+        could still have a live view beside it."""
+        return (len(self._own_on_long_places(job)) + 1 < self._most_of_member
                 and not any(other.kind in (Kind.LIVE, Kind.LONG) for other in self._queue))
 
     def _count_ahead(self) -> None:

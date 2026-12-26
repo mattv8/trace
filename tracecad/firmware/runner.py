@@ -5,7 +5,7 @@ import hashlib
 import os
 import threading
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from functools import cache, partial
 from pathlib import Path
 
@@ -158,6 +158,7 @@ class _Run:
     def fill(self, folder: RunFolder) -> None:
         self.phase = "staging"
         folder.create("flash.bin", self.flash)
+        del self.flash  # Up to 16 MiB, and a run may wait long for its checks.
         folder.create("efuse.bin", efuse(b"\x02\x00\x00\x00\x00\x01", self.part["package"]))
         folder.create("lab.script", self.script.encode("ascii"))
 
@@ -248,7 +249,7 @@ class _UsersRun(_Run):
         self._has_begun = False
         self._reading = threading.Lock()
         self._has_ended = False
-        self._has_gap = False  # Something that was read is not in the record, so nothing may follow it.
+        self._failure: Exception | None = None  # The first one of the reading. Nothing may follow it in the record.
         self._last_pump = float("-inf")
 
     def serve(self, backend, marker: RunFolder, turnstile: Turnstile) -> None:
@@ -272,6 +273,9 @@ class _UsersRun(_Run):
             self.ledger.finish(self.id, result["status"], result["checks"], self.engine)
         elif self.upkeep.ending == work.INTERRUPTED:
             self.ledger.abandon(self.id)
+        elif self.upkeep.ending == work.CRASHED:
+            self.phase = "execution"
+            self.fail()
         else:
             self._end_early(self.upkeep.ending.lower())
 
@@ -311,10 +315,20 @@ class _UsersRun(_Run):
         with self._reading:
             if self._has_ended:
                 return []
-            self._read_on()
+            with self._noting_failure():
+                self._read_on()
             self._last_pump = time.monotonic()
             # While it stands still, its commands wait in the ledger.
             return self._commands() if interactive(self.run["kind"]) and self.upkeep.works else []
+
+    @contextmanager
+    def _noting_failure(self):
+        """The emulator may end before its back end hears of a failure of the reading."""
+        try:
+            yield
+        except Exception as error:
+            self._failure = error
+            raise
 
     def _read_on(self) -> None:
         until = time.monotonic() + READING_SECONDS
@@ -326,12 +340,10 @@ class _UsersRun(_Run):
 
     def _write(self, events: list[dict], serial: bytes) -> None:
         if events or serial:
-            self._has_gap = True
             size = len(events) * EVENT_BYTES + len(serial)
             self.storage.check_disk(size)
             self.ledger.record(self.id, events, serial)
             self.storage.add(size)
-            self._has_gap = False
             self.inputs.check(events)
         self.upkeep.reached_ns = self.recorder.reached_ns
         if self._live is not None and not self._has_begun and self.recorder.reached_ns and self.inputs.has_begun:
@@ -356,17 +368,24 @@ class _UsersRun(_Run):
 
     def _read_rest(self, *, partial: bool) -> None:
         self.phase = "stream"
-        if self._has_gap:
-            return
-        for events, serial in self.recorder.finish(partial=partial):
-            self._write(events, serial)
+        if self._failure is not None:
+            if partial:
+                return
+            raise self._failure
+        rest = self.recorder.finish(partial=partial)
+        has_more = True
+        while has_more:
+            with self._noting_failure():
+                has_more = (batch := next(rest, None)) is not None
+                if has_more:
+                    self._write(*batch)
             if not partial:
                 self.upkeep.look()
         self.upkeep.reached_ns = self.recorder.reached_ns
 
     def _end_early(self, detail: str) -> None:
         check = session_check(detail, int(self.upkeep.seconds() * 1000))
-        self.ledger.finish(self.id, "unknown", [check], self.engine)
+        self.ledger.finish(self.id, "unknown", [check], self.engine or self.upkeep.engine)
         if self._live is not None:
             self._live.end_best_effort(self.id, detail)
 
@@ -398,9 +417,11 @@ def run_one(store, name: str, origin: str, backend, turnstile: Turnstile, run_id
             run.phase = "staging"
             run.fail()
             return True
-    try:
-        with stack:
+    with suppress(execution.ContainerCleanupError), stack:  # It keeps the marker, for whoever cleans up later.
+        try:
             run.serve(backend, marker, turnstile)
-    except Exception:  # noqa: BLE001 - diagnostics of foreign firmware stay out of the record
-        run.fail()
+        except Exception as error:
+            run.fail()  # Diagnostics of foreign firmware stay out of the record.
+            if isinstance(error, execution.ContainerCleanupError):
+                raise
     return True
