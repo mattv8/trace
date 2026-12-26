@@ -246,7 +246,7 @@ def test_worker_reconciliation_ends_runs_nobody_took(tmp_path):
     ledger, run = _queued_ledger(tmp_path)
     with sqlite3.connect(ledger.path) as db:
         db.execute("UPDATE runs SET submitted=submitted-?", (QUEUED_LIMIT_SECONDS + 1,))
-    worker._reap_project("project", ledger.path.parent, FakeBackend())
+    worker._reap_project("project", ledger.path.parent, FakeBackend().reap)
     assert ledger.get(run["id"])["status"] == "error"
 
 

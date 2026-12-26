@@ -1,10 +1,16 @@
 """Test doubles for the firmware back ends: a run folder over a directory, and a back end that runs a function."""
 
+import inspect
+import json
 import os
+import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from tracecad.firmware import runner
 from tracecad.firmware.execution import RunFolder
+from tracecad.sim.allowance import Reached
 
 
 def folder(path: Path) -> RunFolder:
@@ -12,10 +18,30 @@ def folder(path: Path) -> RunFolder:
     return RunFolder(os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW), Path(path))
 
 
+class Alone:
+    """The turnstile of a run that has the machine for itself, unless a test says otherwise."""
+
+    def __init__(self):
+        self.waits_for = None
+        self.is_closing = False
+        self.given_back = 0
+
+    def may_work(self, can_pause: bool) -> bool:
+        return self.waits_for is None or not can_pause
+
+    def give_back(self) -> None:
+        self.given_back += 1
+
+
+def run_one(store, name, origin, backend, turnstile=None) -> bool:
+    return runner.run_one(store, name, origin, backend, turnstile or Alone())
+
+
 class FakeBackend:
     """Stands in for a back end: `execute` calls `function(folder, image, end_ns, pump, run_id, label)`.
 
-    `reap` answers with `reap` (a bool, or a callable returning one) and records each run id it is asked about.
+    A function with a parameter `allowance` gets that of the run, or None. `reap` answers with `reap` (a bool, or a
+    callable returning one) and records each run id it is asked about.
     """
 
     def __init__(self, function=None, ready=True, reap=True):
@@ -35,7 +61,9 @@ class FakeBackend:
 
     def execute(self, run_id, stage, end_ns, pump, **options):
         self.options.append(options)
-        return self.function(stage, "image", end_ns, pump, run_id, "label")
+        wants_allowance = "allowance" in inspect.signature(self.function).parameters
+        extra = {"allowance": options.get("allowance")} if wants_allowance else {}
+        return self.function(stage, "image", end_ns, pump, run_id, "label", **extra)
 
     def reap(self, run_id) -> bool:
         self.reaped.append(run_id)
@@ -46,3 +74,82 @@ class FakeBackend:
 
     def reap_orphans(self, containers, marked) -> None:
         self.orphan_calls.append(frozenset(marked))
+
+
+class FakeRecorder:
+    """Reads what a FakeEmulator writes: one event per line, and the chip time."""
+
+    restarted = inconclusive_feedback = False
+    serial_matches = None
+
+    def __init__(self, stage, scenario, pins):
+        self._path = stage.path / "events"
+        self._offset = 0
+        self.reached_ns = 0
+        self._end_ns = scenario.end_ns
+
+    def poll(self):
+        if not self._path.exists():
+            return [], b""
+        with self._path.open("rb") as source:
+            source.seek(self._offset)
+            data = source.read()
+        self._offset += len(data)
+        events = [json.loads(line) for line in data.splitlines()]
+        if events:
+            self.reached_ns = events[-1]["at_ns"] + 1
+        return events, b"." * len(events)
+
+    def finish(self, partial):
+        yield self.poll()
+        if not partial:
+            self.reached_ns = self._end_ns
+
+
+class FakeEmulator(FakeBackend):
+    """An emulator that works in real time: a chip second takes `pace` seconds, and it needs `restart` seconds after a run.
+
+    `at_work` are the emulators that work now, shared by all emulators of one machine."""
+
+    def __init__(self, at_work: set, *, pace=0.1, restart=0.05):
+        super().__init__()
+        self._at_work, self._pace, self._restart = at_work, pace, restart
+        self._ready_at = 0.0
+        self.runs = []
+        self.is_dead = threading.Event()
+
+    def ready(self) -> bool:
+        return not self.is_dead.is_set() and time.monotonic() >= self._ready_at
+
+    def execute(self, run_id, stage, end_ns, pump, *, realtime=False, allowance=None):
+        self.options.append({"allowance": allowance is not None, "realtime": realtime})
+        self.runs.append(run_id)
+        kind = "live" if realtime else "user" if allowance else "qualification"
+        try:
+            with (stage.path / "events").open("a") as output:
+                return self._emulate((run_id, kind), end_ns, pump, output, allowance, can_pause=not realtime)
+        finally:
+            self._at_work.discard((run_id, kind))
+            self._ready_at = time.monotonic() + self._restart
+
+    def _emulate(self, name, end_ns, pump, output, allowance, *, can_pause):
+        from tracecad.firmware.execution import STOP
+
+        chip_ns, last = 0, time.monotonic()
+        while chip_ns < end_ns:
+            works = allowance is None or allowance.tick(Reached("s", chip_ns / 1e9, end_ns / 1e9, chip_ns / end_ns), can_pause)
+            now = time.monotonic()
+            if works:
+                self._at_work.add(name)
+                chip_ns = min(end_ns, chip_ns + int((now - last) / self._pace * 1e9))
+                output.write(json.dumps({"at_ns": max(0, chip_ns - 1), "kind": "gpio", "gpio": 32, "level": 1}) + "\n")
+                output.flush()
+            else:
+                self._at_work.discard(name)
+            last = now
+            if self.is_dead.is_set():
+                raise ValueError("emulator disconnected")
+            if pump() is STOP:
+                return "engine"
+            time.sleep(0.01)
+        return "engine"

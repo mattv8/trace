@@ -1,4 +1,8 @@
-"""Polling worker for existing project firmware queues."""
+"""Serves the firmware queues of all projects with several emulators at once.
+
+Whatever can hang has a thread of its own: every emulator, every run, and one look at a project at a time. So one locked
+project or one dead emulator holds up neither the others nor the worker's sign of life.
+"""
 
 import argparse
 import fcntl
@@ -6,18 +10,40 @@ import logging
 import os
 import re
 import signal
+import threading
 import time
+from collections.abc import Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
-from tracecad.firmware import execution, presence
-from tracecad.firmware.emulator_service import remove_entry
+from tracecad.firmware import execution, owners, presence
+from tracecad.firmware.emulator_service import BINARY, remove_entry
+from tracecad.firmware.execution import Interlock, Place
 from tracecad.firmware.ledger import QUEUED_LIMIT_SECONDS, Ledger
 from tracecad.firmware.runner import run_one, staging_guard, store_label
+from tracecad.firmware.scheduler import (
+    SHORT_NS,
+    Job,
+    Kind,
+    Scheduler,
+    WaitsFor,
+    takes_turns_with_impedance,
+)
 from tracecad.logs import configure_logging
+from tracecad.sim.host import machine_cores
 from tracecad.store import SLUG, Store
 
 logger = logging.getLogger("tracecad.firmware.worker")
 RECONCILE_SECONDS = 60
+STEP_SECONDS = 0.25
+LOOK_SECONDS = 1.0  # Between two looks at the queue of a project.
+LATE_SECONDS = 0.5  # A project whose look takes longer may be locked, and gets no emulator meanwhile.
+SEARCH_SECONDS = 0.5  # Between two questions to an emulator that does not answer yet.
+CONFIRM_SECONDS = 10.0
+PURGE_PAUSE_SECONDS = 0.05
+CLOSING_SECONDS = 8.0
+LOOKING_THREADS = 16
+RECONCILING_THREADS = 4
 
 
 def _project_names(store: Store):
@@ -28,23 +54,12 @@ def _project_names(store: Store):
                 yield path.name
 
 
-def poll(store: Store, origin: str, backend, after: str | None = None) -> str | None:
-    """Serve one run: from the first project after `after` in turn that has one. Return that project's name."""
-    names = list(_project_names(store))
-    if after in names:
-        turn = names.index(after) + 1
-        names = names[turn:] + names[:turn]
-    for name in names:
-        try:
-            if (store.evidence_dir(name).parent / "firmware-lab" / "ledger.sqlite3").is_file() and run_one(
-                    store, name, origin, backend):
-                return name
-        except Exception as error:  # noqa: BLE001 - isolate projects without exposing diagnostics
-            logger.warning("%s: %s", name, type(error).__name__)
-    return None
+def _ledger_root(store: Store, name: str) -> Path | None:
+    root = store.evidence_dir(name).parent / "firmware-lab"
+    return root if (root / "ledger.sqlite3").is_file() else None
 
 
-def _reap_project(name: str, root: Path, backend) -> set[str]:
+def _reap_project(name: str, root: Path, reap: Callable[[str], bool]) -> set[str]:
     """Reap runs whose marker lock is free, then expire runs whose worker is gone.
 
     Return every run that still has a marker here.
@@ -69,7 +84,7 @@ def _reap_project(name: str, root: Path, backend) -> set[str]:
                 except BlockingIOError:
                     live.add(run_id)
                     continue
-                if not backend.reap(run_id):
+                if not reap(run_id):
                     continue
                 ledger.abandon(run_id)
                 remove_entry(root_descriptor, entry)
@@ -81,85 +96,284 @@ def _reap_project(name: str, root: Path, backend) -> set[str]:
                 os.close(descriptor)
         ledger.expire(live)
         ledger.expire_queued(QUEUED_LIMIT_SECONDS)
+    while ledger.purge():
+        time.sleep(PURGE_PAUSE_SECONDS)
     return present
 
 
-def reconcile(store: Store, backend) -> None:
-    """Reap every project's stale runs; then, when every project was inspected, the back end's orphans."""
+def reconcile(store: Store, backends) -> None:
+    """Reap every project's stale runs; then, when every project was inspected, the back ends' orphans."""
     # Listed before the markers are read: a run that starts meanwhile is then never taken for an orphan.
-    containers = backend.containers()
-    present, inspected_all = set(), True
-    for name in _project_names(store):
+    containers = [(backend, backend.containers()) for backend in backends]
+
+    def reap(run_id: str) -> bool:
+        reaped = [backend.reap(run_id) for backend in backends]
+        return all(reaped)
+
+    def inspect(name: str) -> set[str] | None:
         try:
-            root = store.evidence_dir(name).parent / "firmware-lab"
-            if (root / "ledger.sqlite3").is_file():
-                present |= _reap_project(name, root, backend)
+            root = _ledger_root(store, name)
+            return _reap_project(name, root, reap) if root else set()
         except Exception as error:  # noqa: BLE001 - isolate projects
-            inspected_all = False
             logger.warning("%s: %s", name, type(error).__name__)
-    if inspected_all:
-        backend.reap_orphans(containers, frozenset(present))
+            return None
+
+    with ThreadPoolExecutor(RECONCILING_THREADS, thread_name_prefix="firmware-reconcile") as pool:
+        inspected = list(pool.map(inspect, _project_names(store)))
+    if None not in inspected:
+        for backend, known in containers:
+            backend.reap_orphans(known, frozenset().union(*inspected))
 
 
 class _Readiness:
-    """Holds the sign of life while the back end is ready, and through the emulator's restart after each run.
+    """Holds the sign of life while an emulator is ready or works, and through the restart of the only one after a run.
 
     The grace counts from the first failed check after a success, so a long run does not use it up.
     """
 
     grace_seconds = 30
 
-    def __init__(self, lease: presence.Lease, backend):
-        self.lease, self.backend = lease, backend
+    def __init__(self, lease: presence.Lease):
+        self.lease = lease
         self.failing_since = None
 
-    def check(self) -> bool:
-        try:
-            ready = self.backend.ready() is True
-        except Exception:  # noqa: BLE001 - a dead back end is not a worker error
-            ready = False
+    def check(self, is_serving: bool) -> None:
         now = time.monotonic()
-        if ready:
+        if is_serving:
             self.lease.hold()
             self.failing_since = None
-        else:
-            if self.failing_since is None:
-                self.failing_since = now
-            if now - self.failing_since >= self.grace_seconds:
-                self.lease.release()
-        return ready
+            return
+        if self.failing_since is None:
+            self.failing_since = now
+        if now - self.failing_since >= self.grace_seconds:
+            self.lease.release()
+
+
+class Emulator:
+    """One place and its back end. A thread asks whether it answers, whenever no run of this worker uses it."""
+
+    def __init__(self, place: Place, backend):
+        self.place, self.backend = place, backend
+        self.is_ready = False
+        self.is_used = False
+        self._asking = threading.Lock()
+
+    def watch(self, closing: threading.Event) -> None:
+        while not closing.wait(CONFIRM_SECONDS if self.is_ready and not self.is_used else SEARCH_SECONDS):
+            if not self.is_used:
+                self.answers()
+
+    def answers(self) -> bool:
+        with self._asking:
+            try:
+                self.is_ready = self.backend.ready() is True
+            except Exception:  # noqa: BLE001 - a dead back end is not a worker error
+                self.is_ready = False
+            return self.is_ready
+
+    def release(self) -> None:
+        """After a run. The emulator restarts, so it has to answer again before the next one."""
+        self.is_ready = self.is_used = False
+
+
+class _Entry:
+    """One queued or running run of the worker, and what the run itself sees of the scheduler."""
+
+    def __init__(self, worker: "Serving", name: str, row: dict):
+        self.worker, self.name, self.id = worker, name, row["id"]
+        self.job = _job_of(row)
+        self.written: tuple | None = None
+
+    @property
+    def waits_for(self) -> WaitsFor | None:
+        return self.job.waits_for
+
+    @property
+    def is_closing(self) -> bool:
+        return self.worker.closing.is_set()
+
+    def may_work(self, can_pause: bool) -> bool:
+        with self.worker.lock:
+            return self.worker.scheduler.may_work(self.job, time.monotonic(), can_pause=can_pause)
+
+    def give_back(self) -> None:
+        self.worker.give_back(self)
+
+
+def _job_of(row: dict) -> Job:
+    work = row["work"] or {}
+    return Job(work.get("member"), _kind_of(row), row["submitted"] or 0.0, source=work.get("source") or "page")
+
+
+def _kind_of(row: dict) -> Kind:
+    if row["kind"] in (Kind.LIVE, Kind.QUALIFICATION):
+        return Kind(row["kind"])
+    return Kind.SHORT if row["scenario"]["end_ns"] <= SHORT_NS else Kind.LONG
 
 
 class Serving:
-    """One pass of the worker: reconcile when due, check readiness, then serve at most one run."""
+    """The worker: looks at the queues, gives runs their emulators, and gives each run a thread."""
 
-    def __init__(self, store: Store, origin: str, backend, lease: presence.Lease):
-        self.store, self.origin, self.backend = store, origin, backend
-        self.readiness = _Readiness(lease, backend)
-        self.turn = None
-        self.next_reconcile = 0.0
+    def __init__(self, store: Store, origin: str, backends: Mapping[Place, object], lease: presence.Lease, cores: int):
+        self.store, self.origin = store, origin
+        self.lock = threading.RLock()
+        self.closing = threading.Event()
+        self.emulators = {place: Emulator(place, backend) for place, backend in backends.items()}
+        interlock = Interlock(store.root, takes_turns_with_impedance(tuple(backends), cores))
+        self.scheduler = Scheduler(tuple(backends), cores, interlock)
+        self._readiness = _Readiness(lease)
+        self._entries: dict[tuple[str, str], _Entry] = {}  # All that are queued in a project that answers, or run.
+        self._runs: set[threading.Thread] = set()
+        self._looks: dict[str, tuple[float, Future]] = {}
+        self._names: set[str] = set()
+        self._next_names = 0.0
+        self._ledgers: dict[Path, Ledger] = {}
+        self._looking = ThreadPoolExecutor(LOOKING_THREADS, thread_name_prefix="firmware-look")
+        self._reconciling: threading.Thread | None = None
+        self._next_reconcile = 0.0
 
-    def step(self) -> bool:
-        if time.monotonic() >= self.next_reconcile:
-            reconcile(self.store, self.backend)
-            self.next_reconcile = time.monotonic() + RECONCILE_SECONDS
-        if not self.readiness.check():
-            return False
-        served = poll(self.store, self.origin, self.backend, self.turn)
-        if served is None:
-            return False
-        self.turn = served
-        return True
+    def start(self) -> None:
+        for emulator in self.emulators.values():
+            threading.Thread(target=emulator.watch, args=(self.closing,), name=f"firmware-{emulator.place.name}", daemon=True).start()
+
+    def step(self) -> None:
+        now = time.monotonic()
+        self._reconcile(now)
+        self._readiness.check(any(emulator.is_ready or emulator.is_used for emulator in self.emulators.values()))
+        if not self._readiness.lease.held:
+            return
+        self._look(now)
+        with self.lock:
+            ready = {place for place, emulator in self.emulators.items() if emulator.is_ready and not emulator.is_used}
+            begun = self.scheduler.update(ready, now)
+            for entry in [entry for entry in self._entries.values() if entry.job in begun]:
+                self._begin(entry)
+
+    def close(self) -> None:
+        """End all runs and wait until they are recorded, but not for long: the next worker finds what is left."""
+        self.closing.set()
+        until = time.monotonic() + CLOSING_SECONDS
+        for thread in list(self._runs):
+            thread.join(max(0.0, until - time.monotonic()))
+
+    def _reconcile(self, now: float) -> None:
+        if now >= self._next_reconcile and not (self._reconciling and self._reconciling.is_alive()):
+            self._next_reconcile = now + RECONCILE_SECONDS
+            backends = list(dict.fromkeys(emulator.backend for emulator in self.emulators.values()))
+            self._reconciling = threading.Thread(target=reconcile, args=(self.store, backends), name="firmware-reconcile", daemon=True)
+            self._reconciling.start()
+
+    # The queues
+
+    def _look(self, now: float) -> None:
+        """Take over what the last looks have found, and look again where it is time."""
+        if now >= self._next_names:
+            self._names, self._next_names = set(_project_names(self.store)), now + LOOK_SECONDS
+        names = self._names
+        for name in names | set(self._looks):
+            asked, look = self._looks.get(name, (float("-inf"), None))
+            if look is not None and not look.done():
+                if now - asked > LATE_SECONDS:
+                    self._withdraw(name, set())
+                continue
+            if look is not None and now - asked < LOOK_SECONDS:
+                continue
+            if name not in names:
+                self._looks.pop(name)
+                self._withdraw(name, set())
+                continue
+            self._looks[name] = now, self._looking.submit(self._read_queue, name)
+
+    def _read_queue(self, name: str) -> None:
+        try:
+            root = _ledger_root(self.store, name)
+            if root is None:
+                return
+            if root not in self._ledgers:
+                self._ledgers[root] = Ledger(root)
+            ledger = self._ledgers[root]
+            rows = [row for row in ledger.queued(self.origin) if self._may_begin(row)]
+            self._write_waiting(name, ledger, rows)
+            self._withdraw(name, {row["id"] for row in rows})
+            self._enter(name, rows)
+        except Exception as error:  # noqa: BLE001 - isolate projects without exposing diagnostics
+            self._withdraw(name, set())
+            logger.warning("%s: %s", name, type(error).__name__)
+
+    def _may_begin(self, row: dict) -> bool:
+        """A run with a budget waits until the server has said who owns the project."""
+        return self.origin == "local" or row["kind"] == Kind.QUALIFICATION or owners.is_ready(self.store.root)
+
+    def _write_waiting(self, name: str, ledger: Ledger, rows: list[dict]) -> None:
+        """Say why runs wait, and that a worker has seen them. The first row is written at every look: that shows a locked
+        ledger before one of its runs gets an emulator."""
+        for index, row in enumerate(rows):
+            entry = self._entries.get((name, row["id"]))
+            why = (entry.job.waits_for, entry.job.ahead) if entry else (WaitsFor.EMULATOR, 0)
+            if index == 0 or entry is None or why != entry.written:
+                ledger.exchange(row["id"], state="waiting", waits_for=why[0] or WaitsFor.EMULATOR, ahead=why[1])
+                if entry is not None:
+                    entry.written = why
+
+    def _enter(self, name: str, rows: list[dict]) -> None:
+        with self.lock:
+            for row in rows:
+                if (name, row["id"]) not in self._entries:
+                    entry = self._entries[name, row["id"]] = _Entry(self, name, row)
+                    self.scheduler.enter(entry.job)
+
+    def _withdraw(self, name: str, queued: set[str]) -> None:
+        """Take the runs of a project out of the queue that are not queued any more, or cannot be claimed."""
+        with self.lock:
+            for key, entry in list(self._entries.items()):
+                if key[0] == name and entry.id not in queued and not entry.job.has_begun:
+                    self._leave(entry)
+
+    # Runs
+
+    def _begin(self, entry: _Entry) -> None:
+        self.emulators[entry.job.place].is_used = True
+        thread = threading.Thread(target=self._serve, args=(entry,), name=f"firmware-run-{entry.id[:8]}", daemon=True)
+        self._runs.add(thread)
+        try:
+            thread.start()
+        except RuntimeError as error:
+            logger.error("no thread for a firmware run: %s", error)
+            self._runs.discard(thread)
+            self.give_back(entry)
+
+    def _serve(self, entry: _Entry) -> None:
+        emulator = self.emulators[entry.job.place]
+        try:
+            if emulator.answers():
+                run_one(self.store, entry.name, self.origin, emulator.backend, entry, entry.id)
+        except Exception as error:  # noqa: BLE001 - isolate projects without exposing diagnostics
+            logger.warning("%s: %s", entry.name, type(error).__name__)
+        finally:
+            self.give_back(entry)
+            self._runs.discard(threading.current_thread())
+
+    def give_back(self, entry: _Entry) -> None:
+        with self.lock:
+            if self._entries.get((entry.name, entry.id)) is entry:
+                self.emulators[entry.job.place].release()
+                self._leave(entry)
+
+    def _leave(self, entry: _Entry) -> None:
+        del self._entries[entry.name, entry.id]
+        self.scheduler.leave(entry.job)
+        if entry.job.interlock is not None:
+            os.close(entry.job.interlock)
 
 
 def _terminate(_signum, _frame):
     raise SystemExit(0)
 
 
-def _backend(args, store: Store):
+def _backends(args, store: Store) -> dict[Place, object]:
     if args.backend == "service":
-        return execution.ServiceBackend.from_environment(store.root)
-    return execution.DockerBackend(args.image, store_label(store.root))
+        return {place: execution.ServiceBackend(place, BINARY, store.root) for place in execution.service_places()}
+    return dict.fromkeys(execution.local_places(), execution.DockerBackend(args.image, store_label(store.root)))
 
 
 def main() -> None:
@@ -172,17 +386,22 @@ def main() -> None:
     if (args.backend == "docker") != (args.image is not None):
         parser.error("--image is used with the docker backend only")
     store = Store(Path(os.environ.get("TRACE_HOME", ".trace")).resolve())
-    backend = _backend(args, store)
-    lease = presence.Lease(store.root, args.origin)
+    backends = _backends(args, store)
+    lease = presence.Lease(store.root, args.origin, len(backends))
     signal.signal(signal.SIGTERM, _terminate)
     lease.remove_stale()
-    serving = Serving(store, args.origin, backend, lease)
+    serving = Serving(store, args.origin, backends, lease, machine_cores())
+    serving.start()
     try:
         while True:
-            if not serving.step():
-                time.sleep(1)
+            try:
+                serving.step()
+            except OSError as error:  # Of the disk, for a moment. The runs go on.
+                logger.warning("%s", type(error).__name__)
+            time.sleep(STEP_SECONDS)
     finally:
         lease.release()
+        serving.close()
 
 
 if __name__ == "__main__":

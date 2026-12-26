@@ -12,11 +12,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from firmware_fakes import run_one
 from firmware_stub import ROOT, alive, start_service, wait_for_pid
 from test_firmware_worker import Store as RecordStore
 
 from tracecad import cli
-from tracecad.firmware import execution, runner, worker
+from tracecad.firmware import execution, worker
 from tracecad.firmware.emulator_service import SOCKET
 from tracecad.firmware.service import Lab
 from tracecad.store import Store
@@ -63,9 +64,13 @@ def queued_run(tmp_path, monkeypatch):
     return store, lab, run
 
 
+def place_of(volume):
+    return execution.places([volume])[0]
+
+
 def fork_worker(store, monkeypatch, binary, volume):
     monkeypatch.setenv("TRACE_EMULATOR_DIR", str(volume))
-    monkeypatch.setattr(execution.emulator_service, "BINARY", str(binary))
+    monkeypatch.setattr(worker, "BINARY", str(binary))
     monkeypatch.setattr(worker, "Store", lambda root: store)
     monkeypatch.setattr(sys, "argv", ["worker", "--origin", "local", "--backend", "service"])
     pid = os.fork()
@@ -119,7 +124,7 @@ def test_sigkilled_worker_is_recovered_by_the_next_reconciliation(queued_run, mo
             time.sleep(0.05)
         assert not alive(qemu)
         assert lab.status("test", run["id"])["status"] == "running"
-        worker.reconcile(store, execution.ServiceBackend(volume, binary, tmp_path))
+        worker.reconcile(store, [execution.ServiceBackend(place_of(volume), binary, tmp_path)])
         assert lab.status("test", run["id"])["status"] == "error"
         assert not (tmp_path / "firmware-lab" / ("trace-firmware-" + run["id"])).exists()
         assert not (volume / run["id"]).exists()
@@ -136,10 +141,10 @@ def test_killed_service_fails_the_run_in_the_worker(queued_run, volume, stub, tm
     store, lab, run = queued_run
     binary = stub("hang")
     service = start_service(volume, binary)
-    backend = execution.ServiceBackend(volume, binary, volume.with_name(volume.name + "-store"))
+    backend = execution.ServiceBackend(place_of(volume), binary, volume.with_name(volume.name + "-store"))
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(runner.run_one, store, "test", "local", backend)
+            future = pool.submit(run_one, store, "test", "local", backend)
             wait_for_pid(stub)
             service.kill()
             service.wait(timeout=10)

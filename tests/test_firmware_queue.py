@@ -1,0 +1,374 @@
+"""The worker with several emulators, played with emulators that work in real time but a hundred times faster."""
+
+import hashlib
+import sqlite3
+import threading
+import time
+from contextlib import closing
+
+import pytest
+from firmware_fakes import FakeEmulator, FakeRecorder
+from test_firmware_runner import RunnerStore
+
+from tracecad import lab_runs
+from tracecad.firmware import allowance, checking, owners, presence, runner, worker
+from tracecad.firmware.execution import places
+from tracecad.firmware.ledger import Ledger, Reader
+from tracecad.firmware.live import LiveStore
+from tracecad.firmware.models import LONGEST_NS, Scenario
+from tracecad.firmware.qualification import digest
+
+SECOND = 1_000_000_000
+FLASH = b"x" * (4 * 1024 * 1024)
+IMAGE = hashlib.sha256(FLASH).hexdigest()
+PATIENCE = 20  # Seconds until a test gives up, on the slowest machine.
+
+
+class Projects(RunnerStore):
+    def evidence_dir(self, name):
+        return self.root / "projects" / name / "firmware-evidence"
+
+    def add(self, name) -> Ledger:
+        project = self.root / "projects" / name
+        (project / "firmware-lab" / "images").mkdir(parents=True)
+        (project / "head.json").write_text("{}")
+        (project / "firmware-lab" / "images" / IMAGE).write_bytes(FLASH)
+        ledger = Ledger(project / "firmware-lab")
+        ledger.assign(self.revision, "U1", "esp32-mini-1-n4", IMAGE)
+        return ledger
+
+
+def request(store, ledger, kind, *, member="A", seconds=1.0, limit=600.0, origin="hosted", **work) -> str:
+    asked = {"member": member, "source": "page", "max_seconds": limit, **work}
+    end_ns = LONGEST_NS if kind == "live" else int(seconds * SECOND)
+    scenario = Scenario(id=f"{kind}-{end_ns}", end_ns=end_ns).model_dump(mode="json", exclude_none=True)
+    if kind in ("start", "live"):
+        run = ledger.enqueue_session(store.revision, digest(store.design), "U1", scenario, kind, origin, work=asked)
+        if kind == "live":
+            LiveStore(ledger.root).create(run["id"])
+        return run["id"]
+    ledger.save_scenario(store.revision, "U1", scenario)
+    if kind == "qualification":
+        asked["max_seconds"] = None
+    return ledger.enqueue(store.revision, digest(store.design), "U1", scenario["id"], kind, origin, work=asked)["id"]
+
+
+class Machine:
+    def __init__(self, store, count, cores, **emulator):
+        self.store = store
+        self.at_work = set()
+        self.most = {}
+        self.emulators = {place: FakeEmulator(self.at_work, **emulator) for place in places([store.root / str(n) for n in range(count)])}
+        self.lease = presence.Lease(store.root, "hosted", count)
+        self.serving = worker.Serving(store, "hosted", self.emulators, self.lease, cores)
+        self._thread = threading.Thread(target=self._work, daemon=True)
+
+    def __enter__(self):
+        self.serving.start()
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_error):
+        self.close()
+
+    def close(self):
+        self.serving.closing.set()
+        self._thread.join(PATIENCE)
+        self.serving.close()
+
+    def _work(self):
+        while not self.serving.closing.is_set():
+            self.serving.step()
+            self._watch()
+            time.sleep(worker.STEP_SECONDS)
+
+    def _watch(self):
+        kinds = [kind for _, kind in set(self.at_work)]
+        if "qualification" in kinds:
+            self.most["beside"] = max(self.most.get("beside", 0), len(kinds) - 1)
+        self.most["at_work"] = max(self.most.get("at_work", 0), len(kinds))
+
+    def works(self, run_id) -> bool:
+        return any(run_id == known for known, _ in set(self.at_work))
+
+
+def wait_for(condition, what="it"):
+    until = time.monotonic() + PATIENCE
+    while time.monotonic() < until:
+        if result := condition():
+            return result
+        time.sleep(0.01)
+    raise AssertionError(f"waited too long for {what}")
+
+
+def ended(ledger, run_id):
+    wait_for(lambda: ledger.get(run_id)["status"] not in ("queued", "running"), "the end of a run")
+    return followed(ledger, run_id)
+
+
+def followed(ledger, run_id):
+    return Reader(ledger.root).followed(run_id)
+
+
+@pytest.fixture(autouse=True)
+def quick(monkeypatch):
+    monkeypatch.setattr(runner, "Recorder", FakeRecorder)
+    monkeypatch.setattr(checking, "check", lambda *_args: {"status": "unknown", "checks": []})
+    monkeypatch.setattr(runner, "Stream", EvidenceStream)
+    monkeypatch.setattr(runner, "PUMP_SECONDS", 0.02)
+    monkeypatch.setattr(allowance, "EXCHANGE_SECONDS", 0.05)
+    monkeypatch.setattr(allowance, "STORAGE_SECONDS", 0.05)
+    for name, value in (("STEP_SECONDS", 0.02), ("LOOK_SECONDS", 0.05), ("SEARCH_SECONDS", 0.02), ("CONFIRM_SECONDS", 0.05)):
+        monkeypatch.setattr(worker, name, value)
+
+
+class EvidenceStream(FakeRecorder):
+    serial = b""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self._all = []
+
+    def poll(self):
+        events, _ = super().poll()
+        self._all += events
+        return events
+
+    def finish(self):
+        self.poll()
+        return list(self._all)
+
+
+@pytest.fixture
+def store(tmp_path):
+    projects = Projects(tmp_path)
+    owners.write_no_accounts(tmp_path)
+    return projects
+
+
+def test_six_kinds_of_runs_work_side_by_side(store):
+    ledger, other = store.add("one"), store.add("two")
+    runs = [request(store, ledger, "start", seconds=40), request(store, ledger, "experiment", seconds=30, source="agent"),
+            request(store, ledger, "start", seconds=9), request(store, ledger, "live"), request(store, other, "live", member="B")]
+    with Machine(store, 7, 16) as machine:
+        wait_for(lambda: all(machine.works(run) for run in runs), "all runs")
+        qualification = request(store, other, "qualification", member="B", seconds=5)
+        wait_for(lambda: machine.works(qualification), "the qualification")
+        assert machine.lease.held and presence.places(store.root, "hosted") == 7
+        assert ended(other, qualification)["work"]["ending"] == "DONE"
+        for live, home in ((runs[3], ledger), (runs[4], other)):
+            home.ask_to_stop(live, "A")
+            assert ended(home, live)["work"]["ending"] == "STOPPED"
+        assert [ended(ledger, run)["work"]["ending"] for run in runs[:3]] == ["DONE"] * 3
+    assert {str(options) for emulator in machine.emulators.values() for options in emulator.options if not options["allowance"]} == {
+        "{'allowance': False, 'realtime': False}"}
+
+
+@pytest.mark.parametrize("cores", (5, 6, 7))
+def test_never_more_works_beside_a_qualification_than_the_machine_has_room_for(store, cores):
+    ledger, other = store.add("one"), store.add("two")
+    runs = [request(store, ledger, "start", seconds=30), request(store, ledger, "start", seconds=30, member="B"),
+            request(store, ledger, "start", seconds=10, member="C")]
+    with Machine(store, 7, cores) as machine:
+        wait_for(lambda: machine.works(runs[2]), "the short run")
+        qualification = request(store, other, "qualification", seconds=20)
+        wait_for(lambda: machine.works(qualification), "the qualification")
+        waiting = followed(ledger, runs[2])["work"]
+        if cores == 5:
+            assert waiting["state"] == "waiting" and waiting["waits_for"] == "qualification"
+        assert ended(other, qualification)["work"]["ending"] == "DONE"
+        assert [ended(ledger, run)["work"]["ending"] for run in runs] == ["DONE"] * 3
+    assert machine.most["beside"] == cores - 5
+
+
+def test_a_locked_project_holds_up_neither_the_others_nor_the_sign_of_life(store):
+    locked, free = store.add("locked"), store.add("open")
+    blocked = request(store, locked, "start", seconds=5)
+    with closing(sqlite3.connect(locked.path, isolation_level=None)) as db:
+        db.execute("BEGIN EXCLUSIVE")
+        with Machine(store, 3, 8) as machine:
+            began = time.monotonic()
+            for _ in range(3):
+                assert ended(free, request(store, free, "start", seconds=5))["work"]["ending"] == "DONE"
+            assert time.monotonic() - began < 10
+            assert machine.lease.held
+            db.execute("ROLLBACK")
+            assert ended(locked, blocked)["work"]["ending"] == "DONE"
+
+
+def test_a_dead_emulator_gets_no_run_and_the_others_go_on(store):
+    ledger = store.add("one")
+    with Machine(store, 3, 8) as machine:
+        first, short, _ = machine.emulators.values()
+        wait_for(lambda: all(emulator.is_ready for emulator in machine.serving.emulators.values()))
+        short.is_dead.set()
+        assert ended(ledger, request(store, ledger, "start", seconds=5))["work"]["ending"] == "DONE"
+        assert first.runs and not short.runs
+
+
+def test_an_emulator_that_dies_ends_its_run_and_no_other(store):
+    ledger = store.add("one")
+    long, live = request(store, ledger, "start", seconds=50), request(store, ledger, "live", member="B")
+    with Machine(store, 7, 16) as machine:
+        wait_for(lambda: machine.works(long) and machine.works(live))
+        next(emulator for emulator in machine.emulators.values() if long in emulator.runs).is_dead.set()
+        row = ended(ledger, long)
+        assert (row["status"], row["work"]["ending"]) == ("error", "CRASHED")
+        assert row["checks"] == [{"status": "error", "detail": "worker execution failed"}]
+        assert row["events"] > 0
+        assert machine.works(live)
+
+
+@pytest.mark.parametrize("kind", ("start", "live", "qualification"))
+def test_stop_ends_a_run_that_works(store, kind):
+    ledger = store.add("one")
+    run = request(store, ledger, kind, seconds=50)
+    with Machine(store, 7, 16) as machine:
+        wait_for(lambda: machine.works(run))
+        assert ledger.ask_to_stop(run, "B")
+        row = ended(ledger, run)
+    assert row["work"]["ending"] == "STOPPED" and row["work"]["stop_by"] == "B"
+    if kind == "qualification":
+        assert (row["status"], row["checks"]) == ("error", [{"status": "error", "detail": "stopped before the run ended"}])
+    else:
+        check, = row["checks"]
+        assert (row["status"], check["kind"], check["detail"]) == ("unknown", "session", "stopped")
+        assert row["events"] > 0 and 0 < row["work"]["reached_ns"] < 50 * SECOND
+
+
+def test_stop_and_a_higher_limit_reach_a_paused_run_whose_time_stands_still(store):
+    ledger, other = store.add("one"), store.add("two")
+    run = request(store, ledger, "start", seconds=60)
+    with Machine(store, 7, 5) as machine:
+        wait_for(lambda: machine.works(run))
+        qualification = request(store, other, "qualification", seconds=20)
+        wait_for(lambda: machine.works(qualification))
+        paused = wait_for(lambda: (row := followed(ledger, run))["work"]["state"] == "waiting" and row)["work"]
+        assert paused["waits_for"] == "turn"
+        ledger.raise_open(900.0)
+        time.sleep(0.3)
+        later = followed(ledger, run)["work"]
+        assert later["seconds"] == pytest.approx(paused["seconds"], abs=0.05)
+        assert later["max_seconds"] == 900.0
+        ledger.ask_to_stop(run, "A")
+        assert ended(ledger, run)["work"]["ending"] == "STOPPED"
+        assert machine.works(qualification)
+
+
+def test_a_run_ends_at_its_limit_and_goes_on_when_it_gets_more_time(store):
+    ledger = store.add("one")
+    short, raised = (request(store, ledger, "start", seconds=30, limit=0.6, member=who) for who in "AB")
+    with Machine(store, 7, 16) as machine:
+        wait_for(lambda: machine.works(raised))
+        ledger.raise_open(600.0, raised)
+        row = ended(ledger, short)
+        assert row["work"]["ending"] == "LIMIT" and row["checks"][0]["detail"] == "limit"
+        assert 0.6 <= row["work"]["seconds"] < 5
+        assert ended(ledger, raised)["work"]["ending"] == "DONE"
+        assert followed(ledger, raised)["work"]["reached_ns"] == 30 * SECOND
+
+
+def test_a_live_view_that_nobody_watches_is_switched_off(store, monkeypatch):
+    ledger = store.add("one")
+    run = request(store, ledger, "live")
+    with Machine(store, 7, 16) as machine:
+        wait_for(lambda: machine.works(run))
+        monkeypatch.setattr(allowance, "UNATTENDED_SECONDS", -1)
+        assert ended(ledger, run)["work"]["ending"] == "UNATTENDED"
+    session = LiveStore(ledger.root).session(run)
+    assert session["reason"] == "unattended" and session["began"] is not None
+
+
+def test_a_queued_run_of_an_older_version_waits_for_the_lists_and_then_has_a_budget(tmp_path, monkeypatch):
+    store = Projects(tmp_path)
+    ledger = store.add("one")
+    scenario = Scenario(id="power-on", end_ns=60 * SECOND).model_dump(mode="json", exclude_none=True)
+    old = ledger.enqueue_session(store.revision, digest(store.design), "U1", scenario, "start", "hosted")["id"]
+    evidence = request(store, ledger, "qualification", seconds=1)
+    with Machine(store, 7, 16) as machine:
+        assert ended(ledger, evidence)["work"]["ending"] == "DONE"
+        time.sleep(0.3)
+        assert ledger.get(old)["status"] == "queued"
+        owners.write(tmp_path, "owner", ["one"])
+        owners.write_ready(tmp_path)
+        wait_for(lambda: machine.works(old))
+        assert followed(ledger, old)["work"]["max_seconds"] == lab_runs.DEFAULT_SECONDS
+        monkeypatch.setattr(allowance, "FIRMWARE_BUDGET_BYTES", ledger.retained_bytes())
+        assert ended(ledger, old)["work"]["ending"] == "STORAGE"
+
+
+def test_the_storage_of_an_owner_counts_all_his_projects_as_they_are_now(tmp_path, monkeypatch):
+    store = Projects(tmp_path)
+    ledger, other, foreign = store.add("one"), store.add("two"), store.add("foreign")
+    owners.write(tmp_path, "owner", ["one", "two"])
+    owners.write(tmp_path, "stranger", ["foreign"])
+    owners.write_ready(tmp_path)
+    upload = other.root / "images" / ("b" * 64)
+    upload.write_bytes(b"y" * 1024 * 1024)
+    budget = ledger.retained_bytes() + other.retained_bytes() + 512 * 1024
+    monkeypatch.setattr(allowance, "FIRMWARE_BUDGET_BYTES", budget)
+    (foreign.root / "images" / ("c" * 64)).write_bytes(b"y" * 1024 * 1024)
+    first, second = request(store, ledger, "start", seconds=5), request(store, other, "live", member="B")
+    with Machine(store, 7, 16) as machine:
+        assert ended(ledger, first)["work"]["ending"] == "DONE"
+        upload.unlink()  # Room that the owner makes counts at once.
+        another = ledger.root / "images" / ("d" * 64)
+        another.write_bytes(b"y" * 1024 * 1024)
+        time.sleep(0.3)
+        assert machine.works(second)
+        owners.write(tmp_path, "owner", ["one", "two", "foreign"])  # The other project changes its owner.
+        owners.write(tmp_path, "stranger", [])
+        row = ended(other, second)
+    assert row["work"]["ending"] == "STORAGE" and row["checks"][0]["detail"] == "storage"
+
+
+def test_a_full_disk_ends_a_large_record_before_it_is_written(store, monkeypatch):
+    ledger = store.add("one")
+    small, large = request(store, ledger, "start", seconds=20), request(store, ledger, "live", member="B")
+    monkeypatch.setattr(allowance, "DISK_RESERVE_BYTES", 1 << 62)
+    with Machine(store, 7, 16) as machine:
+        assert ended(ledger, small)["work"]["ending"] == "DONE"
+        assert machine.works(large)
+        monkeypatch.setattr(allowance, "SMALL_RECORD_BYTES", 1)
+        assert ended(ledger, large)["work"]["ending"] == "DISK"
+
+
+def test_runs_of_a_worker_that_ends_are_interrupted_and_keep_their_record(store):
+    ledger = store.add("one")
+    runs = [request(store, ledger, kind, seconds=50, member=who) for who, kind in zip("ABC", ("start", "live", "qualification"), strict=True)]
+    with Machine(store, 7, 16) as machine:
+        wait_for(lambda: all(machine.works(run) and followed(ledger, run)["events"] for run in runs))
+        machine.close()
+        rows = [followed(ledger, run) for run in runs]
+    for row in rows:
+        assert (row["status"], row["work"]["ending"], row["work"]["state"]) == ("error", "INTERRUPTED", "interrupted")
+        assert row["checks"] == [{"status": "error", "detail": "worker stopped before the run ended"}]
+        assert row["events"] > 0
+    assert not list(ledger.root.glob("trace-firmware-*"))
+
+
+def test_waiting_runs_say_why_and_that_a_worker_has_seen_them(store):
+    ledger = store.add("one")
+    runs = [request(store, ledger, "start", seconds=60) for _ in range(3)]
+    before = time.time()
+    with Machine(store, 7, 16) as machine:
+        wait_for(lambda: machine.works(runs[1]))
+        row = wait_for(lambda: (row := followed(ledger, runs[2]))["work"]["waits_for"] == "member" and row)
+        assert row["status"] == "queued" and row["work"]["state"] == "waiting" and row["work"]["seen"] >= before
+        assert not ledger.ask_to_stop(runs[2], "A")
+        wait_for(lambda: len(machine.serving._entries) == 2)
+
+
+def test_a_worker_without_any_emulator_leaves_the_queue_to_another_one(store):
+    ledger = store.add("one")
+    run = request(store, ledger, "start")
+    with Machine(store, 3, 8) as standby:
+        for emulator in standby.emulators.values():
+            emulator.is_dead.set()
+        standby.serving._readiness.grace_seconds = 0
+        wait_for(lambda: not standby.lease.held)
+        time.sleep(0.2)
+        waiting = followed(ledger, run)
+        with Machine(store, 3, 8):
+            assert ended(ledger, run)["work"]["ending"] == "DONE"
+    assert waiting["status"] == "queued"

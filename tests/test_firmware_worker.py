@@ -7,11 +7,10 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from types import SimpleNamespace
 
 import pytest
 from esp32_fixtures import initial_pads
-from firmware_fakes import FakeBackend
+from firmware_fakes import FakeBackend, run_one
 
 from tracecad.firmware import emulator_service, presence, runner, worker
 from tracecad.firmware.ledger import Ledger
@@ -35,11 +34,11 @@ def test_run_one_returns_false_when_queue_empty(tmp_path, monkeypatch):
     class EmptyLedger:
         root = tmp_path
 
-        def claim(self, origin):
+        def claim(self, origin, run_id):
             assert origin == "local"
 
     monkeypatch.setattr(runner, "ledger_for", lambda store, name: EmptyLedger())
-    assert runner.run_one(object(), "project", "local", FakeBackend()) is False
+    assert run_one(object(), "project", "local", FakeBackend()) is False
 
 
 class Store:
@@ -91,12 +90,12 @@ def test_run_publishes_validated_stream_and_evaluates(tmp_path, monkeypatch):
         def finish(self):
             return [first, last]
 
-    monkeypatch.setitem(sys.modules, "tracecad.firmware.stream", SimpleNamespace(Stream=Stream))
+    monkeypatch.setattr(runner, "Stream", Stream)
     def execute(root, image, end_ns, pump, *_identity):
         assert pump() == []
         return "sha256:" + "b" * 64
     backend = FakeBackend(execute)
-    assert runner.run_one(store, "test", "local", backend) is True
+    assert run_one(store, "test", "local", backend) is True
     assert lab.status("test", run["id"])["status"] == "pass"
     assert lab.trace("test", run["id"])["events"] == [first, last]
 
@@ -107,12 +106,11 @@ def test_execution_error_does_not_leak_diagnostics(tmp_path, monkeypatch):
     lab.register("test", store.revision, "U1", base64.b64encode(b"x" * (4 * 1024 * 1024)).decode())
     lab.scenario("test", store.revision, "U1", {"id": "functional", "end_ns": 100})
     run = lab.run("test", store.revision, "U1", "functional")
-    monkeypatch.setitem(sys.modules, "tracecad.firmware.stream",
-                        SimpleNamespace(Stream=lambda *args: object()))
+    monkeypatch.setattr(runner, "Stream", lambda *args: object())
     def execute(*args):
         raise ValueError("secret diagnostics")
     backend = FakeBackend(execute)
-    runner.run_one(store, "test", "local", backend)
+    run_one(store, "test", "local", backend)
     result = lab.status("test", run["id"])
     assert result["status"] == "error"
     assert "secret" not in str(result)
@@ -151,19 +149,19 @@ def test_interleaved_stream_and_lost_events(tmp_path, monkeypatch):
         def finish(self):
             return complete
 
-    monkeypatch.setitem(sys.modules, "tracecad.firmware.stream", SimpleNamespace(Stream=Stream))
+    monkeypatch.setattr(runner, "Stream", Stream)
     def execute(root, image, end_ns, pump, *_identity):
         pump()
         return "engine"
     backend = FakeBackend(execute)
     run = lab.run("test", store.revision, "U1", "functional")
-    runner.run_one(store, "test", "local", backend)
+    run_one(store, "test", "local", backend)
     assert lab.status("test", run["id"])["status"] == "fail"
     assert lab.trace("test", run["id"])["events"] == [tap, uart, inp, uart]
 
     complete = [tap]
     lost = lab.run("test", store.revision, "U1", "functional")
-    runner.run_one(store, "test", "local", backend)
+    run_one(store, "test", "local", backend)
     result = lab.status("test", lost["id"])
     assert result["status"] == "error"
     assert result["checks"][0]["status"] == "error"
@@ -202,8 +200,8 @@ def test_run_publishes_analog_events_and_checks_final_stream(tmp_path, monkeypat
         def finish(self):
             return [{**event, "mv": 1201}] if changed else [event]
 
-    monkeypatch.setitem(sys.modules, "tracecad.firmware.stream", SimpleNamespace(Stream=Stream))
-    assert runner.run_one(store, "test", "local", FakeBackend(lambda *_args: "engine"))
+    monkeypatch.setattr(runner, "Stream", Stream)
+    assert run_one(store, "test", "local", FakeBackend(lambda *_args: "engine"))
     assert lab.status("test", run["id"])["status"] == ("error" if changed else "pass")
     assert lab.trace("test", run["id"])["events"] == [event]
 
@@ -231,7 +229,7 @@ def test_analog_net_rejects_experiment_injection_in_service_and_runner(tmp_path)
         ledger.inject(run["id"], 33, 1)
         pump()
         return "engine"
-    assert runner.run_one(store, "test", "local", FakeBackend(execute))
+    assert run_one(store, "test", "local", FakeBackend(execute))
     assert lab.status("test", run["id"])["status"] == "error"
 
 
@@ -250,7 +248,7 @@ def test_real_stream_analog_event_is_retained(tmp_path):
         (root.path / "uart.log").write_bytes(b"ready")
         pump()
         return "engine"
-    assert runner.run_one(store, "test", "local", FakeBackend(execute))
+    assert run_one(store, "test", "local", FakeBackend(execute))
     assert lab.status("test", run["id"])["status"] == "pass"
     assert {"at_ns": 10, "kind": "analog", "pin": 32, "mv": 1200} in lab.trace("test", run["id"])["events"]
 
@@ -274,7 +272,7 @@ def test_drain_large_completed_stream(tmp_path, monkeypatch):
         return "engine"
 
     backend = FakeBackend(execute)
-    runner.run_one(store, "test", "local", backend)
+    run_one(store, "test", "local", backend)
     assert lab.status("test", run["id"])["status"] == "pass"
     cursor, count = 0, 0
     while True:
@@ -285,30 +283,6 @@ def test_drain_large_completed_stream(tmp_path, monkeypatch):
         cursor = page["next"]
     assert count == 5001
 
-
-def test_poll_serves_one_run_from_the_first_project_after_the_turn(tmp_path, monkeypatch):
-    class Projects:
-        def list(self):
-            return [{"name": "a"}, {"name": "b"}, {"name": "c"}]
-
-        def evidence_dir(self, name):
-            return tmp_path / name / "firmware-evidence"
-
-    for name in ("a", "b"):
-        directory = tmp_path / name / "firmware-lab"
-        directory.mkdir(parents=True)
-        (directory / "ledger.sqlite3").touch()
-    visited = []
-
-    def run_one(store, name, origin, backend):
-        visited.append(name)
-        return True
-
-    monkeypatch.setattr(worker, "run_one", run_one)
-    assert worker.poll(Projects(), "local", FakeBackend()) == "a"
-    assert worker.poll(Projects(), "local", FakeBackend(), after="a") == "b"
-    assert visited == ["a", "b"]
-    assert not (tmp_path / "c" / "firmware-lab").exists()
 
 
 def _stage_until_killed(root, run_id, ready):
@@ -350,7 +324,7 @@ def test_reconcile_killed_owner_preserves_live_staging(tmp_path, monkeypatch):
     try:
         os.kill(children[0].pid, signal.SIGKILL)
         children[0].join(5)
-        worker.reconcile(Projects(), backend)
+        worker.reconcile(Projects(), [backend])
         assert backend.reaped == [runs[0]["id"]]
         assert not (ledgers[0].root / names[0]).exists()
         assert ledgers[0].get(runs[0]["id"])["status"] == "error"
@@ -362,35 +336,8 @@ def test_reconcile_killed_owner_preserves_live_staging(tmp_path, monkeypatch):
             child.join(5)
 
 
-def test_poll_isolates_project_errors(tmp_path, monkeypatch, caplog):
-    class Projects:
-        def list(self):
-            return [{"name": "a"}, {"name": "b"}]
 
-        def evidence_dir(self, name):
-            return tmp_path / name / "firmware-evidence"
-
-    for name in ("a", "b"):
-        path = tmp_path / name / "firmware-lab"
-        path.mkdir(parents=True)
-        (path / "ledger.sqlite3").touch()
-    visited = []
-
-    def run_one(store, name, origin, image):
-        visited.append(name)
-        if name == "a":
-            raise ValueError("secret")
-        return True
-
-    monkeypatch.setattr(worker, "run_one", run_one)
-    caplog.set_level(logging.WARNING, logger="tracecad.firmware.worker")
-    assert worker.poll(Projects(), "local", FakeBackend())
-    assert visited == ["a", "b"]
-    assert caplog.messages == ["a: ValueError"]
-
-
-@pytest.mark.parametrize("operation", ["poll", "reconcile"])
-def test_unreadable_project_head_does_not_stop_other_projects(tmp_path, monkeypatch, caplog, operation):
+def test_unreadable_project_head_does_not_stop_reconciling_other_projects(tmp_path, caplog):
     caplog.set_level(logging.WARNING, logger="tracecad.firmware.worker")
     store = RealStore(tmp_path)
     projects = tmp_path / "projects"
@@ -399,16 +346,10 @@ def test_unreadable_project_head_does_not_stop_other_projects(tmp_path, monkeypa
         directory.mkdir(parents=True)
         (directory / "head.json").write_text("{invalid" if name == "a" else '{"revision":"x"}')
         Ledger(directory / "firmware-lab")
-    visited = []
-    monkeypatch.setattr(worker, "run_one", lambda store, name, origin, backend: visited.append(name) or True)
-    if operation == "poll":
-        assert worker.poll(store, "local", FakeBackend())
-        assert visited == ["b"]
-    else:
-        directory = projects / "b" / "firmware-lab" / ("trace-firmware-" + "a" * 32)
-        directory.mkdir()
-        worker.reconcile(store, FakeBackend())
-        assert not directory.exists()
+    directory = projects / "b" / "firmware-lab" / ("trace-firmware-" + "a" * 32)
+    directory.mkdir()
+    worker.reconcile(store, [FakeBackend()])
+    assert not directory.exists()
     assert "a: JSONDecodeError" in caplog.messages
 
 
@@ -429,10 +370,10 @@ def test_reconcile_expires_only_unlocked_stale_runs_without_docker(tmp_path, mon
     assert ledger.claim("hosted") is None
     assert ledger.get(live["id"])["status"] == "running"
     with runner.staging(ledger.root, live["id"]):
-        worker.reconcile(store, FakeBackend(reap=False))
+        worker.reconcile(store, [FakeBackend(reap=False)])
         assert ledger.get(live["id"])["status"] == "running"
         assert ledger.get(dead["id"])["status"] == "error"
-        assert ledger.get(dead["id"])["checks"] == [{"status": "error", "detail": "worker lease expired"}]
+        assert ledger.get(dead["id"])["checks"] == [{"status": "error", "detail": "worker stopped before the run ended"}]
 
 
 def test_reconcile_skips_a_project_that_cannot_be_inspected(tmp_path, monkeypatch, caplog):
@@ -446,7 +387,7 @@ def test_reconcile_skips_a_project_that_cannot_be_inspected(tmp_path, monkeypatc
             raise OSError("private")
 
     backend = FakeBackend()
-    worker.reconcile(Projects(), backend)
+    worker.reconcile(Projects(), [backend])
     assert backend.reaped == []
     assert caplog.messages == ["broken: OSError"]
 
@@ -468,10 +409,10 @@ def test_reconcile_keeps_marker_until_the_back_end_confirms_removal(tmp_path, mo
     (path / "uart.log").write_text("private")
     state = {"reaped": False}
     backend = FakeBackend(reap=lambda: state["reaped"])
-    worker.reconcile(Projects(), backend)
+    worker.reconcile(Projects(), [backend])
     assert (path / "uart.log").exists()
     state["reaped"] = True
-    worker.reconcile(Projects(), backend)
+    worker.reconcile(Projects(), [backend])
     assert not path.exists()
 
 
@@ -499,11 +440,11 @@ def test_reconcile_keeps_staging_when_abandon_fails(tmp_path, monkeypatch):
         raise OSError("private")
 
     monkeypatch.setattr(Ledger, "abandon", fail_abandon)
-    worker.reconcile(Projects(), FakeBackend())
+    worker.reconcile(Projects(), [FakeBackend()])
     assert (path / "uart.log").exists()
     assert ledger.get(run["id"])["status"] == "running"
     monkeypatch.setattr(Ledger, "abandon", original_abandon)
-    worker.reconcile(Projects(), FakeBackend())
+    worker.reconcile(Projects(), [FakeBackend()])
     assert not path.exists()
     assert ledger.get(run["id"])["status"] == "error"
 
@@ -544,7 +485,7 @@ def test_reconcile_isolates_unopenable_project_staging(tmp_path, monkeypatch, ca
             return original_open(path, *args, **kwargs)
 
         monkeypatch.setattr(worker.execution.os, "open", deny_directory)
-    worker.reconcile(Projects(), FakeBackend())
+    worker.reconcile(Projects(), [FakeBackend()])
     assert paths[0].exists()
     assert not paths[1].exists()
     assert ledgers[1].get(runs[1]["id"])["status"] == "error"
@@ -569,7 +510,7 @@ def test_reconcile_waits_for_the_staging_guard(tmp_path, monkeypatch):
     backend = FakeBackend()
     with ThreadPoolExecutor(max_workers=1) as pool, runner.staging_guard(ledger.root):
         path.mkdir()
-        reconciliation = pool.submit(worker.reconcile, Projects(), backend)
+        reconciliation = pool.submit(worker.reconcile, Projects(), [backend])
         time.sleep(0.2)
         assert not reconciliation.done()
         assert backend.reaped == []
@@ -633,21 +574,23 @@ def test_sigterm_worker_main_cleans_and_records_run(tmp_path, monkeypatch):
 def test_worker_stays_available_while_the_emulator_restarts_after_a_run(tmp_path, monkeypatch):
     clock = [100.0]
     monkeypatch.setattr(worker.time, "monotonic", lambda: clock[0])
-    backend = FakeBackend(ready=True)
     lease = presence.Lease(tmp_path, "hosted")
-    readiness = worker._Readiness(lease, backend)
-    assert readiness.check() and lease.held
-    backend._ready = False
-    assert not readiness.check() and lease.held
+    readiness = worker._Readiness(lease)
+    readiness.check(True)
+    assert lease.held
+    readiness.check(False)
+    assert lease.held
     clock[0] += readiness.grace_seconds - 1
-    assert not readiness.check() and lease.held
+    readiness.check(False)
+    assert lease.held
     clock[0] += 1
-    assert not readiness.check() and not lease.held
+    readiness.check(False)
+    assert not lease.held
 
 
 def test_worker_is_never_available_before_the_emulator_answered(tmp_path):
     lease = presence.Lease(tmp_path, "hosted")
-    assert not worker._Readiness(lease, FakeBackend(ready=False)).check()
+    worker._Readiness(lease).check(False)
     assert not lease.held
 
 
@@ -666,43 +609,28 @@ def make_projects(tmp_path, names):
     return Projects()
 
 
-def test_each_ready_pass_serves_one_run_and_the_next_starts_after_that_project(tmp_path, monkeypatch):
-    names = ["alpha", "beta"]
-    store = make_projects(tmp_path, names)
-    monkeypatch.setattr(worker, "_project_names", lambda _store: iter(names))
-    served = []
-    monkeypatch.setattr(worker, "run_one", lambda store, name, origin, backend: served.append(name) or True)
-    backend = FakeBackend(ready=True)
-    serving = worker.Serving(store, "local", backend, presence.Lease(tmp_path, "local"))
-    assert serving.step()
-    assert serving.step()
-    backend._ready = False
-    assert not serving.step()
-    assert served == ["alpha", "beta"]
-    backend._ready = True
-    assert serving.step()
-    assert served == ["alpha", "beta", "alpha"]
-
 
 def test_grace_counts_from_the_first_failed_check_after_a_long_run(tmp_path, monkeypatch):
     clock = [100.0]
     monkeypatch.setattr(worker.time, "monotonic", lambda: clock[0])
-    backend = FakeBackend(ready=True)
     lease = presence.Lease(tmp_path, "hosted")
-    readiness = worker._Readiness(lease, backend)
-    assert readiness.check() and lease.held
+    readiness = worker._Readiness(lease)
+    readiness.check(True)
+    assert lease.held
     clock[0] += 60
-    backend._ready = False
-    assert not readiness.check() and lease.held
+    readiness.check(False)
+    assert lease.held
     clock[0] += readiness.grace_seconds - 1
-    assert not readiness.check() and lease.held
+    readiness.check(False)
+    assert lease.held
     clock[0] += 1
-    assert not readiness.check() and not lease.held
-    backend._ready = True
-    assert readiness.check() and lease.held
-    backend._ready = False
+    readiness.check(False)
+    assert not lease.held
+    readiness.check(True)
+    assert lease.held
     clock[0] += readiness.grace_seconds - 1
-    assert not readiness.check() and lease.held
+    readiness.check(False)
+    assert lease.held
 
 
 def test_reconcile_reaps_orphans_with_the_runs_of_the_markers_it_kept(tmp_path):
@@ -710,7 +638,7 @@ def test_reconcile_reaps_orphans_with_the_runs_of_the_markers_it_kept(tmp_path):
     live = "a" * 32
     (tmp_path / "a" / "firmware-lab" / ("trace-firmware-" + live)).mkdir()
     backend = FakeBackend(reap=False)
-    worker.reconcile(store, backend)
+    worker.reconcile(store, [backend])
     assert backend.orphan_calls == [frozenset({live})]
 
 
@@ -724,7 +652,7 @@ def test_reconcile_reaps_no_orphans_when_a_project_cannot_be_inspected(tmp_path)
 
     store.evidence_dir = evidence_dir
     backend = FakeBackend()
-    worker.reconcile(store, backend)
+    worker.reconcile(store, [backend])
     assert backend.orphan_calls == []
 
 
@@ -743,7 +671,7 @@ def test_a_marker_removed_by_someone_else_while_being_reaped_counts_as_done(tmp_
         raise FileNotFoundError(name)
 
     monkeypatch.setattr(emulator_service.os, "rmdir", vanish_after_removal)
-    worker.reconcile(store, FakeBackend())
+    worker.reconcile(store, [FakeBackend()])
     assert ledger.get(run["id"])["status"] == "error"
     assert [record for record in caplog.records if record.levelno >= 30] == []
 
@@ -761,5 +689,5 @@ def test_reconcile_lists_containers_before_it_reads_any_marker(tmp_path, monkeyp
     backend = FakeBackend()
     monkeypatch.setattr(backend, "containers", lambda: order.append("containers") or {"1" * 12: "a" * 32})
     monkeypatch.setattr(backend, "reap_orphans", lambda containers, marked: order.append(containers))
-    worker.reconcile(Projects(), backend)
+    worker.reconcile(Projects(), [backend])
     assert order == ["containers", "markers", {"1" * 12: "a" * 32}]

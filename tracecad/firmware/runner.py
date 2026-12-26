@@ -1,34 +1,34 @@
-"""Execute one claimed firmware run."""
+"""Execute one claimed firmware run: evidence by its fixed limits, a user's run by its allowance."""
 
 import fcntl
 import hashlib
 import os
 import threading
 import time
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager
+from functools import cache, partial
 from pathlib import Path
 
+from tracecad import lab_runs
 from tracecad.esp32.flash import efuse
-from tracecad.esp32.tap import TapCapacity
-from tracecad.firmware import adapter, execution
+from tracecad.firmware import adapter, checking, execution, owners, work
+from tracecad.firmware.allowance import RunAllowance, Storage, Turnstile, Upkeep
 from tracecad.firmware.emulator_service import remove_entry
 from tracecad.firmware.execution import RunFolder, open_child, open_directory
 from tracecad.firmware.inventory import inventory, target_module
-from tracecad.firmware.ledger import MAX_EVENTS, CapacityReached, interactive
-from tracecad.firmware.live import (
-    LIVE_SECONDS,
-    UNATTENDED_SECONDS,
-    LiveStore,
-    session_check,
-)
-from tracecad.firmware.models import Scenario, evaluate
+from tracecad.firmware.ledger import MAX_EVENTS, Ledger, interactive
+from tracecad.firmware.live import LiveStore, session_check
+from tracecad.firmware.models import Scenario, check_evidence, evaluate
 from tracecad.firmware.qualification import digest
+from tracecad.firmware.recorder import Recorder
 from tracecad.firmware.service import TARGETS, ledger_for, read_image
+from tracecad.firmware.stream import Stream
+from tracecad.sim.allowance import Ended
 
 _GPIO = set(range(20)) | {21, 22, 23, 25, 26, 27} | set(range(32, 40))
 PUMP_SECONDS = 0.1
-MAX_LIVE_TAP_BYTES = 4 * 1024 * 1024
-MAX_LIVE_SERIAL_BYTES = 1024 * 1024
+READING_SECONDS = 0.5  # In one go, before the commands of the page are looked at again.
+EVENT_BYTES = 100
 
 
 def store_label(root: Path) -> str:
@@ -95,239 +95,310 @@ def _streams_match(published: list[dict], complete: list[dict]) -> bool:
                for event in published + complete)
 
 
-class _LiveSession:
-    def __init__(self, root, run_id):
-        self.store = LiveStore(root)
-        self.run_id = run_id
-        self.store.create(run_id)
-        self.serial_offset = 0
-        self.began = None
-        self.reason = None
-        self.elapsed_ms = None
-        self.stopped = False
+class _Inputs:
+    """Compares the inputs that the chip saw with those that were asked for."""
 
-    def decide(self, reason):
-        self.reason = reason
-        if self.began is not None:
-            self.elapsed_ms = min(max(0, int((time.monotonic() - self.began) * 1000)), LIVE_SECONDS * 1000)
+    def __init__(self, ledger: Ledger, run: dict, scenario: Scenario):
+        self._ledger, self._run_id, self._is_interactive = ledger, run["id"], interactive(run["kind"])
+        self._pulls = sorted(map(int, scenario.pulls))
+        self._scripted = {item.gpio for item in scenario.inputs}
 
-    def append_serial(self, stream):
-        serial = stream.serial
-        self.store.append(self.run_id, serial[self.serial_offset:])
-        self.serial_offset = len(serial)
+    @property
+    def has_begun(self) -> bool:
+        """Whether the chip has seen all levels that hold from the start."""
+        return not self._pulls
 
-    def pump(self, stream, next_pull):
-        self.append_serial(stream)
-        sizes = stream.sizes()
-        session = self.store.session(self.run_id)
-        if self.began is None and sizes["tap.txt"] > 0 and next_pull is None:
-            self.store.begin(self.run_id)
-            self.began = time.monotonic()
-        if self.began is None:
+    def check(self, events: list[dict]) -> None:
+        for event in events:
+            if event.get("kind") == "input":
+                self._check(event)
+
+    def _check(self, event: dict) -> None:
+        gpio = event["gpio"]
+        if self._pulls:
+            if event["at_ns"] != 0 or gpio != self._pulls.pop(0):
+                raise ValueError("missing initial pull observation")
+        elif gpio in self._scripted:
+            return
+        elif self._is_interactive:
+            self._ledger.acknowledge(self._run_id, gpio, event["level"])
+        else:
+            raise ValueError("unexpected input")
+
+
+class _Run:
+    """What evidence and users' runs have in common: the request is checked and laid out in the same way."""
+
+    def __init__(self, store, name: str, ledger: Ledger, run: dict):
+        self.store, self.name, self.ledger, self.run = store, name, ledger, run
+        self.id = run["id"]
+        self.engine = ""
+        self.phase = "validation"
+
+    def prepare(self) -> None:
+        run = self.run
+        design = self.store.inspect(self.name, run["revision"])["design"]
+        if digest(design) != run["design_sha256"] or digest(run["scenario"]) != run["digest"]:
+            raise ValueError("run identity mismatch")
+        rows = [row for row in inventory(design) if row["ref"] == run["ref"]]
+        if len(rows) != 1 or rows[0]["issues"] or rows[0]["target"] != run["target"]:
+            raise ValueError("invalid MCU")
+        self.mcu = rows[0]
+        if run["target"] not in TARGETS:
+            raise ValueError("unsupported MCU")
+        self.scenario = Scenario.model_validate(run["scenario"])
+        self.script = adapter.lab_script(self.scenario, self.mcu)
+        self.flash = read_image(self.ledger.root, run["image"])
+        self.part = target_module(run["target"])
+        if len(self.flash) != self.part["flash_bytes"]:
+            raise ValueError("invalid flash size")
+        self.pins = {int(pin) for pin in self.mcu["pins"]}
+        self.inputs = _Inputs(self.ledger, run, self.scenario)
+
+    def fill(self, folder: RunFolder) -> None:
+        self.phase = "staging"
+        folder.create("flash.bin", self.flash)
+        folder.create("efuse.bin", efuse(b"\x02\x00\x00\x00\x00\x01", self.part["package"]))
+        folder.create("lab.script", self.script.encode("ascii"))
+
+    def fail(self) -> None:
+        self.ledger.finish(self.id, "error", [{"status": "error", "detail": f"worker {self.phase} failed"}], self.engine)
+
+
+class _Evidence(_Run):
+    """A qualification: the clocks and sizes of released evidence, without an allowance. It is stopped, but never paused."""
+
+    def serve(self, backend, marker: RunFolder, turnstile: Turnstile) -> None:
+        check_evidence(self.run["scenario"])
+        self.prepare()
+        with Upkeep(self.ledger, self.run, turnstile) as upkeep:
+            result = self._work(backend, marker, turnstile, upkeep)
+        self.phase = "recording"
+        if upkeep.ending == work.DONE:
+            self.ledger.finish(self.id, result["status"], result["checks"], self.engine, serial=self.stream.serial)
+        elif upkeep.ending == work.INTERRUPTED:
+            self.ledger.abandon(self.id)
+        else:
+            self.ledger.finish(self.id, "error", [{"status": "error", "detail": "stopped before the run ended"}], self.engine)
+
+    def _work(self, backend, marker: RunFolder, turnstile: Turnstile, upkeep: Upkeep) -> dict | None:
+        with backend.stage(self.id, marker) as folder:
+            self.fill(folder)
+            self._emulate(backend, folder, upkeep)
+            if upkeep.ending is not None:
+                return None
+            complete = self._last_reading()
+        turnstile.give_back()
+        self.phase = "evaluation"
+        stream = self.stream
+        result = evaluate(self.scenario, complete, serial=stream.serial,
+                          inconclusive_feedback=stream.inconclusive_feedback, restarted=stream.restarted)
+        upkeep.settle(work.DONE)
+        return result
+
+    def _emulate(self, backend, folder: RunFolder, upkeep: Upkeep) -> None:
+        self.stream = Stream(folder, self.scenario, self.pins)
+        self.published = []
+        reading = threading.Lock()
+        has_ended = False
+
+        def pump():
+            with reading:
+                if has_ended:
+                    return []
+                if upkeep.ending is not None:
+                    return execution.STOP
+                self._publish()
+                return []
+
+        self.phase = "execution"
+        try:
+            self.engine = backend.execute(self.id, folder, self.scenario.end_ns, pump)
+        finally:
+            with reading:
+                has_ended = True
+
+    def _publish(self) -> bool:
+        events = self.stream.poll()
+        if events:
+            self.ledger.append(self.id, events)
+            self.published.extend(events)
+            self.inputs.check(events)
+        return bool(events)
+
+    def _last_reading(self) -> list[dict]:
+        self.phase = "stream"
+        complete = self.stream.finish()
+        for _ in range(MAX_EVENTS + 1):
+            if not self._publish():
+                break
+        else:
+            raise ValueError("stream did not drain")
+        if not _streams_match(self.published, complete):
+            raise ValueError("stream changed after publication")
+        return complete
+
+
+class _UsersRun(_Run):
+    """A recording, an experiment or a live view. It ends by its allowance, and its record is kept however it ends."""
+
+    def __init__(self, store, name: str, ledger: Ledger, run: dict):
+        super().__init__(store, name, ledger, run)
+        self._live = LiveStore(ledger.root) if run["kind"] == "live" else None
+        self._has_begun = False
+        self._reading = threading.Lock()
+        self._has_ended = False
+        self._has_gap = False  # Something that was read is not in the record, so nothing may follow it.
+        self._last_pump = float("-inf")
+
+    def serve(self, backend, marker: RunFolder, turnstile: Turnstile) -> None:
+        if self._live is not None:
+            self._live.create(self.id)
+        self.upkeep = RunAllowance(self.ledger, self.run, turnstile, lab_runs.limit(self.store, self.name))
+        self.storage = Storage(self.upkeep, partial(owners.projects_with, self.store.root, self.name),
+                               partial(_retained_bytes, cache(partial(_ledger_of, self.store))))
+        result = None
+        with self.upkeep, self.storage:
+            try:
+                result = self._work(backend, marker, turnstile)
+            except Exception as error:
+                if self.upkeep.ending is None:
+                    self._explain(error)
+                    raise
+                # Its end was decided before, so a clean-up that failed after it is not what ended it.
+        self.phase = "recording"
+        self.upkeep.write_progress()
+        if self.upkeep.ending == work.DONE:
+            self.ledger.finish(self.id, result["status"], result["checks"], self.engine)
+        elif self.upkeep.ending == work.INTERRUPTED:
+            self.ledger.abandon(self.id)
+        else:
+            self._end_early(self.upkeep.ending.lower())
+
+    def _work(self, backend, marker: RunFolder, turnstile: Turnstile) -> dict | None:
+        self.prepare()
+        with backend.stage(self.id, marker) as folder:
+            self.fill(folder)
+            self.recorder = Recorder(folder, self.scenario, self.pins)
+            try:
+                self._emulate(backend, folder)
+                self._read_rest(partial=False)
+            except Ended as end:
+                self.upkeep.settle(end.code)
+                self._read_rest(partial=True)
+                return None
+        turnstile.give_back()
+        self.phase = "evaluation"
+        try:
+            result = checking.check(self.ledger.root, self.id, self.scenario, self.recorder, self.upkeep.look)
+            self.upkeep.settle(work.DONE)
+            return result
+        except Ended as end:
+            self.upkeep.settle(end.code)
             return None
-        if session is not None and session["stop"]:
-            self.decide("stopped")
-        elif time.monotonic() - self.began >= LIVE_SECONDS:
-            self.decide("limit")
-        elif session is None or time.time() - session["last_poll"] > UNATTENDED_SECONDS:
-            self.decide("unattended")
-        elif sizes["tap.txt"] > MAX_LIVE_TAP_BYTES:
-            self.decide("pin-limit")
-        elif sizes["uart.log"] > MAX_LIVE_SERIAL_BYTES:
-            self.decide("output-limit")
-        if self.reason is not None:
-            self.stopped = True
-            return execution.STOP
-        return None
 
-    def finish(self, ledger, engine, serial):
-        reason = self.reason or "limit"
-        ledger.finish(self.run_id, "unknown", [session_check(reason, self.elapsed_ms)], engine, serial=serial)
-        self.store.end_best_effort(self.run_id, reason)
+    def _emulate(self, backend, folder: RunFolder) -> None:
+        self.phase = "execution"
+        options = {"realtime": True} if self._live is not None else {}
+        try:
+            self.engine = backend.execute(self.id, folder, self.scenario.end_ns, self._pump, allowance=self.upkeep, **options)
+        finally:
+            with self._reading:
+                self._has_ended = True
+
+    def _pump(self) -> list[bytes]:
+        time.sleep(max(0.0, self._last_pump + PUMP_SECONDS - time.monotonic()))
+        with self._reading:
+            if self._has_ended:
+                return []
+            self._read_on()
+            self._last_pump = time.monotonic()
+            # While it stands still, its commands wait in the ledger.
+            return self._commands() if interactive(self.run["kind"]) and self.upkeep.works else []
+
+    def _read_on(self) -> None:
+        until = time.monotonic() + READING_SECONDS
+        while time.monotonic() < until:
+            events, serial = self.recorder.poll()
+            self._write(events, serial)
+            if not events and not serial:
+                return
+
+    def _write(self, events: list[dict], serial: bytes) -> None:
+        if events or serial:
+            self._has_gap = True
+            self.storage.add(len(events) * EVENT_BYTES + len(serial))
+            self.ledger.record(self.id, events, serial)
+            self._has_gap = False
+            self.inputs.check(events)
+        self.upkeep.reached_ns = self.recorder.reached_ns
+        if self._live is not None and not self._has_begun and self.recorder.reached_ns and self.inputs.has_begun:
+            self._live.begin(self.id)
+            self._has_begun = True
+
+    def _commands(self) -> list[bytes]:
+        lines = []
+        for command in self.ledger.commands(self.id):
+            gpio, level = command["gpio"], command["level"]
+            if (type(gpio) is not int or type(level) is not int or level not in (0, 1) or gpio not in _GPIO
+                    or str(gpio) not in self.mcu["pins"] or self.mcu["pins"][str(gpio)] in self._driven_nets()):
+                raise ValueError("invalid interactive GPIO")
+            lines.append(f"I {gpio} {level}\n".encode("ascii"))
+        return lines
+
+    def _driven_nets(self) -> set[str]:
+        scenario, pins = self.scenario, self.mcu["pins"]
+        driven = [*(item.gpio for item in scenario.inputs), *(item.input for item in scenario.feedback),
+                  *(item.gpio for item in scenario.analog or [])]
+        return {pins[str(gpio)] for gpio in driven}
+
+    def _read_rest(self, *, partial: bool) -> None:
+        self.phase = "stream"
+        if self._has_gap:
+            return
+        for events, serial in self.recorder.finish(partial=partial):
+            self._write(events, serial)
+            if not partial:
+                self.upkeep.look()
+        self.upkeep.reached_ns = self.recorder.reached_ns
+
+    def _end_early(self, detail: str) -> None:
+        check = session_check(detail, int(self.upkeep.seconds() * 1000))
+        self.ledger.finish(self.id, "unknown", [check], self.engine)
+        if self._live is not None:
+            self._live.end_best_effort(self.id, detail)
+
+    def _explain(self, error: Exception) -> None:
+        if isinstance(error, execution.OldImage):
+            self.ledger.exchange(self.id, reason=str(error))
 
 
-def run_one(store, name: str, origin: str, backend) -> bool:
+def _ledger_of(store, name: str) -> Ledger:
+    return Ledger(store.evidence_dir(name).parent / "firmware-lab")
+
+
+def _retained_bytes(ledger_of, name: str) -> int:
+    return ledger_of(name).retained_bytes()
+
+
+def run_one(store, name: str, origin: str, backend, turnstile: Turnstile, run_id: str | None = None) -> bool:
+    """Execute the oldest queued run of a project, or this one. False if it is not there any more."""
     ledger = ledger_for(store, name)
     stack = ExitStack()
-    run = None
-    engine = ""
-    phase = "staging"
+    with staging_guard(ledger.root):
+        claimed = ledger.claim(origin, run_id)
+        if claimed is None:
+            return False
+        run = (_Evidence if claimed["kind"] == "qualification" else _UsersRun)(store, name, ledger, claimed)
+        try:
+            marker = stack.enter_context(_locked_staging(ledger.root, claimed["id"]))
+        except Exception:  # noqa: BLE001 - whatever happens, a claimed run has to end
+            run.phase = "staging"
+            run.fail()
+            return True
     try:
-        with staging_guard(ledger.root):
-            run = ledger.claim(origin)
-            if run is None:
-                return False
-            live = _LiveSession(ledger.root, run["id"]) if run["kind"] == "live" else None
-            if live is not None and live.store.stop_requested(run["id"]):
-                live.reason = "stopped"
-                live.finish(ledger, "", None)
-                return True
-            marker = stack.enter_context(_locked_staging(ledger.root, run["id"]))
-        phase = "validation"
         with stack:
-            project = store.inspect(name, run["revision"])
-            design = project["design"]
-            if digest(design) != run["design_sha256"] or digest(run["scenario"]) != run["digest"]:
-                raise ValueError("run identity mismatch")
-            rows = [row for row in inventory(design) if row["ref"] == run["ref"]]
-            if len(rows) != 1 or rows[0]["issues"] or rows[0]["target"] != run["target"]:
-                raise ValueError("invalid MCU")
-            mcu = rows[0]
-            if run["target"] not in TARGETS:
-                raise ValueError("unsupported MCU")
-            scenario = Scenario.model_validate(run["scenario"])
-            script = adapter.lab_script(scenario, mcu)
-            flash = read_image(ledger.root, run["image"])
-            part = target_module(run["target"])
-            if len(flash) != part["flash_bytes"]:
-                raise ValueError("invalid flash size")
-            from tracecad.firmware.stream import Stream
-
-            folder = stack.enter_context(backend.stage(run["id"], marker))
-            phase = "staging"
-            folder.create("flash.bin", flash)
-            folder.create("efuse.bin", efuse(b"\x02\x00\x00\x00\x00\x01", part["package"]))
-            folder.create("lab.script", script.encode("ascii"))
-            stream = Stream(folder, scenario, {int(pin) for pin in mcu["pins"]})
-            published = []
-            pump_lock = threading.Lock()
-            pause_lock = threading.Lock()
-            last_pump = None
-            active = True
-            driven_nets = {mcu["pins"][str(item.gpio)] for item in scenario.inputs}
-            driven_nets.update(mcu["pins"][str(item.input)] for item in scenario.feedback)
-            driven_nets.update(mcu["pins"][str(item.gpio)] for item in scenario.analog or [])
-            remaining_pulls = iter(sorted(map(int, scenario.pulls)))
-            next_pull = next(remaining_pulls, None)
-            scripted_pins = {item.gpio for item in scenario.inputs}
-
-            def publish():
-                nonlocal next_pull
-                events = stream.poll()
-                if events:
-                    ledger.append(run["id"], events)
-                    published.extend(events)
-                    for event in events:
-                        if event.get("kind") != "input":
-                            continue
-                        gpio = event["gpio"]
-                        if next_pull is not None:
-                            if event["at_ns"] != 0 or gpio != next_pull:
-                                raise ValueError("missing initial pull observation")
-                            next_pull = next(remaining_pulls, None)
-                        elif gpio in scripted_pins:
-                            continue
-                        elif interactive(run["kind"]):
-                            ledger.acknowledge(run["id"], gpio, event["level"])
-                        else:
-                            raise ValueError("unexpected qualification input")
-                return bool(events)
-
-            def paced_pump():
-                nonlocal last_pump
-                pause_lock.acquire()
-                try:
-                    if interactive(run["kind"]) and last_pump is not None:
-                        delay = PUMP_SECONDS - (time.monotonic() - last_pump)
-                        if delay > 0:
-                            time.sleep(delay)
-                    pump_lock.acquire()
-                except BaseException:
-                    pause_lock.release()
-                    raise
-                try:
-                    if not active:
-                        return []
-                    try:
-                        publish()
-                    except CapacityReached:
-                        if live is None:
-                            raise
-                        live.append_serial(stream)
-                        live.decide("pin-limit")
-                        live.stopped = True
-                        return execution.STOP
-                    if live is not None and stream.overflowed:
-                        live.append_serial(stream)
-                        live.decide("pin-limit")
-                        live.stopped = True
-                        return execution.STOP
-                    if live is not None and live.pump(stream, next_pull) is execution.STOP:
-                        return execution.STOP
-                    if not interactive(run["kind"]):
-                        return []
-                    commands = ledger.commands(run["id"])
-                    result = []
-                    for command in commands:
-                        gpio, level = command["gpio"], command["level"]
-                        if (type(gpio) is not int or type(level) is not int or level not in (0, 1)
-                                or gpio not in _GPIO or str(gpio) not in mcu["pins"]
-                                or mcu["pins"][str(gpio)] in driven_nets):
-                            raise ValueError("invalid interactive GPIO")
-                        result.append(f"I {gpio} {level}\n".encode("ascii"))
-                    return result
-                finally:
-                    last_pump = time.monotonic()
-                    pump_lock.release()
-                    pause_lock.release()
-
-            def drain():
-                with pump_lock:
-                    try:
-                        for _ in range(MAX_EVENTS + 1):
-                            if not publish():
-                                break
-                        else:
-                            raise ValueError("stream did not drain")
-                    except CapacityReached:
-                        if live is None:
-                            raise
-                        live.decide("pin-limit")
-
-            try:
-                phase = "execution"
-                if live is None:
-                    engine = backend.execute(run["id"], folder, scenario.end_ns, paced_pump)
-                else:
-                    engine = backend.execute(run["id"], folder, scenario.end_ns, paced_pump, realtime=True)
-                    if live.reason is None:
-                        live.decide("limit")
-            finally:
-                with pump_lock:
-                    active = False
-            phase = "stream"
-            complete = None
-            if live is None or live.reason != "pin-limit":
-                try:
-                    complete = stream.finish(partial=live.stopped) if live is not None else stream.finish()
-                except TapCapacity:
-                    if live is None:
-                        raise
-                    live.decide("pin-limit")
-                if live is not None:
-                    live.append_serial(stream)
-                if live is None or live.reason != "pin-limit":
-                    drain()
-            if (live is None or live.reason != "pin-limit") and not _streams_match(published, complete):
-                raise ValueError("stream changed after publication")
-            phase = "recording"
-            if live is not None:
-                live.finish(ledger, engine, stream.serial)
-            else:
-                phase = "evaluation"
-                result = evaluate(scenario, complete, serial=stream.serial,
-                                  inconclusive_feedback=stream.inconclusive_feedback, restarted=stream.restarted)
-                phase = "recording"
-                ledger.finish(run["id"], result["status"], result["checks"], engine, serial=stream.serial)
-    except (KeyboardInterrupt, SystemExit):
-        if run is not None:
-            with suppress(BaseException):
-                ledger.abandon(run["id"])
-        raise
-    except Exception:
-        if run is None:
-            raise
-        ledger.finish(run["id"], "error", [{"status": "error", "detail": f"worker {phase} failed"}], engine)
-    finally:
-        stack.close()
+            run.serve(backend, marker, turnstile)
+    except Exception:  # noqa: BLE001 - diagnostics of foreign firmware stay out of the record
+        run.fail()
     return True

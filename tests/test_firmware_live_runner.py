@@ -1,29 +1,34 @@
+"""Recordings, experiments and live views: what their allowance ends, and what is kept of them."""
+
 import hashlib
-import inspect
 import sqlite3
+import threading
 import time
-from types import SimpleNamespace
 
 import pytest
 from esp32_fixtures import initial_pads
-from firmware_fakes import FakeBackend
-from test_firmware_runner import RunnerStore, prepared_runner, write_trace
+from firmware_fakes import Alone, FakeBackend, run_one
+from test_firmware_runner import RunnerStore, prepared_runner, write_clock, write_trace
 
-from tracecad.firmware import execution, runner
-from tracecad.firmware import ledger as ledger_module
+from tracecad.firmware import allowance as allowances
+from tracecad.firmware import checking, execution, runner
+from tracecad.firmware.ledger import Reader
 from tracecad.firmware.live import LiveStore
-from tracecad.firmware.live_view import LiveView
-from tracecad.firmware.models import Scenario
+from tracecad.firmware.models import LONGEST_NS, Scenario
 from tracecad.firmware.qualification import digest
 from tracecad.firmware.service import ledger_for
+from tracecad.sim.allowance import Ended
+
+EDGE = "P {at} 27 {level} N gpio p\n"
 
 
 @pytest.fixture(autouse=True)
 def no_pause(monkeypatch):
-    monkeypatch.setattr(runner, "PUMP_SECONDS", 0, raising=False)
+    monkeypatch.setattr(runner, "PUMP_SECONDS", 0)
+    monkeypatch.setattr(allowances, "EXCHANGE_SECONDS", 0.02)
 
 
-def prepared(tmp_path, kind="live"):
+def prepared(tmp_path, kind="live", end_ns=None):
     store = RunnerStore(tmp_path)
     ledger = ledger_for(store, "test")
     flash = b"x" * (4 * 1024 * 1024)
@@ -31,292 +36,383 @@ def prepared(tmp_path, kind="live"):
     (ledger.root / "images").mkdir()
     (ledger.root / "images" / image).write_bytes(flash)
     ledger.assign(store.revision, "U1", "esp32-mini-1-n4", image)
-    scenario = ({"id": "power-on", "end_ns": 100} if kind == "start" else
-                {"id": "live", "end_ns": 60_000_000_000, "pulls": {"32": 1}})
+    scenario = ({"id": "power-on", "end_ns": end_ns or 100} if kind == "start" else
+                {"id": "live", "end_ns": LONGEST_NS, "pulls": {"32": 1}})
     scenario = Scenario.model_validate(scenario).model_dump(mode="json", exclude_none=True)
     run = ledger.enqueue_session(store.revision, digest(store.design), "U1", scenario, kind, "local")
-    return store, ledger, run
+    if kind == "live":
+        LiveStore(ledger.root).create(run["id"])
+    return store, ledger, run["id"]
 
 
-def trace(root, serial=b"private marker"):
+def trace(root, serial=b"private marker", *, clock_ns=50, lab="I 0 32 1\n"):
     (root.path / "tap.txt").write_text("trace-tap 1\n" + initial_pads(g27="H N") + "R 0 f 1 1\n")
-    (root.path / "lab.events").write_text("trace-lab 1\nI 0 32 1\n")
+    (root.path / "lab.events").write_text("trace-lab 1\n" + lab)
     (root.path / "uart.log").write_bytes(serial)
+    write_clock(root, clock_ns)
 
 
-def check(ledger, run, reason):
-    result = ledger.get(run["id"])
+def until_ended(allowance, pump=list):
+    """What a back end does while its emulator works."""
+    until = time.monotonic() + 10
+    while time.monotonic() < until:
+        allowance.tick(None, can_pause=True)
+        assert isinstance(pump(), list)
+        time.sleep(0.005)
+    raise AssertionError("nobody ended the run")
+
+
+def check(ledger, run_id, reason):
+    result = ledger.get(run_id)
     assert result["status"] == "unknown"
-    assert len(result["checks"]) == 1
-    row = result["checks"][0]
-    assert {key: value for key, value in row.items() if key != "elapsed_ms"} == {
-        "kind": "session", "status": "unknown", "detail": reason
-    }
+    row, = result["checks"]
+    assert (row["kind"], row["status"], row["detail"]) == ("session", "unknown", reason)
+    assert row["elapsed_ms"] >= 0
+    return row
 
 
-def test_start_and_qualification_options(tmp_path):
+def ending(ledger, run_id):
+    return Reader(ledger.root).followed(run_id)["work"]["ending"]
+
+
+def test_only_users_runs_get_an_allowance(tmp_path):
     store, ledger, run = prepared(tmp_path / "start", "start")
 
     def start(root, image, end_ns, pump, *_):
-        trace(root, b"start")
-        (root.path / "lab.events").write_text("trace-lab 1\n")
+        trace(root, b"start", lab="")
         return "engine"
 
     backend = FakeBackend(start)
-    assert runner.run_one(store, "test", "local", backend)
-    assert ledger.get(run["id"])["status"] == "unknown"
-    assert ledger.get(run["id"])["checks"] == []
-    assert ledger.serial(run["id"])["text"] == "start"
-    assert backend.options == [{}]
+    assert run_one(store, "test", "local", backend)
+    result = ledger.get(run)
+    assert (result["status"], result["checks"], result["engine"]) == ("unknown", [], "engine")
+    assert ledger.serial(run)["text"] == "start"
+    assert ending(ledger, run) == "DONE"
+    options, = backend.options
+    assert set(options) == {"allowance"}
     store, ledger, run = prepared_runner(tmp_path / "qualification", "qualification")
     backend = FakeBackend(lambda root, *args: (write_trace(root), "engine")[1])
-    assert runner.run_one(store, "test", "local", backend)
+    assert run_one(store, "test", "local", backend)
     assert backend.options == [{}]
     assert ledger.get(run["id"])["status"] == "pass"
 
 
-def test_stop_and_partial_lines_and_privacy(tmp_path, caplog):
+def test_stop_keeps_whole_lines_and_the_output_stays_private(tmp_path, caplog):
     store, ledger, run = prepared(tmp_path)
-    live = LiveStore(ledger.root)
 
-    def execute(root, image, end_ns, pump, *_):
+    def execute(root, image, end_ns, pump, *_, allowance):
         trace(root)
-        live.request_stop(run["id"])
-        assert pump() is execution.STOP
-        with (root.path / "tap.txt").open("a") as output:
-            output.write("P 3")
-        with (root.path / "lab.events").open("a") as output:
-            output.write("I 3")
-        return "engine"
+        pump()
+        ledger.ask_to_stop(run, "B")
+        try:
+            until_ended(allowance, pump)
+        finally:
+            with (root.path / "tap.txt").open("a") as output:
+                output.write(EDGE.format(at=60, level="L") + "P 7")
+            with (root.path / "lab.events").open("a") as output:
+                output.write("I 7")
+            write_clock(root, 70)
 
     backend = FakeBackend(execute)
-    assert runner.run_one(store, "test", "local", backend)
-    assert backend.options == [{"realtime": True}]
+    assert run_one(store, "test", "local", backend)
+    options, = backend.options
+    assert options["realtime"] is True and options["allowance"] is not None
     check(ledger, run, "stopped")
-    assert ledger.serial(run["id"])["text"] == "private marker"
-    assert live.read(run["id"], 0)["data"] == b"private marker"
-    assert live.session(run["id"])["began"] is not None
-    assert live.session(run["id"])["ended"] is not None
-    assert live.session(run["id"])["reason"] == "stopped"
-    assert "private marker" not in caplog.text
-    assert "private marker" not in str(ledger.get(run["id"]))
-    assert "private marker" not in str(ledger.trace(run["id"]))
+    assert ledger.serial(run)["text"] == "private marker"
+    assert ledger.trace(run)["events"][-1] == {"at_ns": 60, "kind": "gpio", "gpio": 27, "level": 0}
+    assert Reader(ledger.root).followed(run)["work"]["reached_ns"] == 70
+    session = LiveStore(ledger.root).session(run)
+    assert session["began"] is not None and session["ended"] is not None and session["reason"] == "stopped"
+    for shown in (caplog.text, str(ledger.get(run)), str(ledger.trace(run))):
+        assert "private marker" not in shown
 
 
-def test_stop_before_begin_is_held(tmp_path):
+@pytest.mark.parametrize("files", ["none", "empty", "without pulls"])
+def test_stop_reaches_a_live_view_that_has_not_begun(tmp_path, files):
     store, ledger, run = prepared(tmp_path)
-    live = LiveStore(ledger.root)
 
-    def execute(root, image, end_ns, pump, *_):
-        (root.path / "tap.txt").write_bytes(b"")
-        (root.path / "lab.events").write_bytes(b"")
-        (root.path / "uart.log").write_bytes(b"")
-        live.request_stop(run["id"])
-        assert pump() == []
-        trace(root)
-        assert pump() is execution.STOP
-        return "engine"
+    def execute(root, image, end_ns, pump, *_, allowance):
+        if files == "empty":
+            for name in execution.OUTPUTS:
+                (root.path / name).write_bytes(b"")
+        elif files == "without pulls":
+            trace(root, lab="", clock_ns=0)
+        pump()
+        ledger.ask_to_stop(run, "B")
+        until_ended(allowance, pump)
 
-    assert runner.run_one(store, "test", "local", FakeBackend(execute))
+    assert run_one(store, "test", "local", FakeBackend(execute))
     check(ledger, run, "stopped")
+    assert LiveStore(ledger.root).session(run)["began"] is None
 
 
-def test_queued_stop_skips_staging(tmp_path):
+def test_a_run_that_was_stopped_in_the_queue_is_never_staged(tmp_path):
     store, ledger, run = prepared(tmp_path)
-    live = LiveStore(ledger.root)
-    live.create(run["id"])
-    live.request_stop(run["id"])
+    assert ledger.ask_to_stop(run, "B") is False
     backend = FakeBackend()
-    assert runner.run_one(store, "test", "local", backend)
+    assert run_one(store, "test", "local", backend) is False
     assert backend.options == []
+    assert ledger.get(run)["checks"][0]["detail"] == "stopped"
+
+
+def test_stop_before_the_end_wins_over_a_complete_record(tmp_path):
+    """It came while the emulator ended or the rest was read."""
+    store, ledger, run = prepared(tmp_path, "start")
+
+    def execute(root, image, end_ns, pump, *_):
+        trace(root, lab="")
+        ledger.ask_to_stop(run, "B")
+        return "engine"
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
     check(ledger, run, "stopped")
-    assert ledger.get(run["id"])["engine"] == ""
-    assert not list(ledger.root.glob("trace-firmware-*"))
+    assert ledger.trace(run)["events"]
 
 
-@pytest.mark.parametrize(("setting", "value", "reason"), [
-    ("LIVE_SECONDS", 0, "limit"), ("UNATTENDED_SECONDS", -1, "unattended"),
-    ("MAX_LIVE_TAP_BYTES", 1, "pin-limit"), ("MAX_LIVE_SERIAL_BYTES", 1, "output-limit"),
-])
-def test_live_limits(tmp_path, monkeypatch, setting, value, reason):
-    store, ledger, run = prepared(tmp_path)
-    monkeypatch.setattr(runner, setting, value, raising=False)
+def test_stop_ends_the_checks_which_run_without_an_emulator(tmp_path, monkeypatch):
+    store, ledger, run = prepared(tmp_path, "start")
+    turnstile = Alone()
+    given_back = []
 
-    def execute(root, image, end_ns, pump, *_):
-        trace(root)
-        assert pump() is execution.STOP
+    def endless(_root, run_id, _scenario, _recorder, tick):
+        given_back.append(turnstile.given_back)
+        ledger.ask_to_stop(run_id, "B")
+        while True:
+            tick()
+            time.sleep(0.005)
+
+    monkeypatch.setattr(checking, "check", endless)
+    assert run_one(store, "test", "local", FakeBackend(lambda root, *_: trace(root, lab="") or "engine"), turnstile)
+    assert given_back == [1]
+    check(ledger, run, "stopped")
+
+
+def test_the_time_limit_holds_also_while_the_checks_are_answered(tmp_path, monkeypatch):
+    store, ledger, run = prepared(tmp_path, "start")
+    ledger.exchange(run, max_seconds=0.2)
+
+    def endless(_root, _run_id, _scenario, _recorder, tick):
+        while True:
+            tick()
+            time.sleep(0.005)
+
+    def execute(root, image, end_ns, pump, *_, allowance):
+        trace(root, lab="")
+        assert allowance.tick(None, can_pause=True)
         return "engine"
 
-    assert runner.run_one(store, "test", "local", FakeBackend(execute))
-    check(ledger, run, reason)
-    assert LiveStore(ledger.root).session(run["id"])["reason"] == reason
+    monkeypatch.setattr(checking, "check", endless)
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    assert check(ledger, run, "limit")["elapsed_ms"] >= 200
 
 
-def test_event_capacity_is_normal_end(tmp_path, monkeypatch):
+@pytest.mark.parametrize("code", ["MEMORY", "OUTPUT"])
+def test_what_the_back_end_ends_is_kept_too(tmp_path, code):
     store, ledger, run = prepared(tmp_path)
-    monkeypatch.setattr(ledger_module, "MAX_EVENTS", 2)
 
     def execute(root, image, end_ns, pump, *_):
         trace(root)
-        assert pump() is execution.STOP
-        return "engine"
+        raise Ended(code)
 
-    assert runner.run_one(store, "test", "local", FakeBackend(execute))
-    check(ledger, run, "pin-limit")
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    check(ledger, run, code.lower())
+    assert ending(ledger, run) == code
+    assert ledger.trace(run)["events"] and ledger.serial(run)["bytes"]
 
 
-def test_capacity_during_drain_is_normal_end(tmp_path, monkeypatch):
+def test_a_clean_up_that_fails_after_stop_does_not_change_the_end(tmp_path):
     store, ledger, run = prepared(tmp_path)
-    original_append = ledger.append
-    calls = []
 
-    def append(run_id, events):
-        calls.append(events)
-        if len(calls) > 1:
-            raise ledger_module.CapacityReached("event capacity reached")
-        original_append(run_id, events)
-
-    monkeypatch.setattr(runner, "ledger_for", lambda *_: ledger)
-    monkeypatch.setattr(ledger, "append", append)
-
-    def execute(root, image, end_ns, pump, *_):
+    def execute(root, image, end_ns, pump, *_, allowance):
         trace(root)
+        pump()
+        ledger.ask_to_stop(run, "B")
+        with pytest.raises(Ended):
+            until_ended(allowance, pump)
+        raise ValueError("QEMU cleanup not confirmed")
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    check(ledger, run, "stopped")
+
+
+def test_an_error_keeps_the_record_and_leaves_the_session_open(tmp_path):
+    store, ledger, run = prepared(tmp_path)
+
+    def fail(root, image, end_ns, pump, *_):
+        trace(root)
+        pump()
+        raise ValueError("private")
+
+    assert run_one(store, "test", "local", FakeBackend(fail))
+    result = ledger.get(run)
+    assert (result["status"], result["checks"]) == ("error", [{"status": "error", "detail": "worker execution failed"}])
+    assert ending(ledger, run) == "CRASHED"
+    assert ledger.trace(run)["events"]
+    assert LiveStore(ledger.root).session(run)["ended"] is None
+
+
+def test_an_old_image_says_what_to_do(tmp_path):
+    store, ledger, run = prepared(tmp_path, "start")
+
+    def execute(*_):
+        raise execution.OldImage
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    work = Reader(ledger.root).followed(run)["work"]
+    assert work["reason"] == "This emulator image is older than Trace. Build it again."
+
+
+def test_commands_wait_in_the_ledger_while_the_run_stands_still(tmp_path):
+    store, ledger, run = prepared(tmp_path)
+    turnstile = Alone()
+
+    def execute(root, image, end_ns, pump, *_, allowance):
+        trace(root)
+        assert allowance.tick(None, can_pause=True)
         assert pump() == []
-        with (root.path / "tap.txt").open("a") as output:
-            output.write("P 20 27 L N gpio p\n")
-        return "engine"
-
-    assert runner.run_one(store, "test", "local", FakeBackend(execute))
-    assert len(calls) == 2
-    check(ledger, run, "pin-limit")
-
-
-def test_natural_end(tmp_path):
-    store, ledger, run = prepared(tmp_path)
-    backend = FakeBackend(lambda root, *args: (trace(root), "engine")[1])
-    assert runner.run_one(store, "test", "local", backend)
-    check(ledger, run, "limit")
-    assert LiveStore(ledger.root).read(run["id"], 0)["data"] == b"private marker"
-
-
-def test_live_commands(tmp_path):
-    store, ledger, run = prepared(tmp_path)
-    live = LiveStore(ledger.root)
-
-    def execute(root, image, end_ns, pump, *_):
-        trace(root)
+        turnstile.waits_for = "turn"
+        assert not allowance.tick(None, can_pause=True)
+        ledger.inject(run, 32, 0)
         assert pump() == []
-        ledger.inject(run["id"], 32, 0)
+        turnstile.waits_for = None
+        assert allowance.tick(None, can_pause=True)
         assert pump() == [b"I 32 0\n"]
         with (root.path / "lab.events").open("a") as output:
-            output.write("I 20 32 0\n")
+            output.write("I 60 32 0\n")
+        write_clock(root, 70)
         assert pump() == []
-        ledger.inject(run["id"], 32, 1)
-        assert pump() == [b"I 32 1\n"]
-        live.request_stop(run["id"])
-        assert pump() is execution.STOP
-        return "engine"
+        ledger.inject(run, 32, 1)
+        ledger.ask_to_stop(run, "B")
+        until_ended(allowance)
 
-    assert runner.run_one(store, "test", "local", FakeBackend(execute))
+    assert run_one(store, "test", "local", FakeBackend(execute), turnstile)
     check(ledger, run, "stopped")
+    assert Reader(ledger.root).followed(run)["work"]["reason"] == "1 input had not arrived by then."
 
 
-def test_pump_pause_live_not_qualification(tmp_path, monkeypatch):
-    monkeypatch.setattr(runner, "PUMP_SECONDS", 0.05)
-    durations = []
-    store, ledger, run = prepared(tmp_path / "live")
-
-    def execute(root, image, end_ns, pump, *_):
-        trace(root)
-        pump()
-        before = time.monotonic()
-        pump()
-        durations.append(time.monotonic() - before)
-        return "engine"
-
-    runner.run_one(store, "test", "local", FakeBackend(execute))
-    check(ledger, run, "limit")
-    assert durations.pop() >= 0.05
-    store, ledger, run = prepared_runner(tmp_path / "qualification", "qualification")
-
-    def execute_qualification(root, image, end_ns, pump, *_):
-        write_trace(root)
-        pump()
-        before = time.monotonic()
-        pump()
-        durations.append(time.monotonic() - before)
-        return "engine"
-
-    runner.run_one(store, "test", "local", FakeBackend(execute_qualification))
-    assert ledger.get(run["id"])["status"] == "pass"
-    assert durations.pop() < 0.05
-
-
-def test_execution_error_does_not_end_session(tmp_path):
+def test_an_input_that_nobody_asked_for_is_an_error(tmp_path):
     store, ledger, run = prepared(tmp_path)
 
-    def fail(*args):
-        raise ValueError("failure")
+    def execute(root, image, end_ns, pump, *_):
+        trace(root, lab="I 0 32 1\nI 20 32 0\n")
+        pump()
 
-    assert runner.run_one(store, "test", "local", FakeBackend(fail))
-    assert ledger.get(run["id"])["status"] == "error"
-    assert LiveStore(ledger.root).session(run["id"])["ended"] is None
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    assert ledger.get(run)["status"] == "error"
 
 
-@pytest.mark.parametrize(("record", "count"), [
-    ("P 1 27 L N gpio p\n", 10001),
-    ("R 1 1 3 0\n", 1025),
-    ("U 1 gpio 0 0\n", 1025),
-])
-@pytest.mark.parametrize("kind", ["live", "qualification"])
-def test_tap_burst_capacity(tmp_path, monkeypatch, record, count, kind):
+@pytest.mark.parametrize("record", ["P {at} 27 L N gpio p\n", "R {at} 1 3 0\n", "U {at} gpio 0 0\n"])
+def test_a_record_has_no_fixed_size(tmp_path, record):
+    count = 12_000
+    store, ledger, run = prepared(tmp_path, "start", end_ns=count + 10)
+
+    def execute(root, image, end_ns, pump, *_):
+        trace(root, b"x" * (9 * 1024 * 1024), lab="")
+        with (root.path / "tap.txt").open("a") as output:
+            output.writelines(record.format(at=at) for at in range(1, count + 1))
+        return "engine"
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    followed = Reader(ledger.root).followed(run)
+    assert (followed["status"], followed["work"]["ending"], followed["work"]["reached_ns"]) == ("unknown", "DONE", count + 10)
+    assert followed["events"] > count
+    assert ledger.serial(run)["bytes"] == 9 * 1024 * 1024
+
+
+def test_nothing_follows_a_batch_that_the_disk_had_no_room_for(tmp_path, monkeypatch):
+    store, ledger, run = prepared(tmp_path, "start")
+
+    def execute(root, image, end_ns, pump, *_):
+        trace(root, lab="", clock_ns=10)
+        pump()
+        monkeypatch.setattr(allowances, "SMALL_RECORD_BYTES", 1)
+        monkeypatch.setattr(allowances, "DISK_RESERVE_BYTES", 1 << 62)
+        with (root.path / "tap.txt").open("a") as output:
+            output.write(EDGE.format(at=20, level="L"))
+        write_clock(root, 30)
+        try:
+            pump()
+        finally:
+            monkeypatch.setattr(allowances, "DISK_RESERVE_BYTES", 0)
+            with (root.path / "tap.txt").open("a") as output:
+                output.write(EDGE.format(at=40, level="H"))
+            write_clock(root, 50)
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    check(ledger, run, "disk")
+    followed = Reader(ledger.root).followed(run)
+    assert followed["work"]["reached_ns"] == 10
+    assert all(event["at_ns"] < 10 for event in ledger.trace(run)["events"])
+
+
+def test_recordings_are_paced_and_qualifications_are_not(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "PUMP_SECONDS", 0.05)
+    durations = {}
+
+    def twice(name, write):
+        def execute(root, image, end_ns, pump, *_):
+            write(root)
+            pump()
+            before = time.monotonic()
+            pump()
+            durations[name] = time.monotonic() - before
+            return "engine"
+        return FakeBackend(execute)
+
+    store, _, _ = prepared(tmp_path / "start", "start")
+    run_one(store, "test", "local", twice("start", lambda root: trace(root, lab="")))
+    store, ledger, run = prepared_runner(tmp_path / "qualification", "qualification")
+    run_one(store, "test", "local", twice("qualification", write_trace))
+    assert ledger.get(run["id"])["status"] == "pass"
+    assert durations["start"] >= 0.045 > durations["qualification"]
+
+
+@pytest.mark.parametrize(("record", "count"), [("P 1 27 L N gpio p\n", 10001), ("R 1 1 3 0\n", 1025), ("U 1 gpio 0 0\n", 1025)])
+def test_evidence_keeps_its_fixed_sizes(tmp_path, monkeypatch, record, count):
     from tracecad.firmware import stream
 
     monkeypatch.setattr(stream, "_CHUNK", 1024 * 1024)
-    if kind == "live":
-        store, ledger, run = prepared(tmp_path)
-    else:
-        store, ledger, run = prepared_runner(tmp_path, "qualification")
+    store, ledger, run = prepared_runner(tmp_path, "qualification")
 
     def execute(root, image, end_ns, pump, *_):
-        if kind == "live":
-            trace(root)
-        else:
-            write_trace(root)
-            (root.path / "uart.log").write_bytes(b"private marker")
+        write_trace(root)
         with (root.path / "tap.txt").open("a") as output:
             output.write(record * count)
-        result = pump()
-        if kind == "live":
-            assert result is execution.STOP
+        pump()
         return "engine"
 
-    assert runner.run_one(store, "test", "local", FakeBackend(execute))
-    if kind == "live":
-        check(ledger, run, "pin-limit")
-        assert ledger.serial(run["id"])["text"] == "private marker"
-    else:
-        assert ledger.get(run["id"])["status"] == "error"
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    assert ledger.get(run["id"])["status"] == "error"
 
 
-@pytest.mark.parametrize("stop", [False, True])
-def test_tap_burst_after_last_pump(tmp_path, stop):
-    store, ledger, run = prepared(tmp_path)
-    live = LiveStore(ledger.root)
+def test_a_qualification_is_stopped_by_its_pump(tmp_path):
+    store, ledger, run = prepared_runner(tmp_path, "qualification")
 
     def execute(root, image, end_ns, pump, *_):
-        trace(root)
-        assert pump() == []
-        if stop:
-            live.request_stop(run["id"])
-            assert pump() is execution.STOP
-        with (root.path / "tap.txt").open("a") as output:
-            output.write("P 1 27 L N gpio p\n" * 10001)
+        write_trace(root)
+        ledger.ask_to_stop(run["id"], "B")
+        until = time.monotonic() + 10
+        while pump() is not execution.STOP:
+            assert time.monotonic() < until
+            time.sleep(0.005)
         return "engine"
 
-    assert runner.run_one(store, "test", "local", FakeBackend(execute))
-    check(ledger, run, "pin-limit")
-    assert ledger.serial(run["id"])["text"] == "private marker"
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    result = ledger.get(run["id"])
+    assert (result["status"], result["checks"]) == ("error", [{"status": "error", "detail": "stopped before the run ended"}])
+
+
+def test_a_stored_qualification_that_is_too_long_never_starts(tmp_path):
+    store, ledger, run = prepared_runner(tmp_path, "qualification")
+    with sqlite3.connect(ledger.path) as db:
+        scenario = {**run["scenario"], "end_ns": 60_000_000_001}
+        import json
+
+        db.execute("UPDATE runs SET scenario=?, digest=?", (json.dumps(scenario), digest(scenario)))
+    backend = FakeBackend()
+    assert run_one(store, "test", "local", backend)
+    assert backend.options == []
+    assert ledger.get(run["id"])["checks"] == [{"status": "error", "detail": "worker validation failed"}]
 
 
 def test_live_end_database_failure_is_best_effort(tmp_path, monkeypatch, caplog):
@@ -325,67 +421,21 @@ def test_live_end_database_failure_is_best_effort(tmp_path, monkeypatch, caplog)
     def fail(*args):
         raise sqlite3.OperationalError("private database detail")
 
+    def execute(root, image, end_ns, pump, *_, allowance):
+        trace(root)
+        ledger.ask_to_stop(run, "B")
+        until_ended(allowance, pump)
+
     monkeypatch.setattr(LiveStore, "end", fail)
-    backend = FakeBackend(lambda root, *args: (trace(root), "engine")[1])
-    assert runner.run_one(store, "test", "local", backend)
-    check(ledger, run, "limit")
-    assert len(caplog.records) == 1
-    assert "OperationalError" in caplog.text
-    assert "private database detail" not in caplog.text
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    check(ledger, run, "stopped")
+    assert "OperationalError" in caplog.text and "private database detail" not in caplog.text
 
 
-@pytest.mark.parametrize("reason", ["stopped", "limit"])
-def test_live_duration_is_durable_and_matches_view(tmp_path, monkeypatch, reason):
-    store, ledger, run = prepared(tmp_path)
-    live = LiveStore(ledger.root)
-    clock = [100.0]
-    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time, sleep=time.sleep))
-
-    def execute(root, image, end_ns, pump, *_):
-        trace(root)
-        assert pump() == []
-        clock[0] += 2.5
-        if reason == "stopped":
-            live.request_stop(run["id"])
-            assert pump() is execution.STOP
-        return "engine"
-
-    assert runner.run_one(store, "test", "local", FakeBackend(execute))
-    check_row = ledger.get(run["id"])["checks"][0]
-    assert check_row["detail"] == reason
-    assert check_row["elapsed_ms"] == 2500
-    assert LiveView(ledger.root, run["id"], True, {}).answer(0, 0)["session"]["elapsed_ms"] == 2500
-
-
-def test_queued_cancellation_has_no_duration(tmp_path):
-    store, ledger, run = prepared(tmp_path)
-    live = LiveStore(ledger.root)
-    live.create(run["id"])
-    live.request_stop(run["id"])
-    assert runner.run_one(store, "test", "local", FakeBackend())
-    assert "elapsed_ms" not in ledger.get(run["id"])["checks"][0]
-    assert LiveView(ledger.root, run["id"], True, {}).answer(0, 0)["session"]["elapsed_ms"] is None
-
-
-def test_duration_is_capped_at_live_limit(tmp_path, monkeypatch):
-    store, ledger, run = prepared(tmp_path)
-    clock = [100.0]
-    monkeypatch.setattr(runner, "LIVE_SECONDS", 1)
-    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time, sleep=time.sleep))
-
-    def execute(root, image, end_ns, pump, *_):
-        trace(root)
-        assert pump() == []
-        clock[0] += 2.5
-        assert pump() is execution.STOP
-        clock[0] += 5
-        return "engine"
-
-    assert runner.run_one(store, "test", "local", FakeBackend(execute))
-    assert ledger.get(run["id"])["checks"][0]["elapsed_ms"] == 1000
-
-
-def test_pump_and_drain_have_named_boundaries():
-    source = inspect.getsource(runner.run_one)
-    assert "def paced_pump(" in source
-    assert "def drain(" in source
+def test_no_thread_of_a_run_is_left(tmp_path):
+    store, _, run = prepared(tmp_path, "start")
+    assert run_one(store, "test", "local", FakeBackend(lambda root, *_: trace(root, lab="") or "engine"))
+    until = time.monotonic() + 10
+    while any(run[:8] in thread.name for thread in threading.enumerate()):
+        assert time.monotonic() < until
+        time.sleep(0.01)
