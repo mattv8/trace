@@ -1,4 +1,4 @@
-import type { Component, Finding, Job, Project, ProjectNote, ProjectSummary } from './types'
+import type { Component, Finding, Job, Project, ProjectNote, ProjectSummary, SystemNotes, SystemNotesText } from './types'
 import type { LabAnyRun, LabInfo, LabResultSummary, LabRun, LabRunAnswer, LabRunDetail, LabRunList, LabRunRequest, LabStoredResult } from './lab'
 import type { FirmwareEvidenceView, PinTraceView } from './labFirmware'
 import { parseFirmwareEvidence, parsePinTrace } from './labFirmwareGuard'
@@ -108,9 +108,10 @@ function readable(response: Response, signal?: AbortSignal | null): Answer {
   }
 }
 
-export function createApi(token: string, canWrite: (path: string) => boolean = () => true, notifyUnauthorized = true) {
+export function createApi(token: string, canWrite: (path: string) => boolean = () => true, notifyUnauthorized = true, account?: string) {
   async function request(path: string, init: RequestInit = {}, viewerAllowed = false): Promise<Answer> {
     const headers: Record<string, string> = {}
+    new Headers(init.headers).forEach((value, name) => { headers[name] = value })
     const mutation = !['GET', 'HEAD'].includes((init.method ?? 'GET').toUpperCase())
     if (mutation && !viewerAllowed && !canWrite(path)) throw new ApiError(403, 'This project is read-only')
     if (token) headers.Authorization = `Bearer ${token}`
@@ -142,7 +143,12 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
   const projectPath = (name: string) => `/api/projects/${encodeURIComponent(name)}`
   const withData = (dataId?: string | null, sign: '?' | '&' = '?') => dataId ? `${sign}data_id=${encodeURIComponent(dataId)}` : ''
   const resultPath = (name: string, id: string) => `${projectPath(name)}/lab/results/${encodeURIComponent(id)}`
+  // Bind personal notes to the account that opened the page.
+  const notesHeaders = account ? { 'X-Trace-Account': account } : undefined
   return {
+    systemNotes: async (signal?: AbortSignal): Promise<SystemNotes> => (await request('/api/system-notes', { headers: notesHeaders, ...(signal ? { signal } : {}) })).json(),
+    systemNotesVersion: async (version: number): Promise<SystemNotesText> => (await request(`/api/system-notes/versions/${version}`, { headers: notesHeaders })).json(),
+    saveSystemNotes: async (text: string, version: number): Promise<SystemNotes> => (await request('/api/system-notes', { method: 'POST', headers: notesHeaders, body: JSON.stringify({ text, version }) }, true)).json(),
     notes: async (name: string): Promise<ProjectNote[]> => ((await (await request(`${projectPath(name)}/notes`)).json()) as { notes: ProjectNote[] }).notes,
     addNote: async (name: string, text: string): Promise<ProjectNote> => (await request(`${projectPath(name)}/notes`, { method: 'POST', body: JSON.stringify({ text }) })).json(),
     editNote: async (name: string, id: string, text: string, version: number): Promise<ProjectNote> => (await request(`${projectPath(name)}/notes/${encodeURIComponent(id)}`, { method: 'POST', body: JSON.stringify({ text, version }) })).json(),

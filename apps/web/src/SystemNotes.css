@@ -1,0 +1,27 @@
+#system-notes-layout { display: grid; gap: var(--gap-panel); align-items: start; min-width: 0; }
+#system-notes-layout > * { min-width: 0; }
+#system-notes-empty, .system-notes-form, .system-notes-viewing, #system-notes-conflict { display: grid; gap: var(--space-3); }
+#system-notes-empty h4, #system-notes-empty p, .system-notes-topics { margin: 0; }
+.system-notes-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.system-notes-prompt { flex-basis: 100%; min-width: 0; }
+.system-notes-topics { display: grid; gap: var(--space-3); max-width: 78ch; }
+.system-notes-topics dt { font-weight: 400; color: var(--color-text-strong); }
+.system-notes-topics dd { margin: 0; color: var(--color-text-secondary); font-size: var(--text-sm); }
+.system-notes-add { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-3); background: var(--color-widget); border: 1px solid var(--color-border); border-radius: var(--radius-pane); }
+.system-notes-field { field-sizing: content; min-height: 20lh; max-height: calc(100dvh - 220px); overflow: auto; }
+#system-notes-conflict > .btn { justify-self: start; }
+.system-notes-theirs { max-height: 24em; overflow: auto; }
+#system-notes-version-list { margin: 0; padding: 0; list-style: none; }
+.system-notes-version { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.system-notes-diff ul { list-style: none; margin: 0; padding: 0; }
+.system-notes-diff [data-diff-line] { display: grid; grid-template-columns: 1em minmax(0, 1fr); gap: var(--space-1); padding: var(--space-1) var(--space-2); border-radius: var(--radius-control); overflow-wrap: anywhere; }
+.system-notes-diff [data-diff-line="removed"] { background: color-mix(in srgb, var(--color-error) 14%, var(--color-widget)); }
+.system-notes-diff [data-diff-line="added"] { background: color-mix(in srgb, var(--color-success) 14%, var(--color-widget)); }
+.system-notes-diff [data-diff-line="removed"] > [aria-hidden] { color: var(--color-error); }
+.system-notes-diff [data-diff-line="added"] > [aria-hidden] { color: var(--color-success); }
+@media (min-width: 1024px) {
+  #system-notes-layout[data-sidebar] { grid-template-columns: minmax(0, 1fr) 320px; grid-template-rows: auto 1fr; }
+  #system-notes-empty .system-notes-topics { max-width: none; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+  #system-notes-layout[data-sidebar] > #system-notes { grid-column: 1; grid-row: 1 / span 2; }
+  #system-notes-layout[data-sidebar] > #system-notes-guide, #system-notes-layout[data-sidebar] > #system-notes-versions { grid-column: 2; }
+}
