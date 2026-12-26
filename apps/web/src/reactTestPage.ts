@@ -18,6 +18,8 @@ export class FakeNode {
   removeAttribute() {}
   addEventListener() {}
   removeEventListener() {}
+  focus() {}
+  scrollIntoView() {}
   getBoundingClientRect() { return { width: 0, height: 0 } }
   querySelector() { return null }
   all(): FakeNode[] { return [this, ...this.childNodes.flatMap(child => child.all())] }

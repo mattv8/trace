@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { readChipSeconds, recordNote } from './labRecord'
+import { useRefusalInView } from './useRefusalInView'
 import './LabRecord.css'
 
 type Props = {
@@ -28,6 +29,7 @@ export function LabRecord({ mcuRef, text, onText, longestNs: longestChoiceNs, is
   const inputId = `lab-record-seconds-${mcuRef}`
   const noteId = `lab-record-note-${mcuRef}`
   const wrong = problem || refusal
+  const reason = useRefusalInView(wrong, mcuRef)
   const hasNote = !!wrong || !isBlocked
 
   function edit(next: string) {
@@ -44,6 +46,8 @@ export function LabRecord({ mcuRef, text, onText, longestNs: longestChoiceNs, is
     if (time.problem === undefined) return onRecord(time.ns)
     setProblem(time.problem)
     input.current?.focus()
+    // At a second press the same reason is there already.
+    reason.current?.scrollIntoView({ block: 'nearest' })
   }
 
   return <form className="toolbar lab-record" data-record-for={mcuRef} noValidate onSubmit={record}>
@@ -52,7 +56,7 @@ export function LabRecord({ mcuRef, text, onText, longestNs: longestChoiceNs, is
       <input ref={input} id={inputId} className="num lab-record-seconds" inputMode="decimal" autoComplete="off" value={text} aria-invalid={!!problem || undefined}
         aria-describedby={hasNote ? noteId : undefined} onChange={event => edit(event.target.value)} /> s</span>}
     <span className="mono lab-power-ref">{mcuRef}</span>
-    {wrong ? <p key="problem" id={noteId} role="alert" className="lab-field-error">{wrong}</p>
+    {wrong ? <p key="problem" ref={reason} id={noteId} role="alert" className="lab-field-error">{wrong}</p>
       : !isBlocked && <p key="note" id={noteId} className="muted">{recordNote(notedNs, { isOn, places })}</p>}
   </form>
 }

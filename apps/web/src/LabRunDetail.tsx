@@ -6,6 +6,7 @@ import { endedBadge, evidenceLine, lastStep, openBadge, runEnd, runTitle, type R
 import { MetaRow } from './MetaRow'
 import { labIoBounds, labRunColumnsBounds } from './panelSizes'
 import { ResizeHandle } from './ResizeHandle'
+import { useRefusalInView } from './useRefusalInView'
 import { useContainerWidthBand, useResizablePane } from './useResizablePane'
 import './LabRunDetail.css'
 
@@ -23,6 +24,7 @@ export function canResizeRunColumnsHeight({ isStacked, hasIo, serialReadable }: 
 export function LabRunDetail({ run, times, now, revision, history, problem, onRetry, io, serial, pins, experiment, serialReadable, open, ending }: Props) {
   const detailRef = useRef<HTMLElement>(null)
   const columnsRef = useRef<HTMLDivElement>(null)
+  const refusalRef = useRefusalInView(ending.problem, run.id)
   const detailBand = useContainerWidthBand(detailRef, MIN_SIDE_BY_SIDE_WIDTH_PX)
   const isStacked = detailBand === 'narrow'
   const canResizeHeight = canResizeRunColumnsHeight({ isStacked, hasIo: Boolean(io), serialReadable })
@@ -61,7 +63,7 @@ export function LabRunDetail({ run, times, now, revision, history, problem, onRe
         {end.action && <button type="button" className="btn" data-variant="secondary" data-run-action="again" aria-disabled={ending.isStarting || undefined}
           onClick={() => { if (!ending.isStarting) ending.onAgain(run, end.action!.limitS) }}>{end.action.label}</button>}
       </div>}
-      {ending.problem && <p role="alert" className="lab-field-error lab-run-refusal">{ending.problem}</p>}
+      {ending.problem && <p ref={refusalRef} role="alert" className="lab-field-error lab-run-refusal">{ending.problem}</p>}
     {run.revision !== revision && <div className="banner" data-tone="info"><span>This run used revision <span className="mono">{run.revision.slice(0, 12)}</span>, {isOlder ? 'before the latest design change. Its results may not hold now.' : 'not the one shown.'}</span></div>}
     {run.status === 'error' && !end && !open && <div role="alert" className="banner" data-tone="error"><span>The run ended with an error. It is not a result{detail ? `: ${detail}` : ''}.</span></div>}
     {problem && <div role="alert" className="banner" data-tone="error"><span>{problem}</span> <button className="btn" data-variant="link" type="button" onClick={onRetry}>Retry</button></div>}

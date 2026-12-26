@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 from playwright.sync_api import (
     BrowserContext,
     Error,
+    Locator,
     Page,
     Request,
     expect,
@@ -753,6 +754,13 @@ def exercise_late_response(page: Page) -> None:
     expect(check).to_contain_text("2200")
 
 
+def text_page(text: bytes, query: dict) -> dict:
+    """A page of the serial output, as the server answers it."""
+    after = int(query["after"][0])
+    data = text[after:after + int(query["limit"][0])]
+    return {"data": base64.b64encode(data).decode(), "next": after + len(data), "more": after + len(data) < len(text), "bytes": len(text)}
+
+
 class LongRecord:
     """A recording of 1200 s in the answers of the server: a lamp that changes every 60 ms, a relay that changes once, and more text than fits a page."""
     END_NS = 1200 * 10**9
@@ -787,10 +795,7 @@ class LongRecord:
                 "events": bisect.bisect_right(self.times, to_ns) - bisect.bisect_left(self.times, from_ns)}
 
     def serial(self, query: dict) -> dict:
-        after = int(query["after"][0])
-        data = self.text[after:after + int(query["limit"][0])]
-        return {"data": base64.b64encode(data).decode(), "next": after + len(data),
-                "more": after + len(data) < len(self.text), "bytes": len(self.text)}
+        return text_page(self.text, query)
 
     def answer(self, part: str, query: dict) -> dict | None:
         """None while a part of the record cannot be read."""
@@ -968,7 +973,8 @@ class FirmwareFake:
         elif path.endswith("/trace"):
             route.fulfill(json={"events": self.events, "next": len(self.events), "more": False})
         elif path.endswith("/serial"):
-            route.fulfill(json={"text": self.text, "bytes": len(self.text.encode()), "truncated": False})
+            query, text = parse_qs(urlsplit(request.url).query), self.text.encode()
+            route.fulfill(json=text_page(text, query) if "after" in query else {"text": self.text, "bytes": len(text), "truncated": False})
         elif path == f"/runs/{self.run['id']}":
             route.fulfill(json=self.run)
         elif found := next((run for run in self.capabilities["runs"] if path == f"/runs/{run['id']}"), None):
@@ -1290,6 +1296,20 @@ def exercise_firmware_older_server(page: Page, fake: FirmwareFake) -> None:
     fake.capabilities["limits"] = limits
 
 
+def refuse_start(route) -> None:
+    route.fulfill(status=409, json={"detail": "No", "code": "too-many-runs"})
+
+
+def expect_refusal_in_view(pressed: Locator, reason: Locator) -> None:
+    """Also with the pressed control at the lower edge, where the reason below it would be out of view."""
+    pressed.focus()
+    pressed.evaluate("element => element.scrollIntoView({block: 'end'})")
+    pressed.press("Enter")
+    expect(reason).to_contain_text("as many open runs")
+    expect(reason).to_be_in_viewport(ratio=1)
+    expect(pressed).to_be_focused()
+
+
 def exercise_firmware_runs(page: Page, fake: FirmwareFake, label: str) -> None:
     """A long recording from its start to its end, beside the list, the limit and the other part of Lab."""
     page.locator("#lab-run-announce").evaluate("""element => {
@@ -1343,6 +1363,10 @@ def exercise_firmware_runs(page: Page, fake: FirmwareFake, label: str) -> None:
     expect(page.locator("#lab-limit")).to_contain_text("Time limit: 30 minutes")
     assert fake.bodies[-1] == ("limit", {"max_seconds": 1800, "run": run_id}), fake.bodies
     expect_unique_ids(page)
+    detail = page.locator("#firmware-run-detail")
+    expect(detail.locator("#firmware-serial")).to_contain_text("serial marker")
+    expect(detail.get_by_role("alert")).to_have_count(0)
+    expect(detail).not_to_contain_text("could not be loaded")
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-firmware-run.png"))
 
     parts.get_by_role("button", name=re.compile(r"^Circuit")).click()
@@ -1370,7 +1394,12 @@ def exercise_firmware_runs(page: Page, fake: FirmwareFake, label: str) -> None:
     expect(row).to_contain_text("Stopped")
     summary = page.locator("#firmware-run-summary")
     expect(summary).to_contain_text("Stopped at 412 of 1200 s of chip time, after 2:12.")
-    summary.get_by_role("button", name="Run again").press("Enter")
+    again = summary.get_by_role("button", name="Run again")
+    page.route(f"{fake.base}/start", refuse_start)
+    expect_refusal_in_view(again, summary.locator(".lab-run-refusal"))
+    expect_refusal_in_view(seconds, note)
+    page.unroute(f"{fake.base}/start", refuse_start)
+    again.press("Enter")
     expect(entry).to_have_count(1)
     expect(name).to_be_focused()
     assert [body["end_ns"] for path, body in fake.bodies if path == "/start"] == [1200 * 10**9] * 2
