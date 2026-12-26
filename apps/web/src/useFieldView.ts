@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { createApi } from './api'
 import { fieldQuantities } from './fieldApi'
 import type { FieldAnswer, FieldChannel, FieldMoment, FieldOptions, FieldPin, FieldQuantity, FieldRunState, FieldSamples, FieldScale, FieldSummary, FieldTab, FieldTrace, ImpedanceAnswer } from './fieldApi'
 import { createFieldClock, type FieldClock } from './fieldClock'
 import type { FieldData, FieldPlace } from './fieldData'
 import { fieldHeights } from './fieldPicture'
-import { createFieldSession, emptySession, isActive, type FieldSession } from './fieldSession'
+import { createFieldSession, emptySession, isActive, type FieldSession, type FieldSessionState } from './fieldSession'
 import type { LabResultSummary } from './lab'
 import { kisiKey, kisiNets, remembered, withKisi, type KisiPieces, type KisiQuality } from './fieldKisi'
 import { placeQuantity } from './fieldTexts'
@@ -13,6 +13,7 @@ import { readLabState, writeLabState } from './labPart'
 import { resultTitle } from './labResults'
 import type { SavedFieldDisplay } from './layoutView'
 import type { ProjectLayoutView } from './useLayoutView'
+import { useSession } from './useSession'
 
 export type { FieldChannel, FieldMoment, FieldOptions, FieldQuantity, FieldRunState, FieldSamples, FieldScale, FieldSummary, FieldTab, FieldTrace } from './fieldApi'
 export type { FieldClock } from './fieldClock'
@@ -130,14 +131,20 @@ const hasFields = (state: FieldRunState | null) => state === 'ready' || isActive
 
 /**
  * The result Layout and 3D View show: the one chosen in Lab while it has fields or gets some, otherwise the newest such one.
- * `stopped` stays as well, so that nobody who presses Stop finds the fields of another result there.
+ * `followed` stays as well, so that whoever waits for its fields sees how they ended and can try again.
  */
-export function boardResult(chosen: FieldResult | null, chosenState: FieldRunState | null, results: ListedResult[], { revision, stopped }: { revision: string; stopped: string | null }): FieldResult | null {
-  if (chosen && (chosenState === null || hasFields(chosenState) || chosen.id === stopped)) return chosen
-  const newest = results.find(item => item.revision === revision && (hasFields(item.fields ?? null) || item.id === stopped))
+export function boardResult(chosen: FieldResult | null, chosenState: FieldRunState | null, results: ListedResult[], { revision, followed }: { revision: string; followed: string | null }): FieldResult | null {
+  if (chosen && (chosenState === null || hasFields(chosenState) || chosen.id === followed)) return chosen
+  const ofRevision = results.filter(item => item.revision === revision)
+  const newest = ofRevision.find(item => item.id === followed) ?? ofRevision.find(item => hasFields(item.fields ?? null))
   if (!newest) return chosen
   const { bench, corner } = newest.settings ?? {}
   return { id: newest.id, label: resultTitle(newest), revision, bench: bench === undefined ? null : String(bench), corner: corner === undefined ? undefined : String(corner), axis: null }
+}
+
+/** The result that a person waits for, or whose calculation ended without fields before their eyes. Also after a reload a stopped one is meant. */
+export function followedResult({ result, state, code, isFollowed }: Pick<FieldSessionState, 'result' | 'state' | 'code' | 'isFollowed'>): string | null {
+  return state !== 'ready' && (isFollowed || (state === 'none' && code === 'STOPPED')) ? result : null
 }
 
 /** What still counts beside a new list from the server: only the state of the result that the session follows. */
@@ -289,7 +296,7 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, lay
   const reportError = useRef(onError)
   reportError.current = onError
   const session = useMemo(() => createFieldSession(api, name, error => reportError.current(error)), [api, name])
-  const answered = useSyncExternalStore(session.subscribe, session.get)
+  const answered = useSession(session)
   const [settings, setSettings] = useState(() => loadSettings(storageKey))
   if (settings.key !== storageKey) setSettings(loadSettings(storageKey))
   const [choice, setChoice] = useState<{ project: string; result: FieldResult | null }>({ project: name, result: null })
@@ -323,8 +330,8 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, lay
   const results = useMemo(() => listed.project !== name ? [] : listed.results.map(item => ({ ...item, fields: seenStates.current.get(item.id) ?? item.fields })), [listed, name, answered.result, answered.state])
   const knownState = chosen && (seenStates.current.get(chosen.id) ?? results.find(item => item.id === chosen.id)?.fields ?? null)
   const onOtherTab = lastWanted.current?.session === session ? lastWanted.current.result : null
-  const stopped = answered.state === 'none' && answered.code === 'STOPPED' ? answered.result : null
-  const forBoard = useMemo(() => boardResult(chosen, knownState, results, { revision, stopped }), [chosen, knownState, results, revision, stopped])
+  const followed = followedResult(answered)
+  const forBoard = useMemo(() => boardResult(chosen, knownState, results, { revision, followed }), [chosen, knownState, results, revision, followed])
   const wanted = tab === 'Lab' ? chosen : onBoard ? forBoard : onOtherTab
   const wantedId = wanted?.id ?? null
   useEffect(() => {

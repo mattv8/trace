@@ -14,7 +14,7 @@ function slowServer() {
   }))
   return { send: () => body.enqueue(PART), end: () => body.close() }
 }
-const download = (abandoned?: AbortSignal) => within(10_000, signal => createApi('').labFieldsData('board', 'one', signal), abandoned)
+const download = (abandoned?: AbortSignal) => within(10_000, signal => createApi('').labFieldsData('board', 'one', 'data', signal), abandoned)
 
 beforeEach(() => { vi.useFakeTimers() })
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })

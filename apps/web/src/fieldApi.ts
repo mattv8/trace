@@ -81,6 +81,8 @@ export interface FieldAnswer {
   ahead: number | null
   options: FieldOptions
   summary: FieldSummary | null
+  /** Names the published data while `ready`. Another calculation has another one, and earlier fields come back with theirs. */
+  data_id: string | null
 }
 
 export interface FieldTrace {

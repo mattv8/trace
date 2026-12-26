@@ -15,7 +15,7 @@ vi.mock('./fieldPicture', () => ({
 }))
 
 const answer = (state: FieldRunState, more: Partial<FieldAnswer> = {}): FieldAnswer =>
-  ({ state, code: null, reason: null, ended_by: null, needs_seconds: null, elapsed_s: null, progress: 0, limit_s: 600, project_limit_s: 600, ahead: null, options: {}, summary: null, ...more })
+  ({ state, code: null, reason: null, ended_by: null, needs_seconds: null, elapsed_s: null, progress: 0, limit_s: 600, project_limit_s: 600, ahead: null, options: {}, summary: null, data_id: state === 'ready' ? 'data 1' : null, ...more })
 const pad = (id: string): FieldTrace => ({ id, label: id, unit: 'V', net: 'V5', ref: 'J2', pad: '1', report_name: null, default: null, points: 1, complex: false })
 
 function setup(states: FieldAnswer[] = [answer('ready')]) {
@@ -39,6 +39,8 @@ function deferred<T>() {
   return { promise, resolve }
 }
 const aSignal = expect.any(AbortSignal)
+const never = () => new Promise<never>(() => {})
+const wait = (milliseconds: number) => vi.advanceTimersByTimeAsync(milliseconds)
 const settle = () => vi.advanceTimersByTimeAsync(0)
 
 beforeEach(() => { vi.useFakeTimers() })
@@ -109,8 +111,6 @@ describe('asking for the state', () => {
 })
 
 describe('a request that never answers', () => {
-  const never = () => new Promise<never>(() => {})
-  const wait = (milliseconds: number) => vi.advanceTimersByTimeAsync(milliseconds)
 
   it('does not end the asking for the state', async () => {
     const { api, onError, session } = setup([answer('calculating', { progress: 0.4 }), answer('ready')])
@@ -181,14 +181,14 @@ describe('a request that never answers', () => {
     session.select('one')
     await settle()
     session.calculate()
-    await wait(10_000 + 180_000)
+    await wait(10_000 + 100_000)
     expect(session.get().state).toBe('none')
     api.labFields.mockResolvedValue(answer('calculating'))
     await wait(5000)
     expect(session.get().state).toBe('calculating')
   })
 
-  it('finds it also after another result was open, and asks no more once a start is answered', async () => {
+  it('finds it also after another result was open, and asks no more after two minutes', async () => {
     const { api, session } = setup([answer('refused')])
     api.labFieldsRun.mockImplementationOnce(never)
     session.select('one')
@@ -201,9 +201,53 @@ describe('a request that never answers', () => {
     const asked = api.labFields.mock.calls.length
     await wait(10_000)
     expect(api.labFields.mock.calls.length).toBe(asked + 2)
-    session.calculate()
+    await wait(65_000)
+    const last = api.labFields.mock.calls.length
     await wait(60_000)
-    expect(api.labFields.mock.calls.length).toBe(asked + 2)
+    expect(api.labFields.mock.calls.length).toBe(last)
+  })
+
+  const stopped = answer('none', { code: 'STOPPED' })
+  it.each<[string, (api: ReturnType<typeof setup>['api'], session: ReturnType<typeof setup>['session']) => Promise<void>]>([
+    ['started again and stopped', async (api, session) => {
+      api.labFieldsRun.mockResolvedValueOnce(answer('calculating'))
+      session.calculate()
+      await settle()
+      session.stop()
+      await settle()
+    }],
+    ['started again with options that the server refuses', async (api, session) => {
+      api.labFieldsRun.mockRejectedValueOnce(new ApiError(400, 'mesh_mm: too small'))
+      session.calculate({ mesh_mm: 0 })
+      await settle()
+    }],
+  ])('finds a late start also when it was %s in the meantime', async (_, meanwhile) => {
+    const { api, session } = setup([stopped])
+    api.labFieldsRun.mockImplementationOnce(never)
+    session.select('one')
+    await settle()
+    session.calculate()
+    await wait(10_000)
+    await meanwhile(api, session)
+    expect(session.get().state).toBe('none')
+    api.labFields.mockResolvedValue(answer('calculating'))
+    await wait(5000)
+    expect(session.get().state).toBe('calculating')
+  })
+
+  it('finds a late start also when a second one was answered before the first was given up', async () => {
+    const { api, session } = setup([stopped])
+    api.labFieldsRun.mockImplementationOnce(never)
+    session.select('one')
+    await settle()
+    session.calculate()
+    await wait(1000)
+    session.calculate()
+    await wait(9000)
+    expect(session.get().state).toBe('none')
+    api.labFields.mockResolvedValue(answer('calculating'))
+    await wait(5000)
+    expect(session.get().state).toBe('calculating')
   })
 
   it('asks only once more after a start that the server refused', async () => {
@@ -233,13 +277,10 @@ describe('a request that never answers', () => {
     const { api, onError, session } = setup()
     session.select('one')
     await settle()
-    for (const request of [api.labFields, api.labLimit]) {
-      onError.mockClear()
-      request.mockImplementationOnce(never)
-      session.recalculateWith(1200)
-      await wait(10_000)
-      expect(onError).toHaveBeenCalledExactlyOnceWith(expect.any(NetworkError))
-    }
+    api.labLimit.mockImplementationOnce(never)
+    session.recalculateWith(1200)
+    await wait(10_000)
+    expect(onError).toHaveBeenCalledExactlyOnceWith(expect.any(NetworkError))
     expect(api.labFieldsRun).not.toHaveBeenCalled()
   })
 
@@ -290,7 +331,7 @@ describe('changing the result', () => {
     session.select('two')
     api.labFieldsData.mockImplementationOnce(never)
     await settle()
-    earlier.push(api.labFieldsData.mock.lastCall![2]!)
+    earlier.push(api.labFieldsData.mock.lastCall![3]!)
     expect(earlier.map(({ aborted }) => aborted)).toEqual([true, true, false])
     session.select('three')
     await settle()
@@ -502,7 +543,7 @@ describe('stopping', () => {
   })
 
   it('loads the picture when it is another one than before', async () => {
-    const { api, session } = setup([answer('ready', { options: { detail: 'standard' } }), answer('waiting'), answer('ready', { options: { detail: 'fine' }, code: 'STOPPED' })])
+    const { api, session } = setup([answer('ready'), answer('waiting'), answer('ready', { data_id: 'data 2', code: 'STOPPED' })])
     session.select('one')
     await settle()
     session.calculate({ detail: 'fine' })
@@ -514,24 +555,26 @@ describe('stopping', () => {
 
 describe('the time limit', () => {
   it('raises that of the project, then calculates with the options in use', async () => {
-    const { api, session } = setup([answer('ready', { options: { detail: 'fine', max_seconds: 60 } }), answer('ready'), answer('waiting', { limit_s: 1200, project_limit_s: 1200 })])
+    const { api, session } = setup([answer('ready', { options: { detail: 'fine', max_seconds: 60 } }), answer('waiting', { limit_s: 1200, project_limit_s: 1200 })])
     session.select('one')
     await settle()
     session.recalculateWith(1200)
     await settle()
-    expect(api.labLimit).toHaveBeenCalledExactlyOnceWith('board', { max_seconds: 1200 }, aSignal)
+    expect(api.labLimit).toHaveBeenCalledExactlyOnceWith('board', { max_seconds: 1200, raise_only: true }, aSignal)
     expect(api.labFieldsRun).toHaveBeenCalledExactlyOnceWith('board', 'one', { detail: 'fine', placement: {}, stack: {} }, aSignal)
     expect(session.get()).toMatchObject({ state: 'waiting', limitS: 1200, projectLimitS: 1200 })
   })
 
-  it('never lowers a limit that somebody raised further in the meantime', async () => {
-    const { api, session } = setup([answer('ready'), answer('ready', { project_limit_s: 3600 }), answer('waiting', { project_limit_s: 3600 })])
+  it('takes the higher limit that somebody else saved in the meantime', async () => {
+    const { api, session } = setup([answer('ready')])
     session.select('one')
     await settle()
+    api.labLimit.mockResolvedValueOnce({ max_seconds: 1800 })
+    api.labFieldsRun.mockReturnValueOnce(new Promise(() => {}))
     session.recalculateWith(1200)
     await settle()
-    expect(api.labLimit).not.toHaveBeenCalled()
-    expect(api.labFieldsRun).toHaveBeenCalledTimes(1)
+    expect(session.get().projectLimitS).toBe(1800)
+    expect(api.labFields).toHaveBeenCalledTimes(1)
   })
 
   it('calculates nothing when the limit is refused, or another result is open by then', async () => {
@@ -568,6 +611,71 @@ describe('the time limit', () => {
     expect(api.labFields).toHaveBeenCalledTimes(3)
     await settle()
     expect(session.get().limitS).toBe(1800)
+  })
+})
+
+describe('the published data', () => {
+  const gone = new ApiError(404, 'Not found')
+
+  it('is asked for by the id of the state on display, and after a new publication the state is read again', async () => {
+    const { api, session } = setup([answer('ready', { options: { detail: 'standard' } }), answer('ready', { data_id: 'data 2', options: { detail: 'fine' } })])
+    api.labFieldsData.mockRejectedValueOnce(gone)
+    const pairs: string[] = []
+    session.subscribe(() => { if (session.get().data) pairs.push(session.get().options!.detail!) })
+    session.select('one')
+    await settle()
+    expect(api.labFieldsData.mock.calls.map(call => call[2])).toEqual(['data 1', 'data 2'])
+    expect(session.get()).toMatchObject({ options: { detail: 'fine' }, data: readable, dataFailed: false })
+    expect(new Set(pairs)).toEqual(new Set(['fine']))
+  })
+
+  it('failed to load when the server does not have what its state names', async () => {
+    const { api, session } = setup()
+    api.labFieldsData.mockRejectedValue(gone)
+    session.select('one')
+    await wait(60_000)
+    expect(session.get()).toMatchObject({ state: 'ready', dataFailed: true })
+    expect(api.labFieldsData).toHaveBeenCalledTimes(2)
+    api.labFieldsData.mockResolvedValue(new ArrayBuffer(8))
+    session.retryData()
+    await settle()
+    expect(session.get()).toMatchObject({ data: readable, dataFailed: false })
+  })
+
+  it('is loaded when another calculation is published after a failed download', async () => {
+    const { api, session } = setup([answer('ready'), answer('ready', { data_id: 'data 2' })])
+    api.labFieldsData.mockRejectedValueOnce(new NetworkError('offline'))
+    api.labFieldsRun.mockImplementationOnce(never)
+    session.select('one')
+    await settle()
+    expect(session.get().dataFailed).toBe(true)
+    session.calculate()
+    await wait(10_000)
+    expect(session.get()).toMatchObject({ data: readable, dataFailed: false })
+  })
+})
+
+describe('following a calculation', () => {
+  it('is known after its end, also when the state cannot be read, and is over with another result', async () => {
+    const { api, session } = setup([answer('calculating'), answer('failed', { code: 'TIMEOUT' })])
+    session.select('one')
+    await wait(1000)
+    expect(session.get()).toMatchObject({ state: 'failed', isFollowed: true })
+    api.labFields.mockRejectedValue(new ApiError(409, 'busy'))
+    session.retryData()
+    await settle()
+    expect(session.get()).toMatchObject({ state: 'failed', isFollowed: true })
+    session.select('two')
+    expect(session.get().isFollowed).toBe(false)
+  })
+  it('begins when somebody asks for one, not when the page only looks at an ended one', async () => {
+    const { session } = setup([answer('failed', { code: 'TIMEOUT' })])
+    session.select('one')
+    await settle()
+    expect(session.get().isFollowed).toBe(false)
+    session.calculate()
+    await settle()
+    expect(session.get()).toMatchObject({ state: 'failed', isFollowed: true })
   })
 })
 

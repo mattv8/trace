@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from 'vitest'
-import { createApi, ApiError, NetworkError, isUnreachable, projectFromHash, isProjectHomeHash, matchesComponent, currentFindings, groupFindings, viewerProject, toBase64 } from './api'
+import { createApi, ApiError, DATA_RECEIVED, NetworkError, isUnreachable, projectFromHash, isProjectHomeHash, matchesComponent, currentFindings, groupFindings, viewerProject, toBase64 } from './api'
 import type { Project } from './types'
 import { openRun } from './labOpenRunsTestRuns'
 import { pinTrace } from './labFirmware.fixtures.test-utils'
@@ -173,15 +173,53 @@ test('reports a rejected fetch as an unreachable network error', async () => {
   expect(error).toHaveProperty('message', 'Failed to fetch')
   expect(isUnreachable(error)).toBe(true)
 })
-test.each([200, 404])('reports an answer with status %i that is cut in the middle as an unreachable network error', async status => {
+test.each([[200, false], [200, true], [404, false], [404, true]])('reports an answer with status %i that is cut in the middle as an unreachable network error, with a signal: %s', async (status, hasSignal) => {
   const cut = new ReadableStream<Uint8Array>({
     start: body => body.enqueue(new TextEncoder().encode('{"state":')),
     pull: body => body.error(new TypeError('terminated')),
   }, { highWaterMark: 0 })
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(cut, { status })))
-  const error = await createApi('').labFields('board', 'one').catch((caught: unknown) => caught)
+  const error = await createApi('').labFields('board', 'one', hasSignal ? new AbortController().signal : undefined).catch((caught: unknown) => caught)
   expect(error).toBeInstanceOf(NetworkError)
   expect(isUnreachable(error)).toBe(true)
+})
+test('tells the account gate about a 401 before its body, which may never arrive whole', async () => {
+  vi.stubGlobal('window', new EventTarget())
+  const listener = vi.fn()
+  window.addEventListener('trace:unauthorized', listener)
+  let body!: ReadableStreamDefaultController<Uint8Array>
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(new ReadableStream<Uint8Array>({ start: controller => { body = controller } }), { status: 401 })))
+  const failed = createApi('').projects().catch((caught: unknown) => caught)
+  await vi.waitFor(() => expect(listener).toHaveBeenCalledOnce())
+  body.error(new TypeError('terminated'))
+  expect(await failed).toBeInstanceOf(NetworkError)
+  expect(listener).toHaveBeenCalledOnce()
+})
+test('hands the parts of an answer on as they arrive', async () => {
+  const PART_COUNT = 50
+  let sent = 0, mostAhead = 0, heard = 0
+  const request = new AbortController()
+  request.signal.addEventListener(DATA_RECEIVED, () => { heard++ })
+  const parts = new ReadableStream<Uint8Array>({
+    pull: body => {
+      mostAhead = Math.max(mostAhead, ++sent - heard)
+      if (sent > PART_COUNT) body.close()
+      else body.enqueue(new Uint8Array(1000))
+    },
+  }, { highWaterMark: 0 })
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(parts)))
+  const constructed = vi.spyOn(globalThis, 'Response')
+  await expect(createApi('').labFieldsData('board', 'one', 'data', request.signal)).resolves.toHaveProperty('byteLength', PART_COUNT * 1000)
+  expect(heard).toBe(PART_COUNT)
+  expect(mostAhead).toBeLessThan(5)
+  for (const [body] of constructed.mock.calls) expect(body).toBeInstanceOf(ReadableStream)
+  constructed.mockRestore()
+})
+test('says that a whole answer without JSON is a fault of the server, not of the connection', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => new Response('<html>')))
+  for (const signal of [undefined, new AbortController().signal]) {
+    await expect(createApi('').labFields('board', 'one', signal)).rejects.toBeInstanceOf(SyntaxError)
+  }
 })
 test('treats gateway statuses as unreachable and ordinary failures as reachable', async () => {
   for (const status of [502, 503, 504]) {
@@ -237,11 +275,13 @@ test('asks for open runs, stops them and changes the time limit', async () => {
     () => api.labRunStart('a/b', { id: 'x', revision: 'r', settings: {} }, 1, signal), () => api.labOpenRun('a/b', 'x', signal), () => api.labRunStop('a/b', 'x', signal),
     () => api.labLimit('a/b', { max_seconds: 60 }, signal), () => api.labResults('a/b', signal), () => api.labResult('a/b', 'x', signal),
     () => api.labFields('a/b', 'x', signal), () => api.labFieldsRun('a/b', 'x', {}, signal), () => api.labFieldsStop('a/b', 'x', signal),
-    () => api.labFieldsData('a/b', 'x', signal), () => api.labTraces('a/b', 'x', signal),
+    () => api.labFieldsData('a/b', 'x', 'data', signal), () => api.labTraces('a/b', 'x', signal),
   ]) {
     await ask()
     expect(fetcher).toHaveBeenLastCalledWith(expect.any(String), expect.objectContaining({ signal }))
   }
+  await api.labFieldsData('a/b', 'x', 'k/1')
+  expect(fetcher).toHaveBeenLastCalledWith('/api/projects/a%2Fb/lab/results/x/fields/data?data_id=k%2F1', expect.anything())
   await api.labFieldsStop('a/b', 'r/1')
   expect(fetcher).toHaveBeenLastCalledWith('/api/projects/a%2Fb/lab/results/r%2F1/fields/stop', expect.objectContaining({ method: 'POST' }))
 })

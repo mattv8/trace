@@ -69,28 +69,46 @@ export function isUnreachable(error: unknown): boolean {
   return error instanceof ApiError && [502, 503, 504].includes(error.status)
 }
 
-/** The answer with its whole body, or an error if the connection ends before that. */
-async function complete(response: Response, signal?: AbortSignal | null): Promise<Response> {
+type Answer = Pick<Response, 'status' | 'arrayBuffer' | 'blob' | 'json' | 'text'>
+
+/** The answer, which tells the signal about each part that arrives while its body is read. */
+function announced(response: Response, signal: AbortSignal): Response {
   if (!response.body) return response
-  const parts: Uint8Array<ArrayBuffer>[] = []
-  let received = 0
-  const reader = response.body.getReader()
-  for (let part = await reader.read(); !part.done; part = await reader.read()) {
-    parts.push(part.value)
-    received += part.value.length
-    signal?.dispatchEvent(new Event(DATA_RECEIVED))
+  const parts = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+    transform: (part, body) => {
+      signal.dispatchEvent(new Event(DATA_RECEIVED))
+      body.enqueue(part)
+    },
+  })
+  return new Response(response.body.pipeThrough(parts), response)
+}
+
+function connectionError(error: unknown, signal?: AbortSignal | null): unknown {
+  // A body that is not JSON arrived whole.
+  if (error instanceof SyntaxError) return error
+  if (signal?.aborted) return error instanceof Error && error.name === 'AbortError' ? error : signal.reason
+  return new NetworkError(error instanceof Error ? error.message : String(error), { cause: error })
+}
+
+/** The answer, whose body counts as a lost connection if it ends too early. */
+function readable(response: Response, signal?: AbortSignal | null): Answer {
+  const source = signal ? announced(response, signal) : response
+  const read = async <T>(body: () => Promise<T>): Promise<T> => {
+    try {
+      return await body()
+    } catch (error) {
+      throw connectionError(error, signal)
+    }
   }
-  const body = new Uint8Array(received)
-  let offset = 0
-  for (const part of parts) {
-    body.set(part, offset)
-    offset += part.length
+  return {
+    status: response.status,
+    arrayBuffer: () => read(() => source.arrayBuffer()), blob: () => read(() => source.blob()),
+    json: () => read(() => source.json()), text: () => read(() => source.text()),
   }
-  return new Response(body, response)
 }
 
 export function createApi(token: string, canWrite: (path: string) => boolean = () => true, notifyUnauthorized = true) {
-  async function request(path: string, init: RequestInit = {}, viewerAllowed = false): Promise<Response> {
+  async function request(path: string, init: RequestInit = {}, viewerAllowed = false): Promise<Answer> {
     const headers: Record<string, string> = {}
     const mutation = !['GET', 'HEAD'].includes((init.method ?? 'GET').toUpperCase())
     if (mutation && !viewerAllowed && !canWrite(path)) throw new ApiError(403, 'This project is read-only')
@@ -99,14 +117,14 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
     if (mutation) headers['X-Trace-Request'] = '1'
     let response: Response
     try {
-      response = await complete(await fetch(path, { ...init, headers }), init.signal)
+      response = await fetch(path, { ...init, headers })
     } catch (error) {
-      if (init.signal?.aborted && error instanceof Error && error.name === 'AbortError') throw error
-      throw new NetworkError(error instanceof Error ? error.message : String(error), { cause: error })
+      throw connectionError(error, init.signal)
     }
     if (response.status === 401 && notifyUnauthorized && typeof window !== 'undefined') window.dispatchEvent(new Event('trace:unauthorized'))
+    const answer = readable(response, init.signal)
     if (!response.ok) {
-      const text = await response.text()
+      const text = await answer.text()
       let message = text || response.statusText
       let code: string | undefined
       try {
@@ -118,7 +136,7 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
       } catch { /* Keep the response text for non-JSON errors. */ }
       throw new ApiError(response.status, message, code)
     }
-    return response
+    return answer
   }
   const projectPath = (name: string) => `/api/projects/${encodeURIComponent(name)}`
   const resultPath = (name: string, id: string) => `${projectPath(name)}/lab/results/${encodeURIComponent(id)}`
@@ -140,14 +158,15 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
     labOpenRuns: async (name: string, signal?: AbortSignal): Promise<LabRunList> => (await request(`${projectPath(name)}/lab/runs`, { signal })).json(),
     labOpenRun: async (name: string, id: string, signal?: AbortSignal): Promise<LabRunDetail> => (await request(`${projectPath(name)}/lab/runs/${encodeURIComponent(id)}`, { signal })).json(),
     labRunStop: async (name: string, id: string, signal?: AbortSignal): Promise<LabRun> => ((await (await request(`${projectPath(name)}/lab/runs/${encodeURIComponent(id)}/stop`, { method: 'POST', signal })).json()) as { run: LabRun }).run,
-    /** Without a run the number becomes the project's. With one, that run gets at least this much and the project's number never falls. */
-    labLimit: async (name: string, body: { max_seconds: number; run?: string }, signal?: AbortSignal): Promise<{ max_seconds: number }> => (await request(`${projectPath(name)}/lab/limit`, { method: 'POST', body: JSON.stringify(body), signal })).json(),
+    /** Without a run the number becomes the project's. With one, that run gets at least this much. Then, and with `raise_only`, the project's number never falls. */
+    labLimit: async (name: string, body: { max_seconds: number; run?: string; raise_only?: boolean }, signal?: AbortSignal): Promise<{ max_seconds: number }> => (await request(`${projectPath(name)}/lab/limit`, { method: 'POST', body: JSON.stringify(body), signal })).json(),
     labResults: async (name: string, signal?: AbortSignal): Promise<LabResultSummary[]> => ((await (await request(`${projectPath(name)}/lab/results`, { signal })).json()) as { results: LabResultSummary[] }).results,
     labResult: async (name: string, id: string, signal?: AbortSignal): Promise<LabStoredResult> => (await request(`${projectPath(name)}/lab/results/${encodeURIComponent(id)}`, { signal })).json(),
     labFields: async (name: string, id: string, signal?: AbortSignal): Promise<FieldAnswer> => (await request(`${resultPath(name, id)}/fields`, { signal })).json(),
     labFieldsRun: async (name: string, id: string, options: FieldOptions, signal?: AbortSignal): Promise<FieldAnswer> => (await request(`${resultPath(name, id)}/fields`, { method: 'POST', body: JSON.stringify(options), signal })).json(),
     labFieldsStop: async (name: string, id: string, signal?: AbortSignal): Promise<FieldAnswer> => (await request(`${resultPath(name, id)}/fields/stop`, { method: 'POST', signal })).json(),
-    labFieldsData: async (name: string, id: string, signal?: AbortSignal): Promise<ArrayBuffer> => (await request(`${resultPath(name, id)}/fields/data`, { signal })).arrayBuffer(),
+    /** 404 once the state names other data than this. */
+    labFieldsData: async (name: string, id: string, dataId: string, signal?: AbortSignal): Promise<ArrayBuffer> => (await request(`${resultPath(name, id)}/fields/data?data_id=${encodeURIComponent(dataId)}`, { signal })).arrayBuffer(),
     labTraces: async (name: string, id: string, signal?: AbortSignal): Promise<FieldTraceList> => (await request(`${resultPath(name, id)}/traces`, { signal })).json(),
     labTrace: async (name: string, id: string, trace: Pick<FieldTrace, 'id' | 'points' | 'complex'>, signal?: AbortSignal): Promise<FieldSamples> => decodeTrace(await (await request(`${resultPath(name, id)}/traces/${encodeURIComponent(trace.id)}`, { signal })).arrayBuffer(), trace),
     labImpedance: async (name: string, id: string, net: string): Promise<ImpedanceAnswer> => (await request(`${resultPath(name, id)}/impedance?net=${encodeURIComponent(net)}`)).json(),
