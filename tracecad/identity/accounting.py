@@ -6,14 +6,16 @@ import os
 import sqlite3
 import time
 from collections import defaultdict
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from fastapi import HTTPException
 
+from tracecad.firmware import owners
 from tracecad.firmware.ledger import QUEUED_LIMIT_SECONDS
+from tracecad.firmware.owners import FIRMWARE_BUDGET_BYTES
 from tracecad.firmware.refusals import Conflict
 
 from .context import current, require
@@ -22,7 +24,7 @@ from .policy import project_access
 
 OFFLINE_KINDS = ("preview", "checks", "manufacturing")
 MONTH_SECONDS = 30 * 24 * 60 * 60
-FIRMWARE_BUDGET_BYTES = 512 * 1024 * 1024
+MAX_PENDING_RUNS = 4  # Of a member: a long one, one of an agent, a live view and a short one.
 RUN_RESERVE_BYTES = 5 * 1024 * 1024
 AUDIT_CATEGORIES = {
     "sign-ins": ["login", "logout", "logout-all", "session.revoke", "password.change",
@@ -154,6 +156,32 @@ def _reconcile_firmware(conn, store, user_id=None, owner_id=None):
         _update_firmware_usage(conn, row, usage)
 
 
+def lock_firmware(conn, user_id: str) -> None:
+    """One admission at a time for this member, as a starter of runs and as an owner of storage."""
+    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('firmware:' || %s, 0))", (user_id,))
+
+
+def _write_owner_list(conn, root: Path, owner_id: str) -> None:
+    rows = conn.execute("SELECT slug FROM projects WHERE owner_id = %s", (owner_id,)).fetchall()
+    owners.write(root, owner_id, (row["slug"] for row in rows))
+
+
+def write_owner_lists(dsn: str, root: Path, owner_ids: Iterable[str]) -> None:
+    """Tell the worker again which projects these owners have, each as the database says under the lock on the owner."""
+    for owner_id in owner_ids:
+        with connect(dsn, write=True) as conn:
+            lock_firmware(conn, owner_id)
+            _write_owner_list(conn, root, owner_id)
+
+
+def write_all_owner_lists(dsn: str, store) -> None:
+    """At the start of the server. Lists of owners who have no project any more are written too: they may name one."""
+    with connect(dsn) as conn:
+        known = {row["owner_id"] for row in conn.execute("SELECT DISTINCT owner_id FROM projects")}
+    write_owner_lists(dsn, store.root, sorted(known | owners.listed(store.root)))
+    owners.write_ready(store.root)
+
+
 class _FirmwareAccount:
     def __init__(self, conn=None, store=None, principal=None, project_id=None, owner_id=None, revision=None, name=None):
         self.conn = conn
@@ -208,7 +236,7 @@ class _FirmwareAccount:
                AND job_kind LIKE 'firmware:%%' AND status IN ('queued', 'running')""",
             (self.principal.user_id,),
         ).fetchone()["n"]
-        if pending >= 2:
+        if pending >= MAX_PENDING_RUNS:
             raise Conflict("too-many-runs", "too many pending firmware runs")
         ledger.check_run_capacity()
         self.admit_bytes(ledger, RUN_RESERVE_BYTES, preserve_source=source_run is not None)
@@ -261,11 +289,12 @@ def firmware_admission(store, name, expected, capability):
                 raise FileNotFoundError(name)
             owner_id = row["owner_id"]
             for user_id in sorted({principal.user_id, owner_id}):
-                conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('firmware:' || %s, 0))", (user_id,))
+                lock_firmware(conn, user_id)
             conn.execute("SELECT id FROM users WHERE id = %s FOR KEY SHARE", (principal.user_id,))
             project_id, _ = project_access(conn, name, principal.user_id, capability, lock=True)
             if conn.execute("SELECT owner_id FROM projects WHERE id = %s", (project_id,)).fetchone()["owner_id"] != owner_id:
                 raise RuntimeError("project owner changed; retry")
+            _write_owner_list(conn, store.root, owner_id)
             account = _FirmwareAccount(conn, store._store, principal, project_id, owner_id, expected, name)
             with store._store.firmware_write(name, expected, capability) as design:
                 yield design, account

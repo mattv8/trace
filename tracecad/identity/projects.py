@@ -1,11 +1,15 @@
 """Project membership, adoption and archive operations."""
 
+import logging
+from collections.abc import Iterable
+
+import psycopg
 from fastapi import HTTPException
 from pydantic import BaseModel
 
 from tracecad.store import _slug
 
-from . import notifications
+from . import accounting, notifications
 from .context import require
 from .db import audit, connect, now, uid
 from .policy import (
@@ -17,6 +21,7 @@ from .policy import (
 )
 
 __all__ = ["adopt", "authorize", "install"]
+_LOG = logging.getLogger(__name__)
 
 
 class MemberInput(BaseModel):
@@ -47,6 +52,15 @@ def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _tell_worker(db: str, store, owner_ids: Iterable[str]) -> None:
+    """Whose storage the firmware runs of a project fill, after it has changed hands. The next start of the server does it
+    again, so a failure undoes nothing."""
+    try:
+        accounting.write_owner_lists(db, store.root, owner_ids)
+    except (psycopg.Error, OSError) as error:
+        _LOG.warning("Lists of owners not written: %s", type(error).__name__)
+
+
 def adopt(db: str, store, name: str, email: str) -> None:
     name = _slug(name)
     store.inspect(name)
@@ -58,7 +72,7 @@ def adopt(db: str, store, name: str, email: str) -> None:
         if not owner:
             raise ValueError("active user not found")
         timestamp = now()
-        existing = conn.execute("SELECT id, state FROM projects WHERE slug = %s FOR UPDATE", (name,)).fetchone()
+        existing = conn.execute("SELECT id, state, owner_id FROM projects WHERE slug = %s FOR UPDATE", (name,)).fetchone()
         if existing:
             marker = store._project(name) / ".trace-provisioning"
             if existing["state"] != "provisioning" or marker.exists() or marker.is_symlink():
@@ -75,9 +89,11 @@ def adopt(db: str, store, name: str, email: str) -> None:
             )
         audit(conn, None, "project.adopt", project_id=project_id, target_type="project",
               target_id=project_id, source="cli")
+    # The new owner first: so at every moment a list names the project.
+    _tell_worker(db, store, [owner["id"], *([existing["owner_id"]] if existing else [])])
 
 
-def install(app) -> None:
+def install(app, store) -> None:
     @app.get("/api/archived-projects")
     def archived_projects():
         principal = require()
@@ -268,7 +284,7 @@ def install(app) -> None:
                 raise HTTPException(status_code=400, detail="You already own this project")
             conn.execute("SET LOCAL lock_timeout = '10s'")
             for user_id in sorted({principal.user_id, payload.user_id}):
-                conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('firmware:' || %s, 0))", (user_id,))
+                accounting.lock_firmware(conn, user_id)
             target = conn.execute(
                 "SELECT id, email, display_name FROM users WHERE id = %s AND status = 'active' FOR SHARE",
                 (payload.user_id,),
@@ -298,6 +314,7 @@ def install(app) -> None:
             audit(conn, principal.user_id, "project.owner.transfer", project_id=project_id,
                   target_type="user", target_id=target["id"], source=principal.source,
                   metadata={"previous_owner_id": principal.user_id})
+        _tell_worker(principal.db, store, [target["id"], principal.user_id])
         notification = notifications.queue_project_transferred(
             principal.db, actor_id=principal.user_id, actor_name=actor_name, project_id=project_id,
             project_name=name, recipient_id=target["id"], recipient_email=target["email"],

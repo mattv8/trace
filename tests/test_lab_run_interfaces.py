@@ -73,7 +73,7 @@ def test_a_run_that_ends_in_time_is_answered_with_its_report_alone(client, store
     answer = client.post(URL, json=body(store))
     assert (answer.status_code, answer.json()) == (200, {**REPORT, "revision": store.revision})
     until(lambda: not (Path(store.root) / "projects" / NAME / "lab-runs").exists())
-    assert client.get(f"{URL}/runs").json() == {"runs": [], "max_seconds": 600.0, "default_seconds": 600.0}
+    assert client.get(f"{URL}/runs").json() == {"runs": [], "firmware": [], "places": 0, "max_seconds": 600.0, "default_seconds": 600.0}
 
 
 def test_a_run_that_takes_longer_is_followed_and_stopped(client, store, solver):
@@ -344,7 +344,7 @@ def people(identity_db, tmp_path, monkeypatch):
         assert owner.post(f"/api/projects/{NAME}/members", json={"email": f"{role}@example.org", "role": role}).is_success
     clients["store"], clients["db"] = store, identity_db
     yield clients
-    until(lambda: not any(thread.name == "lab-usage" for thread in threading.enumerate()))  # The books are emptied next.
+    until(lambda: not any(thread.name == "account-database" for thread in threading.enumerate()))  # The books are emptied next.
 
 
 def usage_rows(db) -> list[dict]:
@@ -599,7 +599,7 @@ def test_the_command_line_runs_lists_and_limits(store, monkeypatch, capsys):
         return json.loads(capsys.readouterr().out)
 
     assert main("--limit", "1200") == {"max_seconds": 1200.0}
-    assert main("--runs") == {"runs": [], "max_seconds": 1200.0, "default_seconds": 600.0}
+    assert main("--runs") == {"runs": [], "firmware": [], "places": 0, "max_seconds": 1200.0, "default_seconds": 600.0}
     assert main("--settings", "{}")["revision"] == store.revision
     assert not list((Path(store.root) / "locks").glob("lab-*"))
     for wrong in (("--limit", "5"), ("--stop", UNKNOWN), ("--max-seconds", "60"), ("--settings", "{}", "--max-seconds", "5")):

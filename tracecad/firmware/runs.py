@@ -11,20 +11,19 @@ from pathlib import Path
 from tracecad.firmware import presence
 from tracecad.firmware.ledger import Ledger, Reader
 from tracecad.firmware.live import LiveStore
+from tracecad.firmware.work import CRASHED, DONE, STATES
 from tracecad.lab_runs import texts
 
 PREFIX = "fw-"  # A client may choose the 32 digits of a circuit run, so these alone could name two runs.
 _RUN_ID = re.compile(rf"{PREFIX}([0-9a-f]{{32}})")
 NANOSECONDS = 1_000_000_000
-DONE = "DONE"  # Ended by itself, whatever its checks say.
-STATES = {"STOPPED": "stopped", "UNATTENDED": "stopped", "LIMIT": "limit", "STORAGE": "memory", "DISK": "memory",
-          "MEMORY": "memory", "OUTPUT": "memory", "CRASHED": "failed", "INTERRUPTED": "interrupted"}
+PENDING = ("queued", "running")
 KEPT = "What it recorded until then is kept."
 STOPPED_BEFORE = "Stopped before it started."
 QUALIFICATION_STOPPED = "Stopped before the run ended. It neither passed nor failed."
 LIVE_STOPPED_BEFORE = "Switched off before it started."
 UNATTENDED = "Switched off because nobody was watching for 2 minutes. Its record is kept."
-CRASHED = "The emulator stopped with an error."
+ERROR = "The emulator stopped with an error."
 RETRY = "Start it again to retry."
 INTERRUPTED = f"The server restarted while it ran. {KEPT}"
 OUTPUT = "The server's docker-compose.yml still limits a run's output to 16 MiB"
@@ -40,9 +39,9 @@ WAITS_FOR = {"live": "a live view is switched off", "qualification": "a qualific
 class ChipTime:
     """How far a run is, as tracecad.sim.allowance.Reached says it. That module loads the solver, this one must not."""
 
+    axis = "s"
     value: float
     end: float
-    axis: str = "s"
 
     @property
     def share(self) -> float:
@@ -74,8 +73,10 @@ def dropped_text(count: int) -> str:
 
 def ended_text(end: End) -> str:
     """Why a run did not end by itself."""
-    if end.code == "CRASHED":
-        return f"{CRASHED} {end.more or RETRY}"
+    if end.more and not end.has_begun:
+        return end.more
+    if end.code == CRASHED:
+        return f"{ERROR} {end.more or RETRY}"
     text = _live_text(end) if end.kind == "live" else _recorded_text(end)
     return f"{text} {end.more}" if end.more else text
 
@@ -162,7 +163,7 @@ def _state(followed: dict) -> str:
     if followed["status"] == "running":
         return "waiting" if work.get("state") == "waiting" else "running"
     if work.get("ending"):
-        return STATES.get(work["ending"], "done")
+        return STATES[work["ending"]]
     return "failed" if followed["status"] == "error" else "done"
 
 
@@ -176,8 +177,9 @@ def _seconds(followed: dict) -> float:
 
 
 def _reached(followed: dict) -> ChipTime | None:
+    """Null while nothing is known, and for a qualification."""
     nanoseconds = followed["work"] and followed["work"]["reached_ns"]
-    if nanoseconds is None or followed["kind"] == "qualification":
+    if not nanoseconds or followed["kind"] == "qualification":
         return None
     return ChipTime(nanoseconds / NANOSECONDS, followed["scenario"]["end_ns"] / NANOSECONDS)
 
@@ -193,7 +195,9 @@ def found(store, name: str, run_id: str) -> dict:
     """The row of a run by its id with the prefix."""
     try:
         return row_of(Reader(_root(store, name)).followed(plain_id(run_id)))
-    except KeyError:
+    except KeyError as error:
+        if error.args != ("run not found",):
+            raise
         raise FileNotFoundError(run_id) from None
 
 
@@ -207,7 +211,7 @@ def listed(store, name: str) -> list[dict]:
 
 def _reason(followed: dict, reached: ChipTime | None) -> dict | None:
     work = followed["work"] or {}
-    code = work.get("ending") or ("CRASHED" if followed["status"] == "error" else None)
+    code = work.get("ending") or (CRASHED if followed["status"] == "error" else None)
     if code in (None, DONE):
         return None
     end = End(code, followed["kind"], followed["claimed"] is not None, _seconds(followed), reached,
@@ -220,8 +224,8 @@ def described(row: dict, *, mine: bool, by: str | None = None, stopped_by: str |
     followed = row["firmware"]
     work = followed["work"] or {}
     seconds, reached = _seconds(followed), _reached(followed)
-    is_live, is_open = followed["kind"] == "live", followed["status"] in ("queued", "running")
-    place = reached and {"axis": reached.axis, "value": reached.value, "end": None if is_live else reached.end}
+    is_live, is_open = followed["kind"] == "live", followed["status"] in PENDING
+    place = reached and {"axis": "s", "value": reached.value, "end": None if is_live else reached.end}
     measured = None if is_live else reached
     return {"id": row["id"], "revision": followed["revision"], "source": work.get("source") or "page",
             "mine": mine, "by": by, "stopped_by": stopped_by, "state": row["state"],
@@ -239,6 +243,16 @@ def described(row: dict, *, mine: bool, by: str | None = None, stopped_by: str |
 def places(store) -> int:
     """How many emulators serve this store, 0 while no worker lives."""
     return max(presence.places(store.root, origin) for origin in ("hosted", "local"))
+
+
+def answer(row: dict) -> dict | None:
+    """What an agent gets of a run that is over: its outcome, and where its record is."""
+    followed = row["firmware"]
+    if followed["status"] in PENDING:
+        return None
+    return {"status": followed["status"], "checks": followed["checks"], "events": followed["events"],
+            "next_step": f"Read its pins with firmware_trace(name, '{followed['id']}') and what it printed with "
+                         f"firmware_serial(name, '{followed['id']}')."}
 
 
 # Changes

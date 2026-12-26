@@ -12,13 +12,14 @@ from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
+from tracecad import lab_runs
 from tracecad.esp32.flash import (
     BOOTLOADER_OFFSET,
     PARTITION_TABLE_LIMIT,
     PARTITIONS_OFFSET,
     assemble,
 )
-from tracecad.firmware import human_io, presence
+from tracecad.firmware import human_io, presence, runs
 from tracecad.firmware.chips import chip_overview, with_statements
 from tracecad.firmware.inventory import (
     EMULATOR_PARTS,
@@ -37,9 +38,15 @@ from tracecad.firmware.ledger import (
     Reader,
     interactive,
 )
-from tracecad.firmware.live import LIVE_SECONDS, LiveStore, session_check
+from tracecad.firmware.live import LiveStore
 from tracecad.firmware.live_view import LiveView
-from tracecad.firmware.models import Scenario, validate_scenario
+from tracecad.firmware.models import (
+    LONGEST_NS,
+    QUALIFICATION_NS,
+    Scenario,
+    check_evidence,
+    validate_scenario,
+)
 from tracecad.firmware.qualification import (
     circuit_digest,
     digest,
@@ -47,6 +54,7 @@ from tracecad.firmware.qualification import (
     record_exception,
 )
 from tracecad.firmware.refusals import Conflict, Refusal
+from tracecad.identity.context import current
 from tracecad.store import RevisionConflict
 
 TARGETS = SUPPORTED_TARGETS
@@ -55,7 +63,6 @@ MAX_UNSUPPORTED_FLASH_BYTES = 4 * 1024 * 1024
 UPLOAD_SLOTS = threading.BoundedSemaphore(2)
 MAX_IMAGES = 64
 START_NS = 10_000_000_000
-LIVE_NS = LIVE_SECONDS * 1_000_000_000
 UNAVAILABLE_MESSAGE = "Firmware runs are not available on this server."
 _BUILD_ERRORS = {
     "No application partition": ("build-no-app-partition", "The partition table has no application partition."),
@@ -150,11 +157,14 @@ def _validate_scenario(scenario: dict, mcu: dict) -> dict:
 
 
 class Lab:
-    def __init__(self, store, origin: str):
+    """The firmware runs of a store. `source` says whose hands these are: the page, an agent or the command line."""
+
+    def __init__(self, store, origin: str, source: str = "page"):
         if origin not in ("hosted", "local"):
             raise ValueError("invalid origin")
         self.store = store
         self.origin = origin
+        self.source = source
         self._watch_pins = {}
         self._watch_lock = threading.Lock()
 
@@ -164,8 +174,6 @@ class Lab:
     @contextmanager
     def _write(self, name: str, expected: str, capability: str):
         from tracecad.identity.accounting import _FirmwareAccount, firmware_admission
-        from tracecad.identity.context import current
-
         root = self.store.evidence_dir(name).parent / "firmware-lab"
         try:
             ledger = Ledger(root)
@@ -200,7 +208,9 @@ class Lab:
                             if snapshot["assignments"].get(ref, {}).get("image") == upload["image"]},
                 "times": {run_id: {key: _iso(value) for key, value in values.items()}
                           for run_id, values in times.items()},
-                "limits": {"start_ns": START_NS, "live_seconds": LIVE_SECONDS, "serial_bytes": MAX_SERIAL_BYTES},
+                "endings": ledger.endings([run["id"] for run in runs]),
+                "limits": {"start_ns": START_NS, "longest_ns": LONGEST_NS, "qualification_ns": QUALIFICATION_NS,
+                           "live_seconds": lab_runs.limit(self.store, name), "serial_bytes": MAX_SERIAL_BYTES},
                 "human_io": human_io.parts(project["design"], rows)}
 
     def chips(self, name: str, revision: str | None = None) -> dict:
@@ -327,7 +337,8 @@ class Lab:
                     break
         return {"revision": revision, "older": older,
                 "times": {run_id: {key: _iso(value) for key, value in values.items()}
-                          for run_id, values in times.items()}, "reusable": reusable}
+                          for run_id, values in times.items()},
+                "endings": ledger.endings([run["id"] for run in older]), "reusable": reusable}
 
     def reuse(self, name: str, expected: str, ref: str, from_revision: str) -> dict:
         with self._write(name, expected, "write") as (project, ledger):
@@ -368,16 +379,25 @@ class Lab:
                                   scenarios=[data for _, data in copied])
             return {**result, "scenarios": [scenario_id for scenario_id, _ in copied], "skipped": skipped}
 
-    def start(self, name: str, expected: str, ref: str) -> dict:
+    def _work(self, name: str) -> dict:
+        """What the ledger keeps beside a run of a user: whose it is, and how long it may work."""
+        member = current()
+        return {"member": member and member.user_id, "source": self.source, "max_seconds": lab_runs.limit(self.store, name)}
+
+    def _give_newest_limit(self, name: str, ledger: Ledger, run_id: str) -> None:
+        """A limit that was raised between the look at it and the start of the run counts for this run too."""
+        ledger.raise_open(lab_runs.limit(self.store, name), run_id)
+
+    def start(self, name: str, expected: str, ref: str, end_ns: int = START_NS) -> dict:
         return self._session(name, expected, ref, "start",
-                             lambda _design, _mcu: Scenario(id="power-on", end_ns=START_NS).model_dump(
+                             lambda _design, _mcu: Scenario(id="power-on", end_ns=end_ns).model_dump(
                                  mode="json", exclude_none=True))
 
     def live(self, name: str, expected: str, ref: str) -> dict:
         def scenario_for(design, _mcu):
             pulls = {str(row["gpio"]): row["released"] for row in human_io.parts(design, inventory(design))
                      if row["kind"] == "button" and row["traced"] and row["mcu"] == ref}
-            return Scenario(id="live", end_ns=LIVE_NS, pulls=pulls).model_dump(mode="json", exclude_none=True)
+            return Scenario(id="live", end_ns=LONGEST_NS, pulls=pulls).model_dump(mode="json", exclude_none=True)
 
         return self._session(name, expected, ref, "live", scenario_for)
 
@@ -407,39 +427,28 @@ class Lab:
                     if live_store is not None:
                         live_store.create(run_id)
                     run = ledger.enqueue_session(expected, digest(design), ref, scenario, kind, self.origin,
-                                                 circuit_sha256=circuit_digest(design), run_id=run_id)
+                                                 circuit_sha256=circuit_digest(design), run_id=run_id,
+                                                 work=self._work(name))
                 except BaseException:
                     if live_store is not None:
                         with suppress(BaseException):
                             live_store.discard(run_id)
                     raise
                 account.enqueued()
+                self._give_newest_limit(name, ledger, run["id"])
                 if live_store is not None:
                     live_store.prune_best_effort()
             return run
 
     def stop(self, name: str, run_id: str) -> dict:
-        from tracecad.identity.context import current
         from tracecad.identity.policy import authorize
 
-        if current() is not None:
+        if (member := current()) is not None:
             authorize(name, "run")
         ledger = ledger_for(self.store, name)
-        run = ledger.get(run_id)
-        if run["kind"] != "live":
-            raise Refusal("not-live", "run is not a live session")
-        if run["status"] not in ("queued", "running"):
-            return {"stopping": False}
-        live_store = LiveStore(ledger.root)
-        live_store.create(run_id)
-        live_store.request_stop(run_id)
-        if ledger.cancel_queued(run_id, [session_check("stopped")]):
-            live_store.end_best_effort(run_id, "stopped")
-            return {"stopping": False}
-        return {"stopping": True}
+        return {"stopping": runs.stop(ledger, run_id, member.user_id if member else lab_runs.NOBODY)}
 
     def watch(self, name: str, run_id: str) -> LiveView:
-        from tracecad.identity.context import current
         from tracecad.identity.policy import authorize
 
         root = self.store.evidence_dir(name).parent / "firmware-lab"
@@ -474,8 +483,8 @@ class Lab:
             if mcu["issues"] or mcu["target"] not in TARGETS:
                 code = "mcu-unsupported" if mcu["target"] not in TARGETS else "mcu-issues"
                 raise Refusal(code, "unsupported or invalid MCU")
-            if kind not in ("qualification", "experiment") or (kind == "experiment") != (source_run is not None):
-                raise ValueError("experiment requires a source run")
+            if kind not in ("qualification", "experiment") or (source_run is not None and kind != "experiment"):
+                raise ValueError("a source run requires an experiment")
             design_hash = digest(project["design"])
             if source_run is not None:
                 source = ledger.get(source_run)
@@ -492,7 +501,10 @@ class Lab:
                     code = "no-firmware" if not assignment or assignment["target"] != mcu["target"] else "no-scenario"
                     raise Refusal(code, "assignment or scenario missing")
                 image, scenario = assignment["image"], entry["scenario"]
-            validate_scenario(Scenario.model_validate(scenario), mcu)
+            model = Scenario.model_validate(scenario)
+            validate_scenario(model, mcu)
+            if kind == "qualification":
+                check_evidence(model)
             if len(read_image(ledger.root, image)) != target_module(mcu["target"])["flash_bytes"]:
                 raise Refusal("flash-size", "invalid ESP32 flash")
             project["account"].admit_run(ledger, source_run)
@@ -500,13 +512,17 @@ class Lab:
                 run_id = project["account"].prepare_run(kind)
                 run = ledger.enqueue(expected, design_hash, ref, scenario_id, kind, self.origin,
                                      source_run=source_run, circuit_sha256=circuit_digest(project["design"]),
-                                     run_id=run_id)
+                                     run_id=run_id,
+                                     work={**self._work(name), **({"max_seconds": None} if kind == "qualification" else {})})
                 project["account"].enqueued()
-            if source_run is not None:
+                self._give_newest_limit(name, ledger, run["id"])
+            if interactive(kind):
                 run["injectable"] = _injectable(ledger.root, run, mcu["pins"])
             return run
 
     def status(self, name: str, run_id: str) -> dict:
+        from tracecad.lab_runs import answers
+
         ledger = ledger_for(self.store, name)
         run = ledger.get(run_id)
         if interactive(run["kind"]):
@@ -516,18 +532,22 @@ class Lab:
                     or mcu["issues"] or mcu["target"] != run["target"]):
                 raise ValueError("run configuration mismatch")
             run["injectable"] = _injectable(ledger.root, run, mcu["pins"])
-        return run
+        row = runs.found(self.store, name, runs.PREFIX + run_id)
+        return {**run, "work": answers.described(row) if row["firmware"]["work"] else None}
 
-    def trace(self, name: str, run_id: str, after: int = 0, limit: int = 512) -> dict:
-        return ledger_for(self.store, name).trace(run_id, after, limit)
+    def trace(self, name: str, run_id: str, after: int = 0, limit: int = 512, from_ns: int | None = None) -> dict:
+        ledger = ledger_for(self.store, name)
+        return ledger.trace(run_id, after, limit) if from_ns is None else ledger.seek(run_id, from_ns, limit)
 
-    def serial(self, name: str, run_id: str) -> dict:
-        from tracecad.identity.context import current
+    def marks(self, name: str, run_id: str, from_ns: int = 0, to_ns: int = LONGEST_NS) -> dict:
+        return ledger_for(self.store, name).marks(run_id, from_ns, to_ns)
+
+    def serial(self, name: str, run_id: str, after: int | None = None, limit: int = MAX_SERIAL_BYTES) -> dict:
         from tracecad.identity.policy import authorize
 
         if current() is not None:
             authorize(name, "run")
-        return ledger_for(self.store, name).serial(run_id)
+        return ledger_for(self.store, name).serial(run_id, after, limit)
 
     def results(self, name: str, run_id: str) -> dict:
         return self.status(name, run_id)

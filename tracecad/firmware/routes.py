@@ -17,10 +17,12 @@ from tracecad.esp32.flash import (
     PARTITIONS_OFFSET,
 )
 from tracecad.firmware.chips import MAX_REASON, MAX_STATEMENTS
-from tracecad.firmware.ledger import MAX_JSON_BYTES
+from tracecad.firmware.ledger import MAX_JSON_BYTES, MAX_SERIAL_BYTES
+from tracecad.firmware.models import LONGEST_NS
 from tracecad.firmware.refusals import Conflict, Refusal
 from tracecad.firmware.service import (
     MAX_FLASH_BYTES,
+    START_NS,
     UPLOAD_SLOTS,
     FirmwareUnavailable,
     Lab,
@@ -37,6 +39,7 @@ def _encoded_limit(size: int) -> int:
 
 Revision = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 MAX_IDENTIFIER = 128
+MAX_SERIAL_PAGE_BYTES = 256 * 1024
 Identifier = Annotated[str, Field(min_length=1, max_length=MAX_IDENTIFIER, pattern=r"^[A-Za-z0-9_.-]+$")]
 Image = Annotated[str, Field(min_length=1, max_length=_encoded_limit(MAX_FLASH_BYTES))]
 Bootloader = Annotated[str, Field(min_length=1, max_length=_encoded_limit(PARTITIONS_OFFSET - BOOTLOADER_OFFSET))]
@@ -85,6 +88,10 @@ class Run(Target):
 
 
 class Start(Target):
+    end_ns: Annotated[int, Field(ge=1, le=LONGEST_NS)] = START_NS
+
+
+class Live(Target):
     pass
 
 
@@ -232,9 +239,15 @@ def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> N
             return lab.status(name, run_id)
 
     @app.get(base + "/runs/{run_id}/trace")
-    def trace(name: str, run_id: str, after: str = "0", limit: str = "512"):
+    def trace(name: str, run_id: str, after: str = "0", limit: str = "512", from_ns: str | None = None):
+        start = None if from_ns is None else _cursor(from_ns, 0, LONGEST_NS)
         with _missing_run():
-            return lab.trace(name, run_id, _cursor(after, 0, 2**63 - 1), _cursor(limit, 1, 512))
+            return lab.trace(name, run_id, _cursor(after, 0, 2**63 - 1), _cursor(limit, 1, 512), start)
+
+    @app.get(base + "/runs/{run_id}/marks")
+    def marks(name: str, run_id: str, from_ns: str = "0", to_ns: str = str(LONGEST_NS)):
+        with _missing_run():
+            return lab.marks(name, run_id, _cursor(from_ns, 0, LONGEST_NS), _cursor(to_ns, 0, LONGEST_NS))
 
     @app.get(base + "/runs/{run_id}/live")
     async def watch(name: str, run_id: str, events_after: str = "0", serial_after: str = "0",
@@ -268,16 +281,17 @@ def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> N
                         del _live_waiters[run_id]
 
     @app.get(base + "/runs/{run_id}/serial")
-    def serial(name: str, run_id: str):
+    def serial(name: str, run_id: str, after: str | None = None, limit: str = str(MAX_SERIAL_BYTES)):
+        start = None if after is None else _cursor(after, 0, 2**63 - 1)
         with _missing_run():
-            return lab.serial(name, run_id)
+            return lab.serial(name, run_id, start, _cursor(limit, 1, MAX_SERIAL_PAGE_BYTES))
 
     @app.post(base + "/{operation}")
     async def write(name: str, operation: str, request: Request):
         global _inflight_uploads
 
         models = {"register": Register, "build": Build, "scenario": ScenarioInput,
-                  "run": Run, "start": Start, "live": Start, "stop": Stop, "reuse": Reuse,
+                  "run": Run, "start": Start, "live": Live, "stop": Stop, "reuse": Reuse,
                   "inject": Inject, "exception": ExceptionInput, "declare": Declare}
         model = models.get(operation)
         if model is None:

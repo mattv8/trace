@@ -10,7 +10,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 FIRMWARE_BUDGET_BYTES = 512 * 1024 * 1024
-_NO_ACCOUNTS = "no-accounts"
+_READY = "ready"
 
 
 def _folder(root: Path) -> Path:
@@ -40,17 +40,21 @@ def listed(root: Path) -> set[str]:
     return {path.stem for path in _folder(root).glob("*.json")}
 
 
+def write_ready(root: Path) -> None:
+    """Say that every owner has a list. From now on a project without one has no owner."""
+    _publish(root, _READY, "")
+
+
 def write_no_accounts(root: Path) -> None:
     """Say that no project here has an owner, and forget the lists of accounts that this store had before."""
-    _publish(root, _NO_ACCOUNTS, "")
     for path in _folder(root).glob("*.json"):
         path.unlink(missing_ok=True)
+    write_ready(root)
 
 
 def is_ready(root: Path) -> bool:
     """Whether the web server has said who owns what, or that nobody does."""
-    folder = _folder(root)
-    return (folder / _NO_ACCOUNTS).exists() or any(folder.glob("*.json"))
+    return (_folder(root) / _READY).exists()
 
 
 def projects_with(root: Path, name: str) -> tuple[str, ...] | None:

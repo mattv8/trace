@@ -7,6 +7,7 @@ import re
 import sqlite3
 import tempfile
 from contextlib import asynccontextmanager, contextmanager
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 from urllib.parse import urlsplit
@@ -54,6 +55,7 @@ class LabLimit(BaseModel):
 
 def create_app(store: "Store", token: str | None, *, identity_db: str | None = None) -> FastAPI:
     from tracecad import field_store, project_notes
+    from tracecad.firmware import owners, runs
     from tracecad.hosted_mcp import create_hosted_mcp
     from tracecad.identity import routes
     from tracecad.identity.oauth import public_origin
@@ -78,6 +80,10 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
 
     @asynccontextmanager
     async def lifespan(app):
+        if identity_db is not None:
+            own_runs.in_background(partial(accounting.write_all_owner_lists, identity_db, raw_store))
+        elif token is not None:
+            await run_in_threadpool(owners.write_no_accounts, raw_store.root)
         if own_runs is not None:
             await run_in_threadpool(own_runs.settle_at_start)
         async with mcp.session_manager.run():
@@ -411,7 +417,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
             raise FileNotFoundError(name)
 
     def known_run(name: str, run_id: str) -> dict:
-        if not JOB_ID.fullmatch(run_id):
+        if not JOB_ID.fullmatch(run_id) and runs.plain_id(run_id) is None:
             raise FileNotFoundError(run_id)
         return answers.public_row(store, name, run_id)
 
@@ -428,7 +434,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
         def found() -> dict:
             readable(name)
             row = known_run(name, run_id)
-            report = answers.report_of(store, name, row) if row["report_until"] else None
+            report = answers.report_of(store, name, row) if row.get("report_until") else None
             return {"run": answers.described(row), **({"report": report} if report else {})}
 
         return await answers.look(found)
@@ -528,7 +534,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
     install_firmware(app, store, "hosted" if token is not None or identity_db is not None else "local",
                      identity_db is not None, lookup=lookup)
     if identity_db is not None:
-        project_identity.install(app)
+        project_identity.install(app, raw_store)
         accounting.install(app, raw_store)
         oauth.install(app, identity_db)
     app.router.routes.extend(mcp_app.routes)
