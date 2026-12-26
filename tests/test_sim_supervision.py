@@ -19,11 +19,12 @@ from pathlib import Path
 
 import pytest
 
+from tracecad.sim import supervision
 from tracecad.sim.matrix import (
     Case,
+    Unavailable,
+    evaluate_cases,
     matrix_crew,
-    product_cases,
-    run_matrix,
     solve_case,
     solver_build,
 )
@@ -49,19 +50,11 @@ def ended(pid: int, limit_s: float = WAIT_LIMIT_S) -> bool:
     return False
 
 
-def stopped_or_ended(pid: int, limit_s: float = WAIT_LIMIT_S) -> bool:
-    """True once `pid` is gone or waiting as a zombie to be reaped by its parent."""
+def collected(pid: int, limit_s: float = WAIT_LIMIT_S) -> bool:
+    """True once this process has collected its child `pid`. Before that, a killed worker can still look alive."""
     deadline = time.monotonic() + limit_s
     while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
-        state = subprocess.run(
-            ["ps", "-o", "stat=", "-p", str(pid)],
-            capture_output=True, text=True, check=False,
-        ).stdout.strip()
-        if not state or state.startswith("Z"):
+        if pid not in {child.pid for child in multiprocessing.active_children()}:
             return True
         time.sleep(0.02)
     return False
@@ -100,15 +93,10 @@ def worker_facts(item: dict) -> dict:
 
 
 def evaluate_probe(case: Case):
-    mode = case.axes.get("mode", "ok")
     if note := case.axes.get("note"):
         Path(note).write_text(json.dumps({"worker": os.getpid(), "scratch": tempfile.gettempdir()}))
-    if mode == "killed":
+    if case.axes.get("mode") == "killed":
         os.kill(os.getpid(), signal.SIGKILL)
-    if mode == "hang":
-        time.sleep(WAIT_LIMIT_S)
-    if sleep_s := case.axes.get("sleep_s"):
-        time.sleep(float(sleep_s))
     value = float(case.axes.get("x", 1.0))
     return {"out": value, "worker": float(os.getpid())}, (), {
         **PROVENANCE, "compiled_sha256": f"{case.id}:{value}",
@@ -124,8 +112,6 @@ def endless_or_quick(case: Case):
         while not peer.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
     if "note" not in case.axes:
-        if sleep_s := case.axes.get("sleep_s"):
-            time.sleep(float(sleep_s))
         value = float(case.axes.get("x", 1.0))
         return {"out": value, "worker": float(os.getpid())}, (), PROVENANCE
     folder = Path(tempfile.mkdtemp())
@@ -163,14 +149,9 @@ def _open_descriptor_count() -> int:
     return count
 
 
-_WARMED_TRACING = False
-
-
 def solve_divider_and_measure_worker(case: Case):
-    global _WARMED_TRACING
-    if not _WARMED_TRACING:
+    if not tracemalloc.is_tracing():
         tracemalloc.start()
-        _WARMED_TRACING = True
     ratio = float(case.axes["top_ohm"])
     design = {
         "components": [
@@ -221,12 +202,11 @@ def reap_stray_children():
     before = set(multiprocessing.active_children())
     yield
     for child in set(multiprocessing.active_children()) - before:
-        with pytest.MonkeyPatch.context():
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                child.kill()
-            child.join(timeout=5)
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            child.kill()
+        child.join(timeout=WAIT_LIMIT_S)
 
 
 def test_crew_starts_workers_on_demand_reuses_them_and_ends_them_on_close(tmp_path):
@@ -306,32 +286,57 @@ def test_study_still_refuses_an_evaluator_that_matrix_identity_cannot_identify()
 def test_dead_idle_worker_is_replaced_while_worker_dying_during_case_fails_it(tmp_path):
     note = tmp_path / "first.json"
     with matrix_crew(evaluate_probe, workers=1, timeout_s=WAIT_LIMIT_S) as crew:
-        first = run_matrix([Case("first", {"x": 2.0, "note": str(note)})], evaluate_probe,
-                           workers=1, timeout_s=WAIT_LIMIT_S, crew=crew)
-        assert first.passed
+        [first] = evaluate_cases(crew, [Case("first", {"x": 2.0, "note": str(note)})])
+        assert first.status == "pass"
         recorded = json.loads(note.read_text())
         first_pid, first_scratch = recorded["worker"], Path(recorded["scratch"])
         os.kill(first_pid, signal.SIGKILL)
-        assert stopped_or_ended(first_pid)
+        assert collected(first_pid)
 
-        second = run_matrix([Case("second", {"x": 3.0})], evaluate_probe,
-                            workers=1, timeout_s=WAIT_LIMIT_S, crew=crew)
-        assert second.passed, second.problems
-        second_pid = int(second.results[0].metrics["worker"])
+        [second] = evaluate_cases(crew, [Case("second", {"x": 3.0})])
+        assert second.status == "pass", second.findings
+        second_pid = int(second.metrics["worker"])
         assert second_pid != first_pid
         assert ended(first_pid) and gone(first_scratch)
 
-        crashed = run_matrix([Case("crash", {"mode": "killed"})], evaluate_probe,
-                             workers=1, timeout_s=WAIT_LIMIT_S, crew=crew)
-        assert crashed.results[0].status == "error"
-        assert "SIGKILL" in crashed.results[0].findings[0]
+        [crashed] = evaluate_cases(crew, [Case("crash", {"mode": "killed"})])
+        assert crashed.status == "error"
+        assert "SIGKILL" in crashed.findings[0]
 
-        fourth = run_matrix([Case("fourth", {"x": 4.0})], evaluate_probe,
-                            workers=1, timeout_s=WAIT_LIMIT_S, crew=crew)
-        assert fourth.passed
-        fourth_pid = int(fourth.results[0].metrics["worker"])
+        [fourth] = evaluate_cases(crew, [Case("fourth", {"x": 4.0})])
+        assert fourth.status == "pass"
+        fourth_pid = int(fourth.metrics["worker"])
         assert fourth_pid != second_pid
     assert ended(fourth_pid)
+
+
+def test_worker_that_dies_idle_within_a_batch_is_replaced():
+    with closing(supervise(worker_facts, [{"x": 1}, {"x": 2}], 1, WAIT_LIMIT_S)) as endings:
+        first = next(endings)
+        os.kill(first.reply["worker"], signal.SIGKILL)
+        assert collected(first.reply["worker"])
+        second = next(endings)
+    assert second.failure is None, second.reason
+    assert second.reply["item"] == 2 and second.reply["worker"] != first.reply["worker"]
+
+
+def test_crew_refuses_a_second_batch_while_one_runs():
+    with Crew(worker_facts, workers=1, timeout_s=WAIT_LIMIT_S) as crew, closing(crew.run([{"x": 1}, {"x": 2}])) as batch:
+        assert next(batch).reply["item"] == 1
+        with pytest.raises(RuntimeError, match="already running"):
+            next(crew.run([{"x": 3}]))
+        assert [ending.reply["item"] for ending in batch] == [2]
+
+
+def test_crew_that_is_closed_within_a_batch_starts_nothing_more():
+    before_children = {child.pid for child in multiprocessing.active_children()}
+    crew = Crew(worker_facts, workers=1, timeout_s=WAIT_LIMIT_S)
+    batch = crew.run([{"x": 1}, {"x": 2}])
+    next(batch)
+    crew.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        next(batch)
+    assert not ({child.pid for child in multiprocessing.active_children()} - before_children)
 
 
 @pytest.mark.parametrize("when", ["idle", "mid-batch"])
@@ -344,7 +349,7 @@ def test_killed_coordinator_leaves_no_idle_or_busy_worker_solver_or_scratch(tmp_
     script.write_text(
         "import json, time\n"
         "from pathlib import Path\n"
-        "from tracecad.sim.matrix import Case, matrix_crew, run_matrix\n"
+        "from tracecad.sim.matrix import Case, evaluate_cases, matrix_crew\n"
         "from test_sim_supervision import endless_or_quick, worker_facts\n"
         "from tracecad.sim.supervision import Crew\n"
         "if __name__ == '__main__':\n"
@@ -357,12 +362,10 @@ def test_killed_coordinator_leaves_no_idle_or_busy_worker_solver_or_scratch(tmp_
         "            time.sleep(300)\n"
         "    else:\n"
         f"        with matrix_crew(endless_or_quick, workers=2, timeout_s={WAIT_LIMIT_S}) as crew:\n"
-        f"            run_matrix([Case('w1', {{'warm_note': {str(note_a)!r}, 'wait_for': {str(note_b)!r}}}),\n"
-        f"                        Case('w2', {{'warm_note': {str(note_b)!r}, 'wait_for': {str(note_a)!r}}})],\n"
-        f"                       endless_or_quick, workers=2, timeout_s={WAIT_LIMIT_S}, crew=crew)\n"
+        f"            evaluate_cases(crew, [Case('w1', {{'warm_note': {str(note_a)!r}, 'wait_for': {str(note_b)!r}}}),\n"
+        f"                                  Case('w2', {{'warm_note': {str(note_b)!r}, 'wait_for': {str(note_a)!r}}})])\n"
         f"            Path({str(ready)!r}).write_text(json.dumps({{'workers_warmed': True}}))\n"
-        f"            run_matrix([Case('endless', {{'note': {str(busy_note)!r}}})],\n"
-        f"                       endless_or_quick, workers=2, timeout_s={WAIT_LIMIT_S}, crew=crew)\n"
+        f"            evaluate_cases(crew, [Case('endless', {{'note': {str(busy_note)!r}}})])\n"
     )
     env = {**os.environ, "PYTHONPATH": f"{ROOT}:{ROOT / 'tests'}"}
     coordinator = subprocess.Popen([sys.executable, str(script)], env=env)
@@ -390,65 +393,54 @@ def test_killed_coordinator_leaves_no_idle_or_busy_worker_solver_or_scratch(tmp_
 @requires_ngspice
 def test_abandoned_batch_ends_busy_worker_and_carries_no_case_into_next_batch(tmp_path):
     busy_note = tmp_path / "busy.json"
-    quick_workers = []
-
-    def abort_after_quick(result):
-        quick_workers.append(int(result.metrics["worker"]))
-        read_when_written(busy_note)
-        raise RuntimeError("abandon batch")
-
+    cases = [Case("old-endless", {"note": str(busy_note)}), Case("quick", {"x": 7.0})]
     with matrix_crew(endless_or_quick, workers=2, timeout_s=WAIT_LIMIT_S) as crew:
-        with pytest.raises(RuntimeError, match="abandon batch"):
-            run_matrix(
-                [Case("old-endless", {"note": str(busy_note)}), Case("quick", {"x": 7.0})],
-                endless_or_quick, workers=2, timeout_s=WAIT_LIMIT_S, on_result=abort_after_quick, crew=crew,
-            )
+        with pytest.raises(KeyboardInterrupt), closing(crew.run(cases)) as endings:
+            quick = next(endings)
+            read_when_written(busy_note)
+            raise KeyboardInterrupt
+        assert quick.item.id == "quick"
+        _, metrics, *_ = quick.reply
+        quick_pid = int(metrics["worker"])
         busy = json.loads(busy_note.read_text())
         assert busy["worker"] not in {child.pid for child in multiprocessing.active_children()}
         assert ended(busy["solver"]) and ended(busy["worker"])
         assert gone(Path(busy["solver_scratch"])) and gone(Path(busy["worker_scratch"]))
 
-        next_report = run_matrix([Case("fresh", {"x": 9.0})], endless_or_quick,
-                                 workers=2, timeout_s=WAIT_LIMIT_S, crew=crew)
-        assert next_report.passed
-        assert next_report.results[0].case.id == "fresh"
-        assert next_report.results[0].metrics["out"] == 9.0
-        assert int(next_report.results[0].metrics["worker"]) == quick_workers[0]
-    assert ended(quick_workers[0])
+        [fresh] = evaluate_cases(crew, [Case("fresh", {"x": 9.0})])
+        assert fresh.status == "pass" and fresh.case.id == "fresh"
+        assert fresh.metrics == {"out": 9.0, "worker": quick_pid}
+    assert ended(quick_pid)
 
 
 @requires_ngspice
-def test_timed_out_case_ends_only_its_own_worker_and_keeps_siblings(tmp_path):
+def test_timed_out_case_ends_only_its_own_worker_and_keeps_siblings(tmp_path, monkeypatch):
+    # A coordinator that stood still must still hear from the worker that its case overran.
+    monkeypatch.setattr(supervision, "_GUARD_GRACE_S", WAIT_LIMIT_S)
     busy_note = tmp_path / "timed_out.json"
-    with matrix_crew(endless_or_quick, workers=2, timeout_s=1.5) as crew:
-        first = run_matrix(
-            [Case("overrun", {"note": str(busy_note)}), Case("in-time", {"x": 5.0, "sleep_s": 0.2})],
-            endless_or_quick, workers=2, timeout_s=1.5, crew=crew,
-        )
-        by_id = {result.case.id: result for result in first.results}
-        assert by_id["overrun"].status == "timeout"
-        assert by_id["in-time"].status == "pass"
-        survivor_pid = int(by_id["in-time"].metrics["worker"])
-        overrun = json.loads(busy_note.read_text())
-        assert overrun["worker"] != survivor_pid
-        assert ended(overrun["solver"]) and ended(overrun["worker"])
-        assert gone(Path(overrun["solver_scratch"])) and gone(Path(overrun["worker_scratch"]))
+    with matrix_crew(endless_or_quick, workers=2, timeout_s=8.0) as crew:
+        overrun, in_time = evaluate_cases(crew, [Case("overrun", {"note": str(busy_note)}), Case("in-time", {"x": 5.0})])
+        assert (overrun.status, in_time.status) == ("timeout", "pass")
+        survivor_pid = int(in_time.metrics["worker"])
+        left = json.loads(busy_note.read_text())
+        assert left["worker"] != survivor_pid
+        assert ended(left["solver"]) and ended(left["worker"])
+        assert gone(Path(left["solver_scratch"])) and gone(Path(left["worker_scratch"]))
 
-        second = run_matrix([Case("next", {"x": 11.0})], endless_or_quick,
-                            workers=2, timeout_s=1.5, crew=crew)
-        assert second.passed
-        assert int(second.results[0].metrics["worker"]) == survivor_pid
+        [following] = evaluate_cases(crew, [Case("next", {"x": 11.0})])
+        assert following.status == "pass"
+        assert int(following.metrics["worker"]) == survivor_pid
     assert ended(survivor_pid)
 
 
-def test_unpicklable_item_leaves_no_worker_or_scratch_in_retained_traceback(tmp_path):
+def test_unpicklable_item_leaves_no_worker_or_scratch_in_retained_traceback(tmp_path, monkeypatch):
     before_children = {child.pid for child in multiprocessing.active_children()}
-    before_scratches = set(Path(tempfile.gettempdir()).glob("trace-matrix-*"))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     with pytest.raises(TypeError, match="cannot send this item") as fresh_error:
         list(supervise(worker_facts, [{"x": NotTransferable("x")}], 1, WAIT_LIMIT_S))
     assert fresh_error.value.__traceback__ is not None
     assert not ({child.pid for child in multiprocessing.active_children()} - before_children)
-    assert not (set(Path(tempfile.gettempdir()).glob("trace-matrix-*")) - before_scratches)
+    assert not list(tmp_path.glob("trace-matrix-*"))
 
     note = tmp_path / "warm.json"
     with Crew(worker_facts, workers=1, timeout_s=WAIT_LIMIT_S) as crew:
@@ -464,17 +456,6 @@ def test_unpicklable_item_leaves_no_worker_or_scratch_in_retained_traceback(tmp_
         assert not ({child.pid for child in multiprocessing.active_children()} - before_children)
 
 
-def test_mismatched_crew_is_refused_by_run_matrix():
-    cases = product_cases({"x": [1, 2]})
-    with matrix_crew(evaluate_probe, workers=2, timeout_s=WAIT_LIMIT_S) as crew:
-        with pytest.raises(ValueError, match="crew"):
-            run_matrix(cases, endless_or_quick, workers=2, timeout_s=WAIT_LIMIT_S, crew=crew)
-        with pytest.raises(ValueError, match="crew"):
-            run_matrix(cases, evaluate_probe, workers=1, timeout_s=WAIT_LIMIT_S, crew=crew)
-        with pytest.raises(ValueError, match="crew"):
-            run_matrix(cases, evaluate_probe, workers=2, timeout_s=10.0, crew=crew)
-
-
 @requires_ngspice
 def test_worker_open_files_and_memory_do_not_grow_over_200_cases():
     with matrix_crew(solve_divider_and_measure_worker, workers=1, timeout_s=WAIT_LIMIT_S) as crew:
@@ -484,12 +465,10 @@ def test_worker_open_files_and_memory_do_not_grow_over_200_cases():
                 Case(f"b{batch:02d}-c{index:02d}", {"top_ohm": 900.0 + batch * 10.0 + index})
                 for index in range(10)
             ]
-            report = run_matrix(cases, solve_divider_and_measure_worker,
-                                workers=1, timeout_s=WAIT_LIMIT_S, crew=crew)
-            assert report.passed, report.problems
-            results.extend(report.results)
+            results.extend(evaluate_cases(crew, cases))
 
     assert len(results) == 200
+    assert {result.status for result in results} == {"pass"}
     assert len({int(result.metrics["worker"]) for result in results}) == 1
     warm = results[19].metrics
     last = results[-1].metrics
@@ -582,7 +561,7 @@ def test_solver_build_refuses_an_executable_that_changes_while_being_hashed(tmp_
         return data
 
     monkeypatch.setattr(Path, "read_bytes", racing_read_bytes)
-    with pytest.raises(ValueError, match="ngspice"):
+    with pytest.raises(Unavailable, match="ngspice changed"):
         solver_build()
     assert solver_build() == hashlib.sha256(next_bytes).hexdigest()
 
