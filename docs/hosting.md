@@ -564,47 +564,45 @@ Each emulator **above** seven lets one more long run work, as far as the process
 With **fewer** than seven, more has to wait: the [table above](#what-works-at-the-same-time)
 says what starts at once with each number.
 
-An idle emulator needs 11 to 16 MiB of memory. One that works may use 512 MiB and two
-processors, so seven busy ones can take 3.5 GiB. A run that needs more memory ends alone;
-the others go on.
+An idle emulator needs 11 to 16 MiB of memory, and seven idle ones together about 1% of a
+processor core. One that works may use 512 MiB and two processors, so seven busy ones can
+take 3.5 GiB. A run that needs more memory ends alone; the others go on.
 
 ### ARM computers
 
 The published image is built for linux/amd64, and an ARM computer has to emulate it. The
-current Compose file runs no firmware there: the emulators need a Linux function (seccomp)
-to stay apart from each other, and it is missing under this emulation. You notice it by two
-signs:
+current Compose file runs no firmware and calculates no impedance there: the emulators need
+a Linux function (seccomp) to stay apart from each other, and it is missing under this
+emulation. You notice it by two signs:
 
-- `docker compose ps` shows the `emulator` containers as not healthy, and
+- `docker compose ps` shows the `emulator` containers as `Restarting`, and
   `docker compose logs emulator` gives the reason. `docker compose up --wait` fails.
 - Trace says "Firmware runs are not available on this server."
 
-There are two ways to run firmware on such a computer:
+To run firmware on such a computer, **build Trace there**. In a checkout of the release's
+tag, run:
 
-- **Build Trace there.** In a checkout of the release's tag, run:
+```sh
+docker build -f docker/Dockerfile -t trace:local .
+```
 
-  ```sh
-  docker build -f docker/Dockerfile -t trace:local .
-  ```
+Then put this into `compose.override.yml` beside your `docker-compose.yml`, and run
+`docker compose up -d`:
 
-  Then put this into `compose.override.yml` beside your `docker-compose.yml`, and run
-  `docker compose up -d`:
+```yaml
+services:
+  web:
+    image: trace:local
+  worker:
+    image: trace:local
+  emulator:
+    image: trace:local
+```
 
-  ```yaml
-  services:
-    web:
-      image: trace:local
-    worker:
-      image: trace:local
-    emulator:
-      image: trace:local
-  ```
+For an update, build the image of the new release in the same way instead of pulling.
 
-  For an update, build the image of the new release in the same way instead of pulling.
-- **Keep the Compose file of v0.44.0**, from
-  `https://raw.githubusercontent.com/mattv8/trace/v0.44.0/docker-compose.yml`. It works with
-  newer published images too, but slowly: one second of chip time took 56 seconds in a test.
-  It has seven emulators, and `TRACE_EMULATORS` has no effect.
+An older Compose file is no way around building: with that of v0.44.0 the emulators do start
+under emulation, but most runs ended with "The emulator stopped with an error" in a test.
 
 ### Storage, proxies and restarts
 
