@@ -159,6 +159,7 @@ class _Run:
         self.id = run["id"]
         self.engine = ""
         self.phase = "validation"
+        self.cleanup_error: execution.ContainerCleanupError | None = None  # Of a run whose end was decided before.
 
     def prepare(self) -> None:
         run = self.run
@@ -274,13 +275,15 @@ class _UsersRun(_Run):
         self._has_begun = False
         self._reading = threading.Lock()
         self._has_ended = False
+        self._takes_inputs = True
         self._failure: Exception | None = None  # The first one of the reading. Nothing may follow it in the record.
         self._last_pump = self._last_disk_look = float("-inf")
 
     def serve(self, backend, marker: RunFolder, turnstile: Turnstile) -> None:
         if self._live is not None:
             self._live.create(self.id)
-        self.upkeep = RunAllowance(self.ledger, self.run, turnstile, partial(lab_runs.limit, self.store, self.name))
+        self.upkeep = RunAllowance(self.ledger, self.run, turnstile, partial(lab_runs.limit, self.store, self.name),
+                                    self._end_inputs)
         self.storage = Storage(self.upkeep, partial(owners.projects_with, self.store.root, self.name),
                                partial(_retained_bytes, cache(partial(_ledger_of, self.store))))
         result = None
@@ -292,6 +295,8 @@ class _UsersRun(_Run):
                     self._explain(error)
                     raise
                 # Its end was decided before, so a clean-up that failed after it is not what ended it.
+                if isinstance(error, execution.ContainerCleanupError):
+                    self.cleanup_error = error
         self.phase = "recording"
         self.upkeep.write_progress()
         if self.upkeep.ending == work.DONE:
@@ -318,6 +323,7 @@ class _UsersRun(_Run):
                 self._read_rest(partial=True)
                 return None
         turnstile.give_back()
+        self._end_inputs()
         self.phase = "evaluation"
         try:
             result = checking.check(self.ledger.root, self.id, self.scenario, self.recorder, self.upkeep.look)
@@ -333,14 +339,18 @@ class _UsersRun(_Run):
         try:
             self.engine = backend.execute(self.id, folder, self.scenario.end_ns, self._pump, allowance=self.upkeep, **options)
         finally:
-            with self._reading:
-                self._has_ended = True
             self._end_inputs()
 
     def _end_inputs(self) -> None:
-        """Nobody can apply an input any more, and the checks may have to wait for others."""
+        """Nobody can apply an input any more, while the emulator is cleared away and the checks wait for others. Called
+        again, it does what failed before."""
+        with self._reading:
+            self._has_ended = True
+        if not self._takes_inputs:
+            return
         try:
             self.ledger.end_inputs(self.id)
+            self._takes_inputs = False
         except (sqlite3.Error, OSError, KeyError) as error:
             logger.warning("Firmware run %s: %s", self.id, type(error).__name__)
 
@@ -474,4 +484,6 @@ def run_one(store, name: str, origin: str, backend, turnstile: Turnstile, run_id
             run.fail()  # Diagnostics of foreign firmware stay out of the record.
             if isinstance(error, execution.ContainerCleanupError):
                 raise
+        if run.cleanup_error is not None:
+            raise run.cleanup_error
     return True

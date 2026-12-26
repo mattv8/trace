@@ -123,11 +123,14 @@ class Upkeep:
 class RunAllowance(Upkeep):
     """The allowance of a user's run, beyond tracecad.sim.allowance.Allowance with what only an emulator can say.
 
-    Its time counts from its acceptance to the end of its emulator, but not while it makes room for others."""
+    Its time counts from its acceptance to the end of its emulator, but not while it makes room for others. `when_ended` is
+    called at that end, before the emulator is cleared away."""
 
-    def __init__(self, ledger: Ledger, run: dict, turnstile: Turnstile, saved_limit: Callable[[], float]):
+    def __init__(self, ledger: Ledger, run: dict, turnstile: Turnstile, saved_limit: Callable[[], float],
+                 when_ended: Callable[[], None]):
         super().__init__(ledger, run, turnstile, saved_limit())
         self._saved_limit = saved_limit
+        self._when_ended = when_ended
         self.works = False  # It is accepted and may work.
         self._may_work = True  # As the last tick said.
         self._is_accepted = False
@@ -176,6 +179,7 @@ class RunAllowance(Upkeep):
         with self._deciding:
             self._has_ended = True
             self._run_clock(False)
+        self._when_ended()
 
     def _decide(self, code: str) -> None:
         with self._deciding:

@@ -12,7 +12,7 @@ from firmware_fakes import Alone, FakeBackend, run_one
 from test_firmware_runner import RunnerStore, prepared_runner, write_clock, write_trace
 
 from tracecad.firmware import allowance as allowances
-from tracecad.firmware import checking, execution, owners, runner
+from tracecad.firmware import checking, execution, owners, runner, worker
 from tracecad.firmware.ledger import Ledger, Reader
 from tracecad.firmware.live import LiveStore
 from tracecad.firmware.models import LONGEST_NS, Scenario
@@ -548,6 +548,79 @@ def test_an_input_during_the_checks_is_refused_and_changes_no_result(tmp_path, m
     assert ("OperationalError" in caplog.text) != ledger_works
 
 
+def test_an_input_while_the_emulator_is_cleared_away_is_refused_and_changes_no_result(tmp_path, monkeypatch):
+    store, ledger, item = prepared_runner(tmp_path, "experiment")
+    monkeypatch.setattr(checking, "check", lambda *_: {"status": "pass", "checks": []})
+    order, asked = [], []
+    end_inputs = Ledger.end_inputs
+
+    def execute(root, image, end_ns, pump, *_, allowance):
+        allowance.accepted()
+        write_trace(root)
+
+        def ending(self, run_id):
+            pump()  # It has heard of the end before, so it takes no command any more.
+            order.append("inputs")
+            end_inputs(self, run_id)
+
+        monkeypatch.setattr(Ledger, "end_inputs", ending)
+        monkeypatch.setattr(Ledger, "commands", lambda *_: asked.append(1) or [])
+        allowance.emulator_ended()
+        order.append("clean-up")
+        with pytest.raises(ValueError, match="experiment"):
+            ledger.inject(item["id"], 32, 1)
+        return "engine"
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    assert ledger.get(item["id"])["status"] == "pass"
+    assert order == ["inputs", "clean-up"] and not asked
+
+
+@pytest.mark.parametrize(("says_its_end", "failures"), [(True, 1), (True, 2), (False, 1)])
+def test_inputs_are_ended_before_the_checks_although_that_failed_before(tmp_path, monkeypatch, says_its_end, failures):
+    store, ledger, item = prepared_runner(tmp_path, "experiment")
+    end_inputs, tries = Ledger.end_inputs, []
+
+    def fail_at_first(self, run_id):
+        tries.append(run_id)
+        if len(tries) <= failures:
+            raise sqlite3.OperationalError("private")
+        end_inputs(self, run_id)
+
+    def execute(root, image, end_ns, pump, *_, allowance):
+        allowance.accepted()
+        write_trace(root)
+        if says_its_end:
+            allowance.emulator_ended()
+        return "engine"
+
+    def checks(_root, run_id, *_):
+        with pytest.raises(ValueError, match="experiment"):
+            ledger.inject(run_id, 32, 1)
+        return {"status": "pass", "checks": []}
+
+    monkeypatch.setattr(Ledger, "end_inputs", fail_at_first)
+    monkeypatch.setattr(checking, "check", checks)
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    assert ledger.get(item["id"])["status"] == "pass"
+    assert len(tries) == failures + 1
+
+
+def test_an_input_that_was_taken_while_the_chip_ran_and_never_seen_stays_an_error(tmp_path, monkeypatch):
+    store, ledger, item = prepared_runner(tmp_path, "experiment")
+    monkeypatch.setattr(checking, "check", lambda *_: {"status": "pass", "checks": []})
+
+    def execute(root, image, end_ns, pump, *_, allowance):
+        allowance.accepted()
+        write_trace(root)
+        ledger.inject(item["id"], 32, 1)
+        allowance.emulator_ended()
+        return "engine"
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    assert ledger.get(item["id"])["status"] == "error"
+
+
 @pytest.mark.parametrize(("failure", "end"), [("disk", ("unknown", "DISK")), ("ledger", ("error", "CRASHED")), ("decoder", ("error", "CRASHED"))])
 def test_a_run_with_a_lost_batch_is_never_done(tmp_path, monkeypatch, failure, end):
     """The emulator ended before its back end heard that the last reading had failed."""
@@ -687,6 +760,36 @@ def test_a_container_that_could_not_be_removed_keeps_its_marker(tmp_path, kind):
     assert run_one(store, "test", "local", FakeBackend(fail))
     assert ledger.get(run)["status"] == "error"
     assert (ledger.root / ("trace-firmware-" + run)).exists()
+
+
+@pytest.mark.parametrize("kind", ["start", "live"])
+def test_a_stop_whose_container_could_not_be_removed_keeps_result_and_marker(tmp_path, monkeypatch, kind):
+    store, ledger, run = prepared(tmp_path, kind)
+    finish, finished = Ledger.finish, []
+    monkeypatch.setattr(Ledger, "finish", lambda self, *args, **kwargs: (finished.append(args), finish(self, *args, **kwargs)))
+
+    def execute(root, image, end_ns, pump, *_, allowance):
+        trace(root, **({"lab": ""} if kind == "start" else {}))
+        allowance.accepted("engine")
+        ledger.ask_to_stop(run, "B")
+        try:
+            until_ended(allowance, pump)
+        finally:
+            raise execution.ContainerCleanupError("private")
+
+    backend = FakeBackend(execute)
+    assert run_one(store, "test", "local", backend)
+    result = Reader(ledger.root).followed(run)
+    check(ledger, run, "stopped")
+    assert result["work"]["ending"] == "STOPPED" and len(finished) == 1
+    assert ledger.get(run)["engine"] == "engine"
+    if kind == "live":
+        assert LiveStore(ledger.root).session(run)["reason"] == "stopped"
+    marker = ledger.root / ("trace-firmware-" + run)
+    assert marker.exists()
+    worker._reap_project("test", ledger.root, backend.reap)
+    assert backend.reaped == [run] and not marker.exists()
+    assert Reader(ledger.root).followed(run) == result
 
 
 def test_recordings_are_paced_and_qualifications_are_not(tmp_path, monkeypatch):

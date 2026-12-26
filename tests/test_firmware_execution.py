@@ -498,6 +498,26 @@ def test_how_a_users_container_ended(tmp_path, monkeypatch, status, said, error,
     assert allowance.engine == IMAGE_ID
 
 
+def test_a_users_run_hears_of_its_end_before_the_container_is_removed(tmp_path, monkeypatch):
+    removed, removed_at_end = [], []
+
+    class Ends(Goes):
+        def emulator_ended(self):
+            removed_at_end.append(list(removed))
+
+    class Finished(Process):
+        def __init__(self, command, **kwargs):
+            super().__init__(command, **kwargs)
+            kwargs["stderr"].seek(0)
+            kwargs["stderr"].truncate()
+            kwargs["stderr"].write(b"trace-end-ns reached 100\n")
+
+    monkeypatch.setattr(execution.subprocess, "run", _docker([], removed))
+    monkeypatch.setattr(execution.subprocess, "Popen", Finished)
+    backend().execute(RUN, workdir(tmp_path), 100, list, allowance=Ends())
+    assert removed_at_end == [[]] and removed == [CONTAINER]
+
+
 class Stalled(Process):
     """A Docker client that does not come back. It creates what `creates` names."""
 
