@@ -85,10 +85,11 @@ Firmware runs need the `emulator` services, which an image update alone does not
 add. Replace `docker-compose.yml` with the file from the release you install,
 keep `.env`, then pull and start as above. Always use the image and the file of the
 same release, also when you go back to a backup. Images before v0.19.0 have no
-emulator service, so `docker compose up -d --wait` fails with the new file. Images from
-v0.19.0 to v0.42.0 have one, but their worker knows a single emulator only, so with
-the new file firmware runs are refused. An old file without `emulator` keeps working with the new image;
-firmware runs are refused until you replace it. An old file with a single `emulator`
+emulator service, so `docker compose up -d --wait` fails with the new file. If the
+Compose file of a release has a single `emulator` and no `emulator-2`, its worker knows
+one emulator only, so its image refuses firmware runs with the new file. An old file
+without `emulator` keeps working with the new image; firmware runs are refused until you
+replace it. An old file with a single `emulator`
 also keeps working, but [everything waits for a long run](#firmware-runs) until you
 [add emulators](#add-emulators).
 
