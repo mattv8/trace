@@ -1121,7 +1121,7 @@ describe('runs of the emulated chip', () => {
     expect(test.state().stopping.size).toBe(0)
     expect(test.state().endedFirmware.has('one')).toBe(true)
   })
-  const accepted = detailOf(chipRun({ state: 'waiting', started: null }))!
+  const accepted: FirmwareRun = { ...detailOf(chipRun({ state: 'waiting', started: null }))!, work: undefined }
   const inView = { comesIntoView: true, takesFocus: false }
   it('has its entry with the answer to the start, though no other request is answered', async () => {
     const test = setup({ showsResults: false })
@@ -1169,6 +1169,17 @@ describe('runs of the emulated chip', () => {
     await wait(3000)
     expect(test.state().firmware).toHaveLength(1)
     expect(test.state().endedFirmware.size).toBe(0)
+  })
+  it('is taken as far as it is when it was found only later', async () => {
+    const test = setup({ showsResults: false })
+    await settle()
+    test.api.labOpenRuns.mockImplementation(never)
+    test.session.follow(detailOf(chipRun(progress))!, inView)
+    expect(test.state().firmware).toMatchObject([{ state: 'running', progress: 0.34 }])
+    const over = { ...detailOf(ended({ id: 'fw-two', state: 'done', firmware: { run: 'two' } }))! }
+    test.session.follow(over, inView)
+    expect(test.state().endedFirmware.get('two')).toBe(over)
+    expect(test.state().firmware.find(({ id }) => id === 'fw-two')).toMatchObject({ state: 'done' })
   })
   it('leaves view and focus alone when something else was chosen since', async () => {
     const test = setup({ showsResults: false })

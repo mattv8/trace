@@ -2,6 +2,9 @@ import { ApiError, NetworkError } from './api'
 
 export type LabAction = 'upload' | 'run' | 'power' | 'press' | 'reuse' | 'result'
 
+/** While the page finds out what became of a start. */
+export const START_UNKNOWN = 'The server gave no answer. Checking whether the run started…'
+
 const CODE_MESSAGES: Record<string, string> = {
   'image-invalid': 'The server could not read the file.',
   'no-mcu': 'This module is no longer in the design.',

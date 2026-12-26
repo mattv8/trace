@@ -382,6 +382,7 @@ button for its form.
   are in seconds, computing times m:ss, limits in minutes. A run is emulated, never simulated or measured. A folded row has
   room only for the share in percent.
 - What was chosen or started last stays on display, in whichever order the answers come.
+- A start whose answer is lost, or takes over 20 s, is never sent again by itself. The device stays busy and says "The server gave no answer. Checking whether the run started…" until the run is found or the server has twice known of none. A refusal can be repeated at once.
 - The pins of a record above 10,000 events are drawn from marks. Where changes are closer than 3px a lane has a filled band
   (`.lab-pin-busy`) instead of lines. A level that nobody has seen is never drawn.
 - A run that waits says for what: a free emulator, its turn on the processors, or what must end first.

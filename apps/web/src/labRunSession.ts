@@ -733,12 +733,14 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     follow: (run: FirmwareRun, { comesIntoView, takesFocus }: { comesIntoView: boolean; takesFocus: boolean }) => {
       const id = firmwareRunId(run.id)
       startedHere.add(id)
-      if (!findRun(id)) putFirmware(acceptedFirmware(run))
+      if (!findRun(id)) {
+        // One that was only found after its start had no answer can be further already.
+        if (run.work && !isOpen(run.work)) endFirmware(id, run)
+        else putFirmware(run.work ?? acceptedFirmware(run))
+      }
       change({ ...(comesIntoView ? { lastStarted: id } : {}), ...(takesFocus ? { focusRequest: { id } } : {}) })
       void askRuns().then(later)
     },
-    /** Asks for the runs now, because a start got no answer and may have been accepted. */
-    askNow: () => { void askRuns().then(later) },
     /** Points at an open run of the chip instead of starting the same again. */
     pointAt: (run: LabFirmwareRun) => {
       change({ focusRequest: { id: run.id } })

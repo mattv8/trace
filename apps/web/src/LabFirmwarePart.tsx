@@ -157,7 +157,6 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
     const intent = ++lastIntent.current
     const run = await request
     if (run) take(run, { intent, ...focus })
-    else session.askNow()
   }
 
   function record(ref: string, endNs: number) {
@@ -172,6 +171,9 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
   /** The button goes with the summary of the ended run, so its focus moves to the new entry. */
   const repeat = (run: FirmwareRun, limitS: number | null) =>
     showCreated(lab.repeat(run, async () => { if (limitS !== null) await session.raiseProject(limitS) }), { takesFocus: true })
+
+  /** Runs the scenario of a stored record again, as an experiment. */
+  const repeatRecord = async ({ id, ref, scenario }: FirmwareRun) => showCreated(lab.experiment(ref, scenario.id, { source: id }), { takesFocus: true })
 
   async function upload(ref: string, payload: UploadPayload) {
     if (await lab.upload(ref, payload)) root.current?.querySelector<HTMLElement>(`[data-power-for="${CSS.escape(ref)}"] [data-power-button]`)?.focus()
@@ -242,7 +244,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
       {found?.map(mcu => renderPower(mcu, capabilities))}
       {shown ? <LabRunView api={api} name={name} revision={revision} history={project.history} current={current} canWrite={canWrite}
         runId={shown.id} listed={shown} now={now} times={times[shown.id]} capabilities={capabilities} labels={pinLabels(capabilities, shown.ref)}
-        live={live} board={board} visible={visible} onCreated={show} onUnauthorized={onError} open={shownEntry}
+        live={live} board={board} visible={visible} onCreated={show} onRepeat={repeatRecord} onUnauthorized={onError} open={shownEntry}
         ending={{ code: endings[shown.id], limitS: open.limitS, canRun: canWrite, isCurrentRevision: current && shown.revision === revision, isStarting: lab.isStarting, onAgain: (run, limitS) => void repeat(run, limitS) }} /> : found?.length ? <section id="lab-firmware-idle" className="panel"><p className="empty-state" data-inline>Power on {found[0].ref} for a live session, or run a scenario.</p></section> : null}
       </div>
     </div>}

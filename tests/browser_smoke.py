@@ -1084,6 +1084,7 @@ def exercise_firmware(page: Page, label: str) -> None:
     exercise_firmware_runs(page, fake, label)
     exercise_long_record(page, fake, label)
     exercise_firmware_handoff(page, fake)
+    exercise_firmware_lost_start(page, fake)
     page.unroute(f"{fake.base}/**", fake.handle)
     page.unroute(LAB_RUN_ROUTES, fake.runs_route)
     page.unroute(evidence_url, fake.evidence_route)
@@ -1150,6 +1151,79 @@ def exercise_firmware_handoff(page: Page, fake: FirmwareFake) -> None:
     expect(entry).to_contain_text("Recorded start, 2000 s")
     expect(title).to_have_text("Recorded start, 1000 s")
     page.unroute(f"{fake.base}/start")
+
+
+def exercise_firmware_lost_start(page: Page, fake: FirmwareFake) -> None:
+    """A start whose answer is lost is looked for, and only repeated once it is certain that nothing started."""
+    fake.open, fake.capabilities["runs"] = [], []
+    page.reload(wait_until="domcontentloaded")
+    open_view(page, "Lab")
+    seconds = page.locator("#lab-record-seconds-U1")
+    device = page.locator('[data-mcu-ref="U1"]')
+    record = page.locator("[data-record-button]")
+    entry = page.locator("#lab-open-runs [data-lab-run]")
+    title = page.locator("#firmware-run-title")
+    checking = "The server gave no answer. Checking whether the run started…"
+    lost = "Connection lost. Try again."
+
+    def lose_answer(reaches_server: bool, **more):
+        def handler(route) -> None:
+            body = route.request.post_data_json
+            fake.bodies.append(("/start", body))
+            if reaches_server:
+                run = fake.start("start", {"id": "power-on", "end_ns": body["end_ns"]})
+                fake.change(f"fw-{run['id']}", **more)
+            route.abort()
+        return handler
+
+    def starts() -> list[int]:
+        return [body["end_ns"] // 10**9 for path, body in fake.bodies if path == "/start"]
+
+    before = len(starts())
+    unanswered = []
+    page.route(LAB_RUN_ROUTES, lambda route: unanswered.append(route))
+    page.route(f"{fake.base}/capabilities**", lambda route: unanswered.append(route))
+    page.route(f"{fake.base}/start", lose_answer(True))
+    seconds.fill("1300")
+    seconds.press("Enter")
+    expect(device).to_contain_text(checking)
+    expect(record).to_have_attribute("aria-disabled", "true")
+    seconds.press("Enter")
+    seconds.press("Enter")
+    page.unroute(LAB_RUN_ROUTES)
+    page.route(LAB_RUN_ROUTES, fake.runs_route)
+    page.unroute(f"{fake.base}/capabilities**")
+    for route in unanswered:
+        route.fallback()
+    expect(title).to_have_text("Recorded start, 1300 s")
+    expect(entry).to_have_count(1)
+    expect(device).not_to_contain_text(checking)
+    expect(record).to_have_attribute("aria-disabled", "false")
+    seconds.press("Enter")
+    expect(entry.locator(".lab-open-run-open")).to_be_focused()
+    assert starts()[before:] == [1300]
+    page.unroute(f"{fake.base}/start")
+
+    # The same run of somebody else is not the one that was asked for here.
+    page.route(f"{fake.base}/start", lose_answer(True, mine=False, by="Maria Weber"))
+    seconds.fill("1400")
+    seconds.press("Enter")
+    expect(device).to_contain_text(lost)
+    expect(record).to_have_attribute("aria-disabled", "false")
+    expect(title).to_have_text("Recorded start, 1300 s")
+    page.unroute(f"{fake.base}/start")
+
+    page.route(f"{fake.base}/start", lose_answer(False))
+    seconds.fill("1500")
+    seconds.press("Enter")
+    expect(device).to_contain_text(checking)
+    expect(device).to_contain_text(lost)
+    page.unroute(f"{fake.base}/start")
+    seconds.press("Enter")
+    expect(title).to_have_text("Recorded start, 1500 s")
+    expect(device).not_to_contain_text(lost)
+    assert starts()[before:] == [1300, 1400, 1500, 1500]
+    expect_unique_ids(page)
 
 
 def exercise_firmware_runs(page: Page, fake: FirmwareFake, label: str) -> None:
