@@ -1,6 +1,7 @@
 import shutil
 
 import pytest
+from lab_submit import submit
 
 from tracecad.cli import example
 from tracecad.sim import service, tools
@@ -43,7 +44,7 @@ def test_contact_short_persists_as_failed_assertion_across_revisions(tmp_path):
     revision = tools.testbench_apply(store, "relay", initial, spec)["revision"]
     settings = {"bench": "pulse"}
     compiled = tools.compile_design(store, "relay", revision, settings)
-    before = tools.submit(store, "relay", revision, settings)
+    before = submit(store, "relay", revision, settings)
     assert before["status"] == "simulated", before["diagnostics"]
     assert before["compiled_sha256"] == compiled["compiled_sha256"]
     assert [c["status"] for c in before["checks"]] == ["pass", "pass"]
@@ -52,7 +53,7 @@ def test_contact_short_persists_as_failed_assertion_across_revisions(tmp_path):
     with pytest.raises(RuntimeError, match="revision conflict"):
         tools.testbench_apply(store, "relay", initial, spec)
     revised = tools.testbench_apply(store, "relay", revision, spec)["revision"]
-    after = tools.submit(store, "relay", revised, settings)
+    after = submit(store, "relay", revised, settings)
     stored = tools.read_result(store, "relay", after["id"], revised)
     assert [c["status"] for c in stored["checks"]] == ["fail", "fail"]
     delta = tools.compare(store, "relay", before["id"], after["id"], revision, revised)

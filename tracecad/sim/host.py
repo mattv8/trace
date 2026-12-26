@@ -11,12 +11,14 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import lru_cache
 from multiprocessing import process, resource_tracker, spawn
 from pathlib import Path
 from typing import Literal
 
 MAX_WORKERS = 64
 _COORDINATOR_RESERVE_BYTES = 256 * 1024 * 1024
+_ASSUMED_MEMORY_BYTES = 2 * 1024 * 1024 * 1024  # What the supplied container files give the application.
 _NATIVE_WORKER_BYTES = 128 * 1024 * 1024
 _CONTAINER_WORKER_BYTES = 320 * 1024 * 1024
 _MAX_CPU_ID = 16384
@@ -70,7 +72,7 @@ def cpu_lanes() -> int:
     try:
         return _linux_cores()
     except (OSError, ValueError) as error:
-        _LOG.warning("Using one simulation worker: cannot determine CPU capacity: %s", error)
+        _warn_once(f"Using one simulation worker: cannot determine CPU capacity: {error}")
         return 1
 
 
@@ -88,8 +90,40 @@ def solver_lanes() -> int:
                 memory = min(memory, limit)
         return min(lanes, _memory_slots(memory))
     except (OSError, ValueError) as error:
-        _LOG.warning("Using one simulation worker: cannot determine memory capacity: %s", error)
+        _warn_once(f"Using one simulation worker: cannot determine memory capacity: {error}")
         return 1
+
+
+def container_memory_bytes() -> int | None:
+    """The smallest memory limit of the control groups around this process, or None without one.
+
+    Where a group cannot be read, it may have a limit, so the usual one of our containers is assumed for it.
+    """
+    if sys.platform != "linux":
+        return None
+    smallest = None
+    try:
+        for limit, _ in _memory_limits():
+            smallest = limit if smallest is None else min(smallest, limit)
+    except (OSError, ValueError) as error:
+        smallest = min(smallest or _ASSUMED_MEMORY_BYTES, _ASSUMED_MEMORY_BYTES)
+        _warn_once(f"Assuming a memory limit of {smallest >> 20} MiB: cannot read all control groups: {error}")
+    return smallest
+
+
+def memory_bytes() -> int:
+    """All the memory that this machine or container has, used or not."""
+    physical, limit = _host_memory_bytes(), container_memory_bytes()
+    if not physical:
+        _warn_once(f"Assuming at most {_ASSUMED_MEMORY_BYTES >> 20} MiB of memory: this machine does not report its size")
+        physical = _ASSUMED_MEMORY_BYTES
+    return min(physical, limit) if limit else physical
+
+
+@lru_cache(maxsize=16)
+def _warn_once(message: str) -> None:
+    """Every simulation asks again, and the answer stays the same."""
+    _LOG.warning(message)
 
 
 def pool_capacity(requested: int | None = None, *, maximum: int = MAX_WORKERS) -> int:

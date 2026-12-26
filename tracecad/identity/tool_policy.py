@@ -8,8 +8,12 @@ Every other value is checked against the named project for the current request.
 import functools
 import inspect
 
+from anyio import CapacityLimiter, to_thread
+
 from .context import require
 from .policy import authorize
+
+_CHECKERS = CapacityLimiter(4)  # The account database may be slow, and an async tool runs on the server's event loop.
 
 HOSTED_TOOLS: dict[str, str | None] = {
     "project_list": None,
@@ -42,6 +46,9 @@ HOSTED_TOOLS: dict[str, str | None] = {
     "component_verify": None,
     "lab_inspect": "read",
     "lab_run": "run",
+    "lab_run_status": "read",
+    "lab_run_stop": "run",
+    "lab_limit": "run",
     "lab_fields": "read",
     "lab_fields_run": "run",
     "firmware_capabilities": "read",
@@ -97,7 +104,8 @@ def guard(tool_name: str, function):
 
         @functools.wraps(function)
         async def guarded_async(*args, **kwargs):
-            authorize_call(tool_name, dict(signature.bind(*args, **kwargs).arguments))
+            arguments = dict(signature.bind(*args, **kwargs).arguments)
+            await to_thread.run_sync(authorize_call, tool_name, arguments, limiter=_CHECKERS)
             return await function(*args, **kwargs)
 
         return guarded_async

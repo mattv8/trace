@@ -38,6 +38,9 @@ type LabProps = {
   onOpen: (tab: 'PCB' | '3D') => void
   /** The pad a generator was last asked for, on any tab. Each request is a new object. */
   generatorTarget: GeneratorTarget | null
+  /** Asks to change the time limit. Each request is a new object. */
+  limitRequest: object | null
+  onChangeLimit: () => void
 }
 
 function countedLabel(name: string, count: number | null): string {
@@ -45,9 +48,9 @@ function countedLabel(name: string, count: number | null): string {
 }
 
 // Outlives Lab, which mounts again when the project was gone for a moment: an old request must not change the part then.
-const openedForTarget = new WeakSet<GeneratorTarget>()
+const openedFor = new WeakSet<object>()
 
-export function Lab({ project, api, onError, requestedRevision, canWrite = true, storageKey, active, generatorTarget, field, layout, load, selected, onSelect, selectedNet, chosenNet, onNet, onPlaceNet, onOpen }: LabProps) {
+export function Lab({ project, api, onError, requestedRevision, canWrite = true, storageKey, active, generatorTarget, limitRequest, onChangeLimit, field, layout, load, selected, onSelect, selectedNet, chosenNet, onNet, onPlaceNet, onOpen }: LabProps) {
   const revision = requestedRevision || project.revision
   const identity = `${project.name}\0${revision}`
   const [selection, setSelection] = useState<{ identity: string; part: LabPart | undefined }>(() => ({
@@ -90,10 +93,11 @@ export function Lab({ project, api, onError, requestedRevision, canWrite = true,
   }, [part])
 
   useEffect(() => {
-    if (!generatorTarget || openedForTarget.has(generatorTarget)) return
-    openedForTarget.add(generatorTarget)
+    const requests = [generatorTarget, limitRequest].filter(request => request !== null && !openedFor.has(request)) as object[]
+    if (!requests.length) return
+    requests.forEach(request => openedFor.add(request))
     choosePart('circuit')
-  }, [generatorTarget, identity, storageKey])
+  }, [generatorTarget, limitRequest, identity, storageKey])
 
   useEffect(() => {
     let active = true
@@ -159,8 +163,8 @@ export function Lab({ project, api, onError, requestedRevision, canWrite = true,
     <div id="lab-circuit-part" hidden={part !== 'circuit'}>
       {(visited.circuit || part === 'circuit') && <LabCircuitPart project={project} api={api} onError={onError} revision={revision} canWrite={canWrite}
         firmware={firmware} onShowTrace={showTrace} onLabel={setLabel} storageKey={storageKey} onCount={setCircuitCount}
-        generatorTarget={part === 'circuit' ? generatorTarget : null}
-        board={{ field, layout, load, selected, onSelect, selectedNet, chosenNet, onNet, onPlaceNet, onOpen, visible: active && part === 'circuit' }} />}
+        generatorTarget={part === 'circuit' ? generatorTarget : null} limitRequest={part === 'circuit' ? limitRequest : null}
+        board={{ field, layout, load, selected, onSelect, selectedNet, chosenNet, onNet, onPlaceNet, onOpen, onChangeLimit, visible: active && part === 'circuit' }} />}
     </div>
   </section>
 }

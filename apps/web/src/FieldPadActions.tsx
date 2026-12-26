@@ -34,7 +34,8 @@ const PAD_GAP_PX = 14
 const FIELD_KINDS: Partial<Record<FieldQuantity, 'b' | 'e'>> = { 'magnetic-field': 'b', 'electric-stress': 'e' }
 
 /** The trace id of the field at the target, on the two pictures that show one. */
-export function fieldProbe({ data, quantity, sliceMm }: FieldView, { ref, pad, spot }: PadTarget): string | null {
+export function fieldProbe({ shown, quantity, sliceMm }: FieldView, { ref, pad, spot }: PadTarget): string | null {
+  const data = shown?.data
   const kind = FIELD_KINDS[quantity]
   if (!kind || !data?.[kind === 'b' ? 'magnetic' : 'electric']) return null
   const at = data.header.pads.find(entry => entry.ref === ref && entry.pad === pad)?.at_mm
@@ -44,8 +45,8 @@ export function fieldProbe({ data, quantity, sliceMm }: FieldView, { ref, pad, s
 
 const padTrace = ({ traces }: FieldView, { ref, pad }: PadTarget, kind: 'v' | 'i') => traces.find(trace => trace.id === `${kind}:${ref}.${pad}`)?.id ?? null
 
-export function currentReason({ data, summary }: FieldView, net: string): string {
-  const state = (data?.header.nets ?? summary?.nets)?.[net]
+export function currentReason({ shown }: FieldView, net: string): string {
+  const state = (shown?.data?.header.nets ?? shown?.summary?.nets)?.[net]
   return state?.reason ?? 'the simulation has no value for it.'
 }
 

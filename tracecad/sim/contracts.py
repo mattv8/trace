@@ -21,7 +21,7 @@ from .firmware.coupling_contracts import Coupling, check_links
 from .interconnect_contracts import Interconnects, InterconnectScale
 from .study_contracts import Study
 
-MAX_SAMPLES = 100_000
+MAX_SAMPLES = 100_000  # Also shapes the decks of closed loops.
 MAX_SOLVER_STEPS = 5_000_000
 LOOSEST_RELTOL, LOOSEST_VNTOL_V = 1e-2, 1e-3
 
@@ -365,11 +365,6 @@ class Bench(Contract):
                 raise ValueError("the largest solver step cannot exceed the bench step")
             if solver.record_from_s is not None and solver.record_from_s >= self.duration_s:
                 raise ValueError("recording must start before the end of the transient")
-            largest_step = solver.max_step_s or self.step_s
-            if self.duration_s / largest_step > MAX_SOLVER_STEPS:
-                raise ValueError("solver step budget exceeded")
-            if (self.duration_s - (solver.record_from_s or 0)) / largest_step > MAX_SAMPLES:
-                raise ValueError("transient sample budget exceeded")
         if self.analysis == "digital" and self.duration_s is None:
             raise ValueError("digital analysis requires duration")
         if self.analysis in ("dc", "ac"):
@@ -390,6 +385,19 @@ class Bench(Contract):
             raise ValueError("unknown corner load")
         if any(loads[name].resistance_ohm is None and loads[name].current is None for name in scaled):
             raise ValueError("a purely capacitive load has nothing to scale")
+
+
+def excess(bench: dict) -> str | None:
+    """What this bench has too much of for a run without an allowance. Released evidence, studies and closed loops have none."""
+    if bench["analysis"] != "tran":
+        return None
+    solver = bench.get("solver") or {}
+    largest_step = solver.get("max_step_s") or bench["step_s"]
+    if bench["duration_s"] / largest_step > MAX_SOLVER_STEPS:
+        return "solver step budget exceeded"
+    if (bench["duration_s"] - (solver.get("record_from_s") or 0)) / largest_step > MAX_SAMPLES:
+        return "transient sample budget exceeded"
+    return None
 
 
 class SimulationSpec(Contract):

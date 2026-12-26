@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { createApi } from './api'
 import { fieldQuantities } from './fieldApi'
-import type { FieldChannel, FieldMoment, FieldOptions, FieldPin, FieldQuantity, FieldRunState, FieldSamples, FieldScale, FieldSummary, FieldTab, FieldTrace, ImpedanceAnswer } from './fieldApi'
+import type { FieldAnswer, FieldChannel, FieldMoment, FieldOptions, FieldPin, FieldQuantity, FieldRunState, FieldSamples, FieldScale, FieldTab, FieldTrace, ImpedanceAnswer } from './fieldApi'
 import { createFieldClock, type FieldClock } from './fieldClock'
 import type { FieldData, FieldPlace } from './fieldData'
 import { fieldHeights } from './fieldPicture'
-import { createFieldSession, emptySession, isActive, type FieldSession } from './fieldSession'
+import { createFieldSession, emptySession, isActive, type FieldSession, type FieldSessionState, type ShownFields } from './fieldSession'
 import type { LabResultSummary } from './lab'
 import { kisiKey, kisiNets, remembered, withKisi, type KisiPieces, type KisiQuality } from './fieldKisi'
 import { placeQuantity } from './fieldTexts'
@@ -13,6 +13,8 @@ import { readLabState, writeLabState } from './labPart'
 import { resultTitle } from './labResults'
 import type { SavedFieldDisplay } from './layoutView'
 import type { ProjectLayoutView } from './useLayoutView'
+import { prepareShown, type ShownPicture } from './useFieldPicture'
+import { useSession } from './useSession'
 
 export type { FieldChannel, FieldMoment, FieldOptions, FieldQuantity, FieldRunState, FieldSamples, FieldScale, FieldSummary, FieldTab, FieldTrace } from './fieldApi'
 export type { FieldClock } from './fieldClock'
@@ -48,25 +50,41 @@ export interface FieldView {
   state: FieldRunState | null
   code: string
   reason: string
+  endedBy: FieldAnswer['ended_by']
+  needsS: number | null
   elapsedS: number
   /** 0 to 1. */
   progress: number
+  /** The limit of this calculation. */
+  limitS: number | null
+  /** The newest known limit of the project. Null until the first answer. */
+  projectLimitS: number | null
+  ahead: number | null
+  isStopping: boolean
+  /** What the last calculation was asked for, also while it goes on. The fields on display have their own in `shown`. */
   options: FieldOptions | null
-  summary: FieldSummary | null
-  data: FieldData | null
+  /** What there is to see: one finished calculation, or null. */
+  shown: ShownFields | null
   dataFailed: boolean
   retryData(): void
   /** Keeps the options in use unless replaced. */
   calculate(options?: FieldOptions): void
+  /** Calculates again with at least this limit for the project. */
+  recalculateWith(limitS: number): void
+  stop(): void
+  /** Lab saved another limit of the project. */
+  limitChanged(limitS: number): void
   traces: FieldTrace[]
   moments: FieldMoment[]
   tracesState: 'loading' | 'ready' | 'failed'
+  /** Why traces are missing, or empty. */
+  tracesReason: string
   retryTraces(): void
   /** The full record, cached per result. "b:" and "e:" ids come from the data set; "diff:" ids are rejected. Another function once the records are others. */
   trace(id: string): Promise<FieldSamples>
-  /** Nets whose pieces in `data` are kisi's. All others have those of the calculation, from the formula. */
+  /** Nets whose pieces in the shown data are kisi's. All others have those of the calculation, from the formula. */
   kisiNets: Record<string, KisiQuality>
-  /** kisi's values for a net of the shown result. Its pieces go into `data` where they count. Rejects without a result. */
+  /** kisi's values for a net of the shown result. Its pieces go into the shown data where they count. Rejects without a result. */
   impedance(net: string): Promise<ImpedanceAnswer>
   /** Asks for the precise values. */
   impedanceRun(net: string): Promise<ImpedanceAnswer>
@@ -113,13 +131,22 @@ const savedAs = { PCB: 'shownInLayout', '3D': 'shownIn3D' } as const
 
 const hasFields = (state: FieldRunState | null) => state === 'ready' || isActive(state)
 
-/** The result Layout and 3D View show: the one chosen in Lab while it has fields or gets some, otherwise the newest such one. */
-export function boardResult(chosen: FieldResult | null, chosenState: FieldRunState | null, results: ListedResult[], revision: string): FieldResult | null {
-  if (chosen && (chosenState === null || hasFields(chosenState))) return chosen
-  const newest = results.find(item => item.revision === revision && hasFields(item.fields ?? null))
+/**
+ * The result Layout and 3D View show: the one chosen in Lab while it has fields or gets some, otherwise the newest such one.
+ * `followed` stays as well, so that whoever waits for its fields sees how they ended and can try again.
+ */
+export function boardResult(chosen: FieldResult | null, chosenState: FieldRunState | null, results: ListedResult[], { revision, followed }: { revision: string; followed: string | null }): FieldResult | null {
+  if (chosen && (chosenState === null || hasFields(chosenState) || chosen.id === followed)) return chosen
+  const ofRevision = results.filter(item => item.revision === revision)
+  const newest = ofRevision.find(item => item.id === followed) ?? ofRevision.find(item => hasFields(item.fields ?? null))
   if (!newest) return chosen
   const { bench, corner } = newest.settings ?? {}
   return { id: newest.id, label: resultTitle(newest), revision, bench: bench === undefined ? null : String(bench), corner: corner === undefined ? undefined : String(corner), axis: null }
+}
+
+/** The result that a person waits for, or whose calculation ended without fields before their eyes. Also after a reload a stopped one is meant. */
+export function followedResult({ result, state, code, isFollowed }: Pick<FieldSessionState, 'result' | 'state' | 'code' | 'isFollowed'>): string | null {
+  return state !== 'ready' && (isFollowed || (state === 'none' && code === 'STOPPED')) ? result : null
 }
 
 /** What still counts beside a new list from the server: only the state of the result that the session follows. */
@@ -177,12 +204,6 @@ export function withProbe(channels: FieldChannel[], trace: string, traces: Field
   if (existing) return putChannel(channels, { ...existing, shown: true })
   const free = channelNumbers.find(number => !channels.some(channel => channel.number === number))
   return free ? putChannel(channels, channelFor(free, trace, traces, channels)) : null
-}
-
-function shownId(session: FieldSession): string {
-  const { result } = session.get()
-  if (!result) throw new Error('No result is shown.')
-  return result
 }
 
 /** Whether Layout and 3D View have something to offer: a result with fields, or one that gets them. */
@@ -262,16 +283,19 @@ interface FieldViewOptions {
   revision: string
   tab: string
   canRun: boolean
+  selectedNet: string
   layout: Pick<ProjectLayoutView, 'fieldDisplay' | 'setFieldDisplay' | 'flipped'>
   onError: (error: unknown) => void
 }
 
-export function useFieldView({ api, name, storageKey, revision, tab, canRun, layout, onError }: FieldViewOptions): FieldView {
+export function useFieldView({ api, name, storageKey, revision, tab, canRun, selectedNet, layout, onError }: FieldViewOptions): FieldView {
   const [clock] = useState(() => createFieldClock())
   const reportError = useRef(onError)
   reportError.current = onError
-  const session = useMemo(() => createFieldSession(api, name, error => reportError.current(error)), [api, name])
-  const answered = useSyncExternalStore(session.subscribe, session.get)
+  /** What would be shown of any fields, as the page is set now. */
+  const pictureOf = useRef<(data: FieldData | null, places: FieldPlace[] | undefined) => ShownPicture>(null)
+  const session = useMemo(() => createFieldSession(api, name, error => reportError.current(error), data => prepareShown(data, () => pictureOf.current!(data, data.header.places))), [api, name])
+  const answered = useSession(session)
   const [settings, setSettings] = useState(() => loadSettings(storageKey))
   if (settings.key !== storageKey) setSettings(loadSettings(storageKey))
   const [choice, setChoice] = useState<{ project: string; result: FieldResult | null }>({ project: name, result: null })
@@ -305,7 +329,8 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, lay
   const results = useMemo(() => listed.project !== name ? [] : listed.results.map(item => ({ ...item, fields: seenStates.current.get(item.id) ?? item.fields })), [listed, name, answered.result, answered.state])
   const knownState = chosen && (seenStates.current.get(chosen.id) ?? results.find(item => item.id === chosen.id)?.fields ?? null)
   const onOtherTab = lastWanted.current?.session === session ? lastWanted.current.result : null
-  const forBoard = useMemo(() => boardResult(chosen, knownState, results, revision), [chosen, knownState, results, revision])
+  const followed = followedResult(answered)
+  const forBoard = useMemo(() => boardResult(chosen, knownState, results, { revision, followed }), [chosen, knownState, results, revision, followed])
   const wanted = tab === 'Lab' ? chosen : onBoard ? forBoard : onOtherTab
   const wantedId = wanted?.id ?? null
   useEffect(() => {
@@ -315,28 +340,30 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, lay
 
   // The session follows after this render. Until then nothing of the earlier result may show.
   const server = answered.result === wantedId ? answered : emptySession
-  const result = useMemo(() => wanted && (wanted.axis || !server.data ? wanted : { ...wanted, axis: dataAxis(server.data) }), [wanted, server.data])
+  const ownData = server.shown?.data ?? null, summary = server.shown?.summary ?? null
+  const result = useMemo(() => wanted && (wanted.axis || !ownData ? wanted : { ...wanted, axis: dataAxis(ownData) }), [wanted, ownData])
   const id = result?.id ?? null
   const [ofResult, setOfResult] = useState(() => fresh(null))
   if (ofResult.id !== id) setOfResult(fresh(id))
 
   const [kisi, setKisi] = useState<KisiPieces | null>(null)
-  const key = useMemo(() => kisiKey(name, server.result, server.summary), [name, server.result, server.summary])
-  const data = useMemo(() => server.data && withKisiData(server.data, kisi, key), [server.data, kisi, key])
-  const fromKisi = useMemo(() => kisiNets(server.data?.header.impedance ?? [], kisi, key), [server.data, kisi, key])
+  const key = useMemo(() => kisiKey(name, server.result, summary), [name, server.result, summary])
+  const data = useMemo(() => ownData && withKisiData(ownData, kisi, key), [ownData, kisi, key])
+  const shown = useMemo(() => server.shown && { ...server.shown, data }, [server.shown, data])
+  const fromKisi = useMemo(() => kisiNets(ownData?.header.impedance ?? [], kisi, key), [ownData, kisi, key])
 
-  const places = data?.header.places ?? server.summary?.places
+  const places = data?.header.places ?? summary?.places
   const start = result?.axis?.from ?? 0
   // Another calculation of the same result leaves the time where it is until its own first moment is known.
   const opened = useRef<{ id: string | null; at: number | undefined }>({ id, at: undefined })
   if (opened.current.id !== id) opened.current = { id, at: undefined }
-  opened.current.at = firstMoment({ state: server.state, moments: server.moments, places }) ?? opened.current.at
+  opened.current.at = firstMoment({ state: shown ? 'ready' : server.state, moments: server.moments, places }) ?? opened.current.at
   const suggested = opened.current.at ?? start
   useEffect(() => { clock.reset(0) }, [clock, id])
   useEffect(() => {
-    const axis = server.recordAxis ?? server.data?.axis ?? Float64Array.from(result?.axis ? [result.axis.from, result.axis.to] : [])
+    const axis = server.recordAxis ?? ownData?.axis ?? Float64Array.from(result?.axis ? [result.axis.from, result.axis.to] : [])
     clock.follow(axis, result?.axis?.unit === 'Hz')
-  }, [clock, id, server.recordAxis, server.data, result?.axis])
+  }, [clock, id, server.recordAxis, ownData, result?.axis])
   useEffect(() => { clock.suggest(suggested) }, [clock, id, suggested])
 
   const bench = result?.bench ?? null
@@ -357,19 +384,27 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, lay
   const { fieldDisplay, setFieldDisplay, flipped } = layout
   const quantity = settings.quantity ?? (result?.axis?.unit === 'Hz' ? 'magnetic-field' : 'voltage-drop')
   const chosenSlice = settings.slices[sliceKey(quantity)]
-  const sliceMm = tab === 'PCB' ? viewedSlice(chosenSlice, flipped, data ? fieldHeights(data, quantity) : []) : chosenSlice
+  pictureOf.current = (data, places) => ({
+    quantity, scale: settings.scale, peak: settings.peak, selectedNet,
+    sliceMm: tab === 'PCB' ? viewedSlice(chosenSlice, flipped, data ? fieldHeights(data, quantity) : []) : chosenSlice,
+    place: ofResult.place === undefined ? places?.find(place => placeQuantity(place.kind) === quantity)?.id ?? null : ofResult.place,
+  })
+  const { sliceMm, place } = pictureOf.current(data, places)
+  const latestKey = useRef(key)
+  latestKey.current = key
+  const shownFieldsId = server.shown?.id
+  // For the fields as they are drawn: the session may be ahead of the page.
   const askKisi = useCallback(async (ask: typeof api.labImpedance, net: string) => {
-    const result = shownId(session)
-    const asked = kisiKey(name, result, session.get().summary)
-    const answer = await ask(name, result, net)
-    if (asked) setKisi(known => remembered(known, asked, answer))
+    if (!server.result) throw new Error('No result is shown.')
+    const answer = await ask(name, server.result, net, shownFieldsId)
+    if (key && key === latestKey.current) setKisi(known => remembered(known, key, answer))
     return answer
-  }, [name, session])
+  }, [name, server.result, shownFieldsId, key])
   // Whoever keeps samples asks for them again when this function changes.
   const trace = useCallback((id: string) => session.trace(id), [session, server.record])
   const actions = useMemo(() => ({
     selectResult: (next: FieldResult | null) => setChoice({ project: name, result: next }),
-    retryData: session.retryData, calculate: session.calculate, retryTraces: session.retryTraces,
+    retryData: session.retryData, calculate: session.calculate, recalculateWith: session.recalculateWith, stop: session.stop, limitChanged: session.limitChanged, retryTraces: session.retryTraces,
     setQuantity: (quantity: FieldQuantity) => {
       setSettings(previous => ({ ...previous, quantity }))
       setOfResult(previous => ({ ...previous, place: undefined }))
@@ -385,9 +420,10 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, lay
 
   return useMemo<FieldView>(() => ({
     ...actions, trace, result, clock,
-    state: server.state, code: server.code, reason: server.reason, elapsedS: server.elapsedS, progress: server.progress,
-    options: server.options, summary: server.summary, data, kisiNets: fromKisi, dataFailed: server.dataFailed,
-    traces: server.traces, moments: server.moments, tracesState: server.tracesState,
+    state: server.state, code: server.code, reason: server.reason, endedBy: server.endedBy, needsS: server.needsS, elapsedS: server.elapsedS, progress: server.progress,
+    limitS: server.limitS, projectLimitS: server.projectLimitS, ahead: server.ahead, isStopping: server.isStopping,
+    options: server.options, shown, kisiNets: fromKisi, dataFailed: server.dataFailed,
+    traces: server.traces, moments: server.moments, tracesState: server.tracesState, tracesReason: server.tracesReason,
     quantity, scale: settings.scale, peak: settings.peak, sliceMm, pointed: ofResult.pointed,
     setSliceMm: height => setSettings(previous => ({ ...previous, slices: { ...previous.slices, [sliceKey(quantity)]: height } })),
     display: { ...settings.marks, kicadOpacity: fieldDisplay.kicadOpacity, modelOpacity: fieldDisplay.modelOpacity, board: fieldDisplay.board, components: fieldDisplay.components },
@@ -398,7 +434,7 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, lay
       if (Object.keys(saved).length) setFieldDisplay(saved satisfies Partial<SavedFieldDisplay>)
     },
     isPlaceChosen: ofResult.place !== undefined,
-    place: ofResult.place === undefined ? places?.find(place => placeQuantity(place.kind) === quantity)?.id ?? null : ofResult.place,
+    place,
     setPlace: next => {
       setOfResult(previous => ({ ...previous, place: next }))
       const at = places?.find(place => place.id === next)?.at
@@ -414,5 +450,5 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, lay
     window: ofResult.window,
     shownIn: view => view === 'Lab' || fieldDisplay[savedAs[view]],
     setShownIn: (view, shown) => setFieldDisplay({ [savedAs[view]]: shown }),
-  }), [actions, trace, result, clock, server, data, fromKisi, settings, quantity, sliceMm, fieldDisplay, setFieldDisplay, ofResult, places, channels, setChannels])
+  }), [actions, trace, result, clock, server, shown, fromKisi, settings, quantity, sliceMm, fieldDisplay, setFieldDisplay, ofResult, place, places, channels, setChannels])
 }

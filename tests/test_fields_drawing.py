@@ -5,7 +5,15 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from tracecad.fields.drawing import GOOD, Drawing, Piece, drawn_on
+from tracecad.fields.dataset import as_stored
+from tracecad.fields.drawing import (
+    GOOD,
+    Drawing,
+    Piece,
+    _checked_places,
+    _painted_error,
+    drawn_on,
+)
 from tracecad.fields.mesh import Mesh
 
 
@@ -93,6 +101,51 @@ def test_the_error_is_what_the_picture_misses_over_the_area():
     piece = _piece(_square(64), lambda at: np.stack([(at[:, 0] > 0.5) * 1.0, 0 * at[:, 0]], axis=1))
     strip = _mesh([(0, 0), (1, 0), (1, 1), (0, 1)], [(0, 1, 2), (0, 2, 3)])
     assert drawn_on(piece, strip).error == pytest.approx(np.sqrt(1 / 12 / (1 / 2)), rel=0.05)
+
+
+def _uneven(at):
+    return np.random.default_rng(5).choice([0.2, 1.0, 6.0], (len(at), 2))
+
+
+def test_the_error_on_the_calculations_own_triangles_is_exact():
+    """Up to the rounding of positions in the file. The painted length is linear over a triangle. With d at its corners, the square of the miss has the mean (sum(d)^2 + sum(d^2)) / 12."""
+    mesh = _square(10)
+    drawn = drawn_on(piece := _piece(mesh, _uneven), mesh)
+    calculated = np.linalg.norm(piece.density[..., 0], axis=1)
+    missed = np.linalg.norm(drawn.density[..., 0], axis=1)[mesh.triangles] - calculated[:, None]
+    exact = np.sqrt(((missed.sum(axis=1) ** 2 + (missed**2).sum(axis=1)) / 12).mean() / (calculated**2).mean())
+    assert drawn.error == pytest.approx(exact, rel=1e-3)
+
+
+def test_the_error_counts_that_a_file_rounds_positions():
+    """A board of 200 mm has steps of 3 um in the file, which matter to triangles of 20 um."""
+    mesh = _square(10)
+    small = replace(mesh, points=199.8 + 0.2 * mesh.points)
+    drawn = drawn_on(piece := _piece(small, _uneven), small)
+    shown = replace(small, points=as_stored(small.points))
+    corners = shown.points[shown.triangles].mean(axis=1) - small.points[small.triangles].mean(axis=1)
+    assert np.abs(corners).max() > 5e-4
+    assert drawn.error == _painted_error(piece, drawn.density, _checked_places(shown, small, np.arange(len(small.triangles))))
+    assert drawn.error != pytest.approx(_painted_error(piece, drawn.density, _checked_places(small, small, np.arange(len(small.triangles)))), rel=1e-4)
+
+
+def test_the_error_on_other_triangles_counts_every_part_of_them():
+    """The sides of both meshes cross each other here. Half a million places on a lattice tell what a page would show."""
+    mesh, coarse = _square(3), _square(4)
+    drawn = drawn_on(piece := _piece(mesh, _uneven), coarse)
+    x, y = (axis.ravel() for axis in np.meshgrid(*[(np.arange(700) + 0.5) / 700] * 2, indexing="ij"))
+    shown, calculated = np.linalg.norm(drawn.density[..., 0], axis=1), np.linalg.norm(piece.density[..., 0], axis=1)
+
+    def triangle_at(cells):
+        i, j = (x * cells).astype(int), (y * cells).astype(int)
+        u, v = x * cells - i, y * cells - j
+        return i * cells + j + np.where(u >= v, 0, cells**2), u, v
+
+    own, (over, u, v) = triangle_at(3)[0], triangle_at(4)
+    shares = np.where(u >= v, [1 - u, u - v, v], [1 - v, u, v - u])
+    painted = (shares.T * shown[coarse.triangles[over]]).sum(axis=1)
+    measured = np.sqrt(((painted - calculated[own]) ** 2).mean() / (calculated**2).mean())
+    assert drawn.error == pytest.approx(measured, rel=2e-3)
 
 
 def test_the_error_of_voltages_counts_at_every_moment():

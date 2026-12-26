@@ -365,7 +365,8 @@ seconds, so a reverse proxy must allow longer than that. The usual 60-second
 read timeout (nginx's default) is enough.
 
 Simulation results are stored in the project folder, in `lab-results`, up to
-64 MiB per project. They are not part of the firmware budget. The backups in
+64 MiB per project. If they need more, or are more than 50, the oldest go first, those of
+simulations of more than a minute last. They are not part of the firmware budget. The backups in
 [Back up both volumes](#back-up-and-restore-both-volumes) archive the whole
 store, so they include the live serial output and the simulation results.
 
@@ -380,22 +381,49 @@ If the worker is killed during a run, that run ends as an error and new runs pau
 for about two and a half minutes: the worker first makes sure that nothing of the
 interrupted run is left. A normal stop or restart does not cause this pause.
 
+## Long simulations
+
+How long a simulation or field calculation may take is a
+[setting of each project](simulation.md#long-simulations), 10 minutes by default, without
+an upper bound. What this means for the server:
+
+- **Side by side:** `web` runs as many simulations at once as its processors and memory
+  allow, two with the supplied limits. The others wait. Long ones take turns.
+- **Memory:** the samples of one simulation may use half of the memory of `web`. A run that
+  needs more ends with a message. With a higher `mem_limit` longer recordings fit.
+- **Disk:** a long simulation writes its samples to the project folder, in `lab-runs`, and
+  ends if less than 1 GiB stays free and its own files take more than 64 MiB. The files go
+  when it ends, except a report that could not be stored as a result: it stays for 24 hours.
+  The currents for its fields move to `lab-fields`. A backup that is made meanwhile contains them and can be large.
+- **Updates:** a restart or update of `web` ends its running simulations. They are shown as
+  interrupted and have to be started again. Open the list of runs, or wait, before you update.
+- **Reverse proxy:** a request for a simulation waits up to 25 seconds for its end, or a little longer
+  while the database is busy, so the usual timeouts are enough.
+- **Going back:** Trace 0.40.0 and older open a project with a testbench of more than
+  100,000 samples or 5,000,000 steps, but can neither simulate nor change it until the
+  bench is removed.
+
 ## Field calculations
 
 After a Lab run, `worker` calculates the currents and fields on the board, one
-calculation at a time for the whole site.
+calculation at a time for the whole site. A long one holds up those of other
+projects; the page says how many go first. Owners and editors of its project can stop it.
 
-- **Memory:** a calculation may use up to 1400 MiB (about 1.4 GiB). One that
-  needs more ends with a message, and the worker keeps running. Keep the
-  worker's `mem_limit` of 2 GB in `docker-compose.yml`, so that KiCad fits
-  beside it.
+- **Time:** the limit of the project holds for each calculation. At the limit a
+  calculation keeps the best result it has.
+- **Memory:** a calculation uses what the worker's `mem_limit` leaves beside KiCad:
+  up to 1400 MiB (about 1.4 GiB) with the supplied 2 GB, and more with a higher
+  limit. One that needs more ends with a message, and the worker keeps running.
+  Keep at least 2 GB in `docker-compose.yml`.
 - **Order:** no calculation starts while a check, preview or manufacturing job
   waits or runs. If such a job arrives during a calculation, it starts at once
   and the calculation continues at the lowest CPU priority. Only while KiCad
   fills the board's zones for a calculation, the calculation stops and starts
   again after the job, because two such KiCads need more than 2 GB.
 - **Storage:** field data, pad currents, filled boards and impedance values are
-  stored in the project folder, in `lab-fields`, up to 128 MiB per project.
+  stored in the project folder, in `lab-fields`, up to 128 MiB per project. The
+  currents that a simulation leaves for its fields have another 256 MiB, or more
+  if a single one is larger.
   Trace removes the oldest first; a person can start a removed calculation
   again. The [backups](#back-up-and-restore-both-volumes) include this folder.
 

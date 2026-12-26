@@ -125,6 +125,35 @@ or a constructed case broke all but the last. [The guide](../docs/firmware-coupl
 | Leave inputs out of a tolerance study because each is small alone | 22 inputs, each worth 0 to 3 mV, together moved the garage supply from 3.02 to 2.94 V |
 | Answer a repeat or the final fresh solve from a cache | Nothing broke, but these runs are the evidence that the result repeats |
 
+## Runs with and without an allowance
+
+`service.run` has two paths. Without an allowance, the limits of released evidence hold: 20 s, 16 MiB, 100,000 samples,
+5,000,000 steps. Gates, studies, qualification and closed loops use this path and no other. With an allowance, as the
+Lab uses it, the run ends when it is done or by the exception `Ended`. Both give the same report to the byte, and
+`tests/test_sim_allowance.py` holds that for each analysis. After a change to either path, compare all example and
+garage benches, on 47 and on the published image's 42.
+
+- **ngspice exits with 0 after a failed write.** A full disk or a closed pipe looks like a good run with fewer
+  samples. Into a pipe it appends its row count behind the last row, and only that proves the end.
+- **It writes and prints nothing before `record_from_s`.** With an allowance the solver therefore records from zero, and
+  `backends/pipe.py` drops the first rows. The rows that stay are the same bytes. The text of the start has to be read
+  as ngspice reads it, which is not always `float(text)`.
+- **Binary numbers have one digit more than the text plot.** `recording.as_text` rounds them, or the digest changes.
+- **The imaginary part of an AC frequency is never set on Linux.** Two runs differ there. Never hash raw AC bytes.
+- **A stopped process stays for ever if nobody ends it.** End the process group before you collect its leader; after
+  that its number may belong to somebody else.
+- **A container outlives the process that started it.** Killing the client of Docker only ends its input. So the first
+  process of the container of a private model is a shell that ends the solver when the input ends
+  (`backends/isolated.py`). It has no limit of the processor time, because nobody could raise it during the run.
+- **`python -m` loads from the current folder first.** Another checkout there would judge the run. Start modules of
+  this package with `own_code.module_command`.
+- **A solver that a signal ended says nothing about the circuit.** It is `Broken`, never an `unavailable` report.
+- **Checks go through the samples without lists of what they find.** A long run can have millions of crossings, and its
+  memory is counted before the solver starts.
+- **Limits of samples and steps are no part of the contract.** A design may declare a bench that only a run with an allowance can
+  solve. `prepare` says so in `Case.excess`. A new caller that goes past `service.solve` has to look at it.
+- **`MAX_SAMPLES` shapes the decks of closed loops.** Raising it changes released evidence.
+
 ## Working here
 
 - **Every push starts the whole test suite,** even if only a comment changed: about 17 jobs and 12 to 15 minutes.

@@ -19,7 +19,7 @@ from .sources import Moments, Nodes, Upright, along, inside_part, on_faces
 
 _SMALL = 1e-4  # Share of a net's largest current that its patterns may miss.
 _SMALL_EDDY = 1e-3  # The same for all currents together, where they drive eddies.
-_MOST_EDDY = 16  # Patterns of current that drive eddies: as many as the data set holds.
+MOST_EDDY = 16  # Patterns of current that drive eddies: as many as the data set holds.
 _BROKEN = 0.5  # Share of a pour that lies deeper than 1 mm in it, below which it counts as broken up.
 _MANY_ENTRIES = 128  # Connections between planes from which on broken pours take no part in the eddies.
 _LEAST_PATH_MM = 1.0  # Way of a current in tracks between planes that matters for eddies.
@@ -280,7 +280,7 @@ def _add_eddies(currents: Currents, rates: tuple[float, float], progress: Callab
     if loops:
         currents.wires, currents.into_wire, currents.on_grid = found, loops[1], on_grid
     eddies = Eddies(grid, currents.planes, loops[0] if loops else None, {currents.layers.index(layer) for layer in currents.resistive_pours})
-    turn, currents.eddy_course = patterns_of(currents.coefficients, _SMALL_EDDY, _MOST_EDDY)
+    turn, currents.eddy_course = patterns_of(currents.coefficients, _SMALL_EDDY, MOST_EDDY)
     left = currents.coefficients - turn @ currents.eddy_course
     currents.undriven = float(np.abs(left).max(initial=0.0) / np.abs(currents.coefficients).max())
     linked = linked_by(currents, eddies, turn)

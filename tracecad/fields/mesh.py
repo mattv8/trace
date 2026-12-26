@@ -25,7 +25,7 @@ _CLEAN_CUT_MM = 1e-3
 _ON_EDGE_MM = 1e-4
 _VANISHING_MM2 = 1e-7
 Finer = Sequence[tuple[BaseGeometry | None, float]]
-_MOST_CELLS = 3000  # In one connected patch.
+MOST_CELLS = 3000  # In one connected patch.
 _CELLS_ACROSS = 14  # Of copper that no track measures.
 
 
@@ -72,6 +72,7 @@ class Mesh:
 
     The strips' triangles follow each other from `first_strip_triangle` on: the first of every strip, then the second.
     `beside_plane` lists vertices on the border of the plane, the length of that border they stand for, and its connected stretch.
+    `widest_mm` is the largest cell used where a smaller one was asked for than a patch may have.
     """
 
     points: np.ndarray
@@ -81,6 +82,7 @@ class Mesh:
     touching: tuple[np.ndarray, np.ndarray]
     joined: tuple[np.ndarray, np.ndarray]
     beside_plane: tuple[np.ndarray, np.ndarray, np.ndarray]
+    widest_mm: float | None = None
 
 
 def mesh_of(outline: Outline, divisions: int | None, finer: Finer = ()) -> Mesh:
@@ -96,7 +98,8 @@ def mesh_of(outline: Outline, divisions: int | None, finer: Finer = ()) -> Mesh:
     rest = shapely.difference(copper, shapely.union_all(removed))
     patches = [part for part in shapely.get_parts(rest) if isinstance(part, Polygon) and part.area > _VANISHING_MM2]
     ends = [LineString(pair) for strip in strips for pair in (strip.corners[:2], strip.corners[2:])]
-    points, triangles = _divided(patches, _cell_sizes(patches, outline, strips, tracks, ends, divisions, finer) if divisions else None)
+    sizes, widest = _cell_sizes(patches, outline, strips, tracks, ends, divisions, finer) if divisions else (None, None)
+    points, triangles = _divided(patches, sizes)
     offset = len(points)
     corners = np.arange(4 * len(strips)).reshape(-1, 4) + offset
     pad_points, pad_triangles = _coarse(outline.pads, offset + 4 * len(strips))
@@ -109,7 +112,7 @@ def mesh_of(outline: Outline, divisions: int | None, finer: Finer = ()) -> Mesh:
         strips, len(triangles),
         (np.concatenate([touching[0], pad_points[1]]), np.concatenate([touching[1], pad_points[2]])),
         (np.concatenate([joined[0], corners.ravel()]), np.concatenate([joined[1], (np.arange(2 * len(strips)).repeat(2))])),
-        beside)
+        beside, widest)
 
 
 def _cut(strip: Strip) -> Polygon:
@@ -158,10 +161,10 @@ def _free(length: float, margin: float, blocked: list[tuple[float, float]]) -> I
 
 
 def _cell_sizes(patches: list[Polygon], outline: Outline, strips: list[Strip], tracks: np.ndarray, ends: list[LineString],
-                divisions: int, finer: Finer) -> list[float | None]:
-    """The side of the squares that divide every patch, or None where no current can pass."""
+                divisions: int, finer: Finer) -> tuple[list[float | None], float | None]:
+    """The side of the squares that divide every patch, or None where no current can pass, and the largest that is wider than asked."""
     if not patches:
-        return []
+        return [], None
     shapes = np.array(patches, object)
     leads = np.array([*outline.contacts, *ends, *([outline.plane.boundary] if outline.plane else [])], object)
     count = np.zeros(len(shapes), int)
@@ -175,12 +178,15 @@ def _cell_sizes(patches: list[Polygon], outline: Outline, strips: list[Strip], t
         patch, track = shapely.STRtree(tracks).query(shapes, "intersects")
         np.minimum.at(narrowest, patch, np.array([item.width for item in outline.tracks])[track])
     areas, lengths = shapely.area(shapes), shapely.length(shapes)
-    sizes = []
+    sizes, wider = [], []
     for index in range(len(shapes)):
         width = narrowest[index] if np.isfinite(narrowest[index]) else 2 * areas[index] / lengths[index] * _CELLS_ACROSS / 4
-        size = min([width / divisions, *(cell for area, cell in finer if area is None or area.intersects(shapes[index]))])
-        sizes.append(max(size, math.sqrt(areas[index] / _MOST_CELLS)) if count[index] >= 2 else None)
-    return sizes
+        asked = [cell for area, cell in finer if area is None or area.intersects(shapes[index])]
+        size, least = min([width / divisions, *asked]), math.sqrt(areas[index] / MOST_CELLS)
+        sizes.append(max(size, least) if count[index] >= 2 else None)
+        if count[index] >= 2 and least > min(asked, default=math.inf):
+            wider.append(least)
+    return sizes, max(wider, default=None)
 
 
 def _divided(patches: list[Polygon], sizes: list[float | None] | None = None) -> tuple[np.ndarray, np.ndarray]:

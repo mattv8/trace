@@ -274,12 +274,10 @@ def test_a_failed_search_for_a_start_is_named_however_the_run_ends(monkeypatch, 
     assert "secret_node" not in str(error.value)
 
 
-def test_a_supply_that_cannot_start_its_load_is_reported_with_the_way_out():
-    """The solver reaches the settled state of the packaged AP2112 on 5 V only with its last method. The way out works."""
-    if not ngspice.shutil.which("ngspice"):
-        pytest.skip("ngspice is not installed")
+def overloaded_design() -> dict:
+    """A regulator that finds no settled state to start from."""
     regulator = {"mpn": "AP2112K-3.3TRG1", "footprint": "Package_TO_SOT_SMD:SOT-23-5"}
-    design = {"name": "start", "components": [
+    return {"name": "start", "components": [
         {"ref": "U1", "value": "AP2112", "pins": {"1": "IN", "2": "GND", "3": "IN", "5": "OUT"}, **regulator},
         {"ref": "C1", "value": "10uF", "pins": {"1": "OUT", "2": "GND"}}, {"ref": "R1", "value": "33", "pins": {"1": "OUT", "2": "GND"}}],
         "simulation_spec": {"version": 1, "ground": "GND", "bindings": {
@@ -288,6 +286,13 @@ def test_a_supply_that_cannot_start_its_load_is_reported_with_the_way_out():
             "testbenches": [{"id": "b", "analysis": "tran", "duration_s": 1e-3, "step_s": 1e-6,
                              "sources": [{"id": "s", "net": "IN", "kind": "dc", "value": 5.0}],
                              "probes": [{"id": "out", "kind": "voltage", "net": "OUT"}]}]}}
+
+
+def test_a_supply_that_cannot_start_its_load_is_reported_with_the_way_out():
+    """The solver reaches the settled state of the packaged AP2112 on 5 V only with its last method. The way out works."""
+    if not ngspice.shutil.which("ngspice"):
+        pytest.skip("ngspice is not installed")
+    design = overloaded_design()
     report = service.run(design, {})
     assert report["status"] == "unavailable"
     assert [item["code"] for item in report["diagnostics"]][-1] == "OPERATING_POINT"

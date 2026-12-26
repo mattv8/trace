@@ -3,17 +3,19 @@
 import hashlib
 import json
 import shutil
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 
-from . import generator, models
-from .bench import evaluate
+from . import evaluation, generator, models
+from .allowance import Allowance, Course
 from .connectivity import resolve_elements
-from .contracts import SimulationSpec
+from .contracts import SimulationSpec, excess
 from .devices import current_limitations, known_fault, versions
+from .evaluation import DISPLAY_POINTS, Verdict, waveform_digest
 from .firmware import replay
 
-DISPLAY_POINTS = 2000
 LIMIT = "Schematic simulation only. Ratings, layout and physical operation require independent review."
 
 
@@ -192,6 +194,7 @@ class Case:
     bench: dict
     corner: dict
     generator: generator.Generator | None
+    excess: str | None = None  # Why only a run with an allowance may solve it.
 
 
 def prepare(design: dict, settings: dict) -> Case:
@@ -200,15 +203,20 @@ def prepare(design: dict, settings: dict) -> Case:
     spec = SimulationSpec.model_validate(design["simulation_spec"]).model_dump(exclude_none=True)
     bench, corner = _select(spec, settings)
     design = {**design, "simulation_spec": spec}
+    too_much = excess(bench)
     bench = replay(design, bench)
     connected = None
     if generator.is_wanted(settings):
         bench, corner, connected = generator.apply(design, bench, corner, settings)
-    return Case(design, bench, corner, connected)
+        too_much = too_much or connected.excess
+    return Case(design, bench, corner, connected, too_much)
 
 
 def _compile(design: dict, settings: dict) -> tuple[dict, dict, dict]:
-    case = prepare(design, settings)
+    return _compile_case(prepare(design, settings))
+
+
+def _compile_case(case: Case) -> tuple[dict, dict, dict]:
     design, bench, corner = case.design, case.bench, case.corner
     spec = design["simulation_spec"]
     if not bench["probes"]:
@@ -283,20 +291,6 @@ def compile_report(design: dict, settings: dict) -> dict:
             "compiled_sha256": _hash(compiled)}
 
 
-def _display(wave: dict) -> dict:
-    n = len(wave["x"])
-    if n <= DISPLAY_POINTS:
-        return wave
-    indices = [i * (n - 1) // (DISPLAY_POINTS - 1) for i in range(DISPLAY_POINTS)]
-    return {**wave, "x": [wave["x"][i] for i in indices],
-            "traces": [{**t, "values": [t["values"][i] for i in indices]} for t in wave["traces"]],
-            "limitations": [*wave["limitations"], "Display samples reduced; checks use full solver data."]}
-
-
-def waveform_digest(wave: dict) -> str:
-    return _hash(wave)
-
-
 @dataclass(frozen=True)
 class Solution:
     """One solved bench with every solver sample, for analysis beyond the stored report."""
@@ -315,28 +309,13 @@ class Solution:
         return waveform_digest(self.wave)
 
     def checks(self) -> list[dict]:
-        scopes = [set(m["effects"]) for m in self.compiled["models"].values() if m["kind"] != "port"]
-        effects = set.intersection(*scopes) if scopes else set()
-        return evaluate(self.bench, self.wave, sorted(effects & {self.bench["analysis"]}))
+        return evaluation.checks(self.bench, self.compiled, self.wave)
 
 
-def solve(design: dict, settings: dict, timeout_s: float | None = None) -> Solution:
-    """Solve the selected bench and corner, or raise ValueError with the reason it cannot run."""
-    bench, corner, compiled = _compile(design, settings)
+@contextmanager
+def _with_notes(compiled: dict) -> Iterator[None]:
     try:
-        if bench["analysis"] == "digital":
-            from .backends import digital
-
-            wave = digital.run(design, bench, corner)
-            wave["events"] = [
-                {**e, "time_ms": e["time_s"] * 1000, "message": f"{e['net']} = {e['level']}"}
-                for e in wave["events"]
-            ]
-        else:
-            from .backends import ngspice
-
-            wave = ngspice.run(compiled, bench, timeout_s=timeout_s)
-        return Solution(bench, corner, compiled, wave)
+        yield
     except ArithmeticError as error:
         raise ValueError(str(error)) from error
     except ValueError as error:
@@ -346,13 +325,77 @@ def solve(design: dict, settings: dict, timeout_s: float | None = None) -> Solut
         raise
 
 
-def run(design: dict, settings: dict) -> dict:
+def solve(design: dict, settings: dict, timeout_s: float | None = None, *,
+          allowance: Allowance | None = None, record: bool = False) -> Solution:
+    """Solve the selected bench and corner, or raise ValueError with the reason it cannot run.
+
+    With an allowance the run may take any number of samples, all of which end up in the memory of this process. `record`
+    then leaves a record of all currents in its folder. `run` needs little memory for the same.
+    """
+    case = prepare(design, settings)
+    if allowance is None and case.excess:
+        raise ValueError(case.excess)
+    bench, corner, compiled = _compile_case(case)
+    with _with_notes(compiled):
+        if allowance is not None:
+            wave = _metered_wave(case, compiled, Course(allowance), record)
+        elif bench["analysis"] == "digital":
+            wave = evaluation.digital_wave(design, bench, corner)
+        else:
+            from .backends import ngspice
+
+            wave = ngspice.run(compiled, bench, timeout_s=timeout_s)
+        return Solution(bench, corner, compiled, wave)
+
+
+def _metered_wave(case: Case, compiled: dict, course: Course, record: bool) -> dict:
+    from . import metered  # Each worker of a study would load it for nothing.
+
+    if case.bench["analysis"] == "digital":
+        return metered.digital_wave(case.design, case.bench, case.corner, course)
+    with metered.solved(compiled, _hash(compiled), case.bench, course, _recorded(case, compiled) if record else None) as solved:
+        return solved.wave()
+
+
+def _recorded(case: Case, compiled: dict) -> list[str] | None:
+    from .record import vectors
+
+    try:
+        return vectors(case, compiled)
+    except ValueError:
+        return None  # Such a circuit has no currents to record.
+
+
+def _judged(design: dict, settings: dict) -> tuple[dict, dict, dict, Verdict]:
+    solution = solve(design, settings)
+    return solution.bench, solution.corner, solution.compiled, evaluation.judge(solution.bench, solution.compiled, solution.wave)
+
+
+def _judged_within(allowance: Allowance, design: dict, settings: dict, record: bool) -> tuple[dict, dict, dict, Verdict]:
+    from . import metered
+
+    case, course = prepare(design, settings), Course(allowance)
+    bench, corner, compiled = _compile_case(case)
+    with _with_notes(compiled):
+        if bench["analysis"] == "digital":
+            return bench, corner, compiled, metered.judged_digital(case.design, bench, corner, compiled, course)
+        with metered.solved(compiled, _hash(compiled), bench, course, _recorded(case, compiled) if record else None) as solved:
+            return bench, corner, compiled, solved.judged()
+
+
+def run(design: dict, settings: dict, allowance: Allowance | None = None, record: bool = False) -> dict:
+    """The report of the selected bench and corner. A circuit that cannot run gives one that says why.
+
+    Without an allowance the limits of released evidence hold. With one the run ends when it is done, or by the exception
+    `Ended`. `record` then leaves `record.raw` and `record.json` in the folder of the allowance, for the currents of all pads.
+    """
     info = inspect_design(design)
     try:
-        solution = solve(design, settings)
+        bench, corner, compiled, verdict = (_judged(design, settings) if allowance is None
+                                            else _judged_within(allowance, design, settings, record))
     except ValueError as error:
         return _blocked(error, info)
-    compiled, wave = solution.compiled, solution.wave
+    wave = verdict.wave
     limitations = [LIMIT, *compiled.get("limitations", []), *wave["limitations"]]
     limitations.extend(note for m in compiled["models"].values() for note in current_limitations(m))
     if design["simulation_spec"].get("firmware"):
@@ -361,10 +404,13 @@ def run(design: dict, settings: dict) -> dict:
         limitations.append("A signal generator drives this run beside or instead of the declared sources. It never counts for qualification.")
     if info["coverage"]["unverified"]:
         limitations.append("Unverified models: results apply to the declared approximations only.")
-    return _display({**wave, "status": "simulated", "waveform_sha256": solution.waveform_sha256,
-                     "compiled_sha256": solution.compiled_sha256,
-                     "models": {ref: model["digest"] for ref, model in compiled["models"].items()},
-                     "checks": solution.checks(), "limitations": list(dict.fromkeys(limitations)),
-                     "settings": _echo(solution.bench, solution.corner, settings), **_generated(compiled),
-                     "coverage": info["coverage"],
-                     "diagnostics": info["diagnostics"] + (_unmodeled(design, settings) if "generator" in compiled else [])})
+    limitations = list(dict.fromkeys(limitations))
+    if verdict.samples > DISPLAY_POINTS:
+        limitations.append("Display samples reduced; checks use full solver data.")
+    return {**wave, "status": "simulated", "waveform_sha256": verdict.waveform_sha256,
+            "compiled_sha256": _hash(compiled),
+            "models": {ref: model["digest"] for ref, model in compiled["models"].items()},
+            "checks": verdict.checks, "limitations": limitations,
+            "settings": _echo(bench, corner, settings), **_generated(compiled),
+            "coverage": info["coverage"],
+            "diagnostics": info["diagnostics"] + (_unmodeled(design, settings) if "generator" in compiled else [])}

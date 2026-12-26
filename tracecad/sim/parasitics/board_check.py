@@ -6,7 +6,6 @@ library, therefore ends as a warning for the networks concerned.
 
 import json
 import math
-import os
 import signal
 import subprocess
 import sys
@@ -18,6 +17,7 @@ from typing import IO
 
 from pydantic import ValidationError
 
+from tracecad.own_code import module_command
 from tracecad.sim.interconnect_contracts import Interconnect
 
 from .binding import difference, own_stack
@@ -72,15 +72,13 @@ def _compared(design: dict, board: Path, entry: dict, layouts: dict[str, Layout]
 
 
 def _asked(design: dict, board: Path) -> tuple[dict[int, Answer], str]:
-    """The answers that came in time, and why any others are missing. The process gets no environment but its code."""
-    source = str(Path(__file__).resolve().parents[3])
-    environment = {"PYTHONPATH": os.pathsep.join(filter(None, (source, os.environ.get("PYTHONPATH"))))}
+    """The answers that came in time, and why any others are missing. The process gets no environment."""
     try:
         # From a file, so that nobody waits for the process to read before listening to it.
         with TemporaryFile() as question:
             question.write(json.dumps(design).encode())
             question.seek(0)
-            output, code, was_late = _heard([sys.executable, "-P", "-m", __name__, str(board)], question, environment)
+            output, code, was_late = _heard(module_command(__name__, str(board)), question)
     except OSError as error:
         return {}, _brief(f"the comparison could not run: {error}")
     answers, last_words = _answers(output)
@@ -91,10 +89,10 @@ def _asked(design: dict, board: Path) -> tuple[dict[int, Answer], str]:
     return answers, _brief(": ".join(filter(None, (f"the comparison stopped with code {code}", last_words))))
 
 
-def _heard(command: list[str], question: IO[bytes], environment: dict[str, str]) -> tuple[bytes, int | None, bool]:
+def _heard(command: list[str], question: IO[bytes]) -> tuple[bytes, int | None, bool]:
     """What a process says until it ends, or up to the largest useful amount, its exit code, and whether its time was over."""
     late = Event()
-    with subprocess.Popen(command, env=environment, stdin=question, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+    with subprocess.Popen(command, env={}, stdin=question, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
         def stop():
             late.set()  # Before the kill, whose effect the reader can see before this thread goes on.
             process.kill()

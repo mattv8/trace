@@ -87,8 +87,9 @@ The packaged board took 1 h 57 min for 2,497 solves at 4 slots. Nothing in the c
 cores: 108 garage cases took 69.3 s with one worker, 8.3 s with 16 and with 24, and 9.1 s with 64 on the 7950X.
 
 Its declared step pair, 100 and 53.3 µs, meets another limit first. The text output would be about 19.5 MiB, and
-the limit is 16 MiB. Somebody has to decide: a higher limit, or binary output with new digits. Time is no longer
-the obstacle.
+the limit is 16 MiB. Lab runs with an allowance read binary output without new digits (`backends/pipe.py`,
+`evaluation.py`), so the size need not be the obstacle. Closed loops do not use that path, because their limits belong to
+the evidence. Somebody has to decide. Time is no longer the obstacle.
 
 ### 4. Cheaper formulas in the part models
 

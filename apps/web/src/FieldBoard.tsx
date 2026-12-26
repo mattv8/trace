@@ -16,6 +16,7 @@ import type { BoardMode } from './labPart'
 import { useTheme } from './theme'
 import type { Project } from './types'
 import { useFieldPicture } from './useFieldPicture'
+import { useNetChoice } from './useNetChoice'
 import { availableQuantities, type FieldView } from './useFieldView'
 import { useLayerAssets } from './useLayerAssets'
 import { withPlanes, type LayoutView } from './useLayoutView'
@@ -42,6 +43,8 @@ export interface FieldBoardProps {
   canRun: boolean
   onConnectGenerator: (target: GeneratorTarget) => void
   onOpen: (tab: 'PCB' | '3D') => void
+  /** Shows the time limit beside Run bench, ready to be changed. */
+  onChangeLimit: () => void
   /** Draws Places and Connections here. */
   placesHost: HTMLElement | null
   paneRef?: Ref<HTMLElement>
@@ -66,7 +69,7 @@ export function FieldBoard(props: FieldBoardProps) {
   const picture = useFieldPicture(visible ? field : null, props.selectedNet)
   if (!visible) return null
   const [, , width, height] = assets.viewBox
-  const available = field.data ? availableQuantities(field.data) : fieldQuantities
+  const available = field.shown?.data ? availableQuantities(field.shown.data) : fieldQuantities
   const openLabel = `Open in ${shownMode === 'model' ? '3D View' : 'Layout'}`
   const state = { field, project, layout, assets, isOlder, jobId: job?.id, picture }
   // The 3D board shows KiCad's model alone while a result cannot be drawn on it.
@@ -87,7 +90,7 @@ export function FieldBoard(props: FieldBoardProps) {
       {!canShowModel && <p id={reason} className="muted">{NO_WEBGL}</p>}
     </div>
     {isOlder && <p className="banner field-board-note" data-tone="info">{olderNote(field.result!.revision, project, hidesKicad)}</p>}
-    {!job && !isOlder && picture && shownMode === 'traces' && <p className="banner field-board-note" data-tone="info">{NO_RENDERS}</p>}
+    {!job && !isOlder && shownMode === 'traces' && <p className="banner field-board-note" data-tone="info">{NO_RENDERS}</p>}
     <div className="field-board-canvas" style={{ '--board-aspect': width / height } as CSSProperties} data-resolved-theme={resolved}>
       {shownMode === 'model' ? <ModelCanvas {...props} {...state} /> : <TracesCanvas {...props} {...state} />}
     </div>
@@ -95,7 +98,7 @@ export function FieldBoard(props: FieldBoardProps) {
     {placesHost && createPortal(<>
       <FieldPlaces field={field} selectedNet={props.selectedNet} onNet={props.onPlaceNet} />
       <FieldConnections field={field} canRun={props.canRun} />
-      <FieldValidity field={field} canRun={props.canRun} />
+      <FieldValidity field={field} canRun={props.canRun} changeLabel="Change" onChangeLimit={props.onChangeLimit} />
     </>, placesHost)}
   </section>
 }
@@ -187,16 +190,17 @@ function TracesCanvas({ field, project, layout, assets, isOlder, jobId, picture,
   return <div ref={canvas} className="viewer-canvas" data-zoomed={viewport.zoom > 1 || undefined} {...handlers}>
     <FieldTraces field={field} picture={picture} assets={assets} layout={layout} components={project.design.components} viewport={viewport} selected={selected} onSelect={onSelect} onMark={onSelect}
       selectedNet={selectedNet} chosenNet={chosenNet} onNet={onNet} showSelection canRun={canRun} onConnectGenerator={onConnectGenerator} isOlder={isOlder} />
-    {!jobId && !picture && <p className="viewer-notice">{NO_RENDERS}</p>}
+    {!jobId && !picture && isOlder && <p className="viewer-notice">{NO_RENDERS}</p>}
   </div>
 }
 
-function ModelCanvas({ field, layout, load, assets, isOlder, jobId, selected, onSelect, selectedNet, chosenNet, onNet, canRun, onConnectGenerator }: CanvasProps) {
+function ModelCanvas({ field, project, layout, load, assets, isOlder, jobId, selected, onSelect, selectedNet, chosenNet, onNet, canRun, onConnectGenerator }: CanvasProps) {
   const controls = useRef<ModelControls | null>(null)
+  const data = field.shown?.data ?? null
   const [model, setModel] = useState<{ jobId: string; blob: Blob } | null>(null)
   const [problem, setProblem] = useState('')
   const [target, setTarget] = useState<PadTarget | null>(null)
-  const tracks = useMemo(() => assets.board && !isOlder ? boardTracks(assets.board) : resultTracks(field.data?.header.impedance ?? []), [assets.board, field.data, isOlder])
+  const tracks = useMemo(() => assets.board && !isOlder ? boardTracks(assets.board) : resultTracks(data?.header.impedance ?? []), [assets.board, data, isOlder])
   useEffect(() => {
     if (!jobId) { setProblem(NO_RENDERS); return }
     let active = true
@@ -205,12 +209,14 @@ function ModelCanvas({ field, layout, load, assets, isOlder, jobId, selected, on
       .catch(error => { if (active) setProblem(error instanceof Error ? error.message : 'Unable to load the model') })
     return () => { active = false }
   }, [jobId, load])
-  useLayoutEffect(() => { setTarget(null) }, [field.data])
-  return <div className="viewer-canvas field-board-model">
-    {model && model.jobId === jobId && !problem && <BoardModel blob={model.blob} onError={setProblem} controlsRef={controls} field={field} tab="Lab" selected={selected} selectedNet={selectedNet} chosenNet={chosenNet} vias={isOlder ? undefined : assets.board?.vias} onNet={onNet} onSelect={onSelect}
+  useLayoutEffect(() => { setTarget(null) }, [data])
+  const { chooseNet, clearNote, note } = useNetChoice({ components: project.design.components, onNet, scope: data })
+  return <div className="viewer-canvas field-board-model" onClickCapture={clearNote}>
+    {model && model.jobId === jobId && !problem && <BoardModel blob={model.blob} onError={setProblem} controlsRef={controls} field={field} tab="Lab" selected={selected} selectedNet={selectedNet} chosenNet={chosenNet} vias={isOlder ? undefined : assets.board?.vias} onNet={chooseNet} onSelect={onSelect}
       onPad={pad => { if (pad.ref) onSelect(pad.ref); setTarget(pad) }} isCopperShown={layout.isVisible} focus={layout.focus} tracks={tracks} isModelHidden={isOlder} />}
     {!model && !problem && <div className="empty-state viewer-loading" role="status">Loading the 3D model…</div>}
     {problem && <p className="viewer-notice" role="status">{problem}</p>}
+    {note && <div className="field-note"><p className="banner" data-tone="info" role="status">{note}</p></div>}
     {target && <FieldPadActions key={`${target.x} ${target.y}`} field={field} target={target} canRun={canRun} onClose={() => setTarget(null)} onConnectGenerator={onConnectGenerator} />}
   </div>
 }

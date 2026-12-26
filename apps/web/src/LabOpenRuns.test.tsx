@@ -1,0 +1,114 @@
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it, vi } from 'vitest'
+import type { LabRun } from './lab'
+import { LabLimit } from './LabLimit'
+import { LabOpenRuns } from './LabOpenRuns.tsx'
+import type { LabOpenRunsProps } from './LabOpenRuns.tsx'
+import { nextEstimate, runEntries } from './labOpenRuns'
+import { openRun } from './labOpenRunsTestRuns'
+
+const reached = { axis: 's', value: 0.0042, end: 0.01 }
+function render(runs: LabRun[], more: Partial<Omit<LabOpenRunsProps, 'state'>> & { state?: Partial<LabOpenRunsProps['state']> } = {}) {
+  const canRun = more.canRun ?? true
+  const session = { stop: vi.fn(), raise: vi.fn(), again: vi.fn(), dismiss: vi.fn(), showUnstored: vi.fn(), clockNow: () => 132.4 }
+  const state = {
+    estimates: new Map(runs.map(run => [run.id, nextEstimate(undefined, run, 0)])), stopping: new Set<string>(), isOffline: false, limitS: 600, starting: null,
+    focusRequest: null, lastStarted: '', becameResult: new Map(), successors: new Map(), ...more.state,
+  }
+  return renderToStaticMarkup(<LabOpenRuns session={session} entries={runEntries({ runs, results: [], dismissed: [], canRun })} revision="r1" isCurrentRevision={id => id === 'r1'} {...more} canRun={canRun} state={state} />)
+}
+const text = (html: string) => html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim()
+
+describe('LabOpenRuns', () => {
+  it('is not there without entries', () => { expect(render([])).toBe('') })
+  it('shows an own run with place, bar, estimate and Stop', () => {
+    const html = render([openRun({ progress: 0.42, reached, needs_seconds: 315 })])
+    expect(text(html)).toBe('Runs load-step, nominal Stop Simulating… 2:12 4.2 of 10 ms About 6 minutes in all.')
+    expect(html).toContain('data-run-kind="own" data-run-state="running" tabindex="-1"')
+    expect(html).toContain('aria-label="Progress of load-step, nominal" aria-valuetext="4.2 of 10 ms"')
+    expect(html).toContain('aria-label="Stop load-step, nominal"')
+    expect(html).not.toContain('spinner')
+  })
+  it('offers more time when the estimate does not fit', () => {
+    const html = render([openRun({ progress: 0.11, reached, needs_seconds: 1430 })])
+    expect(html).toContain('data-status="warning">Needs about 25 minutes, limit 10 minutes.')
+    expect(html).toContain('data-run-action="raise">Allow 30 minutes</button>')
+  })
+  it('keeps the place of the bar and the button that is stopping', () => {
+    const run = openRun()
+    const html = render([run], { state: { stopping: new Set([run.id]) } })
+    expect(html).toContain('<span class="lab-open-run-bar"></span>')
+    expect(html).toMatch(/data-run-action="stop"[^>]*aria-disabled="true"/)
+    expect(text(html)).toContain('Stopping…')
+  })
+  it('folds the runs of others, and says whose they are', () => {
+    const html = render([openRun({ mine: false, by: 'Maria Weber', source: 'agent', progress: 0.42, reached })])
+    expect(text(html)).toBe('Runs load-step, nominal 4.2 of 10 ms From an agent, Maria Weber 2:12 Limit 10 minutes. Stop')
+    expect(html).toContain('<details><summary>')
+  })
+  it('marks a folded run whose limit is too low, and one that waits', () => {
+    const agent = { source: 'agent' as const }
+    expect(render([openRun({ ...agent, progress: 0.1, reached, needs_seconds: 1430 })])).toContain('data-status="warning">Limit too low')
+    expect(text(render([openRun({ ...agent, state: 'waiting', started: null })]))).toContain('nominal Waiting From an agent')
+  })
+  it('gives a viewer neither Stop nor Allow', () => {
+    const html = render([openRun({ progress: 0.11, reached, needs_seconds: 1430 })], { canRun: false })
+    expect(html).toContain('Needs about 25 minutes')
+    expect(html).not.toContain('data-run-action')
+  })
+  it('names another revision, and offers no second run for it', () => {
+    const revision = '0123456789abcdef'
+    expect(render([openRun({ revision })])).toContain('<span class="mono muted">0123456789ab</span>')
+    expect(render([openRun({ revision, state: 'stopped' })])).not.toContain('data-run-action="again"')
+  })
+  it('shows an ended run with its reason, Dismiss and what can be done', () => {
+    const html = render([openRun({ state: 'limit', ended: '2026-12-25T12:10:00Z', needs_seconds: 1430, reason: { code: 'LIMIT', text: 'The 10 minute limit ended it.' } })])
+    expect(text(html)).toBe('Runs load-step, nominal Time limit The 10 minute limit ended it. Run again with 30 minutes')
+    expect(html).toContain('data-run-state="ended"')
+    expect(html).toContain('aria-label="Dismiss load-step, nominal"')
+  })
+  it('gives a stopped run two lines', () => {
+    const html = render([openRun({ state: 'stopped', ended: '2026-12-25T12:10:00Z', progress: 0.42, reached })])
+    expect(text(html)).toBe('Runs load-step, nominal Stopped at 4.2 of 10 ms Run again')
+    expect(html).toContain('data-variant="link" data-run-action="again" aria-label="Run again: load-step, nominal"')
+    expect(html).not.toContain('lab-open-run-note')
+  })
+  it('offers Dismiss all from three ended runs on', () => {
+    const endedRuns = (count: number) => Array.from({ length: count }, (_, index) => openRun({ id: String(index), state: 'stopped', settings: { bench: String(index) } }))
+    expect(render(endedRuns(3))).toContain('id="lab-open-runs-dismiss"')
+    expect(render([...endedRuns(2), openRun()])).not.toContain('lab-open-runs-dismiss')
+  })
+  it('names entries of one name by their start, also in their buttons', () => {
+    const html = render([openRun({ id: 'x', settings: { bench: 'a', v: 1 } }), openRun({ id: 'y', settings: { bench: 'a', v: 2 }, created: '2026-12-25T12:01:00Z' })])
+    const names = [...html.matchAll(/aria-label="Stop (.*?)"/g)].map(([, name]) => name)
+    expect(names).toHaveLength(2)
+    expect(names[0]).toMatch(/^a, \d/)
+    expect(new Set(names).size).toBe(2)
+    for (const name of names) expect(html).toContain(`lab-open-run-name">${name}<`)
+  })
+  it('shows three and folds the rest', () => {
+    const many = Array.from({ length: 7 }, (_, index) => openRun({ id: String(index), source: 'agent' }))
+    const html = render(many)
+    expect(html.match(/<li /g)).toHaveLength(3)
+    expect(html).toContain('aria-expanded="false">Show 4 more</button>')
+    expect(render(many.slice(0, 3))).not.toContain('lab-open-runs-more')
+  })
+})
+
+describe('LabLimit', () => {
+  const limit = (more: object = {}) => renderToStaticMarkup(<LabLimit limitS={600} canChange isChanging={false} onChanging={vi.fn()} onSave={vi.fn()} {...more} />)
+  it('says the limit, with Change for members only', () => {
+    expect(limit()).toContain('<span>Time limit: 10 minutes</span>')
+    expect(limit()).toContain('aria-label="Change the time limit"')
+    expect(limit({ canChange: false })).not.toContain('button')
+  })
+  it('keeps its line while the limit is unknown', () => {
+    expect(limit({ limitS: null, isChanging: true })).toBe('<p id="lab-limit" class="lab-limit"></p>')
+  })
+  it('has input and Save in a form of their own', () => {
+    const html = limit({ isChanging: true })
+    expect(html.match(/form="lab-limit-form"/g)).toHaveLength(2)
+    expect(html).toContain('value="10"')
+    expect(html).toContain('inputMode="decimal"')
+  })
+})
