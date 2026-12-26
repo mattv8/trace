@@ -72,8 +72,8 @@ class EmulatorAllowance(Allowance, Protocol):
     def launched(self) -> None:
         """A local container was asked for. Until `accepted` it may still turn out that it never starts."""
 
-    def accepted(self) -> None:
-        """The emulator has taken the run. Called once."""
+    def accepted(self, engine: str) -> None:
+        """The emulator with this identity, as `execute` returns it, has taken the run. Called once."""
 
     def stands_still(self) -> None:
         """No thread of the emulator works any more, for the pause of the last tick. Called once for each pause that holds."""
@@ -383,8 +383,9 @@ class _Control:
 class _Attendance:
     """Stays with a user's run from its acceptance to its end: hands on its turns and commands, and says how far it is."""
 
-    def __init__(self, stage: RunFolder, end_ns: int, allowance: EmulatorAllowance, *, realtime: bool):
+    def __init__(self, stage: RunFolder, end_ns: int, allowance: EmulatorAllowance, engine: str, *, realtime: bool):
         self.course = Course(allowance)
+        self._engine = engine
         self._allowance = allowance
         self._stage, self._end_ns = stage, end_ns
         stage.end_ns = end_ns
@@ -401,7 +402,7 @@ class _Attendance:
 
     def started(self) -> None:
         self.has_started = True
-        self._allowance.accepted()
+        self._allowance.accepted(self._engine)
 
     def follow(self, write: Callable[[bytes], int], pump: Callable[[], list[bytes]], ended: Callable[[], object | None],
                confirmed_pauses: Callable[[], int]):
@@ -649,7 +650,7 @@ class DockerBackend:
                     if allowance is None:
                         status = _evidence_status(process, stage, diagnostics, pump, end_ns)
                     else:
-                        attendance = _Attendance(stage, end_ns, allowance, realtime=realtime)
+                        attendance = _Attendance(stage, end_ns, allowance, identity, realtime=realtime)
                         try:
                             status = _user_status(process, stage, diagnostics, pump, end_ns, attendance)
                         except Ended as ended:
@@ -1301,7 +1302,7 @@ class ServiceBackend:
                 buffer = self._accepted(run_id, params, digest, state)
                 answer = _service_run(state.connection, stage, pump, buffer)
             else:
-                attendance = _Attendance(stage, end_ns, allowance, realtime=realtime)
+                attendance = _Attendance(stage, end_ns, allowance, "emulator:" + digest, realtime=realtime)
                 attendance.course.tick()
                 buffer = self._accepted(run_id, {**params, "allowance": True}, digest, state, attendance.course.tick)
                 answer = _attended_run(state.connection, pump, buffer, attendance)

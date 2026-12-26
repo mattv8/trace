@@ -903,7 +903,8 @@ class Allowance:
         self.told.append((time.monotonic(), reached, can_pause))
         return self.rule(reached)
 
-    def accepted(self):
+    def accepted(self, engine):
+        self.engine = engine
         self.said.append(("accepted", len(self.told)))
 
     def stands_still(self):
@@ -995,7 +996,8 @@ def test_a_paused_run_stands_still_and_goes_on_where_it_was(users_run):
 @pytest.mark.parametrize("realtime", [False, True])
 def test_the_acceptance_is_said_also_for_a_run_that_never_shows_a_clock(users_run, realtime):
     allowance = Allowance()
-    users_run("complete", allowance, realtime=realtime)
+    engine, _ = users_run("complete", allowance, realtime=realtime)
+    assert allowance.engine == engine
     assert allowance.said[0] == ("accepted", 1)
     assert [what for what, _ in allowance.said] == ["accepted", "ended"]
     assert all(place is None for _, place, _ in allowance.told)
@@ -1054,7 +1056,7 @@ def test_a_pause_is_confirmed_once_and_each_one_anew(users_run):
 def attendance_on(tmp_path, answers):
     """An attendance whose allowance gives `answers`, and the lines that it writes."""
     allowance, lines = Allowance(lambda _reached: answers.pop(0) if answers else True), []
-    attendance = execution._Attendance(folder(tmp_path), 100, allowance, realtime=False)
+    attendance = execution._Attendance(folder(tmp_path), 100, allowance, "engine", realtime=False)
     attendance.started()
     return attendance, allowance, lambda line: lines.append(bytes(line)) or len(line)
 
@@ -1380,7 +1382,7 @@ def test_an_answer_that_is_not_whole_gives_no_reason(tmp_path, answer):
     near, far = socket.socketpair()
     with near, far:
         far.sendall(protocol.encode(answer))
-        attendance = execution._Attendance(folder(tmp_path), 100, Allowance(), realtime=False)
+        attendance = execution._Attendance(folder(tmp_path), 100, Allowance(), "engine", realtime=False)
         assert execution._attended_run(near, list, bytearray(), attendance) == answer
 
 

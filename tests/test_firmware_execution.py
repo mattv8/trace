@@ -452,7 +452,8 @@ class Goes:
     def launched(self):
         self.told.append("launched")
 
-    def accepted(self):
+    def accepted(self, engine):
+        self.engine = engine
         self.told.append("accepted")
 
     def stands_still(self):
@@ -494,6 +495,7 @@ def test_how_a_users_container_ended(tmp_path, monkeypatch, status, said, error,
             backend().execute(RUN, workdir(tmp_path), 100, list, allowance=allowance)
     assert removed == [CONTAINER]
     assert allowance.told == ["launched", "accepted", "ended"]
+    assert allowance.engine == IMAGE_ID
 
 
 class Stalled(Process):
