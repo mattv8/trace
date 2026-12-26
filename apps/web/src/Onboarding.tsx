@@ -48,7 +48,7 @@ function FirstBoardCard() {
       <h3 id="onboarding-first-board-title">Then make your first board</h3>
       <p>Paste this prompt into your agent. It creates a small LED board and renders it here.</p>
       <div><CopyButton target="starter" name="for your first board" text={prompt} source={source} idleLabel="Copy prompt" variant="primary" /></div>
-      <details><summary>Show prompt</summary><pre id="onboarding-starter-prompt" className="onboarding-prompt" ref={source}>{prompt}</pre></details>
+      <details><summary>Show prompt</summary><pre id="onboarding-starter-prompt" className="prompt-text" ref={source}>{prompt}</pre></details>
     </div>
   </section>
 }

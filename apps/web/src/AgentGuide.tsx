@@ -73,7 +73,7 @@ function ConnectionCheck({ tools }: { tools?: OnboardingTools }) {
   const prompt = buildVerifyPrompt()
   return <details id="onboarding-check"><summary>Check the connection</summary>
     <div className="onboarding-block-bar"><span className="muted">Run this read-only prompt in your agent.</span><CopyButton target="verify" name="connection check prompt" text={prompt} source={source} /></div>
-    <pre id="onboarding-verify-prompt" className="onboarding-prompt" ref={source}>{prompt}</pre>
+    <pre id="onboarding-verify-prompt" className="prompt-text" ref={source}>{prompt}</pre>
     {tools && <div className="onboarding-tools"><span className="muted">Local tools</span><MetaRow items={[<ToolStatus name="KiCad" found={tools.kicad_cli} />, <ToolStatus name="ngspice" found={tools.ngspice} />]} /></div>}
   </details>
 }

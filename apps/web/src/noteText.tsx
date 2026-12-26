@@ -1,8 +1,9 @@
 import { Fragment, memo } from 'react'
 import type { ReactElement, ReactNode } from 'react'
+import './noteText.css'
 
 type Block =
-  | { kind: 'heading'; text: string }
+  | { kind: 'heading'; text: string; level: number }
   | { kind: 'paragraph'; lines: string[] }
   | { kind: 'list'; ordered: boolean; start: number; items: string[][] }
 
@@ -10,15 +11,15 @@ interface Item { ordered: boolean; start: number; text: string }
 interface CodeSpan { end: number; content: string }
 interface Anchor { end: number; label: string; href: string }
 
-const HEADING = /^#{1,6} (?=\S)(.*)$/
+const HEADING = /^(#{1,6}) (?=\S)(.*)$/
 const BULLET = /^[ \t]*[-*] (?=\S)(.*)$/
 const NUMBERED = /^[ \t]*(\d{1,9})[.)] (?=\S)(.*)$/
 const LINK = /\[([^[\]]+)\]\(([^\s()[\]]+)\)/y
 const AUTOLINK = /https?:\/\/\S*?(?=https?:\/\/|\s|$)/iy
 const TRAILING_PUNCTUATION = '.,;:!?'
 
-export const NoteText = memo(function NoteText({ text }: { text: string }) {
-  return <>{parseBlocks(text).map(renderBlock)}</>
+export const NoteText = memo(function NoteText({ text, headings = false }: { text: string; headings?: boolean }) {
+  return <>{parseBlocks(text).map((block, index) => renderBlock(block, index, headings))}</>
 })
 
 function parseBlocks(text: string): Block[] {
@@ -37,7 +38,7 @@ function parseBlocks(text: string): Block[] {
     const item = parseItem(line)
     if (heading) {
       current = undefined
-      blocks.push({ kind: 'heading', text: heading[1] })
+      blocks.push({ kind: 'heading', text: heading[2], level: heading[1].length })
     } else if (item) {
       if (current?.kind === 'list' && current.ordered === item.ordered) {
         current.items.push([item.text])
@@ -65,8 +66,9 @@ function parseItem(line: string): Item | null {
   return null
 }
 
-function renderBlock(block: Block, index: number): ReactElement {
+function renderBlock(block: Block, index: number, headings: boolean): ReactElement {
   if (block.kind === 'heading') {
+    if (headings) return block.level <= 2 ? <h4 key={index}>{inline(block.text)}</h4> : <h5 key={index}>{inline(block.text)}</h5>
     return <p key={index}><strong>{inline(block.text)}</strong></p>
   }
   if (block.kind === 'paragraph') {

@@ -1,4 +1,5 @@
 @layer primitives {
+  .prompt-text { margin: 0; max-width: 100%; min-width: 0; padding: var(--space-3); border-radius: var(--radius-control); background: var(--color-editor); white-space: pre-wrap; overflow-wrap: anywhere; }
   .resize-handle { --resize-gutter: var(--gap-panel); position: relative; flex: none; z-index: var(--z-sash); display: flex; align-items: center; justify-content: center; background: transparent; color: var(--color-text-secondary); border: 0; padding: 0; border-radius: var(--radius-control); user-select: none; touch-action: none; }
   .resize-handle-horizontal { inline-size: var(--sash-size); align-self: stretch; flex-direction: column; cursor: col-resize; }
   .resize-handle-vertical { block-size: var(--sash-size); align-self: stretch; flex-direction: row; cursor: row-resize; }

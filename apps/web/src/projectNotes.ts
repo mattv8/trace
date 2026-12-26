@@ -96,9 +96,9 @@ export function canSave(state: NotesState): boolean {
   return length > 0 && length <= MAX_NOTE_LENGTH && (!form.note || formConflict(state) !== null || text !== form.note.text.trim())
 }
 
-export function lengthHint(text: string): string | null {
-  const remaining = MAX_NOTE_LENGTH - Array.from(text.trim()).length
-  if (remaining > 500) return null
+export function lengthHint(text: string, limit = MAX_NOTE_LENGTH, from = 500): string | null {
+  const remaining = limit - Array.from(text.trim()).length
+  if (remaining > from) return null
   const count = Math.abs(remaining).toLocaleString('en-US')
   const unit = Math.abs(remaining) === 1 ? 'character' : 'characters'
   return remaining < 0 ? `${count} ${unit} over the limit` : `${count} ${unit} left`

@@ -80,7 +80,7 @@ function NoteBody({ note }: { note: ProjectNote }) {
     return () => observer.disconnect()
   }, [note.text])
   return <div className="notes-body-wrap">
-    <div id={`note-body-${note.id}`} ref={body} className="notes-body" data-collapsed={long && !expanded || undefined}
+    <div id={`note-body-${note.id}`} ref={body} className="notes-body note-text" data-collapsed={long && !expanded || undefined}
       onFocusCapture={() => { if (long) setExpanded(true) }}><NoteText text={note.text} /></div>
     {long && <button type="button" className="btn" data-variant="link" aria-expanded={expanded}
       aria-controls={`note-body-${note.id}`} onClick={() => setExpanded(!expanded)}>{expanded ? 'Show less' : 'Show more'}</button>}
