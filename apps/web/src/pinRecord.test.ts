@@ -101,6 +101,17 @@ describe('an overview', () => {
     expect(both.marks.at(-1)?.state).toEqual(expect.arrayContaining([other, gpio(9, 1)]))
   })
 
+  it('knows the change before its end, although the same pin changes at the very end', async () => {
+    const events = [gpio(1, 1, 25), gpio(5, 0), gpio(7, 1), gpio(9, 0), gpio(9, 1), gpio(9, 0)]
+    const overview = await loadOverview(recordServer(events), { fromNs: 0, toNs: 9 }, signal)
+    expect([timeBefore(overview.end, 9), timeAfter(overview.end, 9)]).toEqual([7, undefined])
+    expect(eventsAt(overview.end, 9)).toEqual(expect.arrayContaining([events[0], events[5]]))
+    expect(covers(overview.end, 9)).toBe(true)
+    events.push(gpio(12, 1), gpio(20, 0))
+    const longer = await extendOverview(recordServer(events), overview, 12, signal)
+    expect([timeBefore(longer.end, 12), timeAfter(longer.end, 12)]).toEqual([9, undefined])
+  })
+
   it('takes in events that came at the time where it had ended', async () => {
     const events = [gpio(1, 1), gpio(9, 0)]
     const server = recordServer(events)

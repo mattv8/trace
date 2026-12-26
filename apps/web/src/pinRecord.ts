@@ -18,7 +18,11 @@ export type Stretch = {
 }
 
 /** A piece of the record with too many events to draw one by one, from what held at its start to what held at its end. */
-export type Overview = { fromNs: number; toNs: number; marks: FirmwareMark[]; events: number }
+export type Overview = {
+  fromNs: number; toNs: number; marks: FirmwareMark[]; events: number
+  /** The end as a piece of the record of no length. */
+  end: Stretch
+}
 
 /** Reads the record of one run. */
 export type RecordSource = {
@@ -139,8 +143,13 @@ async function* pagesUntil(source: RecordSource, cursor: number, toNs: number, s
   } while (page.more && lastEventTime(page.events) <= toNs)
 }
 
-async function closingMark(source: RecordSource, ns: number, signal: AbortSignal): Promise<FirmwareMark> {
-  return { seq: Infinity, at_ns: ns, state: eventsAt(await loadPlace(source, ns, ns, signal), ns) }
+async function loadEnd(source: RecordSource, ns: number, signal: AbortSignal): Promise<Stretch> {
+  const { state, events } = await loadPlace(source, ns, ns, signal)
+  return { fromNs: ns, knownNs: ns, state, events: events.slice(0, countUntil(events, ns)), next: 0, more: false }
+}
+
+function markAtEnd(end: Stretch): FirmwareMark {
+  return { seq: Infinity, at_ns: end.fromNs, state: eventsAt(end, end.fromNs) }
 }
 
 async function openingMark(source: RecordSource, ns: number, signal: AbortSignal): Promise<FirmwareMark> {
@@ -149,19 +158,19 @@ async function openingMark(source: RecordSource, ns: number, signal: AbortSignal
 
 /** The marks between two times, closed by what held at the first and at the last. */
 export async function loadOverview(source: RecordSource, range: { fromNs: number; toNs: number }, signal: AbortSignal): Promise<Overview> {
-  const [answer, first, last] = await Promise.all([
-    source.marks(range, signal), openingMark(source, range.fromNs, signal), closingMark(source, range.toNs, signal),
+  const [answer, first, end] = await Promise.all([
+    source.marks(range, signal), openingMark(source, range.fromNs, signal), loadEnd(source, range.toNs, signal),
   ])
-  return { ...range, marks: [first, ...marksInside(answer.marks, range), last], events: answer.events }
+  return { ...range, marks: [first, ...marksInside(answer.marks, range), markAtEnd(end)], events: answer.events, end }
 }
 
 /** Reads on where an overview ended, for a run that goes on. Events may also have come at the time where it ended. */
 export async function extendOverview(source: RecordSource, overview: Overview, toNs: number, signal: AbortSignal): Promise<Overview> {
   const kept = overview.marks.slice(0, -1)
   const range = { fromNs: kept[kept.length - 1].at_ns, toNs }
-  const [answer, last] = await Promise.all([source.marks(range, signal), closingMark(source, toNs, signal)])
-  const marks = [...kept, ...marksInside(answer.marks, range), last]
-  return { ...overview, toNs, marks: marks.length > MOST_MARKS ? everySecond(marks) : marks }
+  const [answer, end] = await Promise.all([source.marks(range, signal), loadEnd(source, toNs, signal)])
+  const marks = [...kept, ...marksInside(answer.marks, range), markAtEnd(end)]
+  return { ...overview, toNs, end, marks: marks.length > MOST_MARKS ? everySecond(marks) : marks }
 }
 
 function marksInside(marks: FirmwareMark[], { fromNs, toNs }: { fromNs: number; toNs: number }): FirmwareMark[] {
@@ -171,9 +180,4 @@ function marksInside(marks: FirmwareMark[], { fromNs, toNs }: { fromNs: number; 
 /** Keeps the first and the last. */
 export function everySecond(marks: FirmwareMark[]): FirmwareMark[] {
   return marks.filter((_, index) => index % 2 === 0 || index === marks.length - 1)
-}
-
-/** What holds at the end of an overview, as a piece of the record of no length. */
-export function endOf(overview: Overview): Stretch {
-  return { fromNs: overview.toNs, knownNs: overview.toNs, state: overview.marks[overview.marks.length - 1].state, events: [], next: 0, more: false }
 }

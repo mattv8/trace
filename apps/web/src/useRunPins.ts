@@ -5,7 +5,7 @@ import { shownRange, type PinMode, type PinPicture } from './labPins'
 import { livePicture, liveStretch } from './liveRecord'
 import type { LiveSession } from './liveSession'
 import type { TimeRange } from './pinDrawing'
-import { covers, endOf, type Overview, type Stretch } from './pinRecord'
+import { covers, type Overview, type Stretch } from './pinRecord'
 import { isOpen, reachedNs, type RunRecord } from './runData'
 import { RecordReader, type RecordPart } from './recordReader'
 import { recordSource } from './useFirmwareRun'
@@ -63,7 +63,7 @@ export function useRunPins({ api, name, run, record, session, position, partNs }
   const isLong = !!overview
   const reader = useMemo(() => isLong ? new RecordReader(recordSource(api, name, run.id), showLoaded) : null, [api, name, run.id, isLong])
   useEffect(() => () => reader?.close(), [reader])
-  const newest = useMemo(() => overview && endOf(overview), [overview])
+  const newest = overview?.end
   const isNewest = !!newest && covers(newest, placeNs)
   const count = record && 'overview' in record ? record.count : 0
   const request = { part: isWhole ? null : range, placeNs: isNewest ? null : placeNs, reachedNs: reached, count }
