@@ -83,15 +83,19 @@ the backup made before the upgrade with its matching image and Compose file.
 
 Firmware runs need the `emulator` services, which an image update alone does not
 add. Replace `docker-compose.yml` with the file from the release you install,
-keep `.env`, then pull and start as above. Use the matching release image.
-An older image has no emulator service, so `docker compose up -d --wait` fails
-with the new file. An old file without `emulator` keeps working with the new image;
+keep `.env`, then pull and start as above. Always use the image and the file of the
+same release, also when you go back to a backup. Images before v0.19.0 have no
+emulator service, so `docker compose up -d --wait` fails with the new file. Images from
+v0.19.0 to v0.42.0 have one, but their worker knows a single emulator only, so with
+the new file firmware runs are refused. An old file without `emulator` keeps working with the new image;
 firmware runs are refused until you replace it. An old file with a single `emulator`
 also keeps working, but [everything waits for a long run](#firmware-runs) until you
 [add emulators](#add-emulators).
 
 Stored runs and results stay. Runs that wait during the update start after it. A run
 that works while `worker` is replaced ends as interrupted and keeps what it recorded.
+Reload pages that were open during the update. An old page can miss the last part of
+what a powered-on device printed, although the record has it.
 
 Package checks also change: packages made before this version must be made
 again, and an ordinary IC needs a classification before a package is accepted.
@@ -387,8 +391,9 @@ short run.
 
 Each further emulator allows one more long run. From four emulators on, long runs always
 leave one emulator for a live view, and one member never holds all those for long runs and
-live views. A second short run waits for the first, unless an emulator for long runs is free
-and nobody waits for it. An impedance calculation gives up after 5 minutes of waiting and says
+live views. A second short run waits for the first. From five emulators on it may use a free
+one for long runs, if nobody waits for that and its member could still have a live view
+beside it. An impedance calculation gives up after 5 minutes of waiting and says
 so, which happens only with a single emulator or if its emulator does not run.
 
 **Processors.** Long runs share the processors that the rest leaves free, and take turns
@@ -539,7 +544,7 @@ credentials; protect the project store and its backups accordingly. Live
 serial output is stored in the project folder in the same way.
 
 The records of long runs count towards the 512 MiB of [firmware storage](firmware-lab.md#hosted-limits)
-of the project's owner, and a run ends when these are full. Above 5 MiB of its own, a run also ends
+of the project's owner, and a run ends when these are full. Once its emulator has written more than 5 MiB, a run also ends
 when less than 1 GiB is free on the disk. Its record stays in both cases.
 
 The live view of a powered-on device asks for updates with requests that wait up to 10

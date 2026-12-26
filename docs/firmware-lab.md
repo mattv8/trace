@@ -219,7 +219,8 @@ run goes on when you close or reload the page.
 | Stop a run | **Stop** | `lab_run_stop` | `tracecad lab NAME --stop RUN` |
 | Set the limit | **Change** above the list of runs | `lab_limit` | `tracecad lab NAME --limit 1800` |
 | Give one run more time | **Allow** | `lab_limit` with `run_id` | |
-| Read pins from a time on | Slider and **Show** | `firmware_trace` with `from_ns` | `tracecad firmware NAME trace RUN --from 600` |
+| Read pins from the start | Slider | `firmware_trace` | `tracecad firmware NAME trace RUN` |
+| Read pins from a time on (not in a qualification run or a run of an older version) | Slider and **Show** | `firmware_trace` with `from_ns` | `tracecad firmware NAME trace RUN --from 600` |
 | Read the serial output | **Serial output** | `firmware_serial`, with `after` for the next part | `tracecad firmware NAME serial RUN` |
 
 **Allow** and `lab_limit` with `run_id` also raise the limit of the project if
@@ -505,13 +506,15 @@ Trace. With an older image, recordings, experiments and devices end with "This
 emulator image is older than Trace. Build it again."
 
 `tracecad firmware` hands its runs to the worker that serves the store. Without a
-worker the run waits, and the command says so.
+worker, a run in a local store waits, and the command says so. In the store of a
+server with accounts or a token, the command refuses and starts nothing.
 
 On startup, a worker removes containers and staging folders left by a dead
 worker of the same store and marks its runs as interrupted. What they recorded
 stays. If a worker dies, the containers of recordings, experiments and devices
 end at once, and that of a qualification run at its own time limit. Recovery
-assumes one worker host with the store and its Docker.
+assumes one worker host with the store and its Docker. A second local worker on the
+same store stands by until the first one has ended.
 
 The approved policy trusts any local or hosted worker with access to the store;
 there is no worker enrollment or attestation. Origin and engine are provenance,
@@ -530,7 +533,9 @@ HTTP uses `/api/projects/{name}/firmware`. Requests and answers are JSON.
 - GET `runs/{run_id}/trace` returns a page of at most 512 events, also while a
   recording or an experiment runs. It accepts `after` and `limit`, or `from_ns`
   in place of `after`: the page then begins at that chip time, and `state` has
-  the last events of every pin before it.
+  the last events of every pin before it. Qualification runs and runs of older versions are
+  not stored in the order of time, so they refuse a `from_ns` above 0 with the code
+  `not-in-order`: read them from the start with `after`.
 - GET `runs/{run_id}/marks` accepts `from_ns` and `to_ns`. It returns at most
   2,000 `marks`, places in a long record with the last events of every pin, and
   the number of `events` between the two times. Use it for an overview only.
@@ -546,7 +551,8 @@ HTTP uses `/api/projects/{name}/firmware`. Requests and answers are JSON.
   change, and at the deadline otherwise. Phases are `waiting`, `starting`, `on`,
   `stopping` and `off`.
 - POST `register`, `build`, `scenario`, `run`, `inject` and `exception` take the
-  corresponding fields above. `inject` also accepts live sessions.
+  corresponding fields above. `inject` also accepts live sessions. It is refused
+  once the emulator of the run has ended, also while its checks go on.
 - POST `start` takes `expected`, `ref` and optionally `end_ns`, 10 s of chip
   time by default, and records it. POST `live` takes `expected` and `ref` and
   powers a device on. Each returns the run.
