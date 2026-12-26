@@ -280,5 +280,7 @@ RUN uv sync --frozen --no-dev --no-cache
 COPY --from=web /app/apps/web/dist apps/web/dist
 ARG TRACE_RELEASE=""
 ENV TRACE_RELEASE=$TRACE_RELEASE
+# For the emulators' health check: their user can run this copy but not read it, so the kernel keeps firmware runs out of it.
+RUN install -o root -g root -m 0711 "$(readlink -f /usr/bin/python3)" /usr/local/bin/closed-python
 USER trace
 CMD ["tracecad", "serve", "--host", "0.0.0.0", "--port", "8300"]

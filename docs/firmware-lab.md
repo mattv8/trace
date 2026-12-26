@@ -273,7 +273,7 @@ cannot be continued: start it again, which begins at power-on.
 | Storage full | The [firmware storage](#hosted-limits) of the project's owner is full | Make room, or record less |
 | Disk full | Less than 1 GiB is free on the server | Ask the operator |
 | Out of memory | The emulator needed more memory than it may have | Record a shorter chip time |
-| Output limit | The server's Compose file is older than Trace and limits a run's output to 16 MiB | The operator [adds emulators](hosting.md#add-emulators) |
+| Output limit | The server's Compose file is older than Trace and limits a run's output to 16 MiB | The operator [installs the current Compose file](hosting.md#upgrade-a-compose-file-without-trace_emulators) |
 | Interrupted | The server restarted while the run worked | **Run again** |
 | Error | The emulator stopped with an error | **Run again** |
 

@@ -35,6 +35,7 @@ from tracecad.firmware.scheduler import (
     WaitsFor,
     takes_turns_with_impedance,
 )
+from tracecad.firmware.seats import Reception
 from tracecad.logs import configure_logging
 from tracecad.sim.host import machine_cores
 from tracecad.store import SLUG, Store
@@ -259,7 +260,8 @@ def _kind_of(row: dict) -> Kind:
 class Serving:
     """The worker: looks at the queues, gives runs their emulators, and gives each run a thread."""
 
-    def __init__(self, store: Store, origin: str, backends: Mapping[Place, object], lease: presence.Lease, cores: int):
+    def __init__(self, store: Store, origin: str, backends: Mapping[Place, object], lease: presence.Lease, cores: int,
+                 reception: Reception | None = None):
         self.store, self.origin = store, origin
         self.lock = threading.RLock()
         self.closing = threading.Event()
@@ -269,6 +271,7 @@ class Serving:
         self._store_lock = _StoreLock(store.root, origin)
         self._is_first = self._stands_by = False
         self._readiness = _Readiness(lease)
+        self._reception = reception  # Where emulators get their seats, if they have any.
         self._entries: dict[tuple[str, str], _Entry] = {}  # All that are queued in a project that answers, or run.
         self._runs: set[threading.Thread] = set()
         self._looks: dict[str, tuple[float, Future]] = {}
@@ -285,8 +288,11 @@ class Serving:
         would not know of each other's runs. Hosted workers of older versions only have the lock of the first emulator."""
         if not self._is_first:
             emulators = list(self.emulators.values())
-            self._is_first = self._store_lock.take() and emulators[0].backend.hold()
-            if self._is_first:
+            has_store = self._store_lock.take() and emulators[0].backend.hold()
+            if has_store:
+                if self._reception:
+                    self._reception.open()
+                self._is_first = True
                 for emulator in emulators:
                     threading.Thread(target=emulator.watch, args=(self.closing,), name=f"firmware-{emulator.place.name}", daemon=True).start()
             elif not self._stands_by:
@@ -297,6 +303,8 @@ class Serving:
     def step(self) -> None:
         if not self._has_store():
             return
+        if self._reception and not self._reception.is_alive():
+            raise RuntimeError("no emulator can get a seat any more")
         now = time.monotonic()
         self._reconcile(now)
         self._readiness.check(any(emulator.is_ready for emulator in self.emulators.values()))
@@ -315,6 +323,8 @@ class Serving:
         until = time.monotonic() + CLOSING_SECONDS
         for thread in list(self._runs):
             thread.join(max(0.0, until - time.monotonic()))
+        if self._reception:
+            self._reception.close()  # While the store is still ours, so that nothing of the next worker is removed.
         if not self._runs:
             self._store_lock.release()
 
@@ -461,8 +471,12 @@ def _terminate(_signum, _frame):
 
 def _backends(args, store: Store) -> dict[Place, object]:
     if args.backend == "service":
-        return {place: execution.ServiceBackend(place, BINARY, store.root) for place in execution.service_places()}
+        return {place: execution.service_backend(place, BINARY, store.root) for place in execution.service_places()}
     return dict.fromkeys(execution.local_places(), execution.DockerBackend(args.image, store_label(store.root)))
+
+
+def _reception_for(places: tuple[Place, ...]) -> Reception | None:
+    return Reception(places[0].folder, len(places)) if places[0].seat else None
 
 
 def main() -> None:
@@ -479,7 +493,7 @@ def main() -> None:
     lease = presence.Lease(store.root, args.origin, len(backends))
     signal.signal(signal.SIGTERM, _terminate)
     lease.remove_stale()
-    serving = Serving(store, args.origin, backends, lease, machine_cores())
+    serving = Serving(store, args.origin, backends, lease, machine_cores(), _reception_for(tuple(backends)))
     try:
         while True:
             try:

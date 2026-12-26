@@ -16,18 +16,25 @@ adapters are under `/app/tools/mcu`, the native Renode adapter is
 `/app/firmware/rmt_host`. The harness needs separately supplied trusted firmware
 source; it is not included in the image.
 
-The `emulator` services of `docker-compose.yml` run this same image with
-`python -m tracecad.firmware.emulator_service`. Each one has a single run at a time and
-shares only a volume of its own with `worker`. `TRACE_EMULATOR_DIR` in `worker` names the
-folders of these volumes, separated by colons.
+The `emulator` containers of `docker-compose.yml` run this same image with
+`python -m tracecad.firmware.emulator_service`. `TRACE_EMULATORS` in `.env` says how many
+there are; Compose passes it to `worker` too. Each one has a single run at a time and keeps
+the files of that run in a `tmpfs` of its own container, which `TRACE_EMULATOR_FILES` names.
+`worker` reads and writes them through open file descriptors that the emulator hands over.
+`TRACE_EMULATOR_DIR` is the folder with the sockets between them. All emulators share it
+and mount it read-only.
 [Hosting](../docs/hosting.md#what-works-at-the-same-time) says which emulator takes which runs.
 
-One of these services also runs kisi, which calculates the impedance
-of traces, differential pairs and crosstalk. `worker` stages two copies of the
-board, the layer stack and the net names on the shared volume and asks for one
+QEMU and kisi run in there without the right to open a socket. If the computer can't
+enforce that, the emulator doesn't start. This is the case for the amd64 image
+[on an ARM computer](../docs/hosting.md#arm-computers).
+
+One of the emulators also runs kisi, which calculates the impedance
+of traces, differential pairs and crosstalk. `worker` hands over two copies of the
+board, the layer stack and the net names and asks for one
 calculation; `tracecad/firmware/kisi.py` holds its limits: 120 s, 480 MiB and
 6 MiB of output per start. kisi runs under Node's permission model and can read
-only its own file and the staged folder. With six or more emulators it has one of its own.
+only its own file and the folder of its run. With six or more emulators it has one of its own.
 With two to five it shares one with qualification runs, and with a single one it waits
 until no firmware run works. It gives up after 5 minutes of waiting.
 

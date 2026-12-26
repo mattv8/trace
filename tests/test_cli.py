@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from tracecad import cli
 from tracecad.store import Store
 
 
@@ -461,3 +462,55 @@ def test_the_firmware_worker_is_the_one_of_this_package(tmp_path):
     answer = subprocess.run([*FirmwareChild.command, "--help"], cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(tmp_path)},
                             capture_output=True, text=True, check=False)
     assert answer.returncode == 0 and "--backend" in answer.stdout, answer.stderr
+
+
+@pytest.fixture
+def worker_with(tmp_path, monkeypatch):
+    """Runs `tracecad worker` with a number of emulators. Returns the firmware workers that it made."""
+    children, worked = [], []
+
+    class Child:
+        def __init__(self):
+            children.append(self)
+
+        def check(self):
+            pass
+
+        def stop(self):
+            pass
+
+    class Jobs:
+        def __init__(self, _store):
+            pass
+
+        def work(self, tick=None):
+            worked.append(tick)
+
+    monkeypatch.setattr(cli, "FirmwareChild", Child)
+    monkeypatch.setattr(cli, "Jobs", Jobs)
+    monkeypatch.setenv("TRACE_EMULATOR_DIR", str(tmp_path))
+
+    def run(count):
+        monkeypatch.setenv("TRACE_EMULATORS", count)
+        cli.run_worker(cli.Store(tmp_path / "home"))
+        assert len(worked) == 1  # The other work goes on in every case.
+        return children
+
+    return run
+
+
+@pytest.mark.parametrize(("count", "children"), [("0", 0), ("-0", 0), ("0000000001", 1), ("16", 1), ("18", 1)])
+def test_the_firmware_worker_starts_when_there_are_emulators(worker_with, caplog, count, children):
+    with caplog.at_level("INFO", "tracecad.cli"):
+        assert len(worker_with(count)) == children
+    assert caplog.messages == {
+        "-0": ["TRACE_EMULATORS in .env is 0. Firmware runs and impedance are switched off."],
+        "0": ["TRACE_EMULATORS in .env is 0. Firmware runs and impedance are switched off."],
+        "18": ["TRACE_EMULATORS in .env is 18. Trace uses 16, the most that it supports."]}.get(count, [])
+
+
+@pytest.mark.parametrize("count", ["-1", "abc", "2.5"])
+def test_a_worker_with_a_wrong_number_of_emulators_ends_with_one_sentence(worker_with, count):
+    with pytest.raises(SystemExit) as ended:
+        worker_with(count)
+    assert ended.value.code == f"TRACE_EMULATORS in .env is '{count}'. It must be a whole number from 0 to 16."

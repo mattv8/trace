@@ -1,0 +1,205 @@
+# =============================================================================
+# Trace - Self-Hosted Docker Compose
+# =============================================================================
+# Usage:
+#   1. Save this file and .env in one directory and set POSTGRES_PASSWORD in .env
+#   2. docker compose up -d --wait
+#   3. docker compose exec web tracecad accounts bootstrap you@example.com
+#   4. Open http://localhost:8300
+# Upgrading from the old identity-db service requires the matching new Trace release
+# and the migration procedure in the hosting guide; do not start both databases.
+
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: trace
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD to a hex password}
+    volumes:
+      - identity-data:/var/lib/postgresql/data
+    configs:
+      - source: trace-init
+        target: /docker-entrypoint-initdb.d/trace.sql
+        mode: 0444
+    networks: [trace]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U trace -d trace"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  web:
+    image: hub.docker.visnovsky.us/library/trace:latest
+    restart: unless-stopped
+    # Applies pending account migrations, so an update is only pull and up.
+    command: ["sh", "-c", "tracecad accounts migrate && exec tracecad serve --host 0.0.0.0 --port 8300"]
+    environment:
+      TRACE_IDENTITY_DB: postgresql://trace:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD to a hex password}@db/trace
+      TRACE_PUBLIC_URL: ${TRACE_PUBLIC_URL:-http://localhost:${PORT:-8300}}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      TRACE_GITHUB_CLIENT_ID: ${TRACE_GITHUB_CLIENT_ID:-}
+      TRACE_GITHUB_CLIENT_SECRET_FILE: ${TRACE_GITHUB_CLIENT_SECRET_FILE:+/run/secrets/github-client-secret}
+      # Optional password reset email; leave TRACE_SMTP_HOST unset to disable it.
+      TRACE_SMTP_HOST: ${TRACE_SMTP_HOST:-}
+      TRACE_SMTP_PORT: ${TRACE_SMTP_PORT:-}
+      TRACE_SMTP_SECURITY: ${TRACE_SMTP_SECURITY:-starttls}
+      TRACE_SMTP_FROM: ${TRACE_SMTP_FROM:-}
+      TRACE_SMTP_DOMAIN: ${TRACE_SMTP_DOMAIN:-}
+      TRACE_SMTP_AUTHENTICATION: ${TRACE_SMTP_AUTHENTICATION:-auto}
+      TRACE_SMTP_USERNAME: ${TRACE_SMTP_USERNAME:-}
+      TRACE_SMTP_PASSWORD_FILE: ${TRACE_SMTP_PASSWORD_FILE:+/run/secrets/smtp-password}
+      # Optional part suppliers; leave unset to use KiCad's libraries only.
+      TRACE_DIGIKEY_CLIENT_ID: ${TRACE_DIGIKEY_CLIENT_ID:-}
+      TRACE_DIGIKEY_CLIENT_SECRET: ${TRACE_DIGIKEY_CLIENT_SECRET:-}
+      TRACE_DIGIKEY_ACCOUNT_ID: ${TRACE_DIGIKEY_ACCOUNT_ID:-}
+      TRACE_MOUSER_API_KEY: ${TRACE_MOUSER_API_KEY:-}
+    ports:
+      - "${TRACE_BIND_IP:-0.0.0.0}:${PORT:-8300}:8300"
+    networks: [default, trace]
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - trace-data:/data
+      - type: bind
+        source: ${TRACE_GITHUB_CLIENT_SECRET_FILE:-/dev/null}
+        target: /run/secrets/github-client-secret
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${TRACE_SMTP_PASSWORD_FILE:-/dev/null}
+        target: /run/secrets/smtp-password
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 2g
+    cpus: 2
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8300/api/health/ready', timeout=3).read()"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+  worker:
+    image: hub.docker.visnovsky.us/library/trace:latest
+    restart: unless-stopped
+    command: ["tracecad", "worker"]
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      # One folder for each emulator below, in their order.
+      TRACE_EMULATOR_DIR: /run/trace-emulator:/run/trace-emulator-2:/run/trace-emulator-3:/run/trace-emulator-4:/run/trace-emulator-5:/run/trace-emulator-6:/run/trace-emulator-7
+    # Workers execute project tools without network access.
+    network_mode: none
+    volumes:
+      - trace-data:/data
+      - firmware-runs:/run/trace-emulator
+      - firmware-runs-2:/run/trace-emulator-2
+      - firmware-runs-3:/run/trace-emulator-3
+      - firmware-runs-4:/run/trace-emulator-4
+      - firmware-runs-5:/run/trace-emulator-5
+      - firmware-runs-6:/run/trace-emulator-6
+      - firmware-runs-7:/run/trace-emulator-7
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 2g
+    cpus: 2
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, shutil; assert shutil.which('kicad-cli') and shutil.which('ngspice') and os.access('/data', os.W_OK)"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+  # Each emulator has one run at a time, so this many work side by side. For one more, add a block here, a volume below,
+  # and its folder and mount to `worker`.
+  emulator: &emulator
+    image: hub.docker.visnovsky.us/library/trace:latest
+    # The service ends after each run on purpose, so every run gets a fresh container.
+    restart: unless-stopped
+    # Runs firmware in the patched emulator. No network, no project data.
+    command: ["python", "-m", "tracecad.firmware.emulator_service"]
+    network_mode: none
+    environment:
+      TRACE_EMULATOR_DIR: /run/trace-emulator
+    volumes:
+      - firmware-runs:/run/trace-emulator
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 2
+    pids_limit: 128
+    stop_grace_period: 15s
+    healthcheck:
+      test: ["CMD", "python", "-m", "tracecad.firmware.emulator_service", "--check"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  emulator-2:
+    <<: *emulator
+    volumes: [firmware-runs-2:/run/trace-emulator]
+  emulator-3:
+    <<: *emulator
+    volumes: [firmware-runs-3:/run/trace-emulator]
+  emulator-4:
+    <<: *emulator
+    volumes: [firmware-runs-4:/run/trace-emulator]
+  emulator-5:
+    <<: *emulator
+    volumes: [firmware-runs-5:/run/trace-emulator]
+  emulator-6:
+    <<: *emulator
+    volumes: [firmware-runs-6:/run/trace-emulator]
+  emulator-7:
+    <<: *emulator
+    volumes: [firmware-runs-7:/run/trace-emulator]
+
+volumes:
+  trace-data:
+  identity-data:
+  firmware-runs: &firmware-runs
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=64m,nr_inodes=64,mode=0700,uid=10001,gid=10001,nosuid,nodev,noexec"
+  firmware-runs-2: *firmware-runs
+  firmware-runs-3: *firmware-runs
+  firmware-runs-4: *firmware-runs
+  firmware-runs-5: *firmware-runs
+  firmware-runs-6: *firmware-runs
+  firmware-runs-7: *firmware-runs
+
+networks:
+  trace:
+    internal: true
+
+configs:
+  trace-init:
+    content: |
+      -- Only the dedicated application role needs password access over the network.
+      \getenv app_password POSTGRES_PASSWORD
+      CREATE ROLE trace LOGIN PASSWORD :'app_password';
+      ALTER DATABASE trace OWNER TO trace;
+      ALTER ROLE postgres PASSWORD NULL;

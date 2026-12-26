@@ -33,7 +33,10 @@ with open(PIDFILE, "w") as handle:
 if MODE == "no-output":
     time.sleep(600)
 for name in (tap, events, uart):
-    open(name, "w").write("trace-tap 1\\n" if name == tap else "trace-lab 1\\n")
+    if MODE == "without-" + os.path.basename(name):
+        continue
+    text = "trace-tap 1\\n" if name == tap else "trace-lab 1\\n"
+    open(name, "w").write("" if MODE == "quiet" and name == uart else text)
 if MODE == "oversize":
     with open(tap, "ab") as handle:
         handle.write(b"x" * (17 * 1024 * 1024))
@@ -52,14 +55,20 @@ elif MODE in ("SIGKILL", "SIGXFSZ"):
     if MODE == "SIGXFSZ":
         signal.signal(signal.SIGXFSZ, signal.SIG_DFL)  # Python starts with it ignored.
     os.kill(os.getpid(), signal.Signals[MODE])
-elif MODE == "steps":
+elif MODE in ("steps", "steps-in-place"):
     # A run of 100 steps of 20 ms: each writes a byte of serial output, then shows the clock.
     for step in range(1, 101):
         time.sleep(0.02)
         with open(uart, "a") as handle:
             handle.write("s")
+        shown = (int(end) * step // 100).to_bytes(8, "little")
+        if MODE == "steps-in-place":  # As QEMU does it.
+            if step == 1:
+                shown_in = os.open(clock, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.pwrite(shown_in, shown, 0)
+            continue
         with open(clock + ".new", "wb") as handle:
-            handle.write((int(end) * step // 100).to_bytes(8, "little"))
+            handle.write(shown)
         os.rename(clock + ".new", clock)
     sys.stderr.write("trace-end-ns reached " + end + "\\n")
 elif MODE == "echo":
@@ -90,6 +99,17 @@ def start_service(volume, binary):
             raise AssertionError(process.stderr.read().decode())
         time.sleep(0.02)
     return process
+
+
+def start_seat_service(folder, files, binary, host="a", *arguments, prepare="", **environment):
+    """The service of an emulator that asks for a seat. Where there is no system call filter, it goes without."""
+    code = ("import socket, sys; from tracecad.firmware import confine, emulator_service, kisi, seats; "
+            "emulator_service.BINARY, host = sys.argv[1:3]; arguments = sys.argv[3:]; sys.argv[1:] = []; "
+            "socket.gethostname = lambda: host; seats.FULL_SECONDS = 0.2\n"
+            "if sys.platform != 'linux': confine.is_possible, confine.confine = lambda: True, lambda: None\n"
+            + prepare + "\nsys.exit(emulator_service.main())")
+    env = {**os.environ, "PYTHONPATH": str(ROOT), "TRACE_EMULATOR_DIR": str(folder), "TRACE_EMULATOR_FILES": str(files), **environment}
+    return subprocess.Popen([sys.executable, "-c", code, str(binary), host, *map(str, arguments)], env=env, stderr=subprocess.PIPE)
 
 
 def wait_for_pid(stub):
