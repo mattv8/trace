@@ -53,6 +53,9 @@ def test_a_part_that_fails_ends_the_others():
 
 
 def test_parts_of_parts_run_on_their_own_thread():
+    def name(_item):
+        return threading.current_thread().name
+
     with crew(3, 0):
-        names = list(side_by_side(lambda _: {threading.current_thread().name for _ in side_by_side(lambda _: None, range(3))}, range(3)))
-    assert all(len(name) == 1 for name in names)
+        found = list(side_by_side(lambda item: (name(item), set(side_by_side(name, range(3)))), range(3)))
+    assert all(inner == {outer} for outer, inner in found)

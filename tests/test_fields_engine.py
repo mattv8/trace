@@ -11,10 +11,11 @@ import pytest
 from fields_boards import MIB, ROOM, quiet
 from recorded import record
 from scipy.sparse.linalg import LinearOperator, gmres
+from shapely.geometry import box
 
 from tracecad.fields import METHOD, Options, calculate, engine, memory, volumes
 from tracecad.fields.board import Board
-from tracecad.fields.conduction import Copper
+from tracecad.fields.conduction import Conductor, Copper
 from tracecad.fields.currents import linked_by, patterns_of
 from tracecad.fields.dataset import read
 from tracecad.fields.options import stack_of
@@ -75,7 +76,7 @@ def test_the_header_keeps_its_promises(picture, feed):
     assert {entry["kind"] for entry in found.summary["places"]} == {"drop", "density", "detour", "gap", "loss", "impedance", "magnetic"}
     assert all(place["text"].startswith(place["title"]) and "detail" in place for place in header["places"])
     assert [layer["name"] for layer in header["layers"]] == ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
-    assert METHOD
+    assert METHOD == "fields-8"
 
 
 def test_places_come_in_the_order_of_the_approved_picture(picture):
@@ -261,7 +262,7 @@ def _limits(feed, room, progress=quiet, options=ONE_HEIGHT):
 @pytest.mark.parametrize("beyond, pitch, limited", [(-0.1, 0.4, "time"), (0.1, 0.2, "agreement")])
 def test_no_mesh_begins_that_would_end_after_the_limit(feed, clock, beyond, pitch, limited):
     """The second mesh has four times the cells."""
-    end = 1 + engine._SLOWER * 4 + PICTURES_S + beyond
+    end = 1 + engine._SLOWER_WITH_MORE_RATES * 4 + PICTURES_S + beyond
     limits = _limits(feed, replace(ROOM, seconds_left=lambda: end - clock.now))
     assert (limits["mesh"]["pitch_mm"], limits["mesh"]["limited_by"]) == (pitch, limited)
     assert ("There was no time for a second, finer mesh, so the error of this one is unknown." in limits["notes"]) == (limited == "time")
@@ -277,24 +278,29 @@ def test_a_mesh_that_somebody_asked_for_keeps_to_the_limit_too(feed, clock):
     assert (mesh["pitch_mm"], mesh["limited_by"], mesh["automatic"]) == (0.8, "time", False)
 
 
-@pytest.mark.parametrize("step", ["Return current under the tracks", "Magnetic field"])
+@pytest.mark.parametrize("step", ["Return current under the tracks", "Magnetic field", "Places"])
 def test_a_limit_that_is_raised_in_the_middle_leads_to_the_finer_mesh(feed, clock, step):
     """Also when the pictures of the coarse mesh have begun."""
-    limit, shares = SimpleNamespace(end=3.0), []
+    limit, shares, texts = SimpleNamespace(end=3.0), [], []
 
     def progress(text, share):
         shares.append(share)
+        texts.append(text)
         if text == step:
             limit.end = 1e6
 
     mesh = _limits(feed, replace(ROOM, seconds_left=lambda: limit.end - clock.now), progress)["mesh"]
     assert (mesh["pitch_mm"], mesh["limited_by"], clock.meshes) == (0.2, "agreement", [0.4, 0.2])
     assert shares == sorted(shares) and shares[-1] == 1.0
+    assert max(shares[:-1]) < 1.0 and texts.count("Done") == 1
+    if step != "Return current under the tracks":
+        again = len(shares) - texts[::-1].index("Places") - 1 - texts.index("Places")
+        assert len(set(shares[texts.index("Places"):])) > again / 3  # The bar still moves.
 
 
 def test_the_note_at_the_limit_says_how_wrong_the_values_may_be(feed, clock, monkeypatch):
     monkeypatch.setattr(engine, "_AGREE", 0.0)
-    end = 1 + 1 + engine._SLOWER * 4 + PICTURES_S - 0.1
+    end = 1 + 1 + engine._SLOWER_WITH_MORE_RATES * 4 + PICTURES_S - 0.1
     limits = _limits(feed, replace(ROOM, seconds_left=lambda: end - clock.now))
     assert (limits["mesh"]["pitch_mm"], limits["mesh"]["limited_by"], limits["mesh"]["error_pct"]) == (0.2, "time", 2.0)
     assert "The time limit ended the refinement before two meshes agreed. Values may be wrong by up to 2.0 %." in limits["notes"]
@@ -309,8 +315,10 @@ def test_memory_decides_how_fine_a_mesh_may_be(feed, monkeypatch):
 
 
 @pytest.mark.parametrize("analysis", ["tran", "op"])
-def test_a_finer_mesh_holds_no_more_than_was_expected(feed, analysis):
-    """Steady currents have no eddies, so there the planes and tracks count alone."""
+def test_a_finer_mesh_holds_no_more_than_was_expected(feed, analysis, monkeypatch):
+    """Steady currents have no eddies, so there the planes and tracks count alone, without what the grid itself takes."""
+    monkeypatch.setattr(memory, "_GRID_BYTES", 0)
+    monkeypatch.setattr(memory, "_PAIR_BYTES", 0)
     run = _run(feed)
     coarse, fine = (Solution.of(Copper(run.board, pitch, divisions), analysis, run.record.x, run.amperes, run.joined, quiet)
                     for pitch, divisions in ((0.4, 2), (0.2, 3)))
@@ -320,15 +328,47 @@ def test_a_finer_mesh_holds_no_more_than_was_expected(feed, analysis):
         vectors = 3 * 4 * MOST_RATES * len(solution.currents.eddy_course) * eddies.unknowns if eddies else 0
         return vectors + memory._held([net.flow.planes for net in solution.currents.nets])
 
-    expected = memory.needed(run, coarse, 0.2, 3, 0) - memory.needed(run, coarse, 0.4, 2, 0)
+    expected = memory.needed(run, coarse, 0.2, 3, (), 0) - memory.needed(run, coarse, 0.4, 2, (), 0)
     assert kept(fine) - kept(coarse) < expected
+
+
+def test_what_a_solution_has_kept_counts_as_held(feed):
+    solution = _solution(feed, 0.4, 2)
+    before = memory._held(solution)
+    assert memory._held(solution) - before == 0 and before > memory._held(solution.currents.eddies) > 0
+    faces = solution.faces.nbytes
+    assert memory._held(solution) >= before + faces
+
+
+@pytest.mark.parametrize("one, other, difference", [(1.0, 0.01, 0.99), (0.01, 1.0, 0.99), (1.0, 0.8, 0.25), (0.01, 0.02, 0.0)])
+def test_a_value_counts_if_it_matters_on_either_mesh(one, other, difference):
+    steady = {("density", "B"): 1.0}
+    assert engine._compared({("density", "A"): one, **steady}, {("density", "A"): other, **steady}) == (pytest.approx(difference), [])
+
+
+def test_a_tiny_mesh_that_somebody_asked_for_ends_with_a_coarse_result_and_a_reason(feed):
+    limits = _limits(feed, replace(ROOM, memory_bytes=700 * MIB), options=replace(ONE_HEIGHT, mesh_mm=0.02))
+    assert (limits["mesh"]["pitch_mm"], limits["mesh"]["limited_by"], limits["mesh"]["error_pct"]) == (0.4, "memory", None)
+
+
+@pytest.mark.parametrize("refine", [((None, None, 0.02),), (("V5", None, 0.03),), ((None, box(24, 4, 28, 8), 0.02),)])
+def test_small_cells_that_somebody_asked_for_are_counted_before_they_exist(feed, refine):
+    run, triangles = _run(feed), {}
+    plain, asked = ({(net.name, layer): mesh for net in run.board.nets.values() for layer, mesh, _ in Conductor(copper, net).meshes}
+                    for copper in (Copper(run.board, 0.4, 2), Copper(run.board, 0.4, 2, refine)))
+    for (net, layer), mesh in plain.items():
+        expected = memory._more_triangles(net, mesh, 1.0, refine) * len(mesh.triangles)
+        assert len(asked[net, layer].triangles) <= expected
+        if len(mesh.triangles):
+            triangles[net, layer] = len(asked[net, layer].triangles) / len(mesh.triangles)
+    assert max(triangles.values()) > 2
 
 
 def test_a_long_record_leaves_less_memory_for_the_mesh(feed):
     """The copper is the same, but the record has four million numbers more."""
     run, solution = _run(feed), _solution(feed, 0.4, 2)
     longer = replace(run, record=replace(run.record, nets={"V5": np.zeros(4_000_000)}))
-    assert memory.needed(longer, solution, 0.2, 3, 0) > memory.needed(run, solution, 0.2, 3, 0) + 32e6
+    assert memory.needed(longer, solution, 0.2, 3, (), 0) > memory.needed(run, solution, 0.2, 3, (), 0) + 32e6
 
 
 def test_one_side_of_the_board_after_the_other_gives_the_same_field(feed, monkeypatch):

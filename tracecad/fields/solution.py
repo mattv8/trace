@@ -81,6 +81,10 @@ class Solution:
             parts.append(answer(axis, currents.eddy_course))
         return cls(copper, currents, axis, analysis, np.concatenate(parts))
 
+    @property
+    def can_have_eddies(self) -> bool:
+        return self.analysis in ("tran", "ac") and len(self.axis) > 1
+
     @cached_property
     def covered(self) -> np.ndarray:
         """The samples that everything ranked covers: all of them, but of a sweep over frequency only those at which the fields hold."""

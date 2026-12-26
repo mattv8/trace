@@ -1,16 +1,32 @@
 """Runs and boards on which a part of the calculation has nothing to work on, or no time."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from fields_boards import ROOM, quiet
 from parasitics_boards import FOUR_LAYERS, BoardText
+from shapely.geometry import box
 
-from tracecad.fields import Options, calculate, engine, multigrid, picture
+from tracecad.fields import (
+    Options,
+    calculate,
+    electric,
+    engine,
+    memory,
+    multigrid,
+    picture,
+)
+from tracecad.fields.board import Board, layers_of
 from tracecad.fields.conduction import Copper
 from tracecad.fields.dataset import read
+from tracecad.fields.options import Refinement, stack_of
+from tracecad.fields.raster import Grid
+from tracecad.fields.response import MOST_RATES
+from tracecad.fields.run import Run
 from tracecad.fields.solution import Solution, highest_hz
+from tracecad.sim.parasitics.stack import Stackup
 
 AXIS = np.linspace(0, 1e-6, 41)
 STEP = 1 / (1 + np.exp(-(AXIS - 3e-7) / 1e-8))
@@ -266,3 +282,85 @@ def test_current_between_touching_pads_only_is_no_reason_to_refuse(tmp_path):
     text = BoardText().part("J1", p1=("SIG", 3, 5)).part("R1", p1=("SIG", 3.2, 5)).track("SIG", (3.2, 5), (27, 5))
     summary = _summary(tmp_path, _record({("J1", "1"): STEP, ("R1", "1"): -STEP}), text, mesh_mm=0.4)
     assert summary["nets"]["SIG"]["state"] != "missing"
+
+
+def _strips(count=24):
+    """Pours of 0.9 mm: too narrow for a plane at 0.4 mm, and wide enough at 0.2 mm."""
+    text = BoardText().part("J1", p1=("SIG", 3, 5), p2=("GND", 1, 5)).part("R1", p1=("SIG", 47, 5), p2=("GND", 49, 5))
+    text.track("SIG", (3, 5), (47, 5))
+    for number in range(count):
+        text.plane("GND", (0.5, 1.5 * number, 49.5, 1.5 * number + 0.9), layer="In1.Cu")
+    return text
+
+
+def _run_on(text, tmp_path):
+    design, path = {**text.design, "simulation_spec": {"ground": "GND"}}, text.write(tmp_path)
+    record = _record({("J1", "1"): STEP, ("J1", "2"): -STEP, ("R1", "1"): -STEP, ("R1", "2"): STEP})
+    stack, _ = stack_of(design, Options(), *layers_of(path))
+    return Run.of(design, Board.read(design, path, stack), record, [])
+
+
+def test_pours_that_become_planes_on_the_finer_mesh_count(tmp_path):
+    run = _run_on(_strips(), tmp_path)
+    coarse, fine = Copper(run.board, 0.4, 2), Copper(run.board, 0.2, 3)
+    assert not coarse.planes and fine.planes
+    solution = Solution.of(coarse, "tran", AXIS, run.amperes, run.joined, quiet)
+    narrow = _run_on(_strips(0), tmp_path)
+    without = Solution.of(Copper(narrow.board, 0.4, 2), "tran", AXIS, narrow.amperes, narrow.joined, quiet)
+    cells = 24 * 49 * 0.9 / 0.2**2
+    more = memory.needed(run, solution, 0.2, 3, (), 0) - memory.needed(narrow, without, 0.2, 3, (), 0)
+    assert more > cells * 3 * 4 * MOST_RATES
+
+
+def test_too_little_memory_for_new_planes_keeps_the_coarse_result(tmp_path):
+    text = _strips()
+    record = _record({("J1", "1"): STEP, ("J1", "2"): -STEP, ("R1", "1"): -STEP, ("R1", "2"): STEP})
+    design = {**text.design, "simulation_spec": {"ground": "GND"}}
+    mesh = calculate(design, text.write(tmp_path), record, [], Options(heights_mm=(1.0,)), quiet, replace(ROOM, memory_bytes=380 * 2**20)).summary["limits"]["mesh"]
+    assert (mesh["pitch_mm"], mesh["limited_by"]) == (0.4, "memory")
+
+
+def test_charges_get_coarser_squares_where_the_memory_is_short(tmp_path, monkeypatch):
+    record, usual = _record(_pads(STEP)), _summary(tmp_path, _record(_pads(STEP)), mesh_mm=0.4)["limits"]["notes"]
+    pitches, plates = [], picture.Plates
+    monkeypatch.setattr(picture, "Plates", lambda grid, *given: pitches.append(grid.pitch) or plates(grid, *given))
+    monkeypatch.setattr(memory, "for_pictures", lambda *_: 5e6)
+    notes = _summary(tmp_path, record, mesh_mm=0.4)["limits"]["notes"]
+    assert 0.1 < pitches[0] <= 1.0
+    assert not any("coarser than usual" in note for note in usual)
+    assert f"The electric field is calculated on squares of {pitches[0]:.2g} mm, coarser than usual, because of the memory." in notes
+
+
+def test_the_matrices_of_the_layers_do_not_depend_on_their_portions(monkeypatch):
+    stack = Stackup({"F.Cu": (0.0, 0.035), "In1.Cu": (0.235, 0.0175), "B.Cu": (1.565, 0.035)}, 1.7e-8, 20.0, 0.025, 0.1, permittivity=(4.4, 4.4))
+    copper = {"F.Cu": [("A", box(1, 1, 9, 3))], "B.Cu": [("B", box(0, 0, 12, 8))]}
+    portions = [electric.Plates(Grid.around((0, 0, 12, 8), 0.2), stack, copper)]
+    monkeypatch.setattr(electric, "_ROWS", 10**6)
+    portions.append(electric.Plates(Grid.around((0, 0, 12, 8), 0.2), stack, copper))
+    for name in ("_soft", "_stiff"):
+        np.testing.assert_array_equal(*(getattr(plates, name) for plates in portions))
+
+
+@pytest.mark.parametrize("ampere", [1.0, 1e-5])
+def test_a_run_with_more_bends_than_samples_to_show_says_so(tmp_path, ampere):
+    """Up and down 3200 times. A page shows at most 1500 samples of the currents. The smaller ones change no voltage that counts."""
+    axis = np.linspace(0, 1e-3, 3201)
+    record = _record(_pads(np.where(np.arange(3201) % 2, ampere, -ampere)), axis=axis)
+    limits = _summary(tmp_path, record, mesh_mm=0.4)["limits"]
+    assert limits["reproduction_error_pct"] > 150
+    note = next(note for note in limits["notes"] if note.startswith("This run changes more often than the"))
+    assert "currents can differ by up to 200 % of their strength" in note
+    calm = _summary(tmp_path, _record(_pads(STEP)), mesh_mm=0.4)["limits"]
+    assert calm["reproduction_error_pct"] < 20 and not any("changes more often" in note for note in calm["notes"])
+
+
+def test_cells_wider_than_asked_for_are_named(tmp_path):
+    """A pour of 6 x 6 mm that touches two pads has 3000 cells at most, which makes them 0.11 mm wide."""
+    text = BoardText().part("J1", p1=("SIG", 3, 5), p2=("GND", 3, 9)).part("R1", p1=("SIG", 9, 5), p2=("GND", 9, 9)).track("GND", (3, 9), (9, 9))
+    text.raw('(gr_line (start 0 0) (end 1 0) (layer "Edge.Cuts"))')
+    text.plane("SIG", (3, 2, 9, 8), layer="F.Cu")
+    record = _record({("J1", "1"): STEP, ("J1", "2"): -STEP, ("R1", "1"): -STEP, ("R1", "2"): STEP})
+    asked = _summary(tmp_path, record, text, mesh_mm=3.0, refine=(Refinement(0.05, net="SIG"),))["limits"]["notes"]
+    plain = _summary(tmp_path, record, text, mesh_mm=3.0)["limits"]["notes"]
+    assert any(note.startswith("A piece of copper has at most 3000 cells, so some are up to 0.1") for note in asked)
+    assert not any("A piece of copper" in note for note in plain)

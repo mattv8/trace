@@ -27,6 +27,14 @@ _MOST_STEPS = 200
 _MM_PER_M = 1e3
 _REAL, _COMPLEX = 4, 8  # Bytes of a number in single precision.
 _TRANSFORMS = 4
+_ROWS = 64  # Of spatial frequencies whose matrices are made at once.
+
+
+def bytes_per_cell(layers: int, patterns: int) -> tuple[int, int]:
+    """What `Plates` and their `Potentials` hold for every cell, and what one height needs on top. The transforms cover four
+    times the board and keep half of it, and the first guess has a quarter of that."""
+    matrices = _REAL * layers**2 * 5 // 2
+    return matrices + 2 * _COMPLEX * 2 * patterns, 2 * 3 * _REAL * patterns
 
 
 class Plates:
@@ -45,11 +53,12 @@ class Plates:
             numbers.append(np.where(share >= _LEAST_SHARE, lookup[label], 0))
             shares.append(share)
         self._net = np.stack(numbers)
-        self._k, (self._kx, self._ky), stiff = _stiffness(self._space, stack)
-        self._soft = _by_layer(np.linalg.inv(stiff) * _evenness(self._space)[..., None, None])
+        self._kx, self._ky = _frequencies(self._space)
+        self._k = _sizes(self._space)
+        self._soft = _by_layer(self._space, stack, lambda stiff, evenness: np.linalg.inv(stiff) * evenness)
         # The first guess of every step needs no room beside the board.
         self._close = Space(grid.size, grid.pitch, copies=1)
-        self._stiff = _by_layer(_stiffness(self._close, stack)[2] / _evenness(self._close)[..., None, None])
+        self._stiff = _by_layer(self._close, stack, lambda stiff, evenness: stiff / evenness)
         self.covered = np.stack(shares)[0] >= 0.5
         mean = [sum(pair) / 2 for pair in _beside(stack)]
         narrow = (1 / np.clip(np.stack(shares), _LEAST_SHARE, 1) - 1) * _CONCENTRATION * grid.pitch / math.pi
@@ -116,7 +125,7 @@ class Potentials:
     @property
     def level_bytes(self) -> int:
         """What the field at one height needs, with the copy in which its strongest points are looked for."""
-        return 2 * 3 * _REAL * len(self._sides) * self._plates.grid.cells
+        return bytes_per_cell(len(self._plates._names), len(self._sides))[1] * self._plates.grid.cells
 
     def at_height(self, height: float) -> np.ndarray:
         """V / mm [pattern, i, j, x y up] in the middle of all cells: above the upper copper, or below the lower one if negative."""
@@ -144,16 +153,24 @@ def _through(space: Space, matrix: np.ndarray, values: np.ndarray) -> np.ndarray
     return space.back(np.stack([sum(factor * spectrum for factor, spectrum in zip(row, spectra)) for row in matrix]))
 
 
-def _by_layer(matrix: np.ndarray) -> np.ndarray:
-    """The two layers first, so that every product runs through memory in one go."""
-    return np.ascontiguousarray(np.moveaxis(matrix, (2, 3), (0, 1)).astype(np.float32))
+def _by_layer(space: Space, stack: Stackup, made: Callable[[np.ndarray, np.ndarray], np.ndarray]) -> np.ndarray:
+    """A matrix made of the stiffness and the evenness at every spatial frequency, the two layers first, so that every product
+    runs through memory in one go. It comes in portions, because the steps on the way need several times its room."""
+    size, evenness, count = _sizes(space), _evenness(space), len(stack.names)
+    result = np.empty((count, count, *size.shape), np.float32)
+    for first in range(0, len(size), _ROWS):
+        rows = slice(first, first + _ROWS)
+        result[:, :, rows] = np.moveaxis(made(_stiffness(size[rows], stack), evenness[rows, :, None, None]), (2, 3), (0, 1))
+    return result
 
 
-def _stiffness(space: Space, stack: Stackup) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray], np.ndarray]:
-    """Spatial frequencies, their two parts, and the charge that potentials on the layers need there, without the vacuum's constant."""
-    kx, ky = _frequencies(space)
+def _sizes(space: Space) -> np.ndarray:
     # The lowest frequencies stand for the copies of the board that a transform implies.
-    size = np.maximum(np.hypot(kx, ky), math.pi / (2 * max(space.size) * space.pitch))
+    return np.maximum(np.hypot(*_frequencies(space)), math.pi / (2 * max(space.size) * space.pitch))
+
+
+def _stiffness(size: np.ndarray, stack: Stackup) -> np.ndarray:
+    """The charge that potentials on the layers need at spatial frequencies of this size, without the vacuum's constant."""
     names, k = stack.names, size.astype(np.float32)
     stiff = np.zeros((*k.shape, len(names), len(names)), np.float32)
     stiff[..., 0, 0] += k
@@ -166,7 +183,7 @@ def _stiffness(space: Space, stack: Stackup) -> tuple[np.ndarray, tuple[np.ndarr
         stiff[..., index + 1, index + 1] += own
         stiff[..., index, index + 1] -= across
         stiff[..., index + 1, index] -= across
-    return size, (kx, ky), stiff
+    return stiff
 
 
 def _frequencies(space: Space) -> tuple[np.ndarray, np.ndarray]:

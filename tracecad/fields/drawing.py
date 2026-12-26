@@ -157,7 +157,7 @@ def drawn_on(piece: Piece, mesh: Mesh) -> Drawn:
     real = np.flatnonzero(twice_areas(own.points[own.triangles]) > 2 * _FLAT_MM2)
     if not len(real):
         return Drawn(mesh, np.zeros((len(mesh.points), *piece.density.shape[1:])), volts, error)
-    density = _corner_values(piece, mesh, _fit_places(mesh, own, real), nearest)
+    density = _corner_values(piece, _fit_places(mesh, own, real), nearest)
     if piece.strongest is not None:
         error = max(error, _painted_error(piece, density, _checked_places(replace(mesh, points=as_stored(mesh.points)), own, real)))
     return Drawn(mesh, density, volts, error)
@@ -212,7 +212,7 @@ def _fans(shapes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return np.stack([points[first[shape]], points[second], points[second + 1]], axis=1), whole[shape]
 
 
-def _corner_values(piece: Piece, mesh: Mesh, places: _Places, nearest: np.ndarray | None) -> np.ndarray:
+def _corner_values(piece: Piece, places: _Places, nearest: np.ndarray | None) -> np.ndarray:
     """The closest fit over the area, drawn back towards the mean around a corner as far as its range asks for."""
     patterns = piece.density.shape[2]
     weighted = sparse.csr_array(places.between.T @ sparse.diags_array(places.area))
