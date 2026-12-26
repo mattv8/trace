@@ -9,6 +9,7 @@ from tracecad.sim import models, service
 from tracecad.sim.backends import ngspice
 from tracecad.sim.firmware.circuit import BenchCircuit
 from tracecad.sim.firmware.distances import Errors, too_small
+from tracecad.sim.firmware.history import GuestRun, PadChange
 from tracecad.sim.firmware.locate import SolverFailure
 from tracecad.sim.firmware.variants import NOMINAL, REFINED
 from tracecad.sim.matrix import Case
@@ -97,9 +98,11 @@ def observe_coupling(design, monkeypatch, *, corner="nominal", reltol_ratio=10,
 
     monkeypatch.setattr(ngspice, "run", samples)
     observations = []
+    run = GuestRun((PadChange(0, 18, "0", "N"),))
     for variant in (NOMINAL, REFINED):
         wired = BenchCircuit(design, coupling(reltol_ratio=reltol_ratio), corner, variant)
-        observations.append((wired, wired._observe(wired._driven_bench([], ()))))
+        bench = wired._driven_bench(wired._drivers(run), ())
+        observations.append((wired, wired._observe(bench)))
     return observations
 
 
@@ -142,7 +145,27 @@ def test_finer_firmware_turns_a_binding_error_into_a_solver_failure():
     design = circuit(True)
     design["simulation_spec"]["bindings"]["R1"]["digest"] = "0" * 64
     with pytest.raises(SolverFailure, match="model digest mismatch"):
-        BenchCircuit(design, coupling(), "nominal", REFINED)
+        wired = BenchCircuit(design, coupling(), "nominal", REFINED)
+        wired._driven_bench([], ())
+
+
+@pytest.mark.parametrize("probe", ["chip-supply", "chip-gpio34"])
+def test_finer_firmware_can_check_a_probe_added_by_the_loop(probe, monkeypatch):
+    design = circuit(True, assertions=[
+        {"id": "level", "requirement": "range", "probe": probe, "metric": "max", "maximum": 3.6},
+    ])
+    design["simulation_spec"]["requirements"] = {"range": "Keep the voltage below 3.6 V"}
+    (_, nominal), (_, refined) = observe_coupling(design, monkeypatch)
+    assert nominal.solution.checks()[0]["status"] == refined.solution.checks()[0]["status"] == "pass"
+    assert reltol(refined.solution.compiled["deck"]) == pytest.approx(1e-6, rel=1e-12, abs=0)
+
+
+def test_firmware_tolerance_lookup_uses_the_actual_driven_loads(monkeypatch):
+    # This loop has an output driver and no declared chip current, so no fallback load belongs on its bench.
+    design = circuit(True, loads=[{"id": "chip-current", "net": "FUSED", "resistance_ohm": 100}])
+    (_, nominal), (_, refined) = observe_coupling(design, monkeypatch)
+    assert nominal.solution.bench["loads"] == refined.solution.bench["loads"]
+    assert len(refined.solution.bench["loads"]) == 1
 
 
 @pytest.mark.parametrize("fuse", [False, True], ids=["no-fuse", "fuse"])

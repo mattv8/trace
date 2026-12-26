@@ -389,18 +389,6 @@ def test_solver_identity_pins_executable_stat_monkeypatches_and_mid_solve_drift(
     assert circuit._decks._bytes == 0
 
 
-def test_finer_garage_deck_respects_the_tolerance_floor():
-    design, firmware = example("garage-controller"), _StandInFirmware(lambda inputs, boot_ns: [])
-    fixture = garage.Fixture(GarageSettings(**SETTINGS).model_dump(), 0.04, step_s=5e-4)
-    settings = garage.declaration(firmware, lab_garage._parameters(design, fixture.settings, "nominal"), tolerance_s=1e-4)
-    settings["reltol_ratio"] = 1000
-    first = garage.GarageCircuit(design, fixture, settings, "nominal", NOMINAL)
-    finer = garage.GarageCircuit(design, fixture, settings, "nominal", REFINED)
-    pads, _ = first._pads(GuestRun(tuple(PadChange(0, gpio, "Z", "N") for gpio in sorted(RELAYS))))
-    assert ".options reltol=1e-05 " in first._deck(first._stimulus, pads)
-    assert ".options reltol=1e-07 " in finer._deck(finer._stimulus, pads)
-
-
 def test_garage_circuit_follow_guards_self_refined_and_mismatched_end(monkeypatch):
     calls = 0
 

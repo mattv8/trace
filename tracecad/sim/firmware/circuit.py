@@ -115,6 +115,7 @@ class BenchCircuit:
             raise ValueError("REPLAY: a recorded firmware cannot drive the bench of an emulated chip")
         self._design = design
         self._bench, self._voltage_reltol = self._prepared()
+        self._refined_reltol: float | None = None
         self.horizon_s = self._bench["duration_s"]
         self._bench["duration_s"] = loop_ends_s(coupling["tolerance_s"], self.horizon_s)
         if too_much := excess(self._bench):
@@ -144,27 +145,27 @@ class BenchCircuit:
         bench = deepcopy(bench)
         voltage_reltol = requested_reltol(bench)
         if self._variant.refined:
-            bench["solver"] = self._finer()
+            bench["solver"] = self._finer_step(bench)
             # A device's solver setting must not shrink the room a firmware input or supply needs at a level.
             voltage_reltol = max(voltage_reltol / self._coupling["reltol_ratio"], FINEST_RELTOL)
         return bench, voltage_reltol
 
-    def _finer(self) -> dict:
-        design = {**self._design, "simulation_spec": self._spec}
-        try:
-            case = service.prepare(design, {"bench": self._coupling["bench"], "corner": self._corner})
-            reltol = refinement_baseline(case.design, case.bench, case.corner)
-        except ValueError as error:
-            raise SolverFailure(str(error)) from error
-        bench = case.bench
-        solver = dict(bench.get("solver", {}))
+    def _finer_step(self, bench: dict) -> dict:
+        solver = {key: value for key, value in (bench.get("solver") or {}).items() if value is not None}
         largest = solver.get("max_step_s", bench["step_s"])
         solver["max_step_s"] = max(largest / self._coupling["step_ratio"],
                                    bench["duration_s"] / (_REFINED_SHARE * MAX_SAMPLES))
         if largest / solver["max_step_s"] < _SMALLEST_REFINEMENT:
             raise SolverFailure("REFINEMENT: the sample budget leaves no room for a finer solver step")
-        solver["reltol"] = max(reltol / self._coupling["reltol_ratio"], FINEST_RELTOL)
         return solver
+
+    def _finer_reltol(self, bench: dict) -> float:
+        try:
+            case = service.prepare(self._design_with_bench(bench), {"bench": bench["id"], "corner": self._corner})
+            reltol = refinement_baseline(case.design, case.bench, case.corner)
+        except ValueError as error:
+            raise SolverFailure(str(error)) from error
+        return max(reltol / self._coupling["reltol_ratio"], FINEST_RELTOL)
 
     def _connections(self) -> dict[str, dict]:
         """Net and pad of every declared chip pin, by its pad name."""
@@ -212,6 +213,11 @@ class BenchCircuit:
         if profile:
             bench["loads"] = [*self._bench.get("loads", []),
                               {"id": "chip-current", **supply, **self._returns, "current": profile}]
+        if self._variant.refined:
+            # Wait for a complete bench. Later pad histories cannot change the corner's tolerance.
+            if self._refined_reltol is None:
+                self._refined_reltol = self._finer_reltol(bench)
+            bench["solver"] = {**bench["solver"], "reltol": self._refined_reltol}
         return bench
 
     def follow(self, other: "BenchCircuit") -> None:
@@ -233,11 +239,13 @@ class BenchCircuit:
         found = self._locator.observe(solved, scheduled, self._rounds.changed_s(run, inputs), self._boundary.later_s(run))
         return replace(found, pads=run.pads)
 
-    def _observe(self, bench: dict) -> Observation:
+    def _design_with_bench(self, bench: dict) -> dict:
         benches = [bench if item["id"] == bench["id"] else item for item in self._spec["testbenches"]]
-        design = {**self._design, "simulation_spec": {**self._spec, "testbenches": benches}}
+        return {**self._design, "simulation_spec": {**self._spec, "testbenches": benches}}
+
+    def _observe(self, bench: dict) -> Observation:
         try:
-            solution = service.solve(design, {"bench": bench["id"], "corner": self._corner}, _LONGEST_SOLVE_S)
+            solution = service.solve(self._design_with_bench(bench), {"bench": bench["id"], "corner": self._corner}, _LONGEST_SOLVE_S)
         except ValidationError:
             raise
         except ValueError as error:
