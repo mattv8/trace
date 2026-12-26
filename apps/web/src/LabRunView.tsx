@@ -9,24 +9,38 @@ import type { PinLabel } from './labPins'
 import { LabSerial } from './LabSerial.tsx'
 import { readParts, type IoReading } from './labHumanIo'
 import { createPresser, type Presser } from './labPress'
+import type { LabFirmwareRun } from './lab'
 import { problemText } from './labProblems'
-import { axisEnd, lastEventTime, pressBlock, serialView } from './labRunView'
+import type { RunEnding } from './labRuns'
+import { pressBlock, serialParts, serialView } from './labRunView'
+import { eventsAt } from './pinRecord'
 import { useTheme } from './theme'
 import { useFirmwareRun } from './useFirmwareRun'
 import type { useLiveSession } from './useLiveSession'
+import { useRunPins } from './useRunPins'
+import { useSerialPart } from './useSerialPart'
 
 export type BoardState = { readings: IoReading[]; live: boolean; pressed: ReadonlySet<string>; blocked(part: HumanIoPart): string; onPress(part: HumanIoPart): void; onRelease(ref: string): void; restart?: { available: boolean; run(): void } }
-type Props = { api: ReturnType<typeof createApi>; name: string; revision: string; history: string[]; now: Date; current: boolean; canWrite: boolean; runId: string; listed: FirmwareRun; times?: FirmwareTimes; capabilities: FirmwareCapabilities; labels: Record<string, PinLabel>; live: ReturnType<typeof useLiveSession>; board: ((state: BoardState) => ReactNode) | null; visible(): boolean; onCreated(run: FirmwareRun): void; onUnauthorized(error: unknown): void }
+type Props = { api: ReturnType<typeof createApi>; name: string; revision: string; history: string[]; now: Date; current: boolean; canWrite: boolean; runId: string; listed: FirmwareRun; times?: FirmwareTimes; capabilities: FirmwareCapabilities; labels: Record<string, PinLabel>; live: ReturnType<typeof useLiveSession>; board: ((state: BoardState) => ReactNode) | null; visible(): boolean; onCreated(run: FirmwareRun): void; onUnauthorized(error: unknown): void
+  /** The run in the list of open runs, null once it has ended. */
+  open: LabFirmwareRun | null
+  ending: RunEnding
+  /** Starts an experiment from this run, and shows it or says why it could not start. */
+  onRepeat(run: FirmwareRun): Promise<void>
+  /** Why that was refused. */
+  repeatProblem: string }
 
-export function LabRunView({ api, name, revision, history, now, current, canWrite, runId, listed, times, capabilities, labels, live, board, visible, onCreated, onUnauthorized }: Props) {
+export function LabRunView({ api, name, revision, history, now, current, canWrite, runId, listed, times, capabilities, labels, live, board, visible, onCreated, onUnauthorized, open, ending, onRepeat, repeatProblem }: Props) {
   const followed = live.session?.runId === runId ? live.session : null
   const following = !!followed && followed.phase !== 'off'
   const loaded = useFirmwareRun({ api, name, runId: following ? '' : runId, canReadSerial: canWrite, visible, onUnauthorized })
   const data = following ? null : loaded.data?.run.id === runId ? loaded.data : null
-  const run = { ...listed, ...(data ? { status: data.run.status, checks: data.run.checks } : followed ? { status: followed.status, checks: followed.checks } : {}) }
-  const events = data?.events ?? followed?.events ?? []
-  const [positionState, setPositionState] = useState<{ runId: string; value: number | null }>({ runId, value: null })
-  const position = positionState.runId === runId ? positionState.value : null
+  const run = { ...listed, ...(data ? data.run : followed ? { status: followed.status, checks: followed.checks } : {}), work: data?.run.work ?? listed.work }
+  const [chosen, setChosen] = useState<{ runId: string; position: number | null; partNs: number }>({ runId, position: null, partNs: 0 })
+  const { position, partNs } = chosen.runId === runId ? chosen : { position: null, partNs: 0 }
+  const { placeNs, ...pins } = useRunPins({ api, name, run, record: data?.record ?? null, hasFailed: !!loaded.problem, session: followed, position, partNs })
+  const partCount = serialParts(data?.serial ?? null, run)
+  const serialPart = useSerialPart({ api, name, runId, count: partCount })
   const [view, setView] = useState<'tiles' | 'board'>('tiles')
   const [pressed, setPressed] = useState<ReadonlySet<string>>(new Set())
   const [pressProblem, setPressProblem] = useState('')
@@ -60,31 +74,32 @@ export function LabRunView({ api, name, revision, history, now, current, canWrit
     return () => { presser.current = null; instance.releaseAll(); instance.dispose() }
   }, [api, name, runId, followed?.runId, followed?.revision, followed?.phase])
 
-  async function perform(kind: 'start' | 'inject', gpio?: number, level?: 0 | 1) {
+  async function perform(request: () => Promise<string>) {
     if (actionState.busy) return
     setAction({ runId, busy: true, notice: '', problem: '' })
     try {
-      if (kind === 'start') {
-        const created = await api.firmwareExperiment(name, { expected: run.revision, ref: run.ref, scenario_id: run.scenario.id, kind: 'experiment', source_run: run.id })
-        if (active()) context.current.onCreated(created)
-      } else if (gpio !== undefined && level !== undefined) {
-        await api.firmwareInject(name, { expected: run.revision, run_id: run.id, gpio, level })
-        if (active()) setAction({ runId, busy: true, notice: `GPIO ${gpio} ${level ? 'high' : 'low'} queued.`, problem: '' })
-      }
+      const notice = await request()
+      if (active()) setAction({ runId, busy: false, notice, problem: '' })
     } catch (error) {
-      if (active()) {
-        if (error instanceof ApiError && error.status === 401) context.current.onUnauthorized(error)
-        else setAction({ runId, busy: true, notice: '', problem: problemText(error, kind === 'start' ? 'run' : 'press') })
-      }
-    } finally {
-      if (active()) setAction(previous => previous.runId === runId ? { ...previous, busy: false } : previous)
+      if (!active()) return
+      const isSignedOut = error instanceof ApiError && error.status === 401
+      if (isSignedOut) context.current.onUnauthorized(error)
+      setAction({ runId, busy: false, notice: '', problem: isSignedOut ? '' : problemText(error, 'press') })
     }
   }
 
-  const end = axisEnd(run, events)
-  const moment = following ? lastEventTime(events) : position ?? end
+  async function repeat(): Promise<string> {
+    await onRepeat(run)
+    return ''
+  }
+
+  async function inject(gpio: number, level: 0 | 1): Promise<string> {
+    await api.firmwareInject(name, { expected: run.revision, run_id: run.id, gpio, level })
+    return `GPIO ${gpio} ${level ? 'high' : 'low'} queued.`
+  }
+
   const sameRevision = run.revision === revision
-  const readings = readParts(capabilities.human_io ?? [], run.ref, events, moment)
+  const readings = readParts(capabilities.human_io ?? [], run.ref, pins.recordState === 'failed' ? 'failed' : pins.around && eventsAt(pins.around, placeNs), placeNs)
   const blocked = (part: HumanIoPart) => pressBlock({ canWrite, current, phase: followed?.phase ?? 'off', injectable: followed?.injectable ?? [], gpio: part.gpio })
   const onPress = (part: HumanIoPart) => { if (!blocked(part)) { setPressProblem(''); presser.current?.press(part) } }
   const onRelease = (ref: string) => presser.current?.release(ref)
@@ -93,12 +108,15 @@ export function LabRunView({ api, name, revision, history, now, current, canWrit
     run: () => { if (followed?.phase === 'on' && !live.busy) void live.restart().then(created => { if (created && active()) context.current.onCreated(created) }) },
   } : undefined
   const boardState: BoardState = { readings, live: following, pressed, blocked, onPress, onRelease, restart }
-  const serial = serialView({ session: followed, serial: data?.serial ?? null, status: run.status, loading: loaded.loading || (!!followed && !data && followed.phase === 'off') })
+  const choose = (change: Partial<typeof chosen>) => setChosen({ runId, position, partNs, ...change })
+  const serial = serialView({ session: followed, serial: data?.serial ?? null, run, loading: loaded.loading || (!!followed && !data && followed.phase === 'off'), hasFailed: !!loaded.problem })
 
-  return <LabRunDetail run={run} times={times} now={now} revision={revision} history={history} problem={loaded.problem ? problemText(loaded.problem, 'run') : ''} onRetry={loaded.retry} serialReadable={canWrite}
+  return <LabRunDetail run={run} times={times} now={now} revision={revision} history={history} problem={loaded.problem ? problemText(loaded.problem, 'run') : ''} onRetry={loaded.retry} serialReadable={canWrite} open={open} ending={ending}
     io={sameRevision ? <LabHumanIo {...boardState} board={board?.(boardState) ?? null} view={view} onView={setView} problem={pressProblem} /> : null}
-    serial={<LabSerial {...serial} allowed={canWrite} resolvedTheme={resolved} />}
-    pins={<LabPins events={events} endNs={end} nowNs={moment} live={following} position={position} onPosition={value => setPositionState({ runId, value })} labels={sameRevision ? labels : {}} />}
-    experiment={<LabExperiment run={run} pins={capabilities.mcus.find(mcu => mcu.ref === run.ref)?.pins ?? {}} current={current} canWrite={canWrite} unavailable={firmwareUnavailableReason(capabilities)} busy={actionState.busy} notice={actionState.notice} problem={actionState.problem} onStart={() => void perform('start')} onInject={(gpio, level) => void perform('inject', gpio, level)} />}
+    serial={partCount > 1
+      ? <LabSerial key={runId} text={serialPart.text} live={false} caption="Not on the time axis" pages={serialPart.pages} allowed={canWrite} resolvedTheme={resolved} />
+      : <LabSerial key={runId} {...serial} allowed={canWrite} resolvedTheme={resolved} />}
+    pins={<LabPins key={runId} {...pins} position={position} onPosition={value => choose({ position: value !== null && value < pins.reachedNs ? value : null })} partNs={partNs} onPart={value => choose({ partNs: value })} labels={sameRevision ? labels : {}} />}
+    experiment={<LabExperiment run={run} pins={capabilities.mcus.find(mcu => mcu.ref === run.ref)?.pins ?? {}} current={current} canWrite={canWrite} unavailable={firmwareUnavailableReason(capabilities)} busy={actionState.busy} notice={actionState.notice} problem={actionState.problem || repeatProblem} onStart={() => void perform(repeat)} onInject={(gpio, level) => void perform(() => inject(gpio, level))} />}
   />
 }

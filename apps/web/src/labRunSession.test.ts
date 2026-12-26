@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, createApi, NetworkError } from './api'
-import type { LabReport, LabResultSummary, LabRun, LabRunAnswer, LabStoredResult } from './lab'
-import { openRun } from './labOpenRunsTestRuns'
+import type { FirmwareRun } from './firmwareLive'
+import type { LabAnyRun, LabFirmwareRun, LabReport, LabResultSummary, LabRun, LabRunAnswer, LabStoredResult } from './lab'
+import { chipRun, openRun } from './labOpenRunsTestRuns'
 import { createLabRunSession } from './labRunSession'
 import type { LabRunSessionApi, LabRunView } from './labRunSession'
 
@@ -22,15 +23,15 @@ const missing = () => Promise.reject(new ApiError(404, 'Not found'))
 
 /** The server of these tests: what it has now is in `server`, and a test changes it. The first answers come after the test has done so. */
 function setup(view: Partial<LabRunView> = {}) {
-  const server = { runs: [] as LabRun[], results: [] as LabResultSummary[], limitS: 600, details: new Map<string, { run: LabRun; report?: LabReport }>() }
-  const find = (id: string) => server.details.get(id) ?? (server.runs.some(run => run.id === id) ? { run: server.runs.find(run => run.id === id)! } : undefined)
+  const server = { runs: [] as LabRun[], firmware: [] as LabFirmwareRun[], results: [] as LabResultSummary[], limitS: 600, details: new Map<string, { run: LabAnyRun; report?: LabReport }>() }
+  const find = (id: string) => server.details.get(id) ?? ((found?: LabAnyRun) => found && { run: found })([...server.runs, ...server.firmware].find(run => run.id === id))
   const api = {
     labRunStart: vi.fn<LabRunSessionApi['labRunStart']>(async (_, { id, ...sent }) => {
       const run = openRun({ id, ...sent, created: new Date().toISOString() })
       server.runs = [run, ...server.runs]
       return { run }
     }),
-    labOpenRuns: vi.fn<LabRunSessionApi['labOpenRuns']>(async () => { await null; return { runs: server.runs, max_seconds: server.limitS, default_seconds: 600 } }),
+    labOpenRuns: vi.fn<LabRunSessionApi['labOpenRuns']>(async () => { await null; return { runs: server.runs, firmware: server.firmware, places: 7, max_seconds: server.limitS, default_seconds: 600 } }),
     labOpenRun: vi.fn<LabRunSessionApi['labOpenRun']>(async (_, id) => find(id) ?? missing()),
     labRunStop: vi.fn<LabRunSessionApi['labRunStop']>(async (_, id) => {
       server.runs = server.runs.map(run => run.id === id ? { ...run, state: 'stopped', ended: new Date().toISOString(), reason: { code: 'STOPPED', text: '' } } : run)
@@ -42,21 +43,30 @@ function setup(view: Partial<LabRunView> = {}) {
     }),
     labResults: vi.fn<LabRunSessionApi['labResults']>(async () => { await null; return server.results }),
     labResult: vi.fn<LabRunSessionApi['labResult']>(async (_, id) => stored(id)),
+    firmwareRunStatus: vi.fn<LabRunSessionApi['firmwareRunStatus']>(async (_, id) => detailOf(find(`fw-${id}`)?.run as LabFirmwareRun) ?? missing()),
   }
   const onError = vi.fn(), onShown = vi.fn()
   const session = createLabRunSession({ api, project: 'board', storageKey: 'board', onError, onShown })
   const spoken: string[] = []
   session.subscribe(() => { const { announcement } = session.get(); if (announcement && announcement !== spoken.at(-1)) spoken.push(announcement) })
-  const look = (next: Partial<LabRunView> = {}) => session.look({ revision: 'r1', isVisible: true, canRun: true, ...view, ...next })
+  const look = (next: Partial<LabRunView> = {}) => {
+    const seen = { revision: 'r1', isVisible: true, canRun: true, ...view, ...next }
+    session.look({ showsResults: seen.isVisible, ...seen })
+  }
   session.open()
   look()
   /** The server ends a run with a stored result. */
   const finish = (id: string, result: string) => {
-    server.details.set(id, { run: { ...find(id)!.run, state: 'done', result } })
+    server.details.set(id, { run: { ...(find(id)!.run as LabRun), state: 'done', result } })
     server.runs = server.runs.filter(run => run.id !== id)
     server.results = [row(result, { created: new Date().toISOString(), waveform_sha256: result }), ...server.results]
   }
   return { api, server, session, look, finish, onError, onShown, spoken, state: () => session.get() }
+}
+/** A run of the chip as the firmware routes tell it. */
+const detailOf = (work: LabFirmwareRun | undefined): FirmwareRun | undefined => work && {
+  id: work.firmware.run, revision: work.revision, ref: work.firmware.ref, target: 'esp32', image: 'i', kind: work.firmware.kind, origin: 'hosted', checks: [], work,
+  status: work.state === 'waiting' || work.state === 'running' ? 'running' : 'unknown', scenario: { id: work.firmware.scenario, end_ns: work.firmware.end_ns, inputs: [], feedback: [], pulls: {} },
 }
 const settle = () => vi.advanceTimersByTimeAsync(0)
 const wait = (milliseconds: number) => vi.advanceTimersByTimeAsync(milliseconds)
@@ -1031,5 +1041,207 @@ describe('an answer to a start that is cut in the middle', () => {
     await test.session.press(request)
     await settle()
     expect(test.state()).toMatchObject({ runs: [{ id: lastId(test.api) }], starting: null, error: '' })
+  })
+})
+
+describe('runs of the emulated chip', () => {
+  const progress = { progress: 0.34, reached: { axis: 's', value: 412, end: 1200 } }
+  it('are asked for each second and announced while Circuit is not open, and no results are', async () => {
+    const test = setup({ showsResults: false })
+    await settle()
+    expect(test.api.labResults).not.toHaveBeenCalled()
+    test.server.firmware = [chipRun(progress)]
+    await wait(10_000)
+    expect(test.state()).toMatchObject({ firmware: [{ id: 'fw-one' }], places: 7, runs: [] })
+    expect(test.spoken).toEqual(['Recorded start, 1200 s, is being emulated.'])
+    const asked = test.api.labOpenRuns.mock.calls.length
+    await wait(1000)
+    expect(test.api.labOpenRuns.mock.calls.length).toBe(asked + 1)
+  })
+  it('keeps the result of a simulation for the return to Circuit', async () => {
+    const test = setup()
+    await settle()
+    await test.session.press(request)
+    const id = lastId(test.api)
+    test.look({ showsResults: false })
+    test.finish(id, 'one')
+    await wait(1000)
+    expect(test.state().shown).toBeNull()
+    test.look()
+    await settle()
+    expect(test.state().shown?.id).toBe('one')
+  })
+  const ended = (more: Parameters<typeof chipRun>[0]) => chipRun({ ...progress, ended: '2026-12-25T12:10:00Z', ...more })
+  it('stays an entry until its own detail is there, and then has its row in the same step', async () => {
+    const test = setup({ showsResults: false })
+    test.server.firmware = [chipRun(progress)]
+    await settle()
+    const done = ended({ state: 'done', progress: 1 })
+    test.api.firmwareRunStatus.mockImplementationOnce(never).mockImplementationOnce(lost).mockImplementationOnce(() => refused(500))
+    test.server.firmware = []
+    test.server.details.set('fw-one', { run: done })
+    const seen: boolean[] = []
+    test.session.subscribe(() => { const { firmware, endedFirmware } = test.state(); seen.push(firmware.some(run => run.state === 'running') !== endedFirmware.has('one')) })
+    await wait(10_500)
+    expect(test.state().firmware).toMatchObject([{ id: 'fw-one', state: 'running' }])
+    await wait(4000)
+    expect(test.state().endedFirmware.get('one')).toMatchObject({ status: 'unknown', work: { state: 'done' } })
+    expect(test.state().becameResult.get('fw-one')).toBe('one')
+    expect(test.spoken.at(-1)).toBe('Recorded start, 1200 s, is done.')
+    expect(seen).not.toContain(false)
+    await wait(3000)
+    expect(test.state().firmware).toEqual([])
+    expect(test.state().endedFirmware.has('one')).toBe(true)
+  })
+  it('is known by its own detail only until the list of ended runs has it', async () => {
+    const test = setup({ showsResults: false })
+    await settle()
+    const end = (id: string) => test.session.follow(detailOf(ended({ id: `fw-${id}`, state: 'done', firmware: { run: id } }))!, { comesIntoView: false, takesFocus: false })
+    end('one')
+    test.session.showsFirmware('one')
+    Array.from({ length: 21 }, (_, index) => end(`n${index}`))
+    expect([...test.state().endedFirmware.keys()]).toEqual(['one', ...Array.from({ length: 20 }, (_, index) => `n${index + 1}`)])
+    const listed = [...test.state().endedFirmware.values()].slice(1)
+    test.session.firmwareListed({ listed, revision: 'other' })
+    expect([...test.state().endedFirmware.keys()]).toEqual(['one'])
+    test.session.firmwareListed({ listed, revision: 'r1' })
+    expect(test.state().endedFirmware.size).toBe(0)
+  })
+  it('leaves the list when the server says that it has it no more, though no list would name it', async () => {
+    const test = setup({ showsResults: false })
+    await settle()
+    const older = (id: string) => ({ ...detailOf(ended({ id: `fw-${id}`, state: 'done', firmware: { run: id } }))!, revision: 'older' })
+    for (const id of ['gone', 'kept']) test.session.follow(older(id), { comesIntoView: false, takesFocus: false })
+    test.session.showsFirmware('gone')
+    const answered = async () => { test.session.firmwareListed({ listed: [], revision: 'r1' }); await settle(); return [...test.state().endedFirmware.keys()] }
+    test.api.firmwareRunStatus.mockImplementation(() => refused(500))
+    expect(await answered()).toEqual(['gone', 'kept'])
+    test.api.firmwareRunStatus.mockImplementation(async (_, id) => id === 'gone' ? missing() : older(id)).mockClear()
+    expect(await answered()).toEqual(['gone', 'kept'])
+    expect(test.api.firmwareRunStatus).not.toHaveBeenCalled()
+    await wait(30_000)
+    expect(await answered()).toEqual(['kept'])
+  })
+  it('ends the same way when the list still names it, and says why', async () => {
+    const test = setup({ showsResults: false })
+    test.server.firmware = [chipRun(progress)]
+    await settle()
+    test.server.firmware = [ended({ state: 'limit', reason: { code: 'LIMIT', text: 'The 10 minute limit ended it.' } })]
+    await wait(1000)
+    expect(test.state().firmware).toMatchObject([{ state: 'limit' }])
+    expect(test.spoken.at(-1)).toBe('Recorded start, 1200 s: the 10 minute limit ended it.')
+    await wait(3000)
+    expect(test.api.firmwareRunStatus).toHaveBeenCalledTimes(1)
+  })
+  it('is stopped and gets more time like a simulation', async () => {
+    const test = setup({ showsResults: false })
+    test.server.firmware = [chipRun(progress)]
+    await settle()
+    await test.session.raise('fw-one', 1800)
+    expect(test.api.labLimit).toHaveBeenLastCalledWith('board', { max_seconds: 1800, run: 'fw-one' }, expect.any(AbortSignal))
+    expect(test.state()).toMatchObject({ limitS: 1800, firmware: [{ max_seconds: 1800 }] })
+    const stopped = chipRun({ ...progress, state: 'stopped', reason: { code: 'STOPPED', text: 'Stopped.' } })
+    test.api.labRunStop.mockImplementationOnce(async () => { test.server.firmware = [stopped]; return stopped })
+    const pressed = test.session.stop('fw-one')
+    expect(test.state().stopping.has('fw-one')).toBe(true)
+    await pressed
+    await settle()
+    expect(test.state()).toMatchObject({ firmware: [{ state: 'stopped' }] })
+    expect(test.state().stopping.size).toBe(0)
+    expect(test.state().endedFirmware.has('one')).toBe(true)
+  })
+  const accepted: FirmwareRun = { ...detailOf(chipRun({ state: 'waiting', started: null }))!, work: undefined }
+  const inView = { comesIntoView: true, takesFocus: false }
+  it('has its entry with the answer to the start, though no other request is answered', async () => {
+    const test = setup({ showsResults: false })
+    await settle()
+    test.api.labOpenRuns.mockImplementation(never)
+    test.session.follow(accepted, { comesIntoView: true, takesFocus: true })
+    expect(test.state()).toMatchObject({
+      firmware: [{ id: 'fw-one', state: 'waiting', waits_for: null, mine: true, source: 'page', max_seconds: 600, firmware: { run: 'one', kind: 'start', end_ns: 1200e9 } }],
+      lastStarted: 'fw-one', focusRequest: { id: 'fw-one' },
+    })
+    await wait(4000)
+    expect(test.state().firmware).toHaveLength(1)
+  })
+  it('is not taken away by a list that was asked for before the start, nor put back to waiting by the start', async () => {
+    const test = setup({ showsResults: false })
+    await settle()
+    let answerOld!: () => void
+    test.api.labOpenRuns.mockImplementationOnce(() => new Promise(done => { answerOld = () => done({ runs: [], firmware: [], max_seconds: 600, default_seconds: 600 }) }))
+    await wait(10_000)
+    test.server.firmware = [chipRun(progress)]
+    test.session.follow(accepted, inView)
+    answerOld()
+    await settle()
+    expect(test.state().firmware).toMatchObject([{ id: 'fw-one', state: 'running' }])
+    test.session.follow(accepted, inView)
+    expect(test.state().firmware).toMatchObject([{ state: 'running' }])
+  })
+  it('becomes a row when it was over before a list could name it', async () => {
+    const test = setup({ showsResults: false })
+    await settle()
+    test.server.details.set('fw-one', { run: ended({ state: 'done' }) })
+    test.session.follow(accepted, inView)
+    expect(test.state().firmware).toMatchObject([{ state: 'waiting' }])
+    await settle()
+    expect(test.state().endedFirmware.has('one')).toBe(true)
+  })
+  it.each<[string, () => FirmwareRun]>([
+    ['still at work, because only the list missed it', () => detailOf(chipRun(progress))!],
+    ['another run', () => ({ ...detailOf(ended({ state: 'done' }))!, id: 'other' })],
+  ])('does not end because its detail is %s', async (_, detail) => {
+    const test = setup({ showsResults: false })
+    await settle()
+    test.api.firmwareRunStatus.mockImplementation(async () => detail())
+    test.session.follow(accepted, inView)
+    await wait(3000)
+    expect(test.state().firmware).toHaveLength(1)
+    expect(test.state().endedFirmware.size).toBe(0)
+  })
+  it('is taken as far as it is when it was found only later', async () => {
+    const test = setup({ showsResults: false })
+    await settle()
+    test.api.labOpenRuns.mockImplementation(never)
+    test.session.follow(detailOf(chipRun(progress))!, inView)
+    expect(test.state().firmware).toMatchObject([{ state: 'running', progress: 0.34 }])
+    const over = { ...detailOf(ended({ id: 'fw-two', state: 'done', firmware: { run: 'two' } }))! }
+    test.session.follow(over, inView)
+    expect(test.state().endedFirmware.get('two')).toBe(over)
+    expect(test.state().firmware.find(({ id }) => id === 'fw-two')).toMatchObject({ state: 'done' })
+  })
+  it('leaves view and focus alone when something else was chosen since', async () => {
+    const test = setup({ showsResults: false })
+    await settle()
+    test.session.follow(accepted, { comesIntoView: false, takesFocus: false })
+    expect(test.state()).toMatchObject({ firmware: [{ id: 'fw-one' }], lastStarted: '', focusRequest: null })
+  })
+  it('is announced when it was started here before the first list came', async () => {
+    const test = setup({ isVisible: false })
+    test.api.labOpenRuns.mockImplementationOnce(never)
+    test.look({ isVisible: true, showsResults: false })
+    test.server.firmware = [chipRun()]
+    test.session.follow(accepted, inView)
+    await settle()
+    expect(test.spoken).toEqual(['Recorded start, 1200 s, is being emulated.'])
+  })
+  it('points at one that is open already', async () => {
+    const test = setup({ showsResults: false })
+    await settle()
+    test.session.pointAt(chipRun())
+    expect(test.state().focusRequest).toEqual({ id: 'fw-one' })
+    expect(test.spoken).toEqual(['Recorded start, 1200 s, is already open.'])
+  })
+  it('goes when the server knows it no more, and stays while nobody answers', async () => {
+    const test = setup({ showsResults: false })
+    test.server.firmware = [chipRun(progress)]
+    await settle()
+    test.server.firmware = []
+    test.api.firmwareRunStatus.mockImplementation(lost)
+    await wait(2000)
+    expect(test.state().firmware).toHaveLength(1)
+    test.api.firmwareRunStatus.mockImplementation(missing)
+    await wait(1000)
+    expect(test.state().firmware).toEqual([])
   })
 })

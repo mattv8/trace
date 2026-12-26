@@ -30,5 +30,50 @@
   ],
   "clock": [
     [0, "0:00"], [3.9, "0:03"], [132.4, "2:12"], [599.99, "9:59"], [3600, "60:00"], [4503, "75:03"]
+  ],
+  "chip_time": [
+    [412, 1200, "412 of 1200 s"],
+    [4.29, 10, "4.2 of 10 s"],
+    [0.2, 0.5, "0.200 of 0.5 s"],
+    [0, 1, "0.00 of 1 s"],
+    [999999.9, 1000000, "999999 of 1000000 s"],
+    [10, 10, "10.0 of 10 s"],
+    [90.55, 90.5, "90.5 of 90.5 s"]
+  ],
+  "firmware_ended": [
+    [{"code": "STOPPED", "reached": [412, 1200]}, "Stopped at 412 of 1200 s of chip time, after 2:12. What it recorded until then is kept. It is not a complete run."],
+    [{"code": "STOPPED"}, "Stopped after 2:12. What it recorded until then is kept. It is not a complete run."],
+    [{"code": "STOPPED", "has_begun": false, "seconds": 0}, "Stopped before it started."],
+    [{"code": "STOPPED", "kind": "qualification"}, "Stopped before the run ended. It neither passed nor failed."],
+    [{"code": "STOPPED", "reached": [412, 1200], "more": "2 inputs had not arrived by then."}, "Stopped at 412 of 1200 s of chip time, after 2:12. What it recorded until then is kept. It is not a complete run. 2 inputs had not arrived by then."],
+    [{"code": "LIMIT", "reached": [412, 1200], "seconds": 480, "max_seconds": 480}, "The 8 minute limit ended it at 412 of 1200 s of chip time. The whole run needs about 25 minutes. What it recorded until then is kept."],
+    [{"code": "LIMIT", "reached": [4, 1200], "seconds": 600}, "The 10 minute limit ended it at 4 of 1200 s of chip time. How long the whole run takes is unknown. What it recorded until then is kept."],
+    [{"code": "UNATTENDED", "kind": "live"}, "Switched off because nobody was watching for 2 minutes. Its record is kept."],
+    [{"code": "STORAGE", "reached": [412, 1200]}, "The firmware storage of the project's owner is full, so it ended at 412 of 1200 s of chip time. Its record until then is kept."],
+    [{"code": "DISK", "reached": [412, 1200]}, "The disk of the server is nearly full, so it ended at 412 of 1200 s of chip time. Its record until then is kept."],
+    [{"code": "MEMORY", "reached": [412, 1200]}, "The emulator needed more memory than its container has, so it ended at 412 of 1200 s of chip time. Its record until then is kept."],
+    [{"code": "OUTPUT", "reached": [412, 1200]}, "The server's docker-compose.yml still limits a run's output to 16 MiB. Its record until then is kept."],
+    [{"code": "CRASHED"}, "The emulator stopped with an error. Start it again to retry."],
+    [{"code": "CRASHED", "more": "This emulator image is older than Trace. Build it again."}, "The emulator stopped with an error. This emulator image is older than Trace. Build it again."],
+    [{"code": "INTERRUPTED", "has_begun": false, "more": "No worker took it for a day."}, "No worker took it for a day."],
+    [{"code": "INTERRUPTED"}, "The server restarted while it ran. What it recorded until then is kept."],
+    [{"code": "STOPPED", "kind": "live", "seconds": 252, "reached": [252, 9007199]}, "Switched off after 4:12."],
+    [{"code": "STOPPED", "kind": "live", "has_begun": false, "seconds": 0}, "Switched off before it started."],
+    [{"code": "LIMIT", "kind": "live", "seconds": 600}, "Switched off after 10:00 by the time limit. Its record is kept."],
+    [{"code": "STORAGE", "kind": "live", "seconds": 412}, "The firmware storage of the project's owner is full, so it was switched off after 6:52. Its record until then is kept."],
+    [{"code": "OUTPUT", "kind": "live", "seconds": 412}, "The server's docker-compose.yml still limits a run's output to 16 MiB, so it was switched off after 6:52. Its record until then is kept."]
+  ],
+  "firmware_waiting": [
+    [{"waits_for": null}, "Waiting to start"],
+    [{"waits_for": "emulator", "ahead": 2}, "Waiting for a free emulator, 2 runs go first"],
+    [{"waits_for": "emulator", "ahead": 1}, "Waiting for a free emulator, 1 run goes first"],
+    [{"waits_for": "emulator"}, "Waiting for a free emulator, starts next"],
+    [{"waits_for": "member"}, "Waiting until another of your runs ends"],
+    [{"waits_for": "member", "mine": false}, "Waiting until another run of the same person ends"],
+    [{"waits_for": "live"}, "Waiting until a live view is switched off"],
+    [{"waits_for": "qualification"}, "Waiting until a qualification run ends"],
+    [{"waits_for": "impedance"}, "Waiting until an impedance calculation ends"],
+    [{"waits_for": "turn"}, "Waiting for its turn"],
+    [{"waits_for": "turn", "started": "2026-01-01T00:00:00Z"}, "Paused, another run goes first"]
   ]
 }

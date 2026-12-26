@@ -11,7 +11,7 @@ from tracecad.firmware.emulator_service import check
 ROOT = Path(__file__).resolve().parents[1]
 
 STUB = """#!{python}
-import json, os, sys, time
+import json, os, signal, sys, time
 MODE = {mode!r}
 PIDFILE = {pidfile!r}
 args = sys.argv[1:]
@@ -25,6 +25,9 @@ chardevs = values("-chardev")
 tap = next(c.split("path=")[1] for c in chardevs if "id=tap" in c)
 events = next(c.split("path=")[1] for c in chardevs if "id=lab-events" in c)
 uart = values("-serial")[0].removeprefix("file:")
+clock = next((a.split("lab-clock,value=")[1] for a in args if "lab-clock,value=" in a), None)
+if MODE == "old-image" and clock:
+    sys.exit("qemu-system-xtensa: can't apply global esp32.gpio.lab-clock=x: Property 'esp32.gpio.lab-clock' not found")
 with open(PIDFILE, "w") as handle:
     handle.write(str(os.getpid()))
 if MODE == "no-output":
@@ -45,6 +48,20 @@ elif MODE == "fail":
     sys.exit(3)
 elif MODE == "silent":
     sys.exit(0)
+elif MODE in ("SIGKILL", "SIGXFSZ"):
+    if MODE == "SIGXFSZ":
+        signal.signal(signal.SIGXFSZ, signal.SIG_DFL)  # Python starts with it ignored.
+    os.kill(os.getpid(), signal.Signals[MODE])
+elif MODE == "steps":
+    # A run of 100 steps of 20 ms: each writes a byte of serial output, then shows the clock.
+    for step in range(1, 101):
+        time.sleep(0.02)
+        with open(uart, "a") as handle:
+            handle.write("s")
+        with open(clock + ".new", "wb") as handle:
+            handle.write((int(end) * step // 100).to_bytes(8, "little"))
+        os.rename(clock + ".new", clock)
+    sys.stderr.write("trace-end-ns reached " + end + "\\n")
 elif MODE == "echo":
     for line in sys.stdin:
         with open(events, "a") as handle:

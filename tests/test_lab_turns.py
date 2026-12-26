@@ -288,3 +288,27 @@ def test_the_order_is_the_one_in_which_places_are_given():
     assert turns.order() == [mine[2], newest, mine[3]]
     assert turns.gives_way(mine[0], 60 + 5) is mine[2]
     assert turns.order() == [mine[3], newest, mine[0]]
+
+
+def test_fewer_places_pause_the_runs_that_had_theirs_longest_and_more_places_let_them_go_on():
+    turns = Turns(3)
+    first, second, third = (turns.enter(who, at) for at, who in enumerate("abc"))
+    for at in range(3):
+        turns.set_places(at + 1, at)
+        turns.fill(at)
+    assert turns.set_places(1, 10.0) == [first, second]
+    assert [turn.works for turn in (first, second, third)] == [False, False, True]
+    assert turns.fill(11.0) == []
+    assert turns.set_places(0, 12.0) == [third]
+    assert turns.set_places(3, 13.0) == []
+    assert set(turns.fill(13.0)) == {first, second, third}
+
+
+def test_a_run_that_cannot_pause_keeps_its_place_when_there_are_fewer():
+    turns = Turns(2)
+    first, second = turns.enter("a", 0.0), turns.enter("b", 0.0)
+    turns.fill(0.0)
+    first.can_pause = False
+    assert turns.set_places(1, 1.0) == [second]
+    assert turns.set_places(0, 1.0) == []
+    assert first.works

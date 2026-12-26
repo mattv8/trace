@@ -1,17 +1,20 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ApiError } from './api'
 import type { createApi } from './api'
 import { isCurrentLabRevision } from './firmwareLive'
 import { LabCircuitPart } from './LabCircuitPart'
 import type { GeneratorTarget } from './FieldPadActions'
 import { LabFirmwarePart } from './LabFirmwarePart'
+import type { LabReport } from './lab'
 import { devices } from './labFirmwareState'
 import { shortHash, type FirmwareLoad, type OpenTrace } from './labFirmware'
 import { defaultPart, readLabState, writeLabState, type LabPart } from './labPart'
+import { createLabRunSession, nothingShown } from './labRunSession'
 import { MetaRow } from './MetaRow'
 import type { Project } from './types'
 import type { FieldView } from './useFieldView'
 import type { LayoutView } from './useLayoutView'
+import { useSession } from './useSession'
 import './Lab.css'
 
 type LabProps = {
@@ -69,6 +72,22 @@ export function Lab({ project, api, onError, requestedRevision, canWrite = true,
   const traceFromCircuit = useRef(false)
   const focusAfterClose = useRef<{ opener: HTMLElement | null; heading: string } | null>(null)
   const firmware = firmwareState?.identity === identity ? firmwareState.load : null
+  const whenShown = useRef<(report: LabReport, wasQuick: boolean) => void>(() => {})
+  const reportError = useRef(onError)
+  reportError.current = onError
+  const session = useMemo(() => createLabRunSession({
+    api, project: project.name, storageKey, onError: error => reportError.current(error),
+    onShown: (report, wasQuick) => whenShown.current(report, wasQuick),
+  }), [api, project.name, storageKey])
+  const latest = useSession(session)
+  const runs = latest.revision === revision ? latest : { ...latest, ...nothingShown }
+
+  useLayoutEffect(() => {
+    session.open()
+    return session.close
+  }, [session])
+  const showsResults = active && part === 'circuit'
+  useLayoutEffect(() => session.look({ revision, isVisible: active, showsResults, canRun: canWrite }), [session, revision, active, showsResults, canWrite])
 
   useEffect(() => { setFirmwareCount(null); setCircuitCount(null) }, [identity])
 
@@ -147,6 +166,7 @@ export function Lab({ project, api, onError, requestedRevision, canWrite = true,
 
   return <section id="lab-panel" className="page" data-ground="desk" aria-labelledby="lab-title">
     <h2 id="lab-title" className="page-title sr-only" tabIndex={-1}>Lab</h2>
+    <p id="lab-run-announce" className="sr-only" aria-live="polite">{runs.announcement}</p>
     <div id="lab-header">
       <div id="lab-part-switch" className="segmented" role="group" aria-label="Lab part">
         <button className="lab-part-button" type="button" aria-pressed={part === 'firmware'} onClick={() => choosePart('firmware')}>{countedLabel('Firmware', firmwareCount)}</button>
@@ -158,13 +178,15 @@ export function Lab({ project, api, onError, requestedRevision, canWrite = true,
     <div id="lab-firmware-part" hidden={part !== 'firmware'}>
       {(visited.firmware || part === 'firmware') && <LabFirmwarePart project={project} api={api} onError={onError} revision={revision} canWrite={canWrite}
         current={isCurrentLabRevision(revision, project.revision, project.history)} firmware={firmware} onRetryFirmware={() => setFirmwareRetry(value => value + 1)}
-        openTrace={openTrace} openCount={traceOpens} onShowTrace={showTrace} onCloseTrace={closeTrace} storageKey={storageKey} onCount={setFirmwareCount} />}
+        openTrace={openTrace} openCount={traceOpens} onShowTrace={showTrace} onCloseTrace={closeTrace} storageKey={storageKey} onCount={setFirmwareCount}
+        session={session} runs={runs} isOpenPart={part === 'firmware'} />}
     </div>
     <div id="lab-circuit-part" hidden={part !== 'circuit'}>
       {(visited.circuit || part === 'circuit') && <LabCircuitPart project={project} api={api} onError={onError} revision={revision} canWrite={canWrite}
         firmware={firmware} onShowTrace={showTrace} onLabel={setLabel} storageKey={storageKey} onCount={setCircuitCount}
         generatorTarget={part === 'circuit' ? generatorTarget : null} limitRequest={part === 'circuit' ? limitRequest : null}
-        board={{ field, layout, load, selected, onSelect, selectedNet, chosenNet, onNet, onPlaceNet, onOpen, onChangeLimit, visible: active && part === 'circuit' }} />}
+        board={{ field, layout, load, selected, onSelect, selectedNet, chosenNet, onNet, onPlaceNet, onOpen, onChangeLimit, visible: showsResults }}
+        session={session} runs={runs} whenShown={whenShown} isOpenPart={part === 'circuit'} />}
     </div>
   </section>
 }

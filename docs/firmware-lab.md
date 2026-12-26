@@ -139,21 +139,32 @@ The **Lab** tab has two parts, **Firmware** and **Circuit**. This section covers
   flash image of exactly the module's flash size. The page checks the files
   before it sends them.
 - **Power on** starts a virtual device that runs the uploaded firmware in about
-  real time, for at most 60 seconds. One device per project runs at a time. Each
-  start is fresh: settings that the firmware saved are not kept. If a busy server
-  holds the session up for a few tenths of a second, the firmware's own watchdog
-  can restart the device. Recordings and scenarios are not affected. **Power off**
-  ends the session early. If the page stops asking for updates, for example
-  when it is closed, the device switches off after about 20 seconds. The page
-  shows the device about one second late.
-- **Record 10 s** runs the first 10 seconds of device time, faster than real
-  time. The finished run then has **Play**, **Pause** and a time slider.
+  real time. It stays on until you press **Power off**, until the
+  [time limit of the project](#time-limit-progress-and-stop) is reached, or until
+  nobody has watched it for 2 minutes. So you can reload the page, but closing it
+  switches the device off 2 minutes later. When the limit comes near, **Allow**
+  offers more time. One device per project can be on. Each start is fresh:
+  settings that the firmware saved are not kept. If a busy server holds the
+  session up for a few tenths of a second, the firmware's own watchdog can
+  restart the device. Recordings and scenarios are not affected. The page shows
+  the device about one second late.
+- **Record** runs the firmware from power-on for the **Chip time** beside the
+  button, 10 seconds unless you change it. Chip time is the time that passes for
+  the chip. The emulator may need less or more time than that to compute it. You
+  can record while the device is on. The record opens at once and grows while the
+  run works, with **Play**, **Pause** and a time slider.
 - **Serial output** shows what the firmware prints on UART0. Only owners and
-  editors can read it, because firmware can print passwords. **Copy** copies
-  the plain text. A running session shows its text as it arrives. A finished run
-  shows the complete text, not on the time axis.
+  editors can read it, because firmware can print passwords. A device that is on,
+  a recording and an experiment show their text as it arrives, a qualification run
+  shows it at the end. The page holds the last 256 KiB of a text that still
+  grows. A longer text opens in parts once the run has ended: **Earlier**,
+  **Later**, or the number of a part. **Copy** copies the part that is shown.
 - **Pins** show digital levels and analog voltages on one time axis. A level that
-  is not known is drawn dashed.
+  is not known is drawn dashed. The lanes end where the record ends. In a long
+  record, **Show** picks a part of 100, 10, 1 or 0.1 seconds around the slider. A
+  filled band means that the level changes too fast to draw at this width: choose
+  a shorter part. While the device is on, you see its last 60 seconds. The whole
+  record opens when it is off.
 - **Lamps, relays and buttons** are found from the design. LEDs and buttons are
   recognised by their KiCad footprint library (`LED_`, `Button_Switch_`). Relays
   are recognised by their library (`Relay_`) or by a built-in photo-relay model.
@@ -162,13 +173,109 @@ The **Lab** tab has two parts, **Firmware** and **Circuit**. This section covers
   that is on does not show that the part works. While the device is on, buttons
   can be pressed. Holding BOOT while powering on is not supported.
 - **Scenarios** are written by agents (see [Run a scenario](#run-a-scenario)).
-  The page runs them with **Run**. It does not write them.
+  The page runs them with **Run**. It does not write them. A scenario of more than
+  60 seconds of chip time cannot qualify anything, so its button is **Run as
+  experiment**.
 - **After a design change**, runs of older revisions stay in the list and are
   marked. **Use firmware and N scenarios from** a revision copies that revision's
   firmware and the scenarios that still fit the current design. Scenarios that
   no longer fit are left out. Runs are not copied: run them again.
-- **What counts.** Only scenario runs are qualification evidence. Recorded starts
-  and powered-on sessions never are. Their summaries say so.
+- **What counts.** Only qualification runs of scenarios are evidence. Recorded
+  starts, powered-on sessions and experiments never are. Their summaries say so.
+
+## Time limit, progress and Stop
+
+A recording, an experiment and a powered-on device go on until their chip time is
+over, until somebody stops them, or until they reach the time limit of the
+project. Nothing else ends them early except full storage, a full disk or memory,
+or an error.
+
+**The time limit** is one number per project, 10 minutes by default, without an
+upper bound. [Simulations and field
+calculations](simulation.md#long-simulations) follow the same number. It counts
+the time in which the emulator works on the run, or in which the device is on.
+Waiting and pauses for other runs do not count. If you raise the limit, open
+runs get more time at once. Lowering it takes nothing from them. You choose the
+chip time for each run, and it has no practical upper bound (104 days).
+
+**A qualification run is different.** Its limits are fixed, so that a result
+means the same everywhere: 60 seconds of chip time, 2 minutes of computing,
+10,000 events and 16 MiB for each output of the emulator. A run that needs more
+ends with an error, which is no passing evidence. It shows no progress and gets
+no more time, but you can stop it. Then it has neither passed nor failed.
+
+If a qualification run needs more than its 2 minutes, it ends with an error that
+gives its time and this limit. Run it again when the machine has less to do. If
+the machine cannot work out that much chip time in 2 minutes at all, the
+scenario does not qualify there: shorten it, or use a faster machine. While a
+qualification run works, all recordings and experiments of more than 10 seconds
+of chip time pause, and their time limit stands still.
+
+**In progress** in the list of runs shows every open run, how far its chip time
+is, and how long the whole run will take once that can be estimated. If the
+limit is too low for it, **Allow** offers a higher one. A recording or a scenario
+run goes on when you close or reload the page.
+
+| | Page | Agent | Command line |
+|---|---|---|---|
+| Record from power-on | **Record** | `firmware_record`, with `end_ns` for the chip time | `tracecad firmware NAME record U1 --chip-seconds 1200` |
+| Run a scenario | **Run** | `firmware_run` | `tracecad firmware NAME run U1 SCENARIO` |
+| Run it as an experiment | **Run as experiment**, for scenarios of more than 60 s | `firmware_run` with `kind="experiment"` | the same with `--experiment` |
+| Follow a run | **In progress** | `lab_run_status` with its `fw-…` ID | `tracecad firmware NAME status RUN --wait` |
+| List open runs | **In progress** | `lab_run_status` without `run_id`, under `firmware` | `tracecad lab NAME --runs` |
+| Stop a run | **Stop** | `lab_run_stop` | `tracecad lab NAME --stop RUN` |
+| Set the limit | **Change** above the list of runs | `lab_limit` | `tracecad lab NAME --limit 1800` |
+| Give one run more time | **Allow** | `lab_limit` with `run_id` | |
+| Read pins from the start | Slider | `firmware_trace` | `tracecad firmware NAME trace RUN` |
+| Read pins from a time on (not in a qualification run or a run of an older version) | Slider and **Show** | `firmware_trace` with `from_ns` | `tracecad firmware NAME trace RUN --from 600` |
+| Read the serial output | **Serial output** | `firmware_serial`, with `after` for the next part | `tracecad firmware NAME serial RUN` |
+
+**Allow** and `lab_limit` with `run_id` also raise the limit of the project if
+that is lower. Agents and the command line cannot power a device on.
+
+`tracecad firmware NAME record` and `run` wait for the end and show the progress
+in the terminal. Ctrl+C stops the waiting, not the run. The exit code is 1 if
+the run ended early or a qualification did not pass.
+
+### When a run waits
+
+A run needs a free emulator, and a long run also needs a free processor. While it
+waits, its time limit has not started. The list says what it waits for:
+
+| Text | Meaning |
+|---|---|
+| Waiting to start | The worker has not looked at the run yet |
+| Waiting for a free emulator | A run must end first. The list says how many runs go before this one |
+| Waiting until another of your runs ends | You already have as many long runs and live views as one person may have at once |
+| Waiting for its turn | An emulator is free, but the processors are busy or a qualification run works. Long runs take turns |
+| Paused | The run gave way to another one, always while a qualification run works. It goes on from where it was |
+| Waiting until a live view is switched off, or a qualification run or an impedance calculation ends | The server has too few processors or emulators for both at once |
+
+Runs of at most 10 seconds of chip time share an emulator of their own on a
+server with three or more emulators, so they rarely wait for long ones.
+[Hosting](hosting.md#firmware-runs) says what starts at once with how many
+emulators, and what does not.
+
+### When a run ends early
+
+Everything that a recording, an experiment or a device recorded until then stays
+and can be read as usual: its pins, its serial output, and how it ended. It is
+not a complete run. The checks of an experiment are then not evaluated, and it
+cannot be continued: start it again, which begins at power-on.
+
+| Shown as | Reason | What to do |
+|---|---|---|
+| Stopped | Somebody pressed **Stop** | **Run again** |
+| Time limit | The limit of the project was reached. The text says how long the whole run needs, if that can be estimated | **Run again with** a higher limit |
+| Storage full | The [firmware storage](#hosted-limits) of the project's owner is full | Make room, or record less |
+| Disk full | Less than 1 GiB is free on the server | Ask the operator |
+| Out of memory | The emulator needed more memory than it may have | Record a shorter chip time |
+| Output limit | The server's Compose file is older than Trace and limits a run's output to 16 MiB | The operator [adds emulators](hosting.md#add-emulators) |
+| Interrupted | The server restarted while the run worked | **Run again** |
+| Error | The emulator stopped with an error | **Run again** |
+
+If an experiment has more pin events than there is memory to check, its checks
+are unknown. Its record is complete.
 
 ## Run a scenario
 
@@ -185,17 +292,19 @@ The **Lab** tab has two parts, **Firmware** and **Circuit**. This section covers
 2. Call `firmware_scenario(name, expected, ref, scenario)` with the digital
    scenario below, adjusted to connected and reviewed pads.
 3. Call `firmware_run(name, expected, ref, scenario_id)` to queue qualification.
-   A separate firmware worker must be running. Poll `firmware_status` and
-   inspect `firmware_results`. Use `firmware_trace(name, run_id, after, limit)`
-   and continue with returned `next` while `more` is true.
+   A separate firmware worker must be running. The answer's `next_step` names the
+   ID for `lab_run_status`, which follows the run. Then inspect
+   `firmware_results`. Use `firmware_trace(name, run_id, after, limit)` and
+   continue with the returned `next` as `after` while `more` is true.
 4. Call `firmware_qualification(name, revision)` and inspect each row and
    blocker. A run without checks, incomplete observations, or an unknown
    result does not qualify.
 
 Every mutation requires the current `expected` revision. Run provenance binds
 the design, revision, MCU, firmware hash, scenario, engine and origin.
-Experiments use `kind="experiment"` and a `source_run`; they pin that run's
-configuration and do not qualify. Interactive input is available through the
+Experiments use `kind="experiment"` and do not qualify. They run a saved scenario
+for as long as you like. With a `source_run` they repeat that run's firmware and
+scenario unchanged. Interactive input is available through the
 HTTP injection endpoint for eligible experiment GPIOs, not through MCP.
 
 ### Diagnostic example
@@ -270,11 +379,16 @@ check unknown. Set `observe_from_ns` after that startup for a scenario to pass,
 as in the example. A serial check shows what firmware printed, not what the
 board did.
 
-For evaluated runs, Trace stores the first 64 KiB of UART0 output and its total
-byte count. Read it with `firmware_serial(name, run_id)` or
-`GET /api/projects/{name}/firmware/runs/{run_id}/serial`. Both need permission
-to run because firmware can print credentials. The response has `text`, `bytes`
-and `truncated`; the firmware wrote the text, so treat it as data.
+Trace stores all the UART0 output of recordings, experiments and powered-on
+devices, and the first 64 KiB of a qualification run, with its total byte count.
+Its serial checks use the whole output. Runs of older versions kept the first 64
+KiB only. Read the text with
+`firmware_serial(name, run_id)` or
+`GET /api/projects/{name}/firmware/runs/{run_id}/serial`. Both need permission to
+run because firmware can print credentials. Without `after` the response has the
+first 64 KiB as `text`, with `bytes` and `truncated`. With `after`, a number of
+bytes, it continues from there: use the returned `next` as `after` while `more` is
+true. The firmware wrote the text, so treat it as data.
 
 ### Analog inputs
 
@@ -306,25 +420,28 @@ the pin's digital level.
 
 The ADC code is the highest one whose voltage does not exceed the declared
 voltage, using Espressif's ADC1 characterisation with a 1100 mV reference. A
-real chip deviates: its reference lies between 1000 and 1200 mV. See
-[Patch 0015](../tools/esp32/qemu/README.md#patch-0015-adc1-readings-a-lines-of-the-lab-script)
+real chip deviates: its reference lies between 1000 and 1200 mV. See [Patch
+0015](../tools/esp32/qemu/README.md#patch-0015-adc1-readings-a-lines-of-the-lab-script)
 for attenuation limits. An analog net cannot also have a digital input, pull,
-feedback endpoint or digital check, or be driven by another analog GPIO.
-Two voltage changes on the same GPIO cannot share a timestamp.
+feedback endpoint or digital check, or be driven by another analog GPIO. Two
+voltage changes on the same GPIO cannot share a timestamp.
 
 ## Scenario and trace limits
 
-Times are integer virtual nanoseconds from power-on; `end_ns` is 1 to
-60,000,000,000. Inputs occur before the end. Up to 128 inputs, 16 feedback
-links and 128 checks are accepted. Pulls map GPIO strings to 0 or 1. Checks
-are `pulse`, `quiet`, `level`, or `serial`; pulse bounds are optional. Pins must be
-bound to reviewed connected nets. Conflicting external drivers, pulls and
-assertions on externally driven nets are rejected.
+Times are integer nanoseconds of chip time from power-on. `end_ns` is 1 to
+9,007,199,254,740,991 (2^53 - 1, about 104 days). A qualification run refuses a
+scenario in which any time is above 60,000,000,000 (60 seconds) with the code
+`too-long-to-qualify`; run it as an experiment. Inputs occur before the end. Up
+to 128 inputs, 16 feedback links and 128 checks are accepted. Pulls map GPIO
+strings to 0 or 1. Checks are `pulse`, `quiet`, `level`, or `serial`; pulse
+bounds are optional. Pins must be bound to reviewed connected nets. Conflicting
+external drivers, pulls and assertions on externally driven nets are rejected.
 
 Run kinds are `qualification` and `experiment` for scenario runs, and `start`
 and `live` for recorded starts and powered-on sessions. `firmware_run` and the
 HTTP `run` route accept only the first two. Sessions are started from the page
-or with the HTTP `start` and `live` routes.
+or with the HTTP `start` and `live` routes, recorded starts also with
+`firmware_record` and on the command line.
 
 Feedback is a delayed, optionally inverted **digital** connection from an
 output to an input. It is not an analog, relay, or circuit simulation. The
@@ -345,22 +462,28 @@ model-dependent checks do not qualify a board or establish physical behavior.
 
 ## Hosted limits
 
-A signed-in user may have two queued or running firmware runs across projects.
+A signed-in user may have four queued or running firmware runs across projects,
+which leaves room for a long run, one of an agent, a powered-on device and a short
+run. A project may have eight.
 New firmware data is refused once the project owner's retained firmware data
 and reserved run space reach the 512 MiB admission threshold across their
 projects, even when an editor makes the request. Exceptions, commands and
 bookkeeping can take usage slightly over that threshold.
 
+The records of long runs count too. While a recording, an experiment or a device
+works, Trace looks every few seconds at how much the owner's projects hold. It
+ends the run when the 512 MiB are full. Room that the owner makes meanwhile
+counts at once.
+
 To make room, the project being written may discard old finished experiments,
 finished recorded starts and sessions, and unused images. At most 50 finished
-recorded starts and sessions are kept per project; the oldest go first. While a
-device is on, its serial output is kept outside that budget: 256 KiB for each
-of the newest 20 sessions. Qualification runs and their events, current assignments,
-scenarios, exceptions, and queued or running runs are retained. Data in another
-project is not removed; write to that project to reduce its data.
-Images used only by older revisions may be removed; their run records and
-traces still identify the image by its hash. Register the same file again to
-use it in a new run. An old run cannot be replayed from a different revision.
+recorded starts and sessions are kept per project; the oldest go first.
+Qualification runs and their events, current assignments, scenarios, exceptions,
+and queued or running runs are retained. Data in another project is not removed;
+write to that project to reduce its data. Images used only by older revisions
+may be removed; their run records and traces still identify the image by its
+hash. Register the same file again to use it in a new run. An old run cannot be
+replayed from a different revision.
 
 ## Worker and access
 
@@ -380,15 +503,25 @@ sends each run to the `emulator` service instead of starting a container.
 Use `--origin hosted` for a hosted-origin queue and run it against that same
 hosted store. There is no automatic remote transfer. Origin must match the
 queue: the HTTP service uses hosted origin when token or identity is enabled,
-otherwise local; MCP uses its hosted configuration. The ordinary Trace worker
-is separate. The worker polls projects and runs QEMU in a constrained,
-network-disabled container. Runs have a 120-second wall limit, 512 MiB memory,
-and bounded output; execution or stream errors are not passing evidence.
+otherwise local; MCP uses its hosted configuration. The ordinary Trace worker is
+separate. The worker polls projects and runs QEMU in constrained,
+network-disabled containers, a fresh one for each run, with 512 MiB of memory
+each. A local worker runs one emulator for each GiB of memory, at most six, and
+shares them out [as a server does](hosting.md#firmware-runs). Execution or
+stream errors are not passing evidence. Build the image from the same version as
+Trace. With an older image, recordings, experiments and devices end with "This
+emulator image is older than Trace. Build it again."
+
+`tracecad firmware` hands its runs to the worker that serves the store. Without a
+worker, a run in a local store waits, and the command says so. In the store of a
+server with accounts or a token, the command refuses and starts nothing.
 
 On startup, a worker removes containers and staging folders left by a dead
-worker of the same store and marks its run as an error. An unsupervised container
-ends at its own time limit. Recovery assumes one worker host with the store and
-its Docker.
+worker of the same store and marks its runs as interrupted. What they recorded
+stays. If a worker dies, the containers of recordings, experiments and devices
+end at once, and that of a qualification run at its own time limit. Recovery
+assumes one worker host with the store and its Docker. A second local worker on the
+same store stands by until the first one has ended.
 
 The approved policy trusts any local or hosted worker with access to the store;
 there is no worker enrollment or attestation. Origin and engine are provenance,
@@ -402,10 +535,20 @@ HTTP uses `/api/projects/{name}/firmware`. Requests and answers are JSON.
 - GET `history` accepts optional `revision`. It returns `older` (runs of other
   revisions), `times` (ISO 8601 UTC times keyed by run ID) and `reusable`
   (older firmware that fits the current revision, with its scenario IDs).
-- GET `runs/{run_id}` and `runs/{run_id}/trace` return status and paged trace.
-  The trace accepts `after` and `limit` query parameters.
-- GET `runs/{run_id}/serial` returns `text`, `bytes` and `truncated`. It needs
-  permission to run.
+- GET `runs/{run_id}` returns the run. Its `work` says how far it is and how it
+  ended, and is null for runs of older versions.
+- GET `runs/{run_id}/trace` returns a page of at most 512 events, also while a
+  recording or an experiment runs. It accepts `after` and `limit`, or `from_ns`
+  in place of `after`: the page then begins at that chip time, and `state` has
+  the last events of every pin before it. Qualification runs and runs of older versions are
+  not stored in the order of time, so they refuse a `from_ns` above 0 with the code
+  `not-in-order`: read them from the start with `after`.
+- GET `runs/{run_id}/marks` accepts `from_ns` and `to_ns`. It returns at most
+  2,000 `marks`, places in a long record with the last events of every pin, and
+  the number of `events` between the two times. Use it for an overview only.
+- GET `runs/{run_id}/serial` returns `text`, `bytes` and `truncated`. With
+  `after`, and `limit` up to 262,144 bytes, it returns `data` (base64), `next`,
+  `more` and `bytes`. It needs permission to run.
 - GET `runs/{run_id}/live` answers for a powered-on session (kind `live`). Its
   query parameters are `events_after`, `serial_after` (a byte offset), `phase`
   (the phase last seen; omit it on the first request) and `wait` (0 to 10
@@ -415,17 +558,25 @@ HTTP uses `/api/projects/{name}/firmware`. Requests and answers are JSON.
   change, and at the deadline otherwise. Phases are `waiting`, `starting`, `on`,
   `stopping` and `off`.
 - POST `register`, `build`, `scenario`, `run`, `inject` and `exception` take the
-  corresponding fields above. `inject` also accepts live sessions.
-- POST `start` takes `expected` and `ref`, and records 10 s of device time. POST
-  `live` takes the same fields and powers a device on. Each returns the run.
-- POST `stop` takes `run_id` and returns `stopping`.
+  corresponding fields above. `inject` also accepts live sessions. It is refused
+  once the emulator of the run has ended, also while its checks go on.
+- POST `start` takes `expected`, `ref` and optionally `end_ns`, 10 s of chip
+  time by default, and records it. POST `live` takes `expected` and `ref` and
+  powers a device on. Each returns the run.
+- POST `stop` takes the `run_id` of a run of any kind and returns `stopping`:
+  whether the worker still has to end it.
 - POST `reuse` takes `expected`, `ref` and `from_revision`. It needs permission
   to write. It returns `revision`, `ref`, `target`, `image`, `scenarios` and
   `skipped`.
 
 A refusal or conflict answers with `detail` and a stable `code`, for example
-`no-firmware` or `already-on`. MCP has no tools for live sessions, recorded
-starts, reuse or history.
+`no-firmware` or `already-on`. MCP has no tools for live sessions, reuse or
+history.
+
+Open runs are also in `GET /api/projects/{name}/lab/runs`, under `firmware`, with
+`places`, the number of emulators. There, and in `lab/runs/{id}`,
+`lab/runs/{id}/stop` and `lab/limit`, a firmware run has its ID with `fw-` before
+it. The routes under `firmware/` take the ID without it.
 
 ## Exceptions and manufacturing
 

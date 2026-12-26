@@ -325,7 +325,8 @@ This patch adds a pin tap to the GPIO model, a hook in the RTC control device, a
 three SoC changes: the reset record, the setter that gives the tap its bound, and
 the bound's timer. The bound is set with the `trace-end-ns` machine property, for
 example `-machine esp32,trace-end-ns=<ns>`; its accepted values are those of patch
-0004, with the maximum raised to 900 s by patch 0010 (`ESP32_TRACE_END_NS_MAX` in `hw/xtensa/esp32.c`).
+0004, with the maximum raised to 900 s by patch 0010 (`ESP32_TRACE_END_NS_MAX` in `hw/xtensa/esp32.c`),
+and further by patch 0027 for a run with a clock file.
 The tap writes one line per record, in the format below, with times in virtual
 nanoseconds. Attach it with:
 
@@ -1409,6 +1410,44 @@ A few writes can still stop the emulator, and no scenario makes them: a start of
 before its mode is set, a start of the RSA unit in a mode that does not exist, and a prescaler of
 zero for a timer group's watchdog. Such a run ends with an error or at its time limit. It does
 not pass.
+
+## Patch 0027: the virtual time in a file, and long lab runs
+
+A program outside QEMU can follow a run with the `lab-clock` property of the GPIO block:
+
+```text
+-global driver=esp32.gpio,property=lab-clock,value=<file>
+```
+
+QEMU creates the file, 8 bytes, and keeps the virtual time in it: nanoseconds, little-endian,
+replaced in one step. The value never falls. It starts at 0, never exceeds `trace-end-ns`, and is
+equal to it when the run has ended there. QEMU does not start if it cannot create the file.
+
+What a reader may rely on: when the file shows T, every line of the tap and of the lab's event
+stream with a time before T, and all serial output from before T, is already in its file. So read
+the clock first, then the files. A line with exactly the time T can still follow.
+
+The time is stored where the CPUs change turns, 10 µs apart at most while both have work, where the
+clock skips idle time, and after each line of the tap and the event stream. While only one CPU has
+work its turn lasts until the next timer, usually the 1 ms tick of FreeRTOS. No timer is added, so
+the file does not change what the guest does. A run without `-icount` stores the time only with
+the lines.
+
+With `sleep=on` the emulator waits in real time while both CPUs are idle. With `lab-clock` it
+waits in steps of 50 ms, so that the time goes on.
+
+These limits hold only without `lab-clock`:
+
+| | without | with |
+|---|---|---|
+| `trace-end-ns` | 900 s | 2^53 - 1 ns, about 104 days |
+| times and delays in the lab script | 60 s | 2^53 - 1 ns |
+| lines of the event stream | 10,001 | none |
+| edges that wait for their time | 10,000 | the memory of the host |
+
+The times in `trace-faults` stay at 900 s at most in both cases.
+
+The tests are in `tests/qtest/esp32-lab-clock-test.c`, under `/esp32/lab-clock/`.
 
 ## Model rules
 

@@ -1,15 +1,7 @@
 import { expect, test } from 'vitest'
-import { axisEnd, lastEventTime, pressBlock, serialView } from './labRunView'
-import { newSession } from './liveSession'
-
-test('chooses the axis end and last observed event', () => {
-  const events = [{ at_ns: 2_000_000_000 }, { at_ns: 500 }]
-  expect(lastEventTime([])).toBe(0)
-  expect(lastEventTime(events)).toBe(2_000_000_000)
-  expect(axisEnd({ kind: 'live', scenario: { end_ns: 9 } }, [])).toBe(1_000_000_000)
-  expect(axisEnd({ kind: 'live', scenario: { end_ns: 9 } }, events)).toBe(2_000_000_000)
-  for (const kind of ['qualification', 'experiment', 'start']) expect(axisEnd({ kind, scenario: { end_ns: 9 } }, events)).toBe(9)
-})
+import { pressBlock, serialParts, serialView } from './labRunView'
+import { foundSession, newSession } from './liveSession'
+import { appendSerial, EMPTY_TAIL, LEAD_BYTES, SERIAL_PART_BYTES } from './serialTail'
 
 test('press block reasons have the required precedence', () => {
   const base = { canWrite: true, current: true, phase: 'on' as const, injectable: [2], gpio: 2 }
@@ -23,15 +15,64 @@ test('press block reasons have the required precedence', () => {
   ] as const) expect(pressBlock({ ...base, ...change })).toBe(message)
 })
 
-test('chooses live, stored and loading serial output without losing buffered pieces', () => {
-  const session = { ...newSession({ id: 'r', ref: 'U1', revision: 'v' }), phase: 'on' as const, pieces: [new Uint8Array([65])] }
-  const input = { session, serial: null, status: 'running', loading: false }
-  expect(serialView(input)).toMatchObject({ pieces: session.pieces, live: true, caption: 'As the firmware prints it', note: 'Nothing printed yet.' })
-  expect(serialView({ ...input, session: { ...session, serialTruncated: true } }).note).toBe('Only the first 256 KiB are kept.')
-  expect(serialView({ ...input, session: { ...session, phase: 'off' }, loading: true })).toEqual({ pieces: session.pieces, live: false, caption: 'Complete text, not on the time axis', note: '' })
-  expect(serialView({ ...input, session: null, loading: true })).toMatchObject({ text: '', note: '' })
-  for (const status of ['queued', 'running']) expect(serialView({ ...input, session: null, status }).note).toBe('Serial output appears when the run has finished.')
-  expect(serialView({ ...input, session: null, status: 'pass' }).note).toContain('No serial output stored.')
-  expect(serialView({ ...input, session: null, serial: { text: 'é', bytes: 4096, truncated: true } })).toEqual({ text: 'é', live: false, caption: 'First part of the text, not on the time axis', note: 'Showing the first 0 KiB of 4 KiB.' })
-  expect(serialView({ ...input, session: null, serial: { text: 'ok', bytes: 2, truncated: false } })).toEqual({ text: 'ok', live: false, caption: 'Complete text, not on the time axis', note: '' })
+const COMPLETE = 'Complete text, not on the time axis'
+const tail = appendSerial(EMPTY_TAIL, 0, new Uint8Array([65]))
+const run = (kind: 'start' | 'qualification', status: string) => ({ kind, status })
+
+test('shows the text of a device that is on, and keeps it until the stored one is loaded', () => {
+  const session = { ...newSession({ id: 'r', ref: 'U1', revision: 'v' }), phase: 'on' as const, serial: tail, serialBytes: 1 }
+  const input = { session, serial: null, run: run('start', 'running'), loading: false, hasFailed: false }
+  expect(serialView(input)).toEqual({ tail, live: true, caption: 'As the firmware prints it', note: '' })
+  expect(serialView({ ...input, session: { ...session, serial: EMPTY_TAIL, serialBytes: 0 } }).note).toBe('Nothing printed yet.')
+})
+
+test.each([['loads', { loading: true, hasFailed: false }], ['could not be loaded', { loading: true, hasFailed: true }]])('does not call the text of a device that is off complete while the stored one %s', (_, state) => {
+  const start = 3 * SERIAL_PART_BYTES - LEAD_BYTES
+  const long = appendSerial({ blocks: [], next: start }, start, new Uint8Array(LEAD_BYTES + SERIAL_PART_BYTES).fill(65))
+  const off = { ...newSession({ id: 'r', ref: 'U1', revision: 'v' }), phase: 'off' as const, serial: long, serialBytes: 4 * SERIAL_PART_BYTES }
+  const input = { session: off, serial: null, run: run('start', 'unknown'), ...state }
+  expect(serialView(input)).toEqual({ tail: long, live: false, caption: 'As the firmware prints it', note: 'Showing the last 256 KiB of 1.0 MiB.' })
+  expect(serialView({ ...input, session: { ...off, serial: tail, serialBytes: 1 } })).toEqual({ tail, live: false, caption: 'As the firmware prints it', note: '' })
+  expect(serialView({ ...input, serial: { tail, bytes: 1 }, loading: false, hasFailed: false }).caption).toBe(COMPLETE)
+})
+
+test('shows the last part of a text that grows', () => {
+  const start = 3 * SERIAL_PART_BYTES - LEAD_BYTES
+  const long = appendSerial({ blocks: [], next: start }, start, new Uint8Array(LEAD_BYTES + SERIAL_PART_BYTES).fill(65))
+  expect(serialView({ session: null, serial: { tail: long, bytes: 4 * SERIAL_PART_BYTES }, run: run('start', 'running'), loading: false, hasFailed: false }))
+    .toEqual({ tail: long, live: true, caption: 'As the firmware prints it', note: 'Showing the last 256 KiB of 1.0 MiB.' })
+})
+
+test('shows what evidence and old runs keep as before', () => {
+  const input = { session: null, serial: null, run: run('qualification', 'pass'), loading: false, hasFailed: false }
+  for (const status of ['queued', 'running']) expect(serialView({ ...input, run: run('qualification', status) }).note).toBe('Serial output appears when the run has finished.')
+  expect(serialView(input).note).toContain('No serial output stored.')
+  expect(serialView({ ...input, serial: { stored: { text: 'é', bytes: 4096, truncated: true } } })).toEqual({ text: 'é', live: false, caption: 'First part of the text, not on the time axis', note: 'Showing the first 0 KiB of 4 KiB.' })
+  expect(serialView({ ...input, serial: { stored: { text: 'ok', bytes: 2, truncated: false } } })).toEqual({ text: 'ok', live: false, caption: COMPLETE, note: '' })
+})
+
+test('shows the text of a recording while it runs and all of it afterwards', () => {
+  const input = { session: null, serial: { tail, bytes: 1 }, run: run('start', 'running'), loading: false, hasFailed: false }
+  expect(serialView(input)).toEqual({ tail, live: true, caption: 'As the firmware prints it', note: '' })
+  expect(serialView({ ...input, serial: null, run: run('start', 'queued') })).toMatchObject({ caption: 'As the firmware prints it', note: 'Nothing printed yet.' })
+  expect(serialView({ ...input, run: run('start', 'unknown') })).toEqual({ tail, live: false, caption: COMPLETE, note: '' })
+  const long = { tail, bytes: SERIAL_PART_BYTES + 1 }
+  expect(serialParts(long, run('start', 'unknown'))).toBe(2)
+  expect(serialParts(long, run('start', 'running'))).toBe(1)
+  expect(serialParts({ stored: { text: '', bytes: 9 * SERIAL_PART_BYTES, truncated: true } }, run('qualification', 'pass'))).toBe(1)
+})
+
+test('claims nothing about a text of which nothing was heard', () => {
+  const ids = { id: 'r', ref: 'U1', revision: 'v' }
+  const input = { session: null, serial: null, run: run('start', 'running'), loading: true, hasFailed: false }
+  const loading = { text: '', live: false, caption: 'Loading the record…', note: '', isLoading: true }
+  for (const status of ['running', 'unknown']) expect(serialView({ ...input, run: run('start', status) })).toEqual(loading)
+  expect(serialView({ ...input, session: foundSession(ids), loading: false })).toEqual(loading)
+  expect(serialView({ ...input, session: newSession(ids), loading: false }).note).toBe('Nothing printed yet.')
+  expect(serialView({ ...input, run: run('start', 'queued') }).note).toBe('Nothing printed yet.')
+  expect(serialView({ ...input, run: run('qualification', 'queued') }).note).toBe('Serial output appears when the run has finished.')
+  expect(serialView({ ...input, loading: false, hasFailed: true })).toEqual({ text: '', live: false, caption: 'The record could not be loaded.', note: '' })
+  const off = { ...newSession(ids), phase: 'off' as const, serial: tail, serialBytes: 1 }
+  expect(serialView({ ...input, session: off, loading: false, hasFailed: true })).toMatchObject({ tail })
+  expect(serialView({ ...input, serial: { tail, bytes: 1 }, hasFailed: true })).toMatchObject({ tail, live: true })
 })

@@ -73,7 +73,7 @@ def test_a_run_that_ends_in_time_is_answered_with_its_report_alone(client, store
     answer = client.post(URL, json=body(store))
     assert (answer.status_code, answer.json()) == (200, {**REPORT, "revision": store.revision})
     until(lambda: not (Path(store.root) / "projects" / NAME / "lab-runs").exists())
-    assert client.get(f"{URL}/runs").json() == {"runs": [], "max_seconds": 600.0, "default_seconds": 600.0}
+    assert client.get(f"{URL}/runs").json() == {"runs": [], "firmware": [], "places": 0, "max_seconds": 600.0, "default_seconds": 600.0}
 
 
 def test_a_run_that_takes_longer_is_followed_and_stopped(client, store, solver):
@@ -324,6 +324,7 @@ def test_forty_waiting_requests_and_forty_waiting_agents_hold_nobody_up(store, s
 def people(identity_db, tmp_path, monkeypatch):
     from tracecad.identity.auth import bootstrap
 
+    earlier = set(threading.enumerate())  # A thread of another test may go on for its emptied books.
     monkeypatch.setenv("TRACE_PUBLIC_URL", "http://localhost")
     password = "synthetic test passphrase"
     bootstrap(identity_db, "owner@example.org", password, "Owner")
@@ -345,7 +346,7 @@ def people(identity_db, tmp_path, monkeypatch):
     clients["store"], clients["db"] = store, identity_db
     yield clients
     until(lambda: not lab_runs.runs_of(store).is_working)
-    until(lambda: not any(thread.name == "lab-usage" for thread in threading.enumerate()))  # The books are emptied next.
+    until(lambda: not any(thread.name == "lab-usage" for thread in set(threading.enumerate()) - earlier))  # The books are emptied next.
 
 
 def usage_rows(db) -> list[dict]:
@@ -600,7 +601,7 @@ def test_the_command_line_runs_lists_and_limits(store, monkeypatch, capsys):
         return json.loads(capsys.readouterr().out)
 
     assert main("--limit", "1200") == {"max_seconds": 1200.0}
-    assert main("--runs") == {"runs": [], "max_seconds": 1200.0, "default_seconds": 600.0}
+    assert main("--runs") == {"runs": [], "firmware": [], "places": 0, "max_seconds": 1200.0, "default_seconds": 600.0}
     assert main("--settings", "{}")["revision"] == store.revision
     assert not list((Path(store.root) / "locks").glob("lab-*"))
     for wrong in (("--limit", "5"), ("--stop", UNKNOWN), ("--max-seconds", "60"), ("--settings", "{}", "--max-seconds", "5")):
