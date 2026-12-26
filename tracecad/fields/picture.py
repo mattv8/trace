@@ -5,7 +5,7 @@ import math
 import timeit
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from itertools import pairwise
+from itertools import batched, pairwise
 
 import numpy as np
 
@@ -39,6 +39,7 @@ Progress = Callable[[str, float], None]
 MOST_BYTES = 8 * 2**20
 _VOLT_ERROR, _DROP_ERROR, _LEAST_DROP_V = 1e-3, 1e-2, 1e-3  # Of the largest voltage, of a net's own drop, and the least drop.
 _VOLT_SAMPLES = 200
+_NETS_AT_ONCE = 64  # Whose errors in voltage are weighed together.
 _MOST_VOLT_PATTERNS = 16
 _VOLT_NOTE_V = 0.02
 _MOST_MOMENTS, _LINE_ERROR = 1500, 0.005
@@ -175,21 +176,26 @@ class Picture:
 
     @staticmethod
     def _volt_metric(found: list, course: np.ndarray) -> Metric:
-        """Errors in units of what they may be: a share of the largest voltage, and one of each net's own drop."""
+        """Errors in units of what they may be: a share of the largest voltage, and one of each net's own drop. Nets share no
+        pattern, so a few at a time are enough. Rows over the patterns of all nets take hundreds of megabytes on a large board."""
         most = max((float(np.abs(course[columns.start]).max(initial=0.0)) for _, _, columns in found), default=0.0) or 1.0
-        rows = []
-        for voltage, _, columns in found:
-            shapes = np.concatenate([*voltage.meshes, *voltage.planes, *([np.stack(list(voltage.pads.values()))] if voltage.pads else [])])
-            picked = shapes[np.linspace(0, len(shapes) - 1, min(len(shapes), _VOLT_SAMPLES)).astype(int)]
-            row = np.zeros((1 + len(picked), len(course)))
-            row[0, columns.start] = 1 / (_VOLT_ERROR * most)
-            drops = picked[:, 1:]
-            if drops.shape[1]:
-                largest = float(np.abs(drops @ course[columns][1:]).max(initial=0.0))
-                row[1:, columns.start + 1:columns.stop] = drops / (_DROP_ERROR * max(largest, _LEAST_DROP_V) * math.sqrt(len(picked)))
-            rows.append(row)
-        stacked = np.concatenate(rows)
-        return Metric.of(stacked.T @ stacked)
+        form = np.zeros((len(course), len(course)))
+        for some in batched(found, _NETS_AT_ONCE):
+            block = slice(some[0][2].start, some[-1][2].stop)
+            rows = []
+            for voltage, _, columns in some:
+                shapes = np.concatenate([*voltage.meshes, *voltage.planes, *([np.stack(list(voltage.pads.values()))] if voltage.pads else [])])
+                picked = shapes[np.linspace(0, len(shapes) - 1, min(len(shapes), _VOLT_SAMPLES)).astype(int)]
+                row, first = np.zeros((1 + len(picked), block.stop - block.start)), columns.start - block.start
+                row[0, first] = 1 / (_VOLT_ERROR * most)
+                drops = picked[:, 1:]
+                if drops.shape[1]:
+                    largest = float(np.abs(drops @ course[columns][1:]).max(initial=0.0))
+                    row[1:, first + 1:first + 1 + drops.shape[1]] = drops / (_DROP_ERROR * max(largest, _LEAST_DROP_V) * math.sqrt(len(picked)))
+                rows.append(row)
+            stacked = np.concatenate(rows)
+            form[block, block] = stacked.T @ stacked
+        return Metric.of(form)
 
     def _circuit_volts(self, volts: _Volts) -> Voltages:
         solution, run = self._solution, self._run

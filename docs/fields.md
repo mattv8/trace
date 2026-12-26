@@ -64,6 +64,8 @@ highest magnetic field differed by 1 to 4 % from that of all samples on the two 
 
 **Memory and processors.** In a container the calculation may use its memory less 648 MiB for KiCad: 1,400 MiB of 2 GiB. Without a container it is
 a quarter of the machine's memory, at least 3 GiB. It uses as many processors as it may, at most 8.
+From about 200 nets with changing currents, a worker with 2 GB may be too small and the calculation then ends as too large for the memory. Raise the
+worker's `mem_limit` in that case, as [Hosting](hosting.md) describes.
 
 ## Method
 
