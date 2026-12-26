@@ -7,7 +7,8 @@ from collections.abc import Mapping, Sequence
 from functools import partial
 
 from ..bench import evaluate as judge_bench
-from ..contracts import SimulationSpec, excess
+from ..compiler import refinement_baseline
+from ..contracts import FINEST_RELTOL, SimulationSpec, excess
 from ..matrix import Case, Outcome, Unavailable, solve_case
 from ..service import _compile, _release_notices
 from ..study_contracts import Study, Target
@@ -22,7 +23,6 @@ _TABLES = {"source": "sources", "parameter": "parameters", "variation": "variati
 _CURVES = {"bias_change": "bias", "temperature_change": "temperature"}
 _SOURCE_LEVELS = ("value", "low", "amplitude", "ac")
 _PROBE_UNITS = {"voltage": "V", "current": "A", "device_current": "A", "phase": "deg", "power": "W"}
-_DEFAULT_RELTOL, _FINEST_RELTOL = 1e-3, 1e-7
 _RELTOL_SHRINK = 10
 _NUMBER, _DIGITS = re.compile(r"\d+\.\d+(?:e[+-]?\d+)?|\d+e[+-]?\d+"), 12  # Of the 17 digits that a deck states.
 
@@ -56,7 +56,7 @@ def evaluate(design: dict, study: Study, case: Case) -> Outcome:
     try:
         varied = case_design(design, study, Space(study).values(vector))
         if REFINEMENT in case.axes:
-            _refine(varied["simulation_spec"]["testbenches"][0], case.axes[REFINEMENT])
+            _refine(varied, case.axes[REFINEMENT])
     except ValueError as error:
         raise Unavailable(str(error)) from error
     return solve_case(varied, {})
@@ -118,15 +118,17 @@ def _scale(bench: dict, corner: dict, name: str, factor: float) -> None:
         corner["sources"][name] *= factor
 
 
-def _refine(bench: dict, divisor: float) -> None:
+def _refine(design: dict, divisor: float) -> None:
     """Tighten the solver's tolerance, and its step where the analysis has one."""
+    [bench] = design["simulation_spec"]["testbenches"]
+    [corner] = bench["corners"]
     solver = bench.setdefault("solver", {})
-    reltol = solver.get("reltol", _DEFAULT_RELTOL)
+    reltol = refinement_baseline(design, bench, corner)
     if bench["analysis"] == "tran":
         solver["max_step_s"] = solver.get("max_step_s", bench["step_s"]) / divisor
-    elif reltol <= _FINEST_RELTOL:
+    elif reltol <= FINEST_RELTOL:
         raise ValueError(f"the bench already has the finest tolerance, {reltol:g}, so no finer one can check it")
-    solver["reltol"] = max(reltol / _RELTOL_SHRINK, _FINEST_RELTOL)
+    solver["reltol"] = max(reltol / _RELTOL_SHRINK, FINEST_RELTOL)
 
 
 # What a study can tell before it solves anything

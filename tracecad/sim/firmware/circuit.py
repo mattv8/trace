@@ -10,7 +10,9 @@ from itertools import accumulate, pairwise
 from pydantic import ValidationError
 
 from .. import service
-from ..contracts import MAX_SAMPLES, excess
+from ..compiler import refinement_baseline
+from ..compiler.stimuli import requested_reltol
+from ..contracts import FINEST_RELTOL, MAX_SAMPLES, excess
 from .chip import ChipBoundary, Waveforms, value_at
 from .coupling_contracts import MAX_HORIZON_S
 from .history import (
@@ -25,7 +27,6 @@ from .locate import Locator, SolverFailure
 from .variants import NOMINAL, Variant
 
 _SUPPLY, _ENABLE = "chip-supply", "chip-enable"
-_LOOSEST_RELTOL, _TIGHTEST_RELTOL = 1e-3, 1e-7
 _USUAL_VNTOL = 1e-6
 _ROUNDING_S = 1e-12  # Two solver samples are never closer.
 _SMALLEST_REFINEMENT = 1.5
@@ -113,7 +114,8 @@ class BenchCircuit:
         if self._spec.get("firmware"):
             raise ValueError("REPLAY: a recorded firmware cannot drive the bench of an emulated chip")
         self._design = design
-        self._bench = self._prepared()
+        self._bench, self._voltage_reltol = self._prepared()
+        self._refined_reltol: float | None = None
         self.horizon_s = self._bench["duration_s"]
         self._bench["duration_s"] = loop_ends_s(coupling["tolerance_s"], self.horizon_s)
         if too_much := excess(self._bench):
@@ -130,7 +132,7 @@ class BenchCircuit:
     def max_step_s(self) -> float:
         return self._largest_step_s
 
-    def _prepared(self) -> dict:
+    def _prepared(self) -> tuple[dict, float]:
         bench = next((item for item in self._spec["testbenches"] if item["id"] == self._coupling["bench"]), None)
         if bench is None or bench["analysis"] != "tran":
             raise ValueError("UNKNOWN_BENCH: a coupling needs a declared transient bench")
@@ -140,17 +142,30 @@ class BenchCircuit:
             raise ValueError("RECORDING: a coupled bench is recorded from time zero")
         if self._corner not in [corner["id"] for corner in bench.get("corners") or [{"id": "nominal"}]]:
             raise ValueError("UNKNOWN_CORNER: select a declared corner")
-        return {**deepcopy(bench), "solver": self._finer(bench)} if self._variant.refined else deepcopy(bench)
+        bench = deepcopy(bench)
+        voltage_reltol = requested_reltol(bench)
+        if self._variant.refined:
+            bench["solver"] = self._finer_step(bench)
+            # A device's solver setting must not shrink the room a firmware input or supply needs at a level.
+            voltage_reltol = max(voltage_reltol / self._coupling["reltol_ratio"], FINEST_RELTOL)
+        return bench, voltage_reltol
 
-    def _finer(self, bench: dict) -> dict:
-        solver = dict(bench.get("solver") or {})
+    def _finer_step(self, bench: dict) -> dict:
+        solver = {key: value for key, value in (bench.get("solver") or {}).items() if value is not None}
         largest = solver.get("max_step_s", bench["step_s"])
         solver["max_step_s"] = max(largest / self._coupling["step_ratio"],
                                    bench["duration_s"] / (_REFINED_SHARE * MAX_SAMPLES))
         if largest / solver["max_step_s"] < _SMALLEST_REFINEMENT:
             raise SolverFailure("REFINEMENT: the sample budget leaves no room for a finer solver step")
-        solver["reltol"] = max(solver.get("reltol", _LOOSEST_RELTOL) / self._coupling["reltol_ratio"], _TIGHTEST_RELTOL)
         return solver
+
+    def _finer_reltol(self, bench: dict) -> float:
+        try:
+            case = service.prepare(self._design_with_bench(bench), {"bench": bench["id"], "corner": self._corner})
+            reltol = refinement_baseline(case.design, case.bench, case.corner)
+        except ValueError as error:
+            raise SolverFailure(str(error)) from error
+        return max(reltol / self._coupling["reltol_ratio"], FINEST_RELTOL)
 
     def _connections(self) -> dict[str, dict]:
         """Net and pad of every declared chip pin, by its pad name."""
@@ -198,6 +213,11 @@ class BenchCircuit:
         if profile:
             bench["loads"] = [*self._bench.get("loads", []),
                               {"id": "chip-current", **supply, **self._returns, "current": profile}]
+        if self._variant.refined:
+            # Wait for a complete bench. Later pad histories cannot change the corner's tolerance.
+            if self._refined_reltol is None:
+                self._refined_reltol = self._finer_reltol(bench)
+            bench["solver"] = {**bench["solver"], "reltol": self._refined_reltol}
         return bench
 
     def follow(self, other: "BenchCircuit") -> None:
@@ -219,21 +239,23 @@ class BenchCircuit:
         found = self._locator.observe(solved, scheduled, self._rounds.changed_s(run, inputs), self._boundary.later_s(run))
         return replace(found, pads=run.pads)
 
-    def _observe(self, bench: dict) -> Observation:
+    def _design_with_bench(self, bench: dict) -> dict:
         benches = [bench if item["id"] == bench["id"] else item for item in self._spec["testbenches"]]
-        design = {**self._design, "simulation_spec": {**self._spec, "testbenches": benches}}
+        return {**self._design, "simulation_spec": {**self._spec, "testbenches": benches}}
+
+    def _observe(self, bench: dict) -> Observation:
         try:
-            solution = service.solve(design, {"bench": bench["id"], "corner": self._corner}, _LONGEST_SOLVE_S)
+            solution = service.solve(self._design_with_bench(bench), {"bench": bench["id"], "corner": self._corner}, _LONGEST_SOLVE_S)
         except ValidationError:
             raise
         except ValueError as error:
             raise SolverFailure(str(error)) from error
         traces = {trace["name"]: trace["values"] for trace in solution.wave["traces"]}
-        solver = bench.get("solver") or {}
+        solver = solution.bench.get("solver", {})
         waves = Waveforms(solution.wave["x"], traces[_SUPPLY], traces.get(_ENABLE), {
             pin["gpio"]: traces[f"chip-{gpio_channel(pin['gpio'])}"]
             for pin in self._coupling["pins"] if "input" in pin},
-            error_v(solver.get("reltol", _LOOSEST_RELTOL), solver.get("vntol_v", _USUAL_VNTOL), traces[_SUPPLY]))
+            error_v(self._voltage_reltol, solver.get("vntol_v", _USUAL_VNTOL), traces[_SUPPLY]))
         view = self._boundary.observe(waves)
         ended = self._ended(solution)
         return Observation(view.events, view, ended, waves.times, end_s=ended.wave["x"][-1])
