@@ -70,6 +70,9 @@ describe('LabPins', () => {
     const html = renderToStaticMarkup(<LabPins {...props} {...ofEvents(events, 3 * S)} isRevealed={false} mode="open" />)
     expect(html).toContain('H 333.3333333333333 V 4')
     expect(html).not.toContain('H 1000')
+    const ahead = renderToStaticMarkup(<LabPins {...props} isRevealed={false} mode="open" reachedNs={3 * S} />)
+    expect(ahead).toContain('H 333.3333333333333 V 4')
+    expect(ahead).not.toContain('H 1000')
   })
   it('says nothing about a place that is not loaded', () => {
     const html = renderToStaticMarkup(<LabPins {...props} around={null} isLoading />)

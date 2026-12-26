@@ -82,7 +82,7 @@ function PinLanes({ mode, axisNs, reachedNs, position, onPosition, partNs, onPar
   const { section, width } = useLaneWidth()
   const { playing, setPlaying } = usePlaying({ canPlay: !isLive && !hasProblem, isWaiting: !around, placeNs, reachedNs, onPosition })
   const lanes = useMemo(() => buildLanes(picture.events, recordMarks), [picture.events, recordMarks])
-  const drawnRange = { fromNs: range.fromNs, toNs: Math.min(range.toNs, picture.knownNs, isRevealed ? placeNs : Infinity) }
+  const drawnRange = { fromNs: range.fromNs, toNs: Math.min(range.toNs, picture.knownNs, isRevealed ? placeNs : reachedNs) }
   const drawings = useMemo(() => {
     const narrowestNs = NARROWEST_CHANGE_PX * (range.toNs - range.fromNs) / width
     const marks = marksAround(picture.marks, drawnRange)
