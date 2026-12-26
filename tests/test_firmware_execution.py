@@ -775,6 +775,13 @@ def test_what_is_no_number_of_emulators_is_refused_with_a_sentence(monkeypatch, 
     assert f"is '{given}'" in str(refused.value)
 
 
+def test_absurdly_many_digits_get_the_same_sentence(monkeypatch):
+    monkeypatch.setenv("TRACE_EMULATORS", "9" * 5000)
+    with pytest.raises(ValueError, match="must be a whole number from 0 to 16") as refused:
+        execution.service_places()
+    assert len(str(refused.value)) < 150
+
+
 def test_seats_need_the_one_folder_of_the_new_compose_file(monkeypatch):
     monkeypatch.setenv("TRACE_EMULATORS", "2")
     monkeypatch.setenv("TRACE_EMULATOR_DIR", "/run/a:/run/b")

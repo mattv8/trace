@@ -74,10 +74,11 @@ expect_emulators() {
 
 apply() { run_compose up -d "$@" > "$work/up.log" 2>&1; }
 
+# set_number VALUE COUNT: Compose reads the value as a number, and `worker` gets it as it was written.
 set_number() {
   write_env "$1"
   apply || fail "TRACE_EMULATORS=$1: up failed"
-  expect_emulators "TRACE_EMULATORS=$1" "$2" "$2"
+  expect_emulators "TRACE_EMULATORS=$1" "$2" "$1"
 }
 
 refuse_number() {
@@ -89,12 +90,12 @@ refuse_number() {
   echo "  TRACE_EMULATORS=$1: refused, nothing changed"
 }
 
-# Too many to start here: the number of containers that Compose would start.
+# render_number VALUE COUNT: how many containers Compose would start. Nothing is started.
 render_number() {
   write_env "$1"
   expect "TRACE_EMULATORS=$1: rendered" "$(run_compose config --format json |
-    jq -r '"\(.services.emulator.deploy.replicas) \(.services.worker.environment.TRACE_EMULATORS)"')" "$1 $1"
-  echo "  TRACE_EMULATORS=$1: accepted by config"
+    jq -r '"\(.services.emulator.deploy.replicas) \(.services.worker.environment.TRACE_EMULATORS)"')" "$2 $1"
+  echo "  TRACE_EMULATORS=$1: $2 emulators by config"
 }
 
 expect_separate_files() {
@@ -138,8 +139,10 @@ try_version() {
   apply || fail "An empty TRACE_EMULATORS: up failed"
   expect_emulators "An empty TRACE_EMULATORS" 7 7
   for number in 1 16 18 0 2; do set_number "$number" "$number"; done
+  set_number 0000000001 1
   for wrong in abc 2.5; do refuse_number "$wrong"; done
-  for many in 17 500; do render_number "$many"; done
+  for many in 17 500 1000000000; do render_number "$many" "$many"; done
+  render_number -0 0
   # Versions differ in how they fail here. All that counts is that the next number works again.
   write_env -1
   if apply; then echo "  TRACE_EMULATORS=-1: accepted"; else echo "  TRACE_EMULATORS=-1: failed"; fi
