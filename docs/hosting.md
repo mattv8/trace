@@ -384,14 +384,15 @@ an upper bound. What this means for the server:
 - **Memory:** the samples of one simulation may use half of the memory of `web`. A run that
   needs more ends with a message. With a higher `mem_limit` longer recordings fit.
 - **Disk:** a long simulation writes its samples to the project folder, in `lab-runs`, and
-  ends if less than 1 GiB stays free. The files go when it ends. The currents for its fields
-  move to `lab-fields`. A backup that is made meanwhile contains them and can be large.
+  ends if less than 1 GiB stays free and its own files take more than 64 MiB. The files go
+  when it ends, except a report that could not be stored as a result: it stays for 24 hours.
+  The currents for its fields move to `lab-fields`. A backup that is made meanwhile contains them and can be large.
 - **Updates:** a restart or update of `web` ends its running simulations. They are shown as
   interrupted and have to be started again. Open the list of runs, or wait, before you update.
 - **Reverse proxy:** no request for a simulation waits longer than 25 seconds, so the usual timeouts are enough.
-- **Going back:** a testbench that records more than 100,000 samples or takes more than
-  5,000,000 steps is new. An older Trace opens a project with such a bench, but can neither
-  simulate nor change it until the bench is removed.
+- **Going back:** Trace 0.40.0 and older open a project with a testbench of more than
+  100,000 samples or 5,000,000 steps, but can neither simulate nor change it until the
+  bench is removed.
 
 ## Field calculations
 

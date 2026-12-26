@@ -64,25 +64,31 @@ and offers **Retry**.
 
 ## Long simulations
 
-A simulation ends when it is done, at its time limit, when its samples fill the
-memory, or when somebody stops it. Nothing else ends it.
+A simulation goes on until it is done, reaches its time limit, or is stopped by
+somebody. It also ends when its samples fill the memory, when the disk is nearly full,
+after an error, or when the program that runs it ends. The list of runs says which one
+it was.
 
 **The time limit** is one number per project, 10 minutes by default. It holds for
 every single simulation and for every [field calculation](fields.md) after it. Any
-number from 10 seconds up is allowed. If you raise it, open simulations and
+number from 10 seconds up is allowed (on the page, from 0.2 minutes). If you raise it, open simulations and
 calculations get more time at once. Lowering it shortens none of them. A
 simulation can also start with a limit of its own; then the project's does not
 apply to it. The built-in circuits keep their own short limits.
 
 **Waiting:** as many simulations run side by side as the machine has processors and
 memory for. The others wait for their turn, and their time limit does not count
-meanwhile. A short simulation does not have to wait for long ones: after a minute of
-work a long one is paused when somebody else needs its place, and goes on later from
-where it was. At most 20 simulations of a project can wait for their first place.
+meanwhile. After a minute of work a long simulation is paused when somebody else needs
+its place, and goes on later from where it was. So a short one rarely waits for long.
+It can take a few minutes if several members have long ones at the same time, or if the
+long ones cannot be paused: built-in circuits, imported private models, and any
+simulation whose samples are being evaluated. At most 20 simulations of a project can
+wait for their first place.
 
 **Without a result:** a simulation that was stopped or reached its limit leaves
 nothing in the list of results. For 24 hours, the list of runs says why it ended. If
-the reason was the time limit, it also says how long the whole run would take.
+the reason was the time limit, it also says how long the whole run would take, once
+enough of it is done to estimate that.
 
 | | Page | Agent | Command line |
 |---|---|---|---|
@@ -94,10 +100,12 @@ the reason was the time limit, it also says how long the whole run would take.
 | Stop the fields | **Stop** in the line about the fields | `lab_fields_run` with `stop=true` | `tracecad fields NAME --stop` |
 
 Agents: `lab_run`, `simulation_run` and `simulation_submit` answer as usual if the run
-ends within 25 seconds. Otherwise they answer with `status` `running` and a `run`. Ask
+is done within 25 seconds. If it ended without a result, they answer with its state as
+`status`, such as `limit`, and a `run` that says why. If it goes on, `status` is `running`. Ask
 `lab_run_status` with its `id` until `state` is no longer `waiting` or `running`. Its
 `answer` is then what the tool would have returned, for `lab_run` a summary or, with
-`report=true`, the full report. A run goes on when your login expires; only your next
+`report=true`, the full report. If the result has left the list of the newest 50 by
+then, `answer` says so. A run goes on when your login expires; only your next
 question needs a valid one.
 
 A run belongs to the program that started it. The page and hosted agents use the server,
@@ -106,8 +114,7 @@ ends with that program, and a restart of the server ends the runs of the server.
 then `interrupted` and do not start again by themselves.
 
 Members of a project see each other's runs and may stop them. Runs with imported private
-models appear neither on the page nor to hosted agents, and their results are not stored. A raised limit
-reaches such a run only with its next start.
+models appear neither on the page nor to hosted agents, and their results are not stored.
 
 ## Agent workflow
 
@@ -325,7 +332,8 @@ the limits of `moments` have the same sign.
 A plot that is not complete or belongs to another circuit is refused. Digital benches and
 imported models have no record. If a run has more than 100,000 samples, `record.thin`
 first leaves out those that a straight line between their neighbours replaces, to 0.05 %
-of the largest value of each quantity, or up to 1 % if memory is short. The first two
+of the largest value of each quantity, or up to 1 % if memory is short, but never finer
+than 1 µA or 1 µV. The first two
 samples, the extremes and the steepest change of each quantity always stay.
 
 The solver keeps the current of a nonlinear part from an earlier iteration, so stored
@@ -629,7 +637,8 @@ unsupported syntax. There is no automatic vendor translation. See the
 digest, then characterize the model against independent known points.
 
 Private execution requires Docker and `TRACE_NGSPICE_IMAGE` set to the full
-`sha256:` image ID of an already installed trusted image with ngspice.
+`sha256:` image ID of an already installed trusted image with ngspice and the usual
+shell tools `sh`, `head`, `cat` and `kill`, as in any Debian or Ubuntu image.
 The runner uses a non-root, network-disabled container with read-only root,
 bounded resources and no project mounts. It never pulls an image or falls
 back to native execution. Keep the registry and Docker access off hosted

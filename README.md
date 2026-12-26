@@ -332,11 +332,13 @@ shows how far it is, can be stopped, and goes on when you close the page; see
 Each Lab run of a general circuit on a routed board also starts a calculation of
 the voltages, currents and [fields on its copper](docs/fields.md). It runs in the
 worker after waiting previews, checks and manufacturing files, one at a time, and
-only the newest request of a project waits. Agents read the ranked places with
+only the newest request of a project waits, besides those of simulations that took
+more than a minute. Agents read the ranked places with
 `lab_fields` and restart with their own mesh, stack or connections through
 `lab_fields_run`. On the command line,
-`tracecad fields PROJECT [--result ID] [--options JSON]` prints them; with
-`--options` it calculates first, also without a running worker. A project keeps
+`tracecad fields PROJECT [--result ID] [--options JSON] [--stop]` prints them; with
+`--options` it calculates first, also without a running worker, and `--stop` ends the
+calculation. A project keeps
 up to 128 MiB of field data, oldest removed first, and loses it with its Lab
 result. Fields are calculated, never measured, and are no qualification evidence.
 
