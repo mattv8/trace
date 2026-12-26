@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from tracecad.api import create_app
 from tracecad.cli import example
+from tracecad.firmware.ledger import Reader
 from tracecad.firmware.live import LiveStore
 from tracecad.firmware.models import LONGEST_NS
 from tracecad.firmware.qualification import digest
@@ -39,6 +40,10 @@ def stop(client, run_id):
     return client.post(f"{BASE}/stop", json={"run_id": run_id})
 
 
+def stop_by(ledger, run_id):
+    return Reader(ledger.root).followed(run_id)["work"]["stop_by"]
+
+
 def test_live_checks_and_lifecycle(setup):
     store, _, revision, client = setup
     missing = live(client, revision)
@@ -57,7 +62,7 @@ def test_live_checks_and_lifecycle(setup):
     assert run["scenario"]["pulls"] == {"0": 1}
     ledger = ledger_for(store, NAME)
     state = LiveStore.existing(ledger.root)
-    assert state.session(run["id"])["stop"] is False
+    assert state.session(run["id"])["ended"] is None
     duplicate = live(client, revision)
     assert duplicate.status_code == 409 and duplicate.json()["code"] == "already-on"
     start = client.post(f"{BASE}/start", json={"expected": revision, "ref": "U1"})
@@ -66,7 +71,7 @@ def test_live_checks_and_lifecycle(setup):
     duplicate = live(client, revision)
     assert duplicate.status_code == 409 and duplicate.json()["code"] == "already-on"
     assert stop(client, run["id"]).json() == {"stopping": True}
-    assert state.stop_requested(run["id"])
+    assert stop_by(ledger, run["id"])
     ledger.finish(run["id"], "unknown", [], "")
     assert live(client, revision).status_code == 200
     assert lab.qualification(NAME) == before
@@ -77,12 +82,10 @@ def test_stop_queued_finished_other_missing_and_old_revision(setup):
     register(client, revision)
     run = live(client, revision).json()
     ledger = ledger_for(store, NAME)
-    state = LiveStore.existing(ledger.root)
     assert stop(client, run["id"]).json() == {"stopping": False}
-    assert state.stop_requested(run["id"])
     assert ledger.get(run["id"])["status"] == "unknown"
     assert ledger.get(run["id"])["checks"] == [{"kind": "session", "status": "unknown", "detail": "stopped"}]
-    assert state.session(run["id"])["reason"] == "stopped"
+    assert stop_by(ledger, run["id"])
     assert ledger.claim("local") is None
     finished = live(client, revision).json()
     assert ledger.claim("local")["id"] == finished["id"]
@@ -95,7 +98,7 @@ def test_stop_queued_finished_other_missing_and_old_revision(setup):
     old = live(client, revision).json()
     store.save({**design, "width": design["width"] + 1}, revision)
     assert stop(client, old["id"]).json() == {"stopping": False}
-    assert state.stop_requested(old["id"])
+    assert stop_by(ledger, old["id"])
 
 
 def test_ledger_active_returns_oldest_queued_and_running(setup):
@@ -140,23 +143,6 @@ def test_live_store_failure_does_not_publish_run(setup, monkeypatch):
     monkeypatch.setattr(LiveStore, "create", fail)
     assert live(client, revision).status_code == 409
     assert ledger_for(store, NAME).active("live") == []
-
-
-def test_stop_of_a_queued_session_survives_end_failure(setup, monkeypatch, caplog):
-    store, _, revision, client = setup
-    register(client, revision)
-    run = live(client, revision).json()
-
-    def fail(*_args):
-        raise sqlite3.OperationalError("private detail")
-
-    monkeypatch.setattr(LiveStore, "end", fail)
-    response = stop(client, run["id"])
-    assert response.status_code == 200
-    assert response.json() == {"stopping": False}
-    assert ledger_for(store, NAME).get(run["id"])["status"] == "unknown"
-    assert len(caplog.records) == 1
-    assert "OperationalError" in caplog.text and "private detail" not in caplog.text
 
 
 def test_refused_live_does_not_prune_existing_sessions(setup):

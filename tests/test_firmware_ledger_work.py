@@ -87,7 +87,7 @@ def test_exchange_writes_progress_and_brings_back_what_others_asked(ledger):
     ledger.claim("local", run_id)
     assert (row(ledger, run_id)["waits_for"], row(ledger, run_id)["ahead"]) == (None, 0)
     ledger.raise_open(900)
-    ledger.ask_to_stop(run_id, "bob")
+    assert ledger.ask_to_stop(run_id, "bob") and ledger.ask_to_stop(run_id, "ann")
     answer = ledger.exchange(run_id, seconds=3.5, reached_ns=7, needs_seconds=9, max_seconds=60)
     assert (answer["seconds"], answer["reached_ns"], answer["max_seconds"], answer["stop_by"]) == (3.5, 7, 900, "bob")
     for wrong in ({"stop_by": None}, {"ending": "DONE"}, {"state": "done"}):
@@ -357,6 +357,7 @@ def test_serial_output_is_kept_whole_and_read_in_pages(ledger):
     while True:
         page = ledger.serial(run_id, after, 10_007)
         found += base64.b64decode(page["data"])
+        assert page["next"] - after <= 10_007 and page["next"] == len(found)
         after = page["next"]
         assert page["bytes"] == len(sent)
         if not page["more"]:

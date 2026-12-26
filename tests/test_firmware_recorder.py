@@ -57,7 +57,7 @@ SCENARIO = {
 }
 TAP = ("trace-tap 1\n" + initial_pads(g4="L N", g18="H N") + "R 0 f 1 1\n"
        "P 40 4 H N gpio p\nW 41 4 out\nP 60 4 L N gpio p\nP 60 4 H N gpio c\nP 100 4 Z N gpio c\nP 100 4 Z U gpio c\n"
-       "U 120 rmt 0 1f\nR 400 7 3 3\nP 400 25 Z N reset-pad c\nP 400 27 Z N reset-pad c\nP 450 4 X X gpio c\nR 500 2 3 14\n"
+       "U 120 rmt 0 1f\nP 130 27 L U gpio c\nP 140 27 Z U gpio c\nR 390 7 3 3\nP 390 25 Z N reset-pad c\nR 400 7 3 3\nP 400 25 Z N reset-pad c\nP 400 27 Z N reset-pad c\nP 450 4 X X gpio c\nR 500 2 3 14\n"
        "P 500 18 L N gpio p\nP 985 4 L N gpio c\n")
 LAB = ("trace-lab 1\nI 0 5 1\nI 0 27 0\nI 0 27 1\nF 10 4 5 1\nF 50 4 5 0\nF 70 4 5 1\nF 71 4 5 0\nF 110 4 5 1\n"
        "A 200 34 1000\nA 201 35 5\nI 300 27 0\nF 460 4 5 X\nI 600 19 1\n")
@@ -315,7 +315,7 @@ def test_a_run_that_was_ended_keeps_its_record_up_to_the_last_clock(stage):
     stage.now = 200
     recorder = Recorder(stage, scenario, PINS)
     events, serial = finish(recorder, partial=True)
-    assert max(event["at_ns"] for event in events) == 120 and recorder.reached_ns == 200
+    assert max(event["at_ns"] for event in events) == 140 and recorder.reached_ns == 200
     assert serial == UART[:-4]
 
 
@@ -339,6 +339,27 @@ def test_a_floating_output_applies_the_pull_of_its_input(tmp_path):
         recorder, events, serial = replay(stage, contents, scenario, {4, 5}, [(1, 0)])
         same_as_evidence(recorder, events, serial, folder, scenario, {4, 5})
         os.close(stage.descriptor)
+
+
+def ended(tmp_path, tap, lab="", **changes):
+    """The recorder after a whole run, compared with evidence."""
+    scenario = Scenario.model_validate({"id": "s", "end_ns": END_NS, **changes})
+    contents = {"tap.txt": f"trace-tap 1\n{initial_pads(g4='L N')}R 0 f 1 1\n{tap}".encode(),
+                "lab.events": f"trace-lab 1\n{lab}".encode(), "uart.log": b""}
+    stage = Stage(tmp_path)
+    recorder, events, serial = replay(stage, contents, scenario, {4, 5}, [(500, 0)])
+    same_as_evidence(recorder, events, serial, tmp_path, scenario, {4, 5})
+    os.close(stage.descriptor)
+    return recorder
+
+
+def test_a_feedback_due_after_the_end_is_not_missing(tmp_path):
+    link = {"output": 4, "input": 5, "delay_ns": 10, "inverted": False}
+    assert ended(tmp_path, "P 995 4 H N gpio p\n", "F 10 4 5 0\n", feedback=[link]).inconclusive_feedback is False
+
+
+def test_only_a_reset_of_the_first_processor_is_a_restart(tmp_path):
+    assert ended(tmp_path, "R 20 2 3 14\n").restarted is False
 
 
 def test_serial_checks_need_no_output_in_memory():

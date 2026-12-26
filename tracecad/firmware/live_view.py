@@ -13,7 +13,7 @@ OLD_LIMIT_SECONDS = 60  # Of sessions that older versions recorded.
 def _phase(run: dict, session: dict | None) -> str:
     if run["status"] not in ("queued", "running"):
         return "off"
-    if session and session["stop"] or run["work"] and run["work"]["stop_by"]:
+    if run["work"] and run["work"]["stop_by"]:
         return "stopping"
     if run["status"] == "queued":
         return "waiting"

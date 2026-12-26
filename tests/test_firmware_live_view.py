@@ -79,7 +79,7 @@ def test_wait_returns_when_changed(running, change):
         elif change == "begin":
             state.begin(run["id"])
         elif change == "stop":
-            state.request_stop(run["id"])
+            ledger.ask_to_stop(run["id"], "ann")
         else:
             ledger.finish(run["id"], "unknown", [], "")
     timer = threading.Timer(0.3, update)

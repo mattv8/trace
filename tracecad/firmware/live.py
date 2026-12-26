@@ -29,7 +29,7 @@ def _validate_run(run_id: str) -> None:
 
 
 class LiveStore:
-    """Transient state of live sessions: stop requests and poll times. Older versions also kept their output here."""
+    """Transient state of live sessions: when somebody last looked, and how they ended. Older versions also kept their output here."""
 
     def __init__(self, root: Path):
         root = Path(root)
@@ -112,13 +112,12 @@ class LiveStore:
             if db is None:
                 return None
             row = db.execute(
-                "SELECT created,last_poll,began,stop,ended,reason,length(serial) AS bytes,truncated "
+                "SELECT created,last_poll,began,ended,reason,length(serial) AS bytes,truncated "
                 "FROM sessions WHERE run_id=?", (run_id,)
             ).fetchone()
             if row is None:
                 return None
             result = dict(row)
-            result["stop"] = bool(result["stop"])
             result["truncated"] = bool(result["truncated"])
             return result
 
@@ -135,21 +134,6 @@ class LiveStore:
             if db is None:
                 return
             db.execute("UPDATE sessions SET began=? WHERE run_id=? AND began IS NULL", (time.time(), run_id))
-
-    def request_stop(self, run_id: str) -> bool:
-        _validate_run(run_id)
-        with self._db() as db:
-            if db is None:
-                return False
-            return bool(db.execute("UPDATE sessions SET stop=1 WHERE run_id=?", (run_id,)).rowcount)
-
-    def stop_requested(self, run_id: str) -> bool:
-        _validate_run(run_id)
-        with self._db(read=True) as db:
-            if db is None:
-                return False
-            row = db.execute("SELECT stop FROM sessions WHERE run_id=?", (run_id,)).fetchone()
-            return bool(row["stop"]) if row is not None else False
 
     def end(self, run_id: str, reason: str) -> None:
         _validate_run(run_id)
