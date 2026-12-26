@@ -364,6 +364,7 @@ _LIMITS = {
     "timeout": f"kisi did not finish within {kisi.Limits().seconds:.0f} s",
     "memory-limit": f"kisi needed more than {kisi.Limits().memory_bytes // 2**20} MiB for this board",
     "output-limit": "kisi's answer is longer than allowed",
+    "unavailable": "The emulator could not keep kisi apart from other programs, so kisi did not start",
 }
 
 

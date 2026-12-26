@@ -11,7 +11,10 @@ designs.
 
 Install Docker with Docker Compose 2.23.1 or newer (check with
 `docker compose version`). The image is several gigabytes and built for
-linux/amd64; other processors have to emulate it, which is slower.
+linux/amd64; other processors have to emulate it, which is slower. An ARM computer
+can't run firmware with this image: its `emulator` containers don't become healthy,
+and Trace says that firmware runs are not available. See
+[ARM computers](docs/hosting.md#arm-computers).
 
 ### Setup
 
@@ -52,6 +55,14 @@ The blocks below are generated from [`.env.example`](.env.example) and
    # TRACE_PUBLIC_URL/api/auth/github/callback. Mount the secret from outside Git.
    # TRACE_GITHUB_CLIENT_ID=
    # TRACE_GITHUB_CLIENT_SECRET_FILE=/etc/trace/github-client-secret
+
+   # -----------------------------------------------------------------------------
+   # Emulators for firmware runs (optional)
+   # -----------------------------------------------------------------------------
+   # How many emulators work side by side: a whole number from 0 to 16, or 7 if unset.
+   # Each may use 512 MiB of memory and two processors. 0 turns firmware runs and
+   # impedance off. Apply with docker compose up -d; runs that are working then end.
+   # TRACE_EMULATORS=7
 
    # -----------------------------------------------------------------------------
    # Logging (optional)
@@ -194,19 +205,13 @@ The blocks below are generated from [`.env.example`](.env.example) and
        command: ["tracecad", "worker"]
        environment:
          LOG_LEVEL: ${LOG_LEVEL:-INFO}
-         # One folder for each emulator below, in their order.
-         TRACE_EMULATOR_DIR: /run/trace-emulator:/run/trace-emulator-2:/run/trace-emulator-3:/run/trace-emulator-4:/run/trace-emulator-5:/run/trace-emulator-6:/run/trace-emulator-7
+         TRACE_EMULATOR_DIR: /run/trace-emulator
+         TRACE_EMULATORS: ${TRACE_EMULATORS:-7}
        # Workers execute project tools without network access.
        network_mode: none
        volumes:
          - trace-data:/data
-         - firmware-runs:/run/trace-emulator
-         - firmware-runs-2:/run/trace-emulator-2
-         - firmware-runs-3:/run/trace-emulator-3
-         - firmware-runs-4:/run/trace-emulator-4
-         - firmware-runs-5:/run/trace-emulator-5
-         - firmware-runs-6:/run/trace-emulator-6
-         - firmware-runs-7:/run/trace-emulator-7
+         - emulators:/run/trace-emulator
        read_only: true
        tmpfs:
          - /tmp:size=1g
@@ -223,22 +228,27 @@ The blocks below are generated from [`.env.example`](.env.example) and
          retries: 12
          start_period: 5s
 
-     # Each emulator has one run at a time, so this many work side by side. For one more, add a block here, a volume below,
-     # and its folder and mount to `worker`.
-     emulator: &emulator
+     # Runs firmware. For more or fewer emulators, set TRACE_EMULATORS in .env and run docker compose up -d.
+     emulator:
        image: hub.docker.visnovsky.us/library/trace:latest
        # The service ends after each run on purpose, so every run gets a fresh container.
        restart: unless-stopped
-       # Runs firmware in the patched emulator. No network, no project data.
+       deploy:
+         replicas: ${TRACE_EMULATORS:-7}
+       # No network, no project data.
        command: ["python", "-m", "tracecad.firmware.emulator_service"]
        network_mode: none
        environment:
          TRACE_EMULATOR_DIR: /run/trace-emulator
+         TRACE_EMULATOR_FILES: /run/trace-run
        volumes:
-         - firmware-runs:/run/trace-emulator
+         # All emulators share this folder, so they may only read it.
+         - emulators:/run/trace-emulator:ro
        read_only: true
        tmpfs:
          - /tmp:size=16m,noexec,nosuid
+         # The files of a run stay inside its own container.
+         - /run/trace-run:size=64m,nr_inodes=64,mode=0700,uid=10001,gid=10001,nosuid,nodev,noexec
        cap_drop: [ALL]
        security_opt:
          - no-new-privileges:true
@@ -247,46 +257,23 @@ The blocks below are generated from [`.env.example`](.env.example) and
        pids_limit: 128
        stop_grace_period: 15s
        healthcheck:
-         test: ["CMD", "python", "-m", "tracecad.firmware.emulator_service", "--check"]
+         # closed-python is a Python that this user can run but not read, so a run cannot look into the check.
+         test: ["CMD", "closed-python", "-I", "-S", "/app/tracecad/firmware/emulator_health.py"]
          interval: 30s
          timeout: 5s
          retries: 3
          start_period: 30s
 
-     emulator-2:
-       <<: *emulator
-       volumes: [firmware-runs-2:/run/trace-emulator]
-     emulator-3:
-       <<: *emulator
-       volumes: [firmware-runs-3:/run/trace-emulator]
-     emulator-4:
-       <<: *emulator
-       volumes: [firmware-runs-4:/run/trace-emulator]
-     emulator-5:
-       <<: *emulator
-       volumes: [firmware-runs-5:/run/trace-emulator]
-     emulator-6:
-       <<: *emulator
-       volumes: [firmware-runs-6:/run/trace-emulator]
-     emulator-7:
-       <<: *emulator
-       volumes: [firmware-runs-7:/run/trace-emulator]
-
    volumes:
      trace-data:
      identity-data:
-     firmware-runs: &firmware-runs
+     # Where the worker and the emulators reach each other. No files of a run.
+     emulators:
        driver: local
        driver_opts:
          type: tmpfs
          device: tmpfs
-         o: "size=64m,nr_inodes=64,mode=0700,uid=10001,gid=10001,nosuid,nodev,noexec"
-     firmware-runs-2: *firmware-runs
-     firmware-runs-3: *firmware-runs
-     firmware-runs-4: *firmware-runs
-     firmware-runs-5: *firmware-runs
-     firmware-runs-6: *firmware-runs
-     firmware-runs-7: *firmware-runs
+         o: "size=1m,nr_inodes=256,mode=0770,uid=0,gid=10001,nosuid,nodev,noexec"
 
    networks:
      trace:
@@ -323,7 +310,8 @@ To open Trace from other devices, set up an HTTPS proxy as described in
 
 [Back up both volumes](docs/hosting.md#back-up-and-restore-both-volumes) first.
 Follow the [upgrade instructions](docs/hosting.md#update), including the
-one-time database service transition when upgrading an older Compose file.
+one-time database service transition when upgrading an older Compose file, and
+the one-time `--remove-orphans` if yours has no `TRACE_EMULATORS` yet.
 The Compose file follows the latest release, so take the Compose file from the
 newest release, replace yours with it, and then pull. Keep the old file, image
 and backup together for rollback.

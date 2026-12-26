@@ -2,7 +2,6 @@
   {
     "project": "firmware-pass",
     "status": "pass",
-    "old_compose": true,
     "trace_pulse_gpio": 25,
     "expected_checks": [{"kind": "pulse", "gpio": 25, "status": "pass"}],
     "scenario": {
