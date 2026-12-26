@@ -257,6 +257,7 @@ The blocks below are generated from [`.env.example`](.env.example) and
        pids_limit: 128
        stop_grace_period: 15s
        healthcheck:
+         # closed-python is a Python that this user can run but not read, so a run cannot look into the check.
          test: ["CMD", "closed-python", "-I", "-S", "/app/tracecad/firmware/emulator_health.py"]
          interval: 30s
          timeout: 5s
@@ -309,7 +310,8 @@ To open Trace from other devices, set up an HTTPS proxy as described in
 
 [Back up both volumes](docs/hosting.md#back-up-and-restore-both-volumes) first.
 Follow the [upgrade instructions](docs/hosting.md#update), including the
-one-time database service transition when upgrading an older Compose file.
+one-time database service transition when upgrading an older Compose file, and
+the one-time `--remove-orphans` if yours has no `TRACE_EMULATORS` yet.
 The Compose file follows the latest release, so take the Compose file from the
 newest release, replace yours with it, and then pull. Keep the old file, image
 and backup together for rollback.

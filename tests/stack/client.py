@@ -288,6 +288,16 @@ def works_with(name, count):
     print(f"{count} emulators: a run works: pass", flush=True)
 
 
+def qualify(name):
+    """Run the scenario of the project once more."""
+    base, scenario = scenario_of(name)
+    run = request(base + "/run", scenario)
+    status = wait_for(f"{base}/runs/{run['id']}", lambda value: value["status"] not in ("queued", "running"))["status"]
+    if status != "pass":
+        raise RuntimeError(f"{name}: the new qualification run ended as {status}")
+    print(f"{name}: a new qualification run: pass", flush=True)
+
+
 def leave_waiting(name, note):
     """Two long runs of a member work at once. A third one waits, and its path goes into the file `note`."""
     working = [start(name, LONG_RUN_NS) for _ in range(2)]
@@ -299,14 +309,18 @@ def leave_waiting(name, note):
     print("Two long runs work and a third one waits: pass", flush=True)
 
 
-def refuses(name):
+def scenario_of(name):
+    """The firmware path of a project, and what asks for a run of its scenario."""
     row = next(scenario for scenario in SCENARIOS if scenario["project"] == name)
-    base = f"/api/projects/{name}/firmware"
     revision = request(f"/api/projects/{name}")["revision"]
-    result = request(base + "/run", {
-        "expected": revision, "ref": row.get("component", {}).get("ref", "U1"),
-        "scenario_id": row["scenario"]["id"],
-    }, 503)
+    return f"/api/projects/{name}/firmware", {
+        "expected": revision, "ref": row.get("component", {}).get("ref", "U1"), "scenario_id": row["scenario"]["id"],
+    }
+
+
+def refuses(name):
+    base, scenario = scenario_of(name)
+    result = request(base + "/run", scenario, 503)
     if result != {"detail": "Firmware runs are not available on this server."}:
         raise RuntimeError(f"Unexpected refusal: {result}")
 
@@ -371,6 +385,8 @@ if mode == "run":
     run_sessions(PROJECT)
 elif mode == "works":
     works_with(PROJECT, int(details[0]))
+elif mode == "qualify":
+    qualify(PROJECT)
 elif mode == "wait":
     leave_waiting(PROJECT, Path(details[0]))
 elif mode == "off":
@@ -387,4 +403,4 @@ elif mode == "old":
     refuses(PROJECT)
     print("Old Compose: run refused with HTTP 503", flush=True)
 else:
-    raise ValueError("Expected mode: run, works, wait, off, go-on, one or old")
+    raise ValueError("Expected mode: run, works, qualify, wait, off, go-on, one or old")

@@ -120,7 +120,7 @@ services:
         - action: rebuild
           path: ../uv.lock
 
-  # Runs firmware. For more or fewer emulators, set TRACE_EMULATORS in .env and run docker compose up -d.
+  # Runs firmware. For more or fewer emulators, set TRACE_EMULATORS in docker/.env and repeat the command at the top.
   emulator:
     build:
       context: ..
@@ -154,6 +154,7 @@ services:
     pids_limit: 128
     stop_grace_period: 15s
     healthcheck:
+      # closed-python is a Python that this user can run but not read, so a run cannot look into the check.
       test: ["CMD", "closed-python", "-I", "-S", "/app/tracecad/firmware/emulator_health.py"]
       interval: 30s
       timeout: 5s

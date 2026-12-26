@@ -15,6 +15,8 @@ compose=(docker compose)
 cleanup() {
   status=$?
   trap - EXIT
+  # A number that Compose refuses can stop `down` as well.
+  write_env
   run_compose down --volumes --remove-orphans --timeout 1 >/dev/null 2>&1 || true
   docker volume ls -q --filter "label=com.docker.compose.project=$project" | xargs docker volume rm >/dev/null 2>&1 || true
   rm -rf "$work"

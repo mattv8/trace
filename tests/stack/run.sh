@@ -103,7 +103,22 @@ client() { python3 "$root/tests/stack/client.py" "$parts" "$@"; }
 
 containers() { docker ps -q --no-trunc --filter "label=com.docker.compose.project=$project" "$@" | sort; }
 
-healthy_emulators() { containers --filter label=com.docker.compose.service=emulator --filter health=healthy | grep -c . || true; }
+emulators() { containers --filter label=com.docker.compose.service=emulator "$@"; }
+
+# Docker keeps saying "healthy" for a while when an emulator has lost its seat, so ask each one now.
+expect_emulators_answer() {
+  local emulator attempt
+  for emulator in $(emulators); do
+    for ((attempt = 0; attempt < 60; attempt++)); do
+      if docker exec "$emulator" closed-python -I -S /app/tracecad/firmware/emulator_health.py 2>/dev/null; then continue 2; fi
+      sleep 1
+    done
+    echo "Emulator $emulator has no seat" >&2
+    return 1
+  done
+}
+
+healthy_emulators() { emulators --filter health=healthy | grep -c . || true; }
 
 use_tested_image "$root/docker-compose.yml" "$work/image.json"
 use_tested_image "$root/tests/stack/docker-compose.7205a48.yml" "$work/seven-image.json"
@@ -155,6 +170,19 @@ if [[ "$(healthy_emulators) $(grep -c 'All 16 places are taken' "$work/eighteen.
   exit 1
 fi
 client works 16
+
+# From more to fewer, Compose keeps the emulators that stay. They have to take a seat from the new worker.
+before=$(emulators)
+set_emulators 2
+after=$(emulators)
+if [[ $(grep -c . <<< "$after") != 2 || $(grep -cFxf <(echo "$before") <<< "$after") != 2 ]]; then
+  echo "18 to 2 emulators: expected two of the former ones" >&2
+  exit 1
+fi
+expect_emulators_answer
+client works 2
+client qualify
+expect_emulators_answer
 
 # Who updates the image alone keeps the Compose file with seven blocks, or the one with a single emulator for everything.
 replace_with new "${base[@]}" -f "$root/tests/stack/docker-compose.7205a48.yml" -f "$work/seven-image.json"

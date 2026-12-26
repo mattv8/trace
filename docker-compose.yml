@@ -149,6 +149,7 @@ services:
     pids_limit: 128
     stop_grace_period: 15s
     healthcheck:
+      # closed-python is a Python that this user can run but not read, so a run cannot look into the check.
       test: ["CMD", "closed-python", "-I", "-S", "/app/tracecad/firmware/emulator_health.py"]
       interval: 30s
       timeout: 5s
