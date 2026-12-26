@@ -69,9 +69,11 @@ head -c 4194304 /dev/zero | tr '\000' '\377' > "$flash"
 status=0
 (sleep 8) | timeout -s TERM 6 qemu-system-xtensa -machine esp32 -drive "file=$flash,if=mtd,format=raw" \
   -display none -monitor none -serial stdio -nic none > "$output" 2>&1 || status=$?
-test "$status" = 124
-grep -q '^ets Jul 29 2019' "$output"
-grep -q '^invalid header: 0xffffffff' "$output"
+if [ "$status" != 124 ] || ! grep -q '^ets Jul 29 2019' "$output" || ! grep -q '^invalid header: 0xffffffff' "$output"; then
+  echo "Blank flash image: expected status 124 and the ROM's banner and invalid header, got status $status and this output:" >&2
+  cat "$output" >&2
+  exit 1
+fi
 rm -f "$flash" "$output"
 test -d "$KICAD10_FOOTPRINT_DIR"
 test -d "$KICAD10_3DMODEL_DIR"
