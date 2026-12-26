@@ -14,6 +14,7 @@ const notes = { version: 2, saved, writer, text: '## Parts\n- Diode', versions: 
 ], guide: { topics: [{ id: 'parts', title: 'Parts', hint: 'Parts on hand' }], setup_prompt: 'Setup prompt', add_parts_prompt: 'Add prompt' } }
 const now = new Date(saved)
 const render = (state: SystemNotesState, personal = false, isWide = false) => renderToStaticMarkup(<SystemNotesView state={state} store={store} personal={personal} isWide={isWide} now={now} />)
+const elementIn = (page: ReturnType<typeof createTestPage>, id: string) => page.place.all().find(node => node.handlers?.id as unknown === id)!
 
 describe('SystemNotesView', () => {
   it('offers retry only after a failed load', () => {
@@ -133,7 +134,7 @@ describe('System notes interactions', () => {
   let root: Root
   const actions = { ...store, save: vi.fn(), close: vi.fn(), view: vi.fn(), backToCurrent: vi.fn(), keepEditing: vi.fn(), discard: vi.fn() } as unknown as SystemNotesStore
   const draft = { base: { version: 2, text: notes.text }, start: notes.text, text: 'changed', status: 'open' as const, error: null }
-  const find = (id: string) => page.place.all().find(node => node.handlers?.id === id)!
+  const find = (id: string) => elementIn(page, id)
   const show = async (state: SystemNotesState, isWide = false) => {
     root.render(<SystemNotesView state={state} store={actions} personal={false} isWide={isWide} now={now} />)
     await page.someTasks()
@@ -231,7 +232,9 @@ describe('System notes container', () => {
   const api = { systemNotes: requests, systemNotesVersion: vi.fn(), saveSystemNotes: vi.fn() } as unknown as Parameters<typeof SystemNotes>[0]['api']
   const addWindow = vi.fn()
   const removeWindow = vi.fn()
+  const stopPolling = vi.fn()
   const escapeRef = { current: () => false }
+  const find = (id: string) => elementIn(page, id)
   beforeEach(() => {
     vi.clearAllMocks()
     for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
@@ -243,7 +246,7 @@ describe('System notes container', () => {
     })
     Object.assign(page.globals.window, {
       setInterval: (handler: () => void) => { poll = handler; return 1 },
-      clearInterval: vi.fn(),
+      clearInterval: stopPolling,
       addEventListener: addWindow,
       removeEventListener: removeWindow,
     })
@@ -266,24 +269,24 @@ describe('System notes container', () => {
     await page.someTasks()
     expect(requests).toHaveBeenCalledTimes(3)
     await show(false)
-    expect(page.globals.window.clearInterval).toHaveBeenCalled()
+    expect(stopPolling).toHaveBeenCalled()
   })
   it('registers beforeunload only when the draft becomes dirty', async () => {
     await show(true)
     expect(addWindow).not.toHaveBeenCalledWith('beforeunload', expect.anything())
-    page.place.all().find(node => node.handlers?.id === 'system-notes-edit')!.handlers.onClick()
+    find('system-notes-edit').handlers.onClick()
     await page.someTasks()
-    page.place.all().find(node => node.handlers?.id === 'system-notes-text')!.handlers.onChange({ target: { value: 'changed' } })
+    find('system-notes-text').handlers.onChange({ target: { value: 'changed' } })
     await page.someTasks()
     expect(addWindow).toHaveBeenCalledWith('beforeunload', expect.any(Function))
-    page.place.all().find(node => node.handlers?.id === 'system-notes-text')!.handlers.onChange({ target: { value: notes.text } })
+    find('system-notes-text').handlers.onChange({ target: { value: notes.text } })
     await page.someTasks()
     expect(removeWindow).toHaveBeenCalledWith('beforeunload', expect.any(Function))
   })
   it('uses Escape only for a viewed version and clears its handler on unmount', async () => {
     await show(true)
     expect(escapeRef.current()).toBe(false)
-    page.place.all().find(node => node.handlers?.id === 'system-notes-version-1')!.handlers.onClick()
+    find('system-notes-version-1').handlers.onClick()
     await page.someTasks()
     expect(escapeRef.current()).toBe(true)
     await page.someTasks()
@@ -293,9 +296,9 @@ describe('System notes container', () => {
   })
   it('announces a draft only after the page is reopened', async () => {
     await show(true)
-    page.place.all().find(node => node.handlers?.id === 'system-notes-edit')!.handlers.onClick()
+    find('system-notes-edit').handlers.onClick()
     await page.someTasks()
-    page.place.all().find(node => node.handlers?.id === 'system-notes-text')!.handlers.onChange({ target: { value: 'unsaved' } })
+    find('system-notes-text').handlers.onChange({ target: { value: 'unsaved' } })
     await page.someTasks()
     expect(page.place.text).not.toContain('Your unsaved changes are still here.')
     await show(false)
@@ -313,7 +316,7 @@ describe('System notes container', () => {
     const field = new TextArea()
     Object.assign(page.globals.document, { getElementById: (id: string) => id === 'system-notes-text' ? field : null })
     await show(true)
-    page.place.all().find(node => node.handlers?.id === 'system-notes-edit')!.handlers.onClick()
+    find('system-notes-edit').handlers.onClick()
     await page.someTasks()
     expect(field.setSelectionRange).toHaveBeenLastCalledWith(0, 0)
     expect(field.scrollTop).toBe(0)
@@ -323,7 +326,7 @@ describe('System notes container', () => {
     }
     root.render(<SystemNotes api={emptyApi} isOpen personal={false} escapeRef={escapeRef} />)
     await page.someTasks()
-    page.place.all().find(node => node.handlers?.id === 'system-notes-outline')!.handlers.onClick()
+    find('system-notes-outline').handlers.onClick()
     await page.someTasks()
     expect(field.setSelectionRange).toHaveBeenLastCalledWith(9, 9)
   })
