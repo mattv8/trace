@@ -950,8 +950,6 @@ class ServiceBackend:
     """Runs each firmware process in the emulator service, over its control socket (trace.emulator/1)."""
 
     def __init__(self, place: Place, binary: Path, store_root: Path):
-        if not isinstance(place, Place):
-            place = places([place])[0]
         self.place = place
         self.directory = place.folder
         self.binary = Path(binary)
@@ -963,10 +961,6 @@ class ServiceBackend:
         self._ready_while_lent = False
         self._digest_key = None
         self._digest = None
-
-    @classmethod
-    def from_environment(cls, store_root: Path) -> "ServiceBackend":
-        return cls(service_places()[0], emulator_service.BINARY, store_root)
 
     def _exclusive(self) -> bool:
         """Hold the store's service lock: one worker per volume. Tried without waiting until it is taken."""
@@ -1229,6 +1223,8 @@ class ServiceBackend:
             with _private_directory(self.directory) as root:
                 return all([emulator_service.remove_entry(root, ".new-" + run_id),
                             emulator_service.remove_entry(root, run_id)])
+        except FileNotFoundError:
+            return True  # A place without its volume holds nothing of any run.
         except OSError:
             return False
 

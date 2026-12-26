@@ -391,6 +391,10 @@ def test_backend_stage_and_reap_leave_nothing_behind(service, volume, stub):
     assert not (volume / RUN).exists()
 
 
+def test_a_place_without_its_folder_holds_nothing_of_a_run(volume, stub):
+    assert backend_for(volume / "absent", stub("complete")).reap(RUN) is True
+
+
 @pytest.mark.parametrize("plant", ["link", "fifo", "directory", "oversized"])
 def test_planted_output_is_never_followed_or_read(volume, stub, tmp_path, plant):
     """A planted entry where the service writes its outputs: the worker refuses it, never reads outside."""

@@ -495,6 +495,7 @@ for line in sys.stdin:
     open(sys.argv[1] + "/lines", "a").write(line)
     if line == "I 9 1\\n":
         break
+time.sleep(0.2)
 sys.exit(3)
 """
 
@@ -547,6 +548,8 @@ def test_the_guard_hands_on_inputs_and_the_exit_status(guarded):
     say(guarded, b"I 4 1\nK\nI 9 1\n")
     assert guarded.wait(timeout=10) == 3
     assert (guarded.work / "lines").read_text() == "I 4 1\nI 9 1\n"
+    last = (guarded.work.parent / "tmp" / "lab.clock").read_bytes()
+    assert (guarded.work / "lab.clock").read_bytes() == last
 
 
 @pytest.mark.parametrize("line", [b"K\n", b"P\n"])
