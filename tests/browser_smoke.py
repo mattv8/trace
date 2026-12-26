@@ -1294,8 +1294,16 @@ def exercise_long_record(page: Page, fake: FirmwareFake, label: str) -> None:
     number.fill("99")
     number.press("Enter")
     expect(number).to_have_value("3")
+    fake.long.is_down = True
     serial.get_by_role("button", name="Earlier").press("Enter")
+    expect(serial.get_by_role("alert")).to_contain_text("Part 2 could not be loaded.")
+    expect(number).to_have_value("3")
+    expect(serial).to_contain_text("035999 s  status ok")
+    fake.long.is_down = False
+    serial.get_by_role("button", name="Retry").press("Enter")
     expect(number).to_have_value("2")
+    expect(serial).not_to_contain_text("035999 s  status ok")
+    expect(serial.get_by_role("alert")).to_have_count(0)
     expect_unique_ids(page)
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
 
