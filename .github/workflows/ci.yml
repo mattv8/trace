@@ -343,7 +343,7 @@ jobs:
             if [ "${#parent_list[@]}" -ne 3 ]; then
               echo "changed=true" >> "$GITHUB_OUTPUT"
             else
-              changes=$(git diff --name-only HEAD^1 HEAD -- .github/workflows/ci.yml docker docker-compose.yml .env.example tools/esp32/qemu tools/ngspice tracecad examples firmware/rmt_host firmware/esp32_guest tests/stack tests/test_coupling_native.py tests/coupling_fixtures.py tests/test_sim_private.py tools/renode tools/mcu apps/web pyproject.toml uv.lock LICENSE .dockerignore)
+              changes=$(git diff --name-only HEAD^1 HEAD -- .github/workflows/ci.yml docker docker-compose.yml .env.example tools/esp32/qemu tools/ngspice tracecad examples firmware/rmt_host firmware/esp32_guest tests/stack tests/test_coupling_native.py tests/coupling_fixtures.py tests/test_firmware_confine.py tests/test_sim_private.py tools/renode tools/mcu apps/web pyproject.toml uv.lock LICENSE .dockerignore)
               if [ -n "$changes" ]; then
                 echo "changed=true" >> "$GITHUB_OUTPUT"
               else
@@ -469,23 +469,19 @@ jobs:
           sh tools/ngspice/check.sh tools/ngspice/digests.lock installed
           uv sync --frozen
           uv run --frozen python tools/ngspice/compare.py --left local:/opt/ngspice/bin/ngspice --right docker:trace:ci
-      - name: Run private model in isolated release image
+      - name: Try what a firmware run cannot reach in its emulator
         if: steps.changes.outputs.changed == 'true'
+        timeout-minutes: 5
+        shell: bash
+        env:
+          TRACE_EMULATOR_IMAGE: trace:ci
         run: |
-          image_id="$(docker image inspect --format '{{.Id}}' trace:ci)"
-          test -n "$image_id"
-          TRACE_NGSPICE_IMAGE="$image_id" uv run --frozen python -c '
-          import pytest
-          class NoSkips:
-              skipped = []
-              def pytest_runtest_logreport(self, report):
-                  if report.skipped:
-                      self.skipped.append(report.nodeid)
-          plugin = NoSkips()
-          code = pytest.main(["-q", "tests/test_sim_private.py"], plugins=[plugin])
-          if code != 0 or plugin.skipped:
-              raise SystemExit(f"test_sim_private failed (code={code}, skipped={plugin.skipped})")
-          '
+          uv run --frozen pytest -q -rs -p no:cacheprovider tests/test_firmware_confine.py | tee "$RUNNER_TEMP/confine.log"
+          # Some calls have nothing to compare with where the system itself refuses them. Nothing else may be skipped.
+          if grep '^SKIPPED' "$RUNNER_TEMP/confine.log" | grep -v 'this system itself'; then
+            echo "::error::A test of the emulator's isolation was skipped."
+            exit 1
+          fi
       - name: Couple firmware with circuits
         if: steps.changes.outputs.changed == 'true'
         timeout-minutes: 25
@@ -537,6 +533,22 @@ jobs:
             jq '{services: (.services | del(.db) | map_values({image: "trace:ci"}))}' > "$RUNNER_TEMP/image.json"
           docker compose --env-file "$RUNNER_TEMP/trace.env" -f docker-compose.yml -f "$RUNNER_TEMP/image.json" config --format json |
             jq -e '[.services | del(.db)[].image] | length > 2 and all(. == "trace:ci")'
+      - name: Change the number of emulators with old and new Docker Compose
+        timeout-minutes: 10
+        env:
+          DOCKER_API_VERSION: "1.44"  # Docker Compose 2.23.1 asks for an older one, which new Docker versions refuse.
+        run: |
+          # The oldest version that README.md allows, one in between, and the one of this machine.
+          for release in \
+            2.23.1:4f9b5313cf3eb1651b65aa6fc2fe1f59eb3812b7566f7c1b853be429b81bf3ab \
+            2.34.0:94a416c6f2836a0a1ba5eb3feb00f2e700a9d98311f062c4c61494ccbf3cd457; do
+            file="$RUNNER_TEMP/compose-${release%%:*}"
+            curl -fsSL --retry 3 -o "$file" "https://github.com/docker/compose/releases/download/v${release%%:*}/docker-compose-linux-x86_64"
+            echo "${release#*:}  $file" | sha256sum --check
+            chmod +x "$file"
+          done
+          bash tests/stack/emulator_count.sh "$RUNNER_TEMP/compose-2.23.1" "$RUNNER_TEMP/compose-2.34.0"
+          bash tests/stack/emulator_count.sh
       - run: shellcheck tests/check_readme_sync.sh docker/scripts/smoke.sh .github/scripts/*.sh tests/stack/*.sh tools/ngspice/*.sh
 
   # All 108 cases of docs/transfer-gate.md. Two workers leave each solver a physical core.

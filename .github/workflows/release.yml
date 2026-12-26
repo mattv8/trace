@@ -82,7 +82,7 @@ jobs:
           mkdir -p "$smoke_dir"
           cp docker-compose.yml "$smoke_dir/docker-compose.yml"
           cp .env.example "$smoke_dir/.env"
-          unset PORT LOG_LEVEL TRACE_BIND_IP TRACE_PUBLIC_URL
+          unset PORT LOG_LEVEL TRACE_BIND_IP TRACE_PUBLIC_URL TRACE_EMULATORS
           password="$(openssl rand -hex 32)"
           printf '\nPOSTGRES_PASSWORD=%s\nPORT=18301\nTRACE_BIND_IP=127.0.0.1\n' "$password" >> "$smoke_dir/.env"
           export STACK_IMAGE="$IMAGE:$TAG"
