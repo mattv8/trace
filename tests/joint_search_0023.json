@@ -25,7 +25,7 @@
   "buck-reference": 1.0107871604013001,
   "light-load-rise": 0.004807839799211365,
   "feedback-divider": -0.20322521553051023,
-  "buck-slope": 590614.7612892191,
+  "buck-ramp": 1.4315834222776616,
   "buck-zero": 1.8010918563215525e-11,
   "buck-shutdown": 3.5478255999688093,
   "feedforward": 23.088806178605996,

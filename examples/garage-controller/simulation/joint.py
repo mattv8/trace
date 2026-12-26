@@ -14,7 +14,7 @@ from tracecad.lab_garage_parts import ASSUMPTIONS, BULK_STORAGE, PARTS
 from tracecad.sim import models
 from tracecad.sim.contracts import SimulationSpec
 
-MODELS = {"lmr36510a": "3", "tps2116": "3", "fuse0466": "2", "smaj33a": "2", "tps3808g01": "2", "tlv803ea29": "2", "aqy212sx": "2"}
+MODELS = {"lmr36510a": "4", "tps2116": "3", "fuse0466": "2", "smaj33a": "2", "tps3808g01": "2", "tlv803ea29": "2", "aqy212sx": "2"}
 LOSS_S, STOP_S = 0.1, 0.13
 ACCESSORY_V, MCU_A = 12.0, 0.5
 RATED_OUTPUT_A = 1.0
@@ -137,6 +137,7 @@ def converter_parameters() -> list[dict]:
     stop, drop = buck["uvlo_falling"], buck["input_voltage"].min - buck["uvlo_rising"].max
     record = models.inspect("lmr36510a")["characterization"]
     rise, slope, zero = (record["assumptions"][name] for name in ("light_load_rise", "slope_compensation", "compensation_capacitance"))
+    ramp = tuple(ampere_per_s / record["facts"]["switching_frequency"]["typ"] for ampere_per_s in fitted(slope))
     from_record = [recorded(name, "U2", value, record) for name, value in CONVERTER_RECORD.items()]
     # The derived `start-threshold` carries this one into the circuit.
     next(item for item in from_record if item["id"] == "buck-start")["targets"] = []
@@ -152,7 +153,8 @@ def converter_parameters() -> list[dict]:
         parameter("feedback-divider", "%", either_way(divider), variation(("R10",), "tolerance_pct"), "datasheet",
                   f"{PARTS['RT0402']['temperature_coefficient'].source}: 0.1 % and 25 ppm/K over 55 K, R10 and R11 in opposite "
                   "directions."),
-        parameter("buck-slope", "A/s", fitted(slope), [], "calculation", "Range of the converter model. " + slope["rationale"]),
+        # The derived `buck-slope-set` carries it into the circuit.
+        parameter("buck-ramp", "A", ramp, [], "calculation", "Range of the converter model, per clock period. " + slope["rationale"]),
         parameter("buck-zero", "F", fitted(zero), device("U2", "compensation_capacitance"), "calculation",
                   "Range of the converter model. " + zero["rationale"]),
         parameter("buck-shutdown", "V", (stop.typ, stop.min, stop.max + drop), device("U2", "uvlo_falling"), "calculation",
@@ -255,16 +257,9 @@ def derived(name: str, unit: str, of: str, curve: list[list[float]], targets: li
 
 
 def ramp_values(clock: dict) -> list[dict]:
-    """The slope compensation as the current that it takes off the peak limit within one period, and back.
-
-    The curve of 1/f is straight between its points, which makes the slope up to 0.02 % larger.
-    """
-    points = [clock["low"] + step * 10e3 for step in range(round((clock["high"] - clock["low"]) / 10e3) + 1)]
-    return [
-        derived("buck-ramp", "A", "buck-clock", [[hertz, 1 / hertz] for hertz in points], [],
-                "Slope compensation over one period of the clock.", times="buck-slope"),
-        derived("buck-slope-set", "A/s", "buck-clock", [[hertz, hertz] for hertz in (clock["low"], clock["high"])],
-                device("U2", "slope_compensation"), "The declared slope again, from its ramp in one period.", times="buck-ramp")]
+    """The slope compensation follows the clock, because it takes the same current off the peak limit in every period."""
+    return [derived("buck-slope-set", "A/s", "buck-clock", [[hertz, hertz] for hertz in (clock["low"], clock["high"])],
+                    device("U2", "slope_compensation"), "The ramp of one period at this clock.", times="buck-ramp")]
 
 
 def derived_values(parameters: list[dict]) -> list[dict]:
