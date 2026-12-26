@@ -91,6 +91,14 @@ def test_project_notes_guidance_and_schema(tmp_path):
     assert "project_note" in description
 
 
+def test_agents_are_told_to_work_without_credentials(tmp_path):
+    server = create_server(Store(tmp_path), hosted=True)
+    assert "Never ask the user for one" in server.instructions
+    assert "do not call Trace's HTTP API" in server.instructions
+    descriptions = {tool.name: tool.description for tool in anyio.run(server.list_tools)}
+    assert "HTTP" not in descriptions["firmware_register"]
+
+
 def test_project_and_schematic_cas(server):
     design = {"name": "test", "components": [{"ref": "R1", "pins": {"1": "GND"}}]}
     created = call(server, "project_create", design=design)
