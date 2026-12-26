@@ -589,12 +589,15 @@ def test_a_scheduled_fault_is_for_evidence(tmp_path):
         backend().execute(RUN, workdir(tmp_path), 100, list, faults="t=50:stall=pro", allowance=Goes())
 
 
+# Like QEMU, it keeps eight bytes in the clock from the start and changes them in place, so no copy is ever empty.
 GUARDED = """
 import os, sys, threading, time
+clock = os.open(sys.argv[2] + "/lab.clock", os.O_WRONLY | os.O_CREAT)
+os.pwrite(clock, bytes(8), 0)
 def count():
     for step in range(10**6):
         open(sys.argv[1] + "/steps", "a").write("s")
-        open(sys.argv[2] + "/lab.clock", "wb").write(step.to_bytes(8, "little"))
+        os.pwrite(clock, step.to_bytes(8, "little"), 0)
         time.sleep(0.01)
 open(sys.argv[1] + "/pid", "w").write(str(os.getpid()))
 threading.Thread(target=count, daemon=True).start()
