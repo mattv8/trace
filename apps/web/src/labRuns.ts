@@ -1,3 +1,6 @@
+import type { FirmwareRun } from './firmwareLive'
+import type { LabRunReasonCode } from './lab'
+
 type Tone = 'pass' | 'fail' | 'warning' | 'info' | 'neutral'
 
 const SECONDS_PER_MINUTE = 60
@@ -8,6 +11,19 @@ const MS_PER_MINUTE = SECONDS_PER_MINUTE * MS_PER_SECOND
 const MS_PER_HOUR = MINUTES_PER_HOUR * MS_PER_MINUTE
 const MS_PER_DAY = HOURS_PER_DAY * MS_PER_HOUR
 const SESSION_RESULT = 'session'
+
+/** What the summary of an ended run needs to say how it ended and to offer a new start. */
+export type RunEnding = {
+  /** Undefined for a run that ended by itself, or before endings were kept. */
+  code: LabRunReasonCode | undefined
+  /** The time limit of the project in seconds, null until it is known. */
+  limitS: number | null
+  canRun: boolean
+  isCurrentRevision: boolean
+  isStarting: boolean
+  /** The limit in seconds that the project gets before the new start, null to leave it. */
+  onAgain(run: FirmwareRun, limitS: number | null): void
+}
 
 const SESSION_ENDINGS: Record<string, (duration: string) => string> = {
   stopped: (duration) => (duration ? `Switched off after ${duration}.` : 'Switched off before it started.'),

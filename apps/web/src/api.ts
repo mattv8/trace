@@ -1,11 +1,11 @@
 import type { Component, Finding, Job, Project, ProjectNote, ProjectSummary } from './types'
-import type { LabInfo, LabResultSummary, LabRun, LabRunAnswer, LabRunDetail, LabRunList, LabRunRequest, LabStoredResult } from './lab'
+import type { LabFirmwareRun, LabInfo, LabResultSummary, LabRun, LabRunAnswer, LabRunDetail, LabRunList, LabRunRequest, LabStoredResult } from './lab'
 import type { FirmwareEvidenceView, PinTraceView } from './labFirmware'
 import { parseFirmwareEvidence, parsePinTrace } from './labFirmwareGuard'
 import { decodeTrace } from './fieldApi'
 import type { FieldAnswer, FieldOptions, FieldSamples, FieldTrace, FieldTraceList, ImpedanceAnswer } from './fieldApi'
 import type { OnboardingInfo } from './onboarding'
-import type { FirmwareAssignment, FirmwareCapabilities, FirmwareExceptionRequest, FirmwareHistory, FirmwareLiveAnswer, FirmwareQualification, FirmwareReuse, FirmwareRun, FirmwareSerial, FirmwareTrace, SessionPhase } from './firmwareLive'
+import type { FirmwareAssignment, FirmwareCapabilities, FirmwareExceptionRequest, FirmwareHistory, FirmwareLiveAnswer, FirmwareMarks, FirmwareQualification, FirmwareReuse, FirmwareRun, FirmwareSerial, FirmwareSerialPage, FirmwareTrace, SessionPhase } from './firmwareLive'
 import type { ChipsAnswer, DeclareChipsAnswer, DeclareChipsRequest, SupplierAnswer } from './chips'
 
 export function projectFromHash(hash: string): string {
@@ -55,6 +55,7 @@ export class NetworkError extends Error {}
 export const DATA_RECEIVED = 'datareceived'
 
 const HTTP_ACCEPTED = 202
+const EVENTS_PER_PAGE = 512
 
 export function toBase64(bytes: Uint8Array): string {
   let binary = ''
@@ -159,6 +160,9 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
     labOpenRuns: async (name: string, signal?: AbortSignal): Promise<LabRunList> => (await request(`${projectPath(name)}/lab/runs`, { signal })).json(),
     labOpenRun: async (name: string, id: string, signal?: AbortSignal): Promise<LabRunDetail> => (await request(`${projectPath(name)}/lab/runs/${encodeURIComponent(id)}`, { signal })).json(),
     labRunStop: async (name: string, id: string, signal?: AbortSignal): Promise<LabRun> => ((await (await request(`${projectPath(name)}/lab/runs/${encodeURIComponent(id)}/stop`, { method: 'POST', signal })).json()) as { run: LabRun }).run,
+    /** For ids that begin with `fw-`, like the call below. */
+    labFirmwareRun: async (name: string, id: string, signal?: AbortSignal): Promise<LabFirmwareRun> => ((await (await request(`${projectPath(name)}/lab/runs/${encodeURIComponent(id)}`, { signal })).json()) as { run: LabFirmwareRun }).run,
+    labFirmwareRunStop: async (name: string, id: string, signal?: AbortSignal): Promise<LabFirmwareRun> => ((await (await request(`${projectPath(name)}/lab/runs/${encodeURIComponent(id)}/stop`, { method: 'POST', signal })).json()) as { run: LabFirmwareRun }).run,
     /** Without a run the number becomes the project's. With one, that run gets at least this much. Then, and with `raise_only`, the project's number never falls. */
     labLimit: async (name: string, body: { max_seconds: number; run?: string; raise_only?: boolean }, signal?: AbortSignal): Promise<{ max_seconds: number }> => (await request(`${projectPath(name)}/lab/limit`, { method: 'POST', body: JSON.stringify(body), signal })).json(),
     labResults: async (name: string, signal?: AbortSignal): Promise<LabResultSummary[]> => ((await (await request(`${projectPath(name)}/lab/results`, { signal })).json()) as { results: LabResultSummary[] }).results,
@@ -185,15 +189,20 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
     firmwareBuild: async (name: string, body: { expected: string; ref: string; bootloader: Uint8Array; partitions: Uint8Array; firmware: Uint8Array }): Promise<FirmwareAssignment> => (await request(`${projectPath(name)}/firmware/build`, { method: 'POST', body: JSON.stringify({ expected: body.expected, ref: body.ref, bootloader_b64: toBase64(body.bootloader), partitions_b64: toBase64(body.partitions), firmware_b64: toBase64(body.firmware) }) })).json(),
     firmwareHistory: async (name: string, revision: string): Promise<FirmwareHistory> => (await request(`${projectPath(name)}/firmware/history?revision=${encodeURIComponent(revision)}`)).json(),
     firmwareRun: async (name: string, body: { expected: string; ref: string; scenario_id: string }): Promise<FirmwareRun> => (await request(`${projectPath(name)}/firmware/run`, { method: 'POST', body: JSON.stringify(body) })).json(),
-    firmwareStart: async (name: string, body: { expected: string; ref: string }): Promise<FirmwareRun> => (await request(`${projectPath(name)}/firmware/start`, { method: 'POST', body: JSON.stringify(body) })).json(),
+    firmwareStart: async (name: string, body: { expected: string; ref: string; end_ns?: number }): Promise<FirmwareRun> => (await request(`${projectPath(name)}/firmware/start`, { method: 'POST', body: JSON.stringify(body) })).json(),
     firmwareReuse: async (name: string, body: { expected: string; ref: string; from_revision: string }): Promise<FirmwareReuse> => (await request(`${projectPath(name)}/firmware/reuse`, { method: 'POST', body: JSON.stringify(body) })).json(),
     firmwareSerial: async (name: string, id: string): Promise<FirmwareSerial> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(id)}/serial`)).json(),
+    /** Also while the run works. At most 262,144 bytes at once. */
+    firmwareSerialPage: async (name: string, id: string, { after, limit }: { after: number; limit: number }, signal?: AbortSignal): Promise<FirmwareSerialPage> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(id)}/serial?after=${after}&limit=${limit}`, { signal })).json(),
     firmwareLive: async (name: string, body: { expected: string; ref: string }): Promise<FirmwareRun> => (await request(`${projectPath(name)}/firmware/live`, { method: 'POST', body: JSON.stringify(body) })).json(),
     firmwareStop: async (name: string, runId: string): Promise<{ stopping: boolean }> => (await request(`${projectPath(name)}/firmware/stop`, { method: 'POST', body: JSON.stringify({ run_id: runId }) })).json(),
     firmwareLivePoll: async (name: string, runId: string, cursor: { eventsAfter: number; serialAfter: number; phase: SessionPhase | '' }, signal?: AbortSignal): Promise<FirmwareLiveAnswer> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(runId)}/live?events_after=${cursor.eventsAfter}&serial_after=${cursor.serialAfter}&phase=${encodeURIComponent(cursor.phase)}&wait=10`, { signal })).json(),
     firmwareRunStatus: async (name: string, id: string): Promise<FirmwareRun> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(id)}`)).json(),
-    firmwareTrace: async (name: string, id: string, after: number): Promise<FirmwareTrace> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(id)}/trace?after=${after}&limit=512`)).json(),
-    firmwareExperiment: async (name: string, body: { expected: string; ref: string; scenario_id: string; kind: 'experiment'; source_run: string }): Promise<FirmwareRun> => (await request(`${projectPath(name)}/firmware/run`, { method: 'POST', body: JSON.stringify(body) })).json(),
+    firmwareTrace: async (name: string, id: string, after: number): Promise<FirmwareTrace> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(id)}/trace?after=${after}&limit=${EVENTS_PER_PAGE}`)).json(),
+    /** The events from a chip time on. The next page is one of `firmwareTrace`. */
+    firmwareTraceFrom: async (name: string, id: string, fromNs: number, signal?: AbortSignal): Promise<FirmwareTrace> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(id)}/trace?from_ns=${fromNs}&limit=${EVENTS_PER_PAGE}`, { signal })).json(),
+    firmwareMarks: async (name: string, id: string, { fromNs, toNs }: { fromNs: number; toNs: number }, signal?: AbortSignal): Promise<FirmwareMarks> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(id)}/marks?from_ns=${fromNs}&to_ns=${toNs}`, { signal })).json(),
+    firmwareExperiment: async (name: string, body: { expected: string; ref: string; scenario_id: string; kind: 'experiment'; source_run?: string }): Promise<FirmwareRun> => (await request(`${projectPath(name)}/firmware/run`, { method: 'POST', body: JSON.stringify(body) })).json(),
     firmwareInject: async (name: string, body: { expected: string; run_id: string; gpio: number; level: number }): Promise<{ queued: boolean }> => (await request(`${projectPath(name)}/firmware/inject`, { method: 'POST', body: JSON.stringify(body) })).json(),
   }
 }

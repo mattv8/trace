@@ -1,13 +1,17 @@
 import { useRef, type CSSProperties, type ReactNode } from 'react'
 import type { FirmwareRun, FirmwareTimes } from './firmwareLive'
-import { evidenceLine, relativeTime, runBadge, runTitle, sessionEnd } from './labRuns'
+import type { LabFirmwareRun } from './lab'
+import { evidenceLine, relativeTime, runBadge, runTitle, sessionEnd, type RunEnding } from './labRuns'
 import { MetaRow } from './MetaRow'
 import { labIoBounds, labRunColumnsBounds } from './panelSizes'
 import { ResizeHandle } from './ResizeHandle'
 import { useContainerWidthBand, useResizablePane } from './useResizablePane'
 import './LabRunDetail.css'
 
-type Props = { run: FirmwareRun; times?: FirmwareTimes; now: Date; revision: string; history: string[]; problem: string; onRetry(): void; io: ReactNode; serial: ReactNode; pins: ReactNode; experiment: ReactNode; serialReadable: boolean }
+type Props = { run: FirmwareRun; times?: FirmwareTimes; now: Date; revision: string; history: string[]; problem: string; onRetry(): void; io: ReactNode; serial: ReactNode; pins: ReactNode; experiment: ReactNode; serialReadable: boolean
+  /** The run in the list of open runs, null once it has ended. */
+  open?: LabFirmwareRun | null
+  ending?: RunEnding }
 
 const MIN_SIDE_BY_SIDE_WIDTH_PX = 600
 

@@ -1,4 +1,5 @@
 import type { FieldRunState } from './fieldApi'
+import type { FirmwareRunKind } from './firmwareLive'
 import type { EvidenceMethod } from './labFirmware'
 
 export type LabSettings = Record<string, string | number>
@@ -129,18 +130,15 @@ export type LabResultSummary = { id: string; revision: string; created: string; 
 export type LabStoredResult = { id: string; revision: string; created: string; source: LabResultSummary['source']; report: LabReport; additional_diagnostics?: LabDiagnostic[] }
 
 export type LabRunState = 'waiting' | 'running' | 'done' | 'stopped' | 'limit' | 'memory' | 'failed' | 'interrupted'
-export type LabRunReasonCode = 'STOPPED' | 'LIMIT' | 'MEMORY' | 'DISK' | 'INVALID' | 'CRASHED' | 'INTERRUPTED' | 'NOT_STORED'
+export type LabRunReasonCode = 'STOPPED' | 'LIMIT' | 'MEMORY' | 'DISK' | 'INVALID' | 'CRASHED' | 'INTERRUPTED' | 'NOT_STORED' | 'UNATTENDED' | 'STORAGE' | 'OUTPUT'
 
 /** How far a run is on its axis. The unit is that of the axis, seconds for a transient. */
 export type LabRunReached = { axis: string; value: number; end: number }
 
-/** A run as the server tells it (lab_runs.py). Seconds count only while it works. */
-export type LabRun = {
+/** What every run says of itself (lab_runs.py). Seconds count only while it works. */
+type LabRunBase = {
   id: string
   revision: string
-  /** Shortened in the list of runs, complete in the answer for one run. */
-  settings: LabSettings
-  profile: LabProfile
   source: LabResultSummary['source']
   mine: boolean
   /** Another member's name. */
@@ -153,22 +151,48 @@ export type LabRun = {
   started: string | null
   ended: string | null
   seconds: number
-  /** Null for a built-in circuit, which keeps its own limit. */
+  /** Null for a built-in circuit and a qualification, which keep their own limits. */
   max_seconds: number | null
   own_limit: boolean
   /** Null while unknown, 1 only when the solver has ended. */
   progress: number | null
-  reached: LabRunReached | null
   needs_seconds: number | null
+  reason: { code: LabRunReasonCode; text: string } | null
+}
+
+/** A simulation. */
+export type LabRun = LabRunBase & {
+  /** Shortened in the list of runs, complete in the answer for one run. */
+  settings: LabSettings
+  profile: LabProfile
+  reached: LabRunReached | null
   /** The id of the stored result. */
   result: string | null
   report_until: string | null
-  reason: { code: LabRunReasonCode; text: string } | null
+}
+
+/** What must end, or make room, before a run begins or goes on. `turn` means a processor. */
+export type LabRunWaitsFor = 'emulator' | 'member' | 'live' | 'qualification' | 'impedance' | 'turn'
+
+/** A run of the emulated chip (firmware/runs.py). Its id is `fw-` and the id that the firmware routes take. */
+export type LabFirmwareRun = LabRunBase & {
+  /** The chip time in seconds up to which the record is complete. A live view has no end. */
+  reached: { axis: string; value: number; end: number | null } | null
+  waits_for: LabRunWaitsFor | null
+  firmware: { run: string; ref: string; kind: FirmwareRunKind; scenario: string; end_ns: number; status: string; events: number }
 }
 
 export type LabRunRequest = { id: string; revision: string; settings: LabSettings; max_seconds?: number }
 /** The report if the run ended with one while the request waited, else the run. */
 export type LabRunAnswer = { report: LabReport; run?: undefined } | { run: LabRun; report?: undefined }
-export type LabRunList = { runs: LabRun[]; max_seconds: number; default_seconds: number }
+export type LabRunList = {
+  runs: LabRun[]
+  max_seconds: number
+  default_seconds: number
+  /** Open ones, and the last that did not end by themselves. */
+  firmware?: LabFirmwareRun[]
+  /** So many emulators the server has. */
+  places?: number
+}
 /** `report` only for a run whose result could not be stored, until `report_until`. */
 export type LabRunDetail = { run: LabRun; report?: LabReport }
