@@ -16,7 +16,7 @@
   margin-inline-start: auto;
 }
 
-.lab-pin-span select { width: auto; }
+.lab-pin-span .lab-pin-span-length { width: auto; }
 
 .lab-pin-lane {
   display: grid;
@@ -102,5 +102,5 @@
 }
 
 @media (pointer: coarse) {
-  .lab-pin-span select { min-height: var(--h-touch); font-size: 16px; }
+  .lab-pin-span .lab-pin-span-length { min-height: var(--h-touch); font-size: 16px; }
 }

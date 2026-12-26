@@ -35,7 +35,7 @@
 
 .lab-serial-pages { flex-wrap: wrap; }
 
-.lab-serial-pages input { width: 56px; }
+.lab-serial-pages .lab-serial-part { width: 56px; }
 
 @container (min-width: 600px) {
   #firmware-serial { display: grid; grid-template-rows: auto minmax(320px, 1fr) auto; align-content: stretch; }
@@ -49,5 +49,5 @@
 }
 
 @media (pointer: coarse) {
-  .lab-serial-pages input { min-height: var(--h-touch); font-size: 16px; }
+  .lab-serial-pages .lab-serial-part { min-height: var(--h-touch); font-size: 16px; }
 }

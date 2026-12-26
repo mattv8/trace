@@ -69,7 +69,7 @@ function SerialPager({ part, count, wanted, hasProblem, onPart }: SerialPages) {
   return <form className="toolbar lab-serial-pages" id="firmware-serial-pages" onSubmit={open}>
     <button type="button" className="btn" data-variant="secondary" aria-disabled={part <= 1 || undefined} onClick={() => { if (part > 1) onPart(part - 1) }}>Earlier</button>
     <button type="button" className="btn" data-variant="secondary" aria-disabled={part >= count || undefined} onClick={() => { if (part < count) onPart(part + 1) }}>Later</button>
-    <label>Part <input id="firmware-serial-part" className="num" inputMode="numeric" autoComplete="off" value={typed} onChange={event => setTyped(event.target.value)} /> of {count}</label>
+    <label>Part <input id="firmware-serial-part" className="num lab-serial-part" inputMode="numeric" autoComplete="off" value={typed} onChange={event => setTyped(event.target.value)} /> of {count}</label>
     {wanted !== null && !hasProblem && <span className="muted">Loading part {wanted}…</span>}
     {wanted !== null && hasProblem && <span role="alert">Part {wanted} could not be loaded. <button type="button" className="btn" data-variant="link" onClick={() => onPart(wanted)}>Retry</button></span>}
   </form>

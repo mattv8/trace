@@ -148,7 +148,7 @@ function PinLanes({ mode, axisNs, reachedNs, position, onPosition, partNs, onPar
         <button type="button" className="btn" data-variant="secondary" aria-disabled={!around || undefined} onClick={() => { if (around) move(timeBefore(around, placeNs)) }}>Previous event</button>
         <button type="button" className="btn" data-variant="secondary" aria-disabled={!around || undefined} onClick={() => { if (around) stepOn() }}>Next event</button>
         <span className="num">{seconds(placeNs)} of {seconds(mode === 'open' ? reachedNs : axisNs)}{mode === 'open' && ' so far'}</span>
-        {!!lengths.length && <label className="lab-pin-span">Show <select id="lab-pin-span" className="field-quiet" value={partNs} onChange={event => onPart(Number(event.target.value))}>
+        {!!lengths.length && <label className="lab-pin-span">Show <select id="lab-pin-span" className="field-quiet lab-pin-span-length" value={partNs} onChange={event => onPart(Number(event.target.value))}>
           <option value={0}>Whole record</option>
           {lengths.map(length => <option key={length} value={length}>{partWord(length)}</option>)}
         </select></label>}
