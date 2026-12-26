@@ -56,8 +56,9 @@ They are inputs for the [loop measurement](#measure-the-loop-response).
    Record only the end with `solver.record_from_s`.
 
 Set `step_s` of a switching run to a fiftieth of the period. The examples then
-need 100 to 175 samples per period, so the limit of 100 000 recorded samples
-covers about 570 periods. Keep the default integration method. Gear integration
+need 100 to 175 samples per period. A Lab run may have as many as fit into the
+memory. A study, a gate or a coupled run is limited to 100 000 recorded samples,
+which cover about 570 periods. Keep the default integration method. Gear integration
 may lengthen the on-time by up to 0.2 % of a period, but it is the better choice
 to look at the switch pin between pulses at light load.
 

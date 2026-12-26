@@ -114,6 +114,8 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   // A place selects its net too, but is marked by its own ring and not by all parts of the net.
   const [isNetOfPlace, setNetOfPlace] = useState(false)
   const [generatorTarget, setGeneratorTarget] = useState<GeneratorTarget | null>(null)
+  /** Asks Lab to show the time limit for changing. Each request is a new object. */
+  const [limitRequest, setLimitRequest] = useState<object | null>(null)
   const [objectsOpen, setObjectsOpen] = useState(false)
   const [viewOpen, setViewOpen] = useState(false)
   const [viewPanel, setViewPanel] = useState<HTMLElement | null>(null)
@@ -183,7 +185,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       // Losing access closes Share, which belongs to the project, but not Account or Administration.
       setAccountPanel(current => (nextName || current === 'share') ? null : current)
       nameRef.current = nextName
-      setSearch(''); setRevision(''); setComparisonRevision(''); setSelected(''); setSelectedNet(''); setProject(null); setComparison(null); setGeneratorTarget(null); setLabVisited(false); setNotesVisited(false); setPackageVisited(false); setName(nextName)
+      setSearch(''); setRevision(''); setComparisonRevision(''); setSelected(''); setSelectedNet(''); setProject(null); setComparison(null); setGeneratorTarget(null); setLimitRequest(null); setLabVisited(false); setNotesVisited(false); setPackageVisited(false); setName(nextName)
     }
     if (updateHash) window.location.hash = nextName ? `/projects/${encodeURIComponent(nextName)}` : '/projects'
   }, [])
@@ -377,7 +379,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const loadPreview = useCallback((projectName: string, jobId: string, file: string) => api.file(projectName, jobId, file), [api])
   const preview = project ? viewerProject(project).jobs.find(item => item.revision === project.revision && item.kind === 'preview' && item.files.length > 0) : undefined
   const layout = useLayoutView(name ? `${name}${suffix}` : '', preview?.files ?? [])
-  const field = useFieldView({ api, name, storageKey: `${name}${suffix}`, revision: project?.revision ?? '', tab: accountPanel || showOnboarding ? '' : tab, canRun: canWrite, layout, onError: handleError })
+  const field = useFieldView({ api, name, storageKey: `${name}${suffix}`, revision: project?.revision ?? '', tab: accountPanel || showOnboarding ? '' : tab, canRun: canWrite, selectedNet, layout, onError: handleError })
   const components = project?.design.components ?? []
   const filtered = components.filter((part) => matchesComponent(part, search))
   const part = components.find((item) => item.ref === selected)
@@ -424,6 +426,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   }, [menuOpen, addOpen])
   const activateTab = (item: string) => { setAccountPanel(null); setOnboardingOpen(false); setTab(item); if (window.matchMedia('(max-width: 719px)').matches && !['Schematic', 'PCB', '3D'].includes(item)) setInspectorOpen(false); if ((extraTabs as readonly string[]).includes(item)) setOpenTabs(current => current.includes(item) ? current : [...current, item]); if (item === 'Lab') setLabVisited(true); if (item === 'Notes') setNotesVisited(true); if (item === 'Files') setPackageVisited(true) }
   const connectGenerator = (target: GeneratorTarget) => { setGeneratorTarget({ ...target }); activateTab('Lab') }
+  const changeLimit = () => { setLimitRequest({}); activateTab('Lab') }
   const openResultsIn = (view: 'PCB' | '3D') => { field.setShownIn('PCB', true); field.setShownIn('3D', true); activateTab(view) }
   const openResultList = () => { setViewOpen(true); clearPhoneSheet() }
   const isCanvas = ['Schematic', 'PCB', '3D'].includes(tab)
@@ -518,7 +521,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       if ((tab === 'PCB' || tab === '3D') && hasResults(field)) {
         const quantity = fieldQuantities[Number(event.key) - 1]
         if (quantity) { field.setQuantity(quantity); field.setShownIn(tab, true); return }
-        const places = field.data?.header.places
+        const places = field.shown?.data?.header.places
         if (event.key.toLowerCase() === 'n' && places) {
           const next = placeBeside(places, field.place, event.shiftKey ? -1 : 1)
           if (next) { field.setShownIn(tab, true); choosePlace(field, next); markPlaceNet(next.net) }
@@ -739,7 +742,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         </>)}
         </>}
         {project && labVisited && <div id="lab-view" hidden={!!accountPanel || tab !== 'Lab' || showOnboarding}><Lab project={project} api={api} onError={handleError} requestedRevision={revision || project.revision} canWrite={canWrite} storageKey={`${name}${suffix}`}
-          active={tab === 'Lab' && !accountPanel && !showOnboarding} field={field} layout={layout} load={load} selected={selected} onSelect={markRef} selectedNet={selectedNet} chosenNet={chosenNet} onNet={markNet} onPlaceNet={markPlaceNet} onOpen={openResultsIn} generatorTarget={generatorTarget} /></div>}
+          active={tab === 'Lab' && !accountPanel && !showOnboarding} field={field} layout={layout} load={load} selected={selected} onSelect={markRef} selectedNet={selectedNet} chosenNet={chosenNet} onNet={markNet} onPlaceNet={markPlaceNet} onOpen={openResultsIn} generatorTarget={generatorTarget} limitRequest={limitRequest} onChangeLimit={changeLimit} /></div>}
         {!!name && notesVisited && <div id="notes-view" hidden={!project || !!accountPanel || tab !== 'Notes' || showOnboarding}><Notes key={name} name={name} change={project?.project_notes?.change} history={project?.history ?? []} viewed={project?.revision} canWrite={canWrite} api={api} onRevision={chooseRevision} /></div>}
       </section>
       {inspectorVisible && inspectorSplit.active && <ResizeHandle id="inspector-resize" controls="inspector" direction="horizontal" ariaLabel="Resize Inspector" value={inspectorSplit.value} defaultValue={inspectorSplit.defaultValue} min={inspectorSplit.min} max={inspectorSplit.max} valueUnit="pixels" onResize={inspectorSplit.onResize} onResizeTo={inspectorSplit.onResizeTo} onResizeEnd={inspectorSplit.onResizeEnd} onResizeCancel={inspectorSplit.onResizeCancel} onResizeReset={inspectorSplit.onResizeReset} flexGutter />}
@@ -747,7 +750,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         selectedNet={selectedNet} nets={nets} comparisonRevision={comparisonRevision}
         onClose={() => setInspectorOpen(false)} onClear={() => { setSelected(''); setSelectedNet('') }}
         onNet={selectNet} onSelect={selectRef} onCompare={setComparisonRevision} onFiles={tab !== 'Files' ? () => activateTab('Files') : undefined} onRevision={chooseRevision}
-        fieldDetails={(tab === 'PCB' || tab === '3D') && field.shownIn(tab) ? { field, tab, canRun: canWrite, onPlaceNet: markPlaceNet, onOpenLab: () => activateTab('Lab') } : undefined} />}
+        fieldDetails={(tab === 'PCB' || tab === '3D') && field.shownIn(tab) ? { field, canRun: canWrite, onPlaceNet: markPlaceNet, onOpenLab: () => activateTab('Lab'), onChangeLimit: changeLimit } : undefined} />}
       {!inspectorOpen && canvasActive && project && <button id="inspector-peek" className="icon-btn" aria-label="Open inspector" onClick={() => setInspectorOpen(true)}><Icon name="Inspect" /> <MetaRow items={[project.name, `${project.design.width} × ${project.design.height} mm`, `${project.design.layers} layers`]} /></button>}
     </main>
   </div>

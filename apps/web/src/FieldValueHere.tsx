@@ -32,15 +32,23 @@ export function valueHere({ x, values }: SampledRecord, unit: string, moment: { 
   return value === null ? '' : `${valueText(value, unit)} at ${moment.text}`
 }
 
-export function ValueHere({ field, trace, heightMm }: Props) {
-  const { clock, result, data, peak, trace: load } = field
-  const [record, setRecord] = useState<SampledRecord | null>(null)
+/** The record of a trace in the fields on display, or null until it is there. */
+export function useRecordHere({ trace: load, shown }: Pick<FieldView, 'trace' | 'shown'>, trace: string | null): SampledRecord | null {
+  const key = `${shown?.id} ${trace}`
+  const [loaded, setLoaded] = useState<{ key: string; load: FieldView['trace']; record: SampledRecord } | null>(null)
   useEffect(() => {
     if (!trace) return
     let active = true
-    load(trace).then(samples => { if (active) setRecord(scopeRecord(samples, 1)) }, () => { /* The buttons below say what is not known. */ })
+    load(trace).then(samples => { if (active) setLoaded({ key, load, record: scopeRecord(samples, 1) }) }, () => { /* The buttons below say what is not known. */ })
     return () => { active = false }
-  }, [load, trace])
+  }, [load, trace, key])
+  return loaded?.key === key && loaded.load === load ? loaded.record : null
+}
+
+export function ValueHere({ field, trace, heightMm }: Props) {
+  const { clock, result, peak } = field
+  const data = field.shown?.data ?? null
+  const record = useRecordHere(field, trace)
   if (!trace || !record || !result?.axis) return null
   const range = { analysis: data?.header.analysis ?? 'tran', ...result.axis } as const
   const { unit } = channelFor(1, trace, field.traces, [])

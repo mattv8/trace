@@ -295,5 +295,6 @@ Ngspice 47 and 45.2 give the same verdicts.
   that closes later, the comparison above covers only the first sample.
 - **A coil between two declared nets** starts without current. If one of them carried a load before, declare what its
   capacitors hold; the current itself cannot be declared.
-- A run is refused above 100 000 samples, 16 MiB or 20 s. Split a long decay from the fast event that starts
-  it, or store a late window with `record_from_s`.
+- **Long runs.** A Lab run has the time that its project allows, and as many samples as fit into the memory. To save both,
+  split a long decay from the fast event that starts it, or store a late window with `record_from_s`. Studies, gates
+  and closed loops with firmware end above 100 000 samples, 16 MiB or their own time limit.

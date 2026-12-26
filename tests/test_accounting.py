@@ -73,38 +73,40 @@ def test_queued_limit_reconciles_completed_offline_jobs(tmp_path, monkeypatch, a
         assert row["duration_ms"] is not None
 
 
-def test_simulation_excludes_concurrent_calls_and_recovers_abandoned(account):
-    from tracecad.identity.accounting import simulation
-    from tracecad.identity.context import bind
-    from tracecad.identity.db import connect, now
+def _simulations(account):
+    from tracecad.identity.db import connect
 
-    with connect(account.db, write=True) as conn:
-        conn.execute(
-            """INSERT INTO job_usage (id, job_kind, job_id, project_id, user_id,
-               submitted_at, started_at, status)
-               VALUES ('old', 'simulation:test', 'old', 'project-id', 'user', %s, %s, 'running')""",
-            (now(), now()),
-        )
-    entered, release = threading.Event(), threading.Event()
-
-    def run():
-        with bind(account), simulation("project", "test"):
-            entered.set()
-            assert release.wait(5)
-
-    thread = threading.Thread(target=run)
-    thread.start()
-    try:
-        assert entered.wait(5)
-        with bind(account), pytest.raises(RuntimeError, match="running"), simulation("project", "test"):
-            pass
-    finally:
-        release.set()
-        thread.join(5)
-    assert not thread.is_alive()
     with connect(account.db) as conn:
-        rows = conn.execute("SELECT status FROM job_usage ORDER BY id").fetchall()
-    assert sorted(row["status"] for row in rows) == ["failed", "ready"]
+        return conn.execute("SELECT * FROM job_usage WHERE job_kind LIKE 'simulation:%%' ORDER BY id").fetchall()
+
+
+def test_simulations_of_one_member_run_side_by_side(account):
+    from tracecad.identity.accounting import close_usage, open_usage
+    from tracecad.identity.context import bind
+
+    with bind(account):
+        first, second = open_usage("project", "lab"), open_usage("project", "lab")
+    assert [row["status"] for row in _simulations(account)] == ["running", "running"]
+    close_usage(second, 2.5, succeeded=False)
+    close_usage(first, 61.25, succeeded=True)
+    assert {(row["job_id"], row["status"], row["duration_ms"]) for row in _simulations(account)} == {
+        (first.job_id, "ready", 61250), (second.job_id, "failed", 2500)}
+
+
+def test_simulations_of_killed_servers_are_closed(account):
+    from tracecad.identity.accounting import (
+        close_abandoned_usage,
+        close_settled_usage,
+        open_usage,
+    )
+    from tracecad.identity.context import bind
+
+    with bind(account):
+        living, dead, settled = (open_usage("project", "lab") for _ in range(3))
+    close_settled_usage(account.db, settled.job_id, 7, succeeded=True)
+    close_abandoned_usage(account.db, {living.job_id})
+    assert {row["job_id"]: row["status"] for row in _simulations(account)} == {
+        living.job_id: "running", dead.job_id: "failed", settled.job_id: "ready"}
 
 
 @pytest.mark.parametrize(
@@ -776,8 +778,8 @@ def test_simulation_finish_locks_project_before_usage(account, monkeypatch):
             yield TrackedConnection(conn)
 
     monkeypatch.setattr(accounting, "connect", connect)
-    with bind(account), accounting.simulation("project", "test"):
-        pass
+    with bind(account):
+        accounting.run_simulation("project", "test", dict)
 
 
 def test_firmware_admission_rejects_changed_owner(firmware_projects, account, monkeypatch):

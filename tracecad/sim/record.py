@@ -1,6 +1,6 @@
 """Every node voltage and the current of every pad of one simulated run, at full resolution.
 
-The circuit runs a second time with a longer list of saved vectors. Its wave has to repeat the one of the report exactly.
+The run behind the report also saves what `vectors` names. `read` makes the record of the plot that it leaves.
 
 The solver stores the current of a nonlinear element from its last iteration but one, so the stored currents at a node can miss
 Kirchhoff's law by up to its tolerance. Where they do, the least certain current is not read but derived: from
@@ -13,13 +13,16 @@ of its currents therefore repeats the second one, which the circuit itself drive
 
 import math
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Hashable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
+from functools import cached_property
+from pathlib import Path
 
 import numpy as np
 
 from . import service
-from .backends import recording
+from .backends import ngspice, recording
+from .backends.thinning import thin  # noqa: F401  Whoever reads a long record thins it first.
 from .compiler import Assembly, assemble, attachments, supplies
 from .compiler.attachments import EXACT, UNKNOWN, Body, Component
 from .placement import Pin, Placed, place_case
@@ -66,37 +69,123 @@ class Record:
         return self.pad_volts.get(pin, self.nets[net])
 
 
-def record(design: dict, settings: dict) -> Record:
-    """Run the selected bench and record it. ValueError says why there is no trustworthy record."""
-    case = service.prepare(design, settings)
+def vectors(case: service.Case, compiled: dict) -> list[str]:
+    """What a run has to save beside its probes, so that `read` finds every voltage and current. ValueError if there are none."""
     if case.bench["analysis"] == "digital":
         raise ValueError("A digital bench has logic levels only, so there are no currents to record.")
-    solution = service.solve(design, settings)
-    circuit = _Circuit.of(case, solution.compiled["deck"])
-    small_signal = case.bench["analysis"] == "ac"
-    reader = _SmallSignals(circuit.bodies) if small_signal else _Samples(circuit.bodies, "initial_v" in case.bench)
-    nodes = set(circuit.assembly.located.values()) - {"0"}
-    wave, columns = recording.record(solution.compiled, case.bench, sorted({f"v({node})" for node in nodes} | reader.vectors))
-    digest = service.waveform_digest(wave)
-    if digest != solution.waveform_sha256:
-        raise ValueError("The recording run does not repeat the wave of the simulation, so its currents belong to another run.")
-    volts = {node: columns[f"v({node})"].copy() for node in nodes} | {"0": np.zeros_like(columns["axis"])}
-    balance = _Balance(circuit.bodies, reader.currents(columns))
-    placed = place_case(case, {})
-    connections = circuit.connections(balance)
-    pads = circuit.pads(balance, volts["0"])
-    for item in placed:
-        if item.id in connections:
-            _connect(pads, item, connections[item.id])
-    nets_by_pad = circuit.nets_by_pad
-    missing = circuit.missing(balance, pads)
-    known = {pin: current for pin, current in pads.items() if nets_by_pad[pin] not in missing}
-    return Record(
-        analysis=case.bench["analysis"], axis=wave["axis"], x=np.array(wave["x"]),
-        nets={net: volts[circuit.assembly.located[net]] for net in set(nets_by_pad.values())},
-        pads=known, approximate=_approximate(circuit.supply_errors(balance), nets_by_pad, known),
-        pad_volts={pin: volts[node] for pin, node in circuit.assembly.wiring.pins.items()},
-        missing=missing, waveform_sha256=digest, placed=placed, connections=connections)
+    if compiled["private"]:
+        raise ValueError("Imported models run in an isolated solver, which records no currents of parts.")
+    circuit = _Circuit.of(case, compiled["deck"])
+    return sorted({f"v({node})" for node in circuit.nodes} | circuit.reader.vectors)
+
+
+def read(design: dict, settings: dict, plot: Path, proof: dict) -> Record:
+    """The record of a finished run from its binary plot, and from what the run left with it: `rows` and the digests of wave and circuit.
+
+    ValueError says why the plot is not the whole one of this circuit. Its own hash is the caller's to check.
+    """
+    case = service.prepare(design, settings)
+    _, _, compiled = service._compile(design, settings)
+    if proof["compiled_sha256"] != service._hash(compiled):
+        raise ValueError("The record of all currents belongs to another circuit.")
+    whole = recording.Plot.open(plot)
+    if whole.rows != proof["rows"]:
+        raise ValueError(f"The record of all currents is incomplete: it has {whole.rows} of {proof['rows']} samples.")
+    needed = vectors(case, compiled)
+    if not set(whole.names).issuperset(needed):
+        raise ValueError("The record of all currents has other columns than this circuit.")
+    return _Reading(case, compiled["deck"], whole).record(proof["waveform_sha256"])
+
+
+class _Reading:
+    """What one plot says about a circuit, gathered piece by piece in two passes: the first decides which currents are derived."""
+
+    def __init__(self, case: service.Case, deck: str, plot: recording.Plot):
+        self._circuit = _Circuit.of(case, deck)
+        self._bench = case.bench
+        self._placed = place_case(case, {})
+        self._pins = self._circuit.pins_by_net
+        self._balance = _Balance(self._circuit.bodies, self._circuit.reader.known)
+        self._balance.settle(currents for _, currents in self._circuit.pieces(plot))
+        self._x, self._volts, self._connections, self._pads = (_Columns(plot.rows) for _ in range(4))
+        self._ends, self._at_pads, self._into_nets, self._delivered = _Extent(), _Peaks(), _Peaks(), _Peaks()
+        first = 0
+        for columns, currents in self._circuit.pieces(plot):
+            self._add(first, columns, self._balance.piece(currents))
+            first += len(columns["axis"])
+        if not _is_ordered(self._x["x"]):
+            raise ValueError("The axis of the record of all currents does not run in one direction.")
+
+    def _add(self, first: int, columns: dict[str, np.ndarray], piece: "_Piece") -> None:
+        circuit, nothing = self._circuit, np.zeros_like(columns["axis"])
+        entering = circuit.connections(self._balance, piece)
+        found = circuit.pads(self._balance, piece, nothing)
+        for item in self._placed:
+            if item.id in entering:
+                _connect(found, item, entering[item.id])
+        self._x.put(first, {"x": np.zeros(1) if self._bench["analysis"] == "op" else np.array(recording.as_text(columns["axis"].real))})
+        self._volts.put(first, {node: columns[f"v({node})"] for node in circuit.nodes} | {"0": nothing})
+        self._connections.put(first, entering)
+        self._pads.put(first, {pin: current for pin, current in found.items() if current is not nothing})
+        self._balance.measure(piece, self._ends)
+        self._at_pads.see(found)
+        self._into_nets.see({net: sum(found[pin] for pin in members) for net, members in self._pins.items()})
+        self._delivered.see(circuit.delivered(self._balance, piece))
+
+    def record(self, waveform_sha256: str) -> Record:
+        circuit, volts = self._circuit, self._volts
+        missing = circuit.missing(self._balance.doubts(self._ends), self._at_pads, self._into_nets)
+        largest = {net: self._at_pads.largest(members) for net, members in self._pins.items() if net not in missing}
+        return Record(
+            analysis=self._bench["analysis"], axis=ngspice.axis_unit(self._bench), x=self._x["x"],
+            nets={net: volts[circuit.assembly.located[net]] for net in self._pins},
+            pads={pin: self._pads.get(pin, volts["0"]) for pin, net in circuit.nets_by_pad.items() if net not in missing},
+            approximate=_approximate(circuit.supply_errors(self._delivered), largest),
+            pad_volts={pin: volts[node] for pin, node in circuit.assembly.wiring.pins.items()},
+            missing=missing, waveform_sha256=waveform_sha256, placed=self._placed, connections=dict(self._connections))
+
+
+class _Columns(dict):
+    """Values over the whole run, by their names, filled piece by piece."""
+
+    def __init__(self, rows: int):
+        super().__init__()
+        self._rows = rows
+
+    def put(self, first: int, piece: dict[Hashable, np.ndarray]) -> None:
+        for name, values in piece.items():
+            if name not in self:
+                self[name] = np.empty(self._rows, values.dtype)
+            self[name][first:first + len(values)] = values
+
+
+class _Peaks(dict):
+    """The largest size of several values in the pieces seen so far, by their names."""
+
+    def see(self, piece: dict[Hashable, np.ndarray]) -> None:
+        for name, values in piece.items():
+            self[name] = max(self.get(name, 0.0), float(np.max(np.abs(values))))
+
+    def largest(self, names: Iterable[Hashable]) -> float:
+        return max(self[name] for name in names)
+
+    def tolerance(self, names: Iterable[Hashable]) -> float:
+        """What currents of this size may miss together."""
+        return BALANCE_A + BALANCE_SHARE * self.largest(names)
+
+
+def _is_ordered(x: np.ndarray) -> bool:
+    return len(x) < 2 or bool(np.all(x[1:] > x[:-1]) or np.all(x[1:] < x[:-1]))
+
+
+def bytes_per_row(design: dict, settings: dict) -> int:
+    """What one sample costs at the peak of `read`, which is what the Record keeps of it if every pad carries a current of its own."""
+    case = service.prepare(design, settings)
+    _, _, compiled = service._compile(design, settings)
+    circuit = _Circuit.of(case, compiled["deck"])
+    drivers = sum(len(body.nodes) > 2 for body in circuit.items.values())
+    columns = len(("axis", "0", *circuit.nodes, *circuit.nets_by_pad, *circuit.items)) + drivers
+    return columns * np.dtype(complex if case.bench["analysis"] == "ac" else float).itemsize
 
 
 def _connect(pads: dict[Pin, np.ndarray], item: Placed, current: np.ndarray) -> None:
@@ -107,13 +196,10 @@ def _connect(pads: dict[Pin, np.ndarray], item: Placed, current: np.ndarray) -> 
                 pads[pin] = pads[pin] + sign * current / len(contact)
 
 
-def _approximate(errors: dict[str, supplies.Error], nets_by_pad: dict[Pin, str], pads: dict[Pin, np.ndarray]) -> dict[str, str]:
+def _approximate(errors: dict[str, supplies.Error], largest: dict[str, float]) -> dict[str, str]:
     """A sentence for each net on which the error of ideal blocks is noticeable, or of unknown size."""
-    largest = defaultdict(float)
-    for pin, current in pads.items():
-        largest[nets_by_pad[pin]] = max(largest[nets_by_pad[pin]], _peak(current))
     return {net: error.sentence(net) for net, error in errors.items()
-            if error.amperes is None or error.amperes > BALANCE_A and error.amperes >= _NOTICED_SHARE * largest[net]}
+            if error.amperes is None or error.amperes > BALANCE_A and error.amperes >= _NOTICED_SHARE * largest.get(net, 0.0)}
 
 
 @dataclass(frozen=True)
@@ -139,48 +225,83 @@ class _Circuit:
         return [*self.parts, *self.items.values(), *self.branches, *self.shunts]
 
     @property
+    def nodes(self) -> set[str]:
+        return set(self.assembly.located.values()) - {"0"}
+
+    @cached_property
+    def reader(self) -> "_Samples | _SmallSignals":
+        bench = self.case.bench
+        return _SmallSignals(self.bodies) if bench["analysis"] == "ac" else _Samples(self.bodies, "initial_v" in bench)
+
+    def pieces(self, plot: recording.Plot) -> Iterator[tuple[dict[str, np.ndarray], "_Currents"]]:
+        """The columns of the plot, piece by piece, and the currents of all elements in them."""
+        for index, columns in enumerate(plot.pieces()):
+            yield columns, self.reader.currents(columns, index == 0)
+
+    @cached_property
     def nets_by_pad(self) -> dict[Pin, str]:
         return _nets_by_pad(self.case.design)
 
-    def connections(self, balance: "_Balance") -> dict[str, np.ndarray]:
+    @property
+    def pins_by_net(self) -> dict[str, list[Pin]]:
+        pins = defaultdict(list)
+        for pin, net in self.nets_by_pad.items():
+            pins[net].append(pin)
+        return dict(sorted(pins.items()))
+
+    def connections(self, balance: "_Balance", piece: "_Piece") -> dict[str, np.ndarray]:
         found = {}
         for name, body in self.items.items():
             ends = {name: 0, f"{name}:supply": 1} if len(body.nodes) > 2 else {name: 0}
-            found |= {end: -balance.current(body, position) for end, position in ends.items() if balance.knows(body, position)}
+            found |= {end: -piece.settled[balance.end(body, position)] for end, position in ends.items() if balance.knows(body, position)}
         return found
 
-    def supply_errors(self, balance: "_Balance") -> dict[str, supplies.Error]:
-        """What ideal blocks deliver at most while they source current. A real part sinks one through its ground pin, too."""
-        bindings, terminals = self.case.design["simulation_spec"]["bindings"], self._terminals
-        delivered = {}
-        for body in self.parts:
-            if (roles := supplies.IDEAL.get(bindings[body.name]["model"])) is None:
-                continue
-            _, back, output = (terminals[body.name].index(role) for role in roles)
+    def delivered(self, balance: "_Balance", piece: "_Piece") -> dict[str, np.ndarray]:
+        """What ideal blocks source, by their names. A real part sinks a current through its ground pin, too."""
+        found = {}
+        for name, (body, position, sign) in self._outputs(balance).items():
+            current = sign * piece.settled[balance.end(body, position)]
+            found[name] = current if np.iscomplexobj(current) else np.maximum(current, 0.0)
+        return found
+
+    def _outputs(self, balance: "_Balance") -> dict[str, tuple[Body, int, int]]:
+        """Where to read the output current of each ideal block, and its sign. Blocks whose current nothing determines are left out."""
+        found = {}
+        for body, roles in self._ideal_blocks:
+            _, back, output = (self._terminals[body.name].index(role) for role in roles)
             # Both pins carry the same current, so one that nothing determines can be told from the other.
-            known = [sign * balance.current(body, position) for position, sign in ((output, -1), (back, 1)) if balance.knows(body, position)]
-            current = next(iter(known), None)
-            delivered[body.name] = None if current is None else _peak(current) if np.iscomplexobj(current) else max(float(np.max(current)), 0.0)
-        parameters = {part.ref: part.parameters for part in self.assembly.parts}
-        return supplies.errors(self.case.design, self.case.bench, self.case.corner, parameters, delivered)
+            known = [(body, position, sign) for position, sign in ((output, -1), (back, 1)) if balance.knows(body, position)]
+            if known:
+                found[body.name] = known[0]
+        return found
 
     @property
+    def _ideal_blocks(self) -> list[tuple[Body, tuple[str, str, str]]]:
+        bindings = self.case.design["simulation_spec"]["bindings"]
+        return [(body, roles) for body in self.parts if (roles := supplies.IDEAL.get(bindings[body.name]["model"])) is not None]
+
+    def supply_errors(self, delivered: "_Peaks") -> dict[str, supplies.Error]:
+        parameters = {part.ref: part.parameters for part in self.assembly.parts}
+        most = {body.name: delivered.get(body.name) for body, _ in self._ideal_blocks}
+        return supplies.errors(self.case.design, self.case.bench, self.case.corner, parameters, most)
+
+    @cached_property
     def _terminals(self) -> dict[str, list[str]]:
         return {part.ref: part.manifest["terminals"] for part in self.assembly.parts}
 
-    def pads(self, balance: "_Balance", nothing: np.ndarray) -> dict[Pin, np.ndarray]:
+    def pads(self, balance: "_Balance", piece: "_Piece", nothing: np.ndarray) -> dict[Pin, np.ndarray]:
         """What the parts feed into the copper, less what charges its capacitance right at the pad."""
         found = dict.fromkeys(self.nets_by_pad, nothing)
         bindings = self.case.design["simulation_spec"]["bindings"]
-        terminals = self._terminals
         for body in self.parts:
-            for position, terminal in enumerate(terminals[body.name]):
+            for position, terminal in enumerate(self._terminals[body.name]):
                 pin = body.name, bindings[body.name]["pin_map"][terminal]
                 if balance.knows(body, position):
-                    found[pin] = found[pin] - balance.current(body, position)
+                    found[pin] = found[pin] - piece.settled[balance.end(body, position)]
         for body, (pin, back) in zip(self.shunts, self._shunt_pads(), strict=True):
-            found[pin] = found[pin] - balance.current(body, 0)
-            found[back] = found[back] + balance.current(body, 0)
+            current = piece.settled[balance.end(body, 0)]
+            found[pin] = found[pin] - current
+            found[back] = found[back] + current
         return found
 
     def _shunt_pads(self) -> Iterable[tuple[Pin, Pin]]:
@@ -193,18 +314,19 @@ class _Circuit:
                     (pin for pin, net in self.nets_by_pad.items() if net == entry["return_net"]), key=lambda pin: (pin[0] != end["ref"], pin))
                 yield (end["ref"], end["pad"]), back
 
-    def missing(self, balance: "_Balance", pads: dict[Pin, np.ndarray]) -> dict[str, str]:
-        found, pins = {}, defaultdict(list)
-        for pin, net in self.nets_by_pad.items():
-            pins[net].append(pin)
-        for net, members in sorted(pins.items()):
+    def missing(self, doubts: dict[str, str], at_pads: "_Peaks", into_nets: "_Peaks") -> dict[str, str]:
+        found = {}
+        for net, members in self.pins_by_net.items():
             nodes = {self.assembly.located[net], *(self.assembly.wiring.pins[pin] for pin in members if pin in self.assembly.wiring.pins)}
-            reasons = [balance.doubts[node] for node in nodes if node in balance.doubts]
+            reasons = [doubts[node] for node in nodes if node in doubts]
             if reasons:
                 found[net] = reasons[0]
-            elif _excess(total := sum(pads[pin] for pin in members), limit := _tolerance([pads[pin] for pin in members])):
-                found[net] = f"The currents of its pads add up to {_peak(total):.2g} A instead of zero; {limit:.2g} A would be rounding."
+            elif into_nets[net] > (limit := at_pads.tolerance(members)):
+                found[net] = f"The currents of its pads add up to {into_nets[net]:.2g} A instead of zero; {limit:.2g} A would be rounding."
         return found
+
+
+type _Currents = dict[str, tuple[np.ndarray, ...]]  # What enters each element at its nodes, by its name.
 
 
 class _Samples:
@@ -215,12 +337,16 @@ class _Samples:
         self._starts_held = starts_held
         self.vectors = {vector for component in self._components for vector in component.vectors}
 
-    def currents(self, columns: dict[str, np.ndarray]) -> dict[str, tuple[np.ndarray, ...]]:
-        """What enters each element at its nodes, by its name."""
+    @property
+    def known(self) -> set[str]:
+        """The elements whose currents `currents` finds."""
+        return {component.name for component in self._components}
+
+    def currents(self, columns: dict[str, np.ndarray], is_start: bool) -> _Currents:
         found = {}
         for component in self._components:
             entering = [columns[vector].copy() for vector in component.vectors]
-            if self._starts_held:
+            if self._starts_held and is_start:
                 for current in entering:
                     current[0] = current[1]
             if component.sort == "m":
@@ -246,22 +372,24 @@ class _SmallSignals:
         """The nodes whose voltage drives the element."""
         return tuple(component.value.split()[:2]) if component.sort == "g" else component.nodes
 
-    def currents(self, columns: dict[str, np.ndarray]) -> dict[str, tuple[np.ndarray, ...]]:
-        found = {}
-        for component in self._components:
-            current = self._current(component, columns)
-            if current is not None:
-                found[component.name] = (current, -current)
-        return found
+    @property
+    def known(self) -> set[str]:
+        return {component.name for component in self._components if self._is_linear(component)}
 
-    def _current(self, component: Component, columns: dict[str, np.ndarray]) -> np.ndarray | None:
+    @staticmethod
+    def _is_linear(component: Component) -> bool:
+        return component.is_forced_voltage or component.sort in "ircg"
+
+    def currents(self, columns: dict[str, np.ndarray], _is_start: bool) -> _Currents:
+        found = {component.name: self._current(component, columns) for component in self._components if self._is_linear(component)}
+        return {name: (current, -current) for name, current in found.items()}
+
+    def _current(self, component: Component, columns: dict[str, np.ndarray]) -> np.ndarray:
         if component.is_forced_voltage:
             return columns[component.vectors[0]].copy()
         if component.sort == "i":
             words = component.value.split()
             return np.full_like(columns["axis"], float(words[words.index("AC") + 1]) if "AC" in words else 0)
-        if component.sort not in "rcg":
-            return None
         first, second = (columns[f"v({node})"] if node != "0" else 0 for node in self._sensed(component))
         value = component.magnitude
         admittance = {"r": 1 / value, "g": value}.get(component.sort)
@@ -275,33 +403,69 @@ def _components(bodies: list[Body]) -> list[Component]:
 type _End = tuple[int, int]  # A body and one of its terminals, by their places.
 
 
-class _Balance:
-    """The current that enters each body at each terminal, after Kirchhoff's law has settled the uncertain ones."""
+@dataclass(frozen=True)
+class _Piece:
+    """The current that enters each body at each terminal, in some rows of the run. None where nothing states it."""
 
-    def __init__(self, bodies: list[Body], currents: dict[str, tuple[np.ndarray, ...]]):
+    stored: dict[_End, np.ndarray | None]
+    settled: dict[_End, np.ndarray | None]
+
+
+@dataclass(frozen=True)
+class _Extent:
+    """How large the currents of a run are, and by how much they miss Kirchhoff's law at each node."""
+
+    stored: _Peaks = field(default_factory=_Peaks)
+    settled: _Peaks = field(default_factory=_Peaks)
+    moved: _Peaks = field(default_factory=_Peaks)  # How far the settled ones are from the stored ones.
+    at_node: _Peaks = field(default_factory=_Peaks)
+
+
+class _Balance:
+    """Which currents follow from the others by Kirchhoff's law. Decided once for the whole run, then applied to each piece."""
+
+    def __init__(self, bodies: list[Body], known: set[str]):
         self._bodies = bodies
         self._places = {id(body): index for index, body in enumerate(bodies)}
-        self._stored: dict[_End, np.ndarray | None] = {}
+        self._elements: dict[_End, tuple[tuple[Component, int], ...] | None] = {}
         self._rank: dict[_End, int] = {}
         self._at_node: dict[str, list[_End]] = defaultdict(list)
-        nothing = np.zeros_like(next(iter(currents.values()))[0])
         for index, body in enumerate(bodies):
             for position, (node, ends) in enumerate(zip(body.nodes, body.ends or ((),) * len(body.nodes), strict=True)):
                 end = index, position
                 self._at_node[node].append(end)
-                known = not body.opaque and all(component.name in currents for component, _ in ends)
-                self._stored[end] = sum((currents[component.name][place] for component, place in ends), nothing) if known else None
-                self._rank[end] = max((component.rank for component, _ in ends), default=EXACT) if known else UNKNOWN
-        self._settled = dict(self._stored)
+                is_known = not body.opaque and all(component.name in known for component, _ in ends)
+                self._elements[end] = ends if is_known else None
+                self._rank[end] = max((component.rank for component, _ in ends), default=EXACT) if is_known else UNKNOWN
+        self._derived: list[tuple[_End, list[_End]]] = []  # In this order, each from the others.
         self._close_bodies()
-        self.doubts: dict[str, str] = {}
-        self._settle()
+
+    def end(self, body: Body, position: int) -> _End:
+        return self._places[id(body)], position
 
     def knows(self, body: Body, position: int) -> bool:
-        return self._settled[self._places[id(body)], position] is not None
+        return self.end(body, position) not in self._unknown
 
-    def current(self, body: Body, position: int) -> np.ndarray:
-        return self._settled[self._places[id(body)], position]
+    @property
+    def _unknown(self) -> set[_End]:
+        return {end for end, elements in self._elements.items() if elements is None} - {end for end, _ in self._derived}
+
+    def piece(self, currents: _Currents) -> _Piece:
+        nothing = np.zeros_like(next(iter(currents.values()))[0])
+        stored = {end: None if elements is None else sum((currents[component.name][place] for component, place in elements), nothing)
+                  for end, elements in self._elements.items()}
+        settled = dict(stored)
+        for end, others in self._derived:
+            settled[end] = -sum(settled[other] for other in others)
+        return _Piece(stored, settled)
+
+    def measure(self, piece: _Piece, extent: _Extent) -> None:
+        stored, settled = piece.stored, piece.settled
+        extent.stored.see({end: current for end, current in stored.items() if current is not None})
+        extent.settled.see({end: current for end, current in settled.items() if current is not None})
+        extent.moved.see({end: settled[end] - stored[end] for end, _ in self._derived if stored[end] is not None})
+        unknown = self._unknown
+        extent.at_node.see({node: sum(settled[end] for end in ends) for node, ends in self._at_node.items() if unknown.isdisjoint(ends)})
 
     def _close_bodies(self) -> None:
         """What enters a body leaves it. So one uncertain end follows from certain others, as behind a series resistance."""
@@ -309,21 +473,21 @@ class _Balance:
             uncertain = [(index, position) for position in range(len(body.nodes)) if self._rank[index, position] > EXACT]
             if len(uncertain) == 1 and not body.opaque:
                 [end] = uncertain
-                self._settled[end] = -sum(self._settled[index, position] for position in range(len(body.nodes)) if (index, position) != end)
+                self._derived.append((end, [(index, position) for position in range(len(body.nodes)) if (index, position) != end]))
                 self._rank[end] = EXACT
 
-    def _settle(self) -> None:
-        open_ends = {end for end, current in self._settled.items() if current is None}
-        for ends in self._at_node.values():
-            if open_ends.isdisjoint(ends) and self._misses(ends):
+    def settle(self, run: Iterable[_Currents]) -> None:
+        extent = _Extent()
+        for currents in run:
+            self.measure(self.piece(currents), extent)
+        open_ends = self._unknown
+        for node, ends in self._at_node.items():
+            if open_ends.isdisjoint(ends) and self._misses(node, extent):
                 weakest = max(self._rank[end] for end in ends)
                 open_ends |= {end for end in ends if self._rank[end] == weakest} if weakest > EXACT else set()
-        self._derive(open_ends)
-        for node, ends in self._at_node.items():
-            if doubt := self._doubt(ends):
-                self.doubts[node] = doubt
+        self._derive(open_ends, extent.stored)
 
-    def _derive(self, open_ends: set[_End]) -> None:
+    def _derive(self, open_ends: set[_End], stored: _Peaks) -> None:
         """Close one open end after the other from a node, or else a body, where it is the only one."""
         bodies = [[(index, position) for position in range(len(body.nodes))] for index, body in enumerate(self._bodies)]
         groups = [*self._at_node.values(), *bodies]
@@ -331,42 +495,35 @@ class _Balance:
             single = next(((ends, left[0]) for ends in groups if len(left := [end for end in ends if end in open_ends]) == 1), None)
             if single:
                 ends, end = single
-                self._settled[end] = -sum(self._settled[other] for other in ends if other != end)
+                self._derived.append((end, [other for other in ends if other != end]))
             else:
                 # Several uncertain currents meet everywhere. The smallest stored one has the smallest error.
-                stored = [end for end in open_ends if self._stored[end] is not None]
-                if not stored:
+                stated = [end for end in open_ends if end in stored]
+                if not stated:
                     return
-                end = min(stored, key=lambda end: (_peak(self._stored[end]), end))
+                end = min(stated, key=lambda end: (stored[end], end))
             open_ends.remove(end)
 
-    def _misses(self, ends: list[_End]) -> bool:
-        currents = [self._settled[end] for end in ends]
-        return _excess(sum(currents), _tolerance(currents))
+    def _misses(self, node: str, extent: _Extent) -> bool:
+        return extent.at_node[node] > extent.settled.tolerance(self._at_node[node])
 
-    def _doubt(self, ends: list[_End]) -> str | None:
-        unknown = sorted({self._bodies[end[0]].name for end in ends if self._settled[end] is None})
+    def doubts(self, extent: _Extent) -> dict[str, str]:
+        """The nodes that still do not balance, or only with a current far from the stored one, with the reason."""
+        found = {node: self._doubt(node, extent) for node in self._at_node}
+        return {node: doubt for node, doubt in found.items() if doubt}
+
+    def _doubt(self, node: str, extent: _Extent) -> str | None:
+        ends = self._at_node[node]
+        unknown = sorted({self._bodies[end[0]].name for end in ends if end in self._unknown})
         if unknown:
             return f"The solver does not state the currents of {' and '.join(unknown)}, and Kirchhoff's law does not determine them."
-        if self._misses(ends):
-            return f"The recorded currents add up to {_peak(sum(self._settled[end] for end in ends)):.2g} A instead of zero."
-        plausible = BALANCE_A + _PLAUSIBLE_SHARE * max(_peak(self._settled[end]) for end in ends)
+        if self._misses(node, extent):
+            return f"The recorded currents add up to {extent.at_node[node]:.2g} A instead of zero."
+        plausible = BALANCE_A + _PLAUSIBLE_SHARE * extent.settled.largest(ends)
         for end in ends:
-            if self._stored[end] is not None and (off := _peak(self._settled[end] - self._stored[end])) > plausible:
+            if (off := extent.moved.get(end, 0.0)) > plausible:
                 return f"The solver's current of {self._bodies[end[0]].name} differs by {off:.2g} A from what Kirchhoff's law gives."
         return None
-
-
-def _peak(current: np.ndarray) -> float:
-    return float(np.max(np.abs(current)))
-
-
-def _tolerance(currents: list[np.ndarray]) -> float:
-    return BALANCE_A + BALANCE_SHARE * max(map(_peak, currents))
-
-
-def _excess(total: np.ndarray, limit: float) -> bool:
-    return _peak(total) > limit
 
 
 def traces(design: dict, settings: dict, found: Record) -> list[dict]:

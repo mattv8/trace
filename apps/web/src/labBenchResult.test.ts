@@ -68,8 +68,10 @@ describe('the state of the fields', () => {
   it('is named in the list unless the fields are ready', () => {
     const words = (fields: LabResultSummary['fields'], status = 'simulated') => fieldWords({ status, fields })
     expect((['none', 'waiting', 'recording', 'calculating', 'ready', 'failed', 'refused'] as const).map(state => words(state)))
-      .toEqual(['No fields yet', 'Fields waiting', 'Calculating fields', 'Calculating fields', '', 'Fields failed', 'No fields'])
+      .toEqual(['No fields', 'Fields waiting', 'Calculating fields', 'Calculating fields', '', 'Fields failed', 'No fields'])
     expect(words(undefined)).toBe('')
+    expect(fieldWords({ status: 'simulated', fields: 'none', fields_code: 'STOPPED' })).toBe('Fields stopped')
+    expect(fieldWords({ status: 'simulated', fields: 'none', fields_code: 'REPLACED' })).toBe('No fields')
     expect(words('refused', 'unavailable')).toBe('')
   })
 })

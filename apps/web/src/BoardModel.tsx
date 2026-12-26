@@ -71,7 +71,7 @@ async function loadModel(blob: Blob): Promise<GLTF> {
   return new GLTFLoader(manager).parseAsync(buffer, '')
 }
 
-const NO_FIELD = { data: null, quantity: 'voltage-drop', sliceMm: 0, scale: 'auto', peak: false, place: null } as const
+const NO_FIELD = { shown: null, quantity: 'voltage-drop', sliceMm: 0, scale: 'auto', peak: false, place: null } as const
 const NO_VIAS: BoardVia[] = []
 const SUMMARY_DELAY_MS = 250
 
@@ -150,9 +150,9 @@ export function BoardModel({
   useEffect(() => {
     if (chosenPlace === lastChosen.current) return
     lastChosen.current = chosenPlace
-    const at = field?.data?.header.places.find(entry => entry.id === chosenPlace)?.at_mm
+    const at = field?.shown?.data?.header.places.find(entry => entry.id === chosenPlace)?.at_mm
     if (at) scene?.reveal(at)
-  }, [scene, chosenPlace, field?.data])
+  }, [scene, chosenPlace, field?.shown?.data])
 
   useEffect(() => {
     if (!picture || !clock) return

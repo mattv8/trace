@@ -37,13 +37,22 @@ class Arrays:
 
     def places(self, points: np.ndarray) -> dict:
         """Positions in mm, to 1 / 65535 of the largest where none is negative."""
-        most = float(points.max(initial=0.0))
-        if most <= 0 or points.min() < 0:
-            return self.add(points, "f4")
-        return self.add(np.rint(points / most * 65535), "u2", most / 65535)
+        step = _place_step(points)
+        return self.add(np.rint(points / step), "u2", step) if step else self.add(points, "f4")
 
     def indices(self, values: np.ndarray) -> dict:
         return self.add(values, "u2" if values.max(initial=0) < 65536 else "u4")
+
+
+def as_stored(points: np.ndarray) -> np.ndarray:
+    """Positions as a reader of `Arrays.places` gets them."""
+    step = _place_step(points)
+    return np.rint(points / step) * step if step else points.astype(np.float32).astype(float)
+
+
+def _place_step(points: np.ndarray) -> float | None:
+    most = float(points.max(initial=0.0))
+    return most / 65535 if most > 0 and points.min() >= 0 else None
 
 
 @dataclass(frozen=True)

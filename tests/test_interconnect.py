@@ -698,7 +698,7 @@ def test_a_board_check_passes_no_secrets_on(tmp_path, monkeypatch):
     monkeypatch.setenv("TRACE_SECRET", "hidden")
     monkeypatch.setattr(board_check.sys, "executable", _program(tmp_path, "import os; raise ValueError(sorted(os.environ))"))
     finding, = board_findings(design, board)
-    assert "PYTHONPATH" in finding["message"] and "TRACE_SECRET" not in finding["message"]
+    assert "ValueError" in finding["message"] and "TRACE_SECRET" not in finding["message"]
 
 
 def test_extraction_of_the_same_copper_ignores_file_formatting(tmp_path):

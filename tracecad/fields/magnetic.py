@@ -16,6 +16,8 @@ from .sources import Moments, Nodes, Upright
 
 STEP_SHARE = 0.3  # Distance of the points against the height: cubic interpolation between them is then exact to 1 %.
 _CHUNK = 1  # Patterns that one thread holds in its transforms at once, to bound the memory.
+_REAL = 4  # Bytes of a number in single precision.
+_WORK = 4  # Transforms that one part of the work holds beside its results.
 _TESLA = MU0_PER_MM * 1e6 / (4 * math.pi)  # From A mm / mm^2 with lengths in mm.
 
 
@@ -36,10 +38,17 @@ class Level:
         return np.moveaxis(self.nodes.read(points, self._field), 1, -1).astype(np.float32)
 
 
+def level_bytes(bounds: tuple[float, float, float, float], step: float, depths: int, pieces: Sequence[Moments], uprights: Upright) -> tuple[int, int]:
+    """What `levels` holds for so many depths, and what each of its parts needs on top. `pieces` are together by depth."""
+    nodes = Nodes(Grid.around(bounds, 2 * step))
+    patterns, spans = uprights.amperes.shape[1], len(np.unique(uprights.depths, axis=0))
+    held = depths * (_REAL * patterns * 3 * math.prod(nodes.shape) + _REAL * (3 * len(pieces) + 2 * spans) * nodes.space.frequencies)
+    return held, 2 * _REAL * (3 * depths + _WORK) * nodes.space.frequencies
+
+
 def levels(bounds: tuple[float, float, float, float], step: float, depths: Sequence[float], pieces: Sequence[Moments], uprights: Upright) -> list[Level]:
     """The field at several depths, which share their points."""
-    nodes = Nodes(Grid.around(bounds, 2 * step))
-    patterns = uprights.amperes.shape[1]
+    nodes, patterns = Nodes(Grid.around(bounds, 2 * step)), uprights.amperes.shape[1]
     fields = [np.zeros((patterns, 3, *nodes.shape), np.float32) for _ in depths]
     flat, upright = by_depth(pieces), _by_span(uprights)
     kernels = [([_flat_kernels(nodes, piece.depth - depth) for piece in flat], [_upright_kernels(nodes, span, depth) for span, _, _ in upright])
@@ -66,8 +75,7 @@ def levels(bounds: tuple[float, float, float, float], step: float, depths: Seque
             for component in range(3):
                 field[chunk, component] = nodes.space.back(total[component])
 
-    # One height at a time and its patterns side by side: heights side by side would need 400 MB more on a dense board.
-    list(side_by_side(add, range(0, patterns, _CHUNK)))
+    list(side_by_side(add, range(0, patterns, _CHUNK), level_bytes(bounds, step, len(depths), flat, uprights)[1]))
     return [Level(nodes, field) for field in fields]
 
 

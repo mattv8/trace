@@ -65,5 +65,5 @@
 /* The legend may take a second line. Its room is there before the fields are, and before the strip itself is. */
 .lab-bench-grid { --legend-lines: 44px; --h-field-strip-lab: calc(var(--legend-lines) + var(--h-control) + 21px); }
 .lab-bench-grid .field-board-strip { display: grid; }
-@container (max-width: 639px) { .lab-bench-grid .field-strip-row:first-child { min-height: var(--legend-lines); align-content: start; } }
+@container (max-width: 639px) { .lab-bench-grid .field-strip-row[data-field-legend-row] { min-height: var(--legend-lines); align-content: start; } }
 @media (pointer: coarse) { .lab-bench-grid { --h-field-strip-lab: calc(var(--legend-lines) + var(--h-touch) + 21px); --h-bench-title: calc(2 * var(--h-touch) + 28px); } }

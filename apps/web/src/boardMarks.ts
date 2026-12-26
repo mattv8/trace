@@ -137,7 +137,8 @@ export function spotAt(pads: FieldPad[], view: BoardView, click: Point, reach: n
 
 export const placeRingRadius = (view: BoardView) => Math.max(15, 1.3 * view.scale)
 
-export function pointedPlaces({ data, place, pointed }: Pick<FieldView, 'data' | 'place' | 'pointed'>): { place: Point | null; pointed: Point | null } {
+export function pointedPlaces({ shown, place, pointed }: Pick<FieldView, 'shown' | 'place' | 'pointed'>): { place: Point | null; pointed: Point | null } {
+  const data = shown?.data
   return {
     place: data?.header.places.find(item => item.id === place)?.at_mm ?? null,
     pointed: pointed && (data?.header.pads.find(pad => pad.ref === pointed[0] && pad.pad === pointed[1])?.at_mm ?? null),

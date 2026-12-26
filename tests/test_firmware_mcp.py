@@ -26,7 +26,7 @@ def test_upload_tools_refuse_busy_slots_and_release_after_error(monkeypatch, nam
     from tracecad.firmware import tools
 
     registered = {}
-    def expose(function, *, threaded):
+    def expose(function):
         registered[function.__name__] = function
         return function
     tools.register_tools(expose, object(), hosted=True)

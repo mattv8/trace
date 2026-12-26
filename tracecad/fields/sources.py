@@ -137,7 +137,8 @@ class Nodes:
                 flux[1, index, :nx, :] = total[1][faces[1]]
             return flux
 
-        return list(side_by_side(of, range(patterns)))
+        part_bytes = 2 * 8 * (len({source.depth for source in sources}) + 1) * self.space.frequencies  # Transforms of both components.
+        return list(side_by_side(of, range(patterns), part_bytes))
 
 
 def _cubic(distance: np.ndarray) -> np.ndarray:

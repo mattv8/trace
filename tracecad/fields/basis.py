@@ -60,8 +60,7 @@ def thinned(axis: np.ndarray, course: np.ndarray, against: np.ndarray, error: fl
     """The samples to keep so that straight lines between them miss no other by more than this share of `against`."""
     kept = np.unique([0, len(axis) - 1])
     while len(kept) < min(most, len(axis)):
-        between = np.stack([np.interp(axis, axis[kept], row[kept]) for row in course])
-        missed = np.linalg.norm(between - course, axis=0) / against
+        missed = np.linalg.norm(between(axis, course, kept), axis=0) / against
         if missed.max() <= error:
             break
         stretch = np.searchsorted(kept, np.arange(len(axis)), side="right")
@@ -71,6 +70,11 @@ def thinned(axis: np.ndarray, course: np.ndarray, against: np.ndarray, error: fl
         worst = worst[np.argsort(-missed[worst])][:most - len(kept)]
         kept = np.union1d(kept, worst)
     return kept
+
+
+def between(axis: np.ndarray, course: np.ndarray, kept: np.ndarray) -> np.ndarray:
+    """What straight lines between the kept samples make of a course [pattern, sample], less the course itself."""
+    return np.stack([np.interp(axis, axis[kept], row[kept]) for row in course]) - course if len(course) else course
 
 
 def strength_of(course: np.ndarray) -> np.ndarray:

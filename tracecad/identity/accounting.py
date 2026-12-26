@@ -6,8 +6,9 @@ import os
 import sqlite3
 import time
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -312,72 +313,84 @@ def submit_job(store, name, job):
         yield
 
 
-@contextmanager
-def simulation(name: str, kind: str, *, _outcome: dict | None = None):
+@dataclass(frozen=True)
+class Usage:
+    """One simulation of a hosted member in the books. Nothing is held between its start and its end."""
+
+    job_id: str
+    kind: str
+    project_id: str
+    user_id: str
+    source: str
+    db: str = field(repr=False)
+
+
+def open_usage(name: str, kind: str) -> Usage | None:
+    """Check the right to run and note the start. None without accounts."""
     principal = current()
     if principal is None:
-        yield
-        return
-    with connect(principal.db) as lock_conn:
-        acquired = lock_conn.execute(
-            "SELECT pg_try_advisory_lock(hashtextextended('simulation:' || %s, 0)) AS acquired",
-            (principal.user_id,),
-        ).fetchone()["acquired"]
-        if not acquired:
-            raise RuntimeError("simulation already running")
-        try:
-            job_id = uid()
-            start = time.monotonic()
-            with connect(principal.db, write=True) as conn:
-                project_id, _ = project_access(conn, name, principal.user_id, "run", lock=True)
-                timestamp = now()
-                conn.execute(
-                    """UPDATE job_usage SET status = 'failed', finished_at = %s,
-                       duration_ms = GREATEST(0, (%s - started_at) * 1000)
-                       WHERE user_id = %s AND job_kind LIKE 'simulation:%%' AND status = 'running'""",
-                    (timestamp, timestamp, principal.user_id),
-                )
-                conn.execute(
-                    """INSERT INTO job_usage
-                       (id, job_kind, job_id, project_id, user_id, submitted_at, started_at, status)
-                       VALUES (%s, %s, %s, %s, %s, %s, %s, 'running')""",
-                    (uid(), f"simulation:{kind}", job_id, project_id, principal.user_id, timestamp, timestamp),
-                )
-                audit(conn, principal.user_id, "simulation.start", project_id=project_id,
-                      target_type="job", target_id=job_id, source=principal.source)
-            status = "ready"
-            try:
-                yield
-                if _outcome is not None and _outcome.get("status") in {"unavailable", "failed", "fail", "error"}:
-                    status = "failed"
-            except BaseException:
-                status = "failed"
-                raise
-            finally:
-                with connect(principal.db, write=True) as conn:
-                    conn.execute("SELECT id FROM projects WHERE id = %s FOR UPDATE", (project_id,))
-                    conn.execute(
-                        """UPDATE job_usage SET status = %s, finished_at = %s, duration_ms = %s
-                           WHERE job_kind = %s AND job_id = %s""",
-                        (status, now(), int((time.monotonic() - start) * 1000),
-                         f"simulation:{kind}", job_id),
-                    )
-                    audit(conn, principal.user_id, "simulation.finish", project_id=project_id,
-                          target_type="job", target_id=job_id, source=principal.source,
-                          outcome="success" if status == "ready" else "failure")
-        finally:
-            lock_conn.execute(
-                "SELECT pg_advisory_unlock(hashtextextended('simulation:' || %s, 0))",
-                (principal.user_id,),
-            )
+        return None
+    with connect(principal.db, write=True) as conn:
+        project_id, _ = project_access(conn, name, principal.user_id, "run", lock=True)
+        usage = Usage(uid(), f"simulation:{kind}", project_id, principal.user_id, principal.source, principal.db)
+        timestamp = now()
+        conn.execute(
+            """INSERT INTO job_usage
+               (id, job_kind, job_id, project_id, user_id, submitted_at, started_at, status)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, 'running')""",
+            (uid(), usage.kind, usage.job_id, project_id, principal.user_id, timestamp, timestamp),
+        )
+        audit(conn, principal.user_id, "simulation.start", project_id=project_id,
+              target_type="job", target_id=usage.job_id, source=principal.source)
+    return usage
+
+
+def close_usage(usage: Usage, seconds: float, *, succeeded: bool) -> None:
+    status, outcome = ("ready", "success") if succeeded else ("failed", "failure")
+    with connect(usage.db, write=True) as conn:
+        conn.execute("SELECT id FROM projects WHERE id = %s FOR UPDATE", (usage.project_id,))
+        conn.execute("UPDATE job_usage SET status = %s, finished_at = %s, duration_ms = %s WHERE job_kind = %s AND job_id = %s",
+                     (status, now(), int(seconds * 1000), usage.kind, usage.job_id))
+        audit(conn, usage.user_id, "simulation.finish", project_id=usage.project_id,
+              target_type="job", target_id=usage.job_id, source=usage.source, outcome=outcome)
+
+
+def close_abandoned_usage(dsn: str, living: Collection[str]) -> None:
+    """Close the simulations of servers that are gone: all that are open, except the job ids that still run."""
+    timestamp = now()
+    with connect(dsn, write=True) as conn:
+        conn.execute(
+            """UPDATE job_usage SET status = 'failed', finished_at = %s,
+               duration_ms = GREATEST(0, (%s - started_at) * 1000)
+               WHERE job_kind LIKE 'simulation:%%' AND status = 'running' AND NOT job_id = ANY(%s)""",
+            (timestamp, timestamp, list(living)),
+        )
+
+
+def close_settled_usage(dsn: str, job_id: str, seconds: float, *, succeeded: bool) -> None:
+    """Close the simulation of a run whose process is gone."""
+    with connect(dsn, write=True) as conn:
+        conn.execute("""UPDATE job_usage SET status = %s, finished_at = %s, duration_ms = %s
+                        WHERE job_id = %s AND job_kind LIKE 'simulation:%%' AND status = 'running'""",
+                     ("ready" if succeeded else "failed", now(), int(seconds * 1000), job_id))
+
+
+def has_succeeded(report: dict) -> bool:
+    return report.get("status") not in {"unavailable", "failed", "fail", "error"}
 
 
 def run_simulation(name: str, kind: str, operation: Callable[[], dict]) -> dict:
-    outcome = {}
-    with simulation(name, kind, _outcome=outcome):
+    """A short calculation that needs no place in the queue of Lab runs."""
+    usage = open_usage(name, kind)
+    if usage is None:
+        return operation()
+    start, succeeded = time.monotonic(), False
+    try:
         result = operation()
-        outcome["status"] = result.get("status")
+        succeeded = has_succeeded(result)
         return result
+    finally:
+        close_usage(usage, time.monotonic() - start, succeeded=succeeded)
 
 
 def _admin(conn, principal):
