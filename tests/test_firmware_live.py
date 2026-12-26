@@ -106,10 +106,8 @@ def test_ledger_active_returns_oldest_queued_and_running(setup):
     scenario = {"id": "test", "end_ns": 100}
     first = ledger.enqueue_session(revision, digest(design), "U1", scenario, "live", "local")
     start = ledger.enqueue_session(revision, digest(design), "U1", scenario, "start", "local")
-    assert ledger.cancel_queued(start["id"], []) is False
     ledger.save_scenario(revision, "U1", scenario)
-    qualification = ledger.enqueue(revision, digest(design), "U1", "test", "qualification", "local")
-    assert ledger.cancel_queued(qualification["id"], []) is False
+    ledger.enqueue(revision, digest(design), "U1", "test", "qualification", "local")
     second = ledger.enqueue_session(revision, digest(design), "U1", scenario, "live", "local")
     assert ledger.claim("local")["id"] == first["id"]
     assert [row["id"] for row in ledger.active("live")] == [first["id"], second["id"]]
@@ -144,7 +142,7 @@ def test_live_store_failure_does_not_publish_run(setup, monkeypatch):
     assert ledger_for(store, NAME).active("live") == []
 
 
-def test_cancel_queued_survives_end_failure(setup, monkeypatch, caplog):
+def test_stop_of_a_queued_session_survives_end_failure(setup, monkeypatch, caplog):
     store, _, revision, client = setup
     register(client, revision)
     run = live(client, revision).json()
@@ -169,7 +167,6 @@ def test_refused_live_does_not_prune_existing_sessions(setup):
     old = [f"{number:032x}" for number in range(20)]
     for run_id in old:
         state.create(run_id)
-        state.append(run_id, b"old")
         state.end(run_id, "stopped")
     scenario = {"id": "pending", "end_ns": 100}
     for _ in range(8):
@@ -177,13 +174,13 @@ def test_refused_live_does_not_prune_existing_sessions(setup):
     for _ in range(3):
         response = live(client, revision)
         assert response.status_code == 400 and response.json()["code"] == "queue-full"
-    assert all(state.read(run_id, 0)["data"] == b"old" for run_id in old)
+    assert all(state.session(run_id)["ended"] for run_id in old)
     claimed = ledger.claim("local")
     ledger.finish(claimed["id"], "unknown", [], "")
     accepted = live(client, revision)
     assert accepted.status_code == 200
     assert state.session(old[0]) is None
-    assert sum(state.read(run_id, 0)["data"] == b"old" for run_id in old) == 19
+    assert sum(state.session(run_id) is not None for run_id in old) == 19
     assert state.session(accepted.json()["id"]) is not None
     with sqlite3.connect(state.path) as db:
         assert db.execute("SELECT count(*) FROM sessions").fetchone()[0] == 20

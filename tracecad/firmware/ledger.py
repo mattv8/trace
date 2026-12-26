@@ -36,6 +36,7 @@ MAX_SESSIONS = 50
 MAX_ENDED = 20  # In a list, of the runs that did not end by themselves.
 KEPT_SECONDS = 24 * 60 * 60
 PURGE_ROWS = 5000
+YIELD_SECONDS = 0.02  # Between two pieces. SQLite keeps no queue, so writers who wait need a gap.
 LONG_SERIAL_BYTES = 4 * 1024 * 1024
 RUBBISH = "SELECT run_id FROM work WHERE run_id NOT IN (SELECT id FROM runs) LIMIT 1"
 MAX_MARKS = 2000
@@ -110,6 +111,13 @@ def _trace(db, run_id: str, after: int, limit: int) -> dict:
         raise ValueError("invalid trace cursor or limit")
     _known(db, run_id)
     return records.page(db, run_id, after, limit)
+
+
+def _serial_page(db, run_id: str, after: int, limit: int) -> dict:
+    if not _is_count(after, 0) or not _is_count(limit, 1, MAX_SERIAL_PAGE):
+        raise ValueError("invalid serial cursor or limit")
+    _known(db, run_id)
+    return records.serial_page(db, run_id, after, limit)
 
 
 class Ledger:
@@ -394,15 +402,6 @@ class Ledger:
             rows = db.execute("SELECT * FROM runs WHERE kind=? AND status IN ('queued','running') ORDER BY seq", (kind,))
             return [self._run(row) for row in rows]
 
-    def cancel_queued(self, run_id: str, checks: list[dict]) -> bool:
-        with self._db() as db:
-            result = db.execute(
-                "UPDATE runs SET status='unknown', checks=?, finished=? "
-                "WHERE id=? AND kind='live' AND status='queued'",
-                (_json(checks), time.time(), run_id),
-            )
-            return bool(result.rowcount)
-
     def recent(self, revision: str) -> list[dict]:
         """The last hundred runs of a revision, and open ones that are older."""
         _hex(revision, 32)
@@ -569,13 +568,11 @@ class Ledger:
 
     def serial(self, run_id: str, after: int | None = None, limit: int = 65536) -> dict:
         """The beginning of the output as text, or with `after` a piece of it in base64."""
-        if after is not None and (not _is_count(after, 0) or not _is_count(limit, 1, MAX_SERIAL_PAGE)):
-            raise ValueError("invalid serial cursor or limit")
         with self._read() as db:
+            if after is not None:
+                return _serial_page(db, run_id, after, limit)
             _known(db, run_id)
-            if after is None:
-                return records.serial_text(db, run_id)
-            return records.serial_page(db, run_id, after, limit)
+            return records.serial_text(db, run_id)
 
     def finish(self, run_id: str, status: str, checks: list[dict], engine: str,
                serial: bytes | None = None) -> None:
@@ -714,7 +711,10 @@ class Ledger:
             before = self._database_bytes(db)
             if records.remove_some(db, row["run_id"], rows):
                 db.execute("DELETE FROM work WHERE run_id=?", (row["run_id"],))
-            return before - self._database_bytes(db), db.execute(RUBBISH).fetchone() is not None
+            freed, has_more = before - self._database_bytes(db), db.execute(RUBBISH).fetchone() is not None
+        if has_more:
+            time.sleep(YIELD_SECONDS)
+        return freed, has_more
 
     def _has_rubbish(self) -> bool:
         with self._read() as db:
@@ -915,6 +915,10 @@ class Reader:
     def events(self, run_id, after: int = 0, limit: int = MAX_PAGE_EVENTS) -> dict:
         with self._db() as db:
             return _trace(db, run_id, after, limit)
+
+    def serial(self, run_id: str, after: int, limit: int = 65536) -> dict:
+        with self._db() as db:
+            return _serial_page(db, run_id, after, limit)
 
     def levels(self, run_id) -> dict[int, object]:
         with self._db() as db:

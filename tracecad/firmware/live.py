@@ -8,8 +8,6 @@ from contextlib import contextmanager
 from pathlib import Path
 
 MAX_SESSIONS = 20
-MAX_SERIAL_BYTES = 256 * 1024
-LIVE_SECONDS = 60
 UNATTENDED_SECONDS = 120  # A browser lets a hidden page act once a minute.
 # Older versions also ended a session with the last two.
 REASONS = ("stopped", "limit", "unattended", "storage", "disk", "memory", "output", "pin-limit", "output-limit")
@@ -31,7 +29,7 @@ def _validate_run(run_id: str) -> None:
 
 
 class LiveStore:
-    """Transient state of live sessions: stop requests, poll times and serial bytes. Not evidence."""
+    """Transient state of live sessions: stop requests and poll times. Older versions also kept their output here."""
 
     def __init__(self, root: Path):
         root = Path(root)
@@ -137,23 +135,6 @@ class LiveStore:
             if db is None:
                 return
             db.execute("UPDATE sessions SET began=? WHERE run_id=? AND began IS NULL", (time.time(), run_id))
-
-    def append(self, run_id: str, data: bytes) -> None:
-        _validate_run(run_id)
-        if not isinstance(data, bytes):
-            raise TypeError("invalid data")
-        if not data:
-            return
-        with self._db() as db:
-            if db is None:
-                return
-            row = db.execute("SELECT serial,truncated FROM sessions WHERE run_id=?", (run_id,)).fetchone()
-            if row is None:
-                return
-            remaining = max(0, MAX_SERIAL_BYTES - len(row["serial"]))
-            serial = row["serial"] + data[:remaining]
-            db.execute("UPDATE sessions SET serial=?, truncated=? WHERE run_id=?",
-                       (serial, bool(row["truncated"]) or len(data) > remaining, run_id))
 
     def request_stop(self, run_id: str) -> bool:
         _validate_run(run_id)

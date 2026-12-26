@@ -391,7 +391,7 @@ def test_only_a_running_run_takes_a_batch_and_batches_are_bounded(ledger):
         ledger.record(run_id, [event] * (records.MAX_BATCH_EVENTS + 1), b"")
 
 
-def test_a_long_record_leaves_the_lists_at_once_and_its_rows_in_steps(ledger):
+def test_a_long_record_leaves_the_lists_at_once_and_its_rows_in_steps(ledger, monkeypatch):
     run_id, events = begin(ledger), long_record(14_000)
     store(ledger, run_id, events)
     ledger.record(run_id, [], b"x" * 6_000_000)
@@ -401,13 +401,14 @@ def test_a_long_record_leaves_the_lists_at_once_and_its_rows_in_steps(ledger):
         ledger._delete_run(db, run_id)
     with pytest.raises(KeyError):
         ledger.get(run_id)
-    steps = 0
+    steps, gaps = 0, []
+    monkeypatch.setattr(module.time, "sleep", gaps.append)
     while ledger.purge(5000):
         steps += 1
         with ledger._read() as db:
             left = db.execute("SELECT count(*) FROM events").fetchone()[0]
         assert left == max(0, len(events) - 5000 * steps)
-    assert steps == 2
+    assert steps == len(gaps) == 2  # Others write in between.
     with ledger._read() as db:
         for table in ("events", "serial_parts", "marks", "work"):
             assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
@@ -453,3 +454,51 @@ def test_a_reader_answers_for_a_ledger_that_never_had_work(ledger):
     assert [run["id"] for run in reader.open_and_recent()] == [run_id, waiting]
     assert reader.endings([run_id]) == {} and reader.levels(run_id) == {4: 1}
     assert ledger.path.read_bytes() == before
+
+
+OLD_LEDGER = f"""
+    CREATE TABLE assignments (revision TEXT NOT NULL, ref TEXT NOT NULL, target TEXT NOT NULL, image TEXT NOT NULL, PRIMARY KEY(revision, ref));
+    CREATE TABLE uploads (revision TEXT NOT NULL, ref TEXT NOT NULL, image TEXT NOT NULL, uploaded REAL NOT NULL, from_revision TEXT, PRIMARY KEY(revision, ref));
+    CREATE TABLE scenarios (revision TEXT NOT NULL, ref TEXT NOT NULL, id TEXT NOT NULL, digest TEXT NOT NULL, scenario TEXT NOT NULL, PRIMARY KEY(revision, ref, id));
+    CREATE TABLE runs (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, revision TEXT NOT NULL, design_sha256 TEXT NOT NULL, ref TEXT NOT NULL,
+        target TEXT NOT NULL, image TEXT NOT NULL, scenario TEXT NOT NULL, digest TEXT NOT NULL, kind TEXT NOT NULL, origin TEXT NOT NULL,
+        status TEXT NOT NULL, checks TEXT NOT NULL, engine TEXT NOT NULL, claimed REAL, circuit_sha256 TEXT, finished REAL,
+        trace_bytes INTEGER NOT NULL DEFAULT 0, submitted REAL);
+    CREATE TABLE events (run_id TEXT NOT NULL, seq INTEGER NOT NULL, event TEXT NOT NULL, PRIMARY KEY(run_id, seq));
+    CREATE TABLE serial (run_id TEXT PRIMARY KEY, content BLOB NOT NULL, bytes INTEGER NOT NULL);
+    CREATE TABLE commands (seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, command TEXT NOT NULL, dispatched INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE exceptions (seq INTEGER PRIMARY KEY AUTOINCREMENT, revision TEXT NOT NULL, record TEXT NOT NULL);
+    CREATE TABLE run_transitions (seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, transition TEXT NOT NULL);
+    CREATE TABLE command_faults (run_id TEXT PRIMARY KEY);
+    INSERT INTO assignments VALUES ('{REVISION}', 'U1', 'target', '{IMAGE}');
+    INSERT INTO scenarios VALUES ('{REVISION}', 'U1', 's', 'digest', '{{"end_ns":10,"id":"s"}}');
+    INSERT INTO runs VALUES (1, 'passed', '{REVISION}', '{DESIGN}', 'U1', 'target', '{IMAGE}', '{{"end_ns":10,"id":"s"}}', 'digest', 'qualification',
+        'hosted', 'pass', '[{{"status":"pass"}}]', 'engine', 100.0, NULL, 102.5, 40, 99.0);
+    INSERT INTO runs VALUES (2, 'recorded', '{REVISION}', '{DESIGN}', 'U1', 'target', '{IMAGE}', '{{"end_ns":10,"id":"s"}}', 'digest', 'start',
+        'hosted', 'error', '[]', 'engine', 100.0, NULL, 101.0, 40, 99.0);
+    INSERT INTO run_transitions VALUES (1, 'passed', 'start'), (2, 'passed', 'finish');
+    INSERT INTO events VALUES ('passed', 1, '{{"at_ns":3,"gpio":4,"kind":"gpio","level":1}}'), ('passed', 2, '{{"at_ns":5,"gpio":4,"kind":"gpio","level":0}}');
+    INSERT INTO serial VALUES ('passed', CAST('READY' AS BLOB), 70000);
+"""
+
+
+def test_a_ledger_of_the_version_before_opens_with_the_same_evidence(tmp_path):
+    with sqlite3.connect(tmp_path / "ledger.sqlite3") as db:
+        db.executescript(OLD_LEDGER)
+    ledger = Ledger(tmp_path)
+    run = {"seq": 1, "id": "passed", "revision": REVISION, "design_sha256": DESIGN, "ref": "U1", "target": "target",
+           "image": IMAGE, "scenario": {"end_ns": 10, "id": "s"}, "digest": "digest", "kind": "qualification",
+           "origin": "hosted", "status": "pass", "checks": [{"status": "pass"}], "engine": "engine", "circuit_sha256": None}
+    assert ledger.snapshot(REVISION) == {
+        "assignments": {"U1": {"target": "target", "image": IMAGE}},
+        "scenarios": {"U1": {"s": {"digest": "digest", "scenario": {"end_ns": 10, "id": "s"}}}},
+        "runs": [run], "history": [{**run, "started_order": 1, "finished_order": 2}], "exceptions": []}
+    assert ledger.usage("passed") == {"status": "pass", "started_at": 100, "finished_at": 102, "duration_ms": 2500}
+    assert ledger.serial("passed") == {"text": "READY", "bytes": 70000, "truncated": True}
+    assert ledger.serial("passed", 2) == {"data": base64.b64encode(b"ADY").decode(), "next": 5, "more": False, "bytes": 70000}
+    seen = ledger.seek("passed", 5)
+    assert [event["at_ns"] for event in seen["state"] + seen["events"]] == [3, 5]
+    assert ledger.marks("passed", 0, 9) == {"marks": [], "events": 2}
+    followed = Reader(tmp_path).followed("recorded")
+    assert (followed["work"], followed["events"], ledger.endings(["recorded"])) == (None, 0, {})
+    assert ledger.snapshot(REVISION)["runs"] == [run]  # Nothing of the above has left a trace in the evidence.

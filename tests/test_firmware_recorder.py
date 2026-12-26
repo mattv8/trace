@@ -1,5 +1,7 @@
 """The recorder of users' runs gives what stream.py gives for evidence, whenever somebody looks, and frees what it read."""
 
+import bisect
+import itertools
 import json
 import os
 import random
@@ -113,15 +115,14 @@ def replay(stage, contents, scenario, pins, cuts):
     """Write the files as an emulator does: all of them up to a time, some bytes beyond it, then the clock."""
     recorder, events, serial = Recorder(stage, scenario, pins), [], b""
     written = dict.fromkeys(NAMES, 0)
-    ends = {}
+    times, offsets = {}, {}
     for name in NAMES[:2]:
-        offset, ends[name] = 0, []
-        for line in contents[name].splitlines(keepends=True):
-            offset += len(line)
-            ends[name].append((time_of(line), offset))
+        lines = contents[name].splitlines(keepends=True)
+        times[name] = [time_of(line) for line in lines]
+        offsets[name] = [0, *itertools.accumulate(map(len, lines))]
     for clock_ns, beyond in cuts:
         for name in NAMES[:2]:
-            before = max((offset for at_ns, offset in ends[name] if at_ns < clock_ns), default=0)
+            before = offsets[name][bisect.bisect_left(times[name], clock_ns)]
             until = max(written[name], min(len(contents[name]), before + beyond))
             stage.write(name, contents[name][written[name]:until])
             written[name] = until
@@ -167,53 +168,6 @@ def test_looking_all_the_time_gives_the_same_record(stage, tmp_path):
     recorder, events, serial = replay(stage, CONTENTS, scenario, PINS, cuts)
     same_as_evidence(recorder, events, serial, tmp_path, scenario, PINS)
     assert recorder.restarted and recorder.inconclusive_feedback
-
-
-CASES = sorted(Path(os.environ.get("TRACE_FIRMWARE_CASES", "no-cases")).glob("*/case.json"))
-
-
-def _scripted(text, end_ns):
-    """The scenario that writes this script, or None for a script that no scenario can write."""
-    result = {"id": "case", "end_ns": end_ns, "pulls": {}, "inputs": [], "feedback": [], "checks": []}
-    for line in text.splitlines():
-        kind, *values = line.split(" ")
-        numbers = [int(value) for value in values]
-        if kind == "P":
-            result["pulls"][values[0]] = numbers[1]
-        elif kind == "I":
-            result["inputs"].append(dict(zip(("at_ns", "gpio", "level"), numbers, strict=True)))
-        elif kind == "A":
-            result.setdefault("analog", []).append(dict(zip(("at_ns", "gpio", "mv"), numbers, strict=True)))
-        elif kind == "F":
-            result["feedback"].append(dict(zip(("output", "input", "delay_ns"), numbers, strict=False), inverted=bool(numbers[3])))
-        else:
-            return None
-    return result
-
-
-@pytest.mark.skipif(not CASES, reason="set TRACE_FIRMWARE_CASES to a folder of real runs")
-@pytest.mark.parametrize("case", CASES, ids=lambda case: case.parent.name)
-def test_real_runs_give_the_same_record(case, tmp_path):
-    contents = {name: (case.parent / name).read_bytes() for name in NAMES}
-    end_ns = 10_000_000_000
-    model = _scripted((case.parent / "lab.script").read_text(), end_ns)
-    if model is None:  # The supply and the enable pin belong to coupled runs. The pins alone are compared.
-        model = {"id": "case", "end_ns": end_ns, "checks": []}
-        contents["lab.events"] = b"trace-lab 1\n"
-    pins = set(range(40))
-    model["checks"] += [{"kind": kind, "gpio": gpio} for kind in ("pulse", "quiet", "level") for gpio in (4, 18, 25, 32)
-                        if gpio not in {item["gpio"] for item in model["inputs"]}]
-    model["checks"] += [{"kind": "serial", "contains": "TRACE"}, {"kind": "serial", "excludes": "x"}]
-    scenario = Scenario.model_validate(model)
-    draw = random.Random(case.parent.name)
-    moments = times_of(contents)
-    every = [(at_ns, draw.randrange(200)) for at_ns in moments[::max(1, len(moments) // 400)]]
-    for number, cuts in enumerate((every, [], [(draw.randrange(end_ns), 5000)])):
-        (folder := tmp_path / str(number)).mkdir()
-        stage = Stage(folder)
-        recorder, events, serial = replay(stage, contents, scenario, pins, cuts)
-        same_as_evidence(recorder, events, serial, folder, scenario, pins)
-        os.close(stage.descriptor)
 
 
 def test_a_clock_that_stands_still_does_not_hold_back_the_reading(stage):

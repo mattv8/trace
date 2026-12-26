@@ -15,12 +15,18 @@ def store(tmp_path):
     return result
 
 
+def keep_output(store, run_id, serial, truncated=False):
+    """As older versions kept it."""
+    with sqlite3.connect(store.path) as db:
+        db.execute("UPDATE sessions SET serial=?, truncated=? WHERE run_id=?", (serial, truncated, run_id))
+
+
 def test_create_idempotent_and_evicts_oldest(tmp_path, monkeypatch):
     now = [100.0]
     monkeypatch.setattr(live.time, "time", lambda: now[0])
     store = live.LiveStore(tmp_path)
     store.create(RUN)
-    store.append(RUN, b"old")
+    keep_output(store, RUN, b"old")
     original = store.session(RUN)
     now[0] = 200.0
     store.create(RUN)
@@ -64,20 +70,12 @@ def test_seen_and_begin_once(tmp_path, monkeypatch):
     assert store.session(UNKNOWN) is None
 
 
-def test_serial_bytes_and_truncation(store, monkeypatch):
-    monkeypatch.setattr(live, "MAX_SERIAL_BYTES", 10)
-    store.append(RUN, b"\xffabc")
+def test_output_that_an_older_version_kept_stays_readable(store):
+    keep_output(store, RUN, b"\xffabc", truncated=True)
     page = store.read(RUN, 0)
-    assert page == {"data": b"\xffabc", "next": 4, "bytes": 4, "truncated": False}
+    assert page == {"data": b"\xffabc", "next": 4, "bytes": 4, "truncated": True}
+    assert store.read(RUN, 1)["data"] == b"abc"
     assert store.read(RUN, page["next"])["data"] == b""
-    store.append(RUN, b"defghi")
-    assert not store.session(RUN)["truncated"]
-    store.append(RUN, b"jkl")
-    assert store.read(RUN, 4) == {"data": b"defghi", "next": 10, "bytes": 10, "truncated": True}
-    store.append(RUN, b"")
-    store.append(UNKNOWN, b"ignored")
-    with pytest.raises(TypeError):
-        store.append(RUN, "not bytes")
 
 
 def test_stop_and_end(store, monkeypatch):
@@ -102,7 +100,7 @@ def test_invalid_run_and_offsets(store):
     for invalid in ("A" * 32, "a" * 31, "g" * 32, None):
         for method, args in (
             (store.create, ()), (store.session, ()), (store.seen, ()), (store.begin, ()),
-            (store.append, (b"x",)), (store.request_stop, ()), (store.stop_requested, ()),
+            (store.request_stop, ()), (store.stop_requested, ()),
             (store.end, ("stopped",)), (store.read, (0,)),
         ):
             with pytest.raises(ValueError, match="^invalid run$"):
@@ -117,7 +115,7 @@ def test_shared_stores_and_reads_during_writer(tmp_path):
     first = live.LiveStore(tmp_path)
     second = live.LiveStore(tmp_path)
     first.create(RUN)
-    second.append(RUN, b"serial")
+    keep_output(second, RUN, b"serial")
     assert first.read(RUN, 0)["data"] == b"serial"
     first.request_stop(RUN)
     assert second.stop_requested(RUN)
@@ -141,7 +139,6 @@ def test_existing_does_not_recreate_deleted_file(tmp_path):
     store.create(RUN)
     store.seen(RUN)
     store.begin(RUN)
-    store.append(RUN, b"data")
     assert not store.request_stop(RUN)
     store.end(RUN, "stopped")
     assert not store.path.exists()
@@ -149,7 +146,7 @@ def test_existing_does_not_recreate_deleted_file(tmp_path):
 
 def test_discard_removes_only_the_requested_session(store):
     store.create(UNKNOWN)
-    store.append(RUN, b"serial")
+    keep_output(store, RUN, b"serial")
     store.discard(RUN)
     assert store.session(RUN) is None
     assert store.read(RUN, 0)["data"] == b""
