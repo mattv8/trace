@@ -3,7 +3,7 @@ import type { FieldCode, FieldRunState } from './fieldApi'
 import type { FieldPlace } from './fieldData'
 import { testSummary } from './fieldTestView'
 import {
-  announcement, endedAtLimit, isRepeatedPress, limitedText, placeQuantity, placeValue, shownProgress, statusLine, type Heard, type StatusInput, type Viewpoint,
+  announcement, endedAtLimit, isRepeatedPress, limitedText, placeQuantity, placeValue, shownProgress, spokenNext, statusLine, type Heard, type StatusInput, type Viewpoint,
 } from './fieldTexts'
 
 const input = (state: FieldRunState | null, more: Partial<StatusInput> = {}): StatusInput => ({
@@ -177,6 +177,12 @@ describe('announcement', () => {
     expect(said({ state: 'calculating' }, { state: 'none', status: 'No fields: the calculation was stopped.' })).toBe('No fields: the calculation was stopped.')
     expect(said({ state: 'calculating', status: 'Fields: stopping…' }, { status: back })).toBe(back)
     expect(said({ state: 'calculating', status: 'Fields: calculating… 0:01' }, { state: 'calculating', status: 'Fields: stopping…' })).toBeNull()
+  })
+  it('is spoken again when a second calculation ends with the same words', () => {
+    const ends = Array.from({ length: 3 }, () => said({ state: 'calculating' }, { state: 'none', status: 'No fields: the calculation was stopped.' })!)
+    const contents = ends.reduce<string[]>((region, text) => [...region, spokenNext(region.at(-1) ?? '', text)], [])
+    expect(contents.map(text => text.trim())).toEqual(ends)
+    contents.slice(1).forEach((text, index) => expect(text).not.toBe(contents[index]))
   })
   it('stays silent about running seconds, the first answer and another simulation', () => {
     expect(said({ state: 'calculating', status: 'Fields: calculating… 0:01' }, { state: 'calculating', status: 'Fields: calculating… 0:02' })).toBeNull()

@@ -3,7 +3,7 @@ import type { FieldSamples } from './fieldApi'
 import { axisPosition } from './fieldData'
 import { fieldResults, heightText, legendGradient, peakRange, readFieldColours, type FieldGround, type FieldPicture } from './fieldPicture'
 import { FieldStatus } from './FieldStatus'
-import { announcement, endedAtLimit, limitedText, statusLine, threeDigits, type Heard } from './fieldTexts'
+import { announcement, endedAtLimit, limitedText, spokenNext, statusLine, threeDigits, type Heard } from './fieldTexts'
 import { stepTarget, timeParts, timeText, wavePath, type TimeRange } from './fieldTime'
 import { formatSi } from './labScope'
 import { useTheme } from './theme'
@@ -214,7 +214,7 @@ function Announcer({ field, canRun }: { field: FieldView; canRun: boolean }) {
     const now = heard(field, canRun)
     const text = before.current && announcement(before.current, now)
     before.current = now
-    if (text) setSpoken(text)
+    if (text) setSpoken(last => spokenNext(last, text))
   }, [field, canRun, isPlaying])
   return <div id="field-announce" className="sr-only" aria-live="polite">{spoken}</div>
 }

@@ -199,6 +199,11 @@ function newProbe(before: Heard, now: Heard): FieldChannel | null {
   return placed.length === 1 ? placed[0] : null
 }
 
+/** The next content of a live region. Only another content is spoken, so a repeated sentence differs by a space at its end. */
+export function spokenNext(last: string, text: string): string {
+  return last === text ? `${text}\u00a0` : text
+}
+
 /** The one sentence to speak after a change, or null. Never while playing. */
 export function announcement(before: Heard, now: Heard): string | null {
   if (now.playing || before.result !== now.result) return null

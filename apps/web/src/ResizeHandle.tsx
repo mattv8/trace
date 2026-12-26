@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
+import { useFocusHeir } from './useFocusHeir';
 
 export interface ResizeHandleProps {
   id: string;
@@ -17,13 +18,16 @@ export interface ResizeHandleProps {
   controls?: string;
   flexGutter?: boolean;
   stickyGrip?: boolean;
+  /** A selector: what gets the focus when the handle goes while it has it. */
+  heir?: string;
 }
 
 const STEP_PX = 8;
 const SHIFT_STEP_PX = 32;
 
-export function ResizeHandle({ id, direction, ariaLabel, value, defaultValue, min, max, valueUnit, onResize, onResizeTo, onResizeEnd, onResizeCancel, onResizeReset, controls, flexGutter, stickyGrip }: ResizeHandleProps) {
+export function ResizeHandle({ id, direction, ariaLabel, value, defaultValue, min, max, valueUnit, onResize, onResizeTo, onResizeEnd, onResizeCancel, onResizeReset, controls, flexGutter, stickyGrip, heir }: ResizeHandleProps) {
   const handleRef = useRef<HTMLDivElement>(null);
+  useFocusHeir(handleRef, heir);
   const startPos = useRef(0);
   const dragStartValueRef = useRef(value);
   const activePointerIdRef = useRef<number | null>(null);
