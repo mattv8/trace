@@ -36,7 +36,6 @@ def test_hosted_boundaries_and_readiness(tmp_path, monkeypatch):
 
 
 def test_real_hosted_mcp(tmp_path, monkeypatch):
-    monkeypatch.setenv("TRACE_REMOTE_URL", "https://remote.example")
     monkeypatch.setenv("TRACE_PUBLIC_URL", "https://trace.example")
     store = Store(tmp_path)
     store.save(example("led-circuit"), None)
@@ -56,7 +55,6 @@ def test_real_hosted_mcp(tmp_path, monkeypatch):
                 await client.initialize()
                 tools = {tool.name for tool in (await client.list_tools()).tools}
                 assert "project_list" in tools
-                assert not {"remote_push", "remote_inspect"} & tools
                 assert not (await client.call_tool("project_list", {})).isError
                 preview = await client.call_tool("preview_open", {"name": "led-circuit"})
                 assert preview.content[0].text == "https://trace.example/#/projects/led-circuit"
@@ -193,7 +191,6 @@ def _tool_names(server) -> set[str]:
 def test_hosted_exposes_exactly_the_registered_capability_map(tmp_path):
     names = _tool_names(create_server(Store(tmp_path), hosted=True))
     assert names == set(HOSTED_TOOLS)
-    assert not {"remote_push", "remote_inspect"} & names
 
 
 def test_component_lookup_threads_keep_hosted_principal(tmp_path, monkeypatch):
@@ -251,15 +248,11 @@ def test_notes_tools_run_in_worker_with_principal(tmp_path, monkeypatch, tool):
 
 def test_unlisted_hosted_tools_are_denied_by_default():
     with pytest.raises(PermissionError):
-        authorize_call("remote_push", {"name": "demo"})
-    with pytest.raises(PermissionError):
         authorize_call("not_a_tool", {})
 
 
-def test_local_server_keeps_full_legacy_surface(tmp_path, monkeypatch):
-    monkeypatch.setenv("TRACE_REMOTE_URL", "https://remote.example")
-    names = _tool_names(create_server(Store(tmp_path)))
-    assert {"remote_push", "remote_inspect", "project_list"} <= names
+def test_local_and_hosted_servers_offer_the_same_tools(tmp_path):
+    assert _tool_names(create_server(Store(tmp_path))) == _tool_names(create_server(Store(tmp_path), hosted=True))
 
 
 def _user(dsn: str, email: str) -> str:

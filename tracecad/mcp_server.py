@@ -14,7 +14,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Strict
 
-from . import field_store, lab, lab_runs, remote
+from . import field_store, lab, lab_runs
 from . import project_notes as notes
 from .identity import snapshot_tickets
 from .identity.accounting import run_simulation
@@ -137,17 +137,6 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         from .engine import Design
 
         return Design.model_json_schema()
-
-    if not hosted and os.environ.get("TRACE_REMOTE_URL"):
-        @server.tool()
-        def remote_inspect(name: str) -> dict:
-            """Read a project on the configured homelab server."""
-            return remote.get_remote(name)
-
-        @server.tool()
-        def remote_push(name: str, expected: str | None = None) -> dict:
-            """Send the current design including notes; expected is the remote head or null for create."""
-            return remote.push(store, name, expected)
 
     @expose
     def project_create(design: dict) -> dict:

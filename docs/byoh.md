@@ -12,7 +12,6 @@ You can reopen it from **Open menu → Connect AI harness…**.
 |---|---|---|
 | Hosted HTTP (`/mcp`) | Docker or a remote server | An invited account and either interactive OAuth or a personal token |
 | Local stdio (`tracecad mcp`) | A local source checkout | No token; the `0700` store boundary of your OS user; an identical absolute `TRACE_HOME` in the MCP client, `tracecad worker`, and `tracecad serve` |
-| Hybrid local-to-remote (`remote_push`) | Local `stdio` that also pushes to a hosted Trace | `TRACE_REMOTE_URL` and `TRACE_REMOTE_TOKEN` |
 
 `/mcp` over HTTP always requires authentication, even on localhost.
 
