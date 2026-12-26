@@ -7,6 +7,7 @@ Every function works inside the transaction of its caller. A row without a run i
 import json
 import sqlite3
 import time
+from collections.abc import Iterable
 
 DONE = "DONE"
 STOPPED = "STOPPED"
@@ -20,6 +21,7 @@ STATES = {
 }
 OPEN_STATES = ("waiting", "running")
 PROGRESS = ("state", "waits_for", "ahead", "seconds", "reached_ns", "needs_seconds", "reason", "seen")
+OPEN_RUNS = "SELECT id FROM runs WHERE status IN ('queued','running')"
 REQUEST = ("member", "source", "max_seconds")
 TABLE = """
     CREATE TABLE IF NOT EXISTS work (
@@ -60,16 +62,25 @@ def ensure(db: sqlite3.Connection, run_id: str) -> None:
 
 
 def exchange(db: sqlite3.Connection, run_id: str, progress: dict) -> dict:
-    """Write how far a run is and return its row, with what others have asked for meanwhile."""
+    """Write how far an open run is and return its row, with what others have asked for meanwhile."""
     if set(progress) - {*PROGRESS, "max_seconds"} or progress.get("state", "running") not in OPEN_STATES:
         raise ValueError("invalid progress")
     ensure(db, run_id)
     values = {"seen": time.time(), **progress}
     first_limit = values.pop("max_seconds", None)
     columns = ",".join(f"{name}=?" for name in values)
-    db.execute(f"UPDATE work SET {columns}, max_seconds=coalesce(max_seconds,?) WHERE run_id=?",
+    db.execute(f"UPDATE work SET {columns}, max_seconds=coalesce(max_seconds,?) WHERE run_id=? AND run_id IN ({OPEN_RUNS})",
                (*values.values(), first_limit, run_id))
     return shown(row_of(db, run_id))
+
+
+def mark_seen(db: sqlite3.Connection, run_ids: Iterable[str]) -> None:
+    """A worker has looked at these runs. Those that no longer wait stay as they are."""
+    now = time.time()
+    for run_id in run_ids:
+        if db.execute("SELECT 1 FROM runs WHERE id=? AND status='queued'", (run_id,)).fetchone():
+            ensure(db, run_id)
+            db.execute("UPDATE work SET seen=? WHERE run_id=?", (now, run_id))
 
 
 def settle(db: sqlite3.Connection, run_id: str, code: str, seconds: float | None = None) -> str | None:
@@ -87,6 +98,13 @@ def settle(db: sqlite3.Connection, run_id: str, code: str, seconds: float | None
         return None
     db.execute("UPDATE work SET ending=?, seconds=? WHERE run_id=?", (code, worked, run_id))
     return code
+
+
+def lose_result(db: sqlite3.Connection, run_id: str, code: str) -> None:
+    """A run ends without a result, for this reason unless another was decided before. So it is done no more."""
+    if row_of(db, run_id) is not None:
+        db.execute("UPDATE work SET ending=NULL WHERE run_id=? AND ending=?", (run_id, DONE))
+        settle(db, run_id, code)
 
 
 def close(db: sqlite3.Connection, run_id: str, otherwise: str) -> str | None:
@@ -109,9 +127,9 @@ def ask_to_stop(db: sqlite3.Connection, run_id: str, by: str) -> bool:
 
 def raise_limits(db: sqlite3.Connection, seconds: float, run_id: str | None = None) -> None:
     """Give open runs at least so much. Runs without a limit of their own keep none."""
-    db.execute("""UPDATE work SET max_seconds=max(max_seconds,:seconds)
+    db.execute(f"""UPDATE work SET max_seconds=max(max_seconds,:seconds)
                   WHERE max_seconds IS NOT NULL AND ending IS NULL AND (:run_id IS NULL OR run_id=:run_id)
-                  AND run_id IN (SELECT id FROM runs WHERE status IN ('queued','running'))""",
+                  AND run_id IN ({OPEN_RUNS})""",
                {"seconds": seconds, "run_id": run_id})
 
 

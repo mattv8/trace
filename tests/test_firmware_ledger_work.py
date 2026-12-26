@@ -196,6 +196,49 @@ def test_a_queued_run_waits_as_long_as_a_worker_sees_it(ledger, monkeypatch):
     assert row(ledger, unseen)["reason"] == module.UNTAKEN
 
 
+def test_a_worker_that_dies_before_it_stored_the_result_leaves_no_run_that_is_done(ledger):
+    for end in (ledger.abandon, lambda _run_id: ledger.expire(set())):
+        gone, stopped, limited = begin(ledger), begin(ledger), begin(ledger)
+        ledger.ask_to_stop(stopped, "ann")
+        for run_id, code in ((gone, "DONE"), (stopped, "DONE"), (limited, "LIMIT")):
+            ledger.settle(run_id, code, 600)
+        for run_id in (gone, stopped, limited):
+            end(run_id)
+        assert ledger.endings([gone, stopped, limited]) == {gone: "INTERRUPTED", stopped: "STOPPED", limited: "LIMIT"}
+        assert (row(ledger, gone)["state"], row(ledger, gone)["seconds"]) == ("interrupted", 600)
+        assert {run["id"] for run in Reader(ledger.root).open_and_recent()} >= {gone, stopped, limited}
+
+
+def test_a_result_that_could_not_be_stored_leaves_no_run_that_is_done(ledger):
+    failed, stopped = begin(ledger), begin(ledger)
+    ledger.ask_to_stop(stopped, "ann")
+    for run_id in (failed, stopped):
+        ledger.settle(run_id, "DONE", 1)
+        ledger.finish(run_id, "error", [{"status": "error", "detail": "worker recording failed"}], "engine")
+    assert ledger.endings([failed, stopped]) == {failed: "CRASHED", stopped: "STOPPED"}
+
+
+def test_a_look_at_the_queue_keeps_all_that_wait(ledger, monkeypatch):
+    waiting, old, ended, running = queue(ledger), queue(ledger, asked=None), queue(ledger), begin(ledger)
+    ledger.ask_to_stop(ended, "ann")
+    before = {run_id: row(ledger, run_id) for run_id in (ended, running)}
+    monkeypatch.setattr(work.time, "time", lambda: 5e9)
+    ledger.mark_seen([waiting, old, ended, running, "missing"])
+    ledger.mark_seen([])
+    assert [row(ledger, run_id)["seen"] for run_id in (waiting, old)] == [5e9, 5e9]
+    assert {run_id: row(ledger, run_id) for run_id in before} == before
+    assert row(ledger, old)["max_seconds"] is None and row(ledger, waiting)["max_seconds"] == 600
+    with ledger._read() as db:
+        assert db.execute("SELECT count(*) FROM work WHERE run_id='missing'").fetchone()[0] == 0
+
+
+def test_progress_written_too_late_changes_no_ended_run(ledger):
+    run_id = queue(ledger)
+    ledger.ask_to_stop(run_id, "ann")
+    before = row(ledger, run_id)
+    assert ledger.exchange(run_id, state="waiting", waits_for="emulator", ahead=3) == before == row(ledger, run_id)
+
+
 def test_inputs_that_had_not_arrived_are_no_fault_of_a_run_that_was_ended(ledger):
     for code, status in (("LIMIT", "unknown"), ("DONE", "error")):
         run_id = begin(ledger, "experiment")

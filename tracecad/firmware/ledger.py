@@ -6,6 +6,7 @@ import re
 import sqlite3
 import time
 import uuid
+from collections.abc import Iterable
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -479,6 +480,11 @@ class Ledger:
             _known(db, run_id)
             return works.exchange(db, run_id, progress)
 
+    def mark_seen(self, run_ids: Iterable[str]) -> None:
+        """Keep those of these runs that still wait from ending as runs that no worker has seen."""
+        with self._db() as db:
+            works.mark_seen(db, run_ids)
+
     def settle(self, run_id: str, code: str, seconds: float) -> str | None:
         """Decide once how a run ends. Returns the code that counts, or None if a run at its limit has got more time."""
         with self._db() as db:
@@ -585,6 +591,8 @@ class Ledger:
             run = self._run(db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
             if run["status"] != "running":
                 raise ValueError("run is not running")
+            if status == "error":
+                works.lose_result(db, run_id, works.CRASHED)
             work = works.row_of(db, run_id)
             if work is not None and work["ending"] not in (None, works.DONE):
                 self._drop_commands(db, run_id)
@@ -626,8 +634,7 @@ class Ledger:
         run = db.execute("SELECT * FROM runs WHERE id=? AND status='running'", (run_id,)).fetchone()
         if run is None:
             return
-        if works.row_of(db, run_id) is not None:
-            works.settle(db, run_id, works.INTERRUPTED)
+        works.lose_result(db, run_id, works.INTERRUPTED)
         self._end(db, run, "error", [{"status": "error", "detail": detail}], detail, now)
 
     def abandon(self, run_id: str) -> None:
