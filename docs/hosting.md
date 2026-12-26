@@ -502,9 +502,10 @@ nothing, [replace your older Compose file](#upgrade-a-compose-file-without-trace
 first.
 
 1. Wait until no firmware run works; the Lab tab of each project lists its open runs. The
-   change replaces `worker` and all emulators, so a run that works ends as interrupted. It
-   keeps what it recorded, but can't be continued.
-   Runs that wait start afterwards, and `web` stays up.
+   change replaces `worker`, which ends every run that works. Most are shown as
+   interrupted. If its emulator stops first, a run ends with "The emulator stopped with an
+   error. Start it again to retry." Either way it keeps what it recorded, but can't be
+   continued. Runs that wait start afterwards, and `web` stays up.
 2. Set the number in `.env`, for example:
 
    ```sh
@@ -526,7 +527,7 @@ first.
 | 1 to 16 | That many |
 | 0 | None. Firmware runs and impedance are off, everything else works |
 | More than 16 | Trace uses 16. The other containers wait without work and are unhealthy, so `docker compose up --wait` fails |
-| Not a whole number, such as `abc` or `2.5` | An error from Compose, which changes nothing |
+| Not a whole number, such as `abc` or `2.5` | An error from Compose, which changes nothing. Until you correct the line, every `docker compose` command ends with this error, also `logs` and `down` |
 
 **More** emulators let more long runs work side by side, one for each, as far as the
 processors allow. With **fewer**, more has to wait: the [table above](#what-works-at-the-same-time)
@@ -604,8 +605,9 @@ this server." Everything else keeps working. A run that waits ends as an error o
 worker has seen it for 24 hours.
 
 A restart of `web` ends no firmware run. A restart or update of `worker` ends those that
-work. They are shown as interrupted and keep what they recorded; runs that wait start
-afterwards. Look at the open runs, or wait, before you update.
+work. They are shown as interrupted or, if an update stops their emulator first, with "The
+emulator stopped with an error. Start it again to retry." Both keep what they recorded, and
+runs that wait start afterwards. Look at the open runs, or wait, before you update.
 
 If the worker is killed during a run, the next one does not use the emulator of that
 run for about two and a half minutes: it first makes sure that nothing of the interrupted run is
