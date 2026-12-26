@@ -105,6 +105,19 @@ class Excursion:
 
 
 @dataclass(frozen=True)
+class Placement:
+    """How a loop put two close changes in the order it settled: which came first, which stayed, which moved, by how much."""
+
+    first: Change
+    fixed: Change
+    moved: Change
+    lead_ns: float
+    anchor_s: float
+    moved_from_s: float
+    moved_to_s: float
+
+
+@dataclass(frozen=True)
 class ChipView:
     """Everything the chip saw, when it was on, and what about that a valid chip or the solver's error can change.
 
@@ -130,6 +143,9 @@ class ChipView:
     changes: tuple["Seen", ...] = ()
     passes: Mapping[str, list[tuple[float, int | None, int | None]]] = field(default_factory=dict)
     switches: Mapping[str, tuple[tuple[int, float, int], ...]] = field(default_factory=dict)
+    _raw_switches: Mapping[Change, "_Switch"] = field(default_factory=dict, compare=False, repr=False)
+    _placed_pairs: Mapping[Pair, Placement] = field(default_factory=dict, compare=False, repr=False)
+    _spell_starts: tuple[tuple[int, int | None], ...] = field(default_factory=tuple, compare=False, repr=False)
 
     @property
     def events(self) -> tuple[InputEvent, ...]:
@@ -263,6 +279,13 @@ def _whole_ns(time_s: float) -> int:
     return max(0, math.ceil(time_s * NS - _ROUNDING_NS))
 
 
+def placed_time(moved_s: float, anchor_s: float, lead_ns: float, moved_first: bool) -> float:
+    """Put a switch before or after its anchor, without moving it further than needed."""
+    if moved_first:
+        return min(moved_s, (_whole_ns(anchor_s) - lead_ns) / NS)
+    return max(moved_s, (_whole_ns(anchor_s) + 1) / NS)
+
+
 def _exchange(channel: str, switch: _Switch, value: int) -> Exchange:
     return Exchange(InputEvent(_whole_ns(switch.time_s), channel, value), switch.time_s, switch.crossing, switch.earliest_s, switch.latest_s)
 
@@ -368,6 +391,9 @@ class ChipBoundary:
             if "input" in pin:
                 channel, values = gpio_channel(pin["gpio"]), waves.pins[pin["gpio"]]
                 tracks[channel] = self._read(waves, values, pin["input"], channel, on, doubts, uncertain)
+        raw_switches = {Change(channel, number): switch for channel, track in tracks.items()
+                        for number, switch in enumerate(track.switches)}
+        self._placed_pairs = {}
         seen = self._seen(tracks)
         passed_s = self._passed(seen, uncertain)
         doubts += self._too_short(tracks, seen) + self._crowded(seen)
@@ -387,7 +413,7 @@ class ChipBoundary:
                         tuple(on.intervals(self._until_s)), tuple(self._longest(on)), waves, self._horizon_s, self._until_s, passed_s,
                         tuple(self._seen(tracks, waves.times[-1])), self._passes,
                         {channel: tuple((number, switch.time_s, switch.value) for number, switch in enumerate(track.switches) if not switch.was_set)
-                         for channel, track in tracks.items()})
+                         for channel, track in tracks.items()}, raw_switches, self._placed_pairs)
 
     def _levels(self, supply: Sequence[float], thresholds: dict) -> dict[str, list[float]]:
         """The four levels at every sample, kept in order where a low supply would swap them."""
@@ -651,14 +677,12 @@ class ChipBoundary:
         fixed = next((change for change in pair.outcomes if change.channel == ENABLE), pair.other(first))
         moved = pair.other(fixed)
         switches, anchor = tracks[moved.channel].switches, tracks[fixed.channel].switches[fixed.number]
-        time_s = switches[moved.number].time_s
-        if moved == first:
-            # What the chip notices just before it switches off, it may have had all of the solver's error to answer.
-            lead_ns = self._slack_s * NS if fixed.channel == ENABLE and not anchor.value else 1
-            time_s = min(time_s, (_whole_ns(anchor.time_s) - lead_ns) / NS)
-        else:
-            time_s = max(time_s, (_whole_ns(anchor.time_s) + 1) / NS)
+        moved_from_s = switches[moved.number].time_s
+        # What the chip notices just before it switches off, it may have had all of the solver's error to answer.
+        lead_ns = self._slack_s * NS if moved == first and fixed.channel == ENABLE and not anchor.value else 1
+        time_s = placed_time(moved_from_s, anchor.time_s, lead_ns, moved == first)
         switches[moved.number] = replace(switches[moved.number], time_s=time_s)
+        self._placed_pairs[pair] = Placement(first, fixed, moved, lead_ns, anchor.time_s, moved_from_s, time_s)
 
     def _gated(self, channel: str, track: _Track, on: _Track) -> list[Exchange]:
         """Report a value while the chip is on: at every start if it changed since, then every switch, until the loop ends."""
