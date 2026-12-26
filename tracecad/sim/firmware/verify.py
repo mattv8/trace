@@ -19,7 +19,7 @@ from .corner import Comparison, IncompleteObservation, Loops, Setup, digest, ver
 from .history import NS, Observation, common_shifts, first_difference, shifts
 from .locate import SolverFailure
 from .loop import Circuit, Closure, GuestFailure, HistoryChanged, follow_remaining
-from .margins import Margins, lone_changes, untold_s
+from .margins import Margins, finer_left_s, largest_shown_s, lone_changes, untold_s
 from .outcomes import Outcomes
 from .variants import NOMINAL, REFINED, listed
 
@@ -110,8 +110,7 @@ class Verification:
         try:
             finer, fixed_step_s = self._finer()
             (refined,) = loops.compare([REFINED])
-            refined = self._follow_remaining(refined)
-            self._judge_refinement(finer, fixed_step_s, refined)
+            refined = self._judge_refinement(finer, fixed_step_s, refined)
         finally:
             self._exchanged(fresh, finer.observation if finer else None, refined)
         coverage = loops.coverage()
@@ -120,7 +119,16 @@ class Verification:
         elif not loops.reasons:
             self.coverage = coverage
 
-    def _follow_remaining(self, refined: Comparison) -> Comparison:
+    def _lone_doubts(self, refined: Comparison, ratio: float) -> bool:
+        loops = self.loops
+        known_s = (largest_shown_s(loops, refined, ratio) + finer_left_s(refined, ratio)
+                   + self._tolerance_s + untold_s(self.nominal))
+        doubts = list(lone_changes(loops, refined, known_s))
+        for doubt in doubts:
+            loops.add(doubt.start_s, doubt.text)
+        return bool(doubts)
+
+    def _follow_remaining(self, refined: Comparison, ratio: float) -> Comparison:
         loops = self.loops
         if not refined.finished or refined.problem or refined.found_facts - loops.nominal.found_facts:
             return refined
@@ -136,11 +144,14 @@ class Verification:
             assumed = len(loops.assumed)
             found = loops._held(REFINED, (best.circuit, trial), lambda closure: loops._contradicts(REFINED, closure))
             loops.compared.pop()
+            lone = self._lone_doubts(found, ratio)
             if found.problem:
                 loops.judge([found], _FOLLOWING)
                 break
             if opened := found.found_facts - best.found_facts:
                 loops.add(found.from_s, f"{_FOLLOWING} leaves {listed(opened)} open")
+                break
+            if lone:
                 break
             if trial.left_ns * 2 > prior.left_ns or not all(
                 _same_raw_changes(old, trial, self._tolerance_s) for old in (prior, refined.closure)
@@ -151,7 +162,7 @@ class Verification:
         loops.compared[-1] = best
         return best
 
-    def _judge_refinement(self, finer: Closure | None, fixed_step_s: float | None, refined: Comparison) -> None:
+    def _judge_refinement(self, finer: Closure | None, fixed_step_s: float | None, refined: Comparison) -> Comparison:
         loops = self.loops
         who = "a finer solver in its own closed loop"
         loops.judge([refined], who)
@@ -163,11 +174,15 @@ class Verification:
             except SolverFailure as error:
                 loops.add(0.0, str(error))
             else:
-                margins = Margins(loops, refined, finer, self.refinement["effective_ratio"])
+                ratio = self.refinement["effective_ratio"]
+                if refined.closure.left_ns and not self._lone_doubts(refined, ratio):
+                    refined = self._follow_remaining(refined, ratio)
+                margins = Margins(loops, refined, finer, ratio)
                 for doubt in lone_changes(loops, refined, margins.known_to_s):
                     loops.add(doubt.start_s, doubt.text)
                 self.estimates |= {"known_to_s": margins.known_to_s, "untold_s": untold_s(self.nominal), "finer_left_s": margins.finer_left_s}
                 Outcomes(loops, margins).judge()
+        return refined
 
     # The same loop again
 
