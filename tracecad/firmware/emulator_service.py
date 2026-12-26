@@ -860,7 +860,8 @@ def stop_container_processes(child=None) -> bool:
         except ProcessLookupError:
             return True
         except PermissionError:
-            # Docker may be starting a health check that has not entered our AppArmor profile yet.
+            # Docker's startup process can still be unconfined.
+            # A refused signal does not mean the container is empty.
             pass
         except OSError:
             return False

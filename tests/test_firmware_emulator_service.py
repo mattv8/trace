@@ -337,7 +337,10 @@ def test_stop_container_processes_retries_refused_signals(monkeypatch, pid_one):
 
 
 def test_stop_container_processes_fails_at_deadline_if_signals_stay_refused(monkeypatch, pid_one):
-    kill = Mock(side_effect=PermissionError(errno.EACCES, "permission denied"))
+    kill = Mock(side_effect=[
+        PermissionError(errno.EACCES, "permission denied"),
+        PermissionError(errno.EACCES, "permission denied"),
+    ])
     monkeypatch.setattr(protocol.os, "kill", kill)
     monkeypatch.setattr(protocol, "STOP_SECONDS", 1)
     clock = iter((0, 0, 1))
@@ -345,6 +348,18 @@ def test_stop_container_processes_fails_at_deadline_if_signals_stay_refused(monk
 
     assert protocol.stop_container_processes() is False
     assert kill.call_count == 2
+
+
+def test_stop_container_processes_does_not_retry_other_signal_errors(monkeypatch, pid_one):
+    kill = Mock(side_effect=[
+        OSError(errno.EINVAL, "invalid argument"),
+        ProcessLookupError(errno.ESRCH, "no such process"),
+    ])
+    monkeypatch.setattr(protocol.os, "kill", kill)
+    monkeypatch.setattr(protocol.time, "monotonic", lambda: 0)
+
+    assert protocol.stop_container_processes() is False
+    kill.assert_called_once_with(-1, signal.SIGKILL)
 
 
 # --- the worker's back end -----------------------------------------------------------------------
