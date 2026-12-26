@@ -12,7 +12,7 @@ the engine only takes a sample. Or it ran below its range and the verdict did no
 import math
 import os
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import groupby, pairwise, product
 from random import Random
@@ -438,6 +438,7 @@ class Tally:
 
     statuses: Counter
     contradictions: dict[str, dict[int, Chip]]
+    baseline_closed: set[int] = field(default_factory=set)
 
 
 def campaign(family, cases: int) -> Tally:
@@ -446,6 +447,8 @@ def campaign(family, cases: int) -> Tally:
         case = draw_case(family, number)
         verdict = verified(case)
         tally.statuses[verdict.status] += 1
+        if number < 24 and verdict.status == "closed":
+            tally.baseline_closed.add(number)
         if verdict.status == "closed" and (found := contradiction(case, verdict)):
             kind, chip = found
             tally.contradictions[kind][number] = chip
@@ -461,6 +464,17 @@ def test_no_valid_chip_contradicts_a_closed_result(family):
     assert len(tally.contradictions["between"]) <= tally.statuses["closed"] / 50
     # An engine that never closes would pass, too.
     assert tally.statuses["closed"] >= CASES // 8
+    if CASES >= 24:
+        baseline = {
+            "ramps": {1, 5, 6, 9, 13, 15, 16, 17, 21, 23},
+            "crossings": {0, 1, 5, 7, 8, 10, 11, 12, 13, 14, 15, 16, 18, 21, 23},
+            "starts": {0, 1, 2, 3, 5, 9, 11, 12, 13, 14, 16, 17, 18, 19, 20, 22, 23},
+            "spikes": {3, 4, 5, 7, 9, 14, 15, 18, 20, 23},
+            "bounces": {0, 3, 4, 5, 7, 9, 10, 11, 14, 15, 16, 18, 19, 22, 23},
+            "feedback": {0, 1, 2, 3, 6, 7, 8, 11, 12, 13, 14, 16, 19, 20, 22, 23},
+            "unknown_pads": {3, 4, 10, 11, 13, 14, 15, 16},
+        }
+        assert tally.baseline_closed == baseline[family.__name__]
 
 
 # The campaign has teeth: without one safeguard of the engine it finds a chip that contradicts a closed result. Safeguards

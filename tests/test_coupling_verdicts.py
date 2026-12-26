@@ -1335,12 +1335,25 @@ def judge(tally: Tally, name: str, case: Case, corner: dict, draw: Random) -> No
 @pytest.mark.parametrize("family", FAMILIES, ids=lambda family: family.__name__)
 def test_no_valid_chip_contradicts_a_verdict(family):
     tally = Tally()
+    baseline_closed = set()
     for number in range(CASES):
         case = drawn(family, number)
-        judge(tally, f"{family.__name__}/{number}", case, verdict(case), Random(number))
+        corner = verdict(case)
+        if number < 4 and corner["status"] == "closed":
+            baseline_closed.add(number)
+        if family.__name__ == "late_feedback" and number == 2:
+            assert corner["status"] == "closed", corner["reasons"]
+            assert corner["reasons"] == []
+        judge(tally, f"{family.__name__}/{number}", case, corner, Random(number))
     print(family.__name__, tally)
     assert not tally.wrong and not tally.changed, str(tally)
     assert not tally.unsaid and not tally.needless, str(tally)
+    if CASES >= 4:
+        baseline = {"pulses": {1, 2}, "slow_edges": {2}, "slow_and_fast": {0}, "moved_pairs": {3},
+                    "nudged_before": {3}, "feedback": {0, 1, 2}, "late_feedback": {2},
+                    "power_and_enable": {1}, "last_moments": {3}, "pulled_outputs": {0, 3},
+                    "late_answers": {3}, "clear_distances": {0, 1, 2, 3}}
+        assert baseline_closed == baseline.get(family.__name__, set())
 
 
 def test_two_chips_that_were_written_apart_do_the_same():

@@ -64,7 +64,7 @@ class Outcomes:
                  self._try_outputs_below_range, lambda: self._settle_all(self._sample()), self._balance)
         for step in steps:
             if self._loops.reasons:
-                return
+                break
             step()
 
     def _affordable(self, count: int, facts: Iterable[object], known: int = 0) -> bool:
