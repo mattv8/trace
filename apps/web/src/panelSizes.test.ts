@@ -25,9 +25,9 @@ describe('panel sizing', () => {
   });
 
   it('bounds firmware runs at the usable range and width thresholds', () => {
-    const params = { containerWidth: 960, budgetHeight: 393 };
-    expect(labFirmwareRunsBounds(params)).toEqual({ active: true, min: 160, max: 224, defaultValue: 197, spanPx: 393 });
-    expect(labFirmwareRunsBounds({ ...params, budgetHeight: 392 }).active).toBe(false);
+    const params = { containerWidth: 960, budgetHeight: 473 };
+    expect(labFirmwareRunsBounds(params)).toEqual({ active: true, min: 160, max: 224, defaultValue: 224, spanPx: 473 });
+    expect(labFirmwareRunsBounds({ ...params, budgetHeight: 472 }).active).toBe(false);
     expect(labFirmwareRunsBounds({ ...params, budgetHeight: 0 })).toMatchObject({ active: false, max: 160, defaultValue: 160 });
     expect(labFirmwareRunsBounds({ ...params, containerWidth: 959 }).active).toBe(false);
   });

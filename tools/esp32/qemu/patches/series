@@ -24,3 +24,4 @@
 0024-esp32-rmt-follows-the-apb-clock.patch
 0025-xtensa-masked-watchpoint.patch
 0026-esp32-rng-write.patch
+0027-esp32-long-lab-runs.patch

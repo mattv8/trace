@@ -67,7 +67,8 @@ def test_capabilities_initial_and_existing_values(setup, store):
     }
     assert result["devices"] == ["U1"]
     assert result["uploads"] == result["times"] == {}
-    assert result["limits"] == {"start_ns": 10_000_000_000, "live_seconds": 60, "serial_bytes": 65536}
+    assert result["limits"] == {"start_ns": 10_000_000_000, "longest_ns": 2**53 - 1, "qualification_ns": 60_000_000_000,
+                                "live_seconds": 600.0, "serial_bytes": 65536}
     assert result["human_io"] == human_io.parts(design, inventory(design))
     response = TestClient(create_app(store, None), base_url="http://localhost").get(
         f"/api/projects/{NAME}/firmware/capabilities"
@@ -116,9 +117,10 @@ def test_status_and_sessions_leave_qualification_unchanged(setup):
     lab.scenario(NAME, revision, "U1", {"id": "functional", "end_ns": 100})
     run = lab.run(NAME, revision, "U1", "functional")
     before = lab.qualification(NAME)
-    assert lab.status(NAME, run["id"]) == ledger.get(run["id"])
+    status = lab.status(NAME, run["id"])
+    assert status.pop("work")["state"] == "waiting" and status == ledger.get(run["id"])
     start = session(ledger, revision, design, "start")
-    assert lab.status(NAME, start["id"]) == ledger.get(start["id"])
+    assert lab.status(NAME, start["id"]) == {**ledger.get(start["id"]), "work": None}
     live = session(ledger, revision, design, "live")
     assert lab.status(NAME, live["id"])["injectable"] == [32]
     lab.capabilities(NAME)

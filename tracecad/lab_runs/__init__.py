@@ -12,6 +12,7 @@ from . import rows
 LONG_SECONDS = 60.0  # A run that worked for longer than this is a long one.
 DEFAULT_SECONDS = 600.0
 LEAST_SECONDS = 10.0
+NOBODY = "local"  # Asked to stop without an account.
 
 
 class InvalidLimit(ValueError):
@@ -38,8 +39,13 @@ def set_limit(store, name: str, max_seconds: object, run: str | None = None, *, 
     """Change the project's number and return it. Open calculations that follow it get more time at once, never less.
 
     With `run` this run gets at least so much. With `run` or `raise_only` the project's number is only raised."""
+    from ..firmware import runs as firmware_runs
+
     seconds = checked_limit(max_seconds)
-    if run is not None and runs_of(store).find(name, run) is None:
+    is_firmware = run is not None and firmware_runs.plain_id(run) is not None
+    if is_firmware:
+        firmware_runs.found(store, name, run)
+    elif run is not None and runs_of(store).find(name, run) is None:
         raise FileNotFoundError(run)
     if run is not None or raise_only:
         project = rows.raise_limit(store, name, run, seconds, DEFAULT_SECONDS)
@@ -50,6 +56,9 @@ def set_limit(store, name: str, max_seconds: object, run: str | None = None, *, 
         here.raise_limits(name, project)
         if run is not None:
             here.raise_limits(name, seconds, run)
+    firmware_runs.raise_limits(store, name, project)
+    if is_firmware:
+        firmware_runs.raise_limits(store, name, seconds, run)
     return project
 
 

@@ -15,18 +15,20 @@ adapters are under `/app/tools/mcu`, the native Renode adapter is
 `/app/firmware/rmt_host`. The harness needs separately supplied trusted firmware
 source; it is not included in the image.
 
-The `emulator` service of `docker-compose.yml` runs this same image with
-`python -m tracecad.firmware.emulator_service`. It shares only the `firmware-runs`
-volume with `worker`.
+The `emulator` services of `docker-compose.yml` run this same image with
+`python -m tracecad.firmware.emulator_service`. Each one has a single run at a time and
+shares only a volume of its own with `worker`. `TRACE_EMULATOR_DIR` in `worker` names the
+folders of these volumes, separated by colons.
+[Hosting](../docs/hosting.md#what-works-at-the-same-time) says which emulator takes which runs.
 
-Between firmware runs the same service runs kisi, which calculates the impedance
+One of these services also runs kisi, which calculates the impedance
 of traces, differential pairs and crosstalk. `worker` stages two copies of the
 board, the layer stack and the net names on the shared volume and asks for one
 calculation; `tracecad/firmware/kisi.py` holds its limits: 120 s, 480 MiB and
 6 MiB of output per start. kisi runs under Node's permission model and can read
-only its own file and the staged folder. Firmware runs that are queued go first,
-and one that arrives later waits at most for the calculation in progress and
-the restart of the service after it.
+only its own file and the staged folder. With six or more emulators it has one of its own.
+With two to five it shares one with qualification runs, and with a single one it waits
+until no firmware run works. It gives up after 5 minutes of waiting.
 
 KiCad footprints and stock 3D models are installed at
 `/usr/share/kicad/footprints` and `/usr/share/kicad/3dmodels` respectively,

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { abortableWait } from './abortableWait'
 import { ApiError } from './api'
 import type { createApi } from './api'
+import type { RecordSource } from './pinRecord'
 import { loadRun } from './runData'
 import type { RunData } from './runData'
 
@@ -11,6 +12,14 @@ type Options = {
 }
 type State = { api: Options['api']; name: string; key: string; data: RunData | null; loading: boolean; problem: unknown }
 type CacheEntry = { api: Options['api']; name: string; key: string; data: RunData }
+
+export function recordSource(api: Options['api'], name: string, runId: string): RecordSource {
+  return {
+    after: cursor => api.firmwareTrace(name, runId, cursor),
+    from: (ns, signal) => api.firmwareTraceFrom(name, runId, ns, signal),
+    marks: (range, signal) => api.firmwareMarks(name, runId, range, signal),
+  }
+}
 
 export function useFirmwareRun({ api, name, runId, canReadSerial, visible, onUnauthorized }: Options): {
   data: RunData | null; loading: boolean; problem: unknown; retry(): void
@@ -47,8 +56,8 @@ export function useFirmwareRun({ api, name, runId, canReadSerial, visible, onUna
     void loadRun({
       id: runId, canReadSerial, signal: abort.signal,
       status: id => api.firmwareRunStatus(name, id),
-      trace: (id, after) => api.firmwareTrace(name, id, after),
-      serial: id => api.firmwareSerial(name, id),
+      source: recordSource(api, name, runId),
+      serial: { stored: id => api.firmwareSerial(name, id), page: (id, range, signal) => api.firmwareSerialPage(name, id, range, signal) },
       visible: () => latest.current.visible(),
       onChange: data => {
         if (!valid()) return
@@ -59,6 +68,7 @@ export function useFirmwareRun({ api, name, runId, canReadSerial, visible, onUna
         }
         setState({ api, name, key, data, loading: false, problem: null })
       },
+      onProblem: error => { if (valid()) setState(previous => ({ ...previous, problem: error })) },
       wait: abortableWait,
     }).catch(error => {
       if (!valid()) return

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { CSSProperties, FormEvent, PointerEvent, ReactNode } from 'react'
+import type { CSSProperties, FormEvent, MutableRefObject, PointerEvent, ReactNode } from 'react'
 import { ApiError } from './api'
 import type { createApi } from './api'
 import { FieldStatus } from './FieldStatus'
@@ -21,7 +21,7 @@ import { LabCircuitModel } from './LabCircuitModel'
 import { LabResultList } from './LabResultList'
 import { benchResult, freshResults, reportDiagnostics, withExpected } from './labCircuitState'
 import { isOpen, runEntries } from './labOpenRuns'
-import { createLabRunSession, nothingShown } from './labRunSession'
+import type { LabRunSession, LabRunSessionState } from './labRunSession'
 import { awaitedText } from './openRunTexts'
 import { checkWords, comparisonLine, faultReplayNotice, previousResult, resultTitle, SOURCE_WORDS } from './labResults'
 import { relativeTime } from './labRuns'
@@ -30,7 +30,6 @@ import { MetaRow } from './MetaRow'
 import { Icon } from './EditorShell'
 import { useLabGenerator } from './useLabGenerator'
 import { useMedia } from './useMedia'
-import { useSession } from './useSession'
 import type { GeneratorPad } from './useLabGenerator'
 import type { LabInfo, LabReport, LabSettings } from './lab'
 import type { FirmwareLoad, OpenTrace } from './labFirmware'
@@ -57,6 +56,12 @@ type LabCircuitPartProps = {
   generatorTarget?: GeneratorPad | null
   limitRequest: object | null
   board: BenchBoard
+  session: LabRunSession
+  runs: LabRunSessionState
+  /** Called when a result is shown because its run ended. */
+  whenShown: MutableRefObject<(report: LabReport, wasQuick: boolean) => void>
+  /** This part is the open one, on whichever tab. */
+  isOpenPart: boolean
 }
 
 function retainedSettings(info: LabInfo, previous: LabSettings): LabSettings {
@@ -127,7 +132,7 @@ function RunDetails({ isFolded, children }: { isFolded: boolean; children: React
   return isFolded ? <details id="lab-run-details" className="lab-run-details"><summary>Run details</summary>{children}</details> : children
 }
 
-export function LabCircuitPart({ project, api, onError, revision, canWrite, firmware, onShowTrace, onLabel, storageKey, onCount, generatorTarget, limitRequest, board }: LabCircuitPartProps) {
+export function LabCircuitPart({ project, api, onError, revision, canWrite, firmware, onShowTrace, onLabel, storageKey, onCount, generatorTarget, limitRequest, board, session, runs, whenShown, isOpenPart }: LabCircuitPartProps) {
   const identity = `${project.name}\0${revision}`
   const previous = useRef<{ profile: LabInfo['profile']; settings: LabSettings } | null>(null)
   const [infoState, setInfoState] = useState<{ identity: string; info: LabInfo } | null>(null)
@@ -139,14 +144,6 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   const [formOpen, setFormOpen] = useState<boolean | null>(null)
   const [seen] = useState(() => readLabState(storageKey).seenCircuit)
   const [isChangingLimit, setChangingLimit] = useState(false)
-  const whenShown = useRef<(report: LabReport, wasQuick: boolean) => void>(() => {})
-  const reportError = useRef(onError)
-  reportError.current = onError
-  const session = useMemo(() => createLabRunSession({
-    api, project: project.name, storageKey, onError: error => reportError.current(error), onShown: (report, wasQuick) => whenShown.current(report, wasQuick),
-  }), [api, project.name, storageKey])
-  const latest = useSession(session)
-  const runs = latest.revision === revision ? latest : { ...latest, ...nothingShown }
   const { results: list, isListLoaded, listError, shown: result, expected, starting } = runs
   const touches = useTouches(session.touch)
   const resultsRef = useRef<HTMLDivElement>(null)
@@ -165,12 +162,6 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   useEffect(() => {
     writeLabState(storageKey, { seenCircuit: new Date().toISOString() })
   }, [storageKey])
-
-  useLayoutEffect(() => {
-    session.open()
-    return session.close
-  }, [session])
-  useLayoutEffect(() => session.look({ revision, isVisible: board.visible, canRun: canWrite }), [session, revision, board.visible, canWrite])
 
   useEffect(() => { setFormOpen(null) }, [identity])
   const hasResults = list.some(item => item.revision === revision)
@@ -283,7 +274,7 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   const comparison = selectedSummary && selectedSummary.revision === revision ? comparisonLine(previousResult(shownList, selectedSummary), selectedSummary) : ''
   const fresh = freshResults(shownList.filter(item => item !== expected), { before: seen, results: runs.seen, selected: runs.selected })
   const entries = runEntries({ runs: runs.runs, results: list, dismissed: runs.dismissed, canRun: canWrite })
-  const awaited = entries.find(({ run, kind }) => kind === 'own' && run.revision === revision && isOpen(run))?.run
+  const awaited = runs.runs.find(run => run.revision === revision && isOpen(run) && entries.some(entry => entry.kind === 'own' && entry.run === run))
   const noSidebar = info?.profile === 'unsupported' && !list.length && !entries.length && isListLoaded && !listError
   const isPhone = useMedia('(max-width: 719px)')
   const models = report && report.revision === revision && info ? modelCounts(info.models) : []
@@ -349,8 +340,7 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   }, { fail: 0, unknown: 0, pass: 0 }))
 
   return <div>
-    <p id="lab-run-announce" className="sr-only" aria-live="polite">{runs.announcement}</p>
-    <LabLimitForm />
+    {isOpenPart && <LabLimitForm />}
     {!info && <div id="lab-run-summary" aria-live="polite" />}
     {inspectError ? <div role="alert" className="banner" data-tone="error">{inspectError} <button className="btn" data-variant="ghost" type="button" onClick={() => setRetry((value) => value + 1)}>Retry</button></div> : !info ? <div className="empty-state" data-inline>Loading lab models…</div> : <>
       <div id="lab-layout" className="lab-layout" ref={layoutRef} data-single-column={noSidebar || undefined}
@@ -362,11 +352,11 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
           data-sim-resizable={info.profile !== 'unsupported' && formOpen === true && simSplit.active ? 'true' : undefined}
           data-sim-resized={info.profile !== 'unsupported' && formOpen === true && simSplit.hasCustomSize ? 'true' : undefined}
           style={info.profile !== 'unsupported' && formOpen === true && simSplit.hasCustomSize ? { '--lab-settings-height': `${simSplit.value}px` } as CSSProperties : undefined}>
-        {info.profile !== 'unsupported' && formOpen !== null && <details id="lab-new-simulation" className="details-panel" open={formOpen} onToggle={event => setFormOpen(event.currentTarget.open)}><summary ref={simSummaryRef}>New simulation</summary><form id="lab-settings" noValidate onSubmit={run}><fieldset><legend>Settings</legend><LabFields info={info} settings={settings} nets={nets} onChange={updateSettings} />{noBenches && <p className="empty-state" data-inline id="lab-no-benches">This design has no testbenches. Add one to the simulation spec to run the Lab.</p>}{general && <p className="muted" id="lab-settings-notice" aria-live="polite">{notice}</p>}{signal.generator && signal.bench && <LabGenerator generator={signal.generator} bench={signal.bench} refusal={signal.refusal} onChange={signal.change} />}</fieldset><div id="lab-settings-footer" className="lab-settings-footer"><button className="btn lab-run" data-variant="primary" type="submit" disabled={!canWrite || staleRevision || !canRunSettings} aria-disabled={!!starting || undefined} aria-describedby={runDescribedBy}>{starting && !starting.again ? 'Running…' : general ? 'Run bench' : info.fields.some((field) => field.key === 'scenario') ? 'Run scenario' : 'Run analysis'}</button>{!canWrite && <p id="lab-viewer-reason" className="muted">Viewers cannot run simulations.</p>}{staleRevision && <p id="lab-run-reason" className="muted">Lab runs only on the current revision. Switch to latest to run.</p>}{!signal.ready && <p id="lab-generator-reason" className="muted">{signal.blockedReason}</p>}{general && <LabLimit limitS={runs.limitS} canChange={canWrite} isChanging={isChangingLimit} onChanging={setChangingLimit} onSave={session.saveLimit} />}</div></form></details>}
+        {info.profile !== 'unsupported' && formOpen !== null && <details id="lab-new-simulation" className="details-panel" open={formOpen} onToggle={event => setFormOpen(event.currentTarget.open)}><summary ref={simSummaryRef}>New simulation</summary><form id="lab-settings" noValidate onSubmit={run}><fieldset><legend>Settings</legend><LabFields info={info} settings={settings} nets={nets} onChange={updateSettings} />{noBenches && <p className="empty-state" data-inline id="lab-no-benches">This design has no testbenches. Add one to the simulation spec to run the Lab.</p>}{general && <p className="muted" id="lab-settings-notice" aria-live="polite">{notice}</p>}{signal.generator && signal.bench && <LabGenerator generator={signal.generator} bench={signal.bench} refusal={signal.refusal} onChange={signal.change} />}</fieldset><div id="lab-settings-footer" className="lab-settings-footer"><button className="btn lab-run" data-variant="primary" type="submit" disabled={!canWrite || staleRevision || !canRunSettings} aria-disabled={!!starting || undefined} aria-describedby={runDescribedBy}>{starting && !starting.again ? 'Running…' : general ? 'Run bench' : info.fields.some((field) => field.key === 'scenario') ? 'Run scenario' : 'Run analysis'}</button>{!canWrite && <p id="lab-viewer-reason" className="muted">Viewers cannot run simulations.</p>}{staleRevision && <p id="lab-run-reason" className="muted">Lab runs only on the current revision. Switch to latest to run.</p>}{!signal.ready && <p id="lab-generator-reason" className="muted">{signal.blockedReason}</p>}{general && isOpenPart && <LabLimit limitS={runs.limitS} canChange={canWrite} isChanging={isChangingLimit} onChanging={setChangingLimit} onSave={session.saveLimit} />}</div></form></details>}
         {info.profile !== 'unsupported' && formOpen === true && simSplit.active && <ResizeHandle id="lab-new-simulation-resize" controls="lab-new-simulation" direction="vertical" ariaLabel="Resize new simulation and result list" value={simSplit.value} defaultValue={simSplit.defaultValue} min={simSplit.min} max={simSplit.max} valueUnit="pixels" onResize={simSplit.onResize} onResizeTo={simSplit.onResizeTo} onResizeEnd={simSplit.onResizeEnd} onResizeCancel={simSplit.onResizeCancel} onResizeReset={simSplit.onResizeReset} />}
         <LabResultList results={shownList} revision={revision} selected={expected ? expected.id : runs.selected} fresh={fresh} loading={!isListLoaded} error={listError} unsupported={noSidebar} showsFields={general}
           onSelect={id => { if (id) session.select(id) }} onRetry={session.retryList} hasRuns={entries.length > 0}>
-          <LabOpenRuns session={session} state={runs} entries={entries} revision={revision} isCurrentRevision={isCurrentRevision} canRun={canWrite} />
+          {isOpenPart && <LabOpenRuns session={session} state={runs} entries={entries} revision={revision} isCurrentRevision={isCurrentRevision} canRun={canWrite} />}
         </LabResultList>
         </div>}
         {!noSidebar && resultListSplit.active && <ResizeHandle id="lab-result-list-resize" controls="lab-result-list" direction="vertical" ariaLabel="Resize result list and results" value={resultListSplit.value} defaultValue={resultListSplit.defaultValue} min={resultListSplit.min} max={resultListSplit.max} valueUnit="pixels" onResize={resultListSplit.onResize} onResizeTo={resultListSplit.onResizeTo} onResizeEnd={resultListSplit.onResizeEnd} onResizeCancel={resultListSplit.onResizeCancel} onResizeReset={resultListSplit.onResizeReset} />}

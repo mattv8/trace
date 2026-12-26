@@ -4,16 +4,19 @@ import base64
 import http.cookiejar
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 URL = os.environ["TRACE_PUBLIC_URL"]
 PASSWORD = os.environ["STACK_PASSWORD"]
 PARTS = Path(sys.argv[1])
 SCENARIOS = json.loads(Path(__file__).with_name("scenarios.json").read_text())
+LONG_RUN_NS = 120_000_000_000  # Above 10 s a run is a long one. This one still works when the impedance request comes.
 CLIENT = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
 
 
@@ -225,11 +228,72 @@ def run_scenario(row):
         print("Qualification: pass", flush=True)
 
 
+class ImpedanceRequest:
+    """impedance.py in the worker's container, started by `command`, and what it says."""
+
+    def __init__(self, command):
+        with Path(__file__).with_name("impedance.py").open() as script:
+            self.process = subprocess.Popen(command, stdin=script, stdout=subprocess.PIPE, text=True)
+
+    def next(self, event):
+        line = self.process.stdout.readline()
+        said = json.loads(line) if line else {"event": f"its end with code {self.process.wait()}"}
+        if said["event"] != event:
+            raise RuntimeError(f"impedance: expected {event}, got {said}")
+        return said
+
+
+def seconds(moment):
+    return datetime.fromisoformat(moment).timestamp()
+
+
+def take_turns(name, command):
+    """One emulator: an impedance request waits for a long run, and the next long run for the impedance request."""
+    lab = f"/api/projects/{name}/lab/runs"
+    base = f"/api/projects/{name}/firmware"
+    target = {"expected": request(f"/api/projects/{name}")["revision"], "ref": "U1", "end_ns": LONG_RUN_NS}
+    wait_for(base + "/capabilities", lambda value: value["available"])
+    wait_for(lab, lambda value: value["places"] == 1)
+
+    def start():
+        return f"{lab}/fw-{request(base + '/start', target)['id']}"
+
+    def at_end(run):
+        return wait_for(run, lambda value: value["run"]["ended"], timeout=300)["run"]
+
+    first = start()
+    wait_for(first, lambda value: value["run"]["reached"])
+    asking = ImpedanceRequest(command)
+    asked = asking.next("asked")["at"]
+    works = asking.next("works")["at"]
+    second = start()
+    worked = asking.next("worked")["until"]
+    answer = asking.next("answer")
+    first, second = at_end(first), at_end(second)
+
+    # Its `ended` comes a moment after its emulator is free again, so how long it worked says more.
+    worked_until = seconds(first["started"]) + first["seconds"]
+    moments = [("first run started", seconds(first["started"])), ("impedance asked", asked),
+               ("first run worked until", worked_until), ("impedance began", works),
+               ("second run requested", seconds(second["created"])), ("impedance ended", worked),
+               ("second run started", seconds(second["started"]))]
+    print("One emulator: " + ", ".join(f"{what} {at - moments[0][1]:.2f} s" for what, at in moments), flush=True)
+    if [at for _, at in moments] != sorted(at for _, at in moments):
+        raise RuntimeError("the runs and the impedance request did not take turns")
+    if answer["state"] != "ready" or not answer["ohm"]:
+        raise RuntimeError(f"impedance: {answer}")
+    if [run["state"] for run in (first, second)] != ["done", "done"]:
+        raise RuntimeError(f"unexpected ends: {first}, {second}")
+    print("One emulator: long runs and impedance take turns: pass", flush=True)
+
+
 request("/api/auth/login", {"email": "stack@example.test", "password": PASSWORD})
 if sys.argv[2] == "run":
     for scenario in SCENARIOS:
         run_scenario(scenario)
     run_sessions(SCENARIOS[0]["project"])
+elif sys.argv[2] == "one":
+    take_turns(SCENARIOS[0]["project"], sys.argv[3:])
 elif sys.argv[2] == "old":
     row = next(scenario for scenario in SCENARIOS if scenario.get("old_compose"))
     base = f"/api/projects/{row['project']}/firmware"
@@ -243,4 +307,4 @@ elif sys.argv[2] == "old":
         raise RuntimeError(f"Unexpected refusal: {result}")
     print("Old Compose: run refused with HTTP 503", flush=True)
 else:
-    raise ValueError("Expected mode: run or old")
+    raise ValueError("Expected mode: run, one or old")

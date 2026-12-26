@@ -1168,7 +1168,7 @@
         "id": "bound-limit",
         "basis": "assumed",
         "reference": "none: project assumption (the accepted maximum is the project's own value, in hw/xtensa/esp32.c)",
-        "text": "The accepted N is 1 to 900000000000 ns (900 s) of virtual time, and the same maximum is used by the range check, the start-up error and the property description. The maximum is checked at start-up only, so accepting 900 s does not show that a timer fires there. If this assumption is wrong, a timer that never fires at a large N ends the run without its marker, and the launcher rejects that run, so the failure is visible."
+        "text": "Without the lab-clock property of patch 0027, the accepted N is 1 to 900000000000 ns (900 s) of virtual time, and the same maximum is used by the range check, the start-up error and the property description. The maximum is checked at start-up only, so accepting 900 s does not show that a timer fires there. If this assumption is wrong, a timer that never fires at a large N ends the run without its marker, and the launcher rejects that run, so the failure is visible."
       },
       {
         "id": "bound-marker-meaning",

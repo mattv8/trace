@@ -347,12 +347,11 @@ def _stack(stack: dict | None, board: Board) -> dict:
 # --- running it ----------------------------------------------------------------------------------
 
 def _run(mode: str, inputs: dict[str, bytes]) -> tuple[str, bytes]:
-    volume = os.environ.get("TRACE_EMULATOR_DIR")
-    if volume:
+    if os.environ.get("TRACE_EMULATOR_DIR"):
         from tracecad.firmware.execution import KisiClient
 
         store_root = Path(os.environ.get("TRACE_HOME", ".trace")).resolve()
-        return KisiClient(Path(volume), store_root).run(mode, inputs, PATIENCE_S)
+        return KisiClient.from_environment(store_root).run(mode, inputs, PATIENCE_S)
     with tempfile.TemporaryDirectory(prefix="trace-kisi-") as temporary:
         folder = Path(temporary)
         for name, data in inputs.items():

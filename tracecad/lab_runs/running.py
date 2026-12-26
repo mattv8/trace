@@ -26,7 +26,7 @@ from ..identity.accounting import (
     open_usage,
 )
 from ..identity.context import current
-from . import ending, limit, rows, texts
+from . import NOBODY, ending, limit, rows, texts
 from .ending import SUBMISSION, reason
 from .run import OPEN_STATES, Order, Run, RunAllowance
 from .turns import Turn, Turns
@@ -43,7 +43,6 @@ USAGE_AGAIN_SECONDS = (1, 5, 30, 120, 600, 1800)
 MAX_RECENT = 50  # Runs without a row that this process still remembers.
 MAX_REPORTS = 20  # Of these, and of private designs, that it still holds.
 PRIVATE_BYTES = 256 * 1024 * 1024
-NOBODY = "local"  # Asked to stop without an account.
 ENDS = {"STOPPED": "stopped", "LIMIT": "limit", "MEMORY": "memory", "DISK": "memory"}
 
 

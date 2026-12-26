@@ -115,6 +115,7 @@ def test_real_note_requests_use_channel_and_token_identity(identity_db, tmp_path
 
 def test_hosted_firmware_upload_limits(tmp_path):
     class FirmwareStore:
+        root = tmp_path
         def inspect(self, name, revision=None):
             return {"revision": "a" * 32, "design": {"name": name, "components": [
                 {"ref": "U1", "mpn": "ESP32-MINI-1-N4", "pins": {"11": "signal"}}
