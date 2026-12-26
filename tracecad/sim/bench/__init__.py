@@ -1,8 +1,9 @@
 """Evaluate assertions against complete simulation waveforms."""
 
 import math
+from array import array
 from bisect import bisect_left, bisect_right
-from itertools import pairwise
+from itertools import chain, pairwise
 from statistics import fmean
 
 
@@ -37,17 +38,25 @@ def _window(x, y, assertion, *, digital=False):
     if start == stop:
         return [start], [sample(x, y, start)]
     left, right = bisect_right(x, start), bisect_left(x, stop)
-    return ([start, *x[left:right], stop],
-            [sample(x, y, start), *y[left:right], sample(x, y, stop)])
+    return _within(start, x, left, right, stop), _within(sample(x, y, start), y, left, right, sample(x, y, stop))
+
+
+def _within(first, values, left, right, last):
+    """A part of the values between two others. That of a compact column is made in its final size, without a second copy."""
+    if not isinstance(values, array):
+        return [first, *values[left:right], last]
+    part = array("d", [first]) * (max(0, right - left) + 2)
+    memoryview(part)[1:-1] = memoryview(values)[left:max(left, right)]
+    part[-1] = last
+    return part
 
 
 def _crossings(x, y, threshold, rising):
-    crossings = []
+    """One by one, because a long run can have more than fit into the memory. The same holds for the intervals below."""
     for i in range(1, len(x)):
         a, b = y[i - 1], y[i]
         if (a < threshold <= b) if rising else (a > threshold >= b):
-            crossings.append(x[i - 1] + (threshold - a) * (x[i] - x[i - 1]) / (b - a))
-    return crossings
+            yield x[i - 1] + (threshold - a) * (x[i] - x[i - 1]) / (b - a)
 
 
 def _integral(x, y):
@@ -62,8 +71,8 @@ def _squared_integral(x, y):
 
 
 def _threshold_intervals(x, y, threshold, above):
-    """Return continuous intervals strictly above or below a threshold."""
-    intervals = []
+    """Continuous intervals strictly above or below a threshold, in their order."""
+    open_interval = None
     for i in range(1, len(x)):
         a, b = y[i - 1], y[i]
         cuts = [x[i - 1], x[i]]
@@ -72,26 +81,42 @@ def _threshold_intervals(x, y, threshold, above):
         for start, stop in pairwise(cuts):
             midpoint = _interpolate(x[i - 1:i + 1], y[i - 1:i + 1], (start + stop) / 2)
             if (midpoint > threshold) if above else (midpoint < threshold):
-                if intervals and intervals[-1][1] == start and (start != x[i - 1] or a != threshold):
-                    intervals[-1] = (intervals[-1][0], stop)
+                if open_interval and open_interval[1] == start and (start != x[i - 1] or a != threshold):
+                    open_interval = (open_interval[0], stop)
                 else:
-                    intervals.append((start, stop))
-    return intervals
+                    if open_interval:
+                        yield open_interval
+                    open_interval = (start, stop)
+    if open_interval:
+        yield open_interval
 
 
 def _minimum_delay(starts, ends, *, strict=False):
-    index = 0
     best = None
+    end = next(ends, None)
     for start in starts:
-        while index < len(ends) and (ends[index] <= start if strict else ends[index] < start):
-            index += 1
-        if index == len(ends):
+        while end is not None and (end <= start if strict else end < start):
+            end = next(ends, None)
+        if end is None:
             break
-        delay = ends[index] - start
+        delay = end - start
         best = delay if best is None else min(best, delay)
     if best is None:
         raise ValueError("matching crossings not found")
     return best
+
+
+def _time_in_both(intervals, others):
+    """How long two rows of intervals overlap."""
+    total = 0.0
+    interval, other = next(intervals, None), next(others, None)
+    while interval and other:
+        total += max(0, min(interval[1], other[1]) - max(interval[0], other[0]))
+        if interval[1] <= other[1]:
+            interval = next(intervals, None)
+        else:
+            other = next(others, None)
+    return total
 
 
 def _measure(assertion, x, y, reference, axis):
@@ -130,26 +155,15 @@ def _measure(assertion, x, y, reference, axis):
         if metric == "settling_time":
             if threshold < 0:
                 raise ValueError("settling tolerance must be nonnegative")
-            outside = (_threshold_intervals(x, y, y[-1] + threshold, True)
-                       + _threshold_intervals(x, y, y[-1] - threshold, False))
+            outside = chain(_threshold_intervals(x, y, y[-1] + threshold, True),
+                            _threshold_intervals(x, y, y[-1] - threshold, False))
             return max((end - x[0] for _, end in outside), default=0.0)
         intervals = _threshold_intervals(x, y, threshold, metric == "longest_above")
         if metric == "below_while_enabled":
             if reference is None:
                 raise ValueError("reference required")
-            enabled = _threshold_intervals(x, reference, assertion["reference_threshold"], True)
-            total = 0.0
-            i = j = 0
-            while i < len(intervals) and j < len(enabled):
-                start, end = intervals[i]
-                enabled_start, enabled_end = enabled[j]
-                total += max(0, min(end, enabled_end) - max(start, enabled_start))
-                if end <= enabled_end:
-                    i += 1
-                else:
-                    j += 1
-            return total
-        durations = [end - start for start, end in intervals]
+            return _time_in_both(intervals, _threshold_intervals(x, reference, assertion["reference_threshold"], True))
+        durations = (end - start for start, end in intervals)
         return sum(durations) if metric == "duration_below" else max(durations, default=0.0)
     if metric == "energy":
         if len(x) < 2:
@@ -166,10 +180,15 @@ def _measure(assertion, x, y, reference, axis):
     if metric in ("frequency", "duration_above", "delay"):
         threshold = assertion["threshold"]
         if metric == "frequency":
-            rising = _crossings(x, y, threshold, True)
-            if len(rising) < 2:
+            first, last, cycles = None, None, 0
+            for last in _crossings(x, y, threshold, True):
+                if first is None:
+                    first = last
+                else:
+                    cycles += 1
+            if not cycles:
                 raise ValueError("insufficient cycles")
-            return (len(rising) - 1) / (rising[-1] - rising[0])
+            return cycles / (last - first)
         if metric == "delay":
             direction = assertion.get("direction") or "rising"
             reference_direction = assertion.get("reference_direction") or "rising"
@@ -200,86 +219,87 @@ def _measure(assertion, x, y, reference, axis):
 
 def evaluate(bench: dict, wave: dict, effects: list[str]) -> list[dict]:
     """Evaluate all assertions, marking unavailable measurements unknown."""
-    results = []
+    return [_evaluated(assertion, bench, wave, effects) for assertion in bench.get("assertions", [])]
+
+
+def _evaluated(assertion: dict, bench: dict, wave: dict, effects: list[str]) -> dict:
     recorded_from = (bench.get("solver") or {}).get("record_from_s", 0)
-    for assertion in bench.get("assertions", []):
-        metric = assertion["metric"]
-        result = {"name": assertion["id"], "requirement": assertion.get("requirement"),
-                  "probe": assertion["probe"], "metric": metric, "unit": None,
-                  "minimum": assertion.get("minimum"), "maximum": assertion.get("maximum"),
-                  "status": "unknown", "detail": "measurement unavailable"}
-        results.append(result)
-        try:
-            x = wave["x"]
-            traces = {trace["name"]: trace for trace in wave["traces"]}
-            trace = traces[assertion["probe"]]
-            y = trace["values"]
-            axis = wave.get("axis")
-            digital = wave.get("engine") == "digital"
-            time_metrics = {"rise_time", "fall_time", "frequency", "energy", "duration_above", "delay",
-                            "i2t", "duration_below", "longest_above", "longest_below",
-                            "settling_time", "pulse_count", "below_while_enabled"}
-            result["unit"] = ({"rise_time": "s", "fall_time": "s", "frequency": "Hz", "energy": "J",
-                               "duration_above": "s", "duration_below": "s", "delay": "s", "gain": "",
-                               "i2t": "A²s", "longest_above": "s", "longest_below": "s",
-                               "settling_time": "s", "pulse_count": "", "below_while_enabled": "s"
-                               }.get(metric, trace.get("unit", "")))
-            if assertion.get("effect") and assertion["effect"] not in effects:
-                result["detail"] = "required effect unavailable"
-                continue
-            if digital and metric not in {"at", "min", "max", "last"}:
-                raise ValueError("unsupported digital metric")
-            analog_timing_metrics = {"i2t", "duration_below", "longest_above", "longest_below",
-                                     "settling_time", "pulse_count", "below_while_enabled", "delay"}
-            if metric in analog_timing_metrics and bench.get("analysis") not in (None, "tran"):
-                raise ValueError("metric requires transient analysis")
-            if metric in time_metrics and axis != "s":
-                raise ValueError("metric requires time axis")
-            if metric == "energy" and trace.get("unit") != "W":
-                raise ValueError("energy requires power")
-            if metric == "i2t" and trace.get("unit") != "A":
-                raise ValueError("i2t requires current")
-            if not x or len(x) != len(y) or any(not math.isfinite(v) for v in x + y):
-                raise ValueError("invalid waveform")
-            if any(a >= b for a, b in pairwise(x)):
-                raise ValueError("waveform axis not increasing")
-            first_needed = assertion.get("at") if metric == "at" else assertion.get("start")
-            if recorded_from and (first_needed is None or first_needed < recorded_from):
-                raise ValueError("the beginning of the checked window was not recorded")
-            reference_trace = traces.get(assertion.get("reference"))
-            reference = reference_trace["values"] if reference_trace is not None else None
-            if assertion.get("reference"):
-                if reference is None or len(reference) != len(x) or any(not math.isfinite(v) for v in reference):
-                    raise ValueError("invalid reference")
-                _, reference = _window(x, reference, assertion, digital=digital)
-                if digital and any(value not in (0, 1) for value in reference):
-                    raise ValueError("unknown digital reference")
-            xx, yy = _window(x, y, assertion, digital=digital)
-            if digital and any(value not in (0, 1) for value in yy):
-                raise ValueError("unknown digital signal")
-            if metric == "gain" and bench.get("analysis") == "ac":
-                if axis != "Hz" or reference is None or assertion.get("at") is None:
-                    raise ValueError("ac gain requires a frequency and reference")
-                frequency = assertion["at"]
-                output = _interpolate(xx, [abs(v) for v in yy], frequency)
-                input_value = _interpolate(xx, [abs(v) for v in reference], frequency)
-                if input_value == 0:
-                    raise ValueError("zero reference magnitude")
-                value = output / input_value
-            else:
-                value = (_step_value(xx, yy, assertion["at"]) if digital and metric == "at"
-                         else _measure(assertion, xx, yy, reference, axis))
-            if not math.isfinite(value):
-                raise ValueError("nonfinite measurement")
-            minimum, maximum = assertion.get("minimum"), assertion.get("maximum")
-            passed = (minimum is None or value >= minimum) and (maximum is None or value <= maximum)
-            margins = ([value - minimum] if minimum is not None else []) + ([maximum - value] if maximum is not None else [])
-            if any(not math.isfinite(margin) for margin in margins):
-                raise ValueError("nonfinite margin")
-            status = ("pass" if passed else "fail") if margins else "unknown"
-            result.update(status=status, detail="measurement evaluated" if margins else "no acceptance bounds", value=value)
-            if margins:
-                result["margin"] = min(margins)
-        except (ValueError, KeyError, TypeError, OverflowError, ZeroDivisionError):
-            continue
-    return results
+    metric = assertion["metric"]
+    result = {"name": assertion["id"], "requirement": assertion.get("requirement"),
+              "probe": assertion["probe"], "metric": metric, "unit": None,
+              "minimum": assertion.get("minimum"), "maximum": assertion.get("maximum"),
+              "status": "unknown", "detail": "measurement unavailable"}
+    try:
+        x = wave["x"]
+        traces = {trace["name"]: trace for trace in wave["traces"]}
+        trace = traces[assertion["probe"]]
+        y = trace["values"]
+        axis = wave.get("axis")
+        digital = wave.get("engine") == "digital"
+        time_metrics = {"rise_time", "fall_time", "frequency", "energy", "duration_above", "delay",
+                        "i2t", "duration_below", "longest_above", "longest_below",
+                        "settling_time", "pulse_count", "below_while_enabled"}
+        result["unit"] = ({"rise_time": "s", "fall_time": "s", "frequency": "Hz", "energy": "J",
+                           "duration_above": "s", "duration_below": "s", "delay": "s", "gain": "",
+                           "i2t": "A²s", "longest_above": "s", "longest_below": "s",
+                           "settling_time": "s", "pulse_count": "", "below_while_enabled": "s"
+                           }.get(metric, trace.get("unit", "")))
+        if assertion.get("effect") and assertion["effect"] not in effects:
+            result["detail"] = "required effect unavailable"
+            return result
+        if digital and metric not in {"at", "min", "max", "last"}:
+            raise ValueError("unsupported digital metric")
+        analog_timing_metrics = {"i2t", "duration_below", "longest_above", "longest_below",
+                                 "settling_time", "pulse_count", "below_while_enabled", "delay"}
+        if metric in analog_timing_metrics and bench.get("analysis") not in (None, "tran"):
+            raise ValueError("metric requires transient analysis")
+        if metric in time_metrics and axis != "s":
+            raise ValueError("metric requires time axis")
+        if metric == "energy" and trace.get("unit") != "W":
+            raise ValueError("energy requires power")
+        if metric == "i2t" and trace.get("unit") != "A":
+            raise ValueError("i2t requires current")
+        if not x or len(x) != len(y) or any(not math.isfinite(v) for v in chain(x, y)):
+            raise ValueError("invalid waveform")
+        if any(a >= b for a, b in pairwise(x)):
+            raise ValueError("waveform axis not increasing")
+        first_needed = assertion.get("at") if metric == "at" else assertion.get("start")
+        if recorded_from and (first_needed is None or first_needed < recorded_from):
+            raise ValueError("the beginning of the checked window was not recorded")
+        reference_trace = traces.get(assertion.get("reference"))
+        reference = reference_trace["values"] if reference_trace is not None else None
+        if assertion.get("reference"):
+            if reference is None or len(reference) != len(x) or any(not math.isfinite(v) for v in reference):
+                raise ValueError("invalid reference")
+            reference = _window(x, reference, assertion, digital=digital)[1]
+            if digital and any(value not in (0, 1) for value in reference):
+                raise ValueError("unknown digital reference")
+        xx, yy = _window(x, y, assertion, digital=digital)
+        if digital and any(value not in (0, 1) for value in yy):
+            raise ValueError("unknown digital signal")
+        if metric == "gain" and bench.get("analysis") == "ac":
+            if axis != "Hz" or reference is None or assertion.get("at") is None:
+                raise ValueError("ac gain requires a frequency and reference")
+            frequency = assertion["at"]
+            output = _interpolate(xx, [abs(v) for v in yy], frequency)
+            input_value = _interpolate(xx, [abs(v) for v in reference], frequency)
+            if input_value == 0:
+                raise ValueError("zero reference magnitude")
+            value = output / input_value
+        else:
+            value = (_step_value(xx, yy, assertion["at"]) if digital and metric == "at"
+                     else _measure(assertion, xx, yy, reference, axis))
+        if not math.isfinite(value):
+            raise ValueError("nonfinite measurement")
+        minimum, maximum = assertion.get("minimum"), assertion.get("maximum")
+        passed = (minimum is None or value >= minimum) and (maximum is None or value <= maximum)
+        margins = ([value - minimum] if minimum is not None else []) + ([maximum - value] if maximum is not None else [])
+        if any(not math.isfinite(margin) for margin in margins):
+            raise ValueError("nonfinite margin")
+        status = ("pass" if passed else "fail") if margins else "unknown"
+        result.update(status=status, detail="measurement evaluated" if margins else "no acceptance bounds", value=value)
+        if margins:
+            result["margin"] = min(margins)
+    except (ValueError, KeyError, TypeError, OverflowError, ZeroDivisionError):
+        pass
+    return result

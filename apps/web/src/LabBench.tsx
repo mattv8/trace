@@ -13,7 +13,7 @@ import { useContainerWidthBand, useResizablePane, type ResizablePaneState } from
 import './LabBench.css'
 
 /** What Lab hands through to the board of its bench. */
-export type BenchBoard = Pick<FieldBoardProps, 'field' | 'layout' | 'load' | 'selected' | 'onSelect' | 'selectedNet' | 'chosenNet' | 'onNet' | 'onPlaceNet' | 'onOpen'> & {
+export type BenchBoard = Pick<FieldBoardProps, 'field' | 'layout' | 'load' | 'selected' | 'onSelect' | 'selectedNet' | 'chosenNet' | 'onNet' | 'onPlaceNet' | 'onOpen' | 'onChangeLimit'> & {
   /** False while Lab or its Circuit part is hidden: no canvas and no field ids exist then. */
   visible: boolean
 }
@@ -28,6 +28,8 @@ type LabBenchProps = Pick<FieldBoardProps, 'project' | 'canRun' | 'onConnectGene
 
 /** From this width on, the board stands beside the scope. The same number is in LabBench.css. */
 const SIDE_BY_SIDE_PX = 960
+/** Says why the places are gone, and with them their dividers. */
+const STATUS_LINE = '#lab-field-status .field-status'
 
 /** The dividers of a bench: board and scope, the board and what is below it, places and scope, the bench and what follows, and the events. */
 function useBenchDividers(hasEvents: boolean, isVisible: boolean, showsPlaces: boolean) {
@@ -86,7 +88,7 @@ export function LabBench({ board, report, canHaveFields, storageKey, project, ca
   const [mode, setMode] = useState<BoardMode>(() => readLabState(storageKey).boardMode ?? 'traces')
   const [placesHost, setPlacesHost] = useState<HTMLElement | null>(null)
   const [eventsHost, setEventsHost] = useState<HTMLElement | null>(null)
-  const hasPlaces = !!(field.data ?? field.summary)
+  const hasPlaces = !!field.shown
   const isPending = canHaveFields && !hasPlaces && areFieldsPending(field.state)
   const showsPlaces = hasPlaces || isPending
   const hasEvents = report.events.length > 0
@@ -113,7 +115,7 @@ export function LabBench({ board, report, canHaveFields, storageKey, project, ca
       {isPending && <div className="lab-bench-pending"><h3>Places</h3><p className="muted">They appear when the fields are calculated.</p></div>}
       <div ref={setPlacesHost} />
     </div>
-    {placesHeight.active && <ResizeHandle id="lab-places-height-resize" controls="lab-bench-places" direction="vertical" ariaLabel="Resize places and scope" valueUnit="pixels" {...handleProps(placesHeight)} />}
+    {placesHeight.active && <ResizeHandle id="lab-places-height-resize" controls="lab-bench-places" direction="vertical" ariaLabel="Resize places and scope" valueUnit="pixels" {...handleProps(placesHeight)} heir={STATUS_LINE} />}
   </>
   return <>
     <div id="lab-bench-grid" className="lab-bench-grid" ref={grid} data-resizable={columns.active || undefined}
@@ -123,7 +125,7 @@ export function LabBench({ board, report, canHaveFields, storageKey, project, ca
       <div className="lab-bench-pair">
         <FieldBoard {...board} project={project} canRun={canRun} onConnectGenerator={onConnectGenerator}
           mode={mode} onMode={changeMode} placesHost={placesHost} paneRef={boardPane} />
-        {boardHeight.active && <ResizeHandle id="lab-board-height-resize" controls="lab-bench-board" direction="vertical" ariaLabel={showsPlaces ? 'Resize board and places' : 'Resize board and scope'} valueUnit="pixels" {...handleProps(boardHeight)} />}
+        {boardHeight.active && <ResizeHandle id="lab-board-height-resize" controls="lab-bench-board" direction="vertical" ariaLabel={showsPlaces ? 'Resize board and places' : 'Resize board and scope'} valueUnit="pixels" {...handleProps(boardHeight)} heir={STATUS_LINE} />}
         {!isPhone && places}
         {columns.active && <ResizeHandle id="lab-bench-resize" controls="lab-bench-board" direction="horizontal" ariaLabel="Resize board and scope" valueUnit="percent" {...handleProps(columns)} stickyGrip />}
         <LabScope report={report} field={field} general eventsHost={eventsHost} />

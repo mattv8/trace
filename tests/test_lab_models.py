@@ -142,11 +142,11 @@ def test_simulation_run_without_settings_runs_lab_defaults(tmp_path, monkeypatch
     saved = store.save(example("led-circuit"), None)
     seen = []
 
-    def record(store_, name, request):
-        seen.append(request.settings)
-        return {"status": "partial", "revision": request.revision}
+    def record(design, settings, *_):
+        seen.append(settings)
+        return {"status": "partial"}
 
-    monkeypatch.setattr(lab, "run_lab", record)
+    monkeypatch.setattr(lab, "_analyze", record)
     server = create_server(store)
 
     async def call():

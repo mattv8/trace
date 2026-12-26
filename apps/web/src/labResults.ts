@@ -1,11 +1,12 @@
 import type { FieldRunState } from './fieldApi'
+import { signalName } from './labGenerator'
 
 type Tone = 'pass' | 'fail' | 'warning' | 'info' | 'neutral'
 type Checks = { pass: number; fail: number; unknown: number }
 type Settings = Record<string, string | number> | null
 
 export const SOURCE_WORDS: Record<'page' | 'agent' | 'cli', string> = {
-  page: 'From this page',
+  page: 'From the page',
   agent: 'From an agent',
   cli: 'From the command line',
 }
@@ -15,8 +16,8 @@ export function checkWords(checks: Checks): string[] {
 }
 
 export function resultTitle(summary: { settings: Settings; fault_case?: string }): string {
-  const base = `${settingsTitle(summary.settings) ?? 'Analysis'}${hasValue(summary.settings?.gen_wave) ? ', with generator' : ''}`
-  return summary.fault_case ? `${base}, fault ${summary.fault_case}` : base
+  const fault = summary.fault_case && `fault ${summary.fault_case}`
+  return [settingsTitle(summary.settings) ?? 'Analysis', signalName(summary.settings), fault].filter(Boolean).join(', ')
 }
 
 function settingsTitle(settings: Settings): string | undefined {
@@ -53,12 +54,13 @@ export function resultBadges(summary: { status: string | null; checks: Checks; f
 }
 
 const FIELD_WORDS: Record<FieldRunState, string> = {
-  none: 'No fields yet', waiting: 'Fields waiting', recording: 'Calculating fields', calculating: 'Calculating fields',
+  none: 'No fields', waiting: 'Fields waiting', recording: 'Calculating fields', calculating: 'Calculating fields',
   ready: '', failed: 'Fields failed', refused: 'No fields',
 }
 
 /** What the list says about the fields of a result. Nothing when they are ready or cannot exist. */
-export function fieldWords({ status, fields }: { status: string | null; fields?: FieldRunState }): string {
+export function fieldWords({ status, fields, fields_code: code }: { status: string | null; fields?: FieldRunState; fields_code?: string | null }): string {
+  if (fields === 'none' && code === 'STOPPED') return 'Fields stopped'
   return fields && status !== 'unavailable' ? FIELD_WORDS[fields] : ''
 }
 

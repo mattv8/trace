@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import type { LabResultSummary } from './lab'
 import { fieldWords, groupResults, resultBadges, resultTitle, SOURCE_WORDS } from './labResults'
 import { relativeTime } from './labRuns'
@@ -15,9 +16,13 @@ type Props = {
   showsFields?: boolean
   onSelect: (id: string) => void
   onRetry: () => void
+  /** There are simulations that are not a result yet. */
+  hasRuns?: boolean
+  /** The simulations that are not a result yet, above the results. */
+  children?: ReactNode
 }
 
-export function LabResultList({ results, revision, selected, fresh, loading, error, unsupported, showsFields = false, onSelect, onRetry }: Props) {
+export function LabResultList({ results, revision, selected, fresh, loading, error, unsupported, showsFields = false, onSelect, onRetry, hasRuns = false, children }: Props) {
   if (unsupported && !results.length && !loading && !error) return null
   const groups = groupResults(results, revision)
   const now = new Date()
@@ -32,11 +37,12 @@ export function LabResultList({ results, revision, selected, fresh, loading, err
     <span className="muted"><MetaRow items={[SOURCE_WORDS[result.source], relativeTime(result.created, now)]} /></span>
   </button>
   return <nav id="lab-result-list" className="panel lab-result-panel" aria-label="Simulation results">
-    <div className="pane-header"><h3>Simulation results</h3><span className="badge" data-status="neutral" data-variant="count">{results.length}</span></div>
+    <div className="pane-header"><h3 id="lab-result-list-title" tabIndex={-1}>Simulation results</h3><span className="badge" data-status="neutral" data-variant="count">{results.length}</span></div>
     <div className="lab-result-scroll">
+    {children}
     <h3 className="section-title">This revision</h3>
     {error && <div role="alert">{error} <button type="button" className="btn" data-variant="link" onClick={onRetry}>Retry</button></div>}
-    {loading && !results.length ? <div className="empty-state" data-inline>Loading circuit results…</div> : !results.length && !error ? <div className="empty-state" data-inline>No simulations yet. Run one here, or ask an agent.</div> : groups.current.map(item => row(item, false))}
+    {loading && !results.length ? <div className="empty-state" data-inline>Loading circuit results…</div> : !results.length && !error ? <div className="empty-state" data-inline>{hasRuns ? 'No results yet.' : 'No simulations yet. Run one here, or ask an agent.'}</div> : groups.current.map(item => row(item, false))}
     {!!groups.older.length && <details id="lab-older-results" open={groups.older.some(item => item.id === selected)}><summary>Older revisions ({groups.older.length})</summary>{groups.older.map(item => row(item, true))}</details>}
     </div>
   </nav>

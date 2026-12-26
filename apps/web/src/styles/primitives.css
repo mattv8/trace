@@ -38,7 +38,7 @@
   .btn[data-variant='secondary'] { background: var(--color-widget); border: 1px solid var(--color-border-strong); }
   .btn[data-variant='secondary']:hover:not(:disabled, [aria-disabled='true']), .btn[data-variant='ghost']:hover:not(:disabled, [aria-disabled='true']) { background: var(--color-hover); }
   .btn[data-variant='ghost'] { background: transparent; }
-  .btn[data-variant='link'] { height: auto; padding: 0; color: var(--color-link); }
+  .btn[data-variant='link'] { height: auto; padding: 0; color: var(--color-link); scroll-margin: var(--space-1); }
   .btn[data-variant='link']:hover:not(:disabled, [aria-disabled='true']) { text-decoration: underline; }
 
   .icon-btn { display: inline-grid; place-items: center; height: var(--h-control); min-width: var(--h-control); width: auto; padding: 0 var(--space-1); border-radius: var(--radius-control); color: var(--color-text-secondary); }
@@ -81,6 +81,11 @@
   .spinner { display: inline-block; flex: none; width: 12px; height: 12px; border: 2px solid var(--color-border-strong); border-top-color: var(--color-link); border-radius: 50%; animation: spin 1s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+
+  .progress { appearance: none; display: block; width: 100%; height: 4px; border: 0; border-radius: 999px; overflow: hidden; background: var(--color-active); }
+  .progress::-webkit-progress-bar { background: var(--color-active); }
+  .progress::-webkit-progress-value { background: var(--color-link); }
+  .progress::-moz-progress-bar { background: var(--color-link); }
 
   .banner { --banner-tone: var(--color-info); display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border: 1px solid color-mix(in srgb, var(--banner-tone) 30%, transparent); border-radius: var(--radius-pane); background: color-mix(in srgb, var(--banner-tone) 14%, var(--color-widget)); color: var(--color-text); }
   .banner[data-tone='warning'] { --banner-tone: var(--color-warning); }

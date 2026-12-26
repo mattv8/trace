@@ -3,8 +3,9 @@ import { boardTracks, boardView, resultTracks, shownCopper, toScreen, type Size 
 import { FieldCopper, FieldFlow } from './FieldCopper'
 import { FieldMarks } from './FieldMarks'
 import { padKey, spotAt } from './boardMarks'
+import { copperNetAt } from './copperNet'
 import { FieldPadActions, type GeneratorTarget, type PadTarget } from './FieldPadActions'
-import type { FieldPad } from './fieldData'
+import type { FieldPad, Point } from './fieldData'
 import { pictureSummary, type FieldPicture } from './fieldPicture'
 import type { Viewport } from './geometry'
 import { LayoutCanvas, LayoutImages } from './LayoutCanvas'
@@ -12,6 +13,7 @@ import { isCopper } from './layoutView'
 import type { Component, Project } from './types'
 import type { Assets } from './useLayerAssets'
 import type { FieldView } from './useFieldView'
+import { useNetChoice } from './useNetChoice'
 import type { LayoutView } from './useLayoutView'
 
 /** Says that a result belongs to another revision than the one on screen. The history begins with the latest. */
@@ -23,6 +25,7 @@ export function olderNote(of: string, { revision, history }: Pick<Project, 'revi
 
 const REACH_PX = 12
 const TOUCH_REACH_PX = 22
+const COPPER_REACH_PX = 4
 const SUMMARY_DELAY_MS = 300
 const NO_VIAS: never[] = []
 
@@ -95,7 +98,8 @@ function noteFor(picture: FieldPicture | null, layers: string[]): string {
 /** A result over KiCad's traces, for Layout and for the board in Lab. It fills a positioned canvas element. */
 export function FieldTraces(props: FieldTracesProps) {
   const { field, picture, assets, layout, viewport, selectedNet, isOlder, revisionNote } = props
-  const { data, clock, display } = field
+  const { clock, display } = field
+  const data = field.shown?.data ?? null
   const stage = useRef<HTMLDivElement>(null)
   const size = useSize(stage)
   const summaryId = useId()
@@ -106,7 +110,7 @@ export function FieldTraces(props: FieldTracesProps) {
   const visible = shownCopper(layout)
   const names = data?.header.layers.map(layer => layer.name) ?? []
   // Without KiCad's images of that revision there are no rows to hide a layer with.
-  const layers = isOlder || !layout.layers.some(layer => isCopper(layer.name)) ? [...names].reverse() : visible.filter(name => names.includes(name))
+  const layers = isOlder || !layout.layers.some(layer => isCopper(layer.name)) ? layout.flipped ? names : [...names].reverse() : visible.filter(name => names.includes(name))
   const board = isOlder ? undefined : assets.board
   // Clicks and Measure must not find the copper of another revision. The frame stays.
   const targets = useMemo(() => isOlder ? { ...assets, board: undefined } : assets, [assets, isOlder])
@@ -114,6 +118,7 @@ export function FieldTraces(props: FieldTracesProps) {
   const drawn = picture && !picture.missing ? picture : null
   const style: CSSProperties = { transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.zoom})` }
   const note = noteFor(picture, layers)
+  const { chooseNet, clearNote, note: netNote } = useNetChoice({ components: props.components, onNet: props.onNet, scope: data })
   const flows = !!drawn && display.flow && !field.peak && drawn.quantity !== 'impedance' && drawn.quantity !== 'electric-stress'
 
   useEffect(() => { setTarget(null) }, [data])
@@ -128,7 +133,13 @@ export function FieldTraces(props: FieldTracesProps) {
     const pad = data && !layout.measuring && !event.buttons ? spotUnder(event, data.header.pads).pad : null
     setHovered(pad && padKey(pad))
   }
+  /** KiCad's board has its own click targets. Without it, the copper of the result tells the net. */
+  function netUnder(event: MouseEvent<HTMLElement>, at: Point): string | null {
+    if (board || !isBeside(event.target)) return null
+    return copperNetAt(data!.copper, [...layers].reverse(), at, COPPER_REACH_PX / view.scale)
+  }
   function openActions(event: MouseEvent<HTMLElement>) {
+    clearNote()
     if (!data || layout.measuring) return
     const { rect, pad, at } = spotUnder(event, data.header.pads)
     const spot = isFieldPicture(drawn) ? { spot: [...at, drawn!.heightMm ?? 0] as [number, number, number] } : {}
@@ -137,7 +148,11 @@ export function FieldTraces(props: FieldTracesProps) {
       const [x, y] = toScreen(view, pad.at_mm)
       props.onMark(pad.ref)
       setTarget({ ref: pad.ref, pad: pad.pad, net: pad.net, x: rect.left + x, y: rect.top + y, ...spot })
-    } else if (spot.spot && isBeside(event.target)) {
+      return
+    }
+    const net = netUnder(event, at)
+    if (net) chooseNet(net)
+    else if (spot.spot && isBeside(event.target)) {
       setTarget({ ref: '', pad: '', net: '', x: event.clientX, y: event.clientY, ...spot })
     }
   }
@@ -156,9 +171,10 @@ export function FieldTraces(props: FieldTracesProps) {
         showSelection={props.showSelection} zoom={viewport.zoom} onSelect={props.onSelect} onNet={props.onNet} marksOnly describedBy={summary ? summaryId : undefined} />
     </div>
     <p id={summaryId} className="sr-only">{summary}</p>
-    {(revisionNote || note) && <div className="field-note">
+    {(revisionNote || note || netNote) && <div className="field-note">
       {revisionNote && <p className="banner" data-tone="info">{revisionNote}</p>}
       {note && <p className="banner" data-tone="info">{note}</p>}
+      {netNote && <p className="banner" data-tone="info" role="status">{netNote}</p>}
     </div>}
     {target && <FieldPadActions key={`${target.x} ${target.y}`} field={field} target={target} canRun={props.canRun} onClose={() => setTarget(null)} onConnectGenerator={props.onConnectGenerator} />}
   </>

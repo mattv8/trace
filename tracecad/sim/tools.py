@@ -13,9 +13,13 @@ import os
 import re
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import generator, models
 from .contracts import Binding, Contract, Identifier, SimulationSpec
+
+if TYPE_CHECKING:
+    from ..lab import Run
 
 MAX_RECORD_BYTES = 256 * 1024
 REVISION = re.compile(r"[0-9a-f]{32}\Z")
@@ -262,19 +266,20 @@ def compile_design(
 
 
 @_public
-def submit(
-    store, name: str, revision: str | None, settings, *, hosted: bool = False
-) -> dict:
-    from ..lab import Run, run_lab
+def submission(store, name: str, revision: str | None, settings, *, hosted: bool = False, max_seconds=None) -> "Run":
+    """Check a request of simulation_submit and pin its revision."""
+    from ..lab import Run
 
     selected, design = _select(store, name, revision)
     check_private(design, hosted)
-    request = _settings(settings)
-    report = run_lab(store, name, Run(revision=selected, settings=request))
-    if not isinstance(report, dict):
-        raise ValueError("invalid simulation report")  # noqa: TRY004 - invalid solver output
-    record = {**_summary(_safe_report(report)), "revision": selected, "settings": request}
-    return {**record, "id": _persist(store, name, selected, record)}
+    return Run(revision=selected, settings=_settings(settings), max_seconds=max_seconds)
+
+
+@_public
+def persist_submission(store, name: str, revision: str, settings: dict, report: dict) -> dict:
+    """Store the bounded record of a submitted run for read_result and compare. Repeating it changes nothing."""
+    record = {**_summary(_safe_report(report)), "revision": revision, "settings": settings}
+    return {**record, "id": _persist(store, name, revision, record)}
 
 
 @_public

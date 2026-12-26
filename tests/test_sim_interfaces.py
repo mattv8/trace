@@ -1,11 +1,13 @@
 import hashlib
 import json
 import sys
+from types import SimpleNamespace
 
 import anyio
 import pytest
+from lab_submit import submit
 
-from tracecad import cli, engine, lab
+from tracecad import cli, engine, lab, lab_results
 from tracecad.mcp_server import create_server
 from tracecad.sim import models as sim_models
 from tracecad.sim import tools
@@ -48,7 +50,8 @@ def store(tmp_path, monkeypatch):
         {
             "name": "demo",
             "components": [
-                {"ref": "R1", "value": "1k", "pins": {"1": "GND", "2": "VIN"}},
+                {"ref": "R1", "value": "1k", "pins": {"1": "GND", "2": "VIN"},
+                 "footprint": "Resistor_SMD:R_0603_1608Metric"},
             ],
         },
         None,
@@ -80,11 +83,7 @@ def fake_service(monkeypatch, **functions):
 
 
 def fake_lab(monkeypatch, report):
-    monkeypatch.setattr(
-        lab,
-        "run_lab",
-        lambda store, name, request: {**report(request), "revision": request.revision},
-    )
+    monkeypatch.setattr(lab, "_analyze", lambda design, settings, *_: report(SimpleNamespace(settings=settings)))
 
 
 def run_report(check_status="pass", digest="c" * 64, extra=None):
@@ -320,7 +319,7 @@ def test_compile_returns_summary_without_deck(store, monkeypatch):
 def test_submit_persists_bounded_record_outside_projects(store, monkeypatch):
     fake_lab(monkeypatch, run_report())
     before = revision_of(store)
-    result = tools.submit(store, "demo", None, {"bench": "dc"})
+    result = submit(store, "demo", None, {"bench": "dc"})
     stored = (
         store.root / "simulation-results" / "demo" / before / f"{result['id']}.json"
     )
@@ -347,10 +346,11 @@ def test_submit_validates_settings_and_bounds_storage(store, monkeypatch):
         None,
     ):
         with pytest.raises(ValueError):
-            tools.submit(store, "demo", None, settings)
+            submit(store, "demo", None, settings)
     monkeypatch.setattr(tools, "MAX_RECORD_BYTES", 64)
-    with pytest.raises(ValueError, match="too large"):
-        tools.submit(store, "demo", None, {"bench": "dc"})
+    answer = submit(store, "demo", None, {"bench": "dc"})
+    assert answer["id"] is None and "larger than the 256 KiB" in answer["note"]
+    assert [entry["id"] for entry in lab_results.list_results(store, "demo")] == [answer["lab_result"]]
 
 
 def test_result_lookup_requires_digest_and_existing_record(store, monkeypatch):
@@ -363,9 +363,9 @@ def test_result_lookup_requires_digest_and_existing_record(store, monkeypatch):
 
 def test_compare_reports_changed_checks_and_waveform(store, monkeypatch):
     fake_lab(monkeypatch, run_report("pass", "c" * 64))
-    before = tools.submit(store, "demo", None, {"bench": "dc"})
+    before = submit(store, "demo", None, {"bench": "dc"})
     fake_lab(monkeypatch, run_report("fail", "d" * 64))
-    after = tools.submit(store, "demo", None, {"bench": "dc", "corner": "hot"})
+    after = submit(store, "demo", None, {"bench": "dc", "corner": "hot"})
     comparison = tools.compare(store, "demo", before["id"], after["id"])
     assert comparison["same_waveform"] is False
     assert comparison["changed_checks"] == [
@@ -382,7 +382,8 @@ def test_qualify_queues_manufacturing_job_only_with_simulation_spec(store):
         {
             "name": "demo",
             "components": [
-                {"ref": "R1", "value": "1k", "pins": {"1": "GND", "2": "VIN"}}
+                {"ref": "R1", "value": "1k", "pins": {"1": "GND", "2": "VIN"},
+                 "footprint": "Resistor_SMD:R_0603_1608Metric"}
             ],
             "simulation_spec": SPEC,
         },
@@ -402,7 +403,8 @@ def test_hosted_refuses_private_bindings_for_project_operations(store, monkeypat
         {
             "name": "demo",
             "components": [
-                {"ref": "R1", "value": "1k", "pins": {"1": "GND", "2": "VIN"}}
+                {"ref": "R1", "value": "1k", "pins": {"1": "GND", "2": "VIN"},
+                 "footprint": "Resistor_SMD:R_0603_1608Metric"}
             ],
             "simulation_spec": private_spec,
         },
@@ -418,7 +420,7 @@ def test_hosted_refuses_private_bindings_for_project_operations(store, monkeypat
     for call in (
         lambda: tools.inspect_design(store, "demo", None, hosted=True),
         lambda: tools.compile_design(store, "demo", None, {"bench": "dc"}, hosted=True),
-        lambda: tools.submit(store, "demo", None, {"bench": "dc"}, hosted=True),
+        lambda: submit(store, "demo", None, {"bench": "dc"}, hosted=True),
         lambda: tools.qualify(store, "demo", None, hosted=True),
     ):
         with pytest.raises(ValueError, match="hosted"):
@@ -567,7 +569,8 @@ def test_hosted_lab_inspect_passes_the_checked_revision(store, monkeypatch):
         {
             "name": "demo",
             "components": [
-                {"ref": "R1", "value": "1k", "pins": {"1": "GND", "2": "VIN"}}
+                {"ref": "R1", "value": "1k", "pins": {"1": "GND", "2": "VIN"},
+                 "footprint": "Resistor_SMD:R_0603_1608Metric"}
             ],
         },
         revision_of(store),
@@ -587,9 +590,9 @@ def test_hosted_lab_inspect_passes_the_checked_revision(store, monkeypatch):
 def test_hosted_results_deny_private_revisions_in_shared_store(store, monkeypatch):
     fake_lab(monkeypatch, run_report())
     public_revision = set_spec(store)
-    public = tools.submit(store, "demo", public_revision, {"bench": "dc"})
+    public = submit(store, "demo", public_revision, {"bench": "dc"})
     private_revision = set_spec(store, bindings={"R1": {"model": PRIVATE, "pin_map": {"p": "1", "n": "2"}}})
-    private = tools.submit(store, "demo", private_revision, {"bench": "dc"})
+    private = submit(store, "demo", private_revision, {"bench": "dc"})
     local, hosted = create_server(store), create_server(store, hosted=True)
     assert server_call(local, "simulation_result", name="demo", id=private["id"])["id"] == private["id"]
     assert server_call(hosted, "simulation_result", name="demo", id=public["id"], revision=public_revision)["id"] == public["id"]
@@ -610,9 +613,9 @@ def test_hosted_results_deny_private_revisions_in_shared_store(store, monkeypatc
 def test_hosted_result_checks_selected_revision_not_new_head(store, monkeypatch):
     fake_lab(monkeypatch, run_report())
     public_revision = set_spec(store)
-    public = tools.submit(store, "demo", public_revision, {"bench": "dc"})
+    public = submit(store, "demo", public_revision, {"bench": "dc"})
     private_revision = set_spec(store, bindings={"R1": {"model": PRIVATE, "pin_map": {"p": "1", "n": "2"}}})
-    private = tools.submit(store, "demo", private_revision, {"bench": "dc"})
+    private = submit(store, "demo", private_revision, {"bench": "dc"})
     inspect = store.inspect
     calls = []
 

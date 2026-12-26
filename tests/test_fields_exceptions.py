@@ -1,15 +1,32 @@
 """Runs and boards on which a part of the calculation has nothing to work on, or no time."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from fields_boards import ROOM, quiet
 from parasitics_boards import FOUR_LAYERS, BoardText
+from shapely.geometry import box
 
-from tracecad.fields import Options, calculate, engine, multigrid, picture
+from tracecad.fields import (
+    Options,
+    calculate,
+    electric,
+    engine,
+    memory,
+    multigrid,
+    picture,
+)
+from tracecad.fields.board import Board, layers_of
 from tracecad.fields.conduction import Copper
 from tracecad.fields.dataset import read
+from tracecad.fields.options import Refinement, stack_of
+from tracecad.fields.raster import Grid
+from tracecad.fields.response import MOST_RATES
+from tracecad.fields.run import Run
 from tracecad.fields.solution import Solution, highest_hz
+from tracecad.sim.parasitics.stack import Stackup
 
 AXIS = np.linspace(0, 1e-6, 41)
 STEP = 1 / (1 + np.exp(-(AXIS - 3e-7) / 1e-8))
@@ -40,7 +57,7 @@ def _pads(current, loop=None):
 def _summary(tmp_path, record, text=None, heights=(1.0,), **options):
     text = text or _board()
     design = {**text.design, "simulation_spec": {"ground": "GND"}}
-    return calculate(design, text.write(tmp_path), record, [], Options(heights_mm=heights, **options), lambda text, share: None).summary
+    return calculate(design, text.write(tmp_path), record, [], Options(heights_mm=heights, **options), quiet, ROOM).summary
 
 
 def _detours(summary):
@@ -80,7 +97,7 @@ def test_a_return_path_that_fails_is_named_and_the_others_stay(tmp_path, monkeyp
 def test_a_run_without_current_still_has_voltages_and_an_electric_field(tmp_path, pads):
     text = _board()
     design = {**text.design, "simulation_spec": {"ground": "GND"}}
-    found = calculate(design, text.write(tmp_path), _record(pads), [], Options(heights_mm=(0.5,)), lambda text, share: None)
+    found = calculate(design, text.write(tmp_path), _record(pads), [], Options(heights_mm=(0.5,)), quiet, ROOM)
     found.write(tmp_path / "data.trcf")
     assert found.header["electric"] and found.header["electric_surface"] and found.header["magnetic"] is None
     assert {place["kind"] for place in found.summary["places"]} <= {"gap", "impedance", "drop"}
@@ -141,7 +158,7 @@ def test_the_valid_frequency_follows_the_diagonal(tmp_path):
 def _drawn(tmp_path, record, **options):
     text = _board()
     design = {**text.design, "simulation_spec": {"ground": "GND"}}
-    calculate(design, text.write(tmp_path), record, [], Options(heights_mm=(0.5,), **options), lambda text, share: None).write(tmp_path / "data.trcf")
+    calculate(design, text.write(tmp_path), record, [], Options(heights_mm=(0.5,), **options), quiet, ROOM).write(tmp_path / "data.trcf")
     return read((tmp_path / "data.trcf").read_bytes())
 
 
@@ -207,7 +224,7 @@ def test_small_drops_on_a_high_voltage_are_stored_in_full(tmp_path):
 def test_fields_keep_some_room_whatever_the_tracks_take(tmp_path, monkeypatch):
     monkeypatch.setattr(engine, "MOST_BYTES", 40_000)
     text = _board()
-    found = calculate({**text.design}, text.write(tmp_path), _record(_pads(STEP)), [], Options(mesh_mm=0.4, heights_mm=(0.5,)), lambda text, share: None)
+    found = calculate({**text.design}, text.write(tmp_path), _record(_pads(STEP)), [], Options(mesh_mm=0.4, heights_mm=(0.5,)), quiet, ROOM)
     assert found.header["magnetic"][0]["pitch_mm"] < 15
 
 
@@ -224,20 +241,20 @@ def test_the_axis_keeps_moments_apart_that_single_precision_would_join(tmp_path)
     assert header["axis"]["values"]["type"] == "f8" and (np.diff(stored) > 0).all() and set(stored) <= set(axis)
 
 
-@pytest.mark.parametrize("cells, lack", [(1, "not enough memory"), (1e9, "no time")])
-def test_the_note_about_a_missing_second_mesh_names_the_reason(tmp_path, monkeypatch, cells, lack):
-    monkeypatch.setattr(engine, "_MOST_CELLS", cells)
-    monkeypatch.setattr(engine, "_GROWTH", 1e9)
-    notes = _summary(tmp_path, _record(_pads(STEP)))["limits"]["notes"]
-    assert f"There was {lack} for a second, finer mesh, so the error of this one is unknown." in notes
-
-
 @pytest.mark.parametrize("layers, gaps", [(("F.Cu", "B.Cu"), "1.53"), (("F.Cu", "In1.Cu", "In2.Cu", "B.Cu"), "0.2, 1.09 and 0.2")])
 def test_the_note_about_an_assumed_stack_names_its_distances(tmp_path, layers, gaps):
     text = BoardText(layers).part("J1", p1=("SIG", 3, 5)).part("R1", p1=("SIG", 27, 5)).track("SIG", (3, 5), (27, 5))
     text.plane("GND", (0, 0, 30, 10), layer="B.Cu")
     record = _record({("J1", "1"): STEP, ("R1", "1"): -STEP})
     assert f"The layer stack is assumed: {gaps} mm between the copper layers and 1 oz of copper outside." in _summary(tmp_path, record, text)["limits"]["notes"]
+
+
+def test_a_run_in_which_nothing_happens(tmp_path):
+    """All voltages and currents are zero from start to end."""
+    record = _record(_pads(0 * STEP))
+    record.nets.update(dict.fromkeys(record.nets, 0 * STEP))
+    header, _ = _drawn(tmp_path, record)
+    assert header["copper"] and header["places"] == [] and header["magnetic"] is None and header["electric"] is None
 
 
 def test_the_voltage_error_contains_the_rounding(tmp_path):
@@ -265,3 +282,161 @@ def test_current_between_touching_pads_only_is_no_reason_to_refuse(tmp_path):
     text = BoardText().part("J1", p1=("SIG", 3, 5)).part("R1", p1=("SIG", 3.2, 5)).track("SIG", (3.2, 5), (27, 5))
     summary = _summary(tmp_path, _record({("J1", "1"): STEP, ("R1", "1"): -STEP}), text, mesh_mm=0.4)
     assert summary["nets"]["SIG"]["state"] != "missing"
+
+
+def _strips(count=24):
+    """Pours of 0.9 mm: too narrow for a plane at 0.4 mm, and wide enough at 0.2 mm."""
+    text = BoardText().part("J1", p1=("SIG", 3, 5), p2=("GND", 1, 5)).part("R1", p1=("SIG", 47, 5), p2=("GND", 49, 5))
+    text.track("SIG", (3, 5), (47, 5))
+    for number in range(count):
+        text.plane("GND", (0.5, 1.5 * number, 49.5, 1.5 * number + 0.9), layer="In1.Cu")
+    return text
+
+
+def _run_on(text, tmp_path):
+    design, path = {**text.design, "simulation_spec": {"ground": "GND"}}, text.write(tmp_path)
+    record = _record({("J1", "1"): STEP, ("J1", "2"): -STEP, ("R1", "1"): -STEP, ("R1", "2"): STEP})
+    stack, _ = stack_of(design, Options(), *layers_of(path))
+    return Run.of(design, Board.read(design, path, stack), record, [])
+
+
+def test_pours_that_become_planes_on_the_finer_mesh_count(tmp_path):
+    run = _run_on(_strips(), tmp_path)
+    coarse, fine = Copper(run.board, 0.4, 2), Copper(run.board, 0.2, 3)
+    assert not coarse.planes and fine.planes
+    solution = Solution.of(coarse, "tran", AXIS, run.amperes, run.joined, quiet)
+    narrow = _run_on(_strips(0), tmp_path)
+    without = Solution.of(Copper(narrow.board, 0.4, 2), "tran", AXIS, narrow.amperes, narrow.joined, quiet)
+    cells = 24 * 49 * 0.9 / 0.2**2
+    more = memory.needed(run, solution, 0.2, 3, (), 0) - memory.needed(narrow, without, 0.2, 3, (), 0)
+    assert more > cells * 3 * 4 * MOST_RATES
+
+
+def test_too_little_memory_for_new_planes_keeps_the_coarse_result(tmp_path):
+    text = _strips()
+    record = _record({("J1", "1"): STEP, ("J1", "2"): -STEP, ("R1", "1"): -STEP, ("R1", "2"): STEP})
+    design = {**text.design, "simulation_spec": {"ground": "GND"}}
+    mesh = calculate(design, text.write(tmp_path), record, [], Options(heights_mm=(1.0,)), quiet, replace(ROOM, memory_bytes=410 * 2**20)).summary["limits"]["mesh"]
+    assert (mesh["pitch_mm"], mesh["limited_by"]) == (0.4, "memory")
+
+
+def _many_layers(count, bounds=(0, 0, 100, 80)):
+    """A track over whole planes on all other layers."""
+    names = ("F.Cu", *(f"In{number}.Cu" for number in range(1, count - 1)), "B.Cu")
+    text = BoardText(names, thickness=0.2 * count).part("J1", p1=("SIG", 3, 5), p2=("GND", 1, 5)).part("R1", p1=("SIG", 97, 5), p2=("GND", 99, 5))
+    text.track("SIG", (3, 5), (97, 5))
+    for name in names[1:]:
+        text.plane("GND", bounds, layer=name)
+    return text
+
+
+@pytest.mark.parametrize("mib, first", [(1400, 1.6), (430, 3.2)])
+def test_a_board_of_many_layers_begins_with_a_mesh_that_fits(tmp_path, monkeypatch, mib, first):
+    text, pitches, copper = _many_layers(16), [], engine.Copper
+    monkeypatch.setattr(engine, "Copper", lambda board, pitch, *given: pitches.append(pitch) or copper(board, pitch, *given))
+    record = _record({("J1", "1"): STEP, ("J1", "2"): 0 * STEP, ("R1", "1"): -STEP, ("R1", "2"): 0 * STEP})
+    design = {**text.design, "simulation_spec": {"ground": "GND"}}
+    end = replace(ROOM, memory_bytes=mib * 2**20, seconds_left=lambda: -1.0)
+    mesh = calculate(design, text.write(tmp_path), record, [], Options(heights_mm=(1.0,)), quiet, end).summary["limits"]["mesh"]
+    assert pitches == [first] == [mesh["pitch_mm"]]
+
+
+def test_planes_count_with_their_volts_and_their_search_for_eddies(tmp_path):
+    """More patterns than a picture shows add only what every cell of the net holds: volts, and two copies while they are drawn."""
+    run, cells = _run_on(_strips(), tmp_path), 24 * 49 * 0.9 / 0.2**2
+    assert memory._plane_cells(run, 0.2) == pytest.approx(cells)
+    one_more = memory._for_planes(run, 0.2, {"GND": 21}, 0, 0) - memory._for_planes(run, 0.2, {"GND": 20}, 0, 0)
+    assert one_more == pytest.approx(cells * 3 * 8)
+    eight_more = memory._for_planes(run, 0.2, {"GND": 1}, 16, 0) - memory._for_planes(run, 0.2, {"GND": 1}, 8, 0)
+    assert eight_more == pytest.approx(8 * cells * (3 * 4 * MOST_RATES + 8 * 8))
+
+
+def test_every_layer_counts_for_the_memory(tmp_path):
+    runs = [_run_on(_many_layers(count), tmp_path) for count in (4, 8, 16)]
+    four, eight, sixteen = (memory.needed_first(run, 0.4, 0) for run in runs)
+    cells = 100 * 80 / 0.4**2
+    assert eight - four > 4 * 8 * cells and sixteen - eight > 2 * (eight - four)
+
+
+def test_charges_get_coarser_squares_where_the_memory_is_short(tmp_path, monkeypatch):
+    record, usual = _record(_pads(STEP)), _summary(tmp_path, _record(_pads(STEP)), mesh_mm=0.4)["limits"]["notes"]
+    pitches, plates = [], picture.Plates
+    monkeypatch.setattr(picture, "Plates", lambda grid, *given: pitches.append(grid.pitch) or plates(grid, *given))
+    monkeypatch.setattr(memory, "for_pictures", lambda *_: 5e6)
+    notes = _summary(tmp_path, record, mesh_mm=0.4)["limits"]["notes"]
+    assert 0.1 < pitches[0] <= 1.0
+    assert not any("coarser than usual" in note for note in usual)
+    assert f"The electric field is calculated on squares of {pitches[0]:.2g} mm, coarser than usual, because of the memory." in notes
+
+
+def test_a_board_too_large_for_the_electric_field_keeps_everything_else(tmp_path, monkeypatch):
+    usual = _summary(tmp_path, _record(_pads(STEP)), mesh_mm=0.4)
+    monkeypatch.setattr(memory, "for_pictures", lambda *_: 1e4)
+    header, _ = _drawn(tmp_path, _record(_pads(STEP)), mesh_mm=0.4)
+    assert header["electric"] is None and header["electric_surface"] is None and header["magnetic"] and header["copper"]
+    assert "The electric field is left out: this board is too large for it with the memory here." in header["limits"]["notes"]
+    assert [place["kind"] for place in header["places"]] == [place["kind"] for place in usual["places"]]
+
+
+def test_the_time_of_pictures_is_estimated_on_a_small_grid(tmp_path, monkeypatch):
+    """One transform of any size takes 1 s here. On a sample of the board it stands for as many as the sample fits into it."""
+    run, sizes, space = _run_on(_strips(0), tmp_path), [], picture.Space
+    solution = Solution.of(Copper(run.board, 0.4, 2), "tran", AXIS, run.amperes, run.joined, quiet)
+    monkeypatch.setattr(picture, "Space", lambda size, pitch: sizes.append(size) or space(size, pitch))
+    monkeypatch.setattr(picture.timeit, "repeat", lambda work, **_: work() is None or [1.0])
+    seconds = []
+    for most in (1024, 64):
+        monkeypatch.setattr(picture, "_MOST_TIMED", most)
+        seconds.append(picture.expected_seconds(solution, Options(), 2))
+    whole, sample = sizes
+    assert sample == tuple(min(count, 64) for count in whole) != whole
+    assert seconds[1] == pytest.approx(seconds[0] * np.prod(whole) / np.prod(sample))
+
+
+def test_the_voltage_error_contains_what_lines_between_samples_miss(tmp_path):
+    """A second bend of 0.9 mV against a supply of 1 V is within what may be left out, so it needs no note, but it is not nothing."""
+    record = _record(_pads(1e-6 * STEP))
+    record.nets["SIG"] = record.nets["SIG"] - 0.05 * (np.arange(len(AXIS)) == 10) - 9e-4 * (np.arange(len(AXIS)) == 25)
+    header, values = _drawn(tmp_path, record, mesh_mm=0.4)
+    entry = _entry(header, "SIG:F.Cu:tracks")
+    vertex = np.linalg.norm(values(entry["positions"]) - (3, 5), axis=1).argmin()
+    stored = values(entry["potential"])[:, vertex] @ values(header["bases"]["voltage"]["coefficients"])
+    shown = np.interp(AXIS, values(header["axis"]["values"]), stored)
+    missed = np.abs(shown - record.nets["SIG"]).max()
+    assert 7e-4 < missed <= header["limits"]["voltage_error_v"] * 1.001
+    assert not any("changes more often" in note for note in header["limits"]["notes"])
+
+
+def test_the_matrices_of_the_layers_do_not_depend_on_their_portions(monkeypatch):
+    stack = Stackup({"F.Cu": (0.0, 0.035), "In1.Cu": (0.235, 0.0175), "B.Cu": (1.565, 0.035)}, 1.7e-8, 20.0, 0.025, 0.1, permittivity=(4.4, 4.4))
+    copper = {"F.Cu": [("A", box(1, 1, 9, 3))], "B.Cu": [("B", box(0, 0, 12, 8))]}
+    portions = [electric.Plates(Grid.around((0, 0, 12, 8), 0.2), stack, copper)]
+    monkeypatch.setattr(electric, "_ROWS", 10**6)
+    portions.append(electric.Plates(Grid.around((0, 0, 12, 8), 0.2), stack, copper))
+    for name in ("_soft", "_stiff"):
+        np.testing.assert_array_equal(*(getattr(plates, name) for plates in portions))
+
+
+@pytest.mark.parametrize("ampere", [1.0, 1e-5])
+def test_a_run_with_more_bends_than_samples_to_show_says_so(tmp_path, ampere):
+    """Up and down 3200 times. A page shows at most 1500 samples of the currents. The smaller ones change no voltage that counts."""
+    axis = np.linspace(0, 1e-3, 3201)
+    record = _record(_pads(np.where(np.arange(3201) % 2, ampere, -ampere)), axis=axis)
+    limits = _summary(tmp_path, record, mesh_mm=0.4)["limits"]
+    assert limits["reproduction_error_pct"] > 150
+    note = next(note for note in limits["notes"] if note.startswith("This run changes more often than the"))
+    assert "currents can differ by up to 200 % of their strength" in note
+    calm = _summary(tmp_path, _record(_pads(STEP)), mesh_mm=0.4)["limits"]
+    assert calm["reproduction_error_pct"] < 20 and not any("changes more often" in note for note in calm["notes"])
+
+
+def test_cells_wider_than_asked_for_are_named(tmp_path):
+    """A pour of 6 x 6 mm that touches two pads has 3000 cells at most, which makes them 0.11 mm wide."""
+    text = BoardText().part("J1", p1=("SIG", 3, 5), p2=("GND", 3, 9)).part("R1", p1=("SIG", 9, 5), p2=("GND", 9, 9)).track("GND", (3, 9), (9, 9))
+    text.raw('(gr_line (start 0 0) (end 1 0) (layer "Edge.Cuts"))')
+    text.plane("SIG", (3, 2, 9, 8), layer="F.Cu")
+    record = _record({("J1", "1"): STEP, ("J1", "2"): -STEP, ("R1", "1"): -STEP, ("R1", "2"): STEP})
+    asked = _summary(tmp_path, record, text, mesh_mm=3.0, refine=(Refinement(0.05, net="SIG"),))["limits"]["notes"]
+    plain = _summary(tmp_path, record, text, mesh_mm=3.0)["limits"]["notes"]
+    assert any(note.startswith("A piece of copper has at most 3000 cells, so some are up to 0.1") for note in asked)
+    assert not any("A piece of copper" in note for note in plain)

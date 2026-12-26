@@ -7,7 +7,7 @@
   button { background: none; border: 0; padding: 0; cursor: pointer; }
   button:disabled, [aria-disabled='true'] { opacity: .5; cursor: not-allowed; }
   :focus-visible { outline: 2px solid var(--color-focus); outline-offset: -2px; }
-  .btn[data-variant='primary']:focus-visible { outline-offset: 2px; }
+  .btn:is([data-variant='primary'], [data-variant='link']):focus-visible { outline-offset: 2px; }
   input:not([type='checkbox'], [type='radio']), select, textarea {
     height: var(--h-control);
     background: var(--color-input-bg);
@@ -25,7 +25,7 @@
   .muted { color: var(--color-text-secondary); }
   .mono { font-family: var(--font-mono); font-variant-ligatures: none; font-size: .95em; }
   .num { font-variant-numeric: tabular-nums; }
-  .page, #inspector-body, #checks-scroll, .design-table-scroll, #notes-list-panel, .lab-run-list-items { scrollbar-gutter: stable; }
+  .page, #inspector-body, #checks-scroll, .design-table-scroll, #notes-list-panel, .lab-run-list-items, .lab-result-scroll { scrollbar-gutter: stable; }
   ::-webkit-scrollbar { width: var(--scrollbar-size); height: var(--scrollbar-size); }
   ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
   ::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); background-clip: padding-box; border: 2px solid transparent; border-radius: 999px; }

@@ -1,12 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { testSummary, testView } from './fieldTestView'
+import { testSummary, testView, type TestView } from './fieldTestView'
 import type { LabReport } from './lab'
 import { LabBench } from './LabBench'
 import type { BenchBoard } from './LabBench'
 import { labBenchEventsBounds } from './panelSizes'
 import type { Project } from './types'
-import type { FieldView } from './useFieldView'
 import type { LayoutView } from './useLayoutView'
 // @ts-expect-error Node types are not installed in the web package.
 import { readFileSync } from 'node:fs'
@@ -18,8 +17,8 @@ const scopeStyles = readFileSync(new URL('./LabScope.css', import.meta.url), 'ut
 const source = readFileSync(new URL('./LabBench.tsx', import.meta.url), 'utf8') as string
 const report = { revision: 'r', settings: { bench: 'a' }, status: 'simulated', axis: 's', x: [0, 1e-6], traces: [{ name: 'out', unit: 'V', values: [0, 1] }], checks: [], events: [], limitations: [] } as unknown as LabReport
 const project = { name: 'p', revision: 'r', jobs: [], design: { components: [], width: 50, height: 18 } } as unknown as Project
-function render(view: Partial<FieldView>, canHaveFields = true) {
-  const board: BenchBoard = { field: testView(view), layout: { layers: [], isVisible: () => true, fillShown: () => true } as unknown as LayoutView, load: () => new Promise(() => {}), selected: '', onSelect: () => {}, selectedNet: '', chosenNet: '', onNet: () => {}, onPlaceNet: () => {}, onOpen: () => {}, visible: false }
+function render(view: TestView, canHaveFields = true) {
+  const board: BenchBoard = { field: testView(view), layout: { layers: [], isVisible: () => true, fillShown: () => true } as unknown as LayoutView, load: () => new Promise(() => {}), selected: '', onSelect: () => {}, selectedNet: '', chosenNet: '', onNet: () => {}, onPlaceNet: () => {}, onOpen: () => {}, onChangeLimit: () => {}, visible: false }
   return renderToStaticMarkup(<LabBench board={board} report={report} canHaveFields={canHaveFields} storageKey="p" project={project} canRun onConnectGenerator={() => {}} />)
 }
 const placesPanel = (html: string) => /<div id="lab-bench-places"[^>]*>/.exec(html)![0]

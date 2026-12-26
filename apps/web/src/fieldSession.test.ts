@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, NetworkError } from './api'
-import type { FieldAnswer, FieldRunState, FieldTrace } from './fieldApi'
+import { ApiError, createApi, NetworkError } from './api'
+import type { FieldAnswer, FieldOptions, FieldRunState, FieldTrace } from './fieldApi'
 import type { FieldData } from './fieldData'
 import { createFieldSession, type FieldSessionApi } from './fieldSession'
 
@@ -15,7 +15,7 @@ vi.mock('./fieldPicture', () => ({
 }))
 
 const answer = (state: FieldRunState, more: Partial<FieldAnswer> = {}): FieldAnswer =>
-  ({ state, code: null, reason: null, elapsed_s: null, progress: 0, options: {}, summary: null, ...more })
+  ({ state, code: null, reason: null, ended_by: null, needs_seconds: null, elapsed_s: null, progress: 0, limit_s: 600, project_limit_s: 600, ahead: null, options: {}, summary: null, data_id: state === 'ready' ? 'data 1' : null, ...more })
 const pad = (id: string): FieldTrace => ({ id, label: id, unit: 'V', net: 'V5', ref: 'J2', pad: '1', report_name: null, default: null, points: 1, complex: false })
 
 function setup(states: FieldAnswer[] = [answer('ready')]) {
@@ -24,18 +24,30 @@ function setup(states: FieldAnswer[] = [answer('ready')]) {
   const api = {
     labFields: vi.fn<FieldSessionApi['labFields']>(next),
     labFieldsRun: vi.fn<FieldSessionApi['labFieldsRun']>(next),
+    labFieldsStop: vi.fn<FieldSessionApi['labFieldsStop']>(next),
+    labLimit: vi.fn<FieldSessionApi['labLimit']>(async (_, { max_seconds }) => ({ max_seconds })),
     labFieldsData: vi.fn<FieldSessionApi['labFieldsData']>(async () => new ArrayBuffer(8)),
     labTraces: vi.fn<FieldSessionApi['labTraces']>(async () => ({ traces: [pad('v:J2.1')], moments: [] })),
     labTrace: vi.fn<FieldSessionApi['labTrace']>(async () => samples),
   }
   const onError = vi.fn()
-  return { api, onError, session: createFieldSession(api, 'board', onError) }
+  const prepare = vi.fn(async (_: FieldData) => {})
+  return { api, onError, prepare, session: createFieldSession(api, 'board', onError, prepare) }
+}
+function setupLoading() {
+  let failData!: () => void
+  const all = setup()
+  all.api.labFieldsData.mockReturnValueOnce(new Promise((_, reject) => { failData = () => reject(new ApiError(404, 'Not found')) }))
+  return { ...all, failData: () => failData() }
 }
 function deferred<T>() {
   let resolve!: (value: T) => void
   const promise = new Promise<T>(done => { resolve = done })
   return { promise, resolve }
 }
+const aSignal = expect.any(AbortSignal)
+const never = () => new Promise<never>(() => {})
+const wait = (milliseconds: number) => vi.advanceTimersByTimeAsync(milliseconds)
 const settle = () => vi.advanceTimersByTimeAsync(0)
 
 beforeEach(() => { vi.useFakeTimers() })
@@ -56,7 +68,7 @@ describe('asking for the state', () => {
     await vi.advanceTimersByTimeAsync(60_000)
     expect(api.labFields).toHaveBeenCalledTimes(4)
     expect(api.labTraces).toHaveBeenCalledTimes(1)
-    expect(session.get()).toMatchObject({ state: 'ready', data: readable })
+    expect(session.get()).toMatchObject({ state: 'ready', shown: { data: readable } })
   })
 
   it.each(['ready', 'failed', 'refused', 'none'] as const)('does not ask again in state %s', async state => {
@@ -90,7 +102,7 @@ describe('asking for the state', () => {
     api.labFields.mockRejectedValueOnce(new ApiError(404, 'Not found'))
     session.select('gone')
     await vi.advanceTimersByTimeAsync(60_000)
-    expect(session.get()).toMatchObject({ state: 'failed', reason: 'Not found', data: null })
+    expect(session.get()).toMatchObject({ state: 'failed', reason: 'Not found', shown: null })
     expect(api.labFields).toHaveBeenCalledTimes(3)
   })
 
@@ -101,25 +113,292 @@ describe('asking for the state', () => {
     await settle()
     expect(session.get().state).toBe('failed')
     await vi.advanceTimersByTimeAsync(5000)
-    expect(session.get()).toMatchObject({ state: 'ready', data: readable, tracesState: 'ready' })
+    expect(session.get()).toMatchObject({ state: 'ready', shown: { data: readable }, tracesState: 'ready' })
   })
 })
 
+describe('a request that never answers', () => {
+
+  it('does not end the asking for the state', async () => {
+    const { api, onError, session } = setup([answer('calculating', { progress: 0.4 }), answer('ready')])
+    session.select('one')
+    await settle()
+    api.labFields.mockImplementationOnce(never)
+    await wait(1000 + 10_000)
+    expect(session.get()).toMatchObject({ state: 'calculating', progress: 0.4 })
+    await wait(5000)
+    expect(session.get()).toMatchObject({ state: 'ready', shown: { data: readable } })
+    expect(onError).not.toHaveBeenCalled()
+  })
+
+  it('is aborted after 10 seconds', async () => {
+    const { api, session } = setup()
+    api.labFields.mockImplementationOnce(never)
+    session.select('one')
+    const signal = api.labFields.mock.lastCall![2]!
+    await wait(9999)
+    expect(signal.aborted).toBe(false)
+    await wait(1)
+    expect(signal.aborted).toBe(true)
+  })
+
+  it('does not disturb the result that is open by then', async () => {
+    const { api, session } = setup([answer('refused')])
+    api.labFields.mockImplementationOnce(never)
+    session.select('one')
+    session.select('two')
+    await wait(60_000)
+    expect(session.get()).toMatchObject({ result: 'two', state: 'refused' })
+    expect(api.labFields).toHaveBeenCalledTimes(2)
+  })
+
+  it('starts a calculation by itself only once, and then shows what the server knows', async () => {
+    const { api, onError, session } = setup([answer('none'), answer('calculating')])
+    api.labFieldsRun.mockImplementation(never)
+    session.allowStart(true)
+    session.select('one')
+    await wait(10_000)
+    expect(session.get().state).toBe('calculating')
+    expect(api.labFieldsRun).toHaveBeenCalledTimes(1)
+    expect(onError).not.toHaveBeenCalled()
+  })
+
+  it('says so when it was to start or stop a calculation, and goes on asking', async () => {
+    const { api, onError, session } = setup([answer('calculating')])
+    session.select('one')
+    await settle()
+    for (const [act, request] of [[() => session.calculate({ detail: 'fine' }), api.labFieldsRun], [() => session.stop(), api.labFieldsStop]] as const) {
+      onError.mockClear()
+      request.mockImplementationOnce(never)
+      act()
+      await wait(9999)
+      expect(onError).not.toHaveBeenCalled()
+      const asked = api.labFields.mock.calls.length
+      await wait(1)
+      expect(onError).toHaveBeenCalledExactlyOnceWith(expect.any(NetworkError))
+      expect(session.get().isStopping).toBe(false)
+      await wait(1000)
+      expect(api.labFields.mock.calls.length).toBe(asked + 2)
+    }
+  })
+
+  it('finds a calculation that the server starts long after the request was given up', async () => {
+    const { api, session } = setup([answer('none', { code: 'STOPPED' })])
+    api.labFieldsRun.mockImplementationOnce(never)
+    session.select('one')
+    await settle()
+    session.calculate()
+    await wait(10_000 + 100_000)
+    expect(session.get().state).toBe('none')
+    api.labFields.mockResolvedValue(answer('calculating'))
+    await wait(5000)
+    expect(session.get().state).toBe('calculating')
+  })
+
+  it('finds it also after another result was open, and asks no more after two minutes', async () => {
+    const { api, session } = setup([answer('refused')])
+    api.labFieldsRun.mockImplementationOnce(never)
+    session.select('one')
+    await settle()
+    session.calculate()
+    session.select('two')
+    await wait(60_000)
+    session.select('one')
+    await settle()
+    const asked = api.labFields.mock.calls.length
+    await wait(10_000)
+    expect(api.labFields.mock.calls.length).toBe(asked + 2)
+    await wait(65_000)
+    const last = api.labFields.mock.calls.length
+    await wait(60_000)
+    expect(api.labFields.mock.calls.length).toBe(last)
+  })
+
+  const stopped = answer('none', { code: 'STOPPED' })
+  it.each<[string, (api: ReturnType<typeof setup>['api'], session: ReturnType<typeof setup>['session']) => Promise<void>]>([
+    ['started again and stopped', async (api, session) => {
+      api.labFieldsRun.mockResolvedValueOnce(answer('calculating'))
+      session.calculate()
+      await settle()
+      session.stop()
+      await settle()
+    }],
+    ['started again with options that the server refuses', async (api, session) => {
+      api.labFieldsRun.mockRejectedValueOnce(new ApiError(400, 'mesh_mm: too small'))
+      session.calculate({ mesh_mm: 0 })
+      await settle()
+    }],
+  ])('finds a late start also when it was %s in the meantime', async (_, meanwhile) => {
+    const { api, session } = setup([stopped])
+    api.labFieldsRun.mockImplementationOnce(never)
+    session.select('one')
+    await settle()
+    session.calculate()
+    await wait(10_000)
+    await meanwhile(api, session)
+    expect(session.get().state).toBe('none')
+    api.labFields.mockResolvedValue(answer('calculating'))
+    await wait(5000)
+    expect(session.get().state).toBe('calculating')
+  })
+
+  it('finds a late start also when a second one was answered before the first was given up', async () => {
+    const { api, session } = setup([stopped])
+    api.labFieldsRun.mockImplementationOnce(never)
+    session.select('one')
+    await settle()
+    session.calculate()
+    await wait(1000)
+    session.calculate()
+    await wait(9000)
+    expect(session.get().state).toBe('none')
+    api.labFields.mockResolvedValue(answer('calculating'))
+    await wait(5000)
+    expect(session.get().state).toBe('calculating')
+  })
+
+  it.each<[string, (setup: ReturnType<typeof setupLoading>) => void]>([
+    ['a missing download', ({ failData }) => failData()], ['Try again', ({ session }) => session.retryData()],
+  ])('does not lose the answer to a start when %s asks for the state meanwhile', async (_, disturb) => {
+    const all = setupLoading()
+    all.session.select('one')
+    await settle()
+    const starting = deferred<FieldAnswer>()
+    all.api.labFieldsRun.mockReturnValueOnce(starting.promise)
+    all.session.calculate()
+    disturb(all)
+    await settle()
+    starting.resolve(answer('waiting'))
+    await settle()
+    expect(all.session.get().state).toBe('waiting')
+    const asked = all.api.labFields.mock.calls.length
+    await wait(1000)
+    expect(all.api.labFields.mock.calls.length).toBe(asked + 1)
+  })
+
+  it('finds a start that the server took after the Stop that followed it', async () => {
+    const { api, session } = setup([answer('calculating')])
+    session.select('one')
+    await settle()
+    const starting = deferred<FieldAnswer>()
+    api.labFieldsRun.mockReturnValueOnce(starting.promise)
+    session.calculate({ detail: 'fine' })
+    api.labFieldsStop.mockResolvedValueOnce(stopped)
+    session.stop()
+    await settle()
+    expect(session.get().state).toBe('none')
+    api.labFields.mockResolvedValue(answer('calculating', { options: { detail: 'fine' } }))
+    starting.resolve(answer('waiting', { options: { detail: 'fine' } }))
+    await settle()
+    expect(session.get().state).toBe('none')
+    await wait(5000)
+    expect(session.get()).toMatchObject({ state: 'calculating', options: { detail: 'fine' } })
+  })
+
+  it('asks only once more after a start that the server refused', async () => {
+    const { api, session } = setup()
+    session.select('one')
+    await settle()
+    api.labFieldsRun.mockRejectedValueOnce(new ApiError(400, 'mesh_mm: too small'))
+    session.calculate({ mesh_mm: 0 })
+    await wait(60_000)
+    expect(api.labFields).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not begin a download again while it goes on asking after a lost start', async () => {
+    const { api, session } = setup()
+    api.labFieldsRun.mockImplementationOnce(never)
+    session.select('one')
+    await settle()
+    session.select('two')
+    session.calculate()
+    api.labFieldsData.mockImplementation(never)
+    await wait(10_000 + 30_000)
+    expect(session.get().state).toBe('ready')
+    expect(api.labFieldsData).toHaveBeenCalledTimes(2)
+  })
+
+  it('says so when it was to raise the limit, and calculates nothing', async () => {
+    const { api, onError, session } = setup()
+    session.select('one')
+    await settle()
+    api.labLimit.mockImplementationOnce(never)
+    session.recalculateWith(1200)
+    await wait(10_000)
+    expect(onError).toHaveBeenCalledExactlyOnceWith(expect.any(NetworkError))
+    expect(api.labFieldsRun).not.toHaveBeenCalled()
+  })
+
+  it('offers to load the picture, the traces and a trace again after a minute', async () => {
+    const { api, session } = setup()
+    api.labFieldsData.mockImplementationOnce(never)
+    api.labTraces.mockImplementationOnce(never)
+    session.select('one')
+    await wait(59_999)
+    expect(session.get()).toMatchObject({ dataFailed: false, tracesState: 'loading' })
+    await wait(1)
+    expect(session.get()).toMatchObject({ dataFailed: true, tracesState: 'failed' })
+    session.retryData()
+    session.retryTraces()
+    await settle()
+    expect(session.get()).toMatchObject({ shown: { data: readable }, tracesState: 'ready' })
+    api.labTrace.mockImplementationOnce(never)
+    const failure = expect(session.trace('v:J2.1')).rejects.toThrow(NetworkError)
+    await wait(60_000)
+    await failure
+    await expect(session.trace('v:J2.1')).resolves.toBe(samples)
+  })
+})
+
+it('goes on asking when the connection is cut in the middle of an answer', async () => {
+  const cut = () => new Response(new ReadableStream({ pull: body => body.error(new TypeError('terminated')) }))
+  const states = [() => Response.json(answer('waiting')), cut, () => Response.json(answer('waiting', { ahead: 3 }))]
+  vi.stubGlobal('fetch', vi.fn(async () => (states.length > 1 ? states.shift()! : states[0])()))
+  const session = createFieldSession(createApi(''), 'board', vi.fn())
+  session.select('one')
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(session.get()).toMatchObject({ state: 'waiting', ahead: null })
+  await vi.advanceTimersByTimeAsync(5000)
+  expect(session.get()).toMatchObject({ state: 'waiting', ahead: 3 })
+})
+
 describe('changing the result', () => {
+  it('aborts the downloads of the earlier result', async () => {
+    const never = () => new Promise<never>(() => {})
+    const { api, session } = setup()
+    session.select('one')
+    await settle()
+    api.labTrace.mockImplementationOnce(never)
+    const failure = expect(session.trace('v:J2.1')).rejects.toThrow()
+    api.labTraces.mockImplementationOnce(never)
+    session.retryTraces()
+    const earlier = [api.labTrace.mock.lastCall![4]!, api.labTraces.mock.lastCall![3]!]
+    session.select('two')
+    api.labFieldsData.mockImplementationOnce(never)
+    await settle()
+    earlier.push(api.labFieldsData.mock.lastCall![3]!)
+    expect(earlier.map(({ aborted }) => aborted)).toEqual([true, true, false])
+    session.select('three')
+    await settle()
+    expect(earlier.map(({ aborted }) => aborted)).toEqual([true, true, true])
+    expect(session.get()).toMatchObject({ shown: { data: readable }, dataFailed: false, tracesState: 'ready' })
+    await failure
+  })
+
   it('drops everything at once and ignores answers for the earlier result', async () => {
     const { api, session } = setup()
     session.select('one')
     await settle()
-    expect(session.get().data).toBe(readable)
+    expect(session.get().shown?.data).toBe(readable)
     const late = deferred<FieldAnswer>()
     api.labFields.mockReturnValueOnce(late.promise).mockResolvedValueOnce(answer('refused'))
     session.select('two')
-    expect(session.get()).toMatchObject({ result: 'two', state: null, data: null, traces: [], tracesState: 'loading' })
+    expect(session.get()).toMatchObject({ result: 'two', state: null, shown: null, traces: [], tracesState: 'loading' })
     session.select('three')
     await settle()
     late.resolve(answer('ready'))
     await vi.advanceTimersByTimeAsync(5000)
-    expect(session.get()).toMatchObject({ result: 'three', state: 'refused', data: null })
+    expect(session.get()).toMatchObject({ result: 'three', state: 'refused', shown: null })
     expect(api.labFieldsData).toHaveBeenCalledTimes(1)
   })
 
@@ -135,7 +414,7 @@ describe('changing the result', () => {
     data.resolve(new ArrayBuffer(8))
     traces.resolve({ traces: [pad('v:J1.1')], moments: [] })
     await settle()
-    expect(session.get()).toMatchObject({ result: null, data: null, traces: [] })
+    expect(session.get()).toMatchObject({ result: null, shown: null, traces: [] })
   })
 })
 
@@ -145,7 +424,7 @@ describe('starting', () => {
     session.allowStart(true)
     session.select('one')
     await vi.advanceTimersByTimeAsync(60_000)
-    expect(api.labFieldsRun).toHaveBeenCalledExactlyOnceWith('board', 'one', {})
+    expect(api.labFieldsRun).toHaveBeenCalledExactlyOnceWith('board', 'one', {}, aSignal)
     expect(session.get()).toMatchObject({ state: 'none', code: 'REPLACED' })
   })
 
@@ -186,9 +465,9 @@ describe('starting', () => {
     await settle()
     session.calculate({ stack, remember: ['stack'] })
     await settle()
-    expect(api.labFieldsRun).toHaveBeenLastCalledWith('board', 'one', { placement: { supply: ['J1', '1'] }, stack, remember: ['stack'] })
+    expect(api.labFieldsRun).toHaveBeenLastCalledWith('board', 'one', { placement: { supply: ['J1', '1'] }, stack, remember: ['stack'] }, aSignal)
     session.calculate({ stack, remember: ['stack'] })
-    expect(api.labFieldsRun).toHaveBeenLastCalledWith('board', 'one', { placement: {}, stack, remember: ['stack'] })
+    expect(api.labFieldsRun).toHaveBeenLastCalledWith('board', 'one', { placement: {}, stack, remember: ['stack'] }, aSignal)
   })
 
   it('keeps a change when the next one comes before its answer', async () => {
@@ -200,7 +479,7 @@ describe('starting', () => {
     session.calculate({ placement: { load: ['J1', '2'] }, remember: ['placement'] })
     expect(session.get().options).toEqual({ placement: { load: ['J1', '2'] }, stack: {} })
     session.calculate({ stack, remember: ['stack'] })
-    expect(api.labFieldsRun).toHaveBeenLastCalledWith('board', 'one', { placement: { load: ['J1', '2'] }, stack, remember: ['stack'] })
+    expect(api.labFieldsRun).toHaveBeenLastCalledWith('board', 'one', { placement: { load: ['J1', '2'] }, stack, remember: ['stack'] }, aSignal)
   })
 
   it('returns to the options of the server when it refuses a change', async () => {
@@ -218,7 +497,7 @@ describe('starting', () => {
     session.select('one')
     await settle()
     session.calculate()
-    expect(api.labFieldsRun).toHaveBeenCalledWith('board', 'one', {})
+    expect(api.labFieldsRun).toHaveBeenCalledWith('board', 'one', {}, aSignal)
   })
 
   it('keeps the options in use unless replaced, and drops the picture of the old ones', async () => {
@@ -227,8 +506,8 @@ describe('starting', () => {
     await settle()
     session.calculate({ placement: {}, remember: ['placement'] })
     await settle()
-    expect(api.labFieldsRun).toHaveBeenCalledWith('board', 'one', { detail: 'fine', placement: {}, stack: {}, remember: ['placement'] })
-    expect(session.get()).toMatchObject({ state: 'waiting', data: null })
+    expect(api.labFieldsRun).toHaveBeenCalledWith('board', 'one', { detail: 'fine', placement: {}, stack: {}, remember: ['placement'] }, aSignal)
+    expect(session.get()).toMatchObject({ state: 'waiting', shown: null })
   })
 
   it('reports a refused option and keeps the picture', async () => {
@@ -240,11 +519,336 @@ describe('starting', () => {
     session.calculate({ mesh_mm: 0 })
     await settle()
     expect(onError).toHaveBeenCalledWith(refused)
-    expect(session.get()).toMatchObject({ state: 'ready', data: readable })
+    expect(session.get()).toMatchObject({ state: 'ready', shown: { data: readable } })
+  })
+})
+
+describe('earlier fields during a recalculation', () => {
+  const [standard, fine] = [{ detail: 'standard' }, { detail: 'fine' }] as const
+  const summaryOf = (bytes: number) => ({ bytes }) as FieldAnswer['summary']
+  const before = { data_id: 'data 1', options: standard, summary: summaryOf(1), limit_s: 60 }
+  const readyAs = (id: string, options: FieldOptions, bytes: number) => answer('ready', { data_id: id, options, summary: summaryOf(bytes) })
+  const during = (options: FieldOptions, more: Partial<FieldAnswer> = {}) => answer('calculating', { options, earlier: before, ...more })
+  const shownBefore = { id: 'data 1', options: standard, summary: summaryOf(1) }
+
+  it('stay with their own options, summary and data until the new ones have been loaded', async () => {
+    const { api, session } = setup([readyAs('data 1', standard, 1), during(fine), during(fine), readyAs('data 2', fine, 2)])
+    session.select('one')
+    await settle()
+    const seen: string[] = []
+    session.subscribe(() => {
+      const { shown, options } = session.get()
+      seen.push(`${shown?.id} ${shown?.options.detail} ${shown?.summary?.bytes} ${shown?.data === readable} ${shown?.isEarlier} ${options?.detail}`)
+    })
+    const download = deferred<ArrayBuffer>()
+    api.labFieldsData.mockReturnValueOnce(download.promise)
+    session.calculate(fine)
+    await wait(3000)
+    expect(session.get()).toMatchObject({ state: 'ready', options: fine, shown: { ...shownBefore, data: readable, isEarlier: true } })
+    download.resolve(new ArrayBuffer(8))
+    await settle()
+    expect(session.get().shown).toMatchObject({ id: 'data 2', options: fine, summary: summaryOf(2), data: readable, isEarlier: false })
+    expect(new Set(seen)).toEqual(new Set(['data 1 standard 1 true false fine', 'data 1 standard 1 true true fine', 'data 2 fine 2 true false fine']))
+    expect(api.labFieldsData.mock.calls.map(call => call[2])).toEqual(['data 1', 'data 2'])
+  })
+
+  it('are loaded with their traces after a reload in the middle', async () => {
+    const { api, session } = setup([during(fine, { state: 'waiting' })])
+    session.select('one')
+    await settle()
+    expect(session.get()).toMatchObject({ state: 'waiting', options: fine, shown: { ...shownBefore, limitS: 60, data: readable, isEarlier: true }, traces: [pad('v:J2.1')] })
+    expect(api.labFieldsData).toHaveBeenCalledExactlyOnceWith('board', 'one', 'data 1', aSignal)
+    expect(api.labTraces).toHaveBeenCalledExactlyOnceWith('board', 'one', 'data 1', aSignal)
+    await session.trace('v:J2.1')
+    expect(api.labTrace).toHaveBeenLastCalledWith('board', 'one', pad('v:J2.1'), 'data 1', aSignal)
+    await wait(5000)
+    expect(api.labFieldsData).toHaveBeenCalledTimes(1)
+  })
+
+  it('keep their pads until those of another placement arrive together with the new fields', async () => {
+    const placement = { supply: ['C1', '1'] as [string, string] }
+    const { api, session } = setup([readyAs('data 1', standard, 1), during({ placement }), during({ placement }), answer('ready', { data_id: 'data 2', options: { placement } })])
+    session.select('one')
+    await settle()
+    const pairs = new Set<string>()
+    session.subscribe(() => pairs.add(`${session.get().shown?.id} ${session.get().traces[0]?.id}`))
+    api.labTraces.mockResolvedValue({ traces: [pad('v:C1.1')], moments: [] })
+    session.calculate({ placement })
+    await wait(3000)
+    expect([...pairs]).toEqual(['data 1 v:J2.1', 'data 2 v:C1.1'])
+    expect(api.labTraces).toHaveBeenCalledTimes(2)
+    expect(api.labTraces).toHaveBeenLastCalledWith('board', 'one', 'data 2', aSignal)
+  })
+
+  it('take their traces, samples and time steps with them, also when the placement stays', async () => {
+    const { api, session } = setup([readyAs('data 1', standard, 1), during(fine), readyAs('data 2', fine, 2)])
+    const [old, fresh] = [{ ...samples, x: Float64Array.of(1) }, { ...samples, x: Float64Array.of(2) }]
+    api.labTrace.mockResolvedValueOnce(old).mockResolvedValueOnce(fresh)
+    session.select('one')
+    await settle()
+    await session.trace('v:J2.1')
+    expect(session.get().recordAxis).toBe(old.x)
+    const seen = new Set<string>()
+    session.subscribe(() => seen.add(`${session.get().shown?.id} ${session.get().recordAxis?.[0] ?? 'none'} ${session.get().record}`))
+    session.calculate(fine)
+    await wait(3000)
+    expect([...seen]).toEqual(['data 1 1 1', 'data 2 none 2'])
+    expect(api.labTraces).toHaveBeenLastCalledWith('board', 'one', 'data 2', aSignal)
+    await expect(session.trace('v:J2.1')).resolves.toBe(fresh)
+    expect(session.get().recordAxis).toBe(fresh.x)
+  })
+
+  it('do not lend their traces to a first calculation that simulates again', async () => {
+    const { api, session } = setup([answer('calculating'), answer('recording'), answer('calculating'), answer('ready')])
+    session.select('one')
+    await wait(5000)
+    expect(api.labTraces.mock.calls.map(call => call[2])).toEqual([null, null])
+  })
+
+  it('stay until the new ones can be drawn at once, and first fields need not wait for that', async () => {
+    const { prepare, session } = setup([readyAs('data 1', standard, 1), during(fine), readyAs('data 2', fine, 2)])
+    const prepared = deferred<void>()
+    prepare.mockReturnValueOnce(prepared.promise)
+    session.select('one')
+    await settle()
+    expect(session.get().shown).toMatchObject({ id: 'data 1', data: readable })
+    expect(prepare).not.toHaveBeenCalled()
+    session.calculate(fine)
+    await wait(3000)
+    expect(session.get()).toMatchObject({ state: 'ready', shown: { id: 'data 1', isEarlier: true } })
+    prepared.resolve()
+    await settle()
+    expect(session.get().shown).toMatchObject({ id: 'data 2', isEarlier: false })
+  })
+
+  it.each(['STOPPED', 'CRASHED'] as const)('are the fields again after %s, without another download', async code => {
+    const { api, session } = setup([readyAs('data 1', standard, 1), during(fine), answer('ready', { ...before, code })])
+    session.select('one')
+    await settle()
+    session.calculate(fine)
+    await wait(2000)
+    expect(session.get()).toMatchObject({ state: 'ready', code, options: standard, shown: { ...shownBefore, data: readable, isEarlier: false } })
+    expect(api.labFieldsData).toHaveBeenCalledTimes(1)
+  })
+
+  it('stay on display when the new ones cannot be loaded, which can be tried again', async () => {
+    const { api, session } = setup([readyAs('data 1', standard, 1), during(fine), readyAs('data 2', fine, 2)])
+    session.select('one')
+    await settle()
+    api.labFieldsData.mockRejectedValueOnce(new NetworkError('offline'))
+    session.calculate(fine)
+    await wait(5000)
+    expect(session.get()).toMatchObject({ state: 'ready', dataFailed: true, shown: { ...shownBefore, data: readable, isEarlier: true } })
+    session.retryData()
+    await settle()
+    expect(session.get()).toMatchObject({ dataFailed: false, shown: { id: 'data 2', data: readable, isEarlier: false } })
+  })
+
+  it('stay while the server cannot tell the state for a moment', async () => {
+    const { api, session } = setup([during(fine)])
+    session.select('one')
+    await settle()
+    api.labFields.mockRejectedValueOnce(new ApiError(409, 'Request could not be completed'))
+    await wait(1000)
+    expect(session.get()).toMatchObject({ state: 'calculating', shown: { ...shownBefore, data: readable } })
+    await wait(5000)
+    expect(api.labFields).toHaveBeenCalledTimes(3)
+  })
+})
+
+describe('stopping', () => {
+  const stopped = answer('none', { code: 'STOPPED', reason: 'The calculation was stopped.' })
+
+  it('says so at once, asks until it has ended, and does not start it again', async () => {
+    const { api, session } = setup([answer('calculating', { progress: 0.4 }), answer('calculating', { progress: 0.4 }), stopped])
+    session.allowStart(true)
+    session.select('one')
+    await settle()
+    session.stop()
+    session.stop()
+    expect(session.get()).toMatchObject({ state: 'calculating', isStopping: true })
+    await settle()
+    expect(api.labFieldsStop).toHaveBeenCalledExactlyOnceWith('board', 'one', aSignal)
+    expect(session.get().isStopping).toBe(true)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(session.get()).toMatchObject({ state: 'none', code: 'STOPPED', isStopping: false })
+    expect(api.labFieldsRun).not.toHaveBeenCalled()
+  })
+
+  it('stays stopped after a reload and when the result is opened again', async () => {
+    const { api, session } = setup([stopped])
+    session.allowStart(true)
+    session.select('one')
+    await settle()
+    session.allowStart(false)
+    session.allowStart(true)
+    session.select('two')
+    await settle()
+    session.select('one')
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(api.labFieldsRun).not.toHaveBeenCalled()
+    session.calculate()
+    expect(api.labFieldsRun).toHaveBeenCalledExactlyOnceWith('board', 'one', {}, aSignal)
+  })
+
+  it('goes on when the server cannot stop it', async () => {
+    const { api, onError, session } = setup([answer('calculating')])
+    session.select('one')
+    await settle()
+    const broken = new ApiError(500, 'broken')
+    api.labFieldsStop.mockRejectedValueOnce(broken)
+    session.stop()
+    await settle()
+    expect(onError).toHaveBeenCalledWith(broken)
+    expect(session.get()).toMatchObject({ state: 'calculating', isStopping: false })
+  })
+
+  it('loads the picture when it is another one than before', async () => {
+    const { api, session } = setup([answer('ready'), answer('waiting'), answer('ready', { data_id: 'data 2', code: 'STOPPED' })])
+    session.select('one')
+    await settle()
+    session.calculate({ detail: 'fine' })
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(session.get()).toMatchObject({ state: 'ready', shown: { data: readable } })
+    expect(api.labFieldsData).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('the time limit', () => {
+  it('raises that of the project, then calculates with the options in use', async () => {
+    const { api, session } = setup([answer('ready', { options: { detail: 'fine', max_seconds: 60 } }), answer('waiting', { limit_s: 1200, project_limit_s: 1200 })])
+    session.select('one')
+    await settle()
+    session.recalculateWith(1200)
+    await settle()
+    expect(api.labLimit).toHaveBeenCalledExactlyOnceWith('board', { max_seconds: 1200, raise_only: true }, aSignal)
+    expect(api.labFieldsRun).toHaveBeenCalledExactlyOnceWith('board', 'one', { detail: 'fine', placement: {}, stack: {} }, aSignal)
+    expect(session.get()).toMatchObject({ state: 'waiting', limitS: 1200, projectLimitS: 1200 })
+  })
+
+  it('takes the higher limit that somebody else saved in the meantime', async () => {
+    const { api, session } = setup([answer('ready')])
+    session.select('one')
+    await settle()
+    api.labLimit.mockResolvedValueOnce({ max_seconds: 1800 })
+    api.labFieldsRun.mockReturnValueOnce(new Promise(() => {}))
+    session.recalculateWith(1200)
+    await settle()
+    expect(session.get().projectLimitS).toBe(1800)
+    expect(api.labFields).toHaveBeenCalledTimes(1)
+  })
+
+  it('calculates nothing when the limit is refused, or another result is open by then', async () => {
+    const { api, onError, session } = setup()
+    session.select('one')
+    await settle()
+    const refused = new ApiError(403, 'read-only')
+    api.labLimit.mockRejectedValueOnce(refused)
+    session.recalculateWith(1200)
+    await settle()
+    expect(onError).toHaveBeenCalledWith(refused)
+    const late = deferred<{ max_seconds: number }>()
+    api.labLimit.mockReturnValueOnce(late.promise)
+    session.recalculateWith(1200)
+    await settle()
+    session.select('two')
+    late.resolve({ max_seconds: 1200 })
+    await settle()
+    expect(api.labFieldsRun).not.toHaveBeenCalled()
+  })
+
+  it('is known at once when Lab saves another one, also to a running calculation', async () => {
+    const { api, session } = setup([answer('ready')])
+    session.select('one')
+    await settle()
+    session.limitChanged(1800)
+    expect(session.get().projectLimitS).toBe(1800)
+    expect(api.labFields).toHaveBeenCalledTimes(1)
+    api.labFields.mockResolvedValueOnce(answer('calculating')).mockResolvedValue(answer('calculating', { limit_s: 1800, project_limit_s: 1800 }))
+    session.select('two')
+    await settle()
+    session.limitChanged(1800)
+    session.limitChanged(1800)
+    expect(api.labFields).toHaveBeenCalledTimes(3)
+    await settle()
+    expect(session.get().limitS).toBe(1800)
+  })
+})
+
+describe('the published data', () => {
+  const gone = new ApiError(404, 'Not found')
+
+  it('is asked for by the id of the state on display, and after a new publication the state is read again', async () => {
+    const { api, session } = setup([answer('ready', { options: { detail: 'standard' } }), answer('ready', { data_id: 'data 2', options: { detail: 'fine' } })])
+    api.labFieldsData.mockRejectedValueOnce(gone)
+    const pairs: string[] = []
+    session.subscribe(() => { if (session.get().shown?.data) pairs.push(session.get().shown!.options.detail!) })
+    session.select('one')
+    await settle()
+    expect(api.labFieldsData.mock.calls.map(call => call[2])).toEqual(['data 1', 'data 2'])
+    expect(session.get()).toMatchObject({ options: { detail: 'fine' }, shown: { data: readable }, dataFailed: false })
+    expect(new Set(pairs)).toEqual(new Set(['fine']))
+  })
+
+  it('failed to load when the server does not have what its state names', async () => {
+    const { api, session } = setup()
+    api.labFieldsData.mockRejectedValue(gone)
+    session.select('one')
+    await wait(60_000)
+    expect(session.get()).toMatchObject({ state: 'ready', dataFailed: true })
+    expect(api.labFieldsData).toHaveBeenCalledTimes(2)
+    api.labFieldsData.mockResolvedValue(new ArrayBuffer(8))
+    session.retryData()
+    await settle()
+    expect(session.get()).toMatchObject({ shown: { data: readable }, dataFailed: false })
+  })
+
+  it('is loaded when another calculation is published after a failed download', async () => {
+    const { api, session } = setup([answer('ready'), answer('ready', { data_id: 'data 2' })])
+    api.labFieldsData.mockRejectedValueOnce(new NetworkError('offline'))
+    api.labFieldsRun.mockImplementationOnce(never)
+    session.select('one')
+    await settle()
+    expect(session.get().dataFailed).toBe(true)
+    session.calculate()
+    await wait(10_000)
+    expect(session.get()).toMatchObject({ shown: { data: readable }, dataFailed: false })
+  })
+})
+
+describe('following a calculation', () => {
+  it('is known after its end, also when the state cannot be read, and is over with another result', async () => {
+    const { api, session } = setup([answer('calculating'), answer('failed', { code: 'TIMEOUT' })])
+    session.select('one')
+    await wait(1000)
+    expect(session.get()).toMatchObject({ state: 'failed', isFollowed: true })
+    api.labFields.mockRejectedValue(new ApiError(409, 'busy'))
+    session.retryData()
+    await settle()
+    expect(session.get()).toMatchObject({ state: 'failed', isFollowed: true })
+    session.select('two')
+    expect(session.get().isFollowed).toBe(false)
+  })
+  it('begins when somebody asks for one, not when the page only looks at an ended one', async () => {
+    const { session } = setup([answer('failed', { code: 'TIMEOUT' })])
+    session.select('one')
+    await settle()
+    expect(session.get().isFollowed).toBe(false)
+    session.calculate()
+    await settle()
+    expect(session.get()).toMatchObject({ state: 'failed', isFollowed: true })
   })
 })
 
 describe('loading', () => {
+  it('keeps the reason why traces are missing', async () => {
+    const { api, session } = setup()
+    api.labTraces.mockResolvedValueOnce({ traces: [], moments: [], reason: 'More than 64 MiB.' })
+    session.select('one')
+    await settle()
+    expect(session.get()).toMatchObject({ tracesState: 'ready', tracesReason: 'More than 64 MiB.' })
+  })
+
   it.each([
     ['a failed', () => Promise.reject(new NetworkError('offline'))],
     ['a damaged', () => Promise.resolve(new ArrayBuffer(0))],
@@ -253,10 +857,10 @@ describe('loading', () => {
     api.labFieldsData.mockImplementationOnce(load)
     session.select('one')
     await settle()
-    expect(session.get()).toMatchObject({ data: null, dataFailed: true })
+    expect(session.get()).toMatchObject({ shown: { data: null }, dataFailed: true })
     session.retryData()
     await settle()
-    expect(session.get()).toMatchObject({ data: readable, dataFailed: false })
+    expect(session.get()).toMatchObject({ shown: { data: readable }, dataFailed: false })
   })
 
   it('says and logs why a file cannot be read', async () => {

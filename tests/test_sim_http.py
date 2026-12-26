@@ -69,7 +69,7 @@ def test_http_lab_refuses_private_before_delegation(setup_http, monkeypatch, met
     def unexpected(*args, **kwargs):
         pytest.fail("private revision must not reach Lab")
 
-    monkeypatch.setattr(lab, "inspect_lab" if method == "GET" else "run_lab", unexpected)
+    monkeypatch.setattr(lab, "inspect_lab" if method == "GET" else "_analyze", unexpected)
     url = "/api/projects/amplifier/lab"
     response = (client.get(url, headers=HEADERS) if method == "GET" else
                 client.post(url, headers=HEADERS, json={"revision": revision, "settings": {}}))

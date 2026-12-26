@@ -10,7 +10,9 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from pathlib import Path
 
 import sexpdata
@@ -22,6 +24,7 @@ from .sim.parasitics.board_check import board_findings
 from .sim.parity import board_parity
 
 TIMEOUT_SECONDS = 45
+ASK_SECONDS = 1.0  # How often a longer limit is asked for again.
 MAX_FILE_BYTES = 100 * 1024 * 1024
 MAX_REPORT_BYTES = 10 * 1024 * 1024
 MAX_FILES = 100
@@ -213,15 +216,26 @@ class KicadTooSlow(RuntimeError):
 
 
 class _Job:
-    def __init__(self, cli: str, work: Path, artifacts: Path):
+    def __init__(self, cli: str, work: Path, artifacts: Path, seconds_left: Callable[[], float] = lambda: 0.0):
+        """Each command gets TIMEOUT_SECONDS, or the seconds that are left if these are more."""
         self.cli = cli
         self.work = work
         self.artifacts = artifacts
+        self.seconds_left = seconds_left
         self.findings: list[dict] = []
         self.failed = False
         self.board_filled = False
         self.kicad_killed = False
         self.kicad_too_slow = False
+
+    def _wait(self, process: subprocess.Popen) -> int:
+        deadline = time.monotonic() + TIMEOUT_SECONDS
+        while (left := max(deadline - time.monotonic(), self.seconds_left())) > 0:
+            try:
+                return process.wait(timeout=min(left, ASK_SECONDS))
+            except subprocess.TimeoutExpired:
+                continue
+        raise subprocess.TimeoutExpired(process.args, TIMEOUT_SECONDS)
 
     def command(self, args: list[str], label: str) -> bool:
         output = bytearray()
@@ -243,7 +257,7 @@ class _Job:
             reader = threading.Thread(target=drain, args=(process.stdout,), daemon=True)
             reader.start()
             try:
-                returncode = process.wait(timeout=TIMEOUT_SECONDS)
+                returncode = self._wait(process)
             except subprocess.TimeoutExpired:
                 self.kicad_too_slow = True
                 process.kill()
@@ -467,8 +481,9 @@ class _Job:
         self.export(["pcb", "export", "step", "board.kicad_pcb"], "board.step")
 
 
-def fill_zones(source: Path, target: Path) -> None:
-    """Write the board of a revision with filled zones, by the same command as the checks job.
+def fill_zones(source: Path, target: Path, seconds_left: Callable[[], float]) -> None:
+    """Write the board of a revision with filled zones, by the same command as the checks job. KiCad gets the seconds that
+    are left, at least as many as in that job.
 
     Raises KicadKilled when KiCad was killed, KicadTooSlow when its time ran out, and ValueError when it could not fill
     the board."""
@@ -482,7 +497,7 @@ def fill_zones(source: Path, target: Path) -> None:
         artifacts.mkdir()
         _copy_source(source, work)
         prepare_libraries(work)
-        job = _Job(str(Path(executable).resolve()), work, artifacts)
+        job = _Job(str(Path(executable).resolve()), work, artifacts, seconds_left)
         job.fill_zones()
         if job.kicad_killed:
             raise KicadKilled

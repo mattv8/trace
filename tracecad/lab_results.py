@@ -2,12 +2,17 @@
 
 import hashlib
 import json
+import logging
 import sqlite3
 import time
 import zlib
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
+
+from . import lab_runs
+
+_LOG = logging.getLogger(__name__)
 
 MAX_REPORT = 8 * 1024 * 1024
 MAX_TOTAL = 64 * 1024 * 1024
@@ -18,7 +23,7 @@ def _path(store, name):
     return store.evidence_dir(name).parent / "lab-results" / "results.sqlite3"
 
 
-def _summary(report):
+def summary_of(report):
     checks = report.get("checks", [])
     counts = {status: sum(check.get("status") == status for check in checks)
               for status in ("pass", "fail", "unknown")}
@@ -32,34 +37,58 @@ def _summary(report):
             "points": len(report.get("x", []))}
 
 
-def remember(store, name: str, revision: str, source: str, body: str, report: dict | None = None) -> str | None:
+def is_too_large(body: str) -> bool:
+    return len(body.encode("utf-8")) > MAX_REPORT
+
+
+def result_id(revision: str, body: str) -> str:
+    return hashlib.sha256(f"{revision}\n".encode() + body.encode("utf-8")).hexdigest()
+
+
+def remember(store, name: str, revision: str, source: str, body: str, report: dict | None = None, *,
+             run_seconds: float | None = None) -> str | None:
     """Store a report and return its id, or None when it is too large to keep. `report` saves reading the body again."""
-    raw = body.encode("utf-8")
-    if len(raw) > MAX_REPORT:
+    if is_too_large(body):
         return None
-    digest = hashlib.sha256(f"{revision}\n".encode() + raw).hexdigest()
-    compressed = zlib.compress(raw)
-    summary = json.dumps(_summary(json.loads(body) if report is None else report))
+    digest = result_id(revision, body)
+    summary = summary_of(json.loads(body) if report is None else report)
+    if run_seconds is not None:
+        summary["run_seconds"] = round(run_seconds, 1)
     path = _path(store, name)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(exist_ok=True)  # Never the folder of a project that is gone.
     with closing(sqlite3.connect(path, timeout=5)) as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS results "
                    "(id TEXT PRIMARY KEY, revision TEXT, created REAL, source TEXT, summary TEXT, report BLOB)")
         db.execute("INSERT OR REPLACE INTO results VALUES (?, ?, ?, ?, ?, ?)",
-                   (digest, revision, time.time(), source, summary, compressed))
-        rows = db.execute("SELECT id, revision, length(report) FROM results "
-                          "ORDER BY created DESC, rowid DESC").fetchall()
-        total = evicted = 0
-        for index, (old_id, old_revision, size) in enumerate(rows):
-            total += size
-            if index >= MAX_RESULTS or total > MAX_TOTAL:
-                db.execute("DELETE FROM results WHERE id = ? AND revision = ?", (old_id, old_revision))
-                evicted += 1
+                   (digest, revision, time.time(), source, json.dumps(summary), zlib.compress(body.encode("utf-8"))))
+        evicted = _make_room(db, digest)
     if evicted:
-        from .field_store import prune
-
-        prune(store, name)
+        _prune_fields(store, name)
     return digest
+
+
+def _prune_fields(store, name: str) -> None:
+    """The result is stored by now, so nothing here may look like a failure to store it. The next eviction tries again."""
+    from .field_store import prune
+
+    try:
+        prune(store, name)
+    except (sqlite3.Error, OSError) as error:
+        _LOG.warning("Fields of removed results of %s: %s", name, type(error).__name__)
+
+
+def _make_room(db: sqlite3.Connection, newest: str) -> int:
+    """Remove the oldest results that are too many, those of long runs last, and return how many. The newest stays."""
+    rows = db.execute("""SELECT id, length(report) FROM results
+                         ORDER BY id = ? DESC, coalesce(json_extract(summary, '$.run_seconds'), 0) > ? DESC, created DESC, rowid DESC""",
+                      (newest, lab_runs.LONG_SECONDS)).fetchall()
+    total = evicted = 0
+    for index, (old, size) in enumerate(rows):
+        total += size
+        if index >= MAX_RESULTS or total > MAX_TOTAL:
+            db.execute("DELETE FROM results WHERE id = ?", (old,))
+            evicted += 1
+    return evicted
 
 
 def read_rows(path: Path, statement: str, values: tuple = (), timeout: float = 1) -> list[sqlite3.Row]:

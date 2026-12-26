@@ -1,6 +1,7 @@
 import shutil
 
 import pytest
+from lab_submit import run_report
 
 from tracecad import lab
 from tracecad.cli import example
@@ -21,7 +22,7 @@ def test_missing_models_never_fall_back_to_legacy_led(tmp_path):
     assert info["profile"] == "general"
     assert info["coverage"]["resolved"] == 0
     assert {d["ref"] for d in info["diagnostics"] if "ref" in d} == {"J1", "D1", "R1"}
-    result = lab.run_lab(store, "photometer", lab.Run(revision=saved["revision"], settings={}))
+    result = run_report(store, "photometer", saved["revision"], {})
     assert result["status"] == "unavailable" and not result["traces"]
 
 
@@ -71,8 +72,7 @@ def test_unseen_active_design_tracks_corners_and_rejects_unmodeled_effect(tmp_pa
     )
     revision = store.save(design, None)["revision"]
     for corner, expected in [("normal", "pass"), ("off", "fail")]:
-        request = lab.Run(revision=revision, settings={"bench": "bias", "corner": corner})
-        result = lab.run_lab(store, "photometer", request)
+        result = run_report(store, "photometer", revision, {"bench": "bias", "corner": corner})
         assert result["status"] == "simulated", result
         assert [c["status"] for c in result["checks"]] == [expected, "unknown"]
         assert result["coverage"]["unverified"]

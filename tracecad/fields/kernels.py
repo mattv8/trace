@@ -10,7 +10,6 @@ from collections.abc import Callable
 import numpy as np
 from scipy import fft
 
-THREADS = 2  # On which independent parts of a calculation run side by side.
 _FAR = 40.0  # Cells from which on two of them act like points.
 _TINY = 1e-300
 
@@ -67,6 +66,10 @@ class Space:
         self.size, self.pitch = size, pitch
         self.padded = tuple(fft.next_fast_len(copies * count, real=True) for count in size)
         self.spectrum = self.padded[0], self.padded[1] // 2 + 1
+
+    @property
+    def frequencies(self) -> int:
+        return math.prod(self.spectrum)
 
     def transform(self, kernel: Callable[[np.ndarray, np.ndarray], np.ndarray], odd: tuple[int, int] = (1, 1)) -> np.ndarray:
         """A kernel of the way from source to target in its transformed form. `odd` is -1 along the axis that flips its sign.

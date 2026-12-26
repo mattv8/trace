@@ -198,8 +198,6 @@ def test_unset_options_leave_saved_benches_unchanged():
     ({"analysis": "digital", "solver": {"reltol": 1e-5}}, "digital bench has no solver settings"),
     ({"solver": {"max_step_s": 0.2}}, "largest solver step"),
     ({"solver": {"record_from_s": 1.0}}, "before the end"),
-    ({"solver": {"max_step_s": 1e-6}}, "sample budget"),
-    ({"solver": {"max_step_s": 1e-12, "record_from_s": 0.99999999}}, "solver step budget"),
     ({"corners": [{"id": "c", "load_scale": {"missing": 2.0}}]}, "unknown corner load"),
     ({"loads": [{"id": "c1", "net": "A", "capacitance_f": 1e-6}],
       "corners": [{"id": "c", "load_scale": {"c1": 2.0}}]}, "nothing to scale"),

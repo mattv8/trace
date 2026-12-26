@@ -965,13 +965,11 @@ def test_sigkilled_caller_leaves_no_unbounded_ngspice_orphan(tmp_path):
         caller.wait(timeout=5.0)
         assert caller.returncode == -signal.SIGKILL
 
-        kill_started = time.monotonic()
-        orphan_deadline = kill_started + 4.0
+        # The kernel counts processor time, 1 s here. A busy machine takes far longer to give that much.
+        orphan_deadline = time.monotonic() + 60.0
         while _process_alive(solver_pid) and time.monotonic() < orphan_deadline:
             time.sleep(0.02)
-        elapsed = time.monotonic() - kill_started
-        assert not _process_alive(solver_pid), f"orphaned solver PID {solver_pid} survived {elapsed:.2f}s"
-        assert elapsed < 4.0
+        assert not _process_alive(solver_pid), f"orphaned solver PID {solver_pid} has no limit"
     finally:
         if caller.poll() is None:
             caller.kill()

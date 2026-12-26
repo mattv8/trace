@@ -1,3 +1,4 @@
+import type { LabRunReasonCode } from './lab'
 import type { FieldAnalysis, FieldConnection, FieldImpedance, FieldLimits, FieldNetState, FieldPlace } from './fieldData'
 
 export const fieldQuantities = ['voltage-drop', 'current-density', 'return-path', 'impedance', 'magnetic-field', 'electric-stress'] as const
@@ -21,7 +22,7 @@ export type FieldRunState = 'none' | 'waiting' | 'recording' | 'calculating' | '
 export type FieldCode =
   | 'NOT_CALCULATED' | 'REPLACED' | 'EVICTED' | 'OUTDATED' | 'QUEUED' | 'INTERRUPTED'
   | 'BUILT_IN_MODEL' | 'PRIVATE_MODEL' | 'NO_WAVEFORM' | 'FIRMWARE_LOOP' | 'DIGITAL_BENCH' | 'NOT_ROUTED'
-  | 'NOT_FILLED' | 'NOT_REPRODUCED' | 'NOT_CALCULABLE' | 'TOO_LARGE' | 'TIMEOUT' | 'CRASHED' | 'STOPPED_TWICE'
+  | 'NOT_FILLED' | 'NOT_REPRODUCED' | 'NOT_CALCULABLE' | 'TOO_LARGE' | 'TIMEOUT' | 'CRASHED' | 'STOPPED_TWICE' | 'STOPPED' | 'RECORDING' | 'NOT_RECORDED' | 'TOO_MANY_SAMPLES'
 
 export type FieldPin = [ref: string, pad: string]
 
@@ -65,13 +66,28 @@ export interface FieldSummary {
 
 export interface FieldAnswer {
   state: FieldRunState
+  /** Beside `ready`: what ended a later calculation, after which these earlier fields came back. */
   code: FieldCode | null
   reason: string | null
+  /** With RECORDING: what ended the repeated simulation, and how long the whole of it would take. */
+  ended_by: LabRunReasonCode | null
+  needs_seconds: number | null
   elapsed_s: number | null
   progress: number
+  /** The limit of this calculation. */
+  limit_s: number | null
+  project_limit_s: number
+  /** How many calculations go first, while it waits. */
+  ahead: number | null
   options: FieldOptions
   summary: FieldSummary | null
+  /** Names the published data while `ready`. Another calculation has another one, and earlier fields come back with theirs. */
+  data_id: string | null
+  /** While a calculation waits or runs: the fields of this result from before it, which stay readable until the new ones are published. */
+  earlier?: EarlierFields | null
 }
+
+export type EarlierFields = { data_id: string } & Pick<FieldAnswer, 'options' | 'summary' | 'limit_s'>
 
 export interface FieldTrace {
   id: string
@@ -94,7 +110,12 @@ export interface FieldMoment {
   bound: 'minimum' | 'maximum'
 }
 
-export interface FieldTraceList { traces: FieldTrace[]; moments: FieldMoment[] }
+export interface FieldTraceList {
+  traces: FieldTrace[]
+  moments: FieldMoment[]
+  /** Why traces are missing. */
+  reason?: string | null
+}
 
 export interface FieldSamples {
   x: Float64Array
