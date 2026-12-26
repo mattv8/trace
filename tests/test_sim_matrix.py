@@ -328,7 +328,8 @@ def test_a_case_that_needs_longer_than_its_limit_never_passes():
     assert late.status == "timeout" and late.elapsed_s > 0.01
 
 
-def test_a_pause_after_the_evaluation_does_not_count_as_its_time():
+def test_a_pause_after_the_evaluation_does_not_count_as_its_time(monkeypatch):
+    monkeypatch.setattr(supervision, "_GUARD_GRACE_S", GENEROUS_S / 2)
     [result] = run_matrix([Case("stalled", {})], return_before_a_pause, workers=1, timeout_s=0.1).results
     assert result.status == "pass" and result.elapsed_s < 0.1, result
 

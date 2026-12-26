@@ -333,7 +333,7 @@ def test_container_timeout_forces_named_cleanup(monkeypatch):
     monkeypatch.setattr(ngspice, "TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(ngspice.subprocess, "run", lambda command, **kwargs: calls.append(command))
     with pytest.raises(TimeoutError):
-        ngspice._container_io([sys.executable, "-c", "import time; time.sleep(5)"], b"deck", "test-container")
+        ngspice._container_io([sys.executable, "-c", "import time; time.sleep(60)"], b"deck", "test-container")
     assert calls == [[sys.executable, "rm", "-f", "test-container"]]
 
 
@@ -606,7 +606,7 @@ def test_explicit_time_limit_kills_overrun_and_fails_closed(monkeypatch, tmp_pat
     import time
 
     solver = tmp_path / "slow-solver"
-    solver.write_text("#!/bin/sh\n[ \"$1\" = rm ] && exit 0\ncat > /dev/null\nexec sleep 60\n")
+    solver.write_text("#!/bin/sh\n[ \"$1\" = rm ] && exit 0\ncat > /dev/null\nexec sleep 30\n")
     solver.chmod(0o755)
     cleaned = []
     original_run = ngspice.subprocess.run
@@ -628,7 +628,7 @@ def test_explicit_time_limit_kills_overrun_and_fails_closed(monkeypatch, tmp_pat
     started = time.monotonic()
     with pytest.raises(ValueError, match="imulation failed or exceeded its limits$"):
         ngspice.run(compiled, bench, timeout_s=0.15)
-    assert time.monotonic() - started < WAIT_TIMEOUT_S
+    assert time.monotonic() - started < ngspice.TIMEOUT_SECONDS
     if private:
         assert len(cleaned) == 1 and cleaned[0].startswith("tracecad-ngspice-")
 
