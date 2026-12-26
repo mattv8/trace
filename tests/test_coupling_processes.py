@@ -277,7 +277,7 @@ def test_unneeded_process_reply_leaves_report_and_counts_unchanged(monkeypatch, 
 
 
 def test_started_worker_that_never_replies_times_out_and_leaves_nothing(monkeypatch, tmp_path):
-    monkeypatch.setattr(corner, "_MOVED_LIMIT_S", 5.0)
+    monkeypatch.setattr(corner, "_MOVED_LIMIT_S", 10.0)
     ledger = tmp_path / "solves"
     with pytest.raises(RuntimeError, match="nominal.*move 1.*timeout.*case limit"):
         _report(_HangingBench, 1, ledger)

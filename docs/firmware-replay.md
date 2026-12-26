@@ -221,7 +221,6 @@ with 1 µs ramps while USB stays off (`scenario: "door"`).
 
 ```python
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -230,7 +229,7 @@ from tracecad.sim.firmware.esp32 import assemble_flash, qemu_adapter
 from tracecad.sim.firmware.garage import couple_garage
 
 TARGET = "esp32-mini-1-n4"
-IMAGE = os.environ.get("TRACE_EMULATOR_IMAGE", "trace-emulator:local")
+IMAGE = "trace-emulator:local"
 WORK = Path("replay-work").resolve()
 SETTINGS = {"scenario": "door"}
 RELAY_PINS = {25, 27, 32}
@@ -334,8 +333,7 @@ uv run --frozen python replay_garage.py built-in nominal
 <summary>Run the packaged half of the pair</summary>
 
 Save the packaged replay as a script. Its guarded entry point lets Python start
-the solver workers. If you already have a compatible local emulator image under
-another tag, set `TRACE_EMULATOR_IMAGE` to that tag.
+the solver workers.
 
 ```sh
 cat > replay_packaged.py <<'PY'
