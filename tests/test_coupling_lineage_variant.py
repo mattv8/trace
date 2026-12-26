@@ -2,8 +2,6 @@
 
 from dataclasses import replace
 
-from coupling_fixtures import coupling
-
 from tests.test_coupling_chip import ENABLE, HORIZON_S, STEADY, US, declaration, waves
 from tests.test_coupling_lineage import closure
 from tracecad.sim.firmware.chip import ChipBoundary
@@ -21,14 +19,14 @@ def comparison(**kwargs):
 def test_variant_events_are_matched_by_position_not_time():
     before = comparison(switches=[(10000, 1), (20000, 0)])
     after = comparison(switches=[(100000, 1), (200000, 0)])
-    result = match_variant(before, after, tolerance_s=coupling()["tolerance_s"], end_ns=1000000)
+    result = match_variant(before, after, end_ns=1000000)
     assert result.inputs == {Change("gpio1", 0): Change("gpio1", 0), Change("gpio1", 1): Change("gpio1", 1)}
 
 
 def test_variant_different_reaction_sequences_are_unconfirmed():
     before = comparison(pads=[PadChange(10000, 2, "1", "N"), PadChange(20000, 2, "0", "N")])
     after = comparison(pads=[PadChange(10000, 2, "1", "N"), PadChange(20000, 2, "Z", "N")])
-    result = match_variant(before, after, tolerance_s=1e-6, end_ns=1000000)
+    result = match_variant(before, after, end_ns=1000000)
     assert (2, 10000) in result.pads
     assert (2, 20000) in result.mismatched_pads
 
@@ -39,7 +37,7 @@ def test_unmapped_reaction_is_not_positive_mismatch():
     before = comparison(inputs=[InputEvent(10000, "gpio1", 1)],
                         pads=[PadChange(20000, 2, "1", "N")])
     after = comparison(pads=[PadChange(20000, 2, "1", "N")])
-    result = match_variant(before, after, tolerance_s=1e-6, end_ns=1000000)
+    result = match_variant(before, after, end_ns=1000000)
     assert (2, 20000) in result.unconfirmed_pads
     assert not result.mismatched_pads
 
@@ -56,7 +54,7 @@ def test_same_input_prefix_across_different_nanosecond_grouping():
     old = replace(old, observation=replace(old.observation, view=old_view))
     new = replace(new, observation=replace(new.observation, view=new_view))
     result = match_variant(Comparison(NOMINAL, closure=old), Comparison(NOMINAL, closure=new),
-                           tolerance_s=1e-6, end_ns=1000000)
+                           end_ns=1000000)
     assert result.pads == {(2, 20000): (2, 20000)}
 
 
@@ -67,7 +65,7 @@ def test_missing_observation_exchange_does_not_crash():
                         switches=[(10000, 1), (900000, 0)], pads=[PadChange(20000, 2, "1", "N")])
     after = comparison(inputs=before.closure.inputs, switches=[(10000, 1)],
                        pads=[PadChange(20000, 2, "1", "N")])
-    result = match_variant(before, after, tolerance_s=1e-6, end_ns=1000000)
+    result = match_variant(before, after, end_ns=1000000)
     assert isinstance(result.unconfirmed_pads, frozenset)
 
 
@@ -75,7 +73,7 @@ def test_off_time_pulse_does_not_renumber_on_time_crossings():
     boots = ((0.0, 30e-6), (100e-6, 1e-3))
     before = comparison(switches=[(10000, 1), (20000, 0), (40000, 1), (50000, 0), (110000, 1)], on=boots)
     after = comparison(switches=[(10000, 1), (20000, 0), (40000, 1), (50000, 0), (60000, 1), (70000, 0), (110000, 1)], on=boots)
-    result = match_variant(before, after, tolerance_s=1e-6, end_ns=1000000)
+    result = match_variant(before, after, end_ns=1000000)
     assert result.inputs[Change("gpio1", 0)] == Change("gpio1", 0)
     assert result.inputs[Change("gpio1", 1)] == Change("gpio1", 1)
     assert Change("gpio1", 2) not in result.inputs

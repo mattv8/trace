@@ -53,14 +53,14 @@ def first_difference_ns(before: Closure, after: Closure) -> float:
     return min(differences, default=math.inf)
 
 
-def on_time(view: ChipView) -> dict[str, list[tuple[int, float, int]]]:
-    """Switches at an on-time, retaining their original numbers."""
-    return {channel: [row for row in switches if any(start <= row[1] <= end for start, end in view.on)]
+def on_time(view: ChipView, slack_s: float = 0.0) -> dict[str, list[tuple[int, float, int]]]:
+    """Switches at an on-time, retaining their original numbers. With slack, also those that come that much before a start."""
+    return {channel: [row for row in switches if any(start - slack_s <= row[1] <= end for start, end in view.on)]
             for channel, switches in view.switches.items()}
 
 
-def _boot(view: ChipView, at_ns: float) -> int | None:
-    return next((i for i, (start, end) in enumerate(view.on) if start * NS <= at_ns <= end * NS), None)
+def _boot(view: ChipView, at_ns: float, slack_ns: float = 0.0) -> int | None:
+    return next((i for i, (start, end) in enumerate(view.on) if start * NS - slack_ns <= at_ns <= end * NS), None)
 
 
 def _told_exchanges(closure: Closure) -> dict:
@@ -191,7 +191,34 @@ def _pad_pairs(before: Closure, after: Closure, inputs: Mapping[Change, Change],
                 confirmed[old_key] = new_key
             else:
                 mismatched.add(old_key)
+    mismatched |= _apart_in_boot(before, after, candidates, confirmed.keys() | mismatched, boots, included)
     return confirmed, frozenset(candidates.keys() - confirmed.keys()), frozenset(mismatched)
+
+
+def _apart_in_boot(before: Closure, after: Closure, candidates, decided, boots, included) -> set[tuple[int, int]]:
+    """Pads whose reaction cannot be mapped, but whose counterpart is not the nearest one of its kind in the same boot."""
+    views = before.observation.view, after.observation.view
+
+    def times(closure, view, selected):
+        found = defaultdict(list)
+        for pad in closure.run.pads:
+            if pad in selected and (boot := _boot(view, pad.at_ns)) is not None:
+                found[pad.gpio, pad.state, boot].append(pad.at_ns - view.on[boot][0] * NS)
+        return {key: sorted(values) for key, values in found.items()}
+
+    old_times, new_times = (times(closure, view, selected) for closure, view, selected in zip((before, after), views, included))
+    states = [{(pad.gpio, pad.at_ns): pad.state for pad in closure.run.pads} for closure in (before, after)]
+    apart = set()
+    for old_key, new_key in candidates.items():
+        old_boot, new_boot = _boot(views[0], old_key[1]), _boot(views[1], new_key[1])
+        if old_key in decided or old_boot is None or boots.get(old_boot) != new_boot:
+            continue
+        state = states[0][old_key]
+        old_rel, new_rel = old_key[1] - views[0].on[old_boot][0] * NS, new_key[1] - views[1].on[new_boot][0] * NS
+        if not (_strict_nearest(old_rel, new_rel, new_times.get((old_key[0], state, new_boot), []))
+                and _strict_nearest(new_rel, old_rel, old_times.get((old_key[0], state, old_boot), []))):
+            apart.add(old_key)
+    return apart
 
 
 def _strict_nearest(target, chosen, times):
@@ -279,7 +306,8 @@ def match_refined(nominal: Closure, fixed: Closure | None, finer: Closure, corre
                   *, tolerance_s: float, ratio: float, end_ns: float, supply: Mapping, spell_evidence=None) -> Matching:
     """Match nominal events with the finer loop using the available solve evidence."""
     views = [closure.observation.view if closure else None for closure in (nominal, fixed, finer, corrected)]
-    rows = [on_time(view) if view else {} for view in views]
+    # A crossing that a finer solver moves across a start, within the tolerance, still belongs to that boot.
+    rows = [on_time(view, tolerance_s) if view else {} for view in views]
     tolerance_ns = tolerance_s * NS
     difference = first_difference_ns(nominal, finer)
     confirmed, candidates = {}, set()
@@ -319,7 +347,7 @@ def match_refined(nominal: Closure, fixed: Closure | None, finer: Closure, corre
             continue
         a = next(row[1] * NS for row in rows[0][key.channel] if row[0] == key.number)
         b = next(row[1] * NS for row in rows[2][other.channel] if row[0] == other.number)
-        if boots.get(_boot(views[0], a)) != _boot(views[2], b) or _boot(views[0], a) is None:
+        if boots.get(_boot(views[0], a, tolerance_ns)) != _boot(views[2], b, tolerance_ns) or _boot(views[0], a, tolerance_ns) is None:
             del confirmed[key]
     pads, unconfirmed_pads, mismatched_pads = _pad_pairs(nominal, finer, confirmed, boots, end_ns)
     spells, unconfirmed_spells = _spell_pairs(nominal, fixed, finer, corrected, boots,
@@ -332,10 +360,15 @@ def match_refined(nominal: Closure, fixed: Closure | None, finer: Closure, corre
 
 def _unconfirmed_events(nominal, finer, confirmed, end_ns):
     def crossing_keys(closure):
+        """Each told input's raw crossing, and the last crossing of its own channel before it, which sets a value found at a start."""
         view = closure.observation.view
         by_crossing = {id(switch.crossing): change for change, switch in view.changes}
-        return {event: by_crossing.get(id(exchange.crossing)) for event, exchange in _told_exchanges(closure).items()
-                if exchange.crossing is not None}
+        keys = {}
+        for event, exchange in _told_exchanges(closure).items():
+            own = next((Change(event.channel, number) for number, time_s, value in reversed(view.switches.get(event.channel, ()))
+                        if value == event.value and time_s <= exchange.time_s), None)
+            keys[event] = (by_crossing.get(id(exchange.crossing)) if exchange.crossing is not None else None, own)
+        return keys
 
     old_keys, new_keys = crossing_keys(nominal), crossing_keys(finer)
     tracks = defaultdict(list)
@@ -352,8 +385,8 @@ def _unconfirmed_events(nominal, finer, confirmed, end_ns):
         other = others[index]
         if event.state != other.state or min(event.at_ns, other.at_ns) > end_ns:
             continue
-        old, new = old_keys.get(event), new_keys.get(other)
-        if old is None or new is None or confirmed.get(old) != new:
+        pairs = zip(old_keys.get(event, (None, None)), new_keys.get(other, (None, None)), strict=True)
+        if not any(None not in (old, new) and confirmed.get(old) == new for old, new in pairs):
             result.add(event)
     return frozenset(result)
 
@@ -436,7 +469,7 @@ def _variant_crossings(base, variant, end_ns):
     return confirmed, candidates, boots
 
 
-def match_variant(base: "Comparison", variant: "Comparison", *, tolerance_s: float, end_ns: float) -> Matching:
+def match_variant(base: "Comparison", variant: "Comparison", *, end_ns: float) -> Matching:
     """Match a variant's crossings and reactions to its finding loop."""
     if base.closure is None or variant.closure is None:
         return Matching({}, {}, {}, frozenset(), frozenset(), frozenset())
@@ -448,6 +481,18 @@ def match_variant(base: "Comparison", variant: "Comparison", *, tolerance_s: flo
     pads, unconfirmed_pads, mismatched_pads = _pad_pairs(base.closure, variant.closure, inputs, boots, end_ns)
     return Matching(inputs, pads, {}, frozenset(candidates - inputs.keys()), unconfirmed_pads, frozenset(),
                     mismatched_pads)
+
+
+def _same_raw(old: ChipView, new: ChipView, key: Change, tolerance_s: float) -> bool:
+    """The same raw crossing of its channel: everything that channel did before it agrees, and it lies within the tolerance.
+
+    A switch-off that the firmware's answer delays can bring such a crossing into the other side of the end of an on-time.
+    """
+    old_raw, new_raw = old._raw_switches.get(key), new._raw_switches.get(key)
+    values = [[switch.value for change, switch in sorted(view._raw_switches.items(), key=lambda item: item[0].number)
+               if change.channel == key.channel and change.number <= key.number] for view in (old, new)]
+    return (old_raw is not None and new_raw is not None and values[0] == values[1]
+            and abs(new_raw.time_s - old_raw.time_s) <= tolerance_s)
 
 
 def placed_order(pair: "Pair", finding: "Comparison", variant: "Comparison", *, tolerance_s: float) -> bool | None:
@@ -462,7 +507,7 @@ def placed_order(pair: "Pair", finding: "Comparison", variant: "Comparison", *, 
     if any(key not in old_raw or key not in new_raw for key in pair.outcomes):
         return None
     matches, _, _ = _variant_crossings(finding, variant, math.inf)
-    if any(matches.get(key) != key for key in pair.outcomes):
+    if any(matches.get(key) != key and not _same_raw(old_view, new_view, key, tolerance_s) for key in pair.outcomes):
         return False
     first = variant.variant.settled.get(pair)
     if first not in pair.outcomes:
@@ -484,7 +529,9 @@ def placed_order(pair: "Pair", finding: "Comparison", variant: "Comparison", *, 
     if expected == old_moved_s:
         return (physical[first] < physical[pair.other(first)]
                 and all(abs(physical[key] - old_raw[key].time_s) <= tolerance_s for key in pair.outcomes))
-    return (abs(expected - placement.moved_to_s) <= 1 / NS
-            and abs(placement.anchor_s - old_anchor_s) <= tolerance_s
+    # The lead is the placement's own. The change that stays may only have moved if the firmware already acted otherwise before.
+    answered = first_difference_ns(finding.closure, variant.closure) < min(old_anchor_s, placement.anchor_s) * NS
+    return (abs((placement.moved_to_s - placement.anchor_s) - (expected - old_anchor_s)) <= 1 / NS
+            and abs(placement.anchor_s - old_anchor_s) <= (tolerance_s if answered else 1 / NS)
             and abs(physical[placement.fixed] - placement.anchor_s) <= 1 / NS
             and abs(physical[placement.moved] - placement.moved_to_s) <= 1 / NS)

@@ -216,7 +216,7 @@ class Verification:
             loops.unmatched_events.append(Doubt(start / NS, f"the low-voltage period that begins at {start / NS:.9g} s "
                                                           "has no counterpart in the finer loop"))
         margins.unattributed_pads(matching, lambda item: match_variant(
-            loops.nominal, item, tolerance_s=self._tolerance_s, end_ns=loops.limits.horizon_ns + margins.known_to_s * NS))
+            loops.nominal, item, end_ns=loops.limits.horizon_ns + margins.known_to_s * NS))
 
     def _unmatched_lone(self, refined, margins, matching) -> None:
         nominal, finer = self.nominal, refined.closure

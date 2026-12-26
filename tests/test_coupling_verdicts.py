@@ -1353,7 +1353,8 @@ def test_no_valid_chip_contradicts_a_verdict(family):
                     "nudged_before": {3}, "feedback": {0, 1, 2}, "late_feedback": {2},
                     "power_and_enable": {1}, "last_moments": {3}, "pulled_outputs": {0, 3},
                     "late_answers": {3}, "clear_distances": {0, 1, 2, 3}}
-        assert baseline_closed == baseline.get(family.__name__, set())
+        # These closed before events were matched by cause. A closed result may be gained, never lost.
+        assert baseline.get(family.__name__, set()) <= baseline_closed
 
 
 def test_two_chips_that_were_written_apart_do_the_same():

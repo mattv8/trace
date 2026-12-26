@@ -659,3 +659,113 @@ def test_a_reused_judgment_with_an_unmapped_reaction_is_a_known_limit(monkeypatc
     assert reused
     assert report["status"] == "closed", report["reasons"]
     assert report["reasons"] == []
+
+
+def _switch_off_answer(inputs):
+    off = next((event.at_ns for event in inputs if event.channel == "enable" and not event.value and event.at_ns), 10**9)
+    rise = next((event.at_ns for event in inputs if event.channel == "gpio34" and event.value), 10**9)
+    return [PadChange(rise + 200, 18, "1", "N"), PadChange(off, 18, "Z", "N")] if rise + 200 < off else []
+
+
+@pytest.mark.parametrize("moves_ns", [
+    pytest.param(0, id="switch-off-stays"),
+    pytest.param(5, id="switch-off-5-ns-later"),
+    pytest.param(200, id="switch-off-200-ns-later"),
+    pytest.param(600, id="switch-off-past-the-gated-input"),
+    pytest.param(900, id="switch-off-far-past-the-gated-input"),
+])
+def test_an_answer_that_moves_the_switch_off_still_takes_the_forced_order(moves_ns):
+    """The firmware answers an input that it is told just before the switch-off, and that answer delays the switch-off."""
+    device = coupling(step_ratio=2, pins=PINS, enable={"pad": "7", "thresholds": LEVELS, "minimum_low_s": 0.0})
+
+    def build(variant):
+        def waves(drives):
+            answered = any(level == "1" and time < 100 * US for time, level in drives[18])
+            return {"supply": _steps(3.3), "enable": _steps(3.3, (100 + (moves_ns / 1000 if answered else 0), 0.0)),
+                    34: _steps(0.0, (100.5, 3.3)), 35: _steps(0.0)}
+
+        return ExactCircuit(device, HORIZON_S, waves, variant, checks=lambda _: [{"id": "stable", "status": "pass"}])
+
+    report = _solve(device, _switch_off_answer, build)
+    assert report["status"] == "closed", report["reasons"]
+    assert report["reasons"] == []
+
+
+@pytest.mark.parametrize("finer_us, status", [
+    pytest.param(100.2, "closed", id="stays-after-the-start"),
+    pytest.param(99.7, "closed", id="crosses-the-start-within-tolerance"),
+    pytest.param(98.0, "inconclusive", id="moves-further-than-the-tolerance"),
+])
+def test_an_input_that_a_finer_solver_moves_across_a_start_keeps_its_counterpart(finer_us, status):
+    """The nominal loop tells the rise 0.5 us after the start. With finer steps the chip may find it when it starts."""
+    device = coupling(step_ratio=2, pins=PINS, enable={"pad": "7", "thresholds": LEVELS, "minimum_low_s": 0.0})
+
+    def build(variant):
+        waves = {"supply": _steps(3.3), "enable": _steps(0.0, (100, 3.3)),
+                 34: _steps(0.0, (finer_us if variant.refined else 100.5, 3.3)), 35: _steps(0.0)}
+        return ExactCircuit(device, HORIZON_S, lambda _: waves, variant, checks=lambda _: [{"id": "stable", "status": "pass"}])
+
+    report = _solve(device, lambda _: [], build)
+    assert report["status"] == status, report["reasons"]
+    expected = [] if status == "closed" else [{
+        "time_s": 0.0001005,
+        "text": "the change of gpio34 at 0.0001005 s in the nominal loop is not shown to be the one at 0.0001 s in the "
+                "finer loop, so nobody can say whether the run has this change",
+    }]
+    assert report["reasons"] == expected
+
+
+@pytest.mark.parametrize("mode", ["extra-pulse", "no-extra-pulse", "same-pads"])
+def test_an_extra_pulse_behind_a_start_snapshot_cannot_borrow_another_correction(mode):
+    """A chip that starts late finds GPIO34 high already, so its reactions have other inputs before them than the nominal ones."""
+    band = {name: {"supply_fraction": share} for name, share in (
+        ("low", 0.25), ("high", 0.75), ("rising", 0.5), ("falling", 0.5),
+    )}
+    device = coupling(step_ratio=2, pins=PAD_DEVICE["pins"], enable={"pad": "7", "thresholds": band, "minimum_low_s": 0.0})
+    no_margin = "the check timed has no margin for times that are 1 µs off: in the loop with enable rising "
+
+    def answer(events):
+        start = next((event.at_ns for event in events if event.channel == "enable" and event.value), None)
+        high = next((event.at_ns for event in events if event.channel == "gpio34" and event.value), None)
+        trigger = next((event.at_ns for event in events if event.channel == "gpio35" and event.value and event.at_ns), None)
+        if trigger is None:
+            return []
+        found = start is not None and high == start and mode != "same-pads"
+        prefix = [(390_000, "1"), (392_000, "Z")] if found and mode == "extra-pulse" else []
+        states = [*prefix, (400_000 if found else 415_000, "1"), (500_000, "Z"),
+                  (703_000 if trigger >= 382_200 else 700_000, "1"), (800_000, "Z")]
+        return [PadChange(at, 18, state, "N") for at, state in states]
+
+    def checks(drives):
+        at = next((time for time, state in drives[18] if 395 * US < time < 600 * US and state == "1"), None)
+        margin = (at / US - 399.7) * US if at is not None else 50 * US
+        end = (18, round(at * 1e9)) if at is not None else None
+        return [{"id": "timed", "status": "pass" if margin >= 0 else "fail", "margin_s": margin,
+                 "lengths": [(margin, None, end)]}]
+
+    def build(variant):
+        delta = 0.15 if variant.refined else 0
+        waves = {"supply": _steps(3.3), "enable": [(0., 0.), (100 * US, 0.), (200 * US, 3.3), (1., 3.3)],
+                 34: _steps(0.0, (160, 3.3)),
+                 35: [(0., 0.), ((370 + delta) * US, 0.), ((390 + delta) * US, 3.3), (1., 3.3)]}
+        return ExactCircuit(device, HORIZON_S, lambda _: waves, variant, checks=checks)
+
+    report = _solve(device, answer, build)
+    texts = [reason["text"] for reason in report["reasons"]]
+    if mode == "same-pads":
+        assert report["status"] == "closed", report["reasons"]
+        assert texts == []
+    elif mode == "no-extra-pulse":
+        assert report["status"] == "inconclusive"
+        assert report["reasons"] == [{
+            "time_s": 0.0,
+            "text": no_margin + "late, gpio35 rising early it is 0.3 µs from a limit, and that is known to 1 µs",
+        }]
+    else:
+        assert report["status"] == "inconclusive", report["reasons"]
+        assert texts[:2] == [
+            no_margin + "late, gpio35 rising early it is 0.3 µs from a limit, and that is known to 7 µs",
+            no_margin + "late, gpio35 rising late it is 0.3 µs from a limit, and that is known to 7 µs",
+        ]
+        assert all(text.startswith(no_margin) and text.endswith("it is 0.3 µs from a limit, and that is known to 7 µs")
+                   for text in texts)

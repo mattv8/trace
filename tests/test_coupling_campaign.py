@@ -474,7 +474,8 @@ def test_no_valid_chip_contradicts_a_closed_result(family):
             "feedback": {0, 1, 2, 3, 6, 7, 8, 11, 12, 13, 14, 16, 19, 20, 22, 23},
             "unknown_pads": {3, 4, 10, 11, 13, 14, 15, 16},
         }
-        assert tally.baseline_closed == baseline[family.__name__]
+        # These closed before events were matched by cause. A closed result may be gained, never lost.
+        assert baseline[family.__name__] <= tally.baseline_closed
 
 
 # The campaign has teeth: without one safeguard of the engine it finds a chip that contradicts a closed result. Safeguards
