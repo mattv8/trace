@@ -78,6 +78,8 @@ const OFFLINE_AFTER_MS = 5000
 const ANSWER_TIMEOUT_MS = 10_000
 /** A report can have more than 8 MiB. */
 const REPORT_TIMEOUT_MS = 60_000
+/** So long the end of a run waits for its report, so that the list and the display change in one step. */
+const REPORT_PATIENCE_MS = 2000
 /** The server waits so long for the end of a run before it answers Stop. */
 const STOP_WAIT_MS = 3000
 const JUST_SHOWN_MS = 1000
@@ -145,6 +147,7 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
   const early = new Map<string, LabRun>()
   /** Runs whose report or result the page has. Whatever comes later about them is old. */
   const arrived = new Set<string>()
+  const reportsComing = new Map<string, Promise<LabStoredResult>>()
   /** The press whose failure the banner tells of. */
   let failedPress = ''
   const sentBy = new Map<string, LabSettings>()
@@ -206,7 +209,12 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
   }
 
   const fetchResults = () => within(ANSWER_TIMEOUT_MS, signal => api.labResults(project, signal))
-  const fetchReport = (id: string, milliseconds: number) => within(milliseconds, signal => api.labResult(project, id, signal))
+  /** A report that is on its way is not asked for again. */
+  function fetchReport(id: string): Promise<LabStoredResult> {
+    const coming = reportsComing.get(id) ?? within(REPORT_TIMEOUT_MS, signal => api.labResult(project, id, signal)).finally(() => reportsComing.delete(id))
+    reportsComing.set(id, coming)
+    return coming
+  }
   const fetchRun = (id: string, milliseconds = ANSWER_TIMEOUT_MS) => within(milliseconds, signal => api.labOpenRun(project, id, signal))
 
   async function askResults() {
@@ -330,28 +338,39 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
   const decide = (runId: string, revision: string) => onArrival({
     isLastPressed: runId === lastPressed, isTouched, isVisible: isVisible(), isViewedRevision: revision === view.revision, hasShownResult: !!state.shown || !!state.selected,
   })
-  /** Puts the result of a run into the list, and on display if nobody would mind, in one step so that nothing moves twice. */
+  /** Puts the result of a run into the list, and on display if nobody would mind. */
   async function arrive({ id: runId, revision, ...run }: LabRun, result: string) {
     const number = ++resultsAsked
     resultsAt = performance.now()
-    const [results, stored] = await Promise.all([
-      fetchResults(), decide(runId, revision) === 'show' ? fetchReport(result, ANSWER_TIMEOUT_MS).catch(() => null) : null,
-    ])
+    const report = decide(runId, revision) === 'show' ? fetchReport(result).catch(() => null) : null
+    const [results, inTime] = await Promise.all([fetchResults(), report && Promise.race([report, pause(REPORT_PATIENCE_MS)])])
     if (arrived.has(runId)) return
     arrived.add(runId)
     const again = forgetPress(runId)?.accepted.again
     if (again) dismiss(again)
     const sent = sentBy.get(runId) ?? null
-    const decision = decide(runId, revision)
     const gone = { runs: without(runId), ...asResult(runId, result) }
-    if (decision === 'show' && stored) {
-      acceptResults(results, number, { ...gone, ...display({ id: result, report: stored.report, additional_diagnostics: stored.additional_diagnostics, sent: sent ?? stored.report.settings, isFromRun: true }) })
-      onShown(stored.report, false)
-      return
+    const shown = ({ report, additional_diagnostics }: LabStoredResult) =>
+      display({ id: result, report, additional_diagnostics, sent: sent ?? report.settings, isFromRun: true })
+    const leave = (decision: 'list' | 'later') =>
+      putAside({ runId, revision, sent: sent ?? run.settings, title: runTitle(run), result }, { decision, isOwn: isFromThisPerson(run) && view.canRun })
+
+    const decision = decide(runId, revision)
+    if (decision === 'show' && inTime) {
+      acceptResults(results, number, { ...gone, ...shown(inTime) })
+      return onShown(inTime.report, false)
     }
-    if (decision !== 'show') putAside({ runId, revision, sent: sent ?? run.settings, title: runTitle(run), result }, { decision, isOwn: isFromThisPerson(run) && view.canRun })
+    if (decision !== 'show') leave(decision)
     acceptResults(results, number, gone)
-    if (decision === 'show') await loadDetail(result)
+    if (decision !== 'show') return
+    const late = await report
+    const lateDecision = decide(runId, revision)
+    if (lateDecision !== 'show') {
+      if (state.selected !== result) leave(lateDecision)
+    } else if (late) {
+      change(shown(late))
+      onShown(late.report, false)
+    } else await loadDetail(result)
   }
   /** For a result that is not shown now. */
   function putAside(result: Arrived, { decision, isOwn }: { decision: 'list' | 'later'; isOwn: boolean }) {
@@ -418,7 +437,7 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     change({ selected: id, expected: null, isDetailBusy: true, detailError: '', ...(cached || isFromRun ? {} : { shown: null }) })
     try {
       await loadReport(id, {
-        cached, fetch: result => fetchReport(result, REPORT_TIMEOUT_MS),
+        cached, fetch: fetchReport,
         show: ({ report, additional_diagnostics }) => {
           if (number !== detailAsked) return
           cache = cacheReport(cache, id, report)

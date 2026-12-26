@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, NetworkError } from './api'
+import { ApiError, createApi, NetworkError } from './api'
 import type { LabReport, LabResultSummary, LabRun, LabRunAnswer, LabStoredResult } from './lab'
 import { openRun } from './labOpenRunsTestRuns'
 import { createLabRunSession } from './labRunSession'
@@ -916,5 +916,69 @@ describe('results that come while Lab is being left', () => {
     test.look()
     await settle()
     expect(test.state().shown?.id).toBe('mine')
+  })
+})
+
+describe('a report on a slow line', () => {
+  /** The run has ended, its result is in the list, and its report is still on its way. */
+  async function whileItComes(test: ReturnType<typeof setup>) {
+    let give!: () => void
+    test.api.labResult.mockImplementation((_, id) => id === 'new' ? new Promise(done => { give = () => done(stored(id)) }) : Promise.resolve(stored(id)))
+    await test.session.press(request)
+    const id = lastId(test.api)
+    test.finish(id, 'new')
+    await wait(4000)
+    return { id, give: async () => { give(); await settle() }, asked: () => test.api.labResult.mock.calls.filter(([, result]) => result === 'new').length }
+  }
+  it('does not keep the result from the list, and is shown when it is there', async () => {
+    const test = await opened()
+    const { id, give, asked } = await whileItComes(test)
+    expect(test.state()).toMatchObject({ runs: [], results: [{ id: 'new' }, { id: 'old' }], selected: 'old', shown: { id: 'old' } })
+    expect(test.state().becameResult.get(id)).toBe('new')
+    await wait(20_000)
+    await give()
+    expect(test.state()).toMatchObject({ selected: 'new', shown: { id: 'new', isFromRun: true, sent: settings }, isJustShown: true })
+    expect(asked()).toBe(1)
+  })
+  it('replaces nothing that was used meanwhile, and says where the result is', async () => {
+    const test = await opened()
+    const { give } = await whileItComes(test)
+    test.session.touch()
+    await give()
+    expect(test.state().shown?.id).toBe('old')
+    expect(test.spoken.at(-1)).toContain('It is in Simulation results.')
+  })
+  it('is asked for once when the person opens the result meanwhile, and not announced', async () => {
+    const test = await opened()
+    const { give, asked } = await whileItComes(test)
+    test.session.select('new')
+    const before = test.spoken.length
+    await give()
+    expect(test.state()).toMatchObject({ selected: 'new', shown: { id: 'new' }, isDetailBusy: false })
+    expect([asked(), test.spoken.length]).toEqual([1, before])
+  })
+  it('is asked for once when it is the first result', async () => {
+    const test = setup()
+    const { give, asked } = await whileItComes(test)
+    await give()
+    expect(test.state()).toMatchObject({ selected: 'new', shown: { id: 'new' }, isDetailBusy: false })
+    expect(asked()).toBe(1)
+  })
+})
+
+describe('an answer to a start that is cut in the middle', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+  it('finds the run at once and shows no error', async () => {
+    const test = await opened()
+    test.api.labRunStart.mockImplementationOnce((...sent) => {
+      const { id, ...body } = sent[1]
+      test.server.runs = [openRun({ id, ...body })]
+      const cut = new ReadableStream({ start: controller => { controller.enqueue(new TextEncoder().encode('{"run":')); controller.error(new TypeError('terminated')) } })
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(cut, { status: 202 }))
+      return createApi('').labRunStart(...sent)
+    })
+    await test.session.press(request)
+    await settle()
+    expect(test.state()).toMatchObject({ runs: [{ id: lastId(test.api) }], starting: null, error: '' })
   })
 })
