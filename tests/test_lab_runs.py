@@ -145,7 +145,7 @@ def test_stop_while_it_works(store, quick, while_):
     until(lambda: row_of(store, run) and solver.ticks > 2)
     runs.stop(NAME, run.id)
     run.finished.result(1)
-    place = "4.2 of 10 ms" if while_ == "solving" else "10 of 10 ms"
+    place = "4.2 of 10 ms" if while_ == "solving" else "10.0 of 10 ms"
     assert text_of(runs, run) == ("stopped", "STOPPED", f"Stopped at {place}, after 0:00. There is no result.")
     assert lab_results.list_results(store, NAME) == []
     runs.stop(NAME, run.id)
@@ -592,6 +592,23 @@ def test_a_project_that_goes_while_the_result_is_stored_stays_gone(store):
     run.finished.result(5)
     time.sleep(0.1)
     assert not folder(store).parent.exists()
+
+
+def test_storing_a_result_brings_no_project_back(store, monkeypatch):
+    path = lab_results._path
+
+    def project_goes(*arguments):
+        found = path(*arguments)
+        shutil.rmtree(folder(store).parent, ignore_errors=True)
+        return found
+
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver))
+    monkeypatch.setattr(lab_results, "_path", project_goes)
+    solver.finish()
+    run.finished.result(5)
+    until(lambda: not runs.is_working)
+    assert run.reason["code"] == "NOT_STORED" and not folder(store).parent.exists()
 
 
 def test_a_run_that_gets_no_thread_ends_and_gives_its_place_back(store, quick, monkeypatch):
@@ -1213,6 +1230,7 @@ def test_a_run_whose_id_another_process_has_goes_quietly(store, monkeypatch, cap
     until(lambda: closed == [False])
     assert "Lab run" not in caplog.text and first.is_open
     elsewhere.stop(NAME, first.id)
+    until(lambda: closed == [False, False])
 
 
 @pytest.mark.parametrize("is_private", [True, False])

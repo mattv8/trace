@@ -3,13 +3,13 @@
 import asyncio
 import json
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
-from functools import partial
 
-from anyio import CapacityLimiter, fail_after, to_thread
+from anyio import CapacityLimiter, to_thread
 
 from .. import lab_results
 from ..identity.context import current
@@ -25,6 +25,7 @@ STOP_WAIT_SECONDS = 3.0
 LOOK_AGAIN_SECONDS = 0.25
 LOOK_ELSEWHERE_SECONDS = 0.5  # At a run of another process.
 _LOOKERS = CapacityLimiter(4)  # Of their own: forty waiting agents must not take the threads that serve everybody.
+_LOOKS: set[asyncio.Task] = set()  # The event loop alone would let go of them.
 TOO_LARGE_TO_COMPARE = "This summary is larger than the 256 KiB that simulation_result and simulation_compare read."
 REMOVED = "Its result is no longer stored: the list of results keeps the newest ones. Start it again to get a new one."
 NOT_WRITTEN_TO_COMPARE = "The summary for simulation_result and simulation_compare could not be written."
@@ -39,14 +40,37 @@ class Unavailable(RuntimeError):
 def in_plain_words() -> Iterator[None]:
     try:
         yield
-    except (sqlite3.OperationalError, TimeoutError):
+    except sqlite3.OperationalError:
         raise Unavailable from None
 
 
 async def look(step: Callable, *arguments, within: float = LOOK_SECONDS, **options):
-    """Do something short that touches the store, away from the event loop. Unavailable if it takes longer than this."""
-    with in_plain_words(), fail_after(within):
-        return await to_thread.run_sync(partial(step, *arguments, **options), limiter=_LOOKERS, abandon_on_cancel=True)
+    """Do something short that touches the store, away from the event loop. Unavailable if it takes longer than this.
+
+    One that is given up keeps its place until its thread has ended, so there are never more threads than places. One that
+    has not begun by then never does."""
+    is_given_up = threading.Event()
+
+    def unless_given_up():
+        return None if is_given_up.is_set() else step(*arguments, **options)
+
+    task = asyncio.create_task(to_thread.run_sync(unless_given_up, limiter=_LOOKERS))
+    _LOOKS.add(task)
+    task.add_done_callback(_forget)
+    try:
+        await asyncio.wait({task}, timeout=within)
+        if not task.done():
+            raise Unavailable
+        with in_plain_words():
+            return task.result()
+    finally:
+        is_given_up.set()
+
+
+def _forget(task: asyncio.Task) -> None:
+    _LOOKS.discard(task)
+    if not task.cancelled():
+        task.exception()  # Read, so that nobody complains about one that nobody waited for.
 
 
 # Waiting

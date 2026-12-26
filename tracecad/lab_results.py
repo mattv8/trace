@@ -55,7 +55,7 @@ def remember(store, name: str, revision: str, source: str, body: str, report: di
     if run_seconds is not None:
         summary["run_seconds"] = round(run_seconds, 1)
     path = _path(store, name)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(exist_ok=True)  # Never the folder of a project that is gone.
     with closing(sqlite3.connect(path, timeout=5)) as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS results "
                    "(id TEXT PRIMARY KEY, revision TEXT, created REAL, source TEXT, summary TEXT, report BLOB)")

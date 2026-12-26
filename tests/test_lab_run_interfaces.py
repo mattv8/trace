@@ -205,6 +205,29 @@ def test_a_look_that_hangs_ends_in_time_and_the_last_known_state_holds(store, so
     runs.stop(NAME, run.id)
 
 
+def test_looks_that_were_given_up_keep_their_places_until_they_end():
+    release, lock, at_work = threading.Event(), threading.Lock(), []
+
+    def hangs():
+        with lock:
+            at_work.append(1)
+        release.wait(20)
+        raise sqlite3.OperationalError("database is locked")
+
+    async def ask():
+        for _ in range(3):
+            given = await asyncio.gather(*(answers.look(hangs, within=0.1) for _ in range(4)), return_exceptions=True)
+            assert [type(each) for each in given] == [answers.Unavailable] * 4
+        assert len(at_work) == 4
+        release.set()
+        assert await answers.look(lambda: "answer", within=10) == "answer"
+        while answers._LOOKS:
+            await asyncio.sleep(0.01)
+        assert len(at_work) == 4, "one that was given up before it began never begins"
+
+    asyncio.run(ask())
+
+
 def test_unknown_runs_and_projects_are_not_found(client):
     for path in (f"{URL}/runs/{UNKNOWN}", f"{URL}/runs/xyz", "/api/projects/nothing/lab/runs"):
         assert client.get(path).status_code == 404
