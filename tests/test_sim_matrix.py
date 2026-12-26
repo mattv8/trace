@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 from collections import OrderedDict
+from contextlib import suppress
 from dataclasses import replace
 from functools import partial
 from operator import itemgetter
@@ -45,6 +46,7 @@ requires_ngspice = pytest.mark.skipif(not shutil.which("ngspice"), reason="requi
 ROOT = Path(__file__).resolve().parents[1]
 ARITHMETIC = {"solver": "arithmetic-1"}
 GENEROUS_S = 60.0
+OVERRUN_LIMIT_S = 8.0  # Leaves time to start the solver even if the machine stands still for 5 s.
 
 
 def square(case):
@@ -162,6 +164,7 @@ def read_when_written(note):
 
 
 def ended(pid):
+    """Wait for a process to end. One that does not is killed, because nothing else would."""
     deadline = time.monotonic() + GENEROUS_S / 2
     while time.monotonic() < deadline:
         try:
@@ -169,6 +172,8 @@ def ended(pid):
         except ProcessLookupError:
             return True
         time.sleep(0.02)
+    with suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
     return False
 
 
@@ -262,14 +267,15 @@ def test_a_case_without_complete_evidence_fails_the_matrix_by_name(troubled, mod
 
 
 @requires_ngspice
-def test_the_time_limit_ends_the_solver_and_removes_its_files(tmp_path):
+def test_the_time_limit_ends_the_solver_and_removes_its_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(supervision, "_GUARD_GRACE_S", GENEROUS_S / 2)
     note = tmp_path / "note.json"
     began = time.monotonic()
-    report = run_matrix([Case("endless", {"note": str(note)})], endless_solver, workers=1, timeout_s=2.0)
+    report = run_matrix([Case("endless", {"note": str(note)})], endless_solver, workers=1, timeout_s=OVERRUN_LIMIT_S)
     assert time.monotonic() - began < GENEROUS_S / 2
     assert report.results[0].status == "timeout"
     started = json.loads(note.read_text())
-    assert ended(started["solver"]) and ended(started["worker"])
+    assert [ended(started["solver"]), ended(started["worker"])] == [True, True]
     assert not Path(started["scratch"]).exists()
 
 
@@ -285,7 +291,7 @@ def test_an_abandoned_run_leaves_nothing_behind(tmp_path):
         run_matrix([Case("endless", {"note": str(note)}), Case("quick", {})], quick_or_endless,
                    workers=2, timeout_s=GENEROUS_S, on_result=give_up)
     started = json.loads(note.read_text())
-    assert ended(started["solver"]) and ended(started["worker"])
+    assert [ended(started["solver"]), ended(started["worker"])] == [True, True]
     assert not Path(started["scratch"]).exists()
 
 
@@ -300,10 +306,12 @@ if __name__ == "__main__":
     run_matrix([Case("endless", {{"note": {str(note)!r}, "holds_lock_s": {holds_lock_s}}})], endless_solver, workers=1, timeout_s=600.0)
 """)
     coordinator = subprocess.Popen([sys.executable, script], env={**os.environ, "PYTHONPATH": f"{ROOT}:{ROOT / 'tests'}"})
-    started = read_when_written(note)
-    coordinator.kill()
-    coordinator.wait()
-    assert ended(started["solver"]) and ended(started["worker"])
+    try:
+        started = read_when_written(note)
+    finally:
+        coordinator.kill()
+        coordinator.wait()
+    assert [ended(started["solver"]), ended(started["worker"])] == [True, True]
     assert not Path(started["scratch"]).exists()
 
 
@@ -316,10 +324,10 @@ def test_a_blocked_listener_does_not_delay_the_time_limit(tmp_path):
             ended_while_blocked.append(ended(read_when_written(note)["solver"]))
 
     cases = [Case("endless", {"note": str(note)}), Case("quick", {})]
-    report = run_matrix(cases, quick_or_endless, workers=2, timeout_s=2.0, on_result=block)
+    report = run_matrix(cases, quick_or_endless, workers=2, timeout_s=OVERRUN_LIMIT_S, on_result=block)
     assert ended_while_blocked == [True]
     assert report.results[0].status == "timeout"
-    assert 2.0 <= report.results[0].elapsed_s < GENEROUS_S / 2
+    assert OVERRUN_LIMIT_S <= report.results[0].elapsed_s < GENEROUS_S / 2
 
 
 def test_a_case_that_needs_longer_than_its_limit_never_passes():

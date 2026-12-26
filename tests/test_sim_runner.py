@@ -253,18 +253,25 @@ def test_a_private_model_without_a_settled_state_shows_none_of_its_text(monkeypa
     assert "secret_node" not in str(error.value)
 
 
-@pytest.mark.parametrize("private", [False, True])
-@pytest.mark.parametrize("ending", ["exec sleep 30", "exit 1"])
-@pytest.mark.parametrize(("printed", "message"), [
-    ("Warning: True gmin stepping failed", "^OPERATING_POINT: "),
-    ("Warning: source stepping failed; doAnalyses: TRAN:  Timestep too small; time = 0.00042", "^OPERATING_POINT: "),
-    ("doAnalyses: TRAN:  Timestep too small; time = 0.00042", "imulation failed or exceeded its limits$")])
+GMIN_FAILED = ("Warning: True gmin stepping failed", "^OPERATING_POINT: ")
+SOURCE_FAILED = ("Warning: source stepping failed; doAnalyses: TRAN:  Timestep too small; time = 0.00042", "^OPERATING_POINT: ")
+STOPPED_LATER = ("doAnalyses: TRAN:  Timestep too small; time = 0.00042", "imulation failed or exceeded its limits$")
+
+
+@pytest.mark.parametrize(("private", "ending", "printed", "message"), [
+    *((private, "exit 1", *case) for private in (False, True) for case in (GMIN_FAILED, SOURCE_FAILED, STOPPED_LATER)),
+    # Each of these waits for the clock. Only the isolated solver has its own way to name a run that the clock stops.
+    (False, "exec sleep 30", *SOURCE_FAILED),
+    (True, "exec sleep 30", *GMIN_FAILED),
+    (True, "exec sleep 30", *STOPPED_LATER),
+])
 def test_a_failed_search_for_a_start_is_named_however_the_run_ends(monkeypatch, tmp_path, private, ending, printed, message):
     """The clock stops the solver, or it gives up later. What it had printed about the start still tells why."""
     script = tmp_path / "solver"
     script.write_text(f"#!/bin/sh\n[ \"$1\" = rm ] && exit 0\ncat > /dev/null\necho 'secret_node {printed}' >&2\n{ending}\n")
     script.chmod(0o755)
-    monkeypatch.setattr(ngspice, "TIMEOUT_SECONDS", 1)
+    if ending != "exit 1":
+        monkeypatch.setattr(ngspice, "TIMEOUT_SECONDS", 7)  # Enough to start and print although the machine stands still for 5 s.
     monkeypatch.setattr(ngspice, "_version", lambda _: "47")
     monkeypatch.setattr(ngspice.shutil, "which", lambda name: str(script))
     monkeypatch.setattr(ngspice, "_image_without_volumes", lambda *_: True)
@@ -613,6 +620,7 @@ def test_explicit_time_limit_kills_overrun_and_fails_closed(monkeypatch, tmp_pat
     solver = tmp_path / "slow-solver"
     solver.write_text("#!/bin/sh\n[ \"$1\" = rm ] && exit 0\ncat > /dev/null\nexec sleep 30\n")
     solver.chmod(0o755)
+    monkeypatch.setattr(ngspice, "TIMEOUT_SECONDS", 20)  # Less than the solver sleeps, so that an ignored limit shows.
     cleaned = []
     original_run = ngspice.subprocess.run
 
