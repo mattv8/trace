@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 # Build from the repository root. Targets: emulator (patched QEMU alone), emulator-test
-# (its device and unit tests), and the default release image (last stage).
+# (its device and unit tests), solver (ngspice 45.2 alone), solver-official (unpatched
+# ngspice 45.2 for comparison), and the default release image (last stage).
 
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS emulator-base
 # The dated archive also pins transitive package versions.
@@ -88,6 +89,95 @@ USER 65534:65534
 ENV HOME=/tmp
 CMD ["qemu-system-xtensa"]
 
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS solver-base
+RUN set -eu; \
+    printf '%s\n' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261201T000000Z bookworm main' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261201T000000Z bookworm-security main' \
+      > /etc/apt/sources.list; \
+    rm -f /etc/apt/sources.list.d/*; \
+    printf 'Package: *\nPin: release n=bookworm\nPin-Priority: 1001\n\nPackage: *\nPin: release n=bookworm-security\nPin-Priority: 1001\n' > /etc/apt/preferences; \
+    packages="libc6 libedit2 libgcc-s1 libgomp1 libstdc++6 libtinfo6 libbsd0 libmd0"; \
+    apt-get -o Acquire::Retries=5 update; \
+    apt-get -o Acquire::Retries=5 install -y --allow-downgrades --no-install-recommends $packages; \
+    mkdir -p /opt/ngspice/lib /opt/ngspice-licenses/debian-copyright; \
+    dpkg-query -W -f='${Package} ${Version}\n' $packages > /opt/ngspice-licenses/packages.txt; \
+    cp /usr/share/common-licenses/GPL-2 /usr/share/common-licenses/GPL-3 /usr/share/common-licenses/LGPL-2.1 /opt/ngspice-licenses/; \
+    for pkg in $packages; do \
+      cp "/usr/share/doc/$pkg/copyright" "/opt/ngspice-licenses/debian-copyright/$pkg.copyright"; \
+    done; \
+    case "$(uname -m)" in \
+      x86_64) multiarch=x86_64-linux-gnu; interp=ld-linux-x86-64.so.2 ;; \
+      aarch64) multiarch=aarch64-linux-gnu; interp=ld-linux-aarch64.so.1 ;; \
+      *) echo "unsupported machine: $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    for soname in "$interp" libc.so.6 libm.so.6 libgomp.so.1 libgcc_s.so.1 libstdc++.so.6 libedit.so.2 libtinfo.so.6 libbsd.so.0 libmd.so.0; do \
+      if [ -e "/usr/lib/$multiarch/$soname" ]; then src="/usr/lib/$multiarch/$soname"; \
+      elif [ -e "/lib/$multiarch/$soname" ]; then src="/lib/$multiarch/$soname"; \
+      else echo "missing runtime library: $soname" >&2; exit 1; fi; \
+      cp -L "$src" "/opt/ngspice/lib/$soname"; \
+      chmod 0644 "/opt/ngspice/lib/$soname"; \
+    done; \
+    chmod 0755 "/opt/ngspice/lib/$interp"; \
+    rm -rf /var/lib/apt/lists/*
+
+FROM solver-base AS solver-source
+RUN apt-get -o Acquire::Retries=5 update \
+    && apt-get -o Acquire::Retries=5 install -y --allow-downgrades --no-install-recommends \
+      autoconf automake build-essential bison flex ca-certificates curl libedit-dev libncurses-dev libtool patch python3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY tools/ngspice/source.lock /source.lock
+# NGSPICE_ARCHIVE, when given, replaces the URLs in source.lock. Otherwise each listed URL is tried in order; all must match the pinned SHA-256.
+ARG NGSPICE_ARCHIVE
+RUN set -e; mkdir /downloads; \
+    if [ -n "${NGSPICE_ARCHIVE:-}" ]; then printf '%s\n' "$NGSPICE_ARCHIVE" > /downloads/ngspice-urls; \
+    else python3 -c 'import json; s=json.load(open("/source.lock"))["ngspice"]; [print(u) for u in s["urls"]]' > /downloads/ngspice-urls; fi; \
+    fetched=0; while read -r url; do \
+      if curl -fsSL --retry 3 "$url" -o /downloads/ngspice.tar.gz; then fetched=1; break; fi; \
+      echo "ngspice archive is not available from $url; trying the next URL" >&2; \
+    done < /downloads/ngspice-urls; \
+    [ "$fetched" = 1 ]; \
+    python3 -c 'import hashlib,json,pathlib; p=pathlib.Path("/downloads/ngspice.tar.gz"); assert hashlib.sha256(p.read_bytes()).hexdigest()==json.load(open("/source.lock"))["ngspice"]["sha256"]' \
+    && mkdir /ngspice-source && tar -xf /downloads/ngspice.tar.gz --strip-components=1 -C /ngspice-source \
+    && rm -rf /downloads
+COPY tools/ngspice/build.sh /build.sh
+
+FROM solver-source AS solver-official-build
+WORKDIR /ngspice-build
+RUN --network=none sh /build.sh
+COPY tools/ngspice/digests.lock /opt/ngspice-licenses/digests.lock
+COPY tools/ngspice/check.sh /check.sh
+RUN --network=none PATH="/opt/ngspice/bin:$PATH" sh /check.sh /opt/ngspice-licenses/digests.lock official
+
+FROM solver-base AS solver-official
+COPY --from=solver-official-build /opt/ngspice/ /opt/ngspice/
+COPY --from=solver-official-build /opt/ngspice-licenses/ /opt/ngspice-licenses/
+ENV PATH=/opt/ngspice/bin:$PATH \
+    HOME=/tmp
+USER 65534:65534
+CMD ["ngspice", "-n", "--version"]
+
+FROM solver-source AS solver-build
+COPY tools/ngspice/patches /patches
+COPY tools/ngspice/apply-patches.py /apply-patches.py
+WORKDIR /ngspice-build
+RUN --network=none python3 /apply-patches.py /source.lock /patches /ngspice-source \
+    && cp -a /patches /opt/ngspice-licenses/patches \
+    && sh /build.sh
+
+FROM solver-build AS solver-checked
+COPY tools/ngspice/digests.lock /opt/ngspice-licenses/digests.lock
+COPY tools/ngspice/check.sh /check.sh
+RUN --network=none PATH="/opt/ngspice/bin:$PATH" sh /check.sh /opt/ngspice-licenses/digests.lock installed
+
+FROM solver-base AS solver
+COPY --from=solver-checked /opt/ngspice/ /opt/ngspice/
+COPY --from=solver-checked /opt/ngspice-licenses/ /opt/ngspice-licenses/
+ENV PATH=/opt/ngspice/bin:$PATH \
+    HOME=/tmp
+USER 65534:65534
+CMD ["ngspice", "-n", "--version"]
+
 FROM node:22-bookworm-slim AS web
 WORKDIR /app/apps/web
 COPY apps/web/package*.json ./
@@ -146,12 +236,12 @@ ENV DEBIAN_FRONTEND=noninteractive \
     KICAD10_FOOTPRINT_DIR=/usr/share/kicad/footprints \
     KICAD10_3DMODEL_DIR=/usr/share/kicad/3dmodels \
     KICAD10_SYMBOL_DIR=/usr/share/kicad/symbols \
-    PATH=/app/.venv/bin:/opt/renode:/opt/qemu/bin:$PATH
+    PATH=/app/.venv/bin:/opt/ngspice/bin:/opt/renode:/opt/qemu/bin:$PATH
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates software-properties-common \
     && add-apt-repository -y ppa:kicad/kicad-10.0-releases \
     && apt-get update && apt-get install -y --no-install-recommends \
-    kicad kicad-footprints kicad-packages3d kicad-symbols ngspice python3 python3-venv \
+    kicad kicad-footprints kicad-packages3d kicad-symbols python3 python3-venv \
     g++ libglib2.0-0 libpixman-1-0 libgcrypt20 libslirp0 libfdt1 \
     libicu74 \
     && v="$(dpkg-query -W -f '${Version}' kicad-symbols)" \
@@ -172,6 +262,8 @@ COPY --from=emulator-build /qemu-source/pc-bios/esp32-v3-rom*.bin /opt/qemu/shar
 COPY --from=emulator-build /qemu-source/COPYING* /opt/qemu-licenses/
 COPY --from=emulator-build /source.lock /opt/qemu-licenses/source.lock
 COPY --from=emulator-build /patches /opt/qemu-licenses/patches
+COPY --chown=0:0 --from=solver /opt/ngspice/ /opt/ngspice/
+COPY --chown=0:0 --from=solver /opt/ngspice-licenses/ /opt/ngspice-licenses/
 COPY --from=kisi /opt/kisi/ /opt/kisi/
 COPY --chmod=0644 docker/kisi-source.txt /opt/kisi/SOURCE
 WORKDIR /app
@@ -180,6 +272,7 @@ COPY tracecad/ tracecad/
 COPY examples/ examples/
 COPY firmware/rmt_host/ firmware/rmt_host/
 COPY tools/renode/ tools/renode/
+COPY tools/ngspice/check.sh tools/ngspice/check.sh
 COPY --from=mcu /app/tools/mcu/ tools/mcu/
 COPY docker/scripts/smoke.sh docker/scripts/smoke.sh
 COPY LICENSE LICENSE

@@ -5,7 +5,53 @@ set -eu
 test "$(id -u)" != 0
 test -w "${TRACE_HOME:-/data}"
 kicad-cli version
-ngspice --version
+test ! -e /usr/bin/ngspice
+sh /app/tools/ngspice/check.sh /opt/ngspice-licenses/digests.lock
+test -s /opt/ngspice-licenses/COPYING
+test -s /opt/ngspice-licenses/source.lock
+test -s /opt/ngspice-licenses/digests.lock
+test -s /opt/ngspice-licenses/packages.txt
+spice_dir="$(mktemp -d)"
+cat > "$spice_dir/smoke.cir" <<'EOF'
+Trace smoke test circuit
+.option noacct filetype=ascii
+V1 in 0 12
+R1 in mid 1000
+R2 mid 0 2000
+A1 %v(mid) %v(out) amp1
+.model amp1 gain(in_offset=0 gain=0.5 out_offset=0)
+.save v(mid) v(out)
+.op
+.end
+EOF
+ngspice -b -r "$spice_dir/smoke.raw" "$spice_dir/smoke.cir" > "$spice_dir/smoke.log" 2>&1
+python - "$spice_dir/smoke.raw" "$spice_dir/smoke.log" <<'PY'
+import math
+import pathlib
+import sys
+from tracecad.sim.backends import ngspice
+
+raw = pathlib.Path(sys.argv[1]).read_bytes()
+log = pathlib.Path(sys.argv[2]).read_bytes()
+assert not ngspice.FAILURE_DIAGNOSTIC.search(log), log
+parsed = ngspice._parse_raw(raw, 2)
+names = parsed["variables"]
+row = parsed["values"][-1]
+assert math.isclose(row[names.index("v(mid)")], 8.0, rel_tol=1e-9, abs_tol=1e-12), row
+assert math.isclose(row[names.index("v(out)")], 4.0, rel_tol=1e-9, abs_tol=1e-12), row
+
+wave = ngspice.run(
+    {
+        "deck": "Trace electrical analysis\nV1 in 0 PULSE(0 3 0 1e-9 1e-9 1 2)\nR1 in out 1000\nR2 out 0 2000\nC1 out 0 1e-9\n.tran 1e-6 2e-5 0 1e-6",
+        "vectors": ["v(out)"],
+        "models": {},
+    },
+    {"analysis": "tran", "duration_s": 2e-5, "step_s": 1e-6, "probes": [{"id": "out", "kind": "voltage"}]},
+)
+assert wave["version"] == "45.2", wave["version"]
+assert math.isclose(wave["traces"][0]["values"][-1], 2.0, rel_tol=1e-5, abs_tol=1e-9), wave["traces"][0]["values"][-1]
+PY
+rm -rf "$spice_dir"
 node --version
 renode --version
 qemu-system-xtensa --version

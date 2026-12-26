@@ -643,7 +643,11 @@ def test_device_ground_may_differ_from_the_ground_of_the_circuit(ground_v):
     level, lifted = runs.values()
     assert lifted.order() == level.order() == ["main", "", "aux"]
     assert lifted.unpowered() == pytest.approx(level.unpowered(), rel=1e-3)
-    assert lifted.lowest("rail") - ground_v == pytest.approx(level.lowest("rail"), abs=1e-4)
+    lows = [(waves, waves["rail"].index(waves.lowest("rail"))) for waves in (level, lifted)]
+    earlier, later = sorted(waves.times[index] for waves, index in lows)
+    step = min(waves.times[index] - waves.times[index - 1] for waves, index in lows)
+    assert later - earlier <= step
+    assert lifted.at("rail", earlier) - ground_v == pytest.approx(level.at("rail", earlier), abs=1e-5)
 
 
 def disturbed(pin: str, before: float, held: float, wild_v: float) -> list[str]:
