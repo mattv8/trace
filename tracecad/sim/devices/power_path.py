@@ -469,13 +469,9 @@ class _BreakBeforeMake:
             # from 1/lead after crossing zero could skip most of the ramp in one step.
             self._decide("rises", _all(cold, f"({ramp}>=0)"))
             climb = f"1/{self._times.ramp(supply)}"
-            # At zero the first current depends on tiny increments of this line.
-            # Against the large decision reference they can round away in the charge.
-            reference_node = "0"
         else:
             rises = self._decide("rises", f"{ramp}>=0")
             climb = f"({rises} ? 1/{self._times.ramp(supply)} : 1/{self._times.lead(supply)})"
-            reference_node = self._node("reference")
         self._decide("finished", f"{ramp}>=1")
         at_start = reset
         if self._output_held:
@@ -483,7 +479,8 @@ class _BreakBeforeMake:
             at_start = f"({conducting} ? {stands} : {reset})"
         rate = (f"{cold} ? min({climb},{self._at_once('ramp', str(_FINISHED))})"
                 f" : {self._at_once('ramp', reset)}")
-        self._lines += state(self._node("ramp"), reference_node, rate, at_start)
+        # Against the large decision reference, tiny ramp increments can round away in the charge.
+        self._lines += state(self._node("ramp"), "0", rate, at_start)
 
     def _probe(self, path: int) -> str:
         return f"v{'primary' if path == 1 else 'secondary'}z{self._index}"
