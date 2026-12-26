@@ -12,12 +12,12 @@ from test_firmware_runner import RunnerStore, prepared_runner, write_clock, writ
 
 from tracecad.firmware import allowance as allowances
 from tracecad.firmware import checking, execution, runner
-from tracecad.firmware.ledger import Reader
+from tracecad.firmware.ledger import Ledger, Reader
 from tracecad.firmware.live import LiveStore
 from tracecad.firmware.models import LONGEST_NS, Scenario
 from tracecad.firmware.qualification import digest
 from tracecad.firmware.service import ledger_for
-from tracecad.sim.allowance import Ended, Reached
+from tracecad.sim.allowance import Ended
 
 EDGE = "P {at} 27 {level} N gpio p\n"
 
@@ -190,23 +190,60 @@ def test_stop_ends_the_checks_which_run_without_an_emulator(tmp_path, monkeypatc
     check(ledger, run, "stopped")
 
 
-def test_the_time_limit_holds_also_while_the_checks_are_answered(tmp_path, monkeypatch):
+def test_the_time_limit_ends_no_run_whose_emulator_has_ended(tmp_path, monkeypatch):
     store, ledger, run = prepared(tmp_path, "start")
     ledger.exchange(run, max_seconds=0.2)
-
-    def endless(_root, _run_id, _scenario, _recorder, tick):
-        while True:
-            tick()
-            time.sleep(0.005)
+    monkeypatch.setattr(allowances.RunAllowance, "_gets_saved_limit", lambda self: False)
 
     def execute(root, image, end_ns, pump, *_, allowance):
         trace(root, lab="")
+        allowance.accepted()
         assert allowance.tick(None, can_pause=True)
+        time.sleep(0.1)
+        allowance.emulator_ended()
+        time.sleep(0.2)
         return "engine"
 
-    monkeypatch.setattr(checking, "check", endless)
+    def slow(_root, _run_id, scenario, _recorder, tick):
+        until = time.monotonic() + 0.3
+        while time.monotonic() < until:
+            tick()
+            time.sleep(0.005)
+        return {"status": "unknown", "checks": []}
+
+    monkeypatch.setattr(checking, "check", slow)
     assert run_one(store, "test", "local", FakeBackend(execute))
-    assert check(ledger, run, "limit")["elapsed_ms"] >= 200
+    work = Reader(ledger.root).followed(run)["work"]
+    assert work["ending"] == "DONE"
+    assert 0.1 <= work["seconds"] < 0.3
+
+
+@pytest.mark.parametrize("saved", ["higher", "lower", "unreadable"])
+def test_the_saved_limit_of_the_project_counts_before_a_run_ends_at_its_own(tmp_path, monkeypatch, saved):
+    """The server saved a higher number and died before it gave it to the run."""
+    store, ledger, run = prepared(tmp_path, "start")
+    limits = iter([0.1])
+
+    def limit(_store, _name):
+        first = next(limits, None)
+        if first is None and saved == "unreadable":
+            raise sqlite3.OperationalError("locked")
+        return first or {"higher": 600.0, "lower": 0.05}[saved]
+
+    monkeypatch.setattr(runner.lab_runs, "limit", limit)
+
+    def execute(root, image, end_ns, pump, *_, allowance):
+        trace(root, lab="")
+        allowance.accepted()
+        until = time.monotonic() + (0.5 if saved == "higher" else 10)
+        while time.monotonic() < until:
+            allowance.tick(None, can_pause=True)
+            time.sleep(0.005)
+        return "engine"
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    work = Reader(ledger.root).followed(run)["work"]
+    assert (work["ending"], work["max_seconds"]) == (("DONE", 600.0) if saved == "higher" else ("LIMIT", 0.1))
 
 
 @pytest.mark.parametrize("kind", ["start", "live"])
@@ -218,7 +255,7 @@ def test_time_counts_from_the_moment_an_emulator_has_accepted_the_run(tmp_path, 
         time.sleep(0.3)
         assert allowance.tick(None, can_pause=False)
         assert allowance.seconds() == 0
-        assert allowance.tick(Reached("s", 0, 1, 0), can_pause=False)
+        allowance.accepted()  # Before any chip time is known.
         time.sleep(0.05)
         assert allowance.seconds() >= 0.05
         raise Ended("MEMORY")
@@ -289,6 +326,7 @@ def test_commands_wait_in_the_ledger_while_the_run_stands_still(tmp_path):
 
     def execute(root, image, end_ns, pump, *_, allowance):
         trace(root)
+        allowance.accepted()
         assert allowance.tick(None, can_pause=True)
         assert pump() == []
         turnstile.waits_for = "turn"
@@ -451,6 +489,24 @@ def test_live_end_database_failure_is_best_effort(tmp_path, monkeypatch, caplog)
     assert run_one(store, "test", "local", FakeBackend(execute))
     check(ledger, run, "stopped")
     assert "OperationalError" in caplog.text and "private database detail" not in caplog.text
+
+
+def test_a_batch_counts_for_the_storage_once_the_ledger_has_it(tmp_path, monkeypatch):
+    """Or a look between the two would take the last batch for seen."""
+    store, *_ = prepared(tmp_path, "start")
+    at_commit = []
+    record = Ledger.record
+
+    def recording(self, *args):
+        at_commit.append(sizes.copy())
+        record(self, *args)
+
+    sizes = []
+    add = allowances.Storage.add
+    monkeypatch.setattr(Ledger, "record", recording)
+    monkeypatch.setattr(allowances.Storage, "add", lambda self, size: (sizes.append(size), add(self, size)))
+    assert run_one(store, "test", "local", FakeBackend(lambda root, *_: trace(root, lab="") or "engine"))
+    assert at_commit == [[]] and len(sizes) == 1 and sizes[0] > 0
 
 
 def test_no_thread_of_a_run_is_left(tmp_path):

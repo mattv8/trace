@@ -37,6 +37,7 @@ logger = logging.getLogger("tracecad.firmware.worker")
 RECONCILE_SECONDS = 60
 STEP_SECONDS = 0.25
 LOOK_SECONDS = 1.0  # Between two looks at the queue of a project.
+SEEN_SECONDS = 60.0
 LATE_SECONDS = 0.5  # A project whose look takes longer may be locked, and gets no emulator meanwhile.
 SEARCH_SECONDS = 0.5  # Between two questions to an emulator that does not answer yet.
 CONFIRM_SECONDS = 10.0
@@ -195,6 +196,10 @@ class _Entry:
         with self.worker.lock:
             return self.worker.scheduler.may_work(self.job, time.monotonic(), can_pause=can_pause)
 
+    def stands_still(self) -> None:
+        with self.worker.lock:
+            self.worker.scheduler.stands_still(self.job)
+
     def give_back(self) -> None:
         self.worker.give_back(self)
 
@@ -224,6 +229,7 @@ class Serving:
         self._entries: dict[tuple[str, str], _Entry] = {}  # All that are queued in a project that answers, or run.
         self._runs: set[threading.Thread] = set()
         self._looks: dict[str, tuple[float, Future]] = {}
+        self._marked_seen: dict[str, float] = {}
         self._names: set[str] = set()
         self._next_names = 0.0
         self._ledgers: dict[Path, Ledger] = {}
@@ -293,6 +299,7 @@ class Serving:
             ledger = self._ledgers[root]
             rows = [row for row in ledger.queued(self.origin) if self._may_begin(row)]
             self._write_waiting(name, ledger, rows)
+            self._mark_seen(name, ledger, rows)
             self._withdraw(name, {row["id"] for row in rows})
             self._enter(name, rows)
         except Exception as error:  # noqa: BLE001 - isolate projects without exposing diagnostics
@@ -304,7 +311,7 @@ class Serving:
         return self.origin == "local" or row["kind"] == Kind.QUALIFICATION or owners.is_ready(self.store.root)
 
     def _write_waiting(self, name: str, ledger: Ledger, rows: list[dict]) -> None:
-        """Say why runs wait, and that a worker has seen them. The first row is written at every look: that shows a locked
+        """Say why runs wait. The first row is written at every look: that shows a locked
         ledger before one of its runs gets an emulator."""
         for index, row in enumerate(rows):
             entry = self._entries.get((name, row["id"]))
@@ -313,6 +320,14 @@ class Serving:
                 ledger.exchange(row["id"], state="waiting", waits_for=why[0] or WaitsFor.EMULATOR, ahead=why[1])
                 if entry is not None:
                     entry.written = why
+
+    def _mark_seen(self, name: str, ledger: Ledger, rows: list[dict]) -> None:
+        """A run ends after a day in which no worker has seen it."""
+        now = time.monotonic()
+        if rows and now - self._marked_seen.get(name, float("-inf")) >= SEEN_SECONDS:
+            for row in rows:
+                ledger.exchange(row["id"])
+            self._marked_seen[name] = now
 
     def _enter(self, name: str, rows: list[dict]) -> None:
         with self.lock:

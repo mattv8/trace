@@ -254,7 +254,7 @@ class _UsersRun(_Run):
     def serve(self, backend, marker: RunFolder, turnstile: Turnstile) -> None:
         if self._live is not None:
             self._live.create(self.id)
-        self.upkeep = RunAllowance(self.ledger, self.run, turnstile, lab_runs.limit(self.store, self.name))
+        self.upkeep = RunAllowance(self.ledger, self.run, turnstile, partial(lab_runs.limit, self.store, self.name))
         self.storage = Storage(self.upkeep, partial(owners.projects_with, self.store.root, self.name),
                                partial(_retained_bytes, cache(partial(_ledger_of, self.store))))
         result = None
@@ -282,6 +282,7 @@ class _UsersRun(_Run):
             self.recorder = Recorder(folder, self.scenario, self.pins)
             try:
                 self._emulate(backend, folder)
+                self.upkeep.emulator_ended()
                 self._read_rest(partial=False)
             except Ended as end:
                 self.upkeep.settle(end.code)
@@ -327,8 +328,10 @@ class _UsersRun(_Run):
     def _write(self, events: list[dict], serial: bytes) -> None:
         if events or serial:
             self._has_gap = True
-            self.storage.add(len(events) * EVENT_BYTES + len(serial))
+            size = len(events) * EVENT_BYTES + len(serial)
+            self.storage.check_disk(size)
             self.ledger.record(self.id, events, serial)
+            self.storage.add(size)
             self._has_gap = False
             self.inputs.check(events)
         self.upkeep.reached_ns = self.recorder.reached_ns

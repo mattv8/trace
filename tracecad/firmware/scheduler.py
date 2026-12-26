@@ -21,7 +21,6 @@ SHORT_NS = 10_000_000_000
 CORES_OF_A_QUALIFICATION = 5
 CORES_OF_TRACE = 2
 PLACES_FOR_ONE_EACH = 6
-STILL_SECONDS = 0.25  # From the first answer to pause. By then the emulator has stopped.
 
 
 class Kind(StrEnum):
@@ -73,12 +72,12 @@ class Job:
     source: str = "page"
     place: "Place | None" = None
     has_begun: bool = False
-    at_work: bool = False  # Its emulator may use a processor, or has not yet proved that it stands still.
+    at_work: bool = False  # Its emulator may use a processor, or has not yet confirmed that it stands still.
     waits_for: WaitsFor | None = WaitsFor.EMULATOR
     ahead: int = 0  # Waiting runs of its kind of place that go first.
     turn: Turn | None = None
     interlock: int | None = None  # What a qualification holds until it ends. The owner of the job closes it.
-    told_to_pause: float | None = None
+    is_told_to_pause: bool = False
 
 
 class Scheduler:
@@ -125,14 +124,15 @@ class Scheduler:
         if job.turn is not None and job.turn.works:
             self._turns.gives_way(job.turn, now)
         if not can_pause or (self._is_meant_to_work(job) and (job.at_work or self._has_room())):
-            job.at_work, job.told_to_pause, job.waits_for = True, None, None
+            job.at_work, job.is_told_to_pause, job.waits_for = True, False, None
             return True
-        job.waits_for = WaitsFor.TURN if job.kind is Kind.LONG else WaitsFor.QUALIFICATION
-        if job.told_to_pause is None:
-            job.told_to_pause = now
-        elif now - job.told_to_pause >= STILL_SECONDS:
-            job.at_work = False
+        job.is_told_to_pause, job.waits_for = True, WaitsFor.TURN if job.kind is Kind.LONG else WaitsFor.QUALIFICATION
         return False
+
+    def stands_still(self, job: Job) -> None:
+        """Its emulator has confirmed that it paused. Until then it counts as at work, however long that takes."""
+        if job.is_told_to_pause:
+            job.at_work = False
 
     def _on(self, *kinds: Kind) -> list[Job]:
         return [job for job in self._placed if job.kind in kinds]

@@ -173,12 +173,28 @@ def test_never_more_works_beside_a_qualification_than_the_machine_has_room_for(s
         wait_for(lambda: machine.works(runs[2]), "the short run")
         qualification = request(store, other, "qualification", seconds=20)
         wait_for(lambda: machine.works(qualification), "the qualification")
-        waiting = followed(ledger, runs[2])["work"]
         if cores == 5:
-            assert waiting["state"] == "waiting" and waiting["waits_for"] == "qualification"
+            waiting = wait_for(lambda: (work := followed(ledger, runs[2])["work"])["state"] == "waiting" and work)
+            assert waiting["waits_for"] == "qualification"
         assert ended(other, qualification)["work"]["ending"] == "DONE"
         assert [ended(ledger, run)["work"]["ending"] for run in runs] == ["DONE"] * 3
     assert machine.most["beside"] == cores - 5
+
+
+def test_a_qualification_waits_until_the_emulator_says_that_it_paused(store):
+    ledger, other = store.add("one"), store.add("two")
+    run = request(store, ledger, "start", seconds=40)
+    with Machine(store, 7, 5) as machine:
+        for emulator in machine.emulators.values():
+            emulator.confirms_pauses.clear()
+        wait_for(lambda: machine.works(run))
+        qualification = request(store, other, "qualification", seconds=5)
+        wait_for(lambda: followed(ledger, run)["work"]["state"] == "waiting")
+        time.sleep(0.5)
+        assert other.get(qualification)["status"] == "queued"
+        for emulator in machine.emulators.values():
+            emulator.confirms_pauses.set()
+        assert ended(other, qualification)["work"]["ending"] == "DONE"
 
 
 def test_a_locked_project_holds_up_neither_the_others_nor_the_sign_of_life(store):
@@ -282,7 +298,8 @@ def test_stop_and_a_higher_limit_reach_a_paused_run_whose_time_stands_still(stor
         assert machine.works(qualification)
 
 
-def test_a_run_ends_at_its_limit_and_goes_on_when_it_gets_more_time(store):
+def test_a_run_ends_at_its_limit_and_goes_on_when_it_gets_more_time(store, monkeypatch):
+    monkeypatch.setattr(lab_runs, "limit", lambda *_: 0.6)
     ledger = store.add("one")
     short, raised = (request(store, ledger, "start", seconds=30, limit=0.6, member=who) for who in "AB")
     with Machine(store, 7, 16) as machine:
@@ -401,6 +418,16 @@ def test_waiting_runs_say_why_and_that_a_worker_has_seen_them(store):
         assert row["status"] == "queued" and row["work"]["state"] == "waiting" and row["work"]["seen"] >= before
         assert not ledger.ask_to_stop(runs[2], "A")
         wait_for(lambda: len(machine.serving._entries) == 2)
+
+
+def test_every_waiting_run_is_seen_again_and_again(store, monkeypatch):
+    monkeypatch.setattr(worker, "SEEN_SECONDS", 0.1)
+    ledger = store.add("one")
+    runs = [request(store, ledger, "start", seconds=60) for _ in range(4)]
+    with Machine(store, 7, 16):
+        for run in runs[2:]:
+            seen = wait_for(lambda run=run: (work := followed(ledger, run)["work"])["waits_for"] and work["seen"])
+            wait_for(lambda run=run, seen=seen: followed(ledger, run)["work"]["seen"] > seen + 0.3)
 
 
 def test_a_worker_without_any_emulator_leaves_the_queue_to_another_one(store):

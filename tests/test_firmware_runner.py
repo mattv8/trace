@@ -241,6 +241,7 @@ def test_runner_acknowledges_only_observed_live_commands(tmp_path, monkeypatch):
     def execute(root, image, end_ns, pump, *_identity, allowance):
         write_trace(root)
         write_clock(root, 15)
+        allowance.accepted()
         assert allowance.tick(None, can_pause=True)
         assert pump() == []
         ledger.inject(item["id"], 32, 1)

@@ -32,6 +32,9 @@ class Turnstile(Protocol):
 
     def may_work(self, can_pause: bool) -> bool: ...
 
+    def stands_still(self) -> None:
+        """The emulator has confirmed that it paused, and does not work until `may_work` answers True again."""
+
     def give_back(self) -> None:
         """The emulator is free again. A second call does nothing."""
 
@@ -112,40 +115,57 @@ class Upkeep:
 
 
 class RunAllowance(Upkeep):
-    """The allowance of a user's run. Its time counts while it works, not while it waits or makes room for others.
+    """The allowance of a user's run, beyond tracecad.sim.allowance.Allowance with what only an emulator can say.
 
-    Until an emulator has accepted the run, nobody knows how far it is and it cannot pause."""
+    Its time counts from its acceptance to the end of its emulator, but not while it makes room for others."""
 
-    def __init__(self, ledger: Ledger, run: dict, turnstile: Turnstile, first_limit: float):
-        super().__init__(ledger, run, turnstile, first_limit)
+    def __init__(self, ledger: Ledger, run: dict, turnstile: Turnstile, saved_limit: Callable[[], float]):
+        super().__init__(ledger, run, turnstile, saved_limit())
+        self._saved_limit = saved_limit
         self._is_accepted = False
-        self._worked = 0.0
-        self._works_since: float | None = None
+        self._has_ended = False
+        self._clock: tuple[float, float | None] = 0.0, None  # Seconds before, and since when it works. Two threads read it.
 
-    def tick(self, reached: Reached | None, can_pause: bool) -> bool:
-        """See tracecad.sim.allowance.Allowance."""
+    def accepted(self) -> None:
+        """An emulator has taken the run."""
+        self._is_accepted = True
+        self._run_clock(True)
+
+    def tick(self, _reached: Reached | None, can_pause: bool) -> bool:
+        """Whether the emulator may work. Raises Ended once the end of the run is decided."""
         self.look()
-        self._is_accepted = self._is_accepted or can_pause or reached is not None
         may_work = self._turnstile.may_work(can_pause)
-        if (may_work and self._is_accepted) != self.works:
-            self._worked, self._works_since = self.seconds(), None if self.works else time.monotonic()
+        self._run_clock(may_work and self._is_accepted)
         return may_work
+
+    def stands_still(self) -> None:
+        """The emulator has confirmed the pause that the last tick asked for."""
+        self._turnstile.stands_still()
+
+    def emulator_ended(self) -> None:
+        """From here on only Stop ends the run: what is left to read and to check takes none of its time."""
+        self._has_ended = True
+        self._run_clock(False)
 
     def look(self) -> None:
         """Raise Ended once the end of the run is decided. Also for the time after its emulator has ended."""
         if self.ending is not None:
             raise Ended(self.ending)
 
+    def _run_clock(self, runs: bool) -> None:
+        if runs != self.works:
+            self._clock = self.seconds(), time.monotonic() if runs else None
+
     def _stop_clock(self) -> None:
-        self._worked, self._works_since = self.seconds(), None
+        self._run_clock(False)
 
     @property
     def works(self) -> bool:
-        return self._works_since is not None
+        return self._clock[1] is not None
 
     def seconds(self) -> float:
-        since = self._works_since
-        return self._worked + (time.monotonic() - since if since is not None else 0.0)
+        before, since = self._clock
+        return before + (time.monotonic() - since if since is not None else 0.0)
 
     def _progress(self) -> dict:
         waits_for = self._turnstile.waits_for
@@ -158,11 +178,27 @@ class RunAllowance(Upkeep):
         return max(LEAST_PAUSE_SECONDS, min(EXCHANGE_SECONDS, self._max_seconds - self.seconds()))
 
     def _due(self, asked: dict) -> str | None:
-        if (code := super()._due(asked)) is not None:
+        code = super()._due(asked)
+        if self._has_ended:
+            return code if code in (work.STOPPED, work.INTERRUPTED) else None
+        if code is not None:
             return code
         if self._live is not None and self._is_unattended():
             return work.UNATTENDED
-        return work.LIMIT if self.seconds() >= self._max_seconds else None
+        return work.LIMIT if self.seconds() >= self._max_seconds and not self._gets_saved_limit() else None
+
+    def _gets_saved_limit(self) -> bool:
+        """The project's number may be higher than what reached this run: its server died, or the run was just admitted."""
+        try:
+            saved = self._saved_limit()
+        except sqlite3.Error as error:
+            _LOG.warning("Firmware run %s: %s", self.run_id, type(error).__name__)
+            return False
+        if saved <= self._max_seconds:
+            return False
+        self.ledger.raise_open(saved, self.run_id)
+        self._max_seconds = saved
+        return True
 
     def _is_unattended(self) -> bool:
         session = self._live.session(self.run_id)
@@ -188,9 +224,12 @@ class Storage:
         self._is_over.set()
 
     def add(self, size: int) -> None:
-        """Before a batch is written. Raises Ended when the disk has no room for it."""
+        """A batch is in the ledger, where the next look finds it."""
         self._written += size
-        if self._written > SMALL_RECORD_BYTES and shutil.disk_usage(self._upkeep.ledger.root).free < DISK_RESERVE_BYTES:
+
+    def check_disk(self, size: int) -> None:
+        """Before a batch is written. Raises Ended when the disk has no room for it."""
+        if self._written + size > SMALL_RECORD_BYTES and shutil.disk_usage(self._upkeep.ledger.root).free < DISK_RESERVE_BYTES:
             raise Ended("DISK")
 
     def _watch(self) -> None:

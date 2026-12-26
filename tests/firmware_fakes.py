@@ -25,9 +25,13 @@ class Alone:
         self.waits_for = None
         self.is_closing = False
         self.given_back = 0
+        self.has_stood_still = False
 
     def may_work(self, can_pause: bool) -> bool:
         return self.waits_for is None or not can_pause
+
+    def stands_still(self) -> None:
+        self.has_stood_still = True
 
     def give_back(self) -> None:
         self.given_back += 1
@@ -117,6 +121,8 @@ class FakeEmulator(FakeBackend):
         self._ready_at = 0.0
         self.runs = []
         self.is_dead = threading.Event()
+        self.confirms_pauses = threading.Event()
+        self.confirms_pauses.set()
 
     def ready(self) -> bool:
         return not self.is_dead.is_set() and time.monotonic() >= self._ready_at
@@ -136,6 +142,8 @@ class FakeEmulator(FakeBackend):
         from tracecad.firmware.execution import STOP
 
         chip_ns, last = 0, time.monotonic()
+        if allowance:
+            allowance.accepted()
         while chip_ns < end_ns:
             works = allowance is None or allowance.tick(Reached("s", chip_ns / 1e9, end_ns / 1e9, chip_ns / end_ns), can_pause)
             now = time.monotonic()
@@ -146,6 +154,8 @@ class FakeEmulator(FakeBackend):
                 output.flush()
             else:
                 self._at_work.discard(name)
+                if self.confirms_pauses.is_set():
+                    allowance.stands_still()
             last = now
             if self.is_dead.is_set():
                 raise ValueError("emulator disconnected")

@@ -102,6 +102,8 @@ class Machine:
             if run.job.has_begun and run.job not in begun:
                 works = self.scheduler.may_work(run.job, self.now)
                 run.pauses += run.works and not works
+                if not works and not run.works:
+                    self.scheduler.stands_still(run.job)
                 run.works = works
         self._check(physical + [run for run in self.runs if run.works and run not in physical])
         for run in physical:
@@ -254,7 +256,7 @@ def test_long_and_short_runs_stand_still_for_a_qualification_and_go_on_after_it(
     assert runs[3].pauses == 0
 
 
-def test_a_run_that_cannot_pause_yet_holds_up_a_qualification_until_it_can():
+def test_a_qualification_begins_only_when_the_pause_of_others_is_confirmed():
     machine = Machine(7, 4, [])
     scheduler, ready = machine.scheduler, set(machine.places)
     short, qualification = Job("A", Kind.SHORT, 0), Job("B", Kind.QUALIFICATION, 1)
@@ -263,13 +265,13 @@ def test_a_run_that_cannot_pause_yet_holds_up_a_qualification_until_it_can():
     scheduler.enter(qualification)
     assert scheduler.update(ready, 1) == []
     assert scheduler.may_work(short, 1, can_pause=False)
+    scheduler.stands_still(short)  # Of an older pause.
     assert scheduler.update(ready, 1.1) == []
-    assert not scheduler.may_work(short, 1.2)
-    assert scheduler.update(ready, 1.2) == []
-    assert not scheduler.may_work(short, 1.3)
-    assert scheduler.update(ready, 1.3) == []
-    assert not scheduler.may_work(short, 1.5)
-    assert scheduler.update(ready, 1.5) == [qualification]
+    for now in (2, 50, 600):
+        assert not scheduler.may_work(short, now)
+        assert scheduler.update(ready, now) == []
+    scheduler.stands_still(short)
+    assert scheduler.update(ready, 601) == [qualification]
 
 
 def test_a_place_that_does_not_answer_holds_up_nobody_else():
