@@ -1,5 +1,6 @@
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { LabPower } from './LabPower.tsx'
 import { LabRecord } from './LabRecord.tsx'
 import { createTestPage, FakeNode } from './reactTestPage'
 import { useRefusalInView } from './useRefusalInView'
@@ -51,4 +52,19 @@ it('brings what is wrong with the chip time into view at every press', async () 
   await press()
   await press()
   expect(broughtIntoView).toEqual(Array(2).fill('Enter a number of seconds, at least 0.001.'))
+})
+
+it('brings the reason of a refused Power on into view at every press, but not that of Restart', async () => {
+  const focus = vi.spyOn(FakeNode.prototype, 'focus')
+  const power = { label: 'Power on', action: 'on', disabled: false, status: 'Ready.', clock: '', allowS: null } as const
+  const answer = async (problem: string, isOwnPress = true) => {
+    root.render(<LabPower mcuRef="U1" power={power} problem={problem} isOwnPress={isOwnPress} onPower={() => {}} onAllow={() => {}} />)
+    await someTasks()
+  }
+  for (const problem of ['', 'Too many runs.', '', 'Too many runs.']) await answer(problem)
+  expect(broughtIntoView).toEqual(Array(2).fill('Too many runs.'))
+  for (const problem of ['', 'Connection lost.']) await answer(problem, false)
+  expect(place.text).toContain('Connection lost.')
+  expect(broughtIntoView).toHaveLength(2)
+  expect(focus).not.toHaveBeenCalled()
 })

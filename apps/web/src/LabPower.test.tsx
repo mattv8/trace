@@ -5,7 +5,7 @@ import { LabRecord } from './LabRecord.tsx'
 import { powerView } from './labPower'
 
 const power = powerView({ phase: 'off', elapsedMs: null, limitMs: 60000, awaited: '', isLost: false, lastSession: '', otherOn: false, hasFirmware: true, issues: [], available: true, canWrite: true, current: true, busy: false })
-const render = (view = power, problem = '') => renderToStaticMarkup(<LabPower mcuRef="U1" power={view} problem={problem} onPower={() => {}} onAllow={() => {}} />)
+const render = (view = power, problem = '') => renderToStaticMarkup(<LabPower mcuRef="U1" power={view} problem={problem} isOwnPress onPower={() => {}} onAllow={() => {}} />)
 
 describe('LabPower', () => {
   it('marks stopping as on and keeps clock outside the live region', () => {

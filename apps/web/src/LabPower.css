@@ -15,4 +15,4 @@
 }
 
 .lab-power-ref { margin-inline-start: auto; }
-.lab-power-problem { flex-basis: 100%; margin: 0; }
+.lab-power-problem { flex-basis: 100%; margin: 0; scroll-margin-block: var(--space-3); }

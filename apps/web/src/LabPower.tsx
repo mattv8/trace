@@ -1,16 +1,20 @@
 import { useLayoutEffect, useRef } from 'react'
 import type { PowerView } from './labPower'
 import { minutesText } from './openRunTexts'
+import { useRefusalInView } from './useRefusalInView'
 import './LabPower.css'
 
 type Props = { mcuRef: string; power: PowerView
   /** Why the last press failed. */
   problem: string
+  /** That was a press on the button here, not on Restart. */
+  isOwnPress: boolean
   onPower(action: 'on' | 'off'): void; onAllow(seconds: number): void }
 
-export function LabPower({ mcuRef, power, problem, onPower, onAllow }: Props) {
+export function LabPower({ mcuRef, power, problem, isOwnPress, onPower, onAllow }: Props) {
   const powerButton = useRef<HTMLButtonElement>(null)
   const allowHadFocus = useRef(false)
+  const reason = useRefusalInView(isOwnPress ? problem : '', mcuRef)
   const on = power.action === 'off' || power.label === 'Power off'
   const { allowS } = power
   // The button leaves when there is enough time again, and takes its focus with it.
@@ -25,6 +29,6 @@ export function LabPower({ mcuRef, power, problem, onPower, onAllow }: Props) {
     {allowS !== null && <button type="button" className="btn" data-variant="secondary" data-power-allow
       onFocus={() => { allowHadFocus.current = true }} onBlur={({ relatedTarget }) => { if (relatedTarget) allowHadFocus.current = false }} onClick={() => onAllow(allowS)}>Allow {minutesText(allowS)}</button>}
     <span className="mono lab-power-ref">{mcuRef}</span>
-    {problem && <p role="alert" className="lab-field-error lab-power-problem">{problem}</p>}
+    {problem && <p ref={reason} role="alert" className="lab-field-error lab-power-problem">{problem}</p>}
   </div>
 }

@@ -71,7 +71,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
   const lab = useFirmwareLab({ api, name, revision, visible, onUnauthorized: onError })
   const live = useLiveSession({ api, name, onUnauthorized: onError })
   const [chosen, setChosen] = useState('')
-  const [powered, setPowered] = useState('')
+  const [powered, setPowered] = useState({ ref: '', isRestart: false })
   const seen = useLastVisit(storageKey)
   const phase = live.session?.phase ?? 'off'
   const now = useNow(phase === 'off' ? TICK_WHILE_OFF_MS : TICK_WHILE_ON_MS)
@@ -151,7 +151,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
   }
 
   async function power(ref: string, action: 'on' | 'off') {
-    setPowered(ref)
+    setPowered({ ref, isRestart: false })
     if (action === 'on') lab.setNote(ref, { notice: '' })
     if (action === 'off') return live.powerOff()
     const intent = ++lastIntent.current
@@ -162,7 +162,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
   }
 
   function restart() {
-    setPowered(live.session?.ref ?? '')
+    setPowered({ ref: live.session?.ref ?? '', isRestart: true })
     return live.restart()
   }
 
@@ -197,7 +197,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
     if (await lab.reuse(ref)) root.current?.querySelector<HTMLElement>(`[data-power-for="${CSS.escape(ref)}"] [data-power-button]`)?.focus()
   }
 
-  const powerProblemOf = (ref: string) => live.problem && powered === ref ? problemText(live.problem, 'power') : ''
+  const powerProblemOf = (ref: string) => live.problem && powered.ref === ref ? problemText(live.problem, 'power') : ''
   const listedLive = open.firmware.find(run => run.firmware.run === live.session?.runId)
   const absentPower = capabilities && absentDevicePower({ capabilities, session: live.session, listed: listedLive, places: open.places, busy: !!live.busy, canWrite, current, now: now.getTime() })
 
@@ -207,7 +207,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
     return <LabDevice key={ref} mcu={mcu} flashBytes={loaded.flash?.[mcu.target] ?? 0}
       assignment={loaded.assignments?.[ref]} upload={loaded.uploads?.[ref]} scenarios={scenarioRows({ ...loaded, runs, endings }, ref)} reusable={history?.reusable[ref]}
       unavailable={firmwareUnavailableReason(loaded)} canWrite={canWrite} current={current} now={now} projectName={name}
-      busy={live.busy && powered === ref ? 'power' : note.busy} problem={problemAt(note, 'device')} notice={note.notice}
+      busy={live.busy && powered.ref === ref ? 'power' : note.busy} problem={problemAt(note, 'device')} notice={note.notice}
       uploadProblem={note.uploadProblem} uploadOpen={note.uploadOpen} onUploadOpen={open => lab.setNote(ref, { uploadOpen: open, uploadProblem: '' })}
       onUpload={payload => void upload(ref, payload)}
       onRun={scenario => void runScenario(ref, scenario)} onReuse={() => void reuse(ref)} />
@@ -223,7 +223,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
     const longestNs = longestChipTime(loaded.limits)
     const isBlocked = blockedReason({ issues: mcu.issues, current, available: loaded.available !== false, hasFirmware: !!loaded.assignments?.[ref] }) !== null
     return <Fragment key={ref}>
-      <LabPower mcuRef={ref} power={powerView} problem={powerProblemOf(ref)} onPower={action => void power(ref, action)} onAllow={seconds => { if (liveSession) void session.raise(firmwareRunId(liveSession.runId), seconds) }} />
+      <LabPower mcuRef={ref} power={powerView} problem={powerProblemOf(ref)} isOwnPress={!powered.isRestart} onPower={action => void power(ref, action)} onAllow={seconds => { if (liveSession) void session.raise(firmwareRunId(liveSession.runId), seconds) }} />
       {canWrite && <LabRecord mcuRef={ref} text={longestNs === null ? DEFAULT_CHIP_SECONDS : chipTimes[ref] ?? DEFAULT_CHIP_SECONDS} onText={text => editChipTime(ref, text)} longestNs={longestNs}
         isBlocked={isBlocked} isBusy={!!note.busy} isOn={liveSession?.ref === ref && liveSession.phase !== 'off'} places={open.places} refusal={problemAt(note, 'record')} onRecord={endNs => record(ref, endNs)} />}
     </Fragment>
