@@ -51,8 +51,7 @@ def test_source_lock_pins_two_independent_https_urls_and_per_arch_digests():
             assert set(digests) == DIGEST_FIELDS, (kind, arch)
             for value in digests.values():
                 assert HEX_SHA256.fullmatch(value), (kind, arch, value)
-                if arch == "arm64":
-                    assert value != "0" * 64, (kind, arch)
+                assert value != "0" * 64, (kind, arch)
         if not spec["patches"]:
             assert spec["installed"] == spec["official"]
 

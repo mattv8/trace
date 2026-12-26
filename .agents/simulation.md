@@ -11,7 +11,7 @@ it faster, read [the hand-over on performance](simulation-performance.md).
 
 | Where | ngspice | SHA-256 of the executable |
 |---|---|---|
-| **CI and the published Trace image**, `/opt/ngspice` | **45.2**, baseline `x86-64` / `arm64` | pinned in `tools/ngspice/source.lock` (`21165a74cc4d…` on arm64) |
+| **CI and the published Trace image**, `/opt/ngspice` | **45.2**, baseline `x86-64` / `arm64` | `60f16ee0b46d…` on x86-64, `21165a74cc4d…` on arm64 (`tools/ngspice/source.lock`) |
 | Ubuntu 26.04 package (`amd64v3` / `amd64`) | 45.2+ds-1 | `72827edc42bb…` / `25b6a73fafd9…` |
 | macOS with Homebrew, arm64 | 47 | differs with every bottle |
 | Older Trace images (Ubuntu 24.04 package) | 42 | `6b2ecd9b0869…` on arm64 |
