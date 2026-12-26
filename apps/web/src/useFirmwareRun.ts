@@ -68,6 +68,7 @@ export function useFirmwareRun({ api, name, runId, canReadSerial, visible, onUna
         }
         setState({ api, name, key, data, loading: false, problem: null })
       },
+      onProblem: error => { if (valid()) setState(previous => ({ ...previous, problem: error })) },
       wait: abortableWait,
     }).catch(error => {
       if (!valid()) return

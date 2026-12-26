@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest'
+import { ApiError, NetworkError } from './api'
 import type { FirmwareRun, FirmwareSerialPage } from './firmwareLive'
 import type { LabFirmwareRun } from './lab'
 import { busyRecord, recordServer } from './recordTestServer'
@@ -27,7 +28,7 @@ function setup(overrides: Partial<Parameters<typeof loadRun>[0]> = {}) {
     id: 'r', canReadSerial: true, signal: new AbortController().signal,
     status: async () => run(), source: source(async after => ({ events: [], next: after, more: false })),
     serial, visible: () => true,
-    onChange: data => changes.push(data), wait: async ms => { pauses.push(ms) }, ...overrides,
+    onChange: data => changes.push(data), onProblem: () => {}, wait: async ms => { pauses.push(ms) }, ...overrides,
   }
   return { options, changes, pauses }
 }
@@ -76,6 +77,43 @@ it('reads the serial output of a qualification from what evidence keeps', async 
   const { options, changes } = setup({ status: async () => ({ ...run(), kind: 'qualification', work: work('done', 1) }) })
   await loadRun(options)
   expect(changes[0].serial).toEqual({ stored })
+})
+
+it('misses no event when an answer is lost between two pages', async () => {
+  const events = Array.from({ length: 1500 }, (_, index) => event(index))
+  const server = recordServer(events)
+  let round = 0
+  const { options, changes } = setup({
+    status: async () => run(++round < 3 ? 'running' : 'pass'),
+    source: source(async (cursor, signal) => {
+      if (round === 2 && cursor >= 2012) throw new NetworkError('lost')
+      const page = await server.after(cursor, signal)
+      if (round === 1 && !page.more) events.push(...Array.from({ length: 1000 }, (_, index) => event(1500 + index)))
+      return page
+    }),
+  })
+  await loadRun(options)
+  const last = changes[changes.length - 1].record
+  expect('events' in last && last.events).toEqual(events)
+})
+
+it('names a lost answer, asks again after a pause, and gives up on what will not change', async () => {
+  const lost = new NetworkError('lost')
+  let round = 0
+  const problems: unknown[] = []
+  const { options, changes, pauses } = setup({
+    status: async () => { round++; if (round === 2) throw lost; if (round === 3) throw new ApiError(502, 'down'); return run(round < 4 ? 'running' : 'pass') },
+    onProblem: problem => problems.push(problem),
+  })
+  await loadRun(options)
+  expect(problems).toEqual([lost, new ApiError(502, 'down')])
+  expect(pauses).toEqual([1000, 3000, 3000])
+  expect(changes.map(data => data.complete)).toEqual([false, true])
+
+  await expect(loadRun(setup({ status: async () => { throw lost } }).options)).rejects.toBe(lost)
+  let calls = 0
+  const gone = new ApiError(404, 'gone')
+  await expect(loadRun(setup({ status: async () => { if (++calls > 1) throw gone; return run('running') } }).options)).rejects.toBe(gone)
 })
 
 it('waits while hidden without making requests', async () => {

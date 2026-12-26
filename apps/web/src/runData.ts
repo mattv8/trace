@@ -1,3 +1,4 @@
+import { ApiError, NetworkError } from './api'
 import type { FirmwareEvent, FirmwareRun, FirmwareSerial, FirmwareSerialPage } from './firmwareLive'
 import { fromBase64 } from './labSerial'
 import { checkCursor, extendOverview, inOrder, lastEventTime, loadOverview, MOST_EVENTS, type Overview, type RecordSource } from './pinRecord'
@@ -20,10 +21,14 @@ type LoadOptions = {
   serial: SerialSource
   visible(): boolean
   onChange(data: RunData): void
+  /** An answer was lost. It is asked for again. */
+  onProblem(error: unknown): void
   wait(ms: number, signal: AbortSignal): Promise<void>
 }
 
 const POLL_MS = 1000
+const AFTER_LOST_ANSWER_MS = 3000
+const SERVER_ERROR = 500
 const NS_PER_S = 1_000_000_000
 
 export function isOpen(run: { status: string }): boolean {
@@ -38,9 +43,26 @@ export function reachedNs(run: FirmwareRun, events: { at_ns: number }[]): number
   return Math.max(seen, Math.round((run.work?.reached?.value ?? 0) * NS_PER_S))
 }
 
-export async function loadRun({ id, canReadSerial, signal, status, source, serial, visible, onChange, wait }: LoadOptions): Promise<void> {
+function isTemporary(error: unknown): boolean {
+  return error instanceof NetworkError || (error instanceof ApiError && error.status >= SERVER_ERROR)
+}
+
+/** Follows a run to its end. Once it was seen at work, a lost answer does not stop that. */
+export async function loadRun({ id, canReadSerial, signal, status, source, serial, visible, onChange, onProblem, wait }: LoadOptions): Promise<void> {
   const pins = new PinLoader(source, signal)
   const text = new SerialLoader(serial, id, signal)
+  let isFollowing = false
+
+  async function look(): Promise<RunData | null> {
+    const run = await status(id)
+    if (signal.aborted) return null
+    if (run.id !== id) throw new Error('Run does not match the selection.')
+    const record = await pins.read(run)
+    if (signal.aborted || !record) return null
+    const output = canReadSerial ? await text.read(run) : null
+    return signal.aborted ? null : { run, record, serial: output, complete: !isOpen(run) }
+  }
+
   while (!signal.aborted) {
     const isVisible = visible()
     if (signal.aborted) return
@@ -48,16 +70,18 @@ export async function loadRun({ id, canReadSerial, signal, status, source, seria
       await wait(POLL_MS, signal)
       continue
     }
-    const run = await status(id)
-    if (signal.aborted) return
-    if (run.id !== id) throw new Error('Run does not match the selection.')
-    const record = await pins.read(run)
-    if (signal.aborted || !record) return
-    const output = canReadSerial ? await text.read(run) : null
-    if (signal.aborted) return
-    const complete = !isOpen(run)
-    onChange({ run, record, serial: output, complete })
-    if (signal.aborted || complete) return
+    try {
+      const data = await look()
+      if (!data) return
+      onChange(data)
+      if (signal.aborted || data.complete) return
+      isFollowing = true
+    } catch (error) {
+      if (signal.aborted || !isFollowing || !isTemporary(error)) throw error
+      onProblem(error)
+      await wait(AFTER_LOST_ANSWER_MS, signal)
+      continue
+    }
     await wait(POLL_MS, signal)
   }
 }
@@ -87,16 +111,18 @@ class PinLoader {
   private async readEvents(): Promise<void> {
     const pages: FirmwareEvent[][] = []
     let count = this.events.length
+    let cursor = this.cursor
     let more: boolean
     do {
-      const page = await this.source.after(this.cursor, this.signal)
+      const page = await this.source.after(cursor, this.signal)
       if (this.signal.aborted) return
-      checkCursor(page, this.cursor)
-      this.cursor = page.next
+      checkCursor(page, cursor)
+      cursor = page.next
       more = page.more
       count += page.events.length
       if (page.events.length) pages.push(page.events)
     } while (more && count <= MOST_EVENTS)
+    this.cursor = cursor
     if (pages.length) this.events = inOrder(this.events.concat(...pages))
   }
 
