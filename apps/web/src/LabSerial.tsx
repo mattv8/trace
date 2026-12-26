@@ -27,33 +27,8 @@ export type SerialPages = { part: number; count: number; wanted: number | null; 
 /** Reading on opens a part at its top and reading back at its end, so that neither skips anything. */
 type PartPlace = 'top' | 'end'
 
-const LEAST_SCROLLBACK_LINES = 20_000
-const MOST_SCROLLBACK_LINES = 100_000
-const TAB_COLUMNS = 8
-const [TAB, FIRST_LINE_END, LAST_LINE_END] = [0x09, 0x0a, 0x0c]
-
-/** Room for all of a text with its wrapped lines, rather too much than too little: no character is wider than its bytes, but for a tab. */
-function scrollbackFor(text: Uint8Array[], columns: number): number {
-  let lines = 1
-  let width = 0
-  for (const bytes of text) {
-    for (const byte of bytes) {
-      if (byte >= FIRST_LINE_END && byte <= LAST_LINE_END) lines++
-      else width += byte === TAB ? TAB_COLUMNS : 1
-    }
-  }
-  const wrapped = Math.ceil(width / columns)
-  return Math.max(LEAST_SCROLLBACK_LINES, Math.min(MOST_SCROLLBACK_LINES, lines + wrapped))
-}
-
-function bytesOf({ text, tail }: { text?: string; tail?: SerialTail }): Uint8Array[] {
-  return text === undefined ? (tail?.blocks ?? []).map(block => block.bytes) : [new TextEncoder().encode(text)]
-}
-
-/** Fewer lines would drop some that are written. */
-function growScrollback(term: Terminal, lines: number) {
-  if (lines > (term.options.scrollback ?? 0)) term.options.scrollback = lines
-}
+/** Enough for a part of the text in short lines. The terminal takes memory only for lines that exist. */
+const SCROLLBACK_LINES = 100_000
 
 function readTheme(container: HTMLElement) {
   const probe = document.createElement('span')
@@ -144,12 +119,10 @@ export function LabSerial({ text, tail, live, caption, note, allowed, resolvedTh
     if (next.text !== undefined) {
       if (next.text !== previous.text || previous.next !== undefined) {
         term.reset()
-        term.options.scrollback = scrollbackFor(bytesOf(next), term.cols)
         term.write(next.text)
       }
       written.current = { text: next.text }
     } else if (next.tail) {
-      growScrollback(term, scrollbackFor(bytesOf(next), term.cols))
       written.current = { next: writeTail(term, next.tail, previous.next) }
     }
     if (next.live && atBottom) term.scrollToBottom()
@@ -186,7 +159,7 @@ export function LabSerial({ text, tail, live, caption, note, allowed, resolvedTh
         if (cancelled) return
         instance = new xterm.Terminal({
           disableStdin: true, convertEol: true, cursorBlink: false, cursorInactiveStyle: 'none',
-          scrollback: LEAST_SCROLLBACK_LINES, fontSize: 12, fontFamily: getComputedStyle(element).getPropertyValue('--font-mono').trim(),
+          scrollback: SCROLLBACK_LINES, fontSize: 12, fontFamily: getComputedStyle(element).getPropertyValue('--font-mono').trim(),
           linkHandler: { activate() {} }, theme: readTheme(element),
         })
         const addon = new fit.FitAddon()
@@ -197,16 +170,10 @@ export function LabSerial({ text, tail, live, caption, note, allowed, resolvedTh
         if (instance.textarea) instance.textarea.tabIndex = -1
         terminal.current = instance
         written.current = {}
-        const term = instance
-        const fitToElement = () => {
-          const columns = addon.proposeDimensions()?.cols ?? term.cols
-          if (columns < term.cols) growScrollback(term, scrollbackFor(bytesOf(current.current), columns))
-          addon.fit()
-        }
         updateOutput()
         goToOpening()
-        fitToElement()
-        observer = new ResizeObserver(() => { try { fitToElement() } catch { /* element may be hidden */ } })
+        addon.fit()
+        observer = new ResizeObserver(() => { try { addon.fit() } catch { /* element may be hidden */ } })
         observer.observe(element)
         setLoaded(true)
       })

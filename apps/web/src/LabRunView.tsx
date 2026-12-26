@@ -99,7 +99,7 @@ export function LabRunView({ api, name, revision, history, now, current, canWrit
   }
 
   const sameRevision = run.revision === revision
-  const readings = readParts(capabilities.human_io ?? [], run.ref, pins.around && eventsAt(pins.around, placeNs), placeNs)
+  const readings = readParts(capabilities.human_io ?? [], run.ref, pins.recordState === 'failed' ? 'failed' : pins.around && eventsAt(pins.around, placeNs), placeNs)
   const blocked = (part: HumanIoPart) => pressBlock({ canWrite, current, phase: followed?.phase ?? 'off', injectable: followed?.injectable ?? [], gpio: part.gpio })
   const onPress = (part: HumanIoPart) => { if (!blocked(part)) { setPressProblem(''); presser.current?.press(part) } }
   const onRelease = (ref: string) => presser.current?.release(ref)

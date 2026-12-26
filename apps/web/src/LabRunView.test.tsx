@@ -16,7 +16,8 @@ const run: FirmwareRun = {
 }
 const capabilities: FirmwareCapabilities = {
   revision: 'v', origin: 'local', mcus: [], runs: [run],
-  human_io: [{ ref: 'D1', name: 'Lamp', kind: 'led', mcu: 'U1', gpio: 5, active: 1, released: 0, traced: true, reason: null }] as unknown as FirmwareCapabilities['human_io'],
+  human_io: [{ ref: 'D1', name: 'Lamp', kind: 'led', mcu: 'U1', gpio: 5, active: 1, released: 0, traced: true, reason: null },
+    { ref: 'S1', name: 'Boot', kind: 'button', mcu: 'U1', gpio: 0, active: 0, released: 1, traced: true, reason: null }] as unknown as FirmwareCapabilities['human_io'],
 }
 const answerOf = (change: Partial<FirmwareLiveAnswer>): FirmwareLiveAnswer => ({
   run, phase: 'on', session: { began: null, elapsed_ms: 500, limit_ms: 60_000, reached_ns: S, stopping: false, ended: null, reason: null },
@@ -28,6 +29,7 @@ const { globals, place, someTasks } = createTestPage()
 let root: Root
 beforeEach(() => {
   for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+  vi.stubGlobal('document', { ...globals.document, removeEventListener: () => {} })
   root = createRoot(place as unknown as Element)
 })
 afterEach(async () => { root.unmount(); await someTasks(); vi.unstubAllGlobals() })
@@ -70,7 +72,7 @@ describe('a live view', () => {
     expect(textOf('firmware-serial')).not.toMatch(/Complete text|As the firmware prints it|Nothing printed/)
     expect(isBusy('firmware-serial')).toBe(true)
     expect(place.text).not.toContain('Unknown')
-    expect(place.text.match(/Loading…/g)).toHaveLength(1)
+    expect(place.text.match(/Loading…/g)).toHaveLength(2)
 
     await answer({ events: [{ at_ns: 1, kind: 'gpio', gpio: 5, level: 1 }], next: 1, serial: { data: btoa('ready'), next: 5, bytes: 5, truncated: false } })
     expect(textOf('firmware-gpio-lanes')).toContain('High')
@@ -113,5 +115,7 @@ describe('a record', () => {
     expect(textOf('firmware-serial')).not.toMatch(/Complete text|No serial output/)
     expect(isBusy('firmware-serial')).toBe(false)
     expect(place.all().filter(node => node.nodeName === 'BUTTON' && node.text === 'Retry')).toHaveLength(1)
+    expect(place.text.match(/Unknown/g)).toHaveLength(2)
+    expect(place.text).not.toMatch(/Loading…|Not used/)
   })
 })

@@ -39,7 +39,7 @@ export function serialView({ session, serial, run, loading, hasFailed }: SerialI
   if (serial && 'stored' in serial) return storedText(serial.stored)
   if (serial) return isOpen(run) ? growingText(serial.tail, serial.bytes)
     : { tail: serial.tail, live: false, caption: COMPLETE, note: serialNote(heldBytes(serial.tail), serial.bytes, false, false) }
-  if (known && (loading || hasFailed)) return { tail: known.serial, live: false, caption: COMPLETE, note: '' }
+  if (known && (loading || hasFailed)) return { ...growingText(known.serial, known.serialBytes), live: false }
   if (hasFailed) return { ...NO_TEXT, caption: RECORD_WORDS.failed }
   if (session ? !known : loading && run.status !== 'queued') return { ...NO_TEXT, caption: RECORD_WORDS.loading, isLoading: true }
   if (!isOpen(run)) return { ...NO_TEXT, note: serialNote(0, 0, false, false) }

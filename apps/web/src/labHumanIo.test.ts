@@ -23,6 +23,10 @@ describe('readParts', () => {
     const readings = readParts([part, { ...part, kind: 'button' }, { ...part, kind: 'reset' }, { ...part, mcu: null, traced: false }], 'U1', null, 10)
     expect(readings.map(({ state, word }) => [state, word])).toEqual([['unknown', 'Loading…'], ['unknown', 'Loading…'], ['off', ''], ['untraced', 'Not traced']])
   })
+  it('does not go on loading, nor say that a button was not used, if the events could not be loaded', () => {
+    const readings = readParts([part, { ...part, kind: 'relay' }, { ...part, kind: 'button' }, { ...part, kind: 'reset' }, { ...part, mcu: null, traced: false }], 'U1', 'failed', 10)
+    expect(readings.map(({ state, word }) => [state, word])).toEqual([['unknown', 'Unknown'], ['unknown', 'Unknown'], ['unknown', 'Unknown'], ['off', ''], ['untraced', 'Not traced']])
+  })
   it.each(['led', 'relay', 'button'] as const)('handles both active levels for %s', kind => {
     for (const active of [0, 1] as const) {
       const p = { ...part, kind, active, released: active === 0 ? 1 as const : 0 as const }

@@ -23,7 +23,7 @@ class FakeTerminal {
   }
 }
 vi.mock('@xterm/xterm', () => ({ Terminal: FakeTerminal }))
-vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { fit() {} proposeDimensions() {} } }))
+vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { fit() {} } }))
 vi.mock('@xterm/xterm/css/xterm.css', () => ({}))
 
 const { globals, place, someTasks, press, type } = createTestPage()
