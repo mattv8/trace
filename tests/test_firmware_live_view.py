@@ -199,6 +199,17 @@ def test_session_follows_the_clock_and_the_limit_of_the_run(running):
     assert answer["phase"] == "stopping" and answer["session"]["stopping"] is True
 
 
+@pytest.mark.parametrize("seconds", [1e308, 1e300, 1e13])
+def test_a_limit_beyond_all_clocks_is_shown_as_the_longest_one(running, seconds):
+    _, _, client, run, ledger, _ = running
+    response = client.post(f"/api/projects/{NAME}/lab/limit", json={"max_seconds": seconds})
+    assert response.status_code == 200, response.text
+    response = client.get(path(run))
+    assert response.status_code == 200
+    assert response.json()["session"]["limit_ms"] == 2**53 - 1
+    assert ledger.exchange(run["id"])["max_seconds"] == seconds
+
+
 def test_a_view_that_was_stopped_while_it_waited_has_an_end(running):
     _, _, client, run, ledger, _ = running
     assert client.get(path(run)).json()["session"]["ended"] is None

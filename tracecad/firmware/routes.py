@@ -17,7 +17,7 @@ from tracecad.esp32.flash import (
     PARTITIONS_OFFSET,
 )
 from tracecad.firmware.chips import MAX_REASON, MAX_STATEMENTS
-from tracecad.firmware.ledger import MAX_JSON_BYTES, MAX_SERIAL_BYTES
+from tracecad.firmware.ledger import MAX_JSON_BYTES, MAX_SERIAL_BYTES, MAX_SERIAL_PAGE
 from tracecad.firmware.models import LONGEST_NS
 from tracecad.firmware.refusals import Conflict, Refusal
 from tracecad.firmware.service import (
@@ -39,7 +39,6 @@ def _encoded_limit(size: int) -> int:
 
 Revision = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 MAX_IDENTIFIER = 128
-MAX_SERIAL_PAGE_BYTES = 256 * 1024
 Identifier = Annotated[str, Field(min_length=1, max_length=MAX_IDENTIFIER, pattern=r"^[A-Za-z0-9_.-]+$")]
 Image = Annotated[str, Field(min_length=1, max_length=_encoded_limit(MAX_FLASH_BYTES))]
 Bootloader = Annotated[str, Field(min_length=1, max_length=_encoded_limit(PARTITIONS_OFFSET - BOOTLOADER_OFFSET))]
@@ -284,7 +283,7 @@ def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> N
     def serial(name: str, run_id: str, after: str | None = None, limit: str = str(MAX_SERIAL_BYTES)):
         start = None if after is None else _cursor(after, 0, LONGEST_NS)
         with _missing_run():
-            return lab.serial(name, run_id, start, _cursor(limit, 1, MAX_SERIAL_PAGE_BYTES))
+            return lab.serial(name, run_id, start, _cursor(limit, 1, MAX_SERIAL_PAGE))
 
     @app.post(base + "/{operation}")
     async def write(name: str, operation: str, request: Request):

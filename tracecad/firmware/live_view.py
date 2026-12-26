@@ -7,6 +7,7 @@ from tracecad.firmware.ledger import Reader
 from tracecad.firmware.live import LiveStore
 
 PHASES = ("waiting", "starting", "on", "stopping", "off")
+LONGEST_SHOWN_MS = 2**53 - 1  # The largest whole number that a page keeps exactly. A limit itself has no upper bound.
 OLD_LIMIT_SECONDS = 60  # Of sessions that older versions recorded.
 
 
@@ -37,7 +38,7 @@ def _session_details(run: dict, session: dict | None) -> dict | None:
     else:
         elapsed = max(0, int(((ended if ended is not None else time.time()) - began) * 1000))
     limit = work["max_seconds"] if work and work["max_seconds"] else OLD_LIMIT_SECONDS
-    return {"began": _iso(began), "elapsed_ms": elapsed, "limit_ms": int(limit * 1000),
+    return {"began": _iso(began), "elapsed_ms": elapsed, "limit_ms": int(min(limit * 1000, LONGEST_SHOWN_MS)),
             "reached_ns": work["reached_ns"] if work else None, "stopping": _phase(run, session) == "stopping",
             "ended": _iso(ended), "reason": check.get("detail", session["reason"])}
 

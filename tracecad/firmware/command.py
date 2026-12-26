@@ -9,11 +9,11 @@ import time
 from ..lab_runs import answers
 from ..lab_runs.run import OPEN_STATES
 from . import owners, presence, runs
+from .ledger import MAX_SERIAL_PAGE
 from .models import LONGEST_NS
 from .service import START_NS, FirmwareUnavailable, Lab
 
 LOOK_SECONDS = 1.0
-SERIAL_PAGE_BYTES = 256 * 1024
 INTERRUPTED_BY_USER = 130
 NO_WORKER = "No firmware worker is running for this store, so the run waits. docs/firmware-lab.md says how to start one."
 NO_SERVER_WORKER = "The firmware worker of this server does not answer. Nothing was started. Try again once it is running."
@@ -113,7 +113,7 @@ def _trace(store, options: argparse.Namespace) -> int:
 def _serial(store, options: argparse.Namespace) -> int:
     lab, run_id, after, has_more = _lab(store), _plain(options.run), 0, True
     while has_more:
-        page = lab.serial(options.name, run_id, after, SERIAL_PAGE_BYTES)
+        page = lab.serial(options.name, run_id, after, MAX_SERIAL_PAGE)
         sys.stdout.buffer.write(base64.b64decode(page["data"]))
         after, has_more = page["next"], page["more"]
     sys.stdout.buffer.flush()
