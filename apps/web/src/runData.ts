@@ -79,7 +79,7 @@ class PinLoader {
     const count = Math.max(run.work?.firmware.events ?? 0, this.events.length)
     const toNs = Math.max(reachedNs(run, this.events), this.overview?.toNs ?? 0)
     this.events = []
-    const overview = await this.readOverview({ toNs, hasChanged: count !== this.count || !isOpen(run) })
+    const overview = await this.readOverview({ toNs, hasChanged: count !== this.count })
     this.count = count
     return this.signal.aborted ? null : { reachedNs: overview.toNs, overview, count }
   }

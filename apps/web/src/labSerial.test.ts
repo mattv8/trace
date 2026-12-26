@@ -1,7 +1,7 @@
 // @ts-expect-error Node types are not installed in the web package.
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { fromBase64, plainText, serialNote, terminalTheme, TERMINAL_TOKENS } from './labSerial'
+import { fromBase64, plainText, serialNote, splitUnfinishedEscape, terminalTheme, TERMINAL_TOKENS } from './labSerial'
 
 describe('serial text', () => {
   it('strips terminal controls without interpreting markup', () => {
@@ -20,6 +20,14 @@ describe('serial text', () => {
 
   it('decodes base64', () => {
     expect(Array.from(fromBase64('aMOp'))).toEqual([104, 195, 169])
+  })
+
+  it('splits off a control sequence that is not finished', () => {
+    for (const escape of ['\x1b', '\x1b[', '\x1b[31', '\x1b]0;title', '\x1b]0;title\x1b']) expect(splitUnfinishedEscape(`a${escape}`)).toEqual({ whole: 'a', escape })
+    for (const whole of ['a', 'a\x1b[31m', 'a\x1b]0;title\x07', 'a\x1b[31\n']) expect(splitUnfinishedEscape(whole)).toEqual({ whole, escape: '' })
+    const endless = `\x1b]0;${'t'.repeat(5000)}`
+    expect(splitUnfinishedEscape(`a${endless}`)).toEqual({ whole: 'a', escape: '\x1b]' })
+    expect(splitUnfinishedEscape(`a${endless}\x1b`)).toEqual({ whole: 'a', escape: '\x1b]\x1b' })
   })
 
   it('describes truncated, empty and complete output', () => {

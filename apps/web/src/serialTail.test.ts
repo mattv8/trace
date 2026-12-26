@@ -55,6 +55,10 @@ describe('the newest text', () => {
     expect(text(appendSerial(EMPTY_TAIL, 5000, encode(`${'x'.repeat(LEAD_BYTES - 2)}\x1b[31mB`)))).toBe('B')
   })
 
+  it('begins with a whole character after a jump', () => {
+    expect(text(appendSerial(EMPTY_TAIL, 5000, encode(`${'x'.repeat(LEAD_BYTES - 1)}€uro`)))).toBe('uro')
+  })
+
   it('leaves out a control sequence that goes on over many blocks', () => {
     const title = `a\x1b]0;${'t'.repeat(40_000)}`
     expect(text(appendSerial(EMPTY_TAIL, 0, encode(title)))).toBe('a')

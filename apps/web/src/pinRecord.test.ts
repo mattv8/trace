@@ -95,6 +95,10 @@ describe('an overview', () => {
     const ties = Array.from({ length: 1300 }, (_, index) => gpio(9, index === 1299 ? 1 : 0))
     const overview = await loadOverview(recordServer([gpio(1, 1), ...ties]), { fromNs: 0, toNs: 9 }, signal)
     expect(overview.marks.at(-1)?.state).toEqual([gpio(9, 1)])
+    const other = gpio(9, 1, 25)
+    ties[600] = other
+    const both = await loadOverview(recordServer([gpio(1, 1), ...ties]), { fromNs: 0, toNs: 9 }, signal)
+    expect(both.marks.at(-1)?.state).toEqual(expect.arrayContaining([other, gpio(9, 1)]))
   })
 
   it('takes in events that came at the time where it had ended', async () => {
