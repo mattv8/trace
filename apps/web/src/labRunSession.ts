@@ -104,14 +104,12 @@ const pause = (milliseconds: number) => new Promise<void>(done => { setTimeout(d
 
 export const nothingShown = { selected: '', expected: null, shown: null, isJustShown: false, isDetailBusy: false, detailError: '' }
 
-/** What follows once the server has taken a press. */
-type Accepted = { again: string | null; limitS: number | null }
-const plainRun: Accepted = { again: null, limitS: null }
 type Arrived = { runId: string; revision: string; sent: LabSettings; title: string } & ({ report: LabReport; result?: undefined } | { result: string; report?: undefined })
 /** A press whose request has no answer yet. */
 type Press = {
   request: Request
-  accepted: Accepted
+  /** The ended run that it repeats. */
+  again: string | null
   at: number
   starting: Starting | null
   /** What a refusal gives back. */
@@ -287,19 +285,12 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     if (press?.starting && press.starting === state.starting) change({ starting: null })
     return press
   }
-  /** The run of a press is over already. Its limit still holds for what comes after it. Gives the ended run that it repeated. */
-  function finishPress(id: string): string | null {
-    const { again, limitS } = forgetPress(id)?.accepted ?? plainRun
-    if (limitS !== null) void raise(null, limitS)
-    return again
-  }
   /** The first sign that the server has taken a press and that its run goes on. */
   function takePress(id: string) {
     const press = forgetPress(id)
     if (!press) return
-    if (press.accepted.again) dismiss(press.accepted.again)
+    if (press.again) dismiss(press.again)
     change({ ...(failedPress === id ? { error: '' } : {}), ...(id === lastPressed ? { lastStarted: id } : {}) })
-    if (press.accepted.limitS !== null) void raise(id, press.accepted.limitS)
   }
   function replaceRuns(runs: LabRun[], next: Partial<LabRunSessionState> = {}) {
     const now = performance.now()
@@ -355,7 +346,7 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     const [results, inTime] = await Promise.all([fetchResults(), report && Promise.race([report, pause(REPORT_PATIENCE_MS)])])
     if (arrived.has(runId)) return
     arrived.add(runId)
-    const again = finishPress(runId)
+    const again = forgetPress(runId)?.again
     if (again) dismiss(again)
     const sent = sentBy.get(runId) ?? null
     const gone = { runs: without(runId), ...asResult(runId, result) }
@@ -420,7 +411,7 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     return askResults()
   }
   async function reportArrived(runId: string, { revision, settings }: Request, report: LabReport) {
-    const again = finishPress(runId)
+    const again = forgetPress(runId)?.again
     if (report.revision !== revision) throw new Error('Lab result returned for a different revision.')
     if (arrived.has(runId)) return
     arrived.add(runId)
@@ -493,17 +484,17 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
       if (state.starting === starting) change({ starting: null })
     }
   }
-  async function send(request: Request, accepted: Accepted) {
+  async function send(request: Request, again: string | null) {
     const id = [...unanswered].find(([, earlier]) => sameRequest(earlier.request, request) === true)?.[0] ?? newRunId()
     const known = new Map(state.results.map(result => [result.id, result.created]))
-    const press: Press = { request, accepted, at: performance.now(), starting: state.starting, before: { lastPressed, isTouched }, passedOver: null }
+    const press: Press = { request, again, at: performance.now(), starting: state.starting, before: { lastPressed, isTouched }, passedOver: null }
     unanswered.set(id, press)
     sentBy.set(id, request.settings)
     lastPressed = id
     failedPress = ''
     isTouched = false
     // Known before the answer, because the list of runs may name the new run first.
-    if (accepted.again) change({ successors: new Map(state.successors).set(accepted.again, id) })
+    if (again) change({ successors: new Map(state.successors).set(again, id) })
     try {
       const answer = await within(WAIT_S * MS_PER_S + ANSWER_TIMEOUT_MS, signal => api.labRunStart(project, { id, ...request }, WAIT_S, signal))
       if (answer.report) return await reportArrived(id, request, answer.report)
@@ -562,7 +553,7 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
       return false
     }
     arrived.add(id)
-    const again = finishPress(id)
+    const again = forgetPress(id)?.again
     if (again) dismiss(again)
     acceptResults(results, number, asResult(id, found.id))
     const decision = decide(id, request.revision)
@@ -577,14 +568,18 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     limitHeardAfter = runsAsked
     change({ limitS })
   }
-  /** Raises the limit of the project, and with it that of a run that is still open. */
-  async function raise(id: string | null, seconds: number) {
+  async function raiseProject(seconds: number) {
+    const { max_seconds: limitS } = await within(ANSWER_TIMEOUT_MS, signal => api.labLimit(project, { max_seconds: seconds, raise_only: true }, signal))
+    hearLimit(limitS)
+    say(`The time limit is now ${minutesText(limitS)}.`)
+  }
+  async function raise(id: string, seconds: number) {
     try {
-      const { max_seconds: limitS } = await within(ANSWER_TIMEOUT_MS, signal => api.labLimit(project, { max_seconds: seconds, ...(id === null ? { raise_only: true } : { run: id }) }, signal))
+      const { max_seconds: limitS } = await within(ANSWER_TIMEOUT_MS, signal => api.labLimit(project, { max_seconds: seconds, run: id }, signal))
       hearLimit(limitS)
       const run = state.runs.find(known => known.id === id)
       if (run && run.max_seconds !== null) hearRun({ ...run, max_seconds: Math.max(run.max_seconds, seconds) })
-      say(`The time limit is now ${minutesText(id === null ? limitS : seconds)}.`)
+      say(`The time limit is now ${minutesText(seconds)}.`)
       void askRuns()
     } catch (error) {
       fail(error)
@@ -644,18 +639,19 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     touch: () => { isTouched = true },
     press: (request: Request) => begin({ revision: request.revision, again: null }, async () => {
       const same = await openLike(request)
-      if (!same) return send(request, plainRun)
+      if (!same) return send(request, null)
       change({ focusRequest: { id: same.id } })
       say(`${runTitle(same)} is already open below.`)
     }),
-    /** Repeats an ended run with its own settings, and gives it more time if a limit is named. */
+    /** Repeats an ended run with its own settings. A limit is raised before, so that the run and its fields have it from the start. */
     again: async (id: string, limitS: number | null) => {
       // Done already, only the entry has not gone yet.
       if (arrived.has(state.successors.get(id) ?? '')) return
       const { revision } = state.runs.find(run => run.id === id) ?? view
       return begin({ revision, again: id }, async () => {
         const { run: { settings } } = await fetchRun(id)
-        await send({ revision, settings }, { again: id, limitS })
+        if (limitS !== null) await raiseProject(limitS)
+        await send({ revision, settings }, id)
       })
     },
     stop: async (id: string) => {
