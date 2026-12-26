@@ -74,7 +74,7 @@ These results are as real as the passing ones. Read them before you rely on a gr
 - **The low corner of a supply cut during a door command has no verdict.** Two detector falls and
   reset can reach the chip in different orders. Trace tests the order of two events, and cannot
   settle all three. See [the three corner results](firmware-coupling.md#losing-power-during-a-door-command).
-- **Two other supply-loss scenarios were inconclusive at `2228888`:** a supply cut with the production
+- **Two other supply-loss scenarios were documented as inconclusive in `2228888`:** a supply cut with the production
   image and a supply that bounces at startup. If all three relay pads were high, the chip's brown-out
   detector and the supervisor's reset could come within 10 µs of each other, too close to order.
   The newer corner tests did not repeat these scenarios.
@@ -95,8 +95,6 @@ These results are as real as the passing ones. Read them before you rely on a gr
 
 **Failures found while checking the new models**
 
-- ngspice 45.2 has stopped when evaluating a `pwl()` expression with a constant input. A solve that
-  stops there gives no circuit verdict.
 - On a disabled converter the solver could report a negative input and output with no source to drive them.
   Checking only the initial state missed a second case: the input contact opened eight periods into the run.
   Rejecting every negative voltage would also reject a real reverse feed.
@@ -125,6 +123,12 @@ These results are as real as the passing ones. Read them before you rely on a gr
   separate case, the second input took at least 1.849 % too long to reconnect. Finer steps cleared those flags,
   but one coarse and fine pair still disagreed about whether the restart was cold or warm. Another run returned
   `UNDECIDED` after repeated threshold crossings, so there was no restart measurement.
+
+**Standalone solver test**
+
+- ngspice 45.2 crashed while reading a generated test deck with `pwl()` of a constant,
+  such as `pwl(2.5, ...)`. This test did not establish whether Trace emits that form.
+  The stopped solve gives no circuit verdict.
 
 **The garage controller, which is a draft**
 
@@ -197,8 +201,9 @@ the same history. A verdict is `closed` only if the checks agree on replay, with
 alternatives tested. These include both input thresholds, both orders of close events and each possible logic
 level of a pad whose state is unknown.
 
-These fixtures used release ngspice 45.2 on Linux x86-64, on the combined code before it was
-merged as `08d9378` (v0.45.0), without the two later [coupled timing corrections](firmware-coupling.md#times-are-not-exact).
+These fixtures used release ngspice 45.2 on Linux x86-64, on an earlier integration before
+`08d9378` (v0.45.0). That code predates the multiplexer ramp and finer relative-tolerance changes
+in v0.45.0 as well as the later [coupled timing corrections](firmware-coupling.md#times-are-not-exact).
 
 | Firmware fixtures | Verdict |
 |---|---|
@@ -224,7 +229,7 @@ Earlier firmware comparisons:
 | Pump example, all five corners | On Linux x86-64 at `b0fbe60`, `nominal` `closed` with ngspice 45.2 (three checks passed, 15 loops, 465 solves, 378 margin solves). With ngspice 47 it was `inconclusive` (three checks `unknown`, 3 loops, 20 solves, no margin solves). At `2228888`, `unplugged` `closed` with its intended failing check; `cold` and `weak-early-reset` were `inconclusive`; `weak` was unfinished at a 2 h host cap. On `0f8836b` (unchanged pump circuit, 4 h cap, ngspice 45.2): `weak` finished `inconclusive`, with `unbroken` and `lowest` failing and `stopped` `unknown` |
 | Packaged garage circuit with real firmware, nominal corner | On `0f8836b` (20 s limit): `failed` on the first 100 µs solve (`5344b5`, ngspice 45.2) and `inconclusive` in the 100 µs finer loop from 200 µs (`6f4cd2`, ngspice 47, all four checks `unknown`). On `5f2db63` (120 s coupled-solve limit; checks, 16 MiB and 100,000 points unchanged): one `200 → 100 µs` run on ngspice 47 `closed` with all four checks passing (4.43 ms `press-length` margin). On `e83fb3b` with the image's patched ngspice 45.2 (x86-64) the same run also `closed`, with all four checks passing and the same 4.43 ms margin. The declared `100 → 53.3 µs` pair was not repeated (estimated ~19.5 MiB at 53.3 µs from 10.42 MiB at 100 µs) |
 | Garage circuit with feedback from its door contact, three corners, and with a stalled processor core | `closed` in the earlier runs |
-| Two other garage supply-loss scenarios | At `2228888`, both [remained inconclusive](#what-does-not-pass): supply cut with the production image, and supply that bounces at startup. Neither was repeated. |
+| Two other garage supply-loss scenarios | The supply cut with the production image and the supply that bounces at startup were [documented as inconclusive](#what-does-not-pass) in `2228888`. Neither was repeated. |
 
 ```sh
 pio run -d firmware/esp32_guest/lab_oscillator

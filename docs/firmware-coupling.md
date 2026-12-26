@@ -457,8 +457,13 @@ It covers neither the production image nor a physical board.
 | Corner | Timing code used | Verdict | Report SHA-256 prefix |
 |---|---|---|---|
 | Nominal | `a326964`, with the finer-loop and replay-order fixes only | `closed`; all three checks passed in 1,607 variants and 1,657 solver runs | `d8027477` |
-| Low | `a326964`, with the finer-loop and replay-order fixes only | `inconclusive`; all three checks were `unknown` because three transitions fall within one order window | `90a4650b` |
+| Low | `a326964`, with the finer-loop and replay-order fixes only | `inconclusive`; all three checks were `unknown`. The report warns that the detector may see other edges with the finer output timing. | `90a4650b` |
 | High | `d8578db`, with both timing fixes | `closed`; all three checks passed in 1,033 variants | `4bcb0b27` |
+
+Both passing verdicts [assume the chip keeps working below 3 V](#what-a-verdict-assumes) until reset.
+Across the alternatives, the nominal report assumes operation down to 2.763 V and for up to 366 µs;
+the high report assumes operation down to 2.687 V and for up to 582 µs. The high report warns that
+the emulator would not notice a flash command below the flash's 2.7 V operating limit.
 
 Before the timing fixes, the earlier ngspice 45.2 replay was `inconclusive` at nominal. Trace
 left the checks unknown because the detector and reset were 20.6 µs apart and the estimated
@@ -468,9 +473,10 @@ step ratio of 2 it added 1.124 µs to the two-event allowance. One more round wi
 cleared that particular doubt.
 
 At low, a third nearby transition used to make Trace lose the selected detector/reset order during
-replay. Keeping that order does not settle the third transition. In the focused low-corner replay
-with the finer output times at `a326964`, the detector fell 17.1 µs before switch-off and again
-19.9 µs after. Each time was known to 10 µs, so both falls could reach the running chip.
+replay. The follow-up at `a326964` found that replaying the same waveform while retaining the
+selected order removed the reported difference in detector edges. It did not settle the three
+transitions: with the finer output times the raw detector crossings were 17.1 µs before switch-off
+and 19.9 µs after. Each time was known to 10 µs, so both falls could reach the running chip.
 
 **Earlier comparison with ngspice 47.** The nominal corner closed. The interruption cut the
 first door contact closure short at 101 ms. After the reboot, a new request at 6.6 s closed it for 250 ms. The light and lock
@@ -499,7 +505,7 @@ source. With the recorded pad history, the built-in circuit generated identical 
 frozen source (`1143299`) and on `5b98dcb`, before the solver added stops to locate events. The historical
 report did not retain every time axis. Matching these decks cannot establish coverage; the verdict needs fresh verification.
 
-Two other nominal scenarios were `inconclusive` at `2228888` and were not repeated here: a loss of supply with
+Two other nominal scenarios were documented as `inconclusive` in `2228888` and were not repeated here: a loss of supply with
 the production image, and a supply that bounces at the start. If all three relay pads were high in the last 0.3 ms
 before the reset, the rail would fall faster, and the chip's own
 brown-out detector would act 7 to 10 µs before the supervisor's reset. The tolerance of 10 µs cannot order these two, and the
