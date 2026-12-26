@@ -1,132 +1,226 @@
-import { useEffect, useRef, useState } from 'react'
-import { waveformPath } from './firmwareLive'
-import { analogPath, buildLanes, eventTimes, levelWord, LANE_WORDS, nextTime, previousTime, seconds, ticks, voltageAt, type PinEvent, type PinLabel, type PinLevel } from './labPins'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import type { FirmwareMark } from './firmwareLive'
+import { buildLanes, laneWord, levelAt, levelWord, partLengths, partWord, seconds, ticks, voltageAt, LIVE_WINDOW_NS, type PinEvent, type PinLabel, type PinLevel, type PinMode, type PinPicture } from './labPins'
+import { digitalPath, drawEvents, drawMarks, eventsAtMarks, laneX, NARROWEST_CHANGE_PX, voltagePath, type LaneDrawing, type TimeRange } from './pinDrawing'
+import { countUntil, eventsAt, timeAfter, timeBefore, type Stretch } from './pinRecord'
 import './LabPins.css'
 
 type Props = {
-  events: PinEvent[]
-  endNs: number
-  nowNs?: number
-  live: boolean
+  mode: PinMode
+  /** The end of the time axis, and how far the record goes on it. */
+  axisNs: number
+  reachedNs: number
+  /** Null for the newest place. */
   position: number | null
   onPosition(next: number | null): void
+  /** The length of the part to show, 0 for the whole record. */
+  partNs: number
+  onPart(partNs: number): void
+  range: TimeRange
+  picture: PinPicture
+  /** The marks of the whole record, so that a part has the same lanes. */
+  recordMarks: FirmwareMark[]
+  /** Whether the lanes are drawn only up to the place. */
+  isRevealed: boolean
+  /** The piece of the record around the place, null until it is loaded. */
+  around: Stretch | null
+  isLoading: boolean
+  hasProblem: boolean
+  onRetry(): void
   labels: Record<string, PinLabel>
 }
 
-function traceSegments(events: PinEvent[], untilNs: number): { events: PinEvent[]; style: 'solid' | 'unknown' | 'undriven' }[] {
-  if (!events.length) return []
-  const held = [...events, { ...events[events.length - 1], at_ns: untilNs }]
-  const segments: { events: PinEvent[]; style: 'solid' | 'unknown' | 'undriven' }[] = []
-  for (let index = 0; index < held.length - 1; index++) {
-    const style = held[index].level === 'Z' ? 'undriven' : held[index].level === 0 || held[index].level === 1 ? 'solid' : 'unknown'
-    const last = segments[segments.length - 1]
-    if (last?.style === style) last.events.push(held[index + 1])
-    else segments.push({ style, events: [held[index], held[index + 1]] })
-  }
-  return segments
+const LANE_WIDTH_BEFORE_MEASURING_PX = 1000
+const LOADING = 'Loading…'
+const DASHES = { solid: undefined, unknown: '5 3', undriven: '1 4' }
+const EMPTY_DRAWING: LaneDrawing = { lines: [], busy: [] }
+
+/** The events in a stretch of time, with the last one before it. */
+function eventsWithin(events: PinEvent[], { fromNs, toNs }: TimeRange): PinEvent[] {
+  return events.slice(Math.max(0, countUntil(events, fromNs) - 1), countUntil(events, toNs))
 }
 
-export function LabPins({ events, endNs, nowNs, live, position, onPosition, labels }: Props) {
-  const [playing, setPlaying] = useState(false)
-  const onPositionRef = useRef(onPosition)
-  onPositionRef.current = onPosition
-  const startRef = useRef(0)
-  const shown = live ? nowNs ?? endNs : position ?? endNs
-  const axisEnd = Math.max(0, live ? Math.max(endNs, shown) : endNs)
-  const shownTime = Math.max(0, Math.min(shown, axisEnd))
-  const lanes = buildLanes(events, axisEnd)
-  const hidden = lanes.digital.filter(lane => lane.kind === 'gpio' && !lane.events.some(event => event.level === 0 || event.level === 1))
-  const digital = lanes.digital.filter(lane => !hidden.includes(lane))
-  const hiddenAt = (level: PinLevel) => hidden.filter(lane => lane.events.filter(event => event.at_ns <= shownTime).at(-1)?.level === level).map(lane => `GPIO${lane.gpio}`)
-  const joinPins = (pins: string[]) => pins.length < 2 ? pins.join('') : `${pins.slice(0, -1).join(', ')} and ${pins.at(-1)}`
-  const visibleLevels = digital.flatMap(lane => lane.events.filter(event => event.at_ns <= shownTime).map(event => event.level))
-  const dashed = visibleLevels.some(level => level === 'X' || level === undefined)
-  const dotted = visibleLevels.includes('Z')
-  const times = eventTimes(events, endNs)
-  const marker = 1000 * shownTime / Math.max(1, axisEnd)
+function marksAround(marks: FirmwareMark[], { fromNs, toNs }: TimeRange): FirmwareMark[] {
+  return marks.slice(Math.max(0, countUntil(marks, fromNs) - 1), countUntil(marks, toNs) + 1)
+}
 
-  useEffect(() => {
-    if (!playing || live) return
-    let frame = 0
-    let started: number | undefined
-    const tick = (timestamp: number) => {
-      started ??= timestamp
-      const next = Math.min(endNs, startRef.current + (timestamp - started) * 1_000_000)
-      onPositionRef.current(next)
-      if (next >= endNs) setPlaying(false)
-      else frame = requestAnimationFrame(tick)
+function joinPins(pins: string[]): string {
+  return pins.length < 2 ? pins.join('') : `${pins.slice(0, -1).join(', ')} and ${pins.at(-1)}`
+}
+
+/** A changed width is measured in the next frame, as the observer may not change sizes itself. */
+function useLaneWidth() {
+  const section = useRef<HTMLElement>(null)
+  const [width, setWidth] = useState(LANE_WIDTH_BEFORE_MEASURING_PX)
+  useLayoutEffect(() => {
+    const element = section.current
+    if (!element) return
+    const measure = () => {
+      const graph = element.querySelector('.lab-pin-graph')
+      if (graph) setWidth(graph.getBoundingClientRect().width || LANE_WIDTH_BEFORE_MEASURING_PX)
     }
-    frame = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(frame)
-  }, [playing, live, endNs])
+    measure()
+    let frame = 0
+    const observer = new ResizeObserver(() => { cancelAnimationFrame(frame); frame = requestAnimationFrame(measure) })
+    observer.observe(element)
+    return () => { cancelAnimationFrame(frame); observer.disconnect() }
+  }, [])
+  return { section, width }
+}
 
-  useEffect(() => {
-    if (live) setPlaying(false)
-  }, [live])
+export function LabPins(props: Props) {
+  if (props.reachedNs || props.picture.events.length) return <PinLanes {...props} />
+  return <section id="firmware-gpio-lanes" className="panel" aria-labelledby="firmware-pins-title">
+    <h3 id="firmware-pins-title" className="section-title">Pins</h3>
+    <p className="empty-state" data-inline>{props.mode === 'ended' ? 'No pin changes recorded.' : 'Nothing is recorded yet.'}</p>
+  </section>
+}
+
+function PinLanes({ mode, axisNs, reachedNs, position, onPosition, partNs, onPart, range, picture, recordMarks, isRevealed, around, isLoading, hasProblem, onRetry, labels }: Props) {
+  const isLive = mode === 'live'
+  const placeNs = Math.max(0, Math.min(position ?? reachedNs, reachedNs))
+  const { section, width } = useLaneWidth()
+  const { playing, setPlaying } = usePlaying({ canPlay: !isLive && !hasProblem, isWaiting: !around, placeNs, reachedNs, onPosition })
+  const lanes = useMemo(() => buildLanes(picture.events, recordMarks), [picture.events, recordMarks])
+  const drawnRange = { fromNs: range.fromNs, toNs: Math.min(range.toNs, picture.knownNs, isRevealed ? placeNs : Infinity) }
+  const drawings = useMemo(() => {
+    const narrowestNs = NARROWEST_CHANGE_PX * (range.toNs - range.fromNs) / width
+    const marks = marksAround(picture.marks, drawnRange)
+    const atMarks = eventsAtMarks(marks)
+    return new Map([...lanes.digital, ...lanes.analog].map(lane => {
+      const overview = drawMarks(marks, atMarks.get(lane.key) ?? [], narrowestNs)
+      const exact = drawEvents(eventsWithin(lane.events, drawnRange), drawnRange.toNs, narrowestNs)
+      return [lane.key, { lines: [...overview.lines, ...exact.lines], busy: [...overview.busy, ...exact.busy] }]
+    }))
+  }, [picture.marks, lanes, range.fromNs, range.toNs, drawnRange.toNs, width])
+  const drawing = (key: string) => drawings.get(key) ?? EMPTY_DRAWING
+
+  const now = useMemo(() => around && eventsAt(around, placeNs), [around, placeNs])
+  const levelOf = (lane: { gpio: number; kind: string }) => now ? levelAt(now, lane.gpio, placeNs, lane.kind) : undefined
+  const levelText = (lane: { gpio: number; kind: string }) => now ? levelWord(levelOf(lane), labels[String(lane.gpio)], lane.kind) : LOADING
+  const voltageText = (pin: number) => {
+    if (!now) return LOADING
+    const voltage = voltageAt(now, pin, placeNs)
+    return voltage === undefined ? 'Not known' : `${voltage} mV`
+  }
+  const hidden = lanes.digital.filter(lane => lane.kind === 'gpio' && !lane.isDriven)
+  const digital = lanes.digital.filter(lane => !hidden.includes(lane))
+  const hiddenAt = (level: PinLevel) => hidden.filter(lane => levelOf(lane) === level).map(lane => `GPIO${lane.gpio}`)
+  const styles = new Set(digital.flatMap(lane => drawing(lane.key).lines.map(line => line.style)))
+  const isBusy = [...digital, ...lanes.analog].some(lane => drawing(lane.key).busy.length)
+  const lengths = partLengths(axisNs)
+  const canShorten = !isLive && lengths.some(length => !partNs || length < partNs)
+  const marker = laneX(placeNs, range)
 
   function move(time: number) {
     setPlaying(false)
     onPosition(time)
   }
 
-  function togglePlay() {
-    if (playing) { setPlaying(false); return }
-    startRef.current = shownTime >= endNs ? 0 : shownTime
-    if (shownTime >= endNs) onPosition(0)
-    if (endNs > 0) setPlaying(true)
+  function onSliderKey(event: KeyboardEvent<HTMLInputElement>) {
+    const next = sliderTarget(event.key, { placeNs, shownNs: range.toNs - range.fromNs, reachedNs })
+    if (next === undefined) return
+    event.preventDefault()
+    move(next)
   }
 
-  return <section id="firmware-gpio-lanes" className="panel" aria-labelledby="firmware-pins-title">
+  return <section id="firmware-gpio-lanes" ref={section} className="panel" aria-labelledby="firmware-pins-title" aria-busy={isLoading || undefined}>
     <h3 id="firmware-pins-title" className="section-title">Pins</h3>
     <div className="toolbar lab-pin-toolbar">
-      {live ? <><span className="badge" data-status="info">Live</span><span>{seconds(shownTime)}</span></> : <>
-        <button type="button" className="btn" data-variant="secondary" onClick={togglePlay}>{playing ? 'Pause' : 'Play'}</button>
-        <button type="button" className="btn" data-variant="secondary" onClick={() => move(previousTime(times, shownTime))}>Previous event</button>
-        <button type="button" className="btn" data-variant="secondary" onClick={() => move(nextTime(times, shownTime, endNs))}>Next event</button>
-        <span>{seconds(shownTime)} of {seconds(endNs)}</span>
+      {isLive ? <><span className="badge" data-status="info">Live</span><span className="num">Chip time {seconds(placeNs)}</span>
+        {reachedNs > LIVE_WINDOW_NS && <span className="muted">The last {seconds(LIVE_WINDOW_NS, 0)}. All of it opens when the device is off.</span>}</> : <>
+        <button type="button" className="btn" data-variant="secondary" onClick={() => setPlaying(!playing)}>{playing ? 'Pause' : 'Play'}</button>
+        <button type="button" className="btn" data-variant="secondary" aria-disabled={!around || undefined} onClick={() => { if (around) move(timeBefore(around, placeNs)) }}>Previous event</button>
+        <button type="button" className="btn" data-variant="secondary" aria-disabled={!around || undefined} onClick={() => { if (around) move(timeAfter(around, placeNs) ?? reachedNs) }}>Next event</button>
+        <span className="num">{seconds(placeNs)} of {seconds(mode === 'open' ? reachedNs : axisNs)}{mode === 'open' && ' so far'}</span>
+        {!!lengths.length && <label className="lab-pin-span">Show <select id="lab-pin-span" className="field-quiet" value={partNs} onChange={event => onPart(Number(event.target.value))}>
+          <option value={0}>Whole record</option>
+          {lengths.map(length => <option key={length} value={length}>{partWord(length)}</option>)}
+        </select></label>}
       </>}
     </div>
-    {!live && <div className="lab-pin-axis-row"><input className="lab-pin-slider" type="range" aria-label="Replay time" aria-valuetext={seconds(shownTime)} min="0" max={endNs} value={shownTime} onChange={event => move(Number(event.target.value))} /></div>}
+    {hasProblem && <div role="alert" className="banner" data-tone="error"><span>This part of the record could not be loaded.</span> <button type="button" className="btn" data-variant="link" onClick={onRetry}>Retry</button></div>}
+    {!isLive && <div className="lab-pin-axis-row"><input className="lab-pin-slider" type="range" aria-label="Replay time" aria-valuetext={`${seconds(placeNs)} of ${seconds(axisNs)}`} min="0" max={axisNs} step="any" value={placeNs} onKeyDown={onSliderKey} onChange={event => move(Math.round(Number(event.target.value)))} /></div>}
     {!lanes.digital.length && !lanes.analog.length && <p className="empty-state" data-inline>No pin changes recorded.</p>}
     {digital.map(lane => {
-      const word = LANE_WORDS[lane.kind] ?? lane.kind
-      const visible = lane.events.filter(event => event.at_ns <= shownTime)
       const label = labels[String(lane.gpio)]
-      const level = visible.at(-1)?.level as PinLevel | undefined
       return <div className="record-row lab-pin-lane" data-firmware-gpio={lane.key} key={lane.key}>
-        <div className="lab-pin-label"><strong>{label?.name || `GPIO${lane.gpio}`}</strong>{label && <span className="mono muted"> GPIO{lane.gpio}</span>}<span className="muted lab-pin-kind">{word}</span></div>
-        <span className="lab-pin-value">{levelWord(level, label, lane.kind)}</span>
-        <svg className="lab-pin-graph" viewBox="0 0 1000 32" preserveAspectRatio="none" role="img" aria-label={`GPIO ${lane.gpio} ${word}`}>
-          {traceSegments(visible, shownTime).map((segment, index) => <path key={index} d={waveformPath(segment.events, axisEnd)} fill="none" stroke="currentColor" strokeWidth="2" vectorEffect="non-scaling-stroke" strokeDasharray={segment.style === 'unknown' ? '5 3' : segment.style === 'undriven' ? '1 4' : undefined} strokeLinecap={segment.style === 'undriven' ? 'round' : undefined} />)}
-          <line x1={marker} x2={marker} y1="0" y2="32" stroke="currentColor" strokeWidth="1" vectorEffect="non-scaling-stroke" />
-        </svg>
+        <div className="lab-pin-label"><strong>{label?.name || `GPIO${lane.gpio}`}</strong>{label && <span className="mono muted"> GPIO{lane.gpio}</span>}<span className="muted lab-pin-kind">{laneWord(lane.kind)}</span></div>
+        <span className="lab-pin-value">{levelText(lane)}</span>
+        <LaneGraph label={`GPIO ${lane.gpio} ${laneWord(lane.kind)}`} drawing={drawing(lane.key)} range={range} marker={marker} toPath={digitalPath} />
       </div>
     })}
     {lanes.analog.map(lane => <div className="record-row lab-pin-lane" data-firmware-gpio={lane.key} key={lane.key}>
       <div className="lab-pin-label"><strong>{labels[String(lane.pin)]?.name || `GPIO${lane.pin}`}</strong>{labels[String(lane.pin)] && <span className="mono muted"> GPIO{lane.pin}</span>}<span className="muted lab-pin-kind">Voltage</span></div>
-      <span className="lab-pin-value">{voltageAt(events, lane.pin, shownTime) === undefined ? 'Not known' : `${voltageAt(events, lane.pin, shownTime)} mV`}</span>
-      <svg className="lab-pin-graph" viewBox="0 0 1000 32" preserveAspectRatio="none" role="img" aria-label={`GPIO ${lane.pin} Voltage`}>
-        <path d={analogPath(lane.steps, shownTime, axisEnd)} fill="none" stroke="currentColor" strokeWidth="2" vectorEffect="non-scaling-stroke" />
-        <line x1={marker} x2={marker} y1="0" y2="32" stroke="currentColor" strokeWidth="1" vectorEffect="non-scaling-stroke" />
-      </svg>
+      <span className="lab-pin-value">{voltageText(lane.pin)}</span>
+      <LaneGraph label={`GPIO ${lane.pin} Voltage`} drawing={drawing(lane.key)} range={range} marker={marker} toPath={voltagePath} />
     </div>)}
     {!!(digital.length || lanes.analog.length) && <div className="lab-pin-axis-row">
-      {[5, 3].map(count => <div className={`lab-pin-ticks lab-pin-ticks-${count}`} key={count}>{ticks(axisEnd, count).map((tick, index) => <span key={index}>{tick}</span>)}</div>)}
+      {[5, 3].map(count => <div className={`lab-pin-ticks lab-pin-ticks-${count}`} key={count}>{ticks(range, count).map((tick, index) => <span key={index}>{tick}</span>)}</div>)}
     </div>}
     <dl id="firmware-readout" className="sr-only">
-      <dt>Time</dt><dd>{seconds(shownTime)}</dd>
-      {digital.map(lane => {
-        const visible = lane.events.filter(event => event.at_ns <= shownTime)
-        const value = visible.at(-1)?.level as PinLevel | undefined
-        return <div className="lab-pin-reading" key={lane.key}><dt>GPIO {lane.gpio} {LANE_WORDS[lane.kind] ?? lane.kind} {labels[String(lane.gpio)]?.name}</dt><dd>{levelWord(value, labels[String(lane.gpio)], lane.kind)}</dd></div>
-      })}
-      {lanes.analog.map(lane => {
-        const voltage = voltageAt(events, lane.pin, shownTime)
-        return <div className="lab-pin-reading" key={lane.key}><dt>GPIO {lane.pin} Voltage {labels[String(lane.pin)]?.name}</dt><dd>{voltage === undefined ? 'Not known' : `${voltage} mV`}</dd></div>
-      })}
+      <dt>Time</dt><dd>{seconds(placeNs)}</dd>
+      {digital.map(lane => <div className="lab-pin-reading" key={lane.key}><dt>GPIO {lane.gpio} {laneWord(lane.kind)} {labels[String(lane.gpio)]?.name}</dt><dd>{levelText(lane)}</dd></div>)}
+      {lanes.analog.map(lane => <div className="lab-pin-reading" key={lane.key}><dt>GPIO {lane.pin} Voltage {labels[String(lane.pin)]?.name}</dt><dd>{voltageText(lane.pin)}</dd></div>)}
     </dl>
+    {isBusy && <p className="muted">Filled: changes too fast to draw at this width.{canShorten && ' Choose a shorter part under Show.'}</p>}
     {!!hiddenAt('Z').length && <p className="muted">Not driven by the chip: {joinPins(hiddenAt('Z'))}.</p>}
     {!!hiddenAt('X').length && <p className="muted">Level not known: {joinPins(hiddenAt('X'))}.</p>}
-    {(dashed || dotted) && <p className="muted">{dashed && 'Dashed: not known.'}{dashed && dotted && ' '}{dotted && 'Dotted: not driven by the chip.'}</p>}
+    {(styles.has('unknown') || styles.has('undriven')) && <p className="muted">{styles.has('unknown') && 'Dashed: not known.'}{styles.has('unknown') && styles.has('undriven') && ' '}{styles.has('undriven') && 'Dotted: not driven by the chip.'}</p>}
+    {mode === 'open' && <p className="muted">The run goes on. Empty: not reached yet.</p>}
   </section>
+}
+
+function LaneGraph({ label, drawing, range, marker, toPath }: { label: string; drawing: LaneDrawing; range: TimeRange; marker: number; toPath: typeof digitalPath }) {
+  const shapes = useMemo(() => <>
+    {drawing.busy.map((band, index) => <rect className="lab-pin-busy" key={index} x={laneX(band.fromNs, range)} width={laneX(band.toNs, range) - laneX(band.fromNs, range)} y="4" height="24" />)}
+    {drawing.lines.map((line, index) => <path key={index} d={toPath(line, range)} fill="none" stroke="currentColor" strokeWidth="2" vectorEffect="non-scaling-stroke" strokeDasharray={DASHES[line.style]} strokeLinecap={line.style === 'undriven' ? 'round' : undefined} />)}
+  </>, [drawing, range.fromNs, range.toNs, toPath])
+  return <svg className="lab-pin-graph" viewBox="0 0 1000 32" preserveAspectRatio="none" role="img" aria-label={label}>
+    {shapes}
+    <line x1={marker} x2={marker} y1="0" y2="32" stroke="currentColor" strokeWidth="1" vectorEffect="non-scaling-stroke" />
+  </svg>
+}
+
+const SMALL_STEP = 0.01
+const LARGE_STEP = 0.1
+
+/** Where a key on the slider goes: steps of what is shown, not of the whole record. */
+export function sliderTarget(key: string, { placeNs, shownNs, reachedNs }: { placeNs: number; shownNs: number; reachedNs: number }): number | undefined {
+  const steps: Record<string, number> = {
+    ArrowLeft: -SMALL_STEP, ArrowDown: -SMALL_STEP, ArrowRight: SMALL_STEP, ArrowUp: SMALL_STEP,
+    PageDown: -LARGE_STEP, PageUp: LARGE_STEP, Home: -Infinity, End: Infinity,
+  }
+  if (!Object.hasOwn(steps, key)) return undefined
+  return Math.round(Math.max(0, Math.min(reachedNs, placeNs + steps[key] * shownNs)))
+}
+
+type Playing = { canPlay: boolean; isWaiting: boolean; placeNs: number; reachedNs: number; onPosition(next: number | null): void }
+
+/** Moves the place with the clock, and stands still while the values at the place are not loaded. */
+function usePlaying({ canPlay, isWaiting, placeNs, reachedNs, onPosition }: Playing) {
+  const [playing, setPlaying] = useState(false)
+  const latest = useRef({ isWaiting, placeNs, reachedNs, onPosition })
+  latest.current = { isWaiting, placeNs, reachedNs, onPosition }
+
+  useEffect(() => {
+    if (!playing || !canPlay) return
+    let frame = 0
+    let last: number | undefined
+    let playedNs = latest.current.placeNs >= latest.current.reachedNs ? 0 : latest.current.placeNs
+    latest.current.onPosition(playedNs)
+    const tick = (timestamp: number) => {
+      const { isWaiting: waits, reachedNs: endNs, onPosition: go } = latest.current
+      if (!waits && last !== undefined) playedNs = Math.min(endNs, playedNs + Math.round((timestamp - last) * 1_000_000))
+      last = timestamp
+      go(playedNs)
+      if (playedNs >= endNs) setPlaying(false)
+      else frame = requestAnimationFrame(tick)
+    }
+    frame = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(frame)
+  }, [playing, canPlay])
+
+  useEffect(() => { if (!canPlay) setPlaying(false) }, [canPlay])
+  return { playing, setPlaying }
 }

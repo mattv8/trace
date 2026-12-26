@@ -2,6 +2,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, it } from 'vitest'
 import { LabSerial } from './LabSerial.tsx'
+import { appendSerial, EMPTY_TAIL } from './serialTail'
 
 it('does not show serial output to viewers', () => {
   const html = renderToStaticMarkup(createElement(LabSerial, { allowed: false, live: false, caption: 'Complete', resolvedTheme: 'light', text: 'secret' }))
@@ -18,4 +19,15 @@ it('renders escaped plain text while the terminal loads', () => {
   expect(html).toContain('aria-hidden="true"')
   expect(html).toContain('Complete text')
   expect(html).toContain('A note')
+})
+
+it('renders a text that grows, and the parts of a long one', () => {
+  const tail = appendSerial(EMPTY_TAIL, 0, new TextEncoder().encode('\x1b[31mready\x1b[0m'))
+  expect(renderToStaticMarkup(createElement(LabSerial, { allowed: true, live: true, caption: 'As printed', resolvedTheme: 'light', tail }))).toContain('<pre class="sr-only">ready</pre>')
+  const pages = { part: 48, count: 48, isLoading: false, hasProblem: false, onPart: () => {} }
+  const html = renderToStaticMarkup(createElement(LabSerial, { allowed: true, live: false, caption: 'Not on the time axis', resolvedTheme: 'light', text: 'end', pages }))
+  expect(html).toContain('id="firmware-serial-pages"')
+  expect(html).toMatch(/<label>Part <input id="firmware-serial-part"[^>]*value="48"[^>]*\/> of 48<\/label>/)
+  expect(html).toMatch(/<button[^>]*aria-disabled="true"[^>]*>Later/)
+  expect(html).not.toMatch(/<button[^>]*aria-disabled="true"[^>]*>Earlier/)
 })

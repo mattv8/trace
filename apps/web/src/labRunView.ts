@@ -1,14 +1,8 @@
-import type { FirmwareSerial, SessionPhase } from './firmwareLive'
+import type { FirmwareRun, FirmwareSerial, SessionPhase } from './firmwareLive'
 import type { LiveSession } from './liveSession'
-import { serialNote } from './labSerial'
-
-export function lastEventTime(events: { at_ns: number }[]): number {
-  return events.reduce((latest, event) => Math.max(latest, event.at_ns), 0)
-}
-
-export function axisEnd(run: { kind: string; scenario: { end_ns: number } }, events: { at_ns: number }[]): number {
-  return run.kind === 'live' ? Math.max(1_000_000_000, lastEventTime(events)) : run.scenario.end_ns
-}
+import { formatBytes, serialNote } from './labSerial'
+import { isOpen, type RunSerial } from './runData'
+import { heldBytes, partCount, type SerialTail } from './serialTail'
 
 export function pressBlock(input: { canWrite: boolean; current: boolean; phase: SessionPhase; injectable: number[]; gpio: number | null }): string {
   if (!input.canWrite) return 'Only owners and editors can press buttons.'
@@ -18,18 +12,39 @@ export function pressBlock(input: { canWrite: boolean; current: boolean; phase: 
   return ''
 }
 
-export function serialView({ session, serial, status, loading }: { session: LiveSession | null; serial: FirmwareSerial | null; status: string; loading: boolean }): { text?: string; pieces?: Uint8Array[]; live: boolean; caption: string; note: string } {
-  if (session && session.phase !== 'off') return {
-    pieces: session.pieces, live: true, caption: 'As the firmware prints it',
-    note: session.serialTruncated ? 'Only the first 256 KiB are kept.' : serialNote(session.serialBytes, session.serialBytes, false, true),
+const COMPLETE = 'Complete text, not on the time axis'
+const AS_PRINTED = 'As the firmware prints it'
+const NO_TEXT = { text: '', live: false, caption: COMPLETE, note: '' }
+
+export type SerialText = { text?: string; tail?: SerialTail; live: boolean; caption: string; note: string }
+type SerialInput = { session: LiveSession | null; serial: RunSerial | null; run: Pick<FirmwareRun, 'kind' | 'status'>; loading: boolean }
+
+function growingText(tail: SerialTail, bytes: number): SerialText {
+  const isCut = (tail.blocks[0]?.from ?? 0) > 0
+  return { tail, live: true, caption: AS_PRINTED, note: isCut ? `Showing the last ${formatBytes(heldBytes(tail))} of ${formatBytes(bytes)}.` : serialNote(heldBytes(tail), bytes, false, true) }
+}
+
+function storedText({ text, bytes, truncated }: FirmwareSerial): SerialText {
+  return {
+    text, live: false, caption: truncated ? 'First part of the text, not on the time axis' : COMPLETE,
+    note: serialNote(new TextEncoder().encode(text).length, bytes, truncated, false),
   }
-  if (serial) return {
-    text: serial.text, live: false, caption: serial.truncated ? 'First part of the text, not on the time axis' : 'Complete text, not on the time axis',
-    note: serialNote(new TextEncoder().encode(serial.text).length, serial.bytes, serial.truncated, false),
-  }
-  const caption = 'Complete text, not on the time axis'
-  if (session && loading) return { pieces: session.pieces, live: false, caption, note: '' }
-  if (loading) return { text: '', live: false, caption, note: '' }
-  if (status === 'queued' || status === 'running') return { text: '', live: false, caption, note: 'Serial output appears when the run has finished.' }
-  return { text: '', live: false, caption, note: serialNote(0, 0, false, false) }
+}
+
+/** The text of a run, but for the parts of one that is too long to show at once. */
+export function serialView({ session, serial, run, loading }: SerialInput): SerialText {
+  if (session && session.phase !== 'off') return growingText(session.serial, session.serialBytes)
+  if (serial && 'stored' in serial) return storedText(serial.stored)
+  if (serial) return isOpen(run) ? growingText(serial.tail, serial.bytes)
+    : { tail: serial.tail, live: false, caption: COMPLETE, note: serialNote(heldBytes(serial.tail), serial.bytes, false, false) }
+  if (loading) return session ? { tail: session.serial, live: false, caption: COMPLETE, note: '' } : NO_TEXT
+  if (!isOpen(run)) return { ...NO_TEXT, note: serialNote(0, 0, false, false) }
+  return run.kind === 'qualification'
+    ? { ...NO_TEXT, note: 'Serial output appears when the run has finished.' }
+    : { ...NO_TEXT, caption: AS_PRINTED, note: serialNote(0, 0, false, true) }
+}
+
+/** How many parts the text of an ended run is read in. */
+export function serialParts(serial: RunSerial | null, run: Pick<FirmwareRun, 'status'>): number {
+  return serial && 'bytes' in serial && !isOpen(run) ? partCount(serial.bytes) : 1
 }

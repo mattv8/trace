@@ -1,0 +1,147 @@
+import type { FirmwareEvent, FirmwareMark, FirmwareMarks, FirmwareTrace } from './firmwareLive'
+
+/** So many events are loaded and drawn one by one. A longer record is drawn from marks. */
+export const MOST_EVENTS = 10_000
+const MOST_MARKS = 4000
+
+/** A piece of the record: the last events of every pin before it, then every event in it. */
+export type Stretch = {
+  fromNs: number
+  /** Every event before this time is known. */
+  knownNs: number
+  state: FirmwareEvent[]
+  events: FirmwareEvent[]
+  /** The cursor of the next page. */
+  next: number
+  /** Whether the server had more events than these. */
+  more: boolean
+}
+
+/** A piece of the record with too many events to draw one by one, from what held at its start to what held at its end. */
+export type Overview = { fromNs: number; toNs: number; marks: FirmwareMark[]; events: number }
+
+/** Reads the record of one run. */
+export type RecordSource = {
+  after(cursor: number, signal: AbortSignal): Promise<FirmwareTrace>
+  from(ns: number, signal: AbortSignal): Promise<FirmwareTrace>
+  marks(range: { fromNs: number; toNs: number }, signal: AbortSignal): Promise<FirmwareMarks>
+}
+
+export function laneKey(event: FirmwareEvent): string {
+  return `${event.gpio ?? event.pin}-${event.kind}`
+}
+
+/** The last event of every lane, and the last of every other kind. The events are in order. */
+export function lastEvents(events: FirmwareEvent[], before: FirmwareEvent[] = []): FirmwareEvent[] {
+  const last = new Map(before.map(event => [laneKey(event), event]))
+  for (const event of events) last.set(laneKey(event), event)
+  return [...last.values()]
+}
+
+export function lastEventTime(events: { at_ns: number }[]): number {
+  return events.reduce((latest, event) => Math.max(latest, event.at_ns), 0)
+}
+
+/** How many of the events, which are in order, lie at or before a time. */
+export function countUntil(events: { at_ns: number }[], ns: number): number {
+  let low = 0
+  let high = events.length
+  while (low < high) {
+    const middle = (low + high) >>> 1
+    if (events[middle].at_ns <= ns) low = middle + 1
+    else high = middle
+  }
+  return low
+}
+
+export function covers(stretch: Stretch, ns: number): boolean {
+  return stretch.fromNs <= ns && (ns < stretch.knownNs || (!stretch.more && ns === stretch.knownNs))
+}
+
+/** The events that hold at a place, one of every lane. */
+export function eventsAt(stretch: Stretch, ns: number): FirmwareEvent[] {
+  return lastEvents(stretch.events.slice(0, countUntil(stretch.events, ns)), stretch.state)
+}
+
+/** 0 if nothing comes before. */
+export function timeBefore(stretch: Stretch, ns: number): number {
+  for (let index = countUntil(stretch.events, ns) - 1; index >= 0; index--) {
+    if (stretch.events[index].at_ns < ns) return stretch.events[index].at_ns
+  }
+  return lastEventTime(stretch.state.filter(event => event.at_ns < ns))
+}
+
+export function timeAfter(stretch: Stretch, ns: number): number | undefined {
+  return stretch.events[countUntil(stretch.events, ns)]?.at_ns
+}
+
+export function checkCursor(page: FirmwareTrace, cursor: number): void {
+  if (page.next < cursor || (page.more && page.next === cursor)) throw new Error('Invalid trace cursor.')
+}
+
+function knownUntil(page: FirmwareTrace, reachedNs: number): number {
+  return page.more ? lastEventTime(page.events) : reachedNs
+}
+
+/** `reachedNs` is how far the record was complete before the request. */
+type LoadRange = { fromNs: number; toNs: number; reachedNs: number }
+
+/** All events from one time up to and including another, or up to the time the record has reached. */
+export async function loadStretch(source: RecordSource, { fromNs, toNs, reachedNs }: LoadRange, signal: AbortSignal): Promise<Stretch> {
+  const page = await source.from(fromNs, signal)
+  const first: Stretch = { fromNs, knownNs: knownUntil(page, reachedNs), state: page.state ?? [], events: page.events, next: page.next, more: page.more }
+  return first.more && first.knownNs <= toNs ? extendStretch(source, first, { toNs, reachedNs }, signal) : first
+}
+
+export async function extendStretch(source: RecordSource, stretch: Stretch, { toNs, reachedNs }: Omit<LoadRange, 'fromNs'>, signal: AbortSignal): Promise<Stretch> {
+  const pages = [stretch.events]
+  let { next } = stretch
+  let page: FirmwareTrace
+  do {
+    page = await source.after(next, signal)
+    checkCursor(page, next)
+    next = page.next
+    pages.push(page.events)
+  } while (page.more && lastEventTime(page.events) <= toNs)
+  return { ...stretch, events: pages.flat(), knownNs: knownUntil(page, reachedNs), next, more: page.more }
+}
+
+async function closingMark(source: RecordSource, ns: number, signal: AbortSignal): Promise<FirmwareMark> {
+  const { events, state } = await source.from(ns, signal)
+  return { seq: Infinity, at_ns: ns, state: lastEvents(events.slice(0, countUntil(events, ns)), state) }
+}
+
+async function openingMark(source: RecordSource, ns: number, signal: AbortSignal): Promise<FirmwareMark> {
+  return { seq: 0, at_ns: ns, state: ns ? (await source.from(ns, signal)).state ?? [] : [] }
+}
+
+/** The marks between two times, closed by what held at the first and at the last. */
+export async function loadOverview(source: RecordSource, range: { fromNs: number; toNs: number }, signal: AbortSignal): Promise<Overview> {
+  const [answer, first, last] = await Promise.all([
+    source.marks(range, signal), openingMark(source, range.fromNs, signal), closingMark(source, range.toNs, signal),
+  ])
+  return { ...range, marks: [first, ...marksInside(answer.marks, range), last], events: answer.events }
+}
+
+/** Reads on where an overview ended, for a run that goes on. */
+export async function extendOverview(source: RecordSource, overview: Overview, toNs: number, signal: AbortSignal): Promise<Overview> {
+  const kept = overview.marks.slice(0, -1)
+  const range = { fromNs: kept[kept.length - 1].at_ns, toNs }
+  const [answer, last] = await Promise.all([source.marks(range, signal), closingMark(source, toNs, signal)])
+  const marks = [...kept, ...marksInside(answer.marks, range), last]
+  return { ...overview, toNs, marks: marks.length > MOST_MARKS ? everySecond(marks) : marks }
+}
+
+function marksInside(marks: FirmwareMark[], { fromNs, toNs }: { fromNs: number; toNs: number }): FirmwareMark[] {
+  return marks.filter(mark => mark.at_ns > fromNs && mark.at_ns < toNs)
+}
+
+/** Keeps the first and the last. */
+export function everySecond(marks: FirmwareMark[]): FirmwareMark[] {
+  return marks.filter((_, index) => index % 2 === 0 || index === marks.length - 1)
+}
+
+/** What holds at the end of an overview, as a piece of the record of no length. */
+export function endOf(overview: Overview): Stretch {
+  return { fromNs: overview.toNs, knownNs: overview.toNs, state: overview.marks[overview.marks.length - 1].state, events: [], next: 0, more: false }
+}

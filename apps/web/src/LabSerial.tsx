@@ -1,19 +1,28 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import type { KeyboardEvent } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import type { FormEvent, KeyboardEvent } from 'react'
 import type { Terminal } from '@xterm/xterm'
 import { CopyButton } from './CopyButton'
-import { decodePieces, plainText, terminalTheme } from './labSerial'
+import { plainText, terminalTheme } from './labSerial'
+import { blockText, type SerialTail } from './serialTail'
 import './LabSerial.css'
 
 type SerialProps = {
+  /** The whole text or a part of it. A text that grows comes as `tail` instead. */
   text?: string
-  pieces?: Uint8Array[]
+  tail?: SerialTail
   live: boolean
   caption: string
   note?: string
   allowed: boolean
   resolvedTheme: 'dark' | 'light'
+  /** For a text that is too long to show at once. Parts are counted from 1. */
+  pages?: SerialPages
 }
+
+export type SerialPages = { part: number; count: number; isLoading: boolean; hasProblem: boolean; onPart(part: number): void }
+
+/** Enough for a part of the text in short lines. */
+const SCROLLBACK_LINES = 20_000
 
 function readTheme(container: HTMLElement) {
   const probe = document.createElement('span')
@@ -29,16 +38,52 @@ function readTheme(container: HTMLElement) {
   }
 }
 
-export function LabSerial({ text, pieces, live, caption, note, allowed, resolvedTheme }: SerialProps) {
+/** Writes what the terminal does not show yet, and says how far it has come. */
+function writeTail(term: Terminal, { blocks, next }: SerialTail, written: number | undefined): number {
+  const start = blocks[0]?.from ?? next
+  const goesOn = written !== undefined && start <= written && written <= next
+  if (!goesOn) term.reset()
+  for (const { from, bytes } of blocks) {
+    const known = goesOn ? Math.max(0, written - from) : 0
+    if (known < bytes.length) term.write(bytes.subarray(known))
+  }
+  return next
+}
+
+function SerialPager({ part, count, isLoading, hasProblem, onPart }: SerialPages) {
+  const [typed, setTyped] = useState(String(part))
+  useEffect(() => setTyped(String(part)), [part])
+
+  function open(event: FormEvent) {
+    event.preventDefault()
+    const wanted = Math.round(Number(typed.trim().replace(',', '.')))
+    const nearest = Number.isNaN(wanted) || !typed.trim() ? part : Math.max(1, Math.min(count, wanted))
+    setTyped(String(nearest))
+    onPart(nearest)
+  }
+
+  return <form className="toolbar lab-serial-pages" id="firmware-serial-pages" onSubmit={open}>
+    <button type="button" className="btn" data-variant="secondary" aria-disabled={part <= 1 || undefined} onClick={() => { if (part > 1) onPart(part - 1) }}>Earlier</button>
+    <button type="button" className="btn" data-variant="secondary" aria-disabled={part >= count || undefined} onClick={() => { if (part < count) onPart(part + 1) }}>Later</button>
+    <label>Part <input id="firmware-serial-part" className="num" inputMode="numeric" autoComplete="off" value={typed} onChange={event => setTyped(event.target.value)} /> of {count}</label>
+    {isLoading && <span className="muted">Loading…</span>}
+    {hasProblem && <span role="alert">This part of the text could not be loaded. <button type="button" className="btn" data-variant="link" onClick={() => onPart(part)}>Retry</button></span>}
+  </form>
+}
+
+export function LabSerial({ text, tail, live, caption, note, allowed, resolvedTheme, pages }: SerialProps) {
   const container = useRef<HTMLDivElement>(null)
   const layer = useRef<HTMLDivElement>(null)
   const plain = useRef<HTMLPreElement>(null)
   const terminal = useRef<Terminal | null>(null)
-  const current = useRef({ text, pieces, live })
-  current.current = { text, pieces, live }
-  const written = useRef<{ text?: string; pieces?: Uint8Array[] }>({})
+  const current = useRef({ text, tail, live })
+  current.current = { text, tail, live }
+  const written = useRef<{ text?: string; next?: number }>({})
   const [loaded, setLoaded] = useState(false)
-  const shown = useMemo(() => plainText(text ?? decodePieces(pieces ?? [])), [text, pieces])
+  const plainBlocks = useMemo(() => text !== undefined
+    ? [{ from: 0, text: plainText(text) }]
+    : (tail?.blocks ?? []).map(block => ({ from: block.from, text: blockText(block) })), [text, tail])
+  const shown = plainBlocks.map(block => <Fragment key={block.from}>{block.text}</Fragment>)
 
   function scrollTerminal(event: KeyboardEvent<HTMLDivElement>) {
     const term = terminal.current
@@ -62,18 +107,14 @@ export function LabSerial({ text, pieces, live, caption, note, allowed, resolved
     const previous = written.current
     const atBottom = term.buffer.active.viewportY >= term.buffer.active.baseY
     if (next.text !== undefined) {
-      if (next.text !== previous.text || previous.pieces !== undefined) {
+      if (next.text !== previous.text || previous.next !== undefined) {
         term.reset()
         term.write(next.text)
       }
-    } else if (next.pieces !== previous.pieces) {
-      const old = previous.pieces ?? []
-      const nextPieces = next.pieces ?? []
-      const appended = previous.text === undefined && old.length <= nextPieces.length && old.every((piece, index) => piece === nextPieces[index])
-      if (!appended) term.reset()
-      for (const piece of nextPieces.slice(appended ? old.length : 0)) term.write(piece)
+      written.current = { text: next.text }
+    } else if (next.tail) {
+      written.current = { next: writeTail(term, next.tail, previous.next) }
     }
-    written.current = { text: next.text, pieces: next.pieces?.slice() }
     if (next.live && atBottom) term.scrollToBottom()
   }
 
@@ -89,7 +130,7 @@ export function LabSerial({ text, pieces, live, caption, note, allowed, resolved
         if (cancelled) return
         instance = new xterm.Terminal({
           disableStdin: true, convertEol: true, cursorBlink: false, cursorInactiveStyle: 'none',
-          scrollback: 5000, fontSize: 12, fontFamily: getComputedStyle(element).getPropertyValue('--font-mono').trim(),
+          scrollback: SCROLLBACK_LINES, fontSize: 12, fontFamily: getComputedStyle(element).getPropertyValue('--font-mono').trim(),
           linkHandler: { activate() {} }, theme: readTheme(element),
         })
         const addon = new fit.FitAddon()
@@ -120,7 +161,7 @@ export function LabSerial({ text, pieces, live, caption, note, allowed, resolved
     }
   }, [allowed])
 
-  useEffect(() => { updateOutput() }, [text, pieces, live])
+  useEffect(() => { updateOutput() }, [text, tail, live])
   useEffect(() => {
     if (terminal.current && container.current) terminal.current.options.theme = readTheme(container.current)
   }, [resolvedTheme])
@@ -129,15 +170,16 @@ export function LabSerial({ text, pieces, live, caption, note, allowed, resolved
     <div className="lab-serial-head" data-serial-head>
       <h3 id="firmware-serial-title" className="section-title">Serial output</h3>
       <span className="muted">{caption}</span>
-      {allowed && <CopyButton target="serial" name="serial output" text={shown} source={plain} idleLabel="Copy" />}
+      {allowed && <CopyButton target="serial" name="serial output" text={plainBlocks.map(block => block.text).join('')} source={plain} idleLabel="Copy" />}
     </div>
     {!allowed ? <p className="muted">Only owners and editors can read serial output, because firmware can print passwords.</p> : <>
-      <div ref={container} className="lab-serial-terminal" role="log" aria-label="Serial output" aria-live="off" tabIndex={0} onKeyDown={scrollTerminal}>
+      <div ref={container} className="lab-serial-terminal" role="log" aria-label="Serial output" aria-live="off" aria-busy={pages?.isLoading || undefined} tabIndex={0} onKeyDown={scrollTerminal}>
         <pre ref={plain} className="sr-only">{shown}</pre>
         <div ref={layer} className="lab-serial-layer" data-serial-layer aria-hidden="true">
           {!loaded && <pre className="lab-serial-fallback mono">{shown}</pre>}
         </div>
       </div>
+      {pages && <SerialPager {...pages} />}
       {note && <p className="muted">{note}</p>}
     </>}
   </section>

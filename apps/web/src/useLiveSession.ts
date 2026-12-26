@@ -55,6 +55,7 @@ export function useLiveSession({ api, name, onUnauthorized }: Options): {
     void follow({
       session: start, signal: abort.signal,
       poll: (cursor, signal) => api.firmwareLivePoll(name, run.id, cursor, signal),
+      marks: (fromNs, signal) => api.firmwareMarks(name, run.id, { fromNs, toNs: Number.MAX_SAFE_INTEGER }, signal),
       onChange: value => { if (valid(version)) publish(value) },
       wait: abortableWait, now: Date.now,
     }).then(result => {

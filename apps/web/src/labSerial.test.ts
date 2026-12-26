@@ -1,7 +1,7 @@
 // @ts-expect-error Node types are not installed in the web package.
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { decodePieces, fromBase64, plainText, serialNote, terminalTheme, TERMINAL_TOKENS } from './labSerial'
+import { fromBase64, plainText, serialNote, terminalTheme, TERMINAL_TOKENS } from './labSerial'
 
 describe('serial text', () => {
   it('strips terminal controls without interpreting markup', () => {
@@ -18,10 +18,8 @@ describe('serial text', () => {
     expect(theme.selectionBackground).toBe('read:--color-accent-soft')
   })
 
-  it('decodes base64 and streams split UTF-8', () => {
+  it('decodes base64', () => {
     expect(Array.from(fromBase64('aMOp'))).toEqual([104, 195, 169])
-    expect(decodePieces([new Uint8Array([104, 195]), new Uint8Array([169])])).toBe('hé')
-    expect(decodePieces([new Uint8Array([195])])).toBe('�')
   })
 
   it('describes truncated, empty and complete output', () => {

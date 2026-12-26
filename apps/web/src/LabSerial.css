@@ -33,6 +33,10 @@
   overflow-wrap: anywhere;
 }
 
+.lab-serial-pages { flex-wrap: wrap; }
+
+.lab-serial-pages input { width: 56px; }
+
 @container (min-width: 600px) {
   #firmware-serial { display: grid; grid-template-rows: auto minmax(320px, 1fr) auto; align-content: stretch; }
   .lab-serial-terminal { height: auto; min-height: 320px; }
@@ -42,4 +46,8 @@
 
 @media (max-width: 719px) {
   .lab-serial-terminal { max-height: 40dvh; }
+}
+
+@media (pointer: coarse) {
+  .lab-serial-pages input { min-height: var(--h-touch); font-size: 16px; }
 }

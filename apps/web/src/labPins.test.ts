@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { analogPath, buildLanes, eventTimes, levelAt, levelWord, nextTime, previousTime, seconds, ticks, voltageAt, type PinEvent } from './labPins'
+import { analogPath, buildLanes, levelAt, levelWord, partLengths, seconds, shownRange, ticks, voltageAt, type PinEvent } from './labPins'
 
+const S = 1_000_000_000
 const events: PinEvent[] = [
   { at_ns: 5, kind: 'gpio', gpio: 25, level: 1 },
   { at_ns: 1, kind: 'input', gpio: 25, level: 0 },
@@ -14,13 +15,20 @@ const events: PinEvent[] = [
 ]
 
 describe('pin lanes', () => {
-  it('groups and sorts visible digital and analog lanes', () => {
-    const lanes = buildLanes(events, 10)
-    expect(lanes.digital.map(lane => lane.key)).toEqual(['2-gpio', '25-gpio', '25-input'])
+  it('groups and sorts digital and analog lanes', () => {
+    const lanes = buildLanes(events, [])
+    expect(lanes.digital.map(lane => lane.key)).toEqual(['2-gpio', '25-gpio', '25-input', '99-gpio'])
     expect(lanes.digital[1].events.map(event => event.at_ns)).toEqual([5, 8, 9])
-    expect(lanes.analog).toEqual([{ key: '34-analog', pin: 34, steps: [
-      { at_ns: 0, mv: 0 }, { at_ns: 4, mv: 1000 }, { at_ns: 6, mv: 2000 },
-    ] }])
+    expect(lanes.analog.map(lane => [lane.key, lane.pin, lane.events.map(({ at_ns, mv }) => [at_ns, mv])])).toEqual([['34-analog', 34, [[0, 0], [4, 1000], [6, 2000]]]])
+  })
+  it('keeps the lanes that only the marks of the record name', () => {
+    const marks = [
+      { seq: 1, at_ns: 1, state: [{ at_ns: 0, kind: 'gpio', gpio: 4, level: 'Z' as const }, { at_ns: 0, kind: 'gpio', gpio: 7, level: 'Z' as const }, { at_ns: 1, kind: 'gpio', gpio: 5, level: 1 }] },
+      { seq: 9, at_ns: 9, state: [{ at_ns: 0, kind: 'gpio', gpio: 4, level: 'Z' as const }, { at_ns: 8, kind: 'gpio', gpio: 7, level: 'Z' as const }, { at_ns: 7, kind: 'gpio', gpio: 5, level: 'Z' as const }, { at_ns: 3, kind: 'analog', pin: 34, mv: 5 }] },
+    ]
+    const lanes = buildLanes(events.slice(0, 1), marks)
+    expect(lanes.digital.map(lane => [lane.key, lane.isDriven, lane.events.length])).toEqual([['4-gpio', false, 0], ['5-gpio', true, 0], ['7-gpio', true, 0], ['25-gpio', true, 1]])
+    expect(lanes.analog.map(lane => lane.key)).toEqual(['34-analog'])
   })
   it('draws scaled voltage steps held to the playhead', () => {
     expect(analogPath([{ at_ns: 0, mv: 0 }, { at_ns: 5, mv: 1000 }, { at_ns: 8, mv: 3300 }], 10, 10))
@@ -40,14 +48,6 @@ describe('pin lanes', () => {
     expect(voltageAt(events, 34, 5)).toBe(1000)
     expect(voltageAt(events, 34, 10)).toBe(2000)
   })
-  it('sorts unique event times and steps strictly to neighbors', () => {
-    const times = eventTimes([...events, events[0]], 9)
-    expect(times).toEqual([0, 1, 2, 4, 5, 6, 8, 9])
-    expect(previousTime(times, 0)).toBe(0)
-    expect(previousTime(times, 5)).toBe(4)
-    expect(nextTime(times, 5, 10)).toBe(6)
-    expect(nextTime(times, 9, 10)).toBe(10)
-  })
   it('formats seconds and state words', () => {
     expect(seconds(2_400_000_000)).toBe('2.40 s')
     expect([1, 0, 'Z', 'X', undefined].map(level => levelWord(level as 1 | 0 | 'Z' | 'X' | undefined)))
@@ -58,7 +58,32 @@ describe('pin lanes', () => {
     expect(levelWord(1, { name: 'K1', kind: 'relay', active: 0 })).toBe('Open')
     expect(levelWord(0, { name: 'SW1', kind: 'button', active: 0 }, 'input')).toBe('Pressed')
     expect(levelWord(0, { name: 'SW1', kind: 'button', active: 0 }, 'gpio')).toBe('Low')
-    expect(ticks(10_000_000_000, 5)).toEqual(['0 s', '2.5 s', '5 s', '7.5 s', '10 s'])
-    expect(ticks(10_000_000_000, 3)).toEqual(['0 s', '5 s', '10 s'])
+    expect(ticks({ fromNs: 0, toNs: 10 * S }, 5)).toEqual(['0 s', '2.5 s', '5 s', '7.5 s', '10 s'])
+    expect(ticks({ fromNs: 0, toNs: 10 * S }, 3)).toEqual(['0 s', '5 s', '10 s'])
+    expect(ticks({ fromNs: 294.1 * S, toNs: 294.2 * S }, 5)).toEqual(['294.1 s', '294.125 s', '294.15 s', '294.175 s', '294.2 s'])
+  })
+})
+
+describe('the part that is shown', () => {
+  const ended = { mode: 'ended' as const, axisNs: 1200.5 * S, reachedNs: 1200.5 * S }
+
+  it('offers only parts that are shorter than the record', () => {
+    expect(partLengths(1200 * S)).toEqual([100 * S, 10 * S, S, S / 10])
+    expect(partLengths(10 * S)).toEqual([S, S / 10])
+    expect(partLengths(S / 10)).toEqual([])
+  })
+  it('stands still while the place is in it and turns the page when the place leaves it', () => {
+    expect(shownRange(ended, 10 * S, 294.1 * S)).toEqual({ fromNs: 290 * S, toNs: 300 * S })
+    expect(shownRange(ended, 10 * S, 299.9 * S)).toEqual({ fromNs: 290 * S, toNs: 300 * S })
+    expect(shownRange(ended, 10 * S, 300 * S)).toEqual({ fromNs: 300 * S, toNs: 310 * S })
+    expect(shownRange(ended, 10 * S, 1200.5 * S)).toEqual({ fromNs: 1190.5 * S, toNs: 1200.5 * S })
+  })
+  it('shows everything without a length, or with one that is not shorter', () => {
+    expect(shownRange(ended, 0, 5 * S)).toEqual({ fromNs: 0, toNs: 1200.5 * S })
+    expect(shownRange({ ...ended, axisNs: 5 * S }, 10 * S, S)).toEqual({ fromNs: 0, toNs: 5 * S })
+  })
+  it('shows the last minute of a live view', () => {
+    expect(shownRange({ mode: 'live', axisNs: 20 * S, reachedNs: 20 * S }, 10 * S, 20 * S)).toEqual({ fromNs: 0, toNs: 20 * S })
+    expect(shownRange({ mode: 'live', axisNs: 251 * S, reachedNs: 251 * S }, 0, 251 * S)).toEqual({ fromNs: 191 * S, toNs: 251 * S })
   })
 })

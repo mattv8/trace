@@ -12,10 +12,13 @@ import { createPresser, type Presser } from './labPress'
 import type { LabFirmwareRun } from './lab'
 import { problemText } from './labProblems'
 import type { RunEnding } from './labRuns'
-import { axisEnd, lastEventTime, pressBlock, serialView } from './labRunView'
+import { pressBlock, serialParts, serialView } from './labRunView'
+import { eventsAt } from './pinRecord'
 import { useTheme } from './theme'
 import { useFirmwareRun } from './useFirmwareRun'
 import type { useLiveSession } from './useLiveSession'
+import { useRunPins } from './useRunPins'
+import { useSerialPart } from './useSerialPart'
 
 export type BoardState = { readings: IoReading[]; live: boolean; pressed: ReadonlySet<string>; blocked(part: HumanIoPart): string; onPress(part: HumanIoPart): void; onRelease(ref: string): void; restart?: { available: boolean; run(): void } }
 type Props = { api: ReturnType<typeof createApi>; name: string; revision: string; history: string[]; now: Date; current: boolean; canWrite: boolean; runId: string; listed: FirmwareRun; times?: FirmwareTimes; capabilities: FirmwareCapabilities; labels: Record<string, PinLabel>; live: ReturnType<typeof useLiveSession>; board: ((state: BoardState) => ReactNode) | null; visible(): boolean; onCreated(run: FirmwareRun): void; onUnauthorized(error: unknown): void
@@ -29,9 +32,11 @@ export function LabRunView({ api, name, revision, history, now, current, canWrit
   const loaded = useFirmwareRun({ api, name, runId: following ? '' : runId, canReadSerial: canWrite, visible, onUnauthorized })
   const data = following ? null : loaded.data?.run.id === runId ? loaded.data : null
   const run = { ...listed, ...(data ? data.run : followed ? { status: followed.status, checks: followed.checks } : {}), work: data?.run.work ?? listed.work }
-  const events = data?.events ?? followed?.events ?? []
-  const [positionState, setPositionState] = useState<{ runId: string; value: number | null }>({ runId, value: null })
-  const position = positionState.runId === runId ? positionState.value : null
+  const [chosen, setChosen] = useState<{ runId: string; position: number | null; partNs: number }>({ runId, position: null, partNs: 0 })
+  const { position, partNs } = chosen.runId === runId ? chosen : { position: null, partNs: 0 }
+  const { placeNs, ...pins } = useRunPins({ api, name, run, record: data?.record ?? null, session: followed, position, partNs })
+  const partCount = serialParts(data?.serial ?? null, run)
+  const { text: partText, ...serialPart } = useSerialPart({ api, name, runId, count: partCount })
   const [view, setView] = useState<'tiles' | 'board'>('tiles')
   const [pressed, setPressed] = useState<ReadonlySet<string>>(new Set())
   const [pressProblem, setPressProblem] = useState('')
@@ -86,10 +91,8 @@ export function LabRunView({ api, name, revision, history, now, current, canWrit
     }
   }
 
-  const end = axisEnd(run, events)
-  const moment = following ? lastEventTime(events) : position ?? end
   const sameRevision = run.revision === revision
-  const readings = readParts(capabilities.human_io ?? [], run.ref, events, moment)
+  const readings = readParts(capabilities.human_io ?? [], run.ref, pins.around && eventsAt(pins.around, placeNs), placeNs)
   const blocked = (part: HumanIoPart) => pressBlock({ canWrite, current, phase: followed?.phase ?? 'off', injectable: followed?.injectable ?? [], gpio: part.gpio })
   const onPress = (part: HumanIoPart) => { if (!blocked(part)) { setPressProblem(''); presser.current?.press(part) } }
   const onRelease = (ref: string) => presser.current?.release(ref)
@@ -98,12 +101,15 @@ export function LabRunView({ api, name, revision, history, now, current, canWrit
     run: () => { if (followed?.phase === 'on' && !live.busy) void live.restart().then(created => { if (created && active()) context.current.onCreated(created) }) },
   } : undefined
   const boardState: BoardState = { readings, live: following, pressed, blocked, onPress, onRelease, restart }
-  const serial = serialView({ session: followed, serial: data?.serial ?? null, status: run.status, loading: loaded.loading || (!!followed && !data && followed.phase === 'off') })
+  const choose = (change: Partial<typeof chosen>) => setChosen({ runId, position, partNs, ...change })
+  const serial = serialView({ session: followed, serial: data?.serial ?? null, run, loading: loaded.loading || (!!followed && !data && followed.phase === 'off') })
 
   return <LabRunDetail run={run} times={times} now={now} revision={revision} history={history} problem={loaded.problem ? problemText(loaded.problem, 'run') : ''} onRetry={loaded.retry} serialReadable={canWrite} open={open} ending={ending}
     io={sameRevision ? <LabHumanIo {...boardState} board={board?.(boardState) ?? null} view={view} onView={setView} problem={pressProblem} /> : null}
-    serial={<LabSerial {...serial} allowed={canWrite} resolvedTheme={resolved} />}
-    pins={<LabPins events={events} endNs={end} nowNs={moment} live={following} position={position} onPosition={value => setPositionState({ runId, value })} labels={sameRevision ? labels : {}} />}
+    serial={partCount > 1
+      ? <LabSerial text={partText} live={false} caption="Not on the time axis" pages={{ ...serialPart, count: partCount }} allowed={canWrite} resolvedTheme={resolved} />
+      : <LabSerial {...serial} allowed={canWrite} resolvedTheme={resolved} />}
+    pins={<LabPins key={runId} {...pins} position={position} onPosition={value => choose({ position: value !== null && value < pins.reachedNs ? value : null })} partNs={partNs} onPart={value => choose({ partNs: value })} labels={sameRevision ? labels : {}} />}
     experiment={<LabExperiment run={run} pins={capabilities.mcus.find(mcu => mcu.ref === run.ref)?.pins ?? {}} current={current} canWrite={canWrite} unavailable={firmwareUnavailableReason(capabilities)} busy={actionState.busy} notice={actionState.notice} problem={actionState.problem} onStart={() => void perform('start')} onInject={(gpio, level) => void perform('inject', gpio, level)} />}
   />
 }

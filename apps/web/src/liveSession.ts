@@ -1,13 +1,19 @@
 import { ApiError } from './api'
-import type { FirmwareEvent, FirmwareLiveAnswer, FirmwareRun, SessionPhase } from './firmwareLive'
+import type { FirmwareLiveAnswer, FirmwareMarks, FirmwareRun, SessionPhase } from './firmwareLive'
 import { fromBase64 } from './labSerial'
+import { appendLive, EMPTY_LIVE_RECORD, skipTo, type LiveRecord } from './liveRecord'
+import { lastEventTime } from './pinRecord'
+import { appendSerial, EMPTY_TAIL, SERIAL_PART_BYTES, type SerialTail } from './serialTail'
+
+const PUBLISH_MS = 250
+/** After so many full answers in a row the page is too far behind to read everything, and goes on from the last mark. */
+const ANSWERS_BEFORE_CATCHING_UP = 8
 
 export type LiveSession = {
   runId: string; ref: string; revision: string
   phase: SessionPhase; status: string; checks: FirmwareRun['checks']
-  events: FirmwareEvent[]; pieces: Uint8Array[]
-  eventsNext: number; serialNext: number
-  serialBytes: number; serialTruncated: boolean
+  record: LiveRecord; serial: SerialTail
+  eventsNext: number; serialBytes: number
   elapsedMs: number | null; measuredAt: number; limitMs: number
   injectable: number[]; lost: boolean
 }
@@ -15,8 +21,8 @@ export type LiveSession = {
 export function newSession(run: { id: string; ref: string; revision: string }): LiveSession {
   return {
     runId: run.id, ref: run.ref, revision: run.revision, phase: 'waiting', status: 'queued', checks: [],
-    events: [], pieces: [], eventsNext: 0, serialNext: 0, serialBytes: 0, serialTruncated: false,
-    elapsedMs: null, measuredAt: 0, limitMs: 60000, injectable: [], lost: false,
+    record: EMPTY_LIVE_RECORD, serial: EMPTY_TAIL, eventsNext: 0, serialBytes: 0,
+    elapsedMs: null, measuredAt: 0, limitMs: 0, injectable: [], lost: false,
   }
 }
 
@@ -26,21 +32,33 @@ export function goneSession(session: LiveSession): LiveSession {
 
 export function applyAnswer(session: LiveSession, answer: FirmwareLiveAnswer, now: number): LiveSession {
   if (answer.run.id !== session.runId) throw new Error('Answer for a different session.')
-  if (answer.next < session.eventsNext || (answer.serial && answer.serial.next < session.serialNext)) throw new Error('Invalid session cursor.')
-  const bytes = answer.serial_allowed && answer.serial?.data ? fromBase64(answer.serial.data) : null
+  if (answer.next < session.eventsNext || (answer.serial && answer.serial.next < session.serial.next)) throw new Error('Invalid session cursor.')
+  const reached = answer.more ? lastEventTime(answer.events) : answer.session?.reached_ns ?? 0
   return {
     ...session,
     phase: answer.phase, status: answer.run.status, checks: answer.run.checks,
-    events: answer.events.length ? [...session.events, ...answer.events].slice(-10000) : session.events,
-    pieces: bytes?.length ? [...session.pieces, bytes] : session.pieces,
-    eventsNext: answer.next, serialNext: answer.serial?.next ?? session.serialNext,
-    serialBytes: answer.serial?.bytes ?? session.serialBytes,
-    serialTruncated: answer.serial?.truncated ?? session.serialTruncated,
+    record: appendLive(session.record, answer.events, reached),
+    serial: answer.serial_allowed && answer.serial ? nextSerial(session.serial, answer.serial) : session.serial,
+    eventsNext: answer.next, serialBytes: answer.serial?.bytes ?? session.serialBytes,
     elapsedMs: answer.session ? answer.session.elapsed_ms : session.elapsedMs,
     measuredAt: answer.session ? now : session.measuredAt,
     limitMs: answer.session?.limit_ms ?? session.limitMs,
     injectable: answer.injectable, lost: false,
   }
+}
+
+/** Jumps to the newest text if more is missing than the page holds. */
+function nextSerial(tail: SerialTail, answer: { data: string; next: number; bytes: number }): SerialTail {
+  const newest = answer.bytes - SERIAL_PART_BYTES
+  if (answer.next < newest) return { blocks: [], next: newest }
+  return appendSerial(tail, tail.next, fromBase64(answer.data))
+}
+
+/** Goes on from the last mark. The events left out are drawn as a band. */
+export function catchUp(session: LiveSession, { marks }: FirmwareMarks): LiveSession {
+  const last = marks[marks.length - 1]
+  if (!last || last.seq <= session.eventsNext) return session
+  return { ...session, record: skipTo(session.record, marks), eventsNext: last.seq }
 }
 
 export function elapsedNow(session: LiveSession, now: number): number | null {
@@ -49,8 +67,8 @@ export function elapsedNow(session: LiveSession, now: number): number | null {
 }
 
 export function pauseAfter(before: LiveSession, after: LiveSession, answer: FirmwareLiveAnswer, tookMs: number): number {
-  if (answer.more && (after.eventsNext > before.eventsNext || after.serialNext > before.serialNext)) return 0
-  if (before.phase !== after.phase || answer.events.length || after.serialNext !== before.serialNext) return 250
+  if (answer.more && (after.eventsNext > before.eventsNext || after.serial.next > before.serial.next)) return 0
+  if (before.phase !== after.phase || answer.events.length || after.serial.next !== before.serial.next) return 250
   return Math.max(250, 1000 - tookMs)
 }
 
@@ -58,24 +76,37 @@ export type FollowEnd = 'ended' | 'gone' | 'aborted'
 type FollowOptions = {
   session: LiveSession; signal: AbortSignal
   poll(cursor: { eventsAfter: number; serialAfter: number; phase: SessionPhase | '' }, signal: AbortSignal): Promise<FirmwareLiveAnswer>
+  /** The marks of the record from a chip time on. */
+  marks(fromNs: number, signal: AbortSignal): Promise<FirmwareMarks>
   onChange(session: LiveSession): void
   wait(ms: number, signal: AbortSignal): Promise<void>
   now(): number
 }
 
-export async function follow({ session, signal, poll, onChange, wait, now }: FollowOptions): Promise<FollowEnd> {
+export async function follow({ session, signal, poll, marks, onChange, wait, now }: FollowOptions): Promise<FollowEnd> {
   let phase: SessionPhase | '' = ''
   let failures = 0
+  let fullAnswers = 0
+  let published = -Infinity
   while (!signal.aborted) {
     const started = now()
     try {
-      const answer = await poll({ eventsAfter: session.eventsNext, serialAfter: session.serialNext, phase }, signal)
+      const answer = await poll({ eventsAfter: session.eventsNext, serialAfter: session.serial.next, phase }, signal)
       if (signal.aborted) return 'aborted'
       const previous = session
       session = applyAnswer(session, answer, now())
       phase = session.phase
       failures = 0
-      onChange(session)
+      fullAnswers = answer.more ? fullAnswers + 1 : 0
+      if (fullAnswers >= ANSWERS_BEFORE_CATCHING_UP) {
+        session = catchUp(session, await marks(session.record.reachedNs, signal))
+        fullAnswers = 0
+        if (signal.aborted) return 'aborted'
+      }
+      if (!answer.more || previous.phase !== session.phase || now() - published >= PUBLISH_MS) {
+        published = now()
+        onChange(session)
+      }
       if (signal.aborted) return 'aborted'
       if (session.phase === 'off') return 'ended'
       const pause = pauseAfter(previous, session, answer, now() - started)

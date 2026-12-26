@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { ApiError } from './api'
 import type { FirmwareLiveAnswer, SessionPhase } from './firmwareLive'
+import { liveStretch } from './liveRecord'
+import { blockText, SERIAL_PART_BYTES } from './serialTail'
 import { applyAnswer, elapsedNow, follow, goneSession, newSession, pauseAfter } from './liveSession'
 
 const run = { id: 'run', ref: 'U1', revision: 'rev' }
@@ -19,49 +21,53 @@ describe('session state', () => {
     const before = { ...initial(), phase: 'on' as const, lost: true }
     const after = goneSession(before)
     expect(after).toEqual({ ...before, phase: 'off', status: 'gone' })
-    expect(after.events).toBe(before.events)
-    expect(after.pieces).toBe(before.pieces)
+    expect(after.record).toBe(before.record)
+    expect(after.serial).toBe(before.serial)
   })
   it('appends events and bytes while preserving existing objects and unchanged lists', () => {
     const one = applyAnswer(initial(), answer({ events: [event], next: 1, serial: { data: 'aA==', next: 1, bytes: 1, truncated: false } }), 100)
     const same = applyAnswer(one, answer({ next: 1, session: null, serial: null }), 200)
-    expect(same.events).toBe(one.events)
-    expect(same.pieces).toBe(one.pieces)
+    expect(same.record.chunks).toBe(one.record.chunks)
+    expect(same.serial).toBe(one.serial)
     expect(same.elapsedMs).toBe(500)
     const two = applyAnswer(same, answer({ next: 2, events: [event], serial: { data: 'aQ==', next: 2, bytes: 2, truncated: true } }), 300)
-    expect(two.events).toHaveLength(2)
-    expect(two.pieces[0]).toBe(one.pieces[0])
-    expect(Array.from(two.pieces[1])).toEqual([105])
+    expect(liveStretch(two.record).events).toEqual([event, event])
+    expect(two.serial.blocks.map(blockText)).toEqual(['hi'])
     expect(two.serialBytes).toBe(2)
-    expect(two.serialTruncated).toBe(true)
+  })
+
+  it('knows how far the chip has come only when it has every event', () => {
+    const reached = { ...answer().session!, reached_ns: 50 }
+    expect(applyAnswer(initial(), answer({ session: reached, events: [event], next: 1 }), 0).record.reachedNs).toBe(50)
+    expect(applyAnswer(initial(), answer({ session: reached, events: [event], next: 1, more: true }), 0).record.reachedNs).toBe(1)
+  })
+
+  it('jumps to the newest text when more is missing than the page holds', () => {
+    const far = applyAnswer(initial(), answer({ serial: { data: 'aA==', next: 1, bytes: 1_000_000, truncated: false } }), 0)
+    expect(far.serial).toEqual({ blocks: [], next: 1_000_000 - SERIAL_PART_BYTES })
   })
 
   it('does not append serial bytes when access is denied', () => {
     const before = initial()
     const after = applyAnswer(before, answer({ serial_allowed: false, serial: { data: 'c2VjcmV0', next: 6, bytes: 6, truncated: false } }), 0)
-    expect(after.pieces).toBe(before.pieces)
-    expect(after.pieces).toEqual([])
+    expect(after.serial).toBe(before.serial)
     expect(after).not.toHaveProperty('serialAllowed')
   })
 
-  it('rejects wrong runs and backwards cursors, and keeps only the newest events', () => {
+  it('rejects wrong runs and backwards cursors', () => {
     expect(() => applyAnswer(initial(), answer({ run: { ...answer().run, id: 'wrong' } }), 0)).toThrow('Answer for a different session.')
-    const previous = { ...initial(), eventsNext: 2, serialNext: 2 }
+    const previous = { ...initial(), eventsNext: 2, serial: { blocks: [], next: 2 } }
     expect(() => applyAnswer(previous, answer({ next: 1 }), 0)).toThrow('Invalid session cursor.')
     expect(() => applyAnswer(previous, answer({ next: 2, serial: { data: '', next: 1, bytes: 2, truncated: false } }), 0)).toThrow('Invalid session cursor.')
-    const events = Array.from({ length: 10001 }, (_, at_ns) => ({ at_ns, kind: 'pin' }))
-    const result = applyAnswer(initial(), answer({ events, next: 10001 }), 0)
-    expect(result.events).toHaveLength(10000)
-    expect(result.events[0].at_ns).toBe(1)
   })
 
   it('interpolates only while on and caps at the limit', () => {
     expect(elapsedNow(initial(), 1000)).toBeNull()
     for (const phase of ['off', 'waiting', 'starting', 'stopping'] as SessionPhase[]) {
-      expect(elapsedNow({ ...initial(), phase, elapsedMs: 500, measuredAt: 100 }, 1000)).toBe(500)
+      expect(elapsedNow({ ...initial(), limitMs: 60000, phase, elapsedMs: 500, measuredAt: 100 }, 1000)).toBe(500)
     }
-    expect(elapsedNow({ ...initial(), phase: 'on', elapsedMs: 500, measuredAt: 100 }, 1000)).toBe(1400)
-    expect(elapsedNow({ ...initial(), phase: 'on', elapsedMs: 59900, measuredAt: 100 }, 1000)).toBe(60000)
+    expect(elapsedNow({ ...initial(), limitMs: 60000, phase: 'on', elapsedMs: 500, measuredAt: 100 }, 1000)).toBe(1400)
+    expect(elapsedNow({ ...initial(), phase: 'on', elapsedMs: 59900, limitMs: 60000, measuredAt: 100 }, 1000)).toBe(60000)
   })
 
   it('chooses the appropriate polling pause', () => {
@@ -70,15 +76,17 @@ describe('session state', () => {
     const after = applyAnswer(before, unchanged, 0)
     expect(pauseAfter(before, after, { ...unchanged, more: true }, 10)).toBe(990)
     expect(pauseAfter(before, { ...after, eventsNext: 1 }, { ...unchanged, more: true, next: 1 }, 10)).toBe(0)
-    expect(pauseAfter(before, { ...after, serialNext: 1 }, { ...unchanged, more: true }, 10)).toBe(0)
+    expect(pauseAfter(before, { ...after, serial: { blocks: [], next: 1 } }, { ...unchanged, more: true }, 10)).toBe(0)
     expect(pauseAfter(before, { ...after, phase: 'on' }, unchanged, 10)).toBe(250)
     expect(pauseAfter(before, { ...after, eventsNext: 1 }, { ...unchanged, events: [event], next: 1 }, 10)).toBe(250)
-    expect(pauseAfter(before, { ...after, serialNext: 1 }, unchanged, 10)).toBe(250)
+    expect(pauseAfter(before, { ...after, serial: { blocks: [], next: 1 } }, unchanged, 10)).toBe(250)
     expect(pauseAfter(before, after, unchanged, 100)).toBe(900)
     expect(pauseAfter(before, after, unchanged, 900)).toBe(250)
     expect(pauseAfter(before, after, unchanged, 1100)).toBe(250)
   })
 })
+
+const marks = async () => ({ marks: [], events: 0 })
 
 describe('follow', () => {
   it('follows cursors sequentially, with no pause when more is set', async () => {
@@ -92,7 +100,7 @@ describe('follow', () => {
       answer({ phase: 'off', next: 1 }),
     ]
     const changes: string[] = []
-    const end = await follow({ session: initial(), signal: new AbortController().signal,
+    const end = await follow({ session: initial(), signal: new AbortController().signal, marks,
       poll: async cursor => { active++; maxActive = Math.max(maxActive, active); cursors.push(cursor); await Promise.resolve(); active--; return answers.shift()! },
       onChange: state => changes.push(state.phase), wait: async ms => { pauses.push(ms) }, now: () => 0 })
     expect(end).toBe('ended')
@@ -106,7 +114,7 @@ describe('follow', () => {
     const pauses: number[] = []
     const changes: boolean[] = []
     let calls = 0
-    const end = await follow({ session: initial(), signal: new AbortController().signal,
+    const end = await follow({ session: initial(), signal: new AbortController().signal, marks,
       poll: async () => { if (++calls <= 2) throw new Error('offline'); return answer({ phase: 'off' }) },
       onChange: state => changes.push(state.lost), wait: async ms => { pauses.push(ms) }, now: () => 0 })
     expect(end).toBe('ended')
@@ -115,7 +123,7 @@ describe('follow', () => {
   })
 
   it('returns gone for 404 and throws 401', async () => {
-    const options = { session: initial(), signal: new AbortController().signal, onChange: () => {}, wait: async () => {}, now: () => 0 }
+    const options = { session: initial(), signal: new AbortController().signal, marks, onChange: () => {}, wait: async () => {}, now: () => 0 }
     expect(await follow({ ...options, poll: async () => { throw new ApiError(404, 'missing') } })).toBe('gone')
     await expect(follow({ ...options, poll: async () => { throw new ApiError(401, 'auth') } })).rejects.toMatchObject({ status: 401 })
   })
@@ -124,7 +132,7 @@ describe('follow', () => {
     const controller = new AbortController()
     let resolve!: (value: FirmwareLiveAnswer) => void
     const changes: unknown[] = []
-    const result = follow({ session: initial(), signal: controller.signal, poll: () => new Promise(done => { resolve = done }), onChange: state => changes.push(state), wait: async () => {}, now: () => 0 })
+    const result = follow({ session: initial(), signal: controller.signal, marks, poll: () => new Promise(done => { resolve = done }), onChange: state => changes.push(state), wait: async () => {}, now: () => 0 })
     controller.abort()
     resolve(answer({ phase: 'off' }))
     expect(await result).toBe('aborted')
@@ -133,7 +141,7 @@ describe('follow', () => {
 
   it('stops on AbortError during a request or pause', async () => {
     const abortError = Object.assign(new Error('aborted'), { name: 'AbortError' })
-    const options = { session: initial(), signal: new AbortController().signal, onChange: () => {}, now: () => 0 }
+    const options = { session: initial(), signal: new AbortController().signal, marks, onChange: () => {}, now: () => 0 }
     expect(await follow({ ...options, poll: async () => { throw abortError }, wait: async () => {} })).toBe('aborted')
     expect(await follow({ ...options, poll: async () => answer(), wait: async () => { throw abortError } })).toBe('aborted')
   })
@@ -142,11 +150,29 @@ describe('follow', () => {
     const controller = new AbortController()
     let calls = 0
     const end = await follow({
-      session: initial(), signal: controller.signal,
+      session: initial(), signal: controller.signal, marks,
       poll: async () => { calls++; return answer() },
       onChange: () => {}, wait: async () => { controller.abort() }, now: () => 0,
     })
     expect(end).toBe('aborted')
     expect(calls).toBe(1)
+  })
+
+  it('goes on from the last mark when it is far behind, and does not draw every answer', async () => {
+    const cursors: number[] = []
+    const changes: number[] = []
+    let calls = 0
+    await follow({
+      session: { ...initial(), phase: 'on' }, signal: new AbortController().signal, now: () => 0, wait: async () => {},
+      marks: async fromNs => ({ marks: [{ seq: 9000, at_ns: 9000, state: [] }], events: 9000 - fromNs }),
+      poll: async cursor => {
+        cursors.push(cursor.eventsAfter)
+        const at_ns = cursor.eventsAfter + 1
+        return ++calls <= 8 ? answer({ events: [{ at_ns, kind: 'pin' }], next: at_ns, more: true }) : answer({ phase: 'off', next: 9000 })
+      },
+      onChange: state => changes.push(state.eventsNext),
+    })
+    expect(cursors).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 9000])
+    expect(changes).toEqual([1, 9000])
   })
 })

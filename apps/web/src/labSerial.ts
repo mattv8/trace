@@ -20,12 +20,7 @@ export function fromBase64(data: string): Uint8Array {
   return Uint8Array.from(atob(data), char => char.charCodeAt(0))
 }
 
-export function decodePieces(pieces: Uint8Array[]): string {
-  const decoder = new TextDecoder()
-  return pieces.map(piece => decoder.decode(piece, { stream: true })).join('') + decoder.decode()
-}
-
-function formatBytes(bytes: number): string {
+export function formatBytes(bytes: number): string {
   return bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(1)} MiB` : `${Math.round(bytes / 1024)} KiB`
 }
 
