@@ -11,9 +11,11 @@ import threading
 import time
 from contextlib import closing, contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import field_calculation
 import pytest
+from fastapi.testclient import TestClient
 from test_field_jobs import (  # noqa: F401
     CHILD,
     FILLING_KICAD,
@@ -27,10 +29,12 @@ from test_field_jobs import (  # noqa: F401
     project,
     report,
     run,
+    url,
     wait_for,
 )
 
 from tracecad import field_jobs, field_store, lab_results, lab_runs
+from tracecad.api import create_app
 from tracecad.jobs import Jobs
 
 REAL_COMMAND = field_jobs.FieldLane.command
@@ -668,6 +672,145 @@ def test_a_thinner_record_leaves_the_traces_of_the_earlier_fields(project, run, 
     thread.join(30)
     assert field_store._row(project, NAME, result)["traces"] == name
     assert shown(project, result) == before
+
+
+class Page:
+    """What a page reads over HTTP to show one result."""
+
+    def __init__(self, store, result):
+        self._client = TestClient(create_app(store, None), base_url="http://localhost", raise_server_exceptions=False)
+        self._result = result
+
+    def get(self, rest: str, **query):
+        return self._client.get(url(self._result, rest), params=query)
+
+    def state(self) -> dict:
+        return self.get("/fields").json()
+
+    def shown(self, data_id: str) -> list[bytes]:
+        """Picture, list of traces, one trace and impedance of these fields."""
+        answers = [self.get("/fields/data", data_id=data_id), self.get("/traces", data_id=data_id),
+                   self.get("/traces/i:J1.1", data_id=data_id), self.get("/impedance", net="V5", data_id=data_id)]
+        assert [answer.status_code for answer in answers] == [200] * 4
+        return [answer.content for answer in answers]
+
+    def refuses(self, data_id: str) -> bool:
+        answers = [self.get("/fields/data", data_id=data_id), self.get("/traces", data_id=data_id), self.get("/traces/i:J1.1", data_id=data_id),
+                   self.get("/impedance", net="V5", data_id=data_id), self._client.post(url(self._result, "/impedance"), params={"net": "V5", "data_id": data_id})]
+        return {answer.status_code for answer in answers} == {404}
+
+    def ask_impedance(self, data_id: str) -> dict:
+        return self._client.post(url(self._result, "/impedance"), params={"net": "V5", "data_id": data_id}).json()
+
+
+OTHERS = {**MOVED, "stack": FOUR_LAYERS, "max_seconds": 1800}
+
+
+@pytest.fixture
+def replaced(project, run, lane, monkeypatch, tmp_path):
+    """A result with fields for which others are asked: its page, what it showed, and what the state should name as earlier."""
+    result = run()
+    assert lane.run_once() and field_jobs.ImpedanceLane(project, kisi).run_once()
+    page = Page(project, result)
+    ready = page.state()
+    assert ready["earlier"] is None
+    before = page.shown(ready["data_id"])
+    assert b"88.0" in before[3]
+    monkeypatch.setenv("FIELD_RECORD_GATE", str(tmp_path / "record"))
+    monkeypatch.setenv("FIELD_GATE", str(tmp_path / "field"))
+    for path in field_store.record_paths(project, NAME, result):
+        path.unlink()
+    field_store.start(project, NAME, result, OTHERS)
+    earlier = {key: ready[key] for key in ("data_id", "options", "summary", "limit_s")}
+
+    def names_the_earlier(state_name: str) -> bool:
+        state = page.state()
+        assert state["data_id"] is None and state["earlier"] == earlier
+        field_store.prune(project, NAME)
+        assert page.shown(earlier["data_id"]) == before
+        assert page.get("/fields/data").status_code == 404, "without an id only the ready ones"
+        return state["state"] == state_name
+
+    return SimpleNamespace(result=result, page=page, before=before, data_id=earlier["data_id"], names_the_earlier=names_the_earlier)
+
+
+def test_the_earlier_fields_can_be_shown_until_the_new_ones_are_there(project, lane, replaced, tmp_path):
+    page, names_the_earlier = replaced.page, replaced.names_the_earlier
+    assert names_the_earlier("waiting")
+    thread = begin(lane)
+    wait_for(lambda: names_the_earlier("recording"))
+    (tmp_path / "record").touch()
+    wait_for(lambda: names_the_earlier("calculating") and page.get("/traces").json()["traces"])
+    assert page.get("/traces/i:J1.1").content != replaced.before[2], "without an id those of the new calculation"
+    asked = page.ask_impedance(replaced.data_id)
+    assert (asked["state"], asked["segments"]) == ("waiting", [{"net": "V5", "ohm": 88.0}])
+    stack, = field_store.query(project, NAME, "SELECT stack FROM impedance WHERE net = 'V5'")
+    assert json.loads(stack["stack"]) != FOUR_LAYERS
+    (tmp_path / "field").touch()
+    thread.join(30)
+    state = page.state()
+    assert (state["state"], state["earlier"]) == ("ready", None) and state["data_id"] != replaced.data_id
+    assert page.refuses(replaced.data_id)
+
+
+@pytest.mark.parametrize("end", ["Stop", "worker killed", "child killed", "replaced by other options", "another bench"])
+def test_the_earlier_fields_have_the_same_id_all_the_way(project, run, lane, replaced, monkeypatch, end):
+    page, names_the_earlier = replaced.page, replaced.names_the_earlier
+    if end == "worker killed":
+        worker = subprocess.Popen([sys.executable, "-c", WORKER, str(project.root), CHILD[1]])
+        wait_for(lambda: names_the_earlier("recording"))
+        worker.kill()
+        worker.wait()
+        wait_for(lambda: names_the_earlier("waiting"))
+        field_store.stop(project, NAME, replaced.result, None)
+    elif end == "replaced by other options":
+        field_store.start(project, NAME, replaced.result, {"mesh_mm": 0.4})
+        assert names_the_earlier("waiting")
+        thread = begin(lane)
+        wait_for(lambda: names_the_earlier("recording"))
+        field_store.start(project, NAME, replaced.result, OTHERS)
+        assert names_the_earlier("waiting")
+        thread.join(30)
+        field_store.stop(project, NAME, replaced.result, None)
+    elif end == "another bench":
+        run(bench="ripple")
+    else:
+        thread = begin(lane)
+        wait_for(lambda: names_the_earlier("recording"))
+        if end == "Stop":
+            field_store.stop(project, NAME, replaced.result, None)
+        else:
+            os.kill(lane.child.pid, signal.SIGKILL)
+        thread.join(30)
+    state = page.state()
+    assert (state["state"], state["data_id"], state["earlier"]) == ("ready", replaced.data_id, None)
+    assert page.shown(replaced.data_id) == replaced.before
+
+
+def test_earlier_fields_of_another_method_are_not_named(project, replaced, monkeypatch):
+    monkeypatch.setattr(field_store, "_field_methods", lambda: "record-2 fields-1 ngspice-47")
+    assert replaced.page.state()["earlier"] is None
+    assert replaced.page.refuses(replaced.data_id)
+
+
+def test_the_state_reads_the_request_and_the_earlier_fields_at_one_moment(project, replaced, monkeypatch):
+    """Two reads could name fields that were given back or replaced in between."""
+    reads, read = [], field_store._read
+    monkeypatch.setattr(field_store, "_read", lambda directory, statement, *values: reads.append(statement) or read(directory, statement, *values))
+    monkeypatch.setattr(field_store, "_ahead", lambda *_: 0)
+    assert replaced.page.state()["earlier"]
+    assert len(reads) == 1
+
+
+def test_the_list_of_results_says_why_there_are_no_fields(project, run, lane):
+    result = run()
+    field_store.stop(project, NAME, result, None)
+    listed, = field_store.with_states(project, NAME, lab_results.list_results(project, NAME))
+    assert (listed["fields"], listed["fields_code"]) == ("none", "STOPPED")
+    field_store.start(project, NAME, result, {})
+    assert lane.run_once()
+    listed, = field_store.with_states(project, NAME, lab_results.list_results(project, NAME))
+    assert (listed["fields"], listed["fields_code"]) == ("ready", None)
 
 
 def test_data_can_be_asked_for_by_the_state_that_named_it(project, run, lane):

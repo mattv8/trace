@@ -1283,7 +1283,7 @@ def test_routes_with_a_token(project, run):
     assert field_jobs.FieldLane(project).run_once()
     state = client.get(url(result)).json()
     assert set(state) == {"state", "code", "reason", "ended_by", "needs_seconds", "elapsed_s", "limit_s", "project_limit_s", "ahead",
-                          "progress", "options", "summary", "data_id"}
+                          "progress", "options", "summary", "data_id", "earlier"}
     data = client.get(url(result, "/fields/data"))
     assert data.headers["content-type"] == "application/octet-stream" and data.content.startswith(b"TRCF")
     listed = client.get(url(result, "/traces")).json()

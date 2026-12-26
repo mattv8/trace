@@ -330,22 +330,22 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
         return binary(field_store.data(store, name, known_result(result_id), data_id))
 
     @app.get("/api/projects/{name}/lab/results/{result_id}/traces")
-    def lab_traces(name: str, result_id: str):
-        return field_store.traces(store, name, known_result(result_id))
+    def lab_traces(name: str, result_id: str, data_id: str | None = None):
+        return field_store.traces(store, name, known_result(result_id), data_id)
 
     @app.get("/api/projects/{name}/lab/results/{result_id}/traces/{trace_id:path}")
-    def lab_trace(name: str, result_id: str, trace_id: str):
-        return binary(field_store.trace(store, name, known_result(result_id), trace_id))
+    def lab_trace(name: str, result_id: str, trace_id: str, data_id: str | None = None):
+        return binary(field_store.trace(store, name, known_result(result_id), trace_id, data_id))
 
     @app.get("/api/projects/{name}/lab/results/{result_id}/impedance")
-    def lab_impedance(name: str, result_id: str, net: str):
-        return field_store.impedance(store, name, known_result(result_id), net)
+    def lab_impedance(name: str, result_id: str, net: str, data_id: str | None = None):
+        return field_store.impedance(store, name, known_result(result_id), net, data_id)
 
     @app.post("/api/projects/{name}/lab/results/{result_id}/impedance")
-    def lab_impedance_start(name: str, result_id: str, net: str):
+    def lab_impedance_start(name: str, result_id: str, net: str, data_id: str | None = None):
         authorize_run(name)
         try:
-            return field_store.start_impedance(store, name, known_result(result_id), net)
+            return field_store.start_impedance(store, name, known_result(result_id), net, data_id)
         except field_store.FieldsNotReady as error:
             raise HTTPException(status_code=409, detail=str(error)) from None
 

@@ -40,6 +40,7 @@ HANDOVER_SECONDS = 600  # Until then a new record waits for the request that fol
 SETTLED_NS = 2 * 10**9  # Older than any file system's clock tick, so a later change shows in the time of the file.
 FIELD_LOCK, IMPEDANCE_LOCK = "fields.lock", "impedance.lock"  # No project slug has a dot, so neither is a project's lock.
 ALL_NETS = "*"
+NO_STATE = {"fields": "none", "fields_code": None}
 
 
 class Code(StrEnum):
@@ -322,8 +323,15 @@ def query(store, name: str, statement: str, values: tuple = ()) -> list[dict]:
 
 
 def _row(store, name: str, result: str) -> dict | None:
-    rows = query(store, name, "SELECT * FROM fields WHERE result = ?", (result,))
-    return rows[0] if rows else None
+    """The request of a result. `earlier` is the row of the fields that it had before, for as long as they are kept. Both
+    come from one read, so they belong to the same moment."""
+    columns = ", ".join(f"earlier.{column} AS earlier_{column}" for column in ("result", *_EARLIER))
+    rows = query(store, name, f"SELECT fields.*, {columns} FROM fields LEFT JOIN earlier USING (result) WHERE fields.result = ?", (result,))
+    if not rows:
+        return None
+    row = {column: value for column, value in rows[0].items() if not column.startswith("earlier_")}
+    earlier = {column: rows[0][f"earlier_{column}"] for column in _EARLIER}
+    return {**row, "earlier": {**row, **earlier, "state": "ready", "code": None, "reason": None} if rows[0]["earlier_result"] else None}
 
 
 class OpenRequests:
@@ -672,7 +680,7 @@ def newest(store, name: str) -> str:
 def _answer(state_name: str, reason: Reason | None = None, **more) -> dict:
     return {"state": state_name, "code": reason and reason.code, "reason": reason and reason.text, "ended_by": None,
             "needs_seconds": None, "elapsed_s": None, "limit_s": None, "ahead": None, "progress": 0.0, "options": {},
-            "summary": None, "data_id": None, **more}
+            "summary": None, "data_id": None, "earlier": None, **more}
 
 
 def _standing(store, name: str, entry: dict, row: dict | None) -> tuple[str, Reason | None]:
@@ -707,7 +715,16 @@ def _state_of(store, name: str, entry: dict, row: dict | None) -> dict:
     return _answer(standing, reason, options=options, progress=row["progress"], elapsed_s=elapsed, summary=summary,
                    ended_by=row["ended_by"], needs_seconds=row["needs_seconds"], limit_s=_shown_limit(store, name, row, summary),
                    ahead=_ahead(store, row) if standing == "waiting" else None,
-                   data_id=_data_id(row) if standing == "ready" else None, **project)
+                   data_id=_data_id(row) if standing == "ready" else None, earlier=_kept_fields(store, name, entry, row), **project)
+
+
+def _kept_fields(store, name: str, entry: dict, row: dict) -> dict | None:
+    """What a page needs to go on showing the fields from before, while others are calculated."""
+    earlier = row["earlier"]
+    if earlier is None or _standing(store, name, entry, earlier)[0] != "ready":
+        return None
+    summary = json.loads(earlier["summary"])
+    return {"data_id": _data_id(earlier), "options": json.loads(earlier["options"]), "summary": summary, "limit_s": summary.get("limit_s")}
 
 
 def _shown_limit(store, name: str, row: dict, summary: dict | None) -> float | None:
@@ -717,27 +734,28 @@ def _shown_limit(store, name: str, row: dict, summary: dict | None) -> float | N
 
 
 def with_states(store, name: str, results: list[dict]) -> list[dict]:
-    """The listed results, each with the state of its fields."""
+    """The listed results, each with the state of its fields and the code that says why."""
     try:
         rows = {row["result"]: row for row in query(store, name, "SELECT * FROM fields")}
     except sqlite3.Error as error:
         return _without_states(name, results, error)
 
-    def known(entry: dict) -> str:
+    def known(entry: dict) -> dict:
         try:
-            return _standing(store, name, entry, rows.get(entry["id"]))[0]
+            standing, reason = _standing(store, name, entry, rows.get(entry["id"]))
         except (OSError, ValueError):
-            return "none"  # The revision of an old result can no longer be read.
+            return NO_STATE  # The revision of an old result can no longer be read.
+        return {"fields": standing, "fields_code": reason and reason.code}
 
     try:
-        return [{**entry, "fields": known(entry)} for entry in results]
+        return [{**entry, **known(entry)} for entry in results]
     except SolverUnknown as error:  # Once for all of them: each question can take seconds.
         return _without_states(name, results, error)
 
 
 def _without_states(name: str, results: list[dict], error: Exception) -> list[dict]:
     _LOG.warning("Field states of %s cannot be read: %s", name, type(error).__name__)
-    return [{**entry, "fields": "none"} for entry in results]
+    return [{**entry, **NO_STATE} for entry in results]
 
 
 def _reading[Found](read: Callable[[], Found]) -> Found:
@@ -748,43 +766,54 @@ def _reading[Found](read: Callable[[], Found]) -> Found:
         return read()
 
 
+class NoSuchFields(FileNotFoundError):
+    """The result has no fields, or no longer those that a state named."""
+
+
+def _fields_named(store, name: str, entry: dict, data_id: str | None) -> dict:
+    """The row of the ready fields. With `data_id` it is that of the fields with this id: the ready ones, or those that are
+    kept while others are calculated."""
+    row = _row(store, name, entry["id"])
+    known = [row, row["earlier"]] if row and data_id else [row]
+    for fields in filter(None, known):
+        if data_id in (None, _data_id(fields)) and _standing(store, name, entry, fields)[0] == "ready":
+            return fields
+    raise NoSuchFields("no field data")
+
+
 def data(store, name: str, result: str, data_id: str | None = None) -> bytes:
-    """The fields of a result. With `data_id`, only those of the state that named it."""
+    """The ready fields of a result, or those of the state that named this `data_id`."""
     entry = lab_results.get_summary(store, name, result)
-
-    def read() -> bytes:
-        row = _row(store, name, result)
-        if _standing(store, name, entry, row)[0] != "ready" or data_id not in (None, _data_id(row)):
-            raise FileNotFoundError("no field data")
-        return data_path(store, name, row).read_bytes()
-
-    return _reading(read)
+    return _reading(lambda: data_path(store, name, _fields_named(store, name, entry, data_id)).read_bytes())
 
 
 def _data_id(row: dict | sqlite3.Row) -> str:
     return row["data"] or row["result"]
 
 
-def _current_traces(store, name: str, result: str) -> tuple[Path, str]:
-    """The trace file of a result, and the key it must carry to belong to its request and to the present method."""
-    row = _row(store, name, result)
+def _traces_named(store, name: str, entry: dict, data_id: str | None) -> tuple[Path, str]:
+    """The trace file of a result, and the key it must carry to belong to its request and to the present method. With
+    `data_id` it is that of the fields with this id."""
+    row = _fields_named(store, name, entry, data_id) if data_id else _row(store, name, entry["id"])
     if row is None:
-        raise FileNotFoundError(result)
+        raise FileNotFoundError(entry["id"])
     return traces_path(store, name, row), traces_key(store, name, row)
 
 
-def traces(store, name: str, result: str) -> dict:
-    lab_results.get_summary(store, name, result)
+def traces(store, name: str, result: str, data_id: str | None = None) -> dict:
+    entry = lab_results.get_summary(store, name, result)
     try:
-        listing = _reading(lambda: field_traces.listing(*_current_traces(store, name, result)))
+        listing = _reading(lambda: field_traces.listing(*_traces_named(store, name, entry, data_id)))
+    except NoSuchFields:
+        raise
     except FileNotFoundError:
         listing = {"traces": [], "moments": []}
     return {"reason": None, **listing}
 
 
-def trace(store, name: str, result: str, trace_id: str) -> bytes:
-    lab_results.get_summary(store, name, result)
-    return _reading(lambda: field_traces.read(*_current_traces(store, name, result), trace_id))
+def trace(store, name: str, result: str, trace_id: str, data_id: str | None = None) -> bytes:
+    entry = lab_results.get_summary(store, name, result)
+    return _reading(lambda: field_traces.read(*_traces_named(store, name, entry, data_id), trace_id))
 
 
 def used_stack(row: dict) -> dict:
@@ -803,14 +832,20 @@ def _known_net(store, name: str, revision: str, net: str) -> None:
         raise FileNotFoundError(net)
 
 
-def impedance(store, name: str, result: str, net: str) -> dict:
-    """kisi's values for one net: the precise ones when there are any, otherwise the quick ones."""
-    empty = {"net": net, "precise": False, "segments": [], "pairs": [], "crosstalk": [], "vias": [], "elapsed_s": None}
-    entry, row = lab_results.get_summary(store, name, result), _row(store, name, result)
+def impedance(store, name: str, result: str, net: str, data_id: str | None = None) -> dict:
+    """kisi's values for one net: the precise ones when there are any, otherwise the quick ones. They belong to the stack of
+    the ready fields, or of those with this `data_id`."""
+    entry = lab_results.get_summary(store, name, result)
     _known_net(store, name, entry["revision"], net)
-    current = _state_of(store, name, entry, row)
-    if current["state"] != "ready":
-        waits = current["state"] in OPEN
+    row = _fields_named(store, name, entry, data_id) if data_id else _row(store, name, result)
+    return _impedance_of(store, name, entry, row, net)
+
+
+def _impedance_of(store, name: str, entry: dict, row: dict | None, net: str) -> dict:
+    empty = {"net": net, "precise": False, "segments": [], "pairs": [], "crosstalk": [], "vias": [], "elapsed_s": None}
+    standing, _ = _standing(store, name, entry, row)
+    if standing != "ready":
+        waits = standing in OPEN
         return {**empty, "state": "waiting" if waits else "unavailable",
                 "reason": "Impedance follows the field calculation of this result, which is not ready."}
     _, rows = _impedance_rows(store, name, row, net)
@@ -836,12 +871,16 @@ def _ask_impedance(db, row: dict, key: str, net: str) -> None:
                (key, net, row["revision"], json.dumps(used_stack(row), sort_keys=True), time.time()))
 
 
-def start_impedance(store, name: str, result: str, net: str) -> dict:
-    """Ask for the precise values of one net."""
-    entry, row = lab_results.get_summary(store, name, result), _row(store, name, result)
+def start_impedance(store, name: str, result: str, net: str, data_id: str | None = None) -> dict:
+    """Ask for the precise values of one net, for the stack of the ready fields or of those with this `data_id`."""
+    entry = lab_results.get_summary(store, name, result)
     _known_net(store, name, entry["revision"], net)
-    if _standing(store, name, entry, row)[0] != "ready":
-        raise FieldsNotReady
+    try:
+        row = _fields_named(store, name, entry, data_id)
+    except NoSuchFields:
+        if data_id:
+            raise
+        raise FieldsNotReady from None
     key, rows = _impedance_rows(store, name, row, net)
     with transaction(store, name) as db:
         waiting = db.execute("SELECT count(*) FROM impedance WHERE state = 'waiting' AND net != ?", (ALL_NETS,)).fetchone()[0]
@@ -849,7 +888,7 @@ def start_impedance(store, name: str, result: str, net: str) -> dict:
             raise RuntimeError("too many impedance requests are waiting")
         _ask_impedance(db, row, key, net)
         _ask_impedance(db, row, key, ALL_NETS)
-    return impedance(store, name, result, net)
+    return _impedance_of(store, name, entry, row, net)
 
 
 def publish(store, name: str, row: dict, work: Path, summary: dict) -> bool:
