@@ -65,7 +65,7 @@ fresh solve keep running where they did before. Imported models stay in threads 
   at 120 s each and the same time again for reading and checks. A worker found dead before assignment is replaced.
 
 On this Mac with ngspice 47, `pump/nominal` ends inconclusive on both revisions, with equal reports, before
-any margin move. Three packaged-board moves took 59.53 → 59.73 s including process startup and teardown,
+any margin move. Three packaged-board moves took 46.56 → 46.82 s including process startup and teardown,
 with the same decks and waveforms.
 
 ### 2. Shorten the waits between batches
