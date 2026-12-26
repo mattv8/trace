@@ -20,7 +20,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import asdict, dataclass, field, replace
-from functools import partial
+from functools import lru_cache, partial
 from numbers import Real
 from pathlib import Path
 from typing import Literal, NamedTuple, get_args
@@ -28,8 +28,9 @@ from typing import Literal, NamedTuple, get_args
 from pydantic import BaseModel, TypeAdapter
 
 from . import service
+from .backends.ngspice import _solver_identity
 from .host import MAX_WORKERS, pool_capacity, worker_request
-from .supervision import Ending, supervise
+from .supervision import Crew, Ending, supervise
 
 AxisValue = str | int | float
 Status = Literal["pass", "fail", "unavailable", "timeout", "error"]
@@ -280,10 +281,7 @@ def run_matrix(cases: Sequence[Case], evaluate: Evaluate, *, workers: int, timeo
     `evaluate` must not keep state between them. See `MatrixReport` for the rules
     and `matrix_identity` for what the report identifies.
     """
-    if type(workers) is not int or not 1 <= workers <= MAX_WORKERS:
-        raise ValueError(f"workers must be a whole number from 1 to {MAX_WORKERS}")
-    if not (math.isfinite(timeout_s) and timeout_s > 0):
-        raise ValueError("the case limit must be a positive time")
+    _check_execution(workers, timeout_s)
     report = MatrixReport(tuple(cases), (), dict(worst_is or {}), matrix_identity(evaluate, identity), tuple(uniform), shard,
                           tuple(recorded), dict(expected or {}))
     if not report.covered:
@@ -295,6 +293,22 @@ def run_matrix(cases: Sequence[Case], evaluate: Evaluate, *, workers: int, timeo
             if on_result:
                 on_result(results[-1])
     return replace(report, results=_in_declared_order(report.declared, results))
+
+
+def matrix_crew(evaluate: Evaluate, *, workers: int, timeout_s: float) -> Crew:
+    """Open a crew for `evaluate_cases`, and refuse what `run_matrix` would refuse.
+
+    Its workers live until the crew is closed, so `evaluate` must not keep state between batches either.
+    """
+    _check_execution(workers, timeout_s)
+    matrix_identity(evaluate)  # Refuses an evaluator that cannot be identified before any case has run.
+    return Crew(partial(_judge, evaluate), workers, timeout_s)
+
+
+def evaluate_cases(crew: Crew, cases: Sequence[Case]) -> tuple[CaseResult, ...]:
+    """Evaluate the cases as `run_matrix` does and return their results in the given order."""
+    with closing(crew.run(cases)) as endings:
+        return _in_declared_order(cases, map(_result, endings))
 
 
 def merge_reports(cases: Sequence[Case], reports: Iterable[MatrixReport], *,
@@ -348,7 +362,7 @@ def solver_build() -> str:
     path = shutil.which("ngspice")
     if path is None:
         raise Unavailable("ngspice is not installed")
-    return _file_sha256(Path(path))
+    return _solver_sha256(path, _solver_identity(path))
 
 
 def solve_case(design: dict, settings: dict) -> Outcome:
@@ -465,6 +479,13 @@ def _fact(text: str) -> tuple[str, str]:
     return name, value
 
 
+def _check_execution(workers: int, timeout_s: float) -> None:
+    if type(workers) is not int or not 1 <= workers <= MAX_WORKERS:
+        raise ValueError(f"workers must be a whole number from 1 to {MAX_WORKERS}")
+    if not (math.isfinite(timeout_s) and timeout_s > 0):
+        raise ValueError("the case limit must be a positive time")
+
+
 def _is_axis_value(value: object) -> bool:
     if isinstance(value, bool) or not isinstance(value, AxisValue):
         return False
@@ -551,6 +572,14 @@ def _joined(stated: Mapping[str, str], determined: Mapping[str, str]) -> dict[st
 
 def _file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@lru_cache(maxsize=1)
+def _solver_sha256(path: str, identity: tuple) -> str:
+    digest = _file_sha256(Path(path))
+    if _solver_identity(path) != identity:
+        raise Unavailable("ngspice changed while its executable was being hashed")
+    return digest
 
 
 def _result(ending: Ending) -> CaseResult:

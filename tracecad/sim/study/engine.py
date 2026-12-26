@@ -7,8 +7,9 @@ from itertools import count, pairwise
 from math import inf
 from statistics import fmean
 
-from ..matrix import Case, CaseResult, Outcome, run_matrix
+from ..matrix import Case, Outcome, evaluate_cases, matrix_crew
 from ..study_contracts import Plan, Search
+from ..supervision import Crew
 from . import planned
 from .report import (
     Design,
@@ -100,12 +101,14 @@ class Execution:
 
 def run_study(problem: Problem, execution: Execution | None = None) -> StudyReport:
     """Run every declared method and report the worst margins with the cases that show them."""
-    return _Exploration(problem, execution or Execution()).run()
+    execution = execution or Execution()
+    with matrix_crew(problem.evaluate, workers=execution.workers, timeout_s=execution.timeout_s) as crew:
+        return _Exploration(problem, crew).run()
 
 
 class _Exploration:
-    def __init__(self, problem: Problem, execution: Execution):
-        self._problem, self._execution, self._plan = problem, execution, problem.plan
+    def __init__(self, problem: Problem, crew: Crew):
+        self._problem, self._crew, self._plan = problem, crew, problem.plan
         self._space = Space(problem.plan)
         self._corners = planned.corners(self._space)
         self._nominal = self._key(self._space.nominal)
@@ -176,7 +179,7 @@ class _Exploration:
         asked = [key for key in wanted if key not in left_out]
         fresh = [key for key in asked if key not in self._records]
         cases = [Case(f"{stage}-{number:04d}", wanted[key][0]) for number, key in enumerate(fresh, self._runs[stage] + 1)]
-        for key, result in zip(fresh, self._evaluate(cases), strict=True):
+        for key, result in zip(fresh, evaluate_cases(self._crew, cases), strict=True):
             vector, position = wanted[key]
             self._learn(key, Record(result.case.id, stage, position, vector, self._space.derived(vector), result))
         self._runs[stage] += len(fresh)
@@ -190,12 +193,6 @@ class _Exploration:
             margin = objective.margin(record.result.metrics)
             if margin is not None:
                 self._margins[objective][key] = margin
-
-    def _evaluate(self, cases: Sequence[Case]) -> tuple[CaseResult, ...]:
-        if not cases:
-            return ()
-        execution = self._execution
-        return run_matrix(cases, self._problem.evaluate, workers=execution.workers, timeout_s=execution.timeout_s).results
 
     def _key(self, position: Position) -> Inputs:
         return tuple(self._space.vector(position).values())
@@ -434,7 +431,7 @@ class _Exploration:
         worst = {self._records[key].id: self._records[key] for key in found}
         cases = [Case(f"{REFINED_STAGE}-{case}", {**record.vector, REFINEMENT: REFINED_BY}) for case, record in worst.items()]
         return {case: replace(record, id=result.case.id, stage=REFINED_STAGE, result=result)
-                for (case, record), result in zip(worst.items(), self._evaluate(cases), strict=True)}
+                for (case, record), result in zip(worst.items(), evaluate_cases(self._crew, cases), strict=True)}
 
     # Findings
 

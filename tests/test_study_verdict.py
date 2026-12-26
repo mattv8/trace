@@ -6,6 +6,7 @@ import json
 import math
 import random
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import fields, replace
 from functools import partial
 from typing import get_args
@@ -34,13 +35,16 @@ DRAWN = {"sampling": {"kind": "monte_carlo", "samples": 40, "seed": 1}}
 @pytest.fixture(autouse=True)
 def in_this_process(monkeypatch):
     """Judge cases as the matrix does, without its worker processes, whose start takes far longer than this arithmetic."""
-    def run(cases, evaluate, **_):
+    def judge_all(evaluate, cases):
         judged = [(case, *matrix._judge(evaluate, case)) for case in cases]
-        results = tuple(CaseResult(case, status, metrics, findings, 0.0, provenance)
-                        for case, status, metrics, findings, provenance in judged)
-        return MatrixReport(tuple(cases), results, {}, {}, ("solver",))
+        return tuple(CaseResult(case, status, metrics, findings, 0.0, provenance)
+                     for case, status, metrics, findings, provenance in judged)
 
-    monkeypatch.setattr(engine, "run_matrix", run)
+    def run(cases, evaluate, **_):
+        return MatrixReport(tuple(cases), judge_all(evaluate, cases), {}, {}, ("solver",))
+
+    monkeypatch.setattr(engine, "matrix_crew", lambda evaluate, **_: nullcontext(evaluate))
+    monkeypatch.setattr(engine, "evaluate_cases", judge_all)
     monkeypatch.setattr(replaying, "run_matrix", run)
 
 
