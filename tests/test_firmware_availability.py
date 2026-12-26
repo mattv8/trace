@@ -25,14 +25,14 @@ from tracecad.store import Store
 REVISION = "a" * 32
 
 
-def _worker(root: Path, origin: str = "hosted") -> subprocess.Popen:
+def _worker(root: Path, shown_as: str = "hosted-2") -> subprocess.Popen:
     """A child process that holds a worker lock until it is killed or its standard input closes."""
     directory = root / "firmware-workers"
     directory.mkdir(parents=True, exist_ok=True)
     code = textwrap.dedent(f"""
         import fcntl, sys, uuid
         from pathlib import Path
-        handle = (Path({str(directory)!r}) / "{origin}.{{}}.lock".format(uuid.uuid4().hex)).open("a+b")
+        handle = (Path({str(directory)!r}) / "{shown_as}.{{}}.lock".format(uuid.uuid4().hex)).open("a+b")
         fcntl.flock(handle, fcntl.LOCK_EX)
         print("ready", flush=True)
         sys.stdin.read()
@@ -89,6 +89,14 @@ def test_closed_worker_releases_its_lock(tmp_path):
     assert presence.available(tmp_path, "hosted") is False
 
 
+def test_a_worker_of_an_older_version_gets_no_runs(tmp_path):
+    worker = _worker(tmp_path, "hosted")
+    try:
+        assert presence.available(tmp_path, "hosted") is False
+    finally:
+        _stop(worker, kill=True)
+
+
 def test_two_workers_keep_availability_until_both_end(tmp_path):
     first, second = _worker(tmp_path), _worker(tmp_path)
     try:
@@ -102,7 +110,7 @@ def test_two_workers_keep_availability_until_both_end(tmp_path):
 def test_stale_lock_file_without_holder_is_not_a_worker(tmp_path):
     directory = tmp_path / "firmware-workers"
     directory.mkdir()
-    (directory / "hosted.0123456789abcdef0123456789abcdef.lock").touch()
+    (directory / "hosted-2.0123456789abcdef0123456789abcdef.lock").touch()
     assert presence.available(tmp_path, "hosted") is False
 
 
