@@ -160,6 +160,19 @@ describe('reading a long record', () => {
     expect(server.requests).toHaveLength(asked)
   })
 
+  it('goes on with a part although the server was ahead of what the run had said', async () => {
+    const all = busyRecord(60_000, END)
+    const events = all.filter(event => event.at_ns < 150 * S)
+    const reader = new RecordReader(recordServer(events), () => {})
+    const known = () => { const part = reader.part(range(100, 200)); return part && 'stretch' in part ? part.stretch.knownNs : 0 }
+    reader.want({ part: range(100, 200), placeNs: null, reachedNs: 105 * S, count: 1 })
+    await vi.waitFor(() => expect(known()).toBeGreaterThan(105 * S))
+    expect(known()).toBeLessThan(150 * S)
+    events.push(...all.filter(event => event.at_ns >= 150 * S && event.at_ns < 300 * S))
+    reader.want({ part: range(100, 200), placeNs: null, reachedNs: 300 * S, count: 2 })
+    await vi.waitFor(() => expect(known()).toBeGreaterThan(200 * S))
+  })
+
   it('forgets a failure as soon as something else is wanted', async () => {
     const server = recordServer(busyRecord(20_000, END))
     const reader = new RecordReader({ ...server, from: (ns, signal) => ns === S ? Promise.reject(new Error('down')) : server.from(ns, signal) }, () => {})
