@@ -222,11 +222,11 @@ Trace settles what is uncertain in the ways that this table lists, and requires 
 | Where an input or the enable switches | The earliest and the latest valid point. Every direction of every input varies on its own. |
 | What the chip finds at an input that lies between its two switching points when it starts | Low and high, for every input and every start on its own. Nothing of what the input was before counts, because it was off. |
 | How soon the chip notices a low enable | At once, and after `minimum_low_s`. |
-| Which of two changes comes first, if they are closer than twice the tolerance | Either one. At a start, the chip finds the new value or sees it change just after. At a switch-off, it misses the change or has had twice the tolerance to answer it. |
+| Which of two changes comes first, if they are closer than twice the tolerance | Either one. At a start, the chip finds the new value or sees it change just after. At a switch-off, it misses the change or has had twice the tolerance to answer it. A settled pair keeps its order while the loop closes, even if a third change comes near. If the closed loop still has all three close together, the result is inconclusive. |
 | A pad the emulator cannot state | Low, released and high, as near as the emulator's record allows, for every time at which this happens on its own. Neither the chip's inputs nor a check may notice the difference. |
 | Every output while the chip runs below its range | All low, and all high, in the nominal loop. This is a sensitivity test and proves nothing about what the chip does then. |
 | Chips between the extremes | A sample of `budget.chips` chips, each with its own switching points, its own time to notice a low enable and its own levels on unknown pads. |
-| The error of the solver | A smaller maximum step, with the same outputs and in a loop of its own. This is done for the nominal loop. The finer loop measures the error, so it must reach the same conclusion and find nothing else that is uncertain. It needs no margins of its own. |
+| The error of the solver | A smaller maximum step, with the same outputs and in a loop of its own. This is done for the nominal loop. The finer loop follows the remaining timing moves as long as each round at least halves them and shows the same raw changes within the tolerance. It must reach the same conclusion and find nothing else that is uncertain. It needs no margins of its own. |
 | The exact time of every change | Every check is judged with the [worst sum of errors](#times-are-not-exact), in the nominal loop and in every loop of the rows above, except the finer one. |
 
 The first five settle each other in all combinations: a loop that opens something new is followed by loops that settle
@@ -285,6 +285,9 @@ guaranteed levels as often as before. And in every loop Trace compares the dista
 part: between two changes whose order it did not try, and between the two ends of a pulse. In volts it compares how close a net
 comes to a level that it does not pass, or hardly passes, and how close it lies to one from the start. If one of these is too
 small, the result is inconclusive and names it.
+
+Two changes farther apart than twice the tolerance can still be closer than their estimated error. Trace does not try the
+opposite order in that gap, so the result is inconclusive.
 
 **The length of an emulated boot depends on nanoseconds of the enable.** In the finer loop, events after boot moved by
 57 µs in the pump example and 200 µs in the garage with contact feedback. Events that move together keep their distance

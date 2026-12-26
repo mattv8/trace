@@ -10,7 +10,7 @@ neither in time nor in order. There is no sampling step and no added latency.
 
 import math
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Protocol
 
@@ -106,6 +106,7 @@ class Closure:
     horizon_ns: int
     unfinished: str | None = None
     left_ns: int = 0
+    _followable: bool = False
 
     @property
     def shown(self) -> GuestRun:
@@ -195,6 +196,29 @@ def _unfollowed(told: Sequence[InputEvent], observed: Sequence[InputEvent]) -> t
     return min((at_ns for at_ns, _ in moves), default=math.inf), sum(shift for _, shift in moves)
 
 
+def follow_remaining(guest: Guest, circuit: Circuit, limits: Limits, prior: Closure,
+                     solve: Callable[[Circuit, Closure], Closure]) -> Closure | None:
+    """Try one more round of a small, closed remainder, without exceeding the original budget."""
+    if not prior._followable or not prior.left_ns:
+        return None
+    inputs = prior.observation.events
+    if _exhausted(limits, prior.rounds, len(inputs)) or _no_time_left(limits, prior.guest_runs):
+        return None
+    moved_ns, _ = _unfollowed(prior.inputs, inputs)
+    run = _checked_run(guest, inputs, prior.run, moved_ns, limits.tolerance_ns)
+    circuit.follow(circuit)
+    trial = solve(circuit, replace(prior, inputs=inputs, run=run, rounds=prior.rounds + 1,
+                                   guest_runs=prior.guest_runs + 1))
+    histories = ((prior.observation.events, trial.observation.events), (prior.run.pads, trial.run.pads),
+                 (prior.run.resets, trial.run.resets))
+    if _parting(inputs, trial.observation.events, limits.tolerance_ns, -1) or any(
+        shifts(old, new, limits.until_ns) is None or first_disorder(old, new, limits.until_ns) for old, new in histories
+    ):
+        raise HistoryChanged("following the remaining times gives other events")
+    _, left_ns = _unfollowed(inputs, trial.observation.events)
+    return replace(trial, left_ns=left_ns)
+
+
 def close(guest: Guest, circuit: Circuit, limits: Limits, start: Closure | None = None) -> Closure:
     """Close the loop from the chip's reset state, or faster from another circuit's solution that is probably near.
 
@@ -207,8 +231,9 @@ def close(guest: Guest, circuit: Circuit, limits: Limits, start: Closure | None 
     rounds = guest_runs = 0
     frozen_ns = ordered_ns = settled_ns = -1
 
-    def ended(agreed_ns: int, unfinished: str | None = None, left_ns: int = 0) -> Closure:
-        return Closure(inputs, run, observation, rounds, guest_runs, agreed_ns, limits.horizon_ns, unfinished, left_ns)
+    def ended(agreed_ns: int, unfinished: str | None = None, left_ns: int = 0,
+              followable: bool = False) -> Closure:
+        return Closure(inputs, run, observation, rounds, guest_runs, agreed_ns, limits.horizon_ns, unfinished, left_ns, followable)
 
     while True:
         observation = circuit.solve(run, inputs)
@@ -217,7 +242,7 @@ def close(guest: Guest, circuit: Circuit, limits: Limits, start: Closure | None 
         if parting is None:
             moved_ns, together_ns = _unfollowed(inputs, observation.events)
             if together_ns <= limits.tolerance_ns * (1 if moved_ns <= settled_ns else _SETTLED):
-                return ended(limits.horizon_ns, left_ns=together_ns)
+                return ended(limits.horizon_ns, left_ns=together_ns, followable=bool(together_ns) and moved_ns > settled_ns)
             reason = _exhausted(limits, rounds, len(inputs)) or _no_time_left(limits, guest_runs)
             if reason:
                 return ended(moved_ns, reason)

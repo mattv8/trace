@@ -118,6 +118,7 @@ class Variant:
     An input whose switching point stays open switches where the declaration assumes it, and an unknown pad without a
     level is released. During the spells, in ns, all outputs are held at one level, whatever the firmware does. The moves,
     in ns, make changes of the pads come later than they did. A state that they would remove lasts for shortest_ns.
+    Margin variants are used for moved-pad comparisons, including those with no pad moves.
     """
 
     name: str
@@ -128,6 +129,7 @@ class Variant:
     refined: bool = False
     moves: Mapping[Entry, int] = field(default_factory=dict)
     shortest_ns: int = 0
+    margin: bool = False
 
 
 _LEVELS: dict[PadLevel, str] = {"0": "low", "Z": "released", "1": "high"}
