@@ -27,14 +27,16 @@ _MOST_STEPS = 200
 _MM_PER_M = 1e3
 _REAL, _COMPLEX = 4, 8  # Bytes of a number in single precision.
 _TRANSFORMS = 4
+_COPPER_BYTES = 28  # The net of every cell of a layer, its share, and how much closer its charge sits.
 _ROWS = 64  # Of spatial frequencies whose matrices are made at once.
 
 
 def bytes_per_cell(layers: int, patterns: int) -> tuple[int, int]:
-    """What `Plates` and their `Potentials` hold for every cell, and what one height needs on top. The transforms cover four
-    times the board and keep half of it, and the first guess has a quarter of that."""
-    matrices = _REAL * layers**2 * 5 // 2
-    return matrices + 2 * _COMPLEX * 2 * patterns, 2 * 3 * _REAL * patterns
+    """What `Plates` and their `Potentials` hold for every cell, and what one part of the work needs on top: the solution for a
+    pattern or the field at a height. The transforms cover four times the board and keep half of it, and the first guess has a
+    quarter of that."""
+    matrices, copper = _REAL * layers**2 * 5 // 2, _COPPER_BYTES * layers
+    return matrices + copper + 2 * _COMPLEX * 2 * patterns, max(_TRANSFORMS * _COMPLEX * layers * 2, 2 * 3 * _REAL * patterns)
 
 
 class Plates:
@@ -125,7 +127,7 @@ class Potentials:
     @property
     def level_bytes(self) -> int:
         """What the field at one height needs, with the copy in which its strongest points are looked for."""
-        return bytes_per_cell(len(self._plates._names), len(self._sides))[1] * self._plates.grid.cells
+        return 2 * 3 * _REAL * len(self._sides) * self._plates.grid.cells
 
     def at_height(self, height: float) -> np.ndarray:
         """V / mm [pattern, i, j, x y up] in the middle of all cells: above the upper copper, or below the lower one if negative."""

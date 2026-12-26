@@ -45,7 +45,7 @@ _MOST_MOMENTS, _LINE_ERROR = 1500, 0.005
 _FINEST_CHARGE_MM, _COARSEST_CHARGE_MM, _MOST_CHARGES = 0.1, 0.2, 80_000
 _ELECTRIC_TRANSFORMS = 200  # Of all layers there and back, whose time the field of one voltage pattern takes.
 _MAGNETIC_TRANSFORMS = 250  # The same for one pattern of current, on as many points as there are cells of charge.
-_TIMED = 3
+_TIMED, _MOST_TIMED = 3, 1024  # How often, and cells along a side: a very large board would take much memory for it.
 _WORST_CHARGE_MM = 1.0  # Coarser ones would no longer show the tracks.
 _TRACK_SHARE = 0.5  # Of all bytes, from which on tracks are stored with fewer triangles than the calculation has.
 _MOST_TRACK_SHARE = 0.6  # Of all bytes, from which on even the fewest triangles need fewer patterns.
@@ -78,6 +78,15 @@ class _Volts:
         return self.reduced.mixing[columns]
 
 
+@dataclass(frozen=True)
+class _Missed:
+    """The most that lines between shown samples are off: a share of the currents, volts at pads, and whether a reader has to know."""
+
+    currents: float
+    volts: float
+    is_notable: bool
+
+
 class Picture:
     """Everything that the page and agents see of one solution."""
 
@@ -89,7 +98,7 @@ class Picture:
         self._board, self._stack, self._progress = run.board, run.board.stack, progress
         self._record, self._arrays, self._unsure = run.record, Arrays(), unsure
         self._spare_bytes, self._parts_bytes = memory
-        self._coarse_charge_mm: float | None = None
+        self._electric_note, self._is_magnetic_coarse = "", False
         self._drawing_error, self._is_coarser, self._rounding_v = 0.0, False, 0.0
 
     def field_set(self, most_bytes: int) -> FieldSet:
@@ -111,7 +120,7 @@ class Picture:
         copper += self._planes(volts, left * _PLANE_SHARE)
         self._progress("Magnetic field", 0.1)
         depth, bottom = self._stack.layers[self._stack.names[-1]]
-        magnetic, peak = magnetic_levels(solution, self._board.bounds, depth + bottom, self._heights, left * _MAGNETIC_SHARE, self._spare_bytes)
+        magnetic, peak, self._is_magnetic_coarse = magnetic_levels(solution, self._board.bounds, depth + bottom, self._heights, left * _MAGNETIC_SHARE, self._spare_bytes)
         magnetic = [self._stored(level) for level in magnetic]
         self._progress("Electric field", 0.4)
         electric, surface = self._electric(volts, left * _ELECTRIC_SHARE, left * _SURFACE_SHARE)
@@ -119,7 +128,7 @@ class Picture:
         places = ranked(solution, self._circuit_volts(volts), lines, peak, self._record.axis)
         limits = {
             "highest_hz": highest_hz(self._board), "reproduction_error_pct": round(float(100 * self._reproduction_error()), 2),
-            "voltage_error_v": volts.error_v + self._rounding_v + self._line_error_v, "mesh": self._mesh, "notes": self._notes(volts)}
+            "voltage_error_v": volts.error_v + self._rounding_v + self._missed.volts, "mesh": self._mesh, "notes": self._notes(volts)}
         header = {
             **facts, "limits": limits, "places": places,
             "axis": {"unit": self._record.axis, "values": self._arrays.add(self._record.x[kept], "f8")},
@@ -208,24 +217,22 @@ class Picture:
             kept.append(thinned(axis, volts.reduced.course, allowed, 1.0, _MOST_MOMENTS))
         return np.unique(np.concatenate([np.array([0, count - 1]), *kept]))
 
-    def _missed_between(self, volts: _Volts) -> tuple[float, float]:
-        """What straight lines between the kept samples miss at most: a share of the currents, and volts at pads. A long run that
-        repeats itself has more bends than there are samples to keep."""
+    def _missed_between(self, volts: _Volts) -> "_Missed":
+        """What straight lines between the kept samples miss. A long run that repeats itself has more bends than there are samples to keep."""
         axis, course, kept = self._record.x, self._solution.reduced.course, self._kept
         usual = _LINE_ERROR if self._record.analysis == "tran" else 0.0
         if len(kept) == len(axis):
-            return usual, 0.0
+            return _Missed(usual, 0.0, False)
         currents = float((np.linalg.norm(between(axis, course, kept), axis=0) / strength_of(course)).max()) if len(course) else 0.0
         missed = between(axis, volts.reduced.course, kept)
-        if not len(missed) or np.linalg.norm(missed, axis=0).max() <= math.sqrt(len(volts.nets)):
-            return max(currents, usual), 0.0
-        pads = [np.stack(list(voltage.pads.values())) @ volts.patterns(columns) for voltage, _, columns in volts.nets if voltage.pads]
-        return max(currents, usual), max(float(np.abs(own @ missed).max()) for own in pads)
+        at_pads = (shape @ volts.patterns(columns) @ missed for voltage, _, columns in volts.nets for shape in voltage.pads.values())
+        is_notable = currents > _LINE_ERROR or (np.linalg.norm(missed, axis=0) > math.sqrt(len(volts.nets))).any()
+        return _Missed(max(currents, usual), max((float(np.abs(course).max()) for course in at_pads), default=0.0), bool(is_notable))
 
     def _drawing(self, volts: _Volts) -> Drawing:
         solution, pieces = self._solution, []
         self._kept = self._moments(volts)
-        self._line_error, self._line_error_v = self._missed_between(volts)
+        self._missed = self._missed_between(volts)
         # Between them a page mixes evenly, so nothing it shows can exceed what holds at all of them.
         reduced = solution.reduced
         most = max((peak.value for peak in solution.highest.values()), default=0.0)
@@ -304,6 +311,8 @@ class Picture:
         if not len(course):
             return [], None
         pitch = self._charge_pitch_that_fits(len(course))
+        if pitch is None:
+            return [], None
         copper = {layer: [(net.name, shape) for net in self._board.nets.values() if (shape := copper_of(net, layer)) is not None]
                   for layer in self._stack.names}
         plates = Plates(Grid.around(self._board.bounds, pitch), self._stack, copper)
@@ -314,15 +323,19 @@ class Picture:
         levels = electric_levels(self._solution, solved, course, grid.origin, pitch, self._board.bounds, self._heights, levels_bytes)
         return [self._stored(level) for level in levels], self._stored(surface)
 
-    def _charge_pitch_that_fits(self, patterns: int) -> float:
-        """The usual one, or on a board that is too large or has too many layers for the memory, a coarser one."""
+    def _charge_pitch_that_fits(self, patterns: int) -> float | None:
+        """The usual one, or on a board that is too large or has too many layers for the memory, a coarser one. None if there is none."""
         usual, (left, top, right, bottom) = _charge_pitch(self._board.bounds), self._board.bounds
         held, each = bytes_per_cell(len(self._stack.names), patterns)
         cells = min(self._spare_bytes / held, self._parts_bytes / each)
         fitting = math.sqrt((right - left) * (bottom - top) / cells) if cells > 0 else math.inf
-        pitch = min(max(usual, fitting), max(usual, _WORST_CHARGE_MM))
-        self._coarse_charge_mm = pitch if pitch > usual else None
-        return pitch
+        if fitting <= usual:
+            return usual
+        if fitting > _WORST_CHARGE_MM:
+            self._electric_note = "The electric field is left out: this board is too large for it with the memory here."
+            return None
+        self._electric_note = f"The electric field is calculated on squares of {fitting:.2g} mm, coarser than usual, because of the memory."
+        return fitting
 
     @property
     def _heights(self) -> list[float]:
@@ -376,16 +389,16 @@ class Picture:
 
     def _reproduction_error(self) -> float:
         response = self._solution.currents.response
-        return self._solution.reduced.error + self._drawing_error + (response.error + self._solution.currents.undriven if response else 0.0) + self._line_error
+        return self._solution.reduced.error + self._drawing_error + (response.error + self._solution.currents.undriven if response else 0.0) + self._missed.currents
 
     def _notes(self, volts: _Volts) -> list[str]:
         notes = list(_NOTES)
         if volts.error_v > _VOLT_NOTE_V:
             notes.append(f"The stored patterns miss up to {volts.error_v:.2g} V: more nets change on their own than a data set can hold.")
-        if self._line_error > _LINE_ERROR or self._line_error_v:
+        if self._missed.is_notable:
             notes.append(f"This run changes more often than the {len(self._kept)} samples shown can follow. Between them, currents can differ by up to "
-                         f"{math.ceil(100 * self._line_error)} % of their strength and voltages by up to {self._line_error_v:.2g} V. "
-                         "Places and highest values cover all samples.")
+                         f"{math.ceil(100 * self._missed.currents)} % of their strength and voltages by up to {self._missed.volts:.2g} V. "
+                         "Places and highest values cover all samples used.")
         if wider := [flow.mesh.widest_mm for net in self._solution.currents.nets for flow in net.flow.meshes if flow.mesh.widest_mm]:
             notes.append(f"A piece of copper has at most {MOST_CELLS} cells, so some are up to {max(wider):.2g} mm wide, more than was asked for.")
         if self._assumed:
@@ -397,9 +410,12 @@ class Picture:
             reason = "To fit the file, tracks are drawn with fewer triangles than calculated." if self._is_coarser else \
                 "Colours on tracks change evenly from corner to corner of a triangle and end at the highest value."
             notes.append(f"{reason} For a net on a layer, they are off by up to {math.ceil(100 * self._drawing_error)} %, as the "
-                         "root mean square over its area when its density is highest. Places and highest values are not affected.")
-        if self._coarse_charge_mm:
-            notes.append(f"The electric field is calculated on squares of {self._coarse_charge_mm:.2g} mm, coarser than usual, because of the memory.")
+                         "root mean square over its area when its density is highest. Places and highest values are not affected. "
+                         f"Positions are rounded to {1e3 * max(map(abs, self._board.bounds)) / 65535:.1g} \u00b5m, and copper thinner than that is not drawn.")
+        if self._is_magnetic_coarse:
+            notes.append("The magnetic field is calculated on fewer points than usual because of the memory, so its highest value may be too low.")
+        if self._electric_note:
+            notes.append(self._electric_note)
         for kind, net in self._unsure:
             notes.append(f"Only one of the last two meshes gives the {_KINDS[kind]} of {net}, so its error is unknown.")
         if lost := self._solution.without_return:
@@ -433,8 +449,9 @@ def expected_seconds(solution: Solution, options: Options, threads: int) -> floa
     """About how long the pictures of any mesh will take, by the time of one transform on this machine. As a rule it is less."""
     bounds, layers = solution.copper.board.bounds, len(solution.copper.board.stack.names)
     charges = Grid.around(bounds, _charge_pitch(bounds))
-    space, empty = Space(charges.size, charges.pitch), np.zeros((layers, *charges.size), np.float32)
-    transform = min(timeit.repeat(lambda: space.back(space.forward(empty)), number=1, repeat=_TIMED))
+    sample = tuple(min(count, _MOST_TIMED) for count in charges.size)
+    space, empty = Space(sample, charges.pitch), np.zeros(sample, np.float32)
+    transform = min(timeit.repeat(lambda: space.back(space.forward(empty)), number=1, repeat=_TIMED)) * layers * charges.cells / math.prod(sample)
     electric = _ELECTRIC_TRANSFORMS * math.ceil(min(len(solution.copper.board.nets), _MOST_VOLT_PATTERNS) / threads)
     nodes = sum(Grid.around(bounds, 2 * STEP_SHARE * abs(height)).cells for height, *_ in pairs(options.heights_mm))
     magnetic = _MAGNETIC_TRANSFORMS * math.ceil(len(solution.reduced.course) / threads) * nodes / charges.cells

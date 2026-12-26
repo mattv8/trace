@@ -81,10 +81,6 @@ class Solution:
             parts.append(answer(axis, currents.eddy_course))
         return cls(copper, currents, axis, analysis, np.concatenate(parts))
 
-    @property
-    def can_have_eddies(self) -> bool:
-        return self.analysis in ("tran", "ac") and len(self.axis) > 1
-
     @cached_property
     def covered(self) -> np.ndarray:
         """The samples that everything ranked covers: all of them, but of a sweep over frequency only those at which the fields hold."""
@@ -357,6 +353,11 @@ class Solution:
             return None
         return ReturnPath(self.main_plane, layers, *(float(np.clip(share.sum(), 0, 1)) for share in by_layer),
                           Peak(float(np.clip(total.min(), 0, 1)), tuple(places[worst][0]), sample, places[worst][1]))
+
+
+def can_have_eddies(analysis: str, axis: np.ndarray) -> bool:
+    """Whether anything changes over the axis, as far as its kind tells."""
+    return analysis == "ac" or analysis == "tran" and len(axis) > 1
 
 
 def highest_hz(board: Board) -> float:

@@ -308,10 +308,10 @@ def test_the_note_at_the_limit_says_how_wrong_the_values_may_be(feed, clock, mon
 
 def test_memory_decides_how_fine_a_mesh_may_be(feed, monkeypatch):
     monkeypatch.setattr(engine, "_AGREE", 0.0)
-    found = {mib: _limits(feed, replace(ROOM, memory_bytes=mib * MIB)) for mib in (300, 410, 1400)}
+    found = {mib: _limits(feed, replace(ROOM, memory_bytes=mib * MIB)) for mib in (395, 450, 1400)}
     assert [(limits["mesh"]["pitch_mm"], limits["mesh"]["limited_by"]) for limits in found.values()] == [(0.4, "memory"), (0.2, "memory"), (0.1, "finest")]
-    assert "There was not enough memory for a second, finer mesh, so the error of this one is unknown." in found[300]["notes"]
-    assert any(note.startswith("The memory ended the refinement before two meshes agreed.") for note in found[410]["notes"])
+    assert "There was not enough memory for a second, finer mesh, so the error of this one is unknown." in found[395]["notes"]
+    assert any(note.startswith("The memory ended the refinement before two meshes agreed.") for note in found[450]["notes"])
 
 
 @pytest.mark.parametrize("analysis", ["tran", "op"])
@@ -380,10 +380,12 @@ def test_one_side_of_the_board_after_the_other_gives_the_same_field(feed, monkey
 
     monkeypatch.setattr(volumes, "levels", counted)
     solution = _solution(feed, 0.4, 2)
-    given = solution, solution.copper.board.bounds, 1.6, (0.5, -0.5), 1e6
-    (both,), peak = volumes.magnetic_levels(*given, spare_bytes=1e12)
-    (single,), same_peak = volumes.magnetic_levels(*given, spare_bytes=0)
-    assert at_once == [2, 1, 1]
+    given, held = (solution, solution.copper.board.bounds, 1.6, (0.5, -0.5), 1e6), []
+    count_bytes = volumes.level_bytes
+    monkeypatch.setattr(volumes, "level_bytes", lambda *given: held.append(count_bytes(*given)[0]) or count_bytes(*given))
+    (both,), peak, is_coarse = volumes.magnetic_levels(*given, spare_bytes=1e12)
+    (single,), same_peak, is_still_coarse = volumes.magnetic_levels(*given, spare_bytes=0.75 * max(held))
+    assert at_once == [2, 1, 1] and not is_coarse and not is_still_coarse
     assert peak == same_peak and both["highest"] == single["highest"] and both["heights_mm"] == single["heights_mm"] == [0.5, -0.5]
     np.testing.assert_array_equal(both["values"], single["values"])
 
@@ -397,6 +399,15 @@ def test_a_known_response_changes_no_answer(feed):
     with_start, without = (currents.eddies.currents((found.shapes @ found.at_frequencies(hertz, one)[:, 0]).real)
                            for found in (respond_at(currents.eddies, linked, (6e6, 6e5), known) for known in (currents.response, nothing)))
     assert np.linalg.norm(with_start - without) < 0.02 * np.linalg.norm(without)
+
+
+def test_points_lie_further_apart_where_one_side_does_not_fit(feed):
+    solution = _solution(feed, 0.4, 2)
+    given = solution, solution.copper.board.bounds, 1.6, (0.5, -0.5), 1e6
+    (usual,), peak, _ = volumes.magnetic_levels(*given, spare_bytes=1e12)
+    (coarse,), other_peak, is_coarse = volumes.magnetic_levels(*given, spare_bytes=0)
+    assert is_coarse and coarse["values"].shape == usual["values"].shape
+    assert other_peak[1].value == pytest.approx(peak[1].value, rel=0.1)
 
 
 def test_fewer_patterns_need_no_new_return_paths(feed):

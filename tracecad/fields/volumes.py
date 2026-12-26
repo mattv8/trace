@@ -20,6 +20,7 @@ from .sources import Moments, Upright
 Bounds = tuple[float, float, float, float]
 _FINEST_SHARE = 0.4  # Least side of a square against its height.
 _FINEST_MM = 0.2
+_WORST_STEP_SHARE = 2 * STEP_SHARE  # Distance of the points against the height where the memory is short.
 _BYTES = 6  # Of one vector.
 _ABOVE_COPPER_MM = 0.25  # Distance of the points above tracks where the highest value is looked for.
 PART_REACH_MM = 2.0
@@ -55,21 +56,26 @@ def strongest(field: np.ndarray, every: int, size: Callable[[np.ndarray], np.nda
 
 
 def magnetic_levels(solution: Solution, bounds: Bounds, thickness: float, heights: Sequence[float],
-                    most_bytes: float, spare_bytes: float) -> tuple[list[dict], tuple[str, Peak, float] | None]:
+                    most_bytes: float, spare_bytes: float) -> tuple[list[dict], tuple[str, Peak, float] | None, bool]:
     """One entry per distance from the board, with the highest value above copper away from parts. The second result is that
     value at the lowest height above the board, with the net it belongs to, and that height.
 
-    `most_bytes` belong to the file. If both sides of the board do not fit into `spare_bytes` of memory, one comes after the other."""
+    `most_bytes` belong to the file. If both sides of the board do not fit into `spare_bytes` of memory, one comes after the other. If one alone does
+    not, its points lie further apart, and the third result says so."""
     mixing = solution.reduced.mixing
     if not mixing.shape[1]:
-        return [], None
+        return [], None, False
     pieces, uprights = solution.currents.sources(mixing)
     pieces = by_depth(pieces)
     owners, places = _above_copper(solution)
-    entries, ranked = [], None
+    entries, ranked, is_coarse = [], None, False
     groups = pairs(heights)
     for group, wanted in zip(groups, square_sizes(bounds, groups, mixing.shape[1], most_bytes)):
         every = math.ceil(wanted / (STEP_SHARE * abs(group[0])))
+        usual, least = every, math.ceil(wanted / (_WORST_STEP_SHARE * abs(group[0])))
+        while every > least and level_bytes(bounds, wanted / every, 1, pieces, uprights)[0] > spare_bytes:
+            every -= 1
+        is_coarse |= every < usual
         step = wanted / every
         slices, highest = [], []
         is_tight = level_bytes(bounds, step, len(group), pieces, uprights)[0] > spare_bytes
@@ -83,7 +89,7 @@ def magnetic_levels(solution: Solution, bounds: Bounds, thickness: float, height
             if ranked is None and height > 0:
                 ranked = owners[best], Peak(float(size[best]), tuple(places[best]), int(sample[best])), height
         entries.append(_entry(level.nodes.grid.origin, every * step, group, np.stack(slices, axis=1), highest))
-    return entries, ranked
+    return entries, ranked, is_coarse
 
 
 def electric_levels(solution: Solution, potentials: Potentials, course: np.ndarray, origin: tuple[float, float], pitch: float,

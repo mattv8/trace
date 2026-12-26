@@ -27,6 +27,7 @@ _LEAST_ERROR = 0.02  # Single values move by this much between any two meshes, h
 _SAFETY = 2.0  # A still finer mesh can change values a little more than the last step did.
 _LEVELS = {"standard": ((0.4, 2), (0.2, 3), (0.1, 4)), "fine": ((0.4, 2), (0.2, 3), (0.1, 4), (0.05, 6))}
 _LARGE_MM2, _LARGE_LEVELS = 3000.0, ((1.6, 1), (0.8, 2))  # Boards from this area on begin with coarser meshes.
+_COARSER_LEVELS = (3.2, 1), (1.6, 1), (0.8, 2), (0.4, 2)  # Where the memory is too small for the first mesh.
 _FINE_MM = 0.1  # Sizes below, asked for by somebody, can take any memory. Then a plain coarse mesh comes first.
 _SLOWER = 1.9  # Time of a finer mesh against the number of its cells, at most as measured.
 _SLOWER_WITH_MORE_RATES = 3.5  # The same if the coarser one needed fewer rates than there are: the finer one can need them all.
@@ -88,10 +89,20 @@ class _Refinement:
         left, top, right, bottom = run.board.bounds
         is_large = options.mesh_mm is None and (right - left) * (bottom - top) > _LARGE_MM2
         self._levels = [*(_LARGE_LEVELS if is_large else ()), *_levels(options)]
-        self._has_plain = min((size for *_, size in self._refine), default=math.inf) < _FINE_MM
-        if self._has_plain:
-            self._levels.insert(0, (_LARGE_LEVELS if is_large else _LEVELS["standard"])[0])
+        before = self._coarser_that_fit(self._levels[0][0])
+        if not before and min((size for *_, size in self._refine), default=math.inf) < _FINE_MM:
+            before = [(_LARGE_LEVELS if is_large else _LEVELS["standard"])[0]]
+        self._levels[:0] = before
+        self._plain = len(before) if self._refine else 0  # So many meshes come without the sizes that somebody asked for.
         self._done, self._spent, self._error, self._values = 0, 0.0, math.inf, {}
+
+    def _coarser_that_fit(self, first: float) -> list[tuple[float, int]]:
+        """What has to come before the first mesh if the memory is too small for that: coarser ones, from one that fits on."""
+        room, coarser = self._room.memory_bytes, [level for level in _COARSER_LEVELS if level[0] > first]
+        if memory.needed_first(self.run, first, room) <= room:
+            return []
+        fits = [number for number, (pitch, _) in enumerate(coarser) if memory.needed_first(self.run, pitch, room) <= room]
+        return coarser[fits[-1] if fits else 0:]
 
     def go_on(self) -> None:
         while self._done < len(self._levels):
@@ -119,7 +130,7 @@ class _Refinement:
         return self._error <= _AGREE and not self.unsure
 
     def _solve(self, pitch: float, divisions: int) -> None:
-        begun, run, is_plain = time.monotonic(), self.run, self._has_plain and not self._done
+        begun, run, is_plain = time.monotonic(), self.run, self._done < self._plain
         self.solution = None  # Both at once would not fit the memory.
 
         def report(text: str, share: float) -> None:
@@ -129,7 +140,7 @@ class _Refinement:
         report("Highest values", _SOLVED)
         before, self._values = self._values, _values(self.solution)
         self._spent = time.monotonic() - begun
-        if self._done > self._has_plain:
+        if self._done > self._plain:
             difference, self.unsure = _compared(before, self._values)
             self._error = max(_SAFETY * difference, _LEAST_ERROR)
         elif not self._done:

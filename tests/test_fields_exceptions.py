@@ -316,8 +316,46 @@ def test_too_little_memory_for_new_planes_keeps_the_coarse_result(tmp_path):
     text = _strips()
     record = _record({("J1", "1"): STEP, ("J1", "2"): -STEP, ("R1", "1"): -STEP, ("R1", "2"): STEP})
     design = {**text.design, "simulation_spec": {"ground": "GND"}}
-    mesh = calculate(design, text.write(tmp_path), record, [], Options(heights_mm=(1.0,)), quiet, replace(ROOM, memory_bytes=380 * 2**20)).summary["limits"]["mesh"]
+    mesh = calculate(design, text.write(tmp_path), record, [], Options(heights_mm=(1.0,)), quiet, replace(ROOM, memory_bytes=410 * 2**20)).summary["limits"]["mesh"]
     assert (mesh["pitch_mm"], mesh["limited_by"]) == (0.4, "memory")
+
+
+def _many_layers(count, bounds=(0, 0, 100, 80)):
+    """A track over whole planes on all other layers."""
+    names = ("F.Cu", *(f"In{number}.Cu" for number in range(1, count - 1)), "B.Cu")
+    text = BoardText(names, thickness=0.2 * count).part("J1", p1=("SIG", 3, 5), p2=("GND", 1, 5)).part("R1", p1=("SIG", 97, 5), p2=("GND", 99, 5))
+    text.track("SIG", (3, 5), (97, 5))
+    for name in names[1:]:
+        text.plane("GND", bounds, layer=name)
+    return text
+
+
+@pytest.mark.parametrize("mib, first", [(1400, 1.6), (430, 3.2)])
+def test_a_board_of_many_layers_begins_with_a_mesh_that_fits(tmp_path, monkeypatch, mib, first):
+    text, pitches, copper = _many_layers(16), [], engine.Copper
+    monkeypatch.setattr(engine, "Copper", lambda board, pitch, *given: pitches.append(pitch) or copper(board, pitch, *given))
+    record = _record({("J1", "1"): STEP, ("J1", "2"): 0 * STEP, ("R1", "1"): -STEP, ("R1", "2"): 0 * STEP})
+    design = {**text.design, "simulation_spec": {"ground": "GND"}}
+    end = replace(ROOM, memory_bytes=mib * 2**20, seconds_left=lambda: -1.0)
+    mesh = calculate(design, text.write(tmp_path), record, [], Options(heights_mm=(1.0,)), quiet, end).summary["limits"]["mesh"]
+    assert pitches == [first] == [mesh["pitch_mm"]]
+
+
+def test_planes_count_with_their_volts_and_their_search_for_eddies(tmp_path):
+    """More patterns than a picture shows add only what every cell of the net holds: volts, and two copies while they are drawn."""
+    run, cells = _run_on(_strips(), tmp_path), 24 * 49 * 0.9 / 0.2**2
+    assert memory._plane_cells(run, 0.2) == pytest.approx(cells)
+    one_more = memory._for_planes(run, 0.2, {"GND": 21}, 0, 0) - memory._for_planes(run, 0.2, {"GND": 20}, 0, 0)
+    assert one_more == pytest.approx(cells * 3 * 8)
+    eight_more = memory._for_planes(run, 0.2, {"GND": 1}, 16, 0) - memory._for_planes(run, 0.2, {"GND": 1}, 8, 0)
+    assert eight_more == pytest.approx(8 * cells * (3 * 4 * MOST_RATES + 8 * 8))
+
+
+def test_every_layer_counts_for_the_memory(tmp_path):
+    runs = [_run_on(_many_layers(count), tmp_path) for count in (4, 8, 16)]
+    four, eight, sixteen = (memory.needed_first(run, 0.4, 0) for run in runs)
+    cells = 100 * 80 / 0.4**2
+    assert eight - four > 4 * 8 * cells and sixteen - eight > 2 * (eight - four)
 
 
 def test_charges_get_coarser_squares_where_the_memory_is_short(tmp_path, monkeypatch):
@@ -329,6 +367,44 @@ def test_charges_get_coarser_squares_where_the_memory_is_short(tmp_path, monkeyp
     assert 0.1 < pitches[0] <= 1.0
     assert not any("coarser than usual" in note for note in usual)
     assert f"The electric field is calculated on squares of {pitches[0]:.2g} mm, coarser than usual, because of the memory." in notes
+
+
+def test_a_board_too_large_for_the_electric_field_keeps_everything_else(tmp_path, monkeypatch):
+    usual = _summary(tmp_path, _record(_pads(STEP)), mesh_mm=0.4)
+    monkeypatch.setattr(memory, "for_pictures", lambda *_: 1e4)
+    header, _ = _drawn(tmp_path, _record(_pads(STEP)), mesh_mm=0.4)
+    assert header["electric"] is None and header["electric_surface"] is None and header["magnetic"] and header["copper"]
+    assert "The electric field is left out: this board is too large for it with the memory here." in header["limits"]["notes"]
+    assert [place["kind"] for place in header["places"]] == [place["kind"] for place in usual["places"]]
+
+
+def test_the_time_of_pictures_is_estimated_on_a_small_grid(tmp_path, monkeypatch):
+    """One transform of any size takes 1 s here. On a sample of the board it stands for as many as the sample fits into it."""
+    run, sizes, space = _run_on(_strips(0), tmp_path), [], picture.Space
+    solution = Solution.of(Copper(run.board, 0.4, 2), "tran", AXIS, run.amperes, run.joined, quiet)
+    monkeypatch.setattr(picture, "Space", lambda size, pitch: sizes.append(size) or space(size, pitch))
+    monkeypatch.setattr(picture.timeit, "repeat", lambda work, **_: work() is None or [1.0])
+    seconds = []
+    for most in (1024, 64):
+        monkeypatch.setattr(picture, "_MOST_TIMED", most)
+        seconds.append(picture.expected_seconds(solution, Options(), 2))
+    whole, sample = sizes
+    assert sample == tuple(min(count, 64) for count in whole) != whole
+    assert seconds[1] == pytest.approx(seconds[0] * np.prod(whole) / np.prod(sample))
+
+
+def test_the_voltage_error_contains_what_lines_between_samples_miss(tmp_path):
+    """A second bend of 0.9 mV against a supply of 1 V is within what may be left out, so it needs no note, but it is not nothing."""
+    record = _record(_pads(1e-6 * STEP))
+    record.nets["SIG"] = record.nets["SIG"] - 0.05 * (np.arange(len(AXIS)) == 10) - 9e-4 * (np.arange(len(AXIS)) == 25)
+    header, values = _drawn(tmp_path, record, mesh_mm=0.4)
+    entry = _entry(header, "SIG:F.Cu:tracks")
+    vertex = np.linalg.norm(values(entry["positions"]) - (3, 5), axis=1).argmin()
+    stored = values(entry["potential"])[:, vertex] @ values(header["bases"]["voltage"]["coefficients"])
+    shown = np.interp(AXIS, values(header["axis"]["values"]), stored)
+    missed = np.abs(shown - record.nets["SIG"]).max()
+    assert 7e-4 < missed <= header["limits"]["voltage_error_v"] * 1.001
+    assert not any("changes more often" in note for note in header["limits"]["notes"])
 
 
 def test_the_matrices_of_the_layers_do_not_depend_on_their_portions(monkeypatch):
