@@ -756,7 +756,9 @@ def test_a_local_worker_has_a_place_for_each_gibibyte(monkeypatch, gibibytes, co
 @pytest.mark.parametrize(("given", "count"), [
     ("0", 0), ("1", 1), ("7", 7), ("16", 16), ("18", 16), ("99", 16),
     # Compose reads these as numbers, too, and gives them to the worker as they are.
-    ("+5", 5), ("0000000001", 1), ("010", 10), ("-0", 0), ("1000000000", 16), ("9223372036854775807", 16)])
+    ("+5", 5), ("0000000001", 1), ("010", 10), ("-0", 0), ("1000000000", 16), ("9223372036854775807", 16),
+    pytest.param("0" * 5000 + "1", 1, id="1 after 5000 zeros"), pytest.param("+" + "0" * 5000 + "18", 16, id="+18 after 5000 zeros"),
+    pytest.param("-" + "0" * 5000, 0, id="- and 5000 zeros")])
 def test_the_number_of_emulators_comes_from_the_environment(monkeypatch, given, count):
     monkeypatch.setenv("TRACE_EMULATOR_DIR", "/run/all")
     monkeypatch.setenv("TRACE_EMULATORS", given)
@@ -775,8 +777,9 @@ def test_what_is_no_number_of_emulators_is_refused_with_a_sentence(monkeypatch, 
     assert f"is '{given}'" in str(refused.value)
 
 
-def test_absurdly_many_digits_get_the_same_sentence(monkeypatch):
-    monkeypatch.setenv("TRACE_EMULATORS", "9" * 5000)
+@pytest.mark.parametrize("given", ["9" * 5000, "-" + "0" * 5000 + "1"], ids=["5000 digits", "-1 after 5000 zeros"])
+def test_absurdly_many_digits_get_the_same_sentence(monkeypatch, given):
+    monkeypatch.setenv("TRACE_EMULATORS", given)
     with pytest.raises(ValueError, match="must be a whole number from 0 to 16") as refused:
         execution.service_places()
     assert len(str(refused.value)) < 150
