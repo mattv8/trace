@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, createApi, NetworkError } from './api'
-import type { LabReport, LabResultSummary, LabRun, LabRunAnswer, LabStoredResult } from './lab'
-import { openRun } from './labOpenRunsTestRuns'
+import type { LabAnyRun, LabFirmwareRun, LabReport, LabResultSummary, LabRun, LabRunAnswer, LabStoredResult } from './lab'
+import { chipRun, openRun } from './labOpenRunsTestRuns'
 import { createLabRunSession } from './labRunSession'
 import type { LabRunSessionApi, LabRunView } from './labRunSession'
 
@@ -22,15 +22,15 @@ const missing = () => Promise.reject(new ApiError(404, 'Not found'))
 
 /** The server of these tests: what it has now is in `server`, and a test changes it. The first answers come after the test has done so. */
 function setup(view: Partial<LabRunView> = {}) {
-  const server = { runs: [] as LabRun[], results: [] as LabResultSummary[], limitS: 600, details: new Map<string, { run: LabRun; report?: LabReport }>() }
-  const find = (id: string) => server.details.get(id) ?? (server.runs.some(run => run.id === id) ? { run: server.runs.find(run => run.id === id)! } : undefined)
+  const server = { runs: [] as LabRun[], firmware: [] as LabFirmwareRun[], results: [] as LabResultSummary[], limitS: 600, details: new Map<string, { run: LabAnyRun; report?: LabReport }>() }
+  const find = (id: string) => server.details.get(id) ?? ((found?: LabAnyRun) => found && { run: found })([...server.runs, ...server.firmware].find(run => run.id === id))
   const api = {
     labRunStart: vi.fn<LabRunSessionApi['labRunStart']>(async (_, { id, ...sent }) => {
       const run = openRun({ id, ...sent, created: new Date().toISOString() })
       server.runs = [run, ...server.runs]
       return { run }
     }),
-    labOpenRuns: vi.fn<LabRunSessionApi['labOpenRuns']>(async () => { await null; return { runs: server.runs, max_seconds: server.limitS, default_seconds: 600 } }),
+    labOpenRuns: vi.fn<LabRunSessionApi['labOpenRuns']>(async () => { await null; return { runs: server.runs, firmware: server.firmware, places: 7, max_seconds: server.limitS, default_seconds: 600 } }),
     labOpenRun: vi.fn<LabRunSessionApi['labOpenRun']>(async (_, id) => find(id) ?? missing()),
     labRunStop: vi.fn<LabRunSessionApi['labRunStop']>(async (_, id) => {
       server.runs = server.runs.map(run => run.id === id ? { ...run, state: 'stopped', ended: new Date().toISOString(), reason: { code: 'STOPPED', text: '' } } : run)
@@ -43,20 +43,23 @@ function setup(view: Partial<LabRunView> = {}) {
     labResults: vi.fn<LabRunSessionApi['labResults']>(async () => { await null; return server.results }),
     labResult: vi.fn<LabRunSessionApi['labResult']>(async (_, id) => stored(id)),
   }
-  const onError = vi.fn(), onShown = vi.fn()
-  const session = createLabRunSession({ api, project: 'board', storageKey: 'board', onError, onShown })
+  const onError = vi.fn(), onShown = vi.fn(), onFirmwareEnded = vi.fn(async () => {})
+  const session = createLabRunSession({ api, project: 'board', storageKey: 'board', onError, onShown, onFirmwareEnded })
   const spoken: string[] = []
   session.subscribe(() => { const { announcement } = session.get(); if (announcement && announcement !== spoken.at(-1)) spoken.push(announcement) })
-  const look = (next: Partial<LabRunView> = {}) => session.look({ revision: 'r1', isVisible: true, canRun: true, ...view, ...next })
+  const look = (next: Partial<LabRunView> = {}) => {
+    const seen = { revision: 'r1', isVisible: true, canRun: true, ...view, ...next }
+    session.look({ showsResults: seen.isVisible, ...seen })
+  }
   session.open()
   look()
   /** The server ends a run with a stored result. */
   const finish = (id: string, result: string) => {
-    server.details.set(id, { run: { ...find(id)!.run, state: 'done', result } })
+    server.details.set(id, { run: { ...(find(id)!.run as LabRun), state: 'done', result } })
     server.runs = server.runs.filter(run => run.id !== id)
     server.results = [row(result, { created: new Date().toISOString(), waveform_sha256: result }), ...server.results]
   }
-  return { api, server, session, look, finish, onError, onShown, spoken, state: () => session.get() }
+  return { api, server, session, look, finish, onError, onShown, onFirmwareEnded, spoken, state: () => session.get() }
 }
 const settle = () => vi.advanceTimersByTimeAsync(0)
 const wait = (milliseconds: number) => vi.advanceTimersByTimeAsync(milliseconds)
@@ -1031,5 +1034,108 @@ describe('an answer to a start that is cut in the middle', () => {
     await test.session.press(request)
     await settle()
     expect(test.state()).toMatchObject({ runs: [{ id: lastId(test.api) }], starting: null, error: '' })
+  })
+})
+
+describe('runs of the emulated chip', () => {
+  const progress = { progress: 0.34, reached: { axis: 's', value: 412, end: 1200 } }
+  it('are asked for each second and announced while Circuit is not open, and no results are', async () => {
+    const test = setup({ showsResults: false })
+    await settle()
+    expect(test.api.labResults).not.toHaveBeenCalled()
+    test.server.firmware = [chipRun(progress)]
+    await wait(10_000)
+    expect(test.state()).toMatchObject({ firmware: [{ id: 'fw-one' }], places: 7, runs: [] })
+    expect(test.spoken).toEqual(['Recorded start, 1200 s, is being emulated.'])
+    const asked = test.api.labOpenRuns.mock.calls.length
+    await wait(1000)
+    expect(test.api.labOpenRuns.mock.calls.length).toBe(asked + 1)
+  })
+  it('keeps the result of a simulation for the return to Circuit', async () => {
+    const test = setup()
+    await settle()
+    await test.session.press(request)
+    const id = lastId(test.api)
+    test.look({ showsResults: false })
+    test.finish(id, 'one')
+    await wait(1000)
+    expect(test.state().shown).toBeNull()
+    test.look()
+    await settle()
+    expect(test.state().shown?.id).toBe('one')
+  })
+  it('stays an entry until its row has been read', async () => {
+    const test = setup({ showsResults: false })
+    test.server.firmware = [chipRun(progress)]
+    await settle()
+    let rowsRead!: () => void
+    test.onFirmwareEnded.mockReturnValueOnce(new Promise<void>(done => { rowsRead = done }))
+    test.server.firmware = []
+    test.server.details.set('fw-one', { run: chipRun({ state: 'done', progress: 1 }) })
+    await wait(1000)
+    expect(test.onFirmwareEnded).toHaveBeenCalledTimes(1)
+    expect(test.state().firmware).toMatchObject([{ id: 'fw-one', state: 'running' }])
+    rowsRead()
+    await settle()
+    expect(test.state().firmware.some(run => run.state === 'running')).toBe(false)
+    expect(test.state().becameResult.get('fw-one')).toBe('one')
+    expect(test.spoken.at(-1)).toBe('Recorded start, 1200 s, is done.')
+    await wait(3000)
+    expect(test.state().firmware).toEqual([])
+  })
+  it('ends the same way when the list still names it, and says why', async () => {
+    const test = setup({ showsResults: false })
+    test.server.firmware = [chipRun(progress)]
+    await settle()
+    test.server.firmware = [chipRun({ ...progress, state: 'limit', reason: { code: 'LIMIT', text: 'The 10 minute limit ended it.' } })]
+    await wait(1000)
+    expect(test.onFirmwareEnded).toHaveBeenCalledTimes(1)
+    expect(test.state().firmware).toMatchObject([{ state: 'limit' }])
+    expect(test.spoken.at(-1)).toBe('Recorded start, 1200 s: the 10 minute limit ended it.')
+    await wait(3000)
+    expect(test.onFirmwareEnded).toHaveBeenCalledTimes(1)
+  })
+  it('is stopped and gets more time like a simulation', async () => {
+    const test = setup({ showsResults: false })
+    test.server.firmware = [chipRun(progress)]
+    await settle()
+    await test.session.raise('fw-one', 1800)
+    expect(test.api.labLimit).toHaveBeenLastCalledWith('board', { max_seconds: 1800, run: 'fw-one' }, expect.any(AbortSignal))
+    expect(test.state()).toMatchObject({ limitS: 1800, firmware: [{ max_seconds: 1800 }] })
+    const stopped = chipRun({ ...progress, state: 'stopped', reason: { code: 'STOPPED', text: 'Stopped.' } })
+    test.api.labRunStop.mockImplementationOnce(async () => { test.server.firmware = [stopped]; return stopped })
+    const pressed = test.session.stop('fw-one')
+    expect(test.state().stopping.has('fw-one')).toBe(true)
+    await pressed
+    await settle()
+    expect(test.state()).toMatchObject({ firmware: [{ state: 'stopped' }] })
+    expect(test.state().stopping.size).toBe(0)
+  })
+  it('has its entry at once after the start, though the first list is older', async () => {
+    const test = setup({ showsResults: false })
+    await settle()
+    test.server.details.set('fw-one', { run: chipRun() })
+    await test.session.follow('one', { takesFocus: true })
+    expect(test.state()).toMatchObject({ firmware: [{ id: 'fw-one' }], lastStarted: 'fw-one', focusRequest: { id: 'fw-one' } })
+    expect(test.spoken).toEqual(['Recorded start, 1200 s, is being emulated.'])
+  })
+  it('points at one that is open already', async () => {
+    const test = setup({ showsResults: false })
+    await settle()
+    test.session.pointAt(chipRun())
+    expect(test.state().focusRequest).toEqual({ id: 'fw-one' })
+    expect(test.spoken).toEqual(['Recorded start, 1200 s, is already open.'])
+  })
+  it('goes when the server knows it no more, and stays while nobody answers', async () => {
+    const test = setup({ showsResults: false })
+    test.server.firmware = [chipRun(progress)]
+    await settle()
+    test.server.firmware = []
+    test.api.labOpenRun.mockImplementation(lost)
+    await wait(2000)
+    expect(test.state().firmware).toHaveLength(1)
+    test.api.labOpenRun.mockImplementation(missing)
+    await wait(1000)
+    expect(test.state().firmware).toEqual([])
   })
 })

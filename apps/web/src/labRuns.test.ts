@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { clock, evidenceLine, isNew, relativeTime, runBadge, runTitle, sessionEnd } from './labRuns'
+import { chipSecondsText, clock, endedBadge, evidenceLine, isNew, relativeTime, runBadge, runTitle, sessionEnd } from './labRuns'
 
 const NOW = new Date('2026-12-23T12:00:00')
 
@@ -10,7 +10,7 @@ describe('run title', () => {
     ['experiment', 'glitch-3', 'Experiment, glitch-3'],
     ['qualification', 'boot-smoke', 'boot-smoke'],
   ])('%s run with scenario %s', (kind, id, expected) => {
-    expect(runTitle({ kind, scenario: { id } })).toBe(expected)
+    expect(runTitle({ kind, scenario: { id, end_ns: 10e9 } })).toBe(expected)
   })
 })
 
@@ -32,6 +32,18 @@ describe('run badge', () => {
     expect(runBadge({ kind, status })).toEqual(expected)
   })
 })
+
+describe('the badge of a run that did not end by itself', () => {
+  it.each([
+    ['start', 'STOPPED', 'Stopped', 'neutral'], ['start', 'LIMIT', 'Time limit', 'warning'], ['start', 'STORAGE', 'Storage full', 'warning'],
+    ['start', 'DISK', 'Disk full', 'warning'], ['start', 'MEMORY', 'Out of memory', 'warning'], ['start', 'OUTPUT', 'Output limit', 'warning'],
+    ['start', 'INTERRUPTED', 'Interrupted', 'warning'], ['start', 'CRASHED', 'Error', 'fail'],
+    ['live', 'STOPPED', 'Finished', 'neutral'], ['live', 'UNATTENDED', 'Finished', 'neutral'], ['live', 'LIMIT', 'Time limit', 'warning'],
+    ['start', undefined, 'Finished', 'neutral'],
+  ] as const)('%s with %s: %s', (kind, code, word, tone) => { expect(endedBadge({ kind, status: 'unknown' }, code)).toEqual({ word, tone }) })
+})
+
+it.each([[10e9, '10 s'], [1200e9, '1200 s'], [1.5e9, '1.5 s'], [1e6, '0.001 s'], [1e15, '1000000 s']])('a chip time of %s ns is %s', (ns, text) => { expect(chipSecondsText(ns)).toBe(text) })
 
 describe('evidence line', () => {
   it.each([
@@ -60,7 +72,7 @@ describe('session end', () => {
 
   it.each([
     ['stopped', 'Switched off after 0:34.'],
-    ['limit', 'Switched off after 1:00, the longest a session runs.'],
+    ['limit', 'Switched off after 0:34 by the time limit.'],
     ['unattended', 'Switched off because the page was closed.'],
     ['pin-limit', 'Switched off: the firmware did more than the Lab can record.'],
     ['output-limit', 'Switched off: the firmware printed more than 1 MiB.'],
@@ -71,7 +83,7 @@ describe('session end', () => {
 
   it.each([
     ['stopped', 'Switched off before it started.'],
-    ['limit', 'Switched off after 1:00, the longest a session runs.'],
+    ['limit', 'Switched off after 1:00 by the time limit.'],
     ['unattended', 'Switched off because the page was closed.'],
   ])('reason %s without times', (detail, expected) => {
     expect(sessionEnd(session(detail))).toBe(expected)

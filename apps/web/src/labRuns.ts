@@ -1,5 +1,6 @@
 import type { FirmwareRun } from './firmwareLive'
-import type { LabRunReasonCode } from './lab'
+import type { LabFirmwareRun, LabRunReasonCode } from './lab'
+import { againWithTime, OTHER_REVISION } from './openRunTexts'
 
 type Tone = 'pass' | 'fail' | 'warning' | 'info' | 'neutral'
 
@@ -27,20 +28,52 @@ export type RunEnding = {
 
 const SESSION_ENDINGS: Record<string, (duration: string) => string> = {
   stopped: (duration) => (duration ? `Switched off after ${duration}.` : 'Switched off before it started.'),
-  limit: () => 'Switched off after 1:00, the longest a session runs.',
+  limit: (duration) => `Switched off after ${duration || '1:00'} by the time limit.`,
   unattended: () => 'Switched off because the page was closed.',
   'pin-limit': () => 'Switched off: the firmware did more than the Lab can record.',
   'output-limit': () => 'Switched off: the firmware printed more than 1 MiB.',
 }
 
-export function runTitle(run: { kind: string; scenario: { id: string } }): string {
-  if (run.kind === 'start') return 'Recorded start, 10 s'
+const NS_PER_SECOND = 1e9
+
+/** A chip time, always in seconds as on the time axis. */
+export const chipSecondsText = (ns: number): string => `${Number((ns / NS_PER_SECOND).toFixed(3))} s`
+
+export function runTitle(run: { kind: string; scenario: { id: string; end_ns: number } }): string {
+  if (run.kind === 'start') return `Recorded start, ${chipSecondsText(run.scenario.end_ns)}`
   if (run.kind === 'live') return 'Power-on session'
   if (run.kind === 'experiment') return `Experiment, ${run.scenario.id}`
   return run.scenario.id
 }
 
-export function runBadge(run: { kind: string; status: string }): { word: string; tone: Tone } {
+type Badge = { word: string; tone: Tone }
+
+const ENDING_BADGES: Partial<Record<LabRunReasonCode, Badge>> = {
+  STOPPED: { word: 'Stopped', tone: 'neutral' },
+  LIMIT: { word: 'Time limit', tone: 'warning' },
+  STORAGE: { word: 'Storage full', tone: 'warning' },
+  DISK: { word: 'Disk full', tone: 'warning' },
+  MEMORY: { word: 'Out of memory', tone: 'warning' },
+  OUTPUT: { word: 'Output limit', tone: 'warning' },
+  INTERRUPTED: { word: 'Interrupted', tone: 'warning' },
+  CRASHED: { word: 'Error', tone: 'fail' },
+}
+
+type BadgedRun = { kind: string; status: string }
+
+/** Of a run that has ended. The code says how, if it did not end by itself. */
+export function endedBadge(run: BadgedRun, code: LabRunReasonCode | undefined): Badge {
+  const switchedOff = run.kind === 'live' && (code === 'STOPPED' || code === 'UNATTENDED')
+  return (!switchedOff && code && ENDING_BADGES[code]) || runBadge(run)
+}
+
+/** Of a run in the list of open ones. */
+export function openBadge({ state, started, firmware }: LabFirmwareRun): Badge {
+  if (state === 'waiting') return { word: started === null ? 'Waiting' : 'Paused', tone: 'neutral' }
+  return runBadge({ kind: firmware.kind, status: 'running' })
+}
+
+export function runBadge(run: BadgedRun): Badge {
   const isSession = run.kind === 'start' || run.kind === 'live'
   switch (run.status) {
     case 'queued':
@@ -79,6 +112,23 @@ export function sessionEnd(run: { kind: string; checks: { kind?: string; detail:
   const ending = session ? SESSION_ENDINGS[session.detail] : undefined
   if (!ending) return ''
   return ending(session?.elapsed_ms != null && Number.isFinite(session.elapsed_ms) ? clock(session.elapsed_ms) : '')
+}
+
+/** Another start may end otherwise after these. A live view starts with Power on. */
+const REPEATABLE: LabRunReasonCode[] = ['STOPPED', 'LIMIT', 'INTERRUPTED', 'CRASHED']
+
+export type RunEnd = { text: string; isError: boolean; action: { label: string; limitS: number | null } | null }
+
+/** How a run ended, and what can be done about it. Null while it is open and for one that simply ended by itself. */
+export function runEnd(run: FirmwareRun, { code, limitS, canRun, isCurrentRevision }: Pick<RunEnding, 'code' | 'limitS' | 'canRun' | 'isCurrentRevision'>): RunEnd | null {
+  const { work, kind } = run
+  const isStoppedQualification = kind === 'qualification' && code === 'STOPPED'
+  const text = isStoppedQualification ? 'Stopped before the run ended. It neither passed nor failed.' : (code && work?.reason?.text) || sessionEnd(run)
+  if (!text) return null
+  const isError = code === 'CRASHED'
+  if (kind === 'live' || !canRun || !code || !REPEATABLE.includes(code)) return { text, isError, action: null }
+  if (!isCurrentRevision) return { text: `${text} ${OTHER_REVISION}`, isError, action: null }
+  return { text, isError, action: againWithTime(work?.needs_seconds ?? null, code === 'LIMIT' ? work?.max_seconds ?? null : null, limitS) }
 }
 
 export function isNew(finished: string | null | undefined, seen: string | undefined, startedHere: boolean): boolean {

@@ -1,12 +1,19 @@
-import { useRef, useState } from 'react'
-import type { FirmwareRun, FirmwareTimes } from './firmwareLive'
-import { relativeTime, runBadge, runTitle } from './labRuns'
+import { useRef, useState, type ReactNode } from 'react'
+import type { FirmwareEndings, FirmwareRun, FirmwareTimes } from './firmwareLive'
+import { endedBadge, relativeTime, runTitle } from './labRuns'
 import { MetaRow } from './MetaRow'
 import './LabRuns.css'
 
-type Props = { runs: FirmwareRun[]; older: FirmwareRun[]; times: Record<string, FirmwareTimes>; selected: string; fresh: ReadonlySet<string>; now: Date; onSelect(id: string): void }
+type Props = {
+  /** Ended ones. */
+  runs: FirmwareRun[]; older: FirmwareRun[]
+  times: Record<string, FirmwareTimes>; endings: FirmwareEndings; selected: string; fresh: ReadonlySet<string>; now: Date; onSelect(id: string): void
+  limit: ReactNode
+  /** The runs in progress. They stand above the ended ones, also while these are folded. */
+  children: ReactNode
+}
 
-export function LabRuns({ runs, older, times, selected, fresh, now, onSelect }: Props) {
+export function LabRuns({ runs, older, times, endings, selected, fresh, now, onSelect, limit, children }: Props) {
   const [expanded, setExpanded] = useState(false)
   const toggle = useRef<HTMLButtonElement>(null)
   const selectedRun = [...runs, ...older].find(run => run.id === selected)
@@ -17,7 +24,7 @@ export function LabRuns({ runs, older, times, selected, fresh, now, onSelect }: 
     onSelect(id)
   }
   function heading(run: FirmwareRun) {
-    const badge = runBadge(run)
+    const badge = endedBadge(run, endings[run.id])
     return <span className="lab-run-row-heading">
       <span className={run.kind === 'qualification' ? 'mono' : undefined}>{runTitle(run)}</span>
       <span className="badge" data-status={badge.tone}>{badge.word}</span>
@@ -32,10 +39,13 @@ export function LabRuns({ runs, older, times, selected, fresh, now, onSelect }: 
       <MetaRow items={[<span className="mono">{run.ref}</span>, ...(isOlder ? [<span className="mono">{run.revision.slice(0, 12)}</span>] : []), ...(age ? [age] : [])]} />
     </button>
   }
-  return <nav id="firmware-run-list" className="panel" aria-label="Firmware runs">
+  return <section id="firmware-run-list" className="panel" aria-label="Firmware runs">
     <div className="pane-header lab-runs-header"><h3>Runs</h3><span className="badge" data-status="neutral" data-variant="count">{runs.length + older.length}</span></div>
+    {limit}
+    <div className="lab-run-scroll">
+    {children}
     <div className="lab-run-list-toggle" data-run-list-toggle>
-      {selectedRun ? heading(selectedRun) : !runs.length && !older.length ? <span>No runs yet.</span> : null}
+      {selectedRun ? heading(selectedRun) : !runs.length && !older.length ? <span>No runs yet.</span> : <span />}
       <button ref={toggle} type="button" className="btn" data-variant="secondary" aria-expanded={expanded} aria-controls="firmware-run-list-items" onClick={() => setExpanded(!expanded)}>Runs ({runs.length + older.length})</button>
     </div>
     <div id="firmware-run-list-items" className="lab-run-list-items" data-expanded={expanded}>
@@ -46,5 +56,6 @@ export function LabRuns({ runs, older, times, selected, fresh, now, onSelect }: 
       {older.map(run => row(run, true))}
     </details>}
     </div>
-  </nav>
+    </div>
+  </section>
 }

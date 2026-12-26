@@ -1,20 +1,26 @@
-import { useId } from 'react'
+import { useLayoutEffect, useRef } from 'react'
 import type { PowerView } from './labPower'
+import { minutesText } from './openRunTexts'
 import './LabPower.css'
 
-type Props = { mcuRef: string; power: PowerView; onPower(action: 'on' | 'off'): void; onRecord(): void }
+type Props = { mcuRef: string; power: PowerView; onPower(action: 'on' | 'off'): void; onAllow(seconds: number): void }
 
-export function LabPower({ mcuRef, power, onPower, onRecord }: Props) {
-  const description = useId()
+export function LabPower({ mcuRef, power, onPower, onAllow }: Props) {
+  const powerButton = useRef<HTMLButtonElement>(null)
+  const allowHadFocus = useRef(false)
   const on = power.action === 'off' || power.label === 'Power off'
+  const { allowS } = power
+  // The button leaves when there is enough time again, and takes its focus with it.
+  useLayoutEffect(() => {
+    if (allowS === null && allowHadFocus.current && document.activeElement === document.body) powerButton.current?.focus({ preventScroll: true })
+    if (allowS === null) allowHadFocus.current = false
+  }, [allowS])
   return <div className="toolbar lab-power" data-power-for={mcuRef} data-on={String(on)}>
-    {power.label && <>
-      <button type="button" className="btn" data-variant={power.label === 'Power on' && !power.disabled ? 'primary' : 'secondary'} data-power-button aria-disabled={power.disabled} onClick={() => { if (!power.disabled && power.action) onPower(power.action) }}>{power.label}</button>
-      <button type="button" className="btn" data-variant="secondary" data-record-button aria-disabled={!power.canRecord} aria-describedby={power.canRecord ? description : undefined} onClick={() => { if (power.canRecord) onRecord() }}>Record 10 s</button>
-    </>}
-    {on && <i className="status-dot" data-tone="live" aria-hidden="true" />}
+    {power.label && <button ref={powerButton} type="button" className="btn" data-variant={power.label === 'Power on' && !power.disabled ? 'primary' : 'secondary'} data-power-button aria-disabled={power.disabled} onClick={() => { if (!power.disabled && power.action) onPower(power.action) }}>{power.label}</button>}
+    {power.clock && <i className="status-dot" data-tone="live" aria-hidden="true" />}
     <span data-power-status aria-live="polite">{power.status}</span>{power.clock && <span className="num" aria-hidden="true">{power.clock}</span>}
+    {allowS !== null && <button type="button" className="btn" data-variant="secondary" data-power-allow
+      onFocus={() => { allowHadFocus.current = true }} onBlur={({ relatedTarget }) => { if (relatedTarget) allowHadFocus.current = false }} onClick={() => onAllow(allowS)}>Allow {minutesText(allowS)}</button>}
     <span className="mono lab-power-ref">{mcuRef}</span>
-    {power.canRecord && <span id={description} className="muted lab-power-description">Record 10 s runs the first 10 s of device time quickly, to replay. Not evidence.</span>}
   </div>
 }

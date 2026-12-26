@@ -182,6 +182,9 @@ export type LabFirmwareRun = LabRunBase & {
   firmware: { run: string; ref: string; kind: FirmwareRunKind; scenario: string; end_ns: number; status: string; events: number }
 }
 
+export type LabAnyRun = LabRun | LabFirmwareRun
+export const isFirmwareRun = (run: LabAnyRun): run is LabFirmwareRun => 'firmware' in run
+
 export type LabRunRequest = { id: string; revision: string; settings: LabSettings; max_seconds?: number }
 /** The report if the run ended with one while the request waited, else the run. */
 export type LabRunAnswer = { report: LabReport; run?: undefined } | { run: LabRun; report?: undefined }
@@ -195,4 +198,4 @@ export type LabRunList = {
   places?: number
 }
 /** `report` only for a run whose result could not be stored, until `report_until`. */
-export type LabRunDetail = { run: LabRun; report?: LabReport }
+export type LabRunDetail = { run: LabAnyRun; report?: LabReport }

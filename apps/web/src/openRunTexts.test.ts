@@ -1,9 +1,9 @@
 // @ts-expect-error node types are not installed; vitest runs this in Node.
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import type { LabRun, LabRunReached } from './lab'
-import { openRun } from './labOpenRunsTestRuns'
-import { aboutText, clockText, endedRunLines, limitName, minutesText, nextLimit, openRunLines, originText, parseMinutes, reachedText } from './openRunTexts'
+import type { LabRun, LabRunReached, LabRunWaitsFor } from './lab'
+import { chipRun, openRun } from './labOpenRunsTestRuns'
+import { aboutText, clockText, endedRunLines, limitName, minutesText, nextLimit, openRunLines, originText, parseMinutes, placeText, reachedText } from './openRunTexts'
 
 const table = JSON.parse(readFileSync(new URL('../../../tests/lab_run_texts.json', import.meta.url), 'utf8') as string) as {
   about: [number, string][]; minutes: [number, string][]; limit: [number, string][]; clock: [number, string][]
@@ -117,3 +117,47 @@ it.each([
   ['agent', null, 'From an agent'], ['cli', null, 'From the command line'], ['page', 'Maria Weber', 'From Maria Weber'],
   ['agent', 'Maria Weber', 'From an agent, Maria Weber'], ['page', null, 'From the page'],
 ] as const)('a run from %s by %s is "%s"', (source, by, text) => { expect(originText({ source, by })).toBe(text) })
+
+describe('an open run of the chip', () => {
+  const reached = { axis: 's', value: 412.7, end: 1200 }
+  const says = (run: Parameters<typeof chipRun>[0], more: Partial<Parameters<typeof openRunLines>[0]> = {}) =>
+    openRunLines({ run: chipRun(run), projectLimitS: 600, needsS: null, isTooLong: false, isOffline: false, isStopping: false, places: 7, ...more })
+  it('has its chip time opposite the clock, never without the word', () => {
+    expect(says({ progress: 0.34, reached }, { needsS: 400 })).toMatchObject({ state: 'Emulating…', hasClock: true, side: 'Chip time 412 of 1200 s', bar: 0.34, note: 'About 7 minutes in all.' })
+    expect(says({})).toMatchObject({ state: 'Emulating…', hasSpinner: true, side: '', bar: null, note: 'Limit 10 minutes.' })
+  })
+  it('says what it does after the last chip time', () => {
+    const end = { progress: 1, reached: { ...reached, value: 1200 } }
+    expect(says(end, { needsS: 900, isTooLong: true })).toMatchObject({ state: 'Finishing…', side: 'Chip time 1200 of 1200 s', note: 'Limit 10 minutes.', allowS: null })
+    expect(says({ ...end, firmware: { kind: 'experiment' } }).state).toBe('Checking the result…')
+  })
+  it('offers more time like a simulation', () => {
+    expect(says({ progress: 0.13, reached }, { needsS: 1430, isTooLong: true })).toMatchObject({ warning: 'Needs about 25 minutes, limit 10 minutes.', allowS: 1800 })
+  })
+  const waits = { state: 'waiting' as const, started: null }
+  it.each<[LabRunWaitsFor | null, string, string, string]>([
+    ['emulator', 'Waiting for a free emulator', '2 runs go first', 'A run must end before this one can start. The time limit has not started.'],
+    ['turn', 'Waiting for its turn', '2 runs go first', 'Long runs take turns on the processors. The time limit has not started.'],
+    ['member', 'Waiting until another of your runs ends', '', 'The time limit has not started.'],
+    ['live', 'Waiting until a live view is switched off', '', 'The time limit has not started.'],
+    ['qualification', 'Waiting until a qualification run ends', '', 'The time limit has not started.'],
+    ['impedance', 'Waiting until an impedance calculation ends', '', 'The time limit has not started.'],
+    [null, 'Starting…', '', 'The time limit has not started.'],
+  ])('waits for %s', (waits_for, state, side, note) => {
+    expect(says({ ...waits, waits_for, ahead: 2 })).toMatchObject({ state, side, note, bar: null, hasClock: false })
+  })
+  it('does not call the run of somebody else mine, and says how to add emulators where there is one', () => {
+    expect(says({ ...waits, waits_for: 'member', mine: false }).state).toBe('Waiting until another run of the same person ends')
+    expect(says({ ...waits, waits_for: 'emulator' }, { places: 1 }).note)
+      .toBe('This server has one emulator, so a run must end before this one can start. The time limit has not started. docs/hosting.md says how to add emulators.')
+  })
+  it('is paused in one word, with the reason below', () => {
+    expect(says({ state: 'waiting', progress: 0.34, reached })).toMatchObject({ state: 'Paused', side: 'Chip time 412 of 1200 s', bar: 0.34, note: 'Another run goes first. The time limit stands still.' })
+  })
+  it('has the fixed limit of a qualification', () => {
+    expect(says({ max_seconds: null, firmware: { kind: 'qualification' } })).toMatchObject({ hasSpinner: true, side: '', note: 'Limit 2 minutes, fixed for qualification runs.', allowS: null })
+  })
+  it('never shows an end for a live view', () => {
+    expect(placeText(chipRun({ reached: { axis: 's', value: 3, end: null }, firmware: { kind: 'live' } }))).toBe('')
+  })
+})

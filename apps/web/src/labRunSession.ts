@@ -1,8 +1,9 @@
 import { ApiError, isUnreachable } from './api'
 import type { createApi } from './api'
-import type { LabReport, LabResultSummary, LabRun, LabRunList, LabSettings, LabStoredResult } from './lab'
+import { isFirmwareRun } from './lab'
+import type { LabAnyRun, LabFirmwareRun, LabReport, LabResultSummary, LabRun, LabRunDetail, LabRunList, LabSettings, LabStoredResult } from './lab'
 import { cacheReport, expectedSummary, firstResult, loadReport, matchRun, storedCopies } from './labCircuitState'
-import { clockSeconds, hasResult, isFromThisPerson, isOpen, newRunId, nextClock, nextEstimate, onArrival, runNews, runTitle, sameRequest, stoppedClock } from './labOpenRuns'
+import { clockSeconds, hasResult, isFromThisPerson, isOpen, newRunId, nextClock, nextEstimate, onArrival, runNews, runSubject, runTitle, sameRequest, stoppedClock } from './labOpenRuns'
 import type { Estimate, RunClock } from './labOpenRuns'
 import { readLabState, writeLabState } from './labPart'
 import { minutesText } from './openRunTexts'
@@ -28,6 +29,10 @@ export type LabRunSessionState = {
   revision: string
   /** What the server knows of runs that are open or left no result. */
   runs: LabRun[]
+  /** The same of runs of the emulated chip. An ended one stays until its row is there. */
+  firmware: LabFirmwareRun[]
+  /** So many emulators the server has, null until it is known. */
+  places: number | null
   estimates: ReadonlyMap<string, Estimate>
   clocks: ReadonlyMap<string, RunClock>
   stopping: ReadonlySet<string>
@@ -51,17 +56,25 @@ export type LabRunSessionState = {
   /** Results that were on display in this browser, and so are not new any more. */
   seen: ReadonlySet<string>
   error: string
+  /** For `#lab-run-announce`. */
   announcement: string
   /** The entry that should get the focus, a new object each time. */
   focusRequest: { id: string } | null
-  /** The own run that started last. */
+  /** The own run that started last, in either part. */
   lastStarted: string
-  /** What became of runs that have gone from the list: a result, or another run in their place. */
+  /** What became of runs that have gone from the list: a result, the row of a run of the chip, or another run in their place. */
   becameResult: ReadonlyMap<string, string>
   successors: ReadonlyMap<string, string>
 }
 
-export type LabRunView = { revision: string; isVisible: boolean; canRun: boolean }
+export type LabRunView = {
+  revision: string
+  /** Lab is the open tab. */
+  isVisible: boolean
+  /** So is its Circuit part, which shows the results. */
+  showsResults: boolean
+  canRun: boolean
+}
 
 type Options = {
   api: LabRunSessionApi
@@ -70,6 +83,8 @@ type Options = {
   onError: (error: unknown) => void
   /** A result is shown because its run ended. */
   onShown: (report: LabReport, wasQuick: boolean) => void
+  /** A run of the chip has ended. Its entry goes when this has brought its row, or failed. */
+  onFirmwareEnded: () => Promise<void>
 }
 
 const ASK_AGAIN_MS = 1000
@@ -94,6 +109,9 @@ const MOST_DISMISSED = 200
 const MOST_SEEN = 100
 const NOT_FOUND = 404
 const FIRST_REFUSAL = 400, FIRST_SERVER_ERROR = 500
+/** The ids of runs of the chip in the list of runs. The rest is the id that the firmware routes take. */
+const FIRMWARE_PREFIX = 'fw-'
+export const firmwareRunId = (id: string): string => `${FIRMWARE_PREFIX}${id}`
 const NO_LONGER_STORED = 'This result is no longer stored.'
 
 const message = (error: unknown) => error instanceof Error ? error.message : 'Request failed'
@@ -118,17 +136,18 @@ type Press = {
   passedOver: Arrived | null
 }
 
-/** The simulations of one project: what runs, what ended, which result is shown. Lives as long as the page shows the project. */
-export function createLabRunSession({ api, project, storageKey, onError, onShown }: Options) {
+/** The runs of one project: what runs, what ended, which result is shown. Lives as long as the page shows the project. */
+export function createLabRunSession({ api, project, storageKey, onError, onShown, onFirmwareEnded }: Options) {
   const listeners = new Set<() => void>()
   let state: LabRunSessionState = {
-    ...nothingShown, revision: '', runs: [], estimates: new Map(), clocks: new Map(), stopping: new Set(), dismissed: readLabState(storageKey).dismissedRuns ?? [],
+    ...nothingShown, revision: '', runs: [], firmware: [], places: null, estimates: new Map(), clocks: new Map(), stopping: new Set(), dismissed: readLabState(storageKey).dismissedRuns ?? [],
     isOffline: false, limitS: null, starting: null, results: [], isListLoaded: false, listError: '', seen: new Set(readLabState(storageKey).seenResults), error: '',
     announcement: '', focusRequest: null, lastStarted: '', becameResult: new Map(), successors: new Map(),
   }
-  let view: LabRunView = { revision: '', isVisible: false, canRun: false }
+  let view: LabRunView = { revision: '', isVisible: false, showsResults: false, canRun: false }
   let isClosed = true
   let wasVisible = false
+  let showedResults = false
   let timer: ReturnType<typeof setTimeout> | undefined
   let offlineTimer: ReturnType<typeof setTimeout> | undefined
   let justShownTimer: ReturnType<typeof setTimeout> | undefined
@@ -142,6 +161,8 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
   /** What runs or ended before the page came is not news. */
   let isFirstList = true
   const settling = new Set<string>()
+  /** Runs of the chip that were started in this page. */
+  const startedHere = new Set<string>()
   /** Presses whose request got no answer, by the id of the run. It may exist, so pressing again uses the same id. */
   const unanswered = new Map<string, Press>()
   /** Runs that a list named before their press was answered. Most end within the first second and never get an entry. */
@@ -166,6 +187,9 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     listeners.forEach(listener => listener())
   }
   const isVisible = () => !isClosed && view.isVisible && (typeof document === 'undefined' || !document.hidden)
+  const showsResults = () => isVisible() && view.showsResults
+  const allRuns = (): LabAnyRun[] => [...state.runs, ...state.firmware]
+  const findRun = (id: string) => allRuns().find(run => run.id === id)
 
   function say(...texts: string[]) {
     if (!texts.length) return
@@ -182,11 +206,11 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
 
   function later() {
     clearTimeout(timer)
-    if (isVisible()) timer = setTimeout(() => void ask(), state.runs.some(isOpen) ? ASK_AGAIN_MS : REST_MS)
+    if (isVisible()) timer = setTimeout(() => void ask(), allRuns().some(isOpen) ? ASK_AGAIN_MS : REST_MS)
   }
   async function ask() {
     // Not waited for: the runs go on being asked for whatever becomes of the results.
-    if (performance.now() - resultsAt >= REST_MS) void askResults()
+    if (showsResults() && performance.now() - resultsAt >= REST_MS) void askResults()
     await askRuns()
     later()
   }
@@ -216,7 +240,12 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     reportsComing.set(id, coming)
     return coming
   }
-  const fetchRun = (id: string, milliseconds = ANSWER_TIMEOUT_MS) => within(milliseconds, signal => api.labOpenRun(project, id, signal))
+  const fetchAnyRun = (id: string, milliseconds = ANSWER_TIMEOUT_MS) => within(milliseconds, signal => api.labOpenRun(project, id, signal))
+  async function fetchRun(id: string, milliseconds?: number): Promise<LabRunDetail & { run: LabRun }> {
+    const { run, ...detail } = await fetchAnyRun(id, milliseconds)
+    if (isFirmwareRun(run)) throw new Error('Another kind of run was returned.')
+    return { run, ...detail }
+  }
 
   async function askResults() {
     const number = ++resultsAsked
@@ -243,7 +272,7 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     return { expected: null, selected: found.id, shown: { ...state.shown, id: found.id }, ...see(found.id), ...asResult(runId, found.id) }
   }
   function chooseFirst() {
-    if (state.selected || state.shown || held || !isVisible()) return
+    if (state.selected || state.shown || held || !showsResults()) return
     const first = firstResult(state.results, view.revision)
     if (first) void loadDetail(first)
   }
@@ -254,7 +283,7 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
 
   const isEarly = (id: string) => performance.now() - (unanswered.get(id)?.at ?? -Infinity) < ENTRY_AFTER_MS
 
-  function acceptRuns({ runs, max_seconds: limitS }: LabRunList, number: number) {
+  function acceptRuns({ runs, firmware = [], places, max_seconds: limitS }: LabRunList, number: number) {
     const known = new Map(state.runs.map(run => [run.id, run]))
     const named = new Set(runs.map(({ id }) => id))
     const current = runs.filter(({ id }) => !arrived.has(id))
@@ -263,12 +292,51 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     listed.forEach(({ id }) => takePress(id))
     // A run that the list leaves out has a result. It stays until this can take its place.
     const left = state.runs.filter(run => !named.has(run.id) && (isOpen(run) || hasResult(run) || isNewerThan(run.id, number)))
-    replaceRuns([...listed, ...left], { isOffline: false, ...(number > limitHeardAfter ? { limitS } : {}) })
-    isFirstList = false
     const over = left.filter(run => (isOpen(run) || hasResult(run)) && !isNewerThan(run.id, number))
+    const chip = acceptFirmware(firmware, number)
+    replaceRuns([...listed, ...left], { firmware: chip.runs, places: places ?? null, isOffline: false, ...(number > limitHeardAfter ? { limitS } : {}) })
+    isFirstList = false
+    chip.over.forEach(id => void settleFirmware(id))
     const overBeforeAnswer = [...early.values()].filter(({ id }) => !named.has(id) && !isEarly(id))
     ;[...listed.filter(hasResult), ...over, ...overBeforeAnswer].forEach(run => void settle(run))
   }
+  /** What the list says of the runs of the chip. One that is over stays open until its row is there. */
+  function acceptFirmware(listed: LabFirmwareRun[], number: number): { runs: LabFirmwareRun[]; over: string[] } {
+    const openBefore = state.firmware.filter(isOpen)
+    const isOver = (run: LabFirmwareRun) => !isNewerThan(run.id, number) && !listed.some(other => other.id === run.id && isOpen(other))
+    const over = openBefore.filter(isOver).map(({ id }) => id)
+    const kept = state.firmware.filter(run => over.includes(run.id) || isNewerThan(run.id, number))
+    const fresh = listed.filter(run => !kept.some(({ id }) => id === run.id))
+    return { runs: [...fresh, ...kept], over }
+  }
+  async function settleFirmware(id: string) {
+    if (settling.has(id)) return
+    settling.add(id)
+    try {
+      const { run } = await fetchAnyRun(id)
+      if (!isFirmwareRun(run)) return
+      if (isOpen(run)) return putFirmware(run)
+      await onFirmwareEnded()
+      change(asResult(id, run.firmware.run))
+      putFirmware(run)
+    } catch (error) {
+      // Without an answer the next list brings it up again.
+      if (!isUnreachable(error)) replaceRuns(state.runs, { firmware: state.firmware.filter(run => run.id !== id) })
+    } finally {
+      settling.delete(id)
+    }
+  }
+  function putFirmware(run: LabFirmwareRun) {
+    heardAfter.set(run.id, runsAsked)
+    replaceRuns(state.runs, { firmware: [run, ...state.firmware.filter(({ id }) => id !== run.id)] })
+  }
+  function hearFirmware(run: LabFirmwareRun) {
+    const known = findRun(run.id)
+    if (known && !isOpen(known) && isOpen(run)) return
+    if (known && isOpen(known) && !isOpen(run)) void settleFirmware(run.id)
+    else putFirmware(run)
+  }
+  const hearAny = (run: LabAnyRun) => isFirmwareRun(run) ? hearFirmware(run) : hearRun(run)
   function hearRun(run: LabRun) {
     const known = state.runs.find(({ id }) => id === run.id)
     // No run opens again, so this answer is older than what the page knows.
@@ -294,19 +362,20 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
   }
   function replaceRuns(runs: LabRun[], next: Partial<LabRunSessionState> = {}) {
     const now = performance.now()
-    const estimates = new Map(runs.map(run => [run.id, nextEstimate(state.estimates.get(run.id), run, now)]))
-    const clocks = new Map(runs.map(run => [run.id, nextClock(state.clocks.get(run.id), run, now)]))
-    const stopping = new Set([...state.stopping].filter(id => runs.some(run => run.id === id && isOpen(run))))
+    const all: LabAnyRun[] = [...runs, ...(next.firmware ?? state.firmware)]
+    const estimates = new Map(all.map(run => [run.id, nextEstimate(state.estimates.get(run.id), run, now)]))
+    const clocks = new Map(all.map(run => [run.id, nextClock(state.clocks.get(run.id), run, now)]))
+    const stopping = new Set([...state.stopping].filter(id => all.some(run => run.id === id && isOpen(run))))
     change({ runs, estimates, clocks, stopping, ...next })
     say(...news())
   }
   function news(): string[] {
-    return state.runs.filter(run => view.canRun && isFromThisPerson(run)).flatMap(run => {
+    return allRuns().filter(run => view.canRun && isFromThisPerson(run)).flatMap(run => {
       const before = said.get(run.id) ?? new Set()
       said.set(run.id, before)
       const now = runNews(run, state.estimates.get(run.id)).filter(({ key }) => !before.has(key))
       now.forEach(({ key }) => before.add(key))
-      return isFirstList && run.id !== lastPressed ? [] : now.map(({ text }) => text)
+      return isFirstList && run.id !== lastPressed && !startedHere.has(run.id) ? [] : now.map(({ text }) => text)
     })
   }
   const without = (id: string) => state.runs.filter(run => run.id !== id)
@@ -336,7 +405,7 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     }
   }
   const decide = (runId: string, revision: string) => onArrival({
-    isLastPressed: runId === lastPressed, isTouched, isVisible: isVisible(), isViewedRevision: revision === view.revision, hasShownResult: !!state.shown || !!state.selected,
+    isLastPressed: runId === lastPressed, isTouched, isVisible: showsResults(), isViewedRevision: revision === view.revision, hasShownResult: !!state.shown || !!state.selected,
   })
   /** Puts the result of a run into the list, and on display if nobody would mind. */
   async function arrive({ id: runId, revision, ...run }: LabRun, result: string) {
@@ -577,8 +646,8 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     try {
       const { max_seconds: limitS } = await within(ANSWER_TIMEOUT_MS, signal => api.labLimit(project, { max_seconds: seconds, run: id }, signal))
       hearLimit(limitS)
-      const run = state.runs.find(known => known.id === id)
-      if (run && run.max_seconds !== null) hearRun({ ...run, max_seconds: Math.max(run.max_seconds, seconds) })
+      const run = findRun(id)
+      if (run && run.max_seconds !== null) hearAny({ ...run, max_seconds: Math.max(run.max_seconds, seconds) })
       say(`The time limit is now ${minutesText(seconds)}.`)
       void askRuns()
     } catch (error) {
@@ -593,16 +662,17 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
   }
 
   function checkVisibility() {
-    const visible = isVisible()
-    if (visible === wasVisible) return
+    const [visible, results] = [isVisible(), showsResults()]
+    if (visible === wasVisible && results === showedResults) return
+    const comesToResults = results && !showedResults
     wasVisible = visible
-    if (visible) {
+    showedResults = results
+    if (comesToResults) {
       resultsAt = -Infinity
       releaseHeld()
       chooseFirst()
-      void ask()
-      return
     }
+    if (visible) return void ask()
     clearTimeout(timer)
     clearTimeout(offlineTimer)
     offlineTimer = undefined
@@ -618,7 +688,7 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     },
     close: () => {
       isClosed = true
-      wasVisible = false
+      wasVisible = showedResults = false
       ;[timer, offlineTimer, justShownTimer].forEach(clearTimeout)
       offlineTimer = undefined
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', checkVisibility)
@@ -643,6 +713,24 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
       change({ focusRequest: { id: same.id } })
       say(`${runTitle(same)} is already open below.`)
     }),
+    /** Takes up a run of the chip that was just started here, by the id of the firmware routes. `takesFocus` if its button has gone with the start. */
+    follow: async (firmwareId: string, { takesFocus }: { takesFocus: boolean } = { takesFocus: false }) => {
+      const id = firmwareRunId(firmwareId)
+      startedHere.add(id)
+      try {
+        const { run } = await fetchAnyRun(id)
+        hearAny(run)
+        change({ lastStarted: id, ...(takesFocus ? { focusRequest: { id } } : {}) })
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 401) onError(error)
+      }
+      void askRuns().then(later)
+    },
+    /** Points at an open run of the chip instead of starting the same again. */
+    pointAt: (run: LabFirmwareRun) => {
+      change({ focusRequest: { id: run.id } })
+      say(`${runSubject(run)} is already open.`)
+    },
     /** Repeats an ended run with its own settings. A limit is raised before, so that the run and its fields have it from the start. */
     again: async (id: string, limitS: number | null) => {
       // Done already, only the entry has not gone yet.
@@ -658,12 +746,14 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
       if (state.stopping.has(id)) return
       change({ stopping: new Set(state.stopping).add(id), error: '' })
       try {
-        hearRun(await within(STOP_WAIT_MS + ANSWER_TIMEOUT_MS, signal => api.labRunStop(project, id, signal)))
+        hearAny(await within(STOP_WAIT_MS + ANSWER_TIMEOUT_MS, signal => api.labRunStop(project, id, signal)))
       } catch (error) {
         change({ stopping: new Set([...state.stopping].filter(known => known !== id)) })
         fail(error)
       }
     },
+    /** Gives the project at least this much time. Throws if this failed. */
+    raiseProject,
     raise: (id: string, seconds: number) => { change({ error: '' }); return raise(id, seconds) },
     /** Changes the limit of the project. False if this failed. */
     saveLimit: async (seconds: number): Promise<boolean> => {

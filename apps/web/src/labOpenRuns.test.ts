@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import type { LabResultSummary, LabRun } from './lab'
-import { clockSeconds, entryTitles, focusAfter, isLimitChanged, newRunId, nextClock, nextEstimate, onArrival, runEntries, runNews, sameRequest, stoppedClock, visibleEntries } from './labOpenRuns'
+import { clockSeconds, entryTitles, firmwareEntries, focusAfter, isLimitChanged, newRunId, nextClock, nextEstimate, onArrival, runEntries, runNews, sameRequest, stoppedClock, visibleEntries } from './labOpenRuns'
 import type { Arrival } from './labOpenRuns'
-import { openRun } from './labOpenRunsTestRuns'
+import { chipRun, openRun } from './labOpenRunsTestRuns'
 
 const at = (minute: number) => `2026-12-25T12:${String(minute).padStart(2, '0')}:00Z`
 const run = (id: string, minute: number, more: Partial<LabRun> = {}) => openRun({ id, created: at(minute), settings: { bench: id, corner: 'nominal' }, ...more })
@@ -183,4 +183,42 @@ it.each([
 it('makes ids of 32 hex digits', () => {
   expect(newRunId()).toMatch(/^[0-9a-f]{32}$/)
   expect(newRunId()).not.toBe(newRunId())
+})
+
+describe('runs of the chip', () => {
+  const chip = (id: string, minute: number, { firmware, ...more }: Parameters<typeof chipRun>[0] = {}) => chipRun({ id, created: at(minute), ...more, firmware: { run: id, ...firmware } })
+  const live = (id: string, minute: number) => chip(id, minute, { mine: false, firmware: { kind: 'live' } })
+  it('has only open ones, the live view after one’s own that work', () => {
+    const runs = [chip('own', 1), live('live', 9), chip('waits', 8, { state: 'waiting', started: null }), chip('agent', 7, agent), chip('ended', 6, { state: 'stopped' }), chip('done', 5, { state: 'done' })]
+    expect(firmwareEntries(runs, true).map(({ run: { id }, kind }) => `${id} ${kind}`)).toEqual(['own own', 'live live', 'waits own', 'agent other'])
+    expect(firmwareEntries(runs, false).map(({ kind }) => kind)).toEqual(['live', 'other', 'other', 'other'])
+  })
+  it('keeps the live view in sight', () => {
+    const entries = firmwareEntries([live('live', 1), ...[2, 3, 4].map(minute => chip(`a${minute}`, minute, agent))], true)
+    expect(visibleEntries(entries, false).map(({ run: { id } }) => id)).toEqual(['live', 'a4', 'a3'])
+  })
+  it('are named by their chip time or scenario, and by their start if two are called the same', () => {
+    const titles = (...runs: ReturnType<typeof chip>[]) => [...entryTitles(firmwareEntries(runs, true), iso => iso.slice(11, 16)).values()]
+    expect(titles(chip('a', 2), chip('b', 1, { firmware: { kind: 'experiment', scenario: 'long-soak' } }))).toEqual(['Recorded start, 1200 s', 'Experiment, long-soak'])
+    expect(titles(chip('a', 2), chip('b', 1))).toEqual(['Recorded start, 1200 s, 12:02', 'Recorded start, 1200 s, 12:01'])
+  })
+  const says = (run: Parameters<typeof chipRun>[0], needsS: number | null = null) =>
+    runNews(chipRun(run), nextEstimate(undefined, chipRun({ ...run, needs_seconds: needsS }), 0)).map(({ text }) => text)
+  it('say what happens to them', () => {
+    expect(says({})).toEqual(['Recorded start, 1200 s, is being emulated.'])
+    expect(says({}, 1430)[1]).toBe('Recorded start, 1200 s, needs about 25 minutes. The limit is 10 minutes.')
+    expect(says({ firmware: { kind: 'qualification', scenario: 'door-opens' } })).toEqual(['door-opens is being emulated.'])
+    const waits = { state: 'waiting' as const, started: null }
+    expect(says({ ...waits, waits_for: 'emulator' })).toEqual(['Recorded start, 1200 s, waits for a free emulator.'])
+    expect(says({ ...waits, waits_for: 'turn' })).toEqual(['Recorded start, 1200 s, waits for its turn.'])
+    expect(says(waits)).toEqual([])
+    expect(says({ state: 'done' })).toEqual(['Recorded start, 1200 s, is done.'])
+    expect(says({ state: 'limit', reason: { code: 'LIMIT', text: 'The 10 minute limit ended it.' } })).toEqual(['Recorded start, 1200 s: the 10 minute limit ended it.'])
+  })
+  it('speak of a live view only near its end', () => {
+    const on = { firmware: { kind: 'live' as const } }
+    expect(says({ ...on, seconds: 479 })).toEqual([])
+    expect(says({ ...on, seconds: 481 })).toEqual(['U1 switches off in less than 2 minutes. The limit is 10 minutes.'])
+    expect(says({ ...on, state: 'stopped', reason: { code: 'STOPPED', text: 'Switched off after 4:12.' } })).toEqual([])
+  })
 })

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, NetworkError, type createApi } from './api'
-import type { FirmwareCapabilities, FirmwareHistory, FirmwareRun, FirmwareTimes } from './firmwareLive'
+import type { FirmwareCapabilities, FirmwareEndings, FirmwareHistory, FirmwareRun, FirmwareTimes } from './firmwareLive'
 import type { UploadPayload } from './labUpload'
 import { isActive, reuseNotice, withRun } from './labFirmwareState'
 import { problemText, type LabAction } from './labProblems'
@@ -125,11 +125,21 @@ export function useFirmwareLab(options: Options) {
     })
     return result !== null
   }
-  async function record(ref: string): Promise<FirmwareRun | null> {
-    return perform(ref, 'run', context => context.api.firmwareStart(context.name, { expected: context.revision, ref }), async (context, run) => { rememberIn(context, run) })
+  /** Null if it was refused, which stands beside the device then. */
+  function start(ref: string, request: (context: Context, body: { expected: string; ref: string }) => Promise<FirmwareRun>): Promise<FirmwareRun | null> {
+    return perform(ref, 'run', context => request(context, { expected: context.revision, ref }), async (context, run) => { rememberIn(context, run) })
   }
-  async function runScenario(ref: string, id: string): Promise<FirmwareRun | null> {
-    return perform(ref, 'run', context => context.api.firmwareRun(context.name, { expected: context.revision, ref, scenario_id: id }), async (context, run) => { rememberIn(context, run) })
+  const record = (ref: string, endNs: number) => start(ref, ({ api, name }, body) => api.firmwareStart(name, { ...body, end_ns: endNs }))
+  const qualify = (ref: string, id: string) => start(ref, ({ api, name }, body) => api.firmwareRun(name, { ...body, scenario_id: id }))
+  const experiment = (ref: string, id: string) => start(ref, ({ api, name }, body) => api.firmwareExperiment(name, { ...body, scenario_id: id, kind: 'experiment' }))
+  /** Starts an ended run again from power-on, with its own chip time or scenario. `prepare` comes before it. */
+  function repeat({ id, ref, kind, scenario }: FirmwareRun, prepare: () => Promise<void>): Promise<FirmwareRun | null> {
+    return start(ref, async ({ api, name }, body) => {
+      await prepare()
+      if (kind === 'start') return api.firmwareStart(name, { ...body, end_ns: scenario.end_ns })
+      if (kind === 'qualification') return api.firmwareRun(name, { ...body, scenario_id: scenario.id })
+      return api.firmwareExperiment(name, { ...body, scenario_id: scenario.id, kind: 'experiment', source_run: id })
+    })
   }
   async function reuse(ref: string): Promise<boolean> {
     const context = contextRef.current
@@ -145,11 +155,15 @@ export function useFirmwareLab(options: Options) {
   return {
     capabilities, history,
     times: { ...(history?.times ?? {}), ...(capabilities?.times ?? {}) } as Record<string, FirmwareTimes>,
+    endings: { ...(history?.endings ?? {}), ...(capabilities?.endings ?? {}) } as FirmwareEndings,
     loadProblem,
     retry: () => { const context = contextRef.current; if (context && valid(context)) { void refreshCapabilities(context); void refreshHistory(context) } },
+    /** Reads the ended runs again, those of older revisions too. Never fails: the page asks again by itself. */
+    refresh: async () => { const context = contextRef.current; if (context && valid(context)) await Promise.all([refreshCapabilities(context), refreshHistory(context)]) },
+    isStarting: Object.values(notes).some(({ busy }) => busy === 'run'),
     note: (ref: string) => notes[ref] ?? EMPTY_NOTE,
     setNote: (ref: string, change: Partial<DeviceNote>) => { if (contextRef.current) updateNote(contextRef.current, ref, change) },
-    upload, record, runScenario, reuse,
+    upload, record, qualify, experiment, repeat, reuse,
     remember: (run: FirmwareRun) => { if (contextRef.current) rememberIn(contextRef.current, run) },
     started,
   }

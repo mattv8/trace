@@ -1,11 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ReactNode, RefObject } from 'react'
 import { Icon } from './EditorShell'
-import type { LabRun } from './lab'
+import { isFirmwareRun } from './lab'
+import type { LabAnyRun, LabFirmwareRun, LabRun } from './lab'
 import { entryTitles, focusAfter, visibleEntries } from './labOpenRuns'
 import type { FocusTarget, RunEntry } from './labOpenRuns'
 import type { LabRunSession, LabRunSessionState } from './labRunSession'
-import { clockText, endedRunLines, minutesText, openRunLines, originText, reachedText } from './openRunTexts'
+import { clockText, endedRunLines, minutesText, openRunLines, originText, placeText, shortPlaceText } from './openRunTexts'
 import type { OpenRunLines } from './openRunTexts'
 import './LabOpenRuns.css'
 
@@ -15,6 +16,18 @@ const HASH_DIGITS = 12
 /** So many entries of ended runs are worth one button for all. */
 const MANY_ENDED = 3
 
+/** What the list needs for runs of the chip, whose records can be looked at while they grow. */
+export type FirmwareRunList = {
+  /** The run whose record is open, by the id of the firmware routes. */
+  shown: string
+  onShow: (run: LabFirmwareRun) => void
+  /** So many emulators the server has, null until it is known. */
+  places: number | null
+  /** The design has several devices, so an entry names its own. */
+  namesDevice: boolean
+  liveBadge: (run: LabFirmwareRun) => { word: string; tone: string }
+}
+
 export type LabOpenRunsProps = {
   session: Pick<LabRunSession, 'stop' | 'raise' | 'again' | 'dismiss' | 'showUnstored' | 'clockNow'>
   state: Pick<LabRunSessionState, 'estimates' | 'stopping' | 'isOffline' | 'limitS' | 'starting' | 'focusRequest' | 'lastStarted' | 'becameResult' | 'successors'>
@@ -23,9 +36,11 @@ export type LabOpenRunsProps = {
   revision: string
   isCurrentRevision: (revision: string) => boolean
   canRun: boolean
+  /** Only for the list of runs of the chip. */
+  firmware?: FirmwareRunList
 }
 
-/** Simulations that are not a result yet, on top of the results. */
+/** Runs that are not a result yet, on top of the results: simulations in Circuit, runs of the chip in Firmware. */
 export function LabOpenRuns(props: LabOpenRunsProps) {
   const { state, entries } = props
   const [showsAll, setShowsAll] = useState(false)
@@ -33,13 +48,15 @@ export function LabOpenRuns(props: LabOpenRunsProps) {
   const hidden = entries.length - visibleEntries(entries, false).length
   const titles = entryTitles(entries)
   const ended = entries.filter(({ kind }) => kind === 'ended').map(({ run }) => run.id)
-  useRunFocus(shown.map(({ run }) => run.id), state)
+  useRunFocus(shown.map(({ run }) => run.id), { ...state, isFirmware: !!props.firmware })
   const { focusRequest } = state
+  const answered = useRef(focusRequest)
   useEffect(() => {
-    if (!focusRequest) return
+    if (!focusRequest || focusRequest === answered.current) return
+    answered.current = focusRequest
     if (!shown.some(({ run }) => run.id === focusRequest.id)) setShowsAll(true)
     // After the entry was drawn, if it was folded away.
-    const frame = requestAnimationFrame(() => focusOn({ kind: 'entry', id: focusRequest.id }, false))
+    const frame = requestAnimationFrame(() => (props.firmware ? focusOnFirmware : focusOn)({ kind: 'entry', id: focusRequest.id }))
     return () => cancelAnimationFrame(frame)
   }, [focusRequest])
   const section = useRef<HTMLElement>(null)
@@ -47,7 +64,7 @@ export function LabOpenRuns(props: LabOpenRunsProps) {
   if (!entries.length) return null
   return <section id="lab-open-runs" ref={section} aria-labelledby="lab-open-runs-title">
     <div className="lab-open-runs-heading">
-      <h3 id="lab-open-runs-title" className="section-title" tabIndex={-1}>Runs</h3>
+      <h3 id="lab-open-runs-title" className="section-title" tabIndex={-1}>{props.firmware ? 'In progress' : 'Runs'}</h3>
       {ended.length >= MANY_ENDED && <button type="button" id="lab-open-runs-dismiss" className="btn" data-variant="link" onClick={() => props.session.dismiss(...ended)}>Dismiss all</button>}
     </div>
     <ul className="lab-open-runs">{shown.map(entry => <Entry key={entry.run.id} {...props} entry={entry} title={titles.get(entry.run.id)!} />)}</ul>
@@ -56,29 +73,57 @@ export function LabOpenRuns(props: LabOpenRunsProps) {
   </section>
 }
 
-const CONTENTS = { own: OwnRun, other: OtherRun, ended: EndedRun }
+function EntryContent({ entry, ...props }: LabOpenRunsProps & { entry: RunEntry; title: string }) {
+  switch (entry.kind) {
+    case 'own': return <OwnRun {...props} run={entry.run} />
+    case 'other': return <OtherRun {...props} run={entry.run} />
+    case 'ended': return <EndedRun {...props} run={entry.run} />
+    case 'live': return <LiveView {...props} run={entry.run} />
+  }
+}
 
 function Entry(props: LabOpenRunsProps & { entry: RunEntry; title: string }) {
   const { entry: { run, kind } } = props
-  const Content = CONTENTS[kind]
-  return <li className="lab-open-run" data-lab-run={run.id} data-run-kind={kind} data-run-state={kind === 'ended' ? 'ended' : run.state} tabIndex={-1}><Content {...props} run={run} /></li>
+  return <li className="lab-open-run" data-lab-run={run.id} data-run-kind={kind} data-run-state={kind === 'ended' ? 'ended' : run.state} tabIndex={-1}><EntryContent {...props} /></li>
 }
 
-type EntryProps = LabOpenRunsProps & { run: LabRun; title: string }
+type EntryProps<Run extends LabAnyRun = LabAnyRun> = Omit<LabOpenRunsProps, 'entries'> & { run: Run; title: string }
 
-const linesOf = ({ run, state: { estimates, stopping, isOffline, limitS } }: EntryProps): OpenRunLines => {
+const linesOf = ({ run, firmware, state: { estimates, stopping, isOffline, limitS } }: EntryProps): OpenRunLines => {
   const estimate = estimates.get(run.id)
-  return openRunLines({ run, projectLimitS: limitS, needsS: estimate?.needsS ?? null, isTooLong: !!estimate?.isTooLong, isOffline, isStopping: stopping.has(run.id) })
+  return openRunLines({ run, projectLimitS: limitS, needsS: estimate?.needsS ?? null, isTooLong: !!estimate?.isTooLong, isOffline, isStopping: stopping.has(run.id), places: firmware?.places })
 }
 
-function RunName({ run, title, revision }: Pick<EntryProps, 'run' | 'title' | 'revision'>) {
-  return <span className="lab-open-run-name">{title}{run.revision !== revision && <> <span className="mono muted">{run.revision.slice(0, HASH_DIGITS)}</span></>}</span>
+type NameProps = Pick<EntryProps, 'run' | 'title' | 'revision' | 'firmware'>
+
+const DeviceOf = ({ run, firmware }: NameProps) => firmware?.namesDevice && isFirmwareRun(run) ? <span className="mono muted lab-open-run-ref">{run.firmware.ref}</span> : null
+const RevisionOf = ({ run, revision }: NameProps) => run.revision === revision ? null : <> <span className="mono muted">{run.revision.slice(0, HASH_DIGITS)}</span></>
+
+function RunName(props: NameProps) {
+  return <span className="lab-open-run-name">{props.title}<DeviceOf {...props} /><RevisionOf {...props} /></span>
+}
+
+/** The name of a run of the chip opens its record, which grows while the run works. */
+function OpeningName(props: NameProps) {
+  const { run, title, firmware } = props
+  if (!firmware || !isFirmwareRun(run)) return <RunName {...props} />
+  const { firmware: { run: id } } = run
+  return <span className="lab-open-run-name">
+    <button type="button" className="btn lab-open-run-open" data-variant="link" data-firmware-run={id} aria-current={firmware.shown === id ? 'true' : undefined} onClick={() => firmware.onShow(run)}>{title}</button>
+    <DeviceOf {...props} /><RevisionOf {...props} />
+  </span>
+}
+
+/** One line for everybody, because the power bar has its clock and Power off. */
+function LiveView(props: EntryProps<LabFirmwareRun>) {
+  const badge = props.firmware!.liveBadge(props.run)
+  return <><OpeningName {...props} /><span className="badge" data-status={badge.tone}>{badge.word}</span></>
 }
 
 function OwnRun(props: EntryProps) {
   const lines = linesOf(props)
   return <>
-    <RunName {...props} />
+    <OpeningName {...props} />
     <StopButton {...props} />
     <span className="lab-open-run-line">
       <span className="lab-open-run-state">{lines.hasSpinner && <span className="spinner" aria-hidden="true" />}<span>{lines.state}{lines.hasClock && <> <Clock {...props} /></>}</span></span>
@@ -90,20 +135,25 @@ function OwnRun(props: EntryProps) {
 }
 
 function OtherRun(props: EntryProps) {
-  const { run, canRun, state } = props
+  const { run, canRun, state, firmware } = props
   const lines = linesOf(props)
   const isWaiting = run.state === 'waiting' && run.started === null
+  const note = isWaiting && isFirmwareRun(run) ? `${lines.state.replace(/…$/, '')}. The time limit has not started.` : lines.note
   return <details onToggle={({ currentTarget }) => { if (currentTarget.open) currentTarget.closest('li')?.scrollIntoView({ block: 'nearest' }) }}>
     <summary>
       <RunName {...props} />
-      <span className="lab-open-run-side">{isWaiting ? 'Waiting' : lines.side}</span>
+      <span className="lab-open-run-side">{isWaiting ? 'Waiting' : shortPlaceText(run)}</span>
       <Icon name="Chevron" />
       <span className="muted">{originText(run)}</span>
       <span className="muted lab-open-run-side"><FoldedState {...props} lines={lines} isWaiting={isWaiting} /></span>
     </summary>
     <div className="lab-open-run-body">
+      {isFirmwareRun(run) && !isWaiting && lines.side && <span>{lines.side}</span>}
       <span className="lab-open-run-bar"><Bar {...props} lines={lines} /></span>
-      <Note {...props} lines={canRun ? lines : { ...lines, allowS: null }}>{canRun && <StopButton {...props} />}</Note>
+      <Note {...props} lines={canRun ? { ...lines, note } : { ...lines, note, allowS: null }}
+        first={firmware && isFirmwareRun(run) && <button type="button" className="btn" data-variant="link" data-run-action="show" data-firmware-run={run.firmware.run} onClick={() => firmware.onShow(run)}>Show record</button>}>
+        {canRun && <StopButton {...props} />}
+      </Note>
       {state.stopping.has(run.id) && <p className="muted">{lines.state}</p>}
     </div>
   </details>
@@ -115,7 +165,7 @@ function FoldedState({ lines, isWaiting, ...props }: EntryProps & { lines: OpenR
   return isWaiting ? null : <Clock {...props} />
 }
 
-function EndedRun(props: EntryProps) {
+function EndedRun(props: EntryProps<LabRun>) {
   const { run, title, session, state, isCurrentRevision } = props
   const { badge, text, action } = endedRunLines({ run, projectLimitS: state.limitS, isCurrentRevision: isCurrentRevision(run.revision) })
   const isRepeating = state.starting?.again === run.id
@@ -144,18 +194,20 @@ function StopButton({ run, title, session, state }: EntryProps) {
 
 function Bar({ run, title, lines }: EntryProps & { lines: OpenRunLines }) {
   if (lines.bar === null) return null
-  return <progress className="progress" max={1} value={lines.bar} aria-label={`Progress of ${title}`} aria-valuetext={reachedText(run.reached, run.progress)} />
+  return <progress className="progress" max={1} value={lines.bar} aria-label={`Progress of ${title}`} aria-valuetext={placeText(run)} />
 }
 
-function Note({ run, session, lines, children }: EntryProps & { lines: OpenRunLines; children?: ReactNode }) {
+/** `first` stands before the button that allows more time. */
+function Note({ run, session, lines, first, children }: EntryProps & { lines: OpenRunLines; first?: ReactNode; children?: ReactNode }) {
   const { note, warning, allowS } = lines
   return <>
     <div className="lab-open-run-note">
       {warning ? <p className="badge" data-status="warning">{warning}</p> : <p>{note}</p>}
       {children}
     </div>
-    {allowS !== null && <div className="lab-open-run-actions">
-      <button type="button" className="btn" data-variant="secondary" data-run-action="raise" onClick={() => void session.raise(run.id, allowS)}>Allow {minutesText(allowS)}</button>
+    {(first || allowS !== null) && <div className="lab-open-run-actions">
+      {first}
+      {allowS !== null && <button type="button" className="btn" data-variant="secondary" data-run-action="raise" onClick={() => void session.raise(run.id, allowS)}>Allow {minutesText(allowS)}</button>}
     </div>}
   </>
 }
@@ -181,8 +233,18 @@ function selectorOf(target: FocusTarget): string {
   }
 }
 
-function focusOn(target: FocusTarget, preventScroll: boolean) {
-  document.querySelector<HTMLElement>(selectorOf(target))?.focus({ preventScroll })
+const focusOn = (target: FocusTarget, options?: FocusOptions) => document.querySelector<HTMLElement>(selectorOf(target))?.focus(options)
+
+const isInView = (element: HTMLElement | null | undefined): element is HTMLElement => !!element?.offsetParent
+
+/** In Firmware an entry has its name to be focused, and an ended run has a row, which can be folded away with the others. */
+function focusOnFirmware(target: FocusTarget, options?: FocusOptions) {
+  const list = document.getElementById('firmware-run-list')
+  const find = (selector: string) => list?.querySelector<HTMLElement>(selector)
+  if (target.kind === 'entry') return (find(`${selectorOf(target)} .lab-open-run-open`) ?? find(selectorOf(target)))?.focus(options)
+  if (target.kind !== 'result' && target.kind !== 'results') return focusOn(target, options)
+  const row = target.kind === 'result' ? find(`.lab-run-row[data-firmware-run="${target.id}"]`) : find('.lab-run-row')
+  ;(isInView(row) ? row : find('[data-run-list-toggle] button'))?.focus(options)
 }
 
 /** Brings the entry of the run that was started here last into view: in the list, and on a phone also on the page. */
@@ -190,8 +252,10 @@ function useNewEntry(section: RefObject<HTMLElement | null>, { starting, lastSta
   const pageTop = () => document.getElementById('lab-panel')?.scrollTop ?? 0
   const topAtPress = useRef(0)
   useLayoutEffect(() => { if (starting) topAtPress.current = pageTop() }, [starting])
+  const shown = useRef(lastStarted)
   useEffect(() => {
-    if (!lastStarted) return
+    if (!lastStarted || lastStarted === shown.current) return
+    shown.current = lastStarted
     const hasScrolled = pageTop() !== topAtPress.current
     unfold()
     // After the entry was drawn, if it was folded away.
@@ -208,7 +272,7 @@ function useNewEntry(section: RefObject<HTMLElement | null>, { starting, lastSta
 }
 
 /** Takes the focus on when the entry, or the button in it, that has it goes away with this drawing. */
-function useRunFocus(ids: string[], { becameResult, successors }: Pick<LabRunSessionState, 'becameResult' | 'successors'>) {
+function useRunFocus(ids: string[], { becameResult, successors, isFirmware }: Pick<LabRunSessionState, 'becameResult' | 'successors'> & { isFirmware: boolean }) {
   const before = useRef(ids)
   const active = typeof document === 'undefined' ? null : document.activeElement
   const wasHere = !!active?.closest('#lab-open-runs')
@@ -217,7 +281,8 @@ function useRunFocus(ids: string[], { becameResult, successors }: Pick<LabRunSes
   useLayoutEffect(() => {
     if (wasHere && document.activeElement === document.body) {
       const hasAction = id !== null && action !== null && !!document.querySelector(selectorOf({ kind: 'action', id, action }))
-      focusOn(focusAfter({ id, action, hasAction, before: before.current, after: ids, results: becameResult, successors }), true)
+      const move = isFirmware ? focusOnFirmware : focusOn
+      move(focusAfter({ id, action, hasAction, before: before.current, after: ids, results: becameResult, successors }), { preventScroll: true })
     }
     before.current = ids
   })

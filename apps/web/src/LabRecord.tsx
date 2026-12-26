@@ -1,0 +1,52 @@
+import { useRef, useState } from 'react'
+import type { FormEvent } from 'react'
+import { readChipSeconds, recordNote } from './labRecord'
+import './LabRecord.css'
+
+type Props = {
+  mcuRef: string
+  /** What stands in the input. The page keeps it. */
+  text: string
+  onText(text: string): void
+  longestNs: number
+  /** The power bar says why. */
+  isBlocked: boolean
+  isBusy: boolean
+  isOn: boolean
+  places: number | null
+  onRecord(endNs: number): void
+}
+
+export function LabRecord({ mcuRef, text, onText, longestNs, isBlocked, isBusy, isOn, places, onRecord }: Props) {
+  const input = useRef<HTMLInputElement>(null)
+  const [problem, setProblem] = useState('')
+  const [notedNs, setNotedNs] = useState(() => readChipSeconds(text, longestNs).ns ?? 0)
+  const inputId = `lab-record-seconds-${mcuRef}`
+  const noteId = `lab-record-note-${mcuRef}`
+
+  function edit(next: string) {
+    onText(next)
+    setProblem('')
+    // The sentence keeps the last number that made sense while another one is typed.
+    const { ns } = readChipSeconds(next, longestNs)
+    if (ns !== undefined) setNotedNs(ns)
+  }
+  function record(event: FormEvent) {
+    event.preventDefault()
+    if (isBlocked || isBusy) return
+    const time = readChipSeconds(text, longestNs)
+    if (time.problem === undefined) return onRecord(time.ns)
+    setProblem(time.problem)
+    input.current?.focus()
+  }
+
+  return <form className="toolbar lab-record" data-record-for={mcuRef} noValidate onSubmit={record}>
+    <button type="submit" className="btn" data-variant="secondary" data-record-button aria-disabled={isBlocked || isBusy} aria-describedby={isBlocked ? undefined : noteId}>Record</button>
+    <span className="lab-record-field"><label htmlFor={inputId}>Chip time</label>
+      <input ref={input} id={inputId} className="num" inputMode="decimal" autoComplete="off" value={text} aria-invalid={!!problem || undefined}
+        aria-describedby={isBlocked && !problem ? undefined : noteId} onChange={event => edit(event.target.value)} /> s</span>
+    <span className="mono lab-power-ref">{mcuRef}</span>
+    {problem ? <p key="problem" id={noteId} role="alert" className="lab-field-error">{problem}</p>
+      : !isBlocked && <p key="note" id={noteId} className="muted">{recordNote(notedNs, { isOn, places })}</p>}
+  </form>
+}

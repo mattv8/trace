@@ -13,6 +13,12 @@
 .lab-open-run:has(> .lab-open-run-short) { grid-template-areas: 'name action' 'note note'; }
 .lab-open-run-name { grid-area: name; color: var(--color-text-strong); }
 .lab-open-run-name > .badge { display: flex; }
+#firmware-run-list #lab-open-runs { padding-bottom: 0; }
+#firmware-run-list #lab-open-runs-title { margin: 0; padding: var(--space-2) var(--space-3) var(--space-1); font-size: var(--text-xs); font-weight: 400; color: var(--color-text-secondary); }
+.lab-open-run-open.btn { justify-content: flex-start; white-space: normal; text-align: start; }
+.lab-open-run-ref { margin-inline-start: var(--space-2); }
+.lab-open-run:has([data-firmware-run][aria-current='true']) { background: var(--color-accent-soft); box-shadow: inset 2px 0 var(--color-accent); }
+.lab-open-run:has([data-firmware-run][aria-current='true']) .lab-open-run-open { color: var(--color-text-strong); }
 .lab-open-run-action { grid-area: action; align-self: start; }
 .lab-open-run-action.icon-btn { margin: -4px calc(-1 * min(6px, var(--run-inset))) -4px 0; }
 .lab-open-run-line { grid-area: line; display: flex; justify-content: space-between; gap: var(--space-3); min-width: 0; }
@@ -33,6 +39,8 @@
 .lab-open-run summary .lab-open-run-name { grid-area: auto; }
 .lab-open-run summary svg { width: 16px; height: 16px; grid-row: span 2; color: var(--color-text-secondary); rotate: -90deg; }
 .lab-open-run details[open] > summary svg { rotate: none; }
+/* One line: name and badge. */
+.lab-open-run.lab-open-run[data-run-kind='live'] { display: flex; align-items: center; justify-content: space-between; }
 .lab-open-run-side { justify-self: end; text-align: end; }
 .lab-open-run-body { display: grid; gap: var(--space-1); padding-top: var(--space-3); }
 .lab-open-run-body > * { grid-area: auto; }
@@ -46,5 +54,6 @@
 @media (pointer: coarse) {
   .lab-open-run-action.btn, .lab-open-run-short .btn, #lab-open-runs-more, #lab-open-runs-dismiss { min-width: var(--h-touch); min-height: var(--h-touch); justify-content: flex-end; }
   .lab-open-run-name { align-self: center; }
+  .lab-open-run-open.btn, .lab-open-run-body .btn { min-height: var(--h-touch); }
   .lab-open-run summary { min-height: var(--h-touch); align-content: center; }
 }

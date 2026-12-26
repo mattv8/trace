@@ -1,7 +1,7 @@
 import { useRef, type CSSProperties, type ReactNode } from 'react'
 import type { FirmwareRun, FirmwareTimes } from './firmwareLive'
 import type { LabFirmwareRun } from './lab'
-import { evidenceLine, relativeTime, runBadge, runTitle, sessionEnd, type RunEnding } from './labRuns'
+import { endedBadge, evidenceLine, openBadge, relativeTime, runEnd, runTitle, type RunEnding } from './labRuns'
 import { MetaRow } from './MetaRow'
 import { labIoBounds, labRunColumnsBounds } from './panelSizes'
 import { ResizeHandle } from './ResizeHandle'
@@ -10,8 +10,8 @@ import './LabRunDetail.css'
 
 type Props = { run: FirmwareRun; times?: FirmwareTimes; now: Date; revision: string; history: string[]; problem: string; onRetry(): void; io: ReactNode; serial: ReactNode; pins: ReactNode; experiment: ReactNode; serialReadable: boolean
   /** The run in the list of open runs, null once it has ended. */
-  open?: LabFirmwareRun | null
-  ending?: RunEnding }
+  open: LabFirmwareRun | null
+  ending: RunEnding }
 
 const MIN_SIDE_BY_SIDE_WIDTH_PX = 600
 
@@ -19,7 +19,7 @@ export function canResizeRunColumnsHeight({ isStacked, hasIo, serialReadable }: 
   return serialReadable || (!isStacked && hasIo)
 }
 
-export function LabRunDetail({ run, times, now, revision, history, problem, onRetry, io, serial, pins, experiment, serialReadable }: Props) {
+export function LabRunDetail({ run, times, now, revision, history, problem, onRetry, io, serial, pins, experiment, serialReadable, open, ending }: Props) {
   const detailRef = useRef<HTMLElement>(null)
   const columnsRef = useRef<HTMLDivElement>(null)
   const detailBand = useContainerWidthBand(detailRef, MIN_SIDE_BY_SIDE_WIDTH_PX)
@@ -38,10 +38,10 @@ export function LabRunDetail({ run, times, now, revision, history, problem, onRe
       : (columnsRef.current?.getBoundingClientRect().height ?? 0),
     measureBounds: () => labRunColumnsBounds({ containerWidth: detailRef.current?.clientWidth ?? 0, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight }),
   })
-  const badge = runBadge(run)
-  const date = times?.finished ?? times?.submitted
-  const ending = sessionEnd(run)
-  const age = relativeTime(date, now)
+  const badge = open ? openBadge(open) : endedBadge(run, ending.code)
+  const end = open ? null : runEnd(run, ending)
+  const date = times?.finished ?? times?.started ?? times?.submitted
+  const age = open && times?.started ? `Started ${relativeTime(date, now)}` : relativeTime(date, now)
   const runIndex = history.indexOf(run.revision)
   const revisionIndex = history.indexOf(revision)
   const isOlder = runIndex >= 0 && revisionIndex >= 0 && runIndex > revisionIndex
@@ -56,9 +56,13 @@ export function LabRunDetail({ run, times, now, revision, history, problem, onRe
         <MetaRow items={[<span className="mono">{run.ref}</span>, <>Firmware <span className="mono">{run.image.slice(0, 12)}</span></>, ...(date && age ? [<time dateTime={date} title={new Date(date).toLocaleString()}>{age}</time>] : [])]} />
       </div>
       <p className="muted">{evidenceLine(run.kind)}</p>
-      {ending && <p>{ending}</p>}
+      {end && <div role={end.isError ? 'alert' : undefined} className={`lab-run-end${end.isError ? ' banner' : ''}`} data-tone={end.isError ? 'error' : undefined}>
+        <p>{end.text}</p>
+        {end.action && <button type="button" className="btn" data-variant="secondary" data-run-action="again" aria-disabled={ending.isStarting || undefined}
+          onClick={() => { if (!ending.isStarting) ending.onAgain(run, end.action!.limitS) }}>{end.action.label}</button>}
+      </div>}
     {run.revision !== revision && <div className="banner" data-tone="info"><span>This run used revision <span className="mono">{run.revision.slice(0, 12)}</span>, {isOlder ? 'before the latest design change. Its results may not hold now.' : 'not the one shown.'}</span></div>}
-    {run.status === 'error' && <div role="alert" className="banner" data-tone="error"><span>The run ended with an error. It is not a result{detail ? `: ${detail}` : ''}.</span></div>}
+    {run.status === 'error' && !end && !open && <div role="alert" className="banner" data-tone="error"><span>The run ended with an error. It is not a result{detail ? `: ${detail}` : ''}.</span></div>}
     {problem && <div role="alert" className="banner" data-tone="error"><span>{problem}</span> <button className="btn" data-variant="link" type="button" onClick={onRetry}>Retry</button></div>}
     {!io && <p className="muted">Lamps, buttons and relays are shown only for runs of this revision.</p>}
     </header>
@@ -82,7 +86,7 @@ export function LabRunDetail({ run, times, now, revision, history, problem, onRe
         const tone = check.status === 'pass' ? 'pass' : check.status === 'fail' || check.status === 'error' ? 'fail' : 'warning'
         const word = check.status === 'pass' ? 'Pass' : check.status === 'fail' ? 'Failed' : check.status === 'error' ? 'Error' : 'Not verified'
         return <div className="record-row" data-firmware-check={check.detail} key={`${check.detail}-${index}`}><span><span className="badge" data-status={tone}>{word}</span></span> {check.detail}</div>
-      }) : <p>No checks reported.</p>}
+      }) : <p>{ending.code && ending.code !== 'CRASHED' ? 'Not checked, because the run ended early.' : 'No checks reported.'}</p>}
     </section>}
     {experiment}
   </section>

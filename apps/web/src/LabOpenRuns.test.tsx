@@ -1,11 +1,11 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
-import type { LabRun } from './lab'
+import type { LabFirmwareRun, LabRun } from './lab'
 import { LabLimit } from './LabLimit'
 import { LabOpenRuns } from './LabOpenRuns.tsx'
 import type { LabOpenRunsProps } from './LabOpenRuns.tsx'
-import { nextEstimate, runEntries } from './labOpenRuns'
-import { openRun } from './labOpenRunsTestRuns'
+import { firmwareEntries, nextEstimate, runEntries } from './labOpenRuns'
+import { chipRun, openRun } from './labOpenRunsTestRuns'
 
 const reached = { axis: 's', value: 0.0042, end: 0.01 }
 function render(runs: LabRun[], more: Partial<Omit<LabOpenRunsProps, 'state'>> & { state?: Partial<LabOpenRunsProps['state']> } = {}) {
@@ -15,7 +15,7 @@ function render(runs: LabRun[], more: Partial<Omit<LabOpenRunsProps, 'state'>> &
     estimates: new Map(runs.map(run => [run.id, nextEstimate(undefined, run, 0)])), stopping: new Set<string>(), isOffline: false, limitS: 600, starting: null,
     focusRequest: null, lastStarted: '', becameResult: new Map(), successors: new Map(), ...more.state,
   }
-  return renderToStaticMarkup(<LabOpenRuns session={session} entries={runEntries({ runs, results: [], dismissed: [], canRun })} revision="r1" isCurrentRevision={id => id === 'r1'} {...more} canRun={canRun} state={state} />)
+  return renderToStaticMarkup(<LabOpenRuns session={session} entries={more.entries ?? runEntries({ runs, results: [], dismissed: [], canRun })} revision="r1" isCurrentRevision={id => id === 'r1'} {...more} canRun={canRun} state={state} />)
 }
 const text = (html: string) => html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim()
 
@@ -92,6 +92,42 @@ describe('LabOpenRuns', () => {
     expect(html.match(/<li /g)).toHaveLength(3)
     expect(html).toContain('aria-expanded="false">Show 4 more</button>')
     expect(render(many.slice(0, 3))).not.toContain('lab-open-runs-more')
+  })
+})
+
+describe('LabOpenRuns with runs of the chip', () => {
+  const place = { progress: 0.34, reached: { axis: 's', value: 412, end: 1200 } }
+  const chip = (run: LabFirmwareRun, { canRun = true, ...firmware }: Partial<NonNullable<LabOpenRunsProps['firmware']>> & { canRun?: boolean } = {}) => render([], {
+    entries: firmwareEntries([run], canRun), canRun, state: { estimates: new Map([[run.id, nextEstimate(undefined, run, 0)]]) },
+    firmware: { shown: 'one', onShow: vi.fn(), places: 7, namesDevice: false, liveBadge: () => ({ word: 'On', tone: 'info' }), ...firmware },
+  })
+  it('shows an own one whose name opens its record', () => {
+    const html = chip(chipRun({ ...place, needs_seconds: 400 }))
+    expect(text(html)).toBe('In progress Recorded start, 1200 s Stop Emulating… 2:12 Chip time 412 of 1200 s About 7 minutes in all.')
+    expect(html).toContain('data-variant="link" data-firmware-run="one" aria-current="true">Recorded start, 1200 s</button>')
+    expect(html).toContain('aria-valuetext="Chip time 412 of 1200 s"')
+    expect(html).toContain('aria-label="Stop Recorded start, 1200 s"')
+    expect(chip(chipRun(place), { shown: 'other' })).not.toContain('aria-current')
+  })
+  it('names the device where there are several, and another revision', () => {
+    expect(text(chip(chipRun({ revision: '0123456789abcdef' }), { namesDevice: true }))).toContain('Recorded start, 1200 s U1 0123456789ab Stop')
+  })
+  it('folds those of others, with the share beside the name and the record behind a link', () => {
+    const html = chip(chipRun({ ...place, source: 'agent', mine: false, by: 'Maria Weber' }))
+    expect(text(html)).toBe('In progress Recorded start, 1200 s 34 % From an agent, Maria Weber 2:12 Chip time 412 of 1200 s Limit 10 minutes. Stop Show record')
+    expect(html.match(/data-firmware-run="one"/g)).toHaveLength(1)
+  })
+  it('says once what one of others waits for', () => {
+    expect(text(chip(chipRun({ source: 'agent', state: 'waiting', started: null, waits_for: 'emulator' })))).toContain('Waiting From an agent Waiting for a free emulator. The time limit has not started. Stop Show record')
+  })
+  it('leaves a viewer only the record', () => {
+    const html = chip(chipRun({ ...place, needs_seconds: 1430 }), { canRun: false })
+    expect([...html.matchAll(/data-run-action="(.*?)"/g)].map(([, action]) => action)).toEqual(['show'])
+  })
+  it('has one line for a live view', () => {
+    const html = chip(chipRun({ firmware: { kind: 'live' } }))
+    expect(text(html)).toBe('In progress Power-on session On')
+    expect(html).toContain('data-run-kind="live"')
   })
 })
 

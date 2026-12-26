@@ -1,5 +1,5 @@
 import type { Component, Finding, Job, Project, ProjectNote, ProjectSummary } from './types'
-import type { LabFirmwareRun, LabInfo, LabResultSummary, LabRun, LabRunAnswer, LabRunDetail, LabRunList, LabRunRequest, LabStoredResult } from './lab'
+import type { LabAnyRun, LabInfo, LabResultSummary, LabRun, LabRunAnswer, LabRunDetail, LabRunList, LabRunRequest, LabStoredResult } from './lab'
 import type { FirmwareEvidenceView, PinTraceView } from './labFirmware'
 import { parseFirmwareEvidence, parsePinTrace } from './labFirmwareGuard'
 import { decodeTrace } from './fieldApi'
@@ -158,11 +158,9 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
       return response.status === HTTP_ACCEPTED ? { run: ((await response.json()) as { run: LabRun }).run } : { report: await response.json() }
     },
     labOpenRuns: async (name: string, signal?: AbortSignal): Promise<LabRunList> => (await request(`${projectPath(name)}/lab/runs`, { signal })).json(),
+    /** Also for the emulated chip, whose ids begin with `fw-`, like the calls below. */
     labOpenRun: async (name: string, id: string, signal?: AbortSignal): Promise<LabRunDetail> => (await request(`${projectPath(name)}/lab/runs/${encodeURIComponent(id)}`, { signal })).json(),
-    labRunStop: async (name: string, id: string, signal?: AbortSignal): Promise<LabRun> => ((await (await request(`${projectPath(name)}/lab/runs/${encodeURIComponent(id)}/stop`, { method: 'POST', signal })).json()) as { run: LabRun }).run,
-    /** For ids that begin with `fw-`, like the call below. */
-    labFirmwareRun: async (name: string, id: string, signal?: AbortSignal): Promise<LabFirmwareRun> => ((await (await request(`${projectPath(name)}/lab/runs/${encodeURIComponent(id)}`, { signal })).json()) as { run: LabFirmwareRun }).run,
-    labFirmwareRunStop: async (name: string, id: string, signal?: AbortSignal): Promise<LabFirmwareRun> => ((await (await request(`${projectPath(name)}/lab/runs/${encodeURIComponent(id)}/stop`, { method: 'POST', signal })).json()) as { run: LabFirmwareRun }).run,
+    labRunStop: async (name: string, id: string, signal?: AbortSignal): Promise<LabAnyRun> => ((await (await request(`${projectPath(name)}/lab/runs/${encodeURIComponent(id)}/stop`, { method: 'POST', signal })).json()) as { run: LabAnyRun }).run,
     /** Without a run the number becomes the project's. With one, that run gets at least this much. Then, and with `raise_only`, the project's number never falls. */
     labLimit: async (name: string, body: { max_seconds: number; run?: string; raise_only?: boolean }, signal?: AbortSignal): Promise<{ max_seconds: number }> => (await request(`${projectPath(name)}/lab/limit`, { method: 'POST', body: JSON.stringify(body), signal })).json(),
     labResults: async (name: string, signal?: AbortSignal): Promise<LabResultSummary[]> => ((await (await request(`${projectPath(name)}/lab/results`, { signal })).json()) as { results: LabResultSummary[] }).results,

@@ -1,12 +1,18 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
+import type { FirmwareRun } from './firmwareLive'
 import { LabDevice, type LabDeviceProps } from './LabDevice.tsx'
+
+const qualification: FirmwareRun = {
+  id: 'q', revision: 'r', ref: 'U1', target: 'esp32', image: 'i', kind: 'qualification', origin: 'hosted', status: 'pass', checks: [],
+  scenario: { id: 'one', end_ns: 1e9, inputs: [], feedback: [], pulls: {} },
+}
 
 const props: LabDeviceProps = {
   mcu: { ref: 'U1', target: 'esp32', issues: [] }, flashBytes: 4194304,
   assignment: { target: 'esp32', image: 'abcdef0123456789' },
   upload: { image: 'abcdef0123456789', uploaded: '2026-01-01T00:00:00Z', from_revision: null },
-  scenarios: [{ id: 'one', run: { kind: 'qualification', status: 'pass' } }, { id: 'two' }],
+  scenarios: [{ id: 'one', endNs: 1e9, isTooLong: false, run: qualification }, { id: 'two', endNs: 1e9, isTooLong: false }],
   unavailable: '', canWrite: true, current: true, busy: '', problem: '', notice: '', uploadProblem: '',
   now: new Date('2026-01-01T00:00:10Z'), projectName: 'Project', uploadOpen: false,
   onUploadOpen: () => {}, onUpload: () => {}, onRun: () => {}, onReuse: () => {},
@@ -21,6 +27,12 @@ describe('LabDevice', () => {
     expect(html).toContain('data-firmware-scenario="one"')
     expect(html).toContain('data-firmware-scenario="two"')
     expect(html).toContain('>Pass</span>')
+  })
+  it('offers a scenario that is too long to qualify as an experiment', () => {
+    const html = render({ scenarios: [{ id: 'long-soak', endNs: 1200e9, isTooLong: true, run: { ...qualification, kind: 'experiment', status: 'unknown' }, code: 'LIMIT' }] })
+    expect(html).toContain('1200 s, too long to qualify')
+    expect(html).toContain('>Time limit</span>')
+    expect(html).toMatch(/aria-label="Run long-soak as an experiment"[^>]*>Run as experiment</)
   })
   it.each([0, 1, 2])('offers reuse with %i scenarios', count => {
     const html = render({ assignment: undefined, reusable: { revision: '123456789abcdef', image: 'x', uploaded: null, scenarios: Array(count).fill('x') } })

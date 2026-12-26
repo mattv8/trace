@@ -11,7 +11,7 @@ describe('problemText', () => {
     ['archive-full', 'This project already stores 64 firmware images, the most it can hold.'],
     ['no-firmware', 'Upload firmware first.'],
     ['no-scenario', 'This scenario is no longer stored.'],
-    ['queue-full', 'Eight runs are already waiting in this project. Wait for one to finish.'],
+    ['queue-full', 'Eight runs of this project are already open. Wait for one to end, or stop one.'],
     ['runs-full', 'This project has reached its limit of 10,000 runs.'],
     ['already-assigned', 'This revision already has firmware.'],
     ['nothing-to-reuse', 'That revision has no firmware to reuse.'],
@@ -21,8 +21,9 @@ describe('problemText', () => {
     ['not-live', 'This session has ended.'],
     ['not-injectable', 'The firmware does not read this pin as an input now.'],
     ['storage-full', "The project owner's firmware storage is full."],
-    ['too-many-runs', 'You already have two runs waiting or running. Wait for one to finish.'],
+    ['too-many-runs', 'You already have as many open runs as one person may have. Wait for one to end, or stop one.'],
     ['storage-unavailable', 'Firmware storage is not available right now. Try again.'],
+    ['too-long-to-qualify', 'detail'],
   ])('maps code %s before status', (code, message) => expect(problemText(new ApiError(503, 'detail', code), 'run')).toBe(message))
   it.each([
     ['upload', 'The design changed while uploading. Nothing was saved. Upload again for the new revision.'],
