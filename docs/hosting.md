@@ -112,6 +112,20 @@ unexpired tokens again, so revoke them under **Account** there if you go back.
 
 ### Upgrade a Compose file without `TRACE_EMULATORS`
 
+**These steps are for files from v0.25.0 on.** From an older release, follow another section
+first, which ends with the new file:
+
+- v0.9.0 or older: [the upgrade from the gateway layout](#upgrade-from-the-gateway-layout).
+- v0.10.0 to v0.24.0: [the database transition](#upgrade-the-database-service). You have this
+  layout if the following command prints a line:
+
+  ```sh
+  grep '^  identity-db:' docker-compose.yml
+  ```
+
+If you only replaced the file there and kept `.env`, Trace would ignore your `TRACE_PORT`
+and listen on port 8300 of all network interfaces.
+
 An older file keeps working with a new image, so you can replace it when it suits you.
 Until then, `TRACE_EMULATORS` in `.env` has no effect:
 
@@ -121,15 +135,28 @@ Until then, `TRACE_EMULATORS` in `.env` has no effect:
 | Has a single `emulator` (v0.19.0 to v0.43.0) | One emulator, so [everything waits for a long run](#what-works-at-the-same-time), and a run ends at 16 MiB of output |
 | Has no `emulator` (before v0.19.0) | Firmware runs are refused |
 
-The steps are the same for all three:
+The steps, for files from v0.25.0 on:
 
 1. Wait until no firmware run works, because the upgrade ends it. Then
    [back up both volumes](#back-up-and-restore-both-volumes). This stops `web` and
    `worker`, and keeps the old file and the name of the old image.
 2. Replace `docker-compose.yml` with the file of the release that you install, from
    `https://raw.githubusercontent.com/mattv8/trace/<tag>/docker-compose.yml`. Keep `.env`
-   and the name of the directory, and carry over your own changes to the file.
-3. Pull and start:
+   and the name of the directory, and carry over your own changes to the file. If `.env`
+   already has `TRACE_EMULATORS`, the number takes effect now.
+3. If you have a `compose.override.yml`, copy it into the backup directory. Then delete the
+   whole entries `emulator-2` to `emulator-7` in it, or Compose keeps these services. If you
+   once restored a backup, also
+   [undo its image setting](#select-the-backup-image-for-a-restore), or everything stays on
+   the old image. Check the result:
+
+   ```sh
+   docker compose config --images
+   ```
+
+   It has to print only `postgres:16` and `hub.docker.visnovsky.us/library/trace:latest`,
+   apart from images that you chose yourself. A line can appear more than once.
+4. Pull and start:
 
    ```sh
    docker compose pull
@@ -139,13 +166,15 @@ The steps are the same for all three:
    `--remove-orphans` removes `emulator-2` to `emulator-7`, which would otherwise go on
    running with the old image. It also removes any other container of this Compose project
    that is not in your Compose files.
-4. Check that `docker compose ps` lists seven `emulator` containers as healthy, and run
-   the checks in [Update](#update).
+5. After a short while, check that `docker compose ps` lists the `emulator` containers as
+   healthy: seven, or the number in `TRACE_EMULATORS`. Then run the checks in
+   [Update](#update).
 
 Projects, accounts and results stay, and runs that wait start afterwards. The old volumes
 `firmware-runs`, `firmware-runs-2` and so on hold nothing and can stay.
 
-**In Dockge**, do step 1 in a terminal in the directory of the stack. Then select **Edit**,
+**In Dockge**, do step 1 and the changes to `compose.override.yml` in step 3 in a terminal
+in the directory of the stack. Then select **Edit**,
 replace the Compose file, leave `.env` and the name of the stack as they are, and select
 **Save**. Select **Update** to pull the image, then **Edit** and **Deploy**. Dockge adds
 `--remove-orphans` by itself. The second **Edit** is needed because **Update** only pulls
@@ -270,7 +299,8 @@ It names `web`, `worker` and every service of the restored file that starts with
 
 **Before returning to the latest release, undo this**, or the site silently stays
 on the restored image. Delete the override only if you created it for the
-restore; if it holds other settings, remove just the `image` lines. If you
+restore; if it holds other settings, remove just the `image` lines, and entries that are
+then empty. If you
 set `TRACE_IMAGE`, remove it from `.env`. Then follow [Update](#update).
 
 ### Rehearse a restore
@@ -413,9 +443,9 @@ many runs work side by side as there are emulators: seven, unless you
 An emulator has no network, no Docker socket and no project data. The files of a run stay
 in the memory of its own container, where other emulators can't reach them. All emulators
 share the small volume `emulators` with `worker`. It holds only the sockets for talking to
-`worker`, and the emulators can't change it. The service exits after each run on purpose,
-so every run gets a fresh container. The restart policy starts it again, and
-`docker compose ps` shows short uptimes for the emulators.
+`worker`, and the emulators can't change it. The container ends after each run on purpose,
+and the restart policy starts it again with empty temporary storage, so nothing of one run
+is left for the next. That is why `docker compose ps` shows short uptimes for the emulators.
 
 To see whether runs are available, read `available` in the response of
 `GET /api/projects/{name}/firmware/capabilities` in a signed-in browser, or
@@ -518,19 +548,20 @@ first.
    docker compose up -d
    ```
 
-`docker compose ps` then lists that many `emulator` containers as healthy, and `places` in
-`GET /api/projects/{name}/lab/runs` shows the number.
+After a short while, `docker compose ps` lists that many `emulator` containers as healthy,
+and `places` in `GET /api/projects/{name}/lab/runs` shows the number. Use a whole number from
+0 to 16:
 
 | `TRACE_EMULATORS` | What you get |
 |---|---|
 | Missing or empty | 7 emulators |
 | 1 to 16 | That many |
 | 0 | None. Firmware runs and impedance are off, everything else works |
-| More than 16 | Trace uses 16. The other containers wait without work and are unhealthy, so `docker compose up --wait` fails |
+| More than 16 | Compose starts that many containers, but Trace uses 16. The others wait without work and are unhealthy, so `docker compose up --wait` fails |
 | Not a whole number, such as `abc` or `2.5` | An error from Compose, which changes nothing. Until you correct the line, the other `docker compose` commands in this guide fail with it too, also `logs` and `down` |
 
-**More** emulators let more long runs work side by side, one for each, as far as the
-processors allow. With **fewer**, more has to wait: the [table above](#what-works-at-the-same-time)
+Each emulator **above** seven lets one more long run work, as far as the processors allow.
+With **fewer** than seven, more has to wait: the [table above](#what-works-at-the-same-time)
 says what starts at once with each number.
 
 An idle emulator needs 11 to 16 MiB of memory. One that works may use 512 MiB and two
