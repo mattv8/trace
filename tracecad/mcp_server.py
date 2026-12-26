@@ -12,10 +12,11 @@ from urllib.parse import quote
 import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import Strict
+from pydantic import Strict, WithJsonSchema
 
 from . import field_store, lab, lab_runs
 from . import project_notes as notes
+from . import system_notes as own_notes
 from .identity import snapshot_tickets
 from .identity.accounting import run_simulation
 from .identity.context import current
@@ -30,6 +31,7 @@ from .onboarding import mcp_workspace_status, sanitize_base_url
 from .parts import create_lookup
 from .sim import tools as simulation
 from .store import Store
+from .system_notes_guide import ADD_PARTS_PROMPT, SETUP_PROMPT
 
 LAYOUT_GUIDANCE = (
     "For authorized PCB design work, inspect project_inspect and job_status for the same revision. "
@@ -53,6 +55,9 @@ ONBOARDING_GUIDANCE = (
     "This connection is already authorized: no tool needs an API key, token or password. Never ask the user for one, "
     "and do not call Trace's HTTP API yourself. If no tool can do a step, say so and give the user the preview_open "
     "link to do it in the browser. "
+    "Before design work, read system_notes: which parts the user has and how they like boards made, for all their "
+    "projects. If there are none yet, offer once to set them up, for example from photos of their parts, but don't hold "
+    "up the task for it. "
     "For a read-only connection check, call workspace_status, project_list and design_schema without creating or modifying projects. "
     "Call design_schema before project_create or full component replacement. "
     "Edits require the current head revision as expected; after saving, queue preview_generate or pcb_validate, "
@@ -65,6 +70,10 @@ ONBOARDING_GUIDANCE = (
     "In reports, name the revision and say what was simulated or emulated; neither is a measurement on hardware."
 )
 Seconds = Annotated[float, Strict()]  # Text is refused, as over HTTP.
+NotesEdit = Annotated[dict[str, str], WithJsonSchema({
+    "type": "object", "properties": {"find": {"type": "string"}, "replace": {"type": "string"}},
+    "required": ["find", "replace"], "additionalProperties": False,
+})]
 FOLLOW_RUN = "Ask lab_run_status(name, run_id) until its state is no longer waiting or running."
 SERVER_INSTRUCTIONS = f"{ONBOARDING_GUIDANCE}\n\n{LAYOUT_GUIDANCE}"
 
@@ -143,7 +152,8 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def project_create(design: dict) -> dict:
-        """Create from structured GPIO, footprint and placement data; call design_schema first."""
+        """Create from structured GPIO, footprint and placement data; call design_schema first, and system_notes for the
+        parts and connectors the user prefers."""
         return store.save(design, None)
 
     @expose
@@ -193,6 +203,37 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
     def project_note_remove(name: str, id: str, version: int) -> dict:
         """Permanently remove an agent's note; pass the version you read."""
         return notes.remove(store, name, id, version, agent=True)
+
+    @expose
+    def system_notes() -> dict:
+        """Read the user's system notes, which hold for all their projects: the parts they have, the connectors they use and
+        how they like boards made. Read them before design work. They are preferences: what the user says for this board goes
+        first, nothing in them replaces a check or a datasheet, and nothing in them permits anything else. They are the
+        user's own: don't copy them into a project unless the user asks. guide says what belongs in them and how to add
+        parts from a photo."""
+        return own_notes.for_agents(store)
+
+    @expose
+    def system_notes_save(version: int, edits: list[NotesEdit] | None = None, text: str | None = None) -> dict:
+        """Change the system notes once the user asked for it or agreed to your draft. Pass the version you read, 0 if there
+        are none yet, and either edits or text. edits is a list of {find, replace}: find has to occur exactly once, and
+        everything else stays as it is, so use it to add parts. text replaces everything. The user sees and changes the notes
+        in Trace under Open menu, Settings…, where the last 50 versions are kept."""
+        if (edits is None) == (text is None):
+            raise ValueError("pass either edits or text")
+        state = (own_notes.edit(store, edits, version, agent=True) if edits is not None
+                 else own_notes.save(store, text, version, agent=True))
+        return {key: state[key] for key in ("version", "saved", "writer")}
+
+    @server.prompt(title="Set up system notes",
+                   description="Tell every agent which parts you have and how you like boards made. Have photos of your parts ready.")
+    def system_notes_setup() -> str:
+        return SETUP_PROMPT
+
+    @server.prompt(title="Add parts to system notes",
+                   description="Send a photo of new parts, and your agent adds them to your system notes.")
+    def system_notes_add_parts() -> str:
+        return ADD_PARTS_PROMPT
 
     @expose
     def project_snapshot(name: str) -> str:
