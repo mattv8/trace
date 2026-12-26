@@ -307,17 +307,29 @@ def test_a_locked_project_leaves_the_place_that_both_need_to_the_other(store, mo
     first = request(store, locked, kind, seconds=5)
     second = request(store, free, kind, seconds=5, member="B")
     machine = Machine(store, count, 16)
-    for name in ("locked", "open"):
-        machine.serving._read_queue(name)
-    begin, begun = machine.serving._begin, []
-    machine.serving._begin = lambda entry: (begun.append(entry.id), begin(entry))
+    machine.serving._look(time.monotonic())
+    wait_for(lambda: len(machine.serving._entries) == 2)
     with held(locked, None), machine:
         assert ended(free, second)["work"]["ending"] == "DONE"
-        time.sleep(3 * runner.CLAIM_SECONDS)
-        assert begun.count(first) <= 1  # It does not take the place again and again only to find the lock.
         assert locked.get(first)["status"] == "queued"
     with Machine(store, count, 16):
         assert ended(locked, first)["work"]["ending"] == "DONE"
+
+
+@pytest.mark.parametrize("held", (locked_ledger, locked_staging))
+def test_a_run_does_not_take_a_place_again_and_again_only_to_find_its_project_locked(store, monkeypatch, held):
+    monkeypatch.setattr(worker, "LOOK_SECONDS", 0.2)  # The next look comes while the run is being claimed.
+    ledger = store.add("one")
+    request(store, ledger, "start")
+    machine = Machine(store, 1, 8)
+    machine.serving._look(time.monotonic())
+    wait_for(lambda: machine.serving._entries)
+    begin, begun = machine.serving._begin, []
+    machine.serving._begin = lambda entry: (begun.append(entry.id), begin(entry))
+    with held(ledger, None), machine:
+        wait_for(lambda: begun)
+        time.sleep(4 * runner.CLAIM_SECONDS)
+        assert len(begun) == 1
 
 
 def test_a_run_that_could_not_be_claimed_at_once_is_not_overtaken_by_its_own_project(store, monkeypatch):
