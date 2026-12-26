@@ -64,10 +64,13 @@ def test_a_recording_from_its_start_to_its_end(project):
     run = project.post("start", end_ns=1200 * SECOND)["id"]
     seen = project.seen(run)
     assert seen["id"] == f"fw-{run}"
-    assert (seen["state"], seen["waits_for"], seen["started"], seen["progress"], seen["reached"]) == ("waiting", "emulator", None, None, None)
+    assert (seen["state"], seen["waits_for"], seen["started"], seen["progress"], seen["reached"]) == ("waiting", None, None, None, None)
     assert (seen["source"], seen["mine"], seen["max_seconds"], seen["own_limit"]) == ("page", True, 600.0, False)
     assert seen["firmware"] == {"run": run, "ref": "U1", "kind": "start", "scenario": "power-on", "end_ns": 1200 * SECOND,
                                 "status": "queued", "events": 0}
+    project.ledger.exchange(run, state="waiting", waits_for="emulator", ahead=2)
+    seen = project.seen(run)
+    assert (seen["waits_for"], seen["ahead"]) == ("emulator", 2), "once a worker has looked at it"
     project.work(run, events=pin_events(5))
     seen = project.seen(run)
     assert (seen["state"], seen["waits_for"], seen["seconds"], seen["needs_seconds"]) == ("running", None, 132.4, 386)

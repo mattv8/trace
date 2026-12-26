@@ -174,6 +174,7 @@ class Lab:
     @contextmanager
     def _write(self, name: str, expected: str, capability: str):
         from tracecad.identity.accounting import _FirmwareAccount, firmware_admission
+
         root = self.store.evidence_dir(name).parent / "firmware-lab"
         try:
             ledger = Ledger(root)

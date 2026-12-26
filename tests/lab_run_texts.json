@@ -64,6 +64,7 @@
     [{"code": "OUTPUT", "kind": "live", "seconds": 412}, "The server's docker-compose.yml still limits a run's output to 16 MiB, so it was switched off after 6:52. Its record until then is kept."]
   ],
   "firmware_waiting": [
+    [{"waits_for": null}, "Waiting to start"],
     [{"waits_for": "emulator", "ahead": 2}, "Waiting for a free emulator, 2 runs go first"],
     [{"waits_for": "emulator", "ahead": 1}, "Waiting for a free emulator, 1 run goes first"],
     [{"waits_for": "emulator"}, "Waiting for a free emulator, starts next"],

@@ -122,8 +122,8 @@ def waiting_text(run: dict) -> str:
         return f"Waiting until {WAITS_FOR[cause]}"
     if cause == "turn":
         return "Paused, another run goes first" if run["started"] else "Waiting for its turn"
-    if run["started"]:
-        return "Paused, another run goes first"
+    if cause is None:
+        return "Waiting to start"
     first = {0: "starts next", 1: "1 run goes first"}.get(run["ahead"], f"{run['ahead']} runs go first")
     return f"Waiting for a free emulator, {first}"
 
@@ -229,7 +229,7 @@ def described(row: dict, *, mine: bool, by: str | None = None, stopped_by: str |
     return {"id": row["id"], "revision": followed["revision"], "source": work.get("source") or "page",
             "mine": mine, "by": by, "stopped_by": stopped_by, "state": row["state"],
             "ahead": work.get("ahead") or 0 if is_open else 0,
-            "waits_for": (work.get("waits_for") or "emulator") if row["state"] == "waiting" else None,
+            "waits_for": work.get("waits_for") if row["state"] == "waiting" else None,
             **{key: texts.iso_text(followed[moment]) for key, moment in (("created", "submitted"), ("started", "claimed"), ("ended", "finished"))},
             "seconds": seconds, "max_seconds": None if followed["kind"] == "qualification" else work.get("max_seconds"),
             "own_limit": False, "progress": measured and measured.share, "reached": place,
