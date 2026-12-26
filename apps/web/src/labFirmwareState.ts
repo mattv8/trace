@@ -132,7 +132,8 @@ export function liveBadge(run: LabFirmwareRun, session: Pick<LiveSession, 'runId
 const MS_PER_S = 1000
 
 function awaitedText(listed: LabFirmwareRun | undefined, places: number | null): string {
-  const cause = awaitedByText(listed ?? { waits_for: 'emulator', mine: true })
+  // Until the worker has named another cause.
+  const cause = awaitedByText({ waits_for: listed?.waits_for ?? 'emulator', mine: listed?.mine ?? true })
   return `${cause}…${places === 1 ? ' This server has one.' : ''}`
 }
 

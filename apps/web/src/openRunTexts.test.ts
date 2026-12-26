@@ -151,7 +151,7 @@ describe('an open run of the chip', () => {
     ['live', 'Waiting until a live view is switched off', '', 'The time limit has not started.'],
     ['qualification', 'Waiting until a qualification run ends', '', 'The time limit has not started.'],
     ['impedance', 'Waiting until an impedance calculation ends', '', 'The time limit has not started.'],
-    [null, 'Starting…', '', 'The time limit has not started.'],
+    [null, 'Waiting to start', '', 'The time limit has not started.'],
   ])('waits for %s', (waits_for, state, side, note) => {
     expect(says({ ...waits, waits_for, ahead: 2 })).toMatchObject({ state, side, note, bar: null, hasClock: false })
   })

@@ -138,7 +138,7 @@ function OtherRun(props: EntryProps) {
   const { run, canRun, state, firmware } = props
   const lines = linesOf(props)
   const isWaiting = run.state === 'waiting' && run.started === null
-  const note = isWaiting && isFirmwareRun(run) ? `${lines.state.replace(/…$/, '')}. The time limit has not started.` : lines.note
+  const note = isWaiting && isFirmwareRun(run) ? `${lines.state}. The time limit has not started.` : lines.note
   return <details onToggle={({ currentTarget }) => { if (currentTarget.open) currentTarget.closest('li')?.scrollIntoView({ block: 'nearest' }) }}>
     <summary>
       <RunName {...props} />

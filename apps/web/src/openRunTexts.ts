@@ -140,7 +140,8 @@ const OTHERS_END: Record<Exclude<LabRunWaitsFor, 'emulator' | 'turn'>, string> =
 /** What a run of the chip waits for, after "Waiting" or "waits". */
 export function awaitedByText({ waits_for: cause, mine }: Pick<LabFirmwareRun, 'waits_for' | 'mine'>): string {
   if (cause === 'turn') return 'for its turn'
-  if (cause === null || cause === 'emulator') return 'for a free emulator'
+  if (cause === 'emulator') return 'for a free emulator'
+  if (cause === null) return 'to start'
   return `until ${cause === 'member' && !mine ? 'another run of the same person ends' : OTHERS_END[cause]}`
 }
 
@@ -149,7 +150,6 @@ type WaitingLines = Pick<OpenRunLines, 'state' | 'side' | 'note'>
 function firmwareWaitingLines(run: LabFirmwareRun, places: number | null): WaitingLines {
   const state = `Waiting ${awaitedByText(run)}`
   switch (run.waits_for) {
-    case null: return { state: 'Starting…', side: '', note: NOT_STARTED }
     case 'turn': return { state, side: aheadText(run.ahead), note: `Long runs take turns on the processors. ${NOT_STARTED}` }
     case 'emulator': return {
       state, side: aheadText(run.ahead),
