@@ -26,9 +26,16 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from itertools import batched
 
-from .chip import ChipBoundary, Kind, Step, moved
+from .chip import ChipBoundary, Kind, Step, matched, moved
 from .corner import AT_A_TIME, Comparison, Loops, checks, other_edges
-from .distances import Errors, shown_errors, too_small, whole_error
+from .distances import (
+    Errors,
+    doubted_changes,
+    shown_errors,
+    timing_doubts,
+    too_small,
+    whole_error,
+)
 from .history import (
     ENABLE,
     NS,
@@ -62,6 +69,14 @@ def largest_shown_s(loops: Loops, refined: Comparison, ratio: float) -> float:
         nominal, finer = loops.nominal.closure, refined.closure
         moves += common_shifts(nominal.inputs, finer.inputs) + common_shifts(nominal.run.pads, finer.run.pads)
     return whole_error(max(abs(move) for move in moves if move is not None) / NS, ratio)
+
+
+def _largest_observed_s(nominal: Closure, finer: Closure, ratio: float) -> float:
+    """The supplemental bound uses the exact crossing times, including what neither guest was told."""
+    before, after = nominal.observation.view, finer.observation.view
+    shared = [event for event, shift in zip(before.events, common_shifts(before.events, after.events), strict=True) if shift is not None]
+    largest_s = max((abs(a.time_s - b.time_s) for a, b in zip(matched(shared, before), matched(shared, after), strict=True)), default=0.0)
+    return whole_error(largest_s, ratio)
 
 
 def finer_left_s(refined: Comparison, ratio: float) -> float:
@@ -339,6 +354,7 @@ class Margins:
         nominal, self._ratio, self._tolerance_s = loops.nominal.closure, ratio, loops.coupling["tolerance_s"]
         self._loops, self._nominal, self._finer = loops, nominal, refined.closure if refined.finished else nominal
         self._largest_shown_s, self.finer_left_s = largest_shown_s(loops, refined, ratio), finer_left_s(refined, ratio)
+        self._largest_observed_s = _largest_observed_s(nominal, self._finer, ratio)
         self.known_to_s = self._largest_shown_s + self.finer_left_s + self._tolerance_s + untold_s(nominal)
         supply = loops.coupling["supply"]
         usual, finer = (spells_below_range(supply, closure.observation.view) for closure in (nominal, self._finer))
@@ -581,6 +597,8 @@ class Margins:
             self._judged.append(staged.item.variant)
             if staged.prep_error is not None:
                 raise staged.prep_error
+            assert staged.loop is not None
+            self._judge_unknown_distances(staged.loop)
             for time_s, text in staged.pre_reasons:
                 self._loops.add(time_s, text)
             if self._loops.reasons:
@@ -588,7 +606,6 @@ class Margins:
             self._histories.add(staged.history_entry)
             if staged.known:
                 continue
-            assert staged.loop is not None
             try:
                 self._commit_loop(staged, commit_chunk)
             except SolverFailure as error:
@@ -646,6 +663,17 @@ class Margins:
             yield doubt.start_s, f"{self._where(loop)}{doubt.text}"
         if timed:
             yield from self._end_reasons(loop)
+
+    def _judge_unknown_distances(self, loop: _Loop) -> None:
+        """Keep these doubts out of the ordinary search, which stops at its first reason."""
+        own, old = loop.item.closure, loop.changes
+        doubted = doubted_changes(own, self._nominal, self._finer, old.shown_s)
+        if doubted:
+            unknown_s = max(old.unknown_s, self._largest_observed_s + old.unseen_s)
+            errors = replace(old, shown_s={change: shift for change, shift in old.shown_s.items() if change not in doubted},
+                             extra_unknown_s=dict.fromkeys(doubted, unknown_s))
+            self._loops.additional_distances.extend(Doubt(doubt.start_s, self._where(loop) + doubt.text)
+                                                    for doubt in timing_doubts(own.observation.view, errors))
 
     def _end_reasons(self, loop: _Loop) -> Iterator[tuple[float, str]]:
         """A check that is not solved with moved outputs cannot say what an output does that truly comes on the other side of the end."""

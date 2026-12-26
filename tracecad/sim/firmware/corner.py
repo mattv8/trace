@@ -356,6 +356,7 @@ class Loops:
         self.repeats: list[Comparison] = []
         self.assumed: list[Assumed] = []
         self._reasons: dict[str, float] = {}
+        self.additional_distances: list[Doubt] = []
         circuit = self.circuit_for(NOMINAL)
         self.nominal = Comparison(NOMINAL, closure=self.close(circuit), circuit=circuit)
         # A verifying loop only has to report the doubts that are not already a reason against the nominal one.

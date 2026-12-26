@@ -97,6 +97,8 @@ def _corner_report(setup: Setup, horizon_s: float) -> dict:
         return {"status": "unfinished", "agreed_until_s": agreed_s, "reasons": [{"time_s": agreed_s, "text": nominal.unfinished}],
                 **_history(nominal), **_supply_history(loops, nominal), "checks": [], "effort": _effort(loops)}
     verification.verify()
+    for doubt in loops.additional_distances:
+        loops.add(doubt.start_s, doubt.text)
     reasons = loops.reasons
     found = checks(nominal)
     if reasons:
@@ -107,7 +109,7 @@ def _corner_report(setup: Setup, horizon_s: float) -> dict:
         **_history(nominal), **_supply_history(loops, nominal),
         **({"inputs": verification.events} if verification.events else {}),
         **({"refinement": verification.refinement} if verification.refinement else {}),
-        **({"coverage": verification.coverage} if verification.coverage else {}),
+        **({"coverage": verification.coverage} if verification.coverage and not reasons else {}),
         "estimates": verification.estimates, "checks": found, "repeats": loops.coupling["repeats"],
         "unknown_states": _unknown_states(loops), "variants": [_variant(item) for item in loops.compared],
         "effort": _effort(loops),
