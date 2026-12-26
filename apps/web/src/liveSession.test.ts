@@ -3,7 +3,7 @@ import { ApiError } from './api'
 import type { FirmwareLiveAnswer, SessionPhase } from './firmwareLive'
 import { liveStretch } from './liveRecord'
 import { blockText, LEAD_BYTES, SERIAL_PART_BYTES } from './serialTail'
-import { applyAnswer, elapsedNow, follow, goneSession, newSession, pauseAfter } from './liveSession'
+import { applyAnswer, elapsedNow, follow, goneSession, newSession, pauseAfter, type LiveSession } from './liveSession'
 
 const run = { id: 'run', ref: 'U1', revision: 'rev' }
 const initial = () => newSession(run)
@@ -174,5 +174,36 @@ describe('follow', () => {
     })
     expect(cursors).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 9000])
     expect(changes).toEqual([1, 9000])
+  })
+
+  it('reads the rest of the events and of the text after the device is off', async () => {
+    const text = (next: number) => ({ data: 'aA==', next, bytes: 3, truncated: false })
+    const answers = [
+      answer({ phase: 'off', events: [event], next: 1, more: true, serial: text(1) }),
+      answer({ phase: 'off', events: [event], next: 2, serial: text(2) }),
+      answer({ phase: 'off', next: 2, serial: text(3) }),
+    ]
+    const changes: LiveSession[] = []
+    const pauses: number[] = []
+    const end = await follow({ session: initial(), signal: new AbortController().signal, marks, now: () => 0,
+      poll: async () => answers.shift()!, onChange: state => changes.push(state), wait: async ms => { pauses.push(ms) } })
+    expect(end).toBe('ended')
+    expect(answers).toEqual([])
+    expect(changes.at(-1)).toMatchObject({ phase: 'off', eventsNext: 2, serial: { next: 3 } })
+    expect(pauses).toEqual([])
+  })
+
+  it('ends after the device is off if nothing more comes, although there should be more', async () => {
+    const changes: LiveSession[] = []
+    let calls = 0
+    const end = await follow({ session: initial(), signal: new AbortController().signal, marks, now: () => 0, wait: async () => {},
+      poll: async () => {
+        if (++calls > 5) throw new ApiError(404, 'asked too often')
+        return answer({ phase: 'off', events: calls < 3 ? [event] : [], next: Math.min(calls, 2), more: true, serial: { data: '', next: 0, bytes: 9, truncated: false } })
+      },
+      onChange: state => changes.push(state) })
+    expect(end).toBe('ended')
+    expect(calls).toBe(3)
+    expect(changes.at(-1)).toMatchObject({ phase: 'off', eventsNext: 2 })
   })
 })

@@ -64,6 +64,11 @@ export function pauseAfter(before: LiveSession, after: LiveSession, answer: Firm
   return Math.max(250, 1000 - tookMs)
 }
 
+/** Whether an answer brought something new and the server has still more of it. */
+function hasRest(before: LiveSession, after: LiveSession, answer: FirmwareLiveAnswer): boolean {
+  return (answer.more && after.eventsNext > before.eventsNext) || (after.serial.next < after.serialBytes && after.serial.next > before.serial.next)
+}
+
 export type FollowEnd = 'ended' | 'gone' | 'aborted'
 type FollowOptions = {
   session: LiveSession; signal: AbortSignal
@@ -95,13 +100,14 @@ export async function follow({ session, signal, poll, marks, onChange, wait, now
         fullAnswers = 0
         if (signal.aborted) return 'aborted'
       }
-      if (!answer.more || previous.phase !== session.phase || now() - published >= PUBLISH_MS) {
+      const isOver = session.phase === 'off' && !hasRest(previous, session, answer)
+      if (isOver || !answer.more || previous.phase !== session.phase || now() - published >= PUBLISH_MS) {
         published = now()
         onChange(session)
       }
       if (signal.aborted) return 'aborted'
-      if (session.phase === 'off') return 'ended'
-      const pause = pauseAfter(previous, session, answer, now() - started)
+      if (isOver) return 'ended'
+      const pause = session.phase === 'off' ? 0 : pauseAfter(previous, session, answer, now() - started)
       if (pause) await wait(pause, signal)
     } catch (error) {
       if (signal.aborted || (error instanceof Error && error.name === 'AbortError')) return 'aborted'
