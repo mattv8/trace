@@ -153,6 +153,34 @@ def test_remote_url_refuses_non_loopback_http():
         fetch(None, "demo", "a" * 32, "http://example.com")
 
 
+def test_hosted_snapshot_without_ticket_uses_server_token(monkeypatch):
+    from tracecad.git_checkout import fetch
+
+    monkeypatch.setenv("TRACE_TOKEN", "server-token")
+
+    def respond(request):
+        assert request.headers["authorization"] == "Bearer server-token"
+        return httpx.Response(401, headers={"WWW-Authenticate": "Bearer"})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(httpx, "get", client.get)
+        with pytest.raises(httpx.HTTPStatusError):
+            fetch(None, "demo", "a" * 32, "https://trace.example")
+
+
+def test_ticket_unauthorized_suggests_new_ticket(monkeypatch):
+    from tracecad.git_checkout import fetch
+
+    def respond(request):
+        assert request.headers["x-trace-ticket"] == "expired"
+        return httpx.Response(401)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(httpx, "get", client.get)
+        with pytest.raises(ValueError, match="project_git_snapshot.*--ticket"):
+            fetch(None, "demo", "a" * 32, "https://trace.example", "expired")
+
+
 def test_hosted_snapshot_rejects_wrong_pin(monkeypatch):
     from tracecad.git_checkout import fetch
 
@@ -173,13 +201,14 @@ def test_hosted_redirect_does_not_forward_credentials(monkeypatch):
         return httpx.Response(302, headers={"location": "https://other.example/steal"})
 
     transport = httpx.MockTransport(respond)
+    monkeypatch.setenv("TRACE_TOKEN", "secret-token")
     with httpx.Client(transport=transport) as client:
         monkeypatch.setattr(httpx, "get", client.get)
-        monkeypatch.setenv("TRACE_TOKEN", "secret-token")
         with pytest.raises(httpx.HTTPStatusError):
-            fetch(None, "demo", "a" * 32, "https://trace.example")
+            fetch(None, "demo", "a" * 32, "https://trace.example", "ticket")
     assert len(requests) == 1
-    assert requests[0].headers["authorization"] == "Bearer secret-token"
+    assert requests[0].headers["x-trace-ticket"] == "ticket"
+    assert "authorization" not in requests[0].headers
     assert requests[0].url.host == "trace.example"
 
 

@@ -64,7 +64,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
 
     raw_store = store
     if identity_db is not None:
-        from tracecad.identity import accounting, auth, db, oauth
+        from tracecad.identity import accounting, auth, db, oauth, snapshot_tickets
         from tracecad.identity import projects as project_identity
         from tracecad.identity.context import bind
         from tracecad.identity.scoped_store import ScopedStore
@@ -154,6 +154,8 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
                 principal = await run_in_threadpool(auth.authenticate, identity_db, request)
                 if principal is None and is_mcp:
                     principal = await run_in_threadpool(oauth.authenticate, identity_db, request)
+                if principal is None and is_api and snapshot_tickets.HEADER in request.headers:
+                    principal = await run_in_threadpool(snapshot_tickets.authenticate, identity_db, request)
                 if principal is None and not anonymous:
                     headers = {"WWW-Authenticate": oauth.challenge(request) if is_mcp else "Bearer"}
                     return JSONResponse({"detail": "Unauthorized"}, status_code=401, headers=headers)

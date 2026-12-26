@@ -72,9 +72,36 @@ def test_installed_route_returns_snapshot(tmp_path):
     assert response.json()["manifest"]["project"] == "demo"
 
 
-def test_hosted_snapshot_respects_project_read_access(identity_db, tmp_path):
+@pytest.mark.parametrize("hosted", [False, True])
+def test_snapshot_instructions_without_accounts(tmp_path, hosted):
     import anyio
 
+    from tracecad.mcp_server import create_server
+
+    store = Store(tmp_path)
+    revision = make_revision(store, {"name": "demo", "components": []})
+    server = create_server(store, hosted=hosted)
+
+    async def call():
+        return await server.call_tool("project_git_snapshot", {"name": "demo", "revision": revision})
+
+    result = anyio.run(call)
+    payload = result[1] if isinstance(result, tuple) else json.loads(result[0].text)
+    instructions = payload["instructions"]
+    if hosted:
+        assert "--url" in instructions and "TRACE_TOKEN" in instructions
+        assert "ask the user to run the command" in instructions
+    else:
+        assert "TRACE_HOME" in instructions
+    assert "--ticket" not in instructions
+
+
+def test_hosted_snapshot_respects_project_read_access(identity_db, tmp_path, monkeypatch):
+    import re
+
+    import anyio
+
+    from tracecad.api import create_app
     from tracecad.cli import example
     from tracecad.git_tracking import snapshot
     from tracecad.identity.context import Principal, bind
@@ -91,7 +118,9 @@ def test_hosted_snapshot_respects_project_read_access(identity_db, tmp_path):
                    status, created_at, updated_at) VALUES (%s, %s, %s, %s, 'x', 'member', 'active', %s, %s)""",
                 (user, email, email, email, now(), now()),
             )
-    store = ScopedStore(Store(tmp_path))
+    monkeypatch.setenv("TRACE_PUBLIC_URL", "https://trace.example")
+    raw_store = Store(tmp_path)
+    store = ScopedStore(raw_store)
     with bind(Principal(db=identity_db, user_id=owner, site_role="member", source="mcp")):
         revision = store.save({**example("led-circuit"), "name": "snapshot-test"}, None)["revision"]
     with connect(identity_db, write=True) as conn:
@@ -110,6 +139,38 @@ def test_hosted_snapshot_respects_project_read_access(identity_db, tmp_path):
     result = anyio.run(call, viewer)
     payload = result[1] if isinstance(result, tuple) else json.loads(result[0].text)
     assert payload["manifest"]["revision"] == revision
+    instructions = payload["instructions"]
+    ticket = re.search(r"--ticket (\S+)", instructions).group(1)
+    assert "--url https://trace.example" in instructions
+    assert "10 minutes" in instructions and "update" in instructions
+    monkeypatch.setenv("TRACE_PUBLIC_URL", "http://[::1]:8300")
+    ipv6_result = anyio.run(call, viewer)
+    ipv6_payload = ipv6_result[1] if isinstance(ipv6_result, tuple) else json.loads(ipv6_result[0].text)
+    assert "--url 'http://[::1]:8300' --ticket " in ipv6_payload["instructions"]
+    monkeypatch.setenv("TRACE_PUBLIC_URL", "https://trace.example")
+    client = TestClient(create_app(raw_store, None, identity_db=identity_db), base_url="https://trace.example")
+    path = f"/api/projects/snapshot-test/revisions/{revision}/snapshot"
+    headers = {"X-Trace-Ticket": ticket}
+    response = client.get(path, headers=headers)
+    assert response.status_code == 200
+    assert response.json()["manifest"] == payload["manifest"]
+    assert client.get(path.replace(revision, "a" * 32), headers=headers).status_code == 401
+    assert client.get("/api/projects/snapshot-test", headers=headers).status_code == 401
+    assert client.get("/mcp", headers=headers).status_code == 401
+    assert client.post(path, headers=headers).status_code in (401, 403, 404, 405)
+    with connect(identity_db, write=True) as conn:
+        conn.execute("DELETE FROM project_members WHERE project_id=%s AND user_id=%s", (project_id, viewer))
+    assert client.get(path, headers=headers).status_code == 404
+    with connect(identity_db, write=True) as conn:
+        conn.execute("UPDATE users SET status='disabled' WHERE id=%s", (viewer,))
+    assert client.get(path, headers=headers).status_code == 401
+    with connect(identity_db, write=True) as conn:
+        conn.execute("UPDATE users SET status='active' WHERE id=%s", (viewer,))
+        conn.execute(
+            """INSERT INTO project_members (project_id, user_id, role, granted_by, created_at, updated_at)
+               VALUES (%s, %s, 'viewer', %s, %s, %s)""",
+            (project_id, viewer, owner, now(), now()),
+        )
     with pytest.raises(Exception, match="snapshot-test"):
         anyio.run(call, stranger)
     with bind(Principal(db=identity_db, user_id=viewer, site_role="member", source="api")):

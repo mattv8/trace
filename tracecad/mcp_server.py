@@ -4,6 +4,7 @@ import difflib
 import inspect
 import json
 import os
+import shlex
 from functools import partial, wraps
 from typing import Annotated
 from urllib.parse import quote
@@ -15,8 +16,10 @@ from pydantic import Strict
 
 from . import field_store, lab, lab_runs, remote
 from . import project_notes as notes
+from .identity import snapshot_tickets
 from .identity.accounting import run_simulation
 from .identity.context import current
+from .identity.oauth import public_origin
 from .identity.scoped_store import ScopedStore
 from .identity.tool_policy import HOSTED_TOOLS, guard
 from .lab_runs import answers
@@ -206,12 +209,25 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def project_git_snapshot(name: str, revision: str) -> dict:
-        """Get a revision manifest and instructions for an agent-managed checkout."""
+        """Get a revision manifest and instructions for an agent-managed checkout.
+
+        On a server with accounts the instructions include a ticket for the download, so no key is needed.
+        """
         from .git_tracking import snapshot_manifest
 
         manifest = snapshot_manifest(store, name, revision)
-        connection = (" Supply --url with your Trace origin and set TRACE_TOKEN to a personal Trace token."
-                      if hosted else " Set TRACE_HOME to the absolute Trace store path.")
+        member = current()
+        if member:
+            ticket = snapshot_tickets.issue(member.user_id, name, revision)
+            minutes = snapshot_tickets.LIFETIME_SECONDS // 60
+            connection = (f" Add --url {shlex.quote(public_origin())} --ticket {ticket} to either command."
+                          f" The ticket opens only this revision for {minutes} minutes; call this tool again for a new one."
+                          " If tracecad does not know --ticket, update it.")
+        elif hosted:
+            connection = (" Supply --url with your Trace origin. The command reads the server's token from TRACE_TOKEN;"
+                          " if it is not set, ask the user to run the command.")
+        else:
+            connection = " Set TRACE_HOME to the absolute Trace store path."
         return {"manifest": manifest, "instructions": (
             f"At the Git root run tracecad git init {name} --revision {revision} "
             "(optionally add --firmware REF:PATH:TARGET per chip), "
