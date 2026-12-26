@@ -54,13 +54,13 @@ def request(store, ledger, kind, *, member="A", seconds=1.0, limit=600.0, origin
 
 
 class Machine:
-    def __init__(self, store, count, cores, **emulator):
+    def __init__(self, store, count, cores, *, origin="hosted", at_work=None, **emulator):
         self.store = store
-        self.at_work = set()
+        self.at_work = set() if at_work is None else at_work
         self.most = {}
         self.emulators = {place: FakeEmulator(self.at_work, **emulator) for place in places([store.root / str(n) for n in range(count)])}
-        self.lease = presence.Lease(store.root, "hosted", count)
-        self.serving = worker.Serving(store, "hosted", self.emulators, self.lease, cores)
+        self.lease = presence.Lease(store.root, origin, count)
+        self.serving = worker.Serving(store, origin, self.emulators, self.lease, cores)
         self._thread = threading.Thread(target=self._work, daemon=True)
 
     def __enter__(self):
@@ -236,6 +236,49 @@ def test_a_run_whose_project_gets_locked_leaves_the_only_emulator_to_others(stor
         assert ended(locked, blocked)["work"]["ending"] == "DONE"
 
 
+@contextmanager
+def locked_ledger(ledger, _entry):
+    with closing(sqlite3.connect(ledger.path, isolation_level=None)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        yield
+
+
+def locked_staging(ledger, _entry):
+    return runner.staging_guard(ledger.root)
+
+
+def unfinished_look(_ledger, entry):
+    return entry.writing
+
+
+@pytest.mark.parametrize("held", (locked_ledger, locked_staging, unfinished_look))
+def test_a_project_that_gets_locked_when_its_run_may_begin_gives_the_processors_back(store, held):
+    """The qualification has its place, its turn and its processors already, and everybody else waits for it."""
+    locked, free = store.add("locked"), store.add("open")
+    machine = Machine(store, 3, 5)
+    begin, begun, may_go_on = machine.serving._begin, threading.Event(), threading.Event()
+
+    def hold(entry):
+        with held(locked, entry):
+            begun.set()
+            may_go_on.wait(3 * PATIENCE)
+
+    def begin_locked(entry):
+        if entry.name == "locked" and not begun.is_set():
+            threading.Thread(target=hold, args=(entry,), daemon=True).start()
+            assert begun.wait(PATIENCE)
+        begin(entry)
+
+    machine.serving._begin = begin_locked
+    blocked = request(store, locked, "qualification", seconds=5)
+    with machine:
+        assert begun.wait(PATIENCE)
+        assert ended(free, request(store, free, "start", seconds=5))["work"]["ending"] == "DONE"
+        assert locked.get(blocked)["status"] == "queued"
+        may_go_on.set()
+        assert ended(locked, blocked)["work"]["ending"] == "DONE"
+
+
 def test_a_worker_with_one_emulator_shows_itself_while_a_run_uses_it(store):
     ledger = store.add("one")
     run = request(store, ledger, "start", seconds=8)
@@ -275,6 +318,36 @@ def test_a_second_worker_stands_by_whatever_its_emulators_answer(store):
         first.is_first = True  # The other worker has ended.
         assert ended(ledger, run)["work"]["ending"] == "DONE"
         assert ended(ledger, running)["work"]["ending"] == "INTERRUPTED"
+
+
+@pytest.mark.parametrize("origin", ("local", "hosted"))
+def test_two_workers_never_serve_one_store_together(store, origin):
+    """Each emulator of both would take the lock of its own place: only the store tells that there are two."""
+    ledger, other = store.add("one"), store.add("two")
+    long = request(store, ledger, "start", seconds=40, origin=origin)
+    first = Machine(store, 7, 5, origin=origin)
+    second = Machine(store, 7, 5, origin=origin, at_work=first.at_work)
+    with second, first, first.nobody_ends(), second.nobody_ends():
+        wait_for(lambda: first.works(long))
+        time.sleep(0.2)
+        assert first.lease.held != second.lease.held
+        serving, waiting = (first, second) if first.lease.held else (second, first)
+        qualification = request(store, other, "qualification", seconds=20, origin=origin)
+        wait_for(lambda: first.works(qualification))
+        assert not first.works(long)
+        serving.close()
+        serving.lease.release()
+        assert ledger.get(long)["status"] == "error"
+        later = request(store, ledger, "start", origin=origin)
+        wait_for(lambda: first.works(later))
+        assert waiting.lease.held
+
+
+def test_a_local_and_a_hosted_worker_serve_one_store_beside_each_other(store):
+    ledger = store.add("one")
+    runs = {origin: request(store, ledger, "start", origin=origin) for origin in ("local", "hosted")}
+    with Machine(store, 3, 8, origin="local"), Machine(store, 3, 8):
+        assert [ended(ledger, run)["work"]["ending"] for run in runs.values()] == ["DONE"] * 2
 
 
 def test_an_emulator_that_dies_ends_its_run_and_no_other(store):
@@ -479,18 +552,17 @@ def test_every_waiting_run_is_seen_again_and_again(store, monkeypatch):
             wait_for(lambda run=run, seen=seen: followed(ledger, run)["work"]["seen"] > seen + 0.3)
 
 
-def test_a_worker_without_any_emulator_leaves_the_queue_to_another_one(store):
+def test_a_worker_without_any_emulator_shows_no_sign_of_life_and_touches_no_run(store):
     ledger = store.add("one")
     run = request(store, ledger, "start")
-    with Machine(store, 3, 8) as standby:
-        for emulator in standby.emulators.values():
+    with Machine(store, 3, 8) as machine:
+        for emulator in machine.emulators.values():
             emulator.is_dead.set()
-        standby.serving._readiness.grace_seconds = 0
-        wait_for(lambda: not standby.lease.held)
+        machine.serving._readiness.grace_seconds = 0
+        wait_for(lambda: not machine.lease.held)
         seen = followed(ledger, run)["work"]
         time.sleep(0.3)
         waiting = followed(ledger, run)
-        assert waiting["work"] == seen
-        with Machine(store, 3, 8):
-            assert ended(ledger, run)["work"]["ending"] == "DONE"
-    assert waiting["status"] == "queued"
+        assert waiting["work"] == seen and waiting["status"] == "queued"
+    with Machine(store, 3, 8):
+        assert ended(ledger, run)["work"]["ending"] == "DONE"

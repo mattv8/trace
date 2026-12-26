@@ -32,6 +32,8 @@ _GPIO = set(range(20)) | {21, 22, 23, 25, 26, 27} | set(range(32, 40))
 PUMP_SECONDS = 0.1
 READING_SECONDS = 0.5  # In one go, before the commands of the page are looked at again.
 EVENT_BYTES = 100
+CLAIM_SECONDS = 0.5  # For each of the two locks. Whoever waits for them holds a place and processors.
+LOCK_RETRY_SECONDS = 0.01
 DISK_LOOK_SECONDS = 1.0  # While there is output but nothing to record.
 
 
@@ -40,13 +42,28 @@ def store_label(root: Path) -> str:
 
 
 @contextmanager
-def staging_guard(root: Path):
+def staging_guard(root: Path, timeout: float | None = None):
+    """Nobody else claims or clears away runs of this project. Raises TimeoutError if somebody still does after `timeout` seconds."""
     with (root / ".staging.lock").open("a+b") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if timeout is None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        else:
+            _lock_within(lock, timeout)
         try:
             yield
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def _lock_within(lock, timeout: float) -> None:
+    until = time.monotonic() + timeout
+    while True:
+        try:
+            return fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if time.monotonic() >= until:
+                raise TimeoutError("staging is locked") from None
+        time.sleep(LOCK_RETRY_SECONDS)
 
 
 @contextmanager
@@ -420,12 +437,16 @@ def _retained_bytes(ledger_of, name: str) -> int:
     return ledger_of(name).retained_bytes()
 
 
-def run_one(store, name: str, origin: str, backend, turnstile: Turnstile, run_id: str | None = None) -> bool:
-    """Execute the oldest queued run of a project, or this one. False if it is not there any more."""
-    ledger = ledger_for(store, name)
+def run_one(store, name: str, origin: str, backend, turnstile: Turnstile, run_id: str | None = None,
+            ledger: Ledger | None = None) -> bool:
+    """Execute the oldest queued run of a project, or this one. False if it is not there any more.
+
+    Raises TimeoutError or sqlite3.OperationalError, with the run still queued, if the project is locked. To open a ledger
+    also waits for its lock, so the worker gives the one that it has."""
+    ledger = ledger or ledger_for(store, name)
     stack = ExitStack()
-    with staging_guard(ledger.root):
-        claimed = ledger.claim(origin, run_id)
+    with staging_guard(ledger.root, CLAIM_SECONDS):
+        claimed = ledger.claim(origin, run_id, timeout=CLAIM_SECONDS)
         if claimed is None:
             return False
         run = (_Evidence if claimed["kind"] == "qualification" else _UsersRun)(store, name, ledger, claimed)

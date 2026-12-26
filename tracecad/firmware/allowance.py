@@ -247,6 +247,7 @@ class Storage:
         self._thread = threading.Thread(target=self._watch, name=f"firmware-storage-{upkeep.run_id[:8]}", daemon=True)
 
     def __enter__(self):
+        self._read_names()  # The list may be lost before the first look.
         self._thread.start()
         return self
 
@@ -273,9 +274,12 @@ class Storage:
             if self._is_full():
                 self._upkeep.end("STORAGE")
 
-    def _is_full(self) -> bool:
+    def _read_names(self) -> None:
         # A list that no longer names the project has just been replaced or lost. The last one still counts.
         self._names = self._projects() or self._names
+
+    def _is_full(self) -> bool:
+        self._read_names()
         for name in self._names:
             try:
                 self._sizes[name] = self._retained_bytes(name)

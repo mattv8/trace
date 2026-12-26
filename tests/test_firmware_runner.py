@@ -143,8 +143,8 @@ def test_runner_rejects_wrong_sized_image(tmp_path, monkeypatch):
 def test_runner_uses_target_package(tmp_path, monkeypatch, target, package, size):
     store, ledger, item = prepared_runner(tmp_path, "experiment")
     claim = ledger.claim
-    def claim_target(origin, run_id):
-        run = claim(origin, run_id)
+    def claim_target(origin, run_id, **options):
+        run = claim(origin, run_id, **options)
         run["target"] = target
         return run
     monkeypatch.setattr(runner, "ledger_for", lambda *_: ledger)

@@ -12,7 +12,7 @@ from firmware_fakes import Alone, FakeBackend, run_one
 from test_firmware_runner import RunnerStore, prepared_runner, write_clock, write_trace
 
 from tracecad.firmware import allowance as allowances
-from tracecad.firmware import checking, execution, runner
+from tracecad.firmware import checking, execution, owners, runner
 from tracecad.firmware.ledger import Ledger, Reader
 from tracecad.firmware.live import LiveStore
 from tracecad.firmware.models import LONGEST_NS, Scenario
@@ -792,6 +792,21 @@ def test_a_batch_counts_for_the_storage_once_the_ledger_has_it(tmp_path, monkeyp
     monkeypatch.setattr(allowances.Storage, "add", lambda self, size: (sizes.append(size), add(self, size)))
     assert run_one(store, "test", "local", FakeBackend(lambda root, *_: trace(root, lab="") or "engine"))
     assert at_commit == [[]] and len(sizes) == 1 and sizes[0] > 0
+
+
+def test_the_list_from_the_start_of_a_run_counts_if_it_is_lost_before_the_first_look(tmp_path, monkeypatch):
+    monkeypatch.setattr(allowances, "STORAGE_SECONDS", 0.05)
+    monkeypatch.setattr(allowances, "FIRMWARE_BUDGET_BYTES", 1)
+    owners.write(tmp_path, "owner", ["test"])
+    store, ledger, run = prepared(tmp_path, "start")
+
+    def execute(root, image, end_ns, pump, *_, allowance):
+        owners.write(tmp_path, "owner", [])
+        trace(root, lab="")
+        until_ended(allowance, pump)
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    assert ending(ledger, run) == "STORAGE"
 
 
 def test_no_thread_of_a_run_is_left(tmp_path):

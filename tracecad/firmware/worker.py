@@ -20,7 +20,7 @@ from tracecad.firmware import execution, owners, presence
 from tracecad.firmware.emulator_service import BINARY, remove_entry
 from tracecad.firmware.execution import Interlock, Place
 from tracecad.firmware.ledger import QUEUED_LIMIT_SECONDS, Ledger
-from tracecad.firmware.runner import run_one, staging_guard, store_label
+from tracecad.firmware.runner import CLAIM_SECONDS, run_one, staging_guard, store_label
 from tracecad.firmware.scheduler import (
     SHORT_NS,
     Job,
@@ -149,6 +149,34 @@ class _Readiness:
             self.lease.release()
 
 
+class _StoreLock:
+    """Kept by the one worker of its origin that serves the store. Local and hosted runs do not wait for each other's worker."""
+
+    def __init__(self, root: Path, origin: str):
+        self._path = root / "firmware-workers" / f"worker-{origin}.lock"
+        self._descriptor: int | None = None
+
+    def take(self) -> bool:
+        """Whether this worker has it. Never waits."""
+        if self._descriptor is None:
+            self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            descriptor = os.open(self._path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                os.close(descriptor)
+                if isinstance(error, BlockingIOError):
+                    return False
+                raise
+            self._descriptor = descriptor
+        return True
+
+    def release(self) -> None:
+        if self._descriptor is not None:
+            os.close(self._descriptor)
+            self._descriptor = None
+
+
 class Emulator:
     """One place and its back end. A thread asks whether it answers, whenever no run of this worker uses it."""
 
@@ -197,6 +225,13 @@ class _Entry:
         with self.worker.lock:
             return self.worker.scheduler.may_work(self.job, time.monotonic(), can_pause=can_pause)
 
+    def waits_no_more(self) -> bool:
+        """Whether from now on nobody writes that the run waits. False if somebody still does: the ledger may be locked."""
+        if not self.writing.acquire(timeout=CLAIM_SECONDS):
+            return False
+        self.writing.release()
+        return True
+
     def stands_still(self) -> None:
         with self.worker.lock:
             self.worker.scheduler.stands_still(self.job)
@@ -226,7 +261,8 @@ class Serving:
         self.emulators = {place: Emulator(place, backend) for place, backend in backends.items()}
         interlock = Interlock(store.root, takes_turns_with_impedance(tuple(backends), cores))
         self.scheduler = Scheduler(tuple(backends), cores, interlock)
-        self._is_first = False
+        self._store_lock = _StoreLock(store.root, origin)
+        self._is_first = self._stands_by = False
         self._readiness = _Readiness(lease)
         self._entries: dict[tuple[str, str], _Entry] = {}  # All that are queued in a project that answers, or run.
         self._runs: set[threading.Thread] = set()
@@ -240,14 +276,17 @@ class Serving:
         self._next_reconcile = 0.0
 
     def _has_store(self) -> bool:
-        """Whether this is the one worker of the store. Another one stands by, whatever its own emulators answer: two would
-        not know of each other's runs. The place that decides is the only one of older installations."""
+        """Whether this is the one worker of its origin here. Another one stands by, whatever its own emulators answer: two
+        would not know of each other's runs. Hosted workers of older versions only have the lock of the first emulator."""
         if not self._is_first:
             emulators = list(self.emulators.values())
-            self._is_first = emulators[0].backend.hold()
+            self._is_first = self._store_lock.take() and emulators[0].backend.hold()
             if self._is_first:
                 for emulator in emulators:
                     threading.Thread(target=emulator.watch, args=(self.closing,), name=f"firmware-{emulator.place.name}", daemon=True).start()
+            elif not self._stands_by:
+                self._stands_by = True
+                logger.info("another worker serves the %s runs of this store; standing by", self.origin)
         return self._is_first
 
     def step(self) -> None:
@@ -271,6 +310,8 @@ class Serving:
         until = time.monotonic() + CLOSING_SECONDS
         for thread in list(self._runs):
             thread.join(max(0.0, until - time.monotonic()))
+        if not self._runs:
+            self._store_lock.release()
 
     def _reconcile(self, now: float) -> None:
         if now >= self._next_reconcile and not (self._reconciling and self._reconciling.is_alive()):
@@ -369,10 +410,9 @@ class Serving:
     def _serve(self, entry: _Entry) -> None:
         emulator = self.emulators[entry.job.place]
         try:
-            with entry.writing:
-                pass  # From now on nobody writes that it waits.
-            if emulator.answers():
-                run_one(self.store, entry.name, self.origin, emulator.backend, entry, entry.id)
+            if emulator.answers() and entry.waits_no_more():
+                ledger = self._ledgers[_ledger_root(self.store, entry.name)]
+                run_one(self.store, entry.name, self.origin, emulator.backend, entry, entry.id, ledger)
         except Exception as error:  # noqa: BLE001 - isolate projects without exposing diagnostics
             logger.warning("%s: %s", entry.name, type(error).__name__)
         finally:

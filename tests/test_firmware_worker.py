@@ -34,7 +34,7 @@ def test_run_one_returns_false_when_queue_empty(tmp_path, monkeypatch):
     class EmptyLedger:
         root = tmp_path
 
-        def claim(self, origin, run_id):
+        def claim(self, origin, run_id, *, timeout):
             assert origin == "local"
 
     monkeypatch.setattr(runner, "ledger_for", lambda store, name: EmptyLedger())
