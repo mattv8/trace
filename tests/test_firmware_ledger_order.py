@@ -9,6 +9,7 @@ from firmware_lab_fakes import NAME, SECOND, local_project
 
 from tracecad import cli
 from tracecad.firmware.ledger import NOT_IN_ORDER
+from tracecad.firmware.service import Lab
 from tracecad.mcp_server import create_server
 
 EVENTS = [{"at_ns": 6 * SECOND, "kind": "gpio", "gpio": 32, "level": 1},
@@ -59,12 +60,19 @@ def test_the_command_line_reads_it_from_the_start(project, qualification, monkey
 
 def test_an_input_during_the_checks_is_refused_like_one_after_the_end(project):
     ledger, answers = project.ledger, []
+
+    def drive(run_id):
+        return project.client.post(f"{project.firmware}/inject", json={
+            "expected": project.revision, "run_id": run_id, "gpio": 32, "level": 1})
+
     project.post("scenario", scenario={"id": "free", "end_ns": 6 * SECOND, "checks": [{"kind": "serial", "contains": "READY"}]})
     for close in (ledger.end_inputs, lambda run_id: ledger.finish(run_id, "pass", [], "engine")):
         run_id = project.post("run", kind="experiment", scenario_id="free")["id"]
         project.work(run_id)
-        assert project.ask("inject", run_id=run_id, gpio=32, level=1).status_code == 200
+        assert drive(run_id).json() == {"queued": True}
         close(run_id)
-        response = project.ask("inject", run_id=run_id, gpio=32, level=1)
+        with pytest.raises(ValueError, match="^run is not a running experiment$"):
+            Lab(project.store, "local").inject(NAME, project.revision, run_id, 32, 1)
+        response = drive(run_id)
         answers.append((response.status_code, response.json()))
-    assert answers[0] == answers[1] and answers[0][0] == 400
+    assert answers[0] == answers[1] == (400, {"detail": "Invalid request"})
