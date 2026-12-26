@@ -505,9 +505,11 @@ def main() -> None:
     git_init.add_argument("--revision", required=True)
     git_init.add_argument("--firmware", action="append", default=[], metavar="REF:PATH:TARGET")
     git_init.add_argument("--url")
+    git_init.add_argument("--ticket")
     git_sync = git_commands.add_parser("sync")
     git_sync.add_argument("--revision", required=True)
     git_sync.add_argument("--url")
+    git_sync.add_argument("--ticket")
     git_commands.add_parser("check")
     args = parser.parse_args()
     if args.command in {"serve", "worker", "mcp"}:
@@ -525,11 +527,11 @@ def main() -> None:
                 if args.git_command == "check":
                     result = git_checkout.check(root)
                 elif args.git_command == "init":
-                    data = git_checkout.fetch(store, args.name, args.revision, args.url)
+                    data = git_checkout.fetch(store, args.name, args.revision, args.url, args.ticket)
                     result = git_checkout.initialize(root, data, args.firmware)
                 else:
                     project = git_checkout.checkout_project(root)
-                    data = git_checkout.fetch(store, project, args.revision, args.url)
+                    data = git_checkout.fetch(store, project, args.revision, args.url, args.ticket)
                     result = git_checkout.sync(root, data)
             except (ValueError, OSError, httpx.HTTPError) as error:
                 parser.error(str(error))

@@ -250,7 +250,7 @@ No fallback values inside `var()`.
   opens `#onboarding-guide`. First login uses a centred welcome column, a flat
   `#onboarding-first-board` card and `#onboarding-listening`. The menu variant uses a page header
   with `#onboarding-close` and omits those first-login elements. Account users get
-  `#onboarding-sign-in-steps` first, with `#onboarding-token-config` collapsed, and never the
+  `#onboarding-sign-in-steps` for every agent, with no configuration block and never the
   transport switch; other servers show `#onboarding-transport` and the configuration directly.
   "Copy prompt" is the first-login page's one primary button.
 - Tab strip: inset icon chips, centred in the row at 720px and wider (`1fr auto 1fr`).

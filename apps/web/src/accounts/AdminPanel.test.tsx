@@ -82,6 +82,6 @@ test('helpers format usage and invitation state without separator glyphs', () =>
 
 test('management lists and activity category have stable hooks', () => {
   const account = renderAccount()
-  for (const id of ['account-grant-list', 'account-token-list', 'account-session-list', 'account-archived-list']) expect(account).toContain(`id="${id}"`)
+  for (const id of ['account-grant-list', 'account-session-list', 'account-archived-list']) expect(account).toContain(`id="${id}"`)
   expect(renderToStaticMarkup(createElement(AdminActivity))).toContain('id="admin-audit-category"')
 })

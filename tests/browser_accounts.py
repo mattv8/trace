@@ -7,6 +7,7 @@ For SMTP recovery, set TRACE_TEST_SMTP=1 and add --with aiosmtpd==1.4.6.
 
 import base64
 import hashlib
+import json
 import os
 import queue
 import re
@@ -23,6 +24,7 @@ from email import policy
 from email.parser import BytesParser
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.request import Request, urlopen
 from uuid import uuid4
 
 import psycopg
@@ -110,10 +112,10 @@ def open_home_project(page: Page, name: str) -> None:
     expect(page.get_by_role("combobox", name="Project")).to_have_value(name)
 
 
-def authorize_client(page: Page, url: str) -> None:
+def consent_client(page: Page, url: str, name: str) -> str:
     redirect = f"{url}/"
     client = page.request.post(f"{url}/register", data={
-        "client_name": "Trace smoke", "redirect_uris": [redirect],
+        "client_name": name, "redirect_uris": [redirect],
     }).json()
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
@@ -124,8 +126,12 @@ def authorize_client(page: Page, url: str) -> None:
     }
     page.goto(f"{url}/authorize?{urlencode(parameters)}")
     expect(page.get_by_role("button", name="Continue with GitHub")).to_have_count(0)
-    sign_in(page, ADMIN)
-    expect(page.get_by_role("heading", name="Allow Trace smoke to use your Trace account?")).to_be_visible()
+    form = page.locator("#account-form")
+    heading = page.get_by_role("heading", name=f"Allow {name} to use your Trace account?")
+    expect(form.or_(heading)).to_be_visible()
+    if form.is_visible():
+        sign_in(page, ADMIN)
+    expect(heading).to_be_visible()
     with page.expect_response(lambda r: r.url == f"{url}/authorize" and r.request.method == "POST") as decision:
         page.get_by_role("button", name="Allow", exact=True).click()
     assert decision.value.status == 303, (decision.value.status, decision.value.request.headers.get("origin"))
@@ -139,6 +145,11 @@ def authorize_client(page: Page, url: str) -> None:
         "resource": f"{url}/mcp",
     })
     assert response.ok and response.json()["access_token"]
+    return response.json()["access_token"]
+
+
+def authorize_client(page: Page, url: str) -> None:
+    consent_client(page, url, "Trace smoke")
     page.goto(url)
     expect(page.locator("#project-home")).to_be_visible()
     menu(page, "Account…")
@@ -152,6 +163,25 @@ def authorize_client(page: Page, url: str) -> None:
     trigger.click()
     page.locator("#account-grants").get_by_role("button", name="Confirm disconnect Trace smoke").click()
     expect(grant).to_have_count(0)
+
+
+def agent_note_result(url: str, token: str, **arguments) -> dict:
+    request = Request(
+        f"{url}/mcp",
+        data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "project_note", "arguments": {"name": PROJECT, **arguments},
+        }}).encode(),
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream",
+                 "Content-Type": "application/json"},
+    )
+    with urlopen(request) as response:
+        return json.load(response)["result"]
+
+
+def agent_note(url: str, token: str, **arguments) -> dict:
+    result = agent_note_result(url, token, **arguments)
+    assert not result.get("isError"), result
+    return json.loads(result["content"][0]["text"])
 
 
 def check_fit(page: Page, selector: str) -> None:
@@ -837,18 +867,22 @@ main()
 
 
 def check_agent_setup(page: Page, label: str) -> None:
-    for client in ("opencode", "chatgpt"):
+    for client in ("opencode", "claude-code", "codex", "cursor", "claude-desktop", "continue", "cline", "chatgpt"):
         page.locator(f'#onboarding-clients [data-client="{client}"]').click()
         expect(page.locator("#onboarding-guide")).to_have_attribute("data-agent", client)
         expect(page.locator("#onboarding-sign-in-steps")).to_be_visible()
         expect(page.locator("#onboarding-config-snippet")).not_to_be_visible()
+        expect(page.locator("#onboarding-token-config")).to_have_count(0)
         expect(page.locator("[data-transport]")).to_have_count(0)
-    page.locator('#onboarding-clients [data-client="opencode"]').click()
-    token_config = page.locator("#onboarding-token-config")
-    expect(token_config).not_to_have_attribute("open", "")
-    token_config.locator("summary").first.click()
-    expect(page.locator("#onboarding-config-snippet")).to_contain_text("TRACE_MCP_TOKEN")
-    token_config.locator("summary").first.click()
+        if client == "cline":
+            expect(page.locator("#onboarding-sign-in-steps")).to_contain_text("Authenticate")
+        if client == "continue":
+            original_viewport = page.viewport_size
+            page.set_viewport_size({"width": 390, "height": 800})
+            snippet = page.locator("#onboarding-sign-in-steps pre").first
+            assert len(snippet.inner_text().splitlines()) == 4
+            assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+            page.set_viewport_size(original_viewport)
     screenshots = os.environ.get("TRACE_SMOKE_SCREENSHOTS")
     if screenshots:
         page.screenshot(path=str(Path(screenshots) / f"accounts-{label}.png"))
@@ -982,15 +1016,12 @@ def exercise_transfer_and_leave(admin: Page, member: Page, messages: queue.Queue
     admin.locator("#share-trigger").click()
 
 
-def exercise_note_conflict_discard(admin: Page, agent, base: str, note: dict, headers: dict) -> dict:
+def exercise_note_conflict_discard(admin: Page, agent, url: str, note: dict, token: str) -> dict:
     note_id = note["id"]
     agent.locator(f"#note-edit-{note_id}").click()
     field = admin.locator(f"#note-text-{note_id}")
     field.fill("Keep my draft")
-    response = admin.request.post(
-        f"{base}/notes/{note_id}", data={"text": "Their new version", "version": note["version"]}, headers=headers
-    )
-    assert response.ok
+    updated = agent_note(url, token, text="Their new version", id=note_id, version=note["version"])
     expect(admin.get_by_text("Their version:")).to_be_visible(timeout=15000)
     admin.get_by_role("button", name="Keep theirs").click()
     expect(admin.get_by_text("Discard this note? Your text will be lost.")).to_be_visible()
@@ -1000,7 +1031,7 @@ def exercise_note_conflict_discard(admin: Page, agent, base: str, note: dict, he
     admin.get_by_role("button", name="Keep theirs").click()
     admin.get_by_role("button", name="Discard", exact=True).click()
     expect(agent).to_contain_text("Their new version")
-    return response.json()
+    return updated
 
 
 def exercise_note_action_focus(admin: Page, agent, note_id: str, base: str) -> None:
@@ -1197,19 +1228,15 @@ def exercise_project_notes(admin: Page, member: Page, url: str) -> None:
     expect(admin.locator("#tab-Notes")).to_contain_text("1")
     assert admin.request.get(base).json()["revision"] == revision
 
-    token_response = admin.request.post(
-        f"{url}/api/auth/tokens", data={"name": "Notes smoke agent"}, headers={"X-Trace-Request": "1"}
-    )
-    assert token_response.ok
-    headers = {"Authorization": f"Bearer {token_response.json()['token']}", "Cookie": "", "X-Trace-Request": "1"}
+    consent_page = admin.context.new_page()
+    token = consent_client(consent_page, url, "Notes smoke agent")
+    consent_page.close()
     admin.get_by_role("tab", name="Schematic", exact=True).click()
     focus = admin.get_by_role("tab", name="Schematic", exact=True)
     focus.focus()
     long_note = "\n".join(f"Agent line {number}" for number in range(20))
-    response = admin.request.post(f"{base}/notes", data={"text": long_note}, headers=headers)
-    assert response.ok, f"Agent note request failed: {response.status}"
-    agent_note = response.json()
-    agent = admin.locator(f'#note-{agent_note["id"]}')
+    note = agent_note(url, token, text=long_note)
+    agent = admin.locator(f'#note-{note["id"]}')
     expect(admin.locator("#tab-Notes")).to_contain_text("2", timeout=15000)
     expect(agent).to_have_count(1)
     expect(agent).to_be_hidden()
@@ -1218,9 +1245,8 @@ def exercise_project_notes(admin: Page, member: Page, url: str) -> None:
     expect(agent).to_contain_text("Notes smoke agent")
     expect(agent).to_contain_text("Agent")
     expect(agent.get_by_role("button", name="Show more")).to_be_visible()
-    assert admin.request.post(
-        f"{base}/notes/{person_id}", data={"text": "forbidden", "version": 1}, headers=headers
-    ).status == 403
+    forbidden = agent_note_result(url, token, text="forbidden", id=person_id, version=1)
+    assert forbidden["isError"] and "Agents can't change notes that people wrote" in str(forbidden)
 
     member.get_by_role("tab", name=re.compile(r"^Notes")).click()
     expect(member.locator("#notes-read-only")).to_contain_text("Viewers cannot add or change notes.")
@@ -1228,12 +1254,9 @@ def exercise_project_notes(admin: Page, member: Page, url: str) -> None:
     expect(member.locator("#notes-add")).to_have_count(0)
     expect(member.locator('[id^="note-edit-"], [id^="note-remove-"]')).to_have_count(0)
 
-    agent.locator(f'#note-edit-{agent_note["id"]}').click()
-    admin.locator(f'#note-text-{agent_note["id"]}').fill("My replacement")
-    response = admin.request.post(
-        f'{base}/notes/{agent_note["id"]}', data={"text": "Their replacement", "version": 1}, headers=headers
-    )
-    assert response.ok
+    agent.locator(f'#note-edit-{note["id"]}').click()
+    admin.locator(f'#note-text-{note["id"]}').fill("My replacement")
+    agent_note(url, token, text="Their replacement", id=note["id"], version=1)
     expect(admin.get_by_text("Their version:")).to_be_visible(timeout=15000)
     expect(admin.get_by_text("Their replacement")).to_be_visible()
     admin.get_by_role("button", name="Replace with mine").click()
@@ -1241,14 +1264,14 @@ def exercise_project_notes(admin: Page, member: Page, url: str) -> None:
     expect(agent).to_contain_text("Edited")
     expect(agent).to_contain_text("by you")
     updated = admin.request.get(f"{base}/notes").json()["notes"][0]
-    updated = exercise_note_conflict_discard(admin, agent, base, updated, headers)
+    updated = exercise_note_conflict_discard(admin, agent, url, updated, token)
     exercise_note_action_focus(admin, agent, updated["id"], base)
     exercise_hidden_save_focus(admin, base)
 
     original_viewport = admin.viewport_size
     admin.set_viewport_size({"width": 390, "height": 800})
-    admin.locator(f'#note-edit-{agent_note["id"]}').click()
-    admin.locator(f'#note-text-{agent_note["id"]}').fill(
+    admin.locator(f'#note-edit-{note["id"]}').click()
+    admin.locator(f'#note-text-{note["id"]}').fill(
         "\n".join(f"Line {number}" for number in range(16)) + "\n" + "x" * 400 + " https://example.com/" + "y" * 400
     )
     admin.get_by_role("button", name="Save", exact=True).click()
@@ -1264,7 +1287,7 @@ def exercise_project_notes(admin: Page, member: Page, url: str) -> None:
     agent.get_by_role("button", name="Show less").click()
     expect(agent.get_by_role("button", name="Show more")).to_be_visible()
     expect(person.get_by_role("button", name="Show more")).to_have_count(0)
-    exercise_notes_touch(admin, url, agent_note["id"])
+    exercise_notes_touch(admin, url, note["id"])
     admin.set_viewport_size(original_viewport)
     for note, next_focus in ((agent, person), (person, admin.locator("#notes-add"))):
         note.get_by_role("button", name=re.compile(r"^Remove note by")).click()
@@ -1384,25 +1407,24 @@ def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] |
     expect(member.locator("#onboarding-panel")).to_be_visible(timeout=15000)
 
     menu(member, "Account…")
-    token_name = member.get_by_label("Token name")
-    token_name.fill("smoke token")
+    panels = member.locator("#account-panel section[id]").evaluate_all(
+        "els => els.map(el => el.id).filter(id => "
+        "['account-grants', 'account-sessions', 'account-signin-methods', 'account-password', 'account-archived'].includes(id))"
+    )
+    assert panels == ["account-grants", "account-sessions", "account-password", "account-archived"]
+    member.get_by_role("button", name="Change password").click()
+    current_password = member.get_by_label("Current password")
+    current_password.fill("smoke password draft")
     with member.expect_response(project_url) as lost_project:
         for route in held:
             route.continue_()
         member.unroute(project_url)
     assert lost_project.value.status == 404
+    # Catch a delayed account-page close after the project request fails.
     member.wait_for_timeout(500)
     expect(member.locator("#account-panel")).to_be_visible()
-    expect(token_name).to_have_value("smoke token")
-    member.get_by_role("button", name="Create token").click()
-    expect(member.locator("#account-tokens .account-secret")).to_be_visible()
-    member.get_by_role("button", name="Copy API token").focus()
-    member.keyboard.press("Escape")
-    expect(member.locator("#account-tokens .account-secret")).to_be_visible()
-    expect(member.locator("#account-panel")).to_be_visible()
-    expect(member.locator("#account-tokens [data-token-id]").filter(has_text="smoke token")).to_be_visible()
-    member.locator("#account-tokens .account-secret").get_by_role("button", name="Dismiss").click()
-    expect(member.get_by_label("Token name")).to_be_focused()
+    expect(current_password).to_have_value("smoke password draft")
+    member.locator("#account-password-form").get_by_role("button", name="Cancel").click()
     member.locator("#account-panel").get_by_role("button", name="Close").click()
     expect(member.locator("#main-view")).to_contain_text("That project doesn't exist or you no longer have access.")
     menu(member, "Sign out")

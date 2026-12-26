@@ -335,10 +335,6 @@ def test_owner_exception_requires_session_and_owner_access(identity_db, tmp_path
                "reason": "verified by owner", "fingerprint": qualification["fingerprint"]}
     assert editor.get(f"{base}/qualification").json()["can_review"] is False
     assert editor.post(f"{base}/exception", json=payload).status_code == 403
-    token = owner.post("/api/auth/tokens", json={"name": "agent"}).json()["token"]
-    agent = TestClient(app, base_url="http://localhost", headers={"Authorization": f"Bearer {token}"})
-    assert agent.get(f"{base}/qualification").json()["can_review"] is False
-    assert agent.post(f"{base}/exception", json=payload).status_code == 403
     stale = owner.post(f"{base}/exception", json={**payload, "expected": "0" * 32})
     assert stale.status_code == 409
     accepted = owner.post(f"{base}/exception", json=payload)

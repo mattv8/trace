@@ -84,11 +84,11 @@ the form. Changing a role directly in the member list does not send an email.
 - **Owner:** also change access, remove members and archive the project. Owners
   have the same note permissions as editors.
 
-Agents, meaning MCP clients and API tokens, act with their editor's or owner's
+Agents, meaning connected MCP clients, act with their editor's or owner's
 project permissions, but they can change only the notes that agents wrote. They
 cannot edit or remove notes that people wrote. Everyone with access sees each
-note's writer: the account's display name and, for agents, the app or token
-name when it is known. Removing a note is permanent. On servers with accounts,
+note's writer: the account's display name and, for agents, the client name when
+it is known. Removing a note is permanent. On servers with accounts,
 the removal appears in Administration's activity. Without accounts Trace cannot
 check who is asking: it counts every MCP request as an agent's and every other
 request as a person's.
@@ -123,17 +123,16 @@ leaves you on the current page. Members regain their previous access.
 
 ## Manage sign-ins and AI clients
 
-Open **Account** to review sessions, change your password, disconnect an MCP
-client or revoke a personal token. Browser sessions expire after seven idle
-days or 30 days total. Changing or resetting your password revokes sessions,
-personal tokens and MCP grants.
+Open **Account** to review sessions, change your password or disconnect an MCP
+client. Browser sessions expire after seven idle days or 30 days total. Changing
+or resetting your password signs you out of browsers and disconnects MCP clients.
+An administrator disabling your account also disconnects them.
 
 For [Streamable HTTP MCP](byoh.md), connect to `/mcp`, sign in and review the
 client before allowing access. Trace supports authorization code with S256
 PKCE, dynamic client registration and rotating refresh tokens. Clients act
-with your current project permissions. If a client needs a bearer token,
-create a named personal token and copy it immediately into the client's
-secret store. Personal tokens expire after 365 days.
+with your current project permissions and have to sign in again after about 30
+days without use.
 
 ## Usage limits
 

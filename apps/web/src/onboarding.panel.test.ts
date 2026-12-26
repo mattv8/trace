@@ -63,11 +63,10 @@ test('account users see sign-in first and never local stdio', () => {
     const html = renderGuide({ clientId: id, transport: 'stdio' })
     expect(html).not.toMatch(/data-transport|stdio|TRACE_TOKEN_FILE|Local tools/)
     expect(html).toContain('id="onboarding-verify-prompt"')
-    const needsToken = id === 'cline' || id === 'continue'
-    expect(html.includes('id="onboarding-sign-in-steps"')).toBe(!needsToken)
-    expect(html.includes('<details id="onboarding-token-config">')).toBe(!needsToken && id !== 'chatgpt')
-    expect(html.includes('id="onboarding-config-snippet"')).toBe(id !== 'chatgpt')
-    if (id !== 'cline' && id !== 'continue') expect(html).toContain('trace.example.test/mcp')
+    expect(html).toContain('id="onboarding-sign-in-steps"')
+    expect(html).not.toContain('id="onboarding-token-config"')
+    expect(html).not.toContain('id="onboarding-config-snippet"')
+    if (id !== 'cursor') expect(html).toContain('trace.example.test/mcp')
   }
 })
 
@@ -105,4 +104,15 @@ test('sends account users to their administrator when HTTP MCP is off', () => {
   const html = renderGuide({ info: { ...hostedInfo, http_mcp_enabled: false } })
   expect(html).toContain('id="onboarding-http-off"')
   expect(html).not.toContain('id="onboarding-sign-in-steps"')
+})
+
+test('hosted 401 advice matches the server account mode', () => {
+  const account = renderPage({ info: hostedInfo, signInAvailable: true })
+  const local = renderPage()
+  const accountFix = "Remove any token or Authorization header from the client's configuration, then follow your agent's setup steps again and choose Allow."
+  expect(account).toContain(accountFix.replaceAll("'", '&#x27;'))
+  expect(local).not.toContain('Remove any token or Authorization')
+  expect(local).toContain('Check that the client sends the server token from <code class="mono">TRACE_TOKEN_FILE</code>, using that client&#x27;s environment variable syntax.')
+  expect(account).not.toContain('Check that the client sends the server token from')
+  expect(account).toContain('401 hosted')
 })

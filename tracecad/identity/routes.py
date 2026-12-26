@@ -1,4 +1,4 @@
-"""Browser account, session and personal token routes."""
+"""Browser account and session routes."""
 
 import os
 import secrets
@@ -83,7 +83,6 @@ def install(app, db: str | None) -> None:
     from .auth import (
         digest,
         hash_password,
-        lock_session,
         normalize,
         revoke_all,
         verify_password,
@@ -223,42 +222,4 @@ def install(app, db: str | None) -> None:
             ).fetchone()
             if revoked:
                 audit(conn, principal.user_id, "oauth.revoke", target_type="grant", target_id=grant_id)
-        return {}
-
-    @app.get("/api/auth/tokens")
-    def tokens():
-        principal = _principal()
-        with connect(db) as conn:
-            return conn.execute(
-                """SELECT id,name,token_prefix,created_at,last_used_at,expires_at FROM api_tokens
-                   WHERE user_id=%s AND revoked_at IS NULL ORDER BY created_at DESC""",
-                (principal.user_id,),
-            ).fetchall()
-
-    @app.post("/api/auth/tokens")
-    def create_token(payload: Annotated[dict, Depends(fields("name"))]):
-        principal = _principal()
-        name = payload["name"].strip()
-        if not name or len(name) > 256:
-            raise HTTPException(status_code=400, detail="Invalid token name")
-        token = secrets.token_urlsafe(32)
-        timestamp = now()
-        token_id = uid()
-        with connect(db, write=True) as conn:
-            lock_session(conn, principal)
-            conn.execute(
-                """INSERT INTO api_tokens (id,user_id,name,token_prefix,token_hash,created_at,expires_at)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s)""",
-                (token_id, principal.user_id, name, token[:8], digest(token), timestamp, timestamp + 365 * DAY),
-            )
-            audit(conn, principal.user_id, "token.create", target_type="token", target_id=token_id)
-        return {"token": token}
-
-    @app.delete("/api/auth/tokens/{token_id}")
-    def delete_token(token_id: str):
-        principal = _principal()
-        with connect(db, write=True) as conn:
-            conn.execute("UPDATE api_tokens SET revoked_at=%s WHERE id=%s AND user_id=%s AND revoked_at IS NULL",
-                         (now(), token_id, principal.user_id))
-            audit(conn, principal.user_id, "token.revoke", target_type="token", target_id=token_id)
         return {}

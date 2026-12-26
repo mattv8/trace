@@ -21,17 +21,20 @@ export interface OnboardingProps {
   onClose?: () => void
 }
 
-const issues = [
-  ['unauthorized-local', '401 local', <>HTTP <code className="mono">/mcp</code> returns 401 while the web UI opens without a token</>, <>Use Local stdio for untokened local servers, or start <code className="mono">tracecad serve</code> with <code className="mono">TRACE_TOKEN_FILE</code>.</>],
-  ['unauthorized-hosted', '401 token', <>Hosted <code className="mono">/mcp</code> returns 401 Unauthorized</>, <>Sign in and approve the client again, or check your personal token and the client's environment variable syntax.</>],
-  ['invalid-host', '400 host', 'Server returns 400 Invalid host', <>Set <code className="mono">TRACE_PUBLIC_URL</code> to your public origin and preserve the Host header in your reverse proxy.</>],
-  ['cross-origin', '403 origin', 'Server returns 403 Cross-origin request denied', <>Set <code className="mono">TRACE_PUBLIC_URL</code> to your exact public origin and connect with standard Streamable HTTP rather than a browser origin.</>],
-  ['store-mismatch', 'Store path', <><code className="mono">project_create</code> succeeds in the agent, but the web UI still shows no projects</>, <>Pin an identical absolute <code className="mono">TRACE_HOME</code> directory across your stdio MCP config, tracecad worker, and <code className="mono">tracecad serve</code>.</>],
-  ['worker-queued', 'Queued job', 'Project opens, but preview or check jobs stay queued', <>Start <code className="mono">uv run tracecad worker</code> against the same <code className="mono">TRACE_HOME</code> (or verify the Docker worker container is running).</>],
-] as const
+function troubleshootingIssues(signInAvailable: boolean) {
+  return [
+    ['unauthorized-local', '401 local', <>HTTP <code className="mono">/mcp</code> returns 401 while the web UI opens without a token</>, <>Use Local stdio for untokened local servers, or start <code className="mono">tracecad serve</code> with <code className="mono">TRACE_TOKEN_FILE</code>.</>],
+    ['unauthorized-hosted', '401 hosted', <>Hosted <code className="mono">/mcp</code> returns 401 Unauthorized</>, signInAvailable ? <>Remove any token or Authorization header from the client's configuration, then follow your agent's setup steps again and choose Allow.</> : <>Check that the client sends the server token from <code className="mono">TRACE_TOKEN_FILE</code>, using that client's environment variable syntax.</>],
+    ['invalid-host', '400 host', 'Server returns 400 Invalid host', <>Set <code className="mono">TRACE_PUBLIC_URL</code> to your public origin and preserve the Host header in your reverse proxy.</>],
+    ['cross-origin', '403 origin', 'Server returns 403 Cross-origin request denied', <>Set <code className="mono">TRACE_PUBLIC_URL</code> to your exact public origin and connect with standard Streamable HTTP rather than a browser origin.</>],
+    ['store-mismatch', 'Store path', <><code className="mono">project_create</code> succeeds in the agent, but the web UI still shows no projects</>, <>Pin an identical absolute <code className="mono">TRACE_HOME</code> directory across your stdio MCP config, tracecad worker, and <code className="mono">tracecad serve</code>.</>],
+    ['worker-queued', 'Queued job', 'Project opens, but preview or check jobs stay queued', <>Start <code className="mono">uv run tracecad worker</code> against the same <code className="mono">TRACE_HOME</code> (or verify the Docker worker container is running).</>],
+  ] as const
+}
 const localOnlyIssues: readonly string[] = ['unauthorized-local', 'store-mismatch']
 
 function Troubleshooting({ signInAvailable }: { signInAvailable: boolean }) {
+  const issues = troubleshootingIssues(signInAvailable)
   const relevant = signInAvailable ? issues.filter(([id]) => !localOnlyIssues.includes(id)) : issues
   return <details id="onboarding-troubleshooting"><summary>Troubleshooting</summary><div className="onboarding-issue-list" role="list">{relevant.map(([id, label, symptom, fix]) => <div className="record-row onboarding-issue" role="listitem" data-issue={id} key={id}><span className="badge" data-status="neutral">{label}</span><span>{symptom}</span><span className="muted">{fix}</span></div>)}</div></details>
 }

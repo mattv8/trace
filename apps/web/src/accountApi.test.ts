@@ -39,7 +39,7 @@ test('surfaces server detail and broadcasts expired authentication', async () =>
   target.addEventListener('trace:unauthorized', listener)
   vi.stubGlobal('window', target)
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{"detail":"Session expired"}', { status: 401 })))
-  await expect(request('/api/auth/tokens')).rejects.toThrow('Session expired')
+  await expect(request('/api/auth/sessions')).rejects.toThrow('Session expired')
   expect(listener).toHaveBeenCalledOnce()
 })
 

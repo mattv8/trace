@@ -4,6 +4,7 @@ import difflib
 import inspect
 import json
 import os
+import shlex
 from functools import partial, wraps
 from typing import Annotated
 from urllib.parse import quote
@@ -13,10 +14,12 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Strict
 
-from . import field_store, lab, lab_runs, remote
+from . import field_store, lab, lab_runs
 from . import project_notes as notes
+from .identity import snapshot_tickets
 from .identity.accounting import run_simulation
 from .identity.context import current
+from .identity.oauth import public_origin
 from .identity.scoped_store import ScopedStore
 from .identity.tool_policy import HOSTED_TOOLS, guard
 from .lab_runs import answers
@@ -47,10 +50,14 @@ LAYOUT_GUIDANCE = (
 )
 
 ONBOARDING_GUIDANCE = (
+    "This connection is already authorized: no tool needs an API key, token or password. Never ask the user for one, "
+    "and do not call Trace's HTTP API yourself. If no tool can do a step, say so and give the user the preview_open "
+    "link to do it in the browser. "
     "For a read-only connection check, call workspace_status, project_list and design_schema without creating or modifying projects. "
     "Call design_schema before project_create or full component replacement. "
     "Edits require the current head revision as expected; after saving, queue preview_generate or pcb_validate, "
     "poll job_status through completion, and call preview_open for the browser URL. "
+    "A new revision starts without firmware: after your last change, copy it with firmware_reuse. "
     "Use firmware_chips to see what is still open, and component_lookup to find documentation before declaring programmability. "
     "Try test firmware and deliberate failures in a project of their own, not in the user's. "
     "Before you work on a project, read project_notes. When you stop, when an approach fails, or when a choice needs its "
@@ -134,17 +141,6 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
         return Design.model_json_schema()
 
-    if not hosted and os.environ.get("TRACE_REMOTE_URL"):
-        @server.tool()
-        def remote_inspect(name: str) -> dict:
-            """Read a project on the configured homelab server."""
-            return remote.get_remote(name)
-
-        @server.tool()
-        def remote_push(name: str, expected: str | None = None) -> dict:
-            """Send the current design including notes; expected is the remote head or null for create."""
-            return remote.push(store, name, expected)
-
     @expose
     def project_create(design: dict) -> dict:
         """Create from structured GPIO, footprint and placement data; call design_schema first."""
@@ -205,12 +201,25 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def project_git_snapshot(name: str, revision: str) -> dict:
-        """Get a revision manifest and instructions for an agent-managed checkout."""
+        """Get a revision manifest and instructions for an agent-managed checkout.
+
+        On a server with accounts the instructions include a ticket for the download, so no key is needed.
+        """
         from .git_tracking import snapshot_manifest
 
         manifest = snapshot_manifest(store, name, revision)
-        connection = (" Supply --url with your Trace origin and set TRACE_TOKEN to a personal Trace token."
-                      if hosted else " Set TRACE_HOME to the absolute Trace store path.")
+        member = current()
+        if member:
+            ticket = snapshot_tickets.issue(member.user_id, name, revision)
+            minutes = snapshot_tickets.LIFETIME_SECONDS // 60
+            connection = (f" Add --url {shlex.quote(public_origin())} --ticket {ticket} to either command."
+                          f" The ticket opens only this revision for {minutes} minutes; call this tool again for a new one."
+                          " If tracecad does not know --ticket, update it.")
+        elif hosted:
+            connection = (" Supply --url with your Trace origin. The command reads the server's token from TRACE_TOKEN;"
+                          " if it is not set, ask the user to run the command.")
+        else:
+            connection = " Set TRACE_HOME to the absolute Trace store path."
         return {"manifest": manifest, "instructions": (
             f"At the Git root run tracecad git init {name} --revision {revision} "
             "(optionally add --firmware REF:PATH:TARGET per chip), "
@@ -227,9 +236,9 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def project_restore(name: str, revision: str, expected: str) -> dict:
-        """Make an earlier revision current again by saving it as a new head; no history is lost. Firmware assignments
-        and scenarios belong to their revision and do not carry over; a failed firmware run of the same circuit still
-        blocks."""
+        """Make an earlier revision current again by saving it as a new head; no history is lost. Firmware and its
+        scenarios belong to their revision and do not carry over: copy them with firmware_reuse. A failed firmware run
+        of the same circuit still blocks."""
         return store.restore(name, revision, expected)
 
     @expose
@@ -603,7 +612,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def preview_open(name: str) -> str:
-        """Return the browser link of a project to give to the user."""
+        """Return the browser link of a project to give to the user, who can download the project's files there."""
         store.inspect(name)
         raw_base = os.environ.get("TRACE_PUBLIC_URL") if hosted else os.environ.get("TRACE_URL")
         base = sanitize_base_url(raw_base) or "http://127.0.0.1:8300"

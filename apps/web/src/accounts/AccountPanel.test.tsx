@@ -1,7 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
-import { AccountPanel, PasswordPanel, tokenExpiryState } from './AccountPanel'
+import { AccountPanel, PasswordPanel } from './AccountPanel'
 import { SignInMethods, verificationIsFresh } from './SignInMethods'
 
 const mockState = vi.hoisted(() => ({
@@ -76,11 +76,11 @@ test('verified callback requires a fresh server deadline before password entry',
 
 test('account shows its sections and keeps password folded by default', () => {
   const html = renderToStaticMarkup(createElement(AccountPanel, { email: 'a@example.com', onClose: () => {}, onProjectRestored: () => {} }))
-  for (const id of ['account-panel', 'account-grants', 'account-tokens', 'account-token-form', 'account-sessions', 'account-password', 'account-archived']) expect(html).toContain(`id="${id}"`)
+  for (const id of ['account-panel', 'account-grants', 'account-sessions', 'account-password', 'account-archived']) expect(html).toContain(`id="${id}"`)
   expect(html).toContain('Signed in as a@example.com')
-  expect(html).toContain('Changing it also revokes your tokens and MCP clients.')
+  expect(html).toContain('Changing it signs you out everywhere and disconnects your MCP clients.')
   expect(html).not.toContain('id="account-password-form"')
-  expect(html).toContain('maxLength="256"')
+  expect(html).not.toMatch(/token/i)
   expect(html).not.toMatch(/role="(menu|menuitem)"/)
 })
 
@@ -109,6 +109,7 @@ test('open password form retains its hooks and constraints', () => {
   const html = renderToStaticMarkup(createElement(PasswordPanel, { initialOpen: true }))
   expect(html).toContain('id="account-password-form"')
   expect(html).toContain('id="account-password-hint"')
+  expect(html).toContain('Use 12 to 256 characters. This signs you out of every browser and disconnects your MCP clients.')
   expect(html).toContain('minLength="12"')
   expect(html).toContain('maxLength="256"')
   expect(html).toContain('Current password')
@@ -132,14 +133,12 @@ test('only the exact incorrect-password error is shown under the field', () => {
 test('record actions name their subjects and empty states use the primitive', () => {
   mockState.resources = {
     '/api/auth/grants': [{ id: 'g', client_name: 'Client', created_at: 1 }],
-    '/api/auth/tokens': [{ id: 't', name: 'Build', token_prefix: 'abc', last_used_at: null, expires_at: null }],
     '/api/auth/sessions': [{ id: 's', created_at: 1, last_seen_at: 1, current: false }],
     '/api/archived-projects': [{ name: 'old', archived_at: 1 }],
   }
   const render = () => renderToStaticMarkup(createElement(AccountPanel, { email: 'a@example.com', onClose: () => {}, onProjectRestored: () => {} }))
   const html = render()
   expect(html).toContain('aria-label="Disconnect Client"')
-  expect(html).toContain('aria-label="Revoke Build"')
   expect(html).toContain('aria-label="Sign out other browser"')
   expect(html).toContain('aria-label="Restore old"')
   mockState.resources['/api/auth/grants'] = []
@@ -149,12 +148,13 @@ test('record actions name their subjects and empty states use the primitive', ()
   expect(empty).toContain('class="empty-state" data-inline="true">No archived projects.')
 })
 
-test('token expiry state includes exact boundaries', () => {
-  const now = 1_000_000
-  const thirtyDays = 30 * 24 * 60 * 60
-  expect(tokenExpiryState(null, now)).toBe('none')
-  expect(tokenExpiryState(now, now)).toBe('expired')
-  expect(tokenExpiryState(now - 1, now)).toBe('expired')
-  expect(tokenExpiryState(now + thirtyDays, now)).toBe('soon')
-  expect(tokenExpiryState(now + thirtyDays + 1, now)).toBe('none')
+test('account columns keep their panels in order', () => {
+  mockState.resources['/api/auth/me'] = { github_enabled: true, user: { has_password: true } }
+  const html = renderToStaticMarkup(createElement(AccountPanel, { email: 'a@example.com', onClose: () => {}, onProjectRestored: () => {} }))
+  const left = html.split('id="account-access-column"')[1].split('id="account-security-column"')[0]
+  const right = html.split('id="account-security-column"')[1]
+  expect(left.indexOf('id="account-grants"')).toBeLessThan(left.indexOf('id="account-sessions"'))
+  expect(left).not.toContain('id="account-password"')
+  expect(right.indexOf('id="account-signin-methods"')).toBeLessThan(right.indexOf('id="account-password"'))
+  expect(right.indexOf('id="account-password"')).toBeLessThan(right.indexOf('id="account-archived"'))
 })

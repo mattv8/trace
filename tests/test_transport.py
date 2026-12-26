@@ -23,7 +23,6 @@ def test_stdio_design_and_review(tmp_path):
             tools = {tool.name for tool in (await client.list_tools()).tools}
             assert {"project_create", "design_schema", "project_evidence", "pcb_place"} <= tools
             assert "workspace_status" in tools
-            assert "remote_push" not in tools
             status_before = await client.call_tool("workspace_status", {})
             assert not status_before.isError
             assert status_before.structuredContent["transport"] == "stdio"
