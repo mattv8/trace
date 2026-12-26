@@ -113,7 +113,7 @@ error was 23.85 µs. The 5 µs tolerance does not tell you how accurately you kn
 | `prior_run_s` | How long the device has run before. Without it every run starts from a blank flash, and the first boot formats its storage. |
 | `fault` | One [scheduled fault](esp32-lab.md#fault-acceptance), such as `t=2000000000:stall=pro`. |
 | `image_sha256` | Pins the flash image. |
-| `repeats`, `step_ratio`, `reltol_ratio` | How often the loop repeats and the requested reductions in maximum step and relative tolerance. The sample budget can limit the step reduction. |
+| `repeats`, `step_ratio`, `reltol_ratio` | How often the loop repeats and the divisors for the finer solver's maximum step and relative tolerance. `reltol_ratio` divides the tolerance actually used in the first solve, with a floor of `1e-7`. The sample budget can limit the step reduction. |
 | `budget` | What the loop may cost: `rounds`, `events` and `emulated_s` limit each loop, the time that it goes on after the bench included. `variants` limits the loops and solutions that settle other valid outcomes (1024), and `chips` is the size of the sample (8). `solvers` is how many circuit solutions or emulator runs may run at the same time (1); it changes no result, and `--solvers` sets it for one run. |
 
 ## Read the result
@@ -202,7 +202,7 @@ and `largest_gap_s` is the largest observed step across those observations. A co
 | `known_to_s` | Estimated error of an absolute time. Take the largest absolute shift of a matched input or pad change between the two loops, multiply by `effective_ratio` / (`effective_ratio` − 1), then add `tolerance_s`, `untold_s` and `finer_left_s`. This assumes the error shrinks in proportion to the step. Both loops can miss [accumulated error](#when-each-edge-causes-the-next). |
 | `untold_s` | What the firmware of the nominal loop was not told: moves that were left when it closed, and inputs that pass their undefined range quickly. |
 | `finer_left_s` | The moves that were left when the finer solver's own loop closed, by the same factor. Its pads follow the times that its firmware was told, so it can point beside the true time by that much. |
-| `smallest_turn_v` | The error of the finer solver in volts, twice `reltol` times the supply plus `vntol`. If a net turns around between its guaranteed levels by less than this, it counts as one edge. |
+| `smallest_turn_v` | The finer solve's turnaround allowance: twice the sum of `reltol` times the largest absolute supply voltage and `vntol`, using the tolerances in force. A smaller reversal between guaranteed levels counts as part of one edge; a larger one can leave the verdict open. |
 
 ## What `closed` covers
 

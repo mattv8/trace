@@ -190,13 +190,12 @@ Then come the bounds and the methods:
 
 - **The margin** of a bound is the lowest one of all runs. It is `ok` only in a
   study that misses nothing. Otherwise the bound stays `open`.
-- **Finer solver settings** separate the circuit from its numerics. The worst case
-  of each bound and method is solved again with a tenth of the tolerance that the bench asks for,
-  but no less than 10⁻⁷, and in a transient with a quarter of the step. If a part already sets a
-  finer tolerance, such as a fuse, that one stays and only the step gets smaller.
-  The line says how far that moved a margin. Only
-  these cases are solved again, so the largest change is used to estimate the error of other
-  margins of the bound. Another case can be further off ([how far to trust it](#how-far-to-trust-it)).
+- **Finer solver settings** separate the circuit from its numerics. The worst cases
+  of each bound and method are solved again with a tenth of the `reltol` used in the
+  first solve, including any tightening a part required, down to a floor of `1e-7`.
+  A transient also uses a quarter of the maximum step. The report uses the largest
+  margin change it finds in those cases as an estimate for the bound. Other cases
+  can be further off ([how far to trust it](#how-far-to-trust-it)).
 - **Margins by method** show the lowest margin among the cases that each one asked
   for. If `search` is much lower than `extremes`, inputs interact or the worst case
   lies between the bounds.
@@ -377,19 +376,17 @@ A study reads the lowest voltage of a rail from the solver's accepted time steps
 the default method, the trapezoidal rule, can add a dip of a few nanoseconds that the circuit does
 not have. Whether the dip appears in the result depends on where the solver takes its steps.
 
-We drew 600 distinct waveforms at random from the two garage studies and solved those circuits again
-with one twentieth of the maximum step. The compiled `reltol` stayed at `1e-5`. Their lowest voltage
-moved by a median of 0.11 µV, by less than 80 µV in at least 99% of the cases, and by 0.24 mV at most.
+To isolate the effect of step size, we drew 600 distinct waveforms at random from the two garage
+studies and solved those circuits again with one twentieth of the maximum step and `reltol` fixed
+at `1e-5`. Their lowest voltage moved by a median of 0.11 µV, by less than 80 µV in at least 99% of
+the cases, and by 0.24 mV at most.
 In 50 cases we also ran Gear and a second ramp reference at the finer steps. The three finer runs
 differed by up to 0.17 mV. These numbers describe this board. They are no bound for another circuit.
 
-A study only refines its worst cases, so the refinement can miss a dip in another case. One circuit
-from `rated-converter` read 0.23 mV too low on both the original grid and the 4× finer one, while
-the archived study's worst minimum-rail margin moved by only 0.03 mV at refinement. This circuit
-was about 0.24 V above the 3.0 V limit, so the dip did not change its verdict. For a voltage margin
-below 1 mV on this board, solve the case again with a smaller `max_step_s` and a `reltol` below the
-1e-5 that this board already gets, such as 1e-6, then repeat with `method` set to `gear`.
-Two runs with the same method can show the same dip.
+A study only refines its worst cases, so it can miss a dip in another case. A smaller `reltol`
+can improve agreement with a finer reference without removing a trapezoidal dip. For a voltage
+margin below 1 mV on this board, solve that case with a smaller `max_step_s` and a tighter `reltol`,
+then repeat with `method` set to `gear`. Two runs with the same method can show the same dip.
 
 | Checked | Against | Result |
 |---|---|---|
