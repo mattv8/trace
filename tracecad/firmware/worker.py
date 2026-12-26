@@ -154,7 +154,7 @@ class Emulator:
 
     def __init__(self, place: Place, backend):
         self.place, self.backend = place, backend
-        self.is_ready = False
+        self.is_ready = False  # As it was when it was last asked, also while a run uses it.
         self.is_used = False
         self._asking = threading.Lock()
 
@@ -239,7 +239,7 @@ class Serving:
     def step(self) -> None:
         now = time.monotonic()
         self._reconcile(now)
-        self._readiness.check(any(emulator.is_ready or emulator.is_used for emulator in self.emulators.values()))
+        self._readiness.check(any(emulator.is_ready for emulator in self.emulators.values()))
         if not self._readiness.lease.held:
             return
         self._look(now)

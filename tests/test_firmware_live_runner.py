@@ -17,7 +17,7 @@ from tracecad.firmware.live import LiveStore
 from tracecad.firmware.models import LONGEST_NS, Scenario
 from tracecad.firmware.qualification import digest
 from tracecad.firmware.service import ledger_for
-from tracecad.sim.allowance import Ended
+from tracecad.sim.allowance import Ended, Reached
 
 EDGE = "P {at} 27 {level} N gpio p\n"
 
@@ -120,7 +120,10 @@ def test_stop_keeps_whole_lines_and_the_output_stays_private(tmp_path, caplog):
     check(ledger, run, "stopped")
     assert ledger.serial(run)["text"] == "private marker"
     assert ledger.trace(run)["events"][-1] == {"at_ns": 60, "kind": "gpio", "gpio": 27, "level": 0}
-    assert Reader(ledger.root).followed(run)["work"]["reached_ns"] == 70
+    work = Reader(ledger.root).followed(run)["work"]
+    assert work["reached_ns"] == 70
+    # What is read and written after the end takes none of its time.
+    assert ledger.get(run)["checks"][0]["elapsed_ms"] == int(work["seconds"] * 1000)
     session = LiveStore(ledger.root).session(run)
     assert session["began"] is not None and session["ended"] is not None and session["reason"] == "stopped"
     for shown in (caplog.text, str(ledger.get(run)), str(ledger.trace(run))):
@@ -204,6 +207,24 @@ def test_the_time_limit_holds_also_while_the_checks_are_answered(tmp_path, monke
     monkeypatch.setattr(checking, "check", endless)
     assert run_one(store, "test", "local", FakeBackend(execute))
     assert check(ledger, run, "limit")["elapsed_ms"] >= 200
+
+
+@pytest.mark.parametrize("kind", ["start", "live"])
+def test_time_counts_from_the_moment_an_emulator_has_accepted_the_run(tmp_path, kind):
+    store, ledger, run = prepared(tmp_path, kind)
+
+    def execute(root, image, end_ns, pump, *_, allowance):
+        assert allowance.tick(None, can_pause=False)
+        time.sleep(0.3)
+        assert allowance.tick(None, can_pause=False)
+        assert allowance.seconds() == 0
+        assert allowance.tick(Reached("s", 0, 1, 0), can_pause=False)
+        time.sleep(0.05)
+        assert allowance.seconds() >= 0.05
+        raise Ended("MEMORY")
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    assert 50 <= check(ledger, run, "memory")["elapsed_ms"]
 
 
 @pytest.mark.parametrize("code", ["MEMORY", "OUTPUT"])

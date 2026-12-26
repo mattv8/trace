@@ -196,7 +196,34 @@ def test_a_locked_project_holds_up_neither_the_others_nor_the_sign_of_life(store
             assert ended(locked, blocked)["work"]["ending"] == "DONE"
 
 
-def test_a_dead_emulator_gets_no_run_and_the_others_go_on(store):
+def test_a_run_whose_project_gets_locked_leaves_the_only_emulator_to_others(store):
+    locked, free = store.add("locked"), store.add("open")
+    with Machine(store, 1, 8) as machine:
+        works = request(store, free, "start", seconds=9)
+        wait_for(lambda: machine.works(works))
+        blocked = request(store, locked, "start", seconds=5)
+        wait_for(lambda: (entry := machine.serving._entries.get(("locked", blocked))) and entry.written)
+        with closing(sqlite3.connect(locked.path, isolation_level=None)) as db:
+            db.execute("BEGIN IMMEDIATE")  # Others may still read.
+            later = request(store, free, "start", seconds=5)
+            assert ended(free, later)["work"]["ending"] == "DONE"
+            db.execute("ROLLBACK")
+        assert ended(locked, blocked)["work"]["ending"] == "DONE"
+
+
+def test_a_worker_with_one_emulator_shows_itself_while_a_run_uses_it(store):
+    ledger = store.add("one")
+    run = request(store, ledger, "start", seconds=8)
+    with Machine(store, 1, 8) as machine:
+        machine.serving._readiness.grace_seconds = 0.2
+        wait_for(lambda: machine.works(run))
+        while ledger.get(run)["status"] == "running":
+            assert machine.lease.held
+            time.sleep(0.02)
+
+
+def test_a_dead_emulator_gets_no_run_and_the_others_go_on(store, monkeypatch):
+    monkeypatch.setattr(worker, "CONFIRM_SECONDS", 1000)  # It dies after its last answer.
     ledger = store.add("one")
     with Machine(store, 3, 8) as machine:
         first, short, _ = machine.emulators.values()
@@ -322,6 +349,23 @@ def test_the_storage_of_an_owner_counts_all_his_projects_as_they_are_now(tmp_pat
     assert row["work"]["ending"] == "STORAGE" and row["checks"][0]["detail"] == "storage"
 
 
+def test_the_last_list_counts_while_no_list_names_the_project(tmp_path, monkeypatch):
+    """The old owner has lost the project, and the new one does not have it yet."""
+    store = Projects(tmp_path)
+    ledger = store.add("one")
+    owners.write(tmp_path, "owner", ["one"])
+    owners.write_ready(tmp_path)
+    run = request(store, ledger, "live")
+    with Machine(store, 7, 16) as machine:
+        wait_for(lambda: machine.works(run))
+        time.sleep(0.3)
+        owners.write(tmp_path, "owner", [])
+        time.sleep(0.3)
+        assert machine.works(run)
+        monkeypatch.setattr(allowance, "FIRMWARE_BUDGET_BYTES", 1)
+        assert ended(ledger, run)["work"]["ending"] == "STORAGE"
+
+
 def test_a_full_disk_ends_a_large_record_before_it_is_written(store, monkeypatch):
     ledger = store.add("one")
     small, large = request(store, ledger, "start", seconds=20), request(store, ledger, "live", member="B")
@@ -367,8 +411,10 @@ def test_a_worker_without_any_emulator_leaves_the_queue_to_another_one(store):
             emulator.is_dead.set()
         standby.serving._readiness.grace_seconds = 0
         wait_for(lambda: not standby.lease.held)
-        time.sleep(0.2)
+        seen = followed(ledger, run)["work"]
+        time.sleep(0.3)
         waiting = followed(ledger, run)
+        assert waiting["work"] == seen
         with Machine(store, 3, 8):
             assert ended(ledger, run)["work"]["ending"] == "DONE"
     assert waiting["status"] == "queued"

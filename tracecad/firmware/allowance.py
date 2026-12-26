@@ -112,20 +112,24 @@ class Upkeep:
 
 
 class RunAllowance(Upkeep):
-    """The allowance of a user's run. Its time counts while it works, not while it waits or makes room for others."""
+    """The allowance of a user's run. Its time counts while it works, not while it waits or makes room for others.
+
+    Until an emulator has accepted the run, nobody knows how far it is and it cannot pause."""
 
     def __init__(self, ledger: Ledger, run: dict, turnstile: Turnstile, first_limit: float):
         super().__init__(ledger, run, turnstile, first_limit)
+        self._is_accepted = False
         self._worked = 0.0
         self._works_since: float | None = None
 
-    def tick(self, _reached: Reached | None, can_pause: bool) -> bool:
+    def tick(self, reached: Reached | None, can_pause: bool) -> bool:
         """See tracecad.sim.allowance.Allowance."""
         self.look()
-        works = self._turnstile.may_work(can_pause)
-        if works != (self._works_since is not None):
-            self._worked, self._works_since = self.seconds(), time.monotonic() if works else None
-        return works
+        self._is_accepted = self._is_accepted or can_pause or reached is not None
+        may_work = self._turnstile.may_work(can_pause)
+        if (may_work and self._is_accepted) != self.works:
+            self._worked, self._works_since = self.seconds(), None if self.works else time.monotonic()
+        return may_work
 
     def look(self) -> None:
         """Raise Ended once the end of the run is decided. Also for the time after its emulator has ended."""
