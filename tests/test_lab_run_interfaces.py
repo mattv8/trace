@@ -324,6 +324,7 @@ def test_forty_waiting_requests_and_forty_waiting_agents_hold_nobody_up(store, s
 def people(identity_db, tmp_path, monkeypatch):
     from tracecad.identity.auth import bootstrap
 
+    earlier = set(threading.enumerate())  # A thread of another test may go on for its emptied books.
     monkeypatch.setenv("TRACE_PUBLIC_URL", "http://localhost")
     password = "synthetic test passphrase"
     bootstrap(identity_db, "owner@example.org", password, "Owner")
@@ -344,7 +345,7 @@ def people(identity_db, tmp_path, monkeypatch):
         assert owner.post(f"/api/projects/{NAME}/members", json={"email": f"{role}@example.org", "role": role}).is_success
     clients["store"], clients["db"] = store, identity_db
     yield clients
-    until(lambda: not any(thread.name == "lab-usage" for thread in threading.enumerate()))  # The books are emptied next.
+    until(lambda: not any(thread.name == "lab-usage" for thread in set(threading.enumerate()) - earlier))  # The books are emptied next.
 
 
 def usage_rows(db) -> list[dict]:
