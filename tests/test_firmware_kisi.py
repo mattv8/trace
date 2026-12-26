@@ -1,11 +1,10 @@
 """Bounded requests for kisi: the runner, the emulator service and the worker's client, with real processes and a stand-in
-kisi. Firmware runs keep their priority and their behaviour beside them."""
+kisi. Firmware runs keep their behaviour beside them."""
 
 import json
 import os
 import shutil
 import socket
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -84,12 +83,16 @@ def store_of(volume):
     return volume.with_name(volume.name + "-store")
 
 
+def place_of(volume):
+    return execution.places([volume])[0]
+
+
 def client(volume):
-    return execution.KisiClient(volume, store_of(volume))
+    return execution.KisiClient(place_of(volume), store_of(volume))
 
 
 def firmware(volume, qemu):
-    return execution.ServiceBackend(volume, qemu, store_of(volume))
+    return execution.ServiceBackend(place_of(volume), qemu, store_of(volume))
 
 
 def firmware_run(backend, volume):
@@ -97,16 +100,6 @@ def firmware_run(backend, volume):
         for name in execution.INPUTS:
             staged.create(name, b"")
         return backend.execute(RUN, staged, 100, list)
-
-
-def queue_run(volume, status, origin="hosted"):
-    ledger = store_of(volume) / "projects" / "p" / "firmware-lab" / "ledger.sqlite3"
-    ledger.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(ledger) as db:
-        db.execute("CREATE TABLE IF NOT EXISTS runs (origin TEXT, status TEXT)")
-        db.execute("DELETE FROM runs")
-        db.execute("INSERT INTO runs VALUES (?, ?)", (origin, status))
-    db.close()
 
 
 def pids(stub):
@@ -205,7 +198,7 @@ def test_the_image_and_its_source_note_pin_the_same_kisi():
 # --- the service ---------------------------------------------------------------------------------
 
 def ask(volume, message):
-    connection = execution.ServiceBackend(volume, volume, store_of(volume))._connect(5)
+    connection = execution.ServiceBackend(place_of(volume), volume, store_of(volume))._connect(5)
     with connection:
         connection.sendall(protocol.encode(message))
         return protocol.decode(protocol.read_line(connection, 10))
@@ -255,7 +248,7 @@ def test_ping_says_that_kisi_is_busy_and_health_stays_good(service, volume, stub
 
 def test_a_worker_that_leaves_ends_kisi(service, volume, stub):
     process = service("hang")
-    backend = execution.ServiceBackend(volume, volume, store_of(volume))
+    backend = execution.ServiceBackend(place_of(volume), volume, store_of(volume))
     with backend._staged(RUN) as staged:
         for name, data in INPUTS.items():
             staged.create(name, data)
@@ -376,15 +369,6 @@ def test_a_second_stop_is_the_answer(leaving, volume):
     assert len(requests) == 2
 
 
-def test_after_a_stop_a_waiting_firmware_run_goes_first(leaving, volume):
-    requests = leaving(stops=1, on_stop=lambda: queue_run(volume, "queued"))
-    started = time.monotonic()
-    with pytest.raises(ValueError, match="stopped during kisi's calculation"):
-        client(volume).run(kisi.QUICK, INPUTS, 1)
-    assert time.monotonic() - started < 4
-    assert len(requests) == 1
-
-
 # --- beside firmware runs ------------------------------------------------------------------------
 
 @pytest.mark.parametrize(("mode", "ended"), [
@@ -398,7 +382,7 @@ def test_the_next_firmware_run_works_after_every_end(service, volume, stub, qemu
 
 
 def test_a_firmware_run_waits_only_for_the_calculation_in_progress(service, volume, stub, qemu):
-    """The worker stays ready and takes the run; it starts as soon as kisi is done, before another request for kisi."""
+    """The worker stays ready and takes the run; it starts as soon as kisi is done. The next request for kisi lets it begin."""
     service("slow", restarts=True)
     asked = client(volume)
     order = []
@@ -413,12 +397,10 @@ def test_a_firmware_run_waits_only_for_the_calculation_in_progress(service, volu
     wait_until(stub.log.exists)
     backend = firmware(volume, qemu)
     assert backend.ready() is True
-    queue_run(volume, "running")
     started = time.monotonic()
     firmware_run(backend, volume)
     waited = time.monotonic() - started
     order.append("firmware")
-    queue_run(volume, "passed")
     thread.join(timeout=30)
     assert order == ["kisi 1", "firmware", "kisi 2"]
     assert waited < 1.5 + 6
@@ -482,21 +464,6 @@ def test_waiting_for_a_silent_service_leaves_firmware_runs_queued(volume, qemu, 
     assert not any(answers)
 
 
-@pytest.mark.parametrize("status", ["queued", "running"])
-def test_kisi_never_starts_while_a_firmware_run_waits(service, volume, stub, status):
-    service()
-    queue_run(volume, status)
-    with pytest.raises(execution.Busy, match="firmware runs go first"):
-        client(volume).run(kisi.QUICK, INPUTS, 0.5)
-    assert not stub.log.exists()
-
-
-def test_runs_of_a_local_worker_do_not_hold_kisi_back(service, volume, stub):
-    service()
-    queue_run(volume, "queued", origin="local")
-    assert client(volume).run(kisi.QUICK, INPUTS, 5)[0] in ("complete", "exited")
-
-
 def test_kisi_does_not_touch_the_volume_during_a_firmware_run(service, volume, stub, qemu):
     service()
     backend = firmware(volume, qemu)
@@ -516,32 +483,46 @@ def test_a_firmware_run_gives_up_when_the_service_never_comes_back(volume, stub,
     os.close(turn)
 
 
-def broken_ledger(volume, data):
-    ledger = store_of(volume) / "projects" / "broken" / "firmware-lab" / "ledger.sqlite3"
-    ledger.parent.mkdir(parents=True)
-    ledger.write_bytes(data)
+# --- beside qualification runs ---------------------------------------------------------------------
 
-
-@pytest.mark.parametrize("data", [b"", b"not a database" * 100], ids=["empty", "damaged"])
-def test_a_ledger_that_cannot_be_read_does_not_hold_kisi_back(service, volume, stub, data):
+def test_kisi_waits_until_a_qualification_ends(service, volume, stub):
     service()
-    broken_ledger(volume, data)
+    interlock = execution.Interlock(store_of(volume), exclusive=True)
+    works = interlock.enter("qualification")
+    with pytest.raises(execution.Busy, match="firmware runs go first"):
+        client(volume).run(kisi.QUICK, INPUTS, 0.5)
+    assert not stub.log.exists()
+    os.close(works)
     assert client(volume).run(kisi.QUICK, INPUTS, 5)[0] in ("complete", "exited")
+    assert not interlock.works("impedance")
 
 
-def test_a_broken_ledger_does_not_hide_a_waiting_run(volume):
-    broken_ledger(volume, b"not a database" * 100)
-    queue_run(volume, "queued")
-    assert client(volume)._firmware_waits() is True
+def test_a_qualification_finds_kisi_at_work(service, volume, stub):
+    service("slow")
+    interlock = execution.Interlock(store_of(volume), exclusive=True)
+    thread = threading.Thread(target=lambda: client(volume).run(kisi.QUICK, INPUTS, 5))
+    thread.start()
+    wait_until(stub.log.exists)
+    assert interlock.works("impedance")
+    assert interlock.enter("qualification") is None
+    thread.join(timeout=20)
+    works = interlock.enter("qualification")
+    assert works is not None
+    os.close(works)
 
 
-def test_a_locked_ledger_may_hold_a_waiting_run(volume, monkeypatch):
-    monkeypatch.setattr(execution, "_LEDGER_SECONDS", 0.1)
-    queue_run(volume, "passed")
-    ledger = store_of(volume) / "projects" / "p" / "firmware-lab" / "ledger.sqlite3"
-    writer = sqlite3.connect(ledger, isolation_level=None)
-    writer.execute("BEGIN EXCLUSIVE")
-    assert client(volume)._firmware_waits() is True
-    writer.execute("ROLLBACK")
-    writer.close()
-    assert client(volume)._firmware_waits() is False
+def test_kisi_works_in_its_own_place_beside_a_run(service, volume, stub, qemu, monkeypatch):
+    """Seven folders: a run stays staged in the first while kisi is asked in the last."""
+    service()
+    folders = [Path(tempfile.mkdtemp(prefix="ks-")) for _ in range(6)]
+    monkeypatch.setenv("TRACE_EMULATOR_DIR", ":".join(map(str, [*folders, volume])))
+    try:
+        backend = execution.ServiceBackend(execution.service_places()[0], qemu, store_of(volume))
+        with backend.stage(RUN, folder(volume)) as staged:
+            staged.create("flash.bin", b"data")
+            ended, _ = execution.KisiClient.from_environment(store_of(volume)).run(kisi.QUICK, INPUTS, 5)
+            assert ended in ("complete", "exited")
+            assert staged.stat("flash.bin") is not None
+    finally:
+        for path in folders:
+            shutil.rmtree(path, ignore_errors=True)

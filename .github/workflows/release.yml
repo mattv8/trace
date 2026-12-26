@@ -86,19 +86,14 @@ jobs:
           password="$(openssl rand -hex 32)"
           printf '\nPOSTGRES_PASSWORD=%s\nPORT=18301\nTRACE_BIND_IP=127.0.0.1\n' "$password" >> "$smoke_dir/.env"
           export STACK_IMAGE="$IMAGE:$TAG"
-          cat > "$smoke_dir/compose.override.yml" <<'EOF'
-          services:
-            web:
-              image: ${STACK_IMAGE:?}
-            worker:
-              image: ${STACK_IMAGE:?}
-            emulator:
-              image: ${STACK_IMAGE:?}
-          EOF
+          # Every service but the database runs the image under test.
+          override="$(docker compose --project-directory "$smoke_dir" config --format json |
+            jq --arg image "$STACK_IMAGE" '{services: (.services | del(.db) | map_values({image: $image}))}')"
+          printf '%s\n' "$override" > "$smoke_dir/compose.override.yml"
           export COMPOSE_PROJECT_NAME="trace-smoke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           trap 'docker compose --project-directory "$smoke_dir" logs --no-color || true' ERR
           docker compose --project-directory "$smoke_dir" config --format json |
-            jq -e --arg image "$STACK_IMAGE" '[.services.web.image, .services.worker.image, .services.emulator.image] | all(. == $image)'
+            jq -e --arg image "$STACK_IMAGE" '[.services | del(.db)[].image] | length > 2 and all(. == $image)'
           docker run --rm --network none "$STACK_IMAGE" sh docker/scripts/smoke.sh
           docker compose --project-directory "$smoke_dir" up -d --wait --pull missing
           curl -fsS -H 'Host: localhost' http://127.0.0.1:18301/api/health/ready \

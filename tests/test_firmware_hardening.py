@@ -57,7 +57,7 @@ def store_of(volume: Path) -> Path:
 
 
 def backend_of(volume: Path, binary: Path) -> execution.ServiceBackend:
-    return execution.ServiceBackend(volume, binary, store_of(volume))
+    return execution.ServiceBackend(execution.places([volume])[0], binary, store_of(volume))
 
 
 def stage_inputs(volume: Path, run: str = RUN) -> Path:

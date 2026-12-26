@@ -1,26 +1,27 @@
 """Firmware QEMU back ends: a Docker container for source checkouts, the emulator service in the stack."""
 
+import ctypes
 import fcntl
 import os
 import queue
 import re
 import socket
-import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
-from contextlib import closing, contextmanager, suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
 from tracecad.esp32.emulator import Launch, arguments
 from tracecad.firmware import emulator_service, kisi
-from tracecad.sim.allowance import Allowance
+from tracecad.sim.allowance import TICK_S, Allowance, Course, Ended, Reached
 from tracecad.sim.host import machine_cores, memory_bytes
 
 _WALL_SECONDS = 120
@@ -28,6 +29,10 @@ _DOCKER_SECONDS = 10
 OUTPUT_LIMIT = 16 * 1024 * 1024
 _DIAGNOSTIC_LIMIT = 1024 * 1024
 _COMMAND_LIMIT = 4096
+_ALIVE_SECONDS = 0.2
+_LOOK_SECONDS = 0.02
+_GUARD = Path(__file__).with_name("guard.sh")
+_KILLED = 128 + 9  # What a shell answers for a command that SIGKILL ended.
 _IMAGE = re.compile(r"[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9._-]+)?", re.ASCII)
 _IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}", re.ASCII)
 _RUN_ID = re.compile(r"[0-9a-f]{32}", re.ASCII)
@@ -37,6 +42,7 @@ OUTPUTS = ("tap.txt", "lab.events", "uart.log")
 STOP = object()
 INPUTS = ("flash.bin", "efuse.bin", "lab.script")
 CLOCK = "lab.clock"
+_FALLOC_KEEP_SIZE, _FALLOC_PUNCH_HOLE = 1, 2
 _CLOCK_BYTES = 8
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -45,6 +51,13 @@ _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 class ContainerCleanupError(ValueError):
     pass
+
+
+class OldImage(ValueError):
+    """The emulator cannot run what users ask for now. The text is for people."""
+
+    def __init__(self):
+        super().__init__("This emulator image is older than Trace. Build it again.")
 
 
 LIVE, LONG, SHORT, QUALIFICATION, IMPEDANCE = "live", "long", "short", "qualification", "impedance"
@@ -235,8 +248,8 @@ def _check_outputs(stage: RunFolder) -> None:
             raise ValueError(f"invalid or oversized {name}")
 
 
-def _check_parameters(run_id: str, end_ns: int, pump) -> None:
-    if type(end_ns) is not int or not 1 <= end_ns <= 60_000_000_000 or not callable(pump):
+def _check_parameters(run_id: str, end_ns: int, pump, longest_ns: int = emulator_service.END_NS_LIMIT) -> None:
+    if type(end_ns) is not int or not 1 <= end_ns <= longest_ns or not callable(pump):
         raise ValueError("invalid execution parameters")
     if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
         raise ValueError("invalid run identity")
@@ -272,6 +285,8 @@ class _Commands:
             commands, error = self.responses.get_nowait()
         except queue.Empty:
             return []
+        if isinstance(error, Ended):
+            raise error
         if error is not None:
             raise ValueError("control pump failed") from error
         if commands is STOP:
@@ -292,6 +307,94 @@ def _checked(commands: list[bytes], pending: bytearray) -> None:
         pending.extend(command)
         if len(pending) > _COMMAND_LIMIT:
             raise ValueError("control backlog exceeded")
+
+
+class _Control:
+    """The lines to a user's run and, from a thread of its own, its sign of life. That thread touches no database.
+
+    A line that cannot be written is no error here: how the run ended says more.
+    """
+
+    def __init__(self, write: Callable[[bytes], int]):
+        self._write = write
+        self._outgoing = bytearray()
+        self._lock = threading.Lock()
+        self._closed = threading.Event()
+        threading.Thread(target=self._keep_alive, daemon=True).start()
+
+    def send(self, lines: bytes) -> None:
+        with self._lock:
+            self._outgoing.extend(lines)
+            if len(self._outgoing) > _COMMAND_LIMIT:
+                raise ValueError("control backlog exceeded")
+            self._flush()
+
+    def close(self) -> None:
+        """Nothing is written after this returns."""
+        with self._lock:
+            self._closed.set()
+
+    def _keep_alive(self) -> None:
+        while not self._closed.wait(_ALIVE_SECONDS):
+            with self._lock:
+                if not self._closed.is_set():
+                    if not self._outgoing:
+                        self._outgoing.extend(emulator_service.ALIVE)
+                    self._flush()
+
+    def _flush(self) -> None:
+        with suppress(OSError):
+            while self._outgoing:
+                del self._outgoing[:self._write(self._outgoing)]
+
+
+class _Attendance:
+    """Stays with a user's run from its acceptance to its end: hands on its turns and commands, and says how far it is."""
+
+    def __init__(self, stage: RunFolder, end_ns: int, allowance: Allowance, *, realtime: bool):
+        self.course = Course(allowance)
+        self._stage, self._end_ns = stage, end_ns
+        # The clock of a sleeping chip follows real time and would jump after a pause.
+        self._can_pause = not realtime
+        self._works = True
+
+    def follow(self, write: Callable[[bytes], int], pump: Callable[[], list[bytes]], ended: Callable[[], object | None]):
+        """Return what `ended` says once it is not None. The allowance and the pump may raise Ended before that."""
+        control, commands = _Control(write), _Commands(pump)
+        next_tick = time.monotonic()
+        try:
+            while (answer := ended()) is None:
+                if time.monotonic() >= next_tick:
+                    self._tick(control)
+                    next_tick = time.monotonic() + TICK_S
+                self._hand_on(commands.take(), control)
+                time.sleep(_LOOK_SECONDS)
+            self._look()
+            return answer
+        finally:
+            commands.close()
+            control.close()
+
+    def _look(self) -> None:
+        at_ns = self._stage.clock()
+        if at_ns is not None:
+            self.course.reach(Reached("s", at_ns / 1e9, self._end_ns / 1e9, min(1.0, at_ns / self._end_ns)))
+
+    def _tick(self, control: _Control) -> None:
+        self._look()
+        works = self.course.tick(can_pause=self._can_pause)
+        if works != self._works:
+            control.send(emulator_service.CONTINUE if works else emulator_service.PAUSE)
+            self._works = works
+
+    @staticmethod
+    def _hand_on(commands, control: _Control) -> None:
+        if commands is STOP:
+            raise ValueError("invalid control commands")
+        lines = bytearray()
+        _checked(commands, lines)
+        if lines:
+            control.send(bytes(lines))
 
 
 def _supervise(process, stage: RunFolder, diagnostics, pump: Callable[[], list[bytes]]) -> int:
@@ -338,20 +441,79 @@ def _check_diagnostics(diagnostics) -> None:
         raise ValueError("diagnostic output limit exceeded")
 
 
-def _command(root: Path, image: str, end_ns: int, run_id: str, store_label: str, cidfile: Path,
-             *, realtime: bool = False, faults: str | None = None) -> list[str]:
+def _container(root: Path, run_id: str, store_label: str, cidfile: Path, limits: Sequence[str] = ()) -> list[str]:
+    """`docker run` up to its entry point: one sandbox for every run, with further `limits` for evidence."""
     return [
         "docker", "run", "-i", "--pull", "never", "--cidfile", str(cidfile), "--name", container_name(run_id),
         "--label", "trace.firmware.run=" + run_id, "--label", "trace.firmware.store=" + store_label,
         "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--read-only", "--memory", "512m", "--pids-limit", "128", "--cpus", "2",
-        "--ulimit", f"fsize={OUTPUT_LIMIT}:{OUTPUT_LIMIT}", "--shm-size", "16m",
+        *limits, "--shm-size", "16m",
         "--log-driver", "none", "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
         "--user", f"{os.getuid()}:{os.getgid()}",
-        "--mount", f"type=bind,src={root},dst=/work", "--entrypoint", "timeout",
+        "--mount", f"type=bind,src={root},dst=/work", "--entrypoint",
+    ]
+
+
+def _command(root: Path, image: str, end_ns: int, run_id: str, store_label: str, cidfile: Path,
+             *, realtime: bool = False, faults: str | None = None) -> list[str]:
+    limits = ["--ulimit", f"fsize={OUTPUT_LIMIT}:{OUTPUT_LIMIT}"]
+    return [
+        *_container(root, run_id, store_label, cidfile, limits), "timeout",
         image, "--foreground", "-k", "5", str(_WALL_SECONDS + 10), "qemu-system-xtensa",
         *qemu_arguments("/work", end_ns, realtime=realtime, faults=faults),
     ]
+
+
+def _user_command(root: Path, image: str, end_ns: int, run_id: str, store_label: str, cidfile: Path,
+                  *, realtime: bool = False) -> list[str]:
+    """The guard is handed over as text, because the image may be the emulator alone."""
+    return [
+        *_container(root, run_id, store_label, cidfile), "sh",
+        image, "-c", _GUARD.read_text(encoding="ascii"), "guard", "qemu-system-xtensa",
+        *user_arguments("/work", end_ns, realtime=realtime, clock=f"/tmp/{CLOCK}"),
+    ]
+
+
+def _longest(allowance: Allowance | None) -> int:
+    return emulator_service.END_NS_LIMIT if allowance is None else emulator_service.LONGEST_NS
+
+
+def _evidence_status(process, stage: RunFolder, diagnostics, pump, end_ns: int):
+    status = _supervise(process, stage, diagnostics, pump)
+    if status is not STOP and status:
+        raise ValueError("QEMU exited unsuccessfully")
+    _check_outputs(stage)
+    _check_diagnostics(diagnostics)
+    if status is not STOP:
+        _check_end_marker(diagnostics, end_ns)
+    return status
+
+
+def _user_status(process, diagnostics, pump, end_ns: int, attendance: _Attendance) -> int:
+    os.set_blocking(process.stdin.fileno(), False)
+
+    def ended() -> int | None:
+        _check_diagnostics(diagnostics)
+        return process.poll()
+
+    status = attendance.follow(lambda lines: os.write(process.stdin.fileno(), lines), pump, ended)
+    _check_diagnostics(diagnostics)
+    if status == _KILLED:
+        raise attendance.course.ended("MEMORY")
+    diagnostics.seek(0)
+    if status and emulator_service.OLD_IMAGE_WORD in diagnostics.read():
+        raise OldImage
+    if status:
+        raise ValueError("QEMU exited unsuccessfully")
+    _check_end_marker(diagnostics, end_ns)
+    return status
+
+
+def _check_end_marker(diagnostics, end_ns: int) -> None:
+    diagnostics.seek(0)
+    if end_marker(end_ns).encode() not in diagnostics.read().split(b"\n")[:-1]:
+        raise ValueError("missing QEMU end marker")
 
 
 def _read_container_id(cidfile: Path) -> str | None:
@@ -388,9 +550,9 @@ class DockerBackend:
     def execute(self, run_id: str, stage: RunFolder, end_ns: int, pump: Callable[[], list[bytes]],
                 *, realtime: bool = False, faults: str | None = None, allowance: Allowance | None = None) -> str:
         """Run one QEMU process, with at most one scheduled fault, and return its immutable Docker image ID."""
-        if allowance is not None:
-            raise NotImplementedError
-        _check_parameters(run_id, end_ns, pump)
+        if allowance is not None and faults is not None:
+            raise ValueError("scheduled faults are for evidence")
+        _check_parameters(run_id, end_ns, pump, _longest(allowance))
         _validate_stage(stage)
         env = _environment()
         identity = _resolve(self.image, env)
@@ -398,22 +560,21 @@ class DockerBackend:
         cleanup_error = None
         with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryFile() as diagnostics:
             cidfile = Path(temporary) / "cid"
+            if allowance is None:
+                command = _command(stage.path, identity, end_ns, run_id, self.store_label, cidfile, realtime=realtime,
+                                   faults=faults)
+            else:
+                command = _user_command(stage.path, identity, end_ns, run_id, self.store_label, cidfile, realtime=realtime)
             try:
                 try:
                     process = subprocess.Popen(
-                        _command(stage.path, identity, end_ns, run_id, self.store_label, cidfile, realtime=realtime,
-                                 faults=faults),
-                        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=diagnostics, env=env,
+                        command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=diagnostics, env=env,
                     )
-                    status = _supervise(process, stage, diagnostics, pump)
-                    if status is not STOP and status:
-                        raise ValueError("QEMU exited unsuccessfully")
-                    _check_outputs(stage)
-                    _check_diagnostics(diagnostics)
-                    diagnostics.seek(0)
-                    if (status is not STOP and end_marker(end_ns).encode()
-                            not in diagnostics.read().split(b"\n")[:-1]):
-                        raise ValueError("missing QEMU end marker")
+                    if allowance is None:
+                        status = _evidence_status(process, stage, diagnostics, pump, end_ns)
+                    else:
+                        attendance = _Attendance(stage, end_ns, allowance, realtime=realtime)
+                        status = _user_status(process, diagnostics, pump, end_ns, attendance)
                     if not all(_is_regular(stage, name) for name in OUTPUTS):
                         raise ValueError("missing QEMU output")
                 finally:
@@ -523,12 +684,14 @@ _PING_SECONDS = 2
 _BUSY_SECONDS = 15
 _BUSY_RETRY_SECONDS = 0.5
 _TURN_RETRY_SECONDS = 0.2
-_LEDGER_SECONDS = 5
-_PRIMARY_CODE = 0xff  # SQLite puts details of an error above its first byte.
 _RESTART_SECONDS = 45
 _KISI_SECONDS = kisi.Limits().seconds + emulator_service.STOP_SECONDS + 5
 # How long a firmware run may wait for the request of kisi that is in progress, and for the service's restart after it.
 _LENT_SECONDS = _KISI_SECONDS + _DRAIN_SECONDS + _RESTART_SECONDS
+
+
+# What a user's run says at its end in the words of the service, and the code of Ended for it.
+_ENDED_BY = {"memory": "MEMORY", "output-limit": "OUTPUT"}
 
 
 class _Exchange:
@@ -576,12 +739,36 @@ def _private_directory(path: Path):
         os.close(descriptor)
 
 
+def _punch_hole(descriptor: int, length: int) -> None:
+    """Free the first bytes of a file. Only Linux can, and only there does the service have a volume of its own."""
+    if sys.platform != "linux":
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.fallocate.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64)
+    if libc.fallocate(descriptor, _FALLOC_KEEP_SIZE | _FALLOC_PUNCH_HOLE, 0, length):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
 class _Staged(RunFolder):
     """A run folder on the shared volume: staged under a temporary name, published before the run starts."""
 
     def __init__(self, descriptor: int, path: Path, root: int, staging: str, final: str):
         super().__init__(descriptor, path)
         self.root, self.staging, self.final = root, staging, final
+
+    def forget(self, name: str, offset: int) -> None:
+        """Give the volume the room back while QEMU goes on writing: the file keeps its size and gets a hole.
+
+        From the start each time, because a page is only freed when one call covers it.
+        """
+        if offset <= 0:
+            return
+        descriptor = os.open(name, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=self.descriptor)
+        try:
+            _punch_hole(descriptor, offset)
+        finally:
+            os.close(descriptor)
 
     def publish(self) -> None:
         os.rename(self.staging, self.final, src_dir_fd=self.root, dst_dir_fd=self.root)
@@ -618,6 +805,34 @@ def _first_line(connection: socket.socket, buffer: bytearray) -> bytes:
     return _take_line(buffer)
 
 
+def _final_answer(connection: socket.socket, buffer: bytearray) -> dict | None:
+    """The service's one answer after acceptance, or None while it has not come."""
+    if b"\n" not in buffer:
+        received = _receive(connection)
+        if received is not None:
+            buffer.extend(received)
+        if b"\n" not in buffer:
+            if len(buffer) > emulator_service.MAX_LINE:
+                raise ValueError("emulator line too long")
+            return None
+    line = _take_line(buffer)
+    if buffer:
+        raise ValueError("data after emulator answer")
+    return emulator_service.decode(line)
+
+
+def _attended_run(connection: socket.socket, pump: Callable[[], list[bytes]], buffer: bytearray,
+                  attendance: _Attendance) -> dict:
+    connection.setblocking(False)
+    answer = attendance.follow(connection.send, pump, lambda: _final_answer(connection, buffer))
+    ended = answer.get("ended")
+    if type(ended) is str and ended in _ENDED_BY:
+        raise attendance.course.ended(_ENDED_BY[ended])
+    if ended == emulator_service.OLD_IMAGE:
+        raise OldImage
+    return answer
+
+
 def _service_run(connection: socket.socket, stage: RunFolder, pump: Callable[[], list[bytes]],
                  buffer: bytearray) -> dict:
     """Send control lines and wait for the service's one answer, within the wall limit."""
@@ -639,17 +854,9 @@ def _service_run(connection: socket.socket, stage: RunFolder, pump: Callable[[],
                     del pending[:connection.send(pending)]
                 except BlockingIOError:
                     pass
-            if b"\n" not in buffer:
-                received = _receive(connection)
-                if received is not None:
-                    buffer.extend(received)
-                if b"\n" not in buffer and len(buffer) > emulator_service.MAX_LINE:
-                    raise ValueError("emulator line too long")
-            if b"\n" in buffer:
-                line = _take_line(buffer)
-                if buffer:
-                    raise ValueError("data after emulator answer")
-                return emulator_service.decode(line)
+            answer = _final_answer(connection, buffer)
+            if answer is not None:
+                return answer
             time.sleep(0.02)
     finally:
         commands.close()
@@ -930,12 +1137,10 @@ class ServiceBackend:
                 emulator_service.remove_entry(root, staging)
                 emulator_service.remove_entry(root, run_id)
 
-    def _accepted(self, run_id: str, end_ns: int, digest: str, state: _Exchange,
-                  *, realtime: bool = False) -> bytearray:
+    def _accepted(self, run_id: str, params: dict, digest: str, state: _Exchange,
+                  before_retry: Callable[[], object] = lambda: None) -> bytearray:
         request = {"schema": emulator_service.SCHEMA, "run": run_id, "emulator": emulator_service.EMULATOR,
-                   "chip": emulator_service.CHIP, "params": {"end_ns": end_ns}}
-        if realtime:
-            request["params"]["realtime"] = True
+                   "chip": emulator_service.CHIP, "params": params}
         deadline = time.monotonic() + _BUSY_SECONDS
         while True:
             connection = self._connect(_CONNECT_SECONDS)
@@ -948,18 +1153,17 @@ class ServiceBackend:
                 if answer["sha256"] != digest:
                     raise ValueError("emulator binary differs")
                 return buffer
-            if (answer == {"refused": "busy"} and time.monotonic() < deadline
-                    and _drain(connection, _CONNECT_SECONDS)):
-                time.sleep(_BUSY_RETRY_SECONDS)
-                continue
+            if answer == {"refused": "busy"} and time.monotonic() < deadline:
+                before_retry()
+                if _drain(connection, _CONNECT_SECONDS):
+                    time.sleep(_BUSY_RETRY_SECONDS)
+                    continue
             raise ValueError("emulator refused the run")
 
     def execute(self, run_id: str, stage: RunFolder, end_ns: int, pump: Callable[[], list[bytes]],
                 *, realtime: bool = False, allowance: Allowance | None = None) -> str:
         """Run one QEMU process in the service; return its binary's identity when the run is complete."""
-        if allowance is not None:
-            raise NotImplementedError
-        _check_parameters(run_id, end_ns, pump)
+        _check_parameters(run_id, end_ns, pump, _longest(allowance))
         if not isinstance(stage, _Staged):
             raise ValueError("invalid stage")  # noqa: TRY004 - public error contract
         try:
@@ -967,24 +1171,34 @@ class ServiceBackend:
             self._mark()
         except OSError as error:
             raise ValueError("QEMU execution failed") from error
+        params = {"end_ns": end_ns, **({"realtime": True} if realtime else {})}
         state = _Exchange()
         try:
             stage.publish()
-            buffer = self._accepted(run_id, end_ns, digest, state, realtime=realtime)
-            answer = _service_run(state.connection, stage, pump, buffer)
+            if allowance is None:
+                buffer = self._accepted(run_id, params, digest, state)
+                answer = _service_run(state.connection, stage, pump, buffer)
+            else:
+                attendance = _Attendance(stage, end_ns, allowance, realtime=realtime)
+                attendance.course.tick()
+                buffer = self._accepted(run_id, {**params, "allowance": True}, digest, state, attendance.course.tick)
+                answer = _attended_run(state.connection, pump, buffer, attendance)
         except SystemExit:
             self._settle(state, _TERM_DRAIN_SECONDS)
             raise
         except OSError as error:
             self._settle(state, _DRAIN_SECONDS)
             raise ValueError("QEMU execution failed") from error
+        except Ended:
+            self._settle(state, _DRAIN_SECONDS)
+            self._check_clean()
+            raise
         except BaseException:
             self._settle(state, _DRAIN_SECONDS)
             raise
         self._settle(state, _DRAIN_SECONDS)
         if answer is STOP:
-            if self._unconfirmed.exists():
-                raise ValueError("QEMU cleanup not confirmed")
+            self._check_clean()
             _check_outputs(stage)
             if not all(_is_regular(stage, name) for name in OUTPUTS):
                 raise ValueError("missing QEMU output")
@@ -996,6 +1210,11 @@ class ServiceBackend:
         if not all(_is_regular(stage, name) for name in OUTPUTS):
             raise ValueError("missing QEMU output")
         return "emulator:" + digest
+
+    def _check_clean(self) -> None:
+        """A run that was ended from here has ended only when its container says so."""
+        if self._unconfirmed.exists():
+            raise ValueError("QEMU cleanup not confirmed")
 
     def containers(self) -> dict[str, str]:
         """The service's container is not the worker's to manage."""
@@ -1044,11 +1263,10 @@ class _UpToLineEnd:
 
 
 class KisiClient:
-    """Sends one request at a time to kisi in the emulator service. Firmware runs that wait always go first."""
+    """Sends one request at a time to kisi in the emulator service that serves it."""
 
     def __init__(self, place: Place, store_root: Path, interlock: Interlock | None = None):
         self._service = ServiceBackend(place, Path(emulator_service.BINARY), store_root)
-        self._store_root = Path(store_root)
         self._interlock = interlock or Interlock(store_root, exclusive=True)
 
     @classmethod
@@ -1074,8 +1292,8 @@ class KisiClient:
                 raise stopped from None
             return self._ask(turn, mode, inputs)
 
-    def _ask(self, turn: int, mode: str, inputs: dict[str, bytes]) -> tuple[str, bytes]:
-        """One request. It gives the turn back in every case."""
+    def _ask(self, turns: tuple[int, int], mode: str, inputs: dict[str, bytes]) -> tuple[str, bytes]:
+        """One request. It gives the turns back in every case."""
         try:
             run_id = uuid.uuid4().hex
             with self._service._staged(run_id) as folder:
@@ -1087,38 +1305,26 @@ class KisiClient:
         except OSError as error:
             raise ValueError("The volume shared with the emulator service could not take kisi's files") from error
         finally:
-            os.close(turn)
+            for turn in turns:
+                os.close(turn)
 
-    def _turn(self, patience_s: float) -> int:
-        """Take the service when no firmware run waits for it and it is idle."""
+    def _turn(self, patience_s: float) -> tuple[int, int]:
+        """Take the service when it is idle, and the turn beside qualification runs."""
         deadline = time.monotonic() + patience_s
         while True:
             # The service must answer before the turn is taken: a firmware worker counts a taken turn as a kisi that works.
-            if not self._firmware_waits() and self._service.idle():
+            if self._service.idle():
                 turn = self._service.try_turn()
                 if turn is not None:
-                    # Asked again under the lock: a run that was queued meanwhile goes first.
-                    if not self._firmware_waits() and not self._service._blocked() and self._service.idle():
-                        return turn
+                    # Asked again under the lock: a run may have come and gone meanwhile.
+                    if not self._service._blocked() and self._service.idle():
+                        interlocked = self._interlock.enter(IMPEDANCE)
+                        if interlocked is not None:
+                            return turn, interlocked
                     os.close(turn)
             if time.monotonic() >= deadline:
                 raise Busy(f"The emulator service had no time for kisi within {patience_s:.0f} s; firmware runs go first")
             time.sleep(_BUSY_RETRY_SECONDS)
-
-    def _firmware_waits(self) -> bool:
-        """Whether a run of any project is queued for the service's worker, or taken but not yet staged.
-
-        A locked ledger may hold one. One that cannot be read is skipped, as the firmware worker skips its project.
-        """
-        for ledger in self._store_root.glob("projects/*/firmware-lab/ledger.sqlite3"):
-            try:
-                with closing(sqlite3.connect(f"{ledger.resolve().as_uri()}?mode=ro", uri=True, timeout=_LEDGER_SECONDS)) as db:
-                    if db.execute("SELECT 1 FROM runs WHERE origin='hosted' AND status IN ('queued','running') LIMIT 1").fetchone():
-                        return True
-            except sqlite3.DatabaseError as error:
-                if error.sqlite_errorcode & _PRIMARY_CODE in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-                    return True
-        return False
 
     def _exchange(self, run_id: str, mode: str) -> str:
         try:

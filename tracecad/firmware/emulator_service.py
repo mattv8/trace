@@ -1,5 +1,8 @@
 """The firmware emulator service: one patched QEMU run at a time over the trace.emulator/1 socket protocol.
 
+A run of a user, which carries an allowance, has no limits of its own here: the worker decides how long it works and when it
+pauses, and must show every few moments that it is still there. Runs without one are evidence and keep their fixed limits.
+
 It also takes one other, bounded kind of request between firmware runs: kisi, over files staged like a run's.
 
 It runs as PID 1 of the `emulator` container and exits after each run, so that the restart policy gives every run a
@@ -23,6 +26,7 @@ import sys
 import tempfile
 import time
 import traceback
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -46,6 +50,12 @@ MAX_PENDING = 8
 MAX_NAMED_PROCESSES = 8
 # The longest a run's connection can stay open after acceptance; a worker waits this long before it trusts the service again.
 LONGEST_LIFE_SECONDS = RUN_SECONDS + STOP_SECONDS + 10
+# A user's run ends when its worker says nothing for this long.
+SILENCE_SECONDS = 60
+# It stands still while its volume has less room than the first, and goes on from the second.
+HOLD_BELOW_BYTES, GO_ON_FROM_BYTES = 16 * 1024 * 1024, 32 * 1024 * 1024
+PAUSE, CONTINUE, ALIVE = b"P\n", b"C\n", b"K\n"
+OLD_IMAGE, OLD_IMAGE_WORD = "old-image", b"lab-clock"
 # Directory levels the iterative removal holds open at once; the volume's inode limit (64) is far below it.
 MAX_REMOVAL_DEPTH = 256
 END_NS_LIMIT = 60_000_000_000
@@ -54,6 +64,7 @@ LONGEST_NS = 2**53 - 1
 _RUN = re.compile(r"[0-9a-f]{32}", re.ASCII)
 _REQUEST_KEYS = {"schema", "run", "emulator", "chip", "params"}
 _KISI_KEYS = {"schema", "run", "kisi", "mode"}
+_FLAGS = {"realtime", "allowance"}
 _PING_KEYS = {"schema", "ping"}
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _PR_SET_PDEATHSIG = 1
@@ -92,6 +103,7 @@ class Request:
     end_ns: int
     part: Part
     realtime: bool = False
+    allowance: bool = False
 
 
 @dataclass(frozen=True)
@@ -194,13 +206,14 @@ def _request(message: dict) -> Request:
         raise Refused("unsupported")
     part = PARTS[(emulator, chip)]
     if (type(params) is not dict or not set(part.params) <= set(params)
-            or set(params) - set(part.params) - {"realtime"}
-            or type(params.get("realtime", False)) is not bool):
+            or set(params) - set(part.params) - _FLAGS
+            or any(type(params.get(flag, False)) is not bool for flag in _FLAGS)):
         raise ProtocolError("invalid parameters")
     end_ns = params["end_ns"]
-    if type(end_ns) is not int or not 1 <= end_ns <= END_NS_LIMIT:
+    allowance = params.get("allowance", False)
+    if type(end_ns) is not int or not 1 <= end_ns <= (LONGEST_NS if allowance else END_NS_LIMIT):
         raise ProtocolError("invalid end_ns")
-    return Request(run=run, end_ns=end_ns, part=part, realtime=params.get("realtime", False))
+    return Request(run=run, end_ns=end_ns, part=part, realtime=params.get("realtime", False), allowance=allowance)
 
 
 def _kisi_request(message: dict) -> KisiRequest:
@@ -246,6 +259,19 @@ def _harden() -> bool:
 def _child_limits() -> None:
     resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_OUTPUT, MAX_OUTPUT))
     _prctl(_PR_SET_PDEATHSIG, signal.SIGKILL)
+
+
+def _largest_file() -> int:
+    """What the container lets a file grow to. An older docker-compose.yml sets a limit."""
+    return resource.getrlimit(resource.RLIMIT_FSIZE)[1]
+
+
+def _user_child_limits() -> None:
+    resource.setrlimit(resource.RLIMIT_FSIZE, (_largest_file(), _largest_file()))
+    _prctl(_PR_SET_PDEATHSIG, signal.SIGKILL)
+    with suppress(OSError):
+        # When the container runs out of memory the kernel ends the run and not this service, which says so.
+        Path("/proc/self/oom_score_adj").write_text("1000")
 
 
 class _Folder:
@@ -446,6 +472,55 @@ def _oversized(folder: _Folder, stderr, limit: int = MAX_OUTPUT) -> bool:
     return False
 
 
+class _UserRun:
+    """QEMU of a user's run and what its worker says about it."""
+
+    def __init__(self, process: subprocess.Popen, volume: Path):
+        self.outgoing = bytearray()
+        self._process, self._volume = process, volume
+        self._incoming = bytearray()
+        self._heard = time.monotonic()
+        self._paused = self._held = self._stands = False
+
+    def listen(self, connection: socket.socket) -> str | None:
+        """Take the lines that have come. Says how that ends the run, if it does: "closed", "invalid" or "silence"."""
+        try:
+            chunk = connection.recv(MAX_LINE)
+        except BlockingIOError:
+            return "silence" if time.monotonic() - self._heard >= SILENCE_SECONDS else None
+        except OSError:
+            return "closed"
+        if not chunk:
+            return "closed"
+        self._incoming += chunk
+        while (end := self._incoming.find(b"\n")) >= 0:
+            if not self._obey(bytes(self._incoming[:end + 1])):
+                return "invalid"
+            del self._incoming[:end + 1]
+            self._heard = time.monotonic()
+        return "invalid" if max(len(self._incoming), len(self.outgoing)) > MAX_LINE else None
+
+    def _obey(self, line: bytes) -> bool:
+        """Whether the line is one that a worker may send."""
+        if line in (PAUSE, CONTINUE):
+            self._paused = line == PAUSE
+        elif _execution().valid_command(line):
+            self.outgoing.extend(line)
+        elif line != ALIVE:
+            return False
+        return True
+
+    def stand_or_go(self) -> None:
+        """Stop or continue QEMU. A pause for others and a hold for room are two reasons; it works without both only."""
+        room = os.statvfs(self._volume)
+        free = room.f_bavail * room.f_frsize
+        self._held = free < (GO_ON_FROM_BYTES if self._held else HOLD_BELOW_BYTES)
+        stands = self._paused or self._held
+        if stands != self._stands:
+            self._process.send_signal(signal.SIGSTOP if stands else signal.SIGCONT)
+            self._stands = stands
+
+
 class Service:
     def __init__(self, volume: Path, binary: Path, run_seconds: float = RUN_SECONDS):
         self.volume = Path(volume)
@@ -536,7 +611,8 @@ class Service:
             return False
         try:
             _send(connection, {"accepted": True, "sha256": self.digest})
-            self._drive(connection, request, folder, process, stderr)
+            drive = self._drive_user if request.allowance else self._drive
+            drive(connection, request, folder, process, stderr)
         finally:
             folder.close()
             stderr.close()
@@ -607,13 +683,17 @@ class Service:
                 other.close()
 
     def _start(self, request: Request):
-        qemu = _execution().qemu_arguments(str(self.volume / request.run), request.end_ns, realtime=request.realtime)
+        execution, root = _execution(), str(self.volume / request.run)
+        if request.allowance:
+            qemu = execution.user_arguments(root, request.end_ns, realtime=request.realtime, clock=f"{root}/{execution.CLOCK}")
+        else:
+            qemu = execution.qemu_arguments(root, request.end_ns, realtime=request.realtime)
         stderr = tempfile.TemporaryFile()  # noqa: SIM115 - closed by the caller
         try:
             process = subprocess.Popen(
                 [str(self.binary), *qemu], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr,
                 env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
-                preexec_fn=_child_limits,  # noqa: PLW1509 - the service runs one thread
+                preexec_fn=_user_child_limits if request.allowance else _child_limits,  # noqa: PLW1509 - the service runs one thread
             )
         except OSError:
             stderr.close()
@@ -656,12 +736,7 @@ class Service:
                 self._flush(process, outgoing)
             natural = ended is None and status == "ok"
         finally:
-            _end_everything(process)
-            selector.close()
-            for other in pending:
-                other.close()
-            if process.stdin is not None:
-                process.stdin.close()
+            self._end_run(process, selector, pending)
         if natural:
             ended = self._finished(process, folder, stderr, request, execution)
         if status == "closed":
@@ -671,6 +746,67 @@ class Service:
             return
         code = process.returncode if process.returncode is not None and process.returncode >= 0 else None
         _send(connection, {"exit": code, "ended": ended})
+
+    @staticmethod
+    def _end_run(process, selector, pending) -> None:
+        _end_everything(process)
+        selector.close()
+        for other in pending:
+            other.close()
+        process.stdin.close()
+
+    def _drive_user(self, connection, request, folder, process, stderr) -> None:
+        """Let QEMU work and stand still as the worker says, until it exits or the worker leaves. Then as `_drive`."""
+        selector = selectors.DefaultSelector()
+        pending: dict[socket.socket, tuple[bytearray, float]] = {}
+        run = _UserRun(process, self.volume)
+        connection.setblocking(False)
+        self.listener.setblocking(False)
+        os.set_blocking(process.stdin.fileno(), False)
+        selector.register(self.listener, selectors.EVENT_READ, "listener")
+        ended = None
+        try:
+            while ended is None and process.poll() is None:
+                for key, _ in selector.select(timeout=0.05):
+                    if key.data == "listener":
+                        self._accept(selector, pending)
+                    else:
+                        self._pending(selector, pending, key.fileobj)
+                self._expire(selector, pending)
+                ended = run.listen(connection)
+                if os.fstat(stderr.fileno()).st_size > MAX_STDERR:
+                    ended = ended or "exited"
+                run.stand_or_go()
+                self._flush(process, run.outgoing)
+        finally:
+            self._end_run(process, selector, pending)
+        if ended == "closed":
+            return
+        if ended == "invalid":
+            _send(connection, {"refused": "invalid"})
+            return
+        if ended is None:
+            ended = self._finished_user(process, folder, stderr, request.end_ns)
+        _send(connection, {"exit": process.returncode if process.returncode >= 0 else None, "ended": ended})
+
+    @staticmethod
+    def _finished_user(process, folder, stderr, end_ns: int) -> str:
+        """How QEMU ended by itself. A SIGKILL did not come from here, so the kernel had no memory left."""
+        execution, code = _execution(), process.returncode
+        if code == -signal.SIGKILL:
+            return "memory"
+        outputs = [folder.stat(name) for name in execution.OUTPUTS]
+        largest = _largest_file()
+        is_full = largest != resource.RLIM_INFINITY and any(info and info.st_size >= largest for info in outputs)
+        if code == -signal.SIGXFSZ or (code != 0 and is_full):
+            return "output-limit"
+        stderr.seek(0)
+        said = stderr.read(MAX_STDERR)
+        if code != 0 and OLD_IMAGE_WORD in said:
+            return OLD_IMAGE
+        if code != 0 or not all(folder.regular(name) for name in execution.OUTPUTS):
+            return "exited"
+        return "complete" if execution.end_marker(end_ns).encode() in said.split(b"\n") else "exited"
 
     def _finished(self, process, folder, stderr, request, execution) -> str:
         code = process.returncode

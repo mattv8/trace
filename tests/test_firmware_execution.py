@@ -1,11 +1,18 @@
+import os
+import signal
 import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
 from firmware_fakes import FakeBackend, folder
 
 from tracecad.firmware import execution
-from tracecad.firmware.execution import DockerBackend
+from tracecad.firmware.execution import DockerBackend, Interlock
+from tracecad.sim.allowance import Ended
+
+ROOT = Path(__file__).resolve().parents[1]
 
 IMAGE_ID = "sha256:" + "a" * 64
 
@@ -386,3 +393,305 @@ def test_fake_backend_records_options(tmp_path):
     fake = FakeBackend(lambda *args: "identity")
     assert fake.execute(RUN, folder(tmp_path), 100, list, realtime=True) == "identity"
     assert fake.options == [{"realtime": True}]
+
+
+def test_the_docker_command_of_evidence_is_the_one_of_before(tmp_path):
+    """Written down from the release before runs of users got a command of their own."""
+    command = execution._command(Path("/store/run"), IMAGE_ID, 100, RUN, STORE, Path("/t/cid"), faults="t=50:stall=pro")
+    assert command == [
+        "docker", "run", "-i", "--pull", "never", "--cidfile", "/t/cid", "--name", "trace-run-aaaaaaaaaaaa",
+        "--label", "trace.firmware.run=" + RUN, "--label", "trace.firmware.store=" + STORE,
+        "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
+        "--memory", "512m", "--pids-limit", "128", "--cpus", "2", "--ulimit", "fsize=16777216:16777216",
+        "--shm-size", "16m", "--log-driver", "none", "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
+        "--user", f"{os.getuid()}:{os.getgid()}", "--mount", "type=bind,src=/store/run,dst=/work",
+        "--entrypoint", "timeout", IMAGE_ID, "--foreground", "-k", "5", "130", "qemu-system-xtensa",
+        "-machine", "esp32,trace-end-ns=100,trace-faults=t=50:stall=pro", *execution.qemu_arguments("/work", 100)[2:]]
+
+
+# --- runs of users ---------------------------------------------------------------------------------
+
+LONG_NS = 3_600_000_000_000
+
+
+def test_a_users_arguments_differ_in_the_end_and_the_clock_only():
+    assert execution.user_arguments("/work", 100, realtime=True) == execution.qemu_arguments("/work", 100, realtime=True)
+    long = execution.user_arguments("/work", LONG_NS, clock="/tmp/lab.clock")
+    assert long[1] == f"esp32,trace-end-ns={LONG_NS}"
+    assert long[2:] == [*execution.qemu_arguments("/work", 100)[2:],
+                        "-global", "driver=esp32.gpio,property=lab-clock,value=/tmp/lab.clock"]
+
+
+@pytest.mark.parametrize("end_ns", [0, 2**53, True, 1.0])
+def test_a_users_chip_time_is_a_whole_number_that_json_keeps(end_ns):
+    with pytest.raises(ValueError, match="end_ns"):
+        execution.user_arguments("/work", end_ns)
+
+
+def test_a_users_container_has_the_same_sandbox_without_a_file_limit(tmp_path):
+    evidence = execution._command(tmp_path, IMAGE_ID, 100, RUN, STORE, tmp_path / "cid")
+    users = execution._user_command(tmp_path, IMAGE_ID, 100, RUN, STORE, tmp_path / "cid")
+    limit = evidence.index("--ulimit")
+    until = evidence.index("--entrypoint")
+    assert users[:until - 2] == evidence[:limit] + evidence[limit + 2:until]
+    assert users[until - 2:until + 2] == ["--entrypoint", "sh", IMAGE_ID, "-c"]
+    assert users[until + 3:until + 5] == ["guard", "qemu-system-xtensa"]
+
+
+class Goes:
+    directory, memory_bytes = Path(), 0
+
+    def tick(self, reached, can_pause):
+        return True
+
+
+@pytest.mark.parametrize(("status", "said", "error", "words"), [
+    (0, b"trace-end-ns reached 100\n", None, ""),
+    (0, b"", ValueError, "end marker"),
+    (137, b"", Ended, "MEMORY"),
+    (1, b"Property 'esp32.gpio.lab-clock' not found\n", execution.OldImage, "Build it again"),
+    (1, b"other\n", ValueError, "unsuccessfully"),
+])
+def test_how_a_users_container_ended(tmp_path, monkeypatch, status, said, error, words):
+    class Users(Process):
+        def __init__(self, command, **kwargs):
+            super().__init__(command, **kwargs)
+            kwargs["stderr"].seek(0)
+            kwargs["stderr"].truncate()
+            kwargs["stderr"].write(said)
+
+        def poll(self):
+            return status
+
+        def wait(self, timeout):
+            return status
+
+    removed = []
+    monkeypatch.setattr(execution.subprocess, "run", _docker([], removed))
+    monkeypatch.setattr(execution.subprocess, "Popen", Users)
+    if error is None:
+        assert backend().execute(RUN, workdir(tmp_path), 100, list, allowance=Goes()) == IMAGE_ID
+    else:
+        with pytest.raises(error, match=words):
+            backend().execute(RUN, workdir(tmp_path), 100, list, allowance=Goes())
+    assert removed == [CONTAINER]
+
+
+def test_a_scheduled_fault_is_for_evidence(tmp_path):
+    with pytest.raises(ValueError, match="evidence"):
+        backend().execute(RUN, workdir(tmp_path), 100, list, faults="t=50:stall=pro", allowance=Goes())
+
+
+GUARDED = """
+import os, sys, threading, time
+def count():
+    for step in range(10**6):
+        open(sys.argv[1] + "/steps", "a").write("s")
+        open(sys.argv[2] + "/lab.clock", "wb").write(step.to_bytes(8, "little"))
+        time.sleep(0.01)
+open(sys.argv[1] + "/pid", "w").write(str(os.getpid()))
+threading.Thread(target=count, daemon=True).start()
+for line in sys.stdin:
+    open(sys.argv[1] + "/lines", "a").write(line)
+    if line == "I 9 1\\n":
+        break
+sys.exit(3)
+"""
+
+
+@pytest.fixture
+def guarded(tmp_path):
+    """The guard of a user's container around a stand-in, with folders of the test in place of the container's."""
+    work, temporary = tmp_path / "work", tmp_path / "tmp"
+    work.mkdir()
+    temporary.mkdir()
+    text = execution._GUARD.read_text().replace("/tmp/", f"{temporary}/").replace("/work/", f"{work}/")
+    process = subprocess.Popen(["sh", "-c", text, "guard", sys.executable, "-c", GUARDED, str(work), str(temporary)],
+                               stdin=subprocess.PIPE)
+    process.work = work
+    wait_until(lambda: (work / "steps").exists())
+    yield process
+    process.kill()
+    process.wait(timeout=10)
+
+
+def wait_until(condition):
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline, "not in time"
+        time.sleep(0.02)
+
+
+def say(process, line):
+    process.stdin.write(line)
+    process.stdin.flush()
+
+
+def count_steps(process):
+    return (process.work / "steps").stat().st_size
+
+
+def test_the_guard_pauses_goes_on_and_shows_the_clock(guarded):
+    say(guarded, b"P\n")
+    time.sleep(0.3)
+    paused = count_steps(guarded)
+    time.sleep(0.3)
+    assert count_steps(guarded) == paused
+    say(guarded, b"C\nK\n")
+    wait_until(lambda: count_steps(guarded) > paused + 5)
+    say(guarded, b"K\n")
+    wait_until(lambda: int.from_bytes((guarded.work / "lab.clock").read_bytes(), "little") > paused)
+
+
+def test_the_guard_hands_on_inputs_and_the_exit_status(guarded):
+    say(guarded, b"I 4 1\nK\nI 9 1\n")
+    assert guarded.wait(timeout=10) == 3
+    assert (guarded.work / "lines").read_text() == "I 4 1\nI 9 1\n"
+
+
+@pytest.mark.parametrize("line", [b"K\n", b"P\n"])
+def test_the_guard_ends_a_run_whose_worker_is_gone(guarded, line):
+    say(guarded, line)
+    guarded.stdin.close()
+    assert guarded.wait(timeout=5) == 128 + signal.SIGKILL
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((guarded.work / "pid").read_text()), 0)
+
+
+def test_the_guard_ends_with_a_command_that_fails_at_once(tmp_path):
+    text = execution._GUARD.read_text().replace("/tmp/", f"{tmp_path}/")
+    process = subprocess.Popen(["sh", "-c", text, "guard", "sh", "-c", "exit 7"], stdin=subprocess.PIPE)
+    try:
+        assert process.wait(timeout=5) == 7
+    finally:
+        process.kill()
+
+
+# --- places ------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize(("count", "served"), [
+    (1, ["live long short qualification impedance"]),
+    (2, ["live long short", "qualification impedance"]),
+    (3, ["live long short", "short", "qualification impedance"]),
+    (4, ["live long short"] * 2 + ["short", "qualification impedance"]),
+    (5, ["live long short"] * 3 + ["short", "qualification impedance"]),
+    (6, ["live long short"] * 3 + ["short", "qualification", "impedance"]),
+    (7, ["live long short"] * 4 + ["short", "qualification", "impedance"]),
+    (8, ["live long short"] * 5 + ["short", "qualification", "impedance"]),
+])
+def test_what_each_place_serves(count, served):
+    folders = [Path(f"/run/{number}") for number in range(count)]
+    found = execution.places(folders)
+    assert [place.serves for place in found] == [frozenset(kinds.split()) for kinds in served]
+    assert [place.folder for place in found] == folders
+    assert [place.name for place in found] == ["service", *(f"service-{number}" for number in range(2, count + 1))]
+
+
+def test_the_places_come_from_the_environment(monkeypatch):
+    monkeypatch.setenv("TRACE_EMULATOR_DIR", "/run/a:/run/b")
+    assert [str(place.folder) for place in execution.service_places()] == ["/run/a", "/run/b"]
+    monkeypatch.delenv("TRACE_EMULATOR_DIR")
+    assert [str(place.folder) for place in execution.service_places()] == ["/run/trace-emulator"]
+
+
+@pytest.mark.parametrize(("gibibytes", "count"), [(0.5, 1), (1, 1), (3.9, 3), (64, 6)])
+def test_a_local_worker_has_a_place_for_each_gibibyte(monkeypatch, gibibytes, count):
+    monkeypatch.setattr(execution, "memory_bytes", lambda: int(gibibytes * 2**30))
+    assert len(execution.local_places()) == count
+
+
+@pytest.mark.parametrize("name", ["docker-compose.yml", "docker/docker-compose.dev.yml"])
+def test_the_compose_file_names_every_emulator_at_the_worker(name):
+    text = (ROOT / name).read_text()
+    blocks = [line.split(":")[0].strip() for line in text.splitlines() if line.startswith("  emulator")]
+    suffixes = [block.removeprefix("emulator") for block in blocks]
+    assert len(blocks) == 7
+    assert "TRACE_EMULATOR_DIR: " + ":".join("/run/trace-emulator" + suffix for suffix in suffixes) in text
+    for suffix in suffixes:
+        assert f"      - firmware-runs{suffix}:/run/trace-emulator{suffix}\n" in text
+        assert f"\n  firmware-runs{suffix}: " in text
+        assert f"firmware-runs{suffix}:/run/trace-emulator" in text.split(f"\n  emulator{suffix}:")[1].split("\n  emulator")[0]
+
+
+# --- qualification and impedance -----------------------------------------------------------------------
+
+HOLDER = """
+import sys, time
+from pathlib import Path
+from tracecad.firmware.execution import Interlock
+lock = Interlock(Path(sys.argv[1]), exclusive=sys.argv[3] == "True")
+turn = None
+while turn is None:
+    turn = lock.enter(sys.argv[2])
+    time.sleep(0.02)
+print("works", flush=True)
+time.sleep(600)
+"""
+
+
+@pytest.fixture
+def elsewhere(tmp_path):
+    """Another process that has entered as `kind`."""
+    started = []
+
+    def enter(kind, exclusive=True):
+        process = subprocess.Popen([sys.executable, "-c", HOLDER, str(tmp_path), kind, str(exclusive)],
+                                   stdout=subprocess.PIPE, text=True, env={**os.environ, "PYTHONPATH": str(ROOT)})
+        started.append(process)
+        assert process.stdout.readline() == "works\n"
+        return process
+
+    yield enter
+    for process in started:
+        process.kill()
+        process.wait(timeout=10)
+
+
+@pytest.mark.parametrize(("mine", "other"), [("qualification", "impedance"), ("impedance", "qualification")])
+def test_the_two_never_work_at_once_and_a_killed_one_frees_its_turn(tmp_path, elsewhere, mine, other):
+    lock = Interlock(tmp_path, exclusive=True)
+    process = elsewhere(other)
+    assert lock.works(other) and not lock.works(mine)
+    assert lock.enter(mine) is None
+    process.kill()
+    process.wait(timeout=10)
+    assert not lock.works(other)
+    turn = lock.enter(mine)
+    assert turn is not None and lock.works(mine)
+    os.close(turn)
+
+
+def test_both_work_at_once_where_there_is_room(tmp_path, elsewhere):
+    elsewhere("impedance", exclusive=False)
+    lock = Interlock(tmp_path, exclusive=False)
+    turn = lock.enter("qualification")
+    assert turn is not None
+    assert lock.enter("qualification") is None
+    os.close(turn)
+    again = lock.enter("qualification")
+    assert again is not None
+    os.close(again)
+
+
+def test_who_went_last_lets_the_other_begin_for_three_seconds(tmp_path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(execution.time, "monotonic", lambda: now[0])
+    worker, kisi = Interlock(tmp_path, exclusive=True), Interlock(tmp_path, exclusive=True)
+    os.close(worker.enter("qualification"))
+    now[0] += 60
+    assert worker.enter("qualification") is None
+    turn = kisi.enter("impedance")
+    assert turn is not None
+    os.close(turn)
+    assert kisi.enter("impedance") is None
+    turn = worker.enter("qualification")
+    assert turn is not None
+    os.close(turn)
+    now[0] += 60
+    assert worker.enter("qualification") is None
+    now[0] += 2.9
+    assert worker.enter("qualification") is None
+    now[0] += 0.2
+    turn = worker.enter("qualification")
+    assert turn is not None
+    os.close(turn)
