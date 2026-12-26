@@ -8,7 +8,15 @@ it takes from the declaration without any proof stands beside the verdict, under
 from collections.abc import Callable, Sequence
 
 from .circuit import BenchCircuit, select
-from .corner import Comparison, IncompleteObservation, Loops, Setup, checks, digest
+from .corner import (
+    BenchSetup,
+    Comparison,
+    IncompleteObservation,
+    Loops,
+    Setup,
+    checks,
+    digest,
+)
 from .coupling_contracts import Coupling
 from .history import NS, Event
 from .loop import Closure, Guest
@@ -151,7 +159,7 @@ def couple(design: dict, guest: Guest, *, coupling_id: str | None = None, corner
     def circuit_for(corner: str) -> Callable[[Variant], BenchCircuit]:
         return lambda variant: BenchCircuit(design, coupling, corner, variant)
 
-    return couple_corners({name: Setup(coupling, guest, circuit_for(name)) for name in names}, horizons.pop())
+    return couple_corners({name: BenchSetup(coupling, guest, circuit_for(name)) for name in names}, horizons.pop())
 
 
 if __name__ == "__main__":

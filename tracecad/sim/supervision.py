@@ -10,6 +10,7 @@ that code returns. And containers are not part of the group. Once its worker is 
 CPU limit that the kernel keeps for its container bounds the solver of an imported model.
 """
 
+import math
 import multiprocessing
 import os
 import shutil
@@ -17,10 +18,10 @@ import signal
 import tempfile
 import threading
 import time
-from collections import deque
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from itertools import islice
 from multiprocessing.connection import Connection, wait
 from typing import Any, Literal, Self
 
@@ -42,7 +43,7 @@ class Ending:
 
 
 class Crew:
-    """Workers for one `work`, started when an item needs one and kept from one batch to the next."""
+    """Workers for one `work`, kept across batches. Use infinity when work applies its own limits."""
 
     def __init__(self, work: Callable[[Any], Any], workers: int, timeout_s: float):
         self._work, self._workers, self._timeout_s = work, workers, timeout_s
@@ -57,18 +58,21 @@ class Crew:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def run(self, items: Sequence[Any]) -> Iterator[Ending]:
+    def run(self, items: Iterable[Any]) -> Iterator[Ending]:
         """Yield the endings of one batch as they arrive; closing the iterator ends the workers that are still busy."""
         if self._closed or self._running:
             raise RuntimeError("the crew is closed" if self._closed else "the crew is already running a batch")
-        waiting = deque(items)
+        waiting = iter(items)
         try:
             self._running = True
-            while waiting or self._busy:
-                while waiting and len(self._busy) < self._workers:
-                    self._engage().assign(waiting.popleft())
+            while True:
+                for item in islice(waiting, self._workers - len(self._busy)):
+                    self._engage().assign(item)
+                if not self._busy:
+                    break
+                deadline = min(worker.deadline for worker in self._busy)
                 wait([worker.link for worker in self._busy],
-                     max(0.0, min(worker.deadline for worker in self._busy) - time.monotonic()))
+                     None if deadline == math.inf else max(0.0, deadline - time.monotonic()))
                 for worker in tuple(self._busy):
                     ending = worker.advance()
                     if ending is None:

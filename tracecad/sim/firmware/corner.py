@@ -4,13 +4,14 @@ import math
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from inspect import getattr_static
 from itertools import pairwise, zip_longest
 from queue import SimpleQueue
 from threading import Lock
 
+from ..supervision import Crew
 from .chip import ChipBoundary
 from .history import (
     ENABLE,
@@ -50,6 +51,10 @@ class Setup:
     circuit_for: Callable[[Variant], Circuit]
 
 
+class BenchSetup(Setup):
+    """A declared bench whose fresh adapters can cross a process boundary."""
+
+
 def limits(coupling: dict, horizon_s: float) -> Limits:
     """The declared budget of one closed loop."""
     budget = coupling["budget"]
@@ -63,6 +68,10 @@ class IncompleteObservation(ValueError):
 
     def __init__(self, reason: str):
         super().__init__(f"refinement needs a complete observation: {reason}")
+        self.reason = reason
+
+    def __reduce__(self):
+        return type(self), (self.reason,)
 
 
 @dataclass(frozen=True)
@@ -213,6 +222,29 @@ def _without_samples(closure: Closure) -> Closure:
     return replace(closure, observation=replace(seen, solution=_Judged(checks(closure)), times=(), view=replace(seen.view, waves=None)))
 
 
+@dataclass(frozen=True)
+class _MovedSolve:
+    adapter: Circuit
+    window: _Window
+    closure: Closure
+
+    def solve(self) -> tuple[Observation, tuple]:
+        records: SimpleQueue = SimpleQueue()
+        circuit = _CheckedCircuit(self.adapter, self.window, records)
+        after = _without_samples(_solved(circuit, self.closure))
+        return after.observation, records.get_nowait()
+
+
+def _work_moved(order: tuple[int, _MovedSolve]) -> tuple[Observation, tuple] | ValueError:
+    _, move = order
+    try:
+        return move.solve()
+    except (IncompleteObservation, SolverFailure) as error:
+        return error
+    except ValueError as error:
+        return ValueError(str(error))
+
+
 def lasting_resets(run: GuestRun, slack_ns: float) -> list[tuple]:
     """The resets without those so shortly before the chip switches off that they may as well not have happened."""
     offs = [reset.at_ns for reset in run.resets if reset.origin == ENABLE]
@@ -342,8 +374,10 @@ class Loops:
 
     def __init__(self, setup: Setup, horizon_s: float):
         self.coupling, self.horizon_s, self._new_circuit = setup.coupling, horizon_s, setup.circuit_for
+        self._bench_moves = isinstance(setup, BenchSetup)
         self._observations = SimpleQueue()
         self._pool: ThreadPoolExecutor | None = None
+        self.moved_crew: Crew | None = None
         tolerance_s = self.coupling["tolerance_s"]
         self._window = _Window(horizon_s, matters_until_s(tolerance_s, horizon_s), loop_ends_s(tolerance_s, horizon_s))
         self.limits = limits(setup.coupling, horizon_s)
@@ -379,18 +413,22 @@ class Loops:
 
     @contextmanager
     def shared_pool(self) -> Iterator[None]:
-        """Keep one worker pool across the verification of this corner when concurrency is allowed."""
-        width = self.coupling["budget"]["solvers"]
-        if width < 2 or self._pool is not None:
+        """Keep this corner's workers alive across verification and collect all of them at its end."""
+        if self._pool is not None or self.moved_crew is not None:
             yield
             return
-        pool = ThreadPoolExecutor(width)
-        self._pool = pool
-        try:
-            yield
-        finally:
-            self._pool = None
-            pool.shutdown(wait=True, cancel_futures=True)
+        width = self.coupling["budget"]["solvers"]
+        with ExitStack() as pools:
+            try:
+                if width > 1:
+                    pool = self._pool = ThreadPoolExecutor(width)
+                    pools.callback(pool.shutdown, wait=True, cancel_futures=True)
+                if self._bench_moves:
+                    # The backend already bounds each ngspice invocation. Parsing and observation have no deadline.
+                    self.moved_crew = pools.enter_context(Crew(_work_moved, width, math.inf))
+                yield
+            finally:
+                self._pool = self.moved_crew = None
 
     @contextmanager
     def executor(self, limit: int) -> Iterator[ThreadPoolExecutor | None]:
@@ -482,12 +520,15 @@ class Loops:
 
     def solve_moved(self, item: Comparison, variant: Variant) -> tuple[Closure, tuple]:
         """Solve one moved-pad variant off the main receipt queue and drop its samples at once."""
-        records: SimpleQueue = SimpleQueue()
-        circuit = _CheckedCircuit(self._new_circuit(variant), self._window, records)
+        observation, receipt = self.move_order(item, variant).solve()
+        return replace(item.closure, observation=observation), receipt
+
+    def move_order(self, item: Comparison, variant: Variant) -> _MovedSolve:
+        """Prepare the new circuit in place, so its predecessor's samples never cross into a worker."""
+        circuit = self._new_circuit(variant)
         if item.circuit:
-            circuit.follow(item.circuit)
-        after = _without_samples(_solved(circuit, item.closure))
-        return after, records.get_nowait()
+            circuit.follow(item.circuit.adapter)
+        return _MovedSolve(circuit, self._window, replace(item.closure, observation=Observation(())))
 
     def commit_moved(self, receipts: Iterable[tuple], count: int) -> None:
         """Account for a committed batch of moved-pad solves."""
