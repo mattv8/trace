@@ -84,8 +84,8 @@ class Crew:
                     if self._closed:
                         raise RuntimeError("the crew is closed")
         finally:
-            self._running = False
             _end_all(self._busy)
+            self._running = False
 
     def close(self) -> None:
         """End every worker and remove its temporary files."""

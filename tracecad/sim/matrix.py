@@ -20,10 +20,9 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import asdict, dataclass, field, replace
-from functools import partial
+from functools import lru_cache, partial
 from numbers import Real
 from pathlib import Path
-from threading import Lock
 from typing import Literal, NamedTuple, get_args
 
 from pydantic import BaseModel, TypeAdapter
@@ -44,7 +43,6 @@ SCHEMA = "trace-case-matrix/2"
 _PACKAGE = Path(__file__).resolve().parents[1]
 _ID_TEXT = re.compile(r"[A-Za-z0-9_.+-]+")
 _REASON_LENGTH = 500
-_SOLVER_BUILDS: dict[int, tuple[Lock, list]] = {}
 
 
 class Unavailable(RuntimeError):
@@ -364,15 +362,7 @@ def solver_build() -> str:
     path = shutil.which("ngspice")
     if path is None:
         raise Unavailable("ngspice is not installed")
-    lock, cached = _SOLVER_BUILDS.setdefault(os.getpid(), (Lock(), []))
-    with lock:
-        identity = _solver_identity(path)
-        if not cached or cached[0] != identity:
-            digest = _file_sha256(Path(path))
-            if _solver_identity(path) != identity:
-                raise Unavailable("ngspice changed while its executable was being hashed")
-            cached[:] = [identity, digest]
-        return cached[1]
+    return _solver_sha256(path, _solver_identity(path))
 
 
 def solve_case(design: dict, settings: dict) -> Outcome:
@@ -582,6 +572,14 @@ def _joined(stated: Mapping[str, str], determined: Mapping[str, str]) -> dict[st
 
 def _file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@lru_cache(maxsize=1)
+def _solver_sha256(path: str, identity: tuple) -> str:
+    digest = _file_sha256(Path(path))
+    if _solver_identity(path) != identity:
+        raise Unavailable("ngspice changed while its executable was being hashed")
+    return digest
 
 
 def _result(ending: Ending) -> CaseResult:

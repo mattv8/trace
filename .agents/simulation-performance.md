@@ -37,7 +37,7 @@ Gains marked *estimated* follow from the measurements above and were not tried.
 | # | Idea | Helps | Gain | Risk |
 |---|---|---|---|---|
 | 1 | [Move Python work out of the threads](#1-move-python-work-out-of-the-threads) | `pump` | 1.3x to 2x at 4 to 8 slots, estimated | medium |
-| 2 | [Keep the workers of a study](#2-keep-the-workers-of-a-study) | studies | 42 to 74 % less processor time on a small study, measured | medium |
+| 2 | [Shorten the waits between batches](#2-shorten-the-waits-between-batches) | studies with many workers | unknown | high |
 | 3 | [Give large boards more cores](#3-give-large-boards-more-cores) | packaged board | 2 h to about 1 h at 16 slots, estimated | none, no code |
 | 4 | [Cheaper formulas in the part models](#4-cheaper-formulas-in-the-part-models) | every garage run | 16 % once, measured; more is unknown | high |
 | 5 | [Start the emulator after its boot](#5-start-the-emulator-after-its-boot) | `oscillator` | large, unknown | high |
@@ -62,24 +62,27 @@ threshold crossings and checking the samples hold the interpreter lock.
   4 MiB of text take many times that.
 - **Expected:** `nominal` 10 to 12 instead of 15.7 minutes at 4 slots, `weak` about 1 h instead of 2 h 5 min at 8.
 
-### 2. Keep the workers of a study
+### 2. Shorten the waits between batches
 
-`run_matrix` ends its workers after every batch, and an adaptive study has 19 to 177 batches. In the
-`input-filter` example 162 batches hold a single case: 0.18 s to start an interpreter for 0.1 s of work.
+A study asks for its cases in batches and waits for the end of each. Of the 252 batches of `input-filter`, 235 hold a
+single case. If all cases took the same time, 18 workers could save no more than a factor of 2.4 there, 10 for
+`undervoltage-cutoff` and 11 for `hold-up`. The search chooses its next cases from the results of the last ones, so
+running some in advance must not change which cases the report holds. Nobody has tried it.
 
-- **Measured in a prototype:** 233 worker starts became 3 for the three examples, and their scheduling fell from
-  55.4 to 5.0 s of processor time. The `divider` test study needed 42 % less processor time on macOS and 74 % less
-  in a Linux container. Reports were identical at 1, 4 and 18 workers.
-- **Why it is not in the code:** it was bundled with one queue for all solvers of a host. That bundle failed five
-  reviews, never because of the reuse. Each time the shared counting of processes, file handles and memory broke
-  something: idle workers of one pool starved the next, in the same process or in another one, until its queue
-  timed out.
-- **Do the reuse alone.** One pool belongs to one `run_study` call and ends in its `finally`. No queue, no
-  registry, no watcher thread, no reuse between studies.
-- **Fix this on the way:** `supervise()` assigns an item before it registers the worker in `busy`. If the item
-  cannot be pickled, the process and its folder live on until the exception is released.
-- **Limit:** the barriers between batches stay. At 18 workers they allow 2.6x for `input-filter` and 11x for
-  `hold-up`.
+What a batch no longer costs is the start of its workers. One `Crew` (`sim/supervision.py`) belongs to one `run_study`
+call and ends with it.
+
+- **Keep it that small.** No queue, no registry, no watcher thread, no reuse between studies. With one shared count of
+  processes, file handles and memory, idle workers of one pool starved the next, in the same process or in another
+  one, until its queue timed out.
+- **An idle worker keeps its memory,** about 100 MB after garage cases, until the study ends. Over 200 cases neither that
+  nor its open files grew.
+- **An evaluator must not keep state between batches.** What it leaves behind, such as a file or a child process, stays
+  until the study ends.
+- **A worker keeps the code that it imported at its start.** One that starts later, as a replacement or for a larger
+  batch, takes what is on the disk then. Do not edit the code while a study runs: its report does not show it.
+- **A worker that is killed while it is idle is replaced.** If the next case is handed out within milliseconds of the
+  kill, the worker can still look alive, and that case ends as an error.
 
 ### 3. Give large boards more cores
 
@@ -119,9 +122,8 @@ running QEMU with `fork`; it has several threads.
 
 ### Smaller things
 
-- `matrix_identity` reads and hashes the whole package for every batch, 15 ms each. That was three quarters of the
-  coordinating process's own time in a study. One hash per study is enough if a changed file is still noticed at
-  its end.
+- `matrix_identity` reads and hashes the whole package, 15 ms. A study does that once, only to refuse an evaluator that
+  cannot be identified. Its report does not hold the digest, so nothing there names the code that ran.
 - In the built-in Lab circuit, the `low` corner of the 500 mA sweep takes 2.75 times as long as any other of the
   81 solves. Its converter chatters at its lock-out between 4.2 and 4.8 V. Hysteresis would cure that, but it
   would also change saved results.
@@ -140,7 +142,7 @@ running QEMU with `fork`; it has several threads.
 | Longer steps, fewer saved vectors | Steps change the results. Dropping vectors saved nothing measurable |
 | A cache of waveforms | 14 of 985 decks repeat. Margin moves never do. The one small cache that pays is in `sim/firmware/garage.py` |
 | Shifting known samples in time | Not exact: steps, stops and feedback depend on absolute time |
-| One queue for all solvers of a host | Failed five reviews, see [idea 2](#2-keep-the-workers-of-a-study). macOS and the Linux VM of Docker Desktop do not see each other's file locks, so it could not cover both |
+| One queue for all solvers of a host | Failed five reviews, see [idea 2](#2-shorten-the-waits-between-batches). macOS and the Linux VM of Docker Desktop do not see each other's file locks, so it could not cover both |
 
 Two caches are forbidden, however well they would work. The repeats of a loop and the fresh solve at the end of a
 verification must run again. They are the evidence that the result repeats.

@@ -28,6 +28,7 @@ from tracecad.sim.matrix import (
     solve_case,
     solver_build,
 )
+from tracecad.sim.study import engine
 from tracecad.sim.study.engine import Execution, Problem, run_study
 from tracecad.sim.study.verdict import Objective
 from tracecad.sim.study_contracts import Plan
@@ -264,6 +265,25 @@ def test_study_keeps_one_crew_across_all_stages_and_closes_it():
     assert all(ended(pid) for pid in pids)
 
 
+def test_study_that_ends_with_an_exception_leaves_no_worker(monkeypatch):
+    before_children = {child.pid for child in multiprocessing.active_children()}
+    workers = []
+
+    def interrupted(crew, cases):
+        workers.extend(int(result.metrics["worker"]) for result in evaluate_cases(crew, cases))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(engine, "evaluate_cases", interrupted)
+    plan = Plan.model_validate({
+        "parameters": [{"id": "x", "low": 0.0, "nominal": 1.0, "high": 2.0, "unit": "V", "provenance": "assumption", "source": "test"}],
+        "one_at_a_time": {},
+    })
+    with pytest.raises(KeyboardInterrupt):
+        run_study(Problem("interrupted", plan, (Objective("out", "minimum", 0.0),), evaluate_probe), Execution(timeout_s=WAIT_LIMIT_S))
+    assert len(workers) == 1 and ended(workers[0])
+    assert not ({child.pid for child in multiprocessing.active_children()} - before_children)
+
+
 def bound_probe(_extra: object, case: Case):
     return evaluate_probe(case)
 
@@ -326,6 +346,26 @@ def test_crew_refuses_a_second_batch_while_one_runs():
         with pytest.raises(RuntimeError, match="already running"):
             next(crew.run([{"x": 3}]))
         assert [ending.reply["item"] for ending in batch] == [2]
+
+
+def test_crew_refuses_another_batch_after_an_interrupted_clean_up(tmp_path, monkeypatch):
+    before_children = {child.pid for child in multiprocessing.active_children()}
+    end_group, interrupts = os.killpg, [KeyboardInterrupt]
+
+    def interrupted_once(group, number):
+        if interrupts:
+            raise interrupts.pop()
+        end_group(group, number)
+
+    with Crew(worker_facts, workers=2, timeout_s=WAIT_LIMIT_S) as crew:
+        batch = crew.run([{"x": 1}, {"x": 2, "wait_for": str(tmp_path / "never")}])
+        assert next(batch).reply["item"] == 1
+        monkeypatch.setattr(os, "killpg", interrupted_once)
+        with pytest.raises(KeyboardInterrupt):
+            batch.close()
+        with pytest.raises(RuntimeError, match="already running"):
+            next(crew.run([{"x": 3}]))
+    assert not ({child.pid for child in multiprocessing.active_children()} - before_children)
 
 
 def test_crew_that_is_closed_within_a_batch_starts_nothing_more():
