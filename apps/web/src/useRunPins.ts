@@ -23,7 +23,7 @@ type Options = {
 export type RunPins = {
   mode: PinMode; axisNs: number; reachedNs: number; placeNs: number; range: TimeRange
   picture: PinPicture; recordMarks: FirmwareMark[]; isRevealed: boolean
-  around: Stretch | null; isNextKnown: boolean; isLoading: boolean; hasProblem: boolean; onRetry(): void
+  around: Stretch | null; isNextKnown: boolean; isLoading: boolean; hasProblem: boolean; isPartCut: boolean; onRetry(): void
 }
 type Loaded = { picture: PinPicture; recordMarks: FirmwareMark[]; stretch: Stretch }
 
@@ -74,14 +74,16 @@ export function useRunPins({ api, name, run, record, session, position, partNs }
   if (loaded) return {
     mode, axisNs, reachedNs: reached, placeNs, range, picture: loaded.picture, recordMarks: loaded.recordMarks,
     isRevealed: mode === 'ended' && isWhole, around: covers(loaded.stretch, placeNs) ? loaded.stretch : null, isNextKnown: true,
-    isLoading: false, hasProblem: false, onRetry: showLoaded,
+    isLoading: false, hasProblem: false, isPartCut: false, onRetry: showLoaded,
   }
   const around = isNewest ? newest : reader?.place(placeNs) ?? null
   const isPartMissing = !isWhole && !part && range.fromNs < reached
   const isNextKnown = isNewest || !!reader?.isNextKnown(placeNs)
-  const hasProblem = !!reader?.problem && (!around || isPartMissing || !isNextKnown)
+  const isPlaceMissing = !around || !isNextKnown
+  const hasPartProblem = !!reader?.partProblem(range)
+  const hasProblem = (isPlaceMissing && !!reader?.placeProblem(placeNs)) || (isPartMissing && hasPartProblem)
   return {
     mode, axisNs, reachedNs: reached, placeNs, range, picture: pictured!, recordMarks: overview!.marks, isRevealed: false,
-    around, isNextKnown, isLoading: !hasProblem && (!around || isPartMissing), hasProblem, onRetry: () => reader?.retry(),
+    around, isNextKnown, isLoading: !hasProblem && (!around || isPartMissing), hasProblem, isPartCut: !!part && hasPartProblem, onRetry: () => reader?.retry(),
   }
 }

@@ -28,6 +28,8 @@ type Props = {
   isNextKnown: boolean
   isLoading: boolean
   hasProblem: boolean
+  /** Whether the part shown could not be loaded any further, although the record goes on in it. */
+  isPartCut: boolean
   onRetry(): void
   labels: Record<string, PinLabel>
 }
@@ -78,7 +80,7 @@ export function LabPins(props: Props) {
   </section>
 }
 
-function PinLanes({ mode, axisNs, reachedNs, position, onPosition, partNs, onPart, range, picture, recordMarks, isRevealed, around, isNextKnown, isLoading, hasProblem, onRetry, labels }: Props) {
+function PinLanes({ mode, axisNs, reachedNs, position, onPosition, partNs, onPart, range, picture, recordMarks, isRevealed, around, isNextKnown, isLoading, hasProblem, isPartCut, onRetry, labels }: Props) {
   const isLive = mode === 'live'
   const placeNs = Math.max(0, Math.min(position ?? reachedNs, reachedNs))
   const { section, width } = useLaneWidth()
@@ -154,7 +156,7 @@ function PinLanes({ mode, axisNs, reachedNs, position, onPosition, partNs, onPar
         </select></label>}
       </>}
     </div>
-    {hasProblem && <div role="alert" className="banner" data-tone="error"><span>This part of the record could not be loaded.</span> <button type="button" className="btn" data-variant="link" onClick={onRetry}>Retry</button></div>}
+    {(hasProblem || isPartCut) && <div role="alert" className="banner" data-tone="error"><span>This part of the record could not be loaded{isPartCut && ' any further'}.</span> <button type="button" className="btn" data-variant="link" onClick={onRetry}>Retry</button></div>}
     {!isLive && <div className="lab-pin-axis-row"><input className="lab-pin-slider" type="range" aria-label="Replay time" aria-valuetext={`${seconds(placeNs)} of ${seconds(axisNs)}`} min="0" max={axisNs} step="any" value={placeNs} onKeyDown={onSliderKey} onChange={event => move(Math.round(Number(event.target.value)))} /></div>}
     {!lanes.digital.length && !lanes.analog.length && <p className="empty-state" data-inline>No pin changes recorded.</p>}
     {digital.map(lane => {
@@ -182,7 +184,7 @@ function PinLanes({ mode, axisNs, reachedNs, position, onPosition, partNs, onPar
     {!!hiddenAt('Z').length && <p className="muted">Not driven by the chip: {joinPins(hiddenAt('Z'))}.</p>}
     {!!hiddenAt('X').length && <p className="muted">Level not known: {joinPins(hiddenAt('X'))}.</p>}
     {(styles.has('unknown') || styles.has('undriven')) && <p className="muted">{styles.has('unknown') && 'Dashed: not known.'}{styles.has('unknown') && styles.has('undriven') && ' '}{styles.has('undriven') && 'Dotted: not driven by the chip.'}</p>}
-    {mode === 'open' && <p className="muted">The run goes on. Empty: not reached yet.</p>}
+    {(mode === 'open' || isPartCut) && <p className="muted">{mode === 'open' && 'The run goes on. '}{isPartCut ? `Empty after ${seconds(picture.knownNs)}: not loaded.` : 'Empty: not reached yet.'}</p>}
   </section>
 }
 

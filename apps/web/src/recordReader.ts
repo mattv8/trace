@@ -17,6 +17,14 @@ function isSameRange(one: TimeRange, other: TimeRange): boolean {
   return one.fromNs === other.fromNs && one.toNs === other.toNs
 }
 
+function placeKey(ns: number): string {
+  return `place ${ns}`
+}
+
+function partKey({ fromNs, toNs }: TimeRange): string {
+  return `part ${fromNs} ${toNs}`
+}
+
 /**
  * Loads the pieces of a long record that the page shows, and keeps the latest. One request of each kind is under way at
  * a time, and what was asked for meanwhile is skipped unless it is still wanted: a slider moves faster than answers come.
@@ -46,10 +54,14 @@ export class RecordReader {
     return this.datedPart(range)?.piece
   }
 
-  /** Why what is wanted now could not be loaded. */
-  get problem(): unknown {
-    for (const [lane, { key, error }] of this.failed) if (this.next(lane)?.key === key) return error
-    return null
+  /** Why the piece at a place could not be loaded. A piece that is fetched ahead has another place. */
+  placeProblem(ns: number): unknown {
+    return this.failureOf('place', placeKey(ns))
+  }
+
+  /** Why a part could not be loaded, or not be loaded any further. */
+  partProblem(range: TimeRange): unknown {
+    return this.failureOf('part', partKey(range))
   }
 
   want(request: RecordRequest): void {
@@ -66,6 +78,11 @@ export class RecordReader {
 
   close(): void {
     this.abort.abort()
+  }
+
+  private failureOf(lane: Lane, key: string): unknown {
+    const failure = this.failed.get(lane)
+    return failure?.key === key ? failure.error : null
   }
 
   private known(ns: number): Dated<Stretch>[] {
@@ -113,7 +130,7 @@ export class RecordReader {
   }
 
   private placeTask(ns: number): Task {
-    return { key: `place ${ns}`, load: async () => {
+    return { key: placeKey(ns), load: async () => {
       const { reachedNs, count } = this.wanted
       const piece = await loadPlace(this.source, ns, reachedNs, this.abort.signal)
       this.places = [{ piece, reachedNs, count }, ...this.places.filter(other => other.piece.fromNs !== ns)].slice(0, MOST_PLACES)
@@ -125,7 +142,7 @@ export class RecordReader {
     if (!range || range.fromNs >= reachedNs) return null
     const loaded = this.datedPart(range)
     if (loaded && !this.canGrow(loaded)) return null
-    return { key: `part ${range.fromNs} ${range.toNs}`, load: async () => {
+    return { key: partKey(range), load: async () => {
       const { reachedNs: reached, count } = this.wanted
       const piece = await this.loadPart(range, reached, loaded?.piece)
       this.parts = [{ piece, reachedNs: reached, count }, ...this.parts.filter(other => !isSameRange(other.piece.range, range))].slice(0, MOST_PARTS)

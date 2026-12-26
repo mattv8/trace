@@ -13,7 +13,7 @@ function ofEvents(events: PinEvent[], reachedNs = 9 * S) {
 }
 const props = {
   ...ofEvents(events), mode: 'ended' as const, axisNs: 9 * S, reachedNs: 9 * S, range: { fromNs: 0, toNs: 9 * S }, position: null, partNs: 0,
-  recordMarks: [], isRevealed: true, isNextKnown: true, isLoading: false, hasProblem: false,
+  recordMarks: [], isRevealed: true, isNextKnown: true, isLoading: false, hasProblem: false, isPartCut: false,
   onPosition: () => {}, onPart: () => {}, onRetry: () => {}, labels: { '25': { name: 'Lamp' } },
 }
 

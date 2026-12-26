@@ -83,7 +83,7 @@ describe('reading a long record', () => {
     reader.want({ part: null, placeNs: 900 * S, reachedNs: END, count: 0 })
     fail(new Error('old'))
     await vi.waitFor(() => expect(reader.place(900 * S)).toBeDefined())
-    expect(reader.problem).toBeNull()
+    expect(reader.placeProblem(900 * S)).toBeNull()
   })
 
   it('names a failure of what is wanted now until it is tried again', async () => {
@@ -91,12 +91,12 @@ describe('reading a long record', () => {
     let isDown = true
     const reader = new RecordReader({ ...server, from: (ns, signal) => isDown ? Promise.reject(new Error('down')) : server.from(ns, signal) }, () => {})
     reader.want({ part: range(100, 200), placeNs: S, reachedNs: END, count: 0 })
-    await vi.waitFor(() => expect(reader.problem).toEqual(new Error('down')))
+    await vi.waitFor(() => { expect(reader.placeProblem(S)).toEqual(new Error('down')); expect(reader.partProblem(range(100, 200))).toEqual(new Error('down')) })
     isDown = false
     reader.retry()
-    expect(reader.problem).toBeNull()
+    expect([reader.placeProblem(S), reader.partProblem(range(100, 200))]).toEqual([null, null])
     await vi.waitFor(() => { expect(reader.place(S)).toBeDefined(); expect(reader.part(range(100, 200))).toBeDefined() })
-    expect(reader.problem).toBeNull()
+    expect([reader.placeProblem(S), reader.partProblem(range(100, 200))]).toEqual([null, null])
   })
 
   it('looks again for the next event when the record went on', async () => {
@@ -188,13 +188,13 @@ describe('reading a long record', () => {
     expect(timeAfter(place, 50 * S)).toBe(70 * S)
   })
 
-  it('forgets a failure as soon as something else is wanted', async () => {
+  it('does not name the failure of another place', async () => {
     const server = recordServer(busyRecord(20_000, END))
     const reader = new RecordReader({ ...server, from: (ns, signal) => ns === S ? Promise.reject(new Error('down')) : server.from(ns, signal) }, () => {})
     reader.want({ part: null, placeNs: S, reachedNs: END, count: 0 })
-    await vi.waitFor(() => expect(reader.problem).toEqual(new Error('down')))
+    await vi.waitFor(() => expect(reader.placeProblem(S)).toEqual(new Error('down')))
     reader.want({ part: null, placeNs: 900 * S, reachedNs: END, count: 0 })
-    expect(reader.problem).toBeNull()
+    expect(reader.placeProblem(900 * S)).toBeNull()
   })
 
   it('asks for nothing beyond the record', () => {
