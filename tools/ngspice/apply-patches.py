@@ -1,4 +1,4 @@
-"""Verify pinned ngspice patches against source.lock and apply them in order."""
+"""Verify pinned ngspice patches against source.lock and apply them in order with zero offset and zero fuzz."""
 
 from __future__ import annotations
 
@@ -8,35 +8,20 @@ import os
 import re
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 PATCH_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*\.patch$")
 HEX_SHA256 = re.compile(r"^[0-9a-f]{64}$")
-FORBIDDEN_PATCH_OUTPUT = ("offset", "fuzz", "FAILED")
-MTIME_BUMP_SECONDS = 2.0
-
-
-def parse_series(raw: bytes) -> list[str]:
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ValueError("series is not valid UTF-8") from exc
-    lines = text.split("\n")
-    if lines and lines[-1] == "":
-        lines.pop()
-    entries: list[str] = []
-    for line in lines:
-        if not line or "\r" in line or line != line.strip():
-            raise ValueError(f"Malformed series line: {line!r}")
-        if line.startswith("#"):
-            continue
-        if not PATCH_NAME.fullmatch(line):
-            raise ValueError(f"Invalid patch filename in series: {line!r}")
-        entries.append(line)
-    if len(entries) != len(set(entries)):
-        raise ValueError("Duplicate patch entry in series")
-    return entries
+NON_EXACT_PATCH_DIAGNOSTIC = re.compile(
+    r"(?:"
+    r"^Hunk #\d+ FAILED|"
+    r"\(offset -?\d+ lines?\)|"
+    r"\bwith fuzz \d+\b|"
+    r"Reversed \(or previously applied\) patch detected|"
+    r"saving rejects to file"
+    r")",
+    re.MULTILINE,
+)
 
 
 def read_locked_patches(lock_path: Path) -> list[tuple[str, str]]:
@@ -45,27 +30,27 @@ def read_locked_patches(lock_path: Path) -> list[tuple[str, str]]:
     if not isinstance(raw_list, list):
         raise TypeError("ngspice.patches in source.lock must be a list")
     locked: list[tuple[str, str]] = []
+    seen: set[str] = set()
     for entry in raw_list:
         if not isinstance(entry, dict) or set(entry) != {"file", "sha256"}:
             raise ValueError(f"Invalid patch lock entry: {entry!r}")
         name, digest = entry["file"], entry["sha256"]
         if not isinstance(name, str) or not PATCH_NAME.fullmatch(name):
             raise ValueError(f"Invalid locked patch name: {name!r}")
+        if name in seen:
+            raise ValueError(f"Duplicate locked patch name: {name!r}")
         if not isinstance(digest, str) or not HEX_SHA256.fullmatch(digest):
             raise ValueError(f"Invalid locked patch sha256 for {name!r}")
+        seen.add(name)
         locked.append((name, digest))
     return locked
 
 
 def verify_patch_directory(patches_dir: Path, locked: list[tuple[str, str]]) -> list[Path]:
-    series_path = patches_dir / "series"
-    if not series_path.is_file() or series_path.is_symlink():
-        raise ValueError("Missing regular series file in patches directory")
-    series_names = parse_series(series_path.read_bytes())
+    if not patches_dir.is_dir() or patches_dir.is_symlink():
+        raise ValueError("Patches path must be a regular directory")
     locked_names = [name for name, _ in locked]
-    if series_names != locked_names:
-        raise ValueError(f"patches/series {series_names} does not match source.lock {locked_names}")
-    present = sorted(p.name for p in patches_dir.iterdir() if p.name != "series")
+    present = sorted(p.name for p in patches_dir.iterdir() if p.name != ".gitkeep")
     if present != sorted(locked_names):
         raise ValueError(f"Files in patches directory {present} do not match source.lock {sorted(locked_names)}")
     verified: list[Path] = []
@@ -80,21 +65,36 @@ def verify_patch_directory(patches_dir: Path, locked: list[tuple[str, str]]) -> 
     return verified
 
 
-def touched_paths(patch_text: str) -> list[str]:
-    paths: list[str] = []
-    for line in patch_text.splitlines():
-        if line.startswith("+++ b/"):
-            rel = line[6:].split("\t", 1)[0].strip()
-            if rel and rel != "/dev/null":
-                paths.append(rel)
-    return paths
+def validate_patch_targets(patch_text: str, source_dir: Path) -> None:
+    resolved_root = source_dir.resolve()
+    lines = patch_text.splitlines()
+    for idx, line in enumerate(lines):
+        if not line.startswith("+++ ") or idx == 0 or not lines[idx - 1].startswith("--- "):
+            continue
+        raw_target = line[4:].split("\t", 1)[0].strip()
+        if raw_target == "/dev/null":
+            continue
+        if "/" not in raw_target:
+            raise ValueError(f"Patch target lacks -p1 prefix: {raw_target!r}")
+        _, rel = raw_target.split("/", 1)
+        candidate = source_dir / rel
+        current = source_dir
+        for part in Path(rel).parts:
+            if part in ("", ".", ".."):
+                raise ValueError(f"Disallowed path component in patch target: {raw_target!r}")
+            current = current / part
+            if current.is_symlink():
+                raise ValueError(f"Symlink target in patch path: {raw_target!r}")
+        if not candidate.resolve().is_relative_to(resolved_root):
+            raise ValueError(f"Patch target escapes source directory: {raw_target!r}")
 
 
 def apply_one_patch(patch_path: Path, source_dir: Path) -> None:
     patch_bytes = patch_path.read_bytes()
+    validate_patch_targets(patch_bytes.decode("utf-8"), source_dir)
     env = {**os.environ, "LC_ALL": "C"}
     dry = subprocess.run(
-        ["patch", "--dry-run", "--forward", "--batch", "--fuzz=0", "-p1"],
+        ["patch", "--dry-run", "--verbose", "--forward", "--batch", "--fuzz=0", "-p1"],
         input=patch_bytes,
         cwd=source_dir,
         env=env,
@@ -102,21 +102,19 @@ def apply_one_patch(patch_path: Path, source_dir: Path) -> None:
         check=False,
     )
     output = (dry.stdout + dry.stderr).decode("utf-8", "replace")
-    if dry.returncode != 0 or any(word in output for word in FORBIDDEN_PATCH_OUTPUT):
+    if dry.returncode != 0 or NON_EXACT_PATCH_DIAGNOSTIC.search(output):
         raise RuntimeError(f"Patch {patch_path.name} failed dry-run:\n{output}")
-    subprocess.run(
-        ["patch", "--forward", "--batch", "--fuzz=0", "-p1"],
+    applied = subprocess.run(
+        ["patch", "--verbose", "--forward", "--batch", "--fuzz=0", "-p1"],
         input=patch_bytes,
         cwd=source_dir,
         env=env,
         capture_output=True,
-        check=True,
+        check=False,
     )
-    future = time.time() + MTIME_BUMP_SECONDS
-    for rel in touched_paths(patch_bytes.decode("utf-8", "replace")):
-        target = source_dir / rel
-        if target.is_file():
-            os.utime(target, (future, future))
+    applied_output = (applied.stdout + applied.stderr).decode("utf-8", "replace")
+    if applied.returncode != 0 or NON_EXACT_PATCH_DIAGNOSTIC.search(applied_output):
+        raise RuntimeError(f"Patch {patch_path.name} failed apply:\n{applied_output}")
 
 
 def main(argv: list[str]) -> int:

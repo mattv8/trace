@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -16,6 +17,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tracecad.sim.backends import ngspice as ngspice_backend
+
 TIMEOUT_SECONDS = 120
 ACCOUNTING_LINE = re.compile(
     rb"^(?:"
@@ -43,6 +49,7 @@ class CircuitCase:
     literal_messages: bool
     output_mode: str = "raw"
     expected_returncode: int = 0
+    expected_diagnostic: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -63,6 +70,28 @@ def prepare_raw(raw: bytes, output_mode: str) -> bytes:
         raise ValueError(f"Expected exactly one Date: header line in raw output, found {len(date_indices)}")
     index = date_indices[0]
     return b"".join(lines[:index] + lines[index + 1 :])
+
+
+def validate_wrdata(raw: bytes) -> None:
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ValueError("wrdata output is not valid ASCII") from exc
+    rows = [line.split() for line in text.splitlines() if line.strip()]
+    if not rows:
+        raise ValueError("wrdata output contains zero rows")
+    width = len(rows[0])
+    if width < 2:
+        raise ValueError("wrdata output must contain at least two columns")
+    data_rows = rows[1:] if rows[0][0].lower() == "time" else rows
+    if not data_rows:
+        raise ValueError("wrdata output contains zero data rows")
+    for row in data_rows:
+        if len(row) != width:
+            raise ValueError("wrdata output has inconsistent column count")
+        values = [float(token) for token in row]
+        if not all(map(math.isfinite, values)):
+            raise ValueError("wrdata output contains non-finite numbers")
 
 
 def normalize_messages(messages: bytes, *, literal: bool) -> bytes:
@@ -100,9 +129,10 @@ def run_docker(image: str, case: CircuitCase) -> SolveOutput:
     output_name = "out.txt" if case.output_mode == "wrdata" else "result.raw"
     raw_flag = "" if case.output_mode == "wrdata" else "-r result.raw "
     script = (
-        'set -eu; work="$(mktemp -d)"; trap \'rm -rf "$work"\' EXIT; cd "$work"; '
+        'set -eu; [ "$(command -v ngspice || true)" = "/opt/ngspice/bin/ngspice" ]; '
+        'work="$(mktemp -d)"; trap \'rm -rf "$work"\' EXIT; cd "$work"; '
         "cat > circuit.cir; : > " + output_name + "; status=0; "
-        f"env -i PATH=/usr/bin:/bin HOME=\"$work\" LC_ALL=C /opt/ngspice/bin/ngspice {spinit_flag}-b {raw_flag}circuit.cir > messages 2>&1 || status=$?; "
+        f'env -i PATH="$PATH" HOME="$work" LC_ALL=C ngspice {spinit_flag}-b {raw_flag}circuit.cir > messages 2>&1 || status=$?; '
         'printf "%s\\n" "$status" > exit_code; '
         f"tar -cf - exit_code messages {output_name}"
     )
@@ -137,7 +167,8 @@ def run_docker(image: str, case: CircuitCase) -> SolveOutput:
         rc_file = archive.extractfile("exit_code")
         msg_file = archive.extractfile("messages")
         raw_file = archive.extractfile(output_name)
-        assert rc_file is not None and msg_file is not None and raw_file is not None
+        if rc_file is None or msg_file is None or raw_file is None:
+            raise RuntimeError(f"Container archive missing solve outputs for {case.name}")
         return SolveOutput(
             int(rc_file.read().decode("ascii").strip()),
             raw_file.read(),
@@ -187,12 +218,15 @@ def fixed_synthetic_cases() -> list[CircuitCase]:
             use_spinit=False,
             literal_messages=True,
             expected_returncode=1,
+            expected_diagnostic=b"singular matrix",
         ),
     ]
 
 
 def trace_compiled_cases() -> list[CircuitCase]:
-    sys.path[:0] = [str(REPO_ROOT), str(REPO_ROOT / "tests")]
+    tests_dir = str(REPO_ROOT / "tests")
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
     from opener_cases import fixture
 
     from tracecad import garage_transfer
@@ -244,6 +278,37 @@ def first_diff_offset(left: bytes, right: bytes) -> int:
     return limit
 
 
+def validate_solve_semantics(case: CircuitCase, side_name: str, out: SolveOutput) -> None:
+    if case.expected_returncode == 0:
+        match = ngspice_backend.FAILURE_DIAGNOSTIC.search(out.messages)
+        if match is not None:
+            raise AssertionError(
+                f"{case.name} ({side_name}): unexpected failure diagnostic {match.group(0)!r} despite exit=0"
+            )
+        if not out.raw:
+            raise AssertionError(f"{case.name} ({side_name}): expected non-empty output")
+        try:
+            if case.output_mode == "wrdata":
+                validate_wrdata(out.raw)
+            else:
+                parsed = ngspice_backend._parse_raw(out.raw)
+                if not parsed["values"]:
+                    raise ValueError("raw plot contains zero points")
+        except ValueError as exc:
+            raise AssertionError(f"{case.name} ({side_name}): invalid simulation output: {exc}") from exc
+    else:
+        if not case.expected_diagnostic:
+            raise ValueError(f"{case.name}: expected_diagnostic is required when expected_returncode != 0")
+        if ngspice_backend.FAILURE_DIAGNOSTIC.search(out.messages) is None:
+            raise AssertionError(
+                f"{case.name} ({side_name}): missing failure diagnostic in messages for expected failure"
+            )
+        if case.expected_diagnostic.lower() not in out.messages.lower():
+            raise AssertionError(
+                f"{case.name} ({side_name}): expected diagnostic {case.expected_diagnostic!r} not found in messages"
+            )
+
+
 def compare_outputs(case: CircuitCase, left: SolveOutput, right: SolveOutput) -> None:
     if left.returncode != right.returncode:
         raise AssertionError(
@@ -253,8 +318,8 @@ def compare_outputs(case: CircuitCase, left: SolveOutput, right: SolveOutput) ->
         raise AssertionError(
             f"{case.name}: expected exit code {case.expected_returncode}, got {left.returncode}"
         )
-    if case.expected_returncode == 0 and not left.raw:
-        raise AssertionError(f"{case.name}: expected non-empty raw output")
+    validate_solve_semantics(case, "left", left)
+    validate_solve_semantics(case, "right", right)
     left_raw = prepare_raw(left.raw, case.output_mode)
     right_raw = prepare_raw(right.raw, case.output_mode)
     if left_raw != right_raw:
@@ -282,7 +347,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--synthetic-only",
         action="store_true",
-        help="Run only the built-in synthetic decks without importing tracecad",
+        help="Run only the built-in synthetic decks without importing tracecad fixtures",
     )
     return parser.parse_args(argv)
 

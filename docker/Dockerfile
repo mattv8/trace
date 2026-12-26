@@ -97,8 +97,8 @@ RUN set -eu; \
       > /etc/apt/sources.list; \
     rm -f /etc/apt/sources.list.d/*; \
     printf 'Package: *\nPin: release n=bookworm\nPin-Priority: 1001\n\nPackage: *\nPin: release n=bookworm-security\nPin-Priority: 1001\n' > /etc/apt/preferences; \
-    apt-get update; \
-    apt-get install -y --allow-downgrades --no-install-recommends \
+    apt-get -o Acquire::Retries=5 update; \
+    apt-get -o Acquire::Retries=5 install -y --allow-downgrades --no-install-recommends \
       libc6 libedit2 libgcc-s1 libgomp1 libstdc++6 libtinfo6 libbsd0 libmd0; \
     mkdir -p /opt/ngspice/lib /opt/ngspice-licenses/debian-copyright; \
     dpkg-query -W -f='${Package} ${Version}\n' > /opt/ngspice-licenses/packages.txt; \
@@ -121,8 +121,8 @@ RUN set -eu; \
     rm -rf /var/lib/apt/lists/*
 
 FROM solver-base AS solver-source
-RUN apt-get update \
-    && apt-get install -y --allow-downgrades --no-install-recommends \
+RUN apt-get -o Acquire::Retries=5 update \
+    && apt-get -o Acquire::Retries=5 install -y --allow-downgrades --no-install-recommends \
       autoconf automake build-essential bison flex ca-certificates curl libedit-dev libncurses-dev libtool patch python3 \
     && rm -rf /var/lib/apt/lists/*
 COPY tools/ngspice/source.lock /source.lock
@@ -137,56 +137,16 @@ RUN set -e; mkdir /downloads; \
     done < /downloads/ngspice-urls; \
     [ "$fetched" = 1 ]; \
     python3 -c 'import hashlib,json,pathlib; p=pathlib.Path("/downloads/ngspice.tar.gz"); assert hashlib.sha256(p.read_bytes()).hexdigest()==json.load(open("/source.lock"))["ngspice"]["sha256"]' \
-    && mkdir /ngspice-source && tar -xf /downloads/ngspice.tar.gz --strip-components=1 -C /ngspice-source
+    && mkdir /ngspice-source && tar -xf /downloads/ngspice.tar.gz --strip-components=1 -C /ngspice-source \
+    && rm -rf /downloads
+COPY tools/ngspice/build.sh /build.sh
 
 FROM solver-source AS solver-official-build
-COPY tools/ngspice/check.sh /check.sh
 WORKDIR /ngspice-build
-RUN --network=none set -eu; \
-    export LC_ALL=C TZ=UTC ZERO_AR_DATE=1; \
-    SOURCE_DATE_EPOCH="$(python3 -c 'import json; print(json.load(open("/source.lock"))["ngspice"]["source_date_epoch"])')"; \
-    export SOURCE_DATE_EPOCH; \
-    (cd /ngspice-source && sh ./autogen.sh); \
-    case "$(uname -m)" in \
-      x86_64) arch_flags="-march=x86-64 -mtune=generic"; interp=ld-linux-x86-64.so.2 ;; \
-      aarch64) arch_flags="-march=armv8-a -mtune=generic"; interp=ld-linux-aarch64.so.1 ;; \
-      *) echo "unsupported machine: $(uname -m)" >&2; exit 1 ;; \
-    esac; \
-    printf '*link:\n+ %%{!shared:-dynamic-linker /opt/ngspice/lib/%s} --disable-new-dtags -rpath /opt/ngspice/lib --build-id=sha1\n' "$interp" > /ngspice.specs; \
-    common_flags="$arch_flags -O2 -ffile-prefix-map=/ngspice-source=. -ffile-prefix-map=/ngspice-build=. -fstack-protector-strong -Wformat -Werror=format-security -Wdate-time -D_FORTIFY_SOURCE=2 -specs=/ngspice.specs"; \
-    /ngspice-source/configure \
-      --prefix=/opt/ngspice \
-      --enable-cider \
-      --enable-klu \
-      --disable-maintainer-mode \
-      --enable-openmp \
-      --enable-osdi \
-      --enable-pss \
-      --enable-xspice \
-      --disable-adms \
-      --disable-debug \
-      --without-x \
-      --without-fftw3 \
-      --with-readline=no \
-      --with-editline=yes \
-      CFLAGS="$common_flags" \
-      CXXFLAGS="$common_flags" \
-      LDFLAGS="-Wl,-z,relro -Wl,-z,now -specs=/ngspice.specs"; \
-    make -j4; \
-    make install; \
-    rm -rf /opt/ngspice/include /opt/ngspice/share/man /opt/ngspice/lib/pkgconfig; \
-    find /opt/ngspice -type f \( -name '*.a' -o -name '*.la' \) -delete; \
-    strip --remove-section=.comment --remove-section=.note /opt/ngspice/bin/ngspice; \
-    find /opt/ngspice/lib/ngspice -type f \( -name '*.cm' -o -name '*.so' -o -name '*.vpi' \) \
-      -exec strip --strip-unneeded --remove-section=.comment --remove-section=.note {} +; \
-    chmod 0755 /opt/ngspice/bin/ngspice "/opt/ngspice/lib/$interp"; \
-    find /opt/ngspice/lib -maxdepth 1 -type f ! -name 'ld-linux-*' -exec chmod 0644 {} +; \
-    find /opt/ngspice/lib/ngspice -type f -exec chmod 0644 {} +; \
-    find /opt/ngspice/share/ngspice -type f -exec chmod 0644 {} +; \
-    chmod 0755 /opt/ngspice/share/ngspice/scripts/ghnggen /opt/ngspice/share/ngspice/scripts/vlnggen; \
-    cp /ngspice-source/COPYING /opt/ngspice-licenses/COPYING; \
-    cp /source.lock /opt/ngspice-licenses/source.lock; \
-    PATH="/opt/ngspice/bin:$PATH" sh /check.sh /source.lock official
+RUN --network=none sh /build.sh
+COPY tools/ngspice/digests.lock /opt/ngspice-licenses/digests.lock
+COPY tools/ngspice/check.sh /check.sh
+RUN --network=none PATH="/opt/ngspice/bin:$PATH" sh /check.sh /opt/ngspice-licenses/digests.lock official
 
 FROM solver-base AS solver-official
 COPY --from=solver-official-build /opt/ngspice/ /opt/ngspice/
@@ -196,41 +156,23 @@ ENV PATH=/opt/ngspice/bin:$PATH \
 USER 65534:65534
 CMD ["ngspice", "-n", "--version"]
 
-FROM solver-official-build AS solver-build
+FROM solver-source AS solver-build
 COPY tools/ngspice/patches /patches
 COPY tools/ngspice/apply-patches.py /apply-patches.py
 WORKDIR /ngspice-build
-RUN --network=none set -eu; \
-    export LC_ALL=C TZ=UTC ZERO_AR_DATE=1; \
-    SOURCE_DATE_EPOCH="$(python3 -c 'import json; print(json.load(open("/source.lock"))["ngspice"]["source_date_epoch"])')"; \
-    export SOURCE_DATE_EPOCH; \
-    applied="$(python3 /apply-patches.py /source.lock /patches /ngspice-source)"; \
-    if [ "$applied" -gt 0 ]; then \
-      case "$(uname -m)" in \
-        x86_64) interp=ld-linux-x86-64.so.2 ;; \
-        aarch64) interp=ld-linux-aarch64.so.1 ;; \
-        *) echo "unsupported machine: $(uname -m)" >&2; exit 1 ;; \
-      esac; \
-      make -j4; \
-      make install; \
-      rm -rf /opt/ngspice/include /opt/ngspice/share/man /opt/ngspice/lib/pkgconfig; \
-      find /opt/ngspice -type f \( -name '*.a' -o -name '*.la' \) -delete; \
-      strip --remove-section=.comment --remove-section=.note /opt/ngspice/bin/ngspice; \
-      find /opt/ngspice/lib/ngspice -type f \( -name '*.cm' -o -name '*.so' -o -name '*.vpi' \) \
-        -exec strip --strip-unneeded --remove-section=.comment --remove-section=.note {} +; \
-      chmod 0755 /opt/ngspice/bin/ngspice "/opt/ngspice/lib/$interp"; \
-      find /opt/ngspice/lib -maxdepth 1 -type f ! -name 'ld-linux-*' -exec chmod 0644 {} +; \
-      find /opt/ngspice/lib/ngspice -type f -exec chmod 0644 {} +; \
-      find /opt/ngspice/share/ngspice -type f -exec chmod 0644 {} +; \
-      chmod 0755 /opt/ngspice/share/ngspice/scripts/ghnggen /opt/ngspice/share/ngspice/scripts/vlnggen; \
-    fi; \
-    cp /source.lock /opt/ngspice-licenses/source.lock; \
-    cp -a /patches /opt/ngspice-licenses/patches; \
-    PATH="/opt/ngspice/bin:$PATH" sh /check.sh /source.lock installed
+RUN --network=none python3 /apply-patches.py /source.lock /patches /ngspice-source \
+    && cp -a /patches /opt/ngspice-licenses/patches \
+    && rm -f /opt/ngspice-licenses/patches/.gitkeep \
+    && sh /build.sh
+
+FROM solver-build AS solver-checked
+COPY tools/ngspice/digests.lock /opt/ngspice-licenses/digests.lock
+COPY tools/ngspice/check.sh /check.sh
+RUN --network=none PATH="/opt/ngspice/bin:$PATH" sh /check.sh /opt/ngspice-licenses/digests.lock installed
 
 FROM solver-base AS solver
-COPY --from=solver-build /opt/ngspice/ /opt/ngspice/
-COPY --from=solver-build /opt/ngspice-licenses/ /opt/ngspice-licenses/
+COPY --from=solver-checked /opt/ngspice/ /opt/ngspice/
+COPY --from=solver-checked /opt/ngspice-licenses/ /opt/ngspice-licenses/
 ENV PATH=/opt/ngspice/bin:$PATH \
     HOME=/tmp
 USER 65534:65534
@@ -320,8 +262,8 @@ COPY --from=emulator-build /qemu-source/pc-bios/esp32-v3-rom*.bin /opt/qemu/shar
 COPY --from=emulator-build /qemu-source/COPYING* /opt/qemu-licenses/
 COPY --from=emulator-build /source.lock /opt/qemu-licenses/source.lock
 COPY --from=emulator-build /patches /opt/qemu-licenses/patches
-COPY --from=solver-build /opt/ngspice/ /opt/ngspice/
-COPY --from=solver-build /opt/ngspice-licenses/ /opt/ngspice-licenses/
+COPY --chown=0:0 --from=solver /opt/ngspice/ /opt/ngspice/
+COPY --chown=0:0 --from=solver /opt/ngspice-licenses/ /opt/ngspice-licenses/
 COPY --from=kisi /opt/kisi/ /opt/kisi/
 COPY --chmod=0644 docker/kisi-source.txt /opt/kisi/SOURCE
 WORKDIR /app

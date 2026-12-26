@@ -11,7 +11,7 @@ it faster, read [the hand-over on performance](simulation-performance.md).
 
 | Where | ngspice | SHA-256 of the executable |
 |---|---|---|
-| **CI and the published Trace image**, `/opt/ngspice` | **45.2**, baseline `x86-64` / `arm64` | `60f16ee0b46d…` on x86-64, `21165a74cc4d…` on arm64 (`tools/ngspice/source.lock`) |
+| **CI and the published Trace image**, `/opt/ngspice` | **45.2**, baseline `x86-64` / `arm64` | `60f16ee0b46d…` on x86-64, `21165a74cc4d…` on arm64 (`tools/ngspice/digests.lock`) |
 | Ubuntu 26.04 package (`amd64v3` / `amd64`) | 45.2+ds-1 | `72827edc42bb…` / `25b6a73fafd9…` |
 | macOS with Homebrew, arm64 | 47 | differs with every bottle |
 | Older Trace images (Ubuntu 24.04 package) | 42 | `6b2ecd9b0869…` on arm64 |
@@ -24,13 +24,15 @@ it faster, read [the hand-over on performance](simulation-performance.md).
 - **CI and the published image run the same `/opt/ngspice` tree.** `docker/Dockerfile` builds ngspice 45.2 on a
   pinned Debian bookworm snapshot and bundles its XSPICE code models, `spinit` and runtime libraries (`libm.so.6`,
   `libc.so.6`), verified by `tools/ngspice/check.sh`. `smoke.sh` solves a circuit in the image, and the `image` job
-  checks that the image and the CI runner produce identical raw bytes.
+  checks that the image and the CI runner produce identical raw bytes. On x86-64, glibc's `libm.so.6` chooses its
+  math routines at run time by processor (with or without FMA), so two different x86-64 processors can still differ
+  in the last digit even though all files are the same.
 
-To get the pinned solver locally (and check its digests against `tools/ngspice/source.lock`):
+To get the pinned solver locally (and check its digests against `tools/ngspice/digests.lock`):
 
 ```sh
 docker build -f docker/Dockerfile --target solver -t trace-solver:local .
-docker run --rm --network none --entrypoint sh trace-solver:local -c 'cat /opt/ngspice-licenses/source.lock | head -n 20 && sha256sum /opt/ngspice/bin/ngspice'
+docker run --rm --network none --entrypoint sh trace-solver:local -c 'cat /opt/ngspice-licenses/digests.lock && sha256sum /opt/ngspice/bin/ngspice'
 ```
 
 ## A finished run is not a good run

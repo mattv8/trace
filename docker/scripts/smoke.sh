@@ -6,9 +6,10 @@ test "$(id -u)" != 0
 test -w "${TRACE_HOME:-/data}"
 kicad-cli version
 test ! -e /usr/bin/ngspice
-sh /app/tools/ngspice/check.sh /opt/ngspice-licenses/source.lock
+sh /app/tools/ngspice/check.sh /opt/ngspice-licenses/digests.lock
 test -s /opt/ngspice-licenses/COPYING
 test -s /opt/ngspice-licenses/source.lock
+test -s /opt/ngspice-licenses/digests.lock
 test -s /opt/ngspice-licenses/packages.txt
 spice_dir="$(mktemp -d)"
 cat > "$spice_dir/smoke.cir" <<'EOF'

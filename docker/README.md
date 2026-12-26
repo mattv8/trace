@@ -53,18 +53,18 @@ image, as the smoke test checks.
 
 ngspice 45.2 is built in the `solver-*` stages on the same pinned Debian
 bookworm snapshot from the official upstream archive, checked against the
-SHA-256 and output digests in `tools/ngspice/source.lock` (with any pinned
-patches in `tools/ngspice/patches`). `/opt/ngspice` carries the executable,
-XSPICE code models, `spinit` and pinned runtime libraries so CI and the Ubuntu
-24.04 release image run the same files; KiCad keeps Ubuntu's `libngspice0`
-package for itself.
+input SHA-256 in `tools/ngspice/source.lock` (with any pinned patches in
+`tools/ngspice/patches`) and the output digests in `tools/ngspice/digests.lock`.
+`/opt/ngspice` carries the executable, XSPICE code models, `spinit` and pinned
+runtime libraries so CI and the Ubuntu 24.04 release image run the same files;
+KiCad keeps Ubuntu's `libngspice0` package for itself.
 
 Renode 1.16.1 is pinned by SHA-256 to its upstream archives for both amd64 and
 arm64; its notices are in `/opt/renode/licenses`. The patched QEMU's GPL and LGPL
 texts are in `/opt/qemu-licenses`, next to `source.lock` and the `patches`
 directory that describe its source. ngspice's licence texts, `source.lock`,
-`patches` and the Debian copyright notices of its bundled runtime libraries are
-in `/opt/ngspice-licenses`. kisi 0.3.5 is the unmodified `kisi.mjs`
+`digests.lock`, `patches` and the Debian copyright notices of its bundled
+runtime libraries are in `/opt/ngspice-licenses`. kisi 0.3.5 is the unmodified `kisi.mjs`
 of its release, a separate program under GPL-3.0-only. It is fetched from a copy
 published in this repository's release `kisi-source-1`; kisi's own release is the
 fallback. Both are checked against the SHA-256 in the Dockerfile, which
@@ -73,8 +73,12 @@ from Ubuntu's identical copy, and `/opt/kisi/SOURCE` says where its complete sou
 is: in the same release, then on kisi's page. System package notices are in
 `/usr/share/doc`, and Node dependency notices in the respective
 `/app/tools/mcu/node_modules` packages. Trace's license is `/app/LICENSE`.
-Upstream source: https://github.com/renode/renode/tree/v1.16.1 and
-https://github.com/fipsi7/esp_qemu (commit above, the Espressif fork) and
+Upstream source: https://github.com/renode/renode/tree/v1.16.1,
+https://github.com/fipsi7/esp_qemu (commit above, the Espressif fork),
+https://sourceforge.net/projects/ngspice/files/ng-spice-rework/old-releases/45.2/
+(ngspice 45.2, mirrored by Fedora's lookaside archive in `tools/ngspice/source.lock`,
+with Debian runtime packages from http://snapshot.debian.org/archive/debian/20261201T000000Z/
+and http://snapshot.debian.org/archive/debian-security/20261201T000000Z/), and
 https://github.com/mattv8/trace/releases/tag/kisi-source-1 (kisi's source, from
 https://github.com/riehlies/kisi/tree/v0.3.5).
 

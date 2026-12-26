@@ -181,4 +181,4 @@ verification must run again. They are the evidence that the result repeats.
 5. Kill the coordinator of a study or gate with `SIGKILL`. After five seconds no worker, solver or scratch folder
    is left. Coupled runs have no such guard today: a killed one can leave a solver until its CPU limit, and an
    emulator container for up to 130 s.
-6. Run the tests with [CI's solver build](simulation.md#four-solver-builds-and-none-stands-for-the-others).
+6. Run the tests with [CI's solver build](simulation.md#solver-builds-and-none-stands-for-the-others).
