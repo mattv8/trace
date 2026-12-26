@@ -82,6 +82,7 @@ def main() -> None:
     owner = _Owner()
     # This takes a while, and the owner waits until its order is read.
     from . import evaluation
+    from .backends import recording  # noqa: F401  Its numpy has to count in the look at the memory below.
 
     owner.keep_to_memory()
     try:

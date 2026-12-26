@@ -10,9 +10,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
-import numpy as np
-
-from .backends import digital, ngspice, recording
+from .backends import digital, ngspice
 from .backends.plot import Plot
 from .bench import evaluate
 
@@ -140,6 +138,10 @@ def _compact(value: object) -> str:
 
 def _read(plot: Plot, is_dropped: Callable[[], bool]) -> dict:
     """Every column with the digits of a plot in text, as `ngspice._wave` takes it."""
+    import numpy as np  # Only here, because each worker of a study loads this module and reads no such plot.
+
+    from .backends import recording
+
     kind = np.dtype("<c16" if plot.is_complex else "<f8")
     columns = [np.empty(plot.rows, kind) if plot.is_complex else array("d", bytes(_NUMBER_BYTES * plot.rows)) for _ in plot.names]
     with Path(plot.path).open("rb") as file:

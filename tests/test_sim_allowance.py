@@ -858,3 +858,10 @@ def test_a_limit_that_was_read_counts_although_a_group_above_cannot_be_read(tmp_
     monkeypatch.setattr(host, "_cgroup_chains", lambda _: [host._CgroupChain("v2", (above, own))])
     monkeypatch.setattr(host, "_control", control)
     assert host.container_memory_bytes() == host.memory_bytes() == expected
+
+
+def test_a_worker_of_a_study_loads_nothing_that_only_long_runs_need():
+    """A study starts hundreds of workers, so what each one loads takes longer than its cases."""
+    loaded = "import sys, tracecad.sim.study.testbench; print({'numpy', 'tracecad.sim.metered'} & set(sys.modules))"
+    answer = subprocess.run([sys.executable, "-c", loaded], cwd=ROOT, capture_output=True, text=True, check=True)
+    assert answer.stdout.strip() == "set()"

@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 
-from . import evaluation, generator, metered, models
+from . import evaluation, generator, models
 from .allowance import Allowance, Course
 from .connectivity import resolve_elements
 from .contracts import SimulationSpec, excess
@@ -349,6 +349,8 @@ def solve(design: dict, settings: dict, timeout_s: float | None = None, *,
 
 
 def _metered_wave(case: Case, compiled: dict, course: Course, record: bool) -> dict:
+    from . import metered  # Each worker of a study would load it for nothing.
+
     if case.bench["analysis"] == "digital":
         return metered.digital_wave(case.design, case.bench, case.corner, course)
     with metered.solved(compiled, _hash(compiled), case.bench, course, _recorded(case, compiled) if record else None) as solved:
@@ -370,6 +372,8 @@ def _judged(design: dict, settings: dict) -> tuple[dict, dict, dict, Verdict]:
 
 
 def _judged_within(allowance: Allowance, design: dict, settings: dict, record: bool) -> tuple[dict, dict, dict, Verdict]:
+    from . import metered
+
     case, course = prepare(design, settings), Course(allowance)
     bench, corner, compiled = _compile_case(case)
     with _with_notes(compiled):
