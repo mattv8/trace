@@ -1,0 +1,66 @@
+"""Which projects share one owner's firmware storage, written by the web server for the worker.
+
+The worker has no access to the account database. A list lies outside every project, so no answer and no export has it.
+"""
+
+import json
+import os
+import tempfile
+from collections.abc import Iterable
+from pathlib import Path
+
+FIRMWARE_BUDGET_BYTES = 512 * 1024 * 1024
+_NO_ACCOUNTS = "no-accounts"
+
+
+def _folder(root: Path) -> Path:
+    return Path(root) / "firmware-workers" / "owners"
+
+
+def _publish(root: Path, file_name: str, text: str) -> None:
+    folder = _folder(root)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(dir=folder, prefix=".")
+    try:
+        with os.fdopen(descriptor, "w") as output:
+            output.write(text)
+        os.replace(temporary, folder / file_name)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+def write(root: Path, owner_id: str, projects: Iterable[str]) -> None:
+    """Replace the list of one owner. The caller holds the lock on the owner, or an older list could win."""
+    _publish(root, f"{owner_id}.json", json.dumps(sorted(projects)))
+
+
+def listed(root: Path) -> set[str]:
+    """The owners that have a list."""
+    return {path.stem for path in _folder(root).glob("*.json")}
+
+
+def write_no_accounts(root: Path) -> None:
+    """Say that no project here has an owner, and forget the lists of accounts that this store had before."""
+    _publish(root, _NO_ACCOUNTS, "")
+    for path in _folder(root).glob("*.json"):
+        path.unlink(missing_ok=True)
+
+
+def is_ready(root: Path) -> bool:
+    """Whether the web server has said who owns what, or that nobody does."""
+    folder = _folder(root)
+    return (folder / _NO_ACCOUNTS).exists() or any(folder.glob("*.json"))
+
+
+def projects_with(root: Path, name: str) -> tuple[str, ...] | None:
+    """All projects of the owner of this one, by the newest list that names it. None if no list does."""
+    newest, projects = -1, None
+    for path in _folder(root).glob("*.json"):
+        try:
+            written, names = path.stat().st_mtime_ns, json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if name in names and written > newest:
+            newest, projects = written, tuple(names)
+    return projects
