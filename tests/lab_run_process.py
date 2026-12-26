@@ -16,6 +16,7 @@ from tracecad.store import Store
 
 def die(*_):
     os.kill(os.getpid(), signal.SIGKILL)
+    time.sleep(60)  # The system may give the signal to another thread first; this one must not go on meanwhile.
 
 
 def die_around(owner, name, *, after=False, when=lambda *_: True):
@@ -31,17 +32,13 @@ def die_around(owner, name, *, after=False, when=lambda *_: True):
     setattr(owner, name, replaced)
 
 
-def names_result(*arguments):
-    return isinstance(arguments[-1], dict) and arguments[-1].keys() == {"result"}
-
-
 def ends(*arguments):
     return any(isinstance(value, dict) and value.get("state") == "done" for value in arguments)
 
 
 STOP_POINTS = {
-    "before the id": lambda: die_around(rows, "write", when=names_result),
-    "after the id": lambda: die_around(rows, "write", after=True, when=names_result),
+    "before the id": lambda: die_around(rows, "claim"),
+    "after the id": lambda: die_around(rows, "claim", after=True),
     "after the result": lambda: die_around(lab_results, "remember", after=True),
     "after the record": lambda: die_around(field_store, "keep_record", after=True),
     "after the field request": lambda: die_around(field_store, "follow", after=True),

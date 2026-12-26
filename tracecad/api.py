@@ -2,11 +2,10 @@
 
 import hmac
 import json
-import math
 import os
 import re
+import sqlite3
 import tempfile
-import time
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
@@ -182,6 +181,11 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
     async def identity_unavailable(request: Request, exc: psycopg.Error):
         return JSONResponse({"detail": "Identity service unavailable"}, status_code=503)
 
+    @app.exception_handler(sqlite3.OperationalError)
+    @app.exception_handler(answers.Unavailable)
+    async def busy(request: Request, exc: Exception):
+        return JSONResponse({"detail": str(answers.Unavailable())}, status_code=503)
+
     @app.exception_handler(RuntimeError)
     async def conflict(request: Request, exc: RuntimeError):
         return JSONResponse({"detail": "Request could not be completed"}, status_code=409)
@@ -322,8 +326,8 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
         return field_store.stop(store, name, known_result(result_id), member and member.user_id)
 
     @app.get("/api/projects/{name}/lab/results/{result_id}/fields/data")
-    def lab_fields_data(name: str, result_id: str):
-        return binary(field_store.data(store, name, known_result(result_id)))
+    def lab_fields_data(name: str, result_id: str, data_id: str | None = None):
+        return binary(field_store.data(store, name, known_result(result_id), data_id))
 
     @app.get("/api/projects/{name}/lab/results/{result_id}/traces")
     def lab_traces(name: str, result_id: str):
@@ -360,12 +364,14 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
 
     @app.post("/api/projects/{name}/lab")
     async def lab_run(name: str, request: Request, wait: float = answers.MAX_WAIT_SECONDS):
-        until = time.monotonic() + (min(max(0.0, wait), answers.MAX_WAIT_SECONDS) if math.isfinite(wait) else 0.0)
+        until = answers.deadline(wait)
         body = await limited_body(request, MAX_LAB_RUN_BYTES)
 
         def order():
             inputs = checked(lambda: lab.Run.model_validate_json(body))
             selected = public_lab_revision(name, inputs.revision)
+            if inputs.id is not None:  # Also before an answer that starts nothing.
+                authorize_run(name)
             return lab.order(store, name, inputs.model_copy(update={"revision": selected}), source="page")
 
         with real_conflicts():

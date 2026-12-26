@@ -10,9 +10,11 @@ import shutil
 import sqlite3
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 
 from .. import lab_results
+from ..identity import accounting
 from . import rows, texts
 
 _LOG = logging.getLogger(__name__)
@@ -21,20 +23,30 @@ SUBMISSION = "submission"  # The kind of a run whose end also writes the record 
 TOO_LARGE, NOT_WRITTEN = "", "-"  # Instead of its id, if there is no such record.
 
 
+class NotYet(RuntimeError):
+    """A step of settling a run has to be tried again later."""
+
+
 def reason(code: str, text: str) -> dict:
     return {"code": code, "text": text}
 
 
-def hand_over(store, name: str, result: str, design: dict, files: Path) -> None:
-    """Give the currents of a stored result to the fields and ask for them. Neither changes what the simulation found."""
+def hand_over(store, name: str, result: str, design: dict, files: Path, tries_again: Callable[[], bool]) -> None:
+    """Give the currents of a stored result to the fields and ask for them. Neither changes what the simulation found.
+
+    `tries_again` is asked after a failure that may pass, such as a busy database. It waits, or says that it is enough."""
     from .. import field_store
 
     for what, step in (("record", lambda: field_store.keep_record(store, name, result, files)),
                        ("field request", lambda: field_store.follow(store, name, result, design))):
-        try:
-            step()
-        except Exception as error:  # noqa: BLE001 - a field request cannot change simulation outcomes
-            _LOG.warning("Lab %s: %s", what, type(error).__name__)
+        while rows.has_project(store, name):
+            try:
+                step()
+            except Exception as error:  # noqa: BLE001 - a field request cannot change simulation outcomes
+                if isinstance(error, sqlite3.OperationalError) and tries_again():
+                    continue
+                _LOG.warning("Lab result %s: its fields were not handed over (%s): %s", result, what, type(error).__name__)
+            break
 
 
 def submit(store, name: str, revision: str, settings: dict, report: dict) -> str:
@@ -50,8 +62,8 @@ def submit(store, name: str, revision: str, settings: dict, report: dict) -> str
         return NOT_WRITTEN
 
 
-def write_report(directory: Path, report: dict) -> None:
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+def write_report(store, name: str, home: str, run: str, report: dict) -> None:
+    directory = rows.make_folder(store, name, home, run)
     unfinished = directory / f"{REPORT}.new"
     unfinished.write_text(json.dumps(report, allow_nan=False))
     unfinished.replace(directory / REPORT)
@@ -61,7 +73,7 @@ def read_report(store, name: str, row: dict) -> dict:
     return json.loads((rows.folder(store, name) / row["home"] / row["id"] / REPORT).read_text())
 
 
-def settle(store, name: str, row: dict, owner: str, close_usage: Callable[[dict, bool], None]) -> None:
+def settle(store, name: str, row: dict, owner: str, close_usage: Callable[[dict, bool], None], tries_again: Callable[[], bool]) -> None:
     """End an open row that nobody looks after: its owner is gone, or is this process and does not know it. Two may try at
     once; the one that takes the row over does the steps.
 
@@ -74,13 +86,29 @@ def settle(store, name: str, row: dict, owner: str, close_usage: Callable[[dict,
         values = {"state": "interrupted", "result": None, "reason": json.dumps(_why_gone(row, owner))}
         if row["home"] == owner:
             values["state"] = "failed"
+    succeeded = has_succeeded(store, name, {**row, **values})
     if not rows.take_over(store, name, row, owner):
         return
     if design is not None:
-        hand_over(store, name, row["result"], design, rows.folder(store, name) / row["home"] / row["id"])
+        hand_over(store, name, row["result"], design, rows.folder(store, name) / row["home"] / row["id"], tries_again)
     rows.write(store, name, row["id"], owner, {**values, "ended": time.time()})
     if row["usage"]:
-        close_usage(row, values["state"] == "done")
+        close_usage(row, succeeded)
+    remove_files(rows.folder(store, name) / row["home"] / row["id"])
+    for gone in {row["home"], row["owner"]} - {owner}:
+        _remove_home(store, name, gone, _kept(store, name))
+        rows.remove_lock(store, gone)
+
+
+def has_succeeded(store, name: str, row: dict) -> bool:
+    """What the books say about an ended run, as at its normal end."""
+    if row["state"] != "done":
+        return False
+    try:
+        report = lab_results.get_summary(store, name, row["result"]) if row["result"] else read_report(store, name, row)
+    except (OSError, ValueError):
+        return True  # Its report has left meanwhile.
+    return accounting.has_succeeded(report)
 
 
 def _why_gone(row: dict, owner: str) -> dict:
@@ -96,34 +124,38 @@ def _submission(store, name: str, row: dict) -> dict:
     return {"submitted": submit(store, name, row["revision"], json.loads(row["settings"]), report)}
 
 
-def settle_all(store, name: str, owner: str, close_usage: Callable[[dict, bool], None]) -> None:
-    for row in rows.read(store, name, rows.OPEN):
-        if row["owner"] != owner and not rows.is_alive(store, row["owner"]):
-            settle(store, name, row, owner, close_usage)
-
-
-def tidy(store, owner: str, close_usage: Callable[[dict, bool], None]) -> None:
+def tidy(store, settle_abandoned: Callable[[str, list[dict]], object]) -> None:
     """At the start of a process: end what dead processes left open, then remove their folders, and their locks last."""
     for name in rows.projects(store):
         try:
-            settle_all(store, name, owner, close_usage)
-            _remove_folders(store, name)
+            settle_abandoned(name, rows.read(store, name, rows.OPEN))
+            kept = _kept(store, name)
+            for home in [path.name for path in rows.folder(store, name).iterdir() if path.is_dir()]:
+                _remove_home(store, name, home, kept)
         except (OSError, ValueError, sqlite3.Error) as error:
             _LOG.warning("Lab runs of %s cannot be settled: %s", name, type(error).__name__)
     rows.remove_abandoned_locks(store)
 
 
-def _remove_folders(store, name: str) -> None:
-    known = rows.read(store, name)
-    in_use = {row["home"] for row in known if row["state"] in ("waiting", "running")}
-    offered = {row["id"] for row in known if (row["report_until"] or 0) > time.time()}
-    for home in [path for path in rows.folder(store, name).iterdir() if path.is_dir()]:
-        if home.name in in_use or rows.is_alive(store, home.name):
-            continue
-        for directory in home.iterdir():
-            if directory.name not in offered:
-                shutil.rmtree(directory, ignore_errors=True)
-        remove_empty(home)
+def _kept(store, name: str) -> set[str]:
+    """The runs whose folders are still needed: open ones, and those whose report is offered."""
+    return {row["id"] for row in rows.read(store, name, f"{rows.OPEN} OR report_until > ?", (time.time(),))}
+
+
+def _remove_home(store, name: str, home: str, kept: set[str]) -> None:
+    """Remove what a dead process left in this project."""
+    if rows.is_alive(store, home):
+        return
+    with suppress(FileNotFoundError):  # Somebody else was faster.
+        for directory in (rows.folder(store, name) / home).iterdir():
+            if directory.name not in kept:
+                remove_files(directory)
+
+
+def remove_files(directory: Path) -> None:
+    """Remove the folder of a run, and that of its process if it was the last one."""
+    shutil.rmtree(directory, ignore_errors=True)
+    remove_empty(directory.parent)
 
 
 def remove_empty(*directories: Path) -> None:

@@ -21,6 +21,7 @@ MAX_ENDED = 20  # In a list, of the runs that left no result.
 MAX_WAITING = 20
 FOLDER_TRIES = 100
 OPEN = "state IN ('waiting', 'running')"
+_EXPIRED = f"NOT {OPEN} AND ended < ?"
 COLUMNS = {
     "id": "TEXT PRIMARY KEY", "owner": "TEXT NOT NULL", "home": "TEXT NOT NULL", "member": "TEXT", "usage": "TEXT", "kind": "TEXT NOT NULL",
     "private": "INTEGER NOT NULL", "on_server": "INTEGER NOT NULL", "request": "TEXT NOT NULL", "revision": "TEXT NOT NULL",
@@ -42,6 +43,10 @@ class NoProject(FileNotFoundError):
 
 def folder(store, name: str) -> Path:
     return Path(store.root) / "projects" / _slug(name) / "lab-runs"
+
+
+def has_project(store, name: str) -> bool:
+    return (folder(store, name).parent / "head.json").is_file()
 
 
 def make_folder(store, name: str, *below: str, then: Callable[[Path], None] = lambda _: None) -> Path:
@@ -136,15 +141,28 @@ def insert(store, name: str, row: dict) -> list[Path]:
     """Add a run. One that has to wait for its first place is refused if too many do so already. Returns the folders of
     runs that nobody can ask for any more."""
     with _created(store, name) as db:
-        expired = (f"NOT {OPEN} AND ended < ?", (time.time() - KEPT_SECONDS,))
-        old = db.execute(f"SELECT home, id FROM runs WHERE {expired[0]}", expired[1]).fetchall()
-        db.execute(f"DELETE FROM runs WHERE {expired[0]}", expired[1])
+        expired = _delete_expired(store, name, db)
         if row["state"] == "waiting" and row["started"] is None:
             waiting = db.execute("SELECT count(*) FROM runs WHERE state = 'waiting' AND started IS NULL").fetchone()[0]
             if waiting >= MAX_WAITING:
                 raise TooManyWaiting
         db.execute(f"INSERT INTO runs ({', '.join(COLUMNS)}) VALUES ({', '.join('?' * len(COLUMNS))})", tuple(row[column] for column in COLUMNS))
+    return expired
+
+
+def _delete_expired(store, name: str, db: sqlite3.Connection) -> list[Path]:
+    since = (time.time() - KEPT_SECONDS,)
+    old = db.execute(f"SELECT home, id FROM runs WHERE {_EXPIRED}", since).fetchall()
+    db.execute(f"DELETE FROM runs WHERE {_EXPIRED}", since)
     return [folder(store, name) / known["home"] / known["id"] for known in old]
+
+
+def delete_expired(store, name: str) -> list[Path]:
+    """Forget the runs that nobody can ask for any more, and return their folders."""
+    if not read(store, name, _EXPIRED, (time.time() - KEPT_SECONDS,)):
+        return []
+    with existing(store, name) as db:
+        return _delete_expired(store, name, db) if db is not None else []
 
 
 def change(db: sqlite3.Connection, run: str, owner: str, values: dict, condition: str = "1") -> bool:
@@ -157,6 +175,18 @@ def change(db: sqlite3.Connection, run: str, owner: str, values: dict, condition
 def write(store, name: str, run: str, owner: str, values: dict, condition: str = "1") -> bool:
     with existing(store, name) as db:
         return db is not None and change(db, run, owner, values, condition)
+
+
+def claim(store, name: str, run: str, owner: str, result: str) -> tuple[bool, str | None]:
+    """Write the id of the result into an open row, unless somebody has asked for Stop first. Of the two, the one that
+    comes first wins. Returns whether there is such a row, and who asked for Stop."""
+    with existing(store, name) as db:
+        if db is None:
+            return False, None
+        if change(db, run, owner, {"result": result}, "stop_by IS NULL"):
+            return True, None
+        row = db.execute(f"SELECT stop_by FROM runs WHERE id = ? AND owner = ? AND {OPEN}", (run, owner)).fetchone()
+        return row is not None, row and row["stop_by"]
 
 
 def ask_to_stop(store, name: str, run: str, by: str) -> None:
@@ -207,6 +237,12 @@ def _is_free(lock: Path) -> bool:
 
 def is_alive(store, owner: str) -> bool:
     return not _is_free(Path(store.root) / "locks" / f"lab-{owner}.lock")
+
+
+def remove_lock(store, owner: str) -> None:
+    """Of a process that is gone. Without its lock it counts as gone too."""
+    if not is_alive(store, owner):
+        (Path(store.root) / "locks" / f"lab-{owner}.lock").unlink(missing_ok=True)
 
 
 def remove_abandoned_locks(store) -> None:

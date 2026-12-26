@@ -2,12 +2,14 @@
 
 import asyncio
 import json
+import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from functools import partial
 
-from anyio import CapacityLimiter, to_thread
+from anyio import CapacityLimiter, fail_after, to_thread
 
 from .. import lab_results
 from ..identity.context import current
@@ -16,21 +18,43 @@ from . import DEFAULT_SECONDS, ending, limit, runs_of, set_limit, texts
 from .run import OPEN_STATES, Order, Run
 from .running import NOBODY
 
-MAX_WAIT_SECONDS = 25.0  # Of one request, counted from its arrival. Proxies cut at 60 s and some clients at 30 s.
+MAX_WAIT_SECONDS = 23.0  # For a change. With the looks into the store around it an answer takes 25 s at most: some clients give up at 30 s.
+LOOK_SECONDS, LAST_LOOK_SECONDS = 6.0, 1.0  # A busy database holds one look for 5 s. The last one has a known state to fall back on.
+START_SECONDS = 15.0
 STOP_WAIT_SECONDS = 3.0
 LOOK_AGAIN_SECONDS = 0.25
 LOOK_ELSEWHERE_SECONDS = 0.5  # At a run of another process.
 _LOOKERS = CapacityLimiter(4)  # Of their own: forty waiting agents must not take the threads that serve everybody.
 TOO_LARGE_TO_COMPARE = "This summary is larger than the 256 KiB that simulation_result and simulation_compare read."
+REMOVED = "Its result is no longer stored: the list of results keeps the newest ones. Start it again to get a new one."
 NOT_WRITTEN_TO_COMPARE = "The summary for simulation_result and simulation_compare could not be written."
 
 
-async def look(step: Callable, *arguments, **options):
-    """Do something short that touches the store, away from the event loop."""
-    return await to_thread.run_sync(partial(step, *arguments, **options), limiter=_LOOKERS)
+class Unavailable(RuntimeError):
+    def __init__(self):
+        super().__init__("The database of this project is busy. Try again in a moment.")
+
+
+@contextmanager
+def in_plain_words() -> Iterator[None]:
+    try:
+        yield
+    except (sqlite3.OperationalError, TimeoutError):
+        raise Unavailable from None
+
+
+async def look(step: Callable, *arguments, within: float = LOOK_SECONDS, **options):
+    """Do something short that touches the store, away from the event loop. Unavailable if it takes longer than this."""
+    with in_plain_words(), fail_after(within):
+        return await to_thread.run_sync(partial(step, *arguments, **options), limiter=_LOOKERS, abandon_on_cancel=True)
 
 
 # Waiting
+
+def deadline(wait_s: float) -> float:
+    """Until when a request that has just arrived waits, on the monotonic clock."""
+    return time.monotonic() + min(max(0.0, wait_s), MAX_WAIT_SECONDS)
+
 
 async def start(store, order: Callable[[], Order], until: float) -> tuple[Run | None, str]:
     """Start what `order` describes and wait for its end, at most until this moment of the monotonic clock. Returns the
@@ -40,12 +64,16 @@ async def start(store, order: Callable[[], Order], until: float) -> tuple[Run | 
         run = runs_of(store).start(wanted)
         return run, run.id if run else wanted.id
 
-    run, run_id = await look(accept)
+    run, run_id = await look(accept, within=START_SECONDS)
     if run is None:
         return None, run_id
     await _end_of(run, until)
     if run.state != "done" and run.error is None:
-        await look(runs_of(store).keep_row_if_possible, run)
+        with suppress(Unavailable):
+            await look(runs_of(store).keep_row_if_possible, run, within=LAST_LOOK_SECONDS)
+        if run.is_double:
+            await look(runs_of(store).is_known, run)
+            return None, run_id
     return run, run_id
 
 
@@ -54,24 +82,26 @@ async def _end_of(run: Run, until: float) -> None:
         await asyncio.wait({asyncio.wrap_future(run.finished)}, timeout=max(0.0, until - time.monotonic()))
 
 
-async def _follow(store, name: str, run_id: str, until: float, is_over: Callable[[dict], bool]) -> dict:
-    """The row of a run once `is_over` accepts it, or as it is at the end of the time."""
-    runs = runs_of(store)
-    row = await look(found, store, name, run_id)
-    while not is_over(row) and (left := until - time.monotonic()) > 0:
-        is_here = runs.owns(run_id)
+async def _follow(store, row: dict, name: str, until: float, is_over: Callable[[dict], bool]) -> dict:
+    """The row of a run once `is_over` accepts it, or as it is at the end of the time. While the database is busy, the
+    last known state holds."""
+    runs, run_id = runs_of(store), row["id"]
+    is_last = False
+    while not is_over(row) and not is_last:
+        left = max(0.0, until - time.monotonic())
+        is_here = runs.owns(name, run_id)
         await asyncio.sleep(min(left, LOOK_AGAIN_SECONDS if is_here else LOOK_ELSEWHERE_SECONDS))
-        if is_here and runs.state_of(run_id) == row["state"]:
+        is_last = time.monotonic() >= until
+        if is_here and runs.state_of(name, run_id) == row["state"] and not is_last:
             continue
-        row = await look(found, store, name, run_id)
-    return row if is_over(row) else await look(found, store, name, run_id)
+        with suppress(Unavailable):
+            row = await look(found, store, name, run_id, within=LAST_LOOK_SECONDS)
+    return row
 
 
-async def when_changed(store, name: str, run_id: str, wait_s: float) -> dict:
-    until = time.monotonic() + min(max(0.0, wait_s), MAX_WAIT_SECONDS)
+async def when_changed(store, name: str, run_id: str, until: float) -> dict:
     first = await look(found, store, name, run_id)
-    return await _follow(store, name, run_id, until,
-                         lambda row: row["state"] not in OPEN_STATES or row["state"] != first["state"])
+    return await _follow(store, first, name, until, lambda row: row["state"] not in OPEN_STATES or row["state"] != first["state"])
 
 
 async def stop(store, name: str, run_id: str) -> dict:
@@ -81,7 +111,7 @@ async def stop(store, name: str, run_id: str) -> dict:
     if row["state"] in OPEN_STATES:
         member = current()
         await look(runs_of(store).stop, name, run_id, member.user_id if member else NOBODY)
-        row = await _follow(store, name, run_id, until, lambda row: row["state"] not in OPEN_STATES)
+        row = await _follow(store, row, name, until, lambda row: row["state"] not in OPEN_STATES)
     return row
 
 
@@ -162,6 +192,15 @@ def answer(store, name: str, row: dict, *, hosted: bool, with_report: bool = Fal
     """What the tool that started a run returns once it is done. None if there is nothing."""
     if row["state"] != "done":
         return None
+    try:
+        return _finished(store, name, row, hosted=hosted, with_report=with_report)
+    except FileNotFoundError:
+        if row["result"] is None or row["result"] in lab_results.ids(store, name):
+            raise
+        return {"id": None, "revision": row["revision"], "note": REMOVED}
+
+
+def _finished(store, name: str, row: dict, *, hosted: bool, with_report: bool) -> dict | None:
     if row["kind"] == ending.SUBMISSION:
         from ..sim import tools
 
@@ -183,4 +222,5 @@ def answer(store, name: str, row: dict, *, hosted: bool, with_report: bool = Fal
 
 
 def change_limit(store, name: str, max_seconds: object, run_id: str | None = None, *, raise_only: bool = False) -> dict:
-    return {"max_seconds": set_limit(store, name, max_seconds, run_id, raise_only=raise_only)}
+    with in_plain_words():
+        return {"max_seconds": set_limit(store, name, max_seconds, run_id, raise_only=raise_only)}

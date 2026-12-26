@@ -81,10 +81,16 @@ class Run:
     report_until: float | None = None
     stop_by: str | None = None
     has_row: bool = False
+    is_double: bool = False  # Another process has the row of this id.
     written: dict = field(default_factory=dict)
     error: ValueError | None = None  # What was wrong with the settings.
     row_lock: threading.RLock = field(default_factory=threading.RLock)  # One writer of the row at a time.
     finished: Future = field(default_factory=Future)
+
+    @property
+    def key(self) -> tuple[str, str]:
+        """Two projects may use the same id."""
+        return self.order.name, self.id
 
     @property
     def is_open(self) -> bool:
@@ -109,10 +115,6 @@ class RunAllowance:
         self._tick, self._run = tick, run
         self.directory = directory
         self.memory_bytes = memory_bytes
-
-    @property
-    def max_seconds(self) -> float:
-        return self._run.max_seconds
 
     def tick(self, reached, can_pause: bool) -> bool:
         return self._tick(self._run, reached, can_pause)

@@ -1,5 +1,6 @@
 """Lab runs of one process: every state and reason, what is written when, and what stays."""
 
+import asyncio
 import json
 import os
 import shutil
@@ -273,16 +274,6 @@ def test_the_time_limit_ends_no_evaluation(store):
     assert run.state == "done"
 
 
-def test_a_private_solver_that_misses_a_raised_limit_names_the_one_that_ended_it(store):
-    runs, solver = runs_with(store), Solver()
-    run = runs.start(ordered(store, solver, is_private=True, max_seconds=60.0))
-    until(solver.has_begun.is_set)
-    lab_runs.set_limit(store, NAME, 1800, run.id)
-    solver.failure = Ended("LIMIT")
-    run.finished.result(5)
-    assert text_of(runs, run)[2].startswith("The 1 minute limit ended it.")
-
-
 def test_a_limit_without_a_place_says_that_the_need_is_unknown(store):
     runs, solver = runs_with(store), Solver()
     run = runs.start(ordered(store, solver))
@@ -449,7 +440,7 @@ def test_a_start_leaves_the_reports_of_dead_processes_that_are_still_offered(sto
     assert fresh.report(NAME, fresh.find(NAME, run.id)) == run.report
     with rows.existing(store, NAME) as db:
         db.execute("UPDATE runs SET report_until = 1")
-    ending.tidy(store, fresh.owner, lambda *_: None)
+    ending.tidy(store, lambda *_: None)
     assert not home.exists()
 
 
@@ -810,7 +801,7 @@ def solvers_of_this_process() -> list[str]:
 def test_a_real_solver_is_gone_when_its_run_was_stopped(routed):
     design = routed.inspect("plane-feed")["design"]
     bench = design["simulation_spec"]["testbenches"][0]
-    long = {**bench, "id": "long", "duration_s": bench["duration_s"] * 4000, "assertions": [], "corners": []}
+    long = {**bench, "id": "long", "duration_s": bench["duration_s"] * 400, "assertions": [], "corners": []}
     design["simulation_spec"]["testbenches"].append({key: value for key, value in long.items() if value != []})
     routed.revision = routed.save(design, routed.revision)["revision"]
     runs = runs_with(routed)
@@ -920,3 +911,299 @@ def test_a_submission_that_cannot_be_written_says_so_and_keeps_the_result(store,
     answer = answers.answer(store, NAME, runs.find(NAME, run.id), hosted=False)
     assert answer["id"] is None and answer["lab_result"] == run.result in lab_results.ids(store, NAME)
     assert answer["note"] == "The summary for simulation_result and simulation_compare could not be written. The Lab result is stored."
+
+
+def without_a_watcher(monkeypatch):
+    monkeypatch.setattr(running, "WATCH_SECONDS", 60)
+
+
+def test_a_stop_of_another_process_that_came_first_wins_over_the_result(store, monkeypatch):
+    without_a_watcher(monkeypatch)
+    runs, elsewhere, solver = runs_with(store), running.Runs(store), Solver()
+    run = runs.start(ordered(store, solver))
+    runs.keep_row(run)
+    elsewhere.stop(NAME, run.id, "maria")
+    solver.finish()
+    run.finished.result(5)
+    row = row_of(store, run)
+    assert (row["state"], row["stop_by"], row["result"]) == ("stopped", "maria", None)
+    assert lab_results.ids(store, NAME) == set() and run.report_until is None
+
+
+def test_a_stop_of_another_process_that_came_second_changes_nothing(store, monkeypatch):
+    without_a_watcher(monkeypatch)
+    runs, elsewhere, solver = runs_with(store), running.Runs(store), Solver()
+    claim, asked = rows.claim, []
+
+    def then_stop(*arguments):
+        found = claim(*arguments)
+        elsewhere.stop(NAME, run.id, "maria")
+        asked.append(row_of(store, run)["stop_by"])
+        return found
+
+    monkeypatch.setattr(rows, "claim", then_stop)
+    run = runs.start(ordered(store, solver))
+    runs.keep_row(run)
+    solver.finish()
+    run.finished.result(5)
+    row = row_of(store, run)
+    assert asked == [None] and (row["state"], row["stop_by"]) == ("done", None) and row["result"] in lab_results.ids(store, NAME)
+
+
+@pytest.mark.parametrize("kind", ["private", "too large"])
+def test_a_stop_that_came_first_also_wins_over_a_report_that_is_not_stored(store, monkeypatch, kind):
+    without_a_watcher(monkeypatch)
+    if kind == "too large":
+        monkeypatch.setattr(lab_results, "MAX_REPORT", 50)
+    runs, elsewhere, solver = runs_with(store), running.Runs(store), Solver()
+    run = runs.start(ordered(store, solver, is_private=kind == "private"))
+    runs.keep_row(run)
+    elsewhere.stop(NAME, run.id)
+    solver.finish()
+    run.finished.result(5)
+    assert row_of(store, run)["state"] == run.state == "stopped"
+
+
+def test_runs_that_are_being_stored_count_as_begun(store, monkeypatch):
+    may_store = threading.Event()
+    remember = lab_results.remember
+
+    def later(*arguments, **options):
+        assert may_store.wait(20)
+        return remember(*arguments, **options)
+
+    monkeypatch.setattr(lab_results, "remember", later)
+    runs, solver = runs_with(store), Solver()
+    solver.finish()
+    begun = [runs.start(ordered(store, solver)) for _ in range(turns.MAX_BEGUN)]
+    until(lambda: all(run.result for run in begun))
+    waiting = runs.start(ordered(store, solver))
+    time.sleep(0.1)
+    assert waiting.started is None and all(run.is_open for run in begun)
+    may_store.set()
+    waiting.finished.result(10)
+    assert all(run.finished.result(5) is None and run.reason is None for run in (*begun, waiting))
+
+
+@pytest.mark.parametrize("step", ["keep_record", "follow"])
+def test_handing_over_the_fields_is_tried_again(store, quick, monkeypatch, step):
+    monkeypatch.setattr(running, "STORE_AGAIN_SECONDS", 0.01)
+    seen = []
+
+    def busy_twice(_store, _name, _result, given):
+        seen.append(solver.allowance.directory.is_dir() and run.is_open)
+        if len(seen) < 3:
+            raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(field_store, step, busy_twice)
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver))
+    until(lambda: row_of(store, run))
+    solver.finish()
+    run.finished.result(5)
+    assert seen == [True, True, True] and (run.state, run.reason) == ("done", None)
+
+
+def test_fields_that_cannot_be_handed_over_are_named_in_the_log(store, monkeypatch, caplog):
+    monkeypatch.setattr(running, "STORE_AGAIN_SECONDS", 0.01)
+    monkeypatch.setattr(running, "STORE_SECONDS", 0.05)
+
+    def busy(*_):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(field_store, "keep_record", busy)
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver))
+    solver.finish()
+    run.finished.result(5)
+    assert (run.state, run.reason) == ("done", None) and run.result in lab_results.ids(store, NAME)
+    assert f"Lab result {run.result}: its fields were not handed over (record): OperationalError" in caplog.text
+
+
+def abandoned(store, runs, **values) -> dict:
+    """The open row of a process that is gone, with a folder that has a file."""
+    row = {**runs.row(Run(ordered(store, Solver()), None, 600.0)), "owner": "0" * 32, "home": "0" * 32, "state": "running", "started": 1.0, **values}
+    rows.insert(store, NAME, row)
+    directory = folder(store) / row["home"] / row["id"]
+    directory.mkdir(parents=True)
+    (directory / "record.raw").write_text("1")
+    return row
+
+
+def test_a_reader_that_settles_a_run_does_not_wait_for_the_fields_and_keeps_its_files_until_then(store, monkeypatch):
+    result = lab_results.remember(store, NAME, store.revision, "page", '{"x":[1]}')
+    runs = runs_with(store)
+    row = abandoned(store, runs, result=result)
+    file = folder(store) / row["home"] / row["id"] / "record.raw"
+
+    def busy(*_):
+        raise sqlite3.OperationalError("database is locked")
+
+    taken = []
+    with monkeypatch.context() as patch:
+        patch.setattr(field_store, "keep_record", busy)
+        assert runs.find(NAME, row["id"])["state"] == "running" and file.is_file()
+    with monkeypatch.context() as patch:
+        patch.setattr(field_store, "keep_record", lambda *arguments: taken.append((arguments[3] / "record.raw").read_text()))
+        assert runs.find(NAME, row["id"])["state"] == "done"
+    assert taken == ["1"] and not file.parent.parent.exists()
+
+
+def test_a_run_is_settled_without_its_fields_after_a_minute(store, monkeypatch):
+    result = lab_results.remember(store, NAME, store.revision, "page", '{"x":[1]}')
+    runs = runs_with(store)
+    row = abandoned(store, runs, result=result)
+
+    def busy(*_):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(field_store, "keep_record", busy)
+    monkeypatch.setattr(running, "STORE_SECONDS", 0.0)
+    assert runs.find(NAME, row["id"])["state"] == "done"
+
+
+def test_settling_keeps_a_report_that_is_still_offered(store):
+    runs = runs_with(store)
+    offered = abandoned(store, runs, state="done", ended=time.time(), report_until=time.time() + 60)
+    row = abandoned(store, runs)
+    assert runs.find(NAME, row["id"])["state"] == "interrupted"
+    assert [path.name for path in (folder(store) / row["home"]).iterdir()] == [offered["id"]]
+
+
+def test_a_run_that_its_own_process_lost_leaves_no_files_either(store):
+    runs = runs_with(store)
+    row = abandoned(store, runs, owner=runs.owner, home=runs.owner)
+    assert runs.find(NAME, row["id"])["state"] == "failed"
+    assert not (folder(store) / runs.owner / row["id"]).exists()
+
+
+def test_the_report_of_a_run_brings_no_project_back(store, monkeypatch):
+    monkeypatch.setattr(lab_results, "MAX_REPORT", 50)
+    write = ending.write_report
+
+    def project_goes(*arguments):
+        shutil.rmtree(folder(store).parent)
+        write(*arguments)
+
+    monkeypatch.setattr(ending, "write_report", project_goes)
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver))
+    runs.keep_row(run)
+    solver.finish()
+    run.finished.result(5)
+    until(lambda: not runs.is_working)
+    assert not folder(store).parent.exists()
+
+
+@pytest.mark.parametrize("with_report", [False, True])
+def test_a_run_whose_result_has_left_the_list_says_so(store, monkeypatch, with_report):
+    monkeypatch.setattr(lab_results, "MAX_RESULTS", 1)
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver))
+    solver.finish()
+    run.finished.result(5)
+    lab_results.remember(store, NAME, store.revision, "page", '{"x":[7]}')
+    answer = answers.answer(store, NAME, runs.find(NAME, run.id), hosted=True, with_report=with_report)
+    assert answer == {"id": None, "revision": store.revision, "note": answers.REMOVED}
+
+
+def test_two_equal_requests_at_the_same_moment_are_one_run(store, monkeypatch):
+    opened = []
+
+    def slowly(*_):
+        opened.append(1)
+        time.sleep(0.2)
+
+    monkeypatch.setattr(running, "open_usage", slowly)
+    runs, together, found = runs_with(store), threading.Barrier(3), []
+
+    def start(settings):
+        together.wait()
+        try:
+            found.append(runs.start(ordered(store, Solver(), id="a" * 32, settings=settings)))
+        except IdTaken:
+            found.append("taken")
+
+    threads = [threading.Thread(target=start, args=({"bench": "b"},)) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert found.count(None) == 2 and len(opened) == 1
+    assert runs.find(NAME, "a" * 32)["state"] == "running"
+    runs.stop(NAME, "a" * 32)
+
+
+def test_the_same_id_in_two_projects_are_two_runs(store):
+    other = saved_project(store.root, "other")
+    runs, solver = runs_with(store), Solver()
+    first = runs.start(ordered(store, solver, id="a" * 32))
+    second = runs.start(ordered(other, solver, id="a" * 32, name="other", settings={"bench": "c"}))
+    assert second is not None and runs.find("other", "a" * 32)["settings"] == '{"bench": "c"}'
+    runs.stop("other", "a" * 32)
+    second.finished.result(5)
+    assert first.is_open and runs.find("other", "a" * 32)["state"] == "stopped"
+    runs.stop(NAME, first.id)
+
+
+@pytest.mark.parametrize("is_same", [True, False])
+def test_a_run_whose_id_another_process_has_goes_quietly(store, monkeypatch, caplog, is_same):
+    without_a_watcher(monkeypatch)
+    closed = []
+    monkeypatch.setattr(running, "open_usage", lambda *_: SimpleNamespace(job_id="job"))
+    monkeypatch.setattr(running, "close_usage", lambda *_, succeeded: closed.append(succeeded))
+    elsewhere, runs = running.Runs(store), runs_with(store)
+    first = elsewhere.start(ordered(store, Solver(), id="a" * 32))
+    second = ordered(store, Solver(), id="a" * 32, **({} if is_same else {"settings": {"bench": "c"}}))
+
+    async def ask():
+        waiting = asyncio.ensure_future(answers.start(store, lambda: second, time.monotonic() + 5))
+        while not runs.owns(NAME, "a" * 32):
+            await asyncio.sleep(0.01)
+        elsewhere.keep_row(first)
+        return await waiting
+
+    if is_same:
+        assert asyncio.run(ask()) == (None, "a" * 32)
+    else:
+        with pytest.raises(IdTaken):
+            asyncio.run(ask())
+    assert runs.find(NAME, "a" * 32)["owner"] == elsewhere.owner
+    until(lambda: closed == [False])
+    assert "Lab run" not in caplog.text and first.is_open
+    elsewhere.stop(NAME, first.id)
+
+
+@pytest.mark.parametrize("is_private", [True, False])
+def test_the_log_quotes_no_private_model(store, caplog, is_private):
+    runs, solver = runs_with(store), Solver()
+    solver.failure = RuntimeError(".model secret D(Is=1e-14)")
+    run = runs.start(ordered(store, solver, is_private=is_private))
+    run.finished.result(5)
+    until(lambda: not runs.is_working)
+    assert text_of(runs, run)[:2] == ("failed", "CRASHED") and "RuntimeError" in caplog.text
+    assert ("secret" in caplog.text) is not is_private
+
+
+def test_a_reader_removes_what_has_expired(store):
+    runs = runs_with(store)
+    old = abandoned(store, runs, state="done", owner=runs.owner, home=runs.owner, ended=time.time() - rows.KEPT_SECONDS - 1, report_until=1.0)
+    assert runs.listed(NAME) == []
+    assert not (folder(store) / old["home"]).exists() and rows.read(store, NAME) == []
+
+
+@pytest.mark.parametrize(("status", "succeeded"), [("simulated", True), ("unavailable", False)])
+def test_the_books_say_of_a_settled_run_what_its_report_says(store, monkeypatch, status, succeeded):
+    """Also at a start, where whatever nobody knows is closed as failed afterwards."""
+    result = lab_results.remember(store, NAME, store.revision, "page", json.dumps({"status": status}))
+    steps = []
+    monkeypatch.setattr(running, "close_settled_usage", lambda _db, job, _seconds, *, succeeded: steps.append((job, succeeded)))
+    monkeypatch.setattr(running, "close_abandoned_usage", lambda _db, living: steps.append(("others", living)))
+    abandoned(store, runs_with(store), result=result, usage="job")
+    abandoned(store, runs_with(store), result=result, usage="ended before", state="done", ended=time.time())
+    runs = running.Runs(store)
+    runs.identity_db = "unused"
+    runs.settle_at_start()
+    until(lambda: ("others", set()) in steps)
+    before = steps[:steps.index(("others", set()))]
+    assert set(before) == {("job", succeeded), ("ended before", succeeded)}

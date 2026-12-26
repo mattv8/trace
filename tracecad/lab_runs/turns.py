@@ -36,6 +36,7 @@ class Turns:
         self.places = places
         self._waiting: list[Turn] = []
         self._working: list[Turn] = []
+        self._storing: list[Turn] = []  # Without a place, but not ended.
         self._large: Turn | None = None
         self._ordered: list[Turn] | None = None  # Until something changes. Every waiting run asks for its place in it.
 
@@ -51,10 +52,18 @@ class Turns:
             self._working.remove(turn)
         elif turn in self._waiting:
             self._waiting.remove(turn)
+        elif turn in self._storing:
+            self._storing.remove(turn)
         if self._large is turn:
             self._large = None
             for other in self._waiting:
                 other.is_blocked = False
+
+    def give_back(self, turn: Turn) -> None:
+        """A run has done its work and needs no place any more. Until it leaves it counts as begun: it still keeps its
+        report, its files and a thread."""
+        self.leave(turn)
+        self._storing.append(turn)
 
     def fill(self, now: float) -> list[Turn]:
         """Give away every free place and return the runs that got one."""
@@ -115,9 +124,9 @@ class Turns:
         paused = [other for other in self._waiting if other.begun]
         if sum(other.customer == turn.customer for other in paused) >= MAX_PAUSED:
             return False
-        has_begun = any(other.customer == turn.customer for other in (*paused, *self._working))
-        room = max(MAX_BEGUN, 2 * self.places) + (0 if has_begun else SPARE_BEGUN)
-        return len(self._working) + len(paused) < room
+        begun = [*paused, *self._working, *self._storing]
+        has_begun = any(other.customer == turn.customer for other in begun)
+        return len(begun) < max(MAX_BEGUN, 2 * self.places) + (0 if has_begun else SPARE_BEGUN)
 
     def _next(self, waiting: list[Turn]) -> Turn | None:
         places = self._places_held()

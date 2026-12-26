@@ -4,13 +4,14 @@ import difflib
 import inspect
 import json
 import os
-import time
 from functools import partial, wraps
+from typing import Annotated
 from urllib.parse import quote
 
 import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import Strict
 
 from . import field_store, lab, lab_runs, remote
 from . import project_notes as notes
@@ -56,6 +57,7 @@ ONBOARDING_GUIDANCE = (
     "reason, leave a project_note. Notes never change the design. "
     "In reports, name the revision and say what was simulated or emulated; neither is a measurement on hardware."
 )
+Seconds = Annotated[float, Strict()]  # Text is refused, as over HTTP.
 FOLLOW_RUN = "Ask lab_run_status(name, run_id) until its state is no longer waiting or running."
 SERVER_INSTRUCTIONS = f"{ONBOARDING_GUIDANCE}\n\n{LAYOUT_GUIDANCE}"
 
@@ -384,7 +386,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     async def run_in_queue(name: str, order) -> dict:
         """Start a run and answer as its tool does, or say how to follow it if it takes longer than one call may."""
-        run, run_id = await answers.start(store, order, time.monotonic() + answers.MAX_WAIT_SECONDS)
+        run, run_id = await answers.start(store, order, answers.deadline(answers.MAX_WAIT_SECONDS))
         if run is not None and run.error is not None:
             raise ValueError(invalid_text(run.error))
         if run is not None and run.state == "done" and run.order.kind != SUBMISSION:
@@ -417,7 +419,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         return lab.order(store, name, request, kind=SUBMISSION)
 
     @expose
-    async def lab_run(name: str, revision: str, settings: dict, max_seconds: float | None = None) -> dict[str, object]:
+    async def lab_run(name: str, revision: str, settings: dict, max_seconds: Seconds | None = None) -> dict[str, object]:
         """Run the Lab with settings for the circuit. Read lab_inspect's fields for the names, bounds and options
         each setting accepts, and its defaults for the values used when a setting is omitted. A run that takes longer
         than 25 s goes on by itself: follow it with lab_run_status. max_seconds gives this run a time limit of its own;
@@ -440,8 +442,9 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         run_id: the open runs of the project, those that ended without a result in the last 24 hours, and the time limit."""
         if run_id is None:
             return await answers.look(answers.listing, store, name, with_private=not hosted)
+        until = answers.deadline(wait_s)
         await answers.look(shown_row, name, run_id)
-        row = await answers.when_changed(store, name, run_id, wait_s)
+        row = await answers.when_changed(store, name, run_id, until)
 
         def reply() -> dict:
             described = {"run": answers.for_agents(answers.described(row))}
@@ -460,7 +463,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         return {"run": await answers.look(answers.described, row)}
 
     @expose
-    def lab_limit(name: str, max_seconds: float, run_id: str | None = None) -> dict[str, float]:
+    def lab_limit(name: str, max_seconds: Seconds, run_id: str | None = None) -> dict[str, float]:
         """Set how many seconds each simulation and each field calculation of the project may take: at least 10, 600 by
         default, no upper bound. What runs now and follows this number gets more time at once, never less. With run_id
         that run gets at least so much, and the project's number is only raised. lab_run_status names the present number."""
@@ -498,7 +501,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     async def simulation_run(name: str, revision: str | None = None, settings: dict | None = None,
-                             max_seconds: float | None = None) -> dict:
+                             max_seconds: Seconds | None = None) -> dict:
         """Run a declared bench. Without settings, run the Lab with its defaults. A design of resistors and capacitors
         without simulation_spec also takes supply, output, voltage, mode (op, dc or tran) and, for tran, duration_s.
         With bench, settings also take corner and the gen_ keys of lab_run, which connect a signal generator. After 25 s
@@ -559,7 +562,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     async def simulation_submit(name: str, revision: str | None = None, settings: dict | None = None,
-                                max_seconds: float | None = None) -> dict:
+                                max_seconds: Seconds | None = None) -> dict:
         """Run settings {bench, corner?} and store a bounded result. Returns its id and summary, or after 25 s a run:
         lab_run_status then gives both once it is done. The gen_ keys of lab_run connect a signal generator, which the
         summary describes in generator."""

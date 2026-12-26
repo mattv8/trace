@@ -12,7 +12,8 @@ import sqlite3
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 
@@ -63,10 +64,13 @@ class Runs:
         self.places = places or solver_lanes()
         self._turns = Turns(self.places)
         self._lock = threading.RLock()
-        self._open: dict[str, Run] = {}
+        self._starting: set[tuple[str, str]] = set()
+        self._has_started = threading.Condition(self._lock)
+        self._open: dict[tuple[str, str], Run] = {}
         self._run_of: dict[int, Run] = {}  # By the identity of its turn.
-        self._ending: dict[str, Run] = {}  # Ended, but their row does not say so yet.
-        self._settling: set[str] = set()
+        self._ending: dict[tuple[str, str], Run] = {}  # Ended, but their row does not say so yet.
+        self._settling: set[tuple[str, str]] = set()
+        self._tried_since: dict[tuple[str, str], float] = {}  # To hand over the files of a run that is being settled.
         self._recent: OrderedDict[tuple[str, str], tuple[dict, dict | None]] = OrderedDict()
         self._projects: set[str] = set()
         self._threads: set[threading.Thread] = set()
@@ -81,23 +85,36 @@ class Runs:
     def owner(self) -> str:
         """The id under which this process owns runs. The first use locks it and settles what dead processes left."""
         with self._owner_lock:
-            if self._owner is None:
+            is_new = self._owner is None
+            if is_new:
                 self._owner = rows.Owner(self.store)
-                ending.tidy(self.store, self._owner.id, self._close_settled)
-            return self._owner.id
+            owner = self._owner.id
+        if is_new:
+            ending.tidy(self.store, self._settle)
+        return owner
 
     def serve(self, identity_db: str | None) -> None:
         """This process is the web server."""
         self.on_server, self.identity_db = True, identity_db
 
     def settle_at_start(self) -> None:
-        """End what killed servers left, in the projects and in the books. Neither may keep the server from starting."""
-        self._guarded("the last server", lambda: self.owner)
-        if self.identity_db is not None:
-            self._in_background(self._close_abandoned)
+        """End what killed servers left, in the projects and then in the books. Neither may keep the server from starting."""
+        self._in_background(self._settle_last_server)
 
-    def _close_abandoned(self) -> None:
-        living = {row["usage"] for name in rows.projects(self.store) for row in rows.read(self.store, name, rows.OPEN) if row["usage"]}
+    def _settle_last_server(self) -> None:
+        self.owner  # noqa: B018 - its first use settles the runs
+        if self.identity_db is not None:
+            self._close_books()
+
+    def _close_books(self) -> None:
+        """Runs that a row knows are closed as their row says. Only then follow those that nobody knows."""
+        living = set()
+        for name in rows.projects(self.store):
+            for row in rows.read(self.store, name, "usage IS NOT NULL"):
+                if row["state"] in OPEN_STATES:
+                    living.add(row["usage"])
+                else:
+                    close_settled_usage(self.identity_db, row["usage"], row["seconds"], succeeded=ending.has_succeeded(self.store, name, row))
         with self._lock:
             living |= {run.usage.job_id for run in self._open.values() if run.usage}
         close_abandoned_usage(self.identity_db, living)
@@ -126,18 +143,33 @@ class Runs:
         """Accept a run for the member who asks. None if it is known already: an id starts one run only."""
         member = current()
         run = Run(order, member, self._first_limit(order), **({"id": order.id} if order.id else {}))
-        if order.id and self._is_known(run):
-            return None
-        self.owner  # noqa: B018 - lock the owner's file before a row can name it
-        run.usage = open_usage(order.name, "simulation" if order.kind == SUBMISSION else order.kind)
-        try:
-            self._enter(run)
-        except RuntimeError:
-            self._close_usage(run, succeeded=False)
-            raise
+        with self._alone(run):
+            if order.id and self.is_known(run):
+                return None
+            self.owner  # noqa: B018 - lock the owner's file before a row can name it
+            run.usage = open_usage(order.name, "simulation" if order.kind == SUBMISSION else order.kind)
+            try:
+                self._enter(run)
+            except RuntimeError:
+                self._close_usage(run, succeeded=False)
+                raise
         return run
 
-    def _is_known(self, run: Run) -> bool:
+    @contextmanager
+    def _alone(self, run: Run) -> Iterator[None]:
+        """One start of an id at a time: the second of two equal requests finds the run of the first."""
+        with self._has_started:
+            self._has_started.wait_for(lambda: run.key not in self._starting)
+            self._starting.add(run.key)
+        try:
+            yield
+        finally:
+            with self._has_started:
+                self._starting.discard(run.key)
+                self._has_started.notify_all()
+
+    def is_known(self, run: Run) -> bool:
+        """Whether there is a run with this id for the same request. IdTaken if it is for another one."""
         row = self.find(run.order.name, run.id)
         if row is not None and row["request"] != run.request:
             raise IdTaken
@@ -145,9 +177,7 @@ class Runs:
 
     def _enter(self, run: Run) -> None:
         with self._lock:
-            if run.id in self._open:
-                raise IdTaken
-            self._open[run.id] = run
+            self._open[run.key] = run
             self._projects.add(run.order.name)
             run.turn = self._turns.enter((run.member.user_id if run.member else None, run.order.source), time.monotonic())
             run.turn.can_pause = not run.order.is_built_in
@@ -169,7 +199,7 @@ class Runs:
         except rows.TooManyWaiting:
             with self._lock:
                 if run.started is None and run.is_open:
-                    del self._open[run.id]
+                    del self._open[run.key]
                     self._leave(run)
                     raise
         except (sqlite3.Error, OSError) as error:
@@ -206,7 +236,8 @@ class Runs:
         try:
             self._simulate(run, directory)
         except Exception as error:  # noqa: BLE001 - whatever happens, the run has to end
-            _LOG.error("Lab run %s: %s", run.id, type(error).__name__, exc_info=error)
+            # The text of an exception can quote a private model.
+            _LOG.error("Lab run %s: %s", run.id, type(error).__name__, exc_info=None if run.order.is_private else error)
         finally:
             self._give_up(run)
             self._finish(run)
@@ -225,7 +256,7 @@ class Runs:
     def _simulate(self, run: Run, directory: Path) -> None:
         from ..sim.allowance import Ended
 
-        order, limit_at_start = run.order, run.max_seconds
+        order = run.order
         try:
             if order.is_built_in:
                 report = order.work()
@@ -234,9 +265,7 @@ class Runs:
                 report = order.work(RunAllowance(self.tick, run, directory, self._memory_bytes(order)))
         except Ended as end:
             seconds = run.clock.seconds()
-            # The kernel holds the solver of a private model to the limit of its start, whatever was allowed since.
-            reached_limit = run.max_seconds if seconds >= run.max_seconds else limit_at_start
-            text = texts.ended_text(end.code, end.reached or run.reached, seconds, reached_limit,
+            text = texts.ended_text(end.code, end.reached or run.reached, seconds, run.max_seconds,
                                     needed_samples=end.needed_samples, room_samples=end.room_samples)
             self._end(run, ENDS[end.code], reason(end.code, text))
             return
@@ -254,7 +283,8 @@ class Runs:
             return
         with self._lock:
             run.clock.pause()  # Storing it is no work of the run.
-            self._leave(run)
+            self._turns.give_back(run.turn)
+            self._fill()
         self._store(run, {**report, "revision": order.revision}, json.dumps(report, allow_nan=False, sort_keys=True, separators=(",", ":")), directory)
 
     def _make_folder(self, name: str, directory: Path) -> None:
@@ -332,11 +362,11 @@ class Runs:
                 run.state, run.reason, run.ended = state, why, time.time()
                 if state == "done" and why is not None:
                     run.result, run.report_until = None, run.ended + rows.KEPT_SECONDS
-                self._open.pop(run.id, None)
-                if not run.has_row or run.order.is_private:
+                self._open.pop(run.key, None)
+                if (not run.has_row or run.order.is_private) and not run.is_double:
                     self._remember(run)
                 if run.has_row:
-                    self._ending[run.id] = run
+                    self._ending[run.key] = run
             if run.has_row:
                 self._keep_report(run)
                 self._write_end(run)
@@ -350,6 +380,10 @@ class Runs:
         else:
             self._end(run, "done", None if run.is_stored else reason("NOT_STORED", texts.NOT_STORED))
 
+    @staticmethod
+    def _why_stopped(run: Run) -> dict:
+        return reason("STOPPED", texts.ended_text("STOPPED", run.reached, run.clock.seconds()))
+
     def _write_end(self, run: Run) -> None:
         values = {**self._changing(run), "result": run.result, "submitted": run.submitted, "report_until": run.report_until,
                   "reason": run.reason and json.dumps(run.reason), "stop_by": run.stop_by, "ended": run.ended}
@@ -359,19 +393,19 @@ class Runs:
             _LOG.warning("The end of Lab run %s cannot be written yet: %s", run.id, type(error).__name__)
             return  # The watcher tries again.
         with self._lock:
-            self._ending.pop(run.id, None)
+            self._ending.pop(run.key, None)
 
     def _vanish(self, run: Run) -> None:
         """The project or the row is gone: end without a trace."""
         with self._lock:
             run.has_row = False
             run.stop_by = run.stop_by or NOBODY
-        self._end(run, "stopped", reason("STOPPED", texts.ended_text("STOPPED", run.reached, run.clock.seconds())))
+        self._end(run, "stopped", self._why_stopped(run))
 
     def _remember(self, run: Run) -> None:
         """A run without a row can still be asked for in this process, for as long as there is room."""
         report = run.report if run.report_until else None
-        self._recent[run.order.name, run.id] = self.row(run), report
+        self._recent[run.key] = self.row(run), report
         while len(self._recent) > MAX_RECENT:
             self._recent.popitem(last=False)
         with_report = [key for key, (_, kept) in self._recent.items() if kept is not None]
@@ -382,7 +416,7 @@ class Runs:
         if not run.offers_a_file:
             return
         try:
-            ending.write_report(self._directory(run), run.report)
+            ending.write_report(self.store, run.order.name, self.owner, run.id, run.report)
         except OSError as error:
             _LOG.warning("Lab report of run %s: %s", run.id, type(error).__name__)
             with self._lock:
@@ -393,46 +427,64 @@ class Runs:
         if not run.is_open:  # A built-in circuit that was stopped has finished its last seconds.
             return
         run.report = report
-        if order.is_private:
-            self._submit(run)
-            self._end(run, "done", reason("NOT_STORED", texts.PRIVATE))
+        with self._lock:
+            if run.stop_by is None:
+                run.result = lab_results.result_id(order.revision, body)
+        deadline = time.monotonic() + STORE_SECONDS
+        failure = self._try(partial(self._claim, run), deadline)
+        if run.result is None:
+            self._end(run, "stopped", self._why_stopped(run))
             return
-        if lab_results.is_too_large(body):
-            self._submit(run)
-            self._end(run, "done", reason("NOT_STORED", texts.TOO_LARGE))
-            return
-        if not self._claim(run, lab_results.result_id(order.revision, body)):
-            return
-        failure = self._try_to_store(run, body)
+        # From here on Stop, limit and memory change nothing.
+        if order.is_private or lab_results.is_too_large(body):
+            failure = texts.PRIVATE if order.is_private else texts.TOO_LARGE
+        elif failure is None:
+            failure = self._try(partial(self._write_result, run, body), deadline)
         run.is_stored = failure is None
         if run.is_stored:
-            ending.hand_over(self.store, order.name, run.result, order.design, directory)
+            ending.hand_over(self.store, order.name, run.result, order.design, directory, self._patience())
         self._submit(run)
         self._end(run, "done", failure and reason("NOT_STORED", failure))
 
-    def _claim(self, run: Run, result: str) -> bool:
-        """From here on Stop, limit and memory change nothing. False if one of them came first."""
-        with self._lock:
-            if run.is_open and run.stop_by is None:
-                run.result = result
-                return True
-        self._end(run, "stopped", reason("STOPPED", texts.ended_text("STOPPED", run.reached, run.clock.seconds())))
-        return False
+    def _claim(self, run: Run) -> str | None:
+        """Write the result's id into the row, or take it back if another process asked for Stop first."""
+        with run.row_lock:
+            if run.result is None or not run.has_row:
+                return None
+            is_there, stop_by = rows.claim(self.store, run.order.name, run.id, self.owner, run.result)
+            if stop_by is not None:
+                with self._lock:
+                    run.result, run.stop_by = None, stop_by
+            elif not is_there:
+                run.has_row = False
+                return texts.NOT_STORED
+        return None
 
-    def _try_to_store(self, run: Run, body: str) -> str | None:
-        """Write the result's id into the row, then the result. Returns why the result is not stored."""
+    def _write_result(self, run: Run, body: str) -> str | None:
         order = run.order
+        if not rows.has_project(self.store, order.name):
+            return texts.NOT_STORED
+        lab_results.remember(self.store, order.name, order.revision, order.source, body, run.report, run_seconds=run.clock.seconds())
+        return None
+
+    @staticmethod
+    def _patience() -> Callable[[], bool]:
+        """For a step that is tried again for as long as a result is."""
         deadline = time.monotonic() + STORE_SECONDS
+
+        def tries_again() -> bool:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(STORE_AGAIN_SECONDS)
+            return True
+
+        return tries_again
+
+    def _try(self, step: Callable[[], str | None], deadline: float) -> str | None:
+        """A step of storing a result, again and again while the database is busy. Returns why the result is not stored."""
         while True:
             try:
-                with run.row_lock:
-                    if run.has_row and not rows.write(self.store, order.name, run.id, self.owner, {"result": run.result}):
-                        run.has_row = False
-                        return texts.NOT_STORED
-                if not (rows.folder(self.store, order.name).parent / "head.json").is_file():
-                    return texts.NOT_STORED
-                lab_results.remember(self.store, order.name, order.revision, order.source, body, run.report, run_seconds=run.clock.seconds())
-                return None
+                return step()
             except sqlite3.OperationalError as error:
                 if time.monotonic() < deadline:
                     time.sleep(STORE_AGAIN_SECONDS)
@@ -505,23 +557,42 @@ class Runs:
             if run.has_row:
                 return
             row = self.row(run)
-            expired = rows.insert(self.store, run.order.name, row)
+            try:
+                expired = rows.insert(self.store, run.order.name, row)
+            except sqlite3.IntegrityError:
+                self._give_way_to_double(run)
+                return
             run.has_row = True
             if not run.is_open:
                 self._keep_report(run)
         for directory in expired:
-            shutil.rmtree(directory, ignore_errors=True)
-            ending.remove_empty(directory.parent)
+            ending.remove_files(directory)
+
+    def _give_way_to_double(self, run: Run) -> None:
+        """Another process got the same id and has the row. Its run is the one that everybody finds; this one goes."""
+        with self._lock:
+            run.is_double = True
+            self._recent.pop(run.key, None)
+            if not run.is_open or run.result is not None:
+                return
+            run.stop_by = run.stop_by or NOBODY
+            never_began = run.started is None
+            if never_began:
+                self._leave(run)
+        self._end(run, "stopped", self._why_stopped(run))
+        if never_began:
+            self._close_usage(run, succeeded=False)
 
     def keep_row_if_possible(self, run: Run) -> None:
         """As `keep_row`. Without its database this process still answers for the run."""
         self._guarded(run.order.name, partial(self.keep_row, run))
 
-    def owns(self, run_id: str) -> bool:
-        return run_id in self._open
+    def owns(self, name: str, run_id: str) -> bool:
+        """Whether this process knows the state of a run without its database."""
+        return (name, run_id) in self._open or (name, run_id) in self._ending
 
-    def state_of(self, run_id: str) -> str | None:
-        run = self._open.get(run_id)
+    def state_of(self, name: str, run_id: str) -> str | None:
+        run = self._open.get((name, run_id))
         return run and run.state
 
     def _in_memory(self, name: str) -> dict[str, dict]:
@@ -531,23 +602,23 @@ class Runs:
 
     def find(self, name: str, run_id: str) -> dict | None:
         """The row of one run. One without a living owner is settled first."""
+        key = name, run_id
         with self._lock:
-            own = self._open.get(run_id) or self._ending.get(run_id)
-            if own is not None and own.order.name == name:
+            if (own := self._open.get(key) or self._ending.get(key)) is not None:
                 return self.row(own)
+            if key in self._recent:
+                return self._recent[key][0]
         found = rows.read(self.store, name, "id = ?", (run_id,))
         if found and self._settle(name, found):
             found = rows.read(self.store, name, "id = ?", (run_id,))
-        if found:
-            return found[0]
-        with self._lock:
-            return self._recent.get((name, run_id), (None, None))[0]
+        return found[0] if found else None
 
     def listed(self, name: str) -> list[dict]:
         """Open runs, and the newest of those that ended without a result in the last 24 hours. Newest first."""
         since = time.time() - rows.KEPT_SECONDS
         condition = f"{rows.OPEN} OR (result IS NULL AND ended > ?)"
         found = rows.read(self.store, name, condition, (since,))
+        self._guarded(name, partial(self._remove_expired, name))
         if self._settle(name, found):
             found = rows.read(self.store, name, condition, (since,))
         merged = {row["id"]: row for row in found} | self._in_memory(name)
@@ -556,28 +627,43 @@ class Runs:
         ended = [row["id"] for row in shown if row["state"] not in OPEN_STATES][rows.MAX_ENDED:]
         return [row for row in shown if row["id"] not in ended]
 
+    def _remove_expired(self, name: str) -> None:
+        for directory in rows.delete_expired(self.store, name):
+            ending.remove_files(directory)
+
     def _settle(self, name: str, found: list[dict]) -> bool:
         """End the open ones of these rows that nobody looks after. Whether there were any."""
-        abandoned = [row for row in found if row["state"] in OPEN_STATES and self._is_abandoned(row)]
+        abandoned = [row for row in found if row["state"] in OPEN_STATES and self._is_abandoned(name, row)]
         for row in abandoned:
+            key = name, row["id"]
             with self._lock:
-                if row["id"] in self._settling:
+                if key in self._settling:
                     continue
-                self._settling.add(row["id"])
+                self._settling.add(key)
             try:
-                ending.settle(self.store, name, row, self.owner, self._close_settled)
+                ending.settle(self.store, name, row, self.owner, self._close_settled, partial(self._tries_later, key))
+                self._tried_since.pop(key, None)
+            except ending.NotYet:
+                pass
             except (sqlite3.Error, OSError, ValueError) as error:
                 _LOG.warning("Lab run %s cannot be settled yet: %s", row["id"], type(error).__name__)
             finally:
                 with self._lock:
-                    self._settling.discard(row["id"])
+                    self._settling.discard(key)
         return bool(abandoned)
 
-    def _is_abandoned(self, row: dict) -> bool:
+    def _tries_later(self, key: tuple[str, str]) -> bool:
+        """The fields do not take the files of a run now. A reader does not wait for that: the next one tries again."""
+        now = time.monotonic()
+        if now - self._tried_since.setdefault(key, now) < STORE_SECONDS:
+            raise ending.NotYet
+        return False
+
+    def _is_abandoned(self, name: str, row: dict) -> bool:
         if self._owner is None or row["owner"] != self._owner.id:
             return not rows.is_alive(self.store, row["owner"])
         with self._lock:
-            return not any(row["id"] in known for known in (self._open, self._ending, self._settling))
+            return not any((name, row["id"]) in known for known in (self._open, self._ending, self._settling))
 
     def report(self, name: str, row: dict) -> dict | None:
         """The report of a run that is done without a stored result, for as long as it is offered."""
@@ -595,9 +681,9 @@ class Runs:
     def stop(self, name: str, run_id: str, by: str = NOBODY) -> None:
         """Ask a run to stop. One of this process hears it with its next tick, any other within a second."""
         with self._lock:
-            run = self._open.get(run_id)
+            run = self._open.get((name, run_id))
             if run is not None:
-                if run.order.name != name or run.result is not None:
+                if run.result is not None:
                     return
                 run.stop_by = run.stop_by or by
                 never_began = run.started is None
@@ -609,7 +695,7 @@ class Runs:
             self._end(run, "stopped", reason("STOPPED", texts.STOPPED_BEFORE))
             self._close_usage(run, succeeded=False)
         elif run.order.is_built_in:  # Its solver finishes its last seconds, and what it finds is dropped.
-            self._end(run, "stopped", reason("STOPPED", texts.ended_text("STOPPED", None, run.clock.seconds())))
+            self._end(run, "stopped", self._why_stopped(run))
 
     def raise_limits(self, name: str, project: float, run_id: str | None = None) -> None:
         """Give the open runs of this process their new limit at once."""

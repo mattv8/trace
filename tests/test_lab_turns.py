@@ -226,6 +226,23 @@ def test_no_place_stays_free_and_no_pause_is_for_nothing():
             assert all(turn.begun is False for turn in inside if not turn.works)
 
 
+def test_a_run_that_is_being_stored_needs_no_place_and_still_counts_as_begun():
+    turns = Turns(1)
+    stored = []
+    for second in range(12):
+        turn = turns.enter("A", second)
+        assert turns.fill(second) == [turn]
+        turns.give_back(turn)
+        stored.append(turn)
+    own = turns.enter("A", 12)
+    assert turns.fill(12) == [] and turns.order() == [own]
+    other = turns.enter("B", 13)
+    assert turns.fill(13) == [other], "whoever has none is not shut out"
+    turns.leave(other)
+    turns.leave(stored[0])
+    assert turns.fill(14) == [own]
+
+
 def test_only_one_large_run_has_begun():
     turns = Turns(3)
     first, second = turns.enter("A", 0), turns.enter("B", 0)

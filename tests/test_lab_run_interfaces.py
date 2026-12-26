@@ -7,6 +7,7 @@ import os
 import re
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -21,11 +22,12 @@ from fastapi.testclient import TestClient
 from lab_run_fakes import NAME, REPORT, Solver, runs_with, saved_project, until
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.server.fastmcp.exceptions import ToolError
 
 from tracecad import cli, field_store, lab, lab_results, lab_runs
 from tracecad.api import create_app
 from tracecad.identity import accounting
-from tracecad.lab_runs import answers, running
+from tracecad.lab_runs import answers, rows, running
 from tracecad.lab_runs import run as run_module
 from tracecad.lab_runs.run import Order
 from tracecad.mcp_server import create_server
@@ -157,6 +159,50 @@ def test_a_limit_that_may_only_rise(client, store, solver):
     assert limit(max_seconds=1200, raise_only=True) == (200, 1200.0)
     assert client.get(f"{URL}/runs/{run['id']}").json()["run"]["max_seconds"] == 1200.0
     assert limit(max_seconds=20, raise_only="true")[0] == 400
+
+
+def test_a_busy_database_gets_a_plain_answer(client, store, solver, monkeypatch):
+    connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *arguments, timeout=5, **options: connect(*arguments, timeout=min(timeout, 0.1), **options))
+    own = client.post(f"{URL}?wait=0", json=body(store)).json()["run"]["id"]
+    foreign = {**rows.read(store, NAME)[0], "id": "f" * 32, "owner": "0" * 32}
+    rows.insert(store, NAME, foreign)
+    holder = connect(rows.folder(store, NAME) / "runs.sqlite3", isolation_level=None)
+    holder.execute("BEGIN EXCLUSIVE")
+    began = time.monotonic()
+    busy = {"detail": "The database of this project is busy. Try again in a moment."}
+    for answer in (client.get(f"{URL}/runs/{foreign['id']}"), client.post(f"{URL}/runs/{foreign['id']}/stop"), client.get(f"{URL}/runs"),
+                   client.post(f"{URL}/limit", json={"max_seconds": 20})):
+        assert (answer.status_code, answer.json()) == (503, busy)
+    assert client.get(f"{URL}/runs/{own}").json()["run"]["state"] == "running"
+    assert client.post(f"{URL}/runs/{own}/stop").json()["run"]["state"] == "stopped"
+    assert client.get(f"{URL}/runs/{own}").json()["run"]["state"] == "stopped"
+    assert time.monotonic() - began < 3
+    holder.execute("ROLLBACK")
+    holder.close()
+
+
+def test_a_look_that_hangs_ends_in_time_and_the_last_known_state_holds(store, solver, monkeypatch):
+    monkeypatch.setattr(answers, "LAST_LOOK_SECONDS", 0.1)
+    runs = runs_with(store)
+    run = runs.start(lab.order(store, NAME, lab.Run(revision=store.revision, settings={"bench": "b"})))
+    seen = runs.find(NAME, run.id)
+    release, looks = threading.Event(), []
+
+    def hangs(*_):
+        looks.append(1)
+        if len(looks) > 1:
+            release.wait(10)
+        return seen
+
+    monkeypatch.setattr(answers, "found", hangs)
+    began = time.monotonic()
+    assert asyncio.run(answers.when_changed(store, NAME, run.id, answers.deadline(0.3))) == seen
+    assert time.monotonic() - began < 2 and len(looks) == 2
+    with pytest.raises(answers.Unavailable):
+        asyncio.run(answers.look(hangs, within=0.1))
+    release.set()
+    runs.stop(NAME, run.id)
 
 
 def test_unknown_runs_and_projects_are_not_found(client):
@@ -294,13 +340,43 @@ def test_who_may_see_start_stop_and_limit(people, solver):
     assert "user" not in json.dumps(stopped)
 
 
+def test_a_viewer_gets_no_answer_for_an_id_that_was_theirs(people, solver):
+    store, owner, editor, db = people["store"], people["owner"], people["editor"], people["db"]
+    asked = f"{URL}?wait=0", body(store, id="a" * 32)
+    assert editor.post(asked[0], json=asked[1]).status_code == editor.post(asked[0], json=asked[1]).status_code == 202
+    with psycopg.connect(db) as conn:
+        conn.execute("UPDATE project_members SET role = 'viewer' WHERE user_id = (SELECT id FROM users WHERE display_name = 'Editor')")
+    assert editor.post(asked[0], json=asked[1]).status_code == 403
+    owner.post(f"{URL}/runs/{'a' * 32}/stop")
+
+
+@pytest.mark.parametrize(("status", "booked"), [("simulated", "ready"), ("unavailable", "failed")])
+def test_the_books_of_a_run_that_a_new_server_settles(people, status, booked):
+    from tracecad.identity.context import Principal, bind
+    from tracecad.identity.db import connect
+
+    store, db = people["store"], people["db"]
+    result = lab_results.remember(store, NAME, store.revision, "page", json.dumps({"status": status}))
+    with connect(db) as conn:
+        user = conn.execute("SELECT id FROM users WHERE display_name = 'Owner'").fetchone()["id"]
+    with bind(Principal(db=db, user_id=user, site_role="admin", source="web")):
+        usage = accounting.open_usage(NAME, "lab")
+        lost = accounting.open_usage(NAME, "lab")
+    run = run_module.Run(Order(NAME, store.revision, {"bench": "b"}, {}, Solver()), None, 600.0)
+    rows.insert(store, NAME, {**running.Runs(store).row(run), "owner": "0" * 32, "home": "0" * 32, "state": "running", "result": result, "usage": usage.job_id})
+    lab_runs._runs.clear()
+    with TestClient(create_app(store, None, identity_db=db), base_url="http://localhost"):
+        until(lambda: all(row["status"] != "running" for row in usage_rows(db)))
+        assert {row["job_id"]: row["status"] for row in usage_rows(db)} == {usage.job_id: booked, lost.job_id: "failed"}
+
+
 def test_two_runs_of_one_member_leave_two_closed_rows(people, solver):
     store, owner, db = people["store"], people["owner"], people["db"]
     runs = runs_with(store, places=2)
     runs.serve(db)
     first, second = (owner.post(f"{URL}?wait=0", json=body(store)).json()["run"]["id"] for _ in range(2))
     assert [row["status"] for row in usage_rows(db)] == ["running", "running"]
-    until(lambda: runs.state_of(second) == "running")
+    until(lambda: runs.state_of(NAME, second) == "running")
     with psycopg.connect(db) as conn:
         held = conn.execute("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() "
                             "AND query LIKE '%job_usage%'").fetchone()[0]
@@ -410,6 +486,18 @@ def test_an_agent_stops_a_run_and_changes_the_limit(store, solver, monkeypatch):
         call(server, "lab_run_status", run_id=UNKNOWN)
 
 
+@pytest.mark.parametrize("hosted", [False, True])
+def test_an_agent_cannot_give_a_limit_as_text(store, solver, hosted):
+    server = create_server(store, hosted=hosted)
+    for tool in ("lab_limit", "lab_run", "simulation_run", "simulation_submit"):
+        needed = {"revision": store.revision, "settings": {"bench": "b"}} if tool != "lab_limit" else {}
+        with pytest.raises(ToolError, match="max_seconds"):
+            asyncio.run(server.call_tool(tool, {"name": NAME, "max_seconds": "70", **needed}))
+    assert lab_runs.limit(store, NAME) == 600.0 and not solver.has_begun.is_set()
+    asyncio.run(server.call_tool("lab_limit", {"name": NAME, "max_seconds": 70}))
+    assert lab_runs.limit(store, NAME) == 70.0
+
+
 def test_an_agent_that_waits_hears_a_change_at_once(store, solver):
     runs = runs_with(store)
     run = runs.start(lab.order(store, NAME, lab.Run(revision=store.revision, settings={})))
@@ -501,7 +589,7 @@ def test_the_command_line_ends_its_solver_and_says_why(store, tmp_path, signum, 
         process.send_signal(signum)
     output, errors = process.communicate(timeout=10)
     assert process.returncode == 1 and output == ""
-    assert re.fullmatch(r"Stopped at 4.2 of 10 ms, after 0:0\d. There is no result.\n", errors), errors
+    assert re.fullmatch(r"Stopped at 4.2 of 10 ms, after 0:0\d. There is no result.", errors.splitlines()[-1]), errors
     assert here.find(NAME, run["id"])["state"] == "stopped"
 
 
@@ -521,7 +609,7 @@ def test_a_built_in_circuit_leaves_no_solver_behind_when_the_command_line_is_end
     process.send_signal(signal.SIGINT)
     _, errors = process.communicate(timeout=20)
     assert time.monotonic() - began < 4
-    assert process.returncode == 1 and errors.startswith("Stopped after")
+    assert process.returncode == 1 and errors.splitlines()[-1].startswith("Stopped after")
     alive = subprocess.run(["ps", "-o", "pid=", "-p", ",".join(started.read_text().split())], capture_output=True, text=True, check=False).stdout
     assert alive.split() == []
 

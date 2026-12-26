@@ -99,6 +99,17 @@ def test_a_stored_result_is_never_called_missing(store, program, monkeypatch, ki
     assert len(steps) in (0, 2), "once is enough"
 
 
+@pytest.mark.parametrize("killed_at", ["while running", "after the result"])
+def test_a_reader_that_lives_already_clears_up_after_a_killed_process(store, program, killed_at):
+    here = runs_with(store)
+    assert here.owner
+    process, run_id = program(killed_at)
+    process.wait(10)
+    assert len(folders(store)) == 1 and len(locks(store)) == 2
+    assert here.find(NAME, run_id)["state"] == ("done" if killed_at == "after the result" else "interrupted")
+    assert locks(store) == [f"lab-{here.owner}.lock"] and folders(store) == []
+
+
 def test_a_settler_that_is_killed_is_settled_by_the_next(store, program):
     process, run_id = program("after the result")
     process.wait(10)
@@ -123,7 +134,7 @@ def test_two_settlers_do_the_steps_once(store, program, monkeypatch):
 
     def settle(owner):
         together.wait()
-        ending.settle(store, NAME, row, owner.id, lambda *_: steps.append("usage"))
+        ending.settle(store, NAME, row, owner.id, lambda *_: steps.append("usage"), lambda: False)
 
     threads = [threading.Thread(target=settle, args=(owner,)) for owner in owners]
     for thread in threads:
@@ -168,13 +179,9 @@ def test_the_server_says_that_it_restarted(store, program):
     process, run_id = program("while running")
     process.wait(10)
     with rows.existing(store, NAME) as db:
-        db.execute("UPDATE runs SET on_server = 1, usage = 'job'")
-    closed = []
+        db.execute("UPDATE runs SET on_server = 1")
     here = running.Runs(store)
-    here.identity_db = "unused"
-    here._in_background = lambda close: closed.append(close)
     here.settle_at_start()
+    until(lambda: here.listed(NAME)[0]["state"] == "interrupted")
     row = rows.read(store, NAME, "id = ?", (run_id,))[0]
     assert json.loads(row["reason"])["text"] == "The server restarted while it ran. There is no result."
-    assert (closed[0].args, closed[0].keywords) == (("unused", "job", row["seconds"]), {"succeeded": False})
-    assert closed[1] == here._close_abandoned
