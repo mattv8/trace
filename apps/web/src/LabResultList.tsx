@@ -16,11 +16,13 @@ type Props = {
   showsFields?: boolean
   onSelect: (id: string) => void
   onRetry: () => void
+  /** There are simulations that are not a result yet. */
+  hasRuns?: boolean
   /** The simulations that are not a result yet, above the results. */
   children?: ReactNode
 }
 
-export function LabResultList({ results, revision, selected, fresh, loading, error, unsupported, showsFields = false, onSelect, onRetry, children }: Props) {
+export function LabResultList({ results, revision, selected, fresh, loading, error, unsupported, showsFields = false, onSelect, onRetry, hasRuns = false, children }: Props) {
   if (unsupported && !results.length && !loading && !error) return null
   const groups = groupResults(results, revision)
   const now = new Date()
@@ -40,7 +42,7 @@ export function LabResultList({ results, revision, selected, fresh, loading, err
     {children}
     <h3 className="section-title">This revision</h3>
     {error && <div role="alert">{error} <button type="button" className="btn" data-variant="link" onClick={onRetry}>Retry</button></div>}
-    {loading && !results.length ? <div className="empty-state" data-inline>Loading circuit results…</div> : !results.length && !error ? <div className="empty-state" data-inline>No simulations yet. Run one here, or ask an agent.</div> : groups.current.map(item => row(item, false))}
+    {loading && !results.length ? <div className="empty-state" data-inline>Loading circuit results…</div> : !results.length && !error ? <div className="empty-state" data-inline>{hasRuns ? 'No results yet.' : 'No simulations yet. Run one here, or ask an agent.'}</div> : groups.current.map(item => row(item, false))}
     {!!groups.older.length && <details id="lab-older-results" open={groups.older.some(item => item.id === selected)}><summary>Older revisions ({groups.older.length})</summary>{groups.older.map(item => row(item, true))}</details>}
     </div>
   </nav>

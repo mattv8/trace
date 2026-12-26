@@ -23,7 +23,7 @@ describe('LabOpenRuns', () => {
   it('is not there without entries', () => { expect(render([])).toBe('') })
   it('shows an own run with place, bar, estimate and Stop', () => {
     const html = render([openRun({ progress: 0.42, reached, needs_seconds: 315 })])
-    expect(text(html)).toBe('Runs load-step, nominal Stop Simulating… 2:12 4.2 of 10 ms About 6 minutes in all. Limit 10 minutes.')
+    expect(text(html)).toBe('Runs load-step, nominal Stop Simulating… 2:12 4.2 of 10 ms About 6 minutes in all.')
     expect(html).toContain('data-run-kind="own" data-run-state="running" tabindex="-1"')
     expect(html).toContain('aria-label="Progress of load-step, nominal" aria-valuetext="4.2 of 10 ms"')
     expect(html).toContain('aria-label="Stop load-step, nominal"')
@@ -66,6 +66,25 @@ describe('LabOpenRuns', () => {
     expect(text(html)).toBe('Runs load-step, nominal Time limit The 10 minute limit ended it. Run again with 30 minutes')
     expect(html).toContain('data-run-state="ended"')
     expect(html).toContain('aria-label="Dismiss load-step, nominal"')
+  })
+  it('gives a stopped run two lines', () => {
+    const html = render([openRun({ state: 'stopped', ended: '2026-12-25T12:10:00Z', progress: 0.42, reached })])
+    expect(text(html)).toBe('Runs load-step, nominal Stopped at 4.2 of 10 ms Run again')
+    expect(html).toContain('data-variant="link" data-run-action="again" aria-label="Run again: load-step, nominal"')
+    expect(html).not.toContain('lab-open-run-note')
+  })
+  it('offers Dismiss all from three ended runs on', () => {
+    const endedRuns = (count: number) => Array.from({ length: count }, (_, index) => openRun({ id: String(index), state: 'stopped', settings: { bench: String(index) } }))
+    expect(render(endedRuns(3))).toContain('id="lab-open-runs-dismiss"')
+    expect(render([...endedRuns(2), openRun()])).not.toContain('lab-open-runs-dismiss')
+  })
+  it('names entries of one name by their start, also in their buttons', () => {
+    const html = render([openRun({ id: 'x', settings: { bench: 'a', v: 1 } }), openRun({ id: 'y', settings: { bench: 'a', v: 2 }, created: '2026-12-25T12:01:00Z' })])
+    const names = [...html.matchAll(/aria-label="Stop (.*?)"/g)].map(([, name]) => name)
+    expect(names).toHaveLength(2)
+    expect(names[0]).toMatch(/^a, \d/)
+    expect(new Set(names).size).toBe(2)
+    for (const name of names) expect(html).toContain(`lab-open-run-name">${name}<`)
   })
   it('shows three and folds the rest', () => {
     const many = Array.from({ length: 7 }, (_, index) => openRun({ id: String(index), source: 'agent' }))

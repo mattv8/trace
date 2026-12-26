@@ -21,8 +21,18 @@ export function matchRun<T extends Result>(results: T[], revision: string, setti
   return results.find(result => result.revision === revision && result.source === 'page' && matches(result.settings))
 }
 
-export function freshResults(results: Result[], seen: string | undefined, madeHere: ReadonlySet<string>): Set<string> {
-  return new Set(results.filter(result => !madeHere.has(result.id) && (!seen || Date.parse(result.created) > Date.parse(seen))).map(result => result.id))
+type Seen = {
+  /** When this browser showed the list the last time. */
+  before: string | undefined
+  /** Results that were on display. */
+  results: ReadonlySet<string>
+  selected: string
+}
+
+/** The results that nobody has seen in this browser. */
+export function freshResults(results: Result[], { before, results: shown, selected }: Seen): Set<string> {
+  const isNew = ({ id, created }: Result) => id !== selected && !shown.has(id) && (!before || Date.parse(created) > Date.parse(before))
+  return new Set(results.filter(isNew).map(({ id }) => id))
 }
 
 type ReportView = Pick<LabStoredResult, 'report' | 'additional_diagnostics'>

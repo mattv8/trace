@@ -61,18 +61,19 @@ export function nextLimit(needsS: number | null, presentS: number): number {
 
 const percentText = (share: number) => `${roundDown(share * 100, 1)} %`
 
-/** "4.2 of 10 ms", with as many decimals as show one percent of the end. A sweep need not start at zero, so it shows its share. */
+/** "4.0 of 10 ms", with as many decimals as show one percent of the end, so that the text keeps its width. A sweep need not start at zero, so it shows its share. */
 export function reachedText(reached: LabRunReached | null, share: number | null): string {
   if (!reached || reached.axis !== 's') return share === null ? '' : percentText(share)
   const [size, symbol] = TIME_UNITS.find(([unit]) => reached.end >= unit * (1 - ROUNDING)) ?? TIME_UNITS[TIME_UNITS.length - 1]
   const end = reached.end / size
   const decimals = Math.max(0, -Math.floor(Math.log10(end / 100) + ROUNDING))
   const value = roundDown(Math.max(0, reached.value) / size, 10 ** -decimals)
-  return `${Number(value.toFixed(decimals))} of ${Number(end.toFixed(decimals))} ${symbol}`
+  return `${value.toFixed(decimals)} of ${Number(end.toFixed(decimals))} ${symbol}`
 }
 
 type RunNow = {
   run: LabRun
+  projectLimitS: number | null
   /** The estimate on display, which is renewed less often than the run. */
   needsS: number | null
   /** The estimate does not fit into the limit. */
@@ -100,22 +101,23 @@ function aheadText(ahead: number): string {
   return ahead === 1 ? '1 run goes first' : `${ahead} runs go first`
 }
 
-function limitNote({ max_seconds, progress }: LabRun, needsS: number | null): string {
+/** The limit, until there is an estimate to say. After that only one that is not the project's. */
+function limitNote({ max_seconds }: LabRun, needsS: number | null, projectLimitS: number | null): string {
   if (max_seconds === null) return ''
   const limit = `Limit ${minutesText(max_seconds)}.`
-  if (needsS === null || progress === 1) return limit
+  if (needsS === null) return limit
   const about = aboutText(needsS)
-  return `${about[0].toUpperCase()}${about.slice(1)} in all. ${limit}`
+  return `${about[0].toUpperCase()}${about.slice(1)} in all.${max_seconds === projectLimitS ? '' : ` ${limit}`}`
 }
 
 /** What the entry of an open run says. */
-export function openRunLines({ run, needsS, isTooLong, isOffline, isStopping }: RunNow): OpenRunLines {
+export function openRunLines({ run, projectLimitS, needsS, isTooLong, isOffline, isStopping }: RunNow): OpenRunLines {
   const { max_seconds: maxS, progress } = run
   const isChecking = progress === 1
   const warns = isTooLong && !isChecking && needsS !== null && maxS !== null
   const lines: OpenRunLines = {
     state: isChecking ? 'Checking the result…' : 'Simulating…', hasClock: true, hasSpinner: progress === null,
-    side: reachedText(run.reached, progress), bar: progress, note: warns ? '' : limitNote(run, needsS),
+    side: reachedText(run.reached, progress), bar: progress, note: warns ? '' : limitNote(run, needsS, projectLimitS),
     warning: warns ? `Needs ${aboutText(needsS)}, limit ${minutesText(maxS)}.` : '', allowS: warns ? nextLimit(needsS, maxS) : null,
   }
   const standing = { hasClock: false, hasSpinner: false }
@@ -128,7 +130,7 @@ export function openRunLines({ run, needsS, isTooLong, isOffline, isStopping }: 
   return { ...lines, ...standing, state: 'Paused, another run goes first', note: warns ? '' : 'The time limit stands still.' }
 }
 
-export type EndedRunLines = {
+type EndedRunLines = {
   badge: { word: string; tone: 'neutral' | 'warning' }
   text: string
   action: { label: string; does: 'show' } | { label: string; does: 'again'; limitS: number | null } | null
@@ -145,11 +147,12 @@ const ENDED_BADGES: Partial<Record<LabRun['state'], EndedRunLines['badge']>> = {
 const DISK_BADGE: EndedRunLines['badge'] = { word: 'Disk full', tone: 'warning' }
 const OTHER_REVISION = 'Lab runs only on the current revision.'
 
+/** One line, because the person did it on purpose. */
 function stoppedText({ stopped_by: by, started, reached, progress, seconds }: LabRun): string {
   const stopped = by ? `Stopped by ${by}` : 'Stopped'
-  if (started === null) return `${stopped} before it started.`
+  if (started === null) return `${stopped} before it started`
   const place = reachedText(reached, progress)
-  return `${stopped}${place ? ` at ${place},` : ''} after ${clockText(seconds)}. There is no result.`
+  return `${stopped} ${place ? `at ${place}` : `after ${clockText(seconds)}`}`
 }
 
 /** The same settings end the same way after these. */
@@ -168,7 +171,7 @@ export function endedRunLines({ run, projectLimitS, isCurrentRevision, formatTim
     return { badge, text: `${text} It can be opened until ${formatTime(run.report_until)}.`.trim(), action: { label: 'Show', does: 'show' } }
   }
   if (!canRunAgain(run)) return { badge, text, action: null }
-  if (!isCurrentRevision) return { badge, text: `${text} ${OTHER_REVISION}`, action: null }
+  if (!isCurrentRevision) return { badge, text: `${text.replace(/\.?$/, '.')} ${OTHER_REVISION}`, action: null }
   const wantedS = run.state === 'limit' && run.max_seconds !== null ? nextLimit(run.needs_seconds, run.max_seconds) : null
   const raisesLimit = wantedS !== null && (projectLimitS === null || projectLimitS < wantedS)
   return { badge, text, action: { does: 'again', label: raisesLimit ? `Run again with ${minutesText(wantedS)}` : 'Run again', limitS: raisesLimit ? wantedS : null } }

@@ -39,8 +39,9 @@ function LimitInput({ limitS, onClose, onSave }: { limitS: number; onClose: () =
   const [text, setText] = useState(() => String(limitMinutes(openedS)))
   const [isWrong, setIsWrong] = useState(false)
   const [isSaving, setIsSaving] = useState(false)
+  const form = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLInputElement>(null)
-  useEffect(() => { input.current?.scrollIntoView({ block: 'nearest' }); input.current?.focus({ preventScroll: true }); input.current?.select() }, [])
+  useEffect(() => { form.current?.scrollIntoView({ block: 'nearest' }); input.current?.focus({ preventScroll: true }); input.current?.select() }, [])
 
   async function save() {
     if (isSaving) return
@@ -58,17 +59,17 @@ function LimitInput({ limitS, onClose, onSave }: { limitS: number; onClose: () =
   const latestSave = useRef(save)
   latestSave.current = save
   useEffect(() => {
-    const form = input.current?.form
+    const saved = input.current?.form
     const submit = (event: SubmitEvent) => { event.preventDefault(); void latestSave.current() }
-    form?.addEventListener('submit', submit)
-    return () => form?.removeEventListener('submit', submit)
+    saved?.addEventListener('submit', submit)
+    return () => saved?.removeEventListener('submit', submit)
   }, [])
   function cancelOnEscape(event: KeyboardEvent) {
     if (event.key !== 'Escape') return
     event.stopPropagation()
     onClose()
   }
-  return <div id="lab-limit" className="lab-limit-fields" onKeyDown={cancelOnEscape}>
+  return <div ref={form} id="lab-limit" className="lab-limit-fields" onKeyDown={cancelOnEscape}>
     <label className="field-label" htmlFor="lab-limit-minutes">Time limit in minutes</label>
     <span className="lab-limit-row">
       <input ref={input} id="lab-limit-minutes" className="num" form={FORM_ID} inputMode="decimal" autoComplete="off" value={text}

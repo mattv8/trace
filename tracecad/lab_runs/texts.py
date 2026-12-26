@@ -83,12 +83,11 @@ def needs_seconds(reached: Place | None, seconds: float) -> int | None:
 
 def _down(value: float, decimals: int) -> str:
     """Rounded down, so that the end shows only at the end."""
-    text = f"{math.floor(value * 10**decimals * (1 + 1e-9)) / 10**decimals:.{decimals}f}"
-    return text.rstrip("0").rstrip(".") if decimals else text
+    return f"{math.floor(value * 10**decimals * (1 + 1e-9)) / 10**decimals:.{decimals}f}"
 
 
 def reached_text(reached: Place) -> str:
-    """'4.2 of 10 ms', exact to a hundredth of the end. A sweep need not start at zero, so it says its share."""
+    """'4.0 of 10 ms', always to a hundredth of the end. A sweep need not start at zero, so it says its share."""
     if reached.axis != "s":
         return f"{_down(100 * reached.share, 0)} %"
     scale, unit = next(((scale, unit) for scale, unit in PREFIXES if reached.end >= scale * (1 - 1e-9)), PREFIXES[-1])

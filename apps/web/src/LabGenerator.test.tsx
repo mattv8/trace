@@ -63,7 +63,7 @@ describe('a result with a generator', () => {
     expect(renderToStaticMarkup(<><LabGeneratorResult report={plain} /><LabGeneratorCaveat report={plain} /></>)).toBe('')
   })
   it('is marked in the list', () => {
-    const row = { id: 'a', revision: 'r', source: 'page', created: '2026-01-01T00:00:00Z', status: 'simulated', settings: { bench: 'load-step', corner: 'nominal', gen_wave: 'dc' }, checks: { pass: 0, fail: 0, unknown: 0 } } as unknown as LabResultSummary
-    expect(renderToStaticMarkup(<LabResultList results={[row]} revision="r" selected="" fresh={new Set()} loading={false} error="" unsupported={false} onSelect={() => {}} onRetry={() => {}} />)).toContain('load-step, nominal, with generator')
+    const row = { id: 'a', revision: 'r', source: 'page', created: '2026-01-01T00:00:00Z', status: 'simulated', settings: { bench: 'load-step', corner: 'nominal', gen_wave: 'dc', gen_level: 3.3 }, checks: { pass: 0, fail: 0, unknown: 0 } } as unknown as LabResultSummary
+    expect(renderToStaticMarkup(<LabResultList results={[row]} revision="r" selected="" fresh={new Set()} loading={false} error="" unsupported={false} onSelect={() => {}} onRetry={() => {}} />)).toContain('load-step, nominal, DC 3.3 V')
   })
 })

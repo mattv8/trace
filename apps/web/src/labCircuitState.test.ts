@@ -17,9 +17,12 @@ describe('circuit results state', () => {
     expect(matchRun(rows, 'current', { a: 1, b: 2 })?.id).toBe('b')
     expect(matchRun(rows, 'current', { a: 3 })).toBeUndefined()
   })
-  it('marks only results newer than the last visit and not made here', () => {
-    expect([...freshResults(rows, '2026-01-01T12:00:00Z', new Set(['a']))]).toEqual(['c'])
-    expect([...freshResults(rows, undefined, new Set())]).toEqual(['a', 'b', 'c'])
+  it('marks only results that are newer than the last visit, were never shown and are not selected', () => {
+    const none = { before: undefined, results: new Set<string>(), selected: '' }
+    expect([...freshResults(rows, none)]).toEqual(['a', 'b', 'c'])
+    expect([...freshResults(rows, { ...none, before: '2026-01-01T12:00:00Z' })]).toEqual(['a', 'c'])
+    expect([...freshResults(rows, { ...none, results: new Set(['a']) })]).toEqual(['b', 'c'])
+    expect([...freshResults(rows, { ...none, selected: 'b' })]).toEqual(['a', 'c'])
   })
   it('shows inspection notes only when no result is on display', () => {
     const fault = { code: 'KNOWN_FAULT', ref: 'U3', message: 'U3: tps2116 version 1: It has no gap. Version 3 cures it.' }

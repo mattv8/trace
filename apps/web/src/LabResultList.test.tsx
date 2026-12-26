@@ -7,7 +7,7 @@ const row = (id: string, revision: string, source: LabResultSummary['source']): 
   id, revision, source, created: '2026-01-01T00:00:00Z', status: 'simulated', engine: 'engine', axis: 's',
   settings: { scenario: id }, checks: { pass: 1, fail: 0, unknown: 0 }, check_status: {}, traces: [], points: 0, waveform_sha256: null,
 })
-const props = { results: [] as LabResultSummary[], revision: 'current', selected: '', fresh: new Set<string>(), loading: false, error: '', unsupported: false, onSelect: (_id: string) => {}, onRetry: () => {} }
+const props = { results: [] as LabResultSummary[], revision: 'current', selected: '', fresh: new Set<string>(), loading: false, error: '', unsupported: false, hasRuns: false, onSelect: (_id: string) => {}, onRetry: () => {} }
 const render = (overrides: Partial<typeof props> = {}) => renderToStaticMarkup(<LabResultList {...props} {...overrides} />)
 
 describe('LabResultList', () => {
@@ -16,6 +16,8 @@ describe('LabResultList', () => {
     expect(render({ error: 'failed' })).toContain('role="alert"')
     expect(render({ error: 'failed' })).toContain('Retry')
     expect(render()).toContain('No simulations yet. Run one here, or ask an agent.')
+    expect(render({ hasRuns: true })).toContain('No results yet.')
+    expect(render({ hasRuns: true })).not.toContain('No simulations yet')
     expect(render({ unsupported: true })).toBe('')
     expect(render({ unsupported: true, loading: true })).toContain('Loading circuit results…')
     expect(render({ unsupported: true, error: 'failed' })).toContain('Retry')

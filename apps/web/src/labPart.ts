@@ -9,6 +9,8 @@ export type LabState = {
   channels?: Record<string, FieldChannel[]>
   /** Ended runs whose entry the person has closed. */
   dismissedRuns?: string[]
+  /** Results that were on display, the last one at the end. */
+  seenResults?: string[]
 }
 
 function isChannel(value: unknown): value is FieldChannel {
@@ -27,6 +29,9 @@ function savedChannels(value: unknown): LabState['channels'] {
   }))
 }
 
+const savedIds = (key: 'dismissedRuns' | 'seenResults', value: unknown): Partial<LabState> =>
+  Array.isArray(value) ? { [key]: value.filter(id => typeof id === 'string') } : {}
+
 export function readLabState(key: string): LabState {
   try {
     const value: unknown = JSON.parse(localStorage.getItem(`trace-lab:${key}`) ?? '{}')
@@ -43,7 +48,8 @@ export function readLabState(key: string): LabState {
       ...(scale ? { fieldScale: scale } : {}),
       ...(state.boardMode === 'traces' || state.boardMode === 'model' ? { boardMode: state.boardMode } : {}),
       ...(channels ? { channels } : {}),
-      ...(Array.isArray(state.dismissedRuns) ? { dismissedRuns: state.dismissedRuns.filter(id => typeof id === 'string') } : {}),
+      ...savedIds('dismissedRuns', state.dismissedRuns),
+      ...savedIds('seenResults', state.seenResults),
     }
   } catch {
     return {}

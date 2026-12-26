@@ -1,4 +1,5 @@
 import type { FieldRunState } from './fieldApi'
+import { signalName } from './labGenerator'
 
 type Tone = 'pass' | 'fail' | 'warning' | 'info' | 'neutral'
 type Checks = { pass: number; fail: number; unknown: number }
@@ -15,8 +16,8 @@ export function checkWords(checks: Checks): string[] {
 }
 
 export function resultTitle(summary: { settings: Settings; fault_case?: string }): string {
-  const base = `${settingsTitle(summary.settings) ?? 'Analysis'}${hasValue(summary.settings?.gen_wave) ? ', with generator' : ''}`
-  return summary.fault_case ? `${base}, fault ${summary.fault_case}` : base
+  const fault = summary.fault_case && `fault ${summary.fault_case}`
+  return [settingsTitle(summary.settings) ?? 'Analysis', signalName(summary.settings), fault].filter(Boolean).join(', ')
 }
 
 function settingsTitle(settings: Settings): string | undefined {

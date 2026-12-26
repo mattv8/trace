@@ -27,7 +27,7 @@ it.each([
 ])('reads "%s" as a limit of %s s', (typed, seconds) => { expect(parseMinutes(typed)).toBe(seconds) })
 
 const lines = (run: Partial<LabRun>, more: Partial<Parameters<typeof openRunLines>[0]> = {}) =>
-  openRunLines({ run: openRun(run), needsS: null, isTooLong: false, isOffline: false, isStopping: false, ...more })
+  openRunLines({ run: openRun(run), projectLimitS: 600, needsS: null, isTooLong: false, isOffline: false, isStopping: false, ...more })
 const reached = { axis: 's', value: 0.0042, end: 0.01 }
 
 describe('an open run', () => {
@@ -37,8 +37,11 @@ describe('an open run', () => {
   it('shows place and bar without an estimate', () => {
     expect(lines({ progress: 0.42, reached })).toMatchObject({ hasSpinner: false, side: '4.2 of 10 ms', bar: 0.42, note: 'Limit 10 minutes.' })
   })
-  it('names the estimate beside the limit', () => {
-    expect(lines({ progress: 0.42, reached }, { needsS: 315 })).toMatchObject({ note: 'About 6 minutes in all. Limit 10 minutes.', warning: '', allowS: null })
+  it('names the estimate, and the limit beside it only if it is not the one of the project', () => {
+    const estimated = (projectLimitS: number | null) => lines({ progress: 0.42, reached }, { needsS: 315, projectLimitS })
+    expect(estimated(600)).toMatchObject({ note: 'About 6 minutes in all.', warning: '', allowS: null })
+    expect(estimated(1200).note).toBe('About 6 minutes in all. Limit 10 minutes.')
+    expect(estimated(null).note).toBe('About 6 minutes in all. Limit 10 minutes.')
   })
   it('warns and offers more when the estimate does not fit', () => {
     expect(lines({ progress: 0.11, reached }, { needsS: 1430, isTooLong: true }))
@@ -46,7 +49,7 @@ describe('an open run', () => {
   })
   it('checks the result once the solver has ended, without a warning', () => {
     expect(lines({ progress: 1, reached: { ...reached, value: 0.01 } }, { needsS: 1430, isTooLong: true }))
-      .toMatchObject({ state: 'Checking the result…', hasClock: true, side: '10 of 10 ms', bar: 1, note: 'Limit 10 minutes.', warning: '' })
+      .toMatchObject({ state: 'Checking the result…', hasClock: true, side: '10.0 of 10 ms', bar: 1, note: 'About 25 minutes in all.', warning: '' })
   })
   it('has no limit in a built-in circuit', () => {
     expect(lines({ max_seconds: null })).toMatchObject({ state: 'Simulating…', hasClock: true, hasSpinner: true, bar: null, note: '' })
@@ -57,7 +60,7 @@ describe('an open run', () => {
   })
   it('keeps everything but its state while it stops', () => {
     expect(lines({ progress: 0.42, reached }, { isStopping: true, needsS: 315 }))
-      .toMatchObject({ state: 'Stopping…', hasClock: false, hasSpinner: false, bar: 0.42, note: 'About 6 minutes in all. Limit 10 minutes.' })
+      .toMatchObject({ state: 'Stopping…', hasClock: false, hasSpinner: false, bar: 0.42, note: 'About 6 minutes in all.' })
   })
   it.each([[0, 'starts next'], [1, '1 run goes first'], [2, '2 runs go first']])('waits with %i ahead', (ahead, side) => {
     expect(lines({ state: 'waiting', started: null, ahead })).toEqual(
@@ -79,11 +82,11 @@ const reason = (code: NonNullable<LabRun['reason']>['code'], text = 'Server text
 
 describe('a run that ended without a result', () => {
   it.each<[string, Partial<LabRun>, string]>([
-    ['at a place', { progress: 0.42, reached }, 'Stopped at 4.2 of 10 ms, after 2:12. There is no result.'],
-    ['in a sweep', { progress: 0.42 }, 'Stopped at 42 %, after 2:12. There is no result.'],
-    ['by another member', { progress: 0.42, reached, stopped_by: 'Maria Weber' }, 'Stopped by Maria Weber at 4.2 of 10 ms, after 2:12. There is no result.'],
-    ['without a place', {}, 'Stopped after 2:12. There is no result.'],
-    ['before it began', { started: null }, 'Stopped before it started.'],
+    ['at a place', { progress: 0.42, reached }, 'Stopped at 4.2 of 10 ms'],
+    ['in a sweep', { progress: 0.42 }, 'Stopped at 42 %'],
+    ['by another member', { progress: 0.42, reached, stopped_by: 'Maria Weber' }, 'Stopped by Maria Weber at 4.2 of 10 ms'],
+    ['without a place', {}, 'Stopped after 2:12'],
+    ['before it began', { started: null }, 'Stopped before it started'],
   ])('was stopped %s', (_, run, text) => {
     expect(ended({ state: 'stopped', seconds: 132.4, ...run })).toEqual({ badge: { word: 'Stopped', tone: 'neutral' }, text, action: again })
   })
@@ -105,6 +108,7 @@ describe('a run that ended without a result', () => {
   })
   it('has no way to run again on another revision, and says why', () => {
     expect(ended({ state: 'interrupted', reason: reason('INTERRUPTED') }, { isCurrentRevision: false })).toMatchObject({ text: 'Server text. Lab runs only on the current revision.', action: null })
+    expect(ended({ state: 'stopped', started: null }, { isCurrentRevision: false }).text).toBe('Stopped before it started. Lab runs only on the current revision.')
     expect(ended({ state: 'memory', reason: reason('MEMORY') }, { isCurrentRevision: false }).text).toBe('Server text.')
   })
 })

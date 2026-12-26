@@ -13,7 +13,7 @@ export type LabRunSessionApi = Pick<ReturnType<typeof createApi>, 'labRunStart' 
 type Request = { revision: string; settings: LabSettings }
 
 /** The result on display. */
-export type ShownResult = Pick<LabStoredResult, 'report' | 'additional_diagnostics'> & {
+type ShownResult = Pick<LabStoredResult, 'report' | 'additional_diagnostics'> & {
   /** Empty while the report has no stored copy that is known. */
   id: string
   sent: LabSettings
@@ -48,8 +48,8 @@ export type LabRunSessionState = {
   isJustShown: boolean
   isDetailBusy: boolean
   detailError: string
-  /** Results that were shown when their run ended, and so are not new to anybody. */
-  madeHere: ReadonlySet<string>
+  /** Results that were on display in this browser, and so are not new any more. */
+  seen: ReadonlySet<string>
   error: string
   announcement: string
   /** The entry that should get the focus, a new object each time. */
@@ -88,7 +88,10 @@ const MS_PER_S = 1000
 const WAIT_S = 1
 /** Until then the answer to a press is on its way, and a list that names the run is ahead of it. */
 const ENTRY_AFTER_MS = 2000
-const MOST_DISMISSED = 20
+/** More than a project has in a day, for which the server keeps them. */
+const MOST_DISMISSED = 200
+/** More than a project stores. */
+const MOST_SEEN = 100
 const NOT_FOUND = 404
 const FIRST_REFUSAL = 400, FIRST_SERVER_ERROR = 500
 const NO_LONGER_STORED = 'This result is no longer stored.'
@@ -122,7 +125,7 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
   const listeners = new Set<() => void>()
   let state: LabRunSessionState = {
     ...nothingShown, revision: '', runs: [], estimates: new Map(), clocks: new Map(), stopping: new Set(), dismissed: readLabState(storageKey).dismissedRuns ?? [],
-    isOffline: false, limitS: null, starting: null, results: [], isListLoaded: false, listError: '', madeHere: new Set(), error: '',
+    isOffline: false, limitS: null, starting: null, results: [], isListLoaded: false, listError: '', seen: new Set(readLabState(storageKey).seenResults), error: '',
     announcement: '', focusRequest: null, lastStarted: '', becameResult: new Map(), successors: new Map(),
   }
   let view: LabRunView = { revision: '', isVisible: false, canRun: false }
@@ -239,7 +242,7 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     const found = matchRun(storedCopies(results, report), report.revision, report.settings)
     if (!found) return { expected: null, selected: '' }
     cache = cacheReport(cache, found.id, report)
-    return { expected: null, selected: found.id, shown: { ...state.shown, id: found.id }, madeHere: new Set(state.madeHere).add(found.id), ...asResult(runId, found.id) }
+    return { expected: null, selected: found.id, shown: { ...state.shown, id: found.id }, ...see(found.id), ...asResult(runId, found.id) }
   }
   function chooseFirst() {
     if (state.selected || state.shown || held || !isVisible()) return
@@ -385,6 +388,12 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
 
   // The shown result
 
+  /** Another window may have shown others since. */
+  function see(id: string): Partial<LabRunSessionState> {
+    if (state.seen.has(id)) return {}
+    writeLabState(storageKey, { seenResults: [...(readLabState(storageKey).seenResults ?? []).filter(known => known !== id), id].slice(-MOST_SEEN) })
+    return { seen: new Set(state.seen).add(id) }
+  }
   /** What to change to put a result on display. */
   function display(shown: ShownResult): Partial<LabRunSessionState> {
     detailAsked++
@@ -395,7 +404,7 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     if (shown.isFromRun) justShownTimer = setTimeout(() => change({ isJustShown: false }), JUST_SHOWN_MS)
     return {
       ...nothingShown, shown, selected: shown.id, isJustShown: shown.isFromRun,
-      ...(shown.isFromRun && shown.id ? { madeHere: new Set(state.madeHere).add(shown.id) } : {}),
+      ...(shown.id ? see(shown.id) : {}),
     }
   }
   function displayReport(runId: string, { report, sent, wasQuick }: { report: LabReport; sent: LabSettings; wasQuick: boolean }): Promise<void> {
@@ -441,7 +450,7 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
         show: ({ report, additional_diagnostics }) => {
           if (number !== detailAsked) return
           cache = cacheReport(cache, id, report)
-          change({ shown: { id, report, additional_diagnostics, sent: sent ?? report.settings, isFromRun }, ...(isFromRun ? { madeHere: new Set(state.madeHere).add(id) } : {}) })
+          change({ shown: { id, report, additional_diagnostics, sent: sent ?? report.settings, isFromRun }, ...see(id) })
         },
       })
     } catch (error) {
@@ -575,8 +584,8 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     }
   }
 
-  function dismiss(id: string) {
-    const dismissed = [...state.dismissed.filter(known => known !== id), id].slice(-MOST_DISMISSED)
+  function dismiss(...ids: string[]) {
+    const dismissed = [...state.dismissed.filter(known => !ids.includes(known)), ...ids].slice(-MOST_DISMISSED)
     writeLabState(storageKey, { dismissedRuns: dismissed })
     change({ dismissed })
   }

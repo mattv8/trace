@@ -33,6 +33,15 @@ describe('result title', () => {
     expect(resultTitle({ settings })).toBe(expected)
   })
 
+  const bench = { bench: 'hot-plug', corner: 'hot' }
+  it.each([
+    [{ gen_wave: 'sine', gen_frequency_hz: 3.1e9 }, 'sine 3.1 GHz'], [{ gen_wave: 'sine', gen_frequency_hz: 1e9 }, 'sine 1 GHz'],
+    [{ gen_wave: 'square', gen_frequency_hz: 125000 }, 'square 125 kHz'], [{ gen_wave: 'pulse', gen_width_s: 1e-7 }, 'pulse 100 ns'],
+    [{ gen_wave: 'dc', gen_level: 3.3 }, 'DC 3.3 V'], [{ gen_wave: 'dc', gen_level: 0.05, gen_output: 'current' }, 'DC 50 mA'], [{ gen_wave: 'dc', gen_level: 0 }, 'DC 0 V'],
+    [{ gen_wave: 'points', gen_points_count: 2 }, 'own points'], [{ gen_wave: 'sine' }, 'sine'], [{ gen_wave: 'noise' }, 'with generator'],
+  ])('names the signal %j', (signal, name) => {
+    expect(resultTitle({ settings: { ...bench, ...signal } as Record<string, string | number> })).toBe(`hot-plug, hot, ${name}`)
+  })
   it('names a fault replay by its case after the settings title', () => {
     expect(resultTitle({ settings: { scenario: 'door' }, fault_case: 'A7-dig' })).toBe('door, fault A7-dig')
     expect(resultTitle({ settings: null, fault_case: 'A7-dig' })).toBe('Analysis, fault A7-dig')

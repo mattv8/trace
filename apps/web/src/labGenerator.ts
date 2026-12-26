@@ -91,6 +91,19 @@ function si(value: number, unit: string): string {
   return formatSi(Number(value.toPrecision(4)), unit).replace('\u00a0', ' ')
 }
 
+/** The signal of a run in a few words, such as "sine 3.1 GHz". Empty without a generator. */
+export function signalName(settings: LabSettings | null): string {
+  const named = (word: string, key: GeneratorNumber, unit: string) => settings![key] === undefined ? word : `${word} ${si(Number(settings![key]), unit)}`
+  switch (settings?.gen_wave) {
+    case undefined: case '': return ''
+    case 'sine': case 'square': return named(settings.gen_wave, 'gen_frequency_hz', 'Hz')
+    case 'pulse': return named('pulse', 'gen_width_s', 's')
+    case 'dc': return named('DC', 'gen_level', settings.gen_output === 'current' ? 'A' : 'V')
+    case 'points': return 'own points'
+    default: return 'with generator'
+  }
+}
+
 /** A typed number in SI units. Without a unit of its own it counts in 10^exponent; "1,000" could mean 1 or 1000 and is refused. */
 export function parseQuantity(text: string, unit: string, exponent: number): number | null {
   const match = NUMBER.exec(text.trim())

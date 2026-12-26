@@ -365,13 +365,21 @@ button for its form.
   Instrument, and uses a sticky Circuit sidebar alongside a Scope/Events grid.
 - A simulation that runs, waits or ended without a result is an entry in "Runs", on top of Simulation results. The right
   column belongs to the shown result: a run never covers, dims or moves it. Own runs show everything, those of others are
-  one folded row, at most three are in view. A run that takes less than a second has no entry.
+  one folded row, at most three are in view. Order: own that work, own that wait, own that ended, those of others. A run that
+  takes less than a second has no entry. A run that a person stopped takes two lines, with Run again as a link; every other
+  end keeps its text and its button. From three ended ones on, Dismiss all stands beside the heading.
+- A run and its result are named by bench, corner and signal ("hot-plug, hot, sine 3.1 GHz"). Entries of the same name add the
+  time of their start, also in the names of their buttons.
+- Below 720px the entry of a run that was just started scrolls into view, without the focus, unless the person has scrolled.
 - A result that arrives is shown only if its Run was the last one pressed in this page and nothing in `#lab-results` was
-  used since, or if none is shown. Otherwise it is on top of the list with the tag New. A press that the server refuses
+  used since, or if none is shown. Otherwise it is on top of the list with the tag New,
+  which goes for good once the result was on display. A press that the server refuses
   does not count: what was pressed and used before it holds again.
 - An entry keeps its height while its text changes by the second or by the minute; the bar's 4px are always reserved.
-  Clock left, reached value right, tabular figures. Durations are rounded up and say "about".
-- The time limit is always in minutes. `#lab-run-announce` speaks for own runs only, once each. Clock, reached value and
+  Clock left, reached value right, tabular figures. The reached value keeps its decimals. Durations are rounded up and say
+  "about". The limit stands in an entry until there is an estimate, and after that only if it is not the project's.
+- The time limit is always in minutes. `#lab-run-announce` speaks for own runs only, once each, and always
+  names the run. Clock, reached value and
   percent are never announced. After Stop the focus is on the entry, never on Run again.
 - The line of the fields stays one line, as high with a button as without. Below 480px of its own width it leaves out
   `.field-status-extra`. Fields that the limit cut short have a warning dot in front.
@@ -503,6 +511,7 @@ hold layout only; delete a leftover control rule rather than out-specify it.
 ## Accessibility
 
 - Focus: `:focus-visible` is a 2px `--color-focus` outline, inset 2px so a scroller never clips it.
+  Around link buttons and primary ones it is outside, or it would run through the letters.
 - Contrast: text, status words and focus meet WCAG AA (4.5:1 text, 3:1 non-text). This is why the
   dark focus ring is `#3794ff` and light success and error are darker.
 - Known gaps: the close and add buttons still sit inside `role="tablist"` (deferred, because the

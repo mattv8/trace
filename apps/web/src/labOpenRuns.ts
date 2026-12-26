@@ -52,14 +52,28 @@ function entryKind(run: LabRun, known: Known): RunEntry['kind'] | null {
   return isOwn && !hasResult(run) && !known.dismissed.includes(run.id) && !isSuperseded(run, known) ? 'ended' : null
 }
 
-/** The entries above the results: this person's own first, then the others, each newest first. */
+const isWaitingToBegin = ({ state, started }: LabRun) => state === 'waiting' && started === null
+const orderOf = ({ run, kind }: RunEntry): number => kind === 'own' && isWaitingToBegin(run) ? 1 : { own: 0, ended: 2, other: 3 }[kind]
+
+/** The entries above the results: this person's own that work, that wait and that ended, then the others, each newest first. */
 export function runEntries(known: Known): RunEntry[] {
-  const newestFirst = (a: RunEntry, b: RunEntry) => Date.parse(b.run.created) - Date.parse(a.run.created)
   const entries = known.runs.flatMap(run => {
     const kind = entryKind(run, known)
     return kind ? [{ run, kind }] : []
   })
-  return [...entries.filter(({ kind }) => kind !== 'other').sort(newestFirst), ...entries.filter(({ kind }) => kind === 'other').sort(newestFirst)]
+  return entries.sort((a, b) => orderOf(a) - orderOf(b) || Date.parse(b.run.created) - Date.parse(a.run.created))
+}
+
+const timeOfDay = (iso: string, parts: Intl.DateTimeFormatOptions) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', ...parts })
+
+/** The name of each entry by the id of its run. Equal names get the time of their start, to the second if the minute is the same too. */
+export function entryTitles(entries: RunEntry[], formatTime = timeOfDay): Map<string, string> {
+  const tellApart = (named: [LabRun, string][], next: (run: LabRun, title: string) => string): [LabRun, string][] =>
+    named.map(([run, title]) => [run, named.filter(([, other]) => other === title).length > 1 ? next(run, title) : title])
+  const plain = entries.map(({ run }): [LabRun, string] => [run, runTitle(run)])
+  const byMinute = tellApart(plain, (run, title) => `${title}, ${formatTime(run.created, {})}`)
+  const bySecond = tellApart(byMinute, run => `${runTitle(run)}, ${formatTime(run.created, { second: '2-digit' })}`)
+  return new Map(bySecond.map(([run, title]) => [run.id, title]))
 }
 
 /** A few entries in their order: runs that work before those that ended, except the one that ended last, which somebody may have waited for. */
@@ -114,11 +128,14 @@ export function nextClock(previous: RunClock | undefined, { state, seconds }: La
 
 export const stoppedClock = (clock: RunClock, now: number): RunClock => ({ seconds: clockSeconds(clock, now), at: now, isTicking: false })
 
+/** With a small first letter, unless the first word is an abbreviation. */
+const inSentence = (text: string) => /^[A-Z](?![A-Z])/.test(text) ? text[0].toLowerCase() + text.slice(1) : text
+
 /** What there is to say aloud about one of this person's own runs now. Each key is said once. */
 export function runNews(run: LabRun, estimate: Estimate | undefined): { key: string; text: string }[] {
   const title = runTitle(run)
-  if (!isOpen(run)) return hasResult(run) ? [] : [{ key: 'ended', text: endedRunLines({ run, projectLimitS: null, isCurrentRevision: true }).text }]
-  if (run.state === 'waiting') return run.started === null ? [{ key: 'waits', text: `${title} waits for its turn.` }] : []
+  if (!isOpen(run)) return hasResult(run) ? [] : [{ key: 'ended', text: `${title}: ${inSentence(endedRunLines({ run, projectLimitS: null, isCurrentRevision: true }).text)}` }]
+  if (run.state === 'waiting') return isWaitingToBegin(run) ? [{ key: 'waits', text: `${title} waits for its turn.` }] : []
   const news = [{ key: 'runs', text: `${title} is being simulated.` }]
   if (estimate?.isTooLong && estimate.needsS !== null && run.max_seconds !== null && run.progress !== 1) {
     news.push({ key: `warns:${run.max_seconds}`, text: `${title} needs ${aboutText(estimate.needsS)}. The limit is ${minutesText(run.max_seconds)}.` })
@@ -126,12 +143,14 @@ export function runNews(run: LabRun, estimate: Estimate | undefined): { key: str
   return news
 }
 
-export type FocusTarget = { kind: 'entry' | 'stop' | 'result'; id: string } | { kind: 'title' | 'results' }
+export type FocusTarget = { kind: 'entry' | 'result'; id: string } | { kind: 'action'; id: string; action: string } | { kind: 'title' | 'results' }
 
 type FocusLoss = {
-  /** The entry that held the focus, and what in it. */
-  id: string
+  /** The entry that held the focus, and what in it. Null for a button of the whole list. */
+  id: string | null
   action: string | null
+  /** That control is still there: its entry has only moved. */
+  hasAction: boolean
   before: string[]
   after: string[]
   /** Runs that have become a result, or were started again, by the id of the run. */
@@ -140,8 +159,12 @@ type FocusLoss = {
 }
 
 /** Where the focus goes when the control that had it is gone. Never onto something that a second press would start. */
-export function focusAfter({ id, action, before, after, results, successors }: FocusLoss): FocusTarget {
-  if (after.includes(id)) return { kind: action === 'raise' ? 'stop' : 'entry', id }
+export function focusAfter({ id, action, hasAction, before, after, results, successors }: FocusLoss): FocusTarget {
+  if (id === null) return { kind: after.length ? 'title' : 'results' }
+  if (after.includes(id)) {
+    const next = action !== null && hasAction ? action : action === 'raise' ? 'stop' : null
+    return next === null ? { kind: 'entry', id } : { kind: 'action', id, action: next }
+  }
   const successor = successors.get(id)
   if (successor && after.includes(successor)) return { kind: 'entry', id: successor }
   const result = results.get(successor ?? id)

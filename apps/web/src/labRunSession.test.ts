@@ -87,7 +87,7 @@ describe('a run of less than a second', () => {
     answerList([row('one')])
     await settle()
     expect(test.state()).toMatchObject({ selected: 'one', shown: { id: 'one' }, expected: null })
-    expect([...test.state().madeHere]).toEqual(['one'])
+    expect([...test.state().seen]).toEqual(['one'])
     expect(test.api.labResult).not.toHaveBeenCalled()
     await wait(1000)
     expect(test.state().isJustShown).toBe(false)
@@ -137,7 +137,7 @@ describe('a run of less than a second', () => {
     await pressed
     await settle()
     expect(test.state()).toMatchObject({ selected: 'old', results: [{ id: 'one' }, { id: 'old' }] })
-    expect(test.state().madeHere.has('one')).toBe(false)
+    expect(test.state().seen.has('one')).toBe(false)
     expect(test.spoken).toEqual(['load-step, nominal is done. It is in Simulation results.'])
   })
 })
@@ -172,7 +172,7 @@ describe('a longer run', () => {
     test.finish(lastId(test.api), 'new')
     await wait(1000)
     expect(test.state()).toMatchObject({ runs: [], selected: 'old', shown: { id: 'old' }, results: [{ id: 'new' }, { id: 'old' }] })
-    expect(test.state().madeHere.has('new')).toBe(false)
+    expect(test.state().seen.has('new')).toBe(false)
     expect(test.spoken.at(-1)).toBe('load-step, nominal is done. It is in Simulation results.')
   })
   it('is overtaken by the last press', async () => {
@@ -222,7 +222,7 @@ describe('a longer run', () => {
     test.look({ isVisible: true })
     await settle()
     expect(test.state()).toMatchObject({ selected: 'new', shown: { id: 'new', isFromRun: true } })
-    expect(test.state().madeHere.has('new')).toBe(true)
+    expect(test.state().seen.has('new')).toBe(true)
   })
   it('never switches to the result of somebody else, but shows it when there is none', async () => {
     const test = setup()
@@ -438,7 +438,7 @@ describe('stop, time and starting again', () => {
     expect(test.api.labRunStop).toHaveBeenCalledOnce()
     expect(test.state()).toMatchObject({ runs: [{ id, state: 'stopped' }] })
     expect(test.state().stopping.size).toBe(0)
-    expect(test.spoken).toEqual(['load-step, nominal is being simulated.', 'Stopped after 0:03. There is no result.'])
+    expect(test.spoken).toEqual(['load-step, nominal is being simulated.', 'load-step, nominal: stopped after 0:03'])
   })
   it('does not run again in the entry because of an answer that was on its way', async () => {
     const test = setup()
@@ -520,10 +520,11 @@ describe('stop, time and starting again', () => {
     expect(test.state().successors.get('old')).toBe(id)
     expect(test.state().limitS).toBe(1800)
   })
-  it('remembers the last 20 dismissed runs in this browser', async () => {
+  it('remembers the last 200 dismissed runs in this browser', async () => {
     const test = setup()
-    for (let index = 0; index < 22; index++) test.session.dismiss(`run-${index}`)
-    expect(test.state().dismissed).toHaveLength(20)
+    test.session.dismiss('run-0', 'run-1')
+    test.session.dismiss(...Array.from({ length: 200 }, (_, index) => `run-${index + 2}`))
+    expect(test.state().dismissed).toHaveLength(200)
     expect(setup().state().dismissed).toEqual(test.state().dismissed)
     expect(test.state().dismissed[0]).toBe('run-2')
   })
@@ -552,6 +553,27 @@ describe('the server refuses', () => {
     test.api.labRunStart.mockRejectedValue(new ApiError(409, text))
     await test.session.press(request)
     expect(test.state()).toMatchObject({ error: text, starting: null })
+  })
+})
+
+describe('results that were on display', () => {
+  it('are known in this browser from then on, however they came there', async () => {
+    const test = setup()
+    test.server.results = [row('first'), row('chosen'), row('other')]
+    await settle()
+    test.session.select('chosen')
+    await settle()
+    expect([...test.state().seen]).toEqual(['first', 'chosen'])
+    expect([...setup().state().seen]).toEqual(['first', 'chosen'])
+  })
+  it('are kept beside those that another window has shown', async () => {
+    const [one, two] = [setup(), setup()]
+    for (const test of [one, two]) test.server.results = [row('a'), row('b')]
+    await settle()
+    one.session.select('b')
+    two.session.select('c')
+    await settle()
+    expect([...setup().state().seen].sort()).toEqual(['a', 'b', 'c'])
   })
 })
 

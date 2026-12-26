@@ -1,13 +1,18 @@
-#lab-open-runs { border-bottom: 1px solid var(--color-border); padding-bottom: var(--space-1); container-type: inline-size; }
+/* The scrollbar has its place beside the entries. On a touch screen it takes none. */
+#lab-open-runs { --run-inset: var(--space-3); border-bottom: 1px solid var(--color-border); padding-bottom: var(--space-1); container-type: inline-size; }
+@supports selector(::-webkit-scrollbar) {
+  @media (pointer: fine) { #lab-open-runs { --run-inset: calc(var(--space-3) - var(--scrollbar-size)); } }
+}
+.lab-open-runs-heading { display: flex; align-items: baseline; justify-content: space-between; padding-right: var(--run-inset); }
 #lab-open-runs-more { margin: var(--space-1) var(--space-3) var(--space-1) calc(var(--space-3) + 2px); }
 .lab-open-runs { list-style: none; margin: 0; padding: 0; }
-.lab-open-run { padding: 6px var(--space-3) var(--space-2) calc(var(--space-3) + 2px); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.lab-open-run { scroll-margin-block: var(--space-3); padding: 6px var(--run-inset) var(--space-2) calc(var(--space-3) + 2px); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .lab-open-run p { margin: 0; }
 .lab-open-run:not([data-run-kind='other']) { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: 'name action' 'line line' 'bar bar' 'note note' 'actions actions'; gap: var(--space-1) var(--space-3); }
 .lab-open-run-name { grid-area: name; color: var(--color-text-strong); }
 .lab-open-run-name > .badge { display: flex; }
 .lab-open-run-action { grid-area: action; align-self: start; }
-.lab-open-run-action.icon-btn { margin: -4px -6px -4px 0; }
+.lab-open-run-action.icon-btn { margin: -4px calc(-1 * min(6px, var(--run-inset))) -4px 0; }
 .lab-open-run-line { grid-area: line; display: flex; justify-content: space-between; gap: var(--space-3); min-width: 0; }
 .lab-open-run-line > :last-child { white-space: nowrap; }
 /* Cut rather than wrapped: this text changes by the second and by the minute, and nothing may move with it. */
@@ -16,9 +21,12 @@
 .lab-open-run-bar { grid-area: bar; min-height: 4px; }
 .lab-open-run-note { grid-area: note; color: var(--color-text-secondary); }
 .lab-open-run-note > .badge { align-items: baseline; white-space: normal; }
+.lab-open-run-short { grid-area: note; display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); }
+.lab-open-run-short > .badge { align-items: baseline; white-space: normal; }
+.lab-open-run-short > .lab-open-run-actions { flex: none; margin: 0; }
 .lab-open-run-actions { grid-area: actions; display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-1); }
 
-.lab-open-run summary { display: grid; grid-template-columns: minmax(0, 1fr) auto 16px; gap: 0 var(--space-2); align-items: center; margin: -4px -6px; padding: 4px 6px; border-radius: var(--radius-control); cursor: pointer; list-style: none; }
+.lab-open-run summary { display: grid; grid-template-columns: minmax(0, 1fr) auto 16px; gap: 0 var(--space-2); align-items: center; margin: -4px calc(-1 * min(6px, var(--run-inset))) -4px -6px; padding: 4px min(6px, var(--run-inset)) 4px 6px; border-radius: var(--radius-control); cursor: pointer; list-style: none; }
 .lab-open-run summary::-webkit-details-marker { display: none; }
 .lab-open-run summary .lab-open-run-name { grid-area: auto; }
 .lab-open-run summary svg { width: 16px; height: 16px; grid-row: span 2; color: var(--color-text-secondary); rotate: -90deg; }
@@ -34,7 +42,7 @@
   .lab-open-run[data-run-kind='ended'] { grid-template-columns: minmax(0, 1fr) 44px; grid-template-areas: 'name action' 'note note' 'actions actions'; }
 }
 @media (pointer: coarse) {
-  .lab-open-run-action.btn, #lab-open-runs-more { min-width: var(--h-touch); min-height: var(--h-touch); justify-content: flex-end; }
+  .lab-open-run-action.btn, .lab-open-run-short .btn, #lab-open-runs-more, #lab-open-runs-dismiss { min-width: var(--h-touch); min-height: var(--h-touch); justify-content: flex-end; }
   .lab-open-run-name { align-self: center; }
   .lab-open-run summary { min-height: var(--h-touch); align-content: center; }
 }

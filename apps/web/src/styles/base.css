@@ -7,7 +7,7 @@
   button { background: none; border: 0; padding: 0; cursor: pointer; }
   button:disabled, [aria-disabled='true'] { opacity: .5; cursor: not-allowed; }
   :focus-visible { outline: 2px solid var(--color-focus); outline-offset: -2px; }
-  .btn[data-variant='primary']:focus-visible { outline-offset: 2px; }
+  .btn:is([data-variant='primary'], [data-variant='link']):focus-visible { outline-offset: 2px; }
   input:not([type='checkbox'], [type='radio']), select, textarea {
     height: var(--h-control);
     background: var(--color-input-bg);

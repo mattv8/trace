@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { LabResultSummary, LabRun } from './lab'
-import { clockSeconds, focusAfter, isLimitChanged, newRunId, nextClock, nextEstimate, onArrival, runEntries, runNews, sameRequest, stoppedClock, visibleEntries } from './labOpenRuns'
+import { clockSeconds, entryTitles, focusAfter, isLimitChanged, newRunId, nextClock, nextEstimate, onArrival, runEntries, runNews, sameRequest, stoppedClock, visibleEntries } from './labOpenRuns'
 import type { Arrival } from './labOpenRuns'
 import { openRun } from './labOpenRunsTestRuns'
 
@@ -30,9 +30,9 @@ describe('the same simulation', () => {
 })
 
 describe('entries', () => {
-  it('has one’s own first, then the others, newest first', () => {
-    const runs = [run('old', 1), run('agent', 5, agent), run('new', 3), run('maria', 6, { mine: false, by: 'Maria Weber' }), run('cli', 4, { source: 'cli' }), ended('stopped', 2)]
-    expect(entriesOf(runs)).toEqual(['new own', 'stopped ended', 'old own', 'maria other', 'agent other', 'cli other'])
+  it('has one’s own that work, wait and ended, then the others, each newest first', () => {
+    const runs = [run('old', 1), run('agent', 5, agent), run('new', 3), run('maria', 6, { mine: false, by: 'Maria Weber' }), run('cli', 4, { source: 'cli' }), ended('stopped', 8), run('waits', 7, { state: 'waiting', started: null }), run('paused', 2, { state: 'waiting' })]
+    expect(entriesOf(runs)).toEqual(['new own', 'paused own', 'old own', 'waits own', 'stopped ended', 'maria other', 'agent other', 'cli other'])
   })
   it('folds everything for a viewer, who has no ended runs', () => {
     expect(entriesOf([run('a', 1), ended('b', 2), run('c', 3, agent)], { canRun: false })).toEqual(['c other', 'a other'])
@@ -59,11 +59,25 @@ describe('entries', () => {
     ['the one that has just ended before open ones of others', [ended('e1', 1), run('a', 2, agent), run('b', 3, agent), run('maria', 4, maria)], ['e1', 'maria', 'b']],
     ['the one that ended last, not the one that started last', [ended('long', 1, { ended: at(9) }), ended('later', 5), run('a', 6, agent), run('b', 7, agent)], ['long', 'b', 'a']],
     ['every own open run first', [run('o1', 1), run('o2', 2), run('o3', 3), ended('e4', 4), run('a', 5, agent)], ['o3', 'o2', 'o1']],
-    ['an own open run, the last ended one and one of others', [run('long', 1), ended('e2', 2), ended('e3', 3), run('a', 5, agent), run('b', 6, agent)], ['e3', 'long', 'b']],
+    ['an own open run, the last ended one and one of others', [run('long', 1), ended('e2', 2), ended('e3', 3), run('a', 5, agent), run('b', 6, agent)], ['long', 'e3', 'b']],
     ['all when there are three', [ended('e1', 1), ended('e2', 2), run('a', 3, agent)], ['e2', 'e1', 'a']],
   ])('has in view %s', (_, runs, ids) => {
     expect(inView(runs)).toEqual(ids)
     expect(inView(runs, true)).toHaveLength(runs.length)
+  })
+})
+
+describe('the name of an entry', () => {
+  const settings = { bench: 'hot-plug', corner: 'hot', gen_wave: 'sine', gen_frequency_hz: 1e9 }
+  const titles = (...runs: LabRun[]) => [...entryTitles(runEntries({ runs, results: [], dismissed: [], canRun: true }), (iso, { second }) => iso.slice(11, second ? 19 : 16)).values()]
+  it('is the simulation alone while it is the only one of its name', () => {
+    expect(titles(run('a', 2, { settings }), run('b', 1, { settings: { ...settings, gen_frequency_hz: 3.1e9 } }))).toEqual(['hot-plug, hot, sine 1 GHz', 'hot-plug, hot, sine 3.1 GHz'])
+  })
+  it('has the time of the start when there are two of one name, to the second if it has to be', () => {
+    const louder = { ...settings, gen_amplitude: 2 }
+    expect(titles(run('a', 2, { settings }), run('b', 1, { settings: louder }), run('c', 0))).toEqual(['hot-plug, hot, sine 1 GHz, 12:02', 'hot-plug, hot, sine 1 GHz, 12:01', 'c, nominal'])
+    expect(titles(run('a', 2, { settings }), run('b', 1, { settings: louder, created: '2026-12-25T12:02:30Z' })))
+      .toEqual(['hot-plug, hot, sine 1 GHz, 12:02:30', 'hot-plug, hot, sine 1 GHz, 12:02:00'])
   })
 })
 
@@ -129,7 +143,10 @@ describe('what is said aloud', () => {
     expect(texts({})).toEqual(['load-step, nominal is being simulated.'])
     expect(texts({ state: 'waiting', started: null })).toEqual(['load-step, nominal waits for its turn.'])
     expect(texts({}, 1430)).toEqual(['load-step, nominal is being simulated.', 'load-step, nominal needs about 25 minutes. The limit is 10 minutes.'])
-    expect(texts({ state: 'stopped', seconds: 132 })).toEqual(['Stopped after 2:12. There is no result.'])
+    expect(texts({ state: 'stopped', seconds: 132 })).toEqual(['load-step, nominal: stopped after 2:12'])
+    const text = (words: string) => texts({ state: 'limit', reason: { code: 'LIMIT', text: words } })
+    expect(text('The 10 minute limit ended it.')).toEqual(['load-step, nominal: the 10 minute limit ended it.'])
+    expect(text('SPICE failed.')).toEqual(['load-step, nominal: SPICE failed.'])
   })
   it('says nothing about a pause, a check of the result or a stored result', () => {
     expect(texts({ state: 'waiting' })).toEqual([])
@@ -139,10 +156,13 @@ describe('what is said aloud', () => {
 })
 
 describe('the focus after its control is gone', () => {
-  const lost = { id: 'b', action: 'stop', before: ['a', 'b', 'c'], after: ['a', 'b', 'c'], results: new Map<string, string>(), successors: new Map<string, string>() }
+  const lost = { id: 'b' as string | null, action: 'stop', hasAction: false, before: ['a', 'b', 'c'], after: ['a', 'b', 'c'], results: new Map<string, string>(), successors: new Map<string, string>() }
   it.each<[string, Partial<typeof lost>, ReturnType<typeof focusAfter>]>([
     ['Stop, then ended: the entry itself', {}, { kind: 'entry', id: 'b' }],
-    ['Allow: Stop of the same entry', { action: 'raise' }, { kind: 'stop', id: 'b' }],
+    ['Allow: Stop of the same entry', { action: 'raise' }, { kind: 'action', id: 'b', action: 'stop' }],
+    ['an entry that has moved: the same button', { hasAction: true, after: ['b', 'a', 'c'] }, { kind: 'action', id: 'b', action: 'stop' }],
+    ['Dismiss all, with entries left: the title', { id: null, after: ['a'] }, { kind: 'title' }],
+    ['Dismiss all: the results', { id: null, after: [] }, { kind: 'results' }],
     ['Run again: the new entry', { action: 'again', after: ['n', 'a', 'c'], successors: new Map([['b', 'n']]) }, { kind: 'entry', id: 'n' }],
     ['Run again that was done at once: its row', { after: ['a', 'c'], successors: new Map([['b', 'n']]), results: new Map([['n', 'r']]) }, { kind: 'result', id: 'r' }],
     ['a result: its row', { after: ['a', 'c'], results: new Map([['b', 'r']]) }, { kind: 'result', id: 'r' }],
