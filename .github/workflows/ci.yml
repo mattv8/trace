@@ -242,7 +242,7 @@ jobs:
             if [ "${#parent_list[@]}" -ne 3 ]; then
               echo "changed=true" >> "$GITHUB_OUTPUT"
             else
-              changes=$(git diff --name-only HEAD^1 HEAD -- .github/workflows/ci.yml docker docker-compose.yml .env.example tools/esp32/qemu tracecad examples firmware/rmt_host firmware/esp32_guest tests/stack tests/test_coupling_native.py tests/coupling_fixtures.py tools/renode tools/mcu apps/web pyproject.toml uv.lock LICENSE .dockerignore)
+              changes=$(git diff --name-only HEAD^1 HEAD -- .github/workflows/ci.yml docker docker-compose.yml .env.example tools/esp32/qemu tracecad examples firmware/rmt_host firmware/esp32_guest tests/stack tests/test_coupling_native.py tests/coupling_fixtures.py tests/test_sim_private.py tools/renode tools/mcu apps/web pyproject.toml uv.lock LICENSE .dockerignore)
               if [ -n "$changes" ]; then
                 echo "changed=true" >> "$GITHUB_OUTPUT"
               else
@@ -367,6 +367,18 @@ jobs:
           wait "$pid1" || status=$?
           wait "$pid2" || status=$?
           exit "$status"
+      - name: Run a private model in the release image
+        if: steps.changes.outputs.changed == 'true'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          TRACE_NGSPICE_IMAGE=$(docker image inspect --format '{{.Id}}' trace:ci)
+          export TRACE_NGSPICE_IMAGE
+          uv run --frozen pytest -q -rs -p no:cacheprovider tests/test_sim_private.py | tee "$RUNNER_TEMP/private-model.log"
+          if grep -q '^SKIPPED' "$RUNNER_TEMP/private-model.log"; then
+            echo "::error::A test of the private model was skipped."
+            exit 1
+          fi
       - name: Report unchanged image inputs
         if: steps.changes.outputs.changed == 'false'
         run: echo "Image inputs unchanged; build not needed."
