@@ -184,11 +184,24 @@ reaction delay (`next_gpio18_drive_s - t_raw`), and retain both `t_raw - t_rc` a
 
 ## Run the pump
 
-Use the checked-in [pump bench](../examples/coupling/pump.json) as-is, with ngspice
-45.2 on `PATH` for the four corners below. It uses GPIO26 out, GPIO35 and GPIO39 in,
+Use the checked-in [pump bench](../examples/coupling/pump.json) as-is with ngspice 45.2, either
+from the Trace release image or on `PATH`. The bench uses GPIO26 out, GPIO35 and GPIO39 in,
 a 1.5 s prior run, a 2.6 s window, a 2 µs allowance and `reltol` of `1e-4` → `1e-5`;
 its 100 µs maximum step refines only to 43.333… µs (ratio 30/13) because the
 60,000-step budget caps the finer solve.
+
+With real `lab-pump` firmware, `nominal` closed at `b0fbe60` on Linux x86-64 with ngspice 45.2:
+all three checks passed in 15 loops, 465 solves and 378 margin solves. With ngspice 47 the same
+corner was `inconclusive` at `b0fbe60` on Linux x86-64 and at `7dd3f5a` on macOS arm64. All three
+checks were `unknown`, with this reason:
+
+> times can be 4.24e+06 µs off, and the run looks only 2.6e+04 µs past its end
+
+Before the supply rises, the input voltage and its thresholds are all close to 0 V. Rounding can
+change which is higher, so the coarse and finer loops can count different numbers of threshold
+crossings and compare crossings that do not belong together. The comparison pairs changes in
+order and includes the noise before power-on. See [where matching by number can miss a timing
+shift](firmware-coupling.md#times-are-not-exact).
 
 ```sh
 pump_build=firmware/esp32_guest/lab_oscillator/.pio/build/lab-pump

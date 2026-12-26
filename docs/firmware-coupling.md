@@ -27,7 +27,7 @@ emulator runs or circuit solutions work side by side.
 | Example | Circuit | Try |
 |---|---|---|
 | `oscillator.json` with `lab-oscillator` | The firmware drives the opposite of what a comparator tells it, once that has lasted for 100 µs. An RC network sets the period. | All corners pass. The period follows R2 and C4. |
-| `pump.json` with `lab-pump` | One lithium cell feeds a pump and, through a regulator, the chip that switches it. | Compare `nominal` with `cold` when another load switches on. In `unplugged` the firmware stops because no current flows. In `weak` the pump pulls the supply of its own controller down. Below 3.0 V the chip may let go of the pump before the supervisor trips at 2.93 V. In `weak-early-reset` the supervisor trips at 3.08 V. A chip that takes longer to notice a reset may still see the supply collapse. Earlier verdicts used the requested step ratio even when the sample budget limited refinement. Rerun with the achieved ratio at `2228888`: `nominal` `closed`; `unplugged` `closed` with its intended failing check; `cold` and `weak-early-reset` inconclusive; `weak` unfinished at a 2 h host cap, and inconclusive in a 4 h run on `0f8836b` (`unbroken` and `lowest` failed, `stopped` unknown). |
+| `pump.json` with `lab-pump` | One lithium cell feeds a pump and, through a regulator, the chip that switches it. | Compare `nominal` with `cold` when another load switches on. On Linux x86-64 at `b0fbe60`, `nominal` closed with ngspice 45.2 and was inconclusive with 47; see [the pump replay](firmware-replay.md#run-the-pump). In `unplugged` the firmware stops because no current flows. In `weak` the pump pulls the supply of its own controller down. Below 3.0 V the chip may let go of the pump before the supervisor trips at 2.93 V. In `weak-early-reset` the supervisor trips at 3.08 V. A chip that takes longer to notice a reset may still see the supply collapse. Earlier verdicts used the requested step ratio even when the sample budget limited refinement. With the achieved ratio at `2228888`, `unplugged` closed with its intended failing check; `cold` and `weak-early-reset` were inconclusive; `weak` was unfinished at a 2 h host cap, and inconclusive in a 4 h run on `0f8836b` (`unbroken` and `lowest` failed, `stopped` unknown). |
 
 ## Couple your own circuit
 
@@ -75,7 +75,7 @@ emulator runs or circuit solutions work side by side.
 | Only one of the two solvers' loops changes an output or an input | Near the end of the run, let the bench run a little longer or shorter. Elsewhere the firmware decides on less time than the solver resolves: use a shorter `step_s`, or give it more time. |
 | `gpio18 unknown as high` changes what the chip sees at its inputs | A pad that nobody can state reaches the chip. Give the net a pull or a filter, so that it does not. |
 | An output changes so close to the end of the run that a check may or may not see it | Let the bench run a little longer or shorter. |
-| Times can be off by more than the run looks past its end | Let the bench run longer: the loop looks 1 % of it past its end. |
+| Times can be off by more than the run looks past its end | The loop looks 1% past its end. For the nominal pump example on ngspice 47, [use ngspice 45.2](firmware-replay.md#run-the-pump); for other circuits, check whether the run needs to look farther past its end. |
 | The chip runs outside its operating range | Reset the chip earlier. If it only runs on for a moment before its reset, you can [assume that it keeps working](#what-a-verdict-assumes). |
 | The chip starts while its supply is too low, or too soon after | Hold the enable low until the supply is valid, with an RC network or a supervisor. |
 | More ways to settle it than the budget has variants | Raise `budget.variants`, or give the named inputs steeper edges. |
@@ -113,7 +113,7 @@ error was 23.85 µs. The 5 µs tolerance does not tell you how accurately you kn
 | `prior_run_s` | How long the device has run before. Without it every run starts from a blank flash, and the first boot formats its storage. |
 | `fault` | One [scheduled fault](esp32-lab.md#fault-acceptance), such as `t=2000000000:stall=pro`. |
 | `image_sha256` | Pins the flash image. |
-| `repeats`, `step_ratio`, `reltol_ratio` | How often the loop repeats and the requested reductions in maximum step and relative tolerance. The sample budget can limit the step reduction. |
+| `repeats`, `step_ratio`, `reltol_ratio` | How often the loop repeats and the divisors for the finer solver's maximum step and relative tolerance. `reltol_ratio` divides the tolerance actually used in the first solve, with a floor of `1e-7`. The sample budget can limit the step reduction. |
 | `budget` | What the loop may cost: `rounds`, `events` and `emulated_s` limit each loop, the time that it goes on after the bench included. `variants` limits the loops and solutions that settle other valid outcomes (1024), and `chips` is the size of the sample (8). `solvers` is how many circuit solutions or emulator runs may run at the same time (1); it changes no result, and `--solvers` sets it for one run. |
 
 ## Read the result
@@ -202,7 +202,7 @@ and `largest_gap_s` is the largest observed step across those observations. A co
 | `known_to_s` | Estimated error of an absolute time. Take the largest absolute shift of a matched input or pad change between the two loops, multiply by `effective_ratio` / (`effective_ratio` − 1), then add `tolerance_s`, `untold_s` and `finer_left_s`. This assumes the error shrinks in proportion to the step. Both loops can miss [accumulated error](#when-each-edge-causes-the-next). |
 | `untold_s` | What the firmware of the nominal loop was not told: moves that were left when it closed, and inputs that pass their undefined range quickly. |
 | `finer_left_s` | The moves that were left when the finer solver's own loop closed, by the same factor. Its pads follow the times that its firmware was told, so it can point beside the true time by that much. |
-| `smallest_turn_v` | The error of the finer solver in volts, twice `reltol` times the supply plus `vntol`. If a net turns around between its guaranteed levels by less than this, it counts as one edge. |
+| `smallest_turn_v` | The finer loop's voltage allowance for judging a turn and the room at a level. It is twice the sum of `reltol` times the largest absolute supply voltage and `vntol`. A declared bench uses its requested `reltol` divided by `reltol_ratio`, with a floor of `1e-7`; the built-in garage uses its deck's tolerance. A smaller reversal between guaranteed levels counts as part of one edge. |
 
 ## What `closed` covers
 
@@ -449,12 +449,33 @@ status changes, and Trace sees that.
 
 ### Losing power during a door command
 
-In an earlier run at the nominal corner, cutting the 20 V supply from 3.1 to 3.6 s gave a `closed` verdict. The interruption cut the
-first door contact closure short at 101 ms. After the reboot, a new request at 6.6 s closed it for 250 ms. The light and lock
-contacts stayed open. All three checks passed. This result covers the built-in circuit and the
-[request-pin controller](../firmware/esp32_guest/lab_controller/README.md), not the production image or the low and high corners.
+Cut the built-in garage circuit's 20 V supply from 3.1 to 3.6 s during a door command. The replay
+uses release ngspice 45.2, a budget of 4,096 variants and the real
+[request-pin controller](../firmware/esp32_guest/lab_controller/README.md) in the emulator.
+It covers neither the production image nor a physical board.
 
-The verdict [assumes the chip keeps working below 3 V](#what-a-verdict-assumes) until reset. In the history shown,
+| Corner | Verdict | What the run showed |
+|---|---|---|
+| Nominal | {{SUPPLY_CUT_NOMINAL_VERDICT}} | {{SUPPLY_CUT_NOMINAL_EVIDENCE}} |
+| Low | `inconclusive`; {{SUPPLY_CUT_LOW_CHECKS}} | Three transitions fall within one order window. {{SUPPLY_CUT_LOW_EVIDENCE}} |
+| High | {{SUPPLY_CUT_HIGH_VERDICT}} | {{SUPPLY_CUT_HIGH_EVIDENCE}} |
+
+In the earlier ngspice 45.2 replay, Trace left the nominal checks unknown because the detector and
+reset were 20.6 µs apart and the estimated uncertainty was 21.1 µs. Trace only tries both orders
+within 20 µs for this bench. The remaining shift in the finer loop was 281 ns; at the achieved
+step ratio of 2 it added 1.124 µs to the two-event allowance. One more round in the follow-up at
+`d4e5074` cleared that particular doubt.
+
+At low, a third nearby transition used to make Trace lose the selected detector/reset order during
+replay. Keeping that order does not settle the third transition. In the focused low-corner replay
+with the finer output times at `d4e5074`, the detector fell 17.1 µs before switch-off and again
+19.9 µs after. Each time was known to 10 µs, so both falls could reach the running chip.
+
+**Earlier comparison with ngspice 47.** The nominal corner closed. The interruption cut the
+first door contact closure short at 101 ms. After the reboot, a new request at 6.6 s closed it for 250 ms. The light and lock
+contacts stayed open. All three checks passed. The low corner was inconclusive and the high corner closed on that build.
+
+The earlier nominal verdict [assumes the chip keeps working below 3 V](#what-a-verdict-assumes) until reset. In the history shown,
 `outside_range` spans 316 µs, down to 2.796 V. Across the alternatives, `assumes` covers up to 366 µs and down to
 2.763 V. Neither the simulation nor the emulator establishes how a physical chip behaves there.
 
@@ -463,19 +484,20 @@ is 17.1 µs after including the finer loop's shift and the remaining differences
 follows its pad. Moving both together leaves that delay unchanged. The closest door timing limit in the history shown
 was 323 µs away. All 1,607 variants agreed on the checks and resets, even when individual events differed.
 
-Each boot leaves some relay pad states unknown. The earlier run (r7) had only six of the default 1,024 variants left
-when the next set needed 144. Its three checks were `unknown` and its verdict was `inconclusive`. The r10 run used
-`budget.variants = 4096`, with the same 10 µs tolerance.
+Each boot leaves some relay pad states unknown. An earlier attempt had only six of the default
+1,024 variants left when the next set needed 144. Its three checks were `unknown` and the run was
+`inconclusive`. The archived
+ngspice 47 comparison used 4,096 variants with the same 10 µs tolerance.
 
-The r10 run used ngspice 47 and the `lab-controller` application (`firmware.bin` SHA-256 prefix `ee54c72be241`,
+That comparison used the `lab-controller` application (`firmware.bin` SHA-256 prefix `ee54c72be241`,
 Trace fixture `130dc6c`, controller source `25a9146`). Its initial 4 MiB flash image was `4edace2cc8ba`;
 the flash after the 1.5 s prior run was `eb1ee4e0d09f`.
 The separate emulator tests used `native-rmt` (`e286ae185f92`, Trace fixture `6807ebf`) from the same controller
 source. With the recorded pad history, the built-in circuit generated identical decks at both steps on the run's
-frozen source (r10 on `1143299`) and on `5b98dcb`, before the solver added stops to locate events. The historical
+frozen source (`1143299`) and on `5b98dcb`, before the solver added stops to locate events. The historical
 report did not retain every time axis. Matching these decks cannot establish coverage; the verdict needs fresh verification.
 
-Two other nominal scenarios stay `inconclusive`: a loss of supply with
+Two other nominal scenarios were `inconclusive` at `2228888` and were not repeated here: a loss of supply with
 the production image, and a supply that bounces at the start. If all three relay pads were high in the last 0.3 ms
 before the reset, the rail would fall faster, and the chip's own
 brown-out detector would act 7 to 10 µs before the supervisor's reset. The tolerance of 10 µs cannot order these two, and the
