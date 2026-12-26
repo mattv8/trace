@@ -2,7 +2,9 @@
 
 import fcntl
 import hashlib
+import logging
 import os
+import sqlite3
 import threading
 import time
 from contextlib import ExitStack, contextmanager, suppress
@@ -25,10 +27,12 @@ from tracecad.firmware.service import TARGETS, ledger_for, read_image
 from tracecad.firmware.stream import Stream
 from tracecad.sim.allowance import Ended
 
+logger = logging.getLogger(__name__)
 _GPIO = set(range(20)) | {21, 22, 23, 25, 26, 27} | set(range(32, 40))
 PUMP_SECONDS = 0.1
 READING_SECONDS = 0.5  # In one go, before the commands of the page are looked at again.
 EVENT_BYTES = 100
+DISK_LOOK_SECONDS = 1.0  # While there is output but nothing to record.
 
 
 def store_label(root: Path) -> str:
@@ -250,7 +254,7 @@ class _UsersRun(_Run):
         self._reading = threading.Lock()
         self._has_ended = False
         self._failure: Exception | None = None  # The first one of the reading. Nothing may follow it in the record.
-        self._last_pump = float("-inf")
+        self._last_pump = self._last_disk_look = float("-inf")
 
     def serve(self, backend, marker: RunFolder, turnstile: Turnstile) -> None:
         if self._live is not None:
@@ -283,6 +287,7 @@ class _UsersRun(_Run):
         self.prepare()
         with backend.stage(self.id, marker) as folder:
             self.fill(folder)
+            self.folder = folder
             self.recorder = Recorder(folder, self.scenario, self.pins)
             try:
                 self._emulate(backend, folder)
@@ -309,6 +314,14 @@ class _UsersRun(_Run):
         finally:
             with self._reading:
                 self._has_ended = True
+            self._end_inputs()
+
+    def _end_inputs(self) -> None:
+        """Nobody can apply an input any more, and the checks may have to wait for others."""
+        try:
+            self.ledger.end_inputs(self.id)
+        except (sqlite3.Error, OSError, KeyError) as error:
+            logger.warning("Firmware run %s: %s", self.id, type(error).__name__)
 
     def _pump(self) -> list[bytes]:
         time.sleep(max(0.0, self._last_pump + PUMP_SECONDS - time.monotonic()))
@@ -339,9 +352,9 @@ class _UsersRun(_Run):
                 return
 
     def _write(self, events: list[dict], serial: bytes) -> None:
-        if events or serial:
-            size = len(events) * EVENT_BYTES + len(serial)
-            self.storage.check_disk(size)
+        size = len(events) * EVENT_BYTES + len(serial)
+        self._look_at_disk(size)
+        if size:
             self.ledger.record(self.id, events, serial)
             self.storage.add(size)
             self.inputs.check(events)
@@ -349,6 +362,13 @@ class _UsersRun(_Run):
         if self._live is not None and not self._has_begun and self.recorder.reached_ns and self.inputs.has_begun:
             self._live.begin(self.id)
             self._has_begun = True
+
+    def _look_at_disk(self, size: int) -> None:
+        now = time.monotonic()
+        if size or now - self._last_disk_look >= DISK_LOOK_SECONDS:
+            self._last_disk_look = now
+            outputs = [self.folder.stat(name) for name in execution.OUTPUTS]
+            self.storage.check_disk(size, sum(output.st_size for output in outputs if output is not None))
 
     def _commands(self) -> list[bytes]:
         lines = []

@@ -508,6 +508,46 @@ def test_nothing_follows_a_batch_that_the_disk_had_no_room_for(tmp_path, monkeyp
     assert all(event["at_ns"] < 10 for event in ledger.trace(run)["events"])
 
 
+def test_output_that_leaves_nothing_to_record_does_not_fill_the_disk(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "DISK_LOOK_SECONDS", 0)
+    monkeypatch.setattr(allowances, "DISK_RESERVE_BYTES", 1 << 62)
+    store, ledger, run = prepared(tmp_path, "start")
+
+    def execute(root, image, end_ns, pump, *_):
+        trace(root, lab="", clock_ns=10)
+        pump()
+        monkeypatch.setattr(allowances, "SMALL_RECORD_BYTES", 5000)
+        assert pump() == []
+        with (root.path / "tap.txt").open("a") as output:
+            output.write("P 20 5 L N gpio p\n" * 500)  # The pin is not on the board.
+        write_clock(root, 30)
+        pump()
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    check(ledger, run, "disk")
+
+
+@pytest.mark.parametrize("ledger_works", [True, False])
+def test_an_input_during_the_checks_is_refused_and_changes_no_result(tmp_path, monkeypatch, caplog, ledger_works):
+    store, ledger, item = prepared_runner(tmp_path, "experiment")
+
+    def checks(_root, run_id, *_):
+        if ledger_works:
+            with pytest.raises(ValueError, match="experiment"):
+                ledger.inject(run_id, 32, 1)
+        return {"status": "pass", "checks": []}
+
+    def fail(*_):
+        raise sqlite3.OperationalError("private")
+
+    if not ledger_works:
+        monkeypatch.setattr(Ledger, "end_inputs", fail)
+    monkeypatch.setattr(checking, "check", checks)
+    assert run_one(store, "test", "local", FakeBackend(lambda root, *_: write_trace(root) or "engine"))
+    assert ledger.get(item["id"])["status"] == "pass"
+    assert ("OperationalError" in caplog.text) != ledger_works
+
+
 @pytest.mark.parametrize(("failure", "end"), [("disk", ("unknown", "DISK")), ("ledger", ("error", "CRASHED")), ("decoder", ("error", "CRASHED"))])
 def test_a_run_with_a_lost_batch_is_never_done(tmp_path, monkeypatch, failure, end):
     """The emulator ended before its back end heard that the last reading had failed."""

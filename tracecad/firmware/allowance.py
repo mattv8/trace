@@ -257,9 +257,11 @@ class Storage:
         """A batch is in the ledger, where the next look finds it."""
         self._written += size
 
-    def check_disk(self, size: int) -> None:
-        """Before a batch is written. Raises Ended when the disk has no room for it."""
-        if self._written + size > SMALL_RECORD_BYTES and shutil.disk_usage(self._upkeep.ledger.root).free < DISK_RESERVE_BYTES:
+    def check_disk(self, size: int, output_bytes: int) -> None:
+        """Before a batch is written, and while the emulator writes output that leaves nothing to record. Raises Ended when
+        the disk has no room for more."""
+        used = max(self._written + size, output_bytes)
+        if used > SMALL_RECORD_BYTES and shutil.disk_usage(self._upkeep.ledger.root).free < DISK_RESERVE_BYTES:
             raise Ended("DISK")
 
     def _watch(self) -> None:
