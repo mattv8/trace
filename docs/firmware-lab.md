@@ -236,6 +236,7 @@ waits, its time limit has not started. The list says what it waits for:
 
 | Text | Meaning |
 |---|---|
+| Waiting to start | The worker has not looked at the run yet |
 | Waiting for a free emulator | A run must end first. The list says how many runs go before this one |
 | Waiting until another of your runs ends | You already have as many long runs and live views as one person may have at once |
 | Waiting for its turn | An emulator is free, but the processors are busy. Long runs take turns |

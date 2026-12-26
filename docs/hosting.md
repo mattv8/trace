@@ -397,8 +397,8 @@ live views and impedance do not wait for a processor, except beside a qualificat
 
 - A qualification run has fixed time limits, so Trace keeps the machine free for it. On a
   machine with N physical processor cores, at most N - 5 other emulators work beside it, and
-  none with five cores or fewer. Long and short runs pause meanwhile. It lasts 130 seconds at
-  most.
+  none with five cores or fewer. Long and short runs above that number pause meanwhile. It
+  lasts 130 seconds at most.
 - A live view cannot pause. The qualification run waits while more of them are on than may
   work beside it, and a new live view may have to wait for its end.
 - With fewer cores than the table names, a qualification run and an impedance calculation
