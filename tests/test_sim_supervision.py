@@ -1,6 +1,7 @@
 """A worker crew stays alive across batches of one study and leaves nothing behind."""
 
 import gc
+import hashlib
 import json
 import multiprocessing
 import os
@@ -18,7 +19,14 @@ from pathlib import Path
 
 import pytest
 
-from tracecad.sim.matrix import Case, matrix_crew, product_cases, run_matrix, solve_case
+from tracecad.sim.matrix import (
+    Case,
+    matrix_crew,
+    product_cases,
+    run_matrix,
+    solve_case,
+    solver_build,
+)
 from tracecad.sim.study.engine import Execution, Problem, run_study
 from tracecad.sim.study.verdict import Objective
 from tracecad.sim.study_contracts import Plan
@@ -491,3 +499,138 @@ def test_worker_open_files_and_memory_do_not_grow_over_200_cases():
     # ru_maxrss is bytes on macOS and KiB on Linux; allow at most 8 MiB of allocator fragmentation after 20 solves.
     rss_unit = 1 if sys.platform == "darwin" else 1024
     assert (last["max_rss"] - warm["max_rss"]) * rss_unit < 8 * 1024 * 1024
+
+
+def test_solver_build_reads_unchanged_file_once_and_rehashes_when_changed_or_replaced(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    solver = tmp_path / "ngspice"
+    first_bytes = b"#!/bin/sh\necho build-one\n"
+    solver.write_bytes(first_bytes)
+    solver.chmod(0o755)
+    first_inode = solver.stat().st_ino
+
+    reads = 0
+    real_read_bytes = Path.read_bytes
+
+    def counting_read_bytes(self: Path) -> bytes:
+        nonlocal reads
+        if self == solver:
+            reads += 1
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", counting_read_bytes)
+
+    first_digest = hashlib.sha256(first_bytes).hexdigest()
+    assert solver_build() == solver_build() == solver_build() == first_digest
+    assert reads == 1
+
+    # Changed in place with the same length and same inode.
+    in_place_bytes = b"#!/bin/sh\necho build-two\n"
+    assert len(in_place_bytes) == len(first_bytes)
+    stamp = solver.stat().st_mtime_ns + 1_000_000
+    with solver.open("r+b") as handle:
+        handle.write(in_place_bytes)
+    os.utime(solver, ns=(stamp, stamp))
+    assert solver.stat().st_ino == first_inode
+    in_place_digest = hashlib.sha256(in_place_bytes).hexdigest()
+    assert solver_build() == solver_build() == in_place_digest
+    assert reads == 2
+
+    # Changed in place by length alone while mtime stays put.
+    grown_bytes = in_place_bytes + b"# extra\n"
+    with solver.open("ab") as handle:
+        handle.write(b"# extra\n")
+    os.utime(solver, ns=(stamp, stamp))
+    assert solver.stat().st_ino == first_inode
+    grown_digest = hashlib.sha256(grown_bytes).hexdigest()
+    assert solver_build() == solver_build() == grown_digest
+    assert reads == 3
+
+    # Replaced atomically by another file of identical size and mtime.
+    replacement = tmp_path / "ngspice.next"
+    replaced_bytes = b"#!/bin/sh\necho build-six\n# extra\n"
+    assert len(replaced_bytes) == len(grown_bytes)
+    replacement.write_bytes(replaced_bytes)
+    replacement.chmod(0o755)
+    os.utime(replacement, ns=(stamp, stamp))
+    replacement.replace(solver)
+    assert solver.stat().st_ino != first_inode
+    replaced_digest = hashlib.sha256(replaced_bytes).hexdigest()
+    assert solver_build() == solver_build() == replaced_digest
+    assert reads == 4
+
+
+def test_solver_build_refuses_an_executable_that_changes_while_being_hashed(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    solver = tmp_path / "ngspice"
+    replacement = tmp_path / "ngspice.next"
+    solver.write_bytes(b"#!/bin/sh\necho old\n")
+    solver.chmod(0o755)
+    next_bytes = b"#!/bin/sh\necho new-version\n"
+    replacement.write_bytes(next_bytes)
+    replacement.chmod(0o755)
+
+    real_read_bytes = Path.read_bytes
+    swapped = False
+
+    def racing_read_bytes(self: Path) -> bytes:
+        nonlocal swapped
+        data = real_read_bytes(self)
+        if self == solver and not swapped:
+            swapped = True
+            replacement.replace(solver)
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", racing_read_bytes)
+    with pytest.raises(ValueError, match="ngspice"):
+        solver_build()
+    assert solver_build() == hashlib.sha256(next_bytes).hexdigest()
+
+
+@requires_ngspice
+def test_solve_case_records_version_and_digest_while_reading_unchanged_ngspice_once():
+    executable = Path(shutil.which("ngspice"))
+    expected_digest = hashlib.sha256(executable.read_bytes()).hexdigest()
+    probe = (
+        "import json, shutil\n"
+        "from pathlib import Path\n"
+        "from tracecad.sim.matrix import solve_case\n"
+        "exe = Path(shutil.which('ngspice'))\n"
+        "reads = 0\n"
+        "orig = Path.read_bytes\n"
+        "def spy(self):\n"
+        "    global reads\n"
+        "    if self == exe:\n"
+        "        reads += 1\n"
+        "    return orig(self)\n"
+        "Path.read_bytes = spy\n"
+        "design = {\n"
+        "    'components': [\n"
+        "        {'ref': 'R1', 'value': '1k', 'pins': {'1': 'IN', '2': 'OUT'}},\n"
+        "        {'ref': 'R2', 'value': '1k', 'pins': {'1': 'OUT', '2': 'GND'}},\n"
+        "    ],\n"
+        "    'simulation_spec': {\n"
+        "        'version': 1, 'ground': 'GND', 'requirements': {'r': 'divider'},\n"
+        "        'bindings': {'R1': {'model': 'resistor', 'pin_map': {'p': '1', 'n': '2'}},\n"
+        "                     'R2': {'model': 'resistor', 'pin_map': {'p': '1', 'n': '2'}}},\n"
+        "        'testbenches': [{\n"
+        "            'id': 'op', 'analysis': 'op',\n"
+        "            'sources': [{'id': 'v', 'net': 'IN', 'kind': 'dc', 'value': 4.0}],\n"
+        "            'probes': [{'id': 'out', 'kind': 'voltage', 'net': 'OUT'}],\n"
+        "            'assertions': [{'id': 'half', 'requirement': 'r', 'probe': 'out', 'metric': 'last', 'minimum': 1.0}],\n"
+        "        }],\n"
+        "    },\n"
+        "}\n"
+        "solvers = [solve_case(design, {'bench': 'op'})[2]['solver'] for _ in range(3)]\n"
+        "print(json.dumps({'reads': reads, 'solvers': solvers}))\n"
+    )
+    out = json.loads(subprocess.check_output(
+        [sys.executable, "-c", probe],
+        env={**os.environ, "PYTHONPATH": str(ROOT)},
+        text=True,
+    ))
+    assert out["reads"] == 1
+    assert len(set(out["solvers"])) == 1
+    version, digest = out["solvers"][0].split()
+    assert version.startswith("ngspice-") and digest == expected_digest
+

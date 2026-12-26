@@ -23,12 +23,14 @@ from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from numbers import Real
 from pathlib import Path
+from threading import Lock
 from typing import Literal, NamedTuple, get_args
 from weakref import WeakKeyDictionary
 
 from pydantic import BaseModel, TypeAdapter
 
 from . import service
+from .backends.ngspice import _solver_identity
 from .host import MAX_WORKERS, pool_capacity, worker_request
 from .supervision import Crew, Ending, supervise
 
@@ -44,6 +46,7 @@ _PACKAGE = Path(__file__).resolve().parents[1]
 _ID_TEXT = re.compile(r"[A-Za-z0-9_.+-]+")
 _REASON_LENGTH = 500
 _CREW_IDENTITIES: WeakKeyDictionary[Crew, dict[str, str]] = WeakKeyDictionary()
+_SOLVER_BUILDS: dict[int, tuple[Lock, list]] = {}
 
 
 class Unavailable(RuntimeError):
@@ -359,7 +362,15 @@ def solver_build() -> str:
     path = shutil.which("ngspice")
     if path is None:
         raise Unavailable("ngspice is not installed")
-    return _file_sha256(Path(path))
+    lock, cached = _SOLVER_BUILDS.setdefault(os.getpid(), (Lock(), []))
+    with lock:
+        identity = _solver_identity(path)
+        if not cached or cached[0] != identity:
+            digest = _file_sha256(Path(path))
+            if _solver_identity(path) != identity:
+                raise ValueError("ngspice changed while its executable was being hashed")
+            cached[:] = [identity, digest]
+        return cached[1]
 
 
 def solve_case(design: dict, settings: dict) -> Outcome:
