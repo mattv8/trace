@@ -17,10 +17,10 @@ import signal
 import tempfile
 import threading
 import time
-from collections import deque
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from itertools import islice
 from multiprocessing.connection import Connection, wait
 from typing import Any, Literal, Self
 
@@ -57,16 +57,18 @@ class Crew:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def run(self, items: Sequence[Any]) -> Iterator[Ending]:
+    def run(self, items: Iterable[Any]) -> Iterator[Ending]:
         """Yield the endings of one batch as they arrive; closing the iterator ends the workers that are still busy."""
         if self._closed or self._running:
             raise RuntimeError("the crew is closed" if self._closed else "the crew is already running a batch")
-        waiting = deque(items)
+        waiting = iter(items)
         try:
             self._running = True
-            while waiting or self._busy:
-                while waiting and len(self._busy) < self._workers:
-                    self._engage().assign(waiting.popleft())
+            while True:
+                for item in islice(waiting, self._workers - len(self._busy)):
+                    self._engage().assign(item)
+                if not self._busy:
+                    break
                 wait([worker.link for worker in self._busy],
                      max(0.0, min(worker.deadline for worker in self._busy) - time.monotonic()))
                 for worker in tuple(self._busy):
