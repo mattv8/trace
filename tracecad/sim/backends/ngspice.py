@@ -153,7 +153,7 @@ def _version(executable: str) -> str:
 def _probe_version(executable: str) -> str:
     try:
         result = subprocess.run(
-            [executable, "-n", "--version"], capture_output=True, timeout=5, check=True
+            [executable, "-n", "--version"], capture_output=True, timeout=30, check=True
         )
         output = result.stdout[:4096].decode("utf-8", "replace")
         match = re.search(r"ngspice[-\s]+(\d+(?:\.\d+)*)", output, re.IGNORECASE)
@@ -297,7 +297,7 @@ def _image_without_volumes(docker: str, image: str) -> bool:
     try:
         result = subprocess.run(
             [docker, "image", "inspect", "--format", "{{if .Config.Volumes}}yes{{else}}no{{end}}", image],
-            stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=True,
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=True,
         )
         return result.stdout.strip() == b"no"
     except (OSError, subprocess.SubprocessError):
