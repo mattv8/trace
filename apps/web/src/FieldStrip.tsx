@@ -104,11 +104,11 @@ function LegendEnd({ full, short }: { full: string; short: string }) {
 }
 
 /** The whole record of channel 1, drawn behind the time control. Its samples are the steps of the control. */
-function useFirstChannel({ channels, trace, result, shown }: FieldView): FieldSamples | null {
+export function useFirstChannel({ channels, trace, result, shown }: Pick<FieldView, 'channels' | 'trace' | 'result' | 'shown'>): FieldSamples | null {
   const id = channels.find(channel => channel.number === 1 && channel.shown && !channel.trace.startsWith('diff:'))?.trace
   const isCalculated = !!id && /^[be]:/.test(id)
   const source = isCalculated ? shown?.data : null
-  const key = `${result?.id} ${id}`
+  const key = `${result?.id} ${isCalculated ? shown?.id : ''} ${id}`
   const [loaded, setLoaded] = useState<{ key: string; trace: FieldView['trace']; samples: FieldSamples } | null>(null)
   useEffect(() => {
     if (!id || (isCalculated && !source)) return

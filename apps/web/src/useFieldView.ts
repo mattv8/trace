@@ -13,6 +13,7 @@ import { readLabState, writeLabState } from './labPart'
 import { resultTitle } from './labResults'
 import type { SavedFieldDisplay } from './layoutView'
 import type { ProjectLayoutView } from './useLayoutView'
+import { prepareShown, type ShownPicture } from './useFieldPicture'
 import { useSession } from './useSession'
 
 export type { FieldChannel, FieldMoment, FieldOptions, FieldQuantity, FieldRunState, FieldSamples, FieldScale, FieldSummary, FieldTab, FieldTrace } from './fieldApi'
@@ -205,12 +206,6 @@ export function withProbe(channels: FieldChannel[], trace: string, traces: Field
   return free ? putChannel(channels, channelFor(free, trace, traces, channels)) : null
 }
 
-function shownResult(session: FieldSession) {
-  const { result, shown } = session.get()
-  if (!result) throw new Error('No result is shown.')
-  return { result, shown }
-}
-
 /** Whether Layout and 3D View have something to offer: a result with fields, or one that gets them. */
 export function hasResults({ result, state }: Pick<FieldView, 'result' | 'state'>): boolean {
   return !!result && hasFields(state)
@@ -288,15 +283,18 @@ interface FieldViewOptions {
   revision: string
   tab: string
   canRun: boolean
+  selectedNet: string
   layout: Pick<ProjectLayoutView, 'fieldDisplay' | 'setFieldDisplay' | 'flipped'>
   onError: (error: unknown) => void
 }
 
-export function useFieldView({ api, name, storageKey, revision, tab, canRun, layout, onError }: FieldViewOptions): FieldView {
+export function useFieldView({ api, name, storageKey, revision, tab, canRun, selectedNet, layout, onError }: FieldViewOptions): FieldView {
   const [clock] = useState(() => createFieldClock())
   const reportError = useRef(onError)
   reportError.current = onError
-  const session = useMemo(() => createFieldSession(api, name, error => reportError.current(error)), [api, name])
+  /** What would be shown of any fields, as the page is set now. */
+  const pictureOf = useRef<(data: FieldData | null, places: FieldPlace[] | undefined) => ShownPicture>(null)
+  const session = useMemo(() => createFieldSession(api, name, error => reportError.current(error), data => prepareShown(data, () => pictureOf.current!(data, data.header.places))), [api, name])
   const answered = useSession(session)
   const [settings, setSettings] = useState(() => loadSettings(storageKey))
   if (settings.key !== storageKey) setSettings(loadSettings(storageKey))
@@ -386,14 +384,22 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, lay
   const { fieldDisplay, setFieldDisplay, flipped } = layout
   const quantity = settings.quantity ?? (result?.axis?.unit === 'Hz' ? 'magnetic-field' : 'voltage-drop')
   const chosenSlice = settings.slices[sliceKey(quantity)]
-  const sliceMm = tab === 'PCB' ? viewedSlice(chosenSlice, flipped, data ? fieldHeights(data, quantity) : []) : chosenSlice
+  pictureOf.current = (data, places) => ({
+    quantity, scale: settings.scale, peak: settings.peak, selectedNet,
+    sliceMm: tab === 'PCB' ? viewedSlice(chosenSlice, flipped, data ? fieldHeights(data, quantity) : []) : chosenSlice,
+    place: ofResult.place === undefined ? places?.find(place => placeQuantity(place.kind) === quantity)?.id ?? null : ofResult.place,
+  })
+  const { sliceMm, place } = pictureOf.current(data, places)
+  const latestKey = useRef(key)
+  latestKey.current = key
+  const shownFieldsId = server.shown?.id
+  // For the fields as they are drawn: the session may be ahead of the page.
   const askKisi = useCallback(async (ask: typeof api.labImpedance, net: string) => {
-    const { result, shown } = shownResult(session)
-    const asked = kisiKey(name, result, shown?.summary ?? null)
-    const answer = await ask(name, result, net, shown?.id)
-    if (asked) setKisi(known => remembered(known, asked, answer))
+    if (!server.result) throw new Error('No result is shown.')
+    const answer = await ask(name, server.result, net, shownFieldsId)
+    if (key && key === latestKey.current) setKisi(known => remembered(known, key, answer))
     return answer
-  }, [name, session])
+  }, [name, server.result, shownFieldsId, key])
   // Whoever keeps samples asks for them again when this function changes.
   const trace = useCallback((id: string) => session.trace(id), [session, server.record])
   const actions = useMemo(() => ({
@@ -428,7 +434,7 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, lay
       if (Object.keys(saved).length) setFieldDisplay(saved satisfies Partial<SavedFieldDisplay>)
     },
     isPlaceChosen: ofResult.place !== undefined,
-    place: ofResult.place === undefined ? places?.find(place => placeQuantity(place.kind) === quantity)?.id ?? null : ofResult.place,
+    place,
     setPlace: next => {
       setOfResult(previous => ({ ...previous, place: next }))
       const at = places?.find(place => place.id === next)?.at
@@ -444,5 +450,5 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, lay
     window: ofResult.window,
     shownIn: view => view === 'Lab' || fieldDisplay[savedAs[view]],
     setShownIn: (view, shown) => setFieldDisplay({ [savedAs[view]]: shown }),
-  }), [actions, trace, result, clock, server, shown, fromKisi, settings, quantity, sliceMm, fieldDisplay, setFieldDisplay, ofResult, places, channels, setChannels])
+  }), [actions, trace, result, clock, server, shown, fromKisi, settings, quantity, sliceMm, fieldDisplay, setFieldDisplay, ofResult, place, places, channels, setChannels])
 }

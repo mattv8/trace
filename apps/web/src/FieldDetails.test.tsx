@@ -8,7 +8,7 @@ import { crosstalkNote, impedanceQuality, segmentRows, viaRows } from './FieldIm
 import { FieldPlaces } from './FieldPlaces.tsx'
 import { FieldStatus } from './FieldStatus.tsx'
 import { testShown, testSummary, testView, type TestView } from './fieldTestView'
-import { detailNote, meshText, otherNotes } from './FieldValidity.tsx'
+import { detailNote, meshText, otherNotes, stackAsked } from './FieldValidity.tsx'
 
 const text = (html: string) => html.replace(/<[^>]+>/g, '').replace(/\u00a0/g, ' ')
 const places = (more: TestView = {}, net = '') => renderToStaticMarkup(<FieldPlaces field={testView(more)} selectedNet={net} onNet={() => {}} />)
@@ -156,6 +156,11 @@ describe('FieldDetails', () => {
     expect(during).not.toContain('These fields already use')
     expect(during).not.toContain('last recalculation')
     expect(text(details(true, { options: { detail: 'fine' } }))).toContain('These fields already use Fine.')
+  })
+  it('changes the stack asked for last, not the one of the shown fields', () => {
+    const { assumed: _, ...own } = testSummary.stack
+    expect(stackAsked(testSummary.stack, { stack: { ...own, temperature_c: 85 } })).toMatchObject({ temperature_c: 85, assumed: false })
+    for (const options of [null, {}, { stack: {} }]) expect(stackAsked(testSummary.stack, options)).toBe(testSummary.stack)
   })
   it('names another stack while the table still has the one of the shown fields', () => {
     const { assumed: _, ...own } = testSummary.stack

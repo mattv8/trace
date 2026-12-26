@@ -65,7 +65,7 @@ const isStack = (asked: FieldStackOption | Record<string, never>): asked is Fiel
 const isOwnStack = (options: FieldOptions | null) => !!Object.keys(options?.stack ?? {}).length
 
 /** The stack to change: the one asked for last, and that of the shown fields where the calculation chooses. */
-function stackAsked(shown: FieldSummary['stack'], options: FieldOptions | null): FieldSummary['stack'] {
+export function stackAsked(shown: FieldSummary['stack'], options: FieldOptions | null): FieldSummary['stack'] {
   const asked = options?.stack
   return asked && isStack(asked) ? { ...asked, assumed: false } : shown
 }

@@ -379,7 +379,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const loadPreview = useCallback((projectName: string, jobId: string, file: string) => api.file(projectName, jobId, file), [api])
   const preview = project ? viewerProject(project).jobs.find(item => item.revision === project.revision && item.kind === 'preview' && item.files.length > 0) : undefined
   const layout = useLayoutView(name ? `${name}${suffix}` : '', preview?.files ?? [])
-  const field = useFieldView({ api, name, storageKey: `${name}${suffix}`, revision: project?.revision ?? '', tab: accountPanel || showOnboarding ? '' : tab, canRun: canWrite, layout, onError: handleError })
+  const field = useFieldView({ api, name, storageKey: `${name}${suffix}`, revision: project?.revision ?? '', tab: accountPanel || showOnboarding ? '' : tab, canRun: canWrite, selectedNet, layout, onError: handleError })
   const components = project?.design.components ?? []
   const filtered = components.filter((part) => matchesComponent(part, search))
   const part = components.find((item) => item.ref === selected)
