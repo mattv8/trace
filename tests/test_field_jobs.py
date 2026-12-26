@@ -16,6 +16,7 @@ import field_calculation
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+from lab_submit import run_report
 
 from tracecad import engine, field_jobs, field_store, field_traces, lab, lab_results
 from tracecad.api import create_app
@@ -68,17 +69,17 @@ def project(tmp_path, monkeypatch):
 
 @pytest.fixture
 def run(project, monkeypatch):
-    """One Lab run through the real entry point with the solver replaced; returns the result id."""
+    """One Lab run through the queue with the solver replaced; returns the result id."""
     numbers = iter(range(1000))
 
-    def run_lab(**values) -> str:
+    def finish(**values) -> str:
         found = report(next(numbers), **values)
         monkeypatch.setattr(lab, "_analyze", lambda *_: found)
-        answer = lab.run_lab(project, NAME, lab.Run(revision=project.revision, settings={}))
+        answer = run_report(project, NAME, project.revision, {})
         assert answer == {**found, "revision": project.revision}
         return field_store.newest(project, NAME)
 
-    return run_lab
+    return finish
 
 
 def wait_for(condition, seconds=30.0):
@@ -1387,7 +1388,7 @@ def test_agents_and_the_command_line_get_the_ranked_places_as_text(project, run,
 def test_other_circuits_get_no_field_storage(tmp_path):
     store = Store(tmp_path)
     revision = store.save(example("led-circuit"), None)["revision"]
-    lab.run_lab(store, "led-circuit", lab.Run(revision=revision, settings={}))
+    run_report(store, "led-circuit", revision, {})
     assert not field_store.folder(store, "led-circuit").exists()
     assert field_store.state(store, "led-circuit", field_store.newest(store, "led-circuit"))["code"] == "BUILT_IN_MODEL"
 

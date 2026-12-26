@@ -27,7 +27,6 @@ from .store import Store
 
 if TYPE_CHECKING:
     from .lab_runs.run import Order
-    from .lab_runs.run import Run as OpenRun
     from .sim.allowance import Allowance
 
 _LOG = logging.getLogger(__name__)
@@ -310,27 +309,3 @@ def _can_have_fields(store: Store, name: str, revision: str, settings: dict) -> 
     except (OSError, ValueError, KeyError) as error:
         _LOG.warning("Lab record: %s", type(error).__name__)
         return False
-
-
-class RunEnded(RuntimeError):
-    """A run ended without a report. The text says why."""
-
-
-def run_lab(store: Store, name: str, request: Run,
-            stimulus: tuple[PinTrace, StimulusInput] | None = None, *, source: str = "agent",
-            fault_stimulus: tuple | None = None) -> dict:
-    """Run in the queue of this process, wait for the end, however long it takes, and return the report."""
-    run = lab_runs.runs_of(store).start(order(store, name, request, stimulus, source=source, fault_stimulus=fault_stimulus))
-    if run is None:
-        raise RunEnded("id: this simulation has been started already")
-    run.finished.result()
-    return report_of(run)
-
-
-def report_of(run: "OpenRun") -> dict:
-    """The report of a run that has ended, or an error that says why there is none."""
-    if run.state == "done":
-        return run.report
-    if run.error is not None:
-        raise run.error
-    raise RunEnded(run.reason["text"])
