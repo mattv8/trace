@@ -18,13 +18,14 @@ from .chip import matched
 from .corner import Comparison, IncompleteObservation, Loops, Setup, digest, verdicts
 from .history import NS, Observation, common_shifts, first_difference, shifts
 from .locate import SolverFailure
-from .loop import Circuit, Closure, HistoryChanged
+from .loop import Circuit, Closure, GuestFailure, HistoryChanged, follow_remaining
 from .margins import Margins, lone_changes, untold_s
 from .outcomes import Outcomes
 from .variants import NOMINAL, REFINED, listed
 
 _ROUNDING = 1e-9
 _MIN_RATIO = 1.5
+_FOLLOWING = "a finer solver after following the remaining times"
 
 
 def _configured_step(circuit: Circuit) -> float:
@@ -45,6 +46,21 @@ def _refinement(loops: Loops, fixed_step_s: float, refined: Comparison) -> dict[
         raise SolverFailure(f"refinement needs a finite maximum-step ratio of at least {_MIN_RATIO}")
     return {"requested_ratio": requested, "nominal_max_step_s": nominal, "finer_max_step_s": finer,
             "achieved_ratio": achieved, "effective_ratio": min(requested, achieved)}
+
+
+def _same_raw_changes(one: Closure, other: Closure, tolerance_s: float) -> bool:
+    """Signed corrections need the same raw crossings, even while the chip was off."""
+    before, after = one.observation.view.switches, other.observation.view.switches
+    if before.keys() != after.keys():
+        return False
+    for channel, old in before.items():
+        new = after[channel]
+        if len(old) != len(new) or any(
+            number != next_number or value != next_value or abs(time_s - next_s) > tolerance_s
+            for (number, time_s, value), (next_number, next_s, next_value) in zip(old, new, strict=True)
+        ):
+            return False
+    return True
 
 
 class Verification:
@@ -94,6 +110,7 @@ class Verification:
         try:
             finer, fixed_step_s = self._finer()
             (refined,) = loops.compare([REFINED])
+            refined = self._follow_remaining(refined)
             self._judge_refinement(finer, fixed_step_s, refined)
         finally:
             self._exchanged(fresh, finer.observation if finer else None, refined)
@@ -102,6 +119,37 @@ class Verification:
             self._withdraw_refinement()
         elif not loops.reasons:
             self.coverage = coverage
+
+    def _follow_remaining(self, refined: Comparison) -> Comparison:
+        loops = self.loops
+        if not refined.finished or refined.problem or refined.found_facts - loops.nominal.found_facts:
+            return refined
+        best = refined
+        while (prior := best.closure).left_ns:
+            try:
+                trial = follow_remaining(loops.guest, best.circuit, loops.limits, prior, loops.solve)
+            except (GuestFailure, SolverFailure, HistoryChanged) as error:
+                loops.add(0.0, f"{_FOLLOWING} failed: {error}")
+                break
+            if trial is None:
+                break
+            assumed = len(loops.assumed)
+            found = loops._held(REFINED, (best.circuit, trial), lambda closure: loops._contradicts(REFINED, closure))
+            loops.compared.pop()
+            if found.problem:
+                loops.judge([found], _FOLLOWING)
+                break
+            if opened := found.found_facts - best.found_facts:
+                loops.add(found.from_s, f"{_FOLLOWING} leaves {listed(opened)} open")
+                break
+            if trial.left_ns * 2 > prior.left_ns or not all(
+                _same_raw_changes(old, trial, self._tolerance_s) for old in (prior, refined.closure)
+            ):
+                del loops.assumed[assumed:]
+                break
+            best = found
+        loops.compared[-1] = best
+        return best
 
     def _judge_refinement(self, finer: Closure | None, fixed_step_s: float | None, refined: Comparison) -> None:
         loops = self.loops

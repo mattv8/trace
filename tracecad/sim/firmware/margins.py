@@ -467,7 +467,7 @@ class Margins:
             key = _move_key(moves, shortest_ns)
             task = loop_tasks.get(key)
             if task is None:
-                task = _MoveTask(loop.item, replace(loop.item.variant, moves=moves, shortest_ns=shortest_ns))
+                task = _MoveTask(loop.item, replace(loop.item.variant, moves=moves, shortest_ns=shortest_ns, margin=True))
                 loop_tasks[key] = task
                 unique_tasks.append(task)
             return task

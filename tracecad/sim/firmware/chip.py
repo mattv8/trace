@@ -377,7 +377,10 @@ class ChipBoundary:
                 uncertain.add(pair)
                 self._put_in_order(pair, tracks)
             else:
-                doubts.append(self._disordered(group))
+                doubt = self._disordered(group)
+                doubts.append(doubt)
+                if doubt.start_s < self._until_s and not self._variant.margin:
+                    self._keep_orders(group, tracks)
         exchanges = [item for channel, track in tracks.items() for item in self._gated(channel, track, on)]
         return ChipView(tuple(sorted(exchanges, key=lambda item: (item.event.at_ns, item.event.channel))),
                         tuple(sorted(doubts, key=lambda doubt: doubt.start_s)), frozenset(uncertain),
@@ -630,6 +633,15 @@ class ChipBoundary:
     def _disordered(group: Sequence[Seen]) -> Doubt:
         return Doubt(min(switch.earliest_s for _, switch in group), f"{listed(change.channel for change, _ in group)} change at "
                      "nearly the same time, and more than two changes can come in more orders than anybody tries")
+
+    def _keep_orders(self, group: Sequence[Seen], tracks: dict[str, _Track]) -> None:
+        """Keep an independently close settled pair in a crowded group."""
+        places = {change: (number, switch) for number, (change, switch) in enumerate(group)}
+        for pair in self._variant.settled:
+            if isinstance(pair, Pair) and pair.one in places and pair.two in places:
+                (_, one), (_, two) = sorted((places[pair.one], places[pair.two]))
+                if one.source != two.source and two.from_s - one.to_s <= self._slack_s:
+                    self._put_in_order(pair, tracks)
 
     def _put_in_order(self, pair: Pair, tracks: dict[str, _Track]) -> None:
         """Move one of two close changes to where the variant wants it. The chip's own start or end stays."""
