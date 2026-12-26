@@ -10,7 +10,6 @@ from pathlib import Path
 
 from tracecad.firmware import presence
 from tracecad.firmware.ledger import Ledger, Reader
-from tracecad.firmware.live import LiveStore
 from tracecad.firmware.work import CRASHED, DONE, STATES
 from tracecad.lab_runs import texts
 
@@ -257,18 +256,9 @@ def answer(row: dict) -> dict | None:
 
 # Changes
 
-def stop(ledger: Ledger, run_id: str, by: str) -> bool:
+def ask_to_stop(store, name: str, run_id: str, by: str) -> bool:
     """End a run that waits, or ask the worker to end it. Whether it still has to."""
-    is_ending = ledger.ask_to_stop(run_id, by)
-    if ledger.get(run_id)["kind"] == "live" and (live_store := LiveStore.existing(ledger.root)):
-        live_store.request_stop(run_id)
-        if not is_ending:
-            live_store.end_best_effort(run_id, "stopped")
-    return is_ending
-
-
-def ask_to_stop(store, name: str, run_id: str, by: str) -> None:
-    stop(Ledger(_root(store, name)), plain_id(run_id), by)
+    return Ledger(_root(store, name)).ask_to_stop(plain_id(run_id), by)
 
 
 def raise_limits(store, name: str, max_seconds: float, run_id: str | None = None) -> None:

@@ -110,6 +110,7 @@ def test_a_live_view_never_shows_the_end_of_its_axis(project):
 def test_a_qualification_has_no_limit_and_no_progress(project):
     run = project.post("run", scenario_id="functional")["id"]
     project.ledger.claim("local", run)
+    project.ledger.exchange(run, reached_ns=3 * SECOND, seconds=99.0)
     seen = project.seen(run)
     assert (seen["state"], seen["max_seconds"], seen["progress"], seen["reached"], seen["needs_seconds"]) == ("running", None, None, None, None)
     assert 0 <= seen["seconds"] < 5, "the clock on the wall"
@@ -452,7 +453,9 @@ def test_leaving_the_command_line_leaves_the_run(project, main, monkeypatch):
                                        ("status", f"fw-{UNKNOWN}"), ("trace", UNKNOWN), ("serial", "x"), ("trace", UNKNOWN, "--from", "-1")])
 def test_the_command_line_names_what_is_wrong(project, main, arguments):
     code, output, errors = main("firmware", NAME, *arguments)
-    assert (code, output) == (2, b"") and "Traceback" not in errors
+    assert (code, output) == (2, b"")
+    options = [argument for argument in arguments if argument.startswith("--")]
+    assert all(f"{option}: must be between" in errors for option in options)
     assert project.listed() == []
 
 

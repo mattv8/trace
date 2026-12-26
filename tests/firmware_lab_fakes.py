@@ -76,5 +76,12 @@ def local_project(root) -> Project:
     return project
 
 
+def use_worker(monkeypatch) -> None:
+    """A hosted worker is there for whoever asks."""
+    from tracecad.firmware import presence
+
+    monkeypatch.setattr(presence, "places", lambda _root, origin: 7 if origin == "hosted" else 0)
+
+
 def pin_events(count: int, step_ns: int = 40_000_000) -> list[dict]:
     return [{"at_ns": (index + 1) * step_ns, "kind": "gpio", "gpio": 32 if index % 3 else 33, "level": index % 2} for index in range(count)]

@@ -445,8 +445,8 @@ class Lab:
 
         if (member := current()) is not None:
             authorize(name, "run")
-        ledger = ledger_for(self.store, name)
-        return {"stopping": runs.stop(ledger, run_id, member.user_id if member else lab_runs.NOBODY)}
+        by = member.user_id if member else lab_runs.NOBODY
+        return {"stopping": ledger_for(self.store, name).ask_to_stop(run_id, by)}
 
     def watch(self, name: str, run_id: str) -> LiveView:
         from tracecad.identity.policy import authorize
