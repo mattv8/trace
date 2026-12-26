@@ -9,18 +9,21 @@ import sys
 import tempfile
 from contextlib import closing
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import pytest
 from coupling_fixtures import DRIVE, ExactCircuit, ScriptedGuest, coupling
+from test_coupling_siblings import BAND, OUTPUT_18, OUTPUT_19, _always, _ramp, _rises
 from test_sim_supervision import ended, gone, read_when_written
 
 from tracecad.sim.backends import ngspice
+from tracecad.sim.firmware import corner
 from tracecad.sim.firmware.circuit import BenchCircuit
-from tracecad.sim.firmware.corner import BenchSetup, Loops, Setup
+from tracecad.sim.firmware.corner import BenchSetup, IncompleteObservation, Loops, Setup
 from tracecad.sim.firmware.couple import couple_corners
 from tracecad.sim.firmware.history import GuestRun, PadChange
-from tracecad.sim.firmware.locate import SolverFailure
+from tracecad.sim.firmware.locate import Locator, SolverFailure
 from tracecad.sim.firmware.variants import NOMINAL
 from tracecad.sim.supervision import Crew, Ending
 
@@ -63,6 +66,68 @@ class _LocalProbe(ExactCircuit):
 
 class _BenchProbe(_LocalProbe, BenchCircuit):
     """The process-capable adapter with a deterministic substitute for ngspice."""
+
+    def solve(self, run, inputs):
+        observation = super().solve(run, inputs)
+        observation.solution.bench = {"analysis": "tran"}
+        observation.solution.compiled = {"deck": "probe", "vectors": ["v(out)"]}
+        return observation
+
+
+class _ImportedBench(_BenchProbe):
+    def solve(self, run, inputs):
+        observation = super().solve(run, inputs)
+        observation.solution.compiled["models"] = {"external": {"kind": "subckt"}}
+        return observation
+
+
+class _LocatorBench(_BenchProbe):
+    def __init__(self, chip, variant, ledger):
+        super().__init__(chip, variant, ledger)
+        self._locator = Locator(2.5e-6, 1e-6, 1e-9)
+
+    follow = BenchCircuit.follow
+
+    def solve(self, run, inputs):
+        if self._case:
+            assert self._locator._stops == [9e-6]
+        else:
+            self._locator._stops = [9e-6]
+        return super().solve(run, inputs)
+
+
+def _speculative_lines(refined, _drives):
+    shift = 0.3e-6 if refined else 0.0
+    return {**_lines(None), 34: _ramp(100e-6 + shift, 160e-6)}
+
+
+def _speculative_answer(inputs):
+    if rise := _rises(inputs).get("gpio34"):
+        return [PadChange(rise + 60_000, 18, "1", "N"), PadChange(rise + 160_000, 19, "1", "N")]
+    return []
+
+
+class _SpeculativeBench(_BenchProbe):
+    def __init__(self, chip, variant, ledger):
+        super().__init__(chip, variant, ledger)
+        self._variant = variant
+        self._lines = partial(_speculative_lines, variant.refined)
+        self._checks = _always
+        self._parallel = chip["budget"]["solvers"] > 1
+
+    def solve(self, run, inputs):
+        variant = self._variant
+        if variant.settled and variant.moves:
+            ready = self._ledger.with_suffix(".ready")
+            if variant.name == "gpio34 rising early" and all(0 < delta < 1000 for delta in variant.moves.values()):
+                if self._parallel:
+                    read_when_written(ready)
+                raise SolverFailure("the needed move failed")
+            if self._parallel:
+                ready.write_text(json.dumps({"pid": os.getpid()}))
+                read_when_written(self._ledger.with_suffix(".release"))
+                raise IncompleteObservation("an unneeded move failed")
+        return super().solve(run, inputs)
 
 
 class _ThresholdBench(_BenchProbe):
@@ -123,8 +188,8 @@ class _SolverLimitBench(_BenchProbe):
 def _setup(probe, slots, ledger):
     chip = coupling(pins=[{"gpio": 18, "pad": "30", "output": DRIVE}],
                     shortest_pulse_s=10e-6, budget={"solvers": slots, "chips": 0})
-    setup = BenchSetup if issubclass(probe, BenchCircuit) else Setup
-    return setup(chip, ScriptedGuest(chip, _answer), lambda variant: probe(chip, variant, ledger))
+    arguments = chip, ScriptedGuest(chip, _answer), lambda variant: probe(chip, variant, ledger)
+    return BenchSetup(*arguments, "nominal") if issubclass(probe, BenchCircuit) else Setup(*arguments)
 
 
 def _report(probe, slots, ledger):
@@ -157,9 +222,68 @@ def test_crew_failure_aborts_the_coupled_run(monkeypatch, failure, tmp_path):
 
     monkeypatch.setattr(Crew, "run", fail)
     ledger = tmp_path / "solves"
-    with pytest.raises(RuntimeError, match=f"{failure}.*probe failure"):
+    with pytest.raises(RuntimeError, match=f"nominal.*move 1.*{failure}.*probe failure"):
         _report(_BenchProbe, 2, ledger)
     assert not any(json.loads(line)["moved"] for line in ledger.read_text().splitlines())
+
+
+def test_imported_models_do_not_start_a_process_worker(monkeypatch, tmp_path):
+    monkeypatch.setenv("TRACE_NGSPICE_IMAGE", "sha256:" + "0" * 64)
+    ledger = tmp_path / "solves"
+    expected = _report(_LocalProbe, 1, tmp_path / "reference")
+    assert _report(_ImportedBench, 2, ledger) == expected
+    moved = [row for line in ledger.read_text().splitlines() if (row := json.loads(line))["moved"]]
+    assert len(moved) == 2
+    assert {row["pid"] for row in moved} == {os.getpid()}
+
+
+def test_moved_worker_inherits_the_predecessors_locator_stops(tmp_path):
+    report = _report(_LocatorBench, 2, tmp_path / "solves")
+    assert report == _report(_LocalProbe, 1, tmp_path / "reference")
+    assert report["corners"][0]["effort"]["margin_runs"] == 4
+
+
+def test_unneeded_process_reply_leaves_report_and_counts_unchanged(monkeypatch, tmp_path):
+    worker_run = Crew.run
+    unused = []
+    worker_ledger = tmp_path / "workers"
+
+    def count_unused(crew, items):
+        with closing(worker_run(crew, items)) as endings:
+            for ending in endings:
+                if isinstance(ending.reply, IncompleteObservation):
+                    unused.append(str(ending.reply))
+                if isinstance(ending.reply, SolverFailure) and str(ending.reply) == "the needed move failed":
+                    worker_ledger.with_suffix(".release").write_text("{}")
+                yield ending
+
+    monkeypatch.setattr(Crew, "run", count_unused)
+
+    def run(setup, slots, ledger):
+        chip = coupling(
+            pins=[OUTPUT_18, OUTPUT_19, {"gpio": 34, "pad": "9", "input": BAND}],
+            shortest_pulse_s=3e-6, budget={"solvers": slots, "chips": 0},
+        )
+        arguments = chip, ScriptedGuest(chip, _speculative_answer), lambda variant: _SpeculativeBench(chip, variant, ledger)
+        case = BenchSetup(*arguments, "nominal") if setup is BenchSetup else Setup(*arguments)
+        return couple_corners({"nominal": case}, HORIZON_S)
+
+    expected = run(Setup, 1, tmp_path / "inline")
+    actual = run(BenchSetup, 3, worker_ledger)
+    assert actual == expected
+    assert actual["status"] == "inconclusive"
+    assert any("the needed move failed" in reason["text"] for reason in actual["corners"][0]["reasons"])
+    assert unused and all("an unneeded move failed" in error for error in unused)
+
+
+def test_started_worker_that_never_replies_times_out_and_leaves_nothing(monkeypatch, tmp_path):
+    monkeypatch.setattr(corner, "_MOVED_LIMIT_S", 5.0)
+    ledger = tmp_path / "solves"
+    with pytest.raises(RuntimeError, match="nominal.*move 1.*timeout.*case limit"):
+        _report(_HangingBench, 1, ledger)
+    busy = read_when_written(ledger.with_suffix(".busy"))
+    assert ended(busy["worker"]) and ended(busy["solver"])
+    assert gone(Path(busy["scratch"])) and gone(Path(busy["folder"]))
 
 
 def test_out_of_order_move_replies_name_the_correct_move(monkeypatch, tmp_path):

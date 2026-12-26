@@ -10,7 +10,6 @@ that code returns. And containers are not part of the group. Once its worker is 
 CPU limit that the kernel keeps for its container bounds the solver of an imported model.
 """
 
-import math
 import multiprocessing
 import os
 import shutil
@@ -43,7 +42,7 @@ class Ending:
 
 
 class Crew:
-    """Workers for one `work`, kept across batches. Use infinity when work applies its own limits."""
+    """Workers for one `work`, started when an item needs one and kept from one batch to the next."""
 
     def __init__(self, work: Callable[[Any], Any], workers: int, timeout_s: float):
         self._work, self._workers, self._timeout_s = work, workers, timeout_s
@@ -70,9 +69,8 @@ class Crew:
                     self._engage().assign(item)
                 if not self._busy:
                     break
-                deadline = min(worker.deadline for worker in self._busy)
                 wait([worker.link for worker in self._busy],
-                     None if deadline == math.inf else max(0.0, deadline - time.monotonic()))
+                     max(0.0, min(worker.deadline for worker in self._busy) - time.monotonic()))
                 for worker in tuple(self._busy):
                     ending = worker.advance()
                     if ending is None:

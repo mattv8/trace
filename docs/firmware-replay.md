@@ -221,6 +221,7 @@ with 1 µs ramps while USB stays off (`scenario: "door"`).
 
 ```python
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -229,7 +230,7 @@ from tracecad.sim.firmware.esp32 import assemble_flash, qemu_adapter
 from tracecad.sim.firmware.garage import couple_garage
 
 TARGET = "esp32-mini-1-n4"
-IMAGE = "trace-emulator:local"
+IMAGE = os.environ.get("TRACE_EMULATOR_IMAGE", "trace-emulator:local")
 WORK = Path("replay-work").resolve()
 SETTINGS = {"scenario": "door"}
 RELAY_PINS = {25, 27, 32}
@@ -332,8 +333,12 @@ uv run --frozen python replay_garage.py built-in nominal
 <details>
 <summary>Run the packaged half of the pair</summary>
 
+Save the packaged replay as a script. Its guarded entry point lets Python start
+the solver workers. If you already have a compatible local emulator image under
+another tag, set `TRACE_EMULATOR_IMAGE` to that tag.
+
 ```sh
-STEP=2e-4 PYTHONPATH=.:examples/garage-controller/simulation uv run --frozen python - <<'PY'
+cat > replay_packaged.py <<'PY'
 import os
 from types import SimpleNamespace
 
@@ -343,53 +348,60 @@ from tracecad.sim.firmware.couple import couple
 from tracecad.sim.firmware.esp32 import Esp32Firmware, Esp32Guest, check_mapping
 from tracecad.sim.firmware.garage import declaration
 
-horizon = 3.2
-step_s = float(os.environ.get("STEP", "2e-4"))
-step_ratio = 2.0 if step_s == 2e-4 else 2.5
-solvers = int(os.environ.get("SOLVERS", "4"))
-design = load_design()
-spec = design["simulation_spec"]
-module = next(part for part in design["components"] if part["ref"] == "U1")
-module["pins"]["9"] = "JIG_REQUEST"
-spec["bindings"]["U1"]["pin_map"]["pad9"] = "9"
-bench = power_bench("closed-loop", [[0.0, 0.0], [EDGE_S, 20.0], [horizon, 20.0]],
-                    [[0.0, 0.0], [horizon, 0.0]])
-bench.update(duration_s=horizon, step_s=step_s, solver={"reltol": 1e-5})
-bench["sources"] = [source for source in bench["sources"] if not source["id"].startswith("gpio-")]
-bench["sources"].append({
-    "id": "request", "net": "JIG_REQUEST", "kind": "pwl", "value": 0.0, "resistance_ohm": 1000.0,
-    "points": [[0.0, 0.0], [2.8, 0.0], [2.8 + EDGE_S, 3.3], [2.9, 3.3], [2.9 + EDGE_S, 0.0], [horizon, 0.0]],
-})
-bench["loads"] = [load for load in bench["loads"] if load["net"] != "3V3"]
-bench["loads"].append({"net": "3V3", "current": {"kind": "dc", "value": 0.1 + 0.0095, "knee_v": 2.0}})
-variations = {**bench["corners"][0]["variations"], "C24": {"derating": 7e-7 / 1e-6}, "L1": {"esr_ohm": 0.165}}
-bench["corners"] = [{"id": "nominal", "variations": variations}]
-probes = {"door-contact", "light-contact", "lock-contact"}
-bench["probes"] = [probe for probe in bench["probes"] if probe["id"] in probes]
-bench["assertions"] = [
-    {"id": "one-press", "requirement": "relay-contact", "probe": "door-contact", "metric": "pulse_count",
-     "threshold": 0.005, "minimum": 1, "maximum": 1},
-    {"id": "press-length", "requirement": "relay-contact", "probe": "door-contact", "metric": "longest_above",
-     "threshold": 0.005, "minimum": 0.245, "maximum": 0.255},
-    *({"id": f"{name}-idle", "requirement": "relay-idle", "probe": f"{name}-contact",
-       "metric": "peak_abs", "maximum": 1e-6} for name in ("light", "lock")),
-]
-spec["testbenches"] = [bench]
-directions = SimpleNamespace(target=TARGET, inputs={34}, outputs=RELAY_PINS)
-chip = declaration(directions, {"gpio_r": 25.0}, bench="closed-loop", prior_run_s=1.5,
-                   step_ratio=step_ratio, budget={"solvers": solvers})
-chip["supply"]["ground_pad"] = "1"
-chip["ignored"] = [pin for pin in chip["ignored"] if pin["gpio"] != 0]
-chip["pins"].append({"gpio": 0, "pad": "21", "strap": "1", "pull_ohm": 45_000.0, "input": {
-    "low": {"supply_fraction": 0.25}, "high": {"supply_fraction": 0.75},
-    "rising": {"supply_fraction": 0.5}, "falling": {"supply_fraction": 0.5},
-}})
-spec["couplings"] = [chip]
-check_mapping(design, chip)
-firmware = Esp32Firmware(flash("lab_controller", "lab-controller"), TARGET,
-                         image=IMAGE, work=WORK, prior_run_s=1.5)
-save_report("packaged-nominal", couple(design, Esp32Guest(firmware, chip, horizon)))
+
+def main():
+    horizon = 3.2
+    step_s = float(os.environ.get("STEP", "2e-4"))
+    step_ratio = 2.0 if step_s == 2e-4 else 2.5
+    solvers = int(os.environ.get("SOLVERS", "4"))
+    design = load_design()
+    spec = design["simulation_spec"]
+    module = next(part for part in design["components"] if part["ref"] == "U1")
+    module["pins"]["9"] = "JIG_REQUEST"
+    spec["bindings"]["U1"]["pin_map"]["pad9"] = "9"
+    bench = power_bench("closed-loop", [[0.0, 0.0], [EDGE_S, 20.0], [horizon, 20.0]],
+                        [[0.0, 0.0], [horizon, 0.0]])
+    bench.update(duration_s=horizon, step_s=step_s, solver={"reltol": 1e-5})
+    bench["sources"] = [source for source in bench["sources"] if not source["id"].startswith("gpio-")]
+    bench["sources"].append({
+        "id": "request", "net": "JIG_REQUEST", "kind": "pwl", "value": 0.0, "resistance_ohm": 1000.0,
+        "points": [[0.0, 0.0], [2.8, 0.0], [2.8 + EDGE_S, 3.3], [2.9, 3.3], [2.9 + EDGE_S, 0.0], [horizon, 0.0]],
+    })
+    bench["loads"] = [load for load in bench["loads"] if load["net"] != "3V3"]
+    bench["loads"].append({"net": "3V3", "current": {"kind": "dc", "value": 0.1 + 0.0095, "knee_v": 2.0}})
+    variations = {**bench["corners"][0]["variations"], "C24": {"derating": 7e-7 / 1e-6}, "L1": {"esr_ohm": 0.165}}
+    bench["corners"] = [{"id": "nominal", "variations": variations}]
+    probes = {"door-contact", "light-contact", "lock-contact"}
+    bench["probes"] = [probe for probe in bench["probes"] if probe["id"] in probes]
+    bench["assertions"] = [
+        {"id": "one-press", "requirement": "relay-contact", "probe": "door-contact", "metric": "pulse_count",
+         "threshold": 0.005, "minimum": 1, "maximum": 1},
+        {"id": "press-length", "requirement": "relay-contact", "probe": "door-contact", "metric": "longest_above",
+         "threshold": 0.005, "minimum": 0.245, "maximum": 0.255},
+        *({"id": f"{name}-idle", "requirement": "relay-idle", "probe": f"{name}-contact",
+           "metric": "peak_abs", "maximum": 1e-6} for name in ("light", "lock")),
+    ]
+    spec["testbenches"] = [bench]
+    directions = SimpleNamespace(target=TARGET, inputs={34}, outputs=RELAY_PINS)
+    chip = declaration(directions, {"gpio_r": 25.0}, bench="closed-loop", prior_run_s=1.5,
+                       step_ratio=step_ratio, budget={"solvers": solvers})
+    chip["supply"]["ground_pad"] = "1"
+    chip["ignored"] = [pin for pin in chip["ignored"] if pin["gpio"] != 0]
+    chip["pins"].append({"gpio": 0, "pad": "21", "strap": "1", "pull_ohm": 45_000.0, "input": {
+        "low": {"supply_fraction": 0.25}, "high": {"supply_fraction": 0.75},
+        "rising": {"supply_fraction": 0.5}, "falling": {"supply_fraction": 0.5},
+    }})
+    spec["couplings"] = [chip]
+    check_mapping(design, chip)
+    firmware = Esp32Firmware(flash("lab_controller", "lab-controller"), TARGET,
+                             image=IMAGE, work=WORK, prior_run_s=1.5)
+    save_report("packaged-nominal", couple(design, Esp32Guest(firmware, chip, horizon)))
+
+
+if __name__ == "__main__":
+    main()
 PY
+STEP=2e-4 PYTHONPATH=.:examples/garage-controller/simulation uv run --frozen python replay_packaged.py
 ```
 
 </details>

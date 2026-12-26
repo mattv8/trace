@@ -11,6 +11,7 @@ from itertools import pairwise, zip_longest
 from queue import SimpleQueue
 from threading import Lock
 
+from ..backends import ngspice
 from ..supervision import Crew
 from .chip import ChipBoundary
 from .history import (
@@ -27,7 +28,7 @@ from .history import (
     matters_until_s,
     shifts,
 )
-from .locate import SolverFailure
+from .locate import MOST_SOLUTIONS, SolverFailure
 from .loop import (
     Circuit,
     Closure,
@@ -51,8 +52,15 @@ class Setup:
     circuit_for: Callable[[Variant], Circuit]
 
 
+@dataclass(frozen=True)
 class BenchSetup(Setup):
     """A declared bench whose fresh adapters can cross a process boundary."""
+
+    corner: str
+
+
+# Allow as long for reading and checking the results as for all the individually bounded ngspice calls.
+_MOVED_LIMIT_S = 2 * MOST_SOLUTIONS * ngspice.MAX_TIMEOUT_SECONDS
 
 
 def limits(coupling: dict, horizon_s: float) -> Limits:
@@ -374,7 +382,7 @@ class Loops:
 
     def __init__(self, setup: Setup, horizon_s: float):
         self.coupling, self.horizon_s, self._new_circuit = setup.coupling, horizon_s, setup.circuit_for
-        self._bench_moves = isinstance(setup, BenchSetup)
+        self.corner = setup.corner if isinstance(setup, BenchSetup) else None
         self._observations = SimpleQueue()
         self._pool: ThreadPoolExecutor | None = None
         self.moved_crew: Crew | None = None
@@ -423,9 +431,11 @@ class Loops:
                 if width > 1:
                     pool = self._pool = ThreadPoolExecutor(width)
                     pools.callback(pool.shutdown, wait=True, cancel_futures=True)
-                if self._bench_moves:
-                    # The backend already bounds each ngspice invocation. Parsing and observation have no deadline.
-                    self.moved_crew = pools.enter_context(Crew(_work_moved, width, math.inf))
+                if self.corner is not None:
+                    # Moved pads change the deck's inputs, not the set of compiled models.
+                    solution = self.nominal.closure.solution
+                    if not ngspice.check_request(solution.compiled, solution.bench):
+                        self.moved_crew = pools.enter_context(Crew(_work_moved, width, _MOVED_LIMIT_S))
                 yield
             finally:
                 self._pool = self.moved_crew = None

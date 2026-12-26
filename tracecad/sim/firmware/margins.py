@@ -540,12 +540,8 @@ class Margins:
             raise failed
 
     def _run_in_processes(self, staged: Sequence[_StagedItem], tasks: Sequence[_MoveTask], crew: Crew) -> None:
-        stopped = False
-
         def orders() -> Iterator[tuple[int, _MovedSolve]]:
             for index, task in enumerate(tasks):
-                if stopped:
-                    return
                 try:
                     order = self._loops.move_order(task.item, task.variant)
                 except Exception as error:  # noqa: BLE001 - re-raised at chunk commit in index order
@@ -554,10 +550,11 @@ class Margins:
                     yield index, order
 
         def receive(ending: Ending) -> None:
-            if ending.failure:
-                raise RuntimeError(f"moved solve worker {ending.failure}: {ending.reason}")
             index, _ = ending.item
             task = tasks[index]
+            if ending.failure:
+                raise RuntimeError(f"corner {self._loops.corner}, move {index + 1} ({task.variant.name}): "
+                                   f"moved solve worker {ending.failure}: {ending.reason}")
             if isinstance(ending.reply, ValueError):
                 task.error = ending.reply
             else:
@@ -565,7 +562,8 @@ class Margins:
                 task.closure = replace(task.item.closure, observation=observation)
             task.done = True
 
-        with closing(crew.run(orders())) as endings:
+        pending = orders()
+        with closing(crew.run(pending)) as endings:
             def commit_chunk(chunk: Sequence[_MoveTask]) -> None:
                 while any(not task.done for task in chunk):
                     ending = next(endings, None)
@@ -575,7 +573,7 @@ class Margins:
                 self._finish_chunk(chunk)
 
             self._commit_all(staged, commit_chunk)
-            stopped = True
+            pending.close()
             for ending in endings:
                 receive(ending)
 
