@@ -934,7 +934,7 @@ def test_without_a_filter_no_emulator_asks_for_a_seat(shared, reception, emulato
     reception()
     process = emulator(prepare="confine.is_possible = lambda: False")
     assert process.wait(timeout=10) == 1
-    assert "build Trace there, or keep the Compose file of v0.44.0" in process.stderr.read().decode()
+    assert "on an ARM computer, build Trace there. See docs/hosting.md." in process.stderr.read().decode()
     assert names_in(shared) == [seats.RECEPTION]
 
 
@@ -1032,6 +1032,38 @@ def test_emulators_that_stay_meet_a_worker_with_another_number(shared, reception
     wait_until(lambda: sum(is_healthy(shared, process) for process in processes) == len(seated))
     backend = backend_for(shared, processes[0], seated[0])
     assert execute(backend, shared)["tap.txt"] == b"trace-tap 1\n"
+
+
+def test_a_caller_who_has_gone_ends_neither_the_service_nor_a_run(shared, reception, emulator, tmp_path):
+    """macOS says so when the call is accepted. Here every call is one as long as the file `gone` exists."""
+    gone, refused = tmp_path / "gone", tmp_path / "refused"
+    reception()
+    process = emulator("steps-in-place", prepare=f"""
+import os
+accept = socket.socket.accept
+def accept_unless_gone(listener):
+    connection = accept(listener)
+    if os.path.exists({str(gone)!r}):
+        with open({str(refused)!r}, "a") as said:
+            said.write("x")
+        connection[0].close()
+        raise ConnectionAbortedError
+    return connection
+socket.socket.accept = accept_unless_gone""")
+    backend = backend_for(shared, process)
+    gone.touch()
+    wait_until(lambda: not backend.idle() and refused.exists())
+    gone.unlink()
+    wait_until(backend.idle)
+
+    def pump():
+        gone.touch()  # The run has been accepted by now.
+        with suppress(OSError):
+            backend._connect(1).close()
+        return []
+
+    assert execute(backend, shared, pump, end_ns=1000, allowance=Allows())["tap.txt"] == b"trace-tap 1\n"
+    assert len(refused.read_text()) > 5
 
 
 # --- impedance ----------------------------------------------------------------------------------------------

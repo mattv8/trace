@@ -595,7 +595,10 @@ class Service:
 
     def _serve_one(self) -> bool:
         """Take the connection that waits. Returns whether it was a run."""
-        connection, _ = self.listener.accept()
+        try:
+            connection, _ = self.listener.accept()
+        except ConnectionAbortedError:  # Of macOS, for a caller who has gone.
+            return False
         with connection:
             try:
                 return self._handle(connection)
@@ -865,7 +868,7 @@ class Service:
         for _ in range(MAX_PENDING):
             try:
                 connection, _ = self.listener.accept()
-            except BlockingIOError:
+            except (BlockingIOError, ConnectionAbortedError):
                 return
             if len(pending) >= MAX_PENDING:
                 connection.close()
@@ -1115,7 +1118,7 @@ def stop_container_processes(child=None) -> bool:
 
 _NOT_ENDED = "the container still has other processes: "
 _NOT_APART = ("This computer cannot keep emulators apart from each other (no seccomp), so none starts. With the published image "
-              "on an ARM computer, build Trace there, or keep the Compose file of v0.44.0. See docs/hosting.md.")
+              "on an ARM computer, build Trace there. See docs/hosting.md.")
 
 
 def _end_everything(child=None) -> None:
