@@ -127,15 +127,12 @@ at **2.9997 V**. **After seeing the unrestricted failure**, we added a 1 A
 full-period headroom rule to the converter model for `rated-converter`. The
 original minimum under that condition was 3.066333 V.
 
-On `0f8836b` both searches ran again. `every-range` still **fails** its 3.0 V
-`rail-lowest` check limit in 343 of 2,807 cases (365 fall below the 3.04408 V
-transfer-gate minimum); the lowest found by the search is 2.907649 V for about
-28.5 µs below 3.0 V, and a bounded control on `0f8836b` around an earlier
-`0425b6b` point reached 2.907505 V, so the search result is not a proven worst
-case. `rated-converter` passes the 2,896 cases run under the 1 A rule, with
-3.066293 V as the lowest found by the search. The
-[study page](../../../docs/variability.md#example-the-garage-transfer) gives
-the details.
+With release ngspice 45.2, `every-range` **fails** in 343 of 2,715 cases
+and finds a minimum of 2.907651 V. An earlier bounded run on `0f8836b`
+reached 2.907505 V, so the search did not prove a worst case.
+`rated-converter` passes all 2,771 cases tried under the 1 A rule, with a
+minimum of 3.066316 V. See the
+[study page](../../../docs/variability.md#example-the-garage-transfer).
 
 The rule can exclude combinations that pass the modeled dropout check. One
 with 0.999 A of headroom gives 4.113994 V at 4.51 V in and 1 A out, within

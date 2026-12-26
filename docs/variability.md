@@ -284,38 +284,61 @@ source. They are typical curves. The spread is your assumption, so vary it.
 ## Example: the garage transfer
 
 The garage controller loses its 12 V accessory supply while USB is present.
-The ESP32 module needs at least 3.0 V. Varying one input at a time from
-nominal gave a minimum of **3.1164 V** in both preliminary studies. Moving
-inputs together exposed a failure.
+The ESP32 module needs at least 3.0 V. In both studies, varying one input
+at a time gave a minimum of 3.116401 V across 96 single changes. Only
+moving inputs together exposed the failure. The `every-range` study
+fails with the solver shipped in the Trace image. `rated-converter` passes for the
+tested combinations that meet the [1 A rule](#why-the-second-study-restricts-the-model).
+Both studies use 58 input ranges, with the peak and valley current limits
+on one axis. Neither search had an unavailable case.
 
-| Preliminary study | Lowest found by the search | Result for the cases run |
-|---|---|---|
-| `every-range` | 2.907717 V, below 3.0 V for 28.53 µs | `FAIL` |
-| `rated-converter` | 3.066333 V, never below 3.0 V | `PASS` under the restriction below |
+| Solver and machine | Study | Cases | Lowest rail on the study grid | Lowest on the finer grid | Verdict |
+|---|---|---|---|---|---|
+| Release ngspice 45.2, Linux x86-64, before the merge at `08d9378` (v0.45.0) | `every-range` | 2,715; 343 fail | 2.907651 V (`search-0940`) | 2.907794 V | `FAIL` |
+| Release ngspice 45.2, same code and machine | `rated-converter` | 2,771; all pass | 3.066316 V (`attribution-0294`) | 3.066352 V | `PASS` under the 1 A rule |
+| Archived ngspice 47, macOS arm64, `0f8836b` | `every-range` | 2,807; 343 fail | 2.907649 V, with 28.5 µs below 3.0 V | 2.907850 V | `FAIL` |
+| Archived ngspice 47, macOS arm64, `0f8836b` | `rated-converter` | 2,896; all pass | 3.066293 V | 3.066340 V | `PASS` under the 1 A rule |
 
-These are the original ngspice 47 results, before the model corrections.
-The runs used `1518d4dd8463` with two local files overlaid: `joint.py`
-(`b6df907a998c`) and `copper.json` (`f66dfca9fd31`). A clean checkout of
-that commit has different files (`8e8eee2a826e` and `8a783586a5d8`,
-respectively). All four identifiers are SHA-256 prefixes. Both studies used
-the same 58 input ranges, with the peak and valley current limits on one
-axis. The search counts do not estimate manufacturing yield.
+The release studies used the combined code before it was merged as `08d9378`.
+The study inputs and the simulation code they use match that commit.
+The only imported simulation file that differs is `tracecad/sim/host.py`,
+which gained a helper the studies do not call.
 
-The model corrections changed the generated circuits, so both studies ran again
-on `0f8836b` with ngspice 47:
+Both `every-range` rows count 343 failures because the searches took equally
+many steps around their worst points, but they visited different inputs after
+the first 400 search points.
 
-| Study on `0f8836b` | Cases | Lowest found by the search | Result for the cases run |
-|---|---|---|---|
-| `every-range` | 2,807 (343 fail the 3.0 V check limit; 365 below the 3.04408 V transfer-gate minimum) | 2.907649 V, below 3.0 V for 28.548 µs; 2.907850 V at a 4× finer step | `FAIL` |
-| `rated-converter` | 2,896 (0 fail the 3.0 V check limit; 0 below 3.04408 V) | 3.066293 V; 3.066351 V at a 4× finer step (3.066340 V lowest refined among ties) | `PASS` under the restriction below |
+The 108-case transfer gate's lowest rail, 3.04408 V, does not bound the
+study: 365 of 2,715 release `every-range` cases fell below it, and none of
+the 2,771 `rated-converter` cases did.
 
-No case was unavailable, and one input at a time still gives 3.116401 V.
-The sampled time below 3.0 V lies between 26.973 and 28.747 µs. These numbers
-are the lowest found by each search, not proven worst cases: no direct neighbour
-of either new search point was lower on `0f8836b`, but a bounded control on
-`0f8836b` around an earlier `0425b6b` point reached 2.907505 V (and one around
-`1518d4d` reached 2.907633 V). Because the searches landed on different inputs
-than in the preliminary runs, replaying earlier points does not check this revision.
+Earlier 45.2 runs left 11 of 5,849 cases unavailable across the two studies:
+the solver could lose tiny charge increments as the multiplexer ramp began.
+Connecting its ramp capacitor to ground let the solver resolve those increments.
+
+The release runs used `reltol=1e-5` on the study grid, then a four-times
+shorter maximum step and `reltol=1e-6` for the finer checks. The largest
+change in the low-rail margin was 0.143 mV in `every-range` and 0.036 mV in
+`rated-converter`. The searches can visit different inputs on a different
+solver build or model. The minima are not guaranteed worst cases: an earlier
+bounded run on `0f8836b` reached 2.907505 V. Use the verdict for the cases
+and ranges tested. The counts do not estimate manufacturing yield.
+
+On `0f8836b`, the finer `rated-converter` solve gave 3.066351 V at the
+search minimum and 3.066340 V at the lowest of the tied points. The sampled time below 3.0 V in `every-range` lay between
+26.973 and 28.747 µs, with an interpolated duration of 28.548 µs. No direct
+neighbour of either search minimum was lower, but bounded checks around earlier
+points found 2.907505 V (around `0425b6b`) and 2.907633 V (around `1518d4d`).
+The step and tolerance controls shifted the archived results by up to 1.28 mV
+for `every-range` and 0.016 mV for `rated-converter`. Replaying an older minimum
+checks that input only; it does not redo the search.
+
+The preliminary ngspice 47 studies at `1518d4d` depended on two local overlays,
+`joint.py` (`b6df907a998c`) and `copper.json` (`f66dfca9fd31`). A clean checkout
+has different SHA-256 prefixes (`8e8eee2a826e` and `8a783586a5d8`) and does not
+reproduce those inputs. The studies gave 3.1164 V when varying one input at a time and 2.907717 V when
+varying inputs together in `every-range`, below 3.0 V for 28.53 µs. Under
+`rated-converter` the minimum was 3.066333 V and none fell below 3.0 V.
 
 ### Run the garage studies
 
@@ -324,8 +347,8 @@ From the repository root, generate the design once with the
 [copper data](../examples/garage-controller/simulation/copper.json). The
 generated `joint.json` matches the original input byte for byte (SHA-256
 `1b2ea1ea739e771631dc86ef19b1cade63e74aa3793ef7cda4910d9af1dd223b`).
-The commands below use the models in your checkout, so the results can
-differ from the preliminary values above.
+The commands below use the models in your checkout and the ngspice on
+`PATH`. Use the release build for a comparison with the release rows above.
 
 ```sh
 uv run --frozen python examples/garage-controller/simulation/joint.py > joint.json
