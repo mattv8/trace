@@ -492,9 +492,9 @@ def test_couple_garage_isolates_evidence_reuses_outcomes_and_matches_across_solv
             finally:
                 phase[0] = "refined"
 
-        def tracked_judge_refinement(self: Verification, finer, fixed_step_s, refined) -> None:
+        def tracked_judge_refinement(self: Verification, finer, fixed_step_s, refined):
             phase[0] = "outcomes"
-            orig_judge_refinement(self, finer, fixed_step_s, refined)
+            return orig_judge_refinement(self, finer, fixed_step_s, refined)
 
         def tracked_solve(deck: str, stop: float, timeout: float = 120.0) -> dict[str, list[float]]:
             with lock:
