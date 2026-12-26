@@ -25,8 +25,8 @@ LIVE_STOPPED_BEFORE = "Switched off before it started."
 UNATTENDED = "Switched off because nobody was watching for 2 minutes. Its record is kept."
 ERROR = "The emulator stopped with an error."
 RETRY = "Start it again to retry."
-OUT_OF_TIME = (f"It needed more than the {texts.minutes_text(QUALIFICATION_SECONDS)} that a qualification run may take. "
-               "Start it again when less is running, or use less chip time.")
+QUALIFICATION_TIME = (f"A qualification run may take {texts.minutes_text(QUALIFICATION_SECONDS)}: "
+                      "start it again when less is running, or use less chip time.")
 EMULATION_FAILED = "worker execution failed"  # The check that a run keeps whose emulator failed or took too long.
 INTERRUPTED = f"The server restarted while it ran. {KEPT}"
 OUTPUT = "The server's docker-compose.yml still limits a run's output to 16 MiB"
@@ -69,7 +69,7 @@ class End:
     reached: ChipTime | None = None
     max_seconds: float | None = None
     more: str | None = None
-    is_out_of_time: bool = False  # A qualification that reached its fixed time.
+    has_failed_late: bool = False  # A qualification whose emulation failed no earlier than its fixed time after the claim.
 
 
 # Texts
@@ -83,8 +83,8 @@ def ended_text(end: End) -> str:
     """Why a run did not end by itself."""
     if end.more and not end.has_begun:
         return end.more
-    if end.is_out_of_time:
-        return OUT_OF_TIME
+    if end.has_failed_late:
+        return f"It stopped after {texts.clock_text(end.seconds)}. {QUALIFICATION_TIME}"
     if end.code == CRASHED:
         return f"{ERROR} {end.more or RETRY}"
     text = _live_text(end) if end.kind == "live" else _recorded_text(end)
@@ -233,8 +233,8 @@ def listed(store, name: str) -> list[dict]:
     return [row_of(followed) for followed in Reader(root).open_and_recent()]
 
 
-def _is_out_of_time(followed: dict) -> bool:
-    """The record of a qualification does not say that its time was over, only that its emulator failed, and when."""
+def _has_failed_late(followed: dict) -> bool:
+    """Whether its fixed time may have been over. The record says that the emulation failed and when, but not why."""
     return (followed["kind"] == "qualification" and _seconds(followed) >= QUALIFICATION_SECONDS
             and any(check.get("detail") == EMULATION_FAILED for check in followed["checks"]))
 
@@ -248,7 +248,7 @@ def _reason(followed: dict, reached: ChipTime | None) -> dict | None:
         return {"code": code, "text": OLD_TEXTS[old["detail"]]}
     has_begun = "elapsed_ms" in old if old else followed["claimed"] is not None
     end = End(code, followed["kind"], has_begun, _seconds(followed), reached,
-              work.get("max_seconds"), work.get("reason"), _is_out_of_time(followed))
+              work.get("max_seconds"), work.get("reason"), _has_failed_late(followed))
     return {"code": code, "text": ended_text(end)}
 
 

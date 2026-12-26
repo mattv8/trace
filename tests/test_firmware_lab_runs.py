@@ -62,28 +62,41 @@ def test_every_ending_has_a_text_and_a_state():
                 assert runs.ended_text(runs.End(code, kind, has_begun, 10.0, runs.ChipTime(1, 10), 600.0)).endswith(".")
 
 
-@pytest.mark.parametrize(("kind", "seconds", "detail", "is_out_of_time"), [
-    ("qualification", 122, "worker execution failed", True),
-    ("qualification", 120, "worker execution failed", True),
-    ("qualification", 20, "worker execution failed", False),
-    ("qualification", 122, "worker evaluation failed", False),
-    ("qualification", 9000, "worker stopped before the run ended", False),  # As older versions left it.
-    ("start", 122, "worker execution failed", False)])
-def test_a_qualification_that_reached_its_fixed_time_says_so(project, kind, seconds, detail, is_out_of_time):
+ERROR_TEXT = "The emulator stopped with an error. Start it again to retry."
+
+
+def late_text(clock: str) -> str:
+    return (f"It stopped after {clock}. A qualification run may take 2 minutes: start it again when less is running, "
+            "or use less chip time.")
+
+
+@pytest.mark.parametrize(("kind", "seconds", "detail", "text"), [
+    ("qualification", 122, "worker execution failed", late_text("2:02")),
+    ("qualification", 120, "worker execution failed", late_text("2:00")),
+    ("qualification", 3 + 119, "worker execution failed", late_text("2:02")),  # Prepared for 3 s, and failed by itself.
+    ("qualification", 119, "worker execution failed", ERROR_TEXT),
+    ("qualification", 20, "worker execution failed", ERROR_TEXT),
+    ("qualification", 122, "worker evaluation failed", ERROR_TEXT),
+    ("qualification", 9000, "worker stopped before the run ended", ERROR_TEXT),  # As older versions left it.
+    ("start", 122, "worker execution failed", ERROR_TEXT)])
+@pytest.mark.parametrize("is_of_an_older_version", (False, True))
+def test_a_qualification_that_failed_late_says_when_and_how_long_it_may_take(project, kind, seconds, detail, text, is_of_an_older_version):
+    """Its record does not tell a timeout from another failure at that time, so the sentence claims neither."""
     ledger = project.ledger
     if kind == "start":
         run = project.post("start", end_ns=1200 * SECOND)["id"]
     else:
-        run = ledger.enqueue(project.revision, "b" * 64, "U1", "functional", kind, "local")["id"]
+        run = ledger.enqueue(project.revision, "b" * 64, "U1", "functional", kind, "local",
+                             work={"member": None, "source": "page", "max_seconds": None})["id"]
     ledger.claim("local", run)
     checks = [{"status": "error", "detail": detail}]
     ledger.finish(run, "error", checks, "")
     with sqlite3.connect(ledger.path) as db:
-        db.execute("UPDATE runs SET finished=claimed+? WHERE id=?", (seconds, run))
-    text = ("It needed more than the 2 minutes that a qualification run may take. "
-            "Start it again when less is running, or use less chip time.") if is_out_of_time else (
-        "The emulator stopped with an error. Start it again to retry.")
+        db.execute("UPDATE runs SET claimed=1000, finished=1000+? WHERE id=?", (seconds, run))
+        if is_of_an_older_version:
+            db.execute("DELETE FROM work WHERE run_id=?", (run,))
     row = runs.found(project.store, NAME, runs.PREFIX + run)
+    assert bool(row["firmware"]["work"]) != is_of_an_older_version
     assert runs.described(row, mine=True)["reason"] == {"code": "CRASHED", "text": text}
     assert (row["state"], ledger.get(run)["status"], ledger.get(run)["checks"]) == ("failed", "error", checks)
 
