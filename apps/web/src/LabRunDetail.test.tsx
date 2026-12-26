@@ -93,7 +93,8 @@ describe('the end of a run', () => {
   it('shows a crash as an error, but not an interrupted run or a stopped qualification', () => {
     expect(render({ status: 'error' }, { code: 'CRASHED' })).toMatch(/role="alert" class="lab-run-end banner" data-tone="error"/)
     expect(render({ status: 'error' }, { code: 'INTERRUPTED' })).not.toContain('role="alert"')
-    const stopped = render({ kind: 'qualification', status: 'error', work: null }, { code: 'STOPPED' })
+    const reason = { code: 'STOPPED' as const, text: 'Stopped before the run ended. It neither passed nor failed.' }
+    const stopped = render({ kind: 'qualification', status: 'error', work: { ...work, reason } }, { code: 'STOPPED' })
     expect(stopped).toContain('Stopped before the run ended. It neither passed nor failed.')
     expect(stopped).not.toContain('role="alert"')
   })

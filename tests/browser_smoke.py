@@ -30,6 +30,7 @@ SCHEMES = ("dark", "light")
 LAB_RUNS = {f"http://127.0.0.1:18300/api/projects/{name}/lab" for name in ("garage-controller", "plane-feed")}
 FIELD_TIMEOUT_MS = 180_000
 RUN_TIMEOUT_MS = 60_000
+LAB_RUN_ROUTES = re.compile(r"/api/projects/garage-controller/lab/(runs|limit)")
 
 
 def starts_simulation(request: Request) -> bool:
@@ -751,7 +752,7 @@ class FirmwareFake:
     def __init__(self, page: Page) -> None:
         self.base = "http://127.0.0.1:18300/api/projects/garage-controller/firmware"
         self.capabilities = page.request.get(f"{self.base}/capabilities").json()
-        self.capabilities.update(assignments={}, uploads={}, runs=[], times={})
+        self.capabilities.update(assignments={}, uploads={}, runs=[], times={}, endings={})
         self.revision = self.capabilities["revision"]
         self.target = next(mcu["target"] for mcu in self.capabilities["mcus"] if mcu["ref"] == "U1")
         self.image = "a" * 64
@@ -766,6 +767,11 @@ class FirmwareFake:
         self.polls = 0
         self.session_polls = 0
         self.stopped = False
+        self.elapsed_ms = 1200
+        self.limit_s = 600
+        self.places = 7
+        self.open: list[dict] = []
+        self.bodies: list[tuple[str, dict]] = []
         self.requests: list[str] = []
         self.injections: list[tuple[int, float]] = []
         self.answered: list[float] = []
@@ -786,6 +792,55 @@ class FirmwareFake:
     def evidence_route(self, route) -> None:
         route.fulfill(json=self.evidence)
 
+    def listed(self, run: dict, **more) -> dict:
+        """A run in the form of the list of open runs."""
+        return {
+            "id": f"fw-{run['id']}", "revision": run["revision"], "source": "page", "mine": True, "by": None, "stopped_by": None, "state": "running", "ahead": 0,
+            "waits_for": None, "created": "2100-01-01T00:00:00Z", "started": "2100-01-01T00:00:00Z", "ended": None, "seconds": 132, "max_seconds": self.limit_s,
+            "own_limit": False, "progress": None, "reached": None, "needs_seconds": None, "reason": None, **more,
+            "firmware": {"run": run["id"], "ref": run["ref"], "kind": run["kind"], "scenario": run["scenario"]["id"],
+                         "end_ns": run["scenario"]["end_ns"], "status": run["status"], "events": 0},
+        }
+
+    def runs_route(self, route) -> None:
+        """The list of open runs, one of them, Stop and the time limit."""
+        request = route.request
+        path = urlsplit(request.url).path.partition("/lab/")[2]
+        run_id = path.removeprefix("runs/").removesuffix("/stop")
+        found = next((run for run in self.open if run["id"] == run_id), None)
+        if path == "limit":
+            body = request.post_data_json
+            self.bodies.append((path, body))
+            self.limit_s = max(self.limit_s, body["max_seconds"]) if "run" in body or body.get("raise_only") else body["max_seconds"]
+            self.open = [{**run, "max_seconds": max(run["max_seconds"] or 0, self.limit_s)} for run in self.open]
+            route.fulfill(json={"max_seconds": self.limit_s})
+        elif path == "runs":
+            route.fulfill(json={"runs": [], "firmware": self.open, "places": self.places, "max_seconds": self.limit_s, "default_seconds": 600})
+        elif not found:
+            route.fulfill(status=404, json={"detail": "No such run"})
+        elif path.endswith("/stop"):
+            self.bodies.append((path, {}))
+            self.end(run_id, "stopped", "STOPPED", "Stopped at 412 of 1200 s of chip time, after 2:12. What it recorded until then is kept. It is not a complete run.")
+            route.fulfill(json={"run": next(run for run in self.open if run["id"] == run_id)})
+        else:
+            route.fulfill(json={"run": found})
+
+    def change(self, run_id: str, **more) -> None:
+        self.open = [{**run, **more} if run["id"] == run_id else run for run in self.open]
+
+    def end(self, run_id: str, state: str, code: str, text: str) -> None:
+        self.change(run_id, state=state, ended="2100-01-01T00:03:00Z", reason={"code": code, "text": text})
+        for run in self.capabilities["runs"]:
+            if f"fw-{run['id']}" == run_id:
+                run.update(status="unknown", checks=[{"kind": "session", "status": "unknown", "detail": state}])
+                self.capabilities["endings"][run["id"]] = code
+
+    def start(self, kind: str, scenario: dict) -> dict:
+        run = {**self.run, "id": f"smoke-{kind}-{len(self.bodies)}", "kind": kind, "status": "running", "checks": [], "scenario": {**self.run["scenario"], **scenario}}
+        self.capabilities["runs"] = [run, *self.capabilities["runs"]]
+        self.open = [self.listed(run), *self.open]
+        return run
+
     def handle(self, route) -> None:
         request = route.request
         path = urlsplit(request.url).path.removeprefix(urlsplit(self.base).path)
@@ -799,6 +854,12 @@ class FirmwareFake:
         elif path == "/build" and method == "POST":
             self.capabilities["assignments"]["U1"] = {"target": self.target, "image": self.image}
             route.fulfill(json={"revision": self.revision, "ref": "U1", "target": self.target, "image": self.image})
+        elif path in ("/start", "/run") and method == "POST":
+            body = request.post_data_json
+            self.bodies.append((path, body))
+            kind = "start" if path == "/start" else body.get("kind", "qualification")
+            scenario = {"id": "power-on", "end_ns": body["end_ns"]} if kind == "start" else self.capabilities["scenarios"]["U1"][body["scenario_id"]]["scenario"]
+            route.fulfill(json=self.start(kind, scenario))
         elif path == "/live" and method == "POST":
             self.stopped = False
             self.session_polls = 0
@@ -831,7 +892,7 @@ class FirmwareFake:
                 "run": {**self.run, "status": "unknown" if self.stopped else "running" if phase in ("starting", "on") else "queued"},
                 "phase": phase,
                 "session": {"began": "2026-01-01T00:00:00Z" if phase in ("on", "off") else None,
-                            "elapsed_ms": 1200 if phase in ("on", "off") else None, "limit_ms": 60000,
+                            "elapsed_ms": self.elapsed_ms if phase in ("on", "off") else None, "limit_ms": self.limit_s * 1000,
                             "stopping": False, "ended": None, "reason": None},
                 "events": sent_events, "next": event_after + len(sent_events), "more": False,
                 "serial": {"data": base64.b64encode(serial).decode(), "next": serial_after + len(serial),
@@ -844,6 +905,8 @@ class FirmwareFake:
             route.fulfill(json={"text": self.text, "bytes": len(self.text.encode()), "truncated": False})
         elif "/runs/smoke-live-" in path:
             route.fulfill(json=self.run)
+        elif found := next((run for run in self.capabilities["runs"] if path == f"/runs/{run['id']}"), None):
+            route.fulfill(json={**found, "work": next((run for run in self.open if run["id"] == f"fw-{found['id']}"), None)})
         else:
             route.fallback()
 
@@ -851,6 +914,7 @@ class FirmwareFake:
 def exercise_firmware(page: Page, label: str) -> None:
     fake = FirmwareFake(page)
     page.route(f"{fake.base}/**", fake.handle)
+    page.route(LAB_RUN_ROUTES, fake.runs_route)
     evidence_url = "**/api/projects/garage-controller/lab/firmware?**"
     page.route(evidence_url, fake.evidence_route)
     page.evaluate("localStorage.removeItem('trace-lab:garage-controller')")
@@ -889,11 +953,11 @@ def exercise_firmware(page: Page, label: str) -> None:
     power.click()
     expect(bar.locator("[data-power-status]")).to_have_text("On")
     states = page.evaluate("window.smokePowerStates")
-    assert [state for state in states if state in ("Waiting for the emulator…", "Starting…", "On")] == [
-        "Waiting for the emulator…", "Starting…", "On"
+    assert [state for state in states if state in ("Waiting for a free emulator…", "Starting…", "On")] == [
+        "Waiting for a free emulator…", "Starting…", "On"
     ], states
     assert fake.requests.count("/live") == 1
-    expect(bar).to_contain_text(re.compile(r"0:0[1-9] of 1:00"))
+    expect(bar).to_contain_text(re.compile(r"0:0[1-9] of 10:00"))
     expect(page.locator('[data-io-ref="K1"]')).to_have_attribute("data-io-state", "on")
     page.locator("#lab-firmware-evidence > summary").click()
     page.locator("#lab-panel").evaluate("el => { el.scrollTop = 400 }")
@@ -955,8 +1019,101 @@ def exercise_firmware(page: Page, label: str) -> None:
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     assert page.locator("#lab-panel").evaluate("el => el.scrollWidth <= el.clientWidth")
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-firmware.png"))
+    exercise_firmware_runs(page, fake, label)
     page.unroute(f"{fake.base}/**", fake.handle)
+    page.unroute(LAB_RUN_ROUTES, fake.runs_route)
     page.unroute(evidence_url, fake.evidence_route)
+
+
+def expect_announced(page: Page, text: str) -> None:
+    page.wait_for_function("text => window.smokeAnnounced.includes(text)", arg=text)
+
+
+def exercise_firmware_runs(page: Page, fake: FirmwareFake, label: str) -> None:
+    """A long recording from its start to its end, beside the list, the limit and the other part of Lab."""
+    page.locator("#lab-run-announce").evaluate("""element => {
+        window.smokeAnnounced = [];
+        new MutationObserver(() => window.smokeAnnounced.push(element.textContent.trim())).observe(element, {childList: true, subtree: true, characterData: true});
+    }""")
+    parts = page.locator("#lab-part-switch")
+    seconds = page.locator("#lab-record-seconds-U1")
+    note = page.locator("#lab-record-note-U1")
+    expect(note).to_contain_text("for 10 s of the chip's own time")
+    seconds.fill("ten")
+    seconds.press("Enter")
+    expect(note).to_have_text("Enter a number of seconds, at least 0.001.")
+    expect(seconds).to_be_focused()
+    seconds.fill("1200")
+    expect(note).to_contain_text("for 1200 s (20 minutes) of the chip's own time")
+    seconds.press("Enter")
+    entry = page.locator('#lab-open-runs [data-lab-run][data-run-kind="own"]')
+    expect(entry).to_be_in_viewport(ratio=1)
+    expect(entry).to_contain_text("Emulating…")
+    run_id = entry.get_attribute("data-lab-run") or ""
+    name = entry.get_by_role("button", name="Recorded start, 1200 s", exact=True)
+    expect(name).to_have_attribute("aria-current", "true")
+    expect(page.locator(f'[data-firmware-run="{run_id.removeprefix("fw-")}"]')).to_have_count(1)
+    expect_announced(page, "Recorded start, 1200 s, is being emulated.")
+
+    starts = [body for path, body in fake.bodies if path == "/start"]
+    assert starts == [{"expected": fake.revision, "ref": "U1", "end_ns": 1200 * 10**9}], starts
+    seconds.press("Enter")
+    expect(name).to_be_focused()
+    expect_announced(page, "Recorded start, 1200 s, is already open.")
+    assert len([path for path, _ in fake.bodies if path == "/start"]) == 1
+
+    fake.change(run_id, state="waiting", started=None, waits_for="emulator", ahead=1)
+    expect(entry).to_contain_text("Waiting for a free emulator")
+    expect(entry).to_contain_text("1 run goes first")
+    fake.places = 1
+    expect(entry).to_contain_text("docs/hosting.md says how to add emulators.")
+    fake.places = 7
+    fake.change(run_id, waits_for="turn")
+    expect(entry).to_contain_text("Waiting for its turn")
+    reached = {"progress": 0.34, "reached": {"axis": "s", "value": 412, "end": 1200}}
+    fake.change(run_id, started="2100-01-01T00:00:00Z", **reached)
+    expect(entry).to_contain_text("Paused")
+    expect(entry).to_contain_text("Chip time 412 of 1200 s")
+
+    fake.change(run_id, state="running", waits_for=None, needs_seconds=1430)
+    entry.get_by_role("button", name="Allow 30 minutes").press("Enter")
+    expect(entry).to_contain_text("About 25 minutes in all.")
+    expect(entry.get_by_role("button", name="Stop Recorded start, 1200 s")).to_be_focused()
+    expect(page.locator("#lab-limit")).to_contain_text("Time limit: 30 minutes")
+    assert fake.bodies[-1] == ("limit", {"max_seconds": 1800, "run": run_id}), fake.bodies
+    expect_unique_ids(page)
+    page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-firmware-run.png"))
+
+    parts.get_by_role("button", name=re.compile(r"^Circuit")).click()
+    expect(page.locator("#lab-limit")).to_have_count(0)  # A built-in circuit keeps its own limit.
+    expect(page.locator("#lab-open-runs")).to_have_count(0)
+    expect_unique_ids(page)
+    parts.get_by_role("button", name=re.compile(r"^Firmware")).click()
+    expect(page.locator("#lab-limit")).to_have_count(1)
+    expect(entry).to_have_count(1)
+    expect_unique_ids(page)
+
+    # A run that is too old for the other lists is found after a reload.
+    listed, fake.capabilities["runs"] = fake.capabilities["runs"], []
+    page.reload(wait_until="domcontentloaded")
+    open_view(page, "Lab")
+    expect(name).to_have_attribute("aria-current", "true")
+    expect(page.locator("#firmware-run-title")).to_have_text("Recorded start, 1200 s")
+    fake.capabilities["runs"] = listed
+
+    entry.get_by_role("button", name="Stop Recorded start, 1200 s").press("Enter")
+    expect(entry).to_have_count(0)
+    toggle = page.locator("[data-run-list-toggle] button")
+    row = page.locator(f'.lab-run-row[data-firmware-run="{run_id.removeprefix("fw-")}"]')
+    expect(toggle if toggle.is_visible() else row).to_be_focused()
+    expect(row).to_contain_text("Stopped")
+    summary = page.locator("#firmware-run-summary")
+    expect(summary).to_contain_text("Stopped at 412 of 1200 s of chip time, after 2:12.")
+    summary.get_by_role("button", name="Run again").press("Enter")
+    expect(entry).to_have_count(1)
+    expect(name).to_be_focused()
+    assert [body["end_ns"] for path, body in fake.bodies if path == "/start"] == [1200 * 10**9] * 2
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
 
 
 def exercise_model_fallback(page: Page) -> None:

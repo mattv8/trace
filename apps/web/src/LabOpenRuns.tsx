@@ -247,16 +247,24 @@ function focusOnFirmware(target: FocusTarget, options?: FocusOptions) {
   ;(isInView(row) ? row : find('[data-run-list-toggle] button'))?.focus(options)
 }
 
+const SCROLLING_EVENTS = ['wheel', 'touchmove', 'keydown'] as const
+
 /** Brings the entry of the run that was started here last into view: in the list, and on a phone also on the page. */
 function useNewEntry(section: RefObject<HTMLElement | null>, { starting, lastStarted }: Pick<LabRunSessionState, 'starting' | 'lastStarted'>, unfold: () => void) {
-  const pageTop = () => document.getElementById('lab-panel')?.scrollTop ?? 0
-  const topAtPress = useRef(0)
-  useLayoutEffect(() => { if (starting) topAtPress.current = pageTop() }, [starting])
+  // The place of the page tells nothing: the browser moves it when the entry comes in above what is in view.
+  const mayHaveScrolled = useRef(false)
+  const isStarting = !!starting
+  useLayoutEffect(() => {
+    if (!isStarting) return
+    mayHaveScrolled.current = false
+    const note = () => { mayHaveScrolled.current = true }
+    SCROLLING_EVENTS.forEach(name => document.addEventListener(name, note, { passive: true }))
+    return () => SCROLLING_EVENTS.forEach(name => document.removeEventListener(name, note))
+  }, [isStarting])
   const shown = useRef(lastStarted)
   useEffect(() => {
     if (!lastStarted || lastStarted === shown.current) return
     shown.current = lastStarted
-    const hasScrolled = pageTop() !== topAtPress.current
     unfold()
     // After the entry was drawn, if it was folded away.
     const frame = requestAnimationFrame(() => {
@@ -265,7 +273,7 @@ function useNewEntry(section: RefObject<HTMLElement | null>, { starting, lastSta
       if (!entry || !list) return
       list.scrollTo({ top: 0 })
       list.scrollTo({ top: Math.max(0, entry.getBoundingClientRect().bottom - list.getBoundingClientRect().bottom) })
-      if (!hasScrolled && window.matchMedia(PHONE).matches) entry.scrollIntoView({ block: 'nearest' })
+      if (!mayHaveScrolled.current && window.matchMedia(PHONE).matches) entry.scrollIntoView({ block: 'nearest' })
     })
     return () => cancelAnimationFrame(frame)
   }, [lastStarted])

@@ -66,19 +66,22 @@ export function nextLimit(needsS: number | null, presentS: number): number {
 
 const percentText = (share: number) => `${roundDown(share * 100, 1)} %`
 
+/** Both in one unit, the end with as many decimals as it has at one percent of itself. */
+function placeInUnit({ value, end }: { value: number; end: number }, symbol: string): string {
+  const decimals = Math.max(0, -Math.floor(Math.log10(end / 100) + ROUNDING))
+  return `${roundDown(Math.max(0, value), 10 ** -decimals).toFixed(decimals)} of ${Number(end.toFixed(decimals))} ${symbol}`
+}
+
 /** "4.0 of 10 ms", with as many decimals as show one percent of the end, so that the text keeps its width. A sweep need not start at zero, so it shows its share. */
 export function reachedText(reached: LabRunReached | null, share: number | null): string {
   if (!reached || reached.axis !== 's') return share === null ? '' : percentText(share)
   const [size, symbol] = TIME_UNITS.find(([unit]) => reached.end >= unit * (1 - ROUNDING)) ?? TIME_UNITS[TIME_UNITS.length - 1]
-  const end = reached.end / size
-  const decimals = Math.max(0, -Math.floor(Math.log10(end / 100) + ROUNDING))
-  const value = roundDown(Math.max(0, reached.value) / size, 10 ** -decimals)
-  return `${value.toFixed(decimals)} of ${Number(end.toFixed(decimals))} ${symbol}`
+  return placeInUnit({ value: reached.value / size, end: reached.end / size }, symbol)
 }
 
-/** "Chip time 412 of 1200 s". The word is always there, because a run of the chip has two times in seconds. */
+/** "Chip time 412 of 1200 s", always in seconds. The word is always there, because a run of the chip has two times in them. */
 export function chipTimeText({ reached, progress }: Pick<LabFirmwareRun, 'reached' | 'progress'>): string {
-  return reached && reached.end !== null && progress !== null ? `Chip time ${reachedText({ ...reached, end: reached.end }, progress)}` : ''
+  return reached && reached.end !== null && progress !== null ? `Chip time ${placeInUnit({ value: reached.value, end: reached.end }, 's')}` : ''
 }
 
 /** The place that a run has reached. */
@@ -164,7 +167,7 @@ const waitingLines = (run: LabAnyRun, places: number | null): WaitingLines =>
 function workText(run: LabAnyRun): string {
   if (!isFirmwareRun(run)) return run.progress === 1 ? 'Checking the result…' : 'Simulating…'
   if (run.progress !== 1) return 'Emulating…'
-  return run.firmware.kind === 'start' ? 'Finishing…' : 'Checking the result…'
+  return run.firmware.kind === 'start' ? 'Finishing…' : 'Checking…'
 }
 
 /** What stands below the bar of a run that works. */

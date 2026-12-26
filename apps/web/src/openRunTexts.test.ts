@@ -7,6 +7,7 @@ import { aboutText, clockText, endedRunLines, limitName, minutesText, nextLimit,
 
 const table = JSON.parse(readFileSync(new URL('../../../tests/lab_run_texts.json', import.meta.url), 'utf8') as string) as {
   about: [number, string][]; minutes: [number, string][]; limit: [number, string][]; clock: [number, string][]
+  chip_time: [number, number, string][]; firmware_waiting: [{ waits_for: LabRunWaitsFor; ahead?: number; mine?: boolean; started?: string }, string][]
   next_limit: [number | null, number, number][]; reached: [LabRunReached, number | null, string][]
 }
 
@@ -17,6 +18,14 @@ describe('durations, shared with the server', () => {
   it.each(table.clock)('the clock shows %s s as %s', (seconds, text) => { expect(clockText(seconds)).toBe(text) })
   it.each(table.next_limit)('for a need of %s s and a limit of %s s it offers %s s', (needs, present, next) => { expect(nextLimit(needs, present)).toBe(next) })
   it.each(table.reached)('%j at a share of %s is %s', (reached, share, text) => { expect(reachedText(reached, share)).toBe(text) })
+})
+
+it.each(table.chip_time)('a chip time of %s of %s s is %s', (value, end, text) => {
+  expect(placeText(chipRun({ progress: 0.5, reached: { axis: 's', value, end } }))).toBe(`Chip time ${text}`)
+})
+it.each(table.firmware_waiting.filter(([run]) => !run.started))('waiting as %j is %s', (run, text) => {
+  const { state, side } = openRunLines({ run: chipRun({ state: 'waiting', started: null, ...run }), projectLimitS: 600, needsS: null, isTooLong: false, isOffline: false, isStopping: false })
+  expect([state, side].filter(Boolean).join(', ').startsWith(text)).toBe(true)
 })
 
 it('has no place while nothing is known', () => { expect(reachedText(null, null)).toBe('') })
@@ -129,7 +138,7 @@ describe('an open run of the chip', () => {
   it('says what it does after the last chip time', () => {
     const end = { progress: 1, reached: { ...reached, value: 1200 } }
     expect(says(end, { needsS: 900, isTooLong: true })).toMatchObject({ state: 'Finishing…', side: 'Chip time 1200 of 1200 s', note: 'Limit 10 minutes.', allowS: null })
-    expect(says({ ...end, firmware: { kind: 'experiment' } }).state).toBe('Checking the result…')
+    expect(says({ ...end, firmware: { kind: 'experiment' } }).state).toBe('Checking…')
   })
   it('offers more time like a simulation', () => {
     expect(says({ progress: 0.13, reached }, { needsS: 1430, isTooLong: true })).toMatchObject({ warning: 'Needs about 25 minutes, limit 10 minutes.', allowS: 1800 })

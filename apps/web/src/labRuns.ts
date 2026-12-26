@@ -122,8 +122,7 @@ export type RunEnd = { text: string; isError: boolean; action: { label: string; 
 /** How a run ended, and what can be done about it. Null while it is open and for one that simply ended by itself. */
 export function runEnd(run: FirmwareRun, { code, limitS, canRun, isCurrentRevision }: Pick<RunEnding, 'code' | 'limitS' | 'canRun' | 'isCurrentRevision'>): RunEnd | null {
   const { work, kind } = run
-  const isStoppedQualification = kind === 'qualification' && code === 'STOPPED'
-  const text = isStoppedQualification ? 'Stopped before the run ended. It neither passed nor failed.' : (code && work?.reason?.text) || sessionEnd(run)
+  const text = (code && work?.reason?.text) || sessionEnd(run)
   if (!text) return null
   const isError = code === 'CRASHED'
   if (kind === 'live' || !canRun || !code || !REPEATABLE.includes(code)) return { text, isError, action: null }

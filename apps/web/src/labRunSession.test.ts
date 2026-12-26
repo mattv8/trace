@@ -1110,6 +1110,7 @@ describe('runs of the emulated chip', () => {
     await settle()
     expect(test.state()).toMatchObject({ firmware: [{ state: 'stopped' }] })
     expect(test.state().stopping.size).toBe(0)
+    expect(test.onFirmwareEnded).toHaveBeenCalledTimes(1)
   })
   it('has its entry at once after the start, though the first list is older', async () => {
     const test = setup({ showsResults: false })
@@ -1117,6 +1118,13 @@ describe('runs of the emulated chip', () => {
     test.server.details.set('fw-one', { run: chipRun() })
     await test.session.follow('one', { takesFocus: true })
     expect(test.state()).toMatchObject({ firmware: [{ id: 'fw-one' }], lastStarted: 'fw-one', focusRequest: { id: 'fw-one' } })
+    expect(test.spoken).toEqual(['Recorded start, 1200 s, is being emulated.'])
+  })
+  it('is announced when it was started here before the first list came', async () => {
+    const test = setup({ showsResults: false })
+    test.api.labOpenRuns.mockImplementationOnce(never)
+    test.server.details.set('fw-one', { run: chipRun() })
+    await test.session.follow('one')
     expect(test.spoken).toEqual(['Recorded start, 1200 s, is being emulated.'])
   })
   it('points at one that is open already', async () => {
