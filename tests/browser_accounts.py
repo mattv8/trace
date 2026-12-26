@@ -165,11 +165,11 @@ def authorize_client(page: Page, url: str) -> None:
     expect(grant).to_have_count(0)
 
 
-def agent_note_result(url: str, token: str, **arguments) -> dict:
+def agent_note_result(url: str, token: str, tool: str = "project_note", **arguments) -> dict:
     request = Request(
         f"{url}/mcp",
         data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-            "name": "project_note", "arguments": {"name": PROJECT, **arguments},
+            "name": tool, "arguments": ({"name": PROJECT, **arguments} if tool == "project_note" else arguments),
         }}).encode(),
         headers={"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream",
                  "Content-Type": "application/json"},
@@ -1211,6 +1211,209 @@ def exercise_revision_drafts(admin: Page, url: str) -> None:
     expect(admin.locator("#notes-panel")).not_to_contain_text("Other project note")
 
 
+def exercise_system_notes(admin: Page, member: Page, url: str) -> None:
+    base = f"{url}/api/projects/{PROJECT}"
+    viewport = admin.viewport_size
+    revision = admin.request.get(base).json()["revision"]
+    project_notes = admin.request.get(f"{base}/notes").json()
+    consent_page = admin.context.new_page()
+    try:
+        token = consent_client(consent_page, url, "System notes agent")
+    finally:
+        consent_page.close()
+
+    menu(admin, "Settings…")
+    panel = admin.locator("#settings-panel")
+    expect(panel.locator(".page-title")).to_be_focused()
+    expect(admin.locator("#system-notes-empty")).to_contain_text("No system notes yet")
+    expect(admin.locator("#system-notes-empty [data-guide-topic]").first).to_be_visible()
+    expect(admin.locator("#system-notes-setup-prompt")).to_have_count(1)
+    check_fit(admin, "#main-view .page:visible")
+    check_close_uncovered(admin, "#settings-panel")
+    admin.set_viewport_size(viewport)
+    outline = admin.locator("#system-notes-outline")
+    outline.click()
+    field = admin.locator("#system-notes-text")
+    expect(field).to_be_focused()
+    assert field.evaluate("el => el.selectionStart === el.value.indexOf('\\n') + 1 && el.selectionEnd === el.selectionStart")
+    field.press("Escape")
+    expect(outline).to_be_focused()
+
+    first = "## Parts on hand\n- Diodes: 1N4148, 1N5819"
+    outline.click()
+    field.fill(first)
+    admin.get_by_role("button", name="Save", exact=True).click()
+    edit = admin.locator("#system-notes-edit")
+    expect(edit).to_be_focused()
+    expect(admin.locator("#system-notes-body").get_by_role("heading", name="Parts on hand")).to_be_visible()
+    expect(admin.locator("#system-notes-saved")).to_contain_text("Saved just now by you")
+    second = first + "\n- Connectors: USB-C"
+    edit.click()
+    field.fill(second)
+    field.press("ControlOrMeta+Enter")
+    expect(edit).to_be_focused()
+
+    draft = second + "\n- Boards: ENIG"
+    edit.click()
+    field.fill(draft)
+    panel.get_by_role("button", name="Close", exact=True).click()
+    menu(admin, "Account…")
+    admin.locator("#account-panel").get_by_role("button", name="Close").click()
+    menu(admin, "Settings…")
+    expect(field).to_have_value(draft)
+    expect(admin.locator("#system-notes-status")).to_contain_text("unsaved")
+    field.press("Escape")
+    admin.get_by_role("button", name="Keep editing").click()
+    expect(field).to_be_focused()
+    field.press("Escape")
+    admin.get_by_role("button", name="Discard changes").click()
+
+    result = agent_note_result(url, token, tool="system_notes")
+    assert not result.get("isError"), result
+    current = json.loads(result["content"][0]["text"])
+    agent_line = "- Resistors: 10k"
+    result = agent_note_result(url, token, tool="system_notes_save", version=current["version"],
+                               edits=[{"find": second, "replace": second + "\n" + agent_line}])
+    assert not result.get("isError"), result
+    expect(admin.locator("#system-notes-body")).to_contain_text("Resistors: 10k", timeout=15000)
+    expect(admin.locator("#system-notes-saved")).to_contain_text("System notes agent")
+    expect(admin.locator("#system-notes-version-list")).to_contain_text("System notes agent")
+    assert admin.request.get(base).json()["revision"] == revision
+    assert admin.request.get(f"{base}/notes").json() == project_notes
+
+    edit.click()
+    field.fill(draft)
+    current = admin.request.get(f"{url}/api/system-notes").json()
+    conflict_line = "- Capacitors: ceramic"
+    result = agent_note_result(url, token, tool="system_notes_save", version=current["version"],
+                               edits=[{"find": agent_line, "replace": agent_line + "\n" + conflict_line}])
+    assert not result.get("isError"), result
+    conflict = admin.locator("#system-notes-conflict")
+    expect(conflict.get_by_role("alert")).to_have_text(
+        "System notes agent saved a new version while you were editing.", timeout=15000,
+    )
+    expect(conflict.locator('[data-diff-section="Parts on hand"] [data-diff-line="added"]')).to_have_count(1)
+    expect(conflict).to_contain_text("Capacitors: ceramic")
+    expect(field).to_have_value(draft)
+    admin.locator("#system-notes-show-theirs").focus()
+    admin.keyboard.press("Tab")
+    expect(admin.get_by_role("button", name="Replace with mine")).to_be_focused()
+    admin.keyboard.press("Tab")
+    expect(admin.get_by_role("button", name="Keep theirs")).to_be_focused()
+    admin.keyboard.press("Tab")
+    expect(admin.get_by_role("button", name="Copy my text")).to_be_focused()
+    admin.keyboard.press("Tab")
+    expect(field).to_be_focused()
+    admin.get_by_role("button", name="Keep theirs").click()
+    expect(admin.locator("#system-notes-discard")).to_be_visible()
+    admin.get_by_role("button", name="Keep editing").click()
+    admin.get_by_role("button", name="Replace with mine").click()
+    expect(edit).to_be_focused()
+    saved = admin.request.get(f"{url}/api/system-notes").json()
+    assert saved["text"] == draft
+
+    earlier = admin.locator("#system-notes-version-2")
+    with hold_one_get(admin, f"{url}/api/system-notes/versions/2") as held:
+        earlier.click()
+        expect(admin.locator("#system-notes-viewing")).to_be_focused()
+        await_held(admin, held)
+        release_held(held)
+    expect(admin.locator('#system-notes-version-list [aria-current="true"]')).to_contain_text("Viewing")
+    expect(admin.locator("#system-notes-version-diff [data-diff-line]").first).to_be_visible()
+    row = admin.locator('#system-notes-version-list [data-version="2"]')
+    clock = row.locator("time").evaluate("""el => {
+        const d = new Date(el.dateTime)
+        return new Intl.DateTimeFormat(undefined, {hour: 'numeric', minute: '2-digit'}).format(d)
+    }""")
+    expect(row.locator("time")).to_have_text(f"Today {clock}")
+    expect(admin.locator("#system-notes-viewing")).to_contain_text(f"from today {clock} by you")
+    panel.locator(".page-title").focus()
+    admin.keyboard.press("Escape")
+    expect(earlier).to_be_focused()
+    expect(panel).to_be_visible()
+    admin.keyboard.press("Escape")
+    expect(panel).to_be_hidden()
+    menu(admin, "Settings…")
+    earlier.click()
+    admin.get_by_role("button", name="Use this version").click()
+    expect(admin.locator("#system-notes-title")).to_be_focused()
+    expect(admin.locator("#system-notes-viewing")).to_have_count(0)
+    expect(admin.locator("#system-notes-body")).to_contain_text("USB-C")
+    restored = admin.request.get(f"{url}/api/system-notes").json()
+    assert restored["version"] == saved["version"] + 1 and restored["text"] == second
+    stale = agent_note_result(url, token, tool="system_notes_save", version=current["version"], text=first)
+    assert stale.get("isError") and "The system notes changed since you read them." in str(stale), stale
+    assert admin.request.get(f"{url}/api/system-notes").json() == restored
+
+    edit.click()
+    field.fill(draft)
+    person_text = second + "\n- Capacitors: film"
+    response = admin.request.post(f"{url}/api/system-notes", headers={"X-Trace-Request": "1"},
+                                  data={"text": person_text, "version": restored["version"]})
+    assert response.ok
+    expect(conflict.get_by_role("alert")).to_have_text(
+        "A newer version was saved in another window while you were editing.", timeout=15000,
+    )
+    admin.get_by_role("button", name="Keep theirs").click()
+    admin.get_by_role("button", name="Discard changes").click()
+
+    menu(member, "Settings…")
+    expect(member.locator("#system-notes-empty")).to_contain_text("No system notes yet")
+    expect(member.locator("#settings-panel")).not_to_contain_text("USB-C")
+    assert member.request.get(f"{url}/api/system-notes").json()["text"] == ""
+    member.locator("#settings-panel").get_by_role("button", name="Close").click()
+    panel.get_by_role("button", name="Close").click()
+
+
+def exercise_system_notes_account_switch(admin: Page, member: Page, url: str) -> None:
+    notes_url = f"{url}/api/system-notes"
+    admin_notes = admin.request.get(notes_url).json()
+    member_notes = member.request.get(notes_url).json()
+    while member_notes["version"] < admin_notes["version"]:
+        text = "## Parts on hand\n- Connectors: JST" if member_notes["version"] % 2 else "## Parts on hand\n- Diodes: Schottky"
+        response = member.request.post(notes_url, headers={"X-Trace-Request": "1"},
+                                       data={"text": text, "version": member_notes["version"]})
+        assert response.ok
+        member_notes = response.json()
+    assert member_notes["version"] == admin_notes["version"]
+    assert member_notes["text"] != admin_notes["text"]
+
+    browser = admin.context.browser
+    assert browser is not None
+    context = browser.new_context()
+    try:
+        first = context.new_page()
+        first.goto(url)
+        sign_in(first, ADMIN)
+        expect(first.locator("#project-home")).to_be_visible()
+        menu(first, "Settings…")
+        first.locator("#system-notes-edit").click()
+        first.locator("#system-notes-text").fill(admin_notes["text"] + "\n- Boards: private draft")
+        second = context.new_page()
+        second.goto(url)
+        expect(second.locator("#project-home")).to_be_visible()
+        with (
+            second.expect_response(lambda response: response.url == f"{url}/api/auth/me"),
+            second.expect_response(lambda response: response.url == f"{url}/api/auth/logout"),
+        ):
+            menu(second, "Sign out")
+        expect(second.get_by_role("heading", name="Sign in")).to_be_visible()
+        sign_in(second, MEMBER)
+        expect(second.locator("#project-home")).to_be_visible()
+        with first.expect_response(
+            lambda response: response.url == notes_url and response.status == 401, timeout=15000,
+        ):
+            first.bring_to_front()
+        expect(first.locator("#project-home")).to_be_visible()
+        expect(first.locator("#system-notes-text")).to_have_count(0)
+        expect(first.locator("body")).not_to_contain_text("private draft")
+        menu(first, "Settings…")
+        expect(first.locator("#system-notes-body")).to_contain_text(member_notes["text"].split("\n")[-1][2:])
+        assert second.request.get(notes_url).json() == member_notes
+    finally:
+        context.close()
+
+
 def exercise_project_notes(admin: Page, member: Page, url: str) -> None:
     base = f"{url}/api/projects/{PROJECT}"
     admin.get_by_role("tab", name=re.compile(r"^Notes")).click()
@@ -1378,6 +1581,8 @@ def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] |
     response = member.request.get(f"{url}/api/projects/{PROJECT}")
     assert response.status == 200
     admin.locator("#share-panel").get_by_role("button", name="Close").click()
+    exercise_system_notes(admin, member, url)
+    exercise_system_notes_account_switch(admin, member, url)
     exercise_project_notes(admin, member, url)
     exercise_revision_drafts(admin, url)
     admin.locator("#share-trigger").click()
