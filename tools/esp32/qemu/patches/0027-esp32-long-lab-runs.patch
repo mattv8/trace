@@ -1,0 +1,1038 @@
+From 7c1d0b5f0e6a4e3f9b1c2a6d8e4f7a0b3c5d9e12 Mon Sep 17 00:00:00 2001
+From: Trace <trace@example.invalid>
+Date: Fri, 25 Dec 2026 20:30:00 -0700
+Subject: [PATCH] esp32: lab-clock: show the virtual time in a file, and lift
+ the lab's limits with it
+
+A run could not last longer than 900 s of virtual time, and its lab stream
+could not have more than 10001 lines, 10000 waiting edges or times above 60 s.
+These limits bounded a run that nobody watched.
+
+Add the property lab-clock=FILE to the GPIO block. QEMU keeps the virtual time
+in the first 8 bytes of the file, so that a program outside can follow the run,
+pause it and end it. With the property the limits above do not hold: times go
+up to 2^53 - 1 ns, and waiting edges take what memory there is. Without it every
+limit holds as before. Scheduled faults keep 900 s in both cases.
+
+The time is stored where the CPUs change turns, where the clock skips idle time
+and after each line of the tap and the lab stream. No timer is added, as one
+more timer could change where the CPUs change turns. The store has release
+order and comes after the writes: a reader that takes the time first and the
+files second has every line about an earlier moment.
+
+With sleep=on the clock stands while every CPU is idle. With lab-clock such a
+wait is cut into steps of 50 ms, so that the time goes on.
+
+Keep the waiting edges in a balanced tree instead of a list. An edge that comes
+due before many others was placed by walking past all of them.
+---
+ accel/tcg/icount-common.c             |  14 +
+ accel/tcg/tcg-accel-ops-rr.c          |   4 +
+ hw/gpio/esp32_gpio.c                  |  71 ++--
+ hw/misc/esp32_trace.c                 |   2 +
+ hw/xtensa/esp32.c                     |  45 ++-
+ hw/xtensa/esp32_fault.c               |   3 +-
+ include/hw/gpio/esp32_gpio.h          |   4 +
+ include/hw/xtensa/esp32.h             |   2 +-
+ include/sysemu/clock-file.h       |  25 ++
+ system/clock-file.c               |  53 +++
+ system/meson.build                    |   1 +
+ tests/qtest/esp32-lab-clock-test.c | 397 ++++++++++++++++++++
+ tests/qtest/meson.build               |   2 +-
+ tests/unit/meson.build                |   2 +-
+ 14 files changed, 581 insertions(+), 44 deletions(-)
+ create mode 100644 include/sysemu/clock-file.h
+ create mode 100644 system/clock-file.c
+ create mode 100644 tests/qtest/esp32-lab-clock-test.c
+
+diff --git a/accel/tcg/icount-common.c b/accel/tcg/icount-common.c
+index d5dfcc7..112ca8d 100644
+--- a/accel/tcg/icount-common.c
++++ b/accel/tcg/icount-common.c
+@@ -36,6 +36,7 @@
+ #include "sysemu/runstate.h"
+ #include "hw/core/cpu.h"
+ #include "sysemu/cpu-timers.h"
++#include "sysemu/clock-file.h"
+ #include "sysemu/cpu-timers-internal.h"
+ 
+ /*
+@@ -273,6 +274,9 @@ static void icount_warp_rt(void)
+     timers_state.vm_clock_warp_start = -1;
+     seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                        &timers_state.vm_clock_lock);
++    if (clock_file_enabled()) {
++        clock_file_show(icount_get());
++    }
+ 
+     if (qemu_clock_expired(QEMU_CLOCK_VIRTUAL)) {
+         qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
+@@ -286,6 +290,10 @@ static void icount_timer_cb(void *opaque)
+      * with CHECKPOINT_CLOCK_VIRTUAL_RT.
+      */
+     icount_warp_rt();
++    if (clock_file_enabled()) {
++        /* The CPUs may sleep on: the main loop starts the next wait */
++        qemu_notify_event();
++    }
+ }
+ 
+ /*
+@@ -397,6 +405,9 @@ void icount_start_warp_timer(void)
+                             timers_state.qemu_icount_bias + deadline);
+             seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                                  &timers_state.vm_clock_lock);
++            if (clock_file_enabled()) {
++                clock_file_show(icount_get());
++            }
+             qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
+         } else {
+             /*
+@@ -415,6 +426,9 @@ void icount_start_warp_timer(void)
+             }
+             seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                                  &timers_state.vm_clock_lock);
++            if (clock_file_enabled()) {
++                deadline = MIN(deadline, CLOCK_FILE_IDLE_NS);
++            }
+             timer_mod_anticipate(timers_state.icount_warp_timer,
+                                  clock + deadline);
+         }
+diff --git a/accel/tcg/tcg-accel-ops-rr.c b/accel/tcg/tcg-accel-ops-rr.c
+index 59f4b45..55f9560 100644
+--- a/accel/tcg/tcg-accel-ops-rr.c
++++ b/accel/tcg/tcg-accel-ops-rr.c
+@@ -29,6 +29,7 @@
+ #include "sysemu/replay.h"
+ #include "sysemu/runstate.h"
+ #include "sysemu/cpu-timers.h"
++#include "sysemu/clock-file.h"
+ #include "qemu/main-loop.h"
+ #include "qemu/notify.h"
+ #include "qemu/guest-random.h"
+@@ -270,6 +271,9 @@ static void *rr_cpu_thread_fn(void *arg)
+              * waking up the I/O thread and waiting for completion.
+              */
+             icount_handle_deadline();
++            if (clock_file_enabled()) {
++                clock_file_show(icount_get());
++            }
+ 
+             cpu_budget = icount_percpu_budget(cpu_count);
+             /* Record and replay keep the schedule their logs were made with */
+diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
+index b378787..1d92a3a 100644
+--- a/hw/gpio/esp32_gpio.c
++++ b/hw/gpio/esp32_gpio.c
+@@ -18,6 +18,7 @@
+ #include "qemu/error-report.h"
+ #include "qapi/error.h"
+ #include "sysemu/qtest.h"
++#include "sysemu/clock-file.h"
+ #include "qapi/visitor.h"
+ #include "hw/hw.h"
+ #include "hw/sysbus.h"
+@@ -1964,6 +1965,8 @@ static void esp32_gpio_reset_hold(Object *obj, ResetType type)
+ /* Beyond the chip's rating, which the SoC reports: a circuit may overshoot it */
+ #define LAB_MAX_SUPPLY_MV 10000
+ #define LAB_MAX_NS 60000000000ULL
++#define LAB_MAX_LINES 10001
++#define LAB_MAX_PENDING 10000
+ 
+ /* Digital contact harness. External levels never modify the output tap. */
+ typedef struct {
+@@ -1992,7 +1995,7 @@ typedef struct {
+ 
+ typedef struct Esp32Lab {
+     LabInput inputs[ESP_GPIO_MAX_PINS];
+-    GQueue pending;
++    GSequence *pending;     /* by deadline; simultaneous edges in the order they came */
+     QEMUTimer *timer;
+     char command[32];
+     unsigned used;
+@@ -2006,14 +2009,15 @@ static void lab_invalid(void)
+     exit(EXIT_FAILURE);
+ }
+ 
+-static void lab_emit(Esp32GpioState *s, const char *text)
++static void lab_emit(Esp32GpioState *s, const char *text, int64_t now)
+ {
+     int len = strlen(text);
+ 
+-    if (++s->lab->emitted > 10001 ||
++    if ((!s->lab_clock && ++s->lab->emitted > LAB_MAX_LINES) ||
+         qemu_chr_fe_write_all(&s->lab_events, (const uint8_t *)text, len) != len) {
+         lab_invalid();
+     }
++    clock_file_show(now);
+ }
+ 
+ static void lab_apply_voltage(Esp32GpioState *s, LabEdge edge, int64_t now)
+@@ -2025,7 +2029,7 @@ static void lab_apply_voltage(Esp32GpioState *s, LabEdge edge, int64_t now)
+     input->mv = edge.value;
+     snprintf(line, sizeof(line), "A %" PRId64 " %u %u\n", now, edge.pin,
+              edge.value);
+-    lab_emit(s, line);
++    lab_emit(s, line, now);
+ }
+ 
+ void esp32_gpio_set_lab_power(Esp32GpioState *s, const Esp32LabPowerOps *ops,
+@@ -2041,7 +2045,7 @@ static void lab_apply_power(Esp32GpioState *s, LabEdge edge, int64_t now)
+ 
+     snprintf(line, sizeof(line), "%c %" PRId64 " %u\n", edge.level, now,
+              edge.value);
+-    lab_emit(s, line);
++    lab_emit(s, line, now);
+     if (edge.level == LAB_SUPPLY) {
+         s->lab_power->set_supply(s->lab_power_opaque, edge.value);
+     } else {
+@@ -2059,7 +2063,7 @@ void esp32_gpio_lab_detector(Esp32GpioState *s, bool low, unsigned threshold)
+         return;
+     }
+     snprintf(line, sizeof(line), "B %" PRId64 " %d %u\n", now, low, threshold);
+-    lab_emit(s, line);
++    lab_emit(s, line, now);
+ }
+ 
+ bool esp32_gpio_lab_voltage(void *opaque, unsigned gpio, unsigned *mv)
+@@ -2106,7 +2110,7 @@ static void lab_apply(Esp32GpioState *s, LabEdge edge, int64_t now)
+         snprintf(line, sizeof(line), "F %" PRId64 " %d %u %c\n",
+                  now, edge.source, edge.pin, level);
+     }
+-    lab_emit(s, line);
++    lab_emit(s, line, now);
+ }
+ 
+ /*
+@@ -2120,19 +2124,19 @@ static void lab_run(Esp32GpioState *s, bool may_reset)
+ {
+     Esp32Lab *lab = s->lab;
+     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+-    LabEdge *head;
+ 
+     if (lab->applying || !esp32_trace_in_window(now)) {
+         return;
+     }
+-    while ((head = g_queue_peek_head(&lab->pending))) {
+-        LabEdge edge = *head;
++    while (!g_sequence_is_empty(lab->pending)) {
++        GSequenceIter *head = g_sequence_get_begin_iter(lab->pending);
++        LabEdge edge = *(LabEdge *)g_sequence_get(head);
+ 
+         if (edge.deadline > now || (edge.level == LAB_ENABLE && !may_reset)) {
+             timer_mod_ns(lab->timer, edge.deadline);
+             break;
+         }
+-        g_free(g_queue_pop_head(&lab->pending));
++        g_sequence_remove(head);
+         lab->applying = true;
+         lab_apply(s, edge, now);
+         lab->applying = false;
+@@ -2144,25 +2148,24 @@ static void lab_timer(void *opaque)
+     lab_run(opaque, true);
+ }
+ 
++static int lab_compare_deadlines(gconstpointer a, gconstpointer b, gpointer unused)
++{
++    int64_t first = ((const LabEdge *)a)->deadline;
++    int64_t second = ((const LabEdge *)b)->deadline;
++
++    return (first > second) - (first < second);
++}
++
+ static void lab_schedule(Esp32GpioState *s, LabEdge edge)
+ {
+-    GQueue *queue = &s->lab->pending;
+-    LabEdge *item = g_new(LabEdge, 1);
+-    GList *pos = queue->tail;
++    GSequence *pending = s->lab->pending;
+ 
+-    if (queue->length >= 10000) {
++    if (!s->lab_clock && g_sequence_get_length(pending) >= LAB_MAX_PENDING) {
+         lab_invalid();
+     }
+-    *item = edge;
+-    /* Stable order for simultaneous edges, including back-to-back pulses. */
+-    while (pos && ((LabEdge *)pos->data)->deadline > edge.deadline) {
+-        pos = pos->prev;
+-    }
+-    if (pos) {
+-        g_queue_insert_after(queue, pos, item);
+-    } else {
+-        g_queue_push_head(queue, item);
+-    }
++    /* Goes behind its equals: simultaneous edges keep their order. */
++    g_sequence_insert_sorted(pending, g_memdup2(&edge, sizeof(edge)),
++                             lab_compare_deadlines, NULL);
+ }
+ 
+ static void lab_sample(Esp32GpioState *s, int64_t now)
+@@ -2200,6 +2203,12 @@ static uint64_t lab_number(const char *field, uint64_t max)
+     return n;
+ }
+ 
++/* A time or a delay of the script */
++static int64_t lab_time(Esp32GpioState *s, const char *field)
++{
++    return lab_number(field, s->lab_clock ? ESP32_LAB_CLOCK_NS_MAX : LAB_MAX_NS);
++}
++
+ static unsigned lab_pin(const char *field)
+ {
+     unsigned pin = lab_number(field, ESP_GPIO_MAX_PINS - 1);
+@@ -2235,11 +2244,11 @@ static void lab_line(Esp32GpioState *s, const char *line, bool live)
+             lab_invalid();
+         }
+         input->source = source;
+-        input->delay = lab_number(fields[3], LAB_MAX_NS);
++        input->delay = lab_time(s, fields[3]);
+         input->inverted = lab_number(fields[4], 1);
+     } else if (count == (live ? 3 : 4) && !strcmp(fields[0], "I")) {
+         int64_t when = live ? qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
+-                            : lab_number(fields[1], LAB_MAX_NS);
++                            : lab_time(s, fields[1]);
+         char level = '0' + lab_number(fields[count - 1], 1);
+ 
+         pin = lab_pin(fields[count - 2]);
+@@ -2253,13 +2262,13 @@ static void lab_line(Esp32GpioState *s, const char *line, bool live)
+     } else if (!live && count == 3 && s->lab_power &&
+                (!strcmp(fields[0], "E") || !strcmp(fields[0], "V"))) {
+         char kind = fields[0][0];
+-        int64_t when = lab_number(fields[1], LAB_MAX_NS);
++        int64_t when = lab_time(s, fields[1]);
+ 
+         lab_schedule(s, (LabEdge){ when, -1, 0, kind,
+                                    lab_number(fields[2], kind == LAB_ENABLE ? 1
+                                               : LAB_MAX_SUPPLY_MV) });
+     } else if (!live && count == 4 && !strcmp(fields[0], "A")) {
+-        int64_t when = lab_number(fields[1], LAB_MAX_NS);
++        int64_t when = lab_time(s, fields[1]);
+ 
+         pin = lab_pin(fields[2]);
+         input = &s->lab->inputs[pin];
+@@ -2314,11 +2323,12 @@ static void lab_init(Esp32GpioState *s)
+         lab_invalid();
+     }
+     s->lab = g_new0(Esp32Lab, 1);
++    s->lab->pending = g_sequence_new(g_free);
+     for (unsigned i = 0; i < ESP_GPIO_MAX_PINS; i++) {
+         s->lab->inputs[i].source = -1;
+     }
+     s->lab->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, lab_timer, s);
+-    lab_emit(s, "trace-lab 1\n");
++    lab_emit(s, "trace-lab 1\n", 0);
+     file = fopen(s->lab_script, "r");
+     if (!file) {
+         lab_invalid();
+@@ -2411,6 +2421,7 @@ static Property esp32_gpio_properties[] = {
+     DEFINE_PROP_UINT32("strap_mode", Esp32GpioState, strap_mode, 0),
+     DEFINE_PROP_CHR("tap", Esp32GpioState, tap),
+     DEFINE_PROP_STRING("lab-script", Esp32GpioState, lab_script),
++    DEFINE_PROP_STRING("lab-clock", Esp32GpioState, lab_clock),
+     DEFINE_PROP_CHR("lab-events", Esp32GpioState, lab_events),
+     DEFINE_PROP_CHR("lab-control", Esp32GpioState, lab_control),
+     DEFINE_PROP_END_OF_LIST(),
+diff --git a/hw/misc/esp32_trace.c b/hw/misc/esp32_trace.c
+index c7c31f4..80723c7 100644
+--- a/hw/misc/esp32_trace.c
++++ b/hw/misc/esp32_trace.c
+@@ -47,6 +47,7 @@
+ #include "qemu/timer.h"
+ #include "qemu/error-report.h"
+ #include "chardev/char-fe.h"
++#include "sysemu/clock-file.h"
+ #include "sysemu/runstate.h"
+ #include "hw/misc/esp32_trace.h"
+ #include "hw/misc/esp32_trace_internal.h"
+@@ -137,6 +138,7 @@ static void trace_record(char kind, uint64_t now, const char *body)
+     line = g_strdup_printf("%c %" PRIu64 " %s\n", kind, now, body);
+     trace_write_text(line);
+     g_free(line);
++    clock_file_show(now);
+ }
+ 
+ void esp32_trace_set_end_ns(int64_t end_ns)
+diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
+index e64ad5d..7e9a626 100644
+--- a/hw/xtensa/esp32.c
++++ b/hw/xtensa/esp32.c
+@@ -38,6 +38,7 @@
+ #include "hw/misc/esp32_trace.h"
+ #include "hw/misc/esp32_trace_internal.h"
+ #include "sysemu/sysemu.h"
++#include "sysemu/clock-file.h"
+ #include "sysemu/reset.h"
+ #include "sysemu/cpus.h"
+ #include "sysemu/runstate.h"
+@@ -1458,6 +1459,7 @@ static void esp32_trace_end_timer_cb(void *opaque)
+ 
+     bool certify = esp32_trace_seal_at_bound();
+ 
++    clock_file_show(ms->trace_end_armed_ns);
+     if (ms->esp32.fault_failed) {
+         /* The events device failed in this run: no line and status 1, whatever the tap says */
+         qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_HOST_ERROR, 1);
+@@ -1475,26 +1477,44 @@ static void esp32_trace_end_timer_cb(void *opaque)
+                                            exit_code);
+ }
+ 
++static void trace_end_ns_error(Error **errp, uint64_t max)
++{
++    error_setg(errp, "trace-end-ns must be a decimal integer from 1 to %" PRIu64,
++               max);
++}
++
+ static void esp32_machine_set_trace_end_ns(Object *obj, const char *value,
+                                            Error **errp)
+ {
+     Esp32MachineState *ms = ESP32_MACHINE(obj);
+-    const char *end = NULL;
+     uint64_t ns = 0;
+ 
+     /* Canonical decimal: no sign, space, suffix, leading zero or empty text */
+     if (value[0] == '\0' || value[0] == '0' ||
+-        strspn(value, "0123456789") != strlen(value) ||
+-        qemu_strtou64(value, &end, 10, &ns) != 0 || *end != '\0' ||
+-        ns < 1 || ns > ESP32_TRACE_END_NS_MAX) {
+-        error_setg(errp,
+-                   "trace-end-ns must be a decimal integer from 1 to %" PRIu64,
+-                   (uint64_t)ESP32_TRACE_END_NS_MAX);
++        strspn(value, "0123456789") != strlen(value)) {
++        trace_end_ns_error(errp, ESP32_TRACE_END_NS_MAX);
+         return;
+     }
++    /* A number too large for the type becomes its largest value, which is refused */
++    qemu_strtou64(value, NULL, 10, &ns);
+     ms->trace_end_ns = ns;
+ }
+ 
++/*
++ * The limit depends on the GPIO block's lab-clock, so it is checked once the
++ * block has its properties. A run with the clock file can be followed and
++ * stopped from outside: it is bounded only by what a JSON number holds exactly.
++ */
++static void esp32_machine_check_trace_end_ns(Esp32MachineState *ms)
++{
++    uint64_t max = ms->esp32.gpio.lab_clock ? ESP32_LAB_CLOCK_NS_MAX
++                                            : ESP32_TRACE_END_NS_MAX;
++
++    if (ms->trace_end_ns > max) {
++        trace_end_ns_error(&error_fatal, max);
++    }
++}
++
+ static void esp32_machine_set_trace_faults(Object *obj, const char *value,
+                                            Error **errp)
+ {
+@@ -1522,12 +1542,17 @@ static void esp32_machine_init(MachineState *machine)
+     }
+ 
+     Esp32MachineState *ms = ESP32_MACHINE(machine);
+-    /* The tap's bound, set before the SoC (and so the tap) is realized */
+-    esp32_trace_set_end_ns((int64_t)ms->trace_end_ns);
+     object_initialize_child(OBJECT(ms), "soc", &ms->esp32, TYPE_ESP32_SOC);
+ 
+     Esp32SocState *ss = ESP32_SOC(&ms->esp32);
+ 
++    esp32_machine_check_trace_end_ns(ms);
++    /* The tap's bound, set before the SoC (and so the tap) is realized */
++    esp32_trace_set_end_ns((int64_t)ms->trace_end_ns);
++    if (ss->gpio.lab_clock) {
++        clock_file_open(ss->gpio.lab_clock, ms->trace_end_ns, &error_fatal);
++    }
++
+     if (blk) {
+         ss->dport.flash_blk = blk;
+     }
+@@ -1671,7 +1696,7 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
+     object_class_property_add_str(oc, "trace-end-ns", NULL,
+                                   esp32_machine_set_trace_end_ns);
+     desc = g_strdup_printf("stop at this virtual time in nanoseconds (1 to "
+-                           "%" PRIu64 ")", (uint64_t)ESP32_TRACE_END_NS_MAX);
++                           "%" PRIu64 "; more with lab-clock)", (uint64_t)ESP32_TRACE_END_NS_MAX);
+     object_class_property_set_description(oc, "trace-end-ns", desc);
+     g_free(desc);
+     object_class_property_add_str(oc, "trace-faults", NULL,
+diff --git a/hw/xtensa/esp32_fault.c b/hw/xtensa/esp32_fault.c
+index 8490594..8655a44 100644
+--- a/hw/xtensa/esp32_fault.c
++++ b/hw/xtensa/esp32_fault.c
+@@ -78,7 +78,8 @@
+ #include "hw/misc/esp32_trace.h"
+ #include "hw/xtensa/esp32_fault.h"
+ 
+-#define FAULT_MAX_NS ESP32_TRACE_END_NS_MAX
++/* The largest time in a schedule (900 s), also where the lab clock lifts the bound's limit */
++#define FAULT_MAX_NS 900000000000ULL
+ #define FAULT_MAX_PAD 39
+ #define FAULT_MAX_OCCURRENCE 16
+ 
+diff --git a/include/hw/gpio/esp32_gpio.h b/include/hw/gpio/esp32_gpio.h
+index b74bc01..93e40da 100644
+--- a/include/hw/gpio/esp32_gpio.h
++++ b/include/hw/gpio/esp32_gpio.h
+@@ -42,6 +42,8 @@ FIELD(GPIO_FUNC0_OUT_SEL_CFG, OEN_INV_SEL, 11, 1)
+ #define ESP32_GPIO_SIG_GPIO 256
+ #define ESP32_GPIO_RTCIO_COUNT 33
+ #define ESP32_GPIO_MATRIX_SIGNALS 256
++/* The largest virtual time of a run with lab-clock, also in its lab script: 2^53 - 1 */
++#define ESP32_LAB_CLOCK_NS_MAX 9007199254740991ULL
+ /* The pad state text: "<drive> <pull> <source>", 16 bytes with the NUL */
+ #define ESP32_GPIO_STATE_LEN 16
+ 
+@@ -106,6 +108,8 @@ typedef struct Esp32GpioState {
+     uint64_t lab_input_mask;
+     uint64_t lab_input_value;
+     char *lab_script;
++    /* The file with the virtual time. A run that has it has no limits on the lab's times and counts. */
++    char *lab_clock;
+     CharBackend lab_events;
+     CharBackend lab_control;
+     struct Esp32Lab *lab;
+diff --git a/include/hw/xtensa/esp32.h b/include/hw/xtensa/esp32.h
+index a3ddc74..8e60a3d 100644
+--- a/include/hw/xtensa/esp32.h
++++ b/include/hw/xtensa/esp32.h
+@@ -99,7 +99,7 @@ typedef struct Esp32SocState {
+     bool fault_failed;
+ } Esp32SocState;
+ 
+-/* The largest virtual time the machine accepts for its bound and a schedule (900 s) */
++/* The largest virtual time the machine accepts for its bound (900 s) */
+ #define ESP32_TRACE_END_NS_MAX 900000000000ULL
+ 
+ /* Input: a scheduled fault stalls CPU n while its level is high */
+diff --git a/include/sysemu/clock-file.h b/include/sysemu/clock-file.h
+new file mode 100644
+index 0000000..db35c94
+--- /dev/null
++++ b/include/sysemu/clock-file.h
+@@ -0,0 +1,25 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * The virtual clock in a file, for a reader outside QEMU: 8 bytes, the time in
++ * nanoseconds, little-endian. What the devices wrote about events before that
++ * time is already with the host.
++ */
++
++#ifndef SYSEMU_CLOCK_FILE_H
++#define SYSEMU_CLOCK_FILE_H
++
++/* With sleep=on the clock stands while every CPU is idle: it catches up this often */
++#define CLOCK_FILE_IDLE_NS (50 * 1000 * 1000)
++
++/* Creates the file at zero. It never shows more than end_ns (0: no end). */
++bool clock_file_open(const char *path, int64_t end_ns, Error **errp);
++bool clock_file_enabled(void);
++
++/*
++ * Shows a value of the virtual clock. Called with the BQL, which every device
++ * holds from its reading of the clock to its last write about that moment.
++ */
++void clock_file_show(int64_t now_ns);
++
++#endif
+diff --git a/system/clock-file.c b/system/clock-file.c
+new file mode 100644
+index 0000000..02d0d76
+--- /dev/null
++++ b/system/clock-file.c
+@@ -0,0 +1,53 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * The virtual clock in a file (see sysemu/clock-file.h).
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/atomic.h"
++#include "qemu/bswap.h"
++#include "sysemu/clock-file.h"
++
++static uint64_t *clock_word;
++static int64_t clock_shown_ns;
++static int64_t clock_end_ns;
++
++bool clock_file_open(const char *path, int64_t end_ns, Error **errp)
++{
++    const uint64_t zero = 0;
++    void *word = MAP_FAILED;
++    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
++
++    /* Written, not only extended: a store to a page without room is a SIGBUS */
++    if (fd >= 0 && pwrite(fd, &zero, sizeof(zero), 0) == sizeof(zero)) {
++        word = mmap(NULL, sizeof(zero), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    }
++    if (word == MAP_FAILED) {
++        error_setg_errno(errp, errno, "could not create the clock file '%s'", path);
++    } else {
++        clock_word = word;
++        clock_end_ns = end_ns > 0 ? end_ns : INT64_MAX;
++    }
++    if (fd >= 0) {
++        close(fd);
++    }
++    return clock_word != NULL;
++}
++
++bool clock_file_enabled(void)
++{
++    return clock_word != NULL;
++}
++
++void clock_file_show(int64_t now_ns)
++{
++    int64_t ns = MIN(now_ns, clock_end_ns);
++
++    if (clock_word && ns > clock_shown_ns) {
++        clock_shown_ns = ns;
++        /* After every write about an earlier moment, for a reader on another CPU */
++        qatomic_store_release(clock_word, cpu_to_le64(ns));
++    }
++}
+diff --git a/system/meson.build b/system/meson.build
+index 4952f4b..b38b752 100644
+--- a/system/meson.build
++++ b/system/meson.build
+@@ -9,6 +9,7 @@ specific_ss.add(when: 'CONFIG_SYSTEM_ONLY', if_true: [files(
+ system_ss.add(files(
+   'balloon.c',
+   'bootdevice.c',
++  'clock-file.c',
+   'cpus.c',
+   'cpu-timers.c',
+   'datadir.c',
+diff --git a/tests/qtest/esp32-lab-clock-test.c b/tests/qtest/esp32-lab-clock-test.c
+new file mode 100644
+index 0000000..8f52734
+--- /dev/null
++++ b/tests/qtest/esp32-lab-clock-test.c
+@@ -0,0 +1,397 @@
++/*
++ * The clock file of the classic ESP32 machine's lab (lab-clock), and the limits
++ * that hold only without it. A reader outside QEMU is what the file is for, so
++ * these cases run the emulator binary named by QTEST_QEMU_BINARY, without
++ * firmware, and read its files while it works.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/atomic.h"
++#include "qemu/bswap.h"
++#include <glib/gstdio.h>
++#include <sys/wait.h>
++#include "libqtest.h"
++
++#define SCRIPT "script"
++#define CLOCK "clock"
++#define EVENTS "events"
++#define TAP "tap"
++#define ERRORS "errors"
++#define SAMPLE_US 50
++/* A run still going after this long has started, and is ended */
++#define ACCEPT_WALL_US (3 * G_USEC_PER_SEC)
++#define WALL_LIMIT_US (60 * G_USEC_PER_SEC)
++#define OVER_BUDGET "over-budget ESP32 lab stream"
++#define BOUND_MESSAGE "trace-end-ns must be a decimal integer from 1 to "
++
++typedef struct {
++    int64_t clock;
++    int64_t events;
++    int64_t tap;
++} Sample;
++
++typedef struct {
++    char *dir;
++    bool clock;
++    bool realtime;
++    bool ended_by_test;
++    int code;
++    GArray *samples;
++} Run;
++
++static Run *run_new(const char *script, bool clock)
++{
++    Run *run = g_new0(Run, 1);
++    g_autofree char *path = NULL;
++
++    run->dir = g_dir_make_tmp("lab-clock-XXXXXX", NULL);
++    g_assert_nonnull(run->dir);
++    path = g_build_filename(run->dir, SCRIPT, NULL);
++    g_assert_true(g_file_set_contents(path, script, -1, NULL));
++    run->clock = clock;
++    run->samples = g_array_new(FALSE, FALSE, sizeof(Sample));
++    return run;
++}
++
++static void run_free(Run *run)
++{
++    static const char *const names[] = { SCRIPT, CLOCK, EVENTS, TAP, ERRORS };
++
++    for (size_t i = 0; i < G_N_ELEMENTS(names); i++) {
++        g_autofree char *path = g_build_filename(run->dir, names[i], NULL);
++
++        g_unlink(path);
++    }
++    g_assert_cmpint(g_rmdir(run->dir), ==, 0);
++    g_array_free(run->samples, TRUE);
++    g_free(run->dir);
++    g_free(run);
++}
++
++static char *run_text(Run *run, const char *name)
++{
++    g_autofree char *path = g_build_filename(run->dir, name, NULL);
++    char *text = NULL;
++
++    g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
++    return text;
++}
++
++static int64_t run_size(Run *run, const char *name)
++{
++    g_autofree char *path = g_build_filename(run->dir, name, NULL);
++    GStatBuf info;
++
++    return g_stat(path, &info) == 0 ? info.st_size : 0;
++}
++
++/* The clock first, then the files, as the order in the emulator allows */
++static void run_sample(Run *run)
++{
++    g_autofree char *path = g_build_filename(run->dir, CLOCK, NULL);
++    uint64_t word = 0;
++    Sample sample;
++    int fd = open(path, O_RDONLY);
++
++    if (fd < 0) {
++        return;
++    }
++    if (pread(fd, &word, sizeof(word), 0) == sizeof(word)) {
++        smp_rmb();
++        sample.clock = le64_to_cpu(word);
++        sample.events = run_size(run, EVENTS);
++        sample.tap = run_size(run, TAP);
++        g_array_append_val(run->samples, sample);
++    }
++    close(fd);
++}
++
++static void run_emulator(Run *run, const char *machine, gint64 wall_us)
++{
++    g_autofree char *errors = g_build_filename(run->dir, ERRORS, NULL);
++    g_autofree char *clock = run->clock
++        ? g_strdup_printf("-global driver=esp32.gpio,property=lab-clock,value=%s/" CLOCK, run->dir)
++        : g_strdup("");
++    g_autofree char *command = g_strdup_printf(
++        "%s -machine esp32,%s -smp 2 -display none -monitor none -serial null -nic none "
++        "-icount shift=3,align=off,sleep=%s "
++        "-chardev file,id=tap,path=%s/" TAP " -global driver=esp32.gpio,property=tap,value=tap "
++        "-global driver=esp32.gpio,property=lab-script,value=%s/" SCRIPT " "
++        "-chardev file,id=events,path=%s/" EVENTS " "
++        "-global driver=esp32.gpio,property=lab-events,value=events "
++        "-chardev null,id=control -global driver=esp32.gpio,property=lab-control,value=control %s",
++        getenv("QTEST_QEMU_BINARY"), machine, run->realtime ? "on" : "off",
++        run->dir, run->dir, run->dir, clock);
++    g_auto(GStrv) argv = NULL;
++    gint64 deadline = g_get_monotonic_time() + wall_us;
++    int fd = open(errors, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++    int status = 0;
++    pid_t pid;
++
++    g_assert_cmpint(fd, >=, 0);
++    g_assert_true(g_shell_parse_argv(command, NULL, &argv, NULL));
++    pid = fork();
++    g_assert_cmpint(pid, >=, 0);
++    if (pid == 0) {
++        dup2(fd, STDERR_FILENO);
++        execvp(argv[0], argv);
++        _exit(127);
++    }
++    close(fd);
++    while (waitpid(pid, &status, WNOHANG) == 0) {
++        if (g_get_monotonic_time() > deadline) {
++            run->ended_by_test = true;
++            kill(pid, SIGKILL);
++            g_assert_cmpint(waitpid(pid, &status, 0), ==, pid);
++            break;
++        }
++        run_sample(run);
++        g_usleep(SAMPLE_US);
++    }
++    run_sample(run);
++    run->code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
++}
++
++static void expect_started(const char *machine, const char *script, bool clock)
++{
++    Run *run = run_new(script, clock);
++
++    run_emulator(run, machine, ACCEPT_WALL_US);
++    g_assert_true(run->ended_by_test);
++    run_free(run);
++}
++
++static void expect_ended(const char *machine, const char *script, bool clock)
++{
++    Run *run = run_new(script, clock);
++
++    run_emulator(run, machine, WALL_LIMIT_US);
++    g_assert_false(run->ended_by_test);
++    g_assert_cmpint(run->code, ==, 0);
++    run_free(run);
++}
++
++static void expect_refused(const char *machine, const char *script, bool clock,
++                           const char *why)
++{
++    Run *run = run_new(script, clock);
++    g_autofree char *errors = NULL;
++
++    run_emulator(run, machine, WALL_LIMIT_US);
++    errors = run_text(run, ERRORS);
++    g_assert_false(run->ended_by_test);
++    g_assert_cmpint(run->code, ==, 1);
++    g_assert_nonnull(strstr(errors, why));
++    run_free(run);
++}
++
++static void test_bound(void)
++{
++    expect_started("trace-end-ns=900000000000", "", false);
++    expect_refused("trace-end-ns=900000000001", "", false, BOUND_MESSAGE "900000000000\n");
++    expect_refused("trace-end-ns=99999999999999999999999", "", false,
++                   BOUND_MESSAGE "900000000000\n");
++    expect_started("trace-end-ns=9007199254740991", "", true);
++    expect_refused("trace-end-ns=9007199254740992", "", true,
++                   BOUND_MESSAGE "9007199254740991\n");
++    expect_refused("trace-end-ns=99999999999999999999999", "", true,
++                   BOUND_MESSAGE "9007199254740991\n");
++}
++
++/* The schedule of faults keeps its own limit */
++static void test_fault_times(void)
++{
++    for (int clock = 0; clock < 2; clock++) {
++        expect_refused("trace-end-ns=900000000000,trace-faults=t=900000000001:reset=dig",
++                       "", clock, "invalid time trigger");
++        expect_started("trace-end-ns=900000000000,trace-faults=t=899999999999:reset=dig",
++                       "", clock);
++    }
++    expect_refused("trace-end-ns=9007199254740991,trace-faults=t=900000000001:reset=dig",
++                   "", true, "invalid time trigger");
++}
++
++static void test_script_times(void)
++{
++    static const struct {
++        const char *longest;
++        const char *longer;
++        bool clock;
++    } cases[] = {
++        { "60000000000", "60000000001", false },
++        { "9007199254740991", "9007199254740992", true },
++    };
++
++    for (size_t i = 0; i < G_N_ELEMENTS(cases); i++) {
++        static const char *const lines[] = {
++            "I %s 27 1\n", "F 25 32 %s 0\n", "A %s 33 100\n", "V %s 3300\n", "E %s 0\n",
++        };
++
++        for (size_t j = 0; j < G_N_ELEMENTS(lines); j++) {
++            g_auto(GStrv) parts = g_strsplit(lines[j], "%s", 2);
++            g_autofree char *good = g_strconcat(parts[0], cases[i].longest, parts[1], NULL);
++            g_autofree char *bad = g_strconcat(parts[0], cases[i].longer, parts[1], NULL);
++
++            expect_ended("trace-end-ns=1000", good, cases[i].clock);
++            expect_refused("trace-end-ns=1000", bad, cases[i].clock, OVER_BUDGET);
++        }
++    }
++}
++
++/* count changes of GPIO27, all of them due after a microsecond */
++static char *edges(const char *before, unsigned count)
++{
++    GString *script = g_string_new(before);
++
++    for (unsigned i = 0; i < count; i++) {
++        g_string_append_printf(script, "I 1000 27 %u\n", i & 1);
++    }
++    return g_string_free(script, FALSE);
++}
++
++static void test_waiting_edges(void)
++{
++    g_autofree char *most = edges("", 10000);
++    g_autofree char *more = edges("", 10001);
++
++    expect_ended("trace-end-ns=2000", most, false);
++    expect_refused("trace-end-ns=2000", more, false, OVER_BUDGET);
++    expect_ended("trace-end-ns=2000", more, true);
++}
++
++/* The header is a line too, and so is a pull at the start */
++static void test_event_lines(void)
++{
++    g_autofree char *script = edges("P 32 0\n", 10000);
++    g_autofree char *events = NULL;
++    g_auto(GStrv) lines = NULL;
++    Run *run = run_new(script, true);
++
++    expect_refused("trace-end-ns=2000", script, false, OVER_BUDGET);
++    run_emulator(run, "trace-end-ns=2000", WALL_LIMIT_US);
++    g_assert_cmpint(run->code, ==, 0);
++    events = run_text(run, EVENTS);
++    lines = g_strsplit(events, "\n", -1);
++    g_assert_cmpint(g_strv_length(lines), ==, 10003);
++    /* Simultaneous edges keep the order of the script */
++    for (unsigned i = 0; i < 10000; i++) {
++        g_assert_cmpstr(lines[i + 2], ==, i & 1 ? "I 1000 27 1" : "I 1000 27 0");
++    }
++    run_free(run);
++}
++
++static int64_t sample_clock(Run *run, unsigned i)
++{
++    return g_array_index(run->samples, Sample, i).clock;
++}
++
++/* The clock never falls; returns how many values it had */
++static unsigned check_clock(Run *run, int64_t end_ns)
++{
++    unsigned values = 1;
++
++    g_assert_cmpint(run->code, ==, 0);
++    g_assert_cmpint(run_size(run, CLOCK), ==, 8);
++    for (unsigned i = 1; i < run->samples->len; i++) {
++        g_assert_cmpint(sample_clock(run, i), >=, sample_clock(run, i - 1));
++        values += sample_clock(run, i) != sample_clock(run, i - 1);
++    }
++    g_assert_cmpint(sample_clock(run, run->samples->len - 1), ==, end_ns);
++    return values;
++}
++
++/* Every line that came after a sample tells of the sampled moment or a later one */
++static unsigned check_order(const char *text, int64_t size, int64_t clock)
++{
++    int64_t ns;
++
++    /* The header and the state at the start have no time to compare */
++    if (size == 0 || !text[size]) {
++        return 0;
++    }
++    while (size > 0 && text[size - 1] != '\n') {
++        size--;
++    }
++    ns = g_ascii_strtoll(text + size + 2, NULL, 10);
++    g_assert_cmpint(ns, >=, clock);
++    return 1;
++}
++
++static void test_clock_follows_events(void)
++{
++    GString *script = g_string_new(NULL);
++    g_autofree char *events = NULL;
++    g_autofree char *tap = NULL;
++    unsigned compared = 0;
++    unsigned compared_tap = 0;
++    Run *run;
++
++    /* An edge every microsecond, and every millisecond a restart, which the tap has */
++    for (unsigned us = 1; us < 200000; us++) {
++        g_string_append_printf(script, "I %u000 27 %u\n", us, us & 1);
++        if (us % 1000 == 0) {
++            g_string_append_printf(script, "E %u000 0\nE %u100 1\n", us, us);
++        }
++    }
++    run = run_new(script->str, true);
++    run_emulator(run, "trace-end-ns=200000000", WALL_LIMIT_US);
++    g_assert_cmpuint(check_clock(run, 200000000), >, 100);
++    events = run_text(run, EVENTS);
++    tap = run_text(run, TAP);
++    for (unsigned i = 0; i < run->samples->len; i++) {
++        Sample *sample = &g_array_index(run->samples, Sample, i);
++
++        if (sample->clock > 0) {
++            compared += check_order(events, sample->events, sample->clock);
++            compared_tap += check_order(tap, sample->tap, sample->clock);
++        }
++    }
++    g_assert_cmpuint(compared, >, 100);
++    g_assert_cmpuint(compared_tap, >, 100);
++    g_string_free(script, TRUE);
++    run_free(run);
++}
++
++/* In real time the clock goes on while the chip is off and no timer is near */
++static void test_clock_goes_on_in_sleep(void)
++{
++    Run *run = run_new("E 0 0\n", true);
++
++    run->realtime = true;
++    run_emulator(run, "trace-end-ns=2000000000", WALL_LIMIT_US);
++    g_assert_cmpuint(check_clock(run, 2000000000), >=, 8);
++    run_free(run);
++}
++
++static void test_clock_needs_its_file(void)
++{
++    Run *run = run_new("", true);
++    g_autofree char *path = g_build_filename(run->dir, CLOCK, NULL);
++    g_autofree char *errors = NULL;
++
++    g_assert_cmpint(g_mkdir(path, 0700), ==, 0);
++    run_emulator(run, "trace-end-ns=1000", WALL_LIMIT_US);
++    errors = run_text(run, ERRORS);
++    g_assert_cmpint(run->code, ==, 1);
++    g_assert_nonnull(strstr(errors, "could not create the clock file"));
++    g_assert_cmpint(g_rmdir(path), ==, 0);
++    run_free(run);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    if (getenv("QTEST_QEMU_BINARY") == NULL) {
++        g_test_skip("QTEST_QEMU_BINARY is not set");
++        return g_test_run();
++    }
++    g_test_add_func("/esp32/lab-clock/bound", test_bound);
++    g_test_add_func("/esp32/lab-clock/fault-times", test_fault_times);
++    g_test_add_func("/esp32/lab-clock/script-times", test_script_times);
++    g_test_add_func("/esp32/lab-clock/waiting-edges", test_waiting_edges);
++    g_test_add_func("/esp32/lab-clock/event-lines", test_event_lines);
++    g_test_add_func("/esp32/lab-clock/follows-events", test_clock_follows_events);
++    g_test_add_func("/esp32/lab-clock/goes-on-in-sleep", test_clock_goes_on_in_sleep);
++    g_test_add_func("/esp32/lab-clock/needs-its-file", test_clock_needs_its_file);
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index cce85bd..cf4cb61 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -277,7 +277,7 @@ qtests_xtensa = \
+   ['esp-machine-test'] + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? [
+     'trace-esp32-gpio-test', 'trace-esp32-flash-read-test',
+-    'esp32-trace-end-test', 'trace-esp32-tap-test',
++    'esp32-trace-end-test', 'esp32-lab-clock-test', 'trace-esp32-tap-test',
+     'esp32-faults-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['trace-esp32-rmt-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['trace-esp32-clock-test'] : []) + \
+diff --git a/tests/unit/meson.build b/tests/unit/meson.build
+index 56284ae..826ca8a 100644
+--- a/tests/unit/meson.build
++++ b/tests/unit/meson.build
+@@ -48,7 +48,7 @@ tests = {
+   'test-qapi-util': [],
+   'test-interval-tree': [],
+   'test-fifo': [],
+-  'test-esp32-trace': ['../../hw/misc/esp32_trace.c'],
++  'test-esp32-trace': ['../../hw/misc/esp32_trace.c', '../../system/clock-file.c'],
+   'test-xtensa-ccompare': [],
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+
