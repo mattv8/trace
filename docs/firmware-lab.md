@@ -204,6 +204,13 @@ means the same everywhere: 60 seconds of chip time, 2 minutes of computing,
 ends with an error, which is no passing evidence. It shows no progress and gets
 no more time, but you can stop it. Then it has neither passed nor failed.
 
+If a qualification run needs more than its 2 minutes, the error says so. Run it
+again when the machine has less to do. If the machine cannot work out that much
+chip time in 2 minutes at all, the scenario does not qualify there: shorten it, or
+use a faster machine. While a qualification run works, all recordings and
+experiments of more than 10 seconds of chip time pause, and their time limit
+stands still.
+
 **In progress** in the list of runs shows every open run, how far its chip time
 is, and how long the whole run will take once that can be estimated. If the
 limit is too low for it, **Allow** offers a higher one. A recording or a scenario
@@ -240,8 +247,8 @@ waits, its time limit has not started. The list says what it waits for:
 | Waiting to start | The worker has not looked at the run yet |
 | Waiting for a free emulator | A run must end first. The list says how many runs go before this one |
 | Waiting until another of your runs ends | You already have as many long runs and live views as one person may have at once |
-| Waiting for its turn | An emulator is free, but the processors are busy. Long runs take turns |
-| Paused | The run gave way to another one. It goes on from where it was |
+| Waiting for its turn | An emulator is free, but the processors are busy or a qualification run works. Long runs take turns |
+| Paused | The run gave way to another one, always while a qualification run works. It goes on from where it was |
 | Waiting until a live view is switched off, or a qualification run or an impedance calculation ends | The server has too few processors or emulators for both at once |
 
 Runs of at most 10 seconds of chip time share an emulator of their own on a

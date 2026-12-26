@@ -401,14 +401,18 @@ so, which happens only with a single emulator or if its emulator does not run.
 if there are too few. A run that gives way is paused and keeps its emulator. Short runs,
 live views and impedance do not wait for a processor, except beside a qualification run:
 
-- A qualification run has fixed time limits, so Trace keeps the machine free for it. On a
-  machine with N physical processor cores, at most N - 5 other emulators work beside it, and
-  none with five cores or fewer. Long and short runs above that number pause meanwhile. It
-  lasts 130 seconds at most.
+- A qualification run has a fixed limit of 2 minutes, so Trace keeps the machine free for it.
+  While it works, all long runs pause, on any machine, and their time limit stands still. It
+  begins once they stand still, and lasts 130 seconds at most.
+- On a machine with N physical processor cores, at most N - 5 live views, short runs and
+  impedance calculations work beside it, and none with five cores or fewer. Short runs above
+  that number pause meanwhile.
 - A live view cannot pause. The qualification run waits while more of them are on than may
   work beside it, and a new live view may have to wait for its end.
 - With fewer cores than the table names, a qualification run and an impedance calculation
   take turns, so one waits for the other. Each emulator above seven needs one core more.
+- Trace cannot keep other programs on the machine from working. If they slow a qualification
+  run down so much that it needs more than its 2 minutes, it ends with an error that says so.
 
 **What can wait for hours:**
 
