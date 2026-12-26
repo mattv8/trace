@@ -55,6 +55,10 @@ class FakeBackend:
         self.reaped = []
         self.orphan_calls = []
         self.options = []
+        self.is_first = True
+
+    def hold(self) -> bool:
+        return self.is_first
 
     def ready(self) -> bool:
         return self._ready

@@ -369,8 +369,6 @@ class _UsersRun(_Run):
     def _read_rest(self, *, partial: bool) -> None:
         self.phase = "stream"
         if self._failure is not None:
-            if partial:
-                return
             raise self._failure
         rest = self.recorder.finish(partial=partial)
         has_more = True

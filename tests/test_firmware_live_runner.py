@@ -565,6 +565,24 @@ def test_the_limit_does_not_end_a_run_whose_emulator_ended_meanwhile(tmp_path, m
     assert ending(ledger, run) == "DONE"
 
 
+def test_clearing_away_a_stopped_emulator_takes_no_time_of_the_run(tmp_path):
+    store, ledger, run = prepared(tmp_path, "start")
+    at_end = []
+
+    def execute(root, image, end_ns, pump, *_, allowance):
+        trace(root, lab="")
+        allowance.accepted()
+        ledger.ask_to_stop(run, "B")
+        try:
+            until_ended(allowance)
+        finally:
+            at_end.append(allowance.seconds())
+            time.sleep(0.1)
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    assert Reader(ledger.root).followed(run)["work"]["seconds"] == pytest.approx(at_end[0], abs=1e-3)
+
+
 def test_a_run_that_gets_more_time_without_an_emulator_ends_as_an_error(tmp_path):
     store, ledger, run = prepared(tmp_path, "start")
 

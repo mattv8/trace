@@ -185,6 +185,7 @@ class RunAllowance(Upkeep):
     def look(self) -> None:
         """Raise Ended once the end of the run is decided. Also for the time after its emulator has ended."""
         if self.ending is not None:
+            self._stop_clock()  # Stopping and clearing away its emulator takes none of its time.
             raise Ended(self.ending)
 
     def _run_clock(self, runs: bool) -> None:

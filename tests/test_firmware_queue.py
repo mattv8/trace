@@ -64,7 +64,6 @@ class Machine:
         self._thread = threading.Thread(target=self._work, daemon=True)
 
     def __enter__(self):
-        self.serving.start()
         self._thread.start()
         return self
 
@@ -251,12 +250,31 @@ def test_a_worker_with_one_emulator_shows_itself_while_a_run_uses_it(store):
 def test_a_dead_emulator_gets_no_run_and_the_others_go_on(store, monkeypatch):
     monkeypatch.setattr(worker, "CONFIRM_SECONDS", 1000)  # It dies after its last answer.
     ledger = store.add("one")
-    with Machine(store, 3, 8) as machine:
-        first, short, _ = machine.emulators.values()
+    with Machine(store, 7, 16) as machine:
         wait_for(lambda: all(emulator.is_ready for emulator in machine.serving.emulators.values()))
-        short.is_dead.set()
+        dead = next(emulator for place, emulator in machine.emulators.items() if place.serves == {"short"})
+        dead.is_dead.set()
         assert ended(ledger, request(store, ledger, "start", seconds=5))["work"]["ending"] == "DONE"
-        assert first.runs and not short.runs
+        assert not dead.runs
+
+
+def test_a_second_worker_stands_by_whatever_its_emulators_answer(store):
+    ledger = store.add("one")
+    run, running = request(store, ledger, "start"), request(store, ledger, "experiment")
+    ledger.claim("hosted", running)
+    machine = Machine(store, 7, 16)
+    first, *others = machine.emulators.values()
+    first.is_first = False
+    asked = []
+    for emulator in (first, *others):
+        emulator.ready = lambda: asked.append(1) or True
+    with machine:
+        time.sleep(0.5)
+        assert not asked and not machine.lease.held
+        assert [ledger.get(known)["status"] for known in (run, running)] == ["queued", "running"]
+        first.is_first = True  # The other worker has ended.
+        assert ended(ledger, run)["work"]["ending"] == "DONE"
+        assert ended(ledger, running)["work"]["ending"] == "INTERRUPTED"
 
 
 def test_an_emulator_that_dies_ends_its_run_and_no_other(store):

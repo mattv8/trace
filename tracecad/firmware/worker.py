@@ -226,6 +226,7 @@ class Serving:
         self.emulators = {place: Emulator(place, backend) for place, backend in backends.items()}
         interlock = Interlock(store.root, takes_turns_with_impedance(tuple(backends), cores))
         self.scheduler = Scheduler(tuple(backends), cores, interlock)
+        self._is_first = False
         self._readiness = _Readiness(lease)
         self._entries: dict[tuple[str, str], _Entry] = {}  # All that are queued in a project that answers, or run.
         self._runs: set[threading.Thread] = set()
@@ -238,11 +239,20 @@ class Serving:
         self._reconciling: threading.Thread | None = None
         self._next_reconcile = 0.0
 
-    def start(self) -> None:
-        for emulator in self.emulators.values():
-            threading.Thread(target=emulator.watch, args=(self.closing,), name=f"firmware-{emulator.place.name}", daemon=True).start()
+    def _has_store(self) -> bool:
+        """Whether this is the one worker of the store. Another one stands by, whatever its own emulators answer: two would
+        not know of each other's runs. The place that decides is the only one of older installations."""
+        if not self._is_first:
+            emulators = list(self.emulators.values())
+            self._is_first = emulators[0].backend.hold()
+            if self._is_first:
+                for emulator in emulators:
+                    threading.Thread(target=emulator.watch, args=(self.closing,), name=f"firmware-{emulator.place.name}", daemon=True).start()
+        return self._is_first
 
     def step(self) -> None:
+        if not self._has_store():
+            return
         now = time.monotonic()
         self._reconcile(now)
         self._readiness.check(any(emulator.is_ready for emulator in self.emulators.values()))
@@ -407,7 +417,6 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _terminate)
     lease.remove_stale()
     serving = Serving(store, args.origin, backends, lease, machine_cores())
-    serving.start()
     try:
         while True:
             try:
