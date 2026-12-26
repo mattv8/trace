@@ -8,6 +8,15 @@ from tracecad.sim.devices import DEVICES, known_fault, versions
 from tracecad.sim.models import inspect, resolve
 
 
+def test_every_release_since_results_name_their_models_says_so():
+    """Otherwise the search for the versions behind an older result would try combinations that never existed."""
+    unnamed = {name: [version for version, entry in versions(name).items() if not entry.get("named_in_results")] for name in DEVICES}
+    assert {name: found[-1] for name, found in unnamed.items() if found} == {
+        "aqy212sx": "2", "ss110": "1", "smaj33a": "2", "fuse0466": "2", "lmr36510a": "3", "lmr36510a_switching": "1",
+        "buck_averaged": "1", "buck_switching": "1", "power_mux": "1", "thermal_fuse": "1", "tvs": "1", "tps2116": "3",
+        "ap2112": "1", "tlv803ea29": "2", "tps3808g01": "2"}
+
+
 @pytest.mark.parametrize(("name", "version", "old_digest"), [
     ("lmr36510a", "1", "31bc72b13b643a90c9771b97f254275ba59e14afdddee34af8adf55b47b8f841"),
     ("lmr36510a", "2", "d412cf755438f6ffcadc7e2c03f1558c207eac08426e8911d33ce815ac2d59a0"),
