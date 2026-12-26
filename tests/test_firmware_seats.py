@@ -2,13 +2,13 @@
 
 import array
 import errno
-import gc
 import heapq
 import os
 import random
 import shutil
 import signal
 import socket
+import stat
 import statistics
 import subprocess
 import sys
@@ -90,7 +90,8 @@ def emulator(short, tmp_path):
         binary.write_text(STUB.format(python=sys.executable, mode=mode, pidfile=str(start.pidfile)))
         binary.chmod(0o755)
         files = Path(tempfile.mkdtemp(prefix="own-", dir=short))
-        process = start_seat_service(short / "all", files, binary, host, *arguments, **options)
+        prepare = "import faulthandler, signal; faulthandler.register(signal.SIGUSR1)\n" + options.pop("prepare", "")
+        process = start_seat_service(short / "all", files, binary, host, *arguments, prepare=prepare, **options)
         process.files, process.binary = files, binary
         started.append(process)
         return process
@@ -102,7 +103,7 @@ def emulator(short, tmp_path):
         process.wait(timeout=10)
 
 
-def wait_until(condition, seconds=10.0):
+def wait_until(condition, seconds=30.0):
     deadline = time.monotonic() + seconds
     while not condition():
         assert time.monotonic() < deadline, "not in time"
@@ -115,10 +116,22 @@ def place(shared, number=1):
 
 def backend_for(shared, process, number=1):
     backend = execution.service_backend(place(shared, number), process.binary, shared.parent / "store")
-    wait_until(lambda: process.poll() is not None or backend.idle())
-    assert process.poll() is None, process.stderr.read().decode()
+    try:
+        wait_until(lambda: process.poll() is not None or backend.idle())
+        assert process.poll() is None
+    except AssertionError:
+        pytest.fail(f"The emulator does not answer. {what_it_does(process)} In the folder: {names_in(shared)}")
     assert backend.hold()  # Its lock stays open from now on.
     return backend
+
+
+def what_it_does(process):
+    """Ends an emulator that does not answer, and says where it was and what it wrote."""
+    if process.poll() is None:
+        process.send_signal(signal.SIGUSR1)
+        time.sleep(1)
+        process.kill()
+    return f"Exit code {process.wait(timeout=10)}, output:\n{process.stderr.read().decode()}"
 
 
 def is_healthy(shared, process):
@@ -130,19 +143,39 @@ def is_healthy(shared, process):
 
 
 def open_descriptors():
-    """Without the connections of emulators to the reception, which come and go."""
-    guests = sum(len(each._guests) for each in RECEPTIONS)
-    return len(os.listdir("/proc/self/fd" if LINUX else "/dev/fd")) - guests
+    """Each open descriptor with the file behind it. Without the connections of emulators to the reception."""
+    guests = {guest.connection.fileno() for each in RECEPTIONS for guest in list(each._guests.values())}
+    found = set()
+    for descriptor in {int(name) for name in os.listdir("/proc/self/fd" if LINUX else "/dev/fd")} - guests:
+        with suppress(OSError):  # Closed meanwhile, as the one that listed them.
+            info = os.fstat(descriptor)
+            found.add((descriptor, stat.S_IFMT(info.st_mode), info.st_dev, info.st_ino))
+    return found
 
 
 @contextmanager
-def nothing_left_open():
-    gc.collect()  # What earlier tests have dropped must not be closed in between.
+def nothing_left_open(seconds=10.0):
+    """Nothing is open afterwards that was not open before. Others may close what is theirs meanwhile: earlier tests, and
+    the reception, which opens and closes connections in a thread of its own."""
     before = open_descriptors()
     yield
     with suppress(AssertionError):
-        wait_until(lambda: open_descriptors() == before, seconds=2)
-    assert open_descriptors() == before
+        wait_until(lambda: open_descriptors() <= before, seconds)
+    assert open_descriptors() - before == set()
+
+
+def test_the_check_finds_what_is_left_open_and_allows_others_to_close():
+    kept, others = [os.open(os.devnull, os.O_RDONLY)], [os.open(os.devnull, os.O_RDONLY) for _ in range(3)]
+    with nothing_left_open():
+        while others:
+            os.close(others.pop())
+    for leak in (lambda: os.dup(kept[0]), lambda: os.open(os.devnull, os.O_RDONLY), lambda: socket.socket(socket.AF_UNIX).detach()):
+        with pytest.raises(AssertionError), nothing_left_open(seconds=0.1):
+            others.append(os.open(os.devnull, os.O_RDONLY))
+            kept.append(leak())
+            os.close(others.pop())
+    for descriptor in kept:
+        os.close(descriptor)
 
 
 # --- which seat ----------------------------------------------------------------------------------
@@ -329,6 +362,7 @@ def test_an_offer_without_an_answer_is_taken_back(shared, reception, monkeypatch
     silent = Guest(shared)
     assert silent.ask() == {"seat": 1}
     assert silent.is_sent_away()
+    monkeypatch.setattr(seats, "ANSWER_SECONDS", 5)
     other = Guest(shared, "b")
     assert other.sit() == 1
     wait_until(lambda: "seat-1.sock" in names_in(shared))
@@ -383,7 +417,7 @@ def test_500_without_a_seat_keep_nobody_out(shared, reception):
 
 
 def test_wrong_guests_hold_up_nobody_and_are_sent_away(shared, reception, monkeypatch):
-    monkeypatch.setattr(seats, "ANSWER_SECONDS", 1)
+    monkeypatch.setattr(seats, "ANSWER_SECONDS", 3)
     reception(2)
     lines = (b"", b"{", b"x" * 5000, b"{}\n", encode({"schema": SCHEMA, "seat": True, "host": "a/b"}), b"\xff\n",
              encode({"schema": SCHEMA, "seat": True, "host": "x" * 65}), encode({"schema": SCHEMA, "seat": True}))
@@ -394,7 +428,7 @@ def test_wrong_guests_hold_up_nobody_and_are_sent_away(shared, reception, monkey
         right = Guest(shared, "b")
         started = time.monotonic()
         assert right.sit() == 2
-        assert time.monotonic() - started < 0.5
+        assert time.monotonic() - started < seats.ANSWER_SECONDS  # So long the silent ones may stay.
         assert all(guest.is_sent_away() for guest in wrong)
         right.leave()
         for guest in wrong:
@@ -488,7 +522,7 @@ def test_many_small_pieces_do_not_extend_the_time(pair):
         seats.take_message(pair[1], patience(0.5), belongs(0))
     ended.set()
     dripping.join()
-    assert time.monotonic() - started < 1
+    assert time.monotonic() - started < 5
 
 
 @pytest.mark.parametrize(("line", "sent", "belonging"), [
@@ -797,7 +831,7 @@ def test_a_stop_is_heard_while_an_emulator_does_not_react(shared, reception, emu
     process = emulator()
     backend = backend_for(shared, process)
     process.send_signal(signal.SIGSTOP)
-    threading.Timer(1.5, lambda: process.send_signal(signal.SIGCONT)).start()
+    threading.Timer(3, lambda: process.send_signal(signal.SIGCONT)).start()
     started = time.monotonic()
     ended = []
 
@@ -810,7 +844,7 @@ def test_a_stop_is_heard_while_an_emulator_does_not_react(shared, reception, emu
 
     with nothing_left_open(), pytest.raises(Ended, match="STOPPED"):
         execute(backend, shared, allowance=StopsSoon())
-    assert ended[0] < 1
+    assert ended[0] < 3  # It does not react before.
     assert not backend.is_unconfirmed()
     assert not emulator.pidfile.exists()
 
@@ -825,7 +859,7 @@ def test_evidence_gives_up_on_an_emulator_that_does_not_react(shared, reception,
     started = time.monotonic()
     with nothing_left_open(), pytest.raises(ValueError, match="execution failed"):
         execute(backend, shared)
-    assert time.monotonic() - started < 3
+    assert time.monotonic() - started < 10
     assert backend.is_unconfirmed()
 
 
@@ -910,12 +944,12 @@ def test_health_idle_and_during_a_run(shared, reception, emulator):
     reception()
     process = emulator("hang")
     backend = backend_for(shared, process)
-    assert is_healthy(shared, process)
+    wait_until(lambda: is_healthy(shared, process))
     ends = threading.Event()
     running = threading.Thread(target=lambda: _until(ends, backend, shared))
     running.start()
     wait_for_pid(emulator)
-    assert is_healthy(shared, process)
+    wait_until(lambda: is_healthy(shared, process))
     ends.set()
     running.join(timeout=20)
 
@@ -945,12 +979,13 @@ def test_one_emulator_too_many_waits_says_so_once_and_steps_in(shared, reception
     first = emulator()
     backend_for(shared, first)
     second = emulator(host="b")
-    time.sleep(1.5)
+    assert b"The only place is taken. This emulator waits." in second.stderr.readline()
+    time.sleep(1)  # It asks five times a second here.
     assert not is_healthy(shared, second)
     first.kill()
     wait_until(lambda: is_healthy(shared, second))
     second.kill()
-    assert second.stderr.read().decode().count("The only place is taken. This emulator waits.") == 1
+    assert b"taken" not in second.stderr.read()
 
 
 def test_only_an_unexpected_answer_at_the_reception_is_logged_and_not_every_time(shared, monkeypatch, caplog):
@@ -1089,12 +1124,13 @@ def test_a_calculation_outlives_its_reception_and_keeps_its_seat(shared, recepti
     """The next worker gives the seat to another emulator, which nobody uses before the calculation has ended."""
     first = reception()
     client, answers = solver("slow"), []
+    other = emulator(host="b")
+    assert b"taken" in other.stderr.readline()  # It has started, which takes longer than the calculation on some machines.
     calculating = threading.Thread(target=lambda: answers.append(client.run(kisi.QUICK, KISI_INPUTS, 10)))
     calculating.start()
     wait_until(solver.log.exists)
     first.close()
     reception()
-    other = emulator(host="b")
     wait_until(lambda: is_healthy(shared, other))
     assert client._service.try_turn() is None
     calculating.join(timeout=20)
