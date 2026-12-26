@@ -206,4 +206,30 @@ describe('follow', () => {
     expect(calls).toBe(3)
     expect(changes.at(-1)).toMatchObject({ phase: 'off', eventsNext: 2 })
   })
+
+  it('reads on in sequence if the server has no marks', async () => {
+    const cursors: number[] = []
+    const lost: boolean[] = []
+    const end = await follow({
+      session: { ...initial(), phase: 'on' }, signal: new AbortController().signal, now: () => 0, wait: async () => {},
+      marks: async () => { throw new ApiError(404, 'no such route') },
+      poll: async cursor => {
+        cursors.push(cursor.eventsAfter)
+        const next = cursor.eventsAfter + 1
+        return answer({ phase: next < 12 ? 'on' : 'off', events: [event], next, more: next < 12 })
+      },
+      onChange: state => lost.push(state.lost),
+    })
+    expect(end).toBe('ended')
+    expect(cursors).toEqual(Array.from({ length: 12 }, (_, index) => index))
+    expect(lost).not.toContain(true)
+  })
+
+  it('says that nobody is signed in if the marks say so', async () => {
+    await expect(follow({
+      session: { ...initial(), phase: 'on' }, signal: new AbortController().signal, now: () => 0, wait: async () => {}, onChange: () => {},
+      marks: async () => { throw new ApiError(401, 'auth') },
+      poll: async cursor => answer({ events: [event], next: cursor.eventsAfter + 1, more: cursor.eventsAfter < 20, phase: cursor.eventsAfter < 20 ? 'on' : 'off' }),
+    })).rejects.toMatchObject({ status: 401 })
+  })
 })

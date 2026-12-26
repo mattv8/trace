@@ -53,6 +53,16 @@ export function catchUp(session: LiveSession, { marks }: FirmwareMarks): LiveSes
   return { ...session, record: skipTo(session.record, marks), eventsNext: last.seq }
 }
 
+/** Without marks the page reads on in sequence. An older server has none. */
+async function skipAhead(session: LiveSession, marks: FollowOptions['marks'], signal: AbortSignal): Promise<LiveSession> {
+  try {
+    return catchUp(session, await marks(session.record.reachedNs, signal))
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 401) throw error
+    return session
+  }
+}
+
 export function elapsedNow(session: LiveSession, now: number): number | null {
   if (session.elapsedMs === null) return null
   return Math.min(session.limitMs, session.elapsedMs + (session.phase === 'on' ? Math.max(0, now - session.measuredAt) : 0))
@@ -96,8 +106,8 @@ export async function follow({ session, signal, poll, marks, onChange, wait, now
       failures = 0
       fullAnswers = answer.more ? fullAnswers + 1 : 0
       if (fullAnswers >= ANSWERS_BEFORE_CATCHING_UP) {
-        session = catchUp(session, await marks(session.record.reachedNs, signal))
         fullAnswers = 0
+        session = await skipAhead(session, marks, signal)
         if (signal.aborted) return 'aborted'
       }
       const isOver = session.phase === 'off' && !hasRest(previous, session, answer)
