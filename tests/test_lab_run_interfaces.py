@@ -608,6 +608,48 @@ def test_the_command_line_runs_lists_and_limits(store, monkeypatch, capsys):
         assert end.value.code == 2
 
 
+@pytest.fixture
+def stop_run(store, monkeypatch, capsys):
+    def main(run_id) -> tuple[int, str, str]:
+        monkeypatch.setenv("TRACE_HOME", str(store.root))
+        monkeypatch.setattr(sys, "argv", ["tracecad", "lab", NAME, "--stop", run_id])
+        code = 0
+        try:
+            cli.main()
+        except SystemExit as end:
+            code = end.code
+        return code, *capsys.readouterr()
+
+    return main
+
+
+def test_the_command_line_stops_a_run(store, solver, stop_run):
+    runs = runs_with(store)
+    run = runs.start(lab.order(store, NAME, lab.Run(revision=store.revision, settings={"bench": "b"})))
+    runs.keep_row(run)
+    for _ in range(2):  # The second one finds it ended.
+        code, output, errors = stop_run(run.id)
+        assert (code, errors) == (0, "") and json.loads(output)["run"]["state"] == "stopped"
+
+
+def test_stopping_a_run_fails_if_it_goes_on(store, solver, stop_run, monkeypatch):
+    monkeypatch.setattr(answers, "STOP_WAIT_SECONDS", 0.1)
+    runs = runs_with(store)
+    run = runs.start(lab.order(store, NAME, lab.Run(revision=store.revision, settings={"bench": "b"})))
+    runs.keep_row(run)
+    with monkeypatch.context() as patch:
+        patch.setattr(runs, "stop", lambda *_: None)
+        code, output, errors = stop_run(run.id)
+        assert code == 1 and json.loads(output)["run"]["state"] == "running" and errors == "It has not stopped yet.\n"
+
+        def busy(*_):
+            raise sqlite3.OperationalError("database is locked")
+
+        patch.setattr(runs, "stop", busy)
+        assert stop_run(run.id) == (1, "", "The database of this project is busy. Try again in a moment.\n")
+    runs.stop(NAME, run.id)
+
+
 @pytest.mark.parametrize(("signum", "from_page"), [(signal.SIGINT, False), (signal.SIGTERM, False), (None, True)])
 def test_the_command_line_ends_its_solver_and_says_why(store, tmp_path, signum, from_page):
     script = tmp_path / "waits.py"

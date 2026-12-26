@@ -6,6 +6,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -23,7 +24,7 @@ from lab_run_fakes import (
     until,
 )
 
-from tracecad import engine, field_store, lab, lab_results, lab_runs
+from tracecad import cli, engine, field_store, lab, lab_results, lab_runs
 from tracecad.lab_runs import answers, ending, rows, running, texts, turns
 from tracecad.lab_runs.run import Run
 from tracecad.lab_runs.running import IdTaken
@@ -844,6 +845,61 @@ def test_a_real_run_on_a_routed_board_hands_its_currents_to_the_fields(routed):
     assert json.loads((records / f"{result}.json").read_text())["waveform_sha256"] == report["waveform_sha256"]
     assert field_store.state(routed, "plane-feed", result)["state"] == "waiting"
     assert not rows.folder(routed, "plane-feed").exists()
+
+
+@pytest.fixture
+def stop_fields(routed, monkeypatch, capsys):
+    """`tracecad fields --stop` for a stored result; returns its exit code and what it printed."""
+    monkeypatch.setattr(field_store, "_field_methods", lambda: "record-1 fields-1 ngspice-47")
+    body = json.dumps({**REPORT, "settings": {"bench": "load-step"}, "waveform_sha256": "0" * 64})
+    result = lab_results.remember(routed, "plane-feed", routed.revision, "page", body)
+
+    def main() -> tuple[int, str, str]:
+        monkeypatch.setenv("TRACE_HOME", str(routed.root))
+        monkeypatch.setattr(sys, "argv", ["tracecad", "fields", "plane-feed", "--result", result, "--stop"])
+        code = 0
+        try:
+            cli.main()
+        except SystemExit as end:
+            code = end.code
+        return code, *capsys.readouterr()
+
+    return result, main
+
+
+def test_the_command_line_stops_a_field_calculation(routed, stop_fields):
+    result, main = stop_fields
+    assert field_store.start(routed, "plane-feed", result, {})["state"] == "waiting"
+    code, output, errors = main()
+    assert (code, output, errors) == (0, "The calculation was stopped.\n", "")
+    assert field_store.state(routed, "plane-feed", result)["code"] == "STOPPED"
+    nothing = f"No field calculation of result {result[:12]} is waiting or running.\n"
+    assert main() == (0, nothing, ""), "a second Stop has nothing to do"
+
+
+@pytest.mark.parametrize(("left", "expected"), [
+    ({"state": "ready"}, (0, "The calculation was stopped. The earlier fields are back.\n", "")),
+    ({"state": "ready", "code": None, "reason": None}, (0, "The calculation had already ended.\n", "")),
+    ({"state": "waiting", "code": None, "reason": None}, (1, "", "It has not stopped yet.\n")),
+])
+def test_stopping_fields_succeeds_unless_a_calculation_goes_on(routed, stop_fields, monkeypatch, left, expected):
+    """Also if earlier fields come back or it ends by itself in the same moment, but not if somebody starts it again."""
+    result, main = stop_fields
+    field_store.start(routed, "plane-feed", result, {})
+    stop = field_store.stop
+    monkeypatch.setattr(field_store, "stop", lambda *arguments: {**stop(*arguments), **left})
+    assert main() == expected
+
+
+def test_stopping_fields_fails_while_the_database_is_busy(routed, stop_fields, monkeypatch):
+    result, main = stop_fields
+    field_store.start(routed, "plane-feed", result, {})
+
+    def busy(*_):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(field_store, "stop", busy)
+    assert main() == (1, "", "The database of this project is busy. Try again in a moment.\n")
 
 
 def solvers_of_this_process() -> list[str]:

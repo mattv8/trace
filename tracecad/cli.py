@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -204,9 +205,11 @@ def _esp32(parser: argparse.ArgumentParser, store: Store, args: argparse.Namespa
 
 
 def _lab(parser: argparse.ArgumentParser, store: Store, args: argparse.Namespace) -> None:
-    """Inspect a circuit, run it, or list, stop and limit the runs of its project."""
+    """Inspect a circuit, run it, or list, stop and limit the runs of its project. Exit 1 if a run goes on after --stop."""
     from . import lab_runs
     from .lab import inspect_lab
+    from .lab_runs.answers import Unavailable
+    from .lab_runs.run import OPEN_STATES
 
     if args.fault_case is not None and (args.pin_trace is None or args.settings is None):
         parser.error("--fault-case requires --pin-trace and --settings")
@@ -224,11 +227,17 @@ def _lab(parser: argparse.ArgumentParser, store: Store, args: argparse.Namespace
             result = inspect_lab(store, args.name, args.revision)
         else:
             result = _run_lab(store, args)
+    except Unavailable as error:
+        print(error, file=sys.stderr)
+        raise SystemExit(1) from None
     except (ValueError, RuntimeError, FileNotFoundError) as error:
         parser.error(str(error))
     finally:
         lab_runs.runs_of(store).release()
     print(json.dumps(result, allow_nan=False))
+    if args.stop is not None and result["run"]["state"] in OPEN_STATES:
+        print("It has not stopped yet.", file=sys.stderr)
+        raise SystemExit(1)
 
 
 def _lab_runs(store: Store, args: argparse.Namespace) -> dict:
@@ -302,15 +311,17 @@ def _wait_for_run(run, describe) -> None:
 
 
 def _fields(parser: argparse.ArgumentParser, store: Store, args: argparse.Namespace) -> None:
-    """Print the ranked places of a result; with options, calculate first. Exit 0 when they are ready, else 1."""
+    """Print the ranked places of a result; with options, calculate first. Exit 0 when they are ready, else 1. With --stop,
+    exit 1 only if a calculation goes on."""
     from . import field_store
     from .field_jobs import FieldLane
 
     try:
         result = args.result or field_store.newest(store, args.name)
         if args.stop:
-            field_store.stop(store, args.name, result, None)
-        elif args.options is not None:
+            _stop_fields(store, args.name, result)
+            return
+        if args.options is not None:
             current = field_store.start(store, args.name, result, json.loads(args.options))
             lane = FieldLane(store)
             while current["state"] in {"waiting", *field_store.ACTIVE}:
@@ -322,6 +333,28 @@ def _fields(parser: argparse.ArgumentParser, store: Store, args: argparse.Namesp
         parser.error(str(error))
     print(answer["text"])
     raise SystemExit(0 if answer["state"] == "ready" else 1)
+
+
+def _stop_fields(store: Store, name: str, result: str) -> None:
+    """Exit 1 only if a calculation goes on, whatever fields there are afterwards."""
+    from . import field_store
+    from .lab_runs.answers import Unavailable
+
+    try:
+        if field_store.state(store, name, result)["state"] not in field_store.OPEN:
+            print(f"No field calculation of result {result[:12]} is waiting or running.")
+            return
+        left = field_store.stop(store, name, result, None)
+    except sqlite3.OperationalError:
+        print(Unavailable(), file=sys.stderr)
+        raise SystemExit(1) from None
+    if left["state"] in field_store.OPEN:
+        print("It has not stopped yet.", file=sys.stderr)
+        raise SystemExit(1)
+    if left["code"] != "STOPPED":
+        print("The calculation had already ended.")
+    else:
+        print(left["reason"] + (" The earlier fields are back." if left["state"] == "ready" else ""))
 
 
 def seed(store: Store) -> None:
