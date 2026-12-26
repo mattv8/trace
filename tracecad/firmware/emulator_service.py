@@ -859,6 +859,9 @@ def stop_container_processes(child=None) -> bool:
             os.kill(-1, signal.SIGKILL)
         except ProcessLookupError:
             return True
+        except PermissionError:
+            # Docker may be starting a health check that has not entered our AppArmor profile yet.
+            pass
         except OSError:
             return False
         _reap_children(child)

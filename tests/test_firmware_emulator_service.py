@@ -1,5 +1,6 @@
 """The emulator service and the worker's service back end, with real processes and a stand-in QEMU."""
 
+import errno
 import json
 import os
 import shutil
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from firmware_fakes import folder
@@ -311,6 +313,38 @@ def test_service_refuses_a_missing_binary(volume, tmp_path, monkeypatch):
 
 def test_stop_container_processes_is_a_no_op_outside_pid_one():
     assert protocol.stop_container_processes() is True
+
+
+@pytest.fixture
+def pid_one(monkeypatch):
+    monkeypatch.setattr(protocol.os, "getpid", lambda: 1)
+    monkeypatch.setattr(protocol.os, "waitpid", lambda *_args: (0, 0))
+    monkeypatch.setattr(protocol.time, "sleep", lambda _seconds: None)
+
+
+def test_stop_container_processes_retries_refused_signals(monkeypatch, pid_one):
+    kill = Mock(side_effect=[
+        PermissionError(errno.EACCES, "permission denied"),
+        PermissionError(errno.EPERM, "operation not permitted"),
+        ProcessLookupError(errno.ESRCH, "no such process"),
+    ])
+    monkeypatch.setattr(protocol.os, "kill", kill)
+    monkeypatch.setattr(protocol.time, "monotonic", lambda: 0)
+
+    assert protocol.stop_container_processes() is True
+    kill.assert_called_with(-1, signal.SIGKILL)
+    assert kill.call_count == 3
+
+
+def test_stop_container_processes_fails_at_deadline_if_signals_stay_refused(monkeypatch, pid_one):
+    kill = Mock(side_effect=PermissionError(errno.EACCES, "permission denied"))
+    monkeypatch.setattr(protocol.os, "kill", kill)
+    monkeypatch.setattr(protocol, "STOP_SECONDS", 1)
+    clock = iter((0, 0, 1))
+    monkeypatch.setattr(protocol.time, "monotonic", lambda: next(clock))
+
+    assert protocol.stop_container_processes() is False
+    assert kill.call_count == 2
 
 
 # --- the worker's back end -----------------------------------------------------------------------
