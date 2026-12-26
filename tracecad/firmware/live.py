@@ -10,8 +10,9 @@ from pathlib import Path
 MAX_SESSIONS = 20
 MAX_SERIAL_BYTES = 256 * 1024
 LIVE_SECONDS = 60
-UNATTENDED_SECONDS = 20
-REASONS = ("stopped", "limit", "unattended", "pin-limit", "output-limit")
+UNATTENDED_SECONDS = 120  # A browser lets a hidden page act once a minute.
+# Older versions also ended a session with the last two.
+REASONS = ("stopped", "limit", "unattended", "storage", "disk", "memory", "output", "pin-limit", "output-limit")
 _LOG = logging.getLogger(__name__)
 
 

@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from tracecad.api import create_app
 from tracecad.cli import example
 from tracecad.firmware.live import LiveStore
+from tracecad.firmware.models import LONGEST_NS
 from tracecad.firmware.qualification import digest
 from tracecad.firmware.service import Lab, ledger_for
 from tracecad.store import Store
@@ -51,7 +52,7 @@ def test_live_checks_and_lifecycle(setup):
     assert response.status_code == 200
     run = response.json()
     assert (run["kind"], run["status"], run["scenario"]["id"], run["scenario"]["end_ns"]) == (
-        "live", "queued", "live", 60_000_000_000,
+        "live", "queued", "live", LONGEST_NS,
     )
     assert run["scenario"]["pulls"] == {"0": 1}
     ledger = ledger_for(store, NAME)
@@ -87,10 +88,9 @@ def test_stop_queued_finished_other_missing_and_old_revision(setup):
     assert ledger.claim("local")["id"] == finished["id"]
     ledger.finish(finished["id"], "unknown", [], "")
     assert stop(client, finished["id"]).json() == {"stopping": False}
-    assert not state.stop_requested(finished["id"])
     start = client.post(f"{BASE}/start", json={"expected": revision, "ref": "U1"}).json()
-    response = stop(client, start["id"])
-    assert response.status_code == 400 and response.json()["code"] == "not-live"
+    assert stop(client, start["id"]).json() == {"stopping": False}
+    assert ledger.get(start["id"])["status"] == "unknown"
     assert stop(client, "0" * 32).status_code == 404
     old = live(client, revision).json()
     store.save({**design, "width": design["width"] + 1}, revision)

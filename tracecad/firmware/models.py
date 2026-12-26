@@ -5,10 +5,13 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-MAX_DURATION_NS = 60_000_000_000
+from tracecad.firmware.refusals import Refusal
+
+QUALIFICATION_NS = 60_000_000_000
+LONGEST_NS = 2**53 - 1  # The largest whole number that the page and JSON keep exactly.
 GPIO = Annotated[int, Field(strict=True, ge=0, le=39)]
 Level = Annotated[int, Field(strict=True, ge=0, le=1)]
-Time = Annotated[int, Field(strict=True, ge=0, le=MAX_DURATION_NS)]
+Time = Annotated[int, Field(strict=True, ge=0, le=LONGEST_NS)]
 SerialText = Annotated[str, Field(min_length=1, max_length=256, pattern=r"^[\x20-\x7e]+$")]
 
 
@@ -68,7 +71,7 @@ class SerialCheck(StrictModel):
 
 class Scenario(StrictModel):
     id: Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.-]+$")]
-    end_ns: Annotated[int, Field(strict=True, ge=1, le=MAX_DURATION_NS)]
+    end_ns: Annotated[int, Field(strict=True, ge=1, le=LONGEST_NS)]
     observe_from_ns: Time = 0
     inputs: Annotated[list[Input], Field(max_length=128)] = Field(default_factory=list)
     feedback: Annotated[list[Feedback], Field(max_length=16)] = Field(default_factory=list)
@@ -92,6 +95,27 @@ class Scenario(StrictModel):
         if any(not key.isascii() or not key.isdecimal() or str(int(key)) != key for key in self.pulls):
             raise ValueError("pull keys must be canonical GPIO numbers")
         return self
+
+
+def _times(value: object):
+    """Every time in a stored scenario, whatever part of it has one."""
+    if isinstance(value, dict):
+        for key, part in value.items():
+            if key.endswith("_ns") and part is not None:
+                yield part
+            else:
+                yield from _times(part)
+    elif isinstance(value, list):
+        for part in value:
+            yield from _times(part)
+
+
+def check_evidence(scenario: "Scenario | dict") -> None:
+    """Refuse a scenario, or its stored text, that is too long to qualify anything."""
+    stored = scenario.model_dump() if isinstance(scenario, Scenario) else scenario
+    if any(time > QUALIFICATION_NS for time in _times(stored)):
+        raise Refusal("too-long-to-qualify",
+                      "Qualification runs last at most 60 s of chip time. Run this scenario as an experiment.")
 
 
 def validate_scenario(scenario: Scenario, mcu: dict) -> None:
