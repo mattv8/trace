@@ -527,7 +527,7 @@ first.
 | 1 to 16 | That many |
 | 0 | None. Firmware runs and impedance are off, everything else works |
 | More than 16 | Trace uses 16. The other containers wait without work and are unhealthy, so `docker compose up --wait` fails |
-| Not a whole number, such as `abc` or `2.5` | An error from Compose, which changes nothing. Until you correct the line, every `docker compose` command ends with this error, also `logs` and `down` |
+| Not a whole number, such as `abc` or `2.5` | An error from Compose, which changes nothing. Until you correct the line, the other `docker compose` commands in this guide fail with it too, also `logs` and `down` |
 
 **More** emulators let more long runs work side by side, one for each, as far as the
 processors allow. With **fewer**, more has to wait: the [table above](#what-works-at-the-same-time)
