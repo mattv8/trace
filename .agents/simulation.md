@@ -143,7 +143,7 @@ or a constructed case broke all but the last. [The guide](../docs/firmware-coupl
 5,000,000 steps. Gates, studies, qualification and closed loops use this path and no other. With an allowance, as the
 Lab uses it, the run ends when it is done or by the exception `Ended`. Both give the same report to the byte, and
 `tests/test_sim_allowance.py` holds that for each analysis. After a change to either path, compare all example and
-garage benches, on 47 and on the published image's 42.
+garage benches, on 47 and with the published image's solver (`/opt/ngspice`).
 
 - **ngspice exits with 0 after a failed write.** A full disk or a closed pipe looks like a good run with fewer
   samples. Into a pipe it appends its row count behind the last row, and only that proves the end.
