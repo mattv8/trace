@@ -19,6 +19,7 @@ from tracecad import cli
 from tracecad.firmware import execution, runner, worker
 from tracecad.firmware.emulator_service import SOCKET
 from tracecad.firmware.service import Lab
+from tracecad.store import Store
 
 
 class Projects(RecordStore):
@@ -175,7 +176,7 @@ def test_kicad_work_goes_on_while_the_firmware_child_crashes_in_a_loop(monkeypat
 
     monkeypatch.setattr(cli, "Jobs", Jobs)
     monkeypatch.setattr(cli.subprocess, "Popen", counting_popen)
-    cli.run_worker(object())
+    cli.run_worker(Store(tmp_path / "home"))
     assert len(passes) == 60
     assert len(starts) >= 3
 

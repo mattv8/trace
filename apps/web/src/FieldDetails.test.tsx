@@ -1,21 +1,20 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import type { ImpedanceVia } from './fieldApi'
+import type { FieldOptions, ImpedanceVia } from './fieldApi'
 import type { FieldData, FieldImpedance } from './fieldData'
 import { FieldConnections } from './FieldConnections.tsx'
 import { FieldDetails } from './FieldDetails.tsx'
 import { crosstalkNote, impedanceQuality, segmentRows, viaRows } from './FieldImpedance.tsx'
 import { FieldPlaces } from './FieldPlaces.tsx'
 import { FieldStatus } from './FieldStatus.tsx'
-import { testSummary, testView } from './fieldTestView'
-import { detailNote, KnownValidity, meshText, otherNotes } from './FieldValidity.tsx'
-import type { FieldView } from './useFieldView'
+import { testShown, testSummary, testView, type TestView } from './fieldTestView'
+import { detailNote, meshText, otherNotes, stackAsked } from './FieldValidity.tsx'
 
 const text = (html: string) => html.replace(/<[^>]+>/g, '').replace(/\u00a0/g, ' ')
-const places = (more: Partial<FieldView> = {}, net = '') => renderToStaticMarkup(<FieldPlaces field={testView(more)} selectedNet={net} onNet={() => {}} />)
-const connections = (more: Partial<FieldView> = {}, canRun = true) => renderToStaticMarkup(<FieldConnections field={testView(more)} canRun={canRun} />)
-const details = (canRun = true, more: Partial<FieldView> = {}) => renderToStaticMarkup(
-  <FieldDetails field={testView(more)} tab="PCB" canRun={canRun} selectedNet="V5" onPlaceNet={() => {}} onOpenLab={() => {}} />)
+const places = (more: TestView = {}, net = '') => renderToStaticMarkup(<FieldPlaces field={testView(more)} selectedNet={net} onNet={() => {}} />)
+const connections = (more: TestView = {}, canRun = true) => renderToStaticMarkup(<FieldConnections field={testView(more)} canRun={canRun} />)
+const details = (canRun = true, more: TestView = {}) => renderToStaticMarkup(
+  <FieldDetails field={testView(more)} canRun={canRun} selectedNet="V5" onPlaceNet={() => {}} onOpenLab={() => {}} onChangeLimit={() => {}} />)
 
 describe('FieldStatus', () => {
   it('offers the action to members only', () => {
@@ -28,6 +27,19 @@ describe('FieldStatus', () => {
     expect(at(0)).toContain('spinner')
     expect(at(0)).not.toContain('<progress')
     expect(at(0.4)).toContain('value="0.4"')
+    expect(at(0.4)).not.toContain('spinner')
+    expect(text(at(0.429))).toBe('Fields: calculating… 0:05, limit 10 minutes42 %Stop')
+  })
+  it('has a warning dot for fields that the limit cut short', () => {
+    const limits = { ...testSummary.limits, mesh: { limited_by: 'time', error_pct: null } }
+    const line = (more: TestView) => renderToStaticMarkup(<FieldStatus field={testView(more)} canRun />)
+    expect(line({ summary: { ...testSummary, limits } })).toContain('<span class="badge" data-status="warning">')
+    expect(line({})).not.toMatch(/badge|data-status/)
+  })
+  it('keeps Stop, without effect, until the calculation has ended', () => {
+    const stopping = renderToStaticMarkup(<FieldStatus field={testView({ state: 'calculating', progress: 0.4, isStopping: true })} canRun />)
+    expect(stopping).toMatch(/<button[^>]*data-field-action="stop" aria-disabled="true"[^>]*>Stop<\/button>/)
+    expect(stopping).not.toMatch(/<progress| disabled=/)
   })
 })
 
@@ -77,6 +89,12 @@ describe('FieldConnections', () => {
     const html = connections({ summary: { ...testSummary, connections: [supply, { ...supply, id: 'source:usb' }, device] } })
     expect(text(html)).toBe('Connections: 3. Show connections')
   })
+  it('tells the pads of the shown fields, and in the list the choice that is being calculated', () => {
+    const placement = { 'source:supply': ['C1', '1'] as [string, string] }
+    const during = { state: 'calculating', options: { placement }, shown: testShown({ isEarlier: true }) } as const
+    expect(text(connections(during))).toContain('Current enters at J1.1 (chosen automatically)')
+    expect(text(connections({ options: { placement }, shown: testShown({ options: { placement } }) }))).toContain('Current enters at C1.1 (chosen by you)')
+  })
   it('lets viewers look only', () => {
     expect(text(connections({}, false))).toContain('Show connections')
   })
@@ -100,28 +118,60 @@ describe('FieldDetails', () => {
     const assumed = 'The layer stack is assumed: whatever was used.'
     const [parts, meshes] = ['Parts count as flat connections between their pads.', 'Two meshes still differ by 7 % where refinement stopped.']
     expect(otherNotes([parts, parts, assumed, meshes, 'Above 132 MHz the board is too large for these fields.', 'The stored patterns miss up to 5 % at the worst moment.'])).toEqual([parts, meshes])
-    expect(meshText({ pitch_mm: 0.2, error_pct: 7, limited_by: 'time', automatic: true }).replace(/\u00a0/g, ' ')).toBe('0.2 mm on copper, automatic.')
+    expect(meshText({ pitch_mm: 0.2, error_pct: 7, limited_by: 'time', automatic: true }).replace(/\u00a0/g, ' ')).toBe('0.2 mm on copper, automatic, ended by the time limit.')
+    expect(meshText({ pitch_mm: 0.2, error_pct: 7, limited_by: 'memory', automatic: true }).replace(/\u00a0/g, ' ')).toBe('0.2 mm on copper, automatic.')
+  })
+  it('repeats above Places what is wrong with the shown fields, with its action', () => {
+    const limits = { ...testSummary.limits, mesh: { limited_by: 'time', error_pct: 7.94 } }
+    const limited = { summary: { ...testSummary, limits } }
+    expect(details()).not.toMatch(/field-limited|field-last-calculation/)
+    expect(text(details(true, limited))).toMatch(/Fields cut short by the 10 minute limit, up to 7.94 % off\. Calculated, not measured\.Recalculate with 20 minutes.*Places/)
+    expect(details(true, limited)).toContain('id="field-limited"')
+    expect(text(details(false, limited))).toContain('Viewers cannot recalculate the fields.')
+    const stopped = details(true, { code: 'STOPPED' })
+    expect(stopped).toContain('id="field-last-calculation"')
+    expect(text(stopped)).toContain('The last recalculation was stopped.')
+  })
+  it('leaves the line to the strip while others are calculated or loaded, and keeps the impedance of the shown fields', () => {
+    const limits = { ...testSummary.limits, mesh: { limited_by: 'time', error_pct: null } }
+    const shown = testShown({ summary: { ...testSummary, limits }, isEarlier: true })
+    for (const state of ['calculating', 'ready'] as const) {
+      const html = details(true, { shown, state, quantity: 'impedance' })
+      expect(html).not.toContain('id="field-limited"')
+      expect(html).toContain('id="field-precise"')
+    }
+  })
+  it('names the time limit of the project and leads members to it', () => {
+    expect(text(details(true, { limitS: 60, projectLimitS: 900 }))).toContain('Time limit: 15 minutes for this project. Change in Lab, time limit')
+    expect(details(false)).not.toContain('field-limit-change')
+    expect(text(details(false))).toContain('Time limit: 10 minutes for this project.')
   })
   it('says that insulation between layers is not ranked', () => {
     expect(text(details())).toContain('Electric stress ranks copper on the same layer only. The insulation between layers is not ranked.')
   })
-  it('does not repeat mesh and error of the earlier fields while new ones are calculated', () => {
-    const during = text(details(true, { state: 'calculating', options: { detail: 'fine' } }))
-    expect(during).toContain('Calculating with Fine.')
-    for (const old of ['mm on copper', 'repeat the circuit simulation', 'These fields already use']) {
-      expect(during).not.toContain(old)
-      expect(text(details(true, { options: { detail: 'fine' } }))).toContain(old)
-    }
+  it('says all about the shown fields while others are calculated, and apart from that what is calculated', () => {
+    const calculating = { state: 'calculating', options: { detail: 'fine' }, shown: testShown({ isEarlier: true }) } as const
+    const during = text(details(true, calculating))
+    for (const part of ['0.125 mm on copper, automatic, reached 3 %.', 'repeat the circuit simulation within 1.3 %', 'Valid up to 132 MHz', 'LOST: U1 has no model.', 'Calculating with Fine.']) expect(during).toContain(part)
+    expect(during).not.toContain('These fields already use')
+    expect(during).not.toContain('last recalculation')
+    expect(text(details(true, { options: { detail: 'fine' } }))).toContain('These fields already use Fine.')
   })
-  it('does not speak of earlier fields after a failed calculation', () => {
-    const field = testView({ options: { detail: 'fine' } })
-    const failed = text(renderToStaticMarkup(<KnownValidity summary={testSummary} field={{ ...field, state: 'failed', summary: null }} canRun />))
-    expect(failed).toContain('Validity and stack')
-    expect(failed).toContain('The last calculation was asked to use Fine.')
-    for (const old of ['mm on copper', 'repeat the circuit simulation', 'Parts count as flat', 'Valid up to', 'U1 has no model', 'These fields already use', 'Calculating with']) expect(failed).not.toContain(old)
+  it('changes the stack asked for last, not the one of the shown fields', () => {
+    const { assumed: _, ...own } = testSummary.stack
+    expect(stackAsked(testSummary.stack, { stack: { ...own, temperature_c: 85 } })).toMatchObject({ temperature_c: 85, assumed: false })
+    for (const options of [null, {}, { stack: {} }]) expect(stackAsked(testSummary.stack, options)).toBe(testSummary.stack)
+  })
+  it('names another stack while the table still has the one of the shown fields', () => {
+    const { assumed: _, ...own } = testSummary.stack
+    const during = (options: FieldOptions, shown: FieldOptions = {}) => text(details(true, { state: 'waiting', options, shown: testShown({ options: shown, isEarlier: true }) }))
+    expect(during({ stack: own })).toContain('The fields are being calculated with another stack.')
+    expect(during({ stack: {} }, { stack: own })).toContain('The fields are being calculated with the automatic stack.')
+    expect(during({ stack: {}, detail: 'fine' })).not.toContain('being calculated with')
+    expect(text(details(true, { options: { stack: own } }))).not.toContain('being calculated with')
   })
   it('compares the two meshes without promising a time', () => {
-    expect(detailNote('fine', 'standard')).toBe('Fine tries a finer mesh and takes longer.')
+    expect(detailNote('fine', 'standard')).toBe('Fine uses a finer mesh and takes longer, within the time limit.')
     expect(detailNote('standard', 'fine')).toBe('Standard uses a coarser mesh and is usually quicker.')
     expect(detailNote('fine', 'fine')).toBe('These fields already use Fine.')
   })

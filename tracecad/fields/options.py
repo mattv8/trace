@@ -1,21 +1,34 @@
 """What a member or agent can choose about a calculation, and the layer stack it uses."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
+
+from tracecad.lab_runs import checked_limit
 
 if TYPE_CHECKING:
     from tracecad.sim.parasitics.stack import Stackup
 
-DEFAULT_SECONDS = {"standard": 60.0, "fine": 180.0}
+DETAILS = ("standard", "fine")
 HEIGHTS_MM = (0.5, 1.0, 2.0, 5.0, -0.5, -1.0, -2.0, -5.0)
 _FINEST_MM, _COARSEST_MM = 0.02, 5.0
-_SECONDS = 5, 600
 _MOST_HEIGHTS, _MOST_REFINEMENTS, _MOST_PLACEMENTS = 8, 32, 256
 _LEAST_HEIGHT_MM = 0.2  # Closer to the copper the slices would need a finer grid than the currents have.
 _FIELDS = {"detail", "mesh_mm", "refine", "max_seconds", "stack", "placement", "heights_mm"}
 _PREPREG_MM, _PERMITTIVITY = 0.2, 4.4
 _OUTER_MM, _INNER_MM = 0.035, 0.0175
+
+
+@dataclass(frozen=True)
+class Room:
+    """What a calculation may use: threads, resident bytes of its process, and the time that is left.
+
+    `seconds_left` is asked before every step that can be left out, so a limit may be raised while the calculation runs.
+    """
+
+    threads: int
+    memory_bytes: int
+    seconds_left: Callable[[], float]
 
 
 @dataclass(frozen=True)
@@ -38,10 +51,6 @@ class Options:
     placement: Mapping[str, tuple[str, str]] = field(default_factory=dict)
     heights_mm: tuple[float, ...] = HEIGHTS_MM
 
-    @property
-    def seconds(self) -> float:
-        return self.max_seconds or DEFAULT_SECONDS[self.detail]
-
     @classmethod
     def from_json(cls, values: Mapping) -> "Options":
         """Options as clients send them. ValueError names the first one that cannot be used."""
@@ -53,7 +62,7 @@ class Options:
             raise ValueError(f"unknown option {unknown[0]}; choose from {', '.join(sorted(_FIELDS))}")
         given = {name: value for name, value in values.items() if value is not None}
         detail = given.get("detail", "standard")
-        if not isinstance(detail, str) or detail not in DEFAULT_SECONDS:
+        if not isinstance(detail, str) or detail not in DETAILS:
             raise ValueError("detail must be standard or fine")
         heights = tuple(_number("heights_mm", height, -50, 50) for height in _items("heights_mm", given.get("heights_mm", HEIGHTS_MM), _MOST_HEIGHTS))
         if not heights:
@@ -69,7 +78,7 @@ class Options:
         return cls(
             detail=detail, heights_mm=heights, stack=stack,
             mesh_mm=_number("mesh_mm", given["mesh_mm"], _FINEST_MM, _COARSEST_MM) if "mesh_mm" in given else None,
-            max_seconds=_number("max_seconds", given["max_seconds"], *_SECONDS) if "max_seconds" in given else None,
+            max_seconds=checked_limit(given["max_seconds"]) if "max_seconds" in given else None,
             refine=tuple(_refinement(item) for item in _items("refine", given.get("refine", ()), _MOST_REFINEMENTS)),
             placement=_placement(given.get("placement", {})))
 

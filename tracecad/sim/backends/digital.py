@@ -3,8 +3,10 @@
 import heapq
 import math
 from collections import defaultdict
+from collections.abc import Callable
 
 LIMIT = 10_000
+_REACH_EVERY = 256  # Moments between two reports of the place.
 LEVELS = {"0", "1", "X", "Z"}
 ENCODED = {"0": 0, "1": 1, "X": -1, "Z": -2}
 ROLES = {
@@ -13,6 +15,10 @@ ROLES = {
     "dff": ("d", "clk", "reset", "out"), "open_drain": ("a", "out"),
     "tristate": ("a", "b", "out"),
 }
+
+
+class TooLong(ValueError):
+    """More steps or waiting events than a run may have that nobody watches."""
 
 
 def _number(value, minimum=0, inclusive=True):
@@ -102,15 +108,18 @@ def validate(design: dict, bench: dict, corner: dict) -> None:
         raise ValueError("Invalid digital simulation request") from None
 
 
-def run(design: dict, bench: dict, corner: dict) -> dict:
-    """Simulate logic levels; X and Z are encoded as -1 and -2."""
+def run(design: dict, bench: dict, corner: dict, reach: Callable[[float], None] | None = None) -> dict:
+    """Simulate logic levels; X and Z are encoded as -1 and -2.
+
+    A run that tells `reach` its place may take any number of steps. It keeps the first events only.
+    """
     try:
-        return _run(design, bench, corner)
+        return _run(design, bench, corner, reach)
     except (KeyError, TypeError, OverflowError, AttributeError):
         raise ValueError("Invalid digital simulation request") from None
 
 
-def _run(design, bench, corner):
+def _run(design, bench, corner, reach):
     spec, duration, gates = _prepare(design, bench, corner)
     queue = []
     sequence = 0
@@ -124,8 +133,8 @@ def _run(design, bench, corner):
             raise ValueError("Invalid digital event time")
         if time > duration:
             return
-        if len(queue) >= LIMIT:
-            raise ValueError("Digital event queue limit exceeded")
+        if len(queue) >= LIMIT and not reach:
+            raise TooLong("Digital event queue limit exceeded")
         heapq.heappush(queue, (time, sequence, driver, net, level, generation))
         sequence += 1
 
@@ -139,7 +148,7 @@ def _run(design, bench, corner):
     nets.update(p["net"] for p in bench.get("probes", []))
     nets.update(e["net"] for e in spec["events"])
     resolved = {net: _resolve(drivers[net].values()) for net in nets}
-    x, events = [], []
+    x, events, happened = [], [], 0
     probes = bench.get("probes", [])
     traces = [{"name": probe["id"], "unit": "", "values": []} for probe in probes]
     steps = 0
@@ -149,8 +158,10 @@ def _run(design, bench, corner):
         while queue and queue[0][0] == time:
             batch.append(heapq.heappop(queue))
         steps += len(batch)
-        if steps > LIMIT:
-            raise ValueError("Digital event step limit exceeded")
+        if steps > LIMIT and not reach:
+            raise TooLong("Digital event step limit exceeded")
+        if reach and len(x) % _REACH_EVERY == 0:
+            reach(time)
         old = {}
         for _, _, driver, net, level, generation in batch:
             if driver == "@clock":
@@ -162,7 +173,8 @@ def _run(design, bench, corner):
         for net in old:
             resolved[net] = _resolve(drivers[net].values())
         changed = {net for net in old if old[net] != resolved[net]}
-        for net in sorted(changed):
+        happened += len(changed)
+        for net in sorted(changed)[:max(0, LIMIT - len(events))]:
             events.append({"net": net, "time_s": time, "level": resolved[net]})
         for ref, gate in gates.items():
             pins, kind = gate["pins"], gate["kind"]
@@ -197,7 +209,8 @@ def _run(design, bench, corner):
         x.append(time)
         for probe, trace in zip(probes, traces, strict=True):
             trace["values"].append(ENCODED[resolved[probe["net"]]])
+    left_out = [f"This report keeps the first {LIMIT:,} of {happened:,} events. The checks use all of them."] if happened > LIMIT else []
     return {"axis": "s", "x": x, "traces": traces, "engine": "digital", "version": "1",
             "limitations": ["Four-state logic uses ideal event timing; analog effects are not simulated.",
-                            "X and Z encode unknown and undriven levels as -1 and -2."],
+                            "X and Z encode unknown and undriven levels as -1 and -2.", *left_out],
             "events": events}

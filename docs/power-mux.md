@@ -388,5 +388,5 @@ PY
 - The ST output, supply current and leakage are not modelled, nor is the reset after an input collapses
   faster than 1 V in 10 µs.
 - An operating point has no reverse current.
-- Every change of input costs about 65 solver samples. With five probes, a bench that chatters for more than
-  a thousand changes fills the 16 MiB output limit and is refused. Shorten it or probe less.
+- Every change of input costs about 65 solver samples. With five probes, a study or gate whose bench chatters
+  for more than a thousand changes fills its 16 MiB output limit and is refused. Shorten it or probe less.

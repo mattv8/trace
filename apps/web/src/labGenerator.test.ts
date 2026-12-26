@@ -148,8 +148,6 @@ describe('messages', () => {
     ['one point', { wave: 'points', points: '0, 0' }, 'gen_points', 'Enter at least two points.'],
     ['4097 points', { wave: 'points', points: lines(4097) }, 'gen_points', 'At most 4096 points.'],
     ['late points', { wave: 'points', points: '5u, 0\n6u, 1' }, 'gen_points', 'This bench runs 4 µs. The signal starts later.'],
-    ['a frequency beyond the samples', { numbers: { gen_frequency_hz: '300', gen_rise_s: '0.1', gen_fall_s: '0.1' } }, 'gen_frequency_hz', 'This bench records 4 µs, enough samples for up to 250 MHz.'],
-    ['a period beyond the samples', { wave: 'pulse', numbers: { gen_period_s: '3', gen_width_s: '1', gen_rise_s: '1', gen_fall_s: '1' } }, 'gen_period_s', 'This bench records 4 µs, enough samples for a period of 4 ns or more.'],
   ])('%s is an error', (_name, change, field, message) => {
     expect(problems(change)).toEqual([{ field, message, blocks: true }])
     expect(canRunWith(generator(change), bench)).toBe(false)
@@ -180,9 +178,9 @@ describe('messages', () => {
     expect(problems({}, benchOf({ analysis: 'digital' }))).toEqual([
       { field: 'gen_wave', message: 'A digital bench has no voltages. Choose another testbench.', blocks: true }])
   })
-  it('counts recorded samples only', () => {
-    const late = benchOf({}, { ground: 'GND', testbenches: [{ id: 'load-step', solver: { record_from_s: 3e-6 } }] })
-    expect(problems({ numbers: { gen_frequency_hz: '900', gen_rise_s: '0.1', gen_fall_s: '0.1' } }, late).filter(problem => problem.blocks)).toEqual([])
+  it('refuses no frequency for the number of samples it takes', () => {
+    expect(canRunWith(generator({ numbers: { gen_frequency_hz: '9000', gen_rise_s: '0.01', gen_fall_s: '0.01' } }), bench)).toBe(true)
+    expect(canRunWith(generator({ wave: 'pulse', numbers: { gen_period_s: '0.3', gen_width_s: '0.1', gen_rise_s: '0.1', gen_fall_s: '0.1' } }), bench)).toBe(true)
   })
 })
 

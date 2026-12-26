@@ -372,19 +372,18 @@ def test_notes_hosted_permissions_and_attribution(identity_db, tmp_path):
 
 
 def test_simulation_actions_are_metered_exactly_once(tmp_path, monkeypatch):
-    from tracecad import mcp_server
-    from tracecad.sim import tools as sim_tools
+    from tracecad import lab
+    from tracecad.lab_runs import running
 
     events = []
+    monkeypatch.setattr(running, "open_usage", lambda name, kind: events.append((name, kind)))
+    monkeypatch.setattr(lab, "_analyze", lambda *_: {"status": "simulated", "settings": {}})
+    store = Store(tmp_path)
+    revision = store.save(example("led-circuit"), None)["revision"]
+    server = create_server(store)
 
-    def recorder(name, kind, operation):
-        events.append((name, kind))
-        return operation()
-
-    monkeypatch.setattr(mcp_server, "run_simulation", recorder)
-    monkeypatch.setattr(sim_tools, "submit", lambda *args, **kwargs: {"id": "0" * 64})
-    server = create_server(Store(tmp_path))
-
-    _call_as(server, "", None, "simulation_submit", name="demo", settings={"bench": "b"})
-    _call_as(server, "", None, "simulation_run", name="demo", settings={"bench": "b"})
-    assert events == [("demo", "simulation"), ("demo", "simulation")]
+    _call_as(server, "", None, "simulation_submit", name="led-circuit", settings={"bench": "b"})
+    _call_as(server, "", None, "simulation_run", name="led-circuit", settings={"bench": "b"})
+    _call_as(server, "", None, "simulation_run", name="led-circuit")
+    _call_as(server, "", None, "lab_run", name="led-circuit", revision=revision, settings={})
+    assert events == [("led-circuit", kind) for kind in ("simulation", "simulation", "simulation", "lab")]

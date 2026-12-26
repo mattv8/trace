@@ -450,3 +450,14 @@ def test_accept_faults_refuses_an_unknown_case_with_status_two(tmp_path, monkeyp
 
     assert run_faults_command(monkeypatch, tmp_path, faults_argv(tmp_path, "--case", "A6-nope"), fake) == 2
     assert reached == [["A6-nope"]]
+
+
+def test_the_firmware_worker_is_the_one_of_this_package(tmp_path):
+    from tracecad.cli import FirmwareChild
+
+    stranger = tmp_path / "tracecad"
+    stranger.mkdir()
+    (stranger / "__init__.py").write_text("raise SystemExit('a stranger')")
+    answer = subprocess.run([*FirmwareChild.command, "--help"], cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(tmp_path)},
+                            capture_output=True, text=True, check=False)
+    assert answer.returncode == 0 and "--backend" in answer.stdout, answer.stderr

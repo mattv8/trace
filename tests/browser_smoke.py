@@ -14,7 +14,14 @@ from functools import partial
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from playwright.sync_api import BrowserContext, Error, Page, expect, sync_playwright
+from playwright.sync_api import (
+    BrowserContext,
+    Error,
+    Page,
+    Request,
+    expect,
+    sync_playwright,
+)
 
 URL = "http://127.0.0.1:18300/#/projects/led-circuit"
 SCREENSHOTS = Path(os.environ.get("TRACE_SMOKE_SCREENSHOTS", Path(__file__).resolve().parents[1] / ".sessions" / "trace"))
@@ -22,10 +29,15 @@ VIEWPORTS = {"desktop": {"width": 1440, "height": 900}, "mobile": {"width": 390,
 SCHEMES = ("dark", "light")
 LAB_RUNS = {f"http://127.0.0.1:18300/api/projects/{name}/lab" for name in ("garage-controller", "plane-feed")}
 FIELD_TIMEOUT_MS = 180_000
+RUN_TIMEOUT_MS = 60_000
+
+
+def starts_simulation(request: Request) -> bool:
+    return request.method == "POST" and request.url.partition("?")[0] in LAB_RUNS
 
 
 def block_writes(route, writes: list[str]) -> None:
-    if route.request.method == "POST" and route.request.url in LAB_RUNS:
+    if starts_simulation(route.request):
         route.continue_()
         return
     if route.request.method not in ("GET", "HEAD", "OPTIONS"):
@@ -60,6 +72,18 @@ def open_simulation(page: Page) -> None:
     expect(details).to_be_visible()
     if details.get_attribute("open") is None:
         details.locator("summary").click()
+
+
+def expect_run_ends(page: Page) -> None:
+    """A run of more than a second has an entry above the results until its result takes the place."""
+    expect(page.locator(".lab-run")).not_to_have_text("Running…")
+    expect(page.locator('[data-lab-run]:not([data-run-state="ended"])')).to_have_count(0, timeout=RUN_TIMEOUT_MS)
+
+
+def newest_report(page: Page, project: str) -> dict:
+    results = f"http://127.0.0.1:18300/api/projects/{project}/lab/results"
+    newest = page.request.get(results).json()["results"][0]["id"]
+    return page.request.get(f"{results}/{newest}").json()["report"]
 
 
 def expect_unique_ids(page: Page) -> None:
@@ -390,15 +414,16 @@ def exercise_lab(page: Page, label: str) -> None:
     supply.fill("31")
     expect(run).to_be_disabled()
     supply.fill("19.5")
-    with page.expect_response(lambda res: res.request.method == "POST" and res.url == "http://127.0.0.1:18300/api/projects/garage-controller/lab") as simulation:
+    with page.expect_response(lambda res: starts_simulation(res.request)):
         run.click()
+    expect_run_ends(page)
     expect(page.locator("#lab-run-summary")).to_contain_text("Simulated")
     limitations = page.locator("#lab-limitations")
     expect(limitations).to_be_hidden()
     info = page.get_by_role("button", name="Simulation limitations")
     info.press("Enter")
     expect(limitations).to_be_visible()
-    expect(limitations.get_by_role("listitem")).to_have_text(simulation.value.json()["limitations"])
+    expect(limitations.get_by_role("listitem")).to_have_text(newest_report(page, "garage-controller")["limitations"])
     info.click()
     expect(limitations).to_be_hidden()
     first_result = page.locator("#lab-result-list [data-lab-result]").first
@@ -431,6 +456,7 @@ def exercise_lab(page: Page, label: str) -> None:
     page.locator('[data-lab-field="scenario"] select').select_option("sweep")
     supply.fill("0")
     run.click()
+    expect_run_ends(page)
     expect(page.locator("#lab-run-summary")).to_contain_text("Unavailable")
     expect(limitations).to_be_visible()
     page.locator(f'[data-lab-result="{previous_id}"]').click()
@@ -447,9 +473,9 @@ def open_bench(page: Page) -> None:
 
 def run_bench(page: Page) -> None:
     run = page.get_by_role("button", name="Run bench")
-    with page.expect_response(lambda res: res.request.method == "POST" and res.url in LAB_RUNS):
+    with page.expect_response(lambda res: starts_simulation(res.request)):
         run.click()
-    expect(run).to_be_enabled()
+    expect_run_ends(page)
 
 
 def expect_fields(page: Page) -> None:
@@ -532,22 +558,116 @@ def exercise_field_states(page: Page) -> None:
     """Each state of a calculation in the words of the page, from answers in the form the server gives."""
     pattern = re.compile(r"/api/projects/plane-feed/lab/results/[0-9a-f]+/fields$")
     states = (
-        ("waiting", "QUEUED", None, "Fields: waiting for their turn. Previews, checks and manufacturing files go first."),
-        ("calculating", None, None, "Fields: calculating… 0:12"),
-        ("refused", "NOT_ROUTED", "The board is not routed.", "No fields: the board is not routed."),
-        ("failed", None, "The calculation stopped.", "Fields failed: The calculation stopped."),
-        ("none", "NOT_CALCULATED", None, "Fields not calculated for this result."),
+        ("waiting", {"code": "QUEUED", "ahead": 2}, "Fields: 2 calculations go first. The time limit has not started.", "Stop"),
+        ("calculating", {}, "Fields: calculating… 0:12, limit 10 minutes", "Stop"),
+        ("refused", {"code": "NOT_ROUTED", "reason": "The board is not routed."}, "No fields: the board is not routed.", None),
+        ("failed", {"reason": "The calculation stopped."}, "Fields failed: The calculation stopped.", "Try again"),
+        ("none", {"code": "NOT_CALCULATED"}, "Fields not calculated for this result.", "Calculate fields"),
     )
-    for state, code, reason, text in states:
-        answer = {"state": state, "code": code, "reason": reason, "elapsed_s": 12.4, "progress": 0.5, "options": {}, "summary": None}
+    for state, more, text, action in states:
+        answer = {
+            "state": state, "code": None, "reason": None, "ended_by": None, "needs_seconds": None, "ahead": None, "elapsed_s": 12.4, "progress": 0.5,
+            "limit_s": 600, "project_limit_s": 600, "options": {}, "summary": None, **more,
+        }
         page.route(pattern, partial(answer_with, answer))
         page.reload(wait_until="domcontentloaded")
         open_view(page, "Lab")
         status = page.locator("#lab-field-status")
         expect(status).to_contain_text(text)
         expect(page.locator("#lab-bench-board .field-copper")).to_have_count(0)
-        expect(status.get_by_role("button")).to_have_count(1 if state in ("failed", "none") else 0)
+        expect(status.get_by_role("button")).to_have_text([action] if action else [])
         page.unroute(pattern)
+
+
+def exercise_open_runs(page: Page) -> None:
+    """Simulations that go on or ended without a result, and the time limit, from answers in the form the server gives."""
+    base = "http://127.0.0.1:18300/api/projects/plane-feed"
+    revision = page.request.get(base).json()["revision"]
+    common = {
+        "revision": revision, "settings": {"bench": "load-step", "corner": "nominal"}, "profile": "general", "source": "page", "mine": True, "by": None,
+        "stopped_by": None, "state": "running", "ahead": 0, "created": "2100-01-01T00:00:00Z", "started": "2100-01-01T00:00:00Z", "ended": None, "seconds": 160,
+        "own_limit": False, "progress": 0.11, "reached": {"axis": "s", "value": 0.0011, "end": 0.01}, "needs_seconds": 1454, "result": None, "report_until": None, "reason": None,
+    }
+    server = {"limit": 600, "stopped": False, "started": []}
+    writes: list[tuple[str, dict | None]] = []
+
+    def runs() -> list[dict]:
+        ended = {"state": "stopped", "ended": "2100-01-01T00:03:00Z", "reason": {"code": "STOPPED", "text": ""}} if server["stopped"] else {}
+        return [
+            *server["started"],
+            {**common, "id": "a" * 32, "max_seconds": server["limit"], **ended},
+            {**common, "id": "b" * 32, "max_seconds": server["limit"], "source": "agent", "mine": False, "by": "Maria Weber", "needs_seconds": 300},
+        ]
+
+    def start(route) -> None:
+        sent = route.request.post_data_json
+        server["started"] = [{**common, "id": sent["id"], "settings": sent["settings"], "max_seconds": server["limit"], "progress": None, "reached": None, "needs_seconds": None}]
+        route.fulfill(status=202, json={"run": server["started"][0]})
+
+    def answer(route) -> None:
+        request = route.request
+        if request.method == "GET":
+            route.fulfill(json={"runs": runs(), "max_seconds": server["limit"], "default_seconds": 600})
+            return
+        writes.append((request.url.removeprefix(base), request.post_data_json))
+        if request.url.endswith("/stop"):
+            server["stopped"] = True
+            route.fulfill(json={"run": runs()[0]})
+        else:
+            server["limit"] = request.post_data_json["max_seconds"]
+            route.fulfill(json={"max_seconds": server["limit"]})
+
+    routes = re.compile(re.escape(base) + r"/lab/(runs|limit)")
+    page.route(routes, answer)
+    page.route(re.compile(re.escape(base) + r"/lab(\?.*)?$"), lambda route: start(route) if route.request.method == "POST" else route.continue_())
+    page.reload(wait_until="domcontentloaded")
+    open_view(page, "Lab")
+    open_simulation(page)
+    own, agent = page.locator(f'[data-lab-run="{"a" * 32}"]'), page.locator(f'[data-lab-run="{"b" * 32}"]')
+    expect(own).to_contain_text("1.1 of 10 ms")
+    expect(own).to_contain_text("Needs about 25 minutes, limit 10 minutes.")
+    expect(agent.locator("summary")).to_contain_text("From an agent, Maria Weber")
+    expect(agent.get_by_role("button", name="Stop")).to_be_hidden()
+    expect_unique_ids(page)
+
+    own.get_by_role("button", name="Allow 30 minutes").press("Enter")
+    expect(own).to_contain_text("About 25 minutes in all.")
+    stop = own.get_by_role("button", name="Stop load-step, nominal")
+    expect(stop).to_be_focused()
+    assert stop.evaluate("element => getComputedStyle(element).outlineOffset") == "0px"  # Around the letters, not through them.
+    agent.locator("summary").click()
+    expect(agent).to_be_in_viewport(ratio=1)
+    agent.locator("summary").click()
+    expect(page.locator("#lab-limit")).to_contain_text("Time limit: 30 minutes")
+
+    page.locator("#lab-limit-change").press("Enter")
+    minutes = page.locator("#lab-limit-minutes")
+    expect(minutes).to_be_focused()
+    expect(page.locator("#lab-limit-note")).to_be_in_viewport(ratio=1)
+    minutes.fill("ten")
+    minutes.press("Enter")
+    expect(page.locator("#lab-limit-error")).to_be_visible()
+    minutes.fill("37,5")
+    minutes.press("Enter")
+    expect(page.locator("#lab-limit")).to_contain_text("Time limit: 37.5 minutes")
+    expect(page.locator("#lab-limit-change")).to_be_focused()
+
+    own.get_by_role("button", name="Stop load-step, nominal").press("Enter")
+    expect(own).to_have_attribute("data-run-state", "ended")
+    expect(own).to_be_focused()
+    expect(own).to_contain_text("Stopped at 1.1 of 10 ms")
+    own.get_by_role("button", name="Dismiss load-step, nominal").click()
+    expect(own).to_have_count(0)
+    assert writes == [
+        ("/lab/limit", {"max_seconds": 1800, "run": "a" * 32}), ("/lab/limit", {"max_seconds": 2250}), (f"/lab/runs/{'a' * 32}/stop", None),
+    ], writes
+
+    page.locator('[data-lab-field="corner"] select').select_option(index=1)
+    page.get_by_role("button", name="Run bench").click()
+    started = page.locator('[data-lab-run][data-run-kind="own"]')
+    expect(started).to_contain_text("Simulating…")
+    expect(started).to_be_in_viewport(ratio=1)
+    page.unroute_all()
 
 
 def exercise_fields(context: BrowserContext, label: str) -> None:
@@ -569,6 +689,7 @@ def exercise_fields(context: BrowserContext, label: str) -> None:
     for tab in ("Layout", "3D View"):
         exercise_field_layers(page, tab, label)
     exercise_field_states(page)
+    exercise_open_runs(page)
     page.close()
 
 
@@ -584,7 +705,7 @@ def exercise_late_response(page: Page) -> None:
 
     def intercept(route):
         request = route.request
-        if request.method == "POST" and request.url == f"{base}/lab":
+        if starts_simulation(request):
             if request.post_data_json["settings"]["scenario"] == "door":
                 pending.append(route)
             else:
@@ -604,7 +725,7 @@ def exercise_late_response(page: Page) -> None:
     scenario = page.locator('[data-lab-field="scenario"] select')
     scenario.select_option("door")
     run = page.get_by_role("button", name="Run scenario")
-    with page.expect_request(lambda req: req.method == "POST" and req.url == f"{base}/lab"):
+    with page.expect_request(starts_simulation):
         run.click()
     selector = page.get_by_role("combobox", name="Revision")
     for selected in (other, revision):
@@ -620,7 +741,7 @@ def exercise_late_response(page: Page) -> None:
     check = page.locator('[data-check-name="Command pulse width"]')
     expect(check).to_contain_text("2200")
     delayed = pending.pop()
-    with page.expect_response(lambda res: res.url == f"{base}/lab" and res.request.method == "POST"):
+    with page.expect_response(lambda res: starts_simulation(res.request)):
         delayed.fulfill(response=delayed.fetch())
     page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
     expect(check).to_contain_text("2200")

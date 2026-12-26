@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from functools import partial
 
 from ..bench import evaluate as judge_bench
-from ..contracts import SimulationSpec
+from ..contracts import SimulationSpec, excess
 from ..matrix import Case, Outcome, Unavailable, solve_case
 from ..service import _compile, _release_notices
 from ..study_contracts import Study, Target
@@ -36,6 +36,8 @@ def bench_problem(design: dict, study_id: str) -> Problem:
     if study is None:
         raise ValueError(f"the design declares no study {study_id}")
     space, bench = Space(study), next(bench for bench in spec.testbenches if bench.id == study.bench)
+    if too_much := excess(bench.model_dump(exclude_none=True)):
+        raise ValueError(f"bench {bench.id}: {too_much}")
     nominal, _, compiled = _compile(case_design(design, study, space.values(space.vector(space.nominal))), {})
     units = _units(nominal, compiled["models"])
     _refuse_idle_targets(design, study, space)

@@ -27,7 +27,8 @@ export interface FieldMarksProps {
 
 /** Rings, flags, triangles and values in the size of the screen, whatever the zoom. */
 export const FieldMarks = memo(function FieldMarks({ field, picture, view, layers, selected, chosenNet, hovered }: FieldMarksProps) {
-  const { data, channels, display, place, pointed } = field
+  const { channels, display, place, pointed } = field
+  const data = field.shown?.data ?? null
   const pads = data?.header.pads, connections = data?.header.connections
   const middle = view.width / 2
   const ringed = useMemo(() => data && ringedPads(data.header, { channels, place, part: selected, net: chosenNet, pointed: pointed?.join('.') ?? hovered }),

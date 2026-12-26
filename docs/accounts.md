@@ -137,6 +137,10 @@ secret store. Personal tokens expire after 365 days.
 
 ## Usage limits
 
-Each account may have two queued or running worker jobs and one synchronous
-simulation at a time. The shared queue limit still applies. Administrators
-can review activity, job counts, durations and failures. Usage is not billed.
+Each account may have two queued or running worker jobs. The shared queue limit
+still applies. Simulations are not limited per account: they wait for their turn,
+and the queue goes by people, so that nobody has to wait for somebody else's many
+runs. Your page and your agents count separately. Every member with access to a
+project sees its runs, and owners and editors may stop them and change the
+[time limit](simulation.md#long-simulations) of the project. A run goes on when its
+member signs out or leaves the project. Administrators can review activity, job counts, durations and failures. Usage is not billed.

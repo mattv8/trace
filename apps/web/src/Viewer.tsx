@@ -8,6 +8,7 @@ import { FieldTraces, olderNote } from './FieldTraces'
 import { ResultsPanel } from './ResultsPanel'
 import { hasResults, type FieldView } from './useFieldView'
 import { useFieldPicture } from './useFieldPicture'
+import { useNetChoice } from './useNetChoice'
 import { fitToRegion, linkedNets, zoomAt, type Insets, type Viewport } from './geometry'
 import { LayoutCanvas, useLayerAssets } from './LayoutCanvas'
 import { LayerPanel } from './LayerPanel'
@@ -73,12 +74,13 @@ export default function Viewer({ tab, project, selected, onSelect, onMark = onSe
   const layers = useLayerAssets({ project, jobId: layoutOpened.current || showsResults ? job?.id : undefined, files: job?.files ?? [], view: layout, load, resolvedTheme: resolved })
   const isOlder = showsResults && field.result!.revision !== project.revision
   // A result brings its own copper, so it needs no renders.
-  const hasTraces = tab === 'PCB' && showsResults && !!field.data
+  const hasTraces = tab === 'PCB' && showsResults && !!field.shown?.data
   const picture = useFieldPicture(hasTraces || isOlder ? field : null, selectedNet)
   const [padTarget, setPadTarget] = useState<PadTarget | null>(null)
-  useEffect(() => { setPadTarget(null) }, [tab, field?.data])
+  useEffect(() => { setPadTarget(null) }, [tab, field?.shown?.data])
+  const modelNets = useNetChoice({ components: project.design.components, onNet, scope: `${tab} ${field?.result?.id}` })
   const board = layers.board
-  const fieldData = field?.data
+  const fieldData = field?.shown?.data
   const tracks = useMemo(() => board && !isOlder ? boardTracks(board) : resultTracks(fieldData?.header.impedance ?? []), [board, fieldData, isOlder])
   const [failedModel, setFailedModel] = useState<{ key: string; message: string }>()
   const modelKey = `${project.name}:${project.revision}:${job?.id ?? ''}`
@@ -173,7 +175,7 @@ export default function Viewer({ tab, project, selected, onSelect, onMark = onSe
     }))
   }, [selected, layered, moveViewport])
 
-  const place = hasTraces && field.isPlaceChosen ? field.data!.header.places.find(item => item.id === field.place) : undefined
+  const place = hasTraces && field.isPlaceChosen ? field.shown!.data!.header.places.find(item => item.id === field.place) : undefined
   const visitedPlace = useRef<typeof place>(undefined)
   useEffect(() => {
     const canvas = canvasRef.current
@@ -224,7 +226,7 @@ export default function Viewer({ tab, project, selected, onSelect, onMark = onSe
   const drawsResults = hasTraces || showsResults && showAsset && file === 'board.glb'
   const hidesKicad = tab === '3D' ? drawsResults && !!picture && !picture.missing : hasTraces && layered
   const revisionNote = isOlder ? olderNote(field.result!.revision, project, hidesKicad) : undefined
-  const source = [...(drawsResults && isOlder ? [] : kicadSource), ...(field?.data && drawsResults ? ['Calculated, not measured', ...(field.data.header.stack.assumed ? ['Stack assumed'] : [])] : [])]
+  const source = [...(drawsResults && isOlder ? [] : kicadSource), ...(field?.shown?.data && drawsResults ? ['Calculated, not measured', ...(field.shown.data.header.stack.assumed ? ['Stack assumed'] : [])] : [])]
   const componentClass = (ref: string) => ['viewer-component', showSelection && (selected === ref || highlightedRefs.includes(ref)) && 'selected', showSelection && (selected || highlightedRefs.length > 0) && selected !== ref && !highlightedRefs.includes(ref) && 'dimmed'].filter(Boolean).join(' ')
   const fit = () => {
     if (tab === '3D' && modelControls.current) { modelControls.current.fit(); return }
@@ -249,7 +251,7 @@ export default function Viewer({ tab, project, selected, onSelect, onMark = onSe
 
   return <section className="trace-viewer" data-viewer={tab.toLowerCase()} data-resolved-theme={resolved} data-field-state={!offersResults ? undefined : !showsResults ? 'off' : isOlder ? 'older' : field.state} aria-label={`${tab} viewer`}>
     {viewPanel && createPortal(<div className="viewer-options" data-viewer-toolbar="controls">
-      {layered && <LayerPanel key={project.name} view={layout} states={layers.states} latest={latest} onRetry={layers.retry} results={offersResults ? field : undefined} />}
+      {layered && <LayerPanel key={project.name} view={layout} states={layers.states} latest={latest} onRetry={layers.retry} results={offersResults ? field : undefined} isOlder={isOlder} />}
       {!layered && offersResults && <ResultsPanel key={project.name} field={field} tab={fieldTab} view={layout} states={layers.states} onRetry={layers.retry} />}
       {fallback && <><label><input type="checkbox" checked={showNets} onChange={event => setShowNets(event.target.checked)} /> Net lines</label><label><input type="checkbox" checked={showRefs} onChange={event => setShowRefs(event.target.checked)} /> Ref labels</label></>}
       {(layered || fallback) && <label><input type="checkbox" checked={showSelection} onChange={event => setShowSelection(event.target.checked)} /> Selection highlight</label>}
@@ -288,11 +290,11 @@ export default function Viewer({ tab, project, selected, onSelect, onMark = onSe
       }}
       onPointerUpCapture={event => { pointers.current.delete(event.pointerId); pinch.current = null; drag.current = null }}
       onPointerCancelCapture={event => { pointers.current.delete(event.pointerId); pinch.current = null; drag.current = null }}
-      onClickCapture={event => { if (suppressClick.current) { event.preventDefault(); event.stopPropagation(); suppressClick.current = false } }}>
+      onClickCapture={event => { modelNets.clearNote(); if (suppressClick.current) { event.preventDefault(); event.stopPropagation(); suppressClick.current = false } }}>
       {hasTraces ? <FieldTraces field={field} picture={picture} assets={layers} layout={layout} components={project.design.components} viewport={viewport} selected={selected} onSelect={onSelect} onMark={onMark} selectedNet={selectedNet} chosenNet={chosenNet} onNet={onNet}
         highlightedRefs={highlightedRefs} showSelection={showSelection} canRun={canRun} onConnectGenerator={onConnectGenerator!} isOlder={isOlder} revisionNote={revisionNote} />
       : <div className="viewer-content" style={{ transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${zoom})` }}>
-        {layered ? <LayoutCanvas assets={layers} view={layout} components={project.design.components} selected={selected} selectedNet={selectedNet} highlightedRefs={highlightedRefs} showSelection={showSelection} zoom={zoom} onSelect={onSelect} onNet={onNet} /> : showAsset && file === 'board.glb' ? <BoardModel blob={asset.blob} onError={failModel} controlsRef={modelControls} field={field} tab="3D" selected={selected} selectedNet={selectedNet} chosenNet={chosenNet} vias={isOlder ? undefined : board?.vias} onNet={onNet} onSelect={onSelect} onPad={pad => { if (pad.ref) onMark(pad.ref); setPadTarget(pad) }}
+        {layered ? <LayoutCanvas assets={layers} view={layout} components={project.design.components} selected={selected} selectedNet={selectedNet} highlightedRefs={highlightedRefs} showSelection={showSelection} zoom={zoom} onSelect={onSelect} onNet={onNet} /> : showAsset && file === 'board.glb' ? <BoardModel blob={asset.blob} onError={failModel} controlsRef={modelControls} field={field} tab="3D" selected={selected} selectedNet={selectedNet} chosenNet={chosenNet} vias={isOlder ? undefined : board?.vias} onNet={modelNets.chooseNet} onSelect={onSelect} onPad={pad => { if (pad.ref) onMark(pad.ref); setPadTarget(pad) }}
           isCopperShown={layout.isVisible} focus={layout.focus} tracks={tracks} isModelHidden={isOlder} /> : showAsset ? <img src={asset.url} alt={`${tab} KiCad render`} draggable={false} onError={() => setError('Unable to display render')} /> : fallback ? <svg viewBox={`${-width * 0.12} ${-height * 0.12} ${width * 1.24} ${height * 1.24}`} role="img" aria-label="Interactive design placement and net diagram">
           <rect x="0" y="0" width={width} height={height} className="viewer-board" />
           {showNets && nets.map(({ net, from, to }, index) => <line key={`${net}:${from.ref}:${to.ref}:${index}`} x1={from.x} y1={from.y} x2={to.x} y2={to.y} className="viewer-net"><title>{net}</title></line>)}
@@ -304,7 +306,10 @@ export default function Viewer({ tab, project, selected, onSelect, onMark = onSe
       {!layered && !hasTraces && !showAsset && !fallback && <div className="empty-state viewer-loading" role="status">Loading render…</div>}
       <span className="viewer-canvas-source"><MetaRow items={source} /></span>
       {tab === '3D' && showsResults && modelFailed && !fallback && <p className="viewer-notice" role="status">{failedModel.message}</p>}
-      {revisionNote && !hasTraces && <div className="field-note"><p className="banner" data-tone="info">{revisionNote}</p></div>}
+      {!hasTraces && (revisionNote || modelNets.note) && <div className="field-note">
+        {revisionNote && <p className="banner" data-tone="info">{revisionNote}</p>}
+        {modelNets.note && <p className="banner" data-tone="info" role="status">{modelNets.note}</p>}
+      </div>}
       {fallback && <p className="viewer-notice">{error || (tab === '3D' && modelFailed ? failedModel.message : '') || missingRenders}</p>}
     </div>
     {hintVisible && <div id="layout-hint" ref={hintRef}>{layout.measuring ? <><MetaRow items={distance ? [<b>{Math.hypot(distance.x, distance.y).toFixed(2)} mm</b>, `x ${distance.x.toFixed(2)} mm`, `y ${distance.y.toFixed(2)} mm`] : ['Click two points']} /><button className="btn" data-variant="ghost" onClick={() => { layout.stopMeasure(); document.getElementById('measure-distance')?.focus() }}>Finish measuring <kbd aria-hidden="true">Esc</kbd></button></> : <><span>Focus {layout.focus}</span><button className="btn" data-variant="ghost" onClick={() => { const row = document.querySelector<HTMLElement>(`[data-layer="${layout.focus}"] .layer-name`); layout.clearFocus(); (row ?? document.getElementById('measure-distance'))?.focus() }}>Exit focus <kbd aria-hidden="true">Esc</kbd></button></>}</div>}

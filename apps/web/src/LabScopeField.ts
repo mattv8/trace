@@ -48,7 +48,7 @@ function useVersion(value: unknown): number {
 
 /** The full records of these channels. One that fails leaves the others alone. */
 export function useFieldRecords(field: FieldView | undefined, channels: FieldChannel[], perUnit: number) {
-  const { trace, data } = field ?? {}
+  const trace = field?.trace, data = field?.shown?.data
   const result = field?.result?.id ?? ''
   const isDataComing = !!field && !field.dataFailed && ['waiting', 'recording', 'calculating', 'ready'].includes(field.state ?? 'waiting')
   const [states, setStates] = useState<ReadonlyMap<string, RecordState>>(new Map())

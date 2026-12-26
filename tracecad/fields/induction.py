@@ -21,6 +21,8 @@ _THICKNESS_DISTANCE = 0.2235  # Mean logarithmic distance of a line from itself:
 _SAME_DIRECTION = 1e-7  # Below this share two directions of a search count as one.
 _MOST_STEPS = 300
 _PROGRESS = 0.1
+_COMPLEX = 8  # Bytes of a number in single precision.
+_TRANSFORMS = 3
 
 
 @dataclass(frozen=True)
@@ -80,6 +82,11 @@ class Eddies:
             self._from_paths, self._from_all_paths = sparse.csr_array(loops.paths.T), sparse.csr_array(self._all_paths.T)
         self._active = self._planes_with_eddies()
         self.unknowns = self._corners + (loops.count if loops else 0)
+
+    @property
+    def part_bytes(self) -> int:
+        """What the work on one vector of unknowns holds at once, mostly the transforms of both components on every plane."""
+        return _TRANSFORMS * _COMPLEX * 2 * len(self.planes) * self._space.frequencies
 
     def _planes_with_eddies(self) -> list[int]:
         """Planes whose currents can change. The others neither add flux nor feel it."""
@@ -176,10 +183,10 @@ class Eddies:
         precondition = self._preconditioner(rate)
 
         def apply(columns: np.ndarray) -> np.ndarray:
-            return np.stack(list(side_by_side(lambda column: self.resistive(column) + rate * self.inductive(column), columns.T)), axis=1)
+            return np.stack(list(side_by_side(lambda column: self.resistive(column) + rate * self.inductive(column), columns.T, self.part_bytes)), axis=1)
 
         def better(columns: np.ndarray) -> np.ndarray:
-            return np.stack(list(side_by_side(precondition, columns.T)), axis=1)
+            return np.stack(list(side_by_side(precondition, columns.T, self.part_bytes)), axis=1)
 
         def sizes(rests: np.ndarray, improved: np.ndarray) -> np.ndarray:
             return np.sqrt(np.maximum(np.einsum("ij,ij->j", rests, improved), 0.0))

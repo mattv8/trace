@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import type { FieldTrace } from './fieldApi'
 import type { FieldData, FieldPad } from './fieldData'
 import { FieldPadActions, fieldProbe, type PadTarget } from './FieldPadActions.tsx'
-import { testView } from './fieldTestView'
+import { testSummary, testView, type TestView } from './fieldTestView'
 import type { FieldView } from './useFieldView'
 
 const trace = (id: string): FieldTrace => ({ id, label: id, unit: 'V', net: 'V5', ref: 'J2', pad: '1', report_name: null, default: null, points: 1, complex: false })
@@ -11,7 +11,7 @@ const both = [trace('v:J2.1'), trace('i:J2.1')]
 const pad: PadTarget = { ref: 'J2', pad: '1', net: 'V5', x: 0, y: 0 }
 const beside: PadTarget = { ref: '', pad: '', net: '', x: 0, y: 0, spot: [24.123, 9.8, 0.5] }
 const data = { header: { nets: {}, pads: [{ ref: 'J2', pad: '1', at_mm: [44, 10] } as FieldPad] }, magnetic: {}, electric: {} } as unknown as FieldData
-const render = (more: Partial<FieldView>, canRun = true, target = pad) => renderToStaticMarkup(
+const render = (more: TestView, canRun = true, target = pad) => renderToStaticMarkup(
   <FieldPadActions field={testView({ traces: both, ...more })} target={target} canRun={canRun} onClose={() => {}} onConnectGenerator={() => {}} />)
 const button = (html: string, name: string) => new RegExp(`<button([^>]*)>${name}</button>`).exec(html)?.[1]
 
@@ -24,7 +24,7 @@ describe('FieldPadActions', () => {
   })
   it('says why a current is unknown', () => {
     const nets = { V5: { state: 'missing' as const, reason: 'U1 has no model.' } }
-    const html = render({ traces: [trace('v:J2.1')], summary: { ...testView().summary!, nets } })
+    const html = render({ traces: [trace('v:J2.1')], summary: { ...testSummary, nets } })
     expect(button(html, 'Probe current')).toContain('disabled')
     expect(html).toContain('This pad&#x27;s current is not known: U1 has no model.')
   })

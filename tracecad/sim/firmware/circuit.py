@@ -10,7 +10,7 @@ from itertools import accumulate, pairwise
 from pydantic import ValidationError
 
 from .. import service
-from ..contracts import MAX_SAMPLES
+from ..contracts import MAX_SAMPLES, excess
 from .chip import ChipBoundary, Waveforms, value_at
 from .coupling_contracts import MAX_HORIZON_S
 from .history import (
@@ -116,6 +116,8 @@ class BenchCircuit:
         self._bench = self._prepared()
         self.horizon_s = self._bench["duration_s"]
         self._bench["duration_s"] = loop_ends_s(coupling["tolerance_s"], self.horizon_s)
+        if too_much := excess(self._bench):
+            raise ValueError(too_much)
         self._largest_step_s = (self._bench.get("solver") or {}).get("max_step_s", self._bench["step_s"])
         tolerance_s = coupling["tolerance_s"] / (coupling["step_ratio"] if variant.refined else 1)
         self._locator = Locator(self._largest_step_s, tolerance_s, _CLEARANCE * coupling["edge_s"])

@@ -15,9 +15,9 @@ const FIRST_ROWS = 5
 export function FieldPlaces({ field, selectedNet, onNet }: FieldPlacesProps) {
   const heading = useId()
   const [showsAll, setShowsAll] = useState(false)
-  const places = field.data?.header.places ?? field.summary?.places
+  const places = field.shown?.data?.header.places ?? field.shown?.summary?.places
   if (!places) return null
-  const nets = field.data?.header.nets ?? field.summary?.nets ?? {}
+  const nets = field.shown?.data?.header.nets ?? field.shown?.summary?.nets ?? {}
   const isApproximate = (net: string) => nets[net]?.state === 'approximate'
   const rows = places.filter((place, index) => showsAll || index < FIRST_ROWS || place.id === field.place)
 

@@ -3,6 +3,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+from lab_submit import run_report
 
 from tracecad import lab
 from tracecad.store import Store
@@ -21,9 +22,7 @@ def test_amplifier_example_is_revision_bound_and_simulates(tmp_path):
     assert info["coverage"]["unverified"]
 
     def run(bench, corner="nominal", current=revision):
-        return lab.run_lab(store, "amplifier", lab.Run(
-            revision=current, settings={"bench": bench, "corner": corner},
-        ))
+        return run_report(store, "amplifier", current, {"bench": bench, "corner": corner})
 
     nominal = run("operating-point")
     assert nominal["status"] == "simulated", nominal

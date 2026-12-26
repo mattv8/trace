@@ -5,16 +5,15 @@ import { beforeAll, describe, expect, it } from 'vitest'
 import type { FieldAnalysis, FieldData } from './fieldData'
 import { parseFieldData } from './fieldData'
 import { fieldPicture, preparePicture } from './fieldPicture'
-import { FieldStrip, type FieldStripProps } from './FieldStrip.tsx'
+import { FieldStrip, heard, type FieldStripProps } from './FieldStrip.tsx'
 import { placeQuantity, placeValue } from './fieldTexts'
-import { testView } from './fieldTestView'
-import type { FieldView } from './useFieldView'
+import { testShown, testSummary, testView, type TestView } from './fieldTestView'
 
 const parsed = parseFieldData(readFileSync(new URL('../../../tests/data/fields/plane-feed.trcf', import.meta.url)).buffer.slice(0) as ArrayBuffer)
 if (!parsed.ok) throw new Error(parsed.error)
 const { data } = parsed
 
-const render = (field: Partial<FieldView> = {}, props: Partial<FieldStripProps> = {}) =>
+const render = (field: TestView = {}, props: Partial<FieldStripProps> = {}) =>
   renderToStaticMarkup(<FieldStrip field={testView({ data, ...field })} tab="PCB" selectedNet="V5" canRun onOpenResults={() => {}} {...props} />)
 const text = (html: string) => html.replace(/<[^>]+>/g, '').replace(/\u00a0/g, ' ')
 const withAnalysis = (analysis: FieldAnalysis): FieldData => ({ ...data, header: { ...data.header, analysis } })
@@ -37,19 +36,58 @@ describe('FieldStrip', () => {
   })
   it('is absent without a result, and while off without finished fields', () => {
     expect(render({ result: null })).toBe('')
-    expect(render({ shownIn: () => false, state: 'calculating' })).toBe('')
+    expect(render({ shownIn: () => false, state: 'calculating', data: null, summary: null })).toBe('')
   })
   it('offers finished results that are off', () => {
     const html = render({ shownIn: () => false })
     expect(text(html)).toBe('Results available: load-step, nominalShow')
     expect(html).toContain('id="field-show"')
   })
+  it('keeps picture, scale and time of the earlier fields, marked as such, under the line of the new calculation', () => {
+    const shown = testShown({ data, isEarlier: true })
+    for (const tab of ['PCB', '3D'] as const) {
+      const html = render({ shown, state: 'calculating', elapsedS: 12, progress: 0.4 }, { tab })
+      expect(html).toMatch(/id="field-status">.*Fields: calculating… 0:12.*Stop.*203\u00a0mV below J1\.1.*data-field-earlier="true">Earlier fields<.*id="field-time"/)
+      expect(html.match(/id="field-status"/g)).toHaveLength(1)
+    }
+    const lab = render({ shown, state: 'calculating' }, { tab: 'Lab' })
+    expect(lab).toContain('>Earlier fields<')
+    expect(lab).not.toContain('id="field-status"')
+    expect(render()).not.toMatch(/Earlier fields|id="field-status"/)
+  })
+  it('keeps the accuracy of the earlier fields beside their tag', () => {
+    const summary = { ...testSummary, limits: { ...testSummary.limits, mesh: { limited_by: 'time', error_pct: null } } }
+    expect(text(render({ shown: testShown({ data, summary, isEarlier: true }), state: 'waiting' }))).toContain('Earlier fieldsAccuracy unknown')
+  })
+  it('counts new fields as ready for the announcement only once they are shown', () => {
+    const stateWhile = (more: TestView) => heard(testView({ data, ...more }), true).state
+    expect(stateWhile({ shown: testShown({ data, isEarlier: true }) })).toBe('calculating')
+    expect(stateWhile({ shown: testShown({ data, isEarlier: true }), dataFailed: true })).toBe('ready')
+    expect(stateWhile({})).toBe('ready')
+  })
+  it('offers to load new fields again above the earlier ones', () => {
+    const html = text(render({ shown: testShown({ data, isEarlier: true }), dataFailed: true }))
+    expect(html).toMatch(/^Could not load the fields\.Try again.*Earlier fields/)
+  })
+  it('offers earlier fields too where results are off', () => {
+    expect(text(render({ shownIn: () => false, state: 'calculating', shown: testShown({ data, isEarlier: true }) }))).toContain('Results available')
+  })
   it('shows the state in place of the time, but not in Lab', () => {
-    const running: Partial<FieldView> = { data: null, state: 'calculating', elapsedS: 12, progress: 0.4 }
+    const running: TestView = { data: null, state: 'calculating', elapsedS: 12, progress: 0.4 }
     expect(render(running)).toMatch(/id="field-status">.*Fields: calculating… 0:12/)
     expect(render(running)).not.toContain('field-time')
     expect(render(running, { tab: 'Lab' })).toContain('id="field-time"')
     expect(render(running, { tab: 'Lab' })).not.toContain('field-status')
+  })
+  it('marks fields that the time limit ended, in every tab and in place of Approximate', () => {
+    const at = (error_pct: number | null) => ({ summary: { ...testSummary, limits: { ...testSummary.limits, mesh: { limited_by: 'time', error_pct } } } })
+    for (const tab of ['PCB', '3D', 'Lab'] as const) {
+      const html = render(at(7.94321), { tab })
+      expect(html).toMatch(/data-status="warning" data-field-limited="true">Up to 7\.94\u00a0% off</)
+      expect(html).not.toContain('Approximate')
+      expect(render(at(null), { tab })).toContain('>Accuracy unknown<')
+      expect(render({}, { tab })).not.toContain('data-field-limited')
+    }
   })
   it('says in every tab why a file cannot be read', () => {
     const reason = 'The field data cannot be used: format version 2 is not supported.'

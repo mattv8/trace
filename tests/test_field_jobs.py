@@ -16,6 +16,7 @@ import field_calculation
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+from lab_submit import run_report
 
 from tracecad import engine, field_jobs, field_store, field_traces, lab, lab_results
 from tracecad.api import create_app
@@ -23,6 +24,7 @@ from tracecad.cli import example
 from tracecad.firmware import execution
 from tracecad.firmware import kisi as kisi_program
 from tracecad.jobs import Jobs
+from tracecad.sim import host
 from tracecad.sim.backends import ngspice
 from tracecad.store import Store
 
@@ -67,17 +69,17 @@ def project(tmp_path, monkeypatch):
 
 @pytest.fixture
 def run(project, monkeypatch):
-    """One Lab run through the real entry point with the solver replaced; returns the result id."""
+    """One Lab run through the queue with the solver replaced; returns the result id."""
     numbers = iter(range(1000))
 
-    def run_lab(**values) -> str:
+    def finish(**values) -> str:
         found = report(next(numbers), **values)
         monkeypatch.setattr(lab, "_analyze", lambda *_: found)
-        answer = lab.run_lab(project, NAME, lab.Run(revision=project.revision, settings={}))
+        answer = run_report(project, NAME, project.revision, {})
         assert answer == {**found, "revision": project.revision}
         return field_store.newest(project, NAME)
 
-    return run_lab
+    return finish
 
 
 def wait_for(condition, seconds=30.0):
@@ -140,13 +142,14 @@ def test_of_31_runs_in_a_row_only_the_last_request_waits_and_jobs_go_first(proje
     ("memory", "failed", "TOO_LARGE", "too large for the memory available here"),
     ("killed", "failed", "TOO_LARGE", "too large for the memory available here"),
     ("crash", "failed", "CRASHED", "Start it again"),
-    ("hang", "failed", "TIMEOUT", "max_seconds"),
+    ("hang", "failed", "TIMEOUT", "stood still for 10 minutes"),
+    ("no room", "refused", "NOT_RECORDED", "no room for the currents"),
 ])
 def test_every_bad_end_says_why_and_costs_only_that_calculation(project, run, monkeypatch, end, state, code, words):
     monkeypatch.setenv("FIELD_CALCULATION", end)
-    monkeypatch.setattr(field_jobs, "MEMORY_BYTES", 400 * 1024 * 1024)
+    monkeypatch.setattr(field_jobs, "memory_limit", lambda: 400 * 1024 * 1024)
     if end == "hang":
-        monkeypatch.setattr(field_jobs, "OVERHEAD_SECONDS", -57)
+        monkeypatch.setattr(field_jobs, "HANG_SECONDS", 2)
     result = run()
     lane = field_jobs.FieldLane(project)
     assert lane.run_once()
@@ -158,7 +161,7 @@ def test_every_bad_end_says_why_and_costs_only_that_calculation(project, run, mo
     with pytest.raises(FileNotFoundError):
         field_store.data(project, NAME, result)
     monkeypatch.delenv("FIELD_CALCULATION")
-    monkeypatch.setattr(field_jobs, "OVERHEAD_SECONDS", 120)
+    monkeypatch.setattr(field_jobs, "HANG_SECONDS", 600)
     assert field_store.start(project, NAME, result, {})["state"] == "waiting"
     assert lane.run_once()
     assert field_store.state(project, NAME, result)["state"] == "ready"
@@ -169,7 +172,7 @@ def test_a_calculation_killed_while_kicad_works_waits_for_kicad_and_runs_again(p
     result = run()
     field_store.board_path(project, NAME, project.revision).write_text("(filled)")  # So nothing yields while zones are filled.
     lane = field_jobs.FieldLane(project)
-    pending = iter([False, True] * 3 + [False, False])
+    pending = iter([False, True] * 3 + [False] * 3)  # Alone, it tries once more with less room.
     monkeypatch.setattr(Jobs, "is_pending", lambda self: next(pending))
     for _ in range(3):
         assert lane.run_once()
@@ -304,7 +307,7 @@ def test_a_preview_does_not_end_the_filling_of_the_command_line(project, run, ki
     ("kill -9 $$", "failed", "TOO_LARGE", "ran out of memory"),
     ("kill -SEGV $$", "refused", "NOT_FILLED", "could not fill"),
     ("exit 1", "refused", "NOT_FILLED", "could not fill"),
-    ("exec sleep 30", "failed", "TIMEOUT", "KiCad took too long to fill"),
+    ("exec sleep 30", "failed", "NOT_FILLED", "KiCad took too long to fill"),
 ])
 def test_a_kicad_that_fails_alone_ends_the_calculation(project, run, kicad, monkeypatch, ending, state, code, words):
     if ending == "exec sleep 30":
@@ -446,7 +449,7 @@ def test_a_result_deleted_during_its_calculation_leaves_nothing(project, run, mo
     gate.touch()
     thread.join(30)
     left = {path.name for path in field_store.folder(project, NAME).iterdir()}
-    assert left == {"fields.sqlite3"}
+    assert left == {"fields.sqlite3", "records"} and not list((field_store.folder(project, NAME) / "records").iterdir())
     assert field_store.query(project, NAME, "SELECT * FROM fields") == []
     with pytest.raises(FileNotFoundError):
         field_store.state(project, NAME, result)
@@ -458,20 +461,20 @@ def test_the_project_budget_removes_the_oldest_fields_and_keeps_their_results(pr
     for _ in range(3):
         results.append(run())
         assert lane.run_once()
-    size = sum(path.stat().st_size for path in field_store.folder(project, NAME).iterdir() if path.suffix != ".sqlite3")
+    size = sum(path.stat().st_size for path in field_store.folder(project, NAME).iterdir() if path.suffix in field_store.FILES)
     monkeypatch.setattr(field_store, "MAX_BYTES", size - 1)
     field_store.prune(project, NAME)
     states = [field_store.state(project, NAME, result) for result in results]
     assert [state["state"] for state in states] == ["none", "ready", "ready"]
     assert states[0]["code"] == "EVICTED" and states[0]["summary"] is None
-    assert field_store.traces(project, NAME, results[0]) == {"traces": [], "moments": []}
+    assert field_store.traces(project, NAME, results[0]) == {"traces": [], "moments": [], "reason": None}
     assert len(lab_results.list_results(project, NAME)) == 3
 
 
 def test_a_new_calculation_keeps_the_project_within_its_budget(project, run, monkeypatch):
     lane, first = field_jobs.FieldLane(project), run()
     assert lane.run_once()
-    size = sum(path.stat().st_size for path in field_store.folder(project, NAME).iterdir() if path.suffix != ".sqlite3")
+    size = sum(path.stat().st_size for path in field_store.folder(project, NAME).iterdir() if path.suffix in field_store.FILES)
     monkeypatch.setattr(field_store, "MAX_BYTES", size + 1)
     second = run()
     assert lane.run_once()
@@ -533,7 +536,7 @@ def test_making_room_leaves_the_files_of_a_running_calculation(project, run, mon
     result = run()
     thread = threading.Thread(target=lane.run_once, daemon=True)
     thread.start()
-    wait_for(lambda: field_store.state(project, NAME, result)["state"] == "calculating")
+    wait_for(lambda: field_store.traces(project, NAME, result)["traces"])
     monkeypatch.setattr(field_store, "MAX_BYTES", 1)
     field_store.prune(project, NAME)
     assert field_store.traces(project, NAME, result)["traces"]
@@ -681,7 +684,8 @@ HALF = "\ud800"  # Half of a pair: JSON can carry it, UTF-8 cannot.
     ([], "options"), ({"mesh": 1}, "mesh"),
     ({"detail": "best"}, "detail"), ({"detail": ["fine"]}, "detail"), ({"detail": {"a": 1}}, "detail"),
     ({"mesh_mm": 0}, "mesh_mm"), ({"mesh_mm": 0.01}, "mesh_mm"), ({"mesh_mm": True}, "mesh_mm"), ({"mesh_mm": HUGE}, "mesh_mm"),
-    ({"max_seconds": 1e9}, "max_seconds"), ({"max_seconds": 601}, "max_seconds"), ({"max_seconds": 4}, "max_seconds"),
+    ({"max_seconds": 9.9}, "max_seconds"), ({"max_seconds": float("inf")}, "max_seconds"), ({"max_seconds": float("nan")}, "max_seconds"),
+    ({"max_seconds": HUGE}, "max_seconds"), ({"max_seconds": "600"}, "max_seconds"),
     ({"heights_mm": [float("nan")]}, "heights_mm"), ({"heights_mm": [0]}, "heights_mm"), ({"heights_mm": [0.1]}, "heights_mm"),
     ({"heights_mm": [HUGE]}, "heights_mm"), ({"heights_mm": [1.0] * 9}, "heights_mm"), ({"heights_mm": []}, "heights_mm"),
     ({"refine": [{"mesh_mm": 0.1}]}, "refine"), ({"refine": [5]}, "refine"), ({"refine": [{"net": 5, "mesh_mm": 0.1}]}, "refine"),
@@ -820,7 +824,8 @@ def test_the_filled_board_of_a_finished_job_is_used(project, run, monkeypatch):
 def test_a_field_problem_never_changes_a_lab_answer(project, run, monkeypatch, caplog):
     monkeypatch.setattr(field_store, "follow", lambda *_: (_ for _ in ()).throw(OSError("secret path")))
     run()
-    assert [record.getMessage() for record in caplog.records] == ["Lab field request: OSError"]
+    message, = (record.getMessage() for record in caplog.records)
+    assert "field request" in message and message.endswith("OSError") and "secret path" not in message
 
 
 def test_traces_keep_full_resolution_and_a_large_one_is_fast(tmp_path):
@@ -985,7 +990,7 @@ def test_an_interrupted_first_request_blocks_nothing(project, run, monkeypatch):
     database.touch()
     client = TestClient(create_app(project, "secret"), base_url="http://localhost", headers={"Authorization": "Bearer secret"})
     assert client.get(url(first)).json()["code"] == "NOT_CALCULATED"
-    assert client.get(url(first, "/traces")).json() == {"traces": [], "moments": []}
+    assert client.get(url(first, "/traces")).json() == {"traces": [], "moments": [], "reason": None}
     assert client.get(url(first, "/impedance?net=V5")).status_code == 200
     assert not field_jobs.FieldLane(project).run_once()
     assert not field_jobs.ImpedanceLane(project, kisi).run_once()
@@ -1050,7 +1055,7 @@ def test_the_result_list_answers_when_the_field_states_cannot_be_read(project, r
 
 
 def stored_bytes(store) -> int:
-    files = sum(path.stat().st_size for path in field_store.folder(store, NAME).iterdir() if path.suffix != ".sqlite3")
+    files = sum(path.stat().st_size for path in field_store.folder(store, NAME).iterdir() if path.suffix in field_store.FILES)
     rows = field_store.query(store, NAME, "SELECT length(payload) AS size FROM impedance WHERE payload IS NOT NULL")
     return files + sum(row["size"] for row in rows)
 
@@ -1118,7 +1123,7 @@ def test_traces_of_another_method_are_not_served(project, run, monkeypatch):
     assert field_jobs.FieldLane(project).run_once()
     assert field_store.trace(project, NAME, result, "v:J1.1")
     monkeypatch.setattr(field_store, "_field_methods", lambda: "record-2 fields-1 ngspice-47")
-    assert field_store.traces(project, NAME, result) == {"traces": [], "moments": []}
+    assert field_store.traces(project, NAME, result) == {"traces": [], "moments": [], "reason": None}
     with pytest.raises(FileNotFoundError):
         field_store.trace(project, NAME, result, "v:J1.1")
     field_store.start(project, NAME, result, {})
@@ -1174,7 +1179,7 @@ def test_the_calculation_of_a_killed_worker_gives_way_to_the_newest_request(proj
 def test_missing_data_is_calculated_again(project, run):
     result, lane = run(), field_jobs.FieldLane(project)
     assert lane.run_once()
-    field_store.data_path(project, NAME, result).unlink()
+    field_store.data_path(project, NAME, field_store._row(project, NAME, result)).unlink()
     assert field_store.state(project, NAME, result)["code"] == "EVICTED"
     assert field_store.start(project, NAME, result, {})["state"] == "waiting"
     assert lane.run_once()
@@ -1182,7 +1187,7 @@ def test_missing_data_is_calculated_again(project, run):
     assert field_store.state(project, NAME, result)["state"] == "ready"
     assert field_store.start(project, NAME, result, {})["state"] == "waiting", "impedance needs the board"
     assert lane.run_once()
-    field_store.traces_path(project, NAME, result).unlink()
+    field_store.traces_path(project, NAME, field_store._row(project, NAME, result)).unlink()
     assert field_store.start(project, NAME, result, {})["state"] == "waiting", "the scope needs the traces"
     assert lane.run_once()
     assert field_store.traces(project, NAME, result)["traces"]
@@ -1192,16 +1197,19 @@ def test_traces_left_out_for_their_size_do_not_restart_the_calculation(project, 
     monkeypatch.setenv("FIELD_TRACE_BYTES", "100")
     result = run()
     assert field_jobs.FieldLane(project).run_once()
-    assert field_store.traces(project, NAME, result) == {"traces": [], "moments": []}
+    listing = field_store.traces(project, NAME, result)
+    assert (listing["traces"], listing["moments"]) == ([], []) and "not shown" in listing["reason"]
     assert field_store.start(project, NAME, result, {})["state"] == "ready"
     with pytest.raises(FileNotFoundError):
         field_store.trace(project, NAME, result, "v:J1.1")
 
 
-def test_only_the_worker_container_needs_the_small_memory_limit():
-    assert field_jobs.memory_limit("linux") == 1400 * 1024 * 1024
-    assert field_jobs.memory_limit("darwin") == 3 * 1024**3
-    assert field_jobs.memory_limit(sys.platform) == field_jobs.MEMORY_BYTES
+@pytest.mark.parametrize(("container", "machine", "mib"), [
+    (2048, 2048, 1400), (8192, 8192, 7544), (1024, 1024, 512), (None, 8192, 3072), (None, 131072, 32768)])
+def test_the_memory_of_a_calculation_follows_that_of_its_container_or_machine(monkeypatch, container, machine, mib):
+    monkeypatch.setattr(host, "container_memory_bytes", lambda: container and container * field_jobs.MIB)
+    monkeypatch.setattr(host, "memory_bytes", lambda: machine * field_jobs.MIB)
+    assert field_jobs.memory_limit() == mib * field_jobs.MIB
 
 
 def test_a_child_that_closes_its_output_and_stays_is_ended(project, run, tmp_path, monkeypatch):
@@ -1237,14 +1245,14 @@ def test_an_idle_look_reads_only_what_changed(project, run, monkeypatch):
     os.utime(path, (long_ago, long_ago))
     assert not lane.run_once()
     with monkeypatch.context() as patch:
-        patch.setattr(field_store, "query", lambda *_: pytest.fail("an unchanged project was read again"))
+        patch.setattr(field_store, "_read", lambda *_: pytest.fail("an unchanged project was read again"))
         assert not lane.run_once()
     run()
     assert lane.run_once()
 
 
 def test_a_request_in_the_same_clock_tick_as_a_look_is_not_missed(project, run, monkeypatch):
-    monkeypatch.setattr(field_jobs, "SETTLED_NS", 3600 * 10**9)  # So the look below is a recent one on any machine.
+    monkeypatch.setattr(field_store, "SETTLED_NS", 3600 * 10**9)  # So the look below is a recent one on any machine.
     lane, first = field_jobs.FieldLane(project), run()
     assert lane.run_once() and not lane.run_once()
     path = field_store.folder(project, NAME) / "fields.sqlite3"
@@ -1267,7 +1275,7 @@ def test_routes_with_a_token(project, run):
     client.headers["Authorization"] = "Bearer secret"
     assert client.get(url(result)).json()["state"] == "waiting"
     assert client.get(url(result, "/fields/data")).status_code == 404
-    assert client.get(url(result, "/traces")).json() == {"traces": [], "moments": []}
+    assert client.get(url(result, "/traces")).json() == {"traces": [], "moments": [], "reason": None}
     refused = client.post(url(result), json={"mesh_mm": -1})
     assert refused.status_code == 400 and "mesh_mm" in refused.json()["detail"]
     assert client.post(url(result), content=b"{").status_code == 400
@@ -1275,7 +1283,8 @@ def test_routes_with_a_token(project, run):
     assert client.post(url(result), json={"detail": "fine"}).json()["options"] == {"detail": "fine"}
     assert field_jobs.FieldLane(project).run_once()
     state = client.get(url(result)).json()
-    assert set(state) == {"state", "code", "reason", "elapsed_s", "progress", "options", "summary"}
+    assert set(state) == {"state", "code", "reason", "ended_by", "needs_seconds", "elapsed_s", "limit_s", "project_limit_s", "ahead",
+                          "progress", "options", "summary", "data_id", "earlier"}
     data = client.get(url(result, "/fields/data"))
     assert data.headers["content-type"] == "application/octet-stream" and data.content.startswith(b"TRCF")
     listed = client.get(url(result, "/traces")).json()
@@ -1292,9 +1301,10 @@ def test_routes_with_a_token(project, run):
     assert [entry["fields"] for entry in results] == ["ready"]
 
 
-def test_viewers_read_members_start_and_strangers_see_nothing(identity_db, project, tmp_path, monkeypatch):
+@pytest.fixture
+def hosted(identity_db, project, tmp_path, monkeypatch):
+    """A site with accounts and the project of its owner: the store, a client for each person, and the revision."""
     from tracecad.identity.auth import bootstrap
-    from tracecad.identity.db import connect
 
     monkeypatch.setenv("TRACE_PUBLIC_URL", "http://localhost")
     password = "synthetic test passphrase"
@@ -1314,6 +1324,14 @@ def test_viewers_read_members_start_and_strangers_see_nothing(identity_db, proje
     revision = owner.post("/api/snapshots", json={"design": feed_design(), "expected": None}).json()["revision"]
     for role in ("editor", "viewer"):
         assert owner.post(f"/api/projects/{NAME}/members", json={"email": f"{role}@example.org", "role": role}).is_success
+    return store, people, revision
+
+
+def test_viewers_read_members_start_and_strangers_see_nothing(identity_db, hosted, monkeypatch):
+    from tracecad.identity.db import connect
+
+    store, people, revision = hosted
+    owner = people["owner"]
     numbers = iter(range(100))
     monkeypatch.setattr(lab, "_analyze", lambda *_: report(next(numbers)))
     for _ in range(31):
@@ -1370,7 +1388,7 @@ def test_agents_and_the_command_line_get_the_ranked_places_as_text(project, run,
 def test_other_circuits_get_no_field_storage(tmp_path):
     store = Store(tmp_path)
     revision = store.save(example("led-circuit"), None)["revision"]
-    lab.run_lab(store, "led-circuit", lab.Run(revision=revision, settings={}))
+    run_report(store, "led-circuit", revision, {})
     assert not field_store.folder(store, "led-circuit").exists()
     assert field_store.state(store, "led-circuit", field_store.newest(store, "led-circuit"))["code"] == "BUILT_IN_MODEL"
 

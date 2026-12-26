@@ -46,6 +46,7 @@ class Generator:
     net: str
     ref: str | None
     pad: str | None
+    excess: str | None = None  # Why only a run with an allowance can show every period.
 
     @property
     def report(self) -> dict:
@@ -96,11 +97,11 @@ def apply(design: dict, bench: dict, corner: dict, settings: Mapping) -> tuple[d
     if pin:
         source["at"] = {"ref": pin[0], "pad": pin[1]}
     text += ".".join(pin) if pin else net
-    applied = {**bench, "sources": [*kept, source]}
+    applied, excess = {**bench, "sources": [*kept, source]}, None
     if shape.period_s:
-        applied["solver"] = _resolved(bench, shape.period_s)
+        applied["solver"], excess = _resolved(bench, shape.period_s)
     ref, pad = pin or (None, None)
-    return applied, _without(corner, source_id), Generator(source_id, text, net, ref, pad)
+    return applied, _without(corner, source_id), Generator(source_id, text, net, ref, pad, excess)
 
 
 def _shape(problem: str) -> ValueError:
@@ -263,16 +264,17 @@ def _number(given: dict, key: str, default: float | None = None, *, above: float
     return number
 
 
-def _resolved(bench: dict, period: float) -> dict:
-    """Solver settings whose steps show every period."""
+def _resolved(bench: dict, period: float) -> tuple[dict, str | None]:
+    """Solver settings whose steps show every period, and what is wrong with them for a run without an allowance."""
     solver = bench.get("solver", {})
     step = min(solver.get("max_step_s", bench["step_s"]), period / _SAMPLES_PER_PERIOD)
     recorded = bench["duration_s"] - solver.get("record_from_s", 0)
+    excess = None
     if recorded / step > MAX_SAMPLES:
         highest = MAX_SAMPLES / _SAMPLES_PER_PERIOD / recorded
-        raise _shape(f"this bench records {_quantity(recorded, 's')}, enough samples for up to {_quantity(highest, 'Hz')}; "
-                     "lower the frequency or choose a shorter bench")
-    return {**solver, "max_step_s": step}
+        excess = str(_shape(f"this bench records {_quantity(recorded, 's')}, enough samples for up to {_quantity(highest, 'Hz')}; "
+                            "lower the frequency or choose a shorter bench"))
+    return {**solver, "max_step_s": step}, excess
 
 
 def _negated(source: dict) -> dict:

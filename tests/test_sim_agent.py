@@ -2,6 +2,7 @@ import copy
 import shutil
 
 import pytest
+from lab_submit import submit
 
 from tracecad.cli import example
 from tracecad.sim import tools
@@ -16,12 +17,12 @@ def test_amplifier_compare_across_revisions(tmp_path):
     initial = store.save(design, None)["revision"]
     applied = tools.testbench_apply(store, "amplifier", initial, spec)["revision"]
     settings = {"bench": "operating-point", "corner": "nominal"}
-    before = tools.submit(store, "amplifier", applied, settings)
+    before = submit(store, "amplifier", applied, settings)
     assert before["status"] == "simulated"
     design = store.inspect("amplifier", applied)["design"]
     next(part for part in design["components"] if part["ref"] == "R2")["value"] = "1k"
     revised = store.save(design, applied)["revision"]
-    after = tools.submit(store, "amplifier", revised, settings)
+    after = submit(store, "amplifier", revised, settings)
     assert after["status"] == "simulated"
     result = tools.compare(store, "amplifier", before["id"], after["id"], applied, revised)
     assert result["same_waveform"] is False
