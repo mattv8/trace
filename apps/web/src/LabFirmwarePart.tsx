@@ -15,7 +15,7 @@ import { absentDevicePower, activeLive, devicePower, devices, endedRuns, freshRu
 import { firmwareEntries, isOpen } from './labOpenRuns'
 import { readLabState, writeLabState } from './labPart'
 import { blockedReason } from './labPower'
-import { problemText } from './labProblems'
+import { problemText, START_UNKNOWN } from './labProblems'
 import { DEFAULT_CHIP_SECONDS, longestChipTime } from './labRecord'
 import { firmwareRunId, type LabRunSession, type LabRunSessionState } from './labRunSession'
 import { LabRuns } from './LabRuns.tsx'
@@ -146,8 +146,8 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
 
   function editChipTime(ref: string, text: string) {
     onChipTime(ref, text)
-    const note = lab.note(ref)
-    if (!note.busy && problemAt(note, 'record')) lab.setNote(ref, { problem: '' })
+    const problem = problemAt(lab.note(ref), 'record')
+    if (problem && problem !== START_UNKNOWN) lab.clearProblem(ref, 'record')
   }
 
   async function power(ref: string, action: 'on' | 'off') {
@@ -173,7 +173,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
   }
 
   function record(ref: string, endNs: number) {
-    lab.setNote(ref, { problem: '' })
+    lab.clearProblem(ref, 'record')
     const same = entries.find(({ run, kind }) => kind === 'own' && run.revision === revision && 'firmware' in run &&
       run.firmware.kind === 'start' && run.firmware.ref === ref && run.firmware.end_ns === endNs)?.run as LabFirmwareRun | undefined
     if (same) session.pointAt(same)

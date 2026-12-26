@@ -153,7 +153,11 @@ export function withRun(runs: FirmwareRun[], run: FirmwareRun): FirmwareRun[] {
   return runs.some(item => item.id === run.id) ? runs.map(item => item.id === run.id ? run : item) : [run, ...runs]
 }
 export function shownRun(chosen: string, runs: FirmwareRun[], { entries, revision }: { entries: RunEntry[]; revision: string }): FirmwareRun | undefined {
-  const fallback = firstSelection(runs.filter(run => run.revision === revision), entries)
+  const ofRevision = (run: FirmwareRun) => run.revision === revision
+  const ended = runs.filter(run => !isActive(run))
+  // The rows as they stand in the list, and only then what somebody else runs.
+  const inOrder = [...ended.filter(ofRevision), ...ended.filter(run => !ofRevision(run)), ...runs.filter(run => isActive(run) && ofRevision(run))]
+  const fallback = firstSelection(inOrder, entries)
   return runs.find(run => run.id === chosen) ?? runs.find(run => run.id === fallback)
 }
 const LIVE_WORDS: Record<LiveSession['phase'], { word: string; tone: string }> = {

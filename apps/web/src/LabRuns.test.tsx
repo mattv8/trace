@@ -27,6 +27,9 @@ test('does not say that there are no runs beside one in progress', () => {
   for (const text of ['No runs yet.', 'This revision', 'data-run-list-toggle', 'data-variant="count"']) expect(html).not.toContain(text)
   for (const rows of [{ runs: [run('a', 'start', 'unknown')], older: [] }, { runs: [], older: [run('a', 'start', 'unknown')] }])
     expect(renderToStaticMarkup(<LabRuns {...base} hasOpenRuns {...rows} />)).toContain('Runs (1)')
+  const olderOnly = renderToStaticMarkup(<LabRuns {...base} hasOpenRuns runs={[]} older={[run('a', 'start', 'unknown')]} />)
+  expect(olderOnly).toContain('Older revisions (1)')
+  for (const text of ['No runs yet.', 'This revision']) expect(olderOnly).not.toContain(text)
 })
 
 test('folds older runs except when selected', () => {

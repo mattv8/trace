@@ -12,7 +12,7 @@ import { within } from './within'
 
 /** The button that was refused: one of the device card, Record, or one in the record of a run. */
 export type ProblemPlace = 'device' | 'record' | `again ${string}` | `experiment ${string}`
-export type DeviceNote = { busy: '' | 'upload' | 'power' | 'run' | 'reuse'; problem: string; problemAt: ProblemPlace; notice: string; uploadProblem: string; uploadOpen: boolean }
+export type DeviceNote = { busy: '' | 'upload' | 'power' | 'run' | 'reuse'; problems: Partial<Record<ProblemPlace, string>>; notice: string; uploadProblem: string; uploadOpen: boolean }
 type Options = { api: ReturnType<typeof createApi>; name: string; revision: string; visible(): boolean; onUnauthorized(error: unknown): void }
 type Context = {
   api: Options['api']; name: string; revision: string; active: boolean
@@ -22,17 +22,22 @@ type Context = {
   closed: AbortController
   capabilitiesRequest: number; historyRequest: number
 }
-const EMPTY_NOTE: DeviceNote = { busy: '', problem: '', problemAt: 'device', notice: '', uploadProblem: '', uploadOpen: false }
+const EMPTY_NOTE: DeviceNote = { busy: '', problems: {}, notice: '', uploadProblem: '', uploadOpen: false }
 const POLL_MS = 3000
 const ANSWER_TIMEOUT_MS = 10_000
 /** The server may have to wait for the books of the owner before it takes a run. */
 const START_TIMEOUT_MS = 20_000
 
 /** What to say at a button. */
-export const problemAt = ({ problem, problemAt: place }: Pick<DeviceNote, 'problem' | 'problemAt'>, button: ProblemPlace): string => place === button ? problem : ''
+export const problemAt = ({ problems }: Pick<DeviceNote, 'problems'>, place: ProblemPlace): string => problems[place] ?? ''
+const withProblem = ({ problems }: Pick<DeviceNote, 'problems'>, place: ProblemPlace, text: string): Pick<DeviceNote, 'problems'> => ({ problems: { ...problems, [place]: text } })
 
 type StartOptions = { place?: ProblemPlace; prepare?: () => Promise<void> }
 type Task = { ref: string; action: Extract<LabAction, 'upload' | 'run' | 'reuse'>; place?: ProblemPlace }
+
+/** A new press clears only what stands at its own button. */
+export const pressed = (note: DeviceNote, { action, place = 'device' }: Pick<Task, 'action' | 'place'>): DeviceNote =>
+  ({ ...note, ...withProblem(note, place, ''), busy: action, notice: '', ...(action === 'upload' ? { uploadProblem: '' } : {}) })
 
 export function useFirmwareLab(options: Options) {
   const { api, name, revision } = options
@@ -56,6 +61,10 @@ export function useFirmwareLab(options: Options) {
     if (!valid(context)) return
     notesRef.current = { ...notesRef.current, [ref]: { ...EMPTY_NOTE, ...notesRef.current[ref], ...change } }
     setNotes(notesRef.current)
+  }
+  const noteOf = (ref: string): DeviceNote => notesRef.current[ref] ?? EMPTY_NOTE
+  function sayAt(context: Context, { ref, place = 'device' }: Pick<Task, 'ref' | 'place'>, problem: string) {
+    updateNote(context, ref, withProblem(noteOf(ref), place, problem))
   }
   async function fetchCapabilities({ api, name, revision, known }: Context): Promise<FirmwareCapabilities> {
     const answer = await within(ANSWER_TIMEOUT_MS, signal => api.firmwareCapabilities(name, revision, signal))
@@ -124,7 +133,7 @@ export function useFirmwareLab(options: Options) {
     const context = contextRef.current
     if (!context || !valid(context) || context.busy.has(ref) || notesRef.current[ref]?.busy) return null
     context.busy.add(ref)
-    updateNote(context, ref, { busy: action, problem: '', problemAt: place, notice: '', ...(action === 'upload' ? { uploadProblem: '' } : {}) })
+    updateNote(context, ref, pressed(noteOf(ref), { action, place }))
     try {
       const result = await task(context)
       if (!valid(context)) return null
@@ -133,7 +142,8 @@ export function useFirmwareLab(options: Options) {
     } catch (error) {
       if (valid(context)) {
         unauthorized(error)
-        updateNote(context, ref, action === 'upload' ? { uploadProblem: problemText(error, action) } : { problem: problemText(error, action) })
+        if (action === 'upload') updateNote(context, ref, { uploadProblem: problemText(error, action) })
+        else sayAt(context, { ref, place }, problemText(error, action))
       }
       return null
     } finally {
@@ -169,11 +179,11 @@ export function useFirmwareLab(options: Options) {
       return startFirmware({
         send: () => within(START_TIMEOUT_MS, signal => send(context, { expected: context.revision, ref }, signal)),
         find: () => findStarted(context, request, before),
-        onUnknown: () => updateNote(context, ref, { problem: START_UNKNOWN }),
+        onUnknown: () => sayAt(context, { ref, place }, START_UNKNOWN),
         wait: milliseconds => abortableWait(milliseconds, context.closed.signal),
       })
     }, async (context, run) => {
-      updateNote(context, ref, { problem: '' })
+      sayAt(context, { ref, place }, '')
       rememberIn(context, run)
     })
   }
@@ -210,6 +220,7 @@ export function useFirmwareLab(options: Options) {
     isStarting: Object.values(notes).some(({ busy }) => busy === 'run'),
     note: (ref: string) => notes[ref] ?? EMPTY_NOTE,
     setNote: (ref: string, change: Partial<DeviceNote>) => { if (contextRef.current) updateNote(contextRef.current, ref, change) },
+    clearProblem: (ref: string, place: ProblemPlace) => { if (contextRef.current) sayAt(contextRef.current, { ref, place }, '') },
     upload, record, qualify, experiment, repeat, reuse,
     remember: (run: FirmwareRun) => { if (contextRef.current) rememberIn(contextRef.current, run) },
     started,

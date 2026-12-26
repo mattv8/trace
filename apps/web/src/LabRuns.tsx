@@ -20,6 +20,7 @@ export function LabRuns({ runs, older, times, endings, selected, fresh, now, onS
   const count = runs.length + older.length
   // Beside a run in progress it would be wrong to say that there are none.
   const showsEnded = count > 0 || !hasOpenRuns
+  const showsCurrent = runs.length > 0 || !hasOpenRuns
   const selectedRun = [...runs, ...older].find(run => run.id === selected)
   // Closing the folded list hides the row that has the focus; `offsetParent` is null while the button itself is hidden.
   function choose(id: string) {
@@ -54,8 +55,8 @@ export function LabRuns({ runs, older, times, endings, selected, fresh, now, onS
       <button ref={toggle} type="button" className="btn" data-variant="secondary" aria-expanded={expanded} aria-controls="firmware-run-list-items" onClick={() => setExpanded(!expanded)}>Runs ({count})</button>
     </div>
     <div id="firmware-run-list-items" className="lab-run-list-items" data-expanded={expanded}>
-    <h3 className="section-title">This revision</h3>
-    {runs.length ? runs.map(run => row(run, false)) : <p className="empty-state" data-inline>No runs yet.</p>}
+    {showsCurrent && <h3 className="section-title">This revision</h3>}
+    {runs.length ? runs.map(run => row(run, false)) : showsCurrent && <p className="empty-state" data-inline>No runs yet.</p>}
     {!!older.length && <details id="firmware-older-runs" open={older.some(run => run.id === selected) || undefined}>
       <summary>Older revisions ({older.length})</summary>
       {older.map(run => row(run, true))}
