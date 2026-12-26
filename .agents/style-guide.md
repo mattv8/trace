@@ -82,7 +82,23 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `[data-note-id]` with `[data-author-kind]` and `id="note-<id>"`; its Edit button is
   `id="note-edit-<id>"` and its edit field `id="note-text-<id>"`. Its Remove button is `id="note-remove-<id>"`.
   The loading, error and no-match states are
-  `#notes-loading`, `#notes-load-error` and `#notes-no-match`.
+  `#notes-loading`, `#notes-load-error` and `#notes-no-match`. `#notes-open-settings` in the empty state opens Settings.
+- Settings hooks: `#menu-settings` (the "Settings…" item of `#app-menu`), `#settings-view` (its wrapper, hidden while
+  another page is open) and `#settings-panel` (the page; its title is `#settings-panel-title`).
+- System notes hooks, all in the Settings page: `#system-notes-layout` (the grid), `#system-notes-guide` ("What to
+  include"), `#system-notes` (the panel; its title `#system-notes-title`), `#system-notes-status` (live region),
+  `#system-notes-loading`, `#system-notes-load-error`, `#system-notes-empty`, `#system-notes-setup-actions`,
+  `#system-notes-outline`, `#system-notes-setup-prompt`, `#system-notes-photo-limits`, `#system-notes-topics`,
+  `#system-notes-saved`, `#system-notes-add-parts`, `#system-notes-add-prompt`, `#system-notes-body`, `#system-notes-disclaimer`,
+  `#system-notes-edit`, `#system-notes-viewing`, `#system-notes-version-diff`, `#system-notes-viewing-actions`,
+  `#system-notes-viewing-error`, `#system-notes-use-version`, `#system-notes-back`, `#system-notes-form`,
+  `#system-notes-form-actions`, `#system-notes-text`, `#system-notes-hint`, `#system-notes-length`,
+  `#system-notes-form-error`, `#system-notes-discard`, `#system-notes-conflict`, `#system-notes-conflict-diff`,
+  `#system-notes-show-theirs`, `#system-notes-theirs`, `#system-notes-copy-mine`, `#system-notes-versions`,
+  `#system-notes-editing-description`, `#system-notes-version-list`, `#system-notes-version-<n>` (the View button of
+  each version) and `#system-notes-all-versions`. Data hooks: `[data-guide-topic]` (each topic), `[data-prompt]` (each
+  "Show prompt"), `[data-version]` (each version row), `[data-diff-section]` (each group of changed lines) and
+  `[data-diff-line="added"]` or `"removed"` (each line).
 - Data hooks: `[data-project-card]`, `[data-project-meta]`, `[data-project-pills]`, `[data-project-preview]`, `[data-home]`,
   `[data-component-ref]`, `[data-lab-field]`, `[data-check-name]`, `[data-viewer]`,
   `[data-sort-menu]` (each table sort menu), `[data-package-state]`, `[data-severity]`, `[data-layer]`
@@ -212,7 +228,7 @@ No fallback values inside `var()`.
 - Scale: `--text-xs` 11px, `--text-sm` 12px, `--text-base` 13px, `--text-lg` 16px.
 - One `h2.page-title` per view: `sr-only` for tabbed Files, Checks, Notes, Components, Nets, BOM, Lab and
   ProjectHome, preserving `tabIndex={-1}` focus targets and `aria-labelledby`; visible 13px
-  (`--text-base`) for Account, Share, Admin and menu Onboarding; visible 16px (`--text-lg`) for
+  (`--text-base`) for Account, Share, Admin, Settings and menu Onboarding; visible 16px (`--text-lg`) for
   AccountGate, first-login Welcome to Trace and server-rendered OAuth pages. Mono (`.mono`,
   ligatures off) is for refs, nets, revisions and file names.
 
@@ -312,7 +328,7 @@ No fallback values inside `var()`.
 `.field-quiet`, the `.menu` family, `.segmented`, `.badge`, `.banner`, `.data-table`, the `.page`
 family, `.pane-header`, `.list-row`, `.record-row`, `.meta-row`, `.kv`, `.toolbar`, `.num`,
 `.empty-state`, `.spinner`, `.progress` (a native `progress`, 4px high), `.panel`, `.panel-header`, `.details-panel`, `.record-list`, `.record`,
-`.record-actions`, `.popover`, `.info-tip` and `.resize-handle` (`ResizeHandle.tsx`). A `.details-panel` is a native `details` with a
+`.record-actions`, `.popover`, `.info-tip`, `.prompt-text` (the `pre` of a copied prompt) and `.resize-handle` (`ResizeHandle.tsx`). A `.details-panel` is a native `details` with a
 direct `summary` and a `.details-panel-body`. Its summary draws a trailing rotating chevron that
 respects `prefers-reduced-motion`. Desk pages use `.page[data-ground='desk']`.
 The member picker uses the local class `.share-picker`; the Share button uses `.share-trigger`.
@@ -337,6 +353,12 @@ button for its form.
 ## Management pages
 
 - Account and Administration are account- or site-scoped; Share is project-scoped.
+- Settings is person-scoped with accounts and workspace-scoped without. It is in the app menu in both modes. Once
+  opened, it stays mounted while hidden, so that a draft survives. While an earlier version is being viewed, Escape
+  goes back to the current one before it closes the page, wherever the focus is.
+- System notes: Versions and the banner of an earlier version show the version number and a clock time, because rows that
+  all say "just now" cannot be told apart. In a conflict the choices stand directly under the banner, before the field.
+  When they move there, a focused Save or Cancel hands the focus to the field, not to the choice that took its place.
 - Share opens from `#share-trigger` or the app menu for every project role; only the owner
   changes access, transfers ownership or archives.
 - Errors and one-time links appear in the panel that caused them.
@@ -410,6 +432,8 @@ button for its form.
 - Lab checks, backends, package steps and blockers: `.record-row`, with a badge close to the name.
   The Lab models table is `.data-table`; "Not modeled" is a neutral badge.
 - Key and value pairs: `.kv` on a `dl`, with `overflow-wrap: anywhere`.
+- System notes render headings as `h4` (levels 1 and 2) and `h5` (deeper levels); Notes shows the same headings as
+  bold paragraphs.
 - Filters: base fields at 220px (full width at 719px or less), or a `.segmented` group.
 
 ## Feedback
@@ -424,6 +448,9 @@ button for its form.
   A step's (i) button may sit in its `summary` after the title; its popover note stays outside the
   `summary` and any collapsible body.
 - Keep existing live regions. Do not announce one change twice. Colour is never the only signal.
+- Changed lines of a system notes version or conflict carry a − or + sign, hidden from screen readers, and the words
+  "Removed:" or "Added:" for them; the tint is never the only signal. Their list is the local class
+  `.system-notes-diff`, not a primitive.
 
 ## Canvas
 

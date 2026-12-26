@@ -148,6 +148,9 @@ env = { TRACE_HOME = "/ABSOLUTE/PATH/TO/trace/.trace", TRACE_URL = "http://127.0
    browser tab was already open on an empty workspace, it detects the first
    project automatically.
 
+6. Set up your [system notes](system-notes.md), so that agents know which parts
+   you have and how you like boards made.
+
 ## Local and hosted storage
 
 - `TRACE_HOME` holds one directory per project. Trace creates it with `0700`
