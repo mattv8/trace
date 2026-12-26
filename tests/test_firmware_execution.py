@@ -449,6 +449,9 @@ class Goes:
     def tick(self, reached, can_pause):
         return True
 
+    def launched(self):
+        self.told.append("launched")
+
     def accepted(self):
         self.told.append("accepted")
 
@@ -490,7 +493,73 @@ def test_how_a_users_container_ended(tmp_path, monkeypatch, status, said, error,
         with pytest.raises(error, match=words):
             backend().execute(RUN, workdir(tmp_path), 100, list, allowance=allowance)
     assert removed == [CONTAINER]
-    assert allowance.told == ["accepted", "ended"]
+    assert allowance.told == ["launched", "accepted", "ended"]
+
+
+class Stalled(Process):
+    """A Docker client that does not come back. It creates what `creates` names."""
+
+    creates = ()
+
+    def __init__(self, command, **_kwargs):
+        self.stdin = open("/dev/null", "wb", buffering=0)  # noqa: SIM115 - closed by execute
+        self.status = None
+        if "container" in self.creates:
+            Path(command[command.index("--cidfile") + 1]).write_text(CONTAINER)
+        if "output" in self.creates:
+            root = command[command.index("--mount") + 1].split(",")[1].removeprefix("src=")
+            (Path(root) / "tap.txt").write_text("trace-tap 1\n")
+
+    def poll(self):
+        return self.status
+
+    def kill(self):
+        self.status = -9
+
+    def wait(self, timeout):
+        return self.status
+
+
+@pytest.mark.parametrize(("creates", "started_at", "error"), [
+    ((), None, ValueError),
+    (("container",), "0001-01-01T00:00:00Z", ValueError),
+    (("container",), None, ValueError),
+    (("container",), "2026-12-25T22:00:00.5Z", Ended),
+    (("container", "output"), None, Ended),
+])
+def test_the_limit_ends_only_a_container_that_has_started(tmp_path, monkeypatch, creates, started_at, error):
+    """`started_at` is what Docker says. None: it does not answer."""
+    class OverTheLimit(Goes):
+        def tick(self, reached, can_pause):
+            raise Ended("LIMIT")
+
+    def docker(command, **_kwargs):
+        if command[1] == "inspect":
+            return subprocess.CompletedProcess(command, int(started_at is None), stdout=f"{started_at or ''}\n")
+        return subprocess.CompletedProcess(command, 0, stdout=_resolved(command), stderr="")
+
+    monkeypatch.setattr(execution.subprocess, "run", docker)
+    monkeypatch.setattr(execution.subprocess, "Popen", type("Client", (Stalled,), {"creates": creates}))
+    with pytest.raises(error, match="LIMIT" if error is Ended else "did not start"):
+        backend().execute(RUN, workdir(tmp_path), 100, list, allowance=OverTheLimit())
+
+
+def test_other_ends_do_not_ask_whether_the_container_started(tmp_path, monkeypatch):
+    class Stopped(Goes):
+        def tick(self, reached, can_pause):
+            raise Ended("STOPPED")
+
+    asked = []
+    monkeypatch.setattr(execution.subprocess, "run", lambda command, **_kwargs: asked.append(command[1]) or
+                        subprocess.CompletedProcess(command, 0, stdout=_resolved(command), stderr=""))
+    monkeypatch.setattr(execution.subprocess, "Popen", Stalled)
+    with pytest.raises(Ended, match="STOPPED"):
+        backend().execute(RUN, workdir(tmp_path), 100, list, allowance=Stopped())
+    assert "inspect" not in asked
+
+
+def test_every_worker_may_use_docker():
+    assert backend().hold() and backend().hold()
 
 
 def test_a_scheduled_fault_is_for_evidence(tmp_path):

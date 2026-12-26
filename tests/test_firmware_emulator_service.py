@@ -959,6 +959,16 @@ def test_the_chip_time_of_a_users_run_has_the_bounds_of_the_notation(volume, stu
     assert protocol._request(run_request(params={"end_ns": protocol.LONGEST_NS, "allowance": True})).allowance is True
 
 
+def test_one_worker_holds_a_place_whose_service_does_not_answer(volume, stub):
+    first, second = (backend_for(volume, stub("complete")) for _ in range(2))
+    assert first.hold() and first.hold()
+    assert not first.ready()
+    assert not second.hold()
+    first.close()
+    assert second.hold()
+    second.close()
+
+
 def test_a_longer_run_needs_the_allowance(volume, stub):
     with pytest.raises(ValueError, match="execution parameters"):
         backend_for(volume, stub("complete")).execute(RUN, None, 60_000_000_001, list)
@@ -1045,6 +1055,7 @@ def attendance_on(tmp_path, answers):
     """An attendance whose allowance gives `answers`, and the lines that it writes."""
     allowance, lines = Allowance(lambda _reached: answers.pop(0) if answers else True), []
     attendance = execution._Attendance(folder(tmp_path), 100, allowance, realtime=False)
+    attendance.started()
     return attendance, allowance, lambda line: lines.append(bytes(line)) or len(line)
 
 

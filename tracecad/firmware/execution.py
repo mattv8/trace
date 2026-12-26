@@ -46,6 +46,7 @@ _PAUSES = "lab.pauses"  # How many pauses the guard of a local container has con
 _FALLOC_KEEP_SIZE, _FALLOC_PUNCH_HOLE = 1, 2
 _CLOCK_BYTES = 8
 _PAUSES_BYTES = 20
+_NEVER = "0001-01-01T00:00:00Z"  # When a container started that did not, in the words of Docker.
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -67,6 +68,9 @@ class EmulatorAllowance(Allowance, Protocol):
 
     A tick before `accepted` only asks whether the run is to end: it has no emulator yet.
     """
+
+    def launched(self) -> None:
+        """A local container was asked for. Until `accepted` it may still turn out that it never starts."""
 
     def accepted(self) -> None:
         """The emulator has taken the run. Called once."""
@@ -389,11 +393,19 @@ class _Attendance:
         self._works = True
         self._pauses = 0
         self._awaits_standstill = False
+        self.has_started = False
+
+    def launched(self) -> None:
+        """Say that a container was asked for, whose start shows later."""
+        self._allowance.launched()
+
+    def started(self) -> None:
+        self.has_started = True
+        self._allowance.accepted()
 
     def follow(self, write: Callable[[bytes], int], pump: Callable[[], list[bytes]], ended: Callable[[], object | None],
                confirmed_pauses: Callable[[], int]):
         """Return what `ended` says once it is not None. The allowance and the pump may raise Ended before that."""
-        self._allowance.accepted()
         control, commands = _Control(write), _Commands(pump)
         next_tick = time.monotonic()
         try:
@@ -535,8 +547,11 @@ def _user_status(process, stage: RunFolder, diagnostics, pump, end_ns: int, atte
 
     def ended() -> int | None:
         _check_diagnostics(diagnostics)
+        if not attendance.has_started and any(stage.stat(name) is not None for name in OUTPUTS):
+            attendance.started()
         return process.poll()
 
+    attendance.launched()
     status = attendance.follow(lambda lines: os.write(process.stdin.fileno(), lines), pump, ended, stage.confirmed_pauses)
     _check_diagnostics(diagnostics)
     if status == _KILLED:
@@ -564,6 +579,23 @@ def _read_container_id(cidfile: Path) -> str | None:
     return identity if re.fullmatch(r"[0-9a-f]{64}", identity) else None
 
 
+def _has_started(cidfile: Path, env: dict[str, str]) -> bool:
+    """Whether Docker says that the container ever started. Without an answer in time nothing shows that it did."""
+    identity = _read_container_id(cidfile)
+    if identity is None:
+        return False
+    try:
+        result = subprocess.run(
+            ["docker", "inspect", "--type", "container", "--format", "{{.State.StartedAt}}", identity],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=_DOCKER_SECONDS, env=env, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    started = result.stdout.strip()
+    return result.returncode == 0 and bool(started) and started != _NEVER
+
+
 class DockerBackend:
     """Runs each firmware process in a Docker container of a pinned local image."""
 
@@ -574,6 +606,10 @@ class DockerBackend:
             raise ValueError("invalid store label")
         self.image = image
         self.store_label = store_label
+
+    def hold(self) -> bool:
+        """Containers are told apart by their store, so nobody has to keep a place."""
+        return True
 
     def ready(self) -> bool:
         try:
@@ -614,7 +650,12 @@ class DockerBackend:
                         status = _evidence_status(process, stage, diagnostics, pump, end_ns)
                     else:
                         attendance = _Attendance(stage, end_ns, allowance, realtime=realtime)
-                        status = _user_status(process, stage, diagnostics, pump, end_ns, attendance)
+                        try:
+                            status = _user_status(process, stage, diagnostics, pump, end_ns, attendance)
+                        except Ended as ended:
+                            if ended.code == "LIMIT" and not (attendance.has_started or _has_started(cidfile, env)):
+                                raise ValueError("the container did not start") from None
+                            raise
                     if not all(_is_regular(stage, name) for name in OUTPUTS):
                         raise ValueError("missing QEMU output")
                 finally:
@@ -892,6 +933,7 @@ def _attended_run(connection: socket.socket, pump: Callable[[], list[bytes]], bu
                   attendance: _Attendance) -> dict:
     connection.setblocking(False)
     answers = _UserAnswers(connection, buffer)
+    attendance.started()
     answer = attendance.follow(connection.send, pump, answers.final, answers.confirmed_pauses)
     reason = _reason(answer)
     if reason in _ENDED_BY:
@@ -1046,8 +1088,10 @@ class ServiceBackend:
         self._digest_key = None
         self._digest = None
 
-    def _exclusive(self) -> bool:
-        """Hold the store's service lock: one worker per volume. Tried without waiting until it is taken."""
+    def hold(self) -> bool:
+        """Keep this place for this worker, whether its service answers or not. False while another worker has it.
+
+        Never waits. The lock is held until `close` or the end of the process."""
         if self._lock is not None:
             return True
         self._lock = _try_lock(_lock_directory(self._store_root) / f"{self.place.name}.lock")
@@ -1162,7 +1206,7 @@ class ServiceBackend:
 
     def ready(self) -> bool:
         try:
-            if not self._exclusive() or self._blocked():
+            if not self.hold() or self._blocked():
                 return False
             # A run may be taken while kisi works: it then waits in `stage` and is the next to start.
             self._ready_while_lent = self._lent()
@@ -1187,7 +1231,7 @@ class ServiceBackend:
     @contextmanager
     def stage(self, run_id: str, marker: RunFolder):
         """Stage the run on the volume: everything but a live socket is removed first, then the folder is created."""
-        if not self._exclusive():
+        if not self.hold():
             raise ValueError("another firmware worker holds the service lock")
         turn = self._take_turn()
         try:
