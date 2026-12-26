@@ -31,14 +31,15 @@ def _check(drives):
     return [{"id": "alarm", "status": "fail" if alarm else "pass"}]
 
 
-def _run(ratio, answer, lines, *, switching_variant=False, detector_levels=(2.5,)):
+def _run(ratio, answer, lines, *, switching_variant=False, detector_levels=(2.5,), rounds=None):
     pins = [{"gpio": 18, "pad": "30", "output": DRIVE}, {"gpio": 34, "pad": "9", "input": EXACT_LEVELS}]
     if switching_variant:
         pins.append({"gpio": 35, "pad": "8", "input": WIDE_LEVELS})
+    budget = {"budget": {"rounds": rounds}} if rounds is not None else {}
     config = coupling(step_ratio=ratio, pins=pins, supply={
         **SUPPLY, "on_v": 2.9, "off_v": 2.0, "operating_v": [2.9, 3.6], "detector_v": list(detector_levels),
         "below_range": {"longest_s": 1.0, "reason": "test"},
-    })
+    }, **budget)
     setup = Setup(config, ScriptedGuest(config, answer),
                   lambda variant: ExactCircuit(config, HORIZON_S, lines(variant), variant, checks=_check))
     (corner,) = couple_corners({"nominal": setup}, HORIZON_S)["corners"]
@@ -81,7 +82,8 @@ def test_a_detector_pulse_while_off_cannot_hide_an_uncertain_order(bump_in, rati
         return waves
 
     detector_levels = (2.4, 2.6) if bump_in == "opposite" else (2.5,)
-    corner = _run(ratio, answer, lines, detector_levels=detector_levels)
+    # The nominal-only case uses a legal budget that closes both loops but leaves the finer remainder to judge.
+    corner = _run(ratio, answer, lines, detector_levels=detector_levels, rounds=2 if moves_with_drive else None)
     assert corner["status"] == expected, corner["reasons"]
     (check,) = corner["checks"]
     assert check["status"] == ("unknown" if expected == "inconclusive" else "pass")
