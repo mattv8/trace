@@ -85,7 +85,6 @@ class EmulatorAllowance(Allowance, Protocol):
 LIVE, LONG, SHORT, QUALIFICATION, IMPEDANCE = "live", "long", "short", "qualification", "impedance"
 _USERS_RUNS = frozenset({LIVE, LONG, SHORT})
 _MOST_LOCAL_PLACES = 6
-_FIRST_PLACE = "service"  # Whoever has its lock is the one worker of the store.
 
 
 @dataclass(frozen=True)
@@ -99,7 +98,7 @@ class Place:
 
 def places(folders: Sequence[Path]) -> tuple[Place, ...]:
     """The emulators by their position, so that the worker and kisi's client agree without asking each other."""
-    return tuple(Place(_FIRST_PLACE if index == 0 else f"service-{index + 1}", Path(folder), serves)
+    return tuple(Place("service" if index == 0 else f"service-{index + 1}", Path(folder), serves)
                  for index, (folder, serves) in enumerate(zip(folders, _served(len(folders)), strict=True)))
 
 
@@ -599,29 +598,19 @@ def _has_started(cidfile: Path, env: dict[str, str]) -> bool:
 
 
 class DockerBackend:
-    """Runs each firmware process in a Docker container of a pinned local image.
+    """Runs each firmware process in a Docker container of a pinned local image."""
 
-    A worker names the root of the store that it serves. Who runs evidence outside of a store has none.
-    """
-
-    def __init__(self, image: str, store_label: str, store_root: Path | None = None):
+    def __init__(self, image: str, store_label: str):
         if not isinstance(image, str) or not _IMAGE.fullmatch(image):
             raise ValueError("invalid trusted image tag")
         if not isinstance(store_label, str) or not _STORE_LABEL.fullmatch(store_label):
             raise ValueError("invalid store label")
         self.image = image
         self.store_label = store_label
-        self._hold = _Hold(store_root, _FIRST_PLACE) if store_root is not None else None
 
     def hold(self) -> bool:
-        """Keep the store for this worker, by the lock that a worker with the emulator service takes first, too."""
-        if self._hold is None:
-            raise ValueError("a worker needs the root of its store")
-        return self._hold.take()
-
-    def close(self) -> None:
-        if self._hold is not None:
-            self._hold.release()
+        """Containers are told apart by their store, so nobody has to keep a place."""
+        return True
 
     def ready(self) -> bool:
         try:
@@ -1013,29 +1002,6 @@ def _try_lock(path: Path) -> int | None:
     return descriptor
 
 
-class _Hold:
-    """The lock of a place in the store, kept by one worker until `release` or the end of its process."""
-
-    def __init__(self, store_root: Path, place_name: str):
-        self._store_root = Path(store_root)
-        self._file = f"{place_name}.lock"
-        self._descriptor: int | None = None
-
-    def take(self) -> bool:
-        """Whether this worker has it. Never waits."""
-        if self._descriptor is None:
-            self._descriptor = _try_lock(_lock_directory(self._store_root) / self._file)
-        return self._descriptor is not None
-
-    def release(self) -> None:
-        if self._descriptor is not None:
-            os.close(self._descriptor)
-            self._descriptor = None
-
-    def __del__(self):
-        self.release()
-
-
 _INTERLOCKED = (QUALIFICATION, IMPEDANCE)
 _YIELD_SECONDS = 3
 _INTERLOCK, _WENT_LAST = "interlock.lock", "interlock.last"
@@ -1117,7 +1083,7 @@ class ServiceBackend:
         self._store_root = Path(store_root)
         self._unconfirmed = self._store_root / "firmware-workers" / f"{place.name}.unconfirmed"
         self._blocked_since = None
-        self._hold = _Hold(self._store_root, place.name)
+        self._lock = None
         # Whether the last answer of `ready` was given for a service that kisi had, and that restarts after it.
         self._ready_while_lent = False
         self._digest_key = None
@@ -1127,7 +1093,10 @@ class ServiceBackend:
         """Keep this place for this worker, whether its service answers or not. False while another worker has it.
 
         Never waits. The lock is held until `close` or the end of the process."""
-        return self._hold.take()
+        if self._lock is not None:
+            return True
+        self._lock = _try_lock(_lock_directory(self._store_root) / f"{self.place.name}.lock")
+        return self._lock is not None
 
     def try_turn(self) -> int | None:
         """The descriptor that holds the volume and the service, or None while someone else has them."""
@@ -1167,7 +1136,12 @@ class ServiceBackend:
 
     def close(self) -> None:
         """Release the service lock; it is also released when the object is discarded."""
-        self._hold.release()
+        if self._lock is not None:
+            os.close(self._lock)
+            self._lock = None
+
+    def __del__(self):
+        self.close()
 
     def own_digest(self) -> str:
         """The SHA-256 of the QEMU binary in this image, recomputed only when the file changes."""

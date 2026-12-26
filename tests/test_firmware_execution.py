@@ -560,29 +560,8 @@ def test_other_ends_do_not_ask_whether_the_container_started(tmp_path, monkeypat
     assert "inspect" not in asked
 
 
-def service_backend(store_root):
-    return execution.ServiceBackend(execution.places([store_root / "volume"])[0], store_root / "qemu", store_root)
-
-
-@pytest.mark.parametrize("other", [lambda root: DockerBackend("trusted:qemu", STORE, root), service_backend])
-def test_one_worker_serves_a_store_whatever_runs_its_emulators(tmp_path, other):
-    first, second = DockerBackend("trusted:qemu", STORE, tmp_path), other(tmp_path)
-    assert first.hold() and first.hold()
-    assert not second.hold()
-    first.close()
-    assert second.hold()
-    assert not first.hold()
-    second.close()
-
-
-def test_two_stores_have_a_worker_each(tmp_path):
-    workers = [DockerBackend("trusted:qemu", STORE, tmp_path / name) for name in ("one", "two")]
-    assert all(worker.hold() for worker in workers)
-
-
-def test_only_the_worker_of_a_store_can_hold_it():
-    with pytest.raises(ValueError, match="store"):
-        backend().hold()
+def test_every_worker_may_use_docker():
+    assert backend().hold() and backend().hold()
 
 
 def test_a_scheduled_fault_is_for_evidence(tmp_path):
