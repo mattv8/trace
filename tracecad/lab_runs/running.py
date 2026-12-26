@@ -671,8 +671,10 @@ class Runs:
         """The report of a run that is done without a stored result, for as long as it is offered."""
         if row["state"] != "done" or (row["report_until"] or 0) <= time.time():
             return None
+        key = name, row["id"]
         with self._lock:
-            kept = self._recent.get((name, row["id"]), (None, None))[1]
+            ending_run = self._ending.get(key)  # Its file may not be there yet.
+            kept = ending_run.report if ending_run else self._recent.get(key, (None, None))[1]
         if kept is not None:
             return kept
         try:

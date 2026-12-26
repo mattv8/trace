@@ -437,6 +437,24 @@ def test_a_report_that_is_too_large_is_offered_for_a_day(store, quick, monkeypat
     runs.stop(NAME, later.id)
 
 
+def test_a_report_is_there_from_the_moment_in_which_its_run_is_done(store, monkeypatch):
+    monkeypatch.setattr(lab_results, "MAX_REPORT", 50)
+    write, seen = ending.write_report, []
+
+    def watched(*arguments):
+        row = runs.find(NAME, run.id)
+        seen.append((row["state"], runs.report(NAME, row) == run.report))
+        write(*arguments)
+
+    monkeypatch.setattr(ending, "write_report", watched)
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver))
+    runs.keep_row(run)
+    solver.finish()
+    run.finished.result(5)
+    assert seen == [("done", True)]
+
+
 def test_only_the_report_of_a_run_stays_beside_its_row(store, quick, monkeypatch):
     monkeypatch.setattr(lab_results, "MAX_REPORT", 50)
     runs, solver = runs_with(store), Solver()
