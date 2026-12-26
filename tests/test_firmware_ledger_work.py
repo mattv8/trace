@@ -322,6 +322,17 @@ def test_every_page_and_seek_equals_the_whole_list(ledger):
     assert ledger.seek(run_id, tied, 3)["state"] == levels_at(events, tied)
 
 
+def test_places_that_no_record_has_are_refused(ledger):
+    run_id = begin(ledger)
+    store(ledger, run_id, long_record(6000))
+    assert ledger.seek(run_id, LONGEST_NS)["events"] == [] == ledger.marks(run_id, LONGEST_NS, LONGEST_NS)["marks"][1:]
+    assert ledger.trace(run_id, LONGEST_NS)["events"] == []
+    for beyond in (-1, LONGEST_NS + 1, 2**63 - 1, 2**70, 1.0, True):
+        for ask in (ledger.trace, ledger.seek, lambda run_id, at_ns: ledger.marks(run_id, 0, at_ns), Reader(ledger.root).events):
+            with pytest.raises(ValueError):
+                ask(run_id, beyond)
+
+
 def test_marks_are_whole_and_count_the_events_between_two_times(ledger):
     run_id, events = begin(ledger), long_record(14_000)
     store(ledger, run_id, events)
@@ -364,7 +375,7 @@ def test_serial_output_is_kept_whole_and_read_in_pages(ledger):
             break
     assert found == sent and after == len(sent)
     assert ledger.serial(run_id, len(sent)) == {"data": "", "next": len(sent), "more": False, "bytes": len(sent)}
-    for after, limit in ((-1, 1), (len(sent) + 1, 1), (0, 0), (0, 262_145), (True, 1)):
+    for after, limit in ((-1, 1), (len(sent) + 1, 1), (2**63 - 1, 1), (2**70, 1), (0, 0), (0, 262_145), (True, 1)):
         with pytest.raises(ValueError):
             ledger.serial(run_id, after, limit)
     ledger.finish(run_id, "unknown", [], "engine")

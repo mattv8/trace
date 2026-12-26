@@ -12,7 +12,7 @@ from pathlib import Path
 from tracecad.firmware import records
 from tracecad.firmware import work as works
 from tracecad.firmware.live import session_check
-from tracecad.firmware.models import check_evidence
+from tracecad.firmware.models import LONGEST_NS, check_evidence
 from tracecad.firmware.records import (
     MAX_BATCH_EVENTS,
     MAX_PAGE_EVENTS,
@@ -65,8 +65,8 @@ def _hex(value: str, length: int) -> None:
         raise ValueError("invalid digest or revision")
 
 
-def _is_count(value: object, least: int, most: int | None = None) -> bool:
-    return type(value) is int and value >= least and (most is None or value <= most)
+def _is_count(value: object, least: int, most: int = LONGEST_NS) -> bool:
+    return type(value) is int and least <= value <= most
 
 
 @contextmanager
