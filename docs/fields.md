@@ -27,8 +27,8 @@ calculation starts from these. Another mesh, layer stack or connection uses them
 | Calculating | The meshes get finer until they agree |
 | Ready | The fields can be shown. Calculated, not measured |
 
-A project has one place for a waiting calculation. A new Lab run takes it from an older one, except from a run that simulated for more than a
-minute: only the same bench and corner does that.
+Usually one calculation of a project waits: that of the newest Lab run, which takes the place of an older one. A run that simulated for more than a
+minute keeps its place, and the newer one waits behind it. Only a new run of the same bench and corner replaces it.
 
 **Time limit.** It is the one of the project, 10 minutes unless somebody changed it, and holds for each calculation from the moment it starts. If the
 simulation has to run again, that has the whole limit for itself. Raising the limit helps a calculation that already runs; lowering it takes
@@ -40,7 +40,8 @@ fill the copper areas, and at least 45 seconds. If it needs longer, update the r
 
 **Stop** ends a calculation that waits or runs, within two seconds. It does not start again by itself.
 
-**Earlier fields stay.** If a result already has fields and you calculate it again, the old ones come back when the new calculation is stopped or fails, with the reason beside them.
+**Earlier fields stay in view.** If a result already has fields and you calculate it again, you go on seeing the old ones until the new ones are ready. If the new
+calculation is stopped or fails, they stay, with the reason beside them.
 
 **When it ends without fields**
 
@@ -50,7 +51,7 @@ fill the copper areas, and at least 45 seconds. If it needs longer, update the r
 | There was no room on the disk for the currents | Make room, then start the calculation by hand. The simulation runs again for it |
 | Too many samples | Record a shorter part of the run |
 | It stood still for 10 minutes, without any work | Start it again. A step that only takes long does not count |
-| The board needs more memory than there is | Leave out `mesh_mm`, `refine` and `detail` fine |
+| The board needs more memory than there is, also with the coarser mesh that is tried then | Leave out `mesh_mm`, `refine` and `detail` fine |
 
 **What is kept.** Each project keeps 128 MiB of fields and 256 MiB of currents. The oldest go first, and the currents of runs that simulated for more than a minute
 go last. The newest always stay, and so does what a waiting or running calculation needs. Currents may take at most a quarter of the disk that is
@@ -58,7 +59,8 @@ free when they are written.
 
 **Long runs.** Up to 100,000 samples, all are used. Of a longer run, those are left out that a straight line between their neighbours replaces
 within 0.05 % of the largest value of each voltage and current, or within 1 µV or 1 µA. If the memory needs it, the share grows to at most 1 %. The result
-names both.
+names both. Highest values and their moments are those of the samples that stayed. What depends on how fast a current changes can be further off: near fast edges, the
+highest magnetic field differed by 1 to 4 % from that of all samples on the two boards compared.
 
 **Memory and processors.** In a container the calculation may use its memory less 648 MiB for KiCad: 1,400 MiB of 2 GiB. Without a container it is
 a quarter of the machine's memory, at least 3 GiB. It uses as many processors as it may, at most 8.
@@ -83,8 +85,12 @@ The mesh gets finer until two meshes agree within 5 % on every ranked value, or 
 may be wrong by up to that much. A value that only one of the last two meshes has does not count there. A note names it, and refinement goes on.
 
 The time only decides whether a finer mesh begins: its end has to be expected before the limit.
-What has begun finishes, and no picture is simplified to save time, so a dense board can take longer than the limit. `standard` goes down to a pitch of 0.1 mm and `fine` to 0.05 mm. On the garage board, two processors did not get below 0.1 mm within the 10 minute limit. Voltage patterns, the heights of the electric field,
-and patterns of current run side by side on as many threads as `Room` allows (`crew.py`). The numbers do not depend on how many there are.
+What has begun finishes, and no picture is simplified to save time, so a dense board can take longer than the limit. `standard` goes down to a pitch of 0.1 mm and `fine` to 0.05 mm. A finer mesh also begins only if it is expected to fit the memory: with the 1,400 MiB of a 2 GiB container the garage board ends at 0.1 mm, by estimate with `fine` too. Voltage patterns, the heights of the electric field,
+and patterns of current run side by side on as many threads as `Room` allows (`crew.py`). With the same mesh the numbers do not depend on how many there are.
+The time decides how fine the mesh gets, so more processors can lead to a finer one.
+
+One connected piece of copper has at most 3,000 cells. If `mesh_mm` or `refine` asks for more, a note names the size that was used. Below 0.1 mm a coarse mesh
+comes first, so there is a result even if the size asked for does not fit the memory.
 
 ## Data set
 
@@ -101,8 +107,9 @@ the header, and a value is the stored number times the scale.
   all of a net's area on a layer. At 75 moments
   spread evenly over the run and at the strongest one of every pattern, none leaves the range of the calculation in the triangles around it. At no stored moment, for `ac`
   up to `limits.highest_hz`, does one exceed the net's `highest` on that layer.
-- A reader mixes the lengths at the corners evenly over a triangle. How far that is from the calculation is measured at places all over the area that the fit does not use, as a root mean
-  square at the moment at which the density of the net on the layer is highest. At other moments it can be larger. The largest value of any net on any layer, or the largest error of a
+- A reader mixes the lengths at the corners evenly over a triangle. How far that is from the calculation is calculated over the whole area of the net on the layer, as a root mean
+  square at the moment at which its density is highest. Copper that the drawing leaves bare does not count: positions are rounded to 1/65535 of the largest one, 0.7 µm on a
+  board of 50 mm, which uncovers at most 0.15 % of any net on the boards tried. At other moments it can be larger. The largest value of any net on any layer, or the largest error of a
   voltage against the net's drop, is part of `limits.reproduction_error_pct`. A note states it if it is
   above 5 % or if triangles were left out. The limit at `highest` causes up to 6 % of it: at sharp corners the calculation itself is higher, and there it has no finite value.
 - Tracks have the triangles of the calculation if these fit half of the 8 MiB. If not, every net gets on every layer as many as its current needs: the
@@ -127,6 +134,9 @@ the header, and a value is the stored number times the scale.
 - If there are more than 128 connections between planes, pours that tracks cut into strips keep their resistive current too. A note names them.
 - `limits.highest_hz` is where the board's diagonal reaches a twentieth of the wavelength in the board. Radiation is not calculated.
 - A net without extracted copper in the circuit shows the resistive drop only and is `approximate`.
+- A run that changes more often than the samples shown can follow gets a note with how far currents and voltages can be off between them. `limits.reproduction_error_pct` and
+  `limits.voltage_error_v` contain it.
+- If a large board or many layers need more memory, the electric field is calculated on coarser squares, and a note names their size.
 - Without a declared stack a usual one is assumed, and `stack.assumed` is true.
 - `gap` places compare copper on the same layer only; the insulation between layers is not ranked. They divide the voltage between two nets by their distance. The field at a sharp edge has no finite highest value.
 - The copper alone drops less than the circuit where tracks end on pads, because the extractor counts tracks to the middle of a pad: 70.0 against

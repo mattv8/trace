@@ -1,6 +1,7 @@
 """Field calculations from the record of a Lab run: time limit, Stop, earlier fields, records and turns. The physics is replaced."""
 # ruff: noqa: F811 - The fixtures come from the other file.
 
+import fcntl
 import json
 import os
 import signal
@@ -128,10 +129,17 @@ def spoil(store, result, kind) -> None:
             proof.write_text(proof.read_text()[:20])
         case "a proof of nothing":
             proof.write_text("[]")
+        case "a proof of nothing without its currents":
+            raw.unlink()
+            proof.write_text("[]")
+        case "a reason that is no text":
+            raw.unlink()
+            proof.write_text('{"missing": {"bad": true}}')
 
 
 @pytest.mark.parametrize("kind", ["other bytes", "cut", "of another waveform", "of another circuit", "without its proof",
-                                  "without its currents", "half a proof", "a proof of nothing"])
+                                  "without its currents", "half a proof", "a proof of nothing",
+                                  "a proof of nothing without its currents", "a reason that is no text"])
 def test_a_record_that_does_not_fit_is_made_again_once(project, run, lane, runs, tmp_path, kind):
     result = run(compiled_sha256="c" * 64)
     leave_record(project, result, tmp_path / "left")
@@ -141,6 +149,13 @@ def test_a_record_that_does_not_fit_is_made_again_once(project, run, lane, runs,
     field_store.start(project, NAME, result, {"mesh_mm": 0.4})
     assert lane.run_once()
     assert (state_of(project, result)["state"], runs()) == ("ready", 1)
+
+
+def test_a_start_by_hand_does_not_stumble_over_a_proof_of_nothing(project, run, tmp_path):
+    result = run()
+    leave_record(project, result, tmp_path / "left")
+    spoil(project, result, "a proof of nothing without its currents")
+    assert field_store.start(project, NAME, result, {"mesh_mm": 0.4})["state"] == "waiting"
 
 
 def test_a_run_without_room_for_its_currents_is_only_made_again_by_hand(project, run, lane, runs, tmp_path):
@@ -251,15 +266,17 @@ def test_the_calculation_runs_no_code_from_the_current_folder(project, run, lane
     assert state_of(project, result)["code"] == "NOT_REPRODUCED"
 
 
-@pytest.mark.parametrize(("place", "repeats"), [("thinning", 0), ("after .raw", 1), ("after .json", 0)])
-def test_a_calculation_killed_while_it_thins_the_record_leaves_nothing_wrong(project, run, lane, runs, tmp_path, monkeypatch, place, repeats):
+@pytest.mark.parametrize(("place", "first", "repeats"), [("thinning", "failed", 0), ("after .raw", "failed", 1), ("after .json", "ready", 0)])
+def test_a_calculation_killed_while_it_thins_the_record_leaves_nothing_wrong(project, run, lane, runs, tmp_path, monkeypatch, place, first, repeats):
+    """Each turn has two tries. The second one after .raw finds no record that fits, so it simulates again,
+    and is killed at the same place."""
     result = run()
     leave_record(project, result, tmp_path / "left", rows=1_000_000)
     monkeypatch.setenv("FIELD_KILL", place)
     assert lane.run_once()
-    assert state_of(project, result)["state"] == "failed"
+    assert state_of(project, result)["state"] == first
     monkeypatch.delenv("FIELD_KILL")
-    field_store.start(project, NAME, result, {})
+    field_store.start(project, NAME, result, {"mesh_mm": 0.4})
     assert lane.run_once()
     assert (state_of(project, result)["state"], runs()) == ("ready", repeats)
 
@@ -366,6 +383,20 @@ def test_another_process_raises_the_limit_of_a_calculation_that_runs(project, ru
     thread.join(30)
 
 
+def test_the_slower_of_two_that_ask_does_not_lower_the_limit(project, run, monkeypatch):
+    result = run()
+    row, limit_now = field_store._row(project, NAME, result), field_store.limit_now
+
+    def then_raised_by_the_other(*arguments) -> float:
+        found = limit_now(*arguments)
+        field_store.update(project, NAME, row, limit_s=1800)
+        return found
+
+    monkeypatch.setattr(field_store, "limit_now", then_raised_by_the_other)
+    assert field_store.time_limit(project, NAME, row) == 1800
+    assert field_store._row(project, NAME, result)["limit_s"] == 1800
+
+
 def test_a_waiting_calculation_follows_the_number_of_the_project(project, run, lane, limit):
     result = run()
     for seconds in (1200, 30):
@@ -469,6 +500,77 @@ def test_only_a_calculation_that_does_nothing_counts_as_hanging(project, run, la
     assert lane.run_once()
     found = state_of(project, result)
     assert (found["state"], found["code"]) == (state, code)
+
+
+# Too little memory
+
+
+@pytest.fixture
+def small_room(monkeypatch):
+    """The stand-in finds 400 MiB too much to plan with, and half of it fine."""
+    monkeypatch.setattr(field_jobs, "memory_limit", lambda: 400 * field_jobs.MIB)
+    monkeypatch.setenv("FIELD_ENOUGH_BYTES", str(300 * field_jobs.MIB))
+
+
+@pytest.mark.parametrize("death", ["MemoryError", "memory", "killed"])
+def test_a_calculation_without_enough_memory_plans_with_half_of_it(project, run, lane, runs, limit, small_room, tmp_path, monkeypatch, death):
+    monkeypatch.setenv("FIELD_CALCULATION", f"full room: {death}")
+    monkeypatch.setenv("FIELD_SECONDS", "1.5")
+    limit(100)
+    result = run()
+    leave_record(project, result, tmp_path / "left")
+    assert lane.run_once()
+    state = state_of(project, result)
+    assert (state["state"], state["summary"]["room"][1], runs()) == ("ready", 200 * field_jobs.MIB, 0)
+    assert state["elapsed_s"] >= 1.5 and state["summary"]["left"] < 98.5, "one time limit for both tries"
+    assert field_store._row(project, NAME, result)["attempts"] == 1
+
+
+@pytest.mark.parametrize("death", ["MemoryError", "memory", "killed"])
+def test_it_is_too_large_only_if_half_the_memory_is_not_enough_either(project, run, lane, small_room, monkeypatch, death):
+    monkeypatch.setenv("FIELD_CALCULATION", f"full room: {death}")
+    monkeypatch.setenv("FIELD_LESS_ROOM", death)
+    result = run()
+    assert lane.run_once() and not lane.run_once()
+    assert (state_of(project, result)["state"], state_of(project, result)["code"]) == ("failed", "TOO_LARGE")
+
+
+def test_stop_and_progress_go_on_in_the_second_try(project, run, lane, small_room, tmp_path, monkeypatch):
+    monkeypatch.setenv("FIELD_CALCULATION", "full room: killed")
+    monkeypatch.setenv("FIELD_LESS_ROOM", "hang")
+    monkeypatch.setenv("FIELD_SECONDS", "1")
+    monkeypatch.setenv("FIELD_SECOND_TRY", str(tmp_path / "second"))
+    looks, is_wanted = [], field_store.is_wanted
+    monkeypatch.setattr(field_store, "is_wanted", lambda *arguments: looks.append(1) or is_wanted(*arguments))
+    result = run()
+    thread = begin(lane)
+    wait_for((tmp_path / "second").exists)
+    seen = len(looks)
+    wait_for(lambda: len(looks) > seen + 3)  # By then the lane has read the 0.4 that the second try reported last.
+    assert state_of(project, result)["progress"] == 0.6, "it never goes back"
+    field_store.stop(project, NAME, result, None)
+    thread.join(20)
+    assert not thread.is_alive() and state_of(project, result)["code"] == "STOPPED"
+    assert not list(field_store.folder(project, NAME).glob(".work-*"))
+
+
+def test_a_second_try_that_needs_a_new_simulation_keeps_the_time_that_was_spent(project, run, lane, runs, limit, tmp_path, monkeypatch):
+    monkeypatch.setattr(field_jobs, "memory_limit", lambda: 1400 * field_jobs.MIB)
+    monkeypatch.setenv("FIELD_KILL", "after .raw")
+    monkeypatch.setenv("FIELD_KILL_ONCE", str(tmp_path / "killed"))
+    monkeypatch.setenv("FIELD_THIN_SECONDS", "1.5")
+    limit(100)
+    result = run()
+    leave_record(project, result, tmp_path / "left", rows=1_000_000)
+    assert lane.run_once()
+    state = state_of(project, result)
+    assert (state["state"], runs()) == ("ready", 1)
+    assert state["elapsed_s"] >= 1.5 and state["summary"]["left"] < 98.5
+
+
+@pytest.mark.parametrize(("value", "text"), [(0.05, "0.05"), (0.0602954, "0.061"), (0.25, "0.25"), (0.691, "0.7"), (1.0, "1"), (2.0, "2"), (0.999, "1")])
+def test_the_loss_of_a_thinned_record_is_rounded_up(value, text):
+    assert field_jobs._at_most(value) == text
 
 
 # Stop
@@ -753,6 +855,38 @@ def test_the_earlier_fields_can_be_shown_until_the_new_ones_are_there(project, l
     assert page.refuses(replaced.data_id)
 
 
+def trace_files(store) -> set[str]:
+    return {path.name for path in field_store.folder(store, NAME).glob("*.traces")}
+
+
+@pytest.mark.parametrize("end", ["Stop", "the earlier options", "put back behind another", "child killed", "left behind"])
+def test_the_traces_of_a_calculation_that_was_given_up_go_with_it(project, run, lane, replaced, monkeypatch, tmp_path, end):
+    before = trace_files(project)
+    (tmp_path / "record").touch()
+    thread = begin(lane)
+    wait_for(lambda: len(trace_files(project)) == 2)
+    if end == "put back behind another":
+        run()
+        lane.stop()
+    elif end == "child killed":
+        first = lane.child
+        os.kill(first.pid, signal.SIGKILL)
+        wait_for(lambda: lane.child is not first)
+        os.kill(lane.child.pid, signal.SIGKILL)
+    elif end == "the earlier options":
+        field_store.start(project, NAME, replaced.result, {})
+    else:
+        if end == "left behind":
+            monkeypatch.setattr(field_store, "_tidy", lambda *_: None)  # As if this process had ended just before it.
+        field_store.stop(project, NAME, replaced.result, None)
+    thread.join(30)
+    if end == "left behind":
+        assert len(trace_files(project)) == 2
+        assert not field_jobs.FieldLane(project).run_once(), "the look once a minute, which a new worker takes at once"
+    assert trace_files(project) == before
+    assert replaced.page.shown(replaced.data_id) == replaced.before
+
+
 @pytest.mark.parametrize("end", ["Stop", "worker killed", "child killed", "replaced by other options", "another bench"])
 def test_the_earlier_fields_have_the_same_id_all_the_way(project, run, lane, replaced, monkeypatch, end):
     page, names_the_earlier = replaced.page, replaced.names_the_earlier
@@ -776,7 +910,7 @@ def test_the_earlier_fields_have_the_same_id_all_the_way(project, run, lane, rep
         run(bench="ripple")
     else:
         thread = begin(lane)
-        wait_for(lambda: names_the_earlier("recording"))
+        wait_for(lambda: names_the_earlier("recording") and lane.child.poll() is None)
         if end == "Stop":
             field_store.stop(project, NAME, replaced.result, None)
         else:
@@ -848,12 +982,66 @@ def test_impedance_reads_one_state_of_its_result(project, run, lane, monkeypatch
     ready, real = field_store._row(project, NAME, result), field_store._row
     field_store.start(project, NAME, result, MOVED)
     assert field_jobs.ImpedanceLane(project, kisi).run_once()
-    for ask, expected in ((field_store.impedance, "ready"), (field_store.start_impedance, "waiting")):
-        rows = [ready]
-        with monkeypatch.context() as patch:
-            patch.setattr(field_store, "_standing", lambda _store, _name, _entry, row: (row["state"], None))
-            patch.setattr(field_store, "_row", lambda *arguments, rows=rows: rows.pop() if rows else real(*arguments))
-            assert ask(project, NAME, result, "V5")["state"] == expected
+    rows = [ready]
+    monkeypatch.setattr(field_store, "_standing", lambda _store, _name, _entry, row: (row["state"], None))
+    monkeypatch.setattr(field_store, "_row", lambda *arguments: rows.pop() if rows else real(*arguments))
+    assert field_store.impedance(project, NAME, result, "V5")["state"] == "ready"
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_no_impedance_is_asked_for_fields_that_were_just_replaced(project, lane, replaced, monkeypatch, tmp_path, named):
+    for gate in ("record", "field"):
+        (tmp_path / gate).touch()
+    if not named:
+        field_store.stop(project, NAME, replaced.result, None)  # So that these fields are the ready ones.
+    transaction = field_store.transaction
+
+    @contextmanager
+    def after_the_others(*arguments):
+        monkeypatch.setattr(field_store, "transaction", transaction)
+        if named:
+            assert lane.run_once()
+        else:
+            field_store.start(project, NAME, replaced.result, OTHERS)
+        with transaction(*arguments) as db:
+            yield db
+
+    monkeypatch.setattr(field_store, "transaction", after_the_others)
+    with pytest.raises(field_store.NoSuchFields if named else field_store.FieldsNotReady):
+        field_store.start_impedance(project, NAME, replaced.result, "V5", replaced.data_id if named else None)
+    assert field_store.query(project, NAME, "SELECT * FROM impedance WHERE net = 'V5'") == []
+
+
+def test_impedance_answers_for_the_fields_it_has_found(project, replaced, monkeypatch):
+    found = field_store._fields_named
+
+    def then_replaced(*arguments):
+        row = found(*arguments)
+        field_store.data_path(project, NAME, row).unlink()
+        return row
+
+    monkeypatch.setattr(field_store, "_fields_named", then_replaced)
+    assert field_store.impedance(project, NAME, replaced.result, "V5", replaced.data_id)["state"] == "ready"
+
+
+@pytest.mark.parametrize("end", ["Stop", "refuse", "the earlier options"])
+def test_fields_that_come_back_are_not_removed_to_make_room(project, run, lane, monkeypatch, end):
+    """They are older than those of the other result, and the project is over its budget."""
+    result = run()
+    assert lane.run_once()
+    before = shown(project, result)
+    run(bench="ripple")
+    assert lane.run_once()
+    field_store.start(project, NAME, result, MOVED)
+    monkeypatch.setattr(field_store, "MAX_BYTES", 1)
+    if end == "Stop":
+        field_store.stop(project, NAME, result, None)
+    elif end == "refuse":
+        monkeypatch.setenv("FIELD_CALCULATION", end)
+        assert lane.run_once()
+    else:
+        field_store.start(project, NAME, result, {})
+    assert shown(project, result) == before
 
 
 def test_going_back_to_the_options_of_the_earlier_fields_calculates_nothing(project, run, lane):
@@ -965,6 +1153,11 @@ def test_members_and_viewers_see_the_limit_the_turn_and_the_end(hosted, monkeypa
 # Turns
 
 
+@pytest.mark.parametrize(("share", "shown"), [(0.0, 0.0), (0.42, 0.42), (0.4209, 0.42), (0.9997, 0.999), (1.0, 0.999)])
+def test_progress_is_complete_only_when_the_fields_are_there(share, shown):
+    assert field_jobs.shown_share(share) == shown
+
+
 def test_a_waiting_calculation_says_how_many_go_first(project, run, lane, monkeypatch, tmp_path):
     other = "other-project"
     design = {**project.inspect(NAME)["design"], "name": other}
@@ -1011,6 +1204,17 @@ def test_a_long_run_that_is_put_back_keeps_its_place(project, run, lane, monkeyp
     assert [state_of(project, result)["code"] for result in (long, newer)] == [code, "QUEUED"]
 
 
+def test_somebody_who_asks_for_the_state_costs_the_worker_no_turn(project, run, lane):
+    run()
+    path = Path(project.root) / "locks" / field_store.FIELD_LOCK
+    path.parent.mkdir(exist_ok=True)
+    path.touch()
+    with path.open() as reader:
+        fcntl.flock(reader, fcntl.LOCK_SH)
+        threading.Timer(field_jobs.LOCK_WAIT_SECONDS, fcntl.flock, (reader, fcntl.LOCK_UN)).start()
+        assert lane.run_once()
+
+
 def test_a_kicad_job_goes_before_a_long_run_too(project, run, lane):
     long = run()
     change_summary(project, long, run_seconds=61)
@@ -1041,8 +1245,8 @@ def as_version_0_38(store, result) -> Path:
     folder = field_store.folder(store, NAME)
     field_store.data_path(store, NAME, row).rename(folder / f"{result}.trcf")
     traces = field_store.traces_path(store, NAME, row)
-    old_key = field_store.traces_key(store, NAME, {**row, "record": None})
-    (folder / f"{result}.traces").write_bytes(traces.read_bytes().replace(field_store.traces_key(store, NAME, row).encode(), old_key.encode()))
+    old_key = field_store.traces_key({**row, "record": None})
+    (folder / f"{result}.traces").write_bytes(traces.read_bytes().replace(field_store.traces_key(row).encode(), old_key.encode()))
     if traces.name != f"{result}.traces":
         traces.unlink()
     database = folder / "fields.sqlite3"

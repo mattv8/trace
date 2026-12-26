@@ -199,7 +199,7 @@ def _without_limit(row: dict) -> dict:
     return {option: value for option, value in json.loads(row["options"]).items() if option != "max_seconds"}
 
 
-def traces_key(store, name: str, row: dict) -> str:
+def traces_key(row: dict) -> str:
     """What the traces depend on: the mesh and the stack change none of them. Two records of one run can differ in the
     samples that were left out."""
     key = _digest(row["result"], json.loads(row["options"]).get("placement"), _field_methods())
@@ -449,9 +449,12 @@ def time_limit(store, name: str, row: dict) -> float:
     if present is None or present["token"] != row["token"]:
         return row["limit_s"]  # It is about to be ended.
     limit = limit_now(store, name, present)
-    if limit > (present["limit_s"] or 0):
-        update(store, name, row, limit_s=limit)
-    return limit
+    if limit <= (present["limit_s"] or 0):
+        return limit
+    with transaction(store, name) as db:  # The lane and its calculation both ask. The slower one must not lower the number again.
+        db.execute("UPDATE fields SET limit_s = max(coalesce(limit_s, 0), ?) WHERE result = ? AND token = ?", (limit, row["result"], row["token"]))
+        kept = db.execute("SELECT limit_s FROM fields WHERE result = ? AND token = ?", (row["result"], row["token"])).fetchone()
+    return kept["limit_s"] if kept else limit
 
 
 def _request(store, name: str, entry: dict, options: dict | None) -> None:
@@ -470,17 +473,24 @@ def _request(store, name: str, entry: dict, options: dict | None) -> None:
             _forget_missing_record(store, name, result)
         if row and earlier and _settled(store, name, {**row, **earlier, "state": "ready"}, chosen):
             _give_up(db, row, "none", None)
-            return
-        for waiting in db.execute("SELECT * FROM fields WHERE state = 'waiting' AND result != ?", (result,)).fetchall():
-            if _gives_way(store, name, waiting["result"], result):
-                _give_up(db, waiting, "none", REPLACED)
-        if row and _standing(store, name, entry, row)[0] == "ready":
-            columns = ", ".join(_EARLIER)
-            db.execute(f"""INSERT OR REPLACE INTO earlier (result, {columns}) SELECT result, {columns} FROM fields
-                           WHERE result = ? AND state = 'ready'""", (result,))
-        db.execute("""INSERT OR REPLACE INTO fields (result, revision, token, state, options, progress, requested, attempts, traces, record)
-                      VALUES (?, ?, ?, 'waiting', ?, 0, ?, 0, ?, ?)""",
-                   (result, entry["revision"], uuid.uuid4().hex, _as_text(chosen), time.time(), row and row["traces"], row and row["record"]))
+        else:
+            _replace_request(store, name, db, entry, row, chosen)
+    _tidy(store, name, remove_unnamed)
+
+
+def _replace_request(store, name: str, db: sqlite3.Connection, entry: dict, row: dict | None, chosen: dict) -> None:
+    """Ask for others in the place of what waits. The fields that the result has stay beside the new request."""
+    result = entry["id"]
+    for waiting in db.execute("SELECT * FROM fields WHERE state = 'waiting' AND result != ?", (result,)).fetchall():
+        if _gives_way(store, name, waiting["result"], result):
+            _give_up(db, waiting, "none", REPLACED)
+    if row and _standing(store, name, entry, row)[0] == "ready":
+        columns = ", ".join(_EARLIER)
+        db.execute(f"""INSERT OR REPLACE INTO earlier (result, {columns}) SELECT result, {columns} FROM fields
+                       WHERE result = ? AND state = 'ready'""", (result,))
+    db.execute("""INSERT OR REPLACE INTO fields (result, revision, token, state, options, progress, requested, attempts, traces, record)
+                  VALUES (?, ?, ?, 'waiting', ?, 0, ?, 0, ?, ?)""",
+               (result, entry["revision"], uuid.uuid4().hex, _as_text(chosen), time.time(), row and row["traces"], row and row["record"]))
 
 
 def _first(db: sqlite3.Connection, statement: str, result: str) -> dict | None:
@@ -590,9 +600,11 @@ def missing_record(store, name: str, result: str) -> str | None:
     """Why the run could not leave its currents, if it said so."""
     raw, proof = record_paths(store, name, result)
     try:
-        return None if raw.is_file() else json.loads(proof.read_text()).get("missing")
+        said = None if raw.is_file() else json.loads(proof.read_text())
     except (OSError, ValueError):
         return None
+    text = said.get("missing") if isinstance(said, dict) else None
+    return text if text and isinstance(text, str) else None
 
 
 def has_record(store, name: str, result: str) -> bool:
@@ -615,6 +627,7 @@ def stop(store, name: str, result: str, by: str | None) -> dict:
             if row is not None and row["state"] in OPEN:
                 _give_up(db, row, "none", STOPPED)
                 _LOG.info("Field calculation stopped: project=%s result=%s by=%s", name, result[:12], by or "-")
+        _tidy(store, name, remove_unnamed)
     return state(store, name, result)
 
 
@@ -797,7 +810,7 @@ def _traces_named(store, name: str, entry: dict, data_id: str | None) -> tuple[P
     row = _fields_named(store, name, entry, data_id) if data_id else _row(store, name, entry["id"])
     if row is None:
         raise FileNotFoundError(entry["id"])
-    return traces_path(store, name, row), traces_key(store, name, row)
+    return traces_path(store, name, row), traces_key(row)
 
 
 def traces(store, name: str, result: str, data_id: str | None = None) -> dict:
@@ -837,17 +850,24 @@ def impedance(store, name: str, result: str, net: str, data_id: str | None = Non
     the ready fields, or of those with this `data_id`."""
     entry = lab_results.get_summary(store, name, result)
     _known_net(store, name, entry["revision"], net)
-    row = _fields_named(store, name, entry, data_id) if data_id else _row(store, name, result)
-    return _impedance_of(store, name, entry, row, net)
-
-
-def _impedance_of(store, name: str, entry: dict, row: dict | None, net: str) -> dict:
-    empty = {"net": net, "precise": False, "segments": [], "pairs": [], "crosstalk": [], "vias": [], "elapsed_s": None}
+    if data_id:
+        return _impedance_of(store, name, _fields_named(store, name, entry, data_id), net)
+    row = _row(store, name, result)
     standing, _ = _standing(store, name, entry, row)
     if standing != "ready":
         waits = standing in OPEN
-        return {**empty, "state": "waiting" if waits else "unavailable",
+        return {**_no_impedance(net), "state": "waiting" if waits else "unavailable",
                 "reason": "Impedance follows the field calculation of this result, which is not ready."}
+    return _impedance_of(store, name, row, net)
+
+
+def _no_impedance(net: str) -> dict:
+    return {"net": net, "precise": False, "segments": [], "pairs": [], "crosstalk": [], "vias": [], "elapsed_s": None}
+
+
+def _impedance_of(store, name: str, row: dict, net: str) -> dict:
+    """The values for the stack of these ready fields."""
+    empty = _no_impedance(net)
     _, rows = _impedance_rows(store, name, row, net)
     quick, precise = rows.get(ALL_NETS), rows.get(net)
     asked = precise or quick
@@ -875,20 +895,25 @@ def start_impedance(store, name: str, result: str, net: str, data_id: str | None
     """Ask for the precise values of one net, for the stack of the ready fields or of those with this `data_id`."""
     entry = lab_results.get_summary(store, name, result)
     _known_net(store, name, entry["revision"], net)
-    try:
-        row = _fields_named(store, name, entry, data_id)
-    except NoSuchFields:
-        if data_id:
-            raise
-        raise FieldsNotReady from None
-    key, rows = _impedance_rows(store, name, row, net)
+
+    def ready_fields() -> dict:
+        try:
+            return _fields_named(store, name, entry, data_id)
+        except NoSuchFields:
+            if data_id:
+                raise
+            raise FieldsNotReady from None
+
+    ready_fields()  # Asked first, so that a refusal creates nothing.
     with transaction(store, name) as db:
+        row = ready_fields()  # Others may have been published before this request could write.
+        key, rows = _impedance_rows(store, name, row, net)
         waiting = db.execute("SELECT count(*) FROM impedance WHERE state = 'waiting' AND net != ?", (ALL_NETS,)).fetchone()[0]
         if waiting >= MAX_PRECISE and net not in rows:
             raise RuntimeError("too many impedance requests are waiting")
         _ask_impedance(db, row, key, net)
         _ask_impedance(db, row, key, ALL_NETS)
-    return _impedance_of(store, name, entry, row, net)
+    return _impedance_of(store, name, row, net)
 
 
 def publish(store, name: str, row: dict, work: Path, summary: dict) -> bool:
@@ -901,7 +926,7 @@ def publish(store, name: str, row: dict, work: Path, summary: dict) -> bool:
                                      "summary": done["summary"], "data": done["data"]})
             db.execute("DELETE FROM earlier WHERE result = ?", (row["result"],))
             _ask_impedance(db, done, impedance_key(row["revision"], used_stack(done)), ALL_NETS)
-    _tidy(store, name)
+    _tidy(store, name, prune)
     return wanted
 
 
@@ -922,7 +947,7 @@ def adopt(store, name: str, row: dict, source: Path, target: Path) -> None:
 
 def adopt_traces(store, name: str, row: dict, source: Path, record_sha256: str) -> None:
     """Keep the traces of a request, beside those of the fields before it."""
-    key = key_with_record(traces_key(store, name, {**row, "record": None}), record_sha256)
+    key = key_with_record(traces_key({**row, "record": None}), record_sha256)
     with transaction(store, name) as db:
         if _is_present(db, row):
             os.replace(source, folder(store, name) / f"{key}.traces")
@@ -940,16 +965,21 @@ def update(store, name: str, row: dict, **values) -> bool:
 def end(store, name: str, row: dict, state_name: str, reason: Reason, *, ended_by: str | None = None,
         needs_seconds: float | None = None) -> None:
     """End one request without fields, unless a newer one or a deletion did so before."""
+    has_earlier = False
     with transaction(store, name) as db:
         if _is_present(db, row):
+            has_earlier = _first(db, "SELECT * FROM earlier WHERE result = ?", row["result"]) is not None
             _give_up(db, row, state_name, reason, ended_by=ended_by, needs_seconds=needs_seconds)
-    _tidy(store, name)
+    _tidy(store, name, remove_unnamed if has_earlier else prune)
 
 
-def _tidy(store, name: str) -> None:
-    """Prune after something that is true already. If that fails, the next time removes the rest."""
+def _tidy(store, name: str, clean: Callable[[object, str], None]) -> None:
+    """Remove files after something that is true already. If that fails, the next time removes the rest.
+
+    Fields that have just come back can be the oldest of the project. Making room would take them away at once, so that is left
+    to the next calculation that needs some."""
     try:
-        prune(store, name)
+        clean(store, name)
     except Exception as error:  # noqa: BLE001 - no error here may undo a published result
         _LOG.warning("Field files of %s cannot be pruned: %s", name, type(error).__name__)
 
@@ -961,12 +991,31 @@ def put_back(store, name: str, row: dict, attempts: int) -> bool:
             return False
         newer = db.execute("SELECT result FROM fields WHERE state = 'waiting' AND requested > ? AND result != ?",
                            (row["requested"], row["result"])).fetchall()
-        if any(_gives_way(store, name, row["result"], other["result"]) for other in newer):
+        if is_replaced := any(_gives_way(store, name, row["result"], other["result"]) for other in newer):
             _give_up(db, row, "none", REPLACED)
-            return False
-        _set(db, row["result"], {"state": "waiting", "code": None, "reason": None, "progress": 0, "started": None, "limit_s": None,
-                                 "attempts": attempts})
-    return True
+        else:
+            _set(db, row["result"], {"state": "waiting", "code": None, "reason": None, "progress": 0, "started": None, "limit_s": None,
+                                     "attempts": attempts})
+    if is_replaced:
+        _tidy(store, name, remove_unnamed)
+    return not is_replaced
+
+
+def remove_unnamed(store, name: str) -> None:
+    """Remove files that no request names. Something that was ended in the wrong moment may have left them."""
+    directory = folder(store, name)
+    if (directory / "fields.sqlite3").is_file():
+        with transaction(store, name) as db:
+            _remove_unnamed(db, directory)
+
+
+def _remove_unnamed(db: sqlite3.Connection, directory: Path) -> None:
+    rows, earlier = (db.execute(f"SELECT * FROM {table}").fetchall() for table in ("fields", "earlier"))
+    wanted = {_data_name(row) for row in [*(row for row in rows if row["state"] == "ready"), *earlier]}
+    wanted |= {_traces_name(row) for row in [*rows, *earlier]} | {f"{row['revision']}.kicad_pcb" for row in rows}
+    for path in directory.iterdir():
+        if path.suffix in FILES and path.name not in wanted:
+            path.unlink(missing_ok=True)
 
 
 def prune(store, name: str) -> None:
@@ -979,14 +1028,9 @@ def prune(store, name: str) -> None:
         for table in ("fields", "earlier"):
             gone = [(row["result"],) for row in db.execute(f"SELECT result FROM {table}") if row["result"] not in kept]
             db.executemany(f"DELETE FROM {table} WHERE result = ?", gone)
+        _remove_unnamed(db, directory)
         rows = db.execute("SELECT *, coalesce(finished, requested) AS age FROM fields ORDER BY age, requested").fetchall()
-        earlier = db.execute("SELECT * FROM earlier").fetchall()
         revisions = {row["revision"] for row in rows}
-        wanted = {_data_name(row) for row in [*(row for row in rows if row["state"] == "ready"), *earlier]}
-        wanted |= {_traces_name(row) for row in [*rows, *earlier]} | {f"{revision}.kicad_pcb" for revision in revisions}
-        for path in directory.iterdir():
-            if path.suffix in FILES and path.name not in wanted:
-                path.unlink(missing_ok=True)
         for revision in {row["revision"] for row in db.execute("SELECT revision FROM impedance")} - revisions:
             db.execute("DELETE FROM impedance WHERE revision = ?", (revision,))
         _fit(db, directory, rows)

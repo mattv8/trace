@@ -66,18 +66,30 @@ class Found:
 
 
 def stop_point(name: str) -> None:
-    """End this process as SIGKILL does, at the place that FIELD_KILL names."""
+    """End this process as SIGKILL does, at the place that FIELD_KILL names. With FIELD_KILL_ONCE only the first one."""
     if os.environ.get("FIELD_KILL") == name:
+        if once := os.environ.get("FIELD_KILL_ONCE"):
+            if Path(once).exists():
+                return
+            Path(once).touch()
         os.kill(os.getpid(), signal.SIGKILL)
 
 
 def calculate(design, board, record, placed, options, progress, room):
     end = os.environ.get("FIELD_CALCULATION", "ready")
     mesh = {"limited_by": "agreement"}
-    progress("mesh", 0.5)
+    is_second_try = end.startswith("full room: ") and room.memory_bytes <= int(os.environ["FIELD_ENOUGH_BYTES"])
+    progress("mesh", 0.25 if is_second_try else 0.5)
     if gate := os.environ.get("FIELD_GATE"):
         while not Path(gate).exists():
             time.sleep(0.02)
+    if is_second_try:
+        end = os.environ.get("FIELD_LESS_ROOM", "ready")
+        if mark := os.environ.get("FIELD_SECOND_TRY"):
+            Path(mark).touch()
+    elif end.startswith("full room: "):
+        time.sleep(float(os.environ.get("FIELD_SECONDS", "0")))
+        end = end.removeprefix("full room: ")
     match end:
         case "hang":
             time.sleep(600)
@@ -161,6 +173,7 @@ def thin(plot, target, most_rows, before):
         raise TooManySamples
     if os.environ.get("FIELD_CALCULATION") == "no number":
         raise ValueError("The record of all currents has a value that is no number.")
+    time.sleep(float(os.environ.get("FIELD_THIN_SECONDS", "0")))
     stop_point("thinning")
     target.write_text("fewer currents")
     return before.share + 0.0005, min(most_rows, 400_000)

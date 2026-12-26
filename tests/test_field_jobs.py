@@ -171,7 +171,7 @@ def test_a_calculation_killed_while_kicad_works_waits_for_kicad_and_runs_again(p
     result = run()
     field_store.board_path(project, NAME, project.revision).write_text("(filled)")  # So nothing yields while zones are filled.
     lane = field_jobs.FieldLane(project)
-    pending = iter([False, True] * 3 + [False, False])
+    pending = iter([False, True] * 3 + [False] * 3)  # Alone, it tries once more with less room.
     monkeypatch.setattr(Jobs, "is_pending", lambda self: next(pending))
     for _ in range(3):
         assert lane.run_once()

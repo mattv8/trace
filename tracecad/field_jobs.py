@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import queue
 import shutil
@@ -21,10 +22,10 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import IO, TYPE_CHECKING
 
 from . import field_store, field_traces, lab_results
 from .field_store import ACTIVE, FIELD_LOCK, IMPEDANCE_LOCK, Code, Reason
@@ -71,6 +72,7 @@ MAX_IMPEDANCE_BYTES = 4 * 1024 * 1024
 POLL_SECONDS = 0.25
 IDLE_SECONDS = 1.0
 TIDY_SECONDS = 60.0
+LOCK_TRIES, LOCK_WAIT_SECONDS = 5, 0.02
 EXIT_SECONDS = 5.0  # For a child that has closed its output.
 # The calculation has threads of its own. Those of the libraries would come on top, and round differently for each number.
 THREAD_VARIABLES = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
@@ -129,12 +131,18 @@ def _exclusive(store: Store, lock_name: str):
     path = Path(store.root) / "locks" / lock_name
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with path.open("a") as lock:
-        try:
+        yield lock.fileno() if _locked(lock) else None
+
+
+def _locked(lock: IO) -> bool:
+    """Whether this worker has the lock now. Whoever asks for a state holds it for an instant (field_store.held), which is no reason
+    to give up a turn."""
+    for _ in range(LOCK_TRIES):
+        with contextlib.suppress(BlockingIOError):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield None
-            return
-        yield lock.fileno()
+            return True
+        time.sleep(LOCK_WAIT_SECONDS)
+    return False
 
 
 def _resident_bytes(pid: int) -> int:
@@ -218,6 +226,30 @@ class _Work:
         return now - self._since >= HANG_SECONDS
 
 
+@dataclass
+class _Course:
+    """How far a request has come in this turn, over all its tries. They share the clock and the progress of the calculation,
+    also with a simulation in between, which has its own."""
+
+    state: str
+    progress: float = 0.0
+    _since: float = field(default_factory=time.monotonic)
+    _before: tuple[float, float] = (0.0, 0.0)  # Seconds and progress of the calculation until it was interrupted.
+
+    @property
+    def seconds(self) -> float:
+        """How long it has been in this state."""
+        return time.monotonic() - self._since
+
+    def enter(self, state: str) -> None:
+        if state == self.state:
+            return
+        if self.state == "calculating":
+            self._before = self.seconds, self.progress
+        spent, self.progress = self._before if state == "calculating" else (0.0, 0.0)
+        self.state, self._since = state, time.monotonic() - spent
+
+
 class FieldLane:
     """Runs at most one field calculation of a store at a time, and none ahead of a waiting KiCad job."""
 
@@ -250,7 +282,7 @@ class FieldLane:
         with _exclusive(self.store, FIELD_LOCK) as lock:
             if lock is None:
                 return False
-            self._remove_abandoned_work()
+            self._remove_left_behind()
             if not has_turn or (chosen := self._next()) is None:
                 return False
             self._run(*chosen, lock, waits_for_kicad=True)
@@ -261,15 +293,25 @@ class FieldLane:
         with _exclusive(self.store, FIELD_LOCK) as lock:
             if lock is None:
                 return
-            self._remove_abandoned_work()
+            self._remove_left_behind()
             for row in field_store.query(self.store, name, "SELECT * FROM fields WHERE result = ?", (result,)):
                 if row["state"] == "waiting" or row["state"] in ACTIVE:
                     self._run(name, row, lock, waits_for_kicad=False)
 
-    def _remove_abandoned_work(self) -> None:
-        """With the lock in hand no calculation is alive, so every folder that is there was left behind."""
-        for abandoned in (Path(self.store.root) / "projects").glob("*/lab-fields/.work-*"):
+    def _remove_left_behind(self) -> None:
+        """With the lock in hand no calculation is alive, so every folder that is there was left behind. The files take a look
+        at every project, so they have their turn only once a minute."""
+        projects = Path(self.store.root) / "projects"
+        for abandoned in projects.glob("*/lab-fields/.work-*"):
             shutil.rmtree(abandoned, ignore_errors=True)
+        if time.monotonic() < self._tidy_at:
+            return
+        for database in projects.glob("*/lab-fields/fields.sqlite3"):
+            name = database.parent.parent.name
+            try:
+                field_store.remove_unnamed(self.store, name)
+            except (OSError, ValueError, sqlite3.Error) as error:
+                logger.warning("Field files of %s cannot be tidied: %s", name, type(error).__name__)
         self._tidy_at = time.monotonic() + TIDY_SECONDS
 
     def _next(self) -> tuple[str, dict] | None:
@@ -291,8 +333,7 @@ class FieldLane:
                                       finished=None, attempts=row["attempts"]):
                 return
             row |= begun
-            with tempfile.TemporaryDirectory(prefix=".work-", dir=field_store.folder(self.store, name), ignore_cleanup_errors=True) as work:
-                self._calculate(name, row, Path(work), lock, waits_for_kicad)
+            self._calculate(name, row, lock, waits_for_kicad)
         except Superseded:
             logger.info("Field calculation replaced: project=%s result=%s", name, row["result"][:12])
         except Exception as error:  # noqa: BLE001 - every request must reach an end that a person can read
@@ -303,6 +344,48 @@ class FieldLane:
         field_store.end(self.store, name, row, state, reason, **more)
         logger.info("Field calculation ended: project=%s result=%s state=%s", name, row["result"][:12], state)
 
+    def _calculate(self, name: str, row: dict, lock: int, waits_for_kicad: bool) -> None:
+        """If the memory is not enough, it tries once more and plans with half of it: how much a mesh needs is an estimate."""
+        course, most_bytes = _Course(row["state"]), memory_limit()
+        for room_bytes in (most_bytes, most_bytes // 2):
+            with tempfile.TemporaryDirectory(prefix=".work-", dir=field_store.folder(self.store, name), ignore_cleanup_errors=True) as folder:
+                work = Path(folder)
+                try:
+                    request = {**self._request(name, row, work), "memory_bytes": most_bytes, "room_bytes": room_bytes,
+                               "spent_s": course.seconds}
+                except FileNotFoundError:
+                    raise Superseded from None
+                outcome = self._try(name, row, request, course, lock, waits_for_kicad)
+                attempts = self._attempts_if_put_back(row, outcome, waits_for_kicad)
+                if attempts is not None:
+                    field_store.put_back(self.store, name, row, attempts)
+                    return
+                is_out_of_memory = course.state == "calculating" and outcome.get("reason") == OUT_OF_MEMORY.text
+                if not is_out_of_memory or room_bytes < most_bytes:
+                    self._settle(name, row, work, outcome)
+                    return
+            logger.info("Field calculation starts again with less memory: project=%s result=%s", name, row["result"][:12])
+
+    def _attempts_if_put_back(self, row: dict, outcome: dict | None, waits_for_kicad: bool) -> int | None:
+        """The attempts that count if the request has to wait for another turn. None if it has not."""
+        if outcome is None:
+            return row["attempts"] - 1
+        # Killed beside a KiCad job, it or its own KiCad did not fit next to it. Alone it may, so it waits for that job.
+        if outcome["event"] == "killed" and Jobs(self.store).is_pending():
+            if waits_for_kicad:
+                return row["attempts"] - 1
+            if row["attempts"] < MAX_ATTEMPTS:
+                return row["attempts"]
+        return None
+
+    def _settle(self, name: str, row: dict, work: Path, outcome: dict) -> None:
+        if outcome["event"] == "done":
+            self._publish(name, row, work)
+            return
+        state = "refused" if outcome["event"] == "refused" else "failed"
+        self._end(name, row, state, Reason(Code(outcome["code"]), outcome["reason"]),
+                  ended_by=outcome.get("ended_by"), needs_seconds=outcome.get("needs_seconds"))
+
     def _request(self, name: str, row: dict, work: Path) -> dict:
         revision, options = row["revision"], json.loads(row["options"])
         summary = lab_results.get_summary(self.store, name, row["result"])
@@ -310,38 +393,22 @@ class FieldLane:
         filled = kept if kept.is_file() else Jobs(self.store).filled_board(name, revision)
         return {"root": str(self.store.root), "name": name, "row": {key: row[key] for key in ("result", "token", "limit_s")},
                 "result": row["result"], "revision": revision, "settings": summary["settings"], "options": options,
-                "waveform_sha256": summary["waveform_sha256"], "traces_key": field_store.traces_key(self.store, name, {**row, "record": None}), "work": str(work),
-                "worker": os.getpid(), "threads": min(host.cpu_lanes(), MOST_THREADS), "memory_bytes": memory_limit(),
+                "waveform_sha256": summary["waveform_sha256"], "traces_key": field_store.traces_key({**row, "record": None}), "work": str(work),
+                "worker": os.getpid(), "threads": min(host.cpu_lanes(), MOST_THREADS),
                 "source": str(self.store.source(name, revision)), "filled": str(filled) if filled else None}
 
-    def _calculate(self, name: str, row: dict, work: Path, lock: int, waits_for_kicad: bool) -> None:
-        try:
-            request = self._request(name, row, work)
-        except FileNotFoundError:
-            raise Superseded from None
+    def _try(self, name: str, row: dict, request: dict, course: _Course, lock: int, waits_for_kicad: bool) -> dict | None:
         # A child that is killed cannot tidy up, so its temporary files go where the lane removes them.
-        temporary = work / "tmp"
+        temporary = Path(request["work"]) / "tmp"
         temporary.mkdir()
         self.child = subprocess.Popen(
             self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True, pass_fds=(lock,),
             env={**os.environ, **dict.fromkeys(THREAD_VARIABLES, "1"), "TMPDIR": str(temporary)})
         try:
-            outcome = self._watch(name, row, request, waits_for_kicad)
+            return self._watch(name, row, request, course, waits_for_kicad)
         finally:
             _end_family(self.child)
             self.child.stdout.close()
-        # Killed beside a KiCad job, it or its own KiCad did not fit next to it. Alone it may, so it waits for that job.
-        beside_kicad = outcome is not None and outcome["event"] == "killed" and Jobs(self.store).is_pending()
-        if outcome is None or (beside_kicad and waits_for_kicad):
-            field_store.put_back(self.store, name, row, row["attempts"] - 1)
-        elif beside_kicad and row["attempts"] < MAX_ATTEMPTS:
-            field_store.put_back(self.store, name, row, row["attempts"])
-        elif outcome["event"] == "done":
-            self._publish(name, row, work)
-        else:
-            state = "refused" if outcome["event"] == "refused" else "failed"
-            self._end(name, row, state, Reason(Code(outcome["code"]), outcome["reason"]),
-                      ended_by=outcome.get("ended_by"), needs_seconds=outcome.get("needs_seconds"))
 
     def _publish(self, name: str, row: dict, work: Path) -> None:
         if (work / "data.trcf").stat().st_size > MAX_DATA_BYTES:
@@ -350,7 +417,7 @@ class FieldLane:
         if field_store.publish(self.store, name, row, work, json.loads((work / "summary.json").read_text())):
             logger.info("Field calculation ready: project=%s result=%s", name, row["result"][:12])
 
-    def _watch(self, name: str, row: dict, request: dict, waits_for_kicad: bool) -> dict | None:
+    def _watch(self, name: str, row: dict, request: dict, course: _Course, waits_for_kicad: bool) -> dict | None:
         """Follow the child to its last event. None means that it has to wait: this worker is stopping, or a KiCad job came
         while the child fills zones. Two KiCads do not fit into the worker's memory, and the job may fill the same board."""
         child, events = self.child, queue.SimpleQueue()
@@ -366,7 +433,7 @@ class FieldLane:
             child.stdin.write(json.dumps(request).encode())
             child.stdin.close()
         threading.Thread(target=read, daemon=True).start()
-        written = state, progress = row["state"], 0.0
+        written = course.state, course.progress
         is_filling, work = False, _Work(child.pid)
         # Asked here too, so that a limit that was raised during a long step stays raised.
         clock = Clock(lambda: field_store.time_limit(self.store, name, row), row["limit_s"])
@@ -390,7 +457,7 @@ class FieldLane:
                 work.go_on()
             match event["event"]:
                 case "recording" | "calculating":
-                    state, progress = event["event"], 0.0
+                    course.enter(event["event"])
                 case "traced":
                     field_store.adopt_traces(self.store, name, row, Path(request["work"]) / "traces", event["record"])
                     is_filling = request["filled"] is None
@@ -399,17 +466,17 @@ class FieldLane:
                     field_store.adopt(self.store, name, row, Path(request["work"]) / "filled.kicad_pcb",
                                       field_store.board_path(self.store, name, row["revision"]))
                 case "progress":
-                    progress = event["value"]
+                    course.progress = max(course.progress, event["value"])
                 case "alive":
                     pass
                 case _:
                     return event
-            if written == (state, progress):
+            if written == (course.state, course.progress):
                 wanted = field_store.is_wanted(self.store, name, row)
             else:
-                anew = {} if written[0] == state else {"started": time.time()}  # Each of both has the whole time limit.
-                wanted = field_store.update(self.store, name, row, state=state, progress=progress, **anew)
-                written = state, progress
+                anew = {} if written[0] == course.state else {"started": time.time() - course.seconds}  # Each of both has the whole time limit.
+                wanted = field_store.update(self.store, name, row, state=course.state, progress=course.progress, **anew)
+                written = course.state, course.progress
             if not wanted:
                 raise Superseded
             if is_filling and waits_for_kicad and events.empty() and Jobs(self.store).is_pending():
@@ -551,17 +618,22 @@ def _engine() -> Engine:
                   calculate, fill_zones)
 
 
+def shown_share(share: float) -> float:
+    """Rounded down, and below 1 until the fields are published."""
+    return min(math.floor(1000 * share) / 1000, 0.999)
+
+
 class Clock:
     """The time that is left of the limit, which somebody may raise at any moment."""
 
-    def __init__(self, ask: Callable[[], float], limit: float):
+    def __init__(self, ask: Callable[[], float], limit: float, spent: float = 0.0):
         self._ask = ask
         self._limit = limit
         self._ask_at = 0.0
-        self.restart()
+        self.restart(spent)
 
-    def restart(self) -> None:
-        self._started = time.monotonic()
+    def restart(self, spent: float = 0.0) -> None:
+        self._started = time.monotonic() - spent
 
     @property
     def seconds(self) -> float:
@@ -600,7 +672,7 @@ class Repetition:
             raise Ended("LIMIT", reached)
         if share - self._told >= 0.01:
             self._told = share
-            self._emit("progress", value=round(share, 3))
+            self._emit("progress", value=shown_share(share))
         return True
 
 
@@ -637,8 +709,9 @@ class Currents:
             return self._read()
         except NoRecord as found:
             logger.info("Simulating again for the currents: %s", found)
+        spent = self.clock.seconds
         self._simulate()
-        self.clock.restart()
+        self.clock.restart(spent)
         self.emit("calculating")
         try:
             return self._read()
@@ -721,7 +794,7 @@ def run_request(request: dict, emit: Callable[..., None], engine: Engine) -> Non
     """Find the currents, place, fill and calculate one request; the files stay in its work directory."""
     work, source, settings, name = Path(request["work"]), Path(request["source"]), request["settings"], request["name"]
     design = json.loads((source / "design.json").read_text())
-    clock = Clock(lambda: field_store.time_limit(store, name, request["row"]), request["row"]["limit_s"])
+    clock = Clock(lambda: field_store.time_limit(store, name, request["row"]), request["row"]["limit_s"], request["spent_s"])
     currents = Currents(request, design, clock, emit, engine)
     store = currents.store
     record, proof = currents.record()
@@ -745,10 +818,10 @@ def run_request(request: dict, emit: Callable[..., None], engine: Engine) -> Non
     _limit_memory(request["memory_bytes"] + request["threads"] * BYTES_PER_THREAD)
 
     def progress(_step: str, done: float) -> None:
-        emit("progress", value=round(0.2 + 0.8 * min(max(done, 0.0), 1.0), 3))
+        emit("progress", value=shown_share(0.2 + 0.8 * min(max(done, 0.0), 1.0)))
 
     progress("", 0.0)
-    room = Room(request["threads"], request["memory_bytes"], clock.seconds_left)
+    room = Room(request["threads"], request["room_bytes"], clock.seconds_left)
     with _refusing(Code.NOT_CALCULABLE):
         found = engine.calculate(design, board, record, placed, engine.options(options), progress, room)
     found.write(work / "data.trcf", result=request["result"], revision=request["revision"])
@@ -759,10 +832,17 @@ def run_request(request: dict, emit: Callable[..., None], engine: Engine) -> Non
     emit("done")
 
 
+def _at_most(value: float) -> str:
+    """Two digits, rounded up, so that they never promise more than is true."""
+    unit = 10.0 ** (math.floor(math.log10(value)) - 1)
+    return f"{math.ceil(value / unit * (1 - 1e-9)) * unit:.2g}"
+
+
 def _thinned(proof: dict) -> str:
-    micro = f"{1e6 * proof['rounding']:.2g}"
-    return (f"Samples that a straight line replaces within {100 * proof['share']:.2g} % of the largest value of each quantity, "
-            f"or within {micro} µA or {micro} µV, were left out.")
+    micro = _at_most(1e6 * proof["rounding"])
+    return (f"Samples that a straight line replaces within {_at_most(100 * proof['share'])} % of the largest value of each quantity, "
+            f"or within {micro} µA or {micro} µV, were left out. Highest values and their moments are those of the samples that stayed; "
+            "near fast edges, magnetic fields can differ by a few percent from those of all samples.")
 
 
 def _place(engine: Engine, design: dict, settings: dict, wanted: dict) -> tuple[tuple, list[str]]:

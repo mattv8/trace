@@ -1,7 +1,6 @@
 """One run of a bench that leaves its plot with all currents, and the record read from it."""
 
 import json
-import math
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,7 +17,6 @@ from tracecad.sim.backends import recording
 class _Unlimited:
     directory: Path
     memory_bytes: int = 1 << 32
-    max_seconds: float = math.inf
 
     def tick(self, _reached: Reached | None, _can_pause: bool) -> bool:
         return True
