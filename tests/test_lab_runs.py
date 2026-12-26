@@ -172,6 +172,29 @@ def test_a_long_run_gives_way_and_can_be_stopped_while_paused(store, quick, shor
     assert other.state == "done"
 
 
+def test_a_run_that_was_stopped_while_paused_gets_no_place_any_more(store, quick, short_turns, monkeypatch):
+    runs, solver, short = runs_with(store), Solver(), Solver()
+    write_end = runs._write_end
+
+    def while_a_place_becomes_free(ended):
+        if ended is run and not other.finished.done():
+            short.finish()
+            other.finished.result(5)
+            until(lambda: not runs._turns._working and not runs._turns._storing or run.is_open)
+        write_end(ended)
+
+    run = runs.start(ordered(store, solver))
+    time.sleep(0.25)
+    other = runs.start(ordered(store, short))
+    assert short.has_begun.wait(5)
+    until(lambda: row_of(store, run)["state"] == "waiting")
+    monkeypatch.setattr(runs, "_write_end", while_a_place_becomes_free)
+    runs.stop(NAME, run.id)
+    run.finished.result(5)
+    until(lambda: not runs.is_working)
+    assert run.state == row_of(store, run)["state"] == "stopped"
+
+
 def test_a_paused_run_goes_on_when_the_place_is_free(store, short_turns):
     runs, solver, short = runs_with(store), Solver(), Solver()
     run = runs.start(ordered(store, solver))

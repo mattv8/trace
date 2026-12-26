@@ -363,6 +363,8 @@ class Runs:
                 if state == "done" and why is not None:
                     run.result, run.report_until = None, run.ended + rows.KEPT_SECONDS
                 self._open.pop(run.key, None)
+                if not run.turn.works:
+                    self._leave(run)  # Or the next free place would start it again.
                 if (not run.has_row or run.order.is_private) and not run.is_double:
                     self._remember(run)
                 if run.has_row:

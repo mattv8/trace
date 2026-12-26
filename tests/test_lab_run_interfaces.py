@@ -424,6 +424,7 @@ def test_a_member_who_leaves_still_gets_the_result(people, solver):
     assert editor.get(f"{URL}/runs").status_code == 404
     solver.finish()
     until(lambda: owner.get(f"{URL}/results").json()["results"])
+    until(lambda: usage_rows(people["db"])[0]["status"] == "ready")
 
 
 def test_the_books_of_a_killed_server_are_closed_at_the_next_start(people):
