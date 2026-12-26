@@ -53,8 +53,12 @@ image, as the smoke test checks.
 
 ngspice 45.2 is built in the `solver-*` stages on the same pinned Debian
 bookworm snapshot from the official upstream archive, checked against the
-input SHA-256 in `tools/ngspice/source.lock` (with any pinned patches in
-`tools/ngspice/patches`) and the output digests in `tools/ngspice/digests.lock`.
+input SHA-256 in `tools/ngspice/source.lock`, with three small patches of Trace from
+`tools/ngspice/patches`. They only avoid calculating the same formula several times.
+The finished files are checked against `tools/ngspice/digests.lock`. `ngspice --version`
+still says 45.2; the SHA-256 of the executable tells the patched program from the
+official one. CI compares the results of both to the byte. [How to change a
+patch](../.agents/simulation.md#solver-builds-and-none-stands-for-the-others).
 `/opt/ngspice` carries the executable, XSPICE code models, `spinit` and pinned
 runtime libraries so CI and the Ubuntu 24.04 release image run the same files;
 KiCad keeps Ubuntu's `libngspice0` package for itself.
@@ -63,7 +67,7 @@ Renode 1.16.1 is pinned by SHA-256 to its upstream archives for both amd64 and
 arm64; its notices are in `/opt/renode/licenses`. The patched QEMU's GPL and LGPL
 texts are in `/opt/qemu-licenses`, next to `source.lock` and the `patches`
 directory that describe its source. ngspice's licence texts, `source.lock`,
-`digests.lock`, `patches` and the Debian copyright notices of its bundled
+`digests.lock`, the applied `patches` and the Debian copyright notices of its bundled
 runtime libraries are in `/opt/ngspice-licenses`. kisi 0.3.5 is the unmodified `kisi.mjs`
 of its release, a separate program under GPL-3.0-only. It is fetched from a copy
 published in this repository's release `kisi-source-1`; kisi's own release is the

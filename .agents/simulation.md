@@ -11,13 +11,17 @@ it faster, read [the hand-over on performance](simulation-performance.md).
 
 | Where | ngspice | SHA-256 of the executable |
 |---|---|---|
-| **CI and the published Trace image**, `/opt/ngspice` | **45.2**, baseline `x86-64` / `arm64` | `60f16ee0b46d…` on x86-64, `21165a74cc4d…` on arm64 (`tools/ngspice/digests.lock`) |
+| **CI and the published Trace image**, `/opt/ngspice` | **45.2 with three patches of Trace**, baseline `x86-64` / `arm64` | `0911dd3a1e8b…` on x86-64, `55545bd8fb83…` on arm64 (`installed` in `tools/ngspice/digests.lock`) |
+| The same build without the patches, only for comparison | 45.2 | `60f16ee0b46d…` / `21165a74cc4d…` (`official` in the same file) |
 | Ubuntu 26.04 package (`amd64v3` / `amd64`) | 45.2+ds-1 | `72827edc42bb…` / `25b6a73fafd9…` |
 | macOS with Homebrew, arm64 | 47 | differs with every bottle |
 | Older Trace images (Ubuntu 24.04 package) | 42 | `6b2ecd9b0869…` on arm64 |
 
 - **The version does not identify a build.** One step-down converter deck passed on `amd64` and stopped with
   `Timestep too small` on `amd64v3`. Both were 45.2, and the input was the same to the byte.
+- **The patched solver also calls itself 45.2.** `ngspice --version` cannot tell it from the official program. Only
+  the SHA-256 of the executable does. Reports of studies and gates record it (`solver_build` in `sim/matrix.py`); a
+  single Lab run and a qualification run record only the version.
 - **The processor matters as much as the version.** At one point about 78 converter tests stopped on x86-64 with
   45.2 and with 47, and none on arm64 with either. A green run on a Mac says nothing about a numerical change. Let
   CI run it on x86-64 before you ask for a review.
@@ -27,12 +31,28 @@ it faster, read [the hand-over on performance](simulation-performance.md).
   checks that the image and the CI runner produce identical raw bytes. On x86-64, glibc's `libm.so.6` chooses its
   math routines at run time by processor (with or without FMA), so two different x86-64 processors can still differ
   in the last digit even though all files are the same.
+- **The three patches only avoid calculating the same formula again.** The convergence test no longer evaluates a
+  behavioural source a second time at the same point, and equal parts of a formula are calculated once. Results must
+  stay the same to the byte. CI's `solver-compare` job solves eight circuits with the official and the patched
+  program and compares exit code, messages and raw output. Three things are left out, because they follow the clock:
+  the `Date:` line, the lines about time and memory, and the progress value that ngspice prints after every 0.25 s
+  of processor time.
 
 To get the pinned solver locally (and check its digests against `tools/ngspice/digests.lock`):
 
 ```sh
 docker build -f docker/Dockerfile --target solver -t trace-solver:local .
 docker run --rm --network none --entrypoint sh trace-solver:local -c 'cat /opt/ngspice-licenses/digests.lock && sha256sum /opt/ngspice/bin/ngspice'
+```
+
+To change a patch, edit it in `tools/ngspice/patches/` and put its new SHA-256 into `source.lock`. It has to apply
+without offset or fuzz. The build then stops and prints the new digests. An x86-64 digest comes from the `solver` job
+in CI, an arm64 digest from a local build. Pin both under `installed`; `official` must not change. Then compare the two
+programs:
+
+```sh
+docker build -f docker/Dockerfile --target solver-official -t trace-solver:official .
+uv run python tools/ngspice/compare.py --left docker:trace-solver:local --right docker:trace-solver:official
 ```
 
 ## A finished run is not a good run

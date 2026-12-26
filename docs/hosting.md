@@ -77,7 +77,9 @@ Releases that upgrade the bundled ngspice solver (for example from 42 to 45.2)
 keep existing stored Lab reports readable, while new runs record the new solver
 version. Operator manufacturing approvals in `TRACE_SIM_APPROVALS` match an
 exact `solver_version`, so submissions stay blocked until the operator reviews
-runs from the new solver and updates the approval record.
+runs from the new solver and updates the approval record. The image's 45.2 carries
+three speed patches of Trace and still reports `45.2`, so the version in an approval
+is `45.2` as well. The version alone does not show which build of 45.2 solved a run.
 
 Identity migration `004_github.sql` adds GitHub identities, sign-in attempts
 and access requests, and allows a linked account to have no password.
