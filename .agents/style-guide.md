@@ -384,7 +384,7 @@ button for its form.
 - What was chosen or started last stays on display, in whichever order the answers come.
 - A start whose answer is lost, or takes over 20 s, is never sent again by itself. The device stays busy and says "The server gave no answer. Checking whether the run started…" until the run is found or the server has twice known of none. A refusal can be repeated at once.
 - A refusal stands at the button that was pressed, with `role="alert"`: below Record in place of its note, below the power bar, below Run again, in the device card for its scenarios. The field beside Record is not `aria-invalid` for it.
-- Ended firmware runs stand in the order of their end, whose age they show; the top one opens by default. Beside an open run nothing says that there are no runs. The head of a record names its time: Ended, Started or Added.
+- Ended firmware runs stand in the order of their end, whose age they show; the top one of this revision opens by default, never one of an older revision. Beside an open run nothing says that there are no runs. The head of a record names its time: Ended, Started or Added.
 - The pins of a record above 10,000 events are drawn from marks. Where changes are closer than 3px a lane has a filled band
   (`.lab-pin-busy`) instead of lines. A level that nobody has seen is never drawn.
 - A run that waits says for what: a free emulator, its turn on the processors, or what must end first.

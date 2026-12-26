@@ -192,16 +192,12 @@ describe('shown run', () => {
     expect(shown('second')).toBe(second)
     expect(shown('older')).toBe(older)
     expect(shown('gone')).toBe(newest)
-    expect(shown('')).toBe(newest)
   })
-  it('is the top row, also one of an older revision, before what somebody else runs', () => {
-    const working = run('working', { status: 'running' }), older = run('older', { revision: 'older' }), oldest = run('oldest', { revision: 'older' })
-    const first = (...runs: FirmwareRun[]) => shownRun('', runs, { entries: [], revision: 'r' })?.id
-    expect(first(older, oldest)).toBe('older')
-    expect(first(older, run('row'), working)).toBe('row')
-    expect(first(older, working)).toBe('older')
-    expect(first(working)).toBe('working')
-    expect(first(run('elsewhere', { revision: 'older', status: 'running' }))).toBeUndefined()
+  it('is none by itself while only older revisions have runs', () => {
+    // After a change of the firmware or of the design the page must not open with the result of the old one.
+    const older = run('older', { revision: 'older' })
+    expect(shownRun('', [older], { entries: [], revision: 'r' })).toBeUndefined()
+    expect(shownRun('', [older, run('row')], { entries: [], revision: 'r' })?.id).toBe('row')
   })
 })
 
