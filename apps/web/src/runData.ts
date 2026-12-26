@@ -4,7 +4,7 @@ import { fromBase64 } from './labSerial'
 import { checkCursor, extendOverview, inOrder, lastEventTime, loadOverview, MOST_EVENTS, type Overview, type RecordSource } from './pinRecord'
 import { EMPTY_TAIL, nextTail, SERIAL_PART_BYTES, type SerialTail } from './serialTail'
 
-/** The pins of a run, up to the chip time that was reached: every event, or an overview and the number of events if there are too many. */
+/** The pins of a run, up to the chip time that was reached: every event, in the order of time, or an overview and the number of events if there are too many. */
 export type RunRecord = { reachedNs: number; events: FirmwareEvent[] } | { reachedNs: number; overview: Overview; count: number }
 /** The text as evidence and old runs keep it, or the newest part of all of it. */
 export type RunSerial = { stored: FirmwareSerial } | { tail: SerialTail; bytes: number }
@@ -41,6 +41,11 @@ export function reachedNs(run: FirmwareRun, events: { at_ns: number }[]): number
   const isWhole = run.kind !== 'live' && !isOpen(run) && (!run.work || run.work.state === 'done')
   if (isWhole) return run.scenario.end_ns
   return Math.max(seen, Math.round((run.work?.reached?.value ?? 0) * NS_PER_S))
+}
+
+/** Evidence and runs from before the time limit keep events in the order in which they were seen. They are read whole. */
+function canReadInParts(run: FirmwareRun): boolean {
+  return run.kind !== 'qualification' && !!run.work
 }
 
 function isTemporary(error: unknown): boolean {
@@ -96,10 +101,11 @@ class PinLoader {
   constructor(private readonly source: RecordSource, private readonly signal: AbortSignal) {}
 
   async read(run: FirmwareRun): Promise<RunRecord | null> {
-    const isLong = (run.work?.firmware.events ?? 0) > MOST_EVENTS
-    if (!this.overview && !isLong) await this.readEvents()
+    const most = canReadInParts(run) ? MOST_EVENTS : Infinity
+    const isLong = (run.work?.firmware.events ?? 0) > most
+    if (!this.overview && !isLong) await this.readEvents(most)
     if (this.signal.aborted) return null
-    if (!this.overview && !isLong && this.events.length <= MOST_EVENTS) return { reachedNs: reachedNs(run, this.events), events: this.events }
+    if (!this.overview && !isLong && this.events.length <= most) return { reachedNs: reachedNs(run, this.events), events: this.events }
     const count = Math.max(run.work?.firmware.events ?? 0, this.events.length)
     const toNs = Math.max(reachedNs(run, this.events), this.overview?.toNs ?? 0)
     this.events = []
@@ -108,7 +114,7 @@ class PinLoader {
     return this.signal.aborted ? null : { reachedNs: overview.toNs, overview, count }
   }
 
-  private async readEvents(): Promise<void> {
+  private async readEvents(most: number): Promise<void> {
     const pages: FirmwareEvent[][] = []
     let count = this.events.length
     let cursor = this.cursor
@@ -121,7 +127,7 @@ class PinLoader {
       more = page.more
       count += page.events.length
       if (page.events.length) pages.push(page.events)
-    } while (more && count <= MOST_EVENTS)
+    } while (more && count <= most)
     this.cursor = cursor
     if (pages.length) this.events = inOrder(this.events.concat(...pages))
   }
@@ -141,7 +147,7 @@ class SerialLoader {
   constructor(private readonly serial: SerialSource, private readonly id: string, private readonly signal: AbortSignal) {}
 
   async read(run: FirmwareRun): Promise<RunSerial | null> {
-    if (run.kind === 'qualification' || !run.work) {
+    if (!canReadInParts(run)) {
       return isOpen(run) || run.status === 'error' ? null : { stored: await this.serial.stored(this.id) }
     }
     if (run.status === 'queued') return null

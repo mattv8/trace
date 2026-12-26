@@ -167,10 +167,25 @@ it('knows how far a record goes', () => {
 
 it('reads every one of 10000 events, and an overview of more', async () => {
   for (const [count, expected] of [[10_000, 'events'], [10_001, 'overview']] as const) {
-    const { options, changes } = setup({ source: recordServer(busyRecord(count, 10 * S)) })
+    const { options, changes } = setup({ source: recordServer(busyRecord(count, 10 * S)), canReadSerial: false, status: async () => ({ ...run(), work: work('done', 10) }) })
     await loadRun(options)
     expect(changes[0].record).toHaveProperty(expected)
   }
+})
+
+it.each<[string, Partial<FirmwareRun>]>([
+  ['evidence', { kind: 'qualification', work: work('done', 10, 10_501) }],
+  ['a run of an older version', {}],
+])('reads all of %s and puts it into the order of time, however long it is', async (_, kind) => {
+  const late = { ...event(2 * S + 1), gpio: 4, kind: 'input' }
+  const events = [...busyRecord(10_500, 10 * S), late]
+  const server = recordServer(events)
+  const { options, changes } = setup({ source: server, status: async () => ({ ...run(), ...kind }) })
+  await loadRun(options)
+  const { record } = changes[0]
+  const times = 'events' in record ? record.events.map(({ at_ns }) => at_ns) : []
+  expect(times).toEqual(events.map(({ at_ns }) => at_ns).sort((a, b) => a - b))
+  expect(server.requests.every(request => request.startsWith('after'))).toBe(true)
 })
 
 it('turns to an overview when a run outgrows its events, and lets it grow', async () => {
