@@ -377,7 +377,7 @@ button for its form.
   with its row. Neither depends on another list: a run stays findable behind any number of newer ones. Its name is a button that opens the record, which grows while the run works, so
   `[data-firmware-run]` stands on the name, on "Show record" or on the row, once per run. How it ended stands in
   `#firmware-run-summary` (`.lab-run-end`) with Run again. A live view is one line without a clock: the power bar has its
-  clock, Power off and more time.
+  clock, Power off and more time. If the shown revision does not have its device, and so no bar, Power off stands in the line.
 - Firmware runs have two times in seconds. The clock follows "Emulating…", the other one always says "Chip time". Chip times
   are in seconds, computing times m:ss, limits in minutes. A run is emulated, never simulated or measured. A folded row has
   room only for the share in percent.

@@ -7,6 +7,7 @@ import type { UploadPayload } from './labUpload'
 import { isActive, reuseNotice, withRun } from './labFirmwareState'
 import { isFromThisPerson } from './labOpenRuns'
 import { problemText, START_UNKNOWN, type LabAction } from './labProblems'
+import { chipTimeRequest } from './labRecord'
 import { within } from './within'
 
 export type DeviceNote = { busy: '' | 'upload' | 'power' | 'run' | 'reuse'; problem: string; notice: string; uploadProblem: string; uploadOpen: boolean }
@@ -168,7 +169,7 @@ export function useFirmwareLab(options: Options) {
     })
   }
   const record = (ref: string, endNs: number, prepare?: () => Promise<void>) =>
-    start({ ref, kind: 'start', endNs }, ({ api, name }, body, signal) => api.firmwareStart(name, { ...body, end_ns: endNs }, signal), prepare)
+    start({ ref, kind: 'start', endNs }, ({ api, name }, body, signal) => api.firmwareStart(name, { ...body, ...chipTimeRequest(capabilities?.limits, endNs) }, signal), prepare)
   const qualify = (ref: string, scenarioId: string, prepare?: () => Promise<void>) =>
     start({ ref, kind: 'qualification', scenarioId }, ({ api, name }, body, signal) => api.firmwareRun(name, { ...body, scenario_id: scenarioId }, signal), prepare)
   const experiment = (ref: string, scenarioId: string, { source, prepare }: { source?: string; prepare?: () => Promise<void> } = {}) =>

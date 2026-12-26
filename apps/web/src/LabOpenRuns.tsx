@@ -5,6 +5,7 @@ import { isFirmwareRun } from './lab'
 import type { LabAnyRun, LabFirmwareRun, LabRun } from './lab'
 import { entryTitles, focusAfter, visibleEntries } from './labOpenRuns'
 import type { FocusTarget, RunEntry } from './labOpenRuns'
+import type { PowerView } from './labPower'
 import type { LabRunSession, LabRunSessionState } from './labRunSession'
 import { clockText, endedRunLines, minutesText, openRunLines, originText, placeText, shortPlaceText } from './openRunTexts'
 import type { OpenRunLines } from './openRunTexts'
@@ -26,6 +27,8 @@ export type FirmwareRunList = {
   /** The design has several devices, so an entry names its own. */
   namesDevice: boolean
   liveBadge: (run: LabFirmwareRun) => { word: string; tone: string }
+  /** The live view of a device that the shown revision does not have, and so no power bar either. */
+  absent?: { run: string; power: Pick<PowerView, 'label' | 'disabled'>; problem: string; onPowerOff: () => void } | null
 }
 
 export type LabOpenRunsProps = {
@@ -114,10 +117,17 @@ function OpeningName(props: NameProps) {
   </span>
 }
 
-/** One line for everybody, because the power bar has its clock and Power off. */
+/** One line for everybody, because the power bar has its clock and Power off. Without a bar the line has the button. */
 function LiveView(props: EntryProps<LabFirmwareRun>) {
-  const badge = props.firmware!.liveBadge(props.run)
-  return <><OpeningName {...props} /><span className="badge" data-status={badge.tone}>{badge.word}</span></>
+  const { run, title, firmware } = props
+  const badge = firmware!.liveBadge(run)
+  const absent = firmware!.absent?.run === run.firmware.run ? firmware!.absent : null
+  return <>
+    <OpeningName {...props} /><span className="badge" data-status={badge.tone}>{badge.word}</span>
+    {absent && <button type="button" className="btn lab-open-run-action" data-variant="link" data-run-action="power" aria-label={`${absent.power.label} ${title}, ${run.firmware.ref}`}
+      aria-disabled={absent.power.disabled || undefined} onClick={() => { if (!absent.power.disabled) absent.onPowerOff() }}>{absent.power.label}</button>}
+    {absent?.problem && <p role="alert" className="lab-field-error lab-open-run-problem">{absent.problem}</p>}
+  </>
 }
 
 function OwnRun(props: EntryProps) {

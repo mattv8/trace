@@ -1085,6 +1085,8 @@ def exercise_firmware(page: Page, label: str) -> None:
     exercise_long_record(page, fake, label)
     exercise_firmware_handoff(page, fake)
     exercise_firmware_lost_start(page, fake)
+    exercise_firmware_absent_device(page, fake)
+    exercise_firmware_older_server(page, fake)
     page.unroute(f"{fake.base}/**", fake.handle)
     page.unroute(LAB_RUN_ROUTES, fake.runs_route)
     page.unroute(evidence_url, fake.evidence_route)
@@ -1224,6 +1226,64 @@ def exercise_firmware_lost_start(page: Page, fake: FirmwareFake) -> None:
     expect(device).not_to_contain_text(lost)
     assert starts()[before:] == [1300, 1400, 1500, 1500]
     expect_unique_ids(page)
+
+
+def exercise_firmware_absent_device(page: Page, fake: FirmwareFake) -> None:
+    """A live view goes on when a new revision renames its device, and is switched off in its entry."""
+    fake.open, fake.capabilities["runs"] = [], []
+    page.reload(wait_until="domcontentloaded")
+    open_view(page, "Lab")
+    bar = page.locator('[data-power-for="U1"]')
+    bar.locator("[data-power-button]").press("Enter")
+    expect(bar.locator("[data-power-status]")).to_have_text("On")
+    fake.open = [fake.listed(fake.run)]
+    entry = page.locator('#lab-open-runs [data-run-kind="live"]')
+    expect(entry).to_contain_text("Power-on session")
+    expect(entry.locator("[data-run-action]")).to_have_count(0)
+
+    present = {name: fake.capabilities[name] for name in ("mcus", "devices", "assignments")}
+    fake.capabilities.update(mcus=[{**mcu, "ref": "U9"} if mcu["ref"] == "U1" else mcu for mcu in present["mcus"]], devices=["U9"],
+                             assignments={"U9": present["assignments"]["U1"]})
+    page.reload(wait_until="domcontentloaded")
+    open_view(page, "Lab")
+    expect(page.locator('[data-power-for="U9"]')).to_contain_text("Another device of this project is on.")
+    expect(entry).to_contain_text("U1")
+    off = entry.get_by_role("button", name="Power off Power-on session, U1")
+    page.route(f"{fake.base}/stop", lambda route: route.abort())
+    off.press("Enter")
+    expect(entry.get_by_role("alert")).to_be_visible()
+    page.unroute(f"{fake.base}/stop")
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    off.press("Enter")
+    expect(entry.get_by_role("alert")).to_have_count(0)
+    expect(entry).to_contain_text("Switching off")
+    expect(off).to_have_attribute("aria-disabled", "true")
+    expect(off).to_be_focused()
+    fake.open = []
+    expect(entry).to_have_count(0)
+    row = page.locator(f'.lab-run-row[data-firmware-run="{fake.run["id"]}"]')
+    toggle = page.locator("[data-run-list-toggle] button")
+    expect(toggle if toggle.is_visible() else row).to_be_focused()
+    expect(page.locator('[data-power-for="U9"]')).not_to_contain_text("Another device of this project is on.")
+    expect_unique_ids(page)
+    fake.capabilities.update(present)
+
+
+def exercise_firmware_older_server(page: Page, fake: FirmwareFake) -> None:
+    """A server that takes no chip time gets none, and the page offers none."""
+    limits = fake.capabilities.pop("limits")
+    page.reload(wait_until="domcontentloaded")
+    open_view(page, "Lab")
+    record = page.locator('[data-record-for="U1"]')
+    expect(record).to_contain_text("for 10 s of the chip's own time")
+    expect(record.locator("input")).to_have_count(0)
+    asked = []
+    page.route(f"{fake.base}/start", lambda route: (asked.append(route.request.post_data_json), route.fulfill(status=409, json={"detail": "Not now"})))
+    record.get_by_role("button", name="Record").press("Enter")
+    expect(page.locator('[data-mcu-ref="U1"]').get_by_role("alert")).to_be_visible()
+    assert asked == [{"expected": fake.revision, "ref": "U1"}]
+    page.unroute(f"{fake.base}/start")
+    fake.capabilities["limits"] = limits
 
 
 def exercise_firmware_runs(page: Page, fake: FirmwareFake, label: str) -> None:

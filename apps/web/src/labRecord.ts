@@ -1,3 +1,4 @@
+import type { FirmwareCapabilities } from './firmwareLive'
 import { minutesText, parseNumber } from './openRunTexts'
 
 export const DEFAULT_CHIP_SECONDS = '10'
@@ -19,6 +20,13 @@ export function readChipSeconds(text: string, longestNs: number): ChipTime {
   const mostSeconds = Math.floor(longestNs / NS_PER_SECOND)
   return { problem: `Enter at most ${mostSeconds} seconds (${Math.floor(mostSeconds / SECONDS_PER_DAY)} days).` }
 }
+
+/** The longest chip time that can be recorded, or null: an older server takes no chip time and always records the default one. */
+export const longestChipTime = (limits: FirmwareCapabilities['limits']): number | null => limits?.longest_ns ?? null
+
+/** What a start says of its chip time. An older server refuses a request that names one. */
+export const chipTimeRequest = (limits: FirmwareCapabilities['limits'], endNs: number): { end_ns?: number } =>
+  longestChipTime(limits) === null ? {} : { end_ns: endNs }
 
 /** What Record does, beside its button. */
 export function recordNote(ns: number, { isOn, places }: { isOn: boolean; places: number | null }): string {

@@ -128,6 +128,17 @@ describe('LabOpenRuns with runs of the chip', () => {
     const html = chip(chipRun({ firmware: { kind: 'live' } }))
     expect(text(html)).toBe('In progress Power-on session On')
     expect(html).toContain('data-run-kind="live"')
+    expect(html).not.toContain('data-run-action')
+  })
+  it('switches off a live view whose device has no power bar, and says there what went wrong', () => {
+    const live = chipRun({ firmware: { kind: 'live' } })
+    const absent = { run: 'one', power: { label: 'Power off' as const, disabled: false }, problem: '', onPowerOff: vi.fn() }
+    const html = chip(live, { namesDevice: true, absent })
+    expect(text(html)).toBe('In progress Power-on session U1 On Power off')
+    expect(html).toContain('data-run-action="power" aria-label="Power off Power-on session, U1"')
+    expect(chip(live, { absent: { ...absent, power: { label: 'Power off', disabled: true } } })).toMatch(/data-run-action="power"[^>]*aria-disabled="true"/)
+    expect(chip(live, { absent: { ...absent, problem: 'Connection lost. Try again.' } })).toMatch(/role="alert"[^>]*>Connection lost/)
+    expect(chip(live, { absent: { ...absent, run: 'other' } })).not.toContain('data-run-action')
   })
 })
 

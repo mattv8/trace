@@ -41,8 +41,11 @@
 .lab-open-run summary .lab-open-run-name { grid-area: auto; }
 .lab-open-run summary svg { width: 16px; height: 16px; grid-row: span 2; color: var(--color-text-secondary); rotate: -90deg; }
 .lab-open-run details[open] > summary svg { rotate: none; }
-/* One line: name and badge. */
-.lab-open-run.lab-open-run[data-run-kind='live'] { display: flex; align-items: center; justify-content: space-between; }
+/* One line: name, badge and Power off if there is no power bar. What went wrong stands below. */
+.lab-open-run.lab-open-run[data-run-kind='live'] { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+.lab-open-run[data-run-kind='live'] > .lab-open-run-name { flex: 1 1 0; }
+.lab-open-run[data-run-kind='live'] > .lab-open-run-action { align-self: center; }
+.lab-open-run-problem { flex-basis: 100%; }
 .lab-open-run-side { justify-self: end; text-align: end; }
 .lab-open-run-body { display: grid; gap: var(--space-1); padding-top: var(--space-3); }
 .lab-open-run-body > * { grid-area: auto; }

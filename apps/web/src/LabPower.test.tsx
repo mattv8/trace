@@ -28,6 +28,12 @@ describe('LabRecord', () => {
     expect(record().match(/aria-describedby="lab-record-note-U1"/g)).toHaveLength(2)
     expect(record()).toContain('id="lab-record-note-U1" class="muted">Runs the firmware from power-on for 10 s of')
   })
+  it('has no field for an older server, which records only its own time', () => {
+    const html = record({ longestNs: null })
+    expect(html).not.toContain('<input')
+    expect(html).toContain('Runs the firmware from power-on for 10 s of')
+    expect(record()).toContain('<input')
+  })
   it('leaves the note out where the power bar says why it cannot record', () => {
     const html = record({ isBlocked: true })
     expect(html).not.toContain('lab-record-note')

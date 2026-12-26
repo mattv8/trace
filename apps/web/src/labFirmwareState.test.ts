@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { activeLive, devicePower, devices, endedRuns, firstSelection, freshRunIds, knownRuns, lastSessionText, liveBadge, pinLabels, reuseNotice, runEndings, runTimes, scenarioRows, shownRun, withRun } from './labFirmwareState'
+import { absentDevicePower, activeLive, devicePower, devices, endedBeyond, endedRuns, firstSelection, freshRunIds, knownRuns, lastSessionText, liveBadge, newestEnded, pinLabels, reuseNotice, runEndings, runTimes, scenarioRows, shownRun, withRun } from './labFirmwareState'
 import type { FirmwareCapabilities, FirmwareRun, FirmwareReuse, HumanIoPart } from './firmwareLive'
 import { firmwareEntries } from './labOpenRuns'
 import { chipRun } from './labOpenRunsTestRuns'
@@ -136,6 +136,24 @@ describe('device power', () => {
     expect(devicePower({ ...input, session: { ...session, ref: 'U2' } })).toMatchObject({ label: 'Power on', disabled: true, clock: '' })
     expect(devicePower({ ...input, session: { ...session, ref: 'U2', phase: 'off' } })).toMatchObject({ label: 'Power on', disabled: false })
   })
+  describe('that the shown revision does not have', () => {
+    const { mcu: _, ...rest } = { ...input, current: false }
+    const renamed = { ...session, ref: 'U9' }
+    const power = (more: Partial<Parameters<typeof absentDevicePower>[0]> = {}) => absentDevicePower({ ...rest, session: renamed, ...more })
+    it('is switched off with the word of the bar', () => {
+      expect(power()).toMatchObject({ label: 'Power off', action: 'off', disabled: false })
+      expect(power({ session: { ...renamed, phase: 'waiting' } })).toMatchObject({ label: 'Cancel', action: 'off' })
+      expect(power({ busy: true })?.disabled).toBe(true)
+    })
+    it('keeps its button until its entry has gone', () => {
+      expect(power({ session: { ...renamed, phase: 'off' } })).toMatchObject({ label: 'Power off', disabled: true })
+    })
+    it('has a button only without a power bar, and only for who may use it', () => {
+      expect(power({ session })).toBeNull()
+      expect(power({ session: null })).toBeNull()
+      expect(power({ canWrite: false })).toBeNull()
+    })
+  })
   it('has more time as soon as the list says so', () => {
     expect(devicePower({ ...input, session, listed: chipRun({ max_seconds: 1200 }) }).clock).toBe('0:14 of 20:00')
   })
@@ -161,5 +179,27 @@ describe('shown run', () => {
     expect(shown('older')).toBe(older)
     expect(shown('gone')).toBe(newest)
     expect(shown('', [older])).toBeUndefined()
+  })
+})
+
+describe('the details of ended runs', () => {
+  const kept = (...runs: FirmwareRun[]) => new Map(runs.map(item => [item.id, item]))
+  const many = (count: number, more: Partial<FirmwareRun> = {}) => Array.from({ length: count }, (_, index) => run(`n${index}`, more))
+  it('are needed until the list has the run as ended', () => {
+    const ended = kept(run('one'), run('two'))
+    const listed = [run('one'), run('two', { status: 'running' })]
+    expect([...endedBeyond(ended, { listed, revision: 'r' }).keys()]).toEqual(['two'])
+    expect(endedBeyond(kept(run('two')), { listed, revision: 'r' })).toHaveProperty('size', 1)
+  })
+  it('go with a run that the server no longer has, but not with one behind a hundred newer ones or of another revision', () => {
+    const ended = kept(run('gone'), run('older', { revision: 'older' }))
+    expect([...endedBeyond(ended, { listed: many(99), revision: 'r' }).keys()]).toEqual(['older'])
+    expect(endedBeyond(ended, { listed: many(100), revision: 'r' })).toBe(ended)
+    expect([...endedBeyond(ended, { listed: [...many(99), run('x', { revision: 'older' })], revision: 'r' }).keys()]).toEqual(['older'])
+  })
+  it('are at most the newest twenty and the one on display', () => {
+    const ended = kept(...many(23))
+    expect([...newestEnded(ended, 'n1').keys()]).toEqual(['n1', ...many(23).slice(3).map(({ id }) => id)])
+    expect(newestEnded(kept(...many(20)), '').size).toBe(20)
   })
 })

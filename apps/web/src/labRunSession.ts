@@ -4,7 +4,7 @@ import type { FirmwareRun } from './firmwareLive'
 import { isFirmwareRun } from './lab'
 import type { LabAnyRun, LabFirmwareRun, LabReport, LabResultSummary, LabRun, LabRunDetail, LabRunList, LabSettings, LabStoredResult } from './lab'
 import { cacheReport, expectedSummary, firstResult, loadReport, matchRun, storedCopies } from './labCircuitState'
-import { isActive } from './labFirmwareState'
+import { endedBeyond, isActive, newestEnded } from './labFirmwareState'
 import { clockSeconds, hasResult, isFromThisPerson, isOpen, newRunId, nextClock, nextEstimate, onArrival, runNews, runSubject, runTitle, sameRequest, stoppedClock } from './labOpenRuns'
 import type { Estimate, RunClock } from './labOpenRuns'
 import { readLabState, writeLabState } from './labPart'
@@ -33,7 +33,7 @@ export type LabRunSessionState = {
   runs: LabRun[]
   /** The same of runs of the emulated chip. One that is over stays open until its detail is there. */
   firmware: LabFirmwareRun[]
-  /** The detail of runs of the chip that ended while the page was open, by the id of the firmware routes. */
+  /** The detail of runs of the chip that ended while the page was open, by the id of the firmware routes, until the list of ended ones has them. */
   endedFirmware: ReadonlyMap<string, FirmwareRun>
   /** So many emulators the server has, null until it is known. */
   places: number | null
@@ -163,6 +163,8 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
   /** What runs or ended before the page came is not news. */
   let isFirstList = true
   const settling = new Set<string>()
+  /** The run of the chip on display, by the id of the firmware routes. */
+  let shownFirmware = ''
   /** Runs of the chip that were started in this page. */
   const startedHere = new Set<string>()
   /** Presses whose request got no answer, by the id of the run. It may exist, so pressing again uses the same id. */
@@ -333,7 +335,7 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
   }
   /** The row takes the place of the entry in one step. */
   function endFirmware(id: string, detail: FirmwareRun) {
-    const next = { endedFirmware: new Map(state.endedFirmware).set(detail.id, detail), ...asResult(id, detail.id) }
+    const next = { endedFirmware: newestEnded(new Map(state.endedFirmware).set(detail.id, detail), shownFirmware), ...asResult(id, detail.id) }
     if (detail.work) putFirmware(detail.work, next)
     else replaceRuns(state.runs, { firmware: state.firmware.filter(run => run.id !== id), ...next })
   }
@@ -740,6 +742,12 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
       }
       change({ ...(comesIntoView ? { lastStarted: id } : {}), ...(takesFocus ? { focusRequest: { id } } : {}) })
       void askRuns().then(later)
+    },
+    showsFirmware: (id: string) => { shownFirmware = id },
+    /** What the list of ended runs of the chip has, needs no detail of its own any more. */
+    firmwareListed: (answer: { listed: FirmwareRun[]; revision: string }) => {
+      const endedFirmware = endedBeyond(state.endedFirmware, answer)
+      if (endedFirmware !== state.endedFirmware) change({ endedFirmware })
     },
     /** Points at an open run of the chip instead of starting the same again. */
     pointAt: (run: LabFirmwareRun) => {

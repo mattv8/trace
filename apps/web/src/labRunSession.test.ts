@@ -1093,6 +1093,20 @@ describe('runs of the emulated chip', () => {
     expect(test.state().firmware).toEqual([])
     expect(test.state().endedFirmware.has('one')).toBe(true)
   })
+  it('is known by its own detail only until the list of ended runs has it', async () => {
+    const test = setup({ showsResults: false })
+    await settle()
+    const end = (id: string) => test.session.follow(detailOf(ended({ id: `fw-${id}`, state: 'done', firmware: { run: id } }))!, { comesIntoView: false, takesFocus: false })
+    end('one')
+    test.session.showsFirmware('one')
+    Array.from({ length: 21 }, (_, index) => end(`n${index}`))
+    expect([...test.state().endedFirmware.keys()]).toEqual(['one', ...Array.from({ length: 20 }, (_, index) => `n${index + 1}`)])
+    const listed = [...test.state().endedFirmware.values()].slice(1)
+    test.session.firmwareListed({ listed, revision: 'other' })
+    expect([...test.state().endedFirmware.keys()]).toEqual(['one'])
+    test.session.firmwareListed({ listed, revision: 'r1' })
+    expect(test.state().endedFirmware.size).toBe(0)
+  })
   it('ends the same way when the list still names it, and says why', async () => {
     const test = setup({ showsResults: false })
     test.server.firmware = [chipRun(progress)]

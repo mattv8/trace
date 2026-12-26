@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { readChipSeconds, recordNote } from './labRecord'
+import { chipTimeRequest, readChipSeconds, recordNote } from './labRecord'
 
 const LONGEST_NS = 2 ** 53 - 1
 
@@ -27,5 +27,14 @@ describe('the note of Record', () => {
     const alone = 'Everything else waits for it, because this server has one emulator.'
     expect(note(10.1, { places: 1 })).toContain(alone)
     for (const text of [note(10, { places: 1 }), note(1200), note(1200, { places: null })]) expect(text).not.toContain(alone)
+  })
+})
+
+describe('the chip time of a start', () => {
+  it('is named only to a server that takes one', () => {
+    const limits = { start_ns: 10e9, live_seconds: 60, serial_bytes: 1 }
+    expect(chipTimeRequest({ ...limits, longest_ns: 2 ** 53 - 1 }, 5e9)).toEqual({ end_ns: 5e9 })
+    expect(chipTimeRequest(limits, 10e9)).toEqual({})
+    expect(chipTimeRequest(undefined, 10e9)).toEqual({})
   })
 })

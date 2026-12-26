@@ -192,3 +192,36 @@ export function devicePower({ mcu, capabilities, session, listed, places, busy, 
     canWrite, current, busy,
   })
 }
+
+/** Such a device has nothing in this revision that the state of its session could depend on. */
+const absentDevice = (ref: string): DevicePowerInput['mcu'] => ({ ref, target: '', pins: {}, issues: [] })
+
+/** The power of a session whose device the shown revision does not have, so that no power bar can switch it off. It lasts as long as its entry. */
+export function absentDevicePower({ session, ...input }: Omit<DevicePowerInput, 'mcu'>): PowerView | null {
+  if (!input.canWrite || !session || devices(input.capabilities).some(({ ref }) => ref === session.ref)) return null
+  const lasting: LiveSession = session.phase === 'off' ? { ...session, phase: 'stopping' } : session
+  return devicePower({ ...input, session: lasting, mcu: absentDevice(session.ref) })
+}
+
+/** So many of the last runs of a revision a server lists, besides the open ones. */
+const RECENT_RUNS = 100
+const MOST_ENDED = 20
+
+/** The newest details of ended runs, and the one on display. Those that ended last are at the end of the map. */
+export function newestEnded(ended: ReadonlyMap<string, FirmwareRun>, shown: string): ReadonlyMap<string, FirmwareRun> {
+  if (ended.size <= MOST_ENDED) return ended
+  const newest = new Set([...ended.keys()].slice(-MOST_ENDED)).add(shown)
+  return new Map([...ended].filter(([id]) => newest.has(id)))
+}
+
+/** The details that a new answer still leaves needed: not those it lists as ended, nor those that it would list if the server still had them. */
+export function endedBeyond(ended: ReadonlyMap<string, FirmwareRun>, { listed, revision }: { listed: FirmwareRun[]; revision: string }): ReadonlyMap<string, FirmwareRun> {
+  const byId = new Map(listed.map(run => [run.id, run]))
+  const isEveryRunListed = listed.filter(run => run.revision === revision).length < RECENT_RUNS
+  const isNeeded = (run: FirmwareRun) => {
+    const other = byId.get(run.id)
+    return other ? isActive(other) : !(isEveryRunListed && run.revision === revision)
+  }
+  const needed = [...ended].filter(([, run]) => isNeeded(run))
+  return needed.length === ended.size ? ended : new Map(needed)
+}
