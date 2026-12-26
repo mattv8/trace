@@ -134,13 +134,30 @@ class FirmwareChild:
             process.wait(timeout=2)
 
 
+def _has_emulators() -> bool:
+    """Ends the process with one sentence when TRACE_EMULATORS is no number."""
+    if not os.environ.get("TRACE_EMULATOR_DIR"):
+        return False
+    from .firmware.execution import MOST_EMULATORS, emulator_count, service_places
+
+    try:
+        has_emulators, count = bool(service_places()), emulator_count()
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    if count is not None and count > MOST_EMULATORS:
+        logger.warning("TRACE_EMULATORS in .env is %d. Trace uses %d, the most that it supports.", count, MOST_EMULATORS)
+    if not has_emulators:
+        logger.info("TRACE_EMULATORS in .env is 0. Firmware runs and impedance are switched off.")
+    return has_emulators
+
+
 def run_worker(store: Store) -> None:
     """KiCad jobs in this process, with field calculations beside them; the firmware worker runs as a supervised child
-    when TRACE_EMULATOR_DIR is set."""
+    when there are emulators."""
     from .field_jobs import lanes
 
+    child = FirmwareChild() if _has_emulators() else None
     jobs = Jobs(store)
-    child = FirmwareChild() if os.environ.get("TRACE_EMULATOR_DIR") else None
     previous = {signum: signal.signal(signum, _exit_on_termination) for signum in TERMINATION_SIGNALS}
     try:
         with lanes(store):

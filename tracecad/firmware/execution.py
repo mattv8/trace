@@ -17,12 +17,12 @@ import time
 import uuid
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import BinaryIO, Protocol
 
 from tracecad.esp32.emulator import Launch, arguments
-from tracecad.firmware import emulator_service, kisi
+from tracecad.firmware import emulator_service, kisi, seats
 from tracecad.firmware.models import QUALIFICATION_SECONDS
 from tracecad.sim.allowance import TICK_S, Allowance, Course, Ended, Reached
 from tracecad.sim.host import machine_cores, memory_bytes
@@ -90,6 +90,8 @@ class EmulatorAllowance(Allowance, Protocol):
 LIVE, LONG, SHORT, QUALIFICATION, IMPEDANCE = "live", "long", "short", "qualification", "impedance"
 _USERS_RUNS = frozenset({LIVE, LONG, SHORT})
 _MOST_LOCAL_PLACES = 6
+MOST_EMULATORS = 16  # The memory and the processes of the worker were measured for these.
+_COUNT = re.compile(r"\+?[0-9]{1,9}", re.ASCII)
 
 
 @dataclass(frozen=True)
@@ -99,6 +101,7 @@ class Place:
     name: str  # Also of its lock files.
     folder: Path
     serves: frozenset[str]
+    seat: Path | None = None  # The socket of an emulator that gets its place from the worker.
 
 
 def places(folders: Sequence[Path]) -> tuple[Place, ...]:
@@ -113,14 +116,33 @@ def _served(count: int) -> list[frozenset[str]]:
         return [_USERS_RUNS | checked]
     if count == 2:
         return [_USERS_RUNS, checked]
+    if count == 0:
+        return []
     own = [short, checked] if count < 6 else [short, frozenset({QUALIFICATION}), frozenset({IMPEDANCE})]
     return [_USERS_RUNS] * (count - len(own)) + own
 
 
 def service_places() -> tuple[Place, ...]:
-    """The places that TRACE_EMULATOR_DIR names, separated by colons."""
+    """The places that TRACE_EMULATOR_DIR names, separated by colons. With TRACE_EMULATORS, that many in one folder."""
     named = os.environ.get("TRACE_EMULATOR_DIR") or emulator_service.VOLUME
-    return places([Path(folder) for folder in named.split(":") if folder])
+    folders = [Path(folder) for folder in named.split(":") if folder]
+    count = emulator_count()
+    if count is None:
+        return places(folders)
+    if len(folders) != 1:
+        raise ValueError("With TRACE_EMULATORS, TRACE_EMULATOR_DIR must name one folder. Take docker-compose.yml from this release.")
+    return tuple(replace(place, seat=place.folder / seats.seat_socket(number))
+                 for number, place in enumerate(places(folders * min(count, MOST_EMULATORS)), 1))
+
+
+def emulator_count() -> int | None:
+    """TRACE_EMULATORS, which may be more than Trace uses. None with an older Compose file, which does not set it."""
+    given = os.environ.get("TRACE_EMULATORS")
+    if given is None:
+        return None
+    if not _COUNT.fullmatch(given):
+        raise ValueError(f"TRACE_EMULATORS in .env is '{given}'. It must be a whole number from 0 to {MOST_EMULATORS}.")
+    return int(given)
 
 
 def local_places() -> tuple[Place, ...]:
@@ -180,12 +202,19 @@ def _punch_hole(descriptor: int, length: int) -> None:
             raise OSError(code, os.strerror(code))
 
 
-class RunFolder:
-    """Descriptor of one run folder. Files are reached by name relative to it, never by a path."""
+def _free(descriptor: int, length: int) -> None:
+    """As `_punch_hole`. Where the file system has no holes, the bytes stay."""
+    try:
+        _punch_hole(descriptor, length)
+    except OSError as error:
+        if error.errno not in _NO_HOLES:
+            raise
 
-    def __init__(self, descriptor: int, path: Path):
-        self.descriptor = descriptor
-        self.path = path
+
+class RunFiles:
+    """The files of one run, reached by name. Where they lie and how they are opened is up to the subclass."""
+
+    def __init__(self):
         self.end_ns = emulator_service.LONGEST_NS  # Of the run. No clock shows more.
         self._clock_ns = None
 
@@ -212,6 +241,18 @@ class RunFolder:
         except FileNotFoundError:
             return b""
 
+    def open(self, name: str) -> BinaryIO:
+        raise NotImplementedError
+
+
+class RunFolder(RunFiles):
+    """Descriptor of one run folder. Files are reached by name relative to it, never by a path."""
+
+    def __init__(self, descriptor: int, path: Path):
+        super().__init__()
+        self.descriptor = descriptor
+        self.path = path
+
     def forget(self, name: str, offset: int) -> None:
         """Give back the room of the first `offset` bytes of an output, which nobody needs again, while QEMU goes on writing.
 
@@ -222,10 +263,7 @@ class RunFolder:
             return
         descriptor = os.open(name, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=self.descriptor)
         try:
-            _punch_hole(descriptor, offset)
-        except OSError as error:
-            if error.errno not in _NO_HOLES:
-                raise
+            _free(descriptor, offset)
         finally:
             os.close(descriptor)
 
@@ -301,12 +339,12 @@ def _validate_stage(stage: RunFolder) -> None:
         raise ValueError("output already exists")
 
 
-def _is_regular(stage: RunFolder, name: str) -> bool:
+def _is_regular(stage: RunFiles, name: str) -> bool:
     info = stage.stat(name)
     return info is not None and stat.S_ISREG(info.st_mode)
 
 
-def _check_outputs(stage: RunFolder) -> None:
+def _check_outputs(stage: RunFiles) -> None:
     for name in OUTPUTS:
         info = stage.stat(name)
         if info is not None and (not stat.S_ISREG(info.st_mode) or info.st_size > OUTPUT_LIMIT):
@@ -416,7 +454,7 @@ class _Control:
 class _Attendance:
     """Stays with a user's run from its acceptance to its end: hands on its turns and commands, and says how far it is."""
 
-    def __init__(self, stage: RunFolder, end_ns: int, allowance: EmulatorAllowance, engine: str, *, realtime: bool):
+    def __init__(self, stage: RunFiles, end_ns: int, allowance: EmulatorAllowance, engine: str, *, realtime: bool):
         self.course = Course(allowance)
         self._engine = engine
         self._allowance = allowance
@@ -812,7 +850,8 @@ _ENDED_BY = {"memory": "MEMORY", "output-limit": "OUTPUT"}
 class _Exchange:
     """How far one run got with the service: whether anything was sent, and its connection."""
 
-    def __init__(self):
+    def __init__(self, stage: RunFiles):
+        self.stage = stage
         self.sent = False
         self.connection = None
 
@@ -863,6 +902,53 @@ class _Staged(RunFolder):
 
     def publish(self) -> None:
         os.rename(self.staging, self.final, src_dir_fd=self.root, dst_dir_fd=self.root)
+
+
+class _SeatStage(RunFiles):
+    """The files of a run at an emulator with a seat: they lie in its container, and are open here.
+
+    Each attempt to start the run has files of its own. The inputs wait here until an emulator has made them.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._inputs: dict[str, bytes] = {}
+        self._files: seats.HandedOver | None = None
+
+    def create(self, name: str, data: bytes) -> None:
+        self._inputs[name] = data
+
+    def publish(self) -> None:
+        """Nothing yet: every attempt hands the inputs over."""
+
+    def hand_over(self, connection: seats.PlainConnection, names: Sequence[str], look: Callable[[], object]) -> dict | None:
+        """Take the files of this attempt, fill in the inputs, and let it go. Returns a refusal that came instead."""
+        self.close()
+        answer = seats.hand_over(connection, names, self._inputs, seats.Patience(connection.until, look))
+        if isinstance(answer, dict):
+            return answer
+        self._files = answer
+        self._inputs.clear()  # Up to 16 MiB, and the run may last for days.
+        return None
+
+    def stat(self, name: str) -> os.stat_result | None:
+        return self._files.stat(name) if self._files else None
+
+    def open(self, name: str) -> BinaryIO:
+        if self._files is None:
+            raise FileNotFoundError(name)
+        return self._files.open(name)
+
+    def forget(self, name: str, offset: int) -> None:
+        """As in a run folder. What has gone here no longer counts for the length that the file may have."""
+        if offset > 0:
+            _free(self._files.descriptor(name), offset)
+            self._files.free(name, offset)
+
+    def close(self) -> None:
+        if self._files:
+            self._files.close()
+            self._files = None
 
 
 def _receive(connection: socket.socket) -> bytes | None:
@@ -962,7 +1048,7 @@ def _reason(answer: dict) -> str | None:
     return reason if has_failed else None
 
 
-def _service_run(connection: socket.socket, stage: RunFolder, pump: Callable[[], list[bytes]],
+def _service_run(connection: socket.socket, stage: RunFiles, pump: Callable[[], list[bytes]],
                  buffer: bytearray) -> dict:
     """Send control lines and wait for the service's one answer, within the wall limit."""
     commands = _Commands(pump)
@@ -1085,9 +1171,12 @@ class Interlock:
 class ServiceBackend:
     """Runs each firmware process in the emulator service, over its control socket (trace.emulator/1)."""
 
+    _stage_type: type[RunFiles] = _Staged
+
     def __init__(self, place: Place, binary: Path, store_root: Path):
         self.place = place
         self.directory = place.folder
+        self.control = place.seat or place.folder / emulator_service.SOCKET
         self.binary = Path(binary)
         self._store_root = Path(store_root)
         self._unconfirmed = self._store_root / "firmware-workers" / f"{place.name}.unconfirmed"
@@ -1162,16 +1251,19 @@ class ServiceBackend:
         return self._digest
 
     def _connect(self, seconds: float) -> socket.socket:
-        path = self.directory / emulator_service.SOCKET
-        if not stat.S_ISSOCK(os.lstat(path).st_mode):
+        if not stat.S_ISSOCK(os.lstat(self.control).st_mode):
             raise ValueError("control socket is not a socket")
-        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        connection = self._new_connection(seconds)
         try:
-            connection.settimeout(seconds)
-            connection.connect(str(path))
+            connection.connect(str(self.control))
         except BaseException:
             connection.close()
             raise
+        return connection
+
+    def _new_connection(self, seconds: float) -> socket.socket:
+        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        connection.settimeout(seconds)
         return connection
 
     def _blocked(self) -> bool:
@@ -1280,7 +1372,8 @@ class ServiceBackend:
             buffer = bytearray()
             state.connection, state.sent = connection, True
             connection.sendall(emulator_service.encode(request))
-            answer = emulator_service.decode(_first_line(connection, buffer))
+            answer = (self._hand_over(state, before_retry)
+                      or emulator_service.decode(_first_line(connection, buffer)))
             if set(answer) == {"accepted", "sha256"} and answer["accepted"] is True:
                 if answer["sha256"] != digest:
                     raise ValueError("emulator binary differs")
@@ -1292,11 +1385,14 @@ class ServiceBackend:
                     continue
             raise ValueError("emulator refused the run")
 
-    def execute(self, run_id: str, stage: RunFolder, end_ns: int, pump: Callable[[], list[bytes]],
+    def _hand_over(self, _state: _Exchange, _look: Callable[[], object]) -> dict | None:
+        """Between the request and its answer. Nothing to do here: the files lie on the volume that both share."""
+
+    def execute(self, run_id: str, stage: RunFiles, end_ns: int, pump: Callable[[], list[bytes]],
                 *, realtime: bool = False, allowance: EmulatorAllowance | None = None) -> str:
         """Run one QEMU process in the service; return its binary's identity when the run is complete."""
         _check_parameters(run_id, end_ns, pump, _longest(allowance))
-        if not isinstance(stage, _Staged):
+        if not isinstance(stage, self._stage_type):
             raise ValueError("invalid stage")  # noqa: TRY004 - public error contract
         try:
             digest = self.own_digest()
@@ -1304,7 +1400,7 @@ class ServiceBackend:
         except OSError as error:
             raise ValueError("QEMU execution failed") from error
         params = {"end_ns": end_ns, **({"realtime": True} if realtime else {})}
-        state = _Exchange()
+        state = _Exchange(stage)
         try:
             stage.publish()
             if allowance is None:
@@ -1345,8 +1441,11 @@ class ServiceBackend:
 
     def _check_clean(self) -> None:
         """A run that was ended from here has ended only when its container says so."""
-        if self._unconfirmed.exists():
+        if self.is_unconfirmed():
             raise ValueError("QEMU cleanup not confirmed")
+
+    def is_unconfirmed(self) -> bool:
+        return self._unconfirmed.exists()
 
     def containers(self) -> dict[str, str]:
         """The service's container is not the worker's to manage."""
@@ -1365,6 +1464,41 @@ class ServiceBackend:
             return True  # A place without its volume holds nothing of any run.
         except OSError:
             return False
+
+
+class SeatBackend(ServiceBackend):
+    """Runs each firmware process in the emulator that has this place's seat now. It hands over open files, not a folder."""
+
+    _stage_type = _SeatStage
+
+    def _new_connection(self, seconds: float) -> seats.PlainConnection:
+        return seats.PlainConnection(seconds)
+
+    @contextmanager
+    def _staged(self, run_id: str):
+        stage = _SeatStage()
+        try:
+            yield stage
+        finally:
+            stage.close()
+
+    def _hand_over(self, state: _Exchange, look: Callable[[], object]) -> dict | None:
+        return state.stage.hand_over(state.connection, emulator_service.run_files(INPUTS, OUTPUTS), look)
+
+    def execute(self, run_id: str, stage: RunFiles, end_ns: int, pump: Callable[[], list[bytes]],
+                *, realtime: bool = False, allowance: EmulatorAllowance | None = None) -> str:
+        """As with a volume, but a run is complete only when its container has confirmed the end."""
+        engine = super().execute(run_id, stage, end_ns, pump, realtime=realtime, allowance=allowance)
+        self._check_clean()
+        return engine
+
+    def reap(self, run_id: str) -> bool:
+        """The files of a run go with its container."""
+        return True
+
+
+def service_backend(place: Place, binary: Path, store_root: Path) -> ServiceBackend:
+    return (SeatBackend if place.seat else ServiceBackend)(place, binary, store_root)
 
 
 class Busy(ValueError):
@@ -1400,7 +1534,7 @@ class KisiClient:
     """Sends one request at a time to kisi in the emulator service that serves it."""
 
     def __init__(self, place: Place, store_root: Path, interlock: Interlock | None = None):
-        self._service = ServiceBackend(place, Path(emulator_service.BINARY), store_root)
+        self._service = service_backend(place, Path(emulator_service.BINARY), store_root)
         self._interlock = interlock or Interlock(store_root, exclusive=True)
 
     @classmethod
@@ -1408,8 +1542,10 @@ class KisiClient:
         from tracecad.firmware.scheduler import takes_turns_with_impedance
 
         served = service_places()
+        if not served:
+            raise kisi.Unavailable("Impedance is switched off on this server, because TRACE_EMULATORS is 0")
         place = next(place for place in served if IMPEDANCE in place.serves)
-        return cls(place, store_root, Interlock(store_root, takes_turns_with_impedance(served, machine_cores())))
+        return (SeatKisi if place.seat else cls)(place, store_root, Interlock(store_root, takes_turns_with_impedance(served, machine_cores())))
 
     def run(self, mode: str, inputs: dict[str, bytes], patience_s: float) -> tuple[str, bytes]:
         """How the request ended and its results file. Raises ValueError with one sentence when it was refused.
@@ -1434,7 +1570,7 @@ class KisiClient:
                 for name, data in inputs.items():
                     folder.create(name, data)
                 folder.publish()
-                ended = self._exchange(run_id, mode)
+                ended = self._exchange(run_id, mode, folder)
                 return ended, _bounded(folder, kisi.RESULTS, kisi.Limits().results_bytes)
         except OSError as error:
             raise ValueError("The volume shared with the emulator service could not take kisi's files") from error
@@ -1472,7 +1608,7 @@ class KisiClient:
             if interlocked is None:
                 os.close(turn)
 
-    def _exchange(self, run_id: str, mode: str) -> str:
+    def _exchange(self, run_id: str, mode: str, folder: RunFiles | None = None) -> str:
         try:
             connection = self._service._connect(_CONNECT_SECONDS)
         except OSError as error:
@@ -1480,7 +1616,7 @@ class KisiClient:
         try:
             connection.sendall(emulator_service.encode(
                 {"schema": emulator_service.SCHEMA, "run": run_id, "kisi": kisi.SHA256, "mode": mode}))
-            answer = emulator_service.decode(emulator_service.read_line(_UpToLineEnd(connection), _CONNECT_SECONDS))
+            answer = self._first_answer(connection, folder)
             if answer != {"accepted": True, "sha256": kisi.SHA256}:
                 raise ValueError(_REFUSALS.get(answer.get("refused"), "The emulator service refused kisi's request"))
             answer = emulator_service.decode(emulator_service.read_line(connection, _KISI_SECONDS))
@@ -1499,6 +1635,23 @@ class KisiClient:
                 finally:
                     connection.close()
 
+    def _first_answer(self, connection: socket.socket, _folder: RunFiles | None) -> dict:
+        return emulator_service.decode(emulator_service.read_line(_UpToLineEnd(connection), _CONNECT_SECONDS))
+
+
+class SeatKisi(KisiClient):
+    """The same at an emulator with a seat: it gets open files, and an end that is not confirmed gives no result."""
+
+    def _exchange(self, run_id: str, mode: str, folder: _SeatStage | None = None) -> str:
+        ended = super()._exchange(run_id, mode, folder)
+        if self._service.is_unconfirmed():
+            raise Stopped
+        return ended
+
+    def _first_answer(self, connection: seats.PlainConnection, folder: _SeatStage) -> dict:
+        names = emulator_service.run_files(kisi.INPUTS, (kisi.RESULTS,))
+        return folder.hand_over(connection, names, lambda: None) or super()._first_answer(connection, folder)
+
 
 _REFUSALS = {
     "unavailable": "kisi is not installed in the emulator service; update its image",
@@ -1508,7 +1661,7 @@ _REFUSALS = {
 }
 
 
-def _bounded(folder: RunFolder, name: str, limit: int) -> bytes:
+def _bounded(folder: RunFiles, name: str, limit: int) -> bytes:
     """A regular file of the folder, up to a limit. Empty when it is missing."""
     try:
         with folder.open(name) as source:

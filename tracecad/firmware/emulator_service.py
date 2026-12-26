@@ -12,7 +12,6 @@ fresh container. Importing it needs only the standard library; the QEMU helpers 
 import argparse
 import ctypes
 import hashlib
-import json
 import os
 import re
 import resource
@@ -26,21 +25,24 @@ import sys
 import tempfile
 import time
 import traceback
+import uuid
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from tracecad.firmware import kisi
+from tracecad.firmware import confine, kisi, seats
+from tracecad.firmware.protocol import MAX_LINE, SCHEMA, ProtocolError, decode, encode
 
-SCHEMA = "trace.emulator/1"
 SOCKET = "control.sock"
 VOLUME = "/run/trace-emulator"
 BINARY = "/opt/qemu/bin/qemu-system-xtensa"
-MAX_LINE = 4096
 MAX_STDERR = 1024 * 1024
 MAX_OUTPUT = 16 * 1024 * 1024
 ANSWER_SECONDS = 5
 PING_SECONDS = 2
+# How long an emulator with a seat waits for the worker to fill in the files of a run.
+GO_SECONDS = 30
 RUN_SECONDS = 130
 IDLE_SECONDS = 120
 STOP_SECONDS = 10
@@ -68,6 +70,7 @@ _REQUEST_KEYS = {"schema", "run", "emulator", "chip", "params"}
 _KISI_KEYS = {"schema", "run", "kisi", "mode"}
 _FLAGS = {"realtime", "allowance"}
 _PING_KEYS = {"schema", "ping"}
+_HEALTH_KEYS = {"schema", "health"}
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _PR_SET_PDEATHSIG = 1
 _PR_SET_DUMPABLE = 4
@@ -87,10 +90,6 @@ class Part:
 
 EMULATOR, CHIP = "qemu-esp32", "esp32"
 PARTS = {(EMULATOR, CHIP): Part(params=("end_ns",), control=True)}
-
-
-class ProtocolError(ValueError):
-    pass
 
 
 class Refused(Exception):
@@ -120,38 +119,6 @@ def _execution():
     from tracecad.firmware import execution
 
     return execution
-
-
-def _no_repeated_keys(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("repeated key")
-        result[key] = value
-    return result
-
-
-def _refuse_constant(name):
-    raise ValueError("invalid constant " + name)
-
-
-def decode(line: bytes) -> dict:
-    """One protocol line, strictly: a single LF-terminated ASCII JSON object of at most MAX_LINE bytes."""
-    if (not isinstance(line, bytes) or len(line) > MAX_LINE or line.count(b"\n") != 1
-            or not line.endswith(b"\n") or b"\r" in line):
-        raise ProtocolError("invalid line")
-    try:
-        value = json.loads(line[:-1].decode("ascii"), object_pairs_hook=_no_repeated_keys,
-                           parse_constant=_refuse_constant)
-    except (ValueError, RecursionError):
-        raise ProtocolError("invalid JSON") from None
-    if type(value) is not dict:
-        raise ProtocolError("not an object")
-    return value
-
-
-def encode(message: dict) -> bytes:
-    return json.dumps(message, separators=(",", ":"), allow_nan=False).encode("ascii") + b"\n"
 
 
 def receive(connection: socket.socket, deadline: float) -> bytes:
@@ -305,6 +272,27 @@ class _Folder:
 
     def close(self) -> None:
         os.close(self.descriptor)
+
+
+class _SeatFolder(_Folder):
+    """A run folder whose files were all made before the run. An output is there once it was opened."""
+
+    def __init__(self, root: int, name: str):
+        os.mkdir(name, 0o700, dir_fd=root)
+        super().__init__(os.open(name, _DIRECTORY, dir_fd=root))
+        self._root, self._name = root, name
+
+    def regular(self, name: str) -> bool:
+        info = self.stat(name)
+        return info is not None and seats.was_opened(info)
+
+    def create(self, name: str):
+        return os.fdopen(os.open(name, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=self.descriptor), "wb")
+
+    def close(self) -> None:
+        """The worker reads on: it has the files open."""
+        super().close()
+        remove_entry(self._root, self._name)
 
 
 def _open_run(volume: Path, run: str, inputs: tuple[str, ...], outputs: tuple[str, ...]) -> _Folder:
@@ -602,16 +590,34 @@ class Service:
             if not ready:
                 _clear(self.volume, keep_sockets=True, older_than=time.time() - IDLE_SECONDS)
                 continue
-            connection, _ = self.listener.accept()
-            with connection:
-                try:
-                    ran = self._handle(connection)
-                except BaseException:
-                    # The connection closes on the way out; by then nothing else may be left.
-                    _end_everything()
-                    raise
-                if ran:
-                    return
+            if self._serve_one():
+                return
+
+    def _serve_one(self) -> bool:
+        """Take the connection that waits. Returns whether it was a run."""
+        connection, _ = self.listener.accept()
+        with connection:
+            try:
+                return self._handle(connection)
+            except BaseException:
+                # The connection closes on the way out; by then nothing else may be left.
+                _end_everything()
+                raise
+
+    def close(self) -> None:
+        self.listener.close()
+
+    def _run_folder(self, _connection: socket.socket, run: str, inputs: tuple[str, ...], outputs: tuple[str, ...]) -> _Folder:
+        """The folder of a run that was asked for, with its inputs. The worker has staged it on the volume."""
+        return _open_run(self.volume, run, inputs, outputs)
+
+    def _prepare_child(self, has_allowance: bool) -> Callable[[], None]:
+        """What a child does before it becomes QEMU or kisi."""
+        return _user_child_limits if has_allowance else _child_limits
+
+    def _answer_about_itself(self, message: dict) -> dict | None:
+        """The answer to a question that is no run, which it answers at any time."""
+        return self.ready_answer() if _is_ping(message) else None
 
     def _handle(self, connection: socket.socket) -> bool:
         _blocking(connection)
@@ -620,14 +626,14 @@ class Service:
         except (ProtocolError, OSError):
             _send(connection, {"refused": "invalid"})
             return False
-        if _is_ping(message):
-            _send(connection, self.ready_answer())
+        if (answer := self._answer_about_itself(message)) is not None:
+            _send(connection, answer)
             return False
         if set(message) == _KISI_KEYS:
             return self._handle_kisi(connection, message)
         try:
             request = _request(message)
-            folder = _open_run(self.volume, request.run, _execution().INPUTS, _execution().OUTPUTS)
+            folder = self._run_folder(connection, request.run, _execution().INPUTS, _execution().OUTPUTS)
         except Refused as refusal:
             _send(connection, {"refused": refusal.reason})
             return False
@@ -659,7 +665,7 @@ class Service:
         """Run kisi over a staged folder, with the same end as a firmware run: nothing is left, then the answer."""
         try:
             request = _kisi_request(message)
-            folder = _open_run(self.volume, request.run, kisi.INPUTS, (kisi.RESULTS,))
+            folder = self._run_folder(connection, request.run, kisi.INPUTS, (kisi.RESULTS,))
         except Refused as refusal:
             _send(connection, {"refused": refusal.reason})
             return False
@@ -704,7 +710,9 @@ class Service:
             return True
 
         try:
-            return run.all(commands, wait, _child_limits)
+            return run.all(commands, wait, self._prepare_child(has_allowance=False))
+        except subprocess.SubprocessError:
+            return "unavailable"  # The child could not be prepared, so kisi has not started.
         except OSError:
             return "exited"
         finally:
@@ -724,9 +732,9 @@ class Service:
             process = subprocess.Popen(
                 [str(self.binary), *qemu], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr,
                 env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
-                preexec_fn=_user_child_limits if request.allowance else _child_limits,  # noqa: PLW1509 - the service runs one thread
+                preexec_fn=self._prepare_child(request.allowance),  # noqa: PLW1509 - the service runs one thread
             )
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             stderr.close()
             raise Refused("unavailable") from None
         return process, stderr
@@ -890,10 +898,7 @@ class Service:
         except ProtocolError:
             _send(connection, {"refused": "invalid"})
             return
-        if _is_ping(message):
-            _send(connection, self.ready_answer())
-        else:
-            _send(connection, {"refused": "busy"})
+        _send(connection, self._answer_about_itself(message) or {"refused": "busy"})
 
     def _expire(self, selector, pending) -> None:
         now = time.monotonic()
@@ -936,6 +941,73 @@ class Service:
             outgoing.clear()
             return
         del outgoing[:count]
+
+
+class SeatService(Service):
+    """The service of an emulator that is one of several alike: it asks the worker for a seat and answers there.
+
+    The files of a run lie in a folder of this container only. The worker gets them open, before the run starts.
+    """
+
+    def __init__(self, folder: Path, files: Path, binary: Path):
+        super().__init__(files, binary)
+        self._shared = Path(folder)
+        self._name = uuid.uuid4().hex  # Only this process and its health check know it.
+        self._root = os.open(files, _DIRECTORY)
+        self._claim: seats.Claim | None = None
+
+    def open(self) -> None:
+        self._claim = seats.claim(self._shared, self.volume, self._name)
+        self.listener = self._claim.listener
+
+    def serve(self) -> None:
+        """Serve connections until one run has been done. When the worker goes, ask the next one for a seat."""
+        while True:
+            ready, _, _ = select.select([self.listener, self._claim.connection], [], [])
+            if self._claim.connection in ready:
+                seats.leave(self._claim, self.volume)
+                self.open()
+            elif self._serve_one():
+                return
+
+    def close(self) -> None:
+        self._claim.give_back()
+
+    def _run_folder(self, connection: socket.socket, run: str, inputs: tuple[str, ...], outputs: tuple[str, ...]) -> _Folder:
+        folder = _SeatFolder(self._root, run)
+        try:
+            names = run_files(inputs, outputs)
+            _blocking(connection)
+            seats.send_files(connection, names, seats.make_files(folder.descriptor, names))
+            if decode(read_line(connection, GO_SECONDS)) != {"go": True}:
+                raise ProtocolError("the worker did not let the run go")
+        except OSError as error:
+            folder.close()
+            raise ProtocolError("the files were not handed over") from error
+        except BaseException:
+            folder.close()
+            raise
+        return folder
+
+    def _prepare_child(self, has_allowance: bool) -> Callable[[], None]:
+        limit = super()._prepare_child(has_allowance)
+
+        def prepare() -> None:
+            limit()
+            confine.confine()
+
+        return prepare
+
+    def _answer_about_itself(self, message: dict) -> dict | None:
+        if set(message) == _HEALTH_KEYS and message["schema"] == SCHEMA:
+            return {**self.ready_answer(), "own": message["health"] == self._name}
+        return super()._answer_about_itself(message)
+
+
+def run_files(inputs: tuple[str, ...], outputs: tuple[str, ...]) -> list[str]:
+    """The files that change hands. Beside its outputs QEMU has a clock. kisi must not wait for the QEMU helpers to load."""
+    clock = [] if inputs == kisi.INPUTS else [_execution().CLOCK]
+    return [*inputs, *outputs, *clock]
 
 
 def _say(reason: str) -> None:
@@ -1042,6 +1114,8 @@ def stop_container_processes(child=None) -> bool:
 
 
 _NOT_ENDED = "the container still has other processes: "
+_NOT_APART = ("This computer cannot keep emulators apart from each other (no seccomp), so none starts. With the published image "
+              "on an ARM computer, build Trace there, or keep the Compose file of v0.44.0. See docs/hosting.md.")
 
 
 def _end_everything(child=None) -> None:
@@ -1091,24 +1165,28 @@ def _terminate(_signum, _frame):
 
 
 def main(argv: list[str] | None = None) -> int:
-    """The volume comes from TRACE_EMULATOR_DIR; only --check is an option."""
+    """The volume comes from TRACE_EMULATOR_DIR; only --check is an option. With TRACE_EMULATOR_FILES it takes a seat."""
     parser = argparse.ArgumentParser(prog="python -m tracecad.firmware.emulator_service")
     parser.add_argument("--check", action="store_true", help="health check of the running service")
     args = parser.parse_args(argv)
     volume = Path(os.environ.get("TRACE_EMULATOR_DIR") or VOLUME)
     if args.check:
         return check(volume)
+    files = os.environ.get("TRACE_EMULATOR_FILES")
     started = time.monotonic()
+    if files and not confine.is_possible():
+        _say(_NOT_APART)
+        return 1
     if not _harden():
         _say("the process could not be protected from others of its user")
         return 1
     for signum in _TERMINATION:
         signal.signal(signum, _terminate)
     try:
-        service = Service(volume, Path(BINARY))
+        service = SeatService(volume, Path(files), Path(BINARY)) if files else Service(volume, Path(BINARY))
         service.open()
         service.serve()
-        service.listener.close()
+        service.close()
         stopped = stop_container_processes()
         if stopped:
             wait_out_restart_delay(started)

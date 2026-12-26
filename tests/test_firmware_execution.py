@@ -753,17 +753,30 @@ def test_a_local_worker_has_a_place_for_each_gibibyte(monkeypatch, gibibytes, co
     assert len(execution.local_places()) == count
 
 
-@pytest.mark.parametrize("name", ["docker-compose.yml", "docker/docker-compose.dev.yml"])
-def test_the_compose_file_names_every_emulator_at_the_worker(name):
-    text = (ROOT / name).read_text()
-    blocks = [line.split(":")[0].strip() for line in text.splitlines() if line.startswith("  emulator")]
-    suffixes = [block.removeprefix("emulator") for block in blocks]
-    assert len(blocks) == 7
-    assert "TRACE_EMULATOR_DIR: " + ":".join("/run/trace-emulator" + suffix for suffix in suffixes) in text
-    for suffix in suffixes:
-        assert f"      - firmware-runs{suffix}:/run/trace-emulator{suffix}\n" in text
-        assert f"\n  firmware-runs{suffix}: " in text
-        assert f"firmware-runs{suffix}:/run/trace-emulator" in text.split(f"\n  emulator{suffix}:")[1].split("\n  emulator")[0]
+@pytest.mark.parametrize(("given", "count"), [("0", 0), ("1", 1), ("7", 7), ("16", 16), ("18", 16), ("99", 16), ("+5", 5)])
+def test_the_number_of_emulators_comes_from_the_environment(monkeypatch, given, count):
+    monkeypatch.setenv("TRACE_EMULATOR_DIR", "/run/all")
+    monkeypatch.setenv("TRACE_EMULATORS", given)
+    found = execution.service_places()
+    assert [(str(place.folder), str(place.seat)) for place in found] == [
+        ("/run/all", f"/run/all/seat-{number}.sock") for number in range(1, count + 1)]
+    alike = execution.places([Path("/run/all")] * count)
+    assert [(place.name, place.serves) for place in found] == [(place.name, place.serves) for place in alike]
+
+
+@pytest.mark.parametrize("given", ["", "-1", "abc", "2.5", "x7", "7 "])
+def test_what_is_no_number_of_emulators_is_refused_with_a_sentence(monkeypatch, given):
+    monkeypatch.setenv("TRACE_EMULATORS", given)
+    with pytest.raises(ValueError, match="must be a whole number from 0 to 16") as refused:
+        execution.service_places()
+    assert f"is '{given}'" in str(refused.value)
+
+
+def test_seats_need_the_one_folder_of_the_new_compose_file(monkeypatch):
+    monkeypatch.setenv("TRACE_EMULATORS", "2")
+    monkeypatch.setenv("TRACE_EMULATOR_DIR", "/run/a:/run/b")
+    with pytest.raises(ValueError, match="one folder"):
+        execution.service_places()
 
 
 # --- qualification and impedance -----------------------------------------------------------------------
