@@ -1378,10 +1378,12 @@ def exercise_long_record(page: Page, fake: FirmwareFake, label: str) -> None:
     fake.long_run = fake.keep_long()
     page.reload(wait_until="domcontentloaded")
     open_view(page, "Lab")
+    row = page.locator('.lab-run-row[data-firmware-run="smoke-long"]')
+    expect(row).to_have_count(1)
     toggle = page.locator("[data-run-list-toggle] button")
     if toggle.is_visible():
         toggle.click()
-    page.locator('.lab-run-row[data-firmware-run="smoke-long"]').click()
+    row.click()
     pins = page.locator("#firmware-gpio-lanes")
     lamp = pins.locator('[data-firmware-gpio="27-gpio"]')
     relay = pins.locator('[data-firmware-gpio="25-gpio"]')
