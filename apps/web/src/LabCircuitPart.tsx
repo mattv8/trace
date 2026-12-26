@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, FormEvent, PointerEvent, ReactNode } from 'react'
 import { ApiError } from './api'
 import type { createApi } from './api'
@@ -30,6 +30,7 @@ import { MetaRow } from './MetaRow'
 import { Icon } from './EditorShell'
 import { useLabGenerator } from './useLabGenerator'
 import { useMedia } from './useMedia'
+import { useSession } from './useSession'
 import type { GeneratorPad } from './useLabGenerator'
 import type { LabInfo, LabReport, LabSettings } from './lab'
 import type { FirmwareLoad, OpenTrace } from './labFirmware'
@@ -144,7 +145,7 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   const session = useMemo(() => createLabRunSession({
     api, project: project.name, storageKey, onError: error => reportError.current(error), onShown: (report, wasQuick) => whenShown.current(report, wasQuick),
   }), [api, project.name, storageKey])
-  const latest = useSyncExternalStore(session.subscribe, session.get)
+  const latest = useSession(session)
   const runs = latest.revision === revision ? latest : { ...latest, ...nothingShown }
   const { results: list, isListLoaded, listError, shown: result, expected, starting } = runs
   const touches = useTouches(session.touch)
