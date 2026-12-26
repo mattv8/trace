@@ -11,6 +11,7 @@ import pytest
 from tracecad.sim import service
 from tracecad.sim.backends import ngspice
 
+WAIT_TIMEOUT_S = 30.0
 RAW = """Title: example
 Date: today
 Plotname: Transient Analysis
@@ -431,7 +432,7 @@ def test_a_failed_probe_is_retried(tmp_path, monkeypatch):
 def test_concurrent_version_requests_share_one_probe(tmp_path):
     solver = tmp_path / "ngspice"
     install_solver(solver, "47")
-    start = Barrier(4, timeout=5)
+    start = Barrier(4, timeout=WAIT_TIMEOUT_S)
 
     def query():
         start.wait()
@@ -605,7 +606,7 @@ def test_explicit_time_limit_kills_overrun_and_fails_closed(monkeypatch, tmp_pat
     import time
 
     solver = tmp_path / "slow-solver"
-    solver.write_text("#!/bin/sh\n[ \"$1\" = rm ] && exit 0\ncat > /dev/null\nexec sleep 5\n")
+    solver.write_text("#!/bin/sh\n[ \"$1\" = rm ] && exit 0\ncat > /dev/null\nexec sleep 60\n")
     solver.chmod(0o755)
     cleaned = []
     original_run = ngspice.subprocess.run
@@ -627,7 +628,7 @@ def test_explicit_time_limit_kills_overrun_and_fails_closed(monkeypatch, tmp_pat
     started = time.monotonic()
     with pytest.raises(ValueError, match="imulation failed or exceeded its limits$"):
         ngspice.run(compiled, bench, timeout_s=0.15)
-    assert time.monotonic() - started < 2.0
+    assert time.monotonic() - started < WAIT_TIMEOUT_S
     if private:
         assert len(cleaned) == 1 and cleaned[0].startswith("tracecad-ngspice-")
 

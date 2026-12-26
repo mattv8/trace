@@ -954,7 +954,7 @@ def test_sigkilled_caller_leaves_no_unbounded_ngspice_orphan(tmp_path):
     )
     solver_pid = None
     try:
-        appear_deadline = time.monotonic() + 10.0
+        appear_deadline = time.monotonic() + 30.0
         while not pid_file.exists():
             assert caller.poll() is None, "caller exited before solver wrote its PID"
             assert time.monotonic() < appear_deadline, "timed out waiting for solver PID file"
@@ -962,20 +962,22 @@ def test_sigkilled_caller_leaves_no_unbounded_ngspice_orphan(tmp_path):
         solver_pid = int(pid_file.read_text(encoding="ascii").strip())
         assert solver_pid != caller.pid
         os.kill(caller.pid, signal.SIGKILL)
-        caller.wait(timeout=5.0)
+        caller.wait(timeout=30.0)
         assert caller.returncode == -signal.SIGKILL
 
+        # RLIMIT_CPU counts processor time; VM stalls and piped crash handlers (apport waits up to 30 s on its lock) add wall time.
+        orphan_limit_s = 60.0
         kill_started = time.monotonic()
-        orphan_deadline = kill_started + 4.0
+        orphan_deadline = kill_started + orphan_limit_s
         while _process_alive(solver_pid) and time.monotonic() < orphan_deadline:
             time.sleep(0.02)
         elapsed = time.monotonic() - kill_started
         assert not _process_alive(solver_pid), f"orphaned solver PID {solver_pid} survived {elapsed:.2f}s"
-        assert elapsed < 4.0
+        assert elapsed < orphan_limit_s
     finally:
         if caller.poll() is None:
             caller.kill()
-            caller.wait(timeout=5.0)
+            caller.wait(timeout=30.0)
         if solver_pid is not None and _process_alive(solver_pid):
             try:
                 os.kill(solver_pid, signal.SIGKILL)

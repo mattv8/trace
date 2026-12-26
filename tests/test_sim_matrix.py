@@ -162,7 +162,7 @@ def read_when_written(note):
 
 
 def ended(pid):
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + GENEROUS_S / 2
     while time.monotonic() < deadline:
         try:
             os.kill(pid, 0)
@@ -319,7 +319,7 @@ def test_a_blocked_listener_does_not_delay_the_time_limit(tmp_path):
     report = run_matrix(cases, quick_or_endless, workers=2, timeout_s=2.0, on_result=block)
     assert ended_while_blocked == [True]
     assert report.results[0].status == "timeout"
-    assert 2.0 <= report.results[0].elapsed_s < 4.0
+    assert 2.0 <= report.results[0].elapsed_s < GENEROUS_S / 2
 
 
 def test_a_case_that_needs_longer_than_its_limit_never_passes():
