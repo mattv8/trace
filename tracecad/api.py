@@ -55,7 +55,7 @@ class LabLimit(BaseModel):
 
 
 def create_app(store: "Store", token: str | None, *, identity_db: str | None = None) -> FastAPI:
-    from tracecad import field_store, project_notes
+    from tracecad import field_store, project_notes, system_notes
     from tracecad.firmware import owners, runs
     from tracecad.hosted_mcp import create_hosted_mcp
     from tracecad.identity import routes
@@ -538,6 +538,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
 
     install_git_tracking(app, store)
     project_notes.install(app, store)
+    system_notes.install(app, store)
     install_firmware(app, store, "hosted" if token is not None or identity_db is not None else "local",
                      identity_db is not None, lookup=lookup)
     if identity_db is not None:

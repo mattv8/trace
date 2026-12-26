@@ -154,6 +154,9 @@ def test_debug_level_emits_polling_as_debug(monkeypatch):
     ("POST", "/api/projects/demo/lab/results/abc/impedance", 200, False),
     ("GET", "/api/projects/demo/", 200, False),
     ("GET", "/api/projects/demo", 404, False),
+    ("GET", "/api/system-notes", 200, True),
+    ("GET", "/api/system-notes/versions/1", 200, False),
+    ("POST", "/api/system-notes", 200, False),
     ("POST", "/api/projects", 200, False),
 ])
 @pytest.mark.parametrize("debug", [False, True])

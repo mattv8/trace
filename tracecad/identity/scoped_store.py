@@ -125,6 +125,9 @@ class ScopedStore:
         authorize(name, "read")
         return self._store.evidence_dir(name)
 
+    def system_notes_dir(self) -> Path:
+        return self._store.system_notes_dir(require().user_id)
+
     def notes_dir(self, name: str) -> Path:
         from .policy import authorize
 
