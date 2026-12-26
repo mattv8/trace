@@ -505,7 +505,7 @@ def _kisi(board: Path, stack: dict, nets: list[str], precise: bool) -> dict:
 
 class ImpedanceLane:
     """Asks kisi for the impedance of boards whose fields are ready. It waits in a thread of its own, because kisi
-    shares the emulator with firmware runs and lets them go first."""
+    may have to wait for a qualification run, or for every firmware run where all share one emulator."""
 
     def __init__(self, store: Store, calculate: Callable[[Path, dict, list[str], bool], dict] = _kisi):
         self.store = store

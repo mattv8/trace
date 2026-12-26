@@ -188,7 +188,7 @@ def test_hosted_pending_run_conflict(hosted_client):
     target = {"expected": revision, "ref": "U1"}
     assert client.post(f"{base}/register", json={**target, "flash_b64": encoded(b"x" * (4 * 1024 * 1024))}).status_code == 200
     assert client.post(f"{base}/scenario", json={**target, "scenario": {"id": "functional", "end_ns": 100}}).status_code == 200
-    for _ in range(2):
+    for _ in range(4):
         assert client.post(f"{base}/run", json={**target, "scenario_id": "functional"}).status_code == 200
     response = client.post(f"{base}/run", json={**target, "scenario_id": "functional"})
     assert response.status_code == 409

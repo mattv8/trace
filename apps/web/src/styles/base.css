@@ -25,7 +25,7 @@
   .muted { color: var(--color-text-secondary); }
   .mono { font-family: var(--font-mono); font-variant-ligatures: none; font-size: .95em; }
   .num { font-variant-numeric: tabular-nums; }
-  .page, #inspector-body, #checks-scroll, .design-table-scroll, #notes-list-panel, .lab-run-list-items, .lab-result-scroll { scrollbar-gutter: stable; }
+  .page, #inspector-body, #checks-scroll, .design-table-scroll, #notes-list-panel, .lab-run-scroll, .lab-result-scroll { scrollbar-gutter: stable; }
   ::-webkit-scrollbar { width: var(--scrollbar-size); height: var(--scrollbar-size); }
   ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
   ::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); background-clip: padding-box; border: 2px solid transparent; border-radius: 999px; }

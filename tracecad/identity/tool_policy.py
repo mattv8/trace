@@ -57,6 +57,7 @@ HOSTED_TOOLS: dict[str, str | None] = {
     "firmware_register": "write",
     "firmware_build": "write",
     "firmware_scenario": "write",
+    "firmware_record": "run",
     "firmware_run": "run",
     "firmware_status": "read",
     "firmware_trace": "read",

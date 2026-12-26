@@ -30,7 +30,7 @@ calculation starts from these. Another mesh, layer stack or connection uses them
 Usually one calculation of a project waits: that of the newest Lab run, which takes the place of an older one. A run that simulated for more than a
 minute keeps its place, and the newer one waits behind it. Only a new run of the same bench and corner replaces it.
 
-**Time limit.** It is the one of the project, 10 minutes unless somebody changed it, and holds for each calculation from the moment it starts. If the
+**Time limit.** It is the one of the project, which simulations and firmware runs follow too, 10 minutes unless somebody changed it, and holds for each calculation from the moment it starts. If the
 simulation has to run again, that has the whole limit for itself. Raising the limit helps a calculation that already runs; lowering it takes
 nothing from it. Agents can give one calculation a number of its own with `max_seconds`, at least 10. It then no longer follows the project.
 

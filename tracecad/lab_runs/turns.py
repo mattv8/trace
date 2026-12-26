@@ -65,6 +65,15 @@ class Turns:
         self.leave(turn)
         self._storing.append(turn)
 
+    def set_places(self, places: int, now: float) -> list[Turn]:
+        """Change the number of places, also to none, and return the runs that lost theirs: those that had it longest."""
+        self.places = places
+        able = sorted((turn for turn in self._working if turn.can_pause), key=lambda turn: turn.place_since)
+        surplus = able[:max(0, len(self._working) - places)]
+        for turn in surplus:
+            self._pause(turn, now)
+        return surplus
+
     def fill(self, now: float) -> list[Turn]:
         """Give away every free place and return the runs that got one."""
         started = []

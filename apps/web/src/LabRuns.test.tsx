@@ -5,19 +5,31 @@ import type { FirmwareRun } from './firmwareLive'
 
 const run = (id: string, kind: FirmwareRun['kind'], status: string): FirmwareRun => ({
   id, kind, status, revision: 'abcdef1234567890', ref: 'U1', target: 'esp', image: 'image', origin: 'hosted',
-  scenario: { id: 'scenario', end_ns: 1, inputs: [], feedback: [], pulls: {} }, checks: [],
+  scenario: { id: 'scenario', end_ns: 10e9, inputs: [], feedback: [], pulls: {} }, checks: [],
 })
-const base = { times: {}, selected: '', fresh: new Set<string>(), now: new Date('2025-01-01T00:05:00Z'), onSelect: () => {} }
+const base = { limit: null, hasOpenRuns: false, children: null, endings: {}, times: {}, selected: '', fresh: new Set<string>(), now: new Date('2025-01-01T00:05:00Z'), onSelect: () => {} }
 
 test('shows the empty state and all run titles, badges and selection', () => {
   expect(renderToStaticMarkup(<LabRuns {...base} runs={[]} older={[]} />)).toContain('No runs yet.')
-  const runs = [run('q', 'qualification', 'pass'), run('e', 'experiment', 'fail'), run('s', 'start', 'unknown'), run('l', 'live', 'running'), run('u', 'qualification', 'unknown')]
+  const runs = [run('q', 'qualification', 'pass'), run('e', 'experiment', 'fail'), run('s', 'start', 'unknown'), run('l', 'live', 'unknown'), run('u', 'qualification', 'unknown')]
   const html = renderToStaticMarkup(<LabRuns {...base} runs={runs} older={[]} selected="q" fresh={new Set(['q'])} times={{ q: { submitted: '2025-01-01T00:04:00Z', started: null, finished: null } }} />)
-  for (const text of ['scenario', 'Experiment, scenario', 'Recorded start, 10 s', 'Power-on session', 'Pass', 'Failed', 'Finished', 'On', 'Not verified', 'New', '1 min ago']) expect(html).toContain(text)
+  for (const text of ['scenario', 'Experiment, scenario', 'Recorded start, 10 s', 'Power-on session', 'Pass', 'Failed', 'Finished', 'Not verified', 'New', '1 min ago']) expect(html).toContain(text)
   expect(html.match(/aria-current="true"/g)).toHaveLength(1)
   expect(html).toContain('Runs (5)')
   expect(html).toContain('aria-expanded="false"')
   expect(html).toContain('aria-controls="firmware-run-list-items"')
+})
+
+test('does not say that there are no runs beside one in progress', () => {
+  const html = renderToStaticMarkup(<LabRuns {...base} hasOpenRuns runs={[]} older={[]}><i>open</i></LabRuns>)
+  expect(html).toContain('<h3>Runs</h3>')
+  expect(html).toContain('<i>open</i>')
+  for (const text of ['No runs yet.', 'This revision', 'data-run-list-toggle', 'data-variant="count"']) expect(html).not.toContain(text)
+  for (const rows of [{ runs: [run('a', 'start', 'unknown')], older: [] }, { runs: [], older: [run('a', 'start', 'unknown')] }])
+    expect(renderToStaticMarkup(<LabRuns {...base} hasOpenRuns {...rows} />)).toContain('Runs (1)')
+  const olderOnly = renderToStaticMarkup(<LabRuns {...base} hasOpenRuns runs={[]} older={[run('a', 'start', 'unknown')]} />)
+  expect(olderOnly).toContain('Older revisions (1)')
+  for (const text of ['No runs yet.', 'This revision']) expect(olderOnly).not.toContain(text)
 })
 
 test('folds older runs except when selected', () => {
@@ -28,4 +40,17 @@ test('folds older runs except when selected', () => {
   expect(folded).not.toContain('badge mono')
   expect(folded).not.toMatch(/<details[^>]* open/)
   expect(renderToStaticMarkup(<LabRuns {...base} runs={[]} older={older} selected="old" />)).toMatch(/<details[^>]* open/)
+})
+
+test('says how a run ended that did not end by itself', () => {
+  const runs = [run('a', 'start', 'unknown'), run('b', 'qualification', 'error'), run('c', 'start', 'error')]
+  const html = renderToStaticMarkup(<LabRuns {...base} runs={runs} older={[]} endings={{ a: 'LIMIT', b: 'STOPPED', c: 'INTERRUPTED' }} />)
+  for (const word of ['Time limit', 'Stopped', 'Interrupted']) expect(html).toContain(`>${word}</span>`)
+  expect(html).not.toContain('>Error<')
+})
+
+test('has the limit above and the runs in progress in front of the rows', () => {
+  const html = renderToStaticMarkup(<LabRuns {...base} runs={[run('a', 'start', 'unknown')]} older={[]} limit={<i>limit</i>}><i>open</i></LabRuns>)
+  const places = ['limit', 'lab-run-scroll', '<i>open', 'data-run-list-toggle', 'lab-run-row'].map(text => html.indexOf(text))
+  expect(places).toEqual([...places].sort((a, b) => a - b))
 })

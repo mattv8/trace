@@ -25,15 +25,20 @@
   display: none;
 }
 
+#firmware-run-list { gap: 0; padding: 0; overflow: hidden; }
+/* Only beside the record. Below 960px the button names and counts the runs. */
+.lab-runs-header { display: none; }
+#firmware-run-list > .lab-limit, #firmware-run-list > .lab-limit-fields { margin: 0; padding: var(--space-1) var(--space-3); border-bottom: 1px solid var(--color-border); }
+#firmware-run-list > .lab-limit-fields { padding-block: var(--space-2) var(--space-3); }
+.lab-run-scroll { overflow-y: auto; min-width: 0; }
+
 @container (min-width: 960px) {
   .lab-runs-header { display: flex; }
   .lab-run-list-toggle { display: none; }
   .lab-run-list-items[data-expanded='false'] { display: block; }
   #firmware-run-list { display: flex; flex-direction: column; min-height: 0; }
-  .lab-run-list-items { overflow-y: auto; min-height: 0; flex: 1; }
+  .lab-run-scroll { min-height: 0; flex: 1; }
 }
-#firmware-run-list { padding: 0; overflow: hidden; }
-.lab-runs-header { display: none; }
 .lab-run-list-items > .section-title { margin: 0; padding: var(--space-2) var(--space-3) var(--space-1); font-size: var(--text-xs); font-weight: 400; color: var(--color-text-secondary); }
 #firmware-older-runs > summary { padding: var(--space-2) var(--space-3); border-top: 1px solid var(--color-border); cursor: pointer; }
 #firmware-run-list .empty-state { padding: var(--space-2) var(--space-3); }

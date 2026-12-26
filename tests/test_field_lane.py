@@ -312,6 +312,9 @@ def test_a_record_that_was_just_handed_over_stays_until_its_fields_are_asked_for
     with field_store.transaction(project, NAME) as db:
         db.execute("DELETE FROM fields")
     leave_record(project, second, tmp_path / "left")
+    a_second_ago = time.time() - 1  # Two records within one tick of the file system's clock would be equally new.
+    for path in field_store.record_paths(project, NAME, second):
+        os.utime(path, (a_second_ago, a_second_ago))
     left = field_calculation.left_record(tmp_path / "left")
     for path in left.iterdir():
         os.utime(path, (1, 1))  # Written long before the other one, and handed over late.

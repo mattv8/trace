@@ -1,10 +1,13 @@
-import { expect, test } from 'vitest'
+import { describe, expect, it, test } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { LabRunDetail, canResizeRunColumnsHeight } from './LabRunDetail.tsx'
 import type { FirmwareRun } from './firmwareLive'
+import { chipRun } from './labOpenRunsTestRuns'
+import type { RunEnding } from './labRuns'
 
 const run: FirmwareRun = { id: 'r', kind: 'qualification', status: 'pass', revision: 'new', ref: 'U1', target: 'esp', image: 'abcdef1234567890', origin: 'hosted', scenario: { id: 'scenario', end_ns: 1, inputs: [], feedback: [], pulls: {} }, checks: [{ status: 'pass', detail: 'good' }, { status: 'fail', detail: 'bad' }, { status: 'unknown', detail: 'unknown' }] }
-const props = { run, now: new Date('2025-01-01T00:01:00Z'), revision: 'new', history: ['new', 'old'], problem: '', onRetry: () => {}, io: <div>io-node</div>, serial: <div>serial-node</div>, pins: <div>pins-node</div>, experiment: <div>experiment-node</div>, serialReadable: true }
+const ending: RunEnding = { code: undefined, limitS: 600, canRun: true, isCurrentRevision: true, isStarting: false, problem: '', onAgain: () => {} }
+const props = { open: null, ending, run, now: new Date('2025-01-01T00:01:00Z'), revision: 'new', history: ['new', 'old'], problem: '', onRetry: () => {}, io: <div>io-node</div>, serial: <div>serial-node</div>, pins: <div>pins-node</div>, experiment: <div>experiment-node</div>, serialReadable: true }
 
 test('renders checks and content in order', () => {
   const html = renderToStaticMarkup(<LabRunDetail {...props} />)
@@ -17,7 +20,7 @@ test('shows session end and hides checks for live and start', () => {
   const times = { submitted: null, started: '2025-01-01T00:00:00Z', finished: '2025-01-01T00:00:34Z' }
   const html = renderToStaticMarkup(<LabRunDetail {...props} times={times} run={{ ...run, kind: 'live', checks: [{ status: 'unknown', kind: 'session', detail: 'stopped', elapsed_ms: 34000 }] }} />)
   expect(html).toContain('Switched off after 0:34.')
-  expect(html).toContain('just now')
+  expect(html).toContain('>Ended just now</time>')
   expect(html).toContain('dateTime="2025-01-01T00:00:34Z"')
   expect(html).not.toContain('firmware-checks')
   const start = renderToStaticMarkup(<LabRunDetail {...props} run={{ ...run, kind: 'start' }} />)
@@ -66,4 +69,57 @@ test.each([
   { isStacked: false, hasIo: false, serialReadable: true, expected: true },
 ])('canResizeRunColumnsHeight with $isStacked stacked, $hasIo I/O, $serialReadable readable', ({ expected, ...args }) => {
   expect(canResizeRunColumnsHeight(args)).toBe(expected)
+})
+
+describe('the end of a run', () => {
+  const work = chipRun({ state: 'limit', max_seconds: 600, needs_seconds: 1700, reason: { code: 'LIMIT', text: 'The 10 minute limit ended it.' } })
+  const recording: FirmwareRun = { ...run, kind: 'start', status: 'unknown', checks: [], work }
+  const render = (more: Partial<FirmwareRun> = {}, end: Partial<RunEnding> = {}) =>
+    renderToStaticMarkup(<LabRunDetail {...props} run={{ ...recording, ...more }} ending={{ ...ending, code: 'LIMIT', ...end }} />)
+  it('says why, and offers a new start with enough time', () => {
+    const html = render()
+    expect(html).toContain('data-variant="tag">Time limit</span>')
+    expect(html).toContain('<p>The 10 minute limit ended it.</p>')
+    expect(html).toMatch(/data-run-action="again"[^>]*>Run again with 45 minutes</)
+    expect(render({}, { limitS: 2700 })).toMatch(/data-run-action="again"[^>]*>Run again</)
+  })
+  it('offers it neither to a viewer, nor for another revision, nor after an end that would come again', () => {
+    expect(render({}, { canRun: false })).not.toContain('data-run-action')
+    expect(render({}, { isCurrentRevision: false })).toContain('The 10 minute limit ended it. Lab runs only on the current revision.')
+    expect(render({}, { isCurrentRevision: false })).not.toContain('data-run-action')
+    expect(render({}, { code: 'MEMORY' })).not.toContain('data-run-action')
+    expect(render({ kind: 'live' })).not.toContain('data-run-action')
+  })
+  it('shows a crash as an error, but not an interrupted run or a stopped qualification', () => {
+    expect(render({ status: 'error' }, { code: 'CRASHED' })).toMatch(/role="alert" class="lab-run-end banner" data-tone="error"/)
+    expect(render({ status: 'error' }, { code: 'INTERRUPTED' })).not.toContain('role="alert"')
+    const reason = { code: 'STOPPED' as const, text: 'Stopped before the run ended. It neither passed nor failed.' }
+    const stopped = render({ kind: 'qualification', status: 'error', work: { ...work, reason } }, { code: 'STOPPED' })
+    expect(stopped).toContain('Stopped before the run ended. It neither passed nor failed.')
+    expect(stopped).not.toContain('role="alert"')
+  })
+  it('does not say that an experiment had no checks when it was only cut short', () => {
+    expect(render({ kind: 'experiment' })).toContain('Not checked, because the run ended early.')
+    expect(render({ kind: 'experiment', work: null }, { code: undefined })).toContain('No checks reported.')
+  })
+  it('says at its button why a new start was refused', () => {
+    const html = render({}, { problem: 'You already have as many open runs.' })
+    expect(html.indexOf('role="alert"')).toBeGreaterThan(html.indexOf('data-run-action="again"'))
+    expect(html).toMatch(/role="alert"[^>]*>You already have as many open runs\.</)
+    expect(render()).not.toContain('role="alert"')
+  })
+  it('has its checks only when it has ended', () => {
+    const working = (more: object) => renderToStaticMarkup(<LabRunDetail {...props} run={{ ...recording, kind: 'experiment', status: 'running' }} ending={ending} {...more} />)
+    for (const html of [working({ open: chipRun() }), working({ open: null })]) {
+      expect(html).toContain('Checked when the run has ended.')
+      expect(html).not.toContain('No checks reported.')
+    }
+  })
+  it('has the badge of the open run while it works', () => {
+    const html = (more: object) => renderToStaticMarkup(<LabRunDetail {...props} run={recording} ending={ending} open={chipRun(more)} />)
+    expect(html({ state: 'waiting' })).toContain('data-variant="tag">Paused</span>')
+    expect(html({ state: 'waiting', started: null })).toContain('data-variant="tag">Waiting</span>')
+    expect(html({})).toContain('data-variant="tag">Running</span>')
+    expect(html({})).not.toContain('lab-run-end')
+  })
 })

@@ -70,9 +70,10 @@ after an error, or when the program that runs it ends. The list of runs says whi
 it was.
 
 **The time limit** is one number per project, 10 minutes by default. It holds for
-every single simulation and for every [field calculation](fields.md) after it. Any
-number from 10 seconds up is allowed (on the page, from 0.2 minutes). If you raise it, open simulations and
-calculations get more time at once. Lowering it shortens none of them. A
+every single simulation, for every [field calculation](fields.md) after it and for
+every [firmware run](firmware-lab.md#time-limit-progress-and-stop) except qualification runs. Any
+number from 10 seconds up is allowed (on the page, from 0.2 minutes). If you raise it, open simulations,
+calculations and firmware runs get more time at once. Lowering it shortens none of them. A
 simulation can also start with a limit of its own; then the project's does not
 apply to it. The built-in circuits keep their own short limits.
 
@@ -110,8 +111,12 @@ question needs a valid one.
 
 A run belongs to the program that started it. The page and hosted agents use the server,
 so you can close the page. A run of a local agent (`tracecad mcp`) or of the command line
-ends with that program, and a restart of the server ends the runs of the server. They are
+ends with that program, and a restart of the server ends the simulations of the server. They are
 then `interrupted` and do not start again by themselves.
+
+Firmware runs are listed in the **Firmware** part. `lab_run_status` and `--runs` list both
+kinds, and an ID that begins with `fw-` is a firmware run. A stopped one keeps what it
+recorded; see [Firmware Lab](firmware-lab.md#time-limit-progress-and-stop).
 
 Members of a project see each other's runs; owners and editors may stop them. Runs with
 imported private models appear neither on the page nor to hosted agents, and their results are not stored.
