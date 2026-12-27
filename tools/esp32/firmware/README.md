@@ -1,7 +1,7 @@
 # Firmware build tool
 
-Builds firmware images from a named commit of the garage-door-opener firmware
-repository, in Docker, with the recipe in this directory. It replaces the binary a
+Builds garage firmware images or acceptance-profile fixtures from a source snapshot,
+in Docker, with the recipe in this directory. For garage firmware it replaces the binary a
 previous session left in the firmware repository's `.pio/` directory, whose build
 inputs are not known (see "Reproducibility").
 
@@ -15,15 +15,18 @@ Run with the project's Python (3.12), from the repository root:
     uv run --project . python tools/esp32/firmware/build.py build <source-dir> <profile> <out-dir>
     uv run --project . python tools/esp32/firmware/build.py build-test-pair <source-dir> <profile> <key-dir> <out-dir>
     uv run --project . python tools/esp32/firmware/build.py build-fixture <source-dir> <out-dir>
+    uv run --project . python tools/esp32/firmware/build.py build-fixture <source-dir> <out-dir> --acceptance-profile acceptance.json
 
 - `<source-dir>`: the top level of a git work tree of the firmware repository. A
   subdirectory of a work tree is refused. The build uses `HEAD`.
 - `<profile>`: `tinypico` or `mini` (`profiles/`).
 - `<out-dir>`: empty, and outside every git repository. It receives `firmware.bin`,
   `firmware.elf`, `bootloader.bin`, `partitions.bin` and `build.json`.
-- `--allow-uncommitted`: builds a source with uncommitted changes, or a directory that is
-  not a repository, and records it as unverified (`source_commit_verified: false`). For
-  `build-fixture` it also allows uncommitted changes in the fixture's three input files.
+- `--allow-uncommitted`: builds a source with uncommitted changes and records it as
+  unverified (`source_commit_verified: false`). Other build paths can also accept a
+  directory that is not a repository, but a custom acceptance-profile fixture always
+  requires a git source with a valid HEAD. For the legacy `build-fixture` it also allows
+  uncommitted changes in the fixture's three input files.
 - `--no-cache`: rebuilds the fetch stage once (so packages are downloaded once per run),
   then the build and out stages, without the Docker cache. An intended option, for an
   independent repeat.
@@ -39,11 +42,11 @@ target came from the image's marker, names that target in its target marker. The
 is signed with the test private key and verified against the key compiled into that image.
 Outputs: `test-1.1.0/`, `test-1.1.1/`, `test-1.1.1.manifest.json`, `pair-check.json`.
 
-## The pulse fixture (`build-fixture`)
+## The legacy garage pulse fixture (`build-fixture`)
 
     uv run --project . python tools/esp32/firmware/build.py build-fixture [--allow-uncommitted] [--no-cache] <firmware-source-dir> <out-dir>
 
-This builds the acceptance's fixture: the application in `firmware/esp32_guest` (its
+Without `--acceptance-profile`, this builds the garage acceptance's fixture: the application in `firmware/esp32_guest` (its
 `platformio.ini` and `src/main.cpp`, `src/rmt_timer.cpp`), linked with the three controller
 sources, PlatformIO environment `native-rmt` only, in the same pinned, offline stages as
 `build`. It is not the production firmware; `build.json` and the summary say so.
@@ -80,6 +83,27 @@ so a longer name or a prefixed string does not count. The record check says that
 contains the text once; it is not proof that the image prints it. The acceptance's own check
 of the serial line is that proof. `--no-cache` applies as for `build`.
 
+## A source-owned acceptance profile
+
+With `--acceptance-profile`, `build-fixture` reads the profile path relative to the
+source root and builds the sources it declares. Use a clean standalone git work tree
+and an empty output directory outside every git repository. For a verified build the profile
+and sources come from the same commit. Declared sources must be under `src/` or
+`include/` without `.git` or `.pio` path components. Path traversal and symbolic links
+are refused. `--allow-uncommitted` permits unverified source but still requires a git
+work tree with a valid HEAD; it does not make that source verified.
+
+The tool supplies the trusted `native-rmt` PlatformIO environment and pinned build
+inputs, rather than taking build commands from the profile. Fixture code is still
+trusted code: do not provide secrets or attach hardware. The fetch stage needs network
+access; the build stage runs without it. The output includes the declared source files
+under `sources/`, the profile and build record, and the firmware artifacts. The custom
+build profile is `fixture-profile-rmt`; this is distinct from the acceptance profile.
+The tool records and checks the captured profile and source identities.
+
+For the schema, example, project wiring and acceptance commands, see
+[acceptance profiles](../../../docs/esp32-lab.md#acceptance-profiles).
+
 ## Refusals
 
 Before Docker runs, the tool refuses:
@@ -98,6 +122,9 @@ Before Docker runs, the tool refuses:
 
 ## What is copied into the build context
 
+These rules describe production and legacy garage builds. A custom acceptance-profile
+fixture instead copies its declared sources and profile into the fixture project.
+
 - A clean work tree: `git archive` of `HEAD`. The tool then compares the extracted files
   with `git ls-tree` (names) and with `git cat-file` (bytes). Any difference is refused and
   named, with the likely causes: attributes (`export-ignore`, `export-subst`, `eol`
@@ -113,8 +140,9 @@ followed.
 
 ## Pinning
 
-Build inputs come from the firmware repository, read from the source directory and never
-copied into this repository:
+For garage and production builds, build inputs come from the firmware repository, read
+from the source directory and never copied into this repository. Custom acceptance
+fixtures instead use the trusted pins and installer in `native-rmt/`:
 
 - `tools/platformio-ci.lock`: PlatformIO platform, framework, tools and toolchain, each
   with its exact version and SHA-256. `tools/install_toolchain.py` checks each archive
@@ -162,7 +190,7 @@ git's `core.fsmonitor` is not disabled; the source is trusted for that reason to
   files (`profile.json`, and `profile.ini` for a derived profile) reach this stage only,
   so the fetch stage is shared by every profile.
 - `record_build.py` writes `build.json` and an `export/` directory for every build; a fixture
-  build also writes `export/sources/`, with the three controller files it hashed. The `out`
+  build also writes `export/sources/`, with its hashed source files. The `out`
   stage copies `export/` and the output files: `out` holds the output files, `build.json`, and
   for a fixture `sources/`. A firmware build's export is empty.
 - Before the output is copied, the tool compares the returned record and files with what it
@@ -238,13 +266,13 @@ The record's `subject` names what the image is. The word follows the profile's k
 
 - `firmware-image`: an image of a `repository` profile, the firmware's own environment, unchanged.
 - `profile-image`: an image of a `derived` profile, built from the repository's flags for another board or environment; it is not the firmware's production image.
-- `fixture`: an image of a `fixture` profile, a test application that links the controller sources.
+- `fixture`: an image of a `fixture` profile, a test application; the legacy garage fixture links the controller sources.
 - `test-key-image`: a test-key build, with the substituted test key, whatever its profile.
 
 A test-key build carries `test-key-image` whether its profile is a `repository` or a `derived` one;
 to tell them apart, read `profile` and `pio_env`.
 
-### What the record is checked against
+### What the legacy build record is checked against
 
 After the container returns, before any output is copied, the tool compares the returned
 `build.json` and files with what it sent. The record must carry each of these with the value
@@ -260,7 +288,7 @@ record's SHA-256 and size must equal the file's. A missing key is a difference, 
 sent. A firmware build must not have `sources/`. A refusal names the difference and writes no
 output.
 
-### What a build record does and does not say
+### What a legacy build record does and does not say
 
 - `source_commit` names the firmware commit, not the thing built. Read `subject` with it: a
   fixture's record names the firmware commit it was built with, not a production image.

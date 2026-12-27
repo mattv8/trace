@@ -1,6 +1,6 @@
 # Pulse acceptance fixture
 
-This directory is the application that the firmware pulse acceptance runs. It is a
+This directory is the legacy garage application that firmware pulse acceptance runs. It is a
 **trusted, local-only** test input. It is not a hosted firmware service, not a security
 sandbox, and not the garage controller. Do not give it credentials or attach hardware. The
 build's only network use is the tool's pinned fetch stage; the run has no network.
@@ -40,7 +40,7 @@ and never edited.
 - `timed-fake-rmt` is the older mock build. It replaces five RMT calls with a timer model in
   `rmt_timer.cpp`, which is compiled into this build only. Its results carry the model label
   `mock-rmt/guest-clock` and the measurement `mock` in the lab's evidence: the firmware report
-  (`tracecad/lab_firmware.py`, `controller_report`) accepts only that target, and its tests
+  (`tracecad/circuits/garage/controller.py`, `controller_report`) accepts only that target, and its tests
   exercise it. Nothing in the build or acceptance pipeline uses it.
 
 `run.py` in this directory runs the lab's controller report on a built image for a target
@@ -80,3 +80,6 @@ uv run --project . tracecad esp32 accept --project <garage-project> \
 The acceptance assembles the fixture's flash itself in the production 4 MiB layout. It passes or
 fails on the pin trace the emulator image produces, so the image must carry the pulse generator
 model. Build that image from this repository's `tools/esp32/qemu`.
+
+For a different fixture, use a source-owned acceptance profile rather than editing this garage
+application. See [acceptance profiles](../../docs/esp32-lab.md#acceptance-profiles).

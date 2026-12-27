@@ -292,7 +292,7 @@ digital pad, but the ESP-IDF driver writes the RTC bits for these pads. So after
 the driver sets a pull on a digital-routed RTC pad, the pull reads `X`. GPIO 27's
 RDE reset bit is unknown, because the TRM and the SDK header disagree, so its pull
 stays `X` until the firmware sets its pull-down. Outside the reset output-disable
-case described in patch 0016, function 0 reads `X` with source `iomux0`,
+case described in patches 0016 and 0028, function 0 reads `X` with source `iomux0`,
 even where the table names a GPIO, because neither source says function 0 reaches
 the matrix. The DAC power bits (XPD_DAC and DAC_XPD_FORCE on GPIO 25 and 26), the crystal
 power bit (XPD_XTAL_32K on GPIO 32 and 33), and the XPD and START bits of each
@@ -339,7 +339,7 @@ first line is `trace-tap 1`. The records are:
 
 ```
 P <t_ns> <gpio> <H|L|Z|X> <N|U|D|X> <source> <p|c>
-W <t_ns> <gpio> <out|enable|out_sel|pin|iomux|rtcio|rmt>
+W <t_ns> <gpio> <out|enable|out_sel|pin|iomux|rtcio|rmt|hold-clear>
 R <t_ns> <reset-mask-hex> <pro-cause> <app-cause>
 U <t_ns> <block> <offset-hex> <value-hex>
 F <t_ns> <index> <begin|end>
@@ -376,7 +376,7 @@ the action causes, then an `F` line with `end`, both at the same time. The index
 identifies the action. The tap writes these records when a caller asks it to. The
 scheduled-fault device of patch 0012 is the caller.
 
-`W` is written for every guest write that configures a pad, including a write of
+`W` audits guest writes that configure or address a pad, including a write of
 the same value, and it is written before the write's `U` check. The writes that give
 `W` are: a write to the GPIO output or enable registers (a whole-register write
 addresses every pad of the bank; a set or clear register addresses the bits written
@@ -385,7 +385,12 @@ FUNCn_OUT_SEL (`pin`, `out_sel`); a write to an IO_MUX pad register (`iomux`); a
 write to an RTC IO pad register (`rtcio`, for the pad that register serves); a
 write to an RTC GPIO pin register (`rtcio`, for the GPIO of its RTC channel), or to
 TOUCH_PAD8 or TOUCH_PAD9 (`rtcio`, for GPIO 33 or 32); and a write to DIG_PAD_HOLD
-(`rtcio`, for each pad whose hold bit the write addresses). No `W` is written for
+for each pad whose hold bit the write addresses. Patch 0029 marks a known
+clear-to-clear hold write `hold-clear`; other hold writes remain `rtcio`. The
+decoder counts `hold-clear` in the pad's write audit, including for unused-pin
+checks, but excludes it from the first effective configuration time used by the
+boot-reset check. Other `rtcio` writes remain configuring writes. A shared SDK
+write can thus touch GPIO21 without changing its output. No `W` is written for
 IO_MUX_PIN_CTRL, the matrix input select registers, or the sleep fields.
 
 `rmt` records come from a call to the signal-configuration function, for each pad
@@ -491,13 +496,21 @@ index is 0 to 255.
 
 ## Patches 0016–0018: reset pads and virtual-time repeatability
 
-Patch 0016 models reset output-disable for GPIO25, 27 and 32. It reports
-high impedance while reset ownership holds, without declaring unknown matrix
-bits or pulls known. `reset-pad` marks a reset-owned state with no pull;
-`reset-oe` can retain an unknown pull. Configuration, routing or hold conditions
-can invalidate that ownership. The decoder accepts reset-pad provenance only
-for the selected pads and validates subsequent reset records; a digital reset
-must have matching CPU causes.
+Patch 0016 first modeled reset output-disable for GPIO25, 27 and 32. Patch 0028
+extends that model to the output pads: it initializes reset ownership for them
+and extends possible RTC hold or isolation uncertainty beyond the original three.
+The modeled output-pad mask covers GPIO0–19, 21–23, 25–27 and 32–33; it excludes
+GPIO20, absent GPIO24 and GPIO28–31, and input-only GPIO34–39. GPIO20 exists on
+ESP32-PICO-V3 but its package is not settled in this model. Acceptance profiles
+have a narrower allowed pin set.
+While reset ownership holds, the model reports high impedance without declaring
+unknown matrix bits or pulls known. In the tap, `reset-pad` means a reset-owned
+high-impedance state with no pull; `reset-oe` represents output disable with a
+pull that can be known or unknown. Configuration, routing or hold conditions can
+invalidate ownership. The decoder checks `reset-pad` against the modeled output
+pad set, requires high impedance, no pull and CPU timing, and validates reset
+provenance; a digital reset must have matching CPU causes. RTC uncertainty can
+still produce unknown drive and pull. These are model states, not measurements.
 
 Patch 0017 fences sibling guest execution during a pending reset in round-robin
 icount, while continuing CPU stop and work processing. Replay playback retains
