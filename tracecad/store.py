@@ -176,11 +176,14 @@ class Store:
         }
 
     def source(self, name: str, revision: str) -> Path:
+        return self._source_revision(name, revision)[0]
+
+    def _source_revision(self, name, revision):
         _identifier(revision)
         head = self._head(name)
         if revision not in head["history"]:
             raise FileNotFoundError(revision)
-        return self._revision(name, revision)[0]
+        return self._revision(name, revision)
 
     def job_dir(self, name: str, id: str) -> Path:
         _identifier(id)
@@ -328,8 +331,7 @@ class Store:
         _identifier(expected)
 
         def copy_revision(destination):
-            source = self.source(name, revision)
-            _, manifest = self._revision(name, revision)
+            source, manifest = self._source_revision(name, revision)
             for filename in SOURCE_FILES:
                 shutil.copyfile(source / filename, destination / filename)
             return manifest["findings"]
