@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "target": "native-rmt",
+  "sources": ["src/main.cpp"],
+  "pulses": [
+    {"name": "fan", "gpio": 18, "channel": 2, "width_ns": 100000000},
+    {"name": "pump", "gpio": 19, "channel": 3, "width_ns": 150000000}
+  ],
+  "unused_pins": [21],
+  "markers": ["ready", "fan", "pump", "done"],
+  "min_gap_ns": 50000000,
+  "divider": 250,
+  "trigger_gpio": 18,
+  "trigger_offset_ns": 50000000,
+  "faults": [
+    {"id": "stall", "action": "stall=pro"},
+    {"id": "reset", "action": "reset=dig"},
+    {"id": "brownout", "action": "brownout"},
+    {"id": "poke", "action": "poke=gpio.enable.18=0"}
+  ]
+}
