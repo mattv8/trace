@@ -12,14 +12,23 @@ a millisecond. A result that fails any of this is inconclusive.
 """
 
 import math
+from collections import defaultdict
 from dataclasses import replace
 
 from .chip import matched
 from .corner import Comparison, IncompleteObservation, Loops, Setup, digest, verdicts
-from .history import NS, Observation, common_shifts, first_difference, shifts
+from .enactment import unmatched_orders
+from .history import NS, Doubt, Observation, common_shifts, first_difference, shifts
+from .lineage import match_refined, match_variant
 from .locate import SolverFailure
 from .loop import Circuit, Closure, GuestFailure, HistoryChanged, follow_remaining
-from .margins import Margins, finer_left_s, largest_shown_s, lone_changes, untold_s
+from .margins import (
+    Margins,
+    finer_left_s,
+    largest_shown_s,
+    lone_changes,
+    untold_s,
+)
 from .outcomes import Outcomes
 from .variants import NOMINAL, REFINED, listed
 
@@ -181,8 +190,58 @@ class Verification:
                 for doubt in lone_changes(loops, refined, margins.known_to_s):
                     loops.add(doubt.start_s, doubt.text)
                 self.estimates |= {"known_to_s": margins.known_to_s, "untold_s": untold_s(self.nominal), "finer_left_s": margins.finer_left_s}
-                Outcomes(loops, margins).judge()
+                outcomes = Outcomes(loops, margins)
+                outcomes.judge()
+                try:
+                    self._additive_reading(refined, finer, margins, ratio, outcomes)
+                except Exception as error:  # noqa: BLE001 - additive evidence must fail closed
+                    loops.unmatched_events[:] = [Doubt(
+                        0.0, "the events of the finer loop could not be matched to the nominal loop: "
+                        f"{type(error).__name__}")]
         return refined
+
+    def _additive_reading(self, refined, finer, margins, ratio, outcomes) -> None:
+        loops = self.loops
+        if loops.reasons:
+            return
+        loops.unmatched_events.extend(unmatched_orders(
+            list(outcomes._tree.values()), outcomes._settles, loops.coupling["tolerance_s"]))
+        matching = match_refined(self.nominal, finer, refined.closure, margins.corrected,
+                                          tolerance_s=self._tolerance_s, ratio=ratio,
+                                          end_ns=loops.limits.horizon_ns + margins.known_to_s * NS,
+                                          supply=loops.coupling["supply"], spell_evidence=margins.spell_evidence)
+        self._unmatched_lone(refined, margins, matching)
+        margins.unmatched_distances(matching.unconfirmed_events)
+        for start in sorted(matching.unconfirmed_spells & margins._spells_s.keys()):
+            loops.unmatched_events.append(Doubt(start / NS, f"the low-voltage period that begins at {start / NS:.9g} s "
+                                                          "has no counterpart in the finer loop"))
+        margins.unattributed_pads(matching, lambda item: match_variant(
+            loops.nominal, item, end_ns=loops.limits.horizon_ns + margins.known_to_s * NS))
+
+    def _unmatched_lone(self, refined, margins, matching) -> None:
+        nominal, finer = self.nominal, refined.closure
+        for old, new, is_pad in ((nominal.inputs, finer.inputs, False), (nominal.run.pads, finer.run.pads, True)):
+            tracks = defaultdict(list)
+            for event in new:
+                tracks[event.track].append(event)
+            positions = defaultdict(int)
+            for event, shift in zip(old, common_shifts(old, new), strict=True):
+                index = positions[event.track]
+                positions[event.track] += 1
+                if shift is None:
+                    continue
+                other = tracks[event.track][index]
+                if is_pad and event.at_ns == other.at_ns == 0:
+                    continue
+                flagged = ((event.gpio, event.at_ns) in matching.unconfirmed_pads) if is_pad else event in matching.unconfirmed_events
+                if flagged and any(candidate.at_ns - margins.known_to_s * NS <= self.loops.limits.horizon_ns
+                                   for candidate in (event, other)):
+                    name = f"gpio{event.gpio}" if is_pad else event.channel
+                    self.loops.unmatched_events.append(Doubt(
+                        min(event.at_ns, self.loops.limits.horizon_ns) / NS,
+                        f"the change of {name} at {event.at_ns / NS:.9g} s in the nominal loop is not shown "
+                        f"to be the one at {other.at_ns / NS:.9g} s in the finer loop, "
+                        "so nobody can say whether the run has this change"))
 
     # The same loop again
 

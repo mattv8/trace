@@ -29,7 +29,15 @@ from itertools import batched
 
 from ..supervision import Crew, Ending
 from .chip import ChipBoundary, Kind, Step, matched, moved
-from .corner import AT_A_TIME, Comparison, Loops, _MovedSolve, checks, other_edges
+from .corner import (
+    AT_A_TIME,
+    Comparison,
+    Loops,
+    _MovedSolve,
+    _without_samples,
+    checks,
+    other_edges,
+)
 from .distances import (
     Errors,
     doubted_changes,
@@ -48,6 +56,7 @@ from .history import (
     gpio_channel,
     shifts,
 )
+from .lineage import Matching
 from .locate import SolverFailure
 from .loop import Closure, Inconsistent
 from .validity import spells_below_range
@@ -105,11 +114,16 @@ def lone_changes(loops: Loops, refined: Comparison, known_s: float) -> Iterator[
             lone = next((event for event, shift in zip(events, common_shifts(events, others), strict=True)
                          if shift is None and event.at_ns - known_s * NS <= end_ns), None)
             if lone:
-                name = gpio_channel(lone.gpio) if isinstance(lone, PadChange) else lone.channel
-                yield Doubt(min(lone.at_ns, end_ns) / NS, (
-                    f"only the {who} loop changes {name} at {lone.at_ns / NS:.9g} s. That can be {_us(known_s)} off, and the run ends at "
-                    f"{end_ns / NS:.9g} s, so nobody can say whether the run has this change. The changes of a pin are matched one after the other, "
-                    "so the two loops may already differ before"))
+                yield lone_doubt(lone, who, known_s, end_ns)
+
+
+def lone_doubt(event, who: str, known_s: float, end_ns: float) -> Doubt:
+    """Describe an event whose counterpart cannot be confirmed."""
+    name = gpio_channel(event.gpio) if isinstance(event, PadChange) else event.channel
+    return Doubt(min(event.at_ns, end_ns) / NS, (
+        f"only the {who} loop changes {name} at {event.at_ns / NS:.9g} s. That can be {_us(known_s)} off, and the run ends at "
+        f"{end_ns / NS:.9g} s, so nobody can say whether the run has this change. The changes of a pin are matched one after the other, "
+        "so the two loops may already differ before"))
 
 
 def untold_s(closure: Closure) -> float:
@@ -337,6 +351,7 @@ class _AtOnceEntry:
 class _StagedItem:
     item: Comparison
     loop: _Loop | None = None
+    nominal_replay: bool = False
     prep_error: Exception | None = None
     pre_reasons: tuple[tuple[float, str], ...] = ()
     history_entry: Hashable = None
@@ -360,6 +375,8 @@ class Margins:
         self.known_to_s = self._largest_shown_s + self.finer_left_s + self._tolerance_s + untold_s(nominal)
         supply = loops.coupling["supply"]
         usual, finer = (spells_below_range(supply, closure.observation.view) for closure in (nominal, self._finer))
+        fixed_view = solved_finer.observation.view if solved_finer else None
+        self.spell_evidence = (usual, spells_below_range(supply, fixed_view) if fixed_view and fixed_view.waves else (), finer)
         self._spells_s = {one: whole_error((other - one) / NS, self._ratio) for spell, its in zip(usual, finer, strict=False)
                           for one, other in zip(spell, its, strict=True)} if len(usual) == len(finer) else {}
         usual_checks = checks(nominal)
@@ -374,6 +391,10 @@ class Margins:
             self._check_rates(checks(self._finer) if refined.finished else [])
         self._judged: list[Variant] = []
         self._histories: set[Hashable] = set()  # What the circuits got that were judged, and how far that was off.
+        self.corrected: Closure | None = None
+        self._committed: list[tuple[_Loop, bool]] = []  # Each judged loop, and whether moved solves used its corrections.
+        self._history_moved: dict[Hashable, bool] = {}
+        self.attribution_error: Exception | None = None
 
     def _rate_reasons(self, found: list[dict]) -> Iterator[tuple[float, str]]:
         for index, rate in self._rates.items():
@@ -434,10 +455,7 @@ class Margins:
 
     def _shown_pads(self, item: Comparison) -> dict[Edge, float]:
         """How much later each change of a pad truly comes, as far as the finer loop shows it for the same one of the nominal loop."""
-        def tracks(run: GuestRun) -> dict[int, list[PadChange]]:
-            return {pin["gpio"]: [change for change in run.pads if change.gpio == pin["gpio"]] for pin in self._loops.coupling["pins"]}
-
-        own, usual, finer = map(tracks, (item.closure.run, self._nominal.run, self._finer.run))
+        own, usual, finer = map(self._pad_tracks, (item.closure.run, self._nominal.run, self._finer.run))
         found = {(gpio, at_ns): off_s for gpio in own for at_ns, off_s in self._spells_s.items()} if item.variant.held else {}
         for gpio in own:
             for change, one, other in zip(own[gpio], usual[gpio], finer[gpio], strict=False):
@@ -445,6 +463,9 @@ class Margins:
                     break
                 found[gpio, change.at_ns] = whole_error((other.at_ns - one.at_ns) / NS, self._ratio)
         return found
+
+    def _pad_tracks(self, run: GuestRun) -> dict[int, list[PadChange]]:
+        return {pin["gpio"]: [change for change in run.pads if change.gpio == pin["gpio"]] for pin in self._loops.coupling["pins"]}
 
     @staticmethod
     def _all_moved(boundary: ChipBoundary, run: GuestRun, schedule: Schedule, kinds: Mapping[Entry, Kind]) -> None:
@@ -503,11 +524,12 @@ class Margins:
             return _StagedItem(item, loop=loop, history_entry=history_entry, timed=timed), True
 
         if timed:
-            return _StagedItem(item, loop=loop, history_entry=history_entry, timed=True, corrected_chunk=corrected_chunk), False
+            return _StagedItem(item, loop=loop, nominal_replay=replayed,
+                               history_entry=history_entry, timed=True, corrected_chunk=corrected_chunk), False
 
         kinds = tuple(sorted({*loop.kinds.values()}))
         return _StagedItem(
-            item, loop=loop, history_entry=history_entry, timed=False, kinds=kinds,
+            item, loop=loop, nominal_replay=replayed, history_entry=history_entry, timed=False, kinds=kinds,
             corrected_chunk=corrected_chunk,
             at_once_chunks=self._stage_at_once(loop, task_for),
             one_by_one_chunks=self._stage_one_by_one(loop, kinds, task_for),
@@ -648,7 +670,11 @@ class Margins:
                 return
             self._histories.add(staged.history_entry)
             if staged.known:
+                replayed, history = staged.history_entry
+                moved_solves = self._history_moved.get((True, history), self._history_moved.get((replayed, history), False))
+                self._record_attribution(staged.loop, moved_solves)
                 continue
+            self._history_moved[staged.history_entry] = bool(staged.corrected_chunk) or not staged.timed
             try:
                 self._commit_loop(staged, commit_chunk)
             except SolverFailure as error:
@@ -657,8 +683,12 @@ class Margins:
     def _commit_loop(self, staged: _StagedItem, commit_chunk: Callable[[Sequence[_MoveTask]], None]) -> None:
         loop = staged.loop
         assert loop is not None
+        self._record_attribution(loop, bool(staged.corrected_chunk) or not staged.timed)
         if staged.corrected_chunk:
             commit_chunk(staged.corrected_chunk)
+            if staged.nominal_replay and staged.item is self._loops.nominal:
+                self.corrected = _without_samples(next(task.closure for task in staged.corrected_chunk
+                                                       if task.variant.shortest_ns == 0), self._loops.coupling["supply"])
             corrected_checks = []
             for task in staged.corrected_chunk:
                 assert task.closure is not None
@@ -698,6 +728,15 @@ class Margins:
 
         self._judge_distances(loop, staged.kinds, corrected_checks[0], met, found_checks)
 
+    def _record_attribution(self, loop: _Loop, moved_solves: bool) -> None:
+        try:
+            item = loop.item if loop.item is self._loops.nominal else replace(
+                loop.item, closure=_without_samples(loop.item.closure, self._loops.coupling["supply"]), circuit=None)
+            self._committed.append((replace(loop, item=item), moved_solves))
+        except Exception as error:  # noqa: BLE001 - defer additive evidence failures
+            if self.attribution_error is None:
+                self.attribution_error = error
+
     def _pre_reasons(self, loop: _Loop, timed: bool) -> Iterator[tuple[float, str]]:
         yield from self._rate_reasons(loop.usual)
         view = loop.item.closure.observation.view
@@ -717,6 +756,72 @@ class Margins:
                              extra_unknown_s=dict.fromkeys(doubted, unknown_s))
             self._loops.additional_distances.extend(Doubt(doubt.start_s, self._where(loop) + doubt.text)
                                                     for doubt in timing_doubts(own.observation.view, errors))
+
+    def unmatched_distances(self, events) -> None:
+        """Read nominal timing distances with unconfirmed matches as unknown."""
+        if not events or not any(loop.item is self._loops.nominal for loop, _ in self._committed):
+            return
+        loop = self._prepared(self._loops.nominal, None)
+        old, own = loop.changes, loop.item.closure
+        view = own.observation.view
+        crossing_keys = {id(switch.crossing): change for change, switch in view.changes if switch.crossing is not None}
+        changes = set()
+        for event, exchange in zip(own.inputs, matched(own.inputs, view), strict=True):
+            if event in events:
+                change = crossing_keys.get(id(exchange.crossing))
+                if change is None:
+                    changes.update(key for key in old.shown_s if key.channel == event.channel)
+                else:
+                    changes.add(change)
+        doubted = changes | doubted_changes(own, self._nominal, self._finer, old.shown_s)
+        unknown_s = max(old.unknown_s, self._largest_observed_s + old.unseen_s)
+        errors = replace(old, shown_s={change: shift for change, shift in old.shown_s.items() if change not in doubted},
+                         extra_unknown_s=dict.fromkeys(doubted, unknown_s))
+        existing = {doubt.text for doubt in self._loops.additional_distances}
+        self._loops.unmatched_events.extend(doubt for doubt in timing_doubts(own.observation.view, errors)
+                                            if doubt.text not in existing)
+
+    def unattributed_pads(self, refined: Matching, against_nominal: Callable[[Comparison], Matching]) -> None:
+        """Read again what each judged loop took from a correction of a pad that nothing shows to be the same change."""
+        if self.attribution_error is not None:
+            raise self.attribution_error
+        for loop, moved_solves in self._committed:
+            edges = self._unattributed(loop, refined, against_nominal)
+            if not edges:
+                continue
+            bare = replace(loop, pads=replace(loop.pads, shown_s={edge: shift for edge, shift in loop.pads.shown_s.items()
+                                                                  if edge not in edges}))
+            for index, check in enumerate(loop.usual):
+                if "lengths" in check:
+                    if any({start, end} & edges for _, start, end in check["lengths"]):
+                        self._loops.unmatched_events.extend(
+                            Doubt(time_s, text) for time_s, text in self._length_reasons(
+                                bare, check, check, self._length_errors_s[index], edges))
+                elif moved_solves:
+                    moved = {edge for edge in edges if round(loop.pads.shown(edge) * NS)}
+                    if not moved:
+                        continue
+                    gpio, at_ns = min(moved, key=lambda edge: edge[1])
+                    self._loops.unmatched_events.append(Doubt(at_ns / NS, (
+                        f"{self._where(loop)}the correction of {gpio_channel(gpio)} at {at_ns / NS:.9g} s cannot be attributed "
+                        "to the same change of the finer loop")))
+                    break
+
+    def _unattributed(self, loop: _Loop, refined: Matching, against_nominal: Callable[[Comparison], Matching]) -> set[Edge]:
+        """The edges of a loop whose signed correction comes from a pad that is not confirmed to be the same change."""
+        if loop.item is self._loops.nominal:
+            return set(refined.unconfirmed_pads)
+        own, usual, finer = map(self._pad_tracks, (loop.item.closure.run, self._nominal.run, self._finer.run))
+        variant = against_nominal(loop.item)
+        found = set()
+        for gpio in own:
+            for change, one, other in zip(own[gpio], usual[gpio], finer[gpio], strict=False):
+                if not change.state == one.state == other.state:
+                    break
+                nominal_edge = (gpio, one.at_ns)
+                if nominal_edge in refined.unconfirmed_pads | variant.mismatched_pads:
+                    found.add((gpio, change.at_ns))
+        return found
 
     def _end_reasons(self, loop: _Loop) -> Iterator[tuple[float, str]]:
         """A check that is not solved with moved outputs cannot say what an output does that truly comes on the other side of the end."""
@@ -745,7 +850,8 @@ class Margins:
         seen.add((replayed, history))
         return bool(known)
 
-    def _length_reasons(self, loop: _Loop, check: dict, corrected: dict, error_s: float) -> list[tuple[float, str]]:
+    def _length_reasons(self, loop: _Loop, check: dict, corrected: dict, error_s: float,
+                        unconfirmed: set[Edge] | frozenset[Edge] = frozenset()) -> list[tuple[float, str]]:
         """Compare what is made of times with its limits, at the corrected times."""
         if _frequency(check) and not math.isfinite(error_s):
             return [self._reason_for(check, loop, "the change in timing cannot be bounded")]
@@ -755,7 +861,8 @@ class Margins:
         for (shown_s, start, end), (length_s, *_) in zip(_lengths(check), _lengths(check if stated else corrected), strict=False):
             truly_s = length_s + (loop.pads.shown(end) - loop.pads.shown(start) if stated else 0.0)
             needed_s = error_s + (sum(loop.pads.around(edge) for edge in (start, end) if edge) if start != end else
-                                  2 * (loop.pads.unseen_s if stated else everywhere_s))
+                                  2 * (loop.pads.around(start) if start in unconfirmed else
+                                       loop.pads.unseen_s if stated else everywhere_s))
             if math.copysign(1, shown_s) * truly_s < needed_s:
                 reasons.append(self._reason_for(check, loop, f"it is {_us(abs(truly_s))} from a limit, and that is known to {_us(needed_s)}"))
         return reasons

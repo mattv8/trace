@@ -225,9 +225,20 @@ class _Judged:
         return self.found
 
 
-def _without_samples(closure: Closure) -> Closure:
+def _without_samples(closure: Closure, supply: dict) -> Closure:
     seen = closure.observation
-    return replace(closure, observation=replace(seen, solution=_Judged(checks(closure)), times=(), view=replace(seen.view, waves=None)))
+    view = seen.view
+    starts = view._spell_starts
+    if view.waves is not None:
+        try:
+            from .validity import spells_below_range
+
+            starts = tuple((start, next((i for i, (a, b) in enumerate(view.on) if a * NS - 1 < start <= b * NS), None))
+                           for start, _ in spells_below_range(supply, view))
+        except Exception:  # noqa: BLE001 - missing additive evidence must not affect the verdict
+            starts = ()
+    return replace(closure, observation=replace(seen, solution=_Judged(checks(closure)), times=(),
+                                                view=replace(view, waves=None, _spell_starts=starts)))
 
 
 @dataclass(frozen=True)
@@ -235,11 +246,12 @@ class _MovedSolve:
     adapter: Circuit
     window: _Window
     closure: Closure
+    supply: dict
 
     def solve(self) -> tuple[Observation, tuple]:
         records: SimpleQueue = SimpleQueue()
         circuit = _CheckedCircuit(self.adapter, self.window, records)
-        after = _without_samples(_solved(circuit, self.closure))
+        after = _without_samples(_solved(circuit, self.closure), self.supply)
         return after.observation, records.get_nowait()
 
 
@@ -399,6 +411,7 @@ class Loops:
         self.assumed: list[Assumed] = []
         self._reasons: dict[str, float] = {}
         self.additional_distances: list[Doubt] = []
+        self.unmatched_events: list[Doubt] = []
         circuit = self.circuit_for(NOMINAL)
         self.nominal = Comparison(NOMINAL, closure=self.close(circuit), circuit=circuit)
         # A verifying loop only has to report the doubts that are not already a reason against the nominal one.
@@ -539,7 +552,7 @@ class Loops:
         circuit = self._new_circuit(variant)
         if item.circuit:
             circuit.follow(item.circuit.adapter)
-        return _MovedSolve(circuit, self._window, replace(item.closure, observation=Observation(())))
+        return _MovedSolve(circuit, self._window, replace(item.closure, observation=Observation(())), self.coupling["supply"])
 
     def commit_moved(self, receipts: Iterable[tuple], count: int) -> None:
         """Account for a committed batch of moved-pad solves."""
@@ -553,7 +566,7 @@ class Loops:
 
         Others can only start from them if their circuits stay as well.
         """
-        kept = [item if item.closure is None else replace(item, closure=_without_samples(item.closure), circuit=item.circuit if bases else None)
+        kept = [item if item.closure is None else replace(item, closure=_without_samples(item.closure, self.coupling["supply"]), circuit=item.circuit if bases else None)
                 for item in items]
         self.compared[len(self.compared) - len(items):] = kept
         return kept

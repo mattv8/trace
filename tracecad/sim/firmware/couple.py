@@ -107,6 +107,9 @@ def _corner_report(setup: Setup, horizon_s: float) -> dict:
     verification.verify()
     for doubt in loops.additional_distances:
         loops.add(doubt.start_s, doubt.text)
+    if not loops.reasons:
+        for doubt in loops.unmatched_events:
+            loops.add(doubt.start_s, doubt.text)
     reasons = loops.reasons
     found = checks(nominal)
     if reasons:
