@@ -36,6 +36,19 @@ PINS = {"plane-feed": ("V5", [("J1", "1"), ("J2", "1"), ("C1", "1")]),
 VIA, HEADER_PIN = 0.1625, 0.5125  # Middles of the plated walls in mm.
 
 
+def test_same_number_no_connect_pads_stay_on_separate_nets(tmp_path):
+    text = BoardText()
+    text.components.append({"ref": "J1", "pins": {"MP": ""}})
+    text.raw('(footprint "Test:J1" (layer "F.Cu") (at 0 0) (property "Reference" "J1") '
+             '(pad "MP" smd rect (at 5 5) (size 0.8 0.8) (layers "F.Cu") (net "unconnected-(J1-PadMP)")) '
+             '(pad "MP" smd rect (at 10 5) (size 0.8 0.8) (layers "F.Cu") (net "unconnected-(J1-PadMP)_1")))')
+    layout = Layout(text.design, text.write(tmp_path), FOUR_LAYERS)
+    first = layout.distinct_pads("unconnected-(J1-PadMP)")["J1", "MP"]
+    second = layout.distinct_pads("unconnected-(J1-PadMP)_1")["J1", "MP"]
+    assert first.center == (5, 5) and second.center == (10, 5)
+    assert first.shape.disjoint(second.shape)
+
+
 def _example(name):
     folder = EXAMPLES / name
     declared = json.loads((folder / "stack.json").read_text())

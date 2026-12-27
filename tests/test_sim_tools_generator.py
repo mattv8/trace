@@ -19,7 +19,7 @@ GENERATOR = {"text": "100 kHz sine, 1 V amplitude, 50 ohm into IN", "net": "IN",
 
 @pytest.fixture
 def saved(tmp_path, monkeypatch):
-    def generate(design, destination):
+    def generate(design, destination, earlier_no_connects=()):
         (destination / "design.json").write_text(json.dumps(design))
         for name in ("board.kicad_pro", "board.kicad_sch", "board.kicad_pcb"):
             (destination / name).write_text(name)

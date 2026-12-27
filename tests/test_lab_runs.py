@@ -819,7 +819,7 @@ needs_ngspice = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires
 
 @pytest.fixture
 def routed(tmp_path, monkeypatch):
-    def generate(design, destination):
+    def generate(design, destination, earlier_no_connects=()):
         (destination / "design.json").write_text(json.dumps(design))
         (destination / "board.kicad_pcb").write_text("(kicad_pcb (segment (start 1 1) (end 9 1)))")
         for name in ("board.kicad_pro", "board.kicad_sch"):

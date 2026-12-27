@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 SOURCE_FILES = ("design.json", "board.kicad_pro", "board.kicad_sch", "board.kicad_pcb")
+NO_CONNECT_HISTORY_LIMIT = 32
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 IDENTIFIER = re.compile(r"[0-9a-f]{32}\Z")
 
@@ -290,6 +291,25 @@ class Store:
                     shutil.rmtree(temporary)
             return self.inspect(name)
 
+    def _earlier_no_connects(self, name, expected):
+        """The pads earlier revisions listed as no-connects, newest first. Saved routing may have been stamped under one."""
+        if expected is None:
+            return
+        history = self._head(name)["history"]
+        revisions = [expected, *(revision for revision in history if revision != expected)]
+        seen = set()
+        for revision in revisions[:NO_CONNECT_HISTORY_LIMIT]:
+            try:
+                design = _read_json(self._project(name) / "revisions" / _identifier(revision) / "design.json")
+                listing = frozenset((component["ref"], number) for component in design["components"]
+                                    for number, net in component["pins"].items() if net == "")
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, UnicodeError, RecursionError):
+                # History only proposes; a revision that cannot be read proposes nothing.
+                continue
+            if listing not in seen:
+                seen.add(listing)
+                yield listing
+
     def save(self, design: dict, expected: str | None, *, attribution: dict | None = None) -> dict:
         if not isinstance(design, dict):
             raise ValueError("design must be an object")  # noqa: TRY004 - invalid project input
@@ -303,7 +323,7 @@ class Store:
             candidate = design
             if expected is not None and design.get("evidence"):
                 candidate = _reopen_reviews(design, destination.parent / expected)
-            findings = generate_design(candidate, destination)
+            findings = generate_design(candidate, destination, self._earlier_no_connects(name, expected))
             if expected is not None and candidate.get("evidence"):
                 previous, manifest = self._revision(name, expected)
                 source_changed = any(

@@ -1,6 +1,8 @@
 """One text of notes for all projects of a person, with its earlier versions."""
 
+import logging
 import re
+import sqlite3
 
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, ConfigDict, StrictInt, StrictStr
@@ -11,6 +13,7 @@ from tracecad.firmware.routes import _parse_payload, _read_body
 from tracecad.project_notes import _normalized, _read, _timestamp, _write, _writer
 from tracecad.system_notes_guide import FOR_AGENTS, FOR_PEOPLE, OFFER
 
+_LOG = logging.getLogger(__name__)
 MAX_TEXT = 32_000
 MAX_EDITS = 100
 KEPT_VERSIONS = 50
@@ -111,6 +114,20 @@ def for_agents(store) -> dict:
     if not state["text"]:
         state["next_step"] = OFFER
     return state
+
+
+def summary(store) -> dict:
+    try:
+        state = read(store)
+    except sqlite3.Error as error:
+        # Project inspect runs on every refresh; damaged notes must not make the project unusable. No offer either:
+        # the notes may well be there.
+        _LOG.warning("System notes unavailable: %s", type(error).__name__)
+        return {"version": 0}
+    result = {"version": state["version"]}
+    if not state["text"]:
+        result["next_step"] = OFFER
+    return result
 
 
 class _Save(BaseModel):

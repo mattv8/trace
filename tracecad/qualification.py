@@ -161,6 +161,14 @@ def design_digest(design: dict) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+# The supervised board with the fingerprint its routing was stamped with, and with the one a save gives it
+# once further unused pads are listed as no-connects.
+GARAGE_LAYOUTS = frozenset({
+    "b2d67a4a627173e2e697aaba8e7582f9d5ea013b89043a53228644df521c23bb",
+    "cee6f305718d81cf22977a37cd4ef824b94ed41b478cea9cad8677413ec02d0f",
+})
+
+
 def garage_layout_matches(design: dict) -> bool:
     """Only the supervised board uses extracted feed and reservoir resistances."""
     if not any(part["ref"] == "U7" for part in design["components"]):
@@ -174,8 +182,7 @@ def garage_layout_matches(design: dict) -> bool:
         sorted((part.ref, part.x, part.y, part.rotation, part.footprint) for part in board.components),
         board.routing.model_dump(mode="json"),
     ]
-    digest = hashlib.sha256(json.dumps(geometry, sort_keys=True).encode()).hexdigest()
-    return digest == "b2d67a4a627173e2e697aaba8e7582f9d5ea013b89043a53228644df521c23bb"
+    return hashlib.sha256(json.dumps(geometry, sort_keys=True).encode()).hexdigest() in GARAGE_LAYOUTS
 
 
 def simulate(design: dict, revision: str) -> dict:

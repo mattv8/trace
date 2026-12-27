@@ -2,7 +2,7 @@
 
 System notes are one text that holds for all your projects: the parts you have,
 the connectors you use and how you like boards made. Trace asks connected agents
-to read it before design work, but clients may not follow that guidance. It lists
+to read it when they start work on a project, but clients may not follow that guidance. It lists
 what you have, not how many.
 
 ## Set them up
@@ -19,7 +19,8 @@ The notes now appear under **Settings…**. To write them yourself instead, sele
 **Start from an outline**. It starts with one heading for each topic.
 
 You can also start in the agent. While there are no system notes, Trace tells
-connected agents to offer this once before design work. If you never want system
+connected agents to offer this once when they start work on a project, and
+`project_inspect` repeats the offer. If you never want system
 notes, tell the agent to save the line `No system notes wanted.`. That suppresses
 the setup guidance. Clients that list a server's prompts show **Set up
 system notes** and **Add parts to system notes**.
