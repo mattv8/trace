@@ -20,7 +20,7 @@ class ProfileModel(BaseModel):
 
 
 class Pulse(ProfileModel):
-    name: Name
+    name: Annotated[Name, Field(max_length=50)]
     gpio: int
     channel: Annotated[int, Field(ge=0, le=7)]
     width_ns: Annotated[int, Field(gt=0, le=MAX_DURATION_NS)]
@@ -44,7 +44,7 @@ class FaultCase(ProfileModel):
 class AcceptanceProfile(ProfileModel):
     version: Literal[1]
     target: Literal["native-rmt"]
-    sources: Annotated[tuple[str, ...], Field(min_length=1, max_length=128)]
+    sources: Annotated[tuple[str, ...], Field(min_length=1, max_length=16)]
     pulses: Annotated[tuple[Pulse, ...], Field(min_length=1, max_length=8)]
     unused_pins: Annotated[tuple[int, ...], Field(max_length=32)]
     markers: Annotated[tuple[Name, ...], Field(min_length=1, max_length=64)]
@@ -95,7 +95,10 @@ class AcceptanceProfile(ProfileModel):
         minimum_pulse_span_ns = sum(item.width_ns for item in self.pulses) + self.min_gap_ns * (len(self.pulses) - 1)
         if self.min_gap_ns % TICK_NS or self.trigger_offset_ns % TICK_NS or minimum_pulse_span_ns > MAX_DURATION_NS:
             raise ValueError("invalid timing")
+        pulse_scenario_ids = {"profile-idle", "profile-sequence", *(f"profile-pulse-{item.name}" for item in self.pulses)}
         for fault in self.faults:
+            if fault.id in pulse_scenario_ids:
+                raise ValueError("fault ID collides with a pulse scenario")
             if "-fault-" in fault.id:
                 raise ValueError("fault ID contains reserved intervention delimiter")
             schedule = f"{self.trigger}:{fault.action}"
