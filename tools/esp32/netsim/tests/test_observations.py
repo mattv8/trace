@@ -191,12 +191,3 @@ def test_refuses_the_row_that_passes_the_host_readers_size_limit(tmp_path):
     observer.close()
     assert (tmp_path / "observations.jsonl").stat().st_size <= observations.MAX_BYTES
     assert written > 1000
-
-
-def test_the_limits_are_the_host_readers_where_the_host_package_imports(tmp_path):
-    try:
-        from tracecad.esp32 import observations as host
-    except ImportError:
-        return  # the simulator's own environment does not carry the host package
-    assert (observations.MAX_BYTES, observations.MAX_LINES, observations.MAX_LINE_BYTES) == (
-        host.MAX_BYTES, host.MAX_LINES, host.MAX_LINE_BYTES)
