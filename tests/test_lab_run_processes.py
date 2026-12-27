@@ -1,6 +1,7 @@
 """Lab runs of several processes on one store: Stop and more time from outside, and what is found after kill -9."""
 
 import json
+import signal
 import subprocess
 import sys
 import threading
@@ -67,7 +68,7 @@ def test_stop_and_more_time_reach_a_run_of_another_process(store, program):
 @pytest.mark.parametrize("killed_at", ["while running", "while waiting", "while paused", "before the id", "after the id"])
 def test_a_run_whose_process_was_killed_is_interrupted(store, program, killed_at):
     process, run_id = program(killed_at)
-    process.wait(10)
+    assert process.wait(10) == -signal.SIGKILL
     here = runs_with(store)
     seen = answers.described(here.find(NAME, run_id))
     assert seen["state"] == "interrupted"
@@ -82,7 +83,7 @@ def test_a_run_whose_process_was_killed_is_interrupted(store, program, killed_at
                                        "before done", "after done"])
 def test_a_stored_result_is_never_called_missing(store, program, monkeypatch, killed_at):
     process, run_id = program(killed_at, ending.SUBMISSION)
-    process.wait(10)
+    assert process.wait(10) == -signal.SIGKILL
     steps = []
     monkeypatch.setattr(field_store, "keep_record", lambda *_: steps.append("record"))
     monkeypatch.setattr(field_store, "follow", lambda *_: steps.append("follow"))
@@ -104,7 +105,7 @@ def test_a_reader_that_lives_already_clears_up_after_a_killed_process(store, pro
     here = runs_with(store)
     assert here.owner
     process, run_id = program(killed_at)
-    process.wait(10)
+    assert process.wait(10) == -signal.SIGKILL
     assert len(folders(store)) == 1 and len(locks(store)) == 2
     assert here.find(NAME, run_id)["state"] == ("done" if killed_at == "after the result" else "interrupted")
     assert locks(store) == [f"lab-{here.owner}.lock"] and folders(store) == []
@@ -112,9 +113,9 @@ def test_a_reader_that_lives_already_clears_up_after_a_killed_process(store, pro
 
 def test_a_settler_that_is_killed_is_settled_by_the_next(store, program):
     process, run_id = program("after the result")
-    process.wait(10)
+    assert process.wait(10) == -signal.SIGKILL
     settler, _ = program("after the take-over")
-    settler.wait(10)
+    assert settler.wait(10) == -signal.SIGKILL
     before = rows.read(store, NAME, "id = ?", (run_id,))[0]
     assert before["state"] == "running" and before["owner"] != before["home"]
     here = runs_with(store)
@@ -124,7 +125,7 @@ def test_a_settler_that_is_killed_is_settled_by_the_next(store, program):
 
 def test_two_settlers_do_the_steps_once(store, program, monkeypatch):
     process, run_id = program("after the result")
-    process.wait(10)
+    assert process.wait(10) == -signal.SIGKILL
     steps = []
     monkeypatch.setattr(field_store, "keep_record", lambda *_: steps.append("record"))
     monkeypatch.setattr(field_store, "follow", lambda *_: (steps.append("follow"), time.sleep(0.1)))

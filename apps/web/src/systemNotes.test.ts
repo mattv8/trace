@@ -37,8 +37,9 @@ describe('system notes store', () => {
     const older = new Date(2026, 0, 1, 23, 59)
     const time = (date: Date) => new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(date)
     expect(versionTimeLabel(today.toISOString(), now)).toBe(`today ${time(today)}`)
-    expect(versionTimeLabel(yesterday.toISOString(), now)).toBe(`yesterday ${time(yesterday)}`)
     expect(versionTimeLabel(older.toISOString(), now)).toBe(formatTime(older.getTime() / 1000))
+    expect(versionTimeLabel(yesterday.toISOString(), yesterday)).toBe(`today ${time(yesterday)}`)
+    expect(versionTimeLabel(yesterday.toISOString(), now)).toBe(`yesterday ${time(yesterday)}`)
   })
   it('retries the initial load and ignores later failures', async () => {
     const { api, store } = setup()
