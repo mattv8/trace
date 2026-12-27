@@ -389,7 +389,10 @@ def exercise_tables(page: Page) -> None:
     nets = page.locator('[data-design-table="nets"]')
     nets.get_by_role("button", name="LED_A", exact=True).click()
     expect(page.locator("#net-details")).to_contain_text("LED_A")
-    expect(page.locator("#net-details")).to_contain_text("R1")
+    pins = page.locator("#net-details").get_by_role("button", name=re.compile(r"^\S+ LED_A$"))
+    expect(pins).to_have_count(2)
+    expect(pins.nth(0)).to_have_accessible_name("R1.2 LED_A")
+    expect(pins.nth(1)).to_have_accessible_name("D1.2 LED_A")
 
 
 def exercise_lab(page: Page, label: str) -> None:

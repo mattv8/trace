@@ -69,8 +69,9 @@ function Choice<Value extends string | number>({ label, options, value, onChange
 function Matches({ hits, clock, whole, onMatch }: { hits: number[]; clock: FieldClock; whole: ScopeWindow; onMatch: (at: number) => void }) {
   if (!hits.length) return <span className="muted" role="status">No match in this run.</span>
   const count = () => {
-    const current = hits.indexOf(cursorAt(clock, whole))
-    return current >= 0 ? `${current + 1} of ${hits.length}` : hits.length === 1 ? '1 match' : `${hits.length} matches`
+    const at = cursorAt(clock, whole)
+    const current = lowerBound(hits, at)
+    return hits[current] === at ? `${current + 1} of ${hits.length}` : hits.length === 1 ? '1 match' : `${hits.length} matches`
   }
   const next = () => hits[upperBound(hits, cursorAt(clock, whole)) % hits.length]
   const previous = () => hits.at(lowerBound(hits, cursorAt(clock, whole)) - 1)!

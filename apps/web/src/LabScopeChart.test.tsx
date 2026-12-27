@@ -1,10 +1,13 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { createFieldClock } from './fieldClock'
 import { groupLanes, initialSetup, shownSignals } from './labChannels'
+import * as labScope from './labScope'
 import {
   ascendingRecord, formatSi, hertz, keyTarget, likelyTrigger, matches, nextSpan, position, scaleLabel, partWith, scopeUnits, shortestSpan, shownPart, withLimits, zoomed,
 } from './labScope'
 import { LANE_HEIGHT, LANE_TOP, ScopeLanes } from './LabScopeChart.tsx'
+import { TriggerControl } from './LabScopeControls.tsx'
 import { measurementTexts } from './LabScopeReadout.tsx'
 import type { ScopeWindow } from './scopeMath'
 
@@ -150,6 +153,34 @@ describe('trigger', () => {
   const x = [0, 0.5e-6, 0.55e-6, 2.5e-6, 2.55e-6, 4e-6]
   const load = { id: 'load', unit: 'A', x, values: [0.1, 0.1, 1.1, 1.1, 0.1, 0.1] }
   const rail = { id: 'rail', unit: 'V', x, values: [4.99, 4.99, 4.79, 4.92, 5.1, 4.99] }
+  it('counts the first duplicate hit with logarithmic reads from the rendered trigger', () => {
+    const hits = Array.from({ length: 50_000 }, (_, index) => Math.floor(index / 2) * 2)
+    let reads = 0
+    const observed = new Proxy(hits, {
+      get(target, key, receiver) {
+        if (typeof key === 'string' && /^\d+$/.test(key)) reads++
+        return Reflect.get(target, key, receiver)
+      },
+    })
+    const spy = vi.spyOn(labScope, 'matches').mockReturnValue(observed)
+    try {
+      const traces = [{ name: 'signal', unit: 'V', values: [0, 1] }]
+      const signals = shownSignals(initialSetup(traces, ['signal']), { x: [0, 1], traces, axis: 's' })
+      const clock = createFieldClock()
+      for (const at of [0, 1, 2, 49_998, 49_999]) {
+        clock.set(at)
+        reads = 0
+        const html = renderToStaticMarkup(<TriggerControl signals={signals} chosen={{ source: signals[0].id, edge: 'rising', level: 0.5 }}
+          place={0.5} units={seconds} clock={clock} whole={[0, 50_000]} onTrigger={() => {}} onPlace={() => {}} onMatch={() => {}} />)
+        const index = hits.indexOf(at)
+        const expected = index < 0 ? '50000 matches' : `${index + 1} of 50000`
+        expect(html).toContain(`>${expected}</span>`)
+        expect(reads).toBeLessThan(20)
+      }
+    } finally {
+      spy.mockRestore()
+    }
+  })
   it('chooses the rising edge of the load current, halfway', () => {
     const trigger = likelyTrigger([rail, load])!
     expect(trigger).toEqual({ source: 'load', edge: 'rising', level: 0.6 })
