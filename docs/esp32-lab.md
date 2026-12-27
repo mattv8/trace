@@ -2,7 +2,7 @@
 
 This guide covers the ESP32 firmware path: running a firmware build in an offline, patched QEMU emulator, recording what its pins did, running a production image on a simulated network, and reading the records in the Lab. An emulator result is not hardware proof. The record says so, the Lab says so, and the design gates count it as emulation only. Read [what firmware evidence is worth](firmware-evidence.md) before you use a result for a design decision.
 
-Pulse and fault acceptance currently fit only the garage firmware: they use GPIO25, 27 and 32, the `door`, `light` and `lock` channels, its fault cases and a fixture built from its sources. Firmware builds, networked runs and the closed loop of firmware and circuit are not tied to that firmware, but the emulator runs only the [classic ESP32](#limits). A closed loop also requires a module and pin mapping reviewed by Trace.
+Pulse and fault acceptance support the legacy garage fixture and source-owned [acceptance profiles](#acceptance-profiles) for other fixtures. The detailed garage scenarios below use GPIO25, 27 and 32, the `door`, `light` and `lock` channels and garage fault cases. The emulator runs only the [classic ESP32](#limits). A closed loop also requires a module and pin mapping reviewed by Trace.
 
 ## What you need
 
@@ -60,12 +60,14 @@ run; see [what was tried](../tools/esp32/qemu/README.md#patches-0022-and-0023-th
 Patches 0025 and 0026 cure two writes with which a CPU that has run away stopped the
 emulator. A few others still can, and such a run does not pass; see
 [which ones](../tools/esp32/qemu/README.md#patches-0025-and-0026-a-runaway-cpu-does-not-stop-the-emulator).
-Rebuild the image after changing the series.
+Patch 0028 extends reset output-disable modeling to more output pads. Patch 0029
+distinguishes known clear-to-clear digital hold writes in the tap. Rebuild the
+image after changing the series, including when adding these patches.
 These changes do not turn an emulated run into a hardware measurement.
 
 ## The fixture build
 
-The pulse and fault acceptances run a fixture, not the production firmware. The fixture links the external garage controller sources unchanged into a separate Arduino application. Its wrapper includes fixture-only pad setup; the diagnostic guest has its own setup. Neither changes the external production firmware. It is a PlatformIO project in `firmware/esp32_guest`, built for the environment `native-rmt`. That environment prints `TRACE_TARGET native-rmt`, which the pulse acceptance checks. The production firmware does not print it, so a production build cannot be used for the pulse acceptance.
+This section describes the legacy garage fixture. Pulse and fault acceptances run a fixture, not the production firmware. The fixture links the external garage controller sources unchanged into a separate Arduino application. Its wrapper includes fixture-only pad setup; the diagnostic guest has its own setup. Neither changes the external production firmware. It is a PlatformIO project in `firmware/esp32_guest`, built for the environment `native-rmt`. That environment prints `TRACE_TARGET native-rmt`, which the pulse acceptance checks. The production firmware does not print it, so a production build cannot be used for the pulse acceptance.
 
 The fixture is described in [its README](../firmware/esp32_guest/README.md). Build it with the build tool's `build-fixture` command, from the repository root. The build has a fetch stage, which needs network access:
 
@@ -89,9 +91,117 @@ For a fixture build, the subject's `source_commit_verified` is true only when bo
 
 The build tool's own README describes its other commands: [tools/esp32/firmware/README.md](../tools/esp32/firmware/README.md).
 
+## Acceptance profiles
+
+An acceptance profile is a versioned JSON contract stored with a trusted fixture's
+source. It declares the expected pulses, UART markers and fault cases; it is not a
+build script or a production firmware image. The checked-in
+[example profile](../firmware/esp32_profile_example/acceptance.json) and
+[fixture source](../firmware/esp32_profile_example/src/main.cpp) use GPIO18 and 19
+for two RMT outputs and GPIO33 as an untouched pin. For example:
+
+```json
+{
+  "version": 1,
+  "target": "native-rmt",
+  "sources": ["src/main.cpp"],
+  "pulses": [
+    {"name": "fan", "gpio": 18, "channel": 2, "width_ns": 100000000},
+    {"name": "pump", "gpio": 19, "channel": 3, "width_ns": 150000000}
+  ],
+  "unused_pins": [33],
+  "markers": ["ready", "fan", "pump", "done"],
+  "min_gap_ns": 50000000,
+  "divider": 250,
+  "trigger_gpio": 18,
+  "trigger_offset_ns": 50000000,
+  "faults": [
+    {"id": "stall", "action": "stall=pro"},
+    {"id": "reset", "action": "reset=dig"},
+    {"id": "brownout", "action": "brownout"},
+    {"id": "poke", "action": "poke=gpio.enable.18=0"}
+  ]
+}
+```
+
+### Profile reference
+
+- `version` is `1`, `target` is `native-rmt`, and `divider` is `250`.
+  The divider is a timing assumption: the width check allows one 3,125 ns tick.
+  The check measures the emulated pulse; it does not read back the programmed divider.
+- `sources` lists one to 16 distinct relative C/C++ source and header paths under
+  `src/` or `include/`, including `src/main.cpp`. Paths cannot contain `.git` or
+  `.pio` components.
+  C/C++ source files must be under `src/`; `include/` may contain only headers.
+  The builder reads only the declared fixture files and refuses traversal or symlinks.
+- `pulses` is an ordered list of one to eight uniquely named outputs (names at most 50 characters), with unique GPIOs
+  and RMT channels 0–7. `width_ns` is the expected high time. Signal number is
+  87 plus the channel. `unused_pins` lists distinct output-capable GPIOs that must
+  remain untouched; they cannot overlap the pulse GPIOs. An untouched pin must have
+  no audited writes, even if its output never changes. In the example, GPIO21 is
+  not an unused pin: SDK writes to the shared `DIG_PAD_HOLD` register address its
+  hold bit even though the fixture does not drive it.
+- `markers` lists the expected `TRACE_CHECK` names in order. The fixture must also
+  print `TRACE_TARGET native-rmt` once and a successful `TRACE_WAIT` for each
+  channel. `min_gap_ns` is the minimum gap between consecutive pulses.
+- `trigger_gpio` must name a pulse GPIO; `trigger_offset_ns` must be inside that
+  pulse. The one to 18 `faults` entries each have a unique ID and name one supported action, scheduled at that
+  offset after the trigger rises. GPIO and RMT pokes must target declared outputs;
+  an RMT end-marker poke must target the trigger channel. Fault IDs cannot contain
+  `-fault-` or collide with a profile pulse scenario ID. See [scheduled faults](#scheduled-faults) for the action grammar.
+- Durations are positive integer nanoseconds; widths, gap and trigger offset are
+  multiples of 3,125 ns. Pulse widths plus the minimum gaps between them must not
+  exceed 10 seconds. This leaves 2 seconds of headroom in the 12-second pulse run,
+  but does not guarantee that the fixture will finish in time.
+  The validator rejects unknown fields, duplicate JSON keys, invalid pins and
+  incomplete or ambiguous declarations. See
+  [`acceptance_profile.py`](../tracecad/esp32/acceptance_profile.py) for the complete limits.
+
+### Build and run a profile
+
+Put the profile and fixture files in a clean standalone git repository, and commit
+them together. The checked-in example is a template: its directory is not itself a
+standalone git root. Create a project in the same store with exactly one supported
+ESP32 whose declared pulse GPIOs are connected; for the example, wire GPIO18 and
+GPIO19. Use an empty output directory outside every git repository. Build the
+emulator as described above, then run from the Trace repository root:
+
+```sh
+uv run --project . python tools/esp32/firmware/build.py build-fixture \
+  <fixture-source-root> <out-dir> --acceptance-profile acceptance.json
+uv run tracecad esp32 accept --project <project> \
+  --fixture-build <out-dir> --fixture-sources <out-dir>/sources \
+  --source-commit <source_commit-from-build.json> --image trace-emulator:local
+uv run tracecad esp32 accept-faults --project <project> \
+  --fixture-build <out-dir> --fixture-sources <out-dir>/sources \
+  --source-commit <source_commit-from-build.json> --image trace-emulator:local
+```
+
+The custom fixture uses a fixed, trusted `native-rmt` build environment. The build
+captures the profile and its declared source files from the same verified commit, with
+their identities in `build.json`. An uncommitted build allowed explicitly with
+`--allow-uncommitted` still requires a git source with a valid HEAD and is not a
+verified source build. The acceptance checks the
+build record, profile and source bytes before running. Keep the output intact.
+
+Profiled records embed the contract, its canonical SHA-256 digest and acceptance
+kind, and add an `acceptance-profile` intervention as well as the `build-record`
+intervention. The Lab identifies the profile by version and digest. Custom gates
+are `firmware-profile-pulses` and `firmware-profile-faults`; they cannot satisfy
+the legacy garage gates. Offline evaluation checks recorded results against the
+embedded contract; it does not recreate discarded UART logs. A content digest
+detects inconsistency, not a wholesale replacement of an unsigned record.
+Profiled records are not accepted by the legacy garage circuit replay.
+
+Reset output-disable behavior is modeled only for supported pads and reset scopes;
+RTC state, pulls and other unmodeled behavior can remain unknown. A fault record
+describes the emulator's observation, not a safety verdict. None of these results
+is a physical measurement or qualifies a board; validate the real device and its
+electrical behavior separately.
+
 ## Pulse acceptance
 
-The pulse acceptance runs one fixture build in the emulator, several times, and checks what the relay pins did in each run. It is the command that produces firmware evidence for the design gate `firmware-pulses`.
+The following commands and detailed checks describe the legacy garage fixture. The pulse acceptance runs one fixture build in the emulator, several times, and checks what the relay pins did in each run. It produces firmware evidence for the design gate `firmware-pulses`.
 
 ### The pulse command
 
@@ -196,7 +306,7 @@ A run is unobserved when its launch facts differ from the facts the command expe
 
 ## Fault acceptance
 
-The fault acceptance runs the fixture with one scheduled event for each case, several times, and reads what the model recorded. It is the command that produces firmware evidence for the design gate `firmware-faults`. Each case schedules one event on the fixture's GPIO25 trigger: a reset, a stall, a brown-out, or a register write (a poke).
+This section describes legacy garage fault acceptance. The fault acceptance runs the fixture with one scheduled event for each case, several times, and reads what the model recorded. It produces firmware evidence for the design gate `firmware-faults`. Each garage case schedules one event on the fixture's GPIO25 trigger: a reset, a stall, a brown-out, or a register write (a poke).
 
 ### The fault command
 
@@ -332,16 +442,23 @@ A record is a statement about one firmware build, one emulator and one set of ru
 
 - `initial`: the state of each pin at power-on, as `drive` and `pull`;
 - `events`: each change of a pin's state. An event has `t_ns` (virtual time in nanoseconds), `gpio`, `drive`, `pull`, `source` and `timed_by`;
-- `audits`: for each pin, the number of guest writes that configure it;
+- `audits`: for each pin, the number of audited guest writes, including unchanged
+  digital hold clears;
 - `resets`: each reset, with its scope, its cause and `injected_by`.
 
 A `drive` is `high`, `low`, `hiz` (not driven) or `unknown`. A `pull` is `none`, `up`, `down` or `unknown`. `source` names where the level comes from. The emulator's README gives examples: `gpio`, `sig87` for a peripheral signal, and `iomux0` for function 0. `timed_by` is `peripheral` when a peripheral's own timing caused the change, and `cpu` when a guest register write did.
 
 An unknown level, written `X`, means the model cannot state the pad's state. The model reports `X` where the documentation disagrees, where the state depends on hardware it does not model, or where a pad is held. It never picks a level. Checks do not read `X` as a pass. The `idle-driven-low` check requires a low level, and the co-simulation refuses any window that contains an unknown level. Treat an `X` on a pin you care about as a question the emulator cannot answer.
 
-For GPIO25, 27 and 32, reset output-disable can establish high impedance
+Patch 0029 tags a known clear-to-clear `DIG_PAD_HOLD` write as `W ... hold-clear`.
+It counts in the pin's audit and therefore prevents an unused-pin check from
+passing. Only the first effective configuration time used by the boot-reset check
+excludes it; other `rtcio` writes remain configuring writes. See the
+[tap contract](../tools/esp32/qemu/README.md#patch-0007-pin-tap-trace-tap-1).
+
+For modeled output pads, reset output-disable can establish high impedance
 without making unknown register bits or pulls known. `reset-pad` identifies a
-reset-owned high-impedance state with no pull; `reset-oe` can still have an
+reset-owned high-impedance state with no pull; `reset-oe` can have a known or
 unknown pull. The decoder validates reset-pad provenance, including matching
 causes for a digital reset.
 

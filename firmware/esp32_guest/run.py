@@ -5,11 +5,11 @@ import json
 import tempfile
 from pathlib import Path
 
+from tracecad.circuits.garage.controller import controller_report
 from tracecad.lab_firmware import (
     OUTPUT_LIMIT,
     _bootloader_entry_line,
     _collect_output,
-    controller_report,
     make_flash,
 )
 

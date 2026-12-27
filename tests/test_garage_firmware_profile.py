@@ -3,8 +3,9 @@
 import importlib
 
 from tracecad import evidence
+from tracecad.circuits import registry
 from tracecad.circuits.garage import rmt
-from tracecad.esp32 import accept_faults, scenarios, tap
+from tracecad.esp32 import accept_faults, scenarios
 
 CHANNEL_PIN = {"door": 25, "light": 27, "lock": 32}
 PULSES = ((25, 87, 250_000_000), (27, 88, 250_000_000), (32, 89, 2_200_000_000))
@@ -56,10 +57,10 @@ def test_existing_consumer_values():
     assert evidence.FAULT_RELAY_PINS == (25, 27, 32)
     assert evidence.FAULT_TRIGGER_PIN == 25
     assert scenarios.PINS == (25, 26, 27, 32)
-    assert scenarios._RELAY_PINS == (25, 27, 32)
-    assert scenarios._PULSES == PULSES
-    assert scenarios._MARKERS == MARKERS
-    assert tap._SEQUENCE_PADS == (25, 27, 32)
+    profile = registry.legacy_acceptance_profile()
+    assert tuple(pulse.gpio for pulse in profile.pulses) == (25, 27, 32)
+    assert tuple((pulse.gpio, pulse.signal, pulse.width_ns) for pulse in profile.pulses) == PULSES
+    assert profile.markers == MARKERS
     assert accept_faults.TRIGGER == "gpio25=H+125000000"
     assert [tuple(case) for case in accept_faults.CASES] == list(CASES)
     assert rmt.PINS == CHANNEL_PIN

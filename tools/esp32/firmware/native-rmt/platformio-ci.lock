@@ -1,0 +1,8 @@
+8026	83ef4f2c3acd6e4f4fb19a195b24a685add6fc023a7df512684059cb966b1816	https://dl.registry.platformio.org/download/platformio/platform/espressif32/6.12.0/espressif32-6.12.0.tar.gz
+8070	7dbcfb86f9dfd5ecf6c881ed8226239d9ef63f27e1e1a2ddd87a87762e2ffbc9	https://dl.registry.platformio.org/download/platformio/tool/framework-arduinoespressif32/3.20017.241212+sha.dcc1105b/framework-arduinoespressif32-3.20017.241212+sha.dcc1105b.tar.gz
+8161	e15f7afad5b918667adf656a647f07cbffc8490a019a5d2b09bb42711d56f883	https://dl.registry.platformio.org/download/platformio/tool/tool-esptoolpy/2.40900.250804/tool-esptoolpy-2.40900.250804.tar.gz
+13883	0a3ae8d27639827209bdffdc1428b3cc15761eacac81d7a80cdea64a600c070a	https://dl.registry.platformio.org/download/platformio/tool/tool-mkfatfs/2.0.1/tool-mkfatfs-linux_x86_64-2.0.1.tar.gz
+8173	272f75679b1b5562ee712375ce32701f101e498b19c8b2ad1a3766885823dc8f	https://dl.registry.platformio.org/download/platformio/tool/tool-mklittlefs/1.203.210628/tool-mklittlefs-linux_x86_64-1.203.210628.tar.gz
+8174	0d8b3c9be9bd5d1f98a9293e334d7d88b8bcd2b4863a07e3f90a7da9e228425d	https://dl.registry.platformio.org/download/platformio/tool/tool-mkspiffs/2.230.0/tool-mkspiffs-linux_x86_64-2.230.0.tar.gz
+8192	289b1abf389b730ab5a1018ed9fc84e22d301e0d16c64548eb9db5bf8ba59d06	https://dl.registry.platformio.org/download/platformio/tool/tool-scons/4.40801.0/tool-scons-4.40801.0.tar.gz
+12549	d356109e30ed9cbcfaba5fdee821b188fbc0781f5843aad490e20e9ac7b228dc	https://dl.registry.platformio.org/download/espressif/tool/toolchain-xtensa-esp32/8.4.0+2021r2-patch5/toolchain-xtensa-esp32-linux_x86_64-8.4.0+2021r2-patch5.tar.gz

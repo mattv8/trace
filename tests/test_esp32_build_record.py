@@ -156,6 +156,94 @@ def test_a_matching_record_gives_the_verified_claim_and_names_its_bytes(tmp_path
     assert found.sha256 == hashlib.sha256((build / "build.json").read_bytes()).hexdigest()
 
 
+def test_legacy_record_has_no_acceptance_profile(tmp_path):
+    found = records.read_build_record(build_dir(tmp_path, record=record_for()), COMMIT)
+    assert found.acceptance_profile is None
+
+
+def test_profile_fixture_without_acceptance_profile_is_refused(tmp_path):
+    data = fixture_record(profile="fixture-profile-rmt")
+    with pytest.raises(ValueError, match="acceptance profile"):
+        records.read_build_record(build_dir(tmp_path, record=data), COMMIT)
+
+
+def test_legacy_record_with_acceptance_profile_is_refused(tmp_path):
+    data = fixture_record(acceptance_profile={"sha256": "a" * 64})
+    with pytest.raises(ValueError, match="acceptance profile"):
+        records.read_build_record(build_dir(tmp_path, record=data), COMMIT)
+
+
+@pytest.mark.parametrize("sidecar", ["file", "symlink", "dangling"])
+@pytest.mark.parametrize("kind", ["fixture", "firmware-image"])
+def test_legacy_record_refuses_acceptance_sidecar(tmp_path, sidecar, kind):
+    data = fixture_record() if kind == "fixture" else record_for(subject=kind)
+    build = build_dir(tmp_path, record=data)
+    path = build / "acceptance.json"
+    if sidecar == "file":
+        path.write_text("{}")
+    else:
+        path.symlink_to(build / ("firmware.bin" if sidecar == "symlink" else "missing"))
+    with pytest.raises(ValueError, match="acceptance profile"):
+        records.read_build_record(build, COMMIT)
+
+
+@pytest.mark.parametrize("tamper", [None, "profile", "profile-whitespace", "source", "extra", "symlink", "commit",
+                                     "missing-profile", "profile-symlink", "declaration", "pio-missing", "pio-other"])
+def test_profile_fixture_reads_bound_profile_and_sources(tmp_path, tamper):
+    from tracecad.esp32.acceptance_profile import parse_profile
+
+    example = Path(__file__).resolve().parents[1] / "firmware/esp32_profile_example"
+    raw = (example / "acceptance.json").read_bytes()
+    profile = parse_profile(raw)
+    files = {name: (example / name).read_bytes() for name in profile.sources}
+    data = record_for(subject="fixture", profile="fixture-profile-rmt", pio_env="native-rmt",
+                      fixture_commit=COMMIT, fixture_commit_verified=True,
+                      controller_sources={name: hashlib.sha256(content).hexdigest() for name, content in files.items()},
+                      acceptance_profile={"sha256": profile.sha256, "file_sha256": hashlib.sha256(raw).hexdigest()})
+    build = build_dir(tmp_path, record=data)
+    (build / "acceptance.json").write_bytes(raw)
+    for name, content in files.items():
+        path = build / "sources" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    if tamper == "profile":
+        (build / "acceptance.json").write_bytes(raw.replace(b"50000000", b"40000000"))
+    elif tamper == "profile-whitespace":
+        (build / "acceptance.json").write_bytes(raw + b" ")
+    elif tamper == "source":
+        (build / "sources" / profile.sources[0]).write_bytes(b"changed")
+    elif tamper == "extra":
+        (build / "sources" / "extra.cpp").write_bytes(b"extra")
+    elif tamper == "symlink":
+        source = build / "sources" / profile.sources[0]
+        source.unlink()
+        source.symlink_to(example / profile.sources[0])
+    elif tamper == "commit":
+        data["fixture_commit"] = "a" * 40
+        (build / "build.json").write_text(json.dumps(data), encoding="utf-8")
+    elif tamper == "missing-profile":
+        (build / "acceptance.json").unlink()
+    elif tamper == "profile-symlink":
+        (build / "acceptance.json").unlink()
+        (build / "acceptance.json").symlink_to(example / "acceptance.json")
+    elif tamper == "declaration":
+        data["controller_sources"] = {}
+        (build / "build.json").write_text(json.dumps(data), encoding="utf-8")
+    elif tamper in ("pio-missing", "pio-other"):
+        if tamper == "pio-missing":
+            del data["pio_env"]
+        else:
+            data["pio_env"] = "another-env"
+        (build / "build.json").write_text(json.dumps(data), encoding="utf-8")
+    if tamper:
+        with pytest.raises(ValueError):
+            records.read_build_record(build, COMMIT)
+        return
+    found = records.read_build_record(build, COMMIT)
+    assert found.acceptance_profile == profile
+    assert found.validated_sources == data["controller_sources"]
+
+
 def test_no_record_is_none_so_the_claim_stays_unverified(tmp_path):
     assert records.read_build_record(build_dir(tmp_path), COMMIT) is None
 

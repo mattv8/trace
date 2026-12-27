@@ -12,6 +12,11 @@ from pathlib import Path
 from typing import NamedTuple
 
 from tracecad import evidence, lab_evidence, pintrace
+from tracecad.esp32.acceptance_profile import (
+    MAX_PROFILE_BYTES,
+    AcceptanceProfile,
+    parse_profile,
+)
 from tracecad.evidence import Method, SubjectKind, Target, _json_loads
 
 
@@ -109,6 +114,7 @@ class BuildRecord(NamedTuple):
     validated_sources: dict[str, str] | None = None
     # The toolchain the build record states, as name and version pairs; None when the record states none.
     toolchain: dict[str, str] | None = None
+    acceptance_profile: AcceptanceProfile | None = None
 
 
 def build_record_intervention(record: BuildRecord) -> evidence.Intervention:
@@ -120,6 +126,8 @@ def build_record_intervention(record: BuildRecord) -> evidence.Intervention:
         flags += (f", fixture_commit {record.fixture_commit or 'none'}"
                   f", fixture_commit_verified={_word(record.fixture_commit_verified)}")
         checked += " and the fixture sources' sha256"
+    if record.acceptance_profile is not None:
+        checked += f" and acceptance profile sha256 {record.acceptance_profile.sha256}"
     return evidence.Intervention(id="build-record", kind="environment",
                                  description=f"build record sha256 {record.sha256}: checked against it, {checked}; "
                                              f"the record is not signed, so this shows consistency only, not where the build came from; "
@@ -187,7 +195,7 @@ def read_build_record(build: Path, source_commit: str | None) -> BuildRecord | N
             type(name) is str and type(digest) is str and re.fullmatch(r"[0-9a-f]{64}", digest)
             for name, digest in controllers.items())):
         raise ValueError("build record lists its controller sources in a malformed way")
-    if controllers is not None and set(controllers) != set(CONTROLLER_SOURCES):
+    if controllers is not None and data.get("profile") != "fixture-profile-rmt" and set(controllers) != set(CONTROLLER_SOURCES):
         raise ValueError("build record lists incorrect controller sources")
     version = data.get("firmware_version")
     if version is not None and not (type(version) is str and re.fullmatch(VERSION_PATTERN, version)):
@@ -202,6 +210,33 @@ def read_build_record(build: Path, source_commit: str | None) -> BuildRecord | N
     test_key = data.get("test_key_public_sha256")
     if type(profile) is not str or not re.fullmatch(evidence.TARGET_PATTERN, profile):
         raise ValueError("build record has a missing or malformed profile")
+    acceptance = None
+    if profile == "fixture-profile-rmt":
+        if kind != "fixture":
+            raise ValueError("build record acceptance profile requires a fixture")
+        if (type(data.get("fixture_commit_verified")) is not bool
+                or fixture_commit != commit or fixture_verified != verified):
+            raise ValueError("build record acceptance profile names inconsistent source snapshots")
+        metadata = data.get("acceptance_profile")
+        if type(metadata) is not dict or set(metadata) != {"sha256", "file_sha256"}:
+            raise ValueError("build record acceptance profile is missing or malformed")
+        try:
+            directory = os.open(build, _DIR_FLAGS)
+            try:
+                profile_data = _read_child(directory, "acceptance.json", MAX_PROFILE_BYTES)
+                acceptance = parse_profile(profile_data)
+            finally:
+                os.close(directory)
+        except (OSError, ValueError):
+            raise ValueError("build record acceptance profile is unreadable") from None
+        if metadata["sha256"] != acceptance.sha256 or metadata["file_sha256"] != hashlib.sha256(profile_data).hexdigest():
+            raise ValueError("build record acceptance profile digest does not match")
+        if data.get("pio_env") != acceptance.target:
+            raise ValueError("build record acceptance profile target does not match pio environment")
+        if set(controllers) != set(acceptance.sources):
+            raise ValueError("build record acceptance profile source list does not match")
+    elif "acceptance_profile" in data or os.path.lexists(build / "acceptance.json"):
+        raise ValueError("build record acceptance profile has an incorrect build profile")
     if target is not None and type(target) is not str:
         raise ValueError("build record names a malformed target")
     if test_key is not None and not (type(test_key) is str and re.fullmatch(r"[0-9a-f]{64}", test_key)):
@@ -214,16 +249,21 @@ def read_build_record(build: Path, source_commit: str | None) -> BuildRecord | N
         if outputs[name]["sha256"] != _hash_file(
                 build / name, limit=ELF_LIMIT if name == "firmware.elf" else FLASH_PART_LIMIT):
             raise ValueError("build output does not match its build record")
-    return BuildRecord(sha256=hashlib.sha256(raw).hexdigest(), tool_content_sha256=tool,
+    result = BuildRecord(sha256=hashlib.sha256(raw).hexdigest(), tool_content_sha256=tool,
                        source_commit_verified=verified, fixture_commit_verified=fixture_verified,
                        verified=claim, kind=kind, controller_sources=controllers, firmware_version=version,
                        fixture_commit=fixture_commit, profile=profile, manifest_target=target,
                        test_key_public_sha256=test_key, firmware_image_sha256=outputs["firmware.bin"]["sha256"],
-                       outputs={name: outputs[name]["sha256"] for name in BUILD_OUTPUTS}, toolchain=toolchain)
+                       outputs={name: outputs[name]["sha256"] for name in BUILD_OUTPUTS}, toolchain=toolchain,
+                       acceptance_profile=acceptance)
+    return check_fixture_sources(result, build / "sources") if acceptance else result
 
 
 def check_fixture_sources(record: BuildRecord, sources: Path) -> BuildRecord:
     """A fixture's sources directory must hold exactly the files the record lists, with the record's SHA-256 each."""
+    if record.acceptance_profile is not None:
+        return record._replace(validated_sources=_check_profile_sources(
+            record.controller_sources, record.acceptance_profile, sources))
     if record.controller_sources is None:
         raise ValueError("build record lists no controller sources")
     if set(record.controller_sources) != set(CONTROLLER_SOURCES):
@@ -245,6 +285,42 @@ def check_fixture_sources(record: BuildRecord, sources: Path) -> BuildRecord:
         if _hash_file(sources / name, limit=SOURCE_FILE_LIMIT) != digest:
             raise ValueError(f"fixture source {name} differs from its build record")
     return record._replace(validated_sources=dict(record.controller_sources))
+
+
+def _check_profile_sources(expected: dict[str, str] | None, profile: AcceptanceProfile, sources: Path) -> dict[str, str]:
+    if expected is None or set(expected) != set(profile.sources):
+        raise ValueError("acceptance profile source list does not match")
+    found = {}
+
+    def visit(directory: int, prefix: str) -> None:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                name = f"{prefix}{entry.name}"
+                if entry.is_dir(follow_symlinks=False):
+                    if not any(path.startswith(name + "/") for path in expected):
+                        raise ValueError("acceptance profile contains an undeclared directory")
+                    child = os.open(entry.name, _DIR_FLAGS, dir_fd=directory)
+                    try:
+                        visit(child, name + "/")
+                    finally:
+                        os.close(child)
+                else:
+                    if name not in expected:
+                        raise ValueError("acceptance profile contains an undeclared source")
+                    found[name] = hashlib.sha256(_read_child(directory, entry.name, SOURCE_FILE_LIMIT)).hexdigest()
+
+    try:
+        _require_dir_fd()
+        directory = os.open(sources, _DIR_FLAGS)
+        try:
+            visit(directory, "")
+        finally:
+            os.close(directory)
+    except OSError:
+        raise ValueError("acceptance profile sources are unreadable") from None
+    if found != expected:
+        raise ValueError("acceptance profile sources do not match the build record")
+    return found
 
 
 

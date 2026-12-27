@@ -3,8 +3,8 @@ import type { LabCheck } from './lab'
 // Field names follow what _record_view and firmware_view return in tracecad/lab_evidence.py (the endpoint passes the Python records through).
 
 export type EvidenceMethod = 'calculation' | 'mock' | 'emulated-peripheral' | 'emulated-system'
-export type InterventionKind = 'environment' | 'guest-state' | 'guest-image'
-export type FirmwareGateId = 'firmware-pulses' | 'firmware-faults' | 'firmware-network'
+export type InterventionKind = 'environment' | 'guest-state' | 'guest-image' | 'acceptance-profile'
+export type FirmwareGateId = 'firmware-pulses' | 'firmware-faults' | 'firmware-network' | 'firmware-profile-pulses' | 'firmware-profile-faults'
 export type EvidenceReproducibility = 'shape' | 'outcome'
 export type PinDrive = 'high' | 'low' | 'hiz' | 'unknown'
 export type PinPull = 'none' | 'up' | 'down' | 'unknown'
@@ -71,6 +71,7 @@ export const TARGET_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/
 export type FirmwareEvidenceRecordView = {
   sha256: string
   method: EvidenceMethod
+  acceptance_profile?: { version: 1; sha256: string }
   network_suite?: { id: string; title: string; sha256: string; driver_sha256: string; scenarios: { id: string; title: string; checks: string[] }[] }
   subject: {
     kind: EvidenceSubjectKind
@@ -140,6 +141,8 @@ export const GATE_NAMES: Record<FirmwareGateId, string> = {
   'firmware-pulses': 'Output pulses',
   'firmware-faults': 'Fault runs',
   'firmware-network': 'Network behavior',
+  'firmware-profile-pulses': 'Output pulses, acceptance profile',
+  'firmware-profile-faults': 'Fault runs, acceptance profile',
 }
 
 export const METHOD_COPY: Record<EvidenceMethod, { heading: string; sentence: string }> = {
@@ -162,12 +165,14 @@ export const INTERVENTION_KIND_WORDS: Record<InterventionKind, string> = {
   environment: 'Environment',
   'guest-state': 'Guest state',
   'guest-image': 'Guest image',
+  'acceptance-profile': 'Acceptance profile',
 }
 
 const INTERVENTION_CONSEQUENCES: Record<InterventionKind, string> = {
   environment: 'Emulator condition. The image ran without changes under it.',
   'guest-state': 'Written into the running image from outside. Results show the firmware after this write, not on its own.',
   'guest-image': 'This image differs from the release build. Results apply to this image only.',
+  'acceptance-profile': 'This identifies the criteria used to judge this record, not a change to the firmware.',
 }
 
 export const STEERED_WORD = 'Unmodified image, steered execution'
@@ -211,8 +216,12 @@ export function mockPassReason(gate: FirmwareGateView, method: EvidenceMethod): 
 
 // A gate that passed is "met in emulation", or "met by calculation" for the host capture. The
 // faults gate never reads as met: it records observations.
+export function isFaultGate(id: FirmwareGateId): boolean {
+  return id === 'firmware-faults' || id === 'firmware-profile-faults'
+}
+
 export function gateBadge(gate: FirmwareGateView, method: EvidenceMethod): Badge {
-  if (gate.gate === 'firmware-faults') {
+  if (isFaultGate(gate.gate)) {
     return gate.passed ? { status: 'neutral', word: 'Recorded' } : { status: 'warning', word: 'Incomplete' }
   }
   if (!gateMet(gate, method)) return { status: 'warning', word: 'Blocked' }

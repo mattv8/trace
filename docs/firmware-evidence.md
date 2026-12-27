@@ -20,7 +20,7 @@ A record's `method` says what produced it. The table lists each label the code d
 |---|---|---|---|
 | `calculation` | The host's encoded RMT ticks, captured on the host. No chip was emulated. | The `lab-stimulus` and `export-stimulus` gates: a circuit input, from a known capture. | Any firmware gate. The Lab's copy says: "Encoded RMT ticks captured on the host. No chip was emulated." |
 | `mock` | Not written by any code in this version. | Nothing. No gate lists `mock`. | Everything. The Lab's copy says: "A mock result cannot meet a firmware gate." |
-| `emulated-peripheral` | The pulse acceptance and the fault acceptance. Both run fixture firmware with the real IDF driver on the patched emulator, with no network. | The `firmware-pulses` gate, which the pulse acceptance produces; the `firmware-faults` gate, which the fault acceptance produces; and the `lab-stimulus` gate by its list. | Physical pin timing, drive strength and power-up glitches, and any board other than the subject target. |
+| `emulated-peripheral` | Pulse and fault acceptance run fixture firmware on the patched emulator without a network. The legacy fixture uses the IDF driver. Profile checks observe the output, not which driver produced it. | The legacy `firmware-pulses` and `firmware-faults` gates, or the separate profile gates described below. | Physical pin timing, drive strength and power-up glitches, and any board other than the subject target. |
 | `emulated-system` | The network command, `tracecad esp32 accept-network`. It runs a production image in the emulator, on a simulated network, against a network suite. | The `firmware-network` gate, which the network command produces, and the `lab-stimulus` gate by its list. | A real Home Assistant, GitHub-initiated updates, RF, range and antenna, and the WPA2 handshake and encryption, as the fixed exclusions list them. |
 
 A fault record meets the `firmware-faults` gate only when every fault scenario passes all its checks and the record has no blocker. A record of a run in which the model reports a case it does not implement does not meet it. See [what to expect from a real run](esp32-lab.md#what-to-expect-from-a-real-run).
@@ -31,11 +31,12 @@ No code in this version writes a record with method `mock`. The Lab can still sh
 
 An intervention is any change made to the system under test, or to its emulator, that a real board would not have. A record lists every intervention, so a reader can see what was done to the system before judging the result. Each intervention has an `id`, a `kind` and a description.
 
-The three kinds the code defines:
+The intervention kinds used by these records:
 
 - `environment`: a condition of the emulator, such as the seed, the instruction-count options, the RTC base, a synthetic eFuse, the flash image or the image that ran. The firmware ran unchanged under it. The pulse acceptance records six of these. Both acceptance commands also record the fixture's build record as an environment intervention with the id `build-record`, and the record's digest is in its description. The fault acceptance adds one environment intervention for each case whose action is not a poke: its id is the case id, then `fault-0-`, then the action's name, as in `A7-dig-fault-0-reset`. The network command records its own environment interventions, listed in [the network record](#the-network-record).
 - `guest-state`: a write made into the running image from outside, such as a memory or register write. The firmware then runs in a state the real image would not reach by itself. The gate requires the intervention's `image_sha256` to match the subject's firmware, a positive `count`, and a non-empty `confirmed_by`. A record with a `guest-state` intervention carries the label "unmodified image, steered execution". The pulse acceptance writes none. The fault acceptance writes one for each poke case: `A9-gpio-out`, `A9-gpio-enable`, `A9-gpio-out-sel`, `A9-idle-level` and `A9-end-marker`. Each records the image's SHA-256, a `count` of 1 when the poke's pair holds the write, and the write that confirms it in `confirmed_by`. A poke whose pair holds no write has a `count` of 0 and no confirmation, and the gate blocks it. The network command writes none.
 - `guest-image`: an image that differs from the release build. The gates allow it, but no code in this version writes a record with this kind. A result that uses it applies to that image only.
+- `acceptance-profile`: identifies the captured profile for a custom fixture. Its `image_sha256` field carries the profile's canonical digest, not a firmware image digest. It accompanies the `build-record` intervention.
 
 ## The subject
 
@@ -45,12 +46,12 @@ A record's subject has a kind and a target. The acceptance commands take both fr
 
 | Subject word in `build.json` | Kind in the evidence | What the build is |
 |---|---|---|
-| `fixture` | `fixture` | A test application that links the controller sources. It is the build the pulse and fault acceptances run. |
+| `fixture` | `fixture` | A test application built for pulse and fault acceptance. The legacy garage fixture links its controller sources; a custom fixture uses the sources in its acceptance profile. |
 | `firmware-image` | `production-image` | The firmware's own environment, unchanged. |
 | `profile-image` | `profile-image` | An image of a derived profile: another board or environment built from the repository's flags. It is not the firmware's production image. |
 | `test-key-image` | `test-key-image` | A build with a substituted test signing key, whatever its profile. |
 
-**The target** is the build profile's name, as the record states it in `profile`. It is a name, not a board. The build tool ships the profiles `tinypico`, `mini` and `fixture-native-rmt`, and a record of a derived profile names that profile. The page shows the name as given. A name must match `^[a-z0-9][a-z0-9._-]{0,63}$` (`TARGET_PATTERN` in `tracecad/evidence.py`).
+**The target** is the build profile's name, as the record states it in `profile`. It is a name, not a board. The build tool ships the profiles `tinypico`, `mini` and `fixture-native-rmt`; a source-owned acceptance profile uses the separate build target `fixture-profile-rmt`. A record of a derived profile names that profile. The page shows the name as given. A name must match `^[a-z0-9][a-z0-9._-]{0,63}$` (`TARGET_PATTERN` in `tracecad/evidence.py`).
 
 **A build directory without a build record** is refused by `tracecad esp32 accept`, `tracecad esp32 accept-faults` and `tracecad esp32 accept-network`. The message is "build record is required", and the command exits with status 2 and writes no record. A record that is present but does not match its outputs, or names another source commit, is refused with its own message in the same way.
 
@@ -68,7 +69,30 @@ A gate is a named claim about a record. The code's allow-lists decide what the g
 | `lab-stimulus` | This pin trace may drive Lab co-simulation | `calculation`, `emulated-peripheral`, `emulated-system` | none; it reads a stimulus, not scenarios | any | `environment`, `guest-state`, `guest-image` | none |
 | `export-stimulus` | This stimulus may feed PCB export qualification | `calculation` | none | none | none | none |
 
-Every result of the `firmware-faults` gate carries the label "reports closure durations and answers no safety question" (`_result` in `tracecad/evidence.py`). A fault record is a statement about what the model recorded in each case. It is not a statement that the event is safe.
+Every result of either fault gate carries the label "reports closure durations and answers no safety question" (`_result` in `tracecad/evidence.py`). A fault record is a statement about what the model recorded in each case. It is not a safety pass or a statement that the event is safe.
+
+### Acceptance-profile gates
+
+For a custom fixture, `firmware-profile-pulses` derives its claim, scenario IDs
+and required checks from the validated acceptance profile. `firmware-profile-faults`
+requires the profile's named fault cases. Both require a fixture subject,
+`emulated-peripheral` method and shape repeatability. The profile fault gate also
+accepts the guest-state interventions used for pokes. They are distinct from the
+garage gates: a custom record cannot satisfy `firmware-pulses` or `firmware-faults`.
+The Lab displays fault records as Recorded or Incomplete, not as a safety result.
+
+The record embeds the acceptance profile, its canonical SHA-256 and a `pulses` or
+`faults` acceptance kind; its separate `acceptance-profile` intervention binds the
+same digest. Evaluation rejects missing, inconsistent or mixed profile identity.
+Compare the digest with the intended contract: a self-consistent record alone
+cannot establish that the contract was the one intended. The build record and the
+captured profile bind source and output identities, but neither the record nor its
+digest authenticates a wholesale replacement.
+
+Offline evaluation checks the recorded scenario checks and consistency against the
+embedded contract. It does not rerun the firmware or reconstruct discarded UART
+logs. Profiled records cannot be replayed as legacy garage circuit stimuli. See
+[acceptance profiles](esp32-lab.md#acceptance-profiles) for the schema and workflow.
 
 ### What `firmware-network` reads
 
@@ -150,7 +174,7 @@ The code defines two kinds. Each claims a different thing.
 
 The fault scenarios use `shape` and also two checks that compare the runs beyond the shape:
 
-- `sequence`: every run's fault sequence must equal the first run's, in order. The sequence holds the `F` begin and end records, each reset record with its mask and causes, and each change of a relay pad (GPIO25, 27 or 32), in the tap's own order. It holds no times, so it shows where a reset lies among the relay changes, which the shape does not show.
+- `sequence`: every run's fault sequence must equal the first run's, in order. The sequence holds the `F` begin and end records, each reset record with its mask and causes, and each change of a watched output pad, in the tap's own order. For the legacy garage fixture those pads are GPIO25, 27 and 32; for a custom fixture they come from the profile. It holds no times, so it shows where a reset lies among the output changes, which the shape does not show.
 - `closures-agree`: every run must give a closure list, and every list must match the first run's in length and, at each position, in fault name, pin, and whether the closure ended. Closure times are not compared. A CPU-timed closure is not reproducible to the nanosecond, so the times are not part of this check. The stored closure times are the first run's.
 
 ## The network record
@@ -204,7 +228,7 @@ A record shows what it states and what its content allows. It does not show who 
 
 - **Who wrote a record.** A record's name is the SHA-256 digest of its canonical content. A name that matches its content shows that the content is the content the name was computed from. It does not show who wrote the content. Nothing is signed. The build record's own statement says the same: the record is not signed, so it shows consistency only, not where the build came from (`tracecad/esp32/record.py`).
 - **A record placed by hand.** A well-formed record that is put in the store by hand, under its own digest, is read and shown like a record a command wrote. Its gates are evaluated on its content, and the page shows the result.
-- **What a gate checks.** A gate evaluates the record's content. It cannot check that the runs the record describes happened. For the fault gate, the evaluation also refuses a record whose own content contradicts what the command can write, such as a closure on a pin that is not one of the relay pins (25, 27 or 32), or a closure duration outside its window.
+- **What a gate checks.** A gate evaluates the record's content. It cannot check that the runs the record describes happened. Fault evaluation also refuses contradictory content, such as a closure outside the permitted pins or a closure duration outside its window. For the legacy garage gate the permitted relay pins are 25, 27 and 32; for a profile gate they come from the profile.
 - **The build claim.** The Source line on the page shows the commit from the record's subject, and the claim about that commit comes from the build record. The acceptance command reads the build record and checks each output's bytes against the SHA-256 the record states, before it uses the record (`read_build_record`, `tracecad/esp32/record.py`). The page says "per the image's build record" when the claim is verified and "build record does not confirm this commit" when it is not.
 - **The store.** The store's root is created with mode 0700, for the owner only, when it does not exist; an existing root keeps its mode (`tracecad/store.py`). The evidence readers refuse a symbolic link at the evidence directory and at a record or pin-trace file (`tracecad/lab_evidence.py`). Otherwise they resolve the project as the rest of the application does. Reading a project's own files, its design, its head and its revision sources, has no size limit.
 - **The reader's bounds.** The Lab reads at most 64 record files and 8 other files. A record file over 1 MiB, a pin trace over 8 MiB, a trace longer than 900 seconds, a trace with more than 10,000 events, or more than 1,024 resets is refused. The view shows at most 2 MiB of one record and 16 MiB of records in all. A file over a bound is listed as unreadable or refused, and is not shown in part.

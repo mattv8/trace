@@ -6,6 +6,7 @@ import sys
 import pytest
 
 from tracecad import lab_firmware
+from tracecad.circuits.garage.controller import controller_report
 
 
 def test_backends_are_presence_only(monkeypatch):
@@ -66,7 +67,7 @@ def test_controller_observations_require_unique_complete_events():
                "TRACE_PULSE 27 1 250 80000 1 250000 250001",
                "TRACE_PULSE 32 2 250 704000 0 2200000 2200001"]
     def report(lines, target="timed-fake-rmt"):
-        return lab_firmware.controller_report("\n".join(lines).encode(), target)
+        return controller_report("\n".join(lines).encode(), target)
 
     assert report(events)["pass"]
     assert not report(events + [events[-1]])["pass"]
@@ -81,7 +82,7 @@ def test_controller_observations_require_unique_complete_events():
     assert not native["pass"]
     assert native["model"] == "native-rmt/guest-driver"
     assert native["measurement"] == "unsupported"
-    report = lab_firmware.controller_report(b"TRACE_CHECK secret 1\n", "timed-fake-rmt")
+    report = controller_report(b"TRACE_CHECK secret 1\n", "timed-fake-rmt")
     assert not report["pass"]
     assert "secret" not in str(report)
 

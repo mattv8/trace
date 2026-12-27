@@ -32,7 +32,7 @@
   },
   {
     "name": "trace-gpio-pads",
-    "version": "1",
+    "version": "2",
     "validation": "self-authored",
     "rules": [
       {
@@ -75,13 +75,13 @@
         "id": "high-needs-pad-driver-written",
         "basis": "documented",
         "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, Register 6.30 (GPIO_PINn_REG), reset value of PAD_DRIVER",
-        "text": "A pad whose PAD_DRIVER has never been written resolves a high level to X, because the TRM gives PAD_DRIVER an unknown reset value: the pad could be high or released. A low level stays L. This governs the first state of every pad until the firmware writes PAD_DRIVER."
+        "text": "A pad whose PAD_DRIVER has never been written resolves a high level to X, because the TRM gives PAD_DRIVER an unknown reset value: the pad could be high or released. A low level stays L. This governs a matrix-driven pad until the firmware writes PAD_DRIVER; the reset output-disable state takes precedence."
       },
       {
         "id": "select-unset-until-written",
         "basis": "documented",
         "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, Register 6.32 (GPIO_FUNCn_OUT_SEL_CFG), reset value",
-        "text": "A pad whose output select has never been written resolves to unset, because the TRM gives the select register a reset value of x. A partly written select also reads unset."
+        "text": "A matrix-routed pad whose output select has never been written resolves to unset, because the TRM gives the select register a reset value of x. A partly written select also reads unset; the reset output-disable state takes precedence."
       },
       {
         "id": "constant-enable-signals",
@@ -153,13 +153,13 @@
         "id": "matrix-inputs-survive-reset",
         "basis": "assumed",
         "reference": "none: project assumption",
-        "text": "Supplied signal levels and enables survive a GPIO reset, because the TRM does not say they are cleared. After a digital reset a pad reads X with its pull and source iomux0, not unset, until function 2 is selected. If this assumption is wrong, a pad rerouted after a reset shows the old supplied level as if it were current, silently."
+        "text": "Supplied signal levels and enables survive a GPIO reset, because the TRM does not say they are cleared. A digital reset selects function 0 and initially disables output on the output pads; after that reset state is invalidated, function 0 reads X with its pull and source iomux0 rather than unset. If this assumption is wrong, a pad rerouted after a reset shows the old supplied level as if it were current, silently."
       }
     ]
   },
   {
     "name": "trace-iomux-rtcio-pads",
-    "version": "1",
+    "version": "2",
     "validation": "self-authored",
     "rules": [
       {
@@ -190,7 +190,13 @@
         "id": "function-0-unknown",
         "basis": "assumed",
         "reference": "none: project assumption",
-        "text": "The model reports a pad selected to function 0 as unknown, with source iomux0, even where Table 6.10-1 names that function GPIOn, because neither source says function 0 routes through the matrix. Every output pad reads X with its pull and source iomux0 at reset, until function 2 is selected. If this assumption is wrong, a pad driven through function 0 shows unknown where the chip drives it: visible, and the level is hidden rather than shown wrong."
+        "text": "Once the reset output-disable state no longer applies, the model reports a digitally routed pad selected to function 0 as unknown, with source iomux0, even where Table 6.10-1 names that function GPIOn, because neither source says function 0 routes through the matrix. Hold and RTC routing take precedence. If this assumption is wrong, a pad driven through function 0 shows unknown where the chip drives it: visible, and the level is hidden rather than shown wrong."
+      },
+      {
+        "id": "reset-output-disable",
+        "basis": "documented",
+        "reference": "ESP32 Series Datasheet v5.3, appendix A.1, note 9 (pins output-disabled during reset); patches 0016 and 0028",
+        "text": "At GPIO reset the model disables every output pad independently of the unknown matrix settings. With digital routing and no hold, it reports Z with the resolved pull and source reset-pad when the pull is N, or reset-oe otherwise. An IO_MUX write, active hold or RTC route, a known PIN register, an enabled GPIO output, or a known output selector that is not a disabled GPIO output ends this reset state; preloading a disabled software output alone does not. A retained RTC hold or uncertain RTC state can instead make the pad X X hold across a digital reset."
       },
       {
         "id": "touch-pull-digital",
@@ -280,7 +286,7 @@
         "id": "held-pads-unknown",
         "basis": "assumed",
         "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, section 6.7, Register 6.46 and Table 6.13-1 (pad hold); ESP-IDF v4.4.7, components/soc/esp32/gpio_periph.c (GPIO_HOLD_MASK, the DIG_PAD_HOLD bits)",
-        "text": "A pad whose hold bit is set reports an unknown drive and pull, with source hold, whatever is configured; the model does not latch the level the pad held. The hold bits are the DIG_PAD_HOLD bits given by GPIO_HOLD_MASK, and the RTC pad hold bits. If this assumption is wrong, the record hides the pad's level behind unknown: visible, with no wrong level shown."
+        "text": "An output pad whose hold bit is set reports an unknown drive and pull, with source hold, whatever is configured; the model does not latch the level the pad held. The hold bits are the DIG_PAD_HOLD bits given by GPIO_HOLD_MASK, and the RTC pad hold bits. An unmodelled RTC_CNTL write that may force hold or isolation also makes all output pads X X hold until an RTC IO reset clears the uncertainty; a digital reset retains it. If this assumption is wrong, the record hides the pad's level behind unknown: visible, with no wrong level shown."
       },
       {
         "id": "sleep-fields-stored-only",
@@ -292,7 +298,7 @@
   },
   {
     "name": "trace-pin-tap",
-    "version": "1",
+    "version": "2",
     "validation": "self-authored",
     "rules": [
       {
@@ -323,7 +329,7 @@
         "id": "w-register-rules",
         "basis": "assumed",
         "reference": "none: project assumption",
-        "text": "A W record is written for writes to the GPIO output and enable registers, PIN, FUNCn_OUT_SEL, the IO_MUX and RTC IO pad registers and DIG_PAD_HOLD, and for an IO_MUX write before its U check, but not for IO_MUX_PIN_CTRL, the matrix input select registers or the sleep fields. If this assumption is wrong, a pad whose routing changes through an unrecorded register changes with no record, silently."
+        "text": "A W record is written for writes to the GPIO output and enable registers, PIN, FUNCn_OUT_SEL, the IO_MUX and RTC IO pad registers and DIG_PAD_HOLD, and for an IO_MUX write before its U check, but not for IO_MUX_PIN_CTRL, the matrix input select registers or the sleep fields. For each mapped DIG_PAD_HOLD bit in the addressed byte lanes, its W field is hold-clear only if that bit was clear before and after the write, no RTC pad uncertainty exists, and no other modelled hold applies; otherwise it is rtcio, including assertions and releases. Both labels count in the untouched-pad audit. If this assumption is wrong, an unrecorded write can escape the audit, or a mistaken hold-clear label can silently delay the first configuration time used by the boot-reset check."
       },
       {
         "id": "peripheral-cause",
@@ -1633,7 +1639,7 @@
   },
   {
     "name": "trace-supply-enable",
-    "version": "2",
+    "version": "3",
     "validation": "self-authored",
     "rules": [
       {
@@ -1652,7 +1658,7 @@
         "id": "enable-pads",
         "basis": "assumed",
         "reference": "ESP32 Series Datasheet v5.3, appendix A.4 (IO_MUX), column At Reset; ESP32 Technical Reference Manual v5.9, chapter 6, Table 6.10-1",
-        "text": "While the enable is low every pad's output is disabled, and it has the pull that the datasheet gives for the time of a reset: up on GPIO0, 1, 3, 5 to 11 and 15, down on GPIO2, 4 and 12, none on the others. If this assumption is wrong, a pull is missing in a chip without power, and an external part sets the level where the model shows a pull, silently."
+        "text": "While the enable is low every pad's output is disabled, and it has the pull that the datasheet gives for the time of a reset: up on GPIO0, 1, 3, 5 to 11 and 15, down on GPIO2, 4 and 12, none on the others. For an output pad the source is reset-pad when the pull is N and its reset state remains, and reset-oe otherwise. If this assumption is wrong, a pull is missing in a chip without power, and an external part sets the level where the model shows a pull, silently."
       },
       {
         "id": "enable-memories-read-zero",

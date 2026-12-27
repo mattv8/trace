@@ -4,6 +4,12 @@ import pytest
 
 from tracecad import cosim, evidence, pintrace
 from tracecad.circuits.garage import rmt as garage_rmt
+from tracecad.circuits.garage.firmware import (
+    FAULT_CASES,
+    FAULT_TRIGGER,
+    RELAY_PINS,
+    TRIGGER_PIN,
+)
 from tracecad.circuits.garage.model import (
     CHANNEL_GPIO,
     TRACE_SCENARIOS,
@@ -15,6 +21,14 @@ from tracecad.esp32 import tap
 def drive_from_trace(value, scenario, command_s, lead_out_s):
     return cosim.drive_from_trace(value, scenario, command_s, lead_out_s,
                                   channels=CHANNEL_GPIO, scenarios=TRACE_SCENARIOS)
+
+
+def fault_timeline(value, declared, scenario, *, command_s, channels):
+    return cosim.fault_timeline(
+        value, declared, scenario, command_s=command_s, channels=channels,
+        relay_pins=RELAY_PINS, trigger_pin=TRIGGER_PIN,
+        schedules={name: f"{FAULT_TRIGGER}:{action}" for name, action in FAULT_CASES},
+    )
 
 
 def event(gpio, t_ns, drive):
@@ -55,22 +69,103 @@ def fault_declaration(value, case="A6-pro", action_ns=1_125_000_000):
     return declared, scenario
 
 
-def a6_watchdog_trace():
+def a6_watchdog_trace(*, releases=(25,), pins=(25, 27, 32)):
     pads = [f"P 0 {gpio} Z N {'reset-pad' if gpio in (25, 27, 32) else 'gpio'} c"
             for gpio in range(40)]
     text = "\n".join(["trace-tap 1", *pads, "R 0 f 1 1", "P 1000000000 25 H N sig1 p",
-                      "F 1125000000 0 begin", "F 1125000000 0 end",
-                      "R 1500000000 7 8 8", "P 1500000000 25 Z N reset-pad c", ""])
-    return tap.decode(text, pins=[25, 27, 32], duration_ns=5_000_000_000,
+                      "F 1125000000 0 begin", "F 1125000000 0 end", "R 1500000000 7 8 8",
+                      *(f"P 1500000000 {gpio} Z N reset-pad c" for gpio in releases), ""])
+    return tap.decode(text, pins=list(pins), duration_ns=5_000_000_000,
                       method="emulated-peripheral").trace
+
+
+def test_fault_timeline_uses_supplied_scenario_schedules():
+    value = a6_watchdog_trace()
+    declared, scenario = fault_declaration(value)
+    with pytest.raises(ValueError, match="does not name"):
+        cosim.fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO,
+                             relay_pins=(25, 27, 32), trigger_pin=25, schedules={})
+
+
+def test_fault_timeline_uses_supplied_trigger_pin():
+    value = trace(events=pulse(gpio=27))
+    declared, scenario = fault_declaration(value)
+    declared.interventions[0].description = declared.interventions[0].description.replace("gpio25", "gpio27")
+    timeline = cosim.fault_timeline(
+        value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO,
+        relay_pins=(25, 27, 32), trigger_pin=27,
+        schedules={"A6-pro": "gpio27=H+125000000:stall=pro"},
+    )
+    assert timeline.trigger_ns == 500_000_000
+    assert timeline.action_ns == 625_000_000
 
 
 def test_a6_watchdog_reset_pad_release_from_real_decoder():
     value = a6_watchdog_trace()
     declared, scenario = fault_declaration(value)
-    timeline = cosim.fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+    timeline = fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
     assert timeline.resets[0].cause == "TG1WDT_SYS"
     assert timeline.events[-1].source == "reset-pad"
+
+
+def test_watchdog_release_accepts_tapped_non_channel_reset_pad_in_order():
+    value = a6_watchdog_trace(releases=(26, 25), pins=(25, 26, 27, 32))
+    declared, scenario = fault_declaration(value)
+    timeline = fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+    assert [(event.gpio, event.source) for event in timeline.events[-2:]] == [
+        (26, "reset-pad"), (25, "reset-pad")]
+
+
+def test_watchdog_release_rejects_only_non_channel_reset_pad():
+    value = a6_watchdog_trace(releases=(26,), pins=(25, 26, 27, 32))
+    declared, scenario = fault_declaration(value)
+    with pytest.raises(ValueError, match="ordering is ambiguous"):
+        fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+
+
+def test_watchdog_release_rejects_pad_outside_emulator_reset_mask():
+    value = a6_watchdog_trace(releases=(25, 26), pins=(25, 26, 27, 32, 34))
+    value.events[-1].gpio = 34
+    declared, scenario = fault_declaration(value)
+    with pytest.raises(ValueError, match="ordering is ambiguous"):
+        fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+
+
+@pytest.mark.parametrize(("field", "replacement"), [
+    ("source", "gpio"), ("drive", "low"), ("pull", "up"), ("timed_by", "peripheral"),
+])
+def test_watchdog_release_rejects_unproven_non_channel_event(field, replacement):
+    value = a6_watchdog_trace(releases=(25, 26), pins=(25, 26, 27, 32))
+    setattr(value.events[-1], field, replacement)
+    declared, scenario = fault_declaration(value)
+    with pytest.raises(ValueError, match="ordering is ambiguous"):
+        fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+
+
+def test_renamed_stall_accepts_watchdog_reset_pad_release():
+    value = a6_watchdog_trace()
+    declared, scenario = fault_declaration(value, case="renamed-stall")
+    timeline = cosim.fault_timeline(
+        value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO,
+        relay_pins=RELAY_PINS, trigger_pin=TRIGGER_PIN,
+        schedules={"renamed-stall": "gpio25=H+125000000:stall=pro"},
+    )
+    assert timeline.resets[0].cause == "TG1WDT_SYS"
+    assert timeline.events[-1].source == "reset-pad"
+
+
+def test_non_stall_refuses_firmware_watchdog_reset_pad_release():
+    value = a6_watchdog_trace()
+    declared, scenario = fault_declaration(value)
+    intervention = declared.interventions[0]
+    intervention.id = "A6-pro-fault-0-reset"
+    intervention.description = intervention.description.replace("stall=pro", "reset=dig")
+    with pytest.raises(ValueError, match="ordering is ambiguous"):
+        cosim.fault_timeline(
+            value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO,
+            relay_pins=RELAY_PINS, trigger_pin=TRIGGER_PIN,
+            schedules={"A6-pro": "gpio25=H+125000000:reset=dig"},
+        )
 
 
 @pytest.mark.parametrize("change", [
@@ -101,14 +196,14 @@ def test_a6_watchdog_release_rejects_ambiguous_evidence(change):
         value.limitations.append("tap truncated at end of run")
     declared, scenario = fault_declaration(value)
     with pytest.raises(ValueError):
-        cosim.fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+        fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
 
 
 def test_fault_timeline_keeps_all_edges_states_and_observed_action():
     value = trace(pulse() + pulse(25, 1_400_000_000, 1_600_000_000)
                   + [event(27, 1_100_000_000, "low")])
     declared, scenario = fault_declaration(value, action_ns=1_125_000_007)
-    timeline = cosim.fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+    timeline = fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
     assert timeline.start_ns == 500_000_000
     assert timeline.trigger_ns == 500_000_000
     assert timeline.action_ns == 625_000_007
@@ -125,12 +220,12 @@ def test_fault_timeline_keeps_all_edges_states_and_observed_action():
 def test_fault_timeline_identifies_open_end_and_rejects_unknown():
     value = trace([event(25, 1_000_000_000, "high")])
     declared, scenario = fault_declaration(value)
-    assert cosim.fault_timeline(value, declared, scenario, command_s=0.5,
+    assert fault_timeline(value, declared, scenario, command_s=0.5,
                                 channels=CHANNEL_GPIO).still_high == ["door"]
     bad = trace([event(25, 1_000_000_000, "high"), event(27, 2_000_000_000, "unknown")])
     declared, scenario = fault_declaration(bad)
     with pytest.raises(ValueError, match="unknown"):
-        cosim.fault_timeline(bad, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+        fault_timeline(bad, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
 
 
 def test_fault_timeline_rejects_missing_metadata_and_failed_checks():
@@ -138,17 +233,17 @@ def test_fault_timeline_rejects_missing_metadata_and_failed_checks():
     declared, scenario = fault_declaration(value)
     declared.interventions[0].description = "old record"
     with pytest.raises(ValueError, match="metadata"):
-        cosim.fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+        fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
     declared, scenario = fault_declaration(value)
     next(check for check in scenario.checks if check.name == "complete").status = "unknown"
     with pytest.raises(ValueError, match="complete"):
-        cosim.fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+        fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
 
 
 def test_fault_timeline_preserves_reset_scope_and_event_source():
     value = trace(pulse(), resets=[reset(1_125_000_000, "digital", "test")])
     declared, scenario = fault_declaration(value)
-    timeline = cosim.fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+    timeline = fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
     assert timeline.resets[0].scope == "digital"
     assert timeline.resets[0].t_ns == timeline.action_ns
     assert timeline.events[0].source == "test"
@@ -157,7 +252,7 @@ def test_fault_timeline_preserves_reset_scope_and_event_source():
 def test_fault_timeline_keeps_non_relay_pin_events_and_declarations():
     value = trace(pulse() + [event(26, 1_100_000_000, "low")], pins=[25, 26, 27, 32])
     declared, scenario = fault_declaration(value)
-    timeline = cosim.fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+    timeline = fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
     assert timeline.initial_pins["26"].drive == "hiz"
     assert any(item.gpio == 26 for item in timeline.events)
     assert timeline.interventions == declared.interventions
@@ -166,14 +261,14 @@ def test_fault_timeline_keeps_non_relay_pin_events_and_declarations():
 def test_fault_timeline_retains_unknown_on_unmapped_recorded_pin():
     value = trace(pulse(), pins=[25, 26, 27, 32], initial={26: "unknown"})
     declared, scenario = fault_declaration(value)
-    timeline = cosim.fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+    timeline = fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
     assert timeline.initial_pins["26"].drive == "unknown"
 
 
 def test_fault_timeline_retains_last_known_source_at_window_start():
     value = trace([event(27, 100_000_000, "low"), *pulse()])
     declared, scenario = fault_declaration(value)
-    timeline = cosim.fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+    timeline = fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
     assert timeline.initial_sources["27"] == "test"
     assert timeline.initial_sources["25"] is None
     assert timeline.initial["light"].drive == "low"
@@ -182,7 +277,7 @@ def test_fault_timeline_retains_last_known_source_at_window_start():
 def test_fault_timeline_accepts_unknown_boot_state_resolved_before_window():
     value = trace([event(25, 100_000_000, "low"), *pulse()], initial={25: "unknown"})
     declared, scenario = fault_declaration(value)
-    timeline = cosim.fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+    timeline = fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
     assert timeline.initial["door"].drive == "low"
 
 
@@ -191,7 +286,7 @@ def test_fault_timeline_retains_event_positions_at_observed_action():
     declared, scenario = fault_declaration(value)
     declared.interventions[0].description = declared.interventions[0].description.replace(
         "fault_events_inside=0", "fault_events_inside=1")
-    timeline = cosim.fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+    timeline = fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
     assert timeline.action_event_index == 1
     assert timeline.action_events_inside == 1
     assert timeline.events[timeline.action_event_index].gpio == 27
@@ -204,7 +299,7 @@ def test_fault_timeline_rejects_inconsistent_action_boundary():
     declared.interventions[0].description = declared.interventions[0].description.replace(
         "fault_events_before=1", "fault_events_before=99")
     with pytest.raises(ValueError, match="fault mark"):
-        cosim.fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+        fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
 
 
 def test_fault_timeline_rejects_simultaneous_first_gpio_transitions():
@@ -212,7 +307,7 @@ def test_fault_timeline_rejects_simultaneous_first_gpio_transitions():
                    *pulse(25, 1_010_000_000, 1_250_000_000)])
     declared, scenario = fault_declaration(value, action_ns=1_135_000_000)
     with pytest.raises(ValueError, match="ambiguous"):
-        cosim.fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+        fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
 
 
 @pytest.mark.parametrize("scope", ["mask-5", "mask-0"])
@@ -220,7 +315,7 @@ def test_fault_timeline_rejects_unknown_reset_scope(scope):
     value = trace(pulse(), resets=[reset(1_125_000_000, scope, "test")])
     declared, scenario = fault_declaration(value)
     with pytest.raises(ValueError, match="reset"):
-        cosim.fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+        fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
 
 
 def test_fault_timeline_rejects_reset_event_order_ambiguity():
@@ -228,7 +323,7 @@ def test_fault_timeline_rejects_reset_event_order_ambiguity():
                   resets=[reset(1_125_000_000, "digital", "test")])
     declared, scenario = fault_declaration(value)
     with pytest.raises(ValueError, match="ambiguous"):
-        cosim.fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+        fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
 
 
 def test_fault_timeline_rejects_reset_order_ambiguity_on_other_pins():
@@ -236,7 +331,7 @@ def test_fault_timeline_rejects_reset_order_ambiguity_on_other_pins():
                   resets=[reset(1_125_000_000, "digital", "test")])
     declared, scenario = fault_declaration(value)
     with pytest.raises(ValueError, match="ambiguous"):
-        cosim.fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+        fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
 
 
 @pytest.mark.parametrize("position", ["before", "after", "high", "firmware"])
@@ -253,14 +348,14 @@ def test_a7_coincident_reset_rejects_unowned_or_ambiguous_changes(position):
     item.description = (f"scheduled schedule=gpio25=H+125000000:reset=dig observed_fault_ns=1125000000"
                         f" fault_events_before={before} fault_events_inside={inside}")
     with pytest.raises(ValueError, match="ambiguous"):
-        cosim.fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+        fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
 
 
 def test_fault_timeline_rejects_unobserved_relay_initial_state():
     value = trace(pulse(), initial={27: "unknown"})
     declared, scenario = fault_declaration(value)
     with pytest.raises(ValueError, match="unknown"):
-        cosim.fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+        fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
 
 
 def test_fault_timeline_rejects_wrong_scenario_trace_binding():
@@ -268,7 +363,7 @@ def test_fault_timeline_rejects_wrong_scenario_trace_binding():
     declared, scenario = fault_declaration(value)
     scenario.pin_trace_sha256 = "a" * 64
     with pytest.raises(ValueError, match="scenario"):
-        cosim.fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+        fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
 
 
 @pytest.mark.parametrize("change", ["time", "schedule", "duplicate", "missing-gpio", "initial-high"])
@@ -281,7 +376,7 @@ def test_fault_timeline_refuses_ambiguous_or_inconsistent_inputs(change):
         declared.interventions.append(declared.interventions[0])
     channels = {"door": 25, "light": 39} if change == "missing-gpio" else CHANNEL_GPIO
     with pytest.raises(ValueError):
-        cosim.fault_timeline(value, declared, scenario, command_s=0.5, channels=channels)
+        fault_timeline(value, declared, scenario, command_s=0.5, channels=channels)
 
 
 def test_door_alignment_and_other_channels_clipped_to_window():

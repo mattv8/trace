@@ -1,0 +1,106 @@
+diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
+--- a/hw/gpio/esp32_gpio.c
++++ b/hw/gpio/esp32_gpio.c
+@@ -1871,11 +1871,17 @@
+     }
+     lanes = (uint32_t)MAKE_64BIT_MASK(0, size * 8) << shift;
+     if (word == ESP32_RTCIO_DIG_PAD_HOLD) {
++        uint32_t previous = s->dig_pad_hold;
++
+         esp32_gpio_reg_apply(&s->dig_pad_hold, NULL, UINT32_MAX, REG_WRITE,
+                              value, shift, size);
+         for (unsigned pad = 0; pad < ESP_GPIO_MAX_PINS; pad++) {
+-            if (esp32_gpio_dig_hold_mask[pad] & lanes) {
+-                esp32_trace_pad_write(pad, "rtcio");
++            uint32_t mask = esp32_gpio_dig_hold_mask[pad];
++
++            if (mask & lanes) {
++                bool clear = !((previous | s->dig_pad_hold) & mask) &&
++                             !s->rtc_pad_uncertain && !esp32_gpio_hold(s, pad);
++                esp32_trace_pad_write(pad, clear ? "hold-clear" : "rtcio");
+             }
+         }
+         if ((value << shift) & lanes & ~esp32_gpio_dig_hold_mapped()) {
+diff --git a/tests/qtest/trace-esp32-tap-test.c b/tests/qtest/trace-esp32-tap-test.c
+--- a/tests/qtest/trace-esp32-tap-test.c
++++ b/tests/qtest/trace-esp32-tap-test.c
+@@ -589,10 +589,10 @@
+ static void test_dig_pad_hold_unmapped(void)
+ {
+     static const char *const expected[] = {
+-        "W 0 1 rtcio", "W 0 3 rtcio", "W 0 5 rtcio", "W 0 6 rtcio",
+-        "W 0 7 rtcio", "W 0 8 rtcio", "W 0 9 rtcio", "W 0 10 rtcio",
+-        "W 0 11 rtcio", "W 0 16 rtcio", "W 0 17 rtcio", "W 0 18 rtcio",
+-        "W 0 19 rtcio", "W 0 21 rtcio", "W 0 22 rtcio", "W 0 23 rtcio",
++        "W 0 1 hold-clear", "W 0 3 hold-clear", "W 0 5 hold-clear", "W 0 6 hold-clear",
++        "W 0 7 hold-clear", "W 0 8 hold-clear", "W 0 9 hold-clear", "W 0 10 hold-clear",
++        "W 0 11 hold-clear", "W 0 16 hold-clear", "W 0 17 hold-clear", "W 0 18 hold-clear",
++        "W 0 19 hold-clear", "W 0 21 hold-clear", "W 0 22 hold-clear", "W 0 23 hold-clear",
+         "U 0 rtcio 74 2000",
+     };
+     Esp32TapFile tap;
+@@ -612,6 +612,55 @@
+ }
+ 
+ /* DIG_PAD_HOLD bits that map to pads, and zero bits, give no U */
++static void test_dig_pad_hold_clear_audit(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++
++    esp32_tap_open(&tap);
++    qts = esp32_tap_start(&tap, "esp32");
++    expect_live_tap(&tap);
++    for (unsigned i = 0; i < 2; i++) {
++        qtest_writeb(qts, RTCIO_BASE + 0x75, 0);
++        records = esp32_tap_records(&tap);
++        expect_lines(records, (const char *const[]) {
++            "W 0 5 hold-clear", "W 0 16 hold-clear", "W 0 17 hold-clear",
++            "W 0 18 hold-clear", "W 0 19 hold-clear",
++            "W 0 21 hold-clear", "W 0 22 hold-clear",
++        }, 7);
++        g_ptr_array_unref(records);
++    }
++    qtest_writeb(qts, RTCIO_BASE + 0x75, BIT(3));
++    records = esp32_tap_records(&tap);
++    expect_lines(records, (const char *const[]) {
++        "W 0 5 hold-clear", "W 0 16 hold-clear", "W 0 17 hold-clear",
++        "W 0 18 rtcio", "W 0 19 hold-clear", "W 0 21 hold-clear",
++        "W 0 22 hold-clear", "P 0 18 X X hold c",
++    }, 8);
++    g_ptr_array_unref(records);
++    qtest_writeb(qts, RTCIO_BASE + 0x75, 0);
++    records = esp32_tap_records(&tap);
++    expect_lines(records, (const char *const[]) {
++        "W 0 5 hold-clear", "W 0 16 hold-clear", "W 0 17 hold-clear",
++        "W 0 18 rtcio", "W 0 19 hold-clear", "W 0 21 hold-clear",
++        "W 0 22 hold-clear", "P 0 18 X N iomux0 c",
++    }, 8);
++    g_ptr_array_unref(records);
++    qtest_writel(qts, RTCCNTL_BASE + 0xc8, BIT(17));
++    records = esp32_tap_records(&tap);
++    g_ptr_array_unref(records);
++    qtest_writeb(qts, RTCIO_BASE + 0x75, 0);
++    records = esp32_tap_records(&tap);
++    expect_lines(records, (const char *const[]) {
++        "W 0 5 rtcio", "W 0 16 rtcio", "W 0 17 rtcio", "W 0 18 rtcio",
++        "W 0 19 rtcio", "W 0 21 rtcio", "W 0 22 rtcio",
++    }, 7);
++    g_ptr_array_unref(records);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
+ static void test_dig_pad_hold_mapped_quiet(void)
+ {
+     Esp32TapFile tap;
+@@ -2491,6 +2540,8 @@
+                    test_dig_pad_hold_unmapped);
+     qtest_add_func("/trace/esp32/tap/dig-pad-hold-mapped-quiet",
+                    test_dig_pad_hold_mapped_quiet);
++    qtest_add_func("/trace/esp32/tap/dig-pad-hold-clear-audit",
++                   test_dig_pad_hold_clear_audit);
+     qtest_add_func("/trace/esp32/tap/rtc-cntl-lane-hold-force",
+                    test_rtc_cntl_lane_hold_force);
+     qtest_add_func("/trace/esp32/tap/rtc-cntl-lane-dig-iso",

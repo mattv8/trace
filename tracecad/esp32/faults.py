@@ -158,7 +158,7 @@ def parse(text: str) -> list[Fault]:
 RMT_SIGNAL_BASE = 87
 
 
-def _matching_write(fault: Fault, mark: tap.FaultMark | None) -> tap.FaultWrite | None:
+def _matching_write(fault: Fault, mark: tap.FaultMark | None, *, profile=None) -> tap.FaultWrite | None:
     """The write that confirms a poke. A GPIO register write is on its own pad. A pulse generator write confirms only
     when its pad's selector named the channel's signal at the pair (the record is an audit of the routing, not proof)."""
     if mark is None or not isinstance(fault.action, Poke):
@@ -166,7 +166,10 @@ def _matching_write(fault: Fault, mark: tap.FaultMark | None) -> tap.FaultWrite 
     target, number = fault.action.target.rsplit(".", 1)
     if target.startswith("rmt."):
         signal = f"sig{RMT_SIGNAL_BASE + int(number)}"
-        return next((write for write in mark.writes if write.field == "rmt" and write.source == signal), None)
+        allowed = None if profile is None else {pulse.gpio for pulse in profile.pulses
+                                                 if pulse.channel == int(number)}
+        return next((write for write in mark.writes if write.field == "rmt" and write.source == signal
+                     and (allowed is None or write.gpio in allowed)), None)
     field = target.split(".")[1]
     return next((write for write in mark.writes if write.field == field and write.gpio == int(number)), None)
 
@@ -194,14 +197,15 @@ def _description(fault: Fault) -> str:
     return f"{start}, {detail}."
 
 
-def intervention(fault: Fault, index: int, *, image_sha256: str, mark: tap.FaultMark | None) -> evidence.Intervention:
+def intervention(fault: Fault, index: int, *, image_sha256: str, mark: tap.FaultMark | None,
+                 profile=None) -> evidence.Intervention:
     fault = Fault.model_validate(fault.model_dump(warnings=False))
     action = fault.action.kind
     fired = mark is not None and mark.index == index
     details = {"id": f"fault-{index}-{action}", "kind": "guest-state" if action == "poke" else "environment",
                "description": _description(fault)}
     if action == "poke":
-        write = _matching_write(fault, mark if fired else None)
+        write = _matching_write(fault, mark if fired else None, profile=profile)
         details.update(image_sha256=image_sha256, count=int(fired),
                        confirmed_by=f"tap W GPIO{write.gpio} {write.field}" if write else None)
     return evidence.Intervention(**details)
@@ -243,11 +247,11 @@ def _closure_row(name: str, span: list, duration_ns: int) -> evidence.Closure:
 
 
 def closures(trace: pintrace.PinTrace, *, name: str, trigger_gpio: int,
-             mark: tap.FaultMark) -> list[evidence.Closure]:
+             mark: tap.FaultMark, watched_pins: Sequence[int] = _WATCHED) -> list[evidence.Closure]:
     _validate_mark(trace, mark)
     if not _usable_name(name):
         raise ValueError("fault name is reserved for possible closures")
-    gpios = {*_WATCHED, trigger_gpio}
+    gpios = {*watched_pins, trigger_gpio}
     if not gpios.issubset(trace.pins):
         raise ValueError("missing pin")
     if any(trace.initial[str(gpio)].drive == "high" for gpio in gpios):
@@ -283,9 +287,9 @@ def closures(trace: pintrace.PinTrace, *, name: str, trigger_gpio: int,
         return spans[index][0], spans[index][1]
 
     open_at_begin = sorted((index for gpio, index in begun.items()
-                            if index is not None and gpio != trigger_gpio and gpio in _WATCHED), key=start_order)
+                            if index is not None and gpio != trigger_gpio and gpio in watched_pins), key=start_order)
     later = sorted((index for index, span in enumerate(spans)
-                    if span[1] in _WATCHED and span[3] >= mark.events_before), key=start_order)
+                    if span[1] in watched_pins and span[3] >= mark.events_before), key=start_order)
     return [_closure_row(name, spans[index], trace.duration_ns)
             for index in [first, *open_at_begin, *later]]
 
@@ -351,7 +355,7 @@ def _reset_matches(reset: tap.FaultReset, kind: str) -> bool:
             and expected.app_cause in (None, reset.app_cause))
 
 
-def _action_observed(fault: Fault, mark: tap.FaultMark) -> bool:
+def _action_observed(fault: Fault, mark: tap.FaultMark, *, profile=None) -> bool:
     action = fault.action
     if isinstance(action, Reset):
         return len(mark.resets) == 1 and _reset_matches(mark.resets[0], action.reset_kind)
@@ -359,7 +363,7 @@ def _action_observed(fault: Fault, mark: tap.FaultMark) -> bool:
     if mark.resets:
         return False
     if isinstance(action, Poke):
-        return _matching_write(fault, mark) is not None
+        return _matching_write(fault, mark, profile=profile) is not None
     return True
 
 
@@ -430,7 +434,7 @@ def _sequences_agree(runs: Sequence[FaultRun | None]) -> bool:
         for item in sequences)
 
 
-def scenario(scenario_id: str, name: str, fault: Fault, runs: Sequence[FaultRun]) -> evidence.Scenario:
+def scenario(scenario_id: str, name: str, fault: Fault, runs: Sequence[FaultRun], *, profile=None) -> evidence.Scenario:
     """Evaluate decoder-produced runs; their sequence metadata is not independently reconstructed here."""
     try:
         validated = Fault.model_validate(fault.model_dump(warnings=False)) if type(fault) is Fault else None
@@ -438,6 +442,9 @@ def scenario(scenario_id: str, name: str, fault: Fault, runs: Sequence[FaultRun]
         validated = None
     if validated is not None and isinstance(validated.trigger, TimeTrigger):
         raise ValueError("time triggers are not accepted for fault scenarios")
+    digital_reset = bool(profile is not None and validated is not None and isinstance(validated.action, Reset)
+                         and _RESET_RECORDS[validated.action.reset_kind].mask & _CPUS_AND_DIGITAL
+                         == _CPUS_AND_DIGITAL)
     try:
         raw = list(runs)
     except Exception:  # noqa: BLE001
@@ -449,7 +456,9 @@ def scenario(scenario_id: str, name: str, fault: Fault, runs: Sequence[FaultRun]
                               if type(run) is FaultRun else None)
         except Exception:  # noqa: BLE001
             normalized.append(None)
-    common, digest, shape, spread = scenarios.common_observation_checks(normalized)
+    watched = _WATCHED if profile is None else tuple(pulse.gpio for pulse in profile.pulses)
+    pins = scenarios.PINS if profile is None else scenarios._profile_pins(profile)
+    common, digest, shape, spread = scenarios.common_observation_checks(normalized, pins=pins)
     common = [_modelled_check(normalized) if item.name == "modelled"
               else _complete_check(normalized) if item.name == "complete" else item for item in common]
     fire_checks, pad_checks, trigger_checks, action_checks, observed = [], [], [], [], []
@@ -477,16 +486,32 @@ def scenario(scenario_id: str, name: str, fault: Fault, runs: Sequence[FaultRun]
         except Exception:  # noqa: BLE001 - a missed or mistimed firing cannot qualify
             trigger_checks.append(False)
         try:
-            action_checks.append(_action_observed(validated, mark))
+            action_seen = _action_observed(validated, mark, profile=profile)
+            if digital_reset:
+                drives = {gpio: trace.initial[str(gpio)].drive for gpio in watched}
+                for event in trace.events[:mark.events_before]:
+                    if event.gpio in drives:
+                        drives[event.gpio] = event.drive
+                inside = trace.events[mark.events_before:mark.events_before + mark.events_inside]
+                released = {event.gpio for event in inside if event.timed_by == "cpu" and (
+                    (event.source == "reset-pad" and event.drive == "hiz" and event.pull == "none")
+                    or (event.source == "reset-oe" and event.drive == "hiz" and event.pull in ("up", "down", "unknown"))
+                    or (event.source == "hold" and event.drive == "unknown" and event.pull == "unknown"))}
+                action_seen = action_seen and validated.trigger.gpio in released and all(
+                    gpio in released for gpio, drive in drives.items() if drive == "high")
+            action_checks.append(action_seen)
         except Exception:  # noqa: BLE001 - unreadable action evidence cannot qualify
             action_checks.append(False)
         try:
-            found = closures(trace, name=name, trigger_gpio=validated.trigger.gpio, mark=mark)
+            found = closures(trace, name=name, trigger_gpio=validated.trigger.gpio, mark=mark, watched_pins=watched)
             pad_checks.append(True)
             observed.append(found)
         except Exception:  # noqa: BLE001
             pad_checks.append(False)
             observed.append(None)
+    action_detail = _action_detail(validated.action) if validated else ""
+    if digital_reset:
+        action_detail += " A profile digital-domain reset must also release or make active pulse pads unknown."
     checks = [*common, evidence.Check(name="fault", status="pass" if validated and _usable_name(name) else "fail",
                                      detail="The declared fault must be valid."),
               scenarios.check("fired", fire_checks, lambda value: value is True),
@@ -494,7 +519,7 @@ def scenario(scenario_id: str, name: str, fault: Fault, runs: Sequence[FaultRun]
               scenarios.check("trigger-pad-high", pad_checks, lambda value: value is True).model_copy(
                   update={"detail": "The trigger pad must have an open closure, including an unknown pad state."}),
               scenarios.check("action-observed", action_checks, lambda value: value is True).model_copy(
-                  update={"detail": _action_detail(validated.action) if validated else ""})]
+                  update={"detail": action_detail})]
     checks.append(evidence.Check(name="closures-agree", status="pass" if closures_agree(observed) else "fail",
                                  detail="Closures must agree across runs in order, pin, name and whether they ended; "
                                         "the stored times are the first run's."))

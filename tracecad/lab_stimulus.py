@@ -1,7 +1,7 @@
 """Find the stored pin trace a Lab run names, and the firmware evidence records that declare it."""
 
 from . import lab_evidence
-from .evidence import FAULT_ACTIONS, Scenario, StimulusInput
+from .evidence import FAULT_ACTIONS, Scenario, StimulusInput, has_profile_markers
 from .lab_evidence import UnreadablePinTrace
 from .pintrace import PinTrace
 from .store import Store
@@ -26,6 +26,9 @@ def fault_stimulus_for(store: Store, name: str, sha256: str, *,
     trace = _trace(store, name, sha256)
     matches = {}
     for record in lab_evidence.stored_records(store, name):
+        if (has_profile_markers(record)
+                and any(scenario.pin_trace_sha256 == sha256 for scenario in record.scenarios)):
+            raise ValueError("Acceptance profile evidence cannot be used for legacy replay.")
         selected = [scenario for scenario in record.scenarios if scenario.pin_trace_sha256 == sha256
                     and (scenario_id is None or scenario.id == scenario_id)]
         if len(selected) > 1:
@@ -48,6 +51,8 @@ def _declarations(store: Store, name: str, sha256: str) -> list[StimulusInput]:
     unique = {}
     for record in lab_evidence.stored_records(store, name):
         if any(scenario.pin_trace_sha256 == sha256 for scenario in record.scenarios):
+            if has_profile_markers(record):
+                raise ValueError("Acceptance profile evidence cannot be used for legacy replay.")
             declared = StimulusInput(method=record.method, sha256=sha256, interventions=record.interventions)
             unique[declared.model_dump_json()] = declared
     return list(unique.values())

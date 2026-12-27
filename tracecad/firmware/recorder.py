@@ -15,8 +15,7 @@ from tracecad.esp32.tap import (
     _POWER_ON_MASK,
     _PRO_CPU_BIT,
     _PULLS,
-    _REGISTERS,
-    _SEQUENCE_PADS,
+    _RESET_PADS,
     _TIMING,
     ALL_PADS,
     _cause,
@@ -25,6 +24,7 @@ from tracecad.esp32.tap import (
     _number,
     _scope,
     _token,
+    _valid_register,
 )
 from tracecad.firmware.adapter import lab_events
 from tracecad.firmware.models import LONGEST_NS, Check, Scenario, SerialCheck
@@ -210,8 +210,8 @@ class _Tap(_Lines):
                 _number(fields[4], number, base=16)
                 self.waiting.append((at_ns, {"at_ns": at_ns, "kind": "unknown", "detail": "unmodeled peripheral write"}))
             else:
-                _gpio(fields[2], number)
-                if fields[3] not in _REGISTERS:
+                gpio = _gpio(fields[2], number)
+                if not _valid_register(gpio, fields[3]):
                     raise ValueError("invalid register")
 
     def _begin(self, kind: str, at_ns: int, fields: list[str]) -> None:
@@ -232,7 +232,7 @@ class _Tap(_Lines):
         source = _token(fields[5], number)
         timing = _choice(fields[6], _TIMING, number, "timing")
         if source == "reset-pad" and (
-            gpio not in _SEQUENCE_PADS or (drive, pull, timing) != ("hiz", "none", "cpu")
+            gpio not in _RESET_PADS or (drive, pull, timing) != ("hiz", "none", "cpu")
             or (self._initial is None and (at_ns != self._reset_pad_ns or gpio in self._reset_pads))
         ):
             raise ValueError("invalid reset-pad provenance")

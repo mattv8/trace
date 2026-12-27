@@ -11,6 +11,7 @@ from pathlib import Path
 
 from . import evidence, pintrace
 from .engineering import measurement_only_ids
+from .esp32.acceptance_profile import OUTPUT_PINS
 from .firmware.inventory import esp32_with_pins
 from .store import Store
 
@@ -132,6 +133,24 @@ def _json_size(value, limit: int) -> int:
 
 def _record_view(record, sha: str, traces: Path) -> dict:
     data = record.model_dump(mode="json", by_alias=True)
+    custom = evidence.has_profile_markers(record)
+    profile = record.acceptance_profile
+    profile_gate = None
+    profile_titles = {}
+    if custom:
+        if (profile is None or record.acceptance_kind not in ("pulses", "faults") or record.network_suite
+                or evidence.profile_binding_blockers(record, f"firmware-profile-{record.acceptance_kind}")):
+            raise ValueError("invalid acceptance profile binding")
+        profile_gate = evidence.profile_gate(profile, record.acceptance_kind)
+        if record.acceptance_kind == "pulses":
+            profile_titles = {
+                "profile-idle": "Idle outputs",
+                "profile-sequence": "Pulse sequence",
+                **{f"profile-pulse-{pulse.name}": f"GPIO{pulse.gpio} pulse from RMT channel {pulse.channel}"
+                   for pulse in profile.pulses},
+            }
+        else:
+            profile_titles = {fault.id: f"Fault: {fault.action}" for fault in profile.faults}
     scenarios = []
     faults = []
     fault_size = 2
@@ -141,7 +160,8 @@ def _record_view(record, sha: str, traces: Path) -> dict:
             **{key: item[key] for key in ("id", "passed", "checks", "runs", "reproducibility", "pin_trace_sha256")},
             # Absent from the serialized record of a method other than emulated-system; the view always states it.
             "observations_sha256": item.get("observations_sha256"),
-            "title": suite_titles.get(item["id"], item["id"]) if record.network_suite
+            "title": profile_titles.get(item["id"], "Unrecognized scenario") if custom
+                     else suite_titles.get(item["id"], item["id"]) if record.network_suite
                      else SCENARIO_TITLES.get(item["id"], item["id"]),
             "pin_trace_available": _available(traces, item["pin_trace_sha256"]),
         })
@@ -154,9 +174,9 @@ def _record_view(record, sha: str, traces: Path) -> dict:
             faults.append(row)
     gates = []
     ids = {item["id"] for item in data["scenarios"]}
-    for gate_id in evidence.GATES:
-        gate = evidence.GATES[gate_id]
-        selected = (gate_id == "firmware-network" if record.network_suite
+    candidates = [(profile_gate.id, profile_gate)] if profile_gate else evidence.GATES.items()
+    for gate_id, gate in candidates:
+        selected = (True if custom else gate_id == "firmware-network" if record.network_suite
                     else gate_id != "firmware-network" and bool(ids.intersection(gate.scenarios)))
         if gate_id.startswith("firmware-") and selected:
             result = evidence.evaluate(gate_id, record)
@@ -181,6 +201,8 @@ def _record_view(record, sha: str, traces: Path) -> dict:
     }
     if record.network_suite:
         result["network_suite"] = data["network_suite"]
+    if custom:
+        result["acceptance_profile"] = {"version": profile.version, "sha256": profile.sha256}
     return result
 
 
@@ -257,7 +279,8 @@ def firmware_view(store: Store, name: str, revision: str | None = None) -> dict 
     project = store.inspect(name, revision)
     design = project["design"]
     candidates, unreadable = _scan_records(store, name)
-    if not candidates and not unreadable and esp32_with_pins(design, ()) is None:
+    esp32 = esp32_with_pins(design, ())
+    if not candidates and not unreadable and esp32 is None:
         return None
     physical = []
     seen_physical = set()
@@ -280,7 +303,7 @@ def firmware_view(store: Store, name: str, revision: str | None = None) -> dict 
             seen_physical.add(item["id"])
             if len(seen_physical) == len(measured):
                 break
-    accepts = esp32_with_pins(design, evidence.FAULT_RELAY_PINS) is not None
+    accepts = esp32 is not None and any(str(pin) in esp32["pins"] for pin in OUTPUT_PINS)
     view = {"revision": project["revision"], "current_firmware": None,
             "record_command": f'tracecad esp32 accept --project {project["name"]}' if accepts else None,
             "physical_items": physical, "records": [], "unreadable": []}

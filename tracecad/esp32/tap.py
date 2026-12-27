@@ -5,7 +5,6 @@ from collections.abc import Mapping, Sequence
 
 from pydantic import Field
 
-from tracecad.circuits.garage.firmware import RELAY_PINS as _SEQUENCE_PADS
 from tracecad.engine import Record
 from tracecad.evidence import Intervention, Method
 from tracecad.pintrace import (
@@ -35,13 +34,16 @@ _PRO_CPU_BIT = 0x1
 _DRIVES = {"H": "high", "L": "low", "Z": "hiz", "X": "unknown"}
 _PULLS = {"N": "none", "U": "up", "D": "down", "X": "unknown"}
 _TIMING = {"p": "peripheral", "c": "cpu"}
-_REGISTERS = {"out", "enable", "out_sel", "pin", "iomux", "rtcio", "rmt"}
+_REGISTERS = {"out", "enable", "out_sel", "pin", "iomux", "rtcio", "rmt", "hold-clear"}
+_DIGITAL_HOLD_PADS = frozenset((1, 3, *range(5, 12), *range(16, 20), *range(21, 24)))
 _FIELD_COUNTS = {"P": 7, "W": 4, "R": 5, "U": 5, "F": 4}
 MAX_UNMODELLED = 1024
 # The emulator's initial block gives every pad at time zero (tools/esp32/qemu/README.md, "Patch 0007: pin tap
 # (`trace-tap 1`)"), and a tap without them is refused.
 ALL_PADS = 40
 _MAX_TIME = MAX_DURATION_NS  # the pin trace bound, one name in tracecad.pintrace
+# Pads whose reset provenance is supplied by the current emulator patch.
+_RESET_PADS = frozenset((*range(20), *range(21, 24), *range(25, 28), 32, 33))
 
 
 class Unmodelled(Record):
@@ -89,9 +91,11 @@ class Decoded(Record):
     faults: list[FaultMark] = Field(default_factory=list)
     # Time of the first configuring write (a W record) per requested pin, keyed by GPIO number.
     first_writes: dict[str, int] = Field(default_factory=dict)
+    # Per-pin counts included in the write audit but excluded from first configuration time.
+    hold_clear_writes: dict[str, int] = Field(default_factory=dict)
     # The fault-relevant records in the tap's own order, without times (the `sequence` field): each fault
     # boundary (`F<index> begin|end`), each reset with its scope and both causes (`R <mask> <PRO> <APP>`), and each
-    # change of GPIO 25, 27 or 32 (`P<gpio> <drive>`). Initial states are not in it.
+    # change of a requested sequence_pads GPIO (`P<gpio> <drive>`). Initial states are not in it.
     sequence: list[str] = Field(default_factory=list)
 
 
@@ -143,12 +147,21 @@ def _gpio(value: str, line: int) -> int:
     return number
 
 
+def _valid_register(gpio: int, register: str) -> bool:
+    return register in _REGISTERS and (register != "hold-clear" or gpio in _DIGITAL_HOLD_PADS)
+
+
 def decode(
     text: str, *, pins: Sequence[int], duration_ns: int, method: Method,
     backend: str = "qemu-esp32", injected: Sequence[tuple[int, str]] = (),
     interventions: Sequence[Intervention] = (), circuit: Circuit | None = None,
+    sequence_pads: tuple[int, ...] | None = None,
 ) -> Decoded:
     """Decode complete lines; truncation prevents claims of no unmodelled or configuring writes."""
+    if sequence_pads is None:
+        from tracecad.circuits.registry import legacy_acceptance_profile
+
+        sequence_pads = tuple(pulse.gpio for pulse in legacy_acceptance_profile().pulses)
     if len(injected) > MAX_RESETS:
         raise _error(1, f"more than {MAX_RESETS} injected resets")
     if len(interventions) > MAX_INTERVENTIONS:
@@ -188,6 +201,7 @@ def decode(
     initial_gpios: set[int] = set()
     power_on_seen = False
     first_writes: dict[str, int] = {}
+    hold_clear_writes: dict[str, int] = {}
     sequence: list[str] = []
     reset_pad_time: int | None = None
     reset_pads: set[int] = set()
@@ -248,7 +262,7 @@ def decode(
             source = _token(fields[5], line_no)
             timed_by = _choice(fields[6], _TIMING, line_no, "timing")
             if source == "reset-pad" and (
-                gpio not in _SEQUENCE_PADS or (drive, pull, timed_by) != ("hiz", "none", "cpu")
+                gpio not in _RESET_PADS or (drive, pull, timed_by) != ("hiz", "none", "cpu")
                 or (not initial_block and (timestamp != reset_pad_time or gpio in reset_pads))
             ):
                 raise _error(line_no, "invalid reset-pad provenance")
@@ -269,11 +283,11 @@ def decode(
                         raise TapCapacity(str(_error(line_no, "more than 10000 events")))
                     events.append(PinEvent(t_ns=timestamp, gpio=gpio, drive=drive, pull=pull,
                                            source=source, timed_by=timed_by))
-                    if gpio in _SEQUENCE_PADS:
+                    if gpio in sequence_pads:
                         sequence.append(f"P{gpio} {drive}")
         elif kind == "W":
             gpio = _gpio(fields[2], line_no)
-            if fields[3] not in _REGISTERS:
+            if not _valid_register(gpio, fields[3]):
                 raise _error(line_no, "invalid register")
             if active is not None:
                 if len(active.writes) >= 64:
@@ -281,7 +295,10 @@ def decode(
                 active.writes.append(FaultWrite(gpio=gpio, field=fields[3], source=current_source.get(gpio)))
             if gpio in pins:
                 audits[str(gpio)].register_writes += 1
-                first_writes.setdefault(str(gpio), timestamp)
+                if fields[3] == "hold-clear":
+                    hold_clear_writes[str(gpio)] = hold_clear_writes.get(str(gpio), 0) + 1
+                else:
+                    first_writes.setdefault(str(gpio), timestamp)
         elif kind == "R":
             mask = _number(fields[2], line_no, base=16)
             cause = _number(fields[3], line_no)
@@ -335,4 +352,4 @@ def decode(
         limitations=["tap truncated at end of run"] if truncated else [],
     )
     return Decoded(trace=trace, unmodelled=unmodelled, truncated=truncated, dropped_tail=dropped_tail,
-                   faults=faults, first_writes=first_writes, sequence=sequence)
+                   faults=faults, first_writes=first_writes, hold_clear_writes=hold_clear_writes, sequence=sequence)

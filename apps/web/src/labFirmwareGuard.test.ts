@@ -3,7 +3,56 @@ import { SUBJECT_KIND_WORDS, TARGET_NAME, type FirmwareEvidenceRecordView } from
 import { UnexpectedResponse, classifyStimulus, parseFirmwareEvidence, parsePinTrace,
   NETWORK_SCENARIOS_LIMIT, SCENARIO_ID_LIMIT, SCENARIO_TITLE_LIMIT, SCENARIO_CHECKS_LIMIT,
   NETWORK_SUITE_CHECKS_LIMIT, INTERVENTIONS_LIMIT, INTERVENTION_ID_LIMIT } from './labFirmwareGuard'
-import { DIGEST_RECORD, DIGEST_TRACE, pinTrace, record, scenario, view } from './labFirmware.fixtures.test-utils'
+import { DIGEST_RECORD, DIGEST_TRACE, gate, pinTrace, record, scenario, view } from './labFirmware.fixtures.test-utils'
+
+describe('acceptance profile identity', () => {
+  const profile = { version: 1, sha256: 'a'.repeat(64) }
+  const intervention = { id: 'acceptance-profile', kind: 'acceptance-profile', image_sha256: profile.sha256, description: 'Profile', count: null, confirmed_by: null }
+  const build = { id: 'build-record', kind: 'environment', image_sha256: 'c'.repeat(64), description: 'Build record', count: null, confirmed_by: null }
+  const custom = (id: string) => ({ ...gate(), gate: id })
+  const base = { ...record(), subject: { ...record().subject, target: 'fixture-profile-rmt' },
+    acceptance_profile: profile, gates: [custom('firmware-profile-pulses')], interventions: [build, intervention] }
+  const parse = (item: unknown) => parseFirmwareEvidence(view({ records: [item as never] }))
+
+  it.each(['firmware-profile-pulses', 'firmware-profile-faults'])('recognizes %s with its identity', (id) => {
+    expect(parse({ ...base, gates: [custom(id)] })?.records).toHaveLength(1)
+  })
+
+  it('accepts legacy records without profile markers', () => {
+    expect(parse(record())?.records).toHaveLength(1)
+  })
+
+  it.each([
+    { acceptance_profile: undefined }, { acceptance_profile: null },
+    { acceptance_profile: { version: 2, sha256: profile.sha256 } },
+    { acceptance_profile: { version: 1, sha256: 'bad' } },
+    { acceptance_profile: { ...profile, extra: true } },
+    { subject: record().subject },
+    { gates: [custom('firmware-pulses')] },
+    { gates: [custom('firmware-profile-pulses'), custom('firmware-faults')] },
+    { gates: [custom('firmware-profile-pulses'), custom('firmware-profile-faults')] },
+    { gates: [custom('firmware-profile-unknown')] },
+    { interventions: [] },
+    { interventions: [intervention, intervention] },
+    { interventions: [intervention, { ...intervention, kind: 'environment' }] },
+    { interventions: [{ ...intervention, id: 'other' }] },
+    { interventions: [{ ...intervention, kind: 'environment' }] },
+    { interventions: [{ ...intervention, image_sha256: 'b'.repeat(64) }] },
+  ])('hides a record with inconsistent or invalid profile markers: %o', (change) => {
+    expect(parse({ ...base, ...change })?.records).toHaveLength(0)
+  })
+
+  it.each([
+    { subject: base.subject },
+    { acceptance_profile: profile },
+    { gates: base.gates },
+    { interventions: [intervention] },
+    { interventions: [{ ...intervention, id: 'other' }] },
+    { interventions: [{ ...intervention, kind: 'environment' }] },
+  ])('rejects a legacy record with a profile marker: %o', (change) => {
+    expect(parse({ ...record(), ...change })?.records).toHaveLength(0)
+  })
+})
 
 describe('firmware evidence boundary', () => {
   it('accepts null for a project without firmware evidence', () => {

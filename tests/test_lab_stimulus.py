@@ -69,6 +69,50 @@ def store_record(store, trace_sha, *, method="emulated-peripheral", intervention
     write_record(store, record_json(trace_sha, method=method, interventions=interventions, scenario=scenario))
 
 
+def test_profile_record_cannot_resolve_as_legacy_fault_even_with_colliding_id(project):
+    from test_profile_evidence import pulse_record
+
+    store, _ = project
+    trace, _ = recorded_trace()
+    sha = store_trace(store, trace)
+    data = pulse_record()
+    data["scenarios"][0]["id"] = "A6-pro"
+    data["scenarios"][0]["pin_trace_sha256"] = sha
+    write_record(store, evidence.FirmwareEvidence.model_validate(data).model_dump_json(by_alias=True))
+    with pytest.raises(ValueError, match="profile"):
+        lab_stimulus.fault_stimulus_for(store, PROJECT, sha, scenario_id="A6-pro")
+    with pytest.raises(ValueError, match="profile"):
+        stimulus_for(store, PROJECT, sha)
+    store_record(store, sha, scenario="A7-dig")
+    with pytest.raises(ValueError, match="profile"):
+        lab_stimulus.fault_stimulus_for(store, PROJECT, sha, scenario_id="A7-dig")
+
+
+def test_build_profile_marker_alone_refuses_legacy_replay(project):
+    from test_profile_evidence import profile
+
+    store, _ = project
+    trace, _ = recorded_trace()
+    sha = store_trace(store, trace)
+    intervention = {"id": "build-record", "kind": "environment",
+                    "description": f"checked against it, acceptance profile sha256 {profile().sha256};"}
+    store_record(store, sha, interventions=[intervention], scenario="A6-pro")
+    with pytest.raises(ValueError, match="profile"):
+        stimulus_for(store, PROJECT, sha)
+    with pytest.raises(ValueError, match="profile"):
+        lab_stimulus.fault_stimulus_for(store, PROJECT, sha)
+
+
+def test_legacy_replay_allows_build_record_without_profile_digest_label(project):
+    store, _ = project
+    trace, _ = recorded_trace()
+    sha = store_trace(store, trace)
+    intervention = {"id": "build-record", "kind": "environment", "description": "no acceptance profile was used"}
+    store_record(store, sha, interventions=[intervention], scenario="A6-pro")
+    assert stimulus_for(store, PROJECT, sha)[1].sha256 == sha
+    assert lab_stimulus.fault_stimulus_for(store, PROJECT, sha)[2].id == "A6-pro"
+
+
 def write_neighbour(store, kind, trace_sha):
     text = record_json(trace_sha)
     if kind == "misnamed":

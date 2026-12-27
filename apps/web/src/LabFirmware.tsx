@@ -8,7 +8,7 @@ import type { StimulusView } from './labFirmwareGuard'
 import {
   GATE_NAMES, INTERVENTION_KIND_WORDS, METHOD_COPY, MOCK_BLOCKER, NOT_RECOGNIZED_REASON, NS_PER_MS, PROFILE_IMAGE_SENTENCE, SCENARIO_REPEAT_NOTE, STEERED_HEADER_SENTENCE, STEERED_WORD, UNKNOWN_STIMULUS_SENTENCE,
   checkBadge, findStimulusScenario, gateBadge, gateReproducibilityLine, guestStateSentence, interventionConsequence,
-  isSteered, milliseconds, mockPassReason, physicalBadge, recordHeadingLead, scenarioBadge, scenarioRunsLine, shortHash, unreadableSentence, unrecognizedSentence,
+  isFaultGate, isSteered, milliseconds, mockPassReason, physicalBadge, recordHeadingLead, scenarioBadge, scenarioRunsLine, shortHash, unreadableSentence, unrecognizedSentence,
   type EvidenceRule, type EvidenceScenario, type FaultClosure, type FirmwareEvidenceRecordView, type FirmwareEvidenceView, type FirmwareGateView,
   type FirmwareLoad, type OpenTrace, type PhysicalDesignItem,
 } from './labFirmware'
@@ -78,7 +78,7 @@ function emptyTitle(view: FirmwareEvidenceView): string {
 function NoRecords({ view }: { view: FirmwareEvidenceView }) {
   return <div id="lab-firmware-empty" className="empty-state" data-inline>
     <p className="empty-state-title">{emptyTitle(view)}</p>
-    {view.record_command !== null && <p>Records are made on your computer with <span className="mono">{view.record_command}</span> and appear here when it finishes. The browser cannot run firmware.</p>}
+    {view.record_command !== null && <p>Use this command template on your computer, replacing the placeholders with your values: <span className="mono">{view.record_command}{' --fixture-build <dir> --fixture-sources <dir>/sources --source-commit <commit> --image <image>'}</span>. Records appear here when it finishes. The browser cannot run firmware.</p>}
   </div>
 }
 
@@ -151,12 +151,18 @@ function EvidenceRecord({ record, physicalIds, onShowTrace }: {
       <h3 id={headingId} tabIndex={-1}>{recordHeadingLead(record)}<span className="mono lab-evidence-target" translate="no">{subject.target}</span></h3>
       {steered && <span className="lab-evidence-badges"><SteeredBadge /></span>}
       {steered && <p className="muted lab-evidence-steered">{STEERED_HEADER_SENTENCE}</p>}
-      <p className="muted lab-evidence-method">{METHOD_COPY[record.method].sentence}</p>
+      <p className="muted lab-evidence-method">{record.acceptance_profile && record.method === 'emulated-peripheral'
+        ? "Fixture firmware on Trace's patched QEMU emulator without network."
+        : METHOD_COPY[record.method].sentence}</p>
       {subject.kind === 'profile-image' && <p className="muted lab-evidence-kind">{PROFILE_IMAGE_SENTENCE}</p>}
     </header>
     <dl className="kv" data-evidence-part="build">
       <dt>Firmware</dt>
       <dd><span className="mono" title={subject.firmware_sha256}>{shortHash(subject.firmware_sha256)}</span></dd>
+      {record.acceptance_profile && <>
+        <dt>Acceptance profile</dt>
+        <dd data-lab-field="acceptance-profile">Digest <span className="mono" title={record.acceptance_profile.sha256}>{shortHash(record.acceptance_profile.sha256)}</span>, format {record.acceptance_profile.version}</dd>
+      </>}
       <dt>Source</dt>
       <dd><span className="mono">{subject.source_commit.slice(0, 7)}</span> <span className="muted">{subject.source_commit_verified ? 'per the image\'s build record' : 'build record does not confirm this commit'}</span></dd>
       {subject.kind === 'fixture' && controllerSources.length > 0 && <>
@@ -251,7 +257,7 @@ function GateRow({ gate, record }: { gate: FirmwareGateView; record: FirmwareEvi
         Suite {record.network_suite.title} (<span className="mono">{record.network_suite.id}</span>), digest <span className="mono" title={record.network_suite.sha256}>{shortHash(record.network_suite.sha256)}</span>
       </p>}
       {reasons.length > 0 && <ul className="lab-evidence-blockers">{reasons.map((reason) => <li key={`${gate.gate}|${reason}`}>{reason}</li>)}</ul>}
-      {gate.gate === 'firmware-faults' && <p className="muted">No pass or fail on safety. See the closure durations below.</p>}
+      {isFaultGate(gate.gate) && <p className="muted">No pass or fail on safety. See the closure durations below.</p>}
     </div>
     {repeat && <span className="muted">{repeat}</span>}
   </div>
@@ -287,7 +293,7 @@ function ScenarioRow({ scenario, record, onShowTrace }: {
   return <div className="record-row" data-scenario-id={scenario.id}>
     <span><span className="badge" data-status={badge.status}>{badge.word}</span></span>
     <div>
-      <strong>{scenario.id} {scenario.title}</strong>
+      <strong>{scenario.id}{scenario.id !== scenario.title && ` ${scenario.title}`}</strong>
       <p className="muted">{scenario.checks.length === 0 ? 'No checks recorded' : `${passing} of ${scenario.checks.length} checks pass`}</p>
       {scenario.checks.length > 0 && <ul className="lab-evidence-checks" data-evidence-part="checks">
         {scenario.checks.map((check) => {

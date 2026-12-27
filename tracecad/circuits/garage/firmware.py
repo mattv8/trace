@@ -1,5 +1,7 @@
 """What the firmware lab takes for granted about the garage firmware: its pads, channels, pulses and fault cases."""
 
+from functools import lru_cache
+
 CHANNEL_PIN = {"door": 25, "light": 27, "lock": 32}
 CHANNELS = tuple(CHANNEL_PIN)
 RELAY_PINS = tuple(CHANNEL_PIN.values())
@@ -35,3 +37,18 @@ FAULT_CASES = (
     ("A9-idle-level", "poke=rmt.idle_level.0=1"),
     ("A9-end-marker", "poke=rmt.end_marker.0=0"),
 )
+
+
+@lru_cache(maxsize=1)
+def acceptance_profile():
+    """Construct the legacy contract lazily, after evidence imports have completed."""
+    from tracecad.esp32.acceptance_profile import AcceptanceProfile, FaultCase, Pulse
+
+    return AcceptanceProfile(
+        version=1, target="native-rmt", sources=("src/main.cpp",),
+        pulses=tuple(Pulse(name=name, gpio=gpio, channel=signal - 87, width_ns=width)
+                     for name, (gpio, signal, width) in zip(CHANNELS, PULSES, strict=True)),
+        unused_pins=(UNUSED_PIN,), markers=MARKERS, min_gap_ns=2_050_000_000, divider=250,
+        trigger_gpio=TRIGGER_PIN, trigger_offset_ns=125_000_000,
+        faults=tuple(FaultCase(id=name, action=action) for name, action in FAULT_CASES),
+    )

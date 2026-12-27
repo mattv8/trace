@@ -7,13 +7,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).parents[1] / "tracecad"
 GARAGE = "tracecad.circuits.garage"
-_PROFILE = "tracecad.circuits.garage.firmware"
 MAY_IMPORT = {
-    # The registry collects the built-in circuit models.
-    "circuits/registry.py": {"tracecad.circuits.garage.model"},
-    # The firmware lab still reads this firmware's pins and cases; each entry goes once a project declares its own.
-    "evidence.py": {_PROFILE}, "cosim.py": {_PROFILE}, "lab_firmware.py": {_PROFILE},
-    "esp32/scenarios.py": {_PROFILE}, "esp32/accept_faults.py": {_PROFILE}, "esp32/tap.py": {_PROFILE},
+    # Only the registry selects the built-in model and the policy for legacy firmware records.
+    "circuits/registry.py": {f"{GARAGE}.model", f"{GARAGE}.firmware", f"{GARAGE}.evidence_policy"},
 }
 MAY_NAME = {
     "cli.py": ("garage-controller",),  # the name of an example project
@@ -77,8 +73,7 @@ def test_imports_stay_behind_the_registry():
             if module in MAY_IMPORT.get(path, set()):
                 continue
             errors.append(
-                f"{path}:{line} imports {module}. Only the registry may import a built-in circuit, and only "
-                "the firmware lab modules listed in MAY_IMPORT may read the firmware profile; "
+                f"{path}:{line} imports {module}. Only the registry may import a built-in circuit; "
                 "see .agents/simulation.md, 'Where the garage lives'."
             )
     for path, modules in MAY_IMPORT.items():

@@ -319,7 +319,7 @@ to be connected to distinct nets in the declared MCU:
 
 Its explicit pad initialization is diagnostic-only. The separate pulse
 fixture wrapper also has fixture-only initialization; neither changes the
-external production firmware. Reset output disable on GPIO25, 27 and 32 can
+external production firmware. Reset output disable on modeled output pads can
 show `Z` while a pull or register bits remain unknown. It is not a physical
 measurement.
 
