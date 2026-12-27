@@ -5,6 +5,7 @@ from collections.abc import Mapping, Sequence
 
 from pydantic import Field
 
+from tracecad.circuits.garage.firmware import RELAY_PINS as _SEQUENCE_PADS
 from tracecad.engine import Record
 from tracecad.evidence import Intervention, Method
 from tracecad.pintrace import (
@@ -92,10 +93,6 @@ class Decoded(Record):
     # boundary (`F<index> begin|end`), each reset with its scope and both causes (`R <mask> <PRO> <APP>`), and each
     # change of GPIO 25, 27 or 32 (`P<gpio> <drive>`). Initial states are not in it.
     sequence: list[str] = Field(default_factory=list)
-
-
-# The pads whose changes belong to the fault sequence (the fault scenario's relay pads).
-_SEQUENCE_PADS = (25, 27, 32)
 
 
 def _cause(code: int) -> str:

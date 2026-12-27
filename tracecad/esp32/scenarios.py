@@ -9,17 +9,20 @@ from typing import Literal
 from pydantic import Field
 
 from tracecad import pintrace
+from tracecad.circuits.garage.firmware import CHANNELS, UNUSED_PIN
+from tracecad.circuits.garage.firmware import MARKERS as _MARKERS
+from tracecad.circuits.garage.firmware import PULSES as _PULSES
+from tracecad.circuits.garage.firmware import RELAY_PINS as _RELAY_PINS
+from tracecad.circuits.garage.firmware import TAPPED_PINS as PINS
 from tracecad.engine import Record
 from tracecad.esp32 import tap
 from tracecad.evidence import Check, Scenario
 
 RMT_TICK_NS = 3125
-PINS = (25, 26, 27, 32)
-_RELAY_PINS = (25, 27, 32)
-_PULSES = ((25, 87, 250_000_000), (27, 88, 250_000_000), (32, 89, 2_200_000_000))
-_MARKERS = ("setup", "initialized", "boot_inhibited", "ready", "unknown",
-            "door", "busy", "light", "busy", "lock", "busy", "maintenance", "released", "done")
 _UART_LIMIT = 1024 * 1024
+_CHANNEL_PATTERN = "|".join(re.escape(name) for name in CHANNELS)
+_MARKER_WAIT = re.compile(rf"TRACE_WAIT (?:{_CHANNEL_PATTERN}) -?[0-9]+ [0-9]+")
+_SUCCESS_WAIT = re.compile(rf"TRACE_WAIT ({_CHANNEL_PATTERN}) 0 [0-9]+")
 
 
 class Run(Record):
@@ -101,15 +104,15 @@ def _markers(run: Run) -> bool:
             if match[2] != "1":
                 return False
             markers.append(match[1])
-        elif not re.fullmatch(r"TRACE_WAIT (?:door|light|lock) -?[0-9]+ [0-9]+", line):
+        elif not _MARKER_WAIT.fullmatch(line):
             return False
     return tuple(markers) == _MARKERS
 
 
 def _waits(run: Run) -> bool:
     lines = [line for line in _lines(run) if line.startswith("TRACE_WAIT")]
-    parsed = [re.fullmatch(r"TRACE_WAIT (door|light|lock) 0 [0-9]+", line) for line in lines]
-    return len(parsed) == 3 and all(parsed) and {match[1] for match in parsed} == {"door", "light", "lock"}
+    parsed = [_SUCCESS_WAIT.fullmatch(line) for line in lines]
+    return len(parsed) == len(CHANNELS) and all(parsed) and {match[1] for match in parsed} == set(CHANNELS)
 
 
 @dataclass(frozen=True)
@@ -171,7 +174,7 @@ def _pulses(observations):
 
 def _idle_low(run: Run) -> bool:
     trace = run.decoded.trace
-    for gpio in (25, 27, 32):
+    for gpio in _RELAY_PINS:
         if pintrace.state_at(trace, gpio, trace.duration_ns).drive != "low":
             return False
         low = 0 if trace.initial[str(gpio)].drive == "low" else next(
@@ -183,7 +186,7 @@ def _idle_low(run: Run) -> bool:
 
 
 def _configured(run: Run, pulses) -> bool:
-    for gpio in (25, 27, 32):
+    for gpio in _RELAY_PINS:
         start, _ = pulses[id(run)][gpio].single()
         if start == 0 or pintrace.state_at(run.decoded.trace, gpio, start - 1).drive != "low":
             return False
@@ -319,10 +322,10 @@ def tier_a(runs: Sequence[Run]) -> list[Scenario]:
     common[4:4] = [check("target", observations, _target), _boot_resets(observations)]
     cache = _pulses(observations)
     a1 = [
-        check("gpio26-untouched", observations, lambda r: pintrace.untouched(r.decoded.trace, 26)),
+        check("gpio26-untouched", observations, lambda r: pintrace.untouched(r.decoded.trace, UNUSED_PIN)),
         check("never-high-outside-pulses", observations, lambda r: all(
-            len(cache[id(r)][gpio].intervals) == (0 if gpio == 26 else 1)
-            and cache[id(r)][gpio].high_count == (0 if gpio == 26 else 1) for gpio in PINS)),
+            len(cache[id(r)][gpio].intervals) == (0 if gpio == UNUSED_PIN else 1)
+            and cache[id(r)][gpio].high_count == (0 if gpio == UNUSED_PIN else 1) for gpio in PINS)),
         check("idle-driven-low", observations, _idle_low),
         check("configured-before-pulse", observations, lambda r: _configured(r, cache)),
     ]

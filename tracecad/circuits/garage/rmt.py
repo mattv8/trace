@@ -9,9 +9,11 @@ import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .firmware import CHANNEL_PIN
+
 CAPTURE = Path(__file__).with_name("rmt_capture.json")
 HOST = Path(__file__).resolve().parents[3] / "firmware" / "rmt_host"
-PINS = {"door": 25, "light": 27, "lock": 32}
+PINS = dict(CHANNEL_PIN)
 SOURCES = ("relay_controller.cpp", "relay_controller.h", "pulse_state.h")
 
 

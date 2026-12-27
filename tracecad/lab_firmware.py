@@ -13,6 +13,12 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from tracecad.circuits.garage.firmware import (
+    CHANNELS,
+    CONTROLLER_CHECKS,
+    CONTROLLER_PULSES,
+    RELAY_PINS,
+)
 from tracecad.esp32.flash import _write_image
 
 FLASH_SIZE = 4 * 1024 * 1024
@@ -25,15 +31,13 @@ MAX_SECONDS = 30.0
 
 def controller_report(output: bytes, expected_target: str) -> dict[str, object]:
     """Interpret only the controller fixture protocol, rejecting malformed events."""
-    expected_checks = Counter({name: 1 for name in (
-        "setup", "initialized", "boot_inhibited", "ready", "unknown", "door", "light", "lock",
-        "maintenance", "released", "done",
-    )})
+    expected_checks = Counter({name: 1 for name in CONTROLLER_CHECKS})
     expected_checks.update({"busy": 3, "active": 3, "idle": 3})
     checks: Counter[str] = Counter()
     waits: dict[str, list[int]] = {}
     pulses: dict[int, list[int]] = {}
     targets: list[str] = []
+    relay_pins = {str(pin) for pin in RELAY_PINS}
     valid = True
     for line in output.splitlines():
         if b"TRACE_" not in line:
@@ -48,12 +52,12 @@ def controller_report(output: bytes, expected_target: str) -> dict[str, object]:
                 checks[parts[1]] += 1
                 valid &= parts[2] == "1"
             elif (len(parts) == 4 and parts[0] == "TRACE_WAIT"
-                  and parts[1] in {"door", "light", "lock"}
+                  and parts[1] in CHANNELS
                   and all(len(value) <= 10 for value in parts[2:])):
                 valid &= parts[1] not in waits
                 waits[parts[1]] = [int(value) for value in parts[2:]]
             elif (len(parts) == 8 and parts[0] == "TRACE_PULSE"
-                  and parts[1] in {"25", "27", "32"}
+                  and parts[1] in relay_pins
                   and all(len(value) <= 10 for value in parts[2:])):
                 pin = int(parts[1])
                 valid &= pin not in pulses
@@ -63,11 +67,10 @@ def controller_report(output: bytes, expected_target: str) -> dict[str, object]:
         except (ValueError, UnicodeDecodeError):
             valid = False
     valid &= checks == expected_checks
-    valid &= set(waits) == {"door", "light", "lock"} and all(
+    valid &= set(waits) == set(CHANNELS) and all(
         code == 0 and elapsed >= 0 for code, elapsed in waits.values()
     )
-    expected = {25: (0, 80000, 1, 250000), 27: (1, 80000, 1, 250000),
-                32: (2, 704000, 0, 2200000)}
+    expected = CONTROLLER_PULSES
     valid &= set(pulses) == set(expected)
     for pin, values in pulses.items():
         if pin not in expected or len(values) != 6:

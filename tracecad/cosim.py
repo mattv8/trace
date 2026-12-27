@@ -4,6 +4,8 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 
+from tracecad.circuits.garage.firmware import TRIGGER_PIN
+
 from . import evidence, pintrace
 from .engine import Record
 from .evidence import StimulusInput
@@ -112,7 +114,7 @@ def fault_timeline(trace: PinTrace, declared: StimulusInput, scenario: evidence.
             raise ValueError(f"Fault observation check {name} is missing, ambiguous or not passing.")
     schedule = accept_faults.schedule_of(case)
     (fault,) = faults.parse(schedule)
-    if not isinstance(fault.trigger, faults.PadTrigger) or (fault.trigger.gpio, fault.trigger.occurrence) != (25, 1):
+    if not isinstance(fault.trigger, faults.PadTrigger) or (fault.trigger.gpio, fault.trigger.occurrence) != (TRIGGER_PIN, 1):
         raise ValueError("Unsupported fault trigger.")
     action = fault.action.kind
     matching = [item for item in declared.interventions if item.id.startswith(f"{case.id}-fault-")]
@@ -135,17 +137,17 @@ def fault_timeline(trace: PinTrace, declared: StimulusInput, scenario: evidence.
         raise ValueError("Channels must uniquely cover all fault relay GPIOs.")
     if any(gpio not in trace.pins for gpio in channels.values()):
         raise ValueError("A channel GPIO is missing from the trace.")
-    gpio25_events = [event for event in trace.events if event.gpio == 25]
-    if trace.initial["25"].drive == "high":
+    trigger_events = [event for event in trace.events if event.gpio == TRIGGER_PIN]
+    if trace.initial[str(TRIGGER_PIN)].drive == "high":
         raise ValueError("GPIO25 has no known first rising edge.")
-    rising = next((event.t_ns for event in gpio25_events if event.drive == "high"), None)
+    rising = next((event.t_ns for event in trigger_events if event.drive == "high"), None)
     if rising is None:
         raise ValueError("GPIO25 has no known first rising edge.")
-    before_rise = [event for event in gpio25_events if event.t_ns <= rising]
+    before_rise = [event for event in trigger_events if event.t_ns <= rising]
     if len({event.drive for event in before_rise if event.t_ns == rising}) != 1:
         raise ValueError("GPIO25 has ambiguous transitions at its first rising edge.")
-    prior = [event for event in gpio25_events if event.t_ns < rising]
-    previous_drive = prior[-1].drive if prior else trace.initial["25"].drive
+    prior = [event for event in trigger_events if event.t_ns < rising]
+    previous_drive = prior[-1].drive if prior else trace.initial[str(TRIGGER_PIN)].drive
     if previous_drive == "unknown":
         raise ValueError("GPIO25 is unknown before its first rising edge.")
     if not 0 <= action_ns - rising - fault.trigger.offset_ns <= faults._MAX_FIRE_LATENESS_NS \
