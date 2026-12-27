@@ -462,7 +462,7 @@ def test_handover_command_exercises_door_during_transfer(voltage, load_ma):
     assert check(report, "Command pulse width") == "pass"
 
 
-@pytest.mark.parametrize("corner,trip", [("low", 4.08484), ("nominal", 4.24423), ("high", 4.40823)])
+@pytest.mark.parametrize("corner,trip", [("low", 4.50093), ("nominal", 4.67739), ("high", 4.85897)])
 def test_usb_trip_extremes_include_late_trip_on_weak_rail(corner, trip):
     import tracecad.lab_garage as garage
 

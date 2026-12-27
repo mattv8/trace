@@ -100,7 +100,7 @@ CORNER_VALUES = {
     # Yageo RC0402 1 % and RT0402 0.1 % (R10, R11), each to its weaker side.
     **dict.fromkeys(("R1", "R2", "R3"), (220, 222.2, 217.8)), **dict.fromkeys(("R4", "R5", "R6"), (10e3, 9.9e3, 10.1e3)),
     "R10": (100e3, 99.9e3, 100.1e3), "R11": (42.2e3, 42242.2, 42157.8), "R12": (100e3, 99e3, 101e3),
-    "R13": (13.3e3, 13433, 13167), "R14": (56e3, 56560, 55440), "R15": (51e3, 51510, 50490),
+    "R13": (13.3e3, 13433, 13167), "R14": (56e3, 56560, 55440), "R15": (33e3, 33330, 32670),
 }
 
 
@@ -125,10 +125,11 @@ def test_no_value_of_a_corner_lacks_a_source(corners):
 # The decks of the weakest loss in each corner. All their numbers were compared with the values above on 2026-12-24:
 # a list written by hand named the values that each line must hold, the nominal deck showed them there, and the low and
 # high values in the same places gave the other two decks to the last character. If a digest changes, compare again.
+# On 2026-12-26 R15 went from 51 to 33 kOhm: its line is the only one that changed in the three decks.
 CORNER_DECKS = {
-    "nominal": "c486f1d5ed61ad53165ad48ee2fbb612b9e60f292157d68131349b8d200cbd54",
-    "low": "97c4c7c18a85f643c0e1fe6159efe581c1be2bfe933027cadc9b32a8be29098b",
-    "high": "32d72e9753d1478deb49966da33c9242231b926ea23a234a3c40da35e005de2d",
+    "nominal": "d3f8499ea57d20b13ac59ab4cb57e525333b7ebcda71ada2d18ae538f2072f4d",
+    "low": "4f3159b6389b96256ee3bf9c8386acaf5b2e206f2ff1548dac059bed2343f101",
+    "high": "94fc92cd443f90db1ee9f078571759f97921a312a222a8b45b0787de7bc21cf4",
 }
 
 
@@ -244,8 +245,8 @@ def representative():
 def test_representative_transfers_pass_and_repeat_the_study(representative):
     assert representative.passed, representative.problems
     by_axes = [result.metrics for result in representative.results]
-    assert by_axes[0]["rail_min_v"] == pytest.approx(3.08830595, abs=RAIL_TOLERANCE_V)
-    assert by_axes[1]["rail_min_v"] == pytest.approx(3.04408096, abs=RAIL_TOLERANCE_V)
+    assert by_axes[0]["rail_min_v"] == pytest.approx(3.09131350, abs=RAIL_TOLERANCE_V)
+    assert by_axes[1]["rail_min_v"] == pytest.approx(3.04705189, abs=RAIL_TOLERANCE_V)
     assert by_axes[4]["rail_max_v"] == pytest.approx(3.49986597, abs=RAIL_TOLERANCE_V)
     assert representative.worst["rail_min_v"].case == representative.results[1].case.id
     for metrics in by_axes:
@@ -487,7 +488,7 @@ def test_controls_fail_by_the_amount_that_their_defect_explains(controls):
 def test_a_pass_does_not_prove_that_every_part_is_necessary():
     metrics, findings, _ = gate.assess(without_bank("typical"))
     assert not findings
-    assert metrics["rail_min_v"] == pytest.approx(3.037, abs=RAIL_TOLERANCE_V)
+    assert metrics["rail_min_v"] == pytest.approx(3.0413, abs=RAIL_TOLERANCE_V)
 
 
 @requires_ngspice

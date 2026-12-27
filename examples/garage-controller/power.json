@@ -19,7 +19,7 @@
     {"ref":"R12","value":"100k","mpn":"RC0402FR-07100KL","footprint":"Resistor_SMD:R_0402_1005Metric","x":8,"y":22,"rotation":0,"pins":{"1":"ACC_PROTECTED","2":"ACC_SENSE"}},
     {"ref":"R13","value":"13.3k","mpn":"RC0402FR-0713K3L","footprint":"Resistor_SMD:R_0402_1005Metric","x":5,"y":22,"rotation":0,"pins":{"1":"ACC_SENSE","2":"GND"}},
     {"ref":"R14","value":"56k","mpn":"RC0402FR-0756KL","footprint":"Resistor_SMD:R_0402_1005Metric","x":6,"y":19,"rotation":0,"pins":{"1":"BUCK_3V3","2":"MUX_PR1"}},
-    {"ref":"R15","value":"51k","mpn":"RC0402FR-0751KL","footprint":"Resistor_SMD:R_0402_1005Metric","x":8,"y":19,"rotation":0,"pins":{"1":"SENSE_SHUNT","2":"ACC_SENSE"}},
+    {"ref":"R15","value":"33k","mpn":"RC0402FR-0733KL","footprint":"Resistor_SMD:R_0402_1005Metric","x":8,"y":19,"rotation":0,"pins":{"1":"SENSE_SHUNT","2":"ACC_SENSE"}},
     {"ref":"Q3","value":"PMZ290UNE","mpn":"PMZ290UNEYL","footprint":"Package_TO_SOT_SMD:SOT-883","x":15.6,"y":16,"rotation":90,"pins":{"1":"USB_3V3","2":"GND","3":"SENSE_SHUNT"}},
     {"ref":"C10","value":"4.7uF 100V","mpn":"C3225X7S2A475K200AB","footprint":"Capacitor_SMD:C_1210_3225Metric","x":23,"y":24,"rotation":0,"pins":{"1":"ACC_PROTECTED","2":"GND"}},
     {"ref":"C11","value":"1uF 16V","mpn":"CL10B105KO8NNNC","footprint":"Capacitor_SMD:C_0603_1608Metric","x":21,"y":22,"rotation":0,"pins":{"1":"BUCK_VCC","2":"GND"}},
