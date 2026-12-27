@@ -335,6 +335,12 @@ in the design's `notes`, shown as **Board notes** on Checks. For client
 configurations, read-only connection checks, and the difference between local
 `TRACE_HOME` and hosted `/mcp` setup, see [Connect an AI harness](docs/byoh.md).
 
+Your **system notes** hold for all your projects: the parts you have, the
+connectors you use and how you like boards made. Agents read them before design
+work and offer to set them up. Send your agent a photo of your parts to start, or
+write the notes under **Settings…** in the app menu. See
+[System notes](docs/system-notes.md).
+
 Download the `.kicad_pro`, `.kicad_sch` and `.kicad_pcb` files together to open
 the project in KiCad. Work on a copy: Trace regenerates from `design.json` and
 does not import manual KiCad edits. Back up the entire store with writers
@@ -410,6 +416,7 @@ evidence for each kind of model and what does not pass.
 - [Contributing and development](CONTRIBUTING.md)
 - [Hosting and storage](docs/hosting.md)
 - [Connect an AI harness](docs/byoh.md)
+- [System notes](docs/system-notes.md)
 - [MIT license](LICENSE); the bundled
   [Espressif footprint](tracecad/footprints/README.md) retains its upstream
   CC BY-SA 4.0 license and electronic-design exception.

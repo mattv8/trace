@@ -10,6 +10,10 @@ const link = (href: string, label = href) =>
 const repeatTo = (unit: string, length = 8000) => unit.repeat(Math.ceil(length / unit.length)).slice(0, length)
 
 describe('NoteText blocks', () => {
+  it('renders optional headings at the requested semantic levels', () => {
+    expect(renderToStaticMarkup(<NoteText text={'# One\n## Two\n### Three'} headings />)).toBe('<h4>One</h4><h4>Two</h4><h5>Three</h5>')
+    expect(render('# One')).toBe('<p><strong>One</strong></p>')
+  })
   it('splits paragraphs at blank lines and breaks single lines', () => {
     expect(render('First line\nsecond line\n\nNext paragraph')).toBe(
       '<p>First line<br/>second line</p><p>Next paragraph</p>',

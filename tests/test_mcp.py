@@ -48,6 +48,44 @@ def call(server, tool_name, **arguments):
     return anyio.run(invoke)
 
 
+def test_system_notes_tools_and_prompts(server):
+    from tracecad.mcp_server import SERVER_INSTRUCTIONS
+    from tracecad.system_notes_guide import ADD_PARTS_PROMPT, SETUP_PROMPT
+
+    empty = call(server, "system_notes")
+    assert "next_step" in empty and "guide" in empty and "versions" not in empty
+    saved = call(server, "system_notes_save", version=0, text="Diodes: 1N4148")
+    assert saved["version"] == 1
+    assert set(saved) == {"version", "saved", "writer"}
+    updated = call(server, "system_notes_save", version=1, edits=[{"find": "1N4148", "replace": "1N5819"}])
+    assert updated["version"] == 2
+    assert "next_step" not in call(server, "system_notes")
+    for args in ({"version": 2}, {"version": 2, "text": "", "edits": []}, {"version": 0, "text": "stale"}):
+        with pytest.raises(Exception, match="pass either edits or text|changed"):
+            call(server, "system_notes_save", **args)
+
+    async def prompts():
+        listed = await server.list_prompts()
+        assert {"system_notes_setup", "system_notes_add_parts"} <= {prompt.name for prompt in listed}
+        setup = await server.get_prompt("system_notes_setup", {})
+        add = await server.get_prompt("system_notes_add_parts", {})
+        assert setup.messages[0].content.text == SETUP_PROMPT
+        assert add.messages[0].content.text == ADD_PARTS_PROMPT
+
+    anyio.run(prompts)
+    assert "read system_notes" in SERVER_INSTRUCTIONS[:2048]
+    assert len(SERVER_INSTRUCTIONS) <= 4096
+
+
+def test_system_notes_edit_schema(server):
+    tools = anyio.run(server.list_tools)
+    schema = next(tool.inputSchema for tool in tools if tool.name == "system_notes_save")
+    edit_schema = schema["properties"]["edits"]["anyOf"][0]["items"]
+    assert edit_schema == {"type": "object", "properties": {"find": {"type": "string"},
+                           "replace": {"type": "string"}}, "required": ["find", "replace"],
+                           "additionalProperties": False}
+
+
 def test_every_tool_says_what_it_does(server):
     tools = anyio.run(server.list_tools)
     assert [tool.name for tool in tools if not (tool.description or "").strip()] == []

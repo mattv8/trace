@@ -1536,6 +1536,41 @@ def exercise_mobile_add_view_pointer(page: Page) -> None:
         fresh.close()
 
 
+def exercise_settings(page: Page, label: str) -> None:
+    page.get_by_role("button", name="Open menu").press("Enter")
+    page.locator("#app-menu").get_by_role("button", name="Settings…").press("Enter")
+    panel = page.locator("#settings-panel")
+    expect(panel.locator(".page-title")).to_be_focused()
+    expect(page.locator("#system-notes-empty")).to_contain_text("No system notes yet")
+    expect(page.locator("#system-notes-topics [data-guide-topic]").first).to_be_visible()
+    expect(page.locator("#system-notes-empty [data-prompt]")).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+    assert panel.evaluate("el => el.scrollWidth <= el.clientWidth")
+    page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-settings.png"))
+    page.locator("#system-notes-outline").press("Enter")
+    field = page.locator("#system-notes-text")
+    expect(field).to_be_focused()
+    draft = "## Parts on hand\n- Diodes: 1N4148"
+    field.fill(draft)
+    panel.get_by_role("button", name="Close", exact=True).press("Enter")
+    page.get_by_role("button", name="Open menu").press("Enter")
+    page.locator("#app-menu").get_by_role("button", name="Settings…").press("Enter")
+    expect(panel).to_be_visible()
+    expect(panel.locator(".page-title")).to_be_focused()
+    expect(field).to_be_visible()
+    expect(field).to_have_value(draft)
+    field.press("Escape")
+    discard = page.get_by_role("button", name="Discard changes")
+    expect(discard).to_be_visible()
+    discard.focus()
+    expect(discard).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(page.locator("#system-notes-outline")).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(panel).to_be_hidden()
+    expect(page.locator("#menu-trigger")).to_be_focused()
+
+
 def exercise_onboarding(page: Page, label: str) -> None:
     page.goto(URL, wait_until="domcontentloaded")
     expect(page.get_by_role("combobox", name="Project", exact=True)).to_have_value("led-circuit")
@@ -1639,6 +1674,7 @@ def main() -> None:
                             page = context.new_page()
                             exercise_home(page, label)
                             exercise_onboarding(page, label)
+                            exercise_settings(page, label)
                             exercise_empty_onboarding(page, label)
                             exercise_workspace(page, label)
                             if viewport_name == "desktop":

@@ -210,6 +210,9 @@ class Store:
         self._head(name)
         return self._project(name) / "firmware-evidence"
 
+    def system_notes_dir(self, owner: str | None = None) -> Path:
+        return self.root / "system-notes" / ("workspace" if owner is None else _identifier(owner))
+
     def notes_dir(self, name: str) -> Path:
         self._head(name)
         return self._project(name) / "notes"

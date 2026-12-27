@@ -48,10 +48,15 @@ def _writer(agent):
     return _Writer("person", None, None)
 
 
-def _text(text):
+def _normalized(text):
     text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
     if "\x00" in text:
         raise ValueError("NUL in note")
+    return text
+
+
+def _text(text):
+    text = _normalized(text)
     if not text:
         raise Refusal("note-empty", "Write some text first.")
     if len(text) > MAX_TEXT:
@@ -69,13 +74,13 @@ def _timestamp():
 
 
 @contextmanager
-def _write(directory):
+def _write(directory, schema=_SCHEMA):
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     with closing(sqlite3.connect(directory / "notes.sqlite3", timeout=5)) as db:
         db.row_factory = sqlite3.Row
         try:
             db.execute("BEGIN IMMEDIATE")
-            db.execute(_SCHEMA)
+            db.execute(schema)
             yield db
             change = db.execute("PRAGMA user_version").fetchone()[0] + 1
             db.execute(f"PRAGMA user_version = {change}")

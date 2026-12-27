@@ -18,9 +18,8 @@
 #onboarding-sign-in-steps .onboarding-command .btn { flex: none; align-self: flex-start; margin: 0; }
 .onboarding-block-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); margin: var(--space-2) 0; }
 .onboarding-block-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
-.onboarding-snippet, .onboarding-prompt { margin: 0; max-width: 100%; min-width: 0; padding: var(--space-3); border-radius: var(--radius-control); background: var(--color-editor); }
+.onboarding-snippet { margin: 0; max-width: 100%; min-width: 0; padding: var(--space-3); border-radius: var(--radius-control); background: var(--color-editor); }
 .onboarding-snippet { overflow-x: auto; }
-.onboarding-prompt { white-space: pre-wrap; overflow-wrap: anywhere; }
 .onboarding-locations { margin-top: var(--space-2); color: var(--color-text-secondary); overflow-wrap: anywhere; }
 .onboarding-note { margin: var(--space-2) 0 0; color: var(--color-text-secondary); }
 #onboarding-secondary-config { margin-top: var(--space-3); }
@@ -31,7 +30,7 @@
 #onboarding-first-board img { display: block; width: 100%; height: auto; }
 .onboarding-first-board-text { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); padding: var(--space-4) var(--space-4) var(--space-4) var(--space-2); }
 .onboarding-first-board-text p { margin: 0; color: var(--color-text-secondary); }
-.onboarding-first-board-text .onboarding-prompt { margin-top: var(--space-2); }
+.onboarding-first-board-text .prompt-text { margin-top: var(--space-2); }
 #onboarding-listening { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--space-2); margin-top: var(--space-2); color: var(--color-text-secondary); font-size: var(--text-sm); }
 
 .onboarding-issue-list { margin-top: var(--space-2); }

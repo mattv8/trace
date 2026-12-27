@@ -114,7 +114,7 @@ export function AccountPanel({ email, onClose, onProjectRestored }: { email: str
   return <PageShell id="account-panel" title="Account" subtitle={`Signed in as ${email}`} onClose={onClose}>
     <div className="account-columns" id="account-columns">
       <div className="account-column" id="account-access-column">
-        <Panel id="account-grants" title="Connected MCP clients" description="They act with your project permissions." error={grantsAction.error} onDismissError={() => grantsAction.setError(null)}>
+        <Panel id="account-grants" title="Connected MCP clients" description="They act with your project permissions and can read and change your system notes." error={grantsAction.error} onDismissError={() => grantsAction.setError(null)}>
           <ResourceStatus resource={grants} label="connected clients" />
           {grants.data?.length === 0 && <div className="empty-state" data-inline>No connected MCP clients.</div>}
           <div id="account-grant-list" className="record-list">{grants.data?.map(grant => <div className="record" data-grant-id={grant.id} key={grant.id}>

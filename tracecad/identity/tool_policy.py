@@ -26,6 +26,8 @@ HOSTED_TOOLS: dict[str, str | None] = {
     "project_notes": "read",
     "project_note": "write",
     "project_note_remove": "write",
+    "system_notes": None,
+    "system_notes_save": None,
     "project_snapshot": "read",
     "project_git_snapshot": "read",
     "project_diff": "read",

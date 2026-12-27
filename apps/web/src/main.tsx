@@ -12,6 +12,7 @@ import { fieldQuantities } from './fieldApi'
 import { useLayoutView } from './useLayoutView'
 import { Checks } from './Checks'
 import { Notes } from './Notes'
+import { Settings } from './Settings'
 import { DesignTable } from './DesignTable'
 import { MetaRow } from './MetaRow'
 import { Drawers, Icon, Inspector, ToolRail, ViewTabs, extraTabs, fixedTabs, orderedTabs, tabLabel } from './EditorShell'
@@ -44,7 +45,7 @@ const DEFAULT_RAIL_WIDTH_PX = 40
 const DEFAULT_DRAWER_WIDTH_PX = 274
 
 const REFRESH_INTERVAL_MS = 5000
-const accountPanelLabels = { account: 'Account', share: 'Share project', archived: 'Project archived', admin: 'Administration' }
+const accountPanelLabels = { account: 'Account', share: 'Share project', archived: 'Project archived', admin: 'Administration', settings: 'Settings' }
 type ViewState = { tab: string; openTabs: string[] }
 const defaultViews: ViewState = { tab: 'Schematic', openTabs: ['Checks', 'Notes'] }
 
@@ -82,6 +83,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const inaccessibleProject = useRef('')
   const shareClosedByPoll = useRef('')
   const panelOpener = useRef<'menu' | 'share-trigger'>('menu')
+  const settingsEscape = useRef<() => boolean>(() => false)
   const [checkingProjects, setCheckingProjects] = useState(false)
   const [onboardingOpen, setOnboardingOpen] = useState(false)
   const [autoWelcome, setAutoWelcome] = useState(false)
@@ -108,6 +110,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   })
   const [labVisited, setLabVisited] = useState(false)
   const [notesVisited, setNotesVisited] = useState(false)
+  const [settingsVisited, setSettingsVisited] = useState(false)
   const [packageVisited, setPackageVisited] = useState(false)
   const [selected, setSelected] = useState('')
   const [selectedNet, setSelectedNet] = useState('')
@@ -146,7 +149,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     if (!match) return false
     const role = projectsRef.current.find(item => encodeURIComponent(item.name) === match[1])?.role
     return role === 'owner' || role === 'editor'
-  }, !!user), [token, user])
+  }, !!user, user?.id), [token, user])
   const role = projects.find(item => item.name === name)?.role
   const canWrite = !user || role === 'owner' || role === 'editor'
   useEffect(() => {
@@ -155,6 +158,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       setProjects([]); setProject(null); setComparison(null); setViews({}); setOnboardingInfo(null)
       setSelected(''); setSelectedNet(''); setSearch(''); setRevision(''); setComparisonRevision('')
       setToken(''); setTokenDraft('')
+      setSettingsVisited(false); setAccountPanel(current => current === 'settings' ? null : current)
       if (!user) { setProjectsStatus('unauthorized'); setAuthRequired(true) }
     }
     window.addEventListener('trace:unauthorized', clear)
@@ -460,9 +464,10 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       requestAnimationFrame(() => document.querySelector<HTMLElement>(projects.length ? '#project-home .page-title' : '#onboarding-title')?.focus())
     }
   }
-  const openAccountPanel = (panel: 'account' | 'admin' | 'share', opener: 'menu' | 'share-trigger' = 'menu') => {
+  const openAccountPanel = (panel: 'account' | 'admin' | 'share' | 'settings', opener: 'menu' | 'share-trigger' = 'menu') => {
     panelOpener.current = opener
     shareClosedByPoll.current = ''
+    if (panel === 'settings') setSettingsVisited(true)
     setAccountPanel(panel); setMenuOpen(false)
     requestAnimationFrame(() => document.querySelector<HTMLElement>(`#${panel}-panel .page-title`)?.focus())
   }
@@ -493,6 +498,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         if (addOpen) { setAddOpen(false); document.getElementById('add-view-trigger')?.focus() }
         else if (menuOpen) { setMenuOpen(false); document.getElementById('menu-trigger')?.focus() }
         else if (accountPanel) {
+          if (accountPanel === 'settings' && settingsEscape.current()) return
           if (!target?.closest('input, textarea, select, [contenteditable="true"]')) closeAccountPanel()
         }
         else if (onboardingOpen && projects.length > 0) { setOnboardingOpen(false); document.getElementById('menu-trigger')?.focus() }
@@ -670,6 +676,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
           <div className="menu-separator" />
           {!user && <button className="menu-item" onClick={() => { setAuthRequired(true); setMenuOpen(false) }}>Connection token…</button>}
           <button className="menu-item" onClick={() => { setAccountPanel(null); setOnboardingOpen(true); setMenuOpen(false); requestAnimationFrame(() => document.getElementById('onboarding-title')?.focus()) }}>Connect AI harness…</button>
+          <button id="menu-settings" className="menu-item" onClick={() => openAccountPanel('settings')}>Settings…</button>
           {name && <button className="menu-item" onClick={() => { setAccountPanel(null); setSelected(''); setSelectedNet(''); setInspectorOpen(true); setMenuOpen(false) }}>Project details</button>}
           {user && <>
             <div className="menu-separator" />
@@ -709,6 +716,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         {accountPanel === 'admin' && user && <AdminPanel currentUserId={user.id} onClose={closeAccountPanel} />}
         {accountPanel === 'share' && name && user && <SharePanel name={name} currentUserId={user.id} listRole={role} listDirectRole={currentProjectSummary?.direct_role} listAccessSource={currentProjectSummary?.access_source} listGeneralAccess={currentProjectSummary?.general_access} onClose={closeAccountPanel} onChanged={refreshData} onArchived={archiveProject} onLeft={leftProject} />}
         {accountPanel === 'archived' && <ArchivedPanel name={archivedProject} onClose={closeAccountPanel} onRestored={restoreArchivedProject} />}
+        {settingsVisited && <div id="settings-view" hidden={accountPanel !== 'settings'}><Settings api={api} isOpen={accountPanel === 'settings'} hasAccounts={!!user} onClose={closeAccountPanel} escapeRef={settingsEscape} /></div>}
         {!accountPanel && <>
         {canvasActive && <ToolRail objectsOpen={objectsOpen} viewOpen={viewOpen}
           onObjects={() => { setObjectsOpen(!objectsOpen); clearPhoneSheet(); if (!objectsOpen) requestAnimationFrame(() => document.querySelector<HTMLInputElement>('#objects-panel input')?.focus()) }}
@@ -743,7 +751,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         </>}
         {project && labVisited && <div id="lab-view" hidden={!!accountPanel || tab !== 'Lab' || showOnboarding}><Lab project={project} api={api} onError={handleError} requestedRevision={revision || project.revision} canWrite={canWrite} storageKey={`${name}${suffix}`}
           active={tab === 'Lab' && !accountPanel && !showOnboarding} field={field} layout={layout} load={load} selected={selected} onSelect={markRef} selectedNet={selectedNet} chosenNet={chosenNet} onNet={markNet} onPlaceNet={markPlaceNet} onOpen={openResultsIn} generatorTarget={generatorTarget} limitRequest={limitRequest} onChangeLimit={changeLimit} /></div>}
-        {!!name && notesVisited && <div id="notes-view" hidden={!project || !!accountPanel || tab !== 'Notes' || showOnboarding}><Notes key={name} name={name} change={project?.project_notes?.change} history={project?.history ?? []} viewed={project?.revision} canWrite={canWrite} api={api} onRevision={chooseRevision} /></div>}
+        {!!name && notesVisited && <div id="notes-view" hidden={!project || !!accountPanel || tab !== 'Notes' || showOnboarding}><Notes key={name} name={name} change={project?.project_notes?.change} history={project?.history ?? []} viewed={project?.revision} canWrite={canWrite} api={api} onRevision={chooseRevision} onSettings={() => openAccountPanel('settings')} /></div>}
       </section>
       {inspectorVisible && inspectorSplit.active && <ResizeHandle id="inspector-resize" controls="inspector" direction="horizontal" ariaLabel="Resize Inspector" value={inspectorSplit.value} defaultValue={inspectorSplit.defaultValue} min={inspectorSplit.min} max={inspectorSplit.max} valueUnit="pixels" onResize={inspectorSplit.onResize} onResizeTo={inspectorSplit.onResizeTo} onResizeEnd={inspectorSplit.onResizeEnd} onResizeCancel={inspectorSplit.onResizeCancel} onResizeReset={inspectorSplit.onResizeReset} flexGutter />}
       {inspectorVisible && <Inspector project={project} part={part} selected={selected}
