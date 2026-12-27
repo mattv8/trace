@@ -384,7 +384,7 @@ The [hold-up example](variability.md#try-the-examples) exits with code 1 because
 of its two requirements on purpose. The built-in garage study uses a separate circuit:
 
 ```sh
-uv run --frozen python -m tracecad.garage_sensitivity \
+uv run --frozen python -m tracecad.circuits.garage.sensitivity \
   --voltage 12 --load-ma 500 --temperature-c 80 --workers 1 --report built-in-study.json
 ```
 
@@ -411,7 +411,7 @@ uv run --frozen tracecad demo
 uv run --frozen tracecad lab garage-controller --settings '{"scenario":"decay","voltage":20,"load_ma":0}'
 ```
 
-The [check](../tracecad/lab_garage.py) takes the longest continuous overlap of `v(3V3) < 3.0 V`
+The [check](../tracecad/circuits/garage/model.py) takes the longest continuous overlap of `v(3V3) < 3.0 V`
 and `v(run) > 0.5` across corners. The high corner gave 2.939 ms. The running state depends on
 the brown-out, enable and boot models. It does not measure firmware execution. The
 [packaged bench](../examples/garage-controller/simulation/README.md#failing-checks-in-detail)
@@ -468,7 +468,7 @@ corners, and the typical and the doubled multiplexer delay. Each case sends one 
 | Original circuit, before the supply monitor, nominal corner | Fails: 3V3 falls to 1.4 V, and the contact closes for 101 ms |
 
 ```sh
-uv run --frozen python -m tracecad.garage_transfer --workers 3 --out transfer.json
+uv run --frozen python -m tracecad.circuits.garage.transfer --workers 3 --out transfer.json
 uv run --frozen pytest -q tests/test_garage_transfer.py::test_the_original_circuit_collapses_and_cuts_the_command
 ```
 
@@ -488,7 +488,7 @@ typical delay, so the gate does not prove that every part is needed. See [how to
 uv run --frozen tracecad import examples/power-mux/usb-battery.json
 uv run --frozen tracecad lab usb-battery-mux --settings '{"bench":"usb-unplugged","corner":"nominal"}'
 uv run --frozen pytest -q tests/test_mux_dead_time.py tests/test_mux_campaign.py tests/test_mux_lab_parity.py
-uv run --frozen pytest -q tests/test_opener_stress.py::test_twice_the_typical_delay_of_the_multiplexer_leaves_the_rail_up
+uv run --frozen pytest -q tests/test_garage_example_stress.py::test_twice_the_typical_delay_of_the_multiplexer_leaves_the_rail_up
 ```
 
 Grounding the ramp capacitor changes 8,816 of the 23,450 campaign circuits. We reran those cases
@@ -548,7 +548,7 @@ maximum steps of 100 and 53.333… µs (200 and 100 µs in the run that closed o
 250 and 62.5 µs.
 
 The separate `lock-command` bench drives GPIO32 for 2.2 s in a 2.24 s window. The earlier models used
-50 µs steps. The [regression test](../tests/test_opener_simulation.py) compares the current 200 µs step
+50 µs steps. The [regression test](../tests/test_garage_example_simulation.py) compares the current 200 µs step
 with 100 µs at all three corners. It requires the same verdicts and a difference of at most 5 µs in contact
 duration. The bench itself allows the duration to differ from 2.2 s by 3 ms.
 

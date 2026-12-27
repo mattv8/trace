@@ -470,7 +470,7 @@ with steps up to 4096 times shorter around them. This locates individual flips. 
 
 ## The built-in garage circuit
 
-`tracecad.sim.firmware.garage` closes the same loop with the deck of the garage example. `couple_garage` verifies it at every
+`tracecad.circuits.garage.coupling` closes the same loop with the deck of the garage example. `couple_garage` verifies it at every
 corner. `run_coupled` closes it once and reports it on a grid of times, as `trace.garage-coupling/2`. Reports from before had
 no `schema` and came from a loop with one step of delay. These fields differ:
 

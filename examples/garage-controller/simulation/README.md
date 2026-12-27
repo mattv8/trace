@@ -30,7 +30,7 @@ Results recorded before the current models used
 
 In Lab, select a bench and corner, then run it. Inspect the individual
 checks even when the solver completes. For the complete local regression
-matrix with ngspice installed, run `uv run --frozen pytest -q tests/test_opener*.py`.
+matrix with ngspice installed, run `uv run --frozen pytest -q tests/test_garage_example_*.py`.
 
 ## Interpreting the results
 
@@ -46,7 +46,7 @@ matrix with ngspice installed, run `uv run --frozen pytest -q tests/test_opener*
 - `door-command` and `light-command` drive 250 ms GPIO pulses; `lock-command`
   drives GPIO32 for 2.2 s in a 2.24 s window. Contact duration comes from
   the simulated load current. The lock bench allows 3 ms of error.
-  The [step-size test](../../../tests/test_opener_simulation.py) compares
+  The [step-size test](../../../tests/test_garage_example_simulation.py) compares
   200 µs with 100 µs at all three corners. It requires the same verdicts and
   contact durations within 5 µs of each other. The earlier models used 50 µs;
   a separate 50 µs check on ngspice 47 also kept all verdicts and changed the

@@ -2,6 +2,8 @@
 
 This guide covers the ESP32 firmware path: running a firmware build in an offline, patched QEMU emulator, recording what its pins did, running a production image on a simulated network, and reading the records in the Lab. An emulator result is not hardware proof. The record says so, the Lab says so, and the design gates count it as emulation only. Read [what firmware evidence is worth](firmware-evidence.md) before you use a result for a design decision.
 
+Pulse and fault acceptance currently fit only the garage firmware: they use GPIO25, 27 and 32, the `door`, `light` and `lock` channels, its fault cases and a fixture built from its sources. Firmware builds, networked runs and the closed loop of firmware and circuit are not tied to that firmware, but the emulator runs only the [classic ESP32](#limits). A closed loop also requires a module and pin mapping reviewed by Trace.
+
 ## What you need
 
 - Docker, with the `docker` command on your `PATH`. The emulator and the firmware builds run in containers. Networked runs also use `docker compose`.
@@ -404,7 +406,7 @@ The trace path has these conditions. Each refusal names its reason:
 - The project's circuit must have a circuit model that can replay pin traces. The garage circuit has one. Any other circuit is refused with `Recorded pin traces need a circuit model that can replay them.`
 - The trace must be at most 60 seconds long. A longer trace is refused, not cut.
 - The scenario is `door` (GPIO25), `light` (GPIO27) or `lock` (GPIO32). The trace must list GPIO25, 27 and 32, and the scenario's pad must rise inside the trace. A pad that is already high at time zero is refused.
-- The window runs from 0.5 s before the pad's rising edge to 0.1 s after its falling edge. The two values are `DRIVE_COMMAND_S` and `DRIVE_LEAD_OUT_S` in `tracecad/lab_garage.py`.
+- The window runs from 0.5 s before the pad's rising edge to 0.1 s after its falling edge. The two values are `DRIVE_COMMAND_S` and `DRIVE_LEAD_OUT_S` in `tracecad/circuits/garage/model.py`.
 
 The run always states two limitations: "GPIO timing replays a recorded pin trace; the emulator did not respond to this circuit." and "Schematic model only. Layout, routing and physical operation are not verified." It adds two more when they apply (`tracecad/cosim.py`):
 
@@ -473,9 +475,9 @@ Supply `root` as a private working directory (`Path`) and `flash` as the
 complete flash bytes for the target.
 
 ```python
+from tracecad.circuits.garage.coupling import run_coupled
 from tracecad.cli import example
 from tracecad.sim.firmware.esp32 import qemu_adapter
-from tracecad.sim.firmware.garage import run_coupled
 
 guest = qemu_adapter(root, "trace-emulator:local", flash,
                      target="esp32-mini-1-n4", inputs={27, 32}, outputs={25})

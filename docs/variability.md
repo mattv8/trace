@@ -465,7 +465,7 @@ combinations are physically possible. For example, at 400 kHz with 0.8 A
 per period, a 1.799 A peak limit and its linked 1.14925 A valley limit,
 the calculation leaves 1.799 − 0.800 = **0.999 A**. The rule excludes this
 combination. Yet at 4.51 V in and 1 A out the model gives **4.113994 V**,
-within the [test's 0.6 % tolerance](../tests/test_opener_joint.py) of the
+within the [test's 0.6 % tolerance](../tests/test_garage_example_joint.py) of the
 point in figure 8-10.
 
 The separate built-in Lab study passes since R15 has 33 kΩ, but only just:
@@ -578,7 +578,7 @@ and a module-level function. The function takes a case, reads the inputs from
 the study, unless it starts with the name of an assertion and a colon and that
 assertion has no value: such evidence is missing. State in `identity` what else
 decides the results, or no replay can be identical, and in `limitations` what they
-leave out. `tracecad/garage_sensitivity.py` is such a problem, for the built-in
+leave out. `tracecad/circuits/garage/sensitivity.py` is such a problem, for the built-in
 garage model.
 
 Say `refinable=True` if the function can also solve a case with finer settings. It
