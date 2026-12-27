@@ -26,7 +26,7 @@ def server(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("KICAD10_SYMBOL_DIR", str(symbols))
 
-    def generate(design, destination):
+    def generate(design, destination, earlier_no_connects=()):
         (destination / "design.json").write_text(json.dumps(design))
         for name in ("board.kicad_pro", "board.kicad_sch", "board.kicad_pcb"):
             (destination / name).write_text(name)
@@ -75,6 +75,23 @@ def test_system_notes_tools_and_prompts(server):
     anyio.run(prompts)
     assert "read system_notes" in SERVER_INSTRUCTIONS[:2048]
     assert len(SERVER_INSTRUCTIONS) <= 4096
+
+
+def test_project_inspect_offers_system_notes_until_they_are_set(server, tmp_path):
+    from tracecad.mcp_server import SERVER_INSTRUCTIONS
+    from tracecad.system_notes_guide import OFFER
+
+    call(server, "project_create", design=example("led-circuit"))
+    assert call(server, "project_inspect", name="led-circuit")["system_notes"] == {"version": 0, "next_step": OFFER}
+    call(server, "system_notes_save", version=0, text="Diodes: 1N4148")
+    assert call(server, "project_inspect", name="led-circuit")["system_notes"] == {"version": 1}
+    assert "Before design work" not in SERVER_INSTRUCTIONS
+    assert "read system_notes" in SERVER_INSTRUCTIONS[:2048]
+
+    (Store(tmp_path).system_notes_dir() / "notes.sqlite3").write_bytes(b"damaged")
+    inspected = call(server, "project_inspect", name="led-circuit")
+    assert inspected["revision"] and inspected["design"]["name"] == "led-circuit"
+    assert "next_step" not in inspected["system_notes"]
 
 
 def test_system_notes_edit_schema(server):

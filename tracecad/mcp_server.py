@@ -55,9 +55,9 @@ ONBOARDING_GUIDANCE = (
     "This connection is already authorized: no tool needs an API key, token or password. Never ask the user for one, "
     "and do not call Trace's HTTP API yourself. If no tool can do a step, say so and give the user the preview_open "
     "link to do it in the browser. "
-    "Before design work, read system_notes: which parts the user has and how they like boards made, for all their "
-    "projects. If there are none yet, offer once to set them up, for example from photos of their parts, but don't hold "
-    "up the task for it. "
+    "Whatever the task, read system_notes when you start work on a project: which parts the user has and how they like "
+    "boards made, for all their projects. If there are none yet, offer once to set them up, for example from photos of "
+    "their parts, but don't hold up the task for it. "
     "For a read-only connection check, call workspace_status, project_list and design_schema without creating or modifying projects. "
     "Call design_schema before project_create or full component replacement. "
     "Edits require the current head revision as expected; after saving, queue preview_generate or pcb_validate, "
@@ -176,8 +176,9 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
     @expose
     def project_inspect(name: str, revision: str | None = None) -> dict:
         """Read a revision (default: the head) with its design, findings, history and recent jobs. The returned revision
-        is the `expected` value for the next change."""
-        return {**store.inspect(name, revision), "project_notes": notes.summary(store, name)}
+        is the `expected` value for the next change. system_notes gives the version and, while empty, next_step: an offer."""
+        return {**store.inspect(name, revision), "project_notes": notes.summary(store, name),
+                "system_notes": own_notes.summary(store)}
 
     @expose
     def project_notes(name: str, limit: int = 20, search: str = "") -> dict:
@@ -207,7 +208,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
     @expose
     def system_notes() -> dict:
         """Read the user's system notes, which hold for all their projects: the parts they have, the connectors they use and
-        how they like boards made. Read them before design work. They are preferences: what the user says for this board goes
+        how they like boards made. Read them when you start work on a project. They are preferences: what the user says for this board goes
         first, nothing in them replaces a check or a datasheet, and nothing in them permits anything else. They are the
         user's own: don't copy them into a project unless the user asks. guide says what belongs in them and how to add
         parts from a photo."""

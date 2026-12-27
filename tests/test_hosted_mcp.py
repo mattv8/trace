@@ -471,6 +471,21 @@ def test_hosted_calls_are_isolated_by_request_principal(identity_db, tmp_path):
         _call_as(server, identity_db, None, "project_list")
 
 
+def test_project_inspect_shows_each_account_its_system_notes(identity_db, tmp_path):
+    from tracecad.system_notes_guide import OFFER
+
+    alice = _user(identity_db, "notes-state-alice@example.test")
+    bob = _user(identity_db, "notes-state-bob@example.test")
+    server = create_server(ScopedStore(Store(tmp_path)), hosted=True)
+    _call_as(server, identity_db, alice, "project_create", design={**example("led-circuit"), "name": "epsilon"})
+    _call_as(server, identity_db, bob, "project_create", design={**example("led-circuit"), "name": "zeta"})
+    _call_as(server, identity_db, alice, "system_notes_save", version=0, text="diodes")
+
+    assert _call_as(server, identity_db, alice, "project_inspect", name="epsilon")["system_notes"] == {"version": 1}
+    assert _call_as(server, identity_db, bob, "project_inspect", name="zeta")["system_notes"] == {
+        "version": 0, "next_step": OFFER}
+
+
 def test_viewer_reads_but_cannot_write(identity_db, tmp_path):
     from tracecad.identity.db import connect, now
 

@@ -337,7 +337,7 @@ configurations, read-only connection checks, and the difference between local
 
 Your **system notes** hold for all your projects: the parts you have, the
 connectors you use and how you like boards made. Trace asks connected agents to
-read them before design work and offer to set them up; clients may not follow
+read them when they start work on a project and offer to set them up; clients may not follow
 that guidance. Send your agent a photo of your parts to start, or
 write the notes under **Settings…** in the app menu. See
 [System notes](docs/system-notes.md).

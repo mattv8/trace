@@ -187,6 +187,18 @@ def test_edit_limits_and_overlapping_matches(tmp_path, monkeypatch):
     assert system_notes.read(store) == initial
 
 
+def test_summary_offers_only_while_empty_and_survives_damage(tmp_path, caplog):
+    from tracecad.system_notes_guide import OFFER
+
+    store = Store(tmp_path)
+    assert system_notes.summary(store) == {"version": 0, "next_step": OFFER}
+    system_notes.save(store, "diodes", 0, agent=False)
+    assert system_notes.summary(store) == {"version": 1}
+    (store.system_notes_dir() / "notes.sqlite3").write_bytes(b"damaged")
+    assert system_notes.summary(store) == {"version": 0}
+    assert "DatabaseError" in caplog.text
+
+
 def test_failed_first_write_leaves_no_notes(tmp_path, monkeypatch):
     store = Store(tmp_path)
     with monkeypatch.context() as patch:

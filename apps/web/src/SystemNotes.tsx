@@ -180,7 +180,7 @@ function EmptyNotes({ state, store }: Pick<ViewProps, 'state' | 'store'>) {
 }
 
 function NotesBody({ text }: { text: string }) {
-  return <><div id="system-notes-body" className="note-text"><NoteText text={text} headings /></div><p id="system-notes-disclaimer" className="muted">Agents read these before design work and may change them. To undo a change, open an earlier version under Versions. These are your preferences; Trace doesn't verify them.</p></>
+  return <><div id="system-notes-body" className="note-text"><NoteText text={text} headings /></div><p id="system-notes-disclaimer" className="muted">Trace asks agents to read these when they start work on a project, and they may change them. To undo a change, open an earlier version under Versions. These are your preferences; Trace doesn't verify them.</p></>
 }
 
 function ReadingNotes({ state, now }: Pick<ViewProps, 'state' | 'now'>) {
