@@ -1,7 +1,7 @@
 """Joint studies of the supply transfer with physical storage capacitors, extracted copper and pinned models.
 
-Print the design, then run its study `every-range` or `rated-converter` with `python -m tracecad.sim.study`. See
-docs/variability.md.
+Print the design, then run its study `every-range`, `rated-converter` or `recovering-limit` with
+`python -m tracecad.sim.study`. See docs/variability.md.
 """
 
 import json
@@ -14,10 +14,11 @@ from tracecad.circuits.garage.parts import ASSUMPTIONS, BULK_STORAGE, PARTS
 from tracecad.sim import models
 from tracecad.sim.contracts import SimulationSpec
 
-MODELS = {"lmr36510a": "4", "tps2116": "3", "fuse0466": "2", "smaj33a": "2", "tps3808g01": "2", "tlv803ea29": "2", "aqy212sx": "2"}
+MODELS = {"lmr36510a": "5", "tps2116": "3", "fuse0466": "2", "smaj33a": "2", "tps3808g01": "2", "tlv803ea29": "2", "aqy212sx": "2"}
 LOSS_S, STOP_S = 0.1, 0.13
 ACCESSORY_V, MCU_A = 12.0, 0.5
 RATED_OUTPUT_A = 1.0
+RECOVERING_LIMIT = {"slope_recovery": 200.0, "slope_after_period": 0.225}  # TI's simulation model SNVMBX9 Rev. A, see docs/buck-model.md.
 COPPER = Path(__file__).with_name("copper.json")
 SMALL_CERAMICS = ("C14", "C15", "C19", "C20", "C21", "C22", "C23", "C26")
 INPUT_CERAMICS = ("C10", "C18")
@@ -299,13 +300,14 @@ def transfer_bench() -> dict:
     variations = {ref: storage(ref) for ref in BULK_STORAGE}
     variations |= {ref: {"derating": 0.45} for ref in SMALL_CERAMICS} | {ref: {"derating": 0.6} for ref in INPUT_CERAMICS}
     variations["L1"] = {"esr_ohm": PARTS["SRP7028A-220M"]["dc_resistance"].typ}
+    typical = {"id": "typical", "temperature_c": 25.0, "variations": variations}
     limits = PARTS["ESP32-MINI-1"]["supply_voltage"]
     window = {"requirement": "supply", "probe": "rail", "start": LOSS_S - 0.005}
     return bench | {
         "duration_s": STOP_S, "loads": loads, "solver": {"record_from_s": LOSS_S - 0.01},
         "probes": [{"id": "rail", "kind": "voltage", "net": "3V3", "at": mcu},
                    {"id": "from-usb", "kind": "device_current", "ref": "U3", "observable": "secondary"}],
-        "corners": [{"id": "typical", "temperature_c": 25.0, "variations": variations}],
+        "corners": [typical, typical | {"id": "recovering", "parameters": {"U2": RECOVERING_LIMIT}}],
         "assertions": [
             {"id": "rail-lowest", "metric": "min", "minimum": limits.min, **window},
             {"id": "rail-highest", "metric": "max", "maximum": limits.max, **window},
@@ -313,13 +315,16 @@ def transfer_bench() -> dict:
 
 
 def transfer_studies(networks: list[dict]) -> list[dict]:
-    """Use the same ranges with and without a full-period restriction on the converter model.
+    """Use the same ranges with and without a full-period restriction on the converter model, and with a current limit that recovers.
 
     After the unrestricted failure, before running the second study, we required at least 1 A to remain after
     subtracting a full clock period of slope compensation from the peak limit. TI's current rating, discussion
     of current limiting and typical dropout curves motivated this check (SNVSBD7B, sections 6.3 and 7.3.3,
     figures 8-10 and 8-11). A pulse can be shorter than a period. The rule neither predicts actual dropout
     nor determines which combinations are physically possible.
+
+    The model's limit never gets back what the slope compensation takes off it. TI's simulation model gives it back, so the
+    third study repeats the first one with a converter that does the same.
     """
     parameters = [*storage_parameters(), *converter_parameters(), *transfer_parameters(), *supply_parameters(),
                   *board_parameters(networks)]
@@ -331,7 +336,8 @@ def transfer_studies(networks: list[dict]) -> list[dict]:
                                     "of the two ranges meet at 1.6 A."}],
         "one_at_a_time": {}, "extremes": {"max_runs": 128}, "search": {"max_runs": 2000}}
     full_period_limit = {"lower": "buck-ramp", "upper": "buck-peak-limit", "gap": RATED_OUTPUT_A}
-    return [every_range, every_range | {"id": "rated-converter", "orderings": [full_period_limit]}]
+    return [every_range, every_range | {"id": "rated-converter", "orderings": [full_period_limit]},
+            every_range | {"id": "recovering-limit", "corner": "recovering"}]
 
 
 def load_design() -> dict:
