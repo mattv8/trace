@@ -9,13 +9,16 @@ other figures are independent evidence.
 
 import shutil
 from dataclasses import replace
+from hashlib import sha256
 
 import numpy as np
 import pytest
 from converter_designs import (
+    PROBES,
     REGULATOR,
     Converter,
     current,
+    design,
     mean,
     pulses,
     solve,
@@ -24,13 +27,46 @@ from converter_designs import (
 )
 
 from tracecad.sim import models
-from tracecad.sim.devices import buck_lmr36510
+from tracecad.sim.compiler import compile_circuit
+from tracecad.sim.contracts import SimulationSpec
+from tracecad.sim.devices import buck_lmr36510, versions
 
 needs_ngspice = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 # Table 8-4: 22 uH with 99.65 milliohm and three or two 22 uF, 25 V capacitors at 3.3 V and 5 V.
 OUTPUT_5V = replace(REGULATOR, vin=24.0)
 OUTPUT_3V3 = replace(OUTPUT_5V, capacitance=48e-6, top_ohm=46.4e3)
 OUTPUT_12V = replace(OUTPUT_5V, inductance=47e-6, winding_ohm=0.1, capacitance=23e-6, top_ohm=100e3, bottom_ohm=9.09e3)
+
+# SHA-256 of UTF-8 decks emitted by v0.50.0 (7af56bc1cd500c8b259f25e3fe52c6c37d1875d9)
+# with that release's converter_designs and compiler using the inputs below.
+HISTORICAL_DECKS = {
+    ("lmr36510a", False, 0.0): "39ba44013823e05c1a671d300394d343affaae1624a6de992e32f8c1f908a0e6",
+    ("lmr36510a", False, 1.0): "2a83caa95521f07e23f11b2dbc9ce05d44ae90f719c26410bef5c870aea8e9af",
+    ("lmr36510a", True, 0.0): "393d4525fe0c30fb0317d4c9ba3651543cab6cd450791ce7f610e59e6be947b9",
+    ("lmr36510a", True, 1.0): "17e7d12d14a19f824f88ecb67f5808e17eacf53ef8a1b8629b1274cfdfe319b5",
+    ("lmr36510a_switching", False, 0.0): "b93107d017a8606b8210c129bdcaa103c22a4578bf3fc3c330c743354f654b22",
+    ("lmr36510a_switching", False, 1.0): "3686717f718dff575bd45f49a8794c558996285a97458cca50313d768c449268",
+    ("lmr36510a_switching", True, 0.0): "104eb9d814e8dc295ca30ccec35f8b07bdc2e6dddb6835528eac1f78efce8f2f",
+    ("lmr36510a_switching", True, 1.0): "d1869903f90dc3be6a6a795c7942615c022cac2933374379ee1ae7b0143a391a",
+}
+
+
+@pytest.mark.parametrize(("converter", "version"), [(REGULATOR, "3"), (switching(REGULATOR, 0.5), "1")],
+                         ids=["averaged-v3", "switching-v1"])
+@pytest.mark.parametrize("settled", [False, True], ids=["declared", "settled"])
+@pytest.mark.parametrize("forced_pwm", [0.0, 1.0], ids=["auto", "forced-pwm"])
+def test_released_converter_decks_match_v050(converter, version, settled, forced_pwm):
+    converter = replace(converter, parameters=converter.parameters | {"forced_pwm": forced_pwm})
+    circuit = design(converter, {"analysis": "tran", "duration_s": 1e-3, "step_s": 1e-6, "probes": PROBES,
+                                 "loads": [current(0.5)], "sources": [converter.supply()],
+                                 "initial_v": {"RAIL": converter.output_v}})
+    circuit["simulation_spec"]["bindings"]["U4"]["digest"] = versions(converter.model)[version]["digest"]
+    if settled:
+        del circuit["simulation_spec"]["testbenches"][0]["initial_v"]
+    spec = SimulationSpec.model_validate(circuit["simulation_spec"]).model_dump(exclude_none=True)
+    [bench] = spec["testbenches"]
+    deck = compile_circuit({**circuit, "simulation_spec": spec}, bench, bench["corners"][0])["deck"]
+    assert sha256(deck.encode("utf-8")).hexdigest() == HISTORICAL_DECKS[converter.model, settled, forced_pwm]
 
 
 def operating_point(converter: Converter, load_a: float) -> dict[str, float]:

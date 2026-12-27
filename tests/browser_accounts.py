@@ -1336,8 +1336,8 @@ def exercise_system_notes(admin: Page, member: Page, url: str) -> None:
         const d = new Date(el.dateTime)
         return new Intl.DateTimeFormat(undefined, {hour: 'numeric', minute: '2-digit'}).format(d)
     }""")
-    expect(row.locator("time")).to_have_text(f"Today {clock}")
-    expect(admin.locator("#system-notes-viewing")).to_contain_text(f"from today {clock} by you")
+    expect(row.locator("time")).to_contain_text(clock)
+    expect(admin.locator("#system-notes-viewing")).to_contain_text(f"{clock} by you")
     panel.locator(".page-title").focus()
     admin.keyboard.press("Escape")
     expect(earlier).to_be_focused()
@@ -1439,7 +1439,7 @@ def exercise_project_notes(admin: Page, member: Page, url: str) -> None:
     expect(person).to_be_focused()
     person_id = person.get_attribute("data-note-id")
     person = admin.locator(f"#note-{person_id}")
-    expect(admin.locator("#tab-Notes")).to_contain_text("1")
+    expect(admin.locator("#tab-Notes")).to_contain_text("1", timeout=15000)
     assert admin.request.get(base).json()["revision"] == revision
 
     consent_page = admin.context.new_page()

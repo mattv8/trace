@@ -16,7 +16,7 @@ import parasitics_reference as reference
 import pytest
 from parasitics_boards import FOUR_LAYERS, BoardText
 from shapely import contains_xy
-from shapely.geometry import Polygon, box
+from shapely.geometry import Point, Polygon, box
 
 from tracecad import worker
 from tracecad.sim.parasitics import board_check
@@ -203,7 +203,9 @@ def test_native_fill_keeps_clear_of_everything_the_extractor_checks(tmp_path):
     assert areas.keys() == {"GND", "NEXT"}
     assert areas["GND"].intersection(box(22, 10, 31, 14)).area == 0
     # KiCad cuts the plane exactly at the rule area and leaves out the ring that nothing uses.
+    assert areas["GND"].intersection(box(5, 9, 9, 19)).area == 0
     assert areas["GND"].distance(box(5, 9, 9, 19)) < 1e-3
+    assert areas["GND"].distance(Point(32.5, 17)) >= 0.4 - 1e-3
     assert areas["GND"].distance(box(32.5, 17, 32.5001, 17.0001)) < 0.8
 
 

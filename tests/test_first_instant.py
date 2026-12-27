@@ -21,7 +21,7 @@ def test_an_empty_coil_becomes_a_resistor_that_falls_with_time():
 
 
 def test_a_capacitor_keeps_its_voltage_and_a_source_its_current():
-    row = [Element("voltage", "a", "b", 2.0), Element("resistor", "b", "0", 100.0), Element("current", "0", "a", 1e-3), Element("coil", "a", "0", 1.0)]
+    row = [Element("capacitor", "a", "b", 1e-6, start=2.0), Element("resistor", "b", "0", 100.0), Element("current", "0", "a", 1e-3), Element("coil", "a", "0", 1.0)]
     assert voltages(row) == pytest.approx({"a": 2.1, "b": 0.1}, abs=1e-9)
 
 

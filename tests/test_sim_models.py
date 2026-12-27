@@ -58,6 +58,24 @@ def test_design_value_rejects_wrong_or_unknown_units(kind, value):
         models.resolve(component(value=value), {"model": kind, "pin_map": {"p": "1", "n": "2"}})
 
 
+@pytest.mark.parametrize("value", ["0", "-1", "1e-999", "bad", "1F", None])
+def test_passive_design_value_error_is_stable(value):
+    with pytest.raises(ValueError, match="^passive component requires a numeric value$"):
+        models.resolve(component(value=value), {"model": "resistor", "pin_map": {"p": "1", "n": "2"}})
+
+
+@pytest.mark.parametrize("value", [True, None, float("nan"), float("inf"), 0, -1, "1k"])
+def test_passive_override_error_is_stable(value):
+    binding = {"model": "resistor", "pin_map": {"p": "1", "n": "2"}, "parameters": {"value": value}}
+    with pytest.raises(ValueError, match="^invalid model parameter$"):
+        models.resolve(component(value="bad"), binding)
+
+
+def test_passive_override_bypasses_design_value():
+    binding = {"model": "resistor", "pin_map": {"p": "1", "n": "2"}, "parameters": {"value": 42}}
+    assert models.resolve(component(value="bad"), binding)["parameters"]["value"] == 42.0
+
+
 @pytest.mark.parametrize(("kind", "effects"), [
     *[(name, ["op", "dc", "tran", "ac"]) for name in
       ("resistor", "capacitor", "inductor", "diode", "led", "npn", "pnp", "nmos", "pmos", "opamp", "port")],

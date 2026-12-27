@@ -2,6 +2,7 @@
 
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -31,13 +32,21 @@ def test_parts_share_the_threads_and_the_memory(threads, spare_bytes, part_bytes
     assert _most_at_once(threads, spare_bytes, part_bytes) == most
 
 
-def test_results_that_nobody_took_yet_count_as_held():
-    begun = []
-    with crew(2, 100):
-        results = side_by_side(lambda item: begun.append(item) or item, range(10), 50)
+def test_results_that_nobody_took_yet_count_as_held(monkeypatch):
+    submitted = []
+    submit = ThreadPoolExecutor.submit
+
+    def record_submit(pool, work, item):
+        submitted.append(item)
+        return submit(pool, work, item)
+
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", record_submit)
+    with crew(4, 100):
+        results = side_by_side(lambda item: item, range(10), 50)
         assert next(results) == 0
-        time.sleep(0.05)
-        assert begun == [0, 1]
+        assert submitted == [0, 1]
+        assert next(results) == 1
+        assert submitted == [0, 1, 2]
 
 
 def test_a_part_that_fails_ends_the_others():

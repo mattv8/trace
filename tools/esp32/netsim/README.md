@@ -357,6 +357,17 @@ python -m pytest -q -p no:cacheprovider tools/esp32/netsim/tests examples/garage
 The same job sets `NETSIM_REQUIRE_ALL_TESTS=1`. With that variable a skipped test counts as a failure, so a
 skip cannot hide. Without the variable, a skip is reported as usual.
 
+Host parity checks are separate from the standalone simulator tests. Run them explicitly from the repository
+root in an environment with both the host development dependencies (`pyproject.toml`) and the simulator's
+pinned dependencies (`tools/esp32/netsim/requirements.txt`) installed:
+
+```sh
+PYTHONPATH=tools/esp32/netsim python -m pytest -q -p no:cacheprovider tools/esp32/netsim/host_parity.py
+```
+
+Both packages must import successfully; missing dependencies fail collection. This command compares the
+suite digest and observation limits across the host and simulator. It is not part of the `netsim` job above.
+
 The job also runs the simulator's own tests inside the image, with no network:
 
 ```sh

@@ -391,7 +391,9 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     const entries = new Map<string, { ref: string; pin: string }[]>()
     for (const component of components) for (const [pin, net] of Object.entries(component.pins ?? {})) {
       if (!net) continue
-      entries.set(net, [...(entries.get(net) ?? []), { ref: component.ref, pin }])
+      let bucket = entries.get(net)
+      if (!bucket) { bucket = []; entries.set(net, bucket) }
+      bucket.push({ ref: component.ref, pin })
     }
     return entries
   }, [components])

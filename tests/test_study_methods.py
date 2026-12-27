@@ -56,6 +56,48 @@ def test_correlated_and_opposed_parameters_share_one_axis():
     assert space.vector((0.5,)) == {"a": 0.5, "b": 11.0, "c": -0.5}
 
 
+def test_axes_behind_shared_and_independent_derived_inputs():
+    derived = [
+        {"id": "left", "unit": "", "of": "a", "times": "b", "curve": [[-1, 1], [1, 1]], **SOURCED},
+        {"id": "right", "unit": "", "of": "a", "times": "c", "curve": [[-1, 1], [1, 1]], **SOURCED},
+        {"id": "joined", "unit": "", "of": "left", "times": "right",
+         "curve": [[-1, 1], [1, 1]], **SOURCED},
+    ]
+    space = Space(plan(parameter("c"), parameter("a"), parameter("b"), derived=derived))
+    assert [axis.id for axis in space.axes] == ["a", "b", "c"]
+    assert [space.axes_behind(name) for name in ("a", "left", "right", "joined")] == [
+        {0}, {0, 1}, {0, 2}, {0, 1, 2}]
+    space.axes_behind("joined").clear()
+    assert space.axes_behind("joined") == {0, 1, 2}
+    with pytest.raises(StopIteration):
+        space.axes_behind("missing")
+
+
+def test_axes_behind_visits_each_shared_definition_once(monkeypatch):
+    from tracecad.sim.study_contracts import Derived
+
+    derived = []
+    previous = "a"
+    for index in range(64):
+        name = f"d{index}"
+        derived.append({"id": name, "unit": "", "of": previous, "times": previous,
+                        "curve": [[-1, 1], [1, 1]], **SOURCED})
+        previous = name
+    study_plan = plan(parameter("a"), derived=derived)
+    visits = []
+    original = Derived.inputs.fget
+
+    def counted_inputs(item):
+        visits.append(item.id)
+        assert len(visits) <= 128, "shared dependencies were traversed repeatedly"
+        return original(item)
+
+    monkeypatch.setattr(Derived, "inputs", property(counted_inputs))
+    space = Space(study_plan)
+    assert space.axes_behind(previous) == {0}
+    assert visits == [item.id for item in study_plan.derived]
+
+
 def test_derived_values_follow_temperature_and_another_parameter():
     copper = {"id": "winding", "unit": "ohm", "of": "ambient", "times": "r20", "curve": [[-40.0, 0.764], [120.0, 1.393]],
               **SOURCED}

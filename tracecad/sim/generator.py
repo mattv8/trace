@@ -206,7 +206,7 @@ def _pulses(given: dict, wave: str, unit: str, duration: float) -> _Shape:
             raise _shape("the duty cycle lies between 0 and 100 %")
         period, on = 1 / frequency, duty / 100 / frequency
         rise, fall = (_number(given, key, _DEFAULT_EDGE * min(on, period - on), above=0) for key in ("rise_s", "fall_s"))
-        # The duty cycle is the share of time above the middle of the edges.
+        # Duty is the share of time toward the second level, between the edge midpoints.
         width, text = on - (rise + fall) / 2, f"{_quantity(frequency, 'Hz')} square, {levels}"
         text += "" if duty == 50 else f", {_plain(duty)} % duty"
     else:

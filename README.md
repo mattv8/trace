@@ -336,8 +336,9 @@ configurations, read-only connection checks, and the difference between local
 `TRACE_HOME` and hosted `/mcp` setup, see [Connect an AI harness](docs/byoh.md).
 
 Your **system notes** hold for all your projects: the parts you have, the
-connectors you use and how you like boards made. Agents read them before design
-work and offer to set them up. Send your agent a photo of your parts to start, or
+connectors you use and how you like boards made. Trace asks connected agents to
+read them before design work and offer to set them up; clients may not follow
+that guidance. Send your agent a photo of your parts to start, or
 write the notes under **Settings…** in the app menu. See
 [System notes](docs/system-notes.md).
 

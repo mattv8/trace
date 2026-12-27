@@ -48,7 +48,7 @@ describe('firmware upload', () => {
     [[entry(boot, 'bootloader'), entry(partitions, 'partitions')], 'Application missing. Add firmware.bin, or upload one full flash image.'],
     [[entry(boot, 'bootloader'), entry(partitions, 'partitions'), entry(firmware, 'firmware')], ''],
   ] as [{ probe: UploadProbe; role: UploadRole | null }[], string][])('validates a file set', (files, result) => {
-    expect(checkSet(files, flashBytes)).toBe(result)
+    expect(checkSet(files)).toBe(result)
   })
 
   it('probes bytes at the requested offsets and skips short reads', async () => {

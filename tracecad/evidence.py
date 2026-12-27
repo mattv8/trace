@@ -387,7 +387,7 @@ def _result(gate_id: str, blockers: list[str], methods: list[str], interventions
                       closures=closures or [])
 
 
-def _scenario_blockers(gate: Gate, scenarios: list[Scenario], subject_kind: str) -> list[str]:
+def _scenario_blockers(gate: Gate, scenarios: list[Scenario]) -> list[str]:
     blockers = []
     if gate.reproducibility == "shape":
         if any(item.id not in gate.scenarios for item in scenarios):
@@ -471,7 +471,7 @@ def _network_blockers(gate: Gate, record: FirmwareEvidence) -> list[str]:
     if len(launches) != len(set(launches)):
         blockers.append("Record repeats a launch identity.")
     suite_gate = gate.model_copy(update={"scenarios": tuple(expected)})
-    blockers.extend(_scenario_blockers(suite_gate, record.scenarios, record.subject.kind))
+    blockers.extend(_scenario_blockers(suite_gate, record.scenarios))
     return blockers
 
 
@@ -644,7 +644,7 @@ def evaluate(gate_id: str, evidence: FirmwareEvidence | dict) -> GateResult:
         if gate.id == "firmware-network":
             blockers.extend(_network_blockers(gate, record))
         else:
-            blockers.extend(_scenario_blockers(gate, record.scenarios, record.subject.kind))
+            blockers.extend(_scenario_blockers(gate, record.scenarios))
         blockers.extend(_intervention_blockers(gate, interventions, record.subject.firmware_sha256))
         if gate.id == "firmware-faults":
             blockers.extend(_fault_intervention_blockers(interventions))

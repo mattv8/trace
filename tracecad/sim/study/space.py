@@ -104,12 +104,16 @@ class Space:
         # In the order of their names, so that a study does not depend on the order in which its inputs are declared.
         self.axes: tuple[Axis, ...] = tuple(sorted((*single, *groups), key=lambda axis: axis.id))
         self.plan = plan
-        self._axis_of = {parameter.id: index for index, axis in enumerate(self.axes) for parameter, _ in axis.members}
         self._check_curves()
         self._check_distributions()
         broken = self.violated(self.values(self.vector(self.nominal)))
         if broken:
             raise ValueError(f"the nominal values break the ordering of {broken[0].lower} below {broken[0].upper}")
+        self._axes_behind = {parameter.id: frozenset((index,)) for index, axis in enumerate(self.axes)
+                             for parameter, _ in axis.members}
+        for derived in plan.derived:
+            self._axes_behind[derived.id] = frozenset().union(
+                *(self._axes_behind[name] for name in derived.inputs))
 
     @property
     def nominal(self) -> Position:
@@ -142,10 +146,9 @@ class Space:
 
     def axes_behind(self, name: str) -> set[int]:
         """The axes that a parameter or derived value depends on."""
-        if name in self._axis_of:
-            return {self._axis_of[name]}
-        derived = next(item for item in self.plan.derived if item.id == name)
-        return set().union(*map(self.axes_behind, derived.inputs))
+        if name not in self._axes_behind:
+            raise StopIteration
+        return set(self._axes_behind[name])
 
     def derived(self, vector: Mapping[str, float]) -> Vector:
         """Only the values that follow from a vector."""

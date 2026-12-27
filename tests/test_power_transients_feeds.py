@@ -153,8 +153,11 @@ def test_a_net_that_a_part_feeds_starts_as_if_no_coil_were_there(kind):
 def test_the_solver_shows_every_way_that_the_table_claims(kind, way, monkeypatch):
     """Without the entry, a net that the solver shows as fed is refused. An entry that nothing needs is wrong."""
     facts, (_, cells, settled) = start_facts(kind), _settled_cells(kind)
+    accepted = {net for net, volts in settled.items() if abs(volts) > FED_V and not _refusal(net, cells[net])}
     monkeypatch.setitem(_START_FACTS, kind, replace(facts, feeds=tuple(other for other in facts.feeds if other != way)))
-    assert any(_refusal(net, cells[net]) for net, volts in settled.items() if abs(volts) > FED_V)
+    refusals = {net: _refusal(net, cells[net]) for net in accepted}
+    assert any(f"C{net} ({net} to GND)" in reason and "at time zero is not known" in reason
+               for net, reason in refusals.items()), refusals
 
 
 @pytest.mark.parametrize(("kind", "terminal"), [(kind, terminal) for kind in KINDS for terminal in start_facts(kind).rests])

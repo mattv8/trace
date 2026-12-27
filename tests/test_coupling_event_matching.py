@@ -32,6 +32,14 @@ def _solve(device, answer, build):
     return couple_corners({"nominal": setup}, HORIZON_S)["corners"][0]
 
 
+def _timed_check(drives, limit):
+    at = next((time for time, state in drives[18] if 395 * US < time < 600 * US and state == "1"), None)
+    margin = (at / US - limit) * US if at is not None else 50 * US
+    end = (18, round(at * 1e9)) if at is not None else None
+    return [{"id": "timed", "status": "pass" if margin >= 0 else "fail", "margin_s": margin,
+             "lengths": [(margin, None, end)]}]
+
+
 def new_reasons(report, legacy_texts):
     return [reason for reason in report["reasons"] if reason["text"] not in legacy_texts]
 
@@ -79,19 +87,12 @@ def test_an_extra_pad_pulse_cannot_borrow_another_correction(bump, limit):
                   (703_000 if delayed else 700_000, "1"), (800_000, "Z")]
         return [PadChange(at, 18, state, "N") for at, state in states]
 
-    def checks(drives):
-        at = next((time for time, state in drives[18] if 395 * US < time < 600 * US and state == "1"), None)
-        margin = (at / US - limit) * US if at is not None else 50 * US
-        end = (18, round(at * 1e9)) if at is not None else None
-        return [{"id": "timed", "status": "pass" if margin >= 0 else "fail", "margin_s": margin,
-                 "lengths": [(margin, None, end)]}]
-
     def build(variant):
         edge = (600.15 if variant.refined else 600) * US
         waves = {"supply": [(0., 3.3), (1., 3.3)],
                  34: [(0., 0.), (edge - 1e-9, 0.), (edge + 1e-9, 3.3), (1., 3.3)],
                  35: [(0., 0.), (370 * US, 0.), (390 * US, 3.3), (1., 3.3)]}
-        return ExactCircuit(PAD_DEVICE, HORIZON_S, lambda _: waves, variant, checks=checks)
+        return ExactCircuit(PAD_DEVICE, HORIZON_S, lambda _: waves, variant, checks=lambda drives: _timed_check(drives, limit))
 
     report = _solve(PAD_DEVICE, answer, build)
     assert_loses_verdict(report, legacy)
@@ -154,7 +155,12 @@ def test_a_replacement_pulse_cannot_hide_a_missing_crossing(substitute):
     corner = _solve(device, answer, build)
     assert corner["status"] == "inconclusive", corner["reasons"]
     if substitute:
-        assert new_reasons(corner, [])
+        assert any(
+            reason["time_s"] == pytest.approx(600 * US)
+            and "gpio34" in reason["text"]
+            and "not shown to be the one" in reason["text"]
+            for reason in corner["reasons"]
+        ), corner["reasons"]
     else:
         assert corner["reasons"] == [{
             "time_s": 0.0006,
@@ -305,18 +311,11 @@ def test_pad_reactions_must_match_before_corrections_are_transferred(bump, limit
                       (703_000 if at >= 382_200 else 700_000, "1"), (800_000, "Z")]
         return [PadChange(time, 18, state, "N") for time, state in states]
 
-    def checks(drives):
-        at = next((time for time, state in drives[18] if 395 * US < time < 600 * US and state == "1"), None)
-        margin = (at / US - limit) * US if at is not None else 50 * US
-        end = (18, round(at * 1e9)) if at is not None else None
-        return [{"id": "timed", "status": "pass" if margin >= 0 else "fail", "margin_s": margin,
-                 "lengths": [(margin, None, end)]}]
-
     def build(variant):
         delta = 0.15 if variant.refined else 0
         waves = {"supply": [(0., 3.3), (1., 3.3)],
                  35: [(0., 0.), ((370 + delta) * US, 0.), ((390 + delta) * US, 3.3), (1., 3.3)]}
-        return ExactCircuit(device, HORIZON_S, lambda _: waves, variant, checks=checks)
+        return ExactCircuit(device, HORIZON_S, lambda _: waves, variant, checks=lambda drives: _timed_check(drives, limit))
 
     report = _solve(device, answer, build)
     assert_loses_verdict(report, legacy)
@@ -736,19 +735,12 @@ def test_an_extra_pulse_behind_a_start_snapshot_cannot_borrow_another_correction
                   (703_000 if trigger >= 382_200 else 700_000, "1"), (800_000, "Z")]
         return [PadChange(at, 18, state, "N") for at, state in states]
 
-    def checks(drives):
-        at = next((time for time, state in drives[18] if 395 * US < time < 600 * US and state == "1"), None)
-        margin = (at / US - 399.7) * US if at is not None else 50 * US
-        end = (18, round(at * 1e9)) if at is not None else None
-        return [{"id": "timed", "status": "pass" if margin >= 0 else "fail", "margin_s": margin,
-                 "lengths": [(margin, None, end)]}]
-
     def build(variant):
         delta = 0.15 if variant.refined else 0
         waves = {"supply": _steps(3.3), "enable": [(0., 0.), (100 * US, 0.), (200 * US, 3.3), (1., 3.3)],
                  34: _steps(0.0, (160, 3.3)),
                  35: [(0., 0.), ((370 + delta) * US, 0.), ((390 + delta) * US, 3.3), (1., 3.3)]}
-        return ExactCircuit(device, HORIZON_S, lambda _: waves, variant, checks=checks)
+        return ExactCircuit(device, HORIZON_S, lambda _: waves, variant, checks=lambda drives: _timed_check(drives, 399.7))
 
     report = _solve(device, answer, build)
     texts = [reason["text"] for reason in report["reasons"]]

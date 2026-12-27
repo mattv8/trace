@@ -297,7 +297,8 @@ All levels are in V or A, and all times in seconds:
 | `pulse` | `gen_high`, `gen_width_s` | `gen_low`, `gen_delay_s`, `gen_period_s`, `gen_rise_s`, `gen_fall_s` |
 | `points` | `gen_points`, for example `"0,0;1e-6,3.3"` | |
 
-- The duty cycle counts the time above the middle of the edges. `gen_width_s`
+- The duty cycle counts the time toward `gen_high` between the midpoints of the
+  edges, even when `gen_high` is below `gen_low`. `gen_width_s`
   excludes the edges. An omitted edge takes 1 % of the width, or of the shorter
   half of a square. A pulse without a period comes once.
 - A wave needs a transient bench, and `dc` works on every electrical one. On an `ac`

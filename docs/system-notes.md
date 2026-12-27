@@ -1,8 +1,9 @@
 # System notes
 
 System notes are one text that holds for all your projects: the parts you have,
-the connectors you use and how you like boards made. Agents read it before they
-design a board. It lists what you have, not how many.
+the connectors you use and how you like boards made. Trace asks connected agents
+to read it before design work, but clients may not follow that guidance. It lists
+what you have, not how many.
 
 ## Set them up
 
@@ -19,8 +20,8 @@ The notes now appear under **Settings…**. To write them yourself instead, sele
 
 You can also start in the agent. While there are no system notes, Trace tells
 connected agents to offer this once before design work. If you never want system
-notes, tell the agent. It saves the line `No system notes wanted.`, and agents
-are told not to ask again. Clients that list a server's prompts show **Set up
+notes, tell the agent to save the line `No system notes wanted.`. That suppresses
+the setup guidance. Clients that list a server's prompts show **Set up
 system notes** and **Add parts to system notes**.
 
 ## Add parts later
@@ -71,9 +72,9 @@ one, Trace says so.
 ## Who can read and change them
 
 - **With accounts**, everyone has their own system notes. Only you and the
-  agents you connected can read or change them in Trace. An agent uses your
-  notes in every project it opens for you, also in projects that others share
-  with you.
+  agents you connected can read or change them in Trace. Your notes are available
+  to your connected agent in every project it opens for you,
+  also in projects that others share with you.
 - **Without accounts**, there is one text for the whole store. Everyone who can
   open Trace, and every connected agent, can read and change it.
 

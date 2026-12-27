@@ -69,6 +69,27 @@ def test_missing_observation_exchange_does_not_crash():
     assert isinstance(result.unconfirmed_pads, frozenset)
 
 
+def test_repeated_input_interval_reuses_trigger_work(monkeypatch):
+    from tracecad.sim.firmware import lineage
+    from tracecad.sim.firmware.history import InputEvent
+
+    class CountedExchanges(dict):
+        visits = 0
+
+        def get(self, key, default=None):
+            type(self).visits += 1
+            return super().get(key, default)
+
+    original = lineage._told_exchanges
+    monkeypatch.setattr(lineage, "_told_exchanges", lambda run: CountedExchanges(original(run)))
+    events = [InputEvent(1000 * (i + 1), "gpio1", i % 2) for i in range(60)]
+    pads = [PadChange(100000 + i * 10, 2, "1", "N") for i in range(100)]
+    item = comparison(inputs=events, switches=[(e.at_ns, e.value) for e in events], pads=pads)
+    result = match_variant(item, item, end_ns=1000000)
+    assert len(result.pads) == len(pads)
+    assert CountedExchanges.visits <= 2 * len(events)
+
+
 def test_off_time_pulse_does_not_renumber_on_time_crossings():
     boots = ((0.0, 30e-6), (100e-6, 1e-3))
     before = comparison(switches=[(10000, 1), (20000, 0), (40000, 1), (50000, 0), (110000, 1)], on=boots)

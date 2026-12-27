@@ -6,22 +6,12 @@ import pytest
 from netsim import suite
 
 FIXTURE = Path(__file__).resolve().parent / "suite"
-# The digest of the fixture suite: the sorted relative paths and contents, each part length-prefixed. The host reads the
-# same bytes (tracecad/esp32/suite.py) and must compute the same value; the test below checks that when it can.
+# The digest of the fixture suite: the sorted relative paths and contents, each part length-prefixed.
 FIXTURE_DIGEST = "073e4dcb62fd17c45d4d56ce8fc672e5e6e09cda8f1f7844dc0ee8522c4de197"
 
 
 def test_fixture_digest_is_pinned():
     assert suite.tree_digest(suite.read_tree(FIXTURE)) == FIXTURE_DIGEST
-
-
-def test_fixture_digest_matches_host_reader(tmp_path):
-    # The host package is compared when it can be imported; the simulator's own tests do not need it.
-    try:
-        from tracecad.esp32 import suite as host_suite
-    except ImportError:
-        return
-    assert host_suite.load(FIXTURE, tmp_path).sha256 == FIXTURE_DIGEST
 
 
 def test_tree_digest_is_length_prefixed():

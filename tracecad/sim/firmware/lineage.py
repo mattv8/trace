@@ -78,44 +78,74 @@ def _told_exchanges(closure: Closure) -> dict:
     return found
 
 
-def _trigger(closure: Closure, pad: PadChange, input_keys: Mapping[Change, Change] | None, exchanges):
-    view = closure.observation.view
-    off = [event for event in closure.inputs if event.channel == ENABLE and not event.value and event.at_ns == pad.at_ns
-           and (exchange := exchanges.get(event)) is not None
-           and any(abs(exchange.time_s - end) < 1e-15 for _, end in view.on)]
-    boot = _boot(view, pad.at_ns)
-    if off and boot is None:
-        boot = next(i for i, (_, end) in enumerate(view.on) if abs(exchanges[off[0]].time_s - end) < 1e-15)
-    if boot is None:
-        return None
-    start = view.on[boot][0] * NS
-    inputs = off or [event for event in closure.inputs if start <= event.at_ns < pad.at_ns]
-    if not inputs:
-        return ("boot", boot), start
-    last = max(event.at_ns for event in inputs)
-    keys = []
-    for event in inputs:
-        exchange = exchanges.get(event)
-        if exchange is None and view.exchanges:
+class _TriggerIndex:
+    def __init__(self, closure: Closure, input_keys: Mapping[Change, Change] | None):
+        self.view = closure.observation.view
+        self.input_keys = input_keys
+        self.exchanges = _told_exchanges(closure)
+        self.crossing_candidates = defaultdict(list)
+        for change, switch in self.view.changes:
+            self.crossing_candidates[change.channel, id(switch.crossing)].append(change)
+        self.legacy_candidates = {}
+        self.inputs = sorted(closure.inputs, key=lambda event: event.at_ns)
+        self.times = [event.at_ns for event in self.inputs]
+        self.off = defaultdict(list)
+        for event in closure.inputs:
+            if (event.channel == ENABLE and not event.value
+                    and (exchange := self.exchanges.get(event)) is not None
+                    and any(abs(exchange.time_s - end) < 1e-15 for _, end in self.view.on)):
+                self.off[event.at_ns].append(event)
+        self.cache = {}
+
+    def trigger(self, pad: PadChange):
+        off = self.off.get(pad.at_ns, ())
+        boot = _boot(self.view, pad.at_ns)
+        if off and boot is None:
+            boot = next(i for i, (_, end) in enumerate(self.view.on)
+                        if abs(self.exchanges[off[0]].time_s - end) < 1e-15)
+        if boot is None:
             return None
-        if exchange is not None and abs(exchange.time_s * NS - start) <= 1:
-            continue
-        candidates = ([change for change, switch in view.changes
-                       if change.channel == event.channel and switch.crossing is exchange.crossing]
-                      if exchange is not None else
-                      [Change(event.channel, number) for number, time_s, value in view.switches.get(event.channel, ())
-                       if value == event.value and abs(time_s * NS - event.at_ns) <= 1])
-        if len(candidates) != 1:
-            return None
-        key = candidates[0]
-        if input_keys is not None:
-            key = input_keys.get(key)
-            if key is None:
+        start = self.view.on[boot][0] * NS
+        if off:
+            cache_key = ("off", boot, pad.at_ns)
+        else:
+            left, right = bisect_left(self.times, start), bisect_left(self.times, pad.at_ns)
+            cache_key = ("inputs", boot, left, right)
+        if cache_key not in self.cache:
+            inputs = off if off else self.inputs[left:right]
+            self.cache[cache_key] = self._identity(boot, start, inputs)
+        return self.cache[cache_key]
+
+    def _identity(self, boot, start, inputs):
+        if not inputs:
+            return ("boot", boot), start
+        last = max(event.at_ns for event in inputs)
+        keys = []
+        for event in inputs:
+            exchange = self.exchanges.get(event)
+            if exchange is None and self.view.exchanges:
                 return None
-        keys.append(key)
-    if not keys:
-        return ("boot", boot), start
-    return ("input", boot, tuple(sorted(keys))), last
+            if exchange is not None and abs(exchange.time_s * NS - start) <= 1:
+                continue
+            if exchange is not None:
+                candidates = self.crossing_candidates.get((event.channel, id(exchange.crossing)), ())
+            else:
+                if event not in self.legacy_candidates:
+                    self.legacy_candidates[event] = [
+                        Change(event.channel, number) for number, time_s, value in self.view.switches.get(event.channel, ())
+                        if value == event.value and abs(time_s * NS - event.at_ns) <= 1]
+                candidates = self.legacy_candidates[event]
+            if len(candidates) != 1:
+                return None
+            key = candidates[0]
+            if self.input_keys is not None:
+                key = self.input_keys.get(key)
+                if key is None:
+                    return None
+            keys.append(key)
+        if not keys:
+            return ("boot", boot), start
+        return ("input", boot, tuple(sorted(keys))), last
 
 
 def _pad_pairs(before: Closure, after: Closure, inputs: Mapping[Change, Change], boots: Mapping[int, int], end_ns: float):
@@ -136,11 +166,11 @@ def _pad_pairs(before: Closure, after: Closure, inputs: Mapping[Change, Change],
     groups = []
     for closure, keys, boot_map, selected in ((before, None, None, included[0]), (after, reverse_inputs, reverse_boots, included[1])):
         grouped = defaultdict(list)
-        exchanges = _told_exchanges(closure)
+        trigger_index = _TriggerIndex(closure, keys)
         for pad in closure.run.pads:
             if pad not in selected:
                 continue
-            trigger = _trigger(closure, pad, keys, exchanges)
+            trigger = trigger_index.trigger(pad)
             if trigger is None:
                 continue
             identity, at = trigger
@@ -342,12 +372,19 @@ def match_refined(nominal: Closure, fixed: Closure | None, finer: Closure, corre
             if same:
                 confirmed[key] = other
     boots = _boot_pairs(views[0], views[2], confirmed)
+    times = []
+    for view_rows in (rows[0], rows[2]):
+        indexed = {}
+        for channel, channel_rows in view_rows.items():
+            for number, time_s, _ in channel_rows:
+                indexed.setdefault(Change(channel, number), time_s * NS)
+        times.append(indexed)
     for key, other in list(confirmed.items()):
         if key.channel == ENABLE:
             continue
-        a = next(row[1] * NS for row in rows[0][key.channel] if row[0] == key.number)
-        b = next(row[1] * NS for row in rows[2][other.channel] if row[0] == other.number)
-        if boots.get(_boot(views[0], a, tolerance_ns)) != _boot(views[2], b, tolerance_ns) or _boot(views[0], a, tolerance_ns) is None:
+        old_boot = _boot(views[0], times[0][key], tolerance_ns)
+        new_boot = _boot(views[2], times[1][other], tolerance_ns)
+        if boots.get(old_boot) != new_boot or old_boot is None:
             del confirmed[key]
     pads, unconfirmed_pads, mismatched_pads = _pad_pairs(nominal, finer, confirmed, boots, end_ns)
     spells, unconfirmed_spells = _spell_pairs(nominal, fixed, finer, corrected, boots,

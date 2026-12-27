@@ -147,3 +147,45 @@ def test_delivered_event_without_raw_counterpart_is_unconfirmed():
     missing = replace(nominal, observation=replace(nominal.observation, view=replace(view, switches={"gpio1": ()})))
     assert matching(nominal, nominal, nominal).unconfirmed_events == frozenset()
     assert matching(nominal, nominal, missing).unconfirmed_events == {event}
+
+
+@pytest.mark.parametrize("count", [100, 200, 400])
+def test_crossing_candidates_are_indexed_once_per_view(count):
+    class CountedSwitch:
+        visits = 0
+
+        def __init__(self, crossing):
+            self._crossing = crossing
+
+        @property
+        def crossing(self):
+            type(self).visits += 1
+            return self._crossing
+
+    events = [InputEvent(1000 * (i + 1), "gpio1", i % 2) for i in range(count)]
+    crossings = [object() for _ in events]
+    initial = closure(switches=[(event.at_ns, event.value) for event in events], inputs=events,
+                      pads=[PadChange(1000 * (i + 1) + 100, 2, "1", "N") for i in range(count)])
+    view = initial.observation.view
+    view = replace(view, exchanges=tuple(Exchange(event, event.at_ns * 1e-9, crossing, 0, 0)
+                                         for event, crossing in zip(events, crossings)),
+                   changes=tuple((Change("gpio1", i), CountedSwitch(crossing))
+                                 for i, crossing in enumerate(crossings)))
+    observed = replace(initial, observation=replace(initial.observation, view=view))
+    result = matching(observed, observed, observed)
+    assert len(result.pads) == count
+    assert CountedSwitch.visits <= 4 * count
+
+
+def test_duplicate_crossing_candidates_remain_ambiguous():
+    event = InputEvent(10000, "gpio1", 1)
+    crossing = object()
+    initial = closure(switches=[(10000, 1)], inputs=[event], pads=[PadChange(20000, 2, "1", "N")])
+    view = initial.observation.view
+    view = replace(view, exchanges=(Exchange(event, 10e-6, crossing, 0, 0),),
+                   changes=((Change("gpio1", 0), SimpleNamespace(crossing=crossing)),
+                            (Change("gpio1", 1), SimpleNamespace(crossing=crossing))))
+    observed = replace(initial, observation=replace(initial.observation, view=view))
+    result = matching(observed, observed, observed)
+    assert not result.pads
+    assert result.unconfirmed_pads == {(2, 20000)}

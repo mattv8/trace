@@ -365,8 +365,6 @@ def resolve(component: dict, binding: dict) -> dict:
             manifest["parameters"]["value"] = _design_value(component["value"], name)
         except (KeyError, ValueError):
             raise ValueError("passive component requires a numeric value") from None
-        if manifest["parameters"]["value"] <= 0:
-            raise ValueError("invalid passive component value")
     for key, value in parameters.items():
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or abs(value) > 1e100:
             raise ValueError("invalid model parameter")

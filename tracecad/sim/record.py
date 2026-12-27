@@ -439,6 +439,7 @@ class _Balance:
                 self._rank[end] = max((component.rank for component, _ in ends), default=EXACT) if is_known else UNKNOWN
         self._derived: list[tuple[_End, list[_End]]] = []  # In this order, each from the others.
         self._close_bodies()
+        self._unknown = frozenset(self._unknown_ends())
 
     def end(self, body: Body, position: int) -> _End:
         return self._places[id(body)], position
@@ -446,8 +447,7 @@ class _Balance:
     def knows(self, body: Body, position: int) -> bool:
         return self.end(body, position) not in self._unknown
 
-    @property
-    def _unknown(self) -> set[_End]:
+    def _unknown_ends(self) -> set[_End]:
         return {end for end, elements in self._elements.items() if elements is None} - {end for end, _ in self._derived}
 
     def piece(self, currents: _Currents) -> _Piece:
@@ -480,12 +480,13 @@ class _Balance:
         extent = _Extent()
         for currents in run:
             self.measure(self.piece(currents), extent)
-        open_ends = self._unknown
+        open_ends = self._unknown_ends()
         for node, ends in self._at_node.items():
             if open_ends.isdisjoint(ends) and self._misses(node, extent):
                 weakest = max(self._rank[end] for end in ends)
                 open_ends |= {end for end in ends if self._rank[end] == weakest} if weakest > EXACT else set()
         self._derive(open_ends, extent.stored)
+        self._unknown = frozenset(self._unknown_ends())
 
     def _derive(self, open_ends: set[_End], stored: _Peaks) -> None:
         """Close one open end after the other from a node, or else a body, where it is the only one."""

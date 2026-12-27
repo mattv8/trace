@@ -1,4 +1,5 @@
 import json
+import shutil
 import sys
 import threading
 import types
@@ -64,6 +65,49 @@ def test_save_history_and_restore(store):
     assert store.list() == [{"name": "example", "revision": restored["revision"],
                              "modified_at": json.loads((store.source("example", restored["revision"]) /
                                                         "manifest.json").read_text())["created_at"]}]
+
+
+def test_restore_verifies_selected_source_once(store, monkeypatch):
+    engine = sys.modules["tracecad.engine"]
+    generate = engine.generate
+
+    def generate_distinct_findings(design, dest):
+        findings = generate(design, dest)
+        return [{**finding, "message": str(design["width"])} for finding in findings]
+
+    monkeypatch.setattr(engine, "generate", generate_distinct_findings)
+    first = store.save({"name": "example", "width": 1}, None)
+    second = store.save({"name": "example", "width": 2}, first["revision"])
+    assert first["findings"] != second["findings"]
+    original_source = store.source("example", first["revision"])
+    original_bytes = {path.name: path.read_bytes() for path in original_source.iterdir()
+                      if path.name != "manifest.json"}
+    original_revision = store._revision
+    verified = []
+
+    def record_revision(name, revision):
+        verified.append(revision)
+        return original_revision(name, revision)
+
+    monkeypatch.setattr(store, "_revision", record_revision)
+    restored = store.restore("example", first["revision"], second["revision"])
+    assert verified.count(first["revision"]) == 1
+    assert restored["findings"] == first["findings"]
+    assert restored["history"] == [restored["revision"], second["revision"], first["revision"]]
+    restored_source = store.source("example", restored["revision"])
+    assert {name: (restored_source / name).read_bytes() for name in original_bytes} == original_bytes
+
+
+def test_restore_rejects_revision_outside_history(store):
+    first = store.save({"name": "example"}, None)
+    source = store.source("example", first["revision"])
+    unlisted = "a" * 32 if first["revision"] != "a" * 32 else "b" * 32
+    shutil.copytree(source, source.parent / unlisted)
+    store._revision("example", unlisted)
+    before = store.inspect("example")
+    with pytest.raises(FileNotFoundError, match=unlisted):
+        store.restore("example", unlisted, first["revision"])
+    assert store.inspect("example") == before
 
 
 def test_restore_recovers_from_damaged_current_revision(store):

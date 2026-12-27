@@ -214,6 +214,30 @@ def test_a_short_run_borrows_a_place_for_long_runs_only_while_nobody_waits_for_i
     assert runs[-1].began is None and runs[-1].job.waits_for is WaitsFor.EMULATOR
 
 
+def test_full_queue_skips_borrow_checks_and_updates_order_when_capacity_returns(monkeypatch):
+    scheduler = Machine(7, 16, []).scheduler
+    jobs = [Job(f"project-{index}", Kind.SHORT, index) for index in range(100)]
+    for job in reversed(jobs):
+        scheduler.enter(job)
+    checks = []
+    borrow = scheduler._may_borrow
+
+    def count_borrow(job):
+        checks.append(job)
+        return borrow(job)
+
+    monkeypatch.setattr(scheduler, "_may_borrow", count_borrow)
+    assert scheduler.update([], 100) == []
+    assert checks == []
+    assert [job.waits_for for job in jobs] == [WaitsFor.EMULATOR] * len(jobs)
+    assert [job.ahead for job in jobs] == list(range(len(jobs)))
+    assert scheduler.update(scheduler.places, 101) == jobs[:5]
+    assert checks
+    assert jobs[5].waits_for is WaitsFor.EMULATOR
+    scheduler.leave(jobs[0])
+    assert scheduler.update(scheduler.places, 102) == [jobs[5]]
+
+
 def test_a_short_run_borrows_no_place_that_its_member_needs_for_a_live_view():
     """D14, T1, when the place for short runs is taken by somebody else."""
     runs = play(7, 16, Run("A", "long", 0), Run("A", "long", 0), Run("B", "short", 1), Run("A", "short", 2), Run("A", "live", 5), until=50)

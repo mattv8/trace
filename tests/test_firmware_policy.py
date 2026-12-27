@@ -253,6 +253,40 @@ def test_corrected_pass_does_not_erase_old_image_failure(ledger):
     assert any(row["status"] == "fail" for row in evaluate(DESIGN, revision, ledger.snapshot(revision))["rows"])
 
 
+def test_historical_failures_keep_order_and_missing_image_default_without_quadratic_comparisons():
+    class ScenarioId(str):
+        comparisons = 0
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            type(self).comparisons += 1
+            return super().__eq__(other)
+
+    base = {"kind": "qualification", "design_sha256": digest(DESIGN), "revision": REV,
+            "ref": "U1", "target": "esp32-mini-1-n4", "digest": "scenario",
+            "status": "fail", "finished_order": 1}
+    runs = [{**base, "image": IMAGE, "scenario": {"id": ScenarioId(f"old-{n}")}}
+            for n in range(100)]
+    runs += [runs[0], {**base, "scenario": {"id": "missing"}},
+             {**base, "scenario": {"id": "missing"}}]
+    outcome = evaluate(DESIGN, REV, {"history": runs})
+    assert [(row["scenario"], row["image"]) for row in outcome["rows"][-102:]] == (
+        [(f"old-{n}", IMAGE) for n in range(100)] + [("missing", ""), ("missing", "")])
+    assert len(outcome["blockers"]) == len(outcome["rows"])
+    assert ScenarioId.comparisons < 500
+
+
+@pytest.mark.parametrize("scenario_id", [["malformed"], {"id": "malformed"}])
+def test_historical_failures_with_unhashable_scenario_ids_keep_existing_deduplication(scenario_id):
+    failure = {"kind": "qualification", "design_sha256": digest(DESIGN), "revision": REV,
+               "ref": "U1", "target": "esp32-mini-1-n4", "digest": "scenario", "image": IMAGE,
+               "status": "fail", "finished_order": 1, "scenario": {"id": scenario_id}}
+    outcome = evaluate(DESIGN, REV, {"history": [failure, failure]})
+    rows = [row for row in outcome["rows"] if row["scenario"] == scenario_id]
+    assert rows == [{"ref": "U1", "scenario": scenario_id, "image": IMAGE, "status": "fail",
+                     "detail": "Unresolved historical failed test", "exception": None, "can_except": False}]
+
+
 def test_pending_retest_blocks_old_pass(ledger):
     setup(ledger)
     run(ledger, "pass")

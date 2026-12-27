@@ -20,7 +20,7 @@ export function LabUpload({ mcuRef, target, flashBytes, busy, error, onUpload, o
   const [files, setFiles] = useState<UploadFile[]>([])
   const [reading, setReading] = useState(false)
   const [localError, setLocalError] = useState('')
-  const setError = files.length ? checkSet(files, flashBytes) : ''
+  const setError = files.length ? checkSet(files) : ''
   const fileError = files.some(({ probe, role }) => role && checkFile(probe, role, flashBytes))
   const alert = error || localError || setError
 
