@@ -23,22 +23,23 @@ from typing import Literal
 
 from pydantic import Field
 
-from . import cosim
-from .cosim import Drive
-from .engine import Record
-from .evidence import StimulusInput
-from .lab_garage_parts import (
+from tracecad import cosim
+from tracecad.cosim import Drive
+from tracecad.engine import Record
+from tracecad.evidence import StimulusInput
+from tracecad.lab_models import CircuitModel, number, select
+from tracecad.pintrace import PinTrace
+from tracecad.sim.characterization.records import Limit
+
+from .parts import (
     ASSUMPTIONS,
     BULK_STORAGE,
     FEEDFORWARD,
     PARTS,
     ROUTED_FEED,
-    Limit,
     part_row,
 )
-from .lab_models import CircuitModel, number, select
-from .lab_rmt import CAPTURE, PINS, validate
-from .pintrace import PinTrace
+from .rmt import CAPTURE, PINS, validate
 
 CORNERS = ("nominal", "low", "high")
 _CHANNELS = ("door", "light", "lock")
@@ -1473,7 +1474,14 @@ GARAGE_QUALIFICATION = (
 )
 
 GARAGE = CircuitModel(
-    id="garage", label="Garage", example="garage-controller", settings=GarageSettings, fields=GARAGE_FIELDS,
-    part=part_row, run=run_model, qualification=GARAGE_QUALIFICATION, replay=replay_model,
+    id="garage",
+    label="Garage",
+    example="garage-controller",
+    settings=GarageSettings,
+    fields=GARAGE_FIELDS,
+    part=part_row,
+    run=run_model,
+    qualification=GARAGE_QUALIFICATION,
+    replay=replay_model,
     capture_sha256=_capture_sha256,
 )

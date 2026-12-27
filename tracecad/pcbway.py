@@ -310,7 +310,7 @@ def _simulation_reasons(
 
 
 def _garage_policy_reasons(runs: object) -> list[str]:
-    from .lab_garage import GARAGE_QUALIFICATION, GarageSettings
+    from .circuits.garage.model import GARAGE_QUALIFICATION, GarageSettings
 
     expected = [GarageSettings.model_validate(request).model_dump() for request in GARAGE_QUALIFICATION]
     if not isinstance(runs, list) or any(not isinstance(run, dict) for run in runs):

@@ -13,9 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tracecad.cli import example
-from tracecad.cosim import Drive
-from tracecad.lab_garage import (
+from tracecad.circuits.garage.model import (
     _CHANNELS,
     _INTEGRATION,
     CORNERS,
@@ -24,8 +22,10 @@ from tracecad.lab_garage import (
     run_garage,
     solve_pads,
 )
-from tracecad.lab_garage_parts import ASSUMPTIONS, PARTS
-from tracecad.lab_rmt import pulses
+from tracecad.circuits.garage.parts import ASSUMPTIONS, PARTS
+from tracecad.circuits.garage.rmt import pulses
+from tracecad.cli import example
+from tracecad.cosim import Drive
 
 pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 SCENARIOS = ("startup", "door", "light", "lock", "brownout", "reset", "sweep", "usb", "both", "crash", "decay", "handover")
@@ -318,7 +318,7 @@ def test_sweep_spans_the_accessory_range(reports):
 
 @pytest.mark.parametrize(("scenario", "stop", "usb"), [("decay", 0.85, False), ("handover", 1.25, True)])
 def test_power_transition_stimuli(scenario, stop, usb):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     settings = GarageSettings(scenario=scenario).model_dump()
     assert garage._duration(scenario, None, {}) == pytest.approx(stop)
@@ -329,7 +329,7 @@ def test_power_transition_stimuli(scenario, stop, usb):
 
 
 def test_power_down_rejects_restart():
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     data = {"time": [0, 0.1, 0.6, 0.7, 0.75, 0.8, 0.85], "v(run)": [0, 1, 1, 0, 1, 0, 0],
             "v(3V3)": [0, 3.3, 3.3, 0, 3.3, 0, 0], "v(ACC_IN)": [0, 20, 20, 7, 0, 0, 0]}
@@ -338,7 +338,7 @@ def test_power_down_rejects_restart():
 
 
 def test_power_down_reports_source_voltage_and_interpolated_exposure():
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     data = {"time": [0, 0.5, 0.6, 0.601, 0.602, 0.85], "v(run)": [1, 1, 1, 1, 0, 0],
             "v(3V3)": [3.3, 3.3, 3.1, 2.9, 2.9, 0]}
@@ -349,7 +349,7 @@ def test_power_down_reports_source_voltage_and_interpolated_exposure():
 
 
 def test_decay_inactive_outputs_rejects_contact_closure():
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     data = {"time": [0, 0.2, 0.6, 0.7, 0.85], "v(run)": [0, 1, 1, 0, 0]}
     for name in garage._CHANNELS:
@@ -361,7 +361,7 @@ def test_decay_inactive_outputs_rejects_contact_closure():
 
 @pytest.mark.parametrize("defect", ["multiple_changes", "not_running", "buck_current"])
 def test_handover_rejects_unsafe_transitions(defect):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     data = {"time": [0, 0.5, 0.6, 0.7, 0.8, 1.2, 1.25], "v(sel)": [1, 1, 1, 0, 0, 0, 0],
             "v(run)": [0, 1, 1, 1, 1, 1, 1], "v(3V3)": [0, 3.3, 3.3, 3.3, 3.3, 3.3, 3.3],
@@ -378,7 +378,7 @@ def test_handover_rejects_unsafe_transitions(defect):
 
 
 def test_handover_accepts_ride_through():
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     data = {"time": [0, 0.5, 0.6, 0.7, 1.2, 1.25], "v(sel)": [1, 1, 1, 0, 0, 0],
             "v(run)": [1] * 6, "v(3V3)": [3.3] * 6, "i(Vmux1)": [0.1, 0.1, 0.1, 0, 0, 0],
@@ -389,7 +389,7 @@ def test_handover_accepts_ride_through():
 
 
 def test_handover_continuity_rejects_a_transient_rail_dip():
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     data = {"time": [0, 0.6, 0.7, 0.8, 1.25], "v(3V3)": [3.3, 3.3, 2.9, 3.3, 3.3],
             "v(EN)": [3.3] * 5, "v(run)": [1] * 5}
@@ -401,7 +401,7 @@ def test_handover_continuity_rejects_a_transient_rail_dip():
 
 @pytest.mark.parametrize(("vector", "value"), [("v(3V3)", 3.61), ("v(EN)", 2.0), ("v(run)", 0.0)])
 def test_handover_continuity_rejects_any_invalid_sample(vector, value):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     data = {"time": [0, 0.6, 0.7, 0.8, 1.25], "v(3V3)": [3.3] * 5,
             "v(EN)": [3.3] * 5, "v(run)": [1] * 5}
@@ -411,7 +411,7 @@ def test_handover_continuity_rejects_any_invalid_sample(vector, value):
 
 
 def test_netlist_accepts_resolved_parameters():
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     design = example("garage-controller")
     settings = GarageSettings().model_dump()
@@ -424,7 +424,7 @@ def test_netlist_accepts_resolved_parameters():
 def test_delays_use_the_actual_rising_schmitt_threshold():
     import re
 
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     design = example("garage-controller")
     settings = GarageSettings().model_dump()
@@ -437,7 +437,7 @@ def test_delays_use_the_actual_rising_schmitt_threshold():
 
 
 def test_full_resolution_vectors_include_contact_and_converter_currents():
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     design = example("garage-controller")
     settings = GarageSettings(scenario="door").model_dump()
@@ -464,7 +464,7 @@ def test_handover_command_exercises_door_during_transfer(voltage, load_ma):
 
 @pytest.mark.parametrize("corner,trip", [("low", 4.50093), ("nominal", 4.67739), ("high", 4.85897)])
 def test_usb_trip_extremes_include_late_trip_on_weak_rail(corner, trip):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     parameters = garage._parameters(example("garage-controller"), GarageSettings().model_dump(), corner)
     r = parameters["r"]
@@ -474,7 +474,7 @@ def test_usb_trip_extremes_include_late_trip_on_weak_rail(corner, trip):
 
 @pytest.mark.parametrize("load_ma", [100, 500])
 def test_gradual_accessory_loss_during_command(load_ma):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     settings = GarageSettings(scenario="handover_command", voltage=12, load_ma=load_ma).model_dump()
     drive = pulses()
@@ -490,7 +490,7 @@ def test_gradual_accessory_loss_during_command(load_ma):
 
 @pytest.mark.parametrize("returning", [False, True], ids=["loss", "usb-first-return"])
 def test_heavy_command_at_twice_typical_switching_time(returning):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     settings = GarageSettings(scenario="handover_command", voltage=30, load_ma=500).model_dump()
     drive = pulses()
@@ -527,7 +527,7 @@ def test_report_records_actual_solver_per_corner_and_scenario_limits(reports):
 def test_retry_records_the_method_that_actually_succeeded(monkeypatch):
     import time
 
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     decks = []
 
@@ -544,7 +544,7 @@ def test_retry_records_the_method_that_actually_succeeded(monkeypatch):
 
 
 def test_handover_checks_current_at_settling_window_boundary():
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     data = {"time": [0, 0.5, 0.6, 0.7, 1.19, 1.25], "v(sel)": [1, 1, 1, 0, 0, 0],
             "v(run)": [1] * 6, "v(3V3)": [3.3] * 6, "i(Vmux1)": [0.1, 0.1, 0.1, 0, 0.01, 0],
@@ -564,7 +564,7 @@ def test_power_transitions_pass_real_solver(reports, scenario, check_name):
 
 @pytest.mark.parametrize("coverage", ["short_range", "late_start", "early_end"])
 def test_sweep_rejects_uncovered_regulation_window(coverage):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     required = garage.PARTS["LMR36510A"]["uvlo_rising"].max + 1.0
     voltage = required + (0.5 if coverage == "short_range" else 2.0)
@@ -580,7 +580,7 @@ def test_sweep_rejects_uncovered_regulation_window(coverage):
 
 
 def test_sweep_first_window_sample_must_be_within_one_step():
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     required = garage.PARTS["LMR36510A"]["uvlo_rising"].max + 1.0
     voltage = required + 2
@@ -592,7 +592,7 @@ def test_sweep_first_window_sample_must_be_within_one_step():
 
 @pytest.mark.parametrize(("rail", "state"), [(2.975, 1.0), (3.3, 0.0)])
 def test_sweep_checks_interpolated_window_start(rail, state):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     required = garage.PARTS["LMR36510A"]["uvlo_rising"].max + 1.0
     voltage = required + 2
@@ -604,7 +604,7 @@ def test_sweep_checks_interpolated_window_start(rail, state):
 
 
 def test_sweep_rejects_unbracketed_window_start():
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     required = garage.PARTS["LMR36510A"]["uvlo_rising"].max + 1.0
     voltage = required + 2
@@ -622,7 +622,7 @@ def test_bad_capture_fails_width(width):
 
 
 def test_low_voltage_fails_supply(monkeypatch):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     monkeypatch.setattr(garage, "_TIMEOUT_S", garage._BUDGET_S)
     assert check(run(voltage=4), "Supply rail") == "fail"
@@ -643,7 +643,7 @@ def test_high_led_resistance_fails_drive_margin():
 @pytest.mark.parametrize("failure", ["missing", "timeout", "timestep", "aborted", "error", "truncated", "nonfinite",
                                      "wrong_header", "late_start", "negative_start", "oversized_gap"])
 def test_solver_failures_are_unavailable(monkeypatch, failure):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     if failure == "missing":
         monkeypatch.setattr(garage.shutil, "which", lambda _: None)
@@ -691,7 +691,7 @@ def test_solver_failures_are_unavailable(monkeypatch, failure):
 
 
 def test_solver_rejects_first_row_later_than_maximum_step(monkeypatch):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     monkeypatch.setattr(garage.shutil, "which", lambda _: "/ngspice")
 
@@ -709,7 +709,7 @@ def test_solver_rejects_first_row_later_than_maximum_step(monkeypatch):
 
 @pytest.mark.parametrize("defect", ["truncated", "nonfinite", "too_few_rows"])
 def test_solver_rejects_incomplete_vectors(monkeypatch, defect):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     monkeypatch.setattr(garage.shutil, "which", lambda _: "/ngspice")
 
@@ -731,7 +731,7 @@ def test_solver_rejects_incomplete_vectors(monkeypatch, defect):
 
 
 def test_retry_uses_backward_euler(monkeypatch):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     attempts = []
 
@@ -747,7 +747,7 @@ def test_retry_uses_backward_euler(monkeypatch):
 
 
 def test_singular_matrix_warning_is_nonfatal(monkeypatch):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     monkeypatch.setattr(garage.shutil, "which", lambda _: "/ngspice")
 
@@ -774,7 +774,7 @@ def test_sources_assumptions_and_decks(reports):
 
 
 def test_exhausted_time_budget_is_unavailable(monkeypatch):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     monkeypatch.setattr(garage, "_BUDGET_S", 0)
     report = run()
@@ -813,7 +813,7 @@ def _process_alive(pid: int) -> bool:
 
 
 def test_solve_enforces_kernel_cpu_and_file_size_rlimits(monkeypatch, tmp_path):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     record_path = tmp_path / "rlimits.json"
     rows = [" ".join(["time", *garage._VECTORS])] + [
@@ -854,7 +854,7 @@ def test_solve_enforces_kernel_cpu_and_file_size_rlimits(monkeypatch, tmp_path):
 
 
 def test_solve_rejects_invalid_timeout_and_oversized_output_fail_closed(monkeypatch, tmp_path):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     spawned = []
     real_run = garage.subprocess.run
@@ -942,7 +942,7 @@ def test_sigkilled_caller_leaves_no_unbounded_ngspice_orphan(tmp_path):
     caller_tmp.mkdir()
     wait_limit_s = 30.0
     caller_code = (
-        "import tracecad.lab_garage as garage\n"
+        "import tracecad.circuits.garage.model as garage\n"
         f"garage.shutil.which = lambda name: {str(fake_ngspice)!r} if name == 'ngspice' else None\n"
         "_run = garage.subprocess.run\n"
         f"garage.subprocess.run = lambda *a, **kw: _run(*a, **{{**kw, 'timeout': {wait_limit_s}}})\n"
@@ -989,7 +989,7 @@ def test_sigkilled_caller_leaves_no_unbounded_ngspice_orphan(tmp_path):
 
 @pytest.fixture(scope="module")
 def brownout():
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     design, settings = example("garage-controller"), GarageSettings(scenario="brownout").model_dump()
     deck, stop = netlist(design, settings, pulses(), "nominal")
@@ -997,7 +997,7 @@ def brownout():
 
 
 def altered(run, vector, change):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     data = {name: list(values) for name, values in run.data.items()}
     data[vector] = [change(moment, value) for moment, value in zip(run.time, data[vector], strict=True)]
@@ -1006,7 +1006,7 @@ def altered(run, vector, change):
 
 @pytest.fixture(scope="module", params=["decay", "handover"])
 def power_transition(request):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     design, settings = example("garage-controller"), GarageSettings(scenario=request.param).model_dump()
     deck, stop = netlist(design, settings, pulses(), "nominal")
@@ -1014,7 +1014,7 @@ def power_transition(request):
 
 
 def test_power_transition_rejects_mcu_first_boot_after_disturbance(power_transition):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     settings, run = power_transition
     check_transition = (lambda item: garage._check_power_down([item], settings)) if settings["scenario"] == "decay" else (
@@ -1035,7 +1035,7 @@ def test_power_transition_rejects_mcu_first_boot_after_disturbance(power_transit
 ])
 @pytest.mark.parametrize("power_transition", ["handover"], indirect=True)
 def test_handover_requires_actual_path_currents(power_transition, vector, window, value):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     _, run = power_transition
     assert garage._check_handover([run])["status"] == "pass"
@@ -1049,7 +1049,7 @@ def test_handover_requires_actual_path_currents(power_transition, vector, window
 ])
 @pytest.mark.parametrize("power_transition", ["handover"], indirect=True)
 def test_handover_rejects_selected_path_below_measured_load(power_transition, window, factor):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     _, run = power_transition
     assert garage._check_handover([run])["status"] == "pass"
@@ -1066,7 +1066,7 @@ def test_handover_rejects_selected_path_below_measured_load(power_transition, wi
 
 @pytest.mark.parametrize("power_transition", ["handover"], indirect=True)
 def test_handover_rejects_both_paths_capped_at_1_1ma(power_transition):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     _, run = power_transition
     capped = altered(run, "i(Vmux1)", lambda _, value: min(value, 0.0011))
@@ -1077,7 +1077,7 @@ def test_handover_rejects_both_paths_capped_at_1_1ma(power_transition):
 @pytest.mark.parametrize("window", ["before", "after"])
 @pytest.mark.parametrize("power_transition", ["handover"], indirect=True)
 def test_handover_rejects_insufficient_measured_load(power_transition, window):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     _, run = power_transition
     changed = altered(run, "i(Vload)", lambda moment, value: garage._MUX_LEAK_A if (
@@ -1099,7 +1099,7 @@ def test_handover_real_solver_passes_with_load(reports, load_ma):
 
 
 def test_brief_enable_pulse_after_rail_rise_fails_sequencing(brownout):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     settings, run = brownout
     assert garage._check_sequencing([run], settings)["status"] == "pass"
@@ -1110,7 +1110,7 @@ def test_brief_enable_pulse_after_rail_rise_fails_sequencing(brownout):
 
 
 def test_contact_that_opens_before_the_disturbance_fails_interruption(brownout):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     _, run = brownout
     assert garage._check_interrupted([run], "door")["status"] == "pass"
@@ -1119,7 +1119,7 @@ def test_contact_that_opens_before_the_disturbance_fails_interruption(brownout):
 
 
 def test_running_below_the_supply_minimum_fails_the_rail(brownout):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     settings, run = brownout
     assert garage._check_rail([run], settings)["status"] == "pass"
@@ -1132,7 +1132,7 @@ def test_running_below_the_supply_minimum_fails_the_rail(brownout):
     ([2.8, 2.8, 2.8], [0.0, 0.0, 1.0], "none"),
 ])
 def test_rail_rejects_long_collapse_and_startup_on_invalid_supply(rail, running, fault):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     data = {"time": [0, 0.001, 0.002], "v(3V3)": rail, "v(run)": running}
     run = garage._Run("synthetic", data, {"fixture_v": 1, "fixture_r": 1, "contact_r": 1})
@@ -1143,7 +1143,7 @@ def test_rail_rejects_long_collapse_and_startup_on_invalid_supply(rail, running,
 
 
 def test_rail_at_minimum_is_valid():
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     data = {"time": [0, 0.001], "v(3V3)": [3.0, 3.0], "v(run)": [1.0, 1.0]}
     run = garage._Run("synthetic", data, {"fixture_v": 1, "fixture_r": 1, "contact_r": 1})
@@ -1151,7 +1151,7 @@ def test_rail_at_minimum_is_valid():
 
 
 def test_run_at_threshold_is_not_running():
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     data = {"time": [0, 0.001], "v(3V3)": [2.8, 2.8], "v(run)": [0.5, 0.5]}
     run = garage._Run("synthetic", data, {"fixture_v": 1, "fixture_r": 1, "contact_r": 1})
@@ -1165,7 +1165,7 @@ def test_run_at_threshold_is_not_running():
     ([0, 20e-6, 80e-6, 160e-6], [0, 3, 3.3, 3.3], [0, 0, 0, 0]),
 ])
 def test_sequencing_requires_observed_reset_window(time, rail, enable):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     data = {"time": time, "v(3V3)": rail, "v(EN)": enable}
     run = garage._Run("synthetic", data, {"fixture_v": 1, "fixture_r": 1, "contact_r": 1})
@@ -1173,7 +1173,7 @@ def test_sequencing_requires_observed_reset_window(time, rail, enable):
 
 
 def test_sequencing_rejects_rail_sag_during_hold():
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     data = {
         "time": [0, 100e-6, 120e-6, 140e-6, 200e-6, 260e-6],
@@ -1191,7 +1191,7 @@ def test_sequencing_rejects_rail_sag_during_hold():
     ([0, 100e-6, 200e-6, 240e-6, 260e-6, 400e-6], [0, 0, 3, 3.2, 2.95, 2.95], [0, 0, 0, 0, 0, 0]),
 ])
 def test_sequencing_checks_initial_rail_and_window_brackets(time, rail, enable):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     run = garage._Run("synthetic", {"time": time, "v(3V3)": rail, "v(EN)": enable},
                       {"fixture_v": 1, "fixture_r": 1, "contact_r": 1})
@@ -1199,7 +1199,7 @@ def test_sequencing_checks_initial_rail_and_window_brackets(time, rail, enable):
 
 
 def test_missing_limit_reports_unknown(monkeypatch, brownout):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     settings, run = brownout
     supply = garage.PARTS["ESP32-MINI-1"]["supply_voltage"]
@@ -1209,7 +1209,7 @@ def test_missing_limit_reports_unknown(monkeypatch, brownout):
 
 
 def test_evaluate_does_not_hide_programming_type_errors():
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     def broken_check():
         raise TypeError("programming error")
@@ -1219,7 +1219,7 @@ def test_evaluate_does_not_hide_programming_type_errors():
 
 
 def test_missing_model_parameter_reports_unavailable(monkeypatch):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     limit = garage.PARTS["ESP32-MINI-1"]["enable_low"]
     monkeypatch.setitem(garage.PARTS["ESP32-MINI-1"], "enable_low", limit._replace(max=None))
@@ -1228,7 +1228,7 @@ def test_missing_model_parameter_reports_unavailable(monkeypatch):
 
 @pytest.mark.parametrize("text", ["4k7", "1e-6 F", "22UF", "", "k"])
 def test_component_values_are_parsed_in_full(text):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     with pytest.raises(garage.LabUnavailable):
         garage._value(text)
@@ -1236,6 +1236,6 @@ def test_component_values_are_parsed_in_full(text):
 
 @pytest.mark.parametrize(("text", "value"), [("220", 220), ("43.2k", 43200), ("22uH", 22e-6), ("4.7uF 100V", 4.7e-6)])
 def test_component_values(text, value):
-    import tracecad.lab_garage as garage
+    import tracecad.circuits.garage.model as garage
 
     assert garage._value(text) == pytest.approx(value)

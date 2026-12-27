@@ -1,6 +1,6 @@
 import pytest
 
-from tracecad.lab_garage_parts import ASSUMPTIONS, PARTS
+from tracecad.circuits.garage.parts import ASSUMPTIONS, PARTS
 from tracecad.sim.characterization import lookup
 
 

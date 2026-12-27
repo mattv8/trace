@@ -8,8 +8,8 @@ import argparse
 import json
 from copy import deepcopy
 
+from tracecad.circuits.garage.parts import BULK_STORAGE, PARTS
 from tracecad.cli import example
-from tracecad.lab_garage_parts import BULK_STORAGE, PARTS
 from tracecad.sim import models
 from tracecad.sim.contracts import SimulationSpec
 from tracecad.sim.devices import versions

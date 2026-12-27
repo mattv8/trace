@@ -580,7 +580,7 @@ jobs:
       - name: Solve a part of the supply transfer cases
         run: |
           sh tools/ngspice/check.sh tools/ngspice/digests.lock installed
-          uv run --frozen python -m tracecad.garage_transfer --workers 2 --shard ${{ matrix.shard }}/${{ strategy.job-total }} --identity "commit=$GITHUB_SHA" --identity "workflow_run=$GITHUB_RUN_ID" --out transfer-${{ matrix.shard }}.json
+          uv run --frozen python -m tracecad.circuits.garage.transfer --workers 2 --shard ${{ matrix.shard }}/${{ strategy.job-total }} --identity "commit=$GITHUB_SHA" --identity "workflow_run=$GITHUB_RUN_ID" --out transfer-${{ matrix.shard }}.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
@@ -611,7 +611,7 @@ jobs:
           merge-multiple: true
       - name: Require every declared case
         run: >-
-          uv run --frozen python -m tracecad.garage_transfer --merge transfer-*.json
+          uv run --frozen python -m tracecad.circuits.garage.transfer --merge transfer-*.json
           --identity "commit=$GITHUB_SHA" --identity "workflow_run=$GITHUB_RUN_ID" --out transfer-gate.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()

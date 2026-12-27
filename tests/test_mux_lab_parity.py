@@ -13,12 +13,12 @@ from typing import NamedTuple
 import pytest
 from mux_circuits import Waves
 
-from tracecad import lab_garage
+from tracecad.circuits.garage import model as garage_model
 from tracecad.cli import example
 from tracecad.sim.connectivity import Element
 from tracecad.sim.devices.power_path import TPS2116
 
-EVENT = lab_garage._DISTURBANCE_S[0]
+EVENT = garage_model._DISTURBANCE_S[0]
 TYPICAL_DELAY = 6.2e-6
 PR1_THRESHOLD = 0.998  # Middle of the 4 mV hysteresis that both sides share.
 # The worst of these cases leaves 195 mV above the 3.0 V limit of the controller.
@@ -30,14 +30,14 @@ CASES = list(product(("loss", "return"), (12, 20, 30), (100, 500), (1, 2)))
 
 def lab_deck(direction: str, volts: float, load_ma: float, slowdown: float) -> tuple[str, dict, float]:
     """The Lab's handover between the accessory supply and USB, with its own nominal parameters."""
-    settings = lab_garage.GarageSettings(scenario="handover", voltage=volts, load_ma=load_ma).model_dump()
-    parameters = lab_garage._parameters(example("garage-controller"), settings, "nominal")
+    settings = garage_model.GarageSettings(scenario="handover", voltage=volts, load_ma=load_ma).model_dump()
+    parameters = garage_model._parameters(example("garage-controller"), settings, "nominal")
     parameters["mux_switchover"] *= slowdown
     stop = EVENT + (0.02 if direction == "loss" else 0.06)
-    stimulus = lab_garage._stimulus(settings, {}, stop)
+    stimulus = garage_model._stimulus(settings, {}, stop)
     if direction == "return":
         stimulus["accessory"] = [(0.0, 0.0), (EVENT, 0.0), (EVENT + 1e-6, volts), (stop + 1, volts)]
-    return lab_garage._deck(settings, parameters, stimulus, stop), parameters, stop
+    return garage_model._deck(settings, parameters, stimulus, stop), parameters, stop
 
 
 def with_packaged_mux(deck: str, parameters: dict) -> str:
@@ -68,7 +68,7 @@ def without_smoothing(deck: str, direction: str) -> str:
 
 
 def simulate(deck: str, stop: float) -> Waves:
-    data = lab_garage._solve_robustly(deck, stop, time.monotonic() + 60)
+    data = garage_model._solve_robustly(deck, stop, time.monotonic() + 60)
     return Waves(data["time"], {
         "rail": data["v(3V3)"], "main-current": data["i(Vmux1)"], "aux-current": data["i(Vmux2)"],
         "select": data["v(MUX_PR1)"], "running": data["v(run)"]})

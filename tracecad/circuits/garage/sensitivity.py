@@ -17,19 +17,28 @@ from dataclasses import asdict, dataclass
 from functools import partial
 from types import MappingProxyType
 
-from . import lab
-from .cli import example
-from .garage_characterization import (
+from tracecad import lab
+from tracecad.cli import example
+from tracecad.sim.characterization.series import (
     Series,
     independent_variants,
     resolve,
     solver_hysteresis,
 )
-from .lab_garage import (
+from tracecad.sim.matrix import Case, Outcome, Unavailable, solver_build
+from tracecad.sim.study.command import add_arguments, execute
+from tracecad.sim.study.engine import REFINEMENT, Problem
+from tracecad.sim.study.reach import refuse_idle
+from tracecad.sim.study.report import Objective
+from tracecad.sim.study.space import Space
+from tracecad.sim.study_contracts import Extremes, OneAtATime, Parameter, Plan, Search
+
+from .model import (
     _INTEGRATION,
     _TIMEOUT_S,
     CORNERS,
     DRIVE_COMMAND_S,
+    GARAGE,
     HYSTERESIS_FLOOR_V,
     USB_SCENARIOS,
     GarageSettings,
@@ -39,15 +48,8 @@ from .lab_garage import (
     netlist,
     solve,
 )
-from .lab_garage_parts import ASSUMPTIONS, BULK_STORAGE, FEEDFORWARD, PARTS
-from .lab_rmt import pulses as command_pulses
-from .sim.matrix import Case, Outcome, Unavailable, solver_build
-from .sim.study.command import add_arguments, execute
-from .sim.study.engine import REFINEMENT, Problem
-from .sim.study.reach import refuse_idle
-from .sim.study.report import Objective
-from .sim.study.space import Space
-from .sim.study_contracts import Extremes, OneAtATime, Parameter, Plan, Search
+from .parts import ASSUMPTIONS, BULK_STORAGE, FEEDFORWARD, PARTS
+from .rmt import pulses as command_pulses
 
 _CAPS = {
     "input_c": ("C10", "C18"), "output_c": ("C13", "C16", "C17"),
@@ -56,7 +58,7 @@ _CAPS = {
     "enable_c": ("C24",), "bank_c": ("C28",),
 }
 _REFS = {"efficiency": "U2", "mux_hysteresis": "U3", "gpio_r": "U1", "feed_r": "U1"}
-_LAB_CORNERS = "Lowest and highest value of the Lab's corners, from the limits and assumptions in tracecad/lab_garage_parts.py."
+_LAB_CORNERS = "Lowest and highest value of the Lab's corners, from the limits and assumptions in tracecad/circuits/garage/parts.py."
 _LIMITATION = ("Exploratory simulation, not qualification or physical measurement. "
                "Nominal operating points are approximations held constant through the transient; actual conditions vary. "
                "GPIO current and drive strength are supplied declarations, not controlled by this model.")
@@ -141,7 +143,7 @@ def _check_conditions(item: Input, settings: dict, parameters: dict) -> None:
 def predict(design: dict, settings: dict, pulses: dict[str, float], inputs: list[Input],
             *, corner: str = "nominal") -> Sensitivity:
     """Run nominal and independent uncertainty endpoints; all runs use the same operating setup."""
-    if lab.circuit_model(design) is not lab.GARAGE:
+    if lab.circuit_model(design) is not GARAGE:
         raise ValueError("circuit does not match the built-in garage model")
     settings = GarageSettings.model_validate(settings).model_dump()
     if corner not in ("nominal", "low", "high"):
@@ -277,7 +279,7 @@ def _sha256(text: str) -> str:
 
 
 def main(arguments: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m tracecad.garage_sensitivity", description=(
+    parser = argparse.ArgumentParser(prog="python -m tracecad.circuits.garage.sensitivity", description=(
         "Vary all values of the built-in garage model together while the board changes from accessory supply to USB."))
     parser.add_argument("--voltage", type=float, default=12.0, help="accessory supply (default 12 V)")
     parser.add_argument("--load-ma", type=float, default=500.0, help="current of the 3.3 V rail (default 500 mA)")

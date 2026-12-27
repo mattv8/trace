@@ -1,7 +1,7 @@
 """The built-in garage circuit as one user of the general closed loop.
 
-Only this module knows the garage: its deck, its relay pads and its test fixture. The
-engine, the chip boundary and the verification are the general ones.
+This adapter connects its deck, relay pads and test fixture to the general engine,
+chip boundary and verification.
 """
 
 import hashlib
@@ -17,21 +17,16 @@ from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from threading import Lock
 
-from tracecad import lab_garage
 from tracecad.firmware.inventory import EMULATOR_PARTS
-from tracecad.lab_garage import CORNERS, GarageSettings
-from tracecad.lab_garage_parts import PARTS
-from tracecad.lab_rmt import PINS
-
-from ..compiler.pads import emit_pads
-from .chip import ChipBoundary, Waveforms, value_at
-from .circuit import error_v, pad_corners, until
-from .corner import Setup, limits
-from .couple import couple_corners
-from .coupling_contracts import MAX_HORIZON_S, Coupling
-from .esp32 import check_mapping
-from .esp32_lab import DETECTOR_MV
-from .history import (
+from tracecad.sim.compiler.pads import emit_pads
+from tracecad.sim.firmware.chip import ChipBoundary, Waveforms, value_at
+from tracecad.sim.firmware.circuit import error_v, pad_corners, until
+from tracecad.sim.firmware.corner import Setup, limits
+from tracecad.sim.firmware.couple import couple_corners
+from tracecad.sim.firmware.coupling_contracts import MAX_HORIZON_S, Coupling
+from tracecad.sim.firmware.esp32 import check_mapping
+from tracecad.sim.firmware.esp32_lab import DETECTOR_MV
+from tracecad.sim.firmware.history import (
     NS,
     GuestRun,
     InputEvent,
@@ -40,10 +35,15 @@ from .history import (
     gpio_channel,
     loop_ends_s,
 )
-from .locate import Locator, SolverFailure
-from .loop import Closure, SampleSupport, close
-from .validity import problems
-from .variants import NOMINAL, Variant
+from tracecad.sim.firmware.locate import Locator, SolverFailure
+from tracecad.sim.firmware.loop import Closure, SampleSupport, close
+from tracecad.sim.firmware.validity import problems
+from tracecad.sim.firmware.variants import NOMINAL, Variant
+
+from . import model
+from .model import CORNERS, GARAGE, GarageSettings
+from .parts import PARTS
+from .rmt import PINS
 
 COMMAND_GPIO, CONTACT_GPIO = 27, 32  # Only the diagnostic fixture reads these. On the board they are relay outputs.
 SOURCES = ("accessory", "usb", "button")
@@ -98,7 +98,7 @@ class _Decks:
         return {name: values.tolist() for name, values in columns.items()}
 
     def remember(self, identity: tuple | None, deck: str, data: dict[str, list[float]]) -> None:
-        if identity is None or getattr(data, "method", None) != lab_garage._INTEGRATION[0]:
+        if identity is None or getattr(data, "method", None) != model._INTEGRATION[0]:
             return
         size = len(deck.encode("utf-8")) + 8 * sum(map(len, data.values()))
         if size > _CACHE_BYTES:
@@ -186,7 +186,7 @@ def _timed(times: Sequence[float]) -> bool:
 class GarageSolution:
     """One solved garage deck, with the digests and checks a coupled report needs."""
 
-    run: lab_garage._Run
+    run: model._Run
     highs: dict[str, list[tuple[float, float]]]
     compiled_sha256: str
     sample_support: SampleSupport = field(default_factory=SampleSupport)
@@ -243,7 +243,7 @@ class GarageCircuit:
     def __init__(self, design: dict, fixture: Fixture, coupling: dict, corner: str, variant: Variant):
         self._fixture, self._variant, self._corner = fixture, variant, corner
         self._coupling = coupling
-        self._parameters = lab_garage._parameters(design, fixture.settings, corner)
+        self._parameters = model._parameters(design, fixture.settings, corner)
         self._largest_step_s = fixture.step_s / (coupling["step_ratio"] if variant.refined else 1)
         detector = {"detector_offset_v": self._parameters["brownout"] - DETECTOR_MV[0] / 1000}
         self._boundary = ChipBoundary(coupling, fixture.horizon_s, variant, detector)
@@ -275,13 +275,13 @@ class GarageCircuit:
 
     def _sources(self) -> dict[str, list[tuple[float, float]]]:
         stop = self._fixture.horizon_s
-        return lab_garage._stimulus(self._fixture.settings, {}, stop) | {
+        return model._stimulus(self._fixture.settings, {}, stop) | {
             name: [*points, (stop + 1, points[-1][1])] if points[-1][0] <= stop else points
             for name, points in self._fixture.sources.items()}
 
     def _deck(self, stimulus: dict, pads: dict) -> str:
         """The lab's deck with this loop's largest step and, for a finer solver, its relative tolerance."""
-        deck = lab_garage._deck(self._fixture.settings, self._parameters, stimulus, self._end_s, pads)
+        deck = model._deck(self._fixture.settings, self._parameters, stimulus, self._end_s, pads)
         ratio = self._coupling["reltol_ratio"] if self._variant.refined else 1
         for pattern, value in ((_TRANSIENT, lambda _: self._largest_step_s), (_RELTOL, lambda own: own / ratio)):
             deck, count = pattern.subn(lambda match, value=value: f"{match[1]}{value(float(match[2])):.9g}{match[3]}", deck)
@@ -363,7 +363,7 @@ class GarageCircuit:
         ended = {"time": times, **dict(zip((name for name in data if name != "time"), columns, strict=True))}
         highs = {name: [(max(start, 0.0), stop) for start, stop in _high_spans(pads[str(gpio)], self._fixture.horizon_s)]
                  for name, gpio in PINS.items()}
-        solution = GarageSolution(lab_garage._Run(self._corner, ended, self._parameters), highs,
+        solution = GarageSolution(model._Run(self._corner, ended, self._parameters), highs,
                                   hashlib.sha256(deck.encode()).hexdigest())
         return Observation(view.events, view, solution, data["time"], end_s=times[-1])
 
@@ -382,28 +382,28 @@ def _solved(deck: str, end_s: float) -> dict[str, list[float]]:
 
     It may take far longer than there. A verdict must not depend on how busy the machine is.
     """
-    usual, *others = lab_garage._INTEGRATION
+    usual, *others = model._INTEGRATION
     for method in (usual, *others):
         try:
-            data = lab_garage.solve(deck.replace(usual, method), end_s, _LONGEST_SOLVE_S)
-            if not isinstance(data, lab_garage._Solution):
-                data = lab_garage._Solution(data)
+            data = model.solve(deck.replace(usual, method), end_s, _LONGEST_SOLVE_S)
+            if not isinstance(data, model._Solution):
+                data = model._Solution(data)
             data.method = method
             return data
-        except lab_garage.LabUnavailable as error:
+        except model.LabUnavailable as error:
             failure = error
     raise SolverFailure(f"the garage solver failed: {failure}")
 
 
 _DEFAULT_SOLVED = _solved
-_DEFAULT_LAB_SOLVE = lab_garage.solve
+_DEFAULT_LAB_SOLVE = model.solve
 
 
 def _solver_identity() -> tuple | None:
-    executable = lab_garage.shutil.which("ngspice")
+    executable = model.shutil.which("ngspice")
     if executable is None:
-        if _solved is not _DEFAULT_SOLVED or lab_garage.solve is not _DEFAULT_LAB_SOLVE:
-            return (id(_solved), id(lab_garage.solve), None)
+        if _solved is not _DEFAULT_SOLVED or model.solve is not _DEFAULT_LAB_SOLVE:
+            return (id(_solved), id(model.solve), None)
         return None
     try:
         info = os.stat(executable)
@@ -411,7 +411,7 @@ def _solver_identity() -> tuple | None:
         return None
     return (
         id(_solved),
-        id(lab_garage.solve),
+        id(model.solve),
         executable,
         info.st_dev,
         info.st_ino,
@@ -476,12 +476,12 @@ def _with_inputs(waves: Waveforms, inputs: dict[int, Steps]) -> Waveforms:
 def _setup(design: dict, firmware, fixture: Fixture, corner: str, **options) -> Setup:
     from tracecad import lab
 
-    if lab.circuit_model(design) is not lab.GARAGE:
+    if lab.circuit_model(design) is not GARAGE:
         raise ValueError("Garage circuit or pad mapping does not match the model")
     relays = set(PINS.values())
     if set(firmware.inputs) != fixture.gpios or set(firmware.outputs) != relays - fixture.gpios:
         raise ValueError("Firmware GPIO directions do not match fixture mapping")
-    coupling = declaration(firmware, lab_garage._parameters(design, fixture.settings, corner), **options)
+    coupling = declaration(firmware, model._parameters(design, fixture.settings, corner), **options)
     check_mapping(design, coupling)
     return Setup(coupling, firmware.guest(coupling, fixture.horizon_s),
                  lambda variant: GarageCircuit(design, fixture, coupling, corner, variant))

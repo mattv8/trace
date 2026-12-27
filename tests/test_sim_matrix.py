@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 from pydantic import BaseModel, Field
 
-from tracecad import garage_transfer
+from tracecad.circuits.garage import transfer as garage_transfer
 from tracecad.sim import service, supervision
 from tracecad.sim.matrix import (
     MAX_WORKERS,

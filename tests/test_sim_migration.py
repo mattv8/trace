@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from garage_drive_fixture import garage_drive
 
-from tracecad.lab_garage_parts import ASSUMPTIONS, PARTS
+from tracecad.circuits.garage.parts import ASSUMPTIONS, PARTS
 from tracecad.sim.qualification import approved
 from tracecad.sim.service import run
 

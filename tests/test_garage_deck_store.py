@@ -1,4 +1,4 @@
-"""Pure-Python unit tests for the per-corner exact deck store in garage.py (zero ngspice launches)."""
+"""Pure-Python unit tests for the per-corner exact deck store in coupling.py (zero ngspice launches)."""
 
 import json
 import math
@@ -10,10 +10,10 @@ from threading import Barrier, Lock
 
 import pytest
 
-from tracecad import lab_garage
+from tracecad.circuits.garage import coupling as garage
+from tracecad.circuits.garage import model as garage_model
+from tracecad.circuits.garage.model import GarageSettings
 from tracecad.cli import example
-from tracecad.lab_garage import GarageSettings
-from tracecad.sim.firmware import garage
 from tracecad.sim.firmware.history import ENABLE, GuestRun, PadChange
 from tracecad.sim.firmware.locate import SolverFailure
 from tracecad.sim.firmware.variants import NOMINAL, REFINED
@@ -69,9 +69,9 @@ class _StandInFirmware:
         return []
 
 
-def _primary_solution(values: dict[str, list[float]], method: str | None = None) -> lab_garage._Solution:
-    solution = lab_garage._Solution(values)
-    solution.method = lab_garage._INTEGRATION[0] if method is None else method
+def _primary_solution(values: dict[str, list[float]], method: str | None = None) -> garage_model._Solution:
+    solution = garage_model._Solution(values)
+    solution.method = garage_model._INTEGRATION[0] if method is None else method
     return solution
 
 
@@ -80,7 +80,7 @@ def _forbid_ngspice_subprocess(monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("real ngspice subprocesses must never launch in pure-Python tests")
 
-    monkeypatch.setattr(lab_garage.subprocess, "run", forbidden)
+    monkeypatch.setattr(garage_model.subprocess, "run", forbidden)
 
 
 def _parse_hi_segments(deck: str, channel: str, stop: float) -> list[tuple[float, float, int]]:
@@ -136,7 +136,7 @@ def _contact_current(times: list[float], segments: list[tuple[float, float, int]
 
 
 def _synthetic_deck_solve(deck: str, stop: float, timeout: float = 120.0) -> dict[str, list[float]]:
-    """Deterministic pure-Python stand-in for lab_garage.solve without spawning ngspice."""
+    """Deterministic pure-Python stand-in for garage_model.solve without spawning ngspice."""
     assert timeout > 0
     tran = _TRAN_STEP.search(deck)
     assert tran is not None
@@ -196,7 +196,7 @@ def test_decks_enforces_lru_eviction_and_oversized_bypass(monkeypatch):
     store = garage._Decks()
     identity = ("solver", 1)
 
-    def payload(tag: float) -> lab_garage._Solution:
+    def payload(tag: float) -> garage_model._Solution:
         return _primary_solution({"time": [0.0, 1.0], "v(3V3)": [tag, -0.0]})
 
     store.remember(identity, "deck-a", payload(1.0))
@@ -267,20 +267,20 @@ def test_fallback_integration_method_is_tagged_and_never_cached(monkeypatch):
     def fallback_only(deck: str, stop: float, timeout: float = 120.0) -> dict[str, list[float]]:
         nonlocal calls
         calls += 1
-        if lab_garage._INTEGRATION[1] not in deck:
-            raise lab_garage.LabUnavailable("primary gear stalled")
+        if garage_model._INTEGRATION[1] not in deck:
+            raise garage_model.LabUnavailable("primary gear stalled")
         return _synthetic_deck_solve(deck, stop, timeout)
 
-    monkeypatch.setattr(lab_garage.shutil, "which", lambda name: None)
-    monkeypatch.setattr(lab_garage, "solve", fallback_only)
+    monkeypatch.setattr(garage_model.shutil, "which", lambda name: None)
+    monkeypatch.setattr(garage_model, "solve", fallback_only)
 
-    raw = garage._solved(f".options {lab_garage._INTEGRATION[0]}\ntran 1e-5 0.04 0 5e-4 uic\nPWL(0 0 0.04 0)\n", 0.04)
-    assert isinstance(raw, lab_garage._Solution)
-    assert raw.method == lab_garage._INTEGRATION[1]
+    raw = garage._solved(f".options {garage_model._INTEGRATION[0]}\ntran 1e-5 0.04 0 5e-4 uic\nPWL(0 0 0.04 0)\n", 0.04)
+    assert isinstance(raw, garage_model._Solution)
+    assert raw.method == garage_model._INTEGRATION[1]
 
     design, firmware = example("garage-controller"), _StandInFirmware(lambda inputs, boot_ns: [])
     fixture = garage.Fixture(GarageSettings(**SETTINGS).model_dump(), 0.04, step_s=5e-4)
-    coupling = garage.declaration(firmware, lab_garage._parameters(design, fixture.settings, "nominal"), tolerance_s=1e-4)
+    coupling = garage.declaration(firmware, garage_model._parameters(design, fixture.settings, "nominal"), tolerance_s=1e-4)
     run = GuestRun(tuple(PadChange(0, gpio, "Z", "N") for gpio in sorted(RELAYS)))
 
     base = garage.GarageCircuit(design, fixture, coupling, "nominal", NOMINAL)
@@ -297,38 +297,38 @@ def test_fallback_integration_method_is_tagged_and_never_cached(monkeypatch):
     assert base._decks._bytes == 0
 
     def always_fail(deck: str, stop: float, timeout: float = 120.0) -> dict[str, list[float]]:
-        raise lab_garage.LabUnavailable("all methods failed")
+        raise garage_model.LabUnavailable("all methods failed")
 
-    monkeypatch.setattr(lab_garage, "solve", always_fail)
+    monkeypatch.setattr(garage_model, "solve", always_fail)
     with pytest.raises(SolverFailure, match="all methods failed"):
-        garage._solved(f".options {lab_garage._INTEGRATION[0]}\n", 0.04)
+        garage._solved(f".options {garage_model._INTEGRATION[0]}\n", 0.04)
 
 
 def test_solver_identity_pins_executable_stat_monkeypatches_and_mid_solve_drift(monkeypatch):
     # Unpatched + missing ngspice -> None.
-    monkeypatch.setattr(lab_garage.shutil, "which", lambda name: None)
+    monkeypatch.setattr(garage_model.shutil, "which", lambda name: None)
     assert garage._solver_identity() is None
 
-    # Monkeypatched garage._solved alone (with default lab_garage.solve) -> (id(_solved), id(solve), None).
+    # Monkeypatched garage._solved alone (with default garage_model.solve) -> (id(_solved), id(solve), None).
     def custom_garage_solved(deck: str, end_s: float) -> dict[str, list[float]]:
         return _primary_solution(_synthetic_deck_solve(deck, end_s))
 
     with monkeypatch.context() as subpatch:
         subpatch.setattr(garage, "_solved", custom_garage_solved)
-        assert garage._solver_identity() == (id(custom_garage_solved), id(lab_garage.solve), None)
+        assert garage._solver_identity() == (id(custom_garage_solved), id(garage_model.solve), None)
 
-    # Monkeypatched lab_garage.solve without ngspice installed -> (id(_solved), id(solve), None).
+    # Monkeypatched garage_model.solve without ngspice installed -> (id(_solved), id(solve), None).
     def custom_solve_one(deck: str, stop: float, timeout: float = 120.0) -> dict[str, list[float]]:
         return _synthetic_deck_solve(deck, stop, timeout)
 
     def custom_solve_two(deck: str, stop: float, timeout: float = 120.0) -> dict[str, list[float]]:
         return _synthetic_deck_solve(deck, stop, timeout)
 
-    monkeypatch.setattr(lab_garage, "solve", custom_solve_one)
+    monkeypatch.setattr(garage_model, "solve", custom_solve_one)
     patched_id = garage._solver_identity()
     assert patched_id == (id(garage._solved), id(custom_solve_one), None)
 
-    monkeypatch.setattr(lab_garage, "solve", custom_solve_two)
+    monkeypatch.setattr(garage_model, "solve", custom_solve_two)
     assert garage._solver_identity() == (id(garage._solved), id(custom_solve_two), None)
     assert garage._solver_identity() != patched_id
 
@@ -345,7 +345,7 @@ def test_solver_identity_pins_executable_stat_monkeypatches_and_mid_solve_drift(
             return current
         return real_stat(path, *args, **kwargs)
 
-    monkeypatch.setattr(lab_garage.shutil, "which", lambda name: ngspice_path)
+    monkeypatch.setattr(garage_model.shutil, "which", lambda name: ngspice_path)
     monkeypatch.setattr(os, "stat", fake_stat)
     id_before = garage._solver_identity()
     assert id_before == (
@@ -379,10 +379,10 @@ def test_solver_identity_pins_executable_stat_monkeypatches_and_mid_solve_drift(
         stat_box[0] = _FakeStat(st_mtime_ns=200)
         return _synthetic_deck_solve(deck, stop, timeout)
 
-    monkeypatch.setattr(lab_garage, "solve", drift_during_solve)
+    monkeypatch.setattr(garage_model, "solve", drift_during_solve)
     design, firmware = example("garage-controller"), _StandInFirmware(lambda inputs, boot_ns: [])
     fixture = garage.Fixture(GarageSettings(**SETTINGS).model_dump(), 0.04, step_s=5e-4)
-    coupling = garage.declaration(firmware, lab_garage._parameters(design, fixture.settings, "nominal"), tolerance_s=1e-4)
+    coupling = garage.declaration(firmware, garage_model._parameters(design, fixture.settings, "nominal"), tolerance_s=1e-4)
     circuit = garage.GarageCircuit(design, fixture, coupling, "nominal", NOMINAL)
     circuit.solve(GuestRun(tuple(PadChange(0, gpio, "Z", "N") for gpio in sorted(RELAYS))), ())
     assert circuit._decks is not None
@@ -397,14 +397,14 @@ def test_garage_circuit_follow_guards_self_refined_and_mismatched_end(monkeypatc
         calls += 1
         return _synthetic_deck_solve(deck, stop, timeout)
 
-    monkeypatch.setattr(lab_garage.shutil, "which", lambda name: None)
-    monkeypatch.setattr(lab_garage, "solve", counted_solve)
+    monkeypatch.setattr(garage_model.shutil, "which", lambda name: None)
+    monkeypatch.setattr(garage_model, "solve", counted_solve)
 
     design, firmware = example("garage-controller"), _StandInFirmware(lambda inputs, boot_ns: [])
     fixture = garage.Fixture(GarageSettings(**SETTINGS).model_dump(), 0.04, step_s=5e-4)
     coupling = garage.declaration(
         firmware,
-        lab_garage._parameters(design, fixture.settings, "nominal"),
+        garage_model._parameters(design, fixture.settings, "nominal"),
         tolerance_s=1e-4,
         step_ratio=2.0,
     )
@@ -451,7 +451,7 @@ def test_garage_circuit_follow_guards_self_refined_and_mismatched_end(monkeypatc
 
 
 def test_couple_garage_isolates_evidence_reuses_outcomes_and_matches_across_solvers(monkeypatch):
-    monkeypatch.setattr(lab_garage.shutil, "which", lambda name: None)
+    monkeypatch.setattr(garage_model.shutil, "which", lambda name: None)
     design = example("garage-controller")
 
     def behave(inputs: list, boot_ns: int) -> list[PadChange]:
@@ -503,7 +503,7 @@ def test_couple_garage_isolates_evidence_reuses_outcomes_and_matches_across_solv
 
         with monkeypatch.context() as patch:
             patch.setattr(garage, "_CACHE_BYTES", cache_bytes)
-            patch.setattr(lab_garage, "solve", tracked_solve)
+            patch.setattr(garage_model, "solve", tracked_solve)
             patch.setattr(Verification, "_repeat", tracked_repeat)
             patch.setattr(Verification, "_fresh", tracked_fresh)
             patch.setattr(Verification, "_finer", tracked_finer)
@@ -553,8 +553,8 @@ def test_couple_garage_isolates_evidence_reuses_outcomes_and_matches_across_solv
 
 
 def test_couple_garage_isolates_deck_stores_across_corners(monkeypatch):
-    monkeypatch.setattr(lab_garage.shutil, "which", lambda name: None)
-    monkeypatch.setattr(lab_garage, "solve", _synthetic_deck_solve)
+    monkeypatch.setattr(garage_model.shutil, "which", lambda name: None)
+    monkeypatch.setattr(garage_model, "solve", _synthetic_deck_solve)
     design = example("garage-controller")
     stores: dict[str, garage._Decks | None] = {}
     orig_fresh = Verification._fresh

@@ -4,19 +4,20 @@ from dataclasses import replace
 
 import pytest
 
-from tracecad import garage_sensitivity, lab_garage
-from tracecad.cli import example
-from tracecad.garage_characterization import Point, Series
-from tracecad.garage_sensitivity import (
+from tracecad.circuits.garage import model as garage_model
+from tracecad.circuits.garage import sensitivity as garage_sensitivity
+from tracecad.circuits.garage.model import GarageSettings, _parameters, netlist
+from tracecad.circuits.garage.parts import PARTS
+from tracecad.circuits.garage.rmt import pulses
+from tracecad.circuits.garage.sensitivity import (
     Input,
     _refined,
     predict,
     solve_transfer,
     transfer_problem,
 )
-from tracecad.lab_garage import GarageSettings, _parameters, netlist
-from tracecad.lab_garage_parts import PARTS
-from tracecad.lab_rmt import pulses
+from tracecad.cli import example
+from tracecad.sim.characterization.series import Point, Series
 from tracecad.sim.matrix import Case, solver_build
 from tracecad.sim.study.engine import REFINEMENT
 from tracecad.sim.study.space import Space
@@ -197,8 +198,8 @@ def test_joint_study_refuses_an_input_that_the_deck_ignores(monkeypatch):
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 def test_joint_study_repeats_the_known_worst_corner_of_the_transfer_gate(monkeypatch):
     """3.04705 V: 12 V, 500 mA, low corner and twice the switchover delay, see docs/transfer-gate.md."""
-    monkeypatch.setattr(lab_garage, "_TIMEOUT_S", lab_garage._BUDGET_S)
-    monkeypatch.setattr(garage_sensitivity, "_TIMEOUT_S", lab_garage._BUDGET_S)
+    monkeypatch.setattr(garage_model, "_TIMEOUT_S", garage_model._BUDGET_S)
+    monkeypatch.setattr(garage_sensitivity, "_TIMEOUT_S", garage_model._BUDGET_S)
     problem = transfer_problem(TRANSFER)
     names = Space(problem.plan).vector(Space(problem.plan).nominal)
     vector = {name: corner_values("low")[name] for name in names}

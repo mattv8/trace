@@ -10,8 +10,8 @@ from pathlib import Path
 import pytest
 from converter_designs import REGULATOR, current, solve
 
+from tracecad.circuits.garage.parts import BULK_STORAGE
 from tracecad.engine import Design
-from tracecad.lab_garage_parts import BULK_STORAGE
 from tracecad.sim import models, service
 from tracecad.sim.backends import ngspice
 from tracecad.sim.devices import versions

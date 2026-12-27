@@ -189,7 +189,7 @@ def make_run(**overrides):
             "kind": "capture",
             "method": "calculation",
             "sha256": hashlib.sha256(
-                (Path(__file__).resolve().parents[1] / "tracecad" / "rmt_capture.json").read_bytes()
+                (Path(__file__).resolve().parents[1] / "tracecad" / "circuits" / "garage" / "rmt_capture.json").read_bytes()
             ).hexdigest(),
         },
     }
@@ -202,7 +202,7 @@ GARAGE_CHECK_NAMES = ("Source handover", "Handover continuity", "Command pulse w
 
 def passing_garage_runs():
     """One passing run per GARAGE_QUALIFICATION request, each with its own checks."""
-    from tracecad.lab_garage import GARAGE_QUALIFICATION, GarageSettings
+    from tracecad.circuits.garage.model import GARAGE_QUALIFICATION, GarageSettings
 
     return [
         make_run(
@@ -514,14 +514,14 @@ def test_noncanonical_stimulus_blocks_archive(ready, stimulus):
 
 
 def test_unreadable_capture_blocks_archive(ready, monkeypatch):
-    from tracecad import lab_garage
+    from tracecad.circuits.garage import model as garage_model
 
     directory, design = ready
 
     def fail():
         raise OSError("private detail")
 
-    monkeypatch.setattr(lab_garage, "capture_identity", fail)
+    monkeypatch.setattr(garage_model, "capture_identity", fail)
     assert prepare_qualified(directory, design, REVISION, []) == ["simulation: pinned capture unreadable"]
     assert not (directory / pcbway.SUBMISSION).exists()
 

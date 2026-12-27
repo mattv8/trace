@@ -6,7 +6,8 @@ import pytest
 from test_evidence import record
 from test_lab import recorded_trace
 
-from tracecad import evidence, lab_garage, lab_results, lab_stimulus, pintrace
+from tracecad import evidence, lab_results, lab_stimulus, pintrace
+from tracecad.circuits.garage import model as garage_model
 from tracecad.cli import example
 from tracecad.lab_evidence import RECORD_LIMIT
 from tracecad.lab_stimulus import stimulus_for
@@ -33,7 +34,7 @@ def solver(monkeypatch):
         return {"status": "simulated", "engine": "fake", "axis": "s", "x": [], "traces": [],
                 "events": [], "checks": [], "limitations": []}
 
-    monkeypatch.setattr(lab_garage, "run_garage", simulate)
+    monkeypatch.setattr(garage_model, "run_garage", simulate)
     return calls
 
 

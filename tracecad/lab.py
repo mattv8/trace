@@ -10,12 +10,11 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import Field, field_validator
 
 from . import lab_runs, pintrace
+from .circuits import registry
+from .circuits.garage.model import GARAGE
 from .engine import Net, Record
 from .evidence import StimulusInput
-from .lab_garage import GARAGE
 from .lab_models import (
-    LED_FIELDS,
-    LED_PART,
     PASSIVE_FIELDS,
     PASSIVE_LABEL,
     PASSIVE_PART,
@@ -41,10 +40,6 @@ class PassiveSettings(Record):
     output: Net
     voltage: float = Field(default=3.3, ge=0.001, le=1000)
     duration_s: float = Field(default=0.01, ge=1e-9, le=1000)
-
-
-class LedSettings(Record):
-    voltage: float = Field(default=3.3, ge=0, le=12)
 
 
 class Run(Record):
@@ -79,7 +74,7 @@ def circuit_model(design: dict) -> CircuitModel | None:
         digest = hashlib.sha256(json.dumps(circuit, sort_keys=True).encode()).hexdigest()
         if digest == "ea815ff0847d72578fe7b1b827af24a98bf5d9cf5c34b694c6325d5956fc07a6":
             return GARAGE
-    return next((model for model in CIRCUIT_MODELS if circuit == _circuit(example(model.example))), None)
+    return next((model for model in registry.CIRCUIT_MODELS if circuit == _circuit(example(model.example))), None)
 
 
 def model_for(design: dict) -> CircuitModel | None:
@@ -88,7 +83,7 @@ def model_for(design: dict) -> CircuitModel | None:
 
 
 def model_named(profile: str) -> CircuitModel | None:
-    return next((model for model in CIRCUIT_MODELS if model.id == profile), None)
+    return next((model for model in registry.CIRCUIT_MODELS if model.id == profile), None)
 
 
 def _profile(design: dict) -> tuple[str, dict, str]:
@@ -153,33 +148,6 @@ def inspect_lab(store: Store, name: str, revision: str | None = None) -> dict:
             "defaults": defaults, "models": models, "backends": backends()}
 
 
-def _led(voltage: float) -> dict:
-    x = [voltage * index / 100 for index in range(101)] if voltage else [0.0]
-    current = [max(0, v - 2) * 1000 / 330 for v in x]
-    return {
-        "status": "partial", "engine": "Fixed-drop LED sweep", "axis": "V", "x": x,
-        "traces": [
-            {"name": "LED_A", "unit": "V", "values": [min(v, 2) for v in x]},
-            {"name": "D1 current", "unit": "mA", "values": current},
-            {"name": "R1 power", "unit": "mW", "values": [i * i * 0.33 for i in current]},
-        ],
-        "events": [], "checks": [{"name": "Part ratings", "status": "unknown",
-                                  "detail": "No exact LED or resistor power rating specified."}],
-        "limitations": ["Assumes an ideal 2 V LED and 330 Ω resistor. No temperature or breakdown model."],
-    }
-
-
-def _run_led(design: dict, settings: dict) -> dict:
-    return _led(settings["voltage"])
-
-
-LED = CircuitModel(
-    id="led", label="LED", example="led-circuit", settings=LedSettings, fields=LED_FIELDS, part=LED_PART,
-    run=_run_led, qualification=({},),
-)
-CIRCUIT_MODELS = (GARAGE, LED)
-
-
 def _analyze(design: dict, settings: dict, stimulus: tuple[PinTrace, StimulusInput] | None = None,
              allowance: "Allowance | None" = None, record: bool = False) -> dict:
     if design.get("simulation_spec") is not None and stimulus is None:
@@ -237,7 +205,7 @@ def _has_private_models(design: dict) -> bool:
 
 def _analyze_fault(design: dict, settings: dict, fault_stimulus: tuple) -> dict:
     from . import cosim
-    from .lab_garage import CHANNEL_GPIO, DRIVE_COMMAND_S
+    from .circuits.garage.model import CHANNEL_GPIO, DRIVE_COMMAND_S
 
     trace, declared, scenario = fault_stimulus
     refused = {"kind": "pin-trace", "sha256": pintrace.digest(trace)}
@@ -250,7 +218,7 @@ def _analyze_fault(design: dict, settings: dict, fault_stimulus: tuple) -> dict:
         normalized = GARAGE.settings.model_validate({**settings, "scenario": "door", "fault": "none"}).model_dump()
         timeline = cosim.fault_timeline(trace, declared, scenario, command_s=DRIVE_COMMAND_S,
                                         channels=CHANNEL_GPIO)
-        from .garage_fault_replay import run_fault
+        from .circuits.garage.fault_replay import run_fault
 
         result = run_fault(design, normalized, timeline)
         result["stimulus"] = refused if result["status"] == "unavailable" else timeline.identity

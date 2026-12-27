@@ -2,9 +2,10 @@
 
 import math
 
-from . import lab_garage as garage
-from .cosim import FaultTimeline
-from .lab_garage import solve_pads
+from tracecad.cosim import FaultTimeline
+
+from . import model as garage
+from .model import solve_pads
 
 _NS = 1_000_000_000
 _MAX_EVENTS = 4096

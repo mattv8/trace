@@ -51,7 +51,7 @@ def test_fault_cli_dispatches_and_stores_result(fault_store, monkeypatch, capsys
         return {"status": "simulated", "engine": "controlled", "axis": "ms", "x": [], "traces": [],
                 "events": [], "checks": [], "limitations": []}
 
-    module = ModuleType("tracecad.garage_fault_replay")
+    module = ModuleType("tracecad.circuits.garage.fault_replay")
     module.run_fault = solve
     monkeypatch.setitem(sys.modules, module.__name__, module)
     report = run_cli(monkeypatch, capsys, store, "--pin-trace", sha, "--fault-case", "A6-pro",
@@ -101,7 +101,7 @@ def test_fault_cli_rejects_duplicate_settings(fault_store, monkeypatch, capsys):
 @pytest.mark.parametrize("raises", [True, False])
 def test_fault_backend_failure_does_not_fall_back(fault_store, monkeypatch, capsys, raises):
     store, _, sha = fault_store
-    module = ModuleType("tracecad.garage_fault_replay")
+    module = ModuleType("tracecad.circuits.garage.fault_replay")
 
     def fail(*args):
         if raises:

@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pytest
 
-from tracecad.sim.garage_correlation import (
+from tracecad.circuits.garage.correlation import (
     CaptureDeclaration,
     GaragePlan,
     compare_garage,

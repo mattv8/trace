@@ -17,13 +17,13 @@ from loader import (
 )
 from loader import load_design as core_design
 
-from tracecad.garage_characterization import (
+from tracecad.circuits.garage.parts import ASSUMPTIONS, BULK_STORAGE, PARTS
+from tracecad.sim.characterization.series import (
     Point,
     Series,
     independent_variants,
     resolve,
 )
-from tracecad.lab_garage_parts import ASSUMPTIONS, BULK_STORAGE, PARTS
 from tracecad.sim.connectivity import resolve_elements
 from tracecad.sim.contracts import SimulationSpec
 from tracecad.sim.devices import buck

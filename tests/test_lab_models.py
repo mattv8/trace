@@ -4,10 +4,13 @@ import json
 import anyio
 import pytest
 
-from tracecad import lab, lab_garage, lab_models, qualification
+from tracecad import lab, lab_models, qualification
+from tracecad.circuits import registry
+from tracecad.circuits.garage import model as garage_model
+from tracecad.circuits.garage.model import GarageSettings
+from tracecad.circuits.led import LedSettings
 from tracecad.cli import example
-from tracecad.lab import LedSettings, PassiveSettings
-from tracecad.lab_garage import GarageSettings
+from tracecad.lab import PassiveSettings
 from tracecad.lab_models import LED_FIELDS
 from tracecad.mcp_server import create_server
 from tracecad.store import Store
@@ -48,7 +51,7 @@ def test_profile_keeps_the_garage_id_and_defaults():
     assert defaults == GarageSettings().model_dump()
 
 
-@pytest.mark.parametrize("model", lab.CIRCUIT_MODELS, ids=lambda model: model.id)
+@pytest.mark.parametrize("model", registry.CIRCUIT_MODELS, ids=lambda model: model.id)
 def test_rows_match_the_settings_bounds_and_options(model):
     fields = {field["key"]: field for field in model.fields}
     for name, info in model.settings.model_fields.items():
@@ -104,12 +107,12 @@ def test_unsupported_design_has_a_label_and_no_fields():
 ])
 def test_featured_names_the_scenario_traces(scenario, traces, expected):
     named = [{"name": name} for name in traces]
-    assert lab_garage.featured_traces(named, scenario) == expected
+    assert garage_model.featured_traces(named, scenario) == expected
 
 
 def test_featured_is_every_trace_when_there_are_few():
     named = [{"name": "A"}, {"name": "B"}]
-    assert lab_garage.featured_traces(named, "lock") == ["A", "B"]
+    assert garage_model.featured_traces(named, "lock") == ["A", "B"]
 
 
 def test_garage_report_carries_featured_names():
@@ -131,7 +134,7 @@ def test_led_pin_trace_is_refused_with_the_model_message():
 
 def test_empty_qualification_plan_blocks(monkeypatch):
     empty = dataclasses.replace(lab.model_named("garage"), qualification=())
-    monkeypatch.setattr(lab, "CIRCUIT_MODELS", (empty, lab.model_named("led")))
+    monkeypatch.setattr(registry, "CIRCUIT_MODELS", (empty, lab.model_named("led")))
     report = qualification.simulate(example("garage-controller"), "a" * 32)
     assert report["passed"] is False
     assert "No qualification runs are defined for this circuit model." in report["blockers"]

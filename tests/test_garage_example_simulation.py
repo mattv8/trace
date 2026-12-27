@@ -6,7 +6,13 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
-from opener_cases import assert_case_checks, cases, fixture, solve_design, solved
+from garage_example_cases import (
+    assert_case_checks,
+    cases,
+    fixture,
+    solve_design,
+    solved,
+)
 
 from tracecad.sim.compiler import compile_circuit
 from tracecad.sim.connectivity import resolve_elements

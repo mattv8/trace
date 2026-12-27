@@ -6,10 +6,10 @@ from dataclasses import dataclass, field
 
 import pytest
 
-from tracecad import lab_garage
+from tracecad.circuits.garage import coupling as garage
+from tracecad.circuits.garage import model as garage_model
+from tracecad.circuits.garage.model import GarageSettings
 from tracecad.cli import example
-from tracecad.lab_garage import GarageSettings
-from tracecad.sim.firmware import garage
 from tracecad.sim.firmware.chip import value_at
 from tracecad.sim.firmware.corner import Loops
 from tracecad.sim.firmware.history import ENABLE, Doubt, GuestRun, PadChange
@@ -196,7 +196,7 @@ def test_every_part_of_a_variant_reaches_the_deck():
     """An early enable, and a pad that is low for the firmware but high while the chip is out of its range."""
     design, firmware = example("garage-controller"), StandIn(pulse(9.0))
     fixture = garage.Fixture(GarageSettings(**SETTINGS).model_dump(), 0.4)
-    coupling = garage.declaration(firmware, lab_garage._parameters(design, fixture.settings, "nominal"), **{
+    coupling = garage.declaration(firmware, garage_model._parameters(design, fixture.settings, "nominal"), **{
         key: value for key, value in QUICK.items() if key != "step_s"})
     run = GuestRun(tuple(PadChange(0, gpio, "0", "N") for gpio in sorted(RELAYS)))
     other = Variant("other", {Switching("enable", "rising"): 0.0}, held="1", spells=((300_000_000, 310_000_000),))
@@ -281,7 +281,7 @@ def test_internal_pull_of_a_released_pad_is_in_the_circuit(pull, volts):
     firmware = StandIn(pulse(9.0))
     fixture = garage.Fixture(GarageSettings(**SETTINGS).model_dump(), 0.4)
     design = example("garage-controller")
-    coupling = garage.declaration(firmware, lab_garage._parameters(design, fixture.settings, "nominal"))
+    coupling = garage.declaration(firmware, garage_model._parameters(design, fixture.settings, "nominal"))
     pads = tuple(PadChange(0, gpio, "Z", "N") for gpio in (25, 27, 32)) + (PadChange(300_000_000, 25, "Z", pull),)
     circuit = garage.GarageCircuit(design, fixture, coupling, "nominal", NOMINAL)
     observation = circuit.solve(GuestRun(pads), ())

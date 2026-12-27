@@ -5,8 +5,10 @@ import shutil
 import pytest
 from fastapi.testclient import TestClient
 
-from tracecad import cosim, evidence, lab, lab_garage, lab_rmt, pintrace
+from tracecad import cosim, evidence, lab, pintrace
 from tracecad.api import create_app
+from tracecad.circuits.garage import model as garage_model
+from tracecad.circuits.garage import rmt as garage_rmt
 from tracecad.cli import example
 from tracecad.store import Store
 
@@ -61,17 +63,17 @@ def passive_design():
 def test_default_garage_reports_capture_stimulus():
     report = lab._analyze(example("garage-controller"), {"scenario": "door"})
     assert report["stimulus"] == {"kind": "capture", "method": "calculation",
-                                  "sha256": hashlib.sha256(lab_rmt.CAPTURE.read_bytes()).hexdigest()}
+                                  "sha256": hashlib.sha256(garage_rmt.CAPTURE.read_bytes()).hexdigest()}
     assert "capture" in report
     assert "GPIO timing replays the pinned host RMT capture, not live firmware." in report["limitations"]
 
 
 def test_capture_identity_matches_snapshot_used_by_solver(tmp_path, monkeypatch):
-    source = lab_rmt.CAPTURE.read_bytes()
+    source = garage_rmt.CAPTURE.read_bytes()
     capture = tmp_path / "capture.json"
     capture.write_bytes(source)
-    monkeypatch.setattr(lab_garage, "CAPTURE", capture)
-    monkeypatch.setattr(lab_rmt, "CAPTURE", capture)
+    monkeypatch.setattr(garage_model, "CAPTURE", capture)
+    monkeypatch.setattr(garage_rmt, "CAPTURE", capture)
     observed = {}
 
     def solve(design, settings, pulse_widths):
@@ -79,9 +81,9 @@ def test_capture_identity_matches_snapshot_used_by_solver(tmp_path, monkeypatch)
         capture.write_bytes(b"replacement")
         return {"status": "simulated", "limitations": []}
 
-    monkeypatch.setattr(lab_garage, "run_garage", solve)
+    monkeypatch.setattr(garage_model, "run_garage", solve)
     report = lab._analyze(example("garage-controller"), {"scenario": "door"})
-    assert observed == lab_rmt.validate(json.loads(source))
+    assert observed == garage_rmt.validate(json.loads(source))
     assert report["capture"] == json.loads(source)
     assert report["stimulus"]["sha256"] == hashlib.sha256(source).hexdigest()
 
@@ -191,7 +193,7 @@ def test_driven_boundary_handles_error_with_broken_string(monkeypatch):
 
 
 def test_invalid_driven_solver_result_is_unavailable(monkeypatch):
-    monkeypatch.setattr(lab_garage, "run_garage", lambda *args, **kwargs: {})
+    monkeypatch.setattr(garage_model, "run_garage", lambda *args, **kwargs: {})
     stimulus = recorded_trace()
     report = lab._analyze(example("garage-controller"), {"scenario": "door"}, stimulus)
     assert report["status"] == "unavailable"
@@ -207,20 +209,20 @@ def test_fault_with_trace_is_unavailable_and_identified():
 
 
 def test_driven_netlist_avoids_discarded_duration(monkeypatch):
-    from tracecad import lab_garage
+    from tracecad.circuits.garage import model as garage_model
     from tracecad.cosim import Drive
 
     calls = []
-    original = lab_garage._duration
+    original = garage_model._duration
 
     def duration(*args):
         calls.append(args)
         return original(*args)
 
-    monkeypatch.setattr(lab_garage, "_duration", duration)
+    monkeypatch.setattr(garage_model, "_duration", duration)
     drive = Drive(intervals={"door": [(0.5, 0.75)], "light": [], "lock": []},
                   pulse_ms={"door": 250.0}, limitations=[])
-    lab_garage.netlist(example("garage-controller"), lab_garage.GarageSettings(scenario="door").model_dump(),
+    garage_model.netlist(example("garage-controller"), garage_model.GarageSettings(scenario="door").model_dump(),
                        {}, "nominal", drive=drive)
     assert len(calls) == 2
 
@@ -238,7 +240,7 @@ def test_unsupported_trace_use_is_unavailable_and_identified(design, settings):
 
 @pytest.mark.parametrize("scenario", ["decay", "handover"])
 def test_power_transition_scenarios_are_valid_settings(scenario):
-    from tracecad.lab_garage import GarageSettings
+    from tracecad.circuits.garage.model import GarageSettings
 
     assert GarageSettings(scenario=scenario).scenario == scenario
 
@@ -324,7 +326,7 @@ def test_zero_sweep_is_unavailable(bench):
 
 
 def test_garage_models_report_fidelity_and_sources():
-    from tracecad.lab_garage_parts import part_row
+    from tracecad.circuits.garage.parts import part_row
 
     for ref, fidelity in {"R1": "spice", "C19": "spice", "L1": "spice", "D10": "spice",
                           "F1": "spice", "U6": "behavioral", "U4": "behavioral",

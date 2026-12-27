@@ -13,12 +13,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 
-from . import lab_garage as garage
-from .cli import example
-from .evidence import digest
-from .lab_garage_parts import ASSUMPTIONS, PARTS
-from .lab_rmt import pulses
-from .sim import matrix
+from tracecad.cli import example
+from tracecad.evidence import digest
+from tracecad.sim import matrix
+
+from . import model as garage
+from .parts import ASSUMPTIONS, PARTS
+from .rmt import pulses
 
 SCOPE = ("CI regression gate on a simulated example board; it grants no manufacturing approval and "
          "does not replace the garage qualification runs")

@@ -3,10 +3,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from tracecad.circuits.garage.fault_replay import (
+    _contact_checks,
+    _pad_events,
+    run_fault,
+)
+from tracecad.circuits.garage.model import GarageSettings
 from tracecad.cli import example
 from tracecad.cosim import FaultTimeline
-from tracecad.garage_fault_replay import _contact_checks, _pad_events, run_fault
-from tracecad.lab_garage import GarageSettings
 from tracecad.pintrace import PinEvent, PinState, Producer, ResetEvent
 
 

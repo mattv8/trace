@@ -21,7 +21,7 @@ _MODELS = {
 def lookup(model: str) -> dict:
     """Return independent copies of documented limits and explicit assumptions."""
     # The parts module uses this package's record types.
-    from tracecad.lab_garage_parts import ASSUMPTIONS, PARTS
+    from tracecad.circuits.garage.parts import ASSUMPTIONS, PARTS
 
     if not isinstance(model, str) or model not in _MODELS:
         raise ValueError("unknown characterization model")
