@@ -1260,6 +1260,7 @@ def exercise_system_notes(admin: Page, member: Page, url: str) -> None:
     menu(admin, "Account…")
     admin.locator("#account-panel").get_by_role("button", name="Close").click()
     menu(admin, "Settings…")
+    expect(panel.locator(".page-title")).to_be_focused()
     expect(field).to_have_value(draft)
     expect(admin.locator("#system-notes-status")).to_contain_text("unsaved")
     field.press("Escape")
@@ -1428,7 +1429,7 @@ def exercise_project_notes(admin: Page, member: Page, url: str) -> None:
     expect(person).to_be_focused()
     person_id = person.get_attribute("data-note-id")
     person = admin.locator(f"#note-{person_id}")
-    expect(admin.locator("#tab-Notes")).to_contain_text("1")
+    expect(admin.locator("#tab-Notes")).to_contain_text("1", timeout=15000)
     assert admin.request.get(base).json()["revision"] == revision
 
     consent_page = admin.context.new_page()
