@@ -117,9 +117,10 @@ class Solution:
         """Watts in each net at every sample, for sines the mean over a period. The loss of eddies counts for the net with the
         largest plane."""
         share, result = _MEAN_OF_SQUARE if self.analysis == "ac" else 1.0, {}
+        forms = self._forms()
         for net in self.currents.nets:
             course = self.course[net.columns]
-            result[net.net] = share * np.einsum("im,ij,jm->m", course.conj(), self._forms()[net.net], course).real
+            result[net.net] = share * np.einsum("im,ij,jm->m", course.conj(), forms[net.net], course).real
         eddies = self.course[self.currents.resistive:]
         if len(eddies) and (plane := self.main_plane):
             result[plane] = result.get(plane, 0.0) + share * (np.abs(eddies) ** 2).sum(axis=0)
@@ -257,7 +258,8 @@ class Solution:
         if not currents.response or plane is None or not self.copper.board.nets[plane].pads:
             return {}, []
         strongest = {net.net: np.abs(net.drive.amperes @ self.course[net.columns]).max() for net in currents.nets if net.net != plane and self._strips(net)}
-        chosen = [net for net in currents.nets if net.net in sorted(strongest, key=strongest.get, reverse=True)[:_MOST_RETURNS]]
+        top = set(sorted(strongest, key=strongest.get, reverse=True)[:_MOST_RETURNS])
+        chosen = [net for net in currents.nets if net.net in top]
         alone, back = [], {}
         for number, net in enumerate(chosen):
             amperes = net.drive.amperes @ self.course[net.columns]

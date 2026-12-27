@@ -1,15 +1,81 @@
 """Return currents in planes against PyPEEC solutions that tests/data/fields holds."""
 
+import builtins
+from types import SimpleNamespace
+
 import fields_boards
 import fields_reference as reference
 import numpy as np
 import pytest
 from parasitics_boards import BoardText
 
+from tracecad.fields import solution as solution_module
 from tracecad.fields.board import Board
 from tracecad.fields.conduction import Copper
 from tracecad.fields.currents import currents_of
 from tracecad.fields.solution import Solution, cell_densities
+
+
+@pytest.mark.parametrize("analysis, expected", [("tran", [[10., 20.], [15., 51.]]),
+                                                ("ac", [[5., 10.], [7.5, 25.5]])])
+def test_losses_compute_forms_once_and_preserve_complex_values(monkeypatch, analysis, expected):
+    nets = [SimpleNamespace(net="A", columns=slice(0, 1)), SimpleNamespace(net="B", columns=slice(1, 2))]
+    currents = SimpleNamespace(nets=nets, resistive=2)
+    course = np.array([[1 + 2j, 3 - 1j], [2 - 1j, -1 + 4j]])
+    solution = Solution(None, currents, np.array([1., 2.]), analysis, course)
+    forms = {"A": np.array([[2.]]), "B": np.array([[3.]])}
+    calls = []
+
+    def build_forms(self):
+        calls.append(1)
+        return forms
+
+    monkeypatch.setattr(Solution, "_forms", build_forms)
+    losses = solution.losses
+    assert list(losses) == ["A", "B"]
+    np.testing.assert_array_equal(list(losses.values()), expected)
+    assert len(calls) == 1
+
+
+def test_empty_losses_have_no_forms():
+    solution = Solution(None, SimpleNamespace(nets=[], resistive=0), np.array([1.]), "tran", np.empty((0, 1)))
+    assert solution.losses == {}
+
+
+def test_return_ranking_once_keeps_ties_and_original_net_order(monkeypatch):
+    class StopAfterSelection(Exception):
+        pass
+
+    names = ["GND", *[f"N{i}" for i in range(10)]]
+    nets = [SimpleNamespace(net=name, columns=slice(i, i + 1),
+                            drive=SimpleNamespace(amperes=np.ones((1, 1)), pins=((name, "1"),)),
+                            flow=SimpleNamespace(mixed=lambda mixing: mixing))
+            for i, name in enumerate(names)]
+    currents = SimpleNamespace(nets=nets, response=True)
+    copper = SimpleNamespace(board=SimpleNamespace(nets={"GND": SimpleNamespace(pads=[1])}))
+    strengths = [0, 11, 9, 4, 8, 7, 6, 5, 4, 10, 1]
+    answer = Solution(copper, currents, np.array([1.]), "tran", np.array(strengths, dtype=float)[:, None])
+    monkeypatch.setattr(Solution, "main_plane", property(lambda self: "GND"))
+    monkeypatch.setattr(Solution, "_strips", lambda self, net: True)
+    monkeypatch.setattr(Solution, "_ground_beside", lambda self, plane, net, pin: pin)
+    rankings = []
+    original_sorted = builtins.sorted
+
+    def counted_sorted(values, *args, **kwargs):
+        rankings.append(1)
+        return original_sorted(values, *args, **kwargs)
+
+    monkeypatch.setattr(solution_module, "sorted", counted_sorted, raising=False)
+
+    def inspect_selection(self, plane, pins, amperes):
+        assert pins == tuple((name, "1") for name in ("N0", "N1", "N2", "N3", "N4", "N5", "N6", "N8"))
+        np.testing.assert_array_equal(amperes, -np.diag([11., 9., 4., 8., 7., 6., 5., 10.]))
+        raise StopAfterSelection
+
+    monkeypatch.setattr(Solution, "_ground_flow", inspect_selection)
+    with pytest.raises(StopAfterSelection):
+        _ = answer.returns
+    assert len(rankings) == 1
 
 
 def _currents(name, tmp_path, pitch=0.125):
