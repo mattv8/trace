@@ -47,7 +47,7 @@ def test_power_paths_and_control_pins():
     for ref, value, mpn in (
         ("R12", "100k", "RC0402FR-07100KL"),
         ("R13", "13.3k", "RC0402FR-0713K3L"),
-        ("R15", "51k", "RC0402FR-0751KL"),
+        ("R15", "33k", "RC0402FR-0733KL"),
         ("C19", "100nF 50V", "GRM155R71H104KE14D"),
     ):
         assert components[ref]["value"] == value

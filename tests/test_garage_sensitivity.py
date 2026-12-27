@@ -196,7 +196,7 @@ def test_joint_study_refuses_an_input_that_the_deck_ignores(monkeypatch):
 
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 def test_joint_study_repeats_the_known_worst_corner_of_the_transfer_gate(monkeypatch):
-    """3.04408 V: 12 V, 500 mA, low corner and twice the switchover delay, see docs/transfer-gate.md."""
+    """3.04705 V: 12 V, 500 mA, low corner and twice the switchover delay, see docs/transfer-gate.md."""
     monkeypatch.setattr(lab_garage, "_TIMEOUT_S", lab_garage._BUDGET_S)
     monkeypatch.setattr(garage_sensitivity, "_TIMEOUT_S", lab_garage._BUDGET_S)
     problem = transfer_problem(TRANSFER)
@@ -204,7 +204,7 @@ def test_joint_study_repeats_the_known_worst_corner_of_the_transfer_gate(monkeyp
     vector = {name: corner_values("low")[name] for name in names}
     vector["mux_switchover"] *= 2
     metrics, findings, provenance = problem.evaluate(Case("low", vector))
-    assert metrics["rail-lowest"] == pytest.approx(3.04408096, abs=GATE_TOLERANCE_V)
+    assert metrics["rail-lowest"] == pytest.approx(3.04705191, abs=GATE_TOLERANCE_V)
     assert not findings and provenance["solver"].startswith("ngspice-") and provenance["solver"].endswith(solver_build())
 
     finer, _, refined = problem.evaluate(Case("finer", {**vector, REFINEMENT: 4}))
@@ -237,12 +237,12 @@ AT_THEIR_UPPER_END = ("mux_r", "bridge_current", "feed_r", "R11", "R13", "R15", 
 
 
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
-def test_the_worst_case_fails_only_because_the_corners_count_the_reference_twice():
+def test_the_worst_case_loses_most_of_its_margin_because_the_corners_count_the_reference_twice():
     """TI allows 1.5 %. The Lab's low corner takes it off twice."""
     problem = transfer_problem(GarageSettings(scenario="handover_command", voltage=12.0, load_ma=500.0, temperature_c=80.0))
     inputs = {item.id: item.low if item.id in AT_THEIR_LOWER_END else item.high if item.id in AT_THEIR_UPPER_END else item.nominal
               for item in problem.plan.parameters}
     assert inputs["reference"] == pytest.approx(0.985**2)
     lowest = {reference: problem.evaluate(Case("worst", inputs | {"reference": reference}))[0]["rail-lowest"] for reference in (0.985**2, 0.985)}
-    assert lowest[0.985**2] == pytest.approx(2.9997, abs=2e-4)
-    assert lowest[0.985] == pytest.approx(3.0445, abs=5e-4)
+    assert lowest[0.985**2] == pytest.approx(3.0027, abs=2e-4)
+    assert lowest[0.985] == pytest.approx(3.0473, abs=5e-4)

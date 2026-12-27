@@ -193,7 +193,7 @@ take the higher input where the models keep the last result.
 
 The built-in garage Lab has its own multiplexer. In 24 cases with identical inputs and nominal parts both
 switch in the same order and settle within 0.1 mV. The Lab decides 12 to 21 µs late and connects the new input
-gradually, so its rail dips up to 28 mV deeper. Without those two simplifications the lowest voltages agree
+gradually, so its rail dips up to 26 mV deeper. Without those two simplifications the lowest voltages agree
 within 1 mV.
 
 ### What the model adds
