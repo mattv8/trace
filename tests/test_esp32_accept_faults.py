@@ -1,5 +1,7 @@
 """The fault acceptance: one scenario per fault case, each launched through the real emulator path on the fixture."""
 
+import hashlib
+
 import pytest
 from test_esp32_accept import (
     IMAGE,
@@ -8,11 +10,18 @@ from test_esp32_accept import (
     UART,
     build_world,
     esp32_board,
+    install_profile_record,
     read_record,
     write_fixture_record,
 )
 
 from tracecad import cosim, evidence, lab_evidence, lab_stimulus
+from tracecad.circuits.garage.firmware import (
+    FAULT_CASES,
+    FAULT_TRIGGER,
+    RELAY_PINS,
+    TRIGGER_PIN,
+)
 from tracecad.cli import example
 from tracecad.esp32 import accept, accept_faults, emulator, faults
 
@@ -49,6 +58,20 @@ EXPECTED_ACTIONS = {
     "A9-end-marker": "poke=rmt.end_marker.0=0",
 }
 SCHEDULES = {case_id: f"{TRIGGER}:{action}" for case_id, action in EXPECTED_ACTIONS.items()}
+
+
+def test_profile_cases_use_profile_trigger_and_actions():
+    from tracecad.circuits.registry import legacy_acceptance_profile
+    from tracecad.esp32.acceptance_profile import FaultCase
+
+    profile = legacy_acceptance_profile().model_copy(update={
+        "trigger_gpio": 27,
+        "faults": (FaultCase(id="custom-reset", action="reset=dig"),),
+    })
+    case = accept_faults.select_cases(None, profile=profile)[0]
+    assert case.id == "custom-reset"
+    assert accept_faults.schedule_of(case, profile=profile) == f"{profile.trigger}:reset=dig"
+
 # (mask, PRO cause, APP cause) as the tap reports each reset kind (tap.py's cause codes).
 RESET_RECORDS = {"dig": (7, 3, 3), "mwdt0-sys": (7, 7, 7), "mwdt1-sys": (7, 8, 8), "mwdt0-cpu": (1, 11, 0),
                  "mwdt1-cpu": (2, 0, 11), "rtcwdt-sys": (7, 9, 9), "rtcwdt-rtc": (0xF, 16, 16), "poweron": (0xF, 1, 1)}
@@ -96,6 +119,46 @@ def run_faults(world, *, cases=None, runs=3, wall_timeout_s=30.0, project=PROJEC
         world.store, project, world.fixture, image=IMAGE, qemu=world.qemu, docker=str(world.docker),
         runs=runs, cases=cases, wall_timeout_s=wall_timeout_s, query_timeout_s=30.0, now=lambda: NOW,
     )
+
+
+def test_fault_runtime_binds_profile_and_uses_profile_schedule(world):
+    from tracecad.circuits.registry import legacy_acceptance_profile
+    from tracecad.esp32.acceptance_profile import FaultCase as ProfileFault
+
+    legacy = legacy_acceptance_profile()
+    profile = legacy.model_copy(update={"faults": (ProfileFault(id="custom", action="stall=pro"),)})
+    clean_taps(world)
+    install_profile_record(world, profile)
+    result = run_faults(world)
+    record = read_record(world, result.record_sha256)
+    assert result.gate.gate == "firmware-profile-faults"
+    assert result.gate.passed, result.gate.blockers
+    assert record.acceptance_profile == profile
+    assert record.acceptance_kind == "faults"
+    assert record.subject.controller_sources_sha256 == {
+        name: hashlib.sha256((world.fixture.sources / name).read_bytes()).hexdigest() for name in profile.sources
+    }
+    build = next(item.description for item in record.interventions if item.id == "build-record")
+    assert profile.sha256 in build
+    assert hashlib.sha256((world.build / "build.json").read_bytes()).hexdigest() in build
+    assert [scenario.id for scenario in record.scenarios] == ["custom"]
+    assert any(f"schedule={profile.trigger}:stall=pro" in item.description for item in record.interventions)
+    assert any(item.id == item.kind == "acceptance-profile" and item.image_sha256 == profile.sha256
+               for item in record.interventions)
+
+
+def test_fault_cases_are_selected_once_before_image_inspection(world, monkeypatch):
+    clean_taps(world)
+    select_cases = accept_faults.select_cases
+    calls = []
+
+    def select_once(*args, **kwargs):
+        calls.append(len(world.calls()))
+        return select_cases(*args, **kwargs)
+
+    monkeypatch.setattr(accept_faults, "select_cases", select_once)
+    run_faults(world, cases=["A6-pro"])
+    assert calls == [0]
 
 
 def test_all_fault_cases_at_closure_capacity_are_stored(world, monkeypatch):
@@ -242,7 +305,9 @@ def test_recorded_multi_case_trace_selects_and_validates_fault_timeline(world, m
         lab_stimulus.fault_stimulus_for(world.store, PROJECT, sha)
     trace, declared, scenario = lab_stimulus.fault_stimulus_for(world.store, PROJECT, sha, scenario_id="A6-app")
     timeline = cosim.fault_timeline(trace, declared, scenario, command_s=0.5,
-                                    channels={"door": 25, "light": 27, "lock": 32})
+                                    channels={"door": 25, "light": 27, "lock": 32},
+                                    relay_pins=RELAY_PINS, trigger_pin=TRIGGER_PIN,
+                                    schedules={name: f"{FAULT_TRIGGER}:{action}" for name, action in FAULT_CASES})
     assert timeline.scenario_id == "A6-app"
     assert timeline.schedule == SCHEDULES["A6-app"]
     assert timeline.trigger_ns == 500_000_000
@@ -268,7 +333,9 @@ def test_recorded_a7_reset_releases_relay_inside_fault_pair(world, monkeypatch):
     trace, declared, scenario = lab_stimulus.fault_stimulus_for(
         world.store, PROJECT, stored.scenarios[0].pin_trace_sha256)
     timeline = cosim.fault_timeline(trace, declared, scenario, command_s=0.5,
-                                    channels={"door": 25, "light": 27, "lock": 32})
+                                    channels={"door": 25, "light": 27, "lock": 32},
+                                    relay_pins=RELAY_PINS, trigger_pin=TRIGGER_PIN,
+                                    schedules={name: f"{FAULT_TRIGGER}:{action}" for name, action in FAULT_CASES})
     assert timeline.initial_pins["26"].drive == "unknown"
     assert timeline.resets[0].t_ns == timeline.action_ns
     assert timeline.action_events_inside == 2

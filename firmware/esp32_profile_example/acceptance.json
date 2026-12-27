@@ -6,7 +6,7 @@
     {"name": "fan", "gpio": 18, "channel": 2, "width_ns": 100000000},
     {"name": "pump", "gpio": 19, "channel": 3, "width_ns": 150000000}
   ],
-  "unused_pins": [21],
+  "unused_pins": [33],
   "markers": ["ready", "fan", "pump", "done"],
   "min_gap_ns": 50000000,
   "divider": 250,

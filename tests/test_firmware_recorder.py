@@ -13,7 +13,7 @@ from esp32_fixtures import initial_pads
 
 from tracecad.firmware.execution import RunFolder
 from tracecad.firmware.models import LONGEST_NS, Scenario, SerialCheck, evaluate
-from tracecad.firmware.recorder import Recorder, SerialMatches
+from tracecad.firmware.recorder import Recorder, SerialMatches, _Tap
 from tracecad.firmware.records import MAX_BATCH_EVENTS
 from tracecad.firmware.stream import Stream
 
@@ -63,6 +63,40 @@ LAB = ("trace-lab 1\nI 0 5 1\nI 0 27 0\nI 0 27 1\nF 10 4 5 1\nF 50 4 5 0\nF 70 4
        "A 200 34 1000\nA 201 35 5\nI 300 27 0\nF 460 4 5 X\nI 600 19 1\n")
 UART = b"boot\nREADY\nmore\n"
 PINS = {4, 5, 18, 27, 34}
+
+
+@pytest.mark.parametrize("gpio", [*range(20), *range(21, 24), *range(25, 28), 32, 33])
+def test_recorder_accepts_emulator_reset_pad(stage, gpio):
+    reader = _Tap(stage, END_NS, {gpio}, {gpio})
+    pads = initial_pads().replace(f"P 0 {gpio} Z N gpio p\n", f"P 0 {gpio} Z N reset-pad c\n")
+    lines = ("trace-tap 1\n" + pads + "R 0 f 1 1\n"
+             + f"R 1 7 3 3\nP 1 {gpio} Z N reset-pad c\n").splitlines()[1:]
+    reader._decode(lines)
+    assert reader._initial is None
+
+
+@pytest.mark.parametrize("gpio", [20, 24, *range(28, 32), *range(34, 40)])
+@pytest.mark.parametrize("initial", [True, False])
+def test_recorder_rejects_unsupported_reset_pad(stage, gpio, initial):
+    reader = _Tap(stage, END_NS, {gpio}, {gpio})
+    pads = initial_pads()
+    if initial:
+        pads = pads.replace(f"P 0 {gpio} Z N gpio p\n", f"P 0 {gpio} Z N reset-pad c\n")
+    tail = "" if initial else f"R 1 7 3 3\nP 1 {gpio} Z N reset-pad c\n"
+    lines = ("trace-tap 1\n" + pads + "R 0 f 1 1\n" + tail).splitlines()[1:]
+    with pytest.raises(ValueError, match="reset-pad"):
+        reader._decode(lines)
+
+
+@pytest.mark.parametrize(("gpio", "valid"), [(18, True), (21, True), (25, False), (33, False)])
+def test_recorder_validates_hold_clear_pad(stage, gpio, valid):
+    reader = _Tap(stage, END_NS, {gpio}, {gpio})
+    lines = (initial_pads() + f"R 0 f 1 1\nW 1 {gpio} hold-clear\n").splitlines()
+    if valid:
+        reader._decode(lines)
+    else:
+        with pytest.raises(ValueError, match="register"):
+            reader._decode(lines)
 
 
 def drain(recorder):

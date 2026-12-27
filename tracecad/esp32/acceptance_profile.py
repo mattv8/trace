@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 MAX_PROFILE_BYTES = 65_536
 MAX_DURATION_NS = 12_000_000_000
+MAX_PULSE_SPAN_NS = 10_000_000_000
 TICK_NS = 3_125
 # Exclude UART0, integrated flash connections, absent pads and input-only GPIOs.
 OUTPUT_PINS = frozenset((0, 2, 4, 5, *range(12, 16), 18, 19, *range(21, 24), *range(25, 28), 32, 33))
@@ -52,7 +53,7 @@ class AcceptanceProfile(ProfileModel):
     divider: Literal[250]
     trigger_gpio: int
     trigger_offset_ns: Annotated[int, Field(gt=0, le=MAX_DURATION_NS)]
-    faults: Annotated[tuple[FaultCase, ...], Field(min_length=1, max_length=32)]
+    faults: Annotated[tuple[FaultCase, ...], Field(min_length=1, max_length=18)]
 
     @field_validator("version", "divider", mode="before")
     @classmethod
@@ -77,8 +78,11 @@ class AcceptanceProfile(ProfileModel):
         if "src/main.cpp" not in self.sources or len(set(self.sources)) != len(self.sources):
             raise ValueError("sources must uniquely include src/main.cpp")
         for source in self.sources:
+            parts = source.split("/")
             if (len(source) > 255 or not re.fullmatch(r"[A-Za-z0-9_.+/-]+", source)
-                    or any(part in ("", ".", "..") for part in source.split("/"))
+                    or len(parts) < 2 or parts[0] not in ("src", "include")
+                    or any(part in ("", ".", "..", ".git", ".pio") for part in parts)
+                    or (parts[0] == "include" and not source.endswith((".h", ".hh", ".hpp", ".hxx")))
                     or not source.endswith((".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"))):
                 raise ValueError("invalid source path")
         for values in ([pulse.name for pulse in self.pulses], [pulse.gpio for pulse in self.pulses],
@@ -93,7 +97,7 @@ class AcceptanceProfile(ProfileModel):
         if pulse is None or self.trigger_offset_ns >= pulse.width_ns:
             raise ValueError("trigger must be inside a pulse")
         minimum_pulse_span_ns = sum(item.width_ns for item in self.pulses) + self.min_gap_ns * (len(self.pulses) - 1)
-        if self.min_gap_ns % TICK_NS or self.trigger_offset_ns % TICK_NS or minimum_pulse_span_ns > MAX_DURATION_NS:
+        if self.min_gap_ns % TICK_NS or self.trigger_offset_ns % TICK_NS or minimum_pulse_span_ns > MAX_PULSE_SPAN_NS:
             raise ValueError("invalid timing")
         pulse_scenario_ids = {"profile-idle", "profile-sequence", *(f"profile-pulse-{item.name}" for item in self.pulses)}
         for fault in self.faults:

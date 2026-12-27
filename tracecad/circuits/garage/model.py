@@ -33,6 +33,7 @@ from tracecad.sim.characterization.records import Limit
 
 from . import policy
 from .example import assemble
+from .firmware import acceptance_profile
 from .parts import (
     ASSUMPTIONS,
     BULK_STORAGE,
@@ -1482,7 +1483,12 @@ def _fault_settings(settings: dict) -> dict:
 
 
 def _fault_run(design, settings, trace, declared, scenario):
-    timeline = cosim.fault_timeline(trace, declared, scenario, command_s=DRIVE_COMMAND_S, channels=CHANNEL_GPIO)
+    profile = acceptance_profile()
+    timeline = cosim.fault_timeline(
+        trace, declared, scenario, command_s=DRIVE_COMMAND_S, channels=CHANNEL_GPIO,
+        relay_pins=tuple(pulse.gpio for pulse in profile.pulses), trigger_pin=profile.trigger_gpio,
+        schedules={case.id: f"{profile.trigger}:{case.action}" for case in profile.faults},
+    )
     from .fault_replay import run_fault
 
     result = run_fault(design, settings, timeline)

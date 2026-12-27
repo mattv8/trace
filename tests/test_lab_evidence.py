@@ -30,6 +30,85 @@ def save_record(store, data):
     return sha
 
 
+def test_profile_view_uses_profile_gate_and_titles(project):
+    from test_profile_evidence import pulse_record
+
+    from tracecad.lab_evidence import firmware_view
+
+    store, _ = project
+    data = pulse_record()
+    data["scenarios"].append({**data["scenarios"][0], "id": "A2"})
+    save_record(store, data)
+    item = firmware_view(store, "garage-controller")["records"][0]
+    assert item["acceptance_profile"] == {"version": 1, "sha256": data["acceptance_profile_sha256"]}
+    assert [gate["gate"] for gate in item["gates"]] == ["firmware-profile-pulses"]
+    assert next(s["title"] for s in item["scenarios"] if s["id"] == "A2") == "Unrecognized scenario"
+    assert item["gates"][0]["claim"] == evidence.profile_gate(
+        evidence.FirmwareEvidence.model_validate(data).acceptance_profile, "pulses").claim
+
+
+def test_profile_rejects_fault_id_colliding_with_pulse_scenario():
+    from test_profile_evidence import pulse_record
+
+    data = pulse_record()
+    data["acceptance_profile"]["faults"][0]["id"] = "profile-idle"
+    with pytest.raises(ValueError, match="invalid acceptance profile"):
+        evidence.FirmwareEvidence.model_validate(data)
+
+
+def test_invalid_profile_binding_never_displays_legacy_gate(project):
+    from test_profile_evidence import pulse_record
+
+    from tracecad.lab_evidence import firmware_view
+
+    store, _ = project
+    data = pulse_record()
+    data["acceptance_profile_sha256"] = "0" * 64
+    save_record(store, data)
+    view = firmware_view(store, "garage-controller")
+    assert not view["records"]
+
+
+def test_build_profile_marker_alone_never_displays_legacy_gate(project):
+    from test_profile_evidence import profile
+
+    from tracecad.lab_evidence import firmware_view
+
+    store, _ = project
+    data = record(*GATE_CASES[0][1:])
+    data["interventions"] = [{"id": "build-record", "kind": "environment",
+                              "description": f"checked against it, acceptance profile sha256 {profile().sha256};"}]
+    save_record(store, data)
+    assert not firmware_view(store, "garage-controller")["records"]
+
+
+def test_view_refuses_profile_rewritten_after_build(project):
+    from test_profile_evidence import pulse_record
+
+    from tracecad.lab_evidence import firmware_view
+
+    store, _ = project
+    data = pulse_record()
+    data["acceptance_profile"]["pulses"][0]["width_ns"] += 3125
+    changed = evidence.FirmwareEvidence.model_validate(data).acceptance_profile.sha256
+    data["acceptance_profile_sha256"] = changed
+    data["interventions"][1]["image_sha256"] = changed
+    save_record(store, data)
+    assert not firmware_view(store, "garage-controller")["records"]
+
+
+def test_view_refuses_profile_with_different_subject_sources(project):
+    from test_profile_evidence import pulse_record
+
+    from tracecad.lab_evidence import firmware_view
+
+    store, _ = project
+    data = pulse_record()
+    data["subject"]["controller_sources_sha256"] = {"other.cpp": "e" * 64}
+    save_record(store, data)
+    assert not firmware_view(store, "garage-controller")["records"]
+
+
 def test_empty_view_and_paths(project):
     from tracecad.lab_evidence import firmware_view
 

@@ -17,13 +17,12 @@ from pydantic import (
     model_validator,
 )
 
-from tracecad.circuits.garage.firmware import RELAY_PINS as FAULT_RELAY_PINS
-from tracecad.circuits.garage.firmware import TRIGGER_PIN as FAULT_TRIGGER_PIN
+from tracecad.esp32.acceptance_profile import AcceptanceProfile, parse_profile
 
 from .engine import Record
 
 Method = Literal["calculation", "mock", "emulated-peripheral", "emulated-system"]
-InterventionKind = Literal["environment", "guest-state", "guest-image"]
+InterventionKind = Literal["environment", "guest-state", "guest-image", "acceptance-profile"]
 SubjectKind = Literal["fixture", "production-image", "profile-image", "test-key-image"]
 TARGET_PATTERN = r"^[a-z0-9][a-z0-9._-]{0,63}$"
 Target = Annotated[str, Field(pattern=TARGET_PATTERN)]
@@ -204,12 +203,27 @@ class FirmwareEvidence(Record):
     not_evidence_for: list[str]
     created_at: str
     network_suite: NetworkSuite | None = None
+    acceptance_profile: AcceptanceProfile | None = None
+    acceptance_profile_sha256: str | None = None
+    acceptance_kind: Literal["pulses", "faults"] | None = None
+
+    @field_validator("acceptance_profile", mode="before")
+    @classmethod
+    def _parse_acceptance_profile(cls, value):
+        if value is None:
+            return None
+        if type(value) is AcceptanceProfile:
+            value = value.model_dump(mode="json")
+        return parse_profile(json.dumps(value, allow_nan=False).encode())
 
     @model_serializer(mode="wrap")
     def _omit_absent_contract(self, handler):
         data = handler(self)
         if data.get("network_suite") is None:
             data.pop("network_suite", None)
+        for name in ("acceptance_profile", "acceptance_profile_sha256", "acceptance_kind"):
+            if data.get(name) is None:
+                data.pop(name, None)
         return data
 
     @model_validator(mode="after")
@@ -268,8 +282,8 @@ FIXED_NOT_EVIDENCE_FOR = (
 STEERED_LABEL = "unmodified image, steered execution"
 
 _GATE_ROWS = {
-    "firmware-pulses": Gate(id="firmware-pulses", claim="The controller source, through the real IDF RMT driver, programs the modelled RMT and GPIO matrix so GPIO25/27 are high 250 ms and GPIO32 2200 ms, and GPIO26 is never configured", methods=("emulated-peripheral",), scenarios=("A1", "A2", "A3", "A4", "A5"), subject_kinds=("fixture",), intervention_kinds=("environment", "guest-image"), reproducibility="shape"),
-    "firmware-faults": Gate(id="firmware-faults", claim="Named faults were injected and the modelled closure durations were recorded", methods=("emulated-peripheral",), scenarios=("A6-pro", "A6-app", "A6-both", "A7-dig", "A7-mwdt0-sys", "A7-mwdt1-sys", "A7-mwdt0-cpu", "A7-mwdt1-cpu", "A7-rtcwdt-sys", "A7-rtcwdt-rtc", "A7-poweron", "A8", "A9-gpio-out", "A9-gpio-enable", "A9-gpio-out-sel", "A9-idle-level", "A9-end-marker"), subject_kinds=("fixture",), intervention_kinds=("environment", "guest-state", "guest-image"), reproducibility="shape"),
+    "firmware-pulses": Gate(id="firmware-pulses", claim="", methods=("emulated-peripheral",), scenarios=(), subject_kinds=("fixture",), intervention_kinds=("environment", "guest-image"), reproducibility="shape"),
+    "firmware-faults": Gate(id="firmware-faults", claim="Named faults were injected and the modelled closure durations were recorded", methods=("emulated-peripheral",), scenarios=(), subject_kinds=("fixture",), intervention_kinds=("environment", "guest-state", "guest-image"), reproducibility="shape"),
     "firmware-network": Gate(id="firmware-network", claim="The firmware image passed every scenario of the named network suite in emulation", methods=("emulated-system",), scenarios=(), subject_kinds=("production-image", "profile-image"), intervention_kinds=("environment", "guest-state"), reproducibility="outcome"),
     "lab-stimulus": Gate(id="lab-stimulus", claim="This pin trace may drive Lab co-simulation", methods=("calculation", "emulated-peripheral", "emulated-system"), scenarios=(), subject_kinds=None, intervention_kinds=("environment", "guest-state", "guest-image"), reproducibility=None),
     "export-stimulus": Gate(id="export-stimulus", claim="This stimulus may feed PCB export qualification", methods=("calculation",), scenarios=(), subject_kinds=(), intervention_kinds=(), reproducibility=None),
@@ -281,25 +295,6 @@ FAULT_CHECKS = (
     "runs", "complete", "modelled", "pins", "trace-digest", "shape", "fault", "fired", "trigger",
     "trigger-pad-high", "action-observed", "closures-agree", "closure-rows", "sequence",
 )
-_PULSE_COMMON_CHECKS = ("runs", "complete", "modelled", "pins", "target", "boot-resets-only",
-                        "trace-digest", "shape")
-_ONE_PULSE_CHECKS = ("one-pulse", "width", "peripheral-timed", "source", "uninterrupted", "returns-low")
-PULSE_CHECKS = MappingProxyType({
-    "A1": (*_PULSE_COMMON_CHECKS, "gpio26-untouched", "never-high-outside-pulses", "idle-driven-low",
-           "configured-before-pulse"),
-    "A2": (*_PULSE_COMMON_CHECKS, *_ONE_PULSE_CHECKS),
-    "A3": (*_PULSE_COMMON_CHECKS, *_ONE_PULSE_CHECKS),
-    "A4": (*_PULSE_COMMON_CHECKS, *_ONE_PULSE_CHECKS),
-    "A5": (*_PULSE_COMMON_CHECKS, "markers", "waits", "order", "spacing"),
-})
-FAULT_ACTIONS = MappingProxyType({
-    "A6-pro": "stall", "A6-app": "stall", "A6-both": "stall",
-    "A7-dig": "reset", "A7-mwdt0-sys": "reset", "A7-mwdt1-sys": "reset",
-    "A7-mwdt0-cpu": "reset", "A7-mwdt1-cpu": "reset", "A7-rtcwdt-sys": "reset",
-    "A7-rtcwdt-rtc": "reset", "A7-poweron": "reset", "A8": "brownout",
-    "A9-gpio-out": "poke", "A9-gpio-enable": "poke", "A9-gpio-out-sel": "poke",
-    "A9-idle-level": "poke", "A9-end-marker": "poke",
-})
 FAULT_RUN_END_NS = 20_000_000_000
 CLOSURE_ROWS_LIMIT = 256
 FAULT_UNKNOWN_SUFFIX = " (pad state unknown)"
@@ -314,7 +309,16 @@ class _GateTable(Mapping[str, Gate]):
     __slots__ = ()
 
     def __getitem__(self, key: str) -> Gate:
-        return Gate.model_validate_json(_GATE_POLICY[key])
+        gate = Gate.model_validate_json(_GATE_POLICY[key])
+        if key in ("firmware-pulses", "firmware-faults"):
+            from tracecad.circuits.registry import legacy_evidence_policy
+
+            policy = legacy_evidence_policy()
+            if key == "firmware-pulses":
+                gate = gate.model_copy(update={"claim": policy.PULSE_CLAIM, "scenarios": tuple(policy.PULSE_CHECKS)})
+            else:
+                gate = gate.model_copy(update={"scenarios": tuple(policy.FAULT_ACTIONS)})
+        return gate
 
     def __iter__(self):
         return iter(_GATE_POLICY)
@@ -324,6 +328,62 @@ class _GateTable(Mapping[str, Gate]):
 
 
 GATES: Mapping[str, Gate] = _GateTable()
+
+
+class _PulseChecks(Mapping[str, tuple[str, ...]]):
+    __slots__ = ()
+
+    def __getitem__(self, key: str) -> tuple[str, ...]:
+        from tracecad.circuits.registry import legacy_evidence_policy
+
+        return legacy_evidence_policy().PULSE_CHECKS[key]
+
+    def __iter__(self):
+        from tracecad.circuits.registry import legacy_evidence_policy
+
+        return iter(legacy_evidence_policy().PULSE_CHECKS)
+
+    def __len__(self):
+        from tracecad.circuits.registry import legacy_evidence_policy
+
+        return len(legacy_evidence_policy().PULSE_CHECKS)
+
+
+PULSE_CHECKS: Mapping[str, tuple[str, ...]] = _PulseChecks()
+
+
+def __getattr__(name: str):
+    if name in ("FAULT_RELAY_PINS", "FAULT_TRIGGER_PIN", "FAULT_ACTIONS"):
+        from tracecad.circuits.registry import legacy_evidence_policy
+
+        return getattr(legacy_evidence_policy(), {
+            "FAULT_RELAY_PINS": "RELAY_PINS", "FAULT_TRIGGER_PIN": "TRIGGER_PIN", "FAULT_ACTIONS": "FAULT_ACTIONS",
+        }[name])
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def profile_gate(profile: AcceptanceProfile, kind: Literal["pulses", "faults"]) -> Gate:
+    profile = parse_profile(profile.model_dump_json().encode())
+    if kind == "pulses":
+        from tracecad.esp32.scenarios import pulse_checks
+
+        ids = tuple(pulse_checks(profile))
+        pulses = ", ".join(f"GPIO{pulse.gpio} channel {pulse.channel} {pulse.width_ns} ns"
+                           for pulse in profile.pulses)
+        unused = ", ".join(f"GPIO{pin}" for pin in profile.unused_pins) or "none"
+        claim = (f"The controller programs the modelled RMT and GPIO matrix for {pulses}; "
+                 f"unused pins: {unused}; minimum gap: {profile.min_gap_ns} ns; "
+                 f"markers: {', '.join(profile.markers)}")
+    elif kind == "faults":
+        ids = tuple(fault.id for fault in profile.faults)
+        claim = "Named faults were injected and the modelled closure durations were recorded"
+    else:
+        raise ValueError("unknown acceptance kind")
+    return Gate(id=f"firmware-profile-{kind}", claim=claim, methods=("emulated-peripheral",),
+                scenarios=ids, subject_kinds=("fixture",),
+                intervention_kinds=("environment", "guest-image", "guest-state", "acceptance-profile")
+                if kind == "faults" else ("environment", "guest-image", "acceptance-profile"),
+                reproducibility="shape")
 
 
 def _json_loads(text: str):
@@ -381,15 +441,31 @@ def _result(gate_id: str, blockers: list[str], methods: list[str], interventions
         label += "; interventions: " + ", ".join(f"{item.id} ({item.kind})" for item in interventions)
     if steered:
         label += "; " + STEERED_LABEL
-    if gate_id == "firmware-faults":
+    if gate_id in ("firmware-faults", "firmware-profile-faults"):
         label += "; reports closure durations and answers no safety question"
     return GateResult(gate=gate_id, passed=not blockers, blockers=blockers, label=label, steered=steered,
                       models=models, not_evidence_for=merged_exclusions(limitations),
                       closures=closures or [])
 
 
-def _scenario_blockers(gate: Gate, scenarios: list[Scenario]) -> list[str]:
+def _scenario_blockers(gate: Gate, scenarios: list[Scenario],
+                       profile: AcceptanceProfile | None = None) -> list[str]:
     blockers = []
+    pulse_checks = None
+    if gate.id == "firmware-profile-pulses":
+        from tracecad.esp32.scenarios import pulse_checks as required_pulse_checks
+
+        pulse_checks = required_pulse_checks(profile)
+    if profile:
+        relay_pins = tuple(pulse.gpio for pulse in profile.pulses)
+        trigger_pin = profile.trigger_gpio
+    elif gate.id == "firmware-faults":
+        from tracecad.circuits.registry import legacy_evidence_policy
+
+        policy = legacy_evidence_policy()
+        relay_pins, trigger_pin = policy.RELAY_PINS, policy.TRIGGER_PIN
+    else:
+        relay_pins, trigger_pin = (), None
     if gate.reproducibility == "shape":
         if any(item.id not in gate.scenarios for item in scenarios):
             blockers.append("Record holds a scenario that is not one of this gate's.")
@@ -405,9 +481,11 @@ def _scenario_blockers(gate: Gate, scenarios: list[Scenario]) -> list[str]:
             blockers.append(f"Scenario {scenario_id} did not pass.")
         if not scenario.checks:
             blockers.append(f"Scenario {scenario_id} has no checks.")
-        if gate.id == "firmware-pulses" and tuple(check.name for check in scenario.checks) != PULSE_CHECKS[scenario_id]:
+        if gate.id == "firmware-pulses" and tuple(check.name for check in scenario.checks) != _PulseChecks()[scenario_id]:
             blockers.append(f"Scenario {scenario_id} checks are not the pulse policy checks.")
-        if gate.id == "firmware-faults":
+        if pulse_checks is not None and tuple(check.name for check in scenario.checks) != pulse_checks[scenario_id]:
+            blockers.append(f"Scenario {scenario_id} checks are not the profile pulse policy checks.")
+        if gate.id in ("firmware-faults", "firmware-profile-faults"):
             if tuple(check.name for check in scenario.checks) != FAULT_CHECKS:
                 blockers.append(f"Scenario {scenario_id} checks are not the fault policy checks.")
             if len(scenario.closures) > CLOSURE_ROWS_LIMIT:
@@ -416,9 +494,9 @@ def _scenario_blockers(gate: Gate, scenarios: list[Scenario]) -> list[str]:
                 blockers.append(f"Scenario {scenario_id} closure window exceeds the fault run bound.")
             if not MIN_FAULT_RUNS <= scenario.runs <= MAX_FAULT_RUNS:
                 blockers.append(f"Scenario {scenario_id} requires three to five fault runs.")
-            if any(row.gpio not in FAULT_RELAY_PINS for row in scenario.closures):
+            if any(row.gpio not in relay_pins for row in scenario.closures):
                 blockers.append(f"Scenario {scenario_id} closure pin is not a relay pin.")
-            if scenario.closures and (scenario.closures[0].gpio != FAULT_TRIGGER_PIN
+            if scenario.closures and (scenario.closures[0].gpio != trigger_pin
                                       or scenario.closures[0].fault != scenario_id):
                 blockers.append(f"Scenario {scenario_id} first closure is not the trigger closure.")
             if any(row.fault not in (scenario_id, scenario_id + FAULT_UNKNOWN_SUFFIX)
@@ -429,7 +507,7 @@ def _scenario_blockers(gate: Gate, scenarios: list[Scenario]) -> list[str]:
             if any(row.closure_ns is not None and row.closure_ns >= row.window_ns
                    for row in scenario.closures):
                 blockers.append(f"Scenario {scenario_id} closure ends at or beyond the fault run bound.")
-            if _overlapping_fault_closures(scenario.closures):
+            if _overlapping_fault_closures(scenario.closures, relay_pins):
                 blockers.append(f"Scenario {scenario_id} has overlapping closures on one pin.")
         if gate.reproducibility == "outcome" and scenario.reproducibility != "outcome":
             blockers.append(f"Scenario {scenario_id} requires outcome reproducibility.")
@@ -438,7 +516,7 @@ def _scenario_blockers(gate: Gate, scenarios: list[Scenario]) -> list[str]:
                 blockers.append(f"Scenario {scenario_id} check {check.name} is {check.status}.")
         if scenario.runs < 3:
             blockers.append(f"Scenario {scenario_id} requires at least three runs.")
-        if gate.id == "firmware-faults" and not scenario.closures:
+        if gate.id in ("firmware-faults", "firmware-profile-faults") and not scenario.closures:
             blockers.append(f"Scenario {scenario_id} requires closures.")
         if gate.reproducibility == "shape":
             if scenario.reproducibility != "shape":
@@ -476,8 +554,8 @@ def _network_blockers(gate: Gate, record: FirmwareEvidence) -> list[str]:
     return blockers
 
 
-def _overlapping_fault_closures(closures: list[Closure]) -> bool:
-    for gpio in FAULT_RELAY_PINS:
+def _overlapping_fault_closures(closures: list[Closure], pins: tuple[int, ...]) -> bool:
+    for gpio in pins:
         spans = []
         for row in closures:
             if row.gpio == gpio:
@@ -508,8 +586,11 @@ def _intervention_blockers(gate: Gate, items: list[Intervention], image: str | N
 
 
 def _fault_intervention_blockers(items: list[Intervention]) -> list[str]:
+    from tracecad.circuits.registry import legacy_evidence_policy
+
+    policy = legacy_evidence_policy()
     blockers = []
-    for scenario_id, action in FAULT_ACTIONS.items():
+    for scenario_id, action in policy.FAULT_ACTIONS.items():
         pattern = re.compile(rf"{re.escape(scenario_id)}-fault-\d+-[^-]+")
         matching = [item for item in items if pattern.fullmatch(item.id)]
         expected_id = f"{scenario_id}-fault-0-{action}"
@@ -524,15 +605,80 @@ def _fault_intervention_blockers(items: list[Intervention]) -> list[str]:
             continue
         if item.count != 1:
             blockers.append(f"Scenario {scenario_id} fault intervention count must be one.")
-        field = {"A9-gpio-out": "out", "A9-gpio-enable": "enable",
-                 "A9-gpio-out-sel": "out_sel"}.get(scenario_id)
-        if field:
-            valid_confirmation = item.confirmed_by == f"tap W GPIO25 {field}"
+        confirmation = policy.gpio_confirmation(scenario_id)
+        if confirmation is not None:
+            valid_confirmation = item.confirmed_by == confirmation
         else:
             match = re.fullmatch(r"tap W GPIO([0-9]+) rmt", item.confirmed_by or "")
             valid_confirmation = bool(match and str(int(match[1])) == match[1] and int(match[1]) <= 39)
         if not valid_confirmation:
             blockers.append(f"Scenario {scenario_id} fault intervention confirmation is invalid.")
+    return blockers
+
+
+def _profile_fault_intervention_blockers(items: list[Intervention], profile: AcceptanceProfile) -> list[str]:
+    from tracecad.esp32 import faults
+
+    blockers = []
+    for case in profile.faults:
+        schedule = f"{profile.trigger}:{case.action}"
+        fault = faults.parse(schedule)[0]
+        action = fault.action.kind
+        prefix = f"{case.id}-fault-"
+        matching = [item for item in items if item.id.startswith(prefix)]
+        expected_kind = "guest-state" if action == "poke" else "environment"
+        if len(matching) != 1 or matching[0].id != f"{prefix}0-{action}" or matching[0].kind != expected_kind:
+            blockers.append(f"Scenario {case.id} requires its fault intervention.")
+            continue
+        item = matching[0]
+        if f"schedule={schedule}" not in item.description.split():
+            blockers.append(f"Scenario {case.id} fault schedule does not match the profile.")
+        if action == "poke":
+            family, field, number = fault.action.target.split(".")
+            if family == "gpio":
+                confirmations = {f"tap W GPIO{number} {field}"}
+            else:
+                confirmations = {f"tap W GPIO{pulse.gpio} rmt" for pulse in profile.pulses
+                                 if pulse.channel == int(number)}
+            if item.count != 1 or item.confirmed_by not in confirmations:
+                blockers.append(f"Scenario {case.id} fault confirmation is invalid.")
+        elif item.image_sha256 is not None or item.count is not None or item.confirmed_by is not None:
+            blockers.append(f"Scenario {case.id} fault intervention has unexpected fields.")
+    return blockers
+
+
+def has_profile_markers(record: FirmwareEvidence) -> bool:
+    return (record.acceptance_profile is not None or record.acceptance_profile_sha256 is not None
+            or record.acceptance_kind is not None or record.subject.target == "fixture-profile-rmt"
+            or any(item.id == "acceptance-profile" or item.kind == "acceptance-profile"
+                   or (item.id == "build-record" and "acceptance profile sha256" in item.description)
+                   for item in record.interventions))
+
+
+def profile_binding_blockers(record: FirmwareEvidence, gate_id: str) -> list[str]:
+    profile = record.acceptance_profile
+    markers = [item for item in record.interventions
+               if item.id == "acceptance-profile" or item.kind == "acceptance-profile"]
+    is_custom = gate_id in ("firmware-profile-pulses", "firmware-profile-faults")
+    if not is_custom:
+        return ["Profile evidence cannot satisfy a legacy gate."] if has_profile_markers(record) else []
+    blockers = []
+    if (profile is None or record.acceptance_profile_sha256 != profile.sha256
+            or record.acceptance_kind != gate_id.removeprefix("firmware-profile-")
+            or record.subject.target != "fixture-profile-rmt"):
+        blockers.append("Acceptance profile binding is missing or inconsistent.")
+    if profile is not None and set(profile.sources) != set(record.subject.controller_sources_sha256 or {}):
+        blockers.append("Acceptance profile sources do not match subject controller sources.")
+    if (len(markers) != 1 or markers[0].id != "acceptance-profile"
+            or markers[0].kind != "acceptance-profile" or profile is None
+            or markers[0].image_sha256 != profile.sha256
+            or markers[0].count is not None or markers[0].confirmed_by is not None):
+        blockers.append("Acceptance profile intervention is missing or inconsistent.")
+    builds = [item for item in record.interventions if item.id == "build-record"]
+    if (len(builds) != 1 or builds[0].kind != "environment" or profile is None
+            or builds[0].description.count("acceptance profile sha256") != 1
+            or f" and acceptance profile sha256 {profile.sha256};" not in builds[0].description):
+        blockers.append("Profile evidence requires a matching build-record profile digest.")
     return blockers
 
 
@@ -579,6 +725,8 @@ def _input_boundary(gate_id, value, *, stimulus, capture_sha256=None):
             if any(type(key) is not str for key in item):
                 raise TypeError("Object keys must be plain strings.")
             return {key: walk(element) for key, element in item.items()}
+        if kind is AcceptanceProfile:
+            return walk(item.model_dump(mode="json"))
         if _is_exactly(item, *models):
             return {(field.alias or name): walk(getattr(item, name))
                     for name, field in kind.model_fields.items()}
@@ -629,7 +777,13 @@ def evaluate(gate_id: str, evidence: FirmwareEvidence | dict) -> GateResult:
         interventions = record.interventions
         models = record.models
         limitations = record.not_evidence_for
-        gate = Gate.model_validate_json(_GATE_POLICY[safe_gate])
+        blockers.extend(profile_binding_blockers(record, safe_gate))
+        if safe_gate in ("firmware-profile-pulses", "firmware-profile-faults"):
+            if record.acceptance_profile is None:
+                raise ValueError("Acceptance profile is required.")
+            gate = profile_gate(record.acceptance_profile, safe_gate.removeprefix("firmware-profile-"))
+        else:
+            gate = _GateTable()[safe_gate]
         if not gate.scenarios and gate.id != "firmware-network":
             raise ValueError("Stimulus gate requires evaluate_stimulus.")
         if record.method not in gate.methods:
@@ -645,10 +799,13 @@ def evaluate(gate_id: str, evidence: FirmwareEvidence | dict) -> GateResult:
         if gate.id == "firmware-network":
             blockers.extend(_network_blockers(gate, record))
         else:
-            blockers.extend(_scenario_blockers(gate, record.scenarios))
+            blockers.extend(_scenario_blockers(gate, record.scenarios, record.acceptance_profile))
         blockers.extend(_intervention_blockers(gate, interventions, record.subject.firmware_sha256))
         if gate.id == "firmware-faults":
             blockers.extend(_fault_intervention_blockers(interventions))
+        elif gate.id == "firmware-profile-faults":
+            blockers.extend(_profile_fault_intervention_blockers(interventions, record.acceptance_profile))
+        if gate.id in ("firmware-faults", "firmware-profile-faults"):
             closures = [{"scenario": item.id, **closure.model_dump()} for item in record.scenarios
                         if item.id in gate.scenarios for closure in item.closures]
     except Exception as error:  # noqa: BLE001
@@ -679,9 +836,9 @@ def evaluate_stimulus(gate_id: str, inputs: list[StimulusInput | dict] | tuple[S
                 interventions.extend(item.interventions)
             except Exception as error:  # noqa: BLE001
                 blockers.append(f"Input {index} error: {_error_text(error)}")
-        gate = Gate.model_validate_json(_GATE_POLICY[safe_gate])
-        if gate.scenarios or gate.id == "firmware-network":
+        if safe_gate not in ("lab-stimulus", "export-stimulus"):
             raise ValueError("Firmware gate requires evaluate.")
+        gate = Gate.model_validate_json(_GATE_POLICY[safe_gate])
         if not values:
             blockers.append("At least one stimulus input is required.")
         if safe_gate == "export-stimulus" and len(values) != 1:

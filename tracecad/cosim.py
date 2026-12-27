@@ -4,8 +4,6 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 
-from tracecad.circuits.garage.firmware import TRIGGER_PIN
-
 from . import evidence, pintrace
 from .engine import Record
 from .evidence import StimulusInput
@@ -91,9 +89,10 @@ _FAULT_OBSERVATION_CHECKS = (
 
 
 def fault_timeline(trace: PinTrace, declared: StimulusInput, scenario: evidence.Scenario, *,
-                   command_s: float, channels: Mapping[str, int]) -> FaultTimeline:
+                   command_s: float, channels: Mapping[str, int], relay_pins: Sequence[int],
+                   trigger_pin: int, schedules: Mapping[str, str]) -> FaultTimeline:
     """Validate a selected recorded fault and retain its full remaining pin history."""
-    from .esp32 import accept_faults, faults, tap
+    from .esp32 import faults, tap
 
     trace = PinTrace.model_validate(trace.model_dump(by_alias=True))
     scenario = evidence.Scenario.model_validate(scenario.model_dump(by_alias=True))
@@ -102,9 +101,8 @@ def fault_timeline(trace: PinTrace, declared: StimulusInput, scenario: evidence.
         raise ValueError("Fault replay requires emulated-peripheral evidence.")
     if trace.duration_ns > CO_SIMULATION_MAX_NS:
         raise ValueError("Fault trace exceeds the 60 s co-simulation bound.")
-    cases = {case.id: case for case in accept_faults.CASES}
-    case = cases.get(scenario.id)
-    if case is None or scenario.pin_trace_sha256 != identity["sha256"]:
+    schedule = schedules.get(scenario.id)
+    if schedule is None or scenario.pin_trace_sha256 != identity["sha256"]:
         raise ValueError("Selected fault scenario does not name this trace.")
     if not evidence.MIN_FAULT_RUNS <= scenario.runs <= evidence.MAX_FAULT_RUNS:
         raise ValueError("Fault observation has an invalid run count.")
@@ -112,14 +110,13 @@ def fault_timeline(trace: PinTrace, declared: StimulusInput, scenario: evidence.
         checks = [check for check in scenario.checks if check.name == name]
         if len(checks) != 1 or checks[0].status != "pass":
             raise ValueError(f"Fault observation check {name} is missing, ambiguous or not passing.")
-    schedule = accept_faults.schedule_of(case)
     (fault,) = faults.parse(schedule)
-    if not isinstance(fault.trigger, faults.PadTrigger) or (fault.trigger.gpio, fault.trigger.occurrence) != (TRIGGER_PIN, 1):
+    if not isinstance(fault.trigger, faults.PadTrigger) or (fault.trigger.gpio, fault.trigger.occurrence) != (trigger_pin, 1):
         raise ValueError("Unsupported fault trigger.")
     action = fault.action.kind
-    matching = [item for item in declared.interventions if item.id.startswith(f"{case.id}-fault-")]
+    matching = [item for item in declared.interventions if item.id.startswith(f"{scenario.id}-fault-")]
     expected_kind = "guest-state" if action == "poke" else "environment"
-    if (len(matching) != 1 or matching[0].id != f"{case.id}-fault-0-{action}"
+    if (len(matching) != 1 or matching[0].id != f"{scenario.id}-fault-0-{action}"
             or matching[0].kind != expected_kind):
         raise ValueError("Fault intervention is missing or ambiguous.")
     match = re.search(
@@ -133,23 +130,23 @@ def fault_timeline(trace: PinTrace, declared: StimulusInput, scenario: evidence.
     before, inside = int(match.group(3)), int(match.group(4))
     mark = tap.FaultMark(index=0, t_ns=action_ns, events_before=before, events_inside=inside)
     faults._validate_mark(trace, mark)
-    if len(set(channels.values())) != len(channels) or set(channels.values()) != set(evidence.FAULT_RELAY_PINS):
+    if len(set(channels.values())) != len(channels) or set(channels.values()) != set(relay_pins):
         raise ValueError("Channels must uniquely cover all fault relay GPIOs.")
     if any(gpio not in trace.pins for gpio in channels.values()):
         raise ValueError("A channel GPIO is missing from the trace.")
-    trigger_events = [event for event in trace.events if event.gpio == TRIGGER_PIN]
-    if trace.initial[str(TRIGGER_PIN)].drive == "high":
-        raise ValueError("GPIO25 has no known first rising edge.")
+    trigger_events = [event for event in trace.events if event.gpio == trigger_pin]
+    if trace.initial[str(trigger_pin)].drive == "high":
+        raise ValueError(f"GPIO{trigger_pin} has no known first rising edge.")
     rising = next((event.t_ns for event in trigger_events if event.drive == "high"), None)
     if rising is None:
-        raise ValueError("GPIO25 has no known first rising edge.")
+        raise ValueError(f"GPIO{trigger_pin} has no known first rising edge.")
     before_rise = [event for event in trigger_events if event.t_ns <= rising]
     if len({event.drive for event in before_rise if event.t_ns == rising}) != 1:
-        raise ValueError("GPIO25 has ambiguous transitions at its first rising edge.")
+        raise ValueError(f"GPIO{trigger_pin} has ambiguous transitions at its first rising edge.")
     prior = [event for event in trigger_events if event.t_ns < rising]
-    previous_drive = prior[-1].drive if prior else trace.initial[str(TRIGGER_PIN)].drive
+    previous_drive = prior[-1].drive if prior else trace.initial[str(trigger_pin)].drive
     if previous_drive == "unknown":
-        raise ValueError("GPIO25 is unknown before its first rising edge.")
+        raise ValueError(f"GPIO{trigger_pin} is unknown before its first rising edge.")
     if not 0 <= action_ns - rising - fault.trigger.offset_ns <= faults._MAX_FIRE_LATENESS_NS \
             or action_ns >= trace.duration_ns:
         raise ValueError("Observed action time is inconsistent with the trigger schedule.")
@@ -188,13 +185,14 @@ def fault_timeline(trace: PinTrace, declared: StimulusInput, scenario: evidence.
                          and (event.gpio not in channels.values() or event.drive in ("low", "hiz"))
                          for index, event in coincident))
         watchdog_owned = (
-            scenario.id in ("A6-pro", "A6-app", "A6-both") and isinstance(fault.action, faults.Stall)
+            isinstance(fault.action, faults.Stall)
             and trace.producer.backend == "qemu-esp32" and not trace.limitations
             and reset.t_ns > action_ns - start and reset.scope == "digital"
             and reset.cause in ("TG0WDT_SYS", "TG1WDT_SYS", "RTCWDT_SYS")
             and reset.injected_by == "firmware" and sum(item.t_ns == reset.t_ns for item in resets) == 1
             and len({event.gpio for _, event in coincident}) == len(coincident)
-            and all(event.gpio in channels.values() and event.source == "reset-pad"
+            and any(event.gpio in channels.values() for _, event in coincident)
+            and all(event.gpio in tap._RESET_PADS and event.source == "reset-pad"
                     and event.drive == "hiz" and event.pull == "none" and event.timed_by == "cpu"
                     for _, event in coincident)
         )

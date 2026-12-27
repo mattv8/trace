@@ -87,6 +87,18 @@ def test_intervention_declares_steering():
     assert intervention(parse("t=1:brownout")[0], 1, image_sha256="a" * 64, mark=mark).kind == "environment"
 
 
+def test_profile_rmt_confirmation_requires_the_declared_channel_pad():
+    from tracecad.circuits.registry import legacy_acceptance_profile
+    from tracecad.esp32 import faults, tap
+
+    profile = legacy_acceptance_profile()
+    fault = faults.parse("gpio25=H+1:poke=rmt.idle_level.0=1")[0]
+    mark = tap.FaultMark(index=0, t_ns=123, events_before=0, events_inside=0,
+                         resets=[], writes=[tap.FaultWrite(gpio=27, field="rmt", source="sig87")])
+    intervention = faults.intervention(fault, 0, image_sha256="a" * 64, mark=mark, profile=profile)
+    assert intervention.confirmed_by is None
+
+
 def _event(time, gpio, drive):
     return pintrace.PinEvent(t_ns=time, gpio=gpio, drive=drive, pull="none", source="gpio", timed_by="cpu")
 
@@ -97,6 +109,15 @@ def _trace(events, duration=100):
     trace.initial = {str(pin): pintrace.PinState(drive="low", pull="none") for pin in (25, 26, 27, 32)}
     trace.events = sorted(events, key=lambda event: event.t_ns)
     return trace
+
+
+def test_closures_watch_profile_pins():
+    from tracecad.esp32 import faults, tap
+
+    trace = _trace([_event(10, 25, "high"), _event(30, 26, "high"), _event(40, 26, "low")])
+    mark = tap.FaultMark(index=0, t_ns=20, events_before=1, events_inside=0)
+    rows = faults.closures(trace, name="custom", trigger_gpio=25, mark=mark, watched_pins=(25, 26))
+    assert [row.gpio for row in rows] == [25, 26]
 
 
 @pytest.mark.parametrize(("events", "expected"), [
@@ -158,6 +179,17 @@ def test_fault_scenario_good_runs():
     assert result.id == "A6" and result.reproducibility == "shape" and result.runs == 3
     assert [(item.gpio, item.closure_ns) for item in result.closures] == [
         (25, 250_000_000), (27, 250_000_000), (32, 2_200_000_000)]
+
+
+def test_fault_scenario_uses_profile_closure_pins():
+    from tracecad.circuits.registry import legacy_acceptance_profile
+    from tracecad.esp32.faults import parse, scenario
+
+    legacy = legacy_acceptance_profile()
+    profile = legacy.model_copy(update={"pulses": legacy.pulses[:2]})
+    result = scenario("custom", "stall", parse("gpio25=H+100000000:stall=pro")[0],
+                      [_fault_run() for _ in range(3)], profile=profile)
+    assert [item.gpio for item in result.closures] == [25, 27]
 
 
 @pytest.mark.parametrize(("change", "check"), [
@@ -257,6 +289,56 @@ def test_two_resets_inside_the_pair_are_refused():
     fault = parse("gpio25=H+100000000:reset=dig")[0]
     runs = [_marked_run(resets=[_reset_record("dig"), _reset_record("dig")]) for _ in range(3)]
     assert _status(scenario("A7", "reset", fault, runs), "action-observed") == "fail"
+
+
+@pytest.mark.parametrize(("inside", "expected"), [
+    ((), "fail"),
+    ((_event(1_100_000_000, 25, "hiz").model_copy(update={"source": "reset-pad"}),), "pass"),
+])
+def test_profile_digital_reset_requires_trigger_pad_reset_observation(inside, expected):
+    from tracecad.circuits.registry import legacy_acceptance_profile
+    from tracecad.esp32.faults import parse, scenario
+
+    fault = parse("gpio25=H+100000000:reset=dig")[0]
+    runs = [_marked_run(inside=inside, resets=[_reset_record("dig")]) for _ in range(3)]
+    result = scenario("reset", "reset", fault, runs, profile=legacy_acceptance_profile())
+    assert _status(result, "action-observed") == expected
+
+
+def test_profile_digital_reset_requires_every_high_pulse_pad_to_reset():
+    from tracecad.circuits.registry import legacy_acceptance_profile
+    from tracecad.esp32.faults import parse, scenario
+
+    fault = parse("gpio25=H+100000000:reset=dig")[0]
+    runs = [_marked_run(before=[_event(1_100_000_000, 27, "high")],
+                        inside=[_event(1_100_000_000, 25, "hiz").model_copy(update={"source": "reset-pad"})],
+                        resets=[_reset_record("dig")])
+            for _ in range(3)]
+    assert _status(scenario("reset", "reset", fault, runs, profile=legacy_acceptance_profile()),
+                   "action-observed") == "fail"
+
+
+@pytest.mark.parametrize(("pad_state", "expected"), [
+    ("X N iomux0", "fail"),
+    ("Z N reset-pad", "pass"),
+    ("Z X reset-oe", "pass"),
+    ("X X hold", "pass"),
+])
+def test_decoded_profile_reset_requires_reset_provenance(pad_state, expected):
+    from tracecad.esp32 import faults, tap
+    from tracecad.esp32.acceptance_profile import parse_profile
+
+    profile = parse_profile((Path(__file__).resolve().parents[1]
+                             / "firmware/esp32_profile_example/acceptance.json").read_bytes())
+    lines = ["trace-tap 1", *(f"P 0 {pin} X N none c" for pin in range(40)), "R 0 f 1 1",
+             "P 1000000000 18 H N sig89 p", "F 1050000000 0 begin", "R 1050000000 7 3 3",
+             f"P 1050000000 18 {pad_state} c", "F 1050000000 0 end", "P 1100000000 18 L N gpio c"]
+    decoded = tap.decode("\n".join(lines) + "\n", pins=(18, 19, 33), duration_ns=9_000_000_000,
+                         method="emulated-peripheral", sequence_pads=(18, 19))
+    run = faults.FaultRun(decoded=decoded, status="ended")
+    result = faults.scenario("reset", "reset", faults.parse(f"{profile.trigger}:reset=dig")[0],
+                             [run, run, run], profile=profile)
+    assert _status(result, "action-observed") == expected
 
 
 def test_right_reset_outside_the_pair_is_refused():

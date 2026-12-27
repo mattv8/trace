@@ -72,28 +72,31 @@ def accept_pulses(
         raise ValueError("source commit must be 40 lower-case hex digits")
     prepared = prepare(store, project, fixture, image=image, qemu=qemu, docker=docker, end_ns=end_ns, seed=seed,
                        wall_timeout_s=wall_timeout_s, query_timeout_s=query_timeout_s)
+    profile = prepared.record.acceptance_profile
     expected = expected_environment(prepared.options, end_ns, seed, prepared.runtime.image)
 
     statuses, observed, observations = [], [], []
     with tempfile.TemporaryDirectory(prefix="trace-esp32-flash-") as private:
         assemble_fixture(fixture, prepared.subject, Path(private))
         for _ in range(runs):
+            kwargs = {"profile": profile} if profile is not None else {}
             status, seen, observation = _observe(Path(private), template=prepared.template,
-                                                 runtime=prepared.runtime, expected=expected)
+                                                 runtime=prepared.runtime, expected=expected, **kwargs)
             statuses.append(status)
             observed.append(seen)
             observations.append(observation)
 
-    scenario_list = scenarios.tier_a(observations)
+    scenario_list = scenarios.tier_a(observations, profile=profile)
     record = prepared.record
     item = records.assemble(
         method="emulated-peripheral", subject=prepared.subject, emulator=prepared.facts, models=prepared.models,
         scenarios=scenario_list,
         interventions=[*launch_interventions(prepared.options, seed, prepared.runtime.image),
-                       records.build_record_intervention(record)],
+                       records.build_record_intervention(record), *profile_interventions(profile)],
         created_at=now().astimezone(UTC).isoformat(),
     )
-    gate = evidence.evaluate("firmware-pulses", item)
+    item = bind_profile(item, profile, "pulses")
+    gate = evidence.evaluate("firmware-profile-pulses" if profile is not None else "firmware-pulses", item)
     stored = observed[0] and scenario_list[0].pin_trace_sha256 is not None
     if stored:
         record_sha256 = records.write(
@@ -105,6 +108,21 @@ def accept_pulses(
     return Result(record_sha256=record_sha256, gate=gate, scenarios=scenario_list, stored=stored,
                   outcomes=statuses, source_commit_verified=prepared.subject.source_commit_verified,
                   subject_kind=prepared.subject.kind)
+
+
+def profile_interventions(profile):
+    if profile is None:
+        return []
+    return [evidence.Intervention(id="acceptance-profile", kind="acceptance-profile",
+                                  description="Captured acceptance profile.", image_sha256=profile.sha256)]
+
+
+def bind_profile(item, profile, kind):
+    if profile is None:
+        return item
+    bound = item.model_copy(update={"acceptance_profile": profile, "acceptance_profile_sha256": profile.sha256,
+                                    "acceptance_kind": kind})
+    return evidence.FirmwareEvidence.model_validate(bound.model_dump(by_alias=True))
 
 
 class Prepared(NamedTuple):
@@ -120,11 +138,8 @@ class Prepared(NamedTuple):
     record: records.BuildRecord
 
 
-def prepare(store: Store, project: str, fixture: Fixture, *, image: str, qemu: Path, docker: str, end_ns: int,
-            seed: int, wall_timeout_s: float, query_timeout_s: float) -> Prepared:
-    given = runtime_for(image, docker)
-    require_esp32(store, project)
-    template = launch_template(end_ns, seed, wall_timeout_s)
+def read_fixture_record(fixture: Fixture) -> records.BuildRecord:
+    """Read and validate the build record and its captured fixture sources."""
     try:
         record = records.read_build_record(fixture.build, fixture.source_commit)
     except OSError:
@@ -133,6 +148,17 @@ def prepare(store: Store, project: str, fixture: Fixture, *, image: str, qemu: P
         raise ValueError("build record is required")
     if record.kind == "fixture":
         record = records.check_fixture_sources(record, fixture.sources)
+    return record
+
+
+def prepare(store: Store, project: str, fixture: Fixture, *, image: str, qemu: Path, docker: str, end_ns: int,
+            seed: int, wall_timeout_s: float, query_timeout_s: float,
+            record: records.BuildRecord | None = None) -> Prepared:
+    given = runtime_for(image, docker)
+    template = launch_template(end_ns, seed, wall_timeout_s)
+    if record is None:
+        record = read_fixture_record(fixture)
+    require_esp32(store, project, profile=record.acceptance_profile)
     subject = subject_for(fixture, record)
     models = models_for(qemu)
     runtime = runtime_for(image_identifier(given, query_timeout_s), docker)
@@ -142,21 +168,22 @@ def prepare(store: Store, project: str, fixture: Fixture, *, image: str, qemu: P
     return Prepared(template=template, runtime=runtime, subject=subject, models=models, facts=facts,
                     options=options, record=record)
 
-def require_esp32(store: Store, project: str) -> None:
+def require_esp32(store: Store, project: str, *, profile=None) -> None:
     try:
         design = store.inspect(project)["design"]
     except FileNotFoundError:
         raise ValueError("unknown project") from None
     except (OSError, ValueError, KeyError, TypeError):
         raise ValueError("project cannot be read") from None
+    relay_pins = evidence.FAULT_RELAY_PINS if profile is None else tuple(pulse.gpio for pulse in profile.pulses)
     try:
-        supported = esp32_with_pins(design, evidence.FAULT_RELAY_PINS)
+        supported = esp32_with_pins(design, relay_pins)
     except (KeyError, TypeError, ValueError):
         raise ValueError("project cannot be read") from None
     if supported is None:
-        pins = ", ".join(str(gpio) for gpio in evidence.FAULT_RELAY_PINS[:-1])
-        raise ValueError(f"the project needs one supported ESP32 with GPIO {pins} and "
-                         f"{evidence.FAULT_RELAY_PINS[-1]} connected")
+        pins = (str(relay_pins[0]) if len(relay_pins) == 1
+                else f"{', '.join(str(gpio) for gpio in relay_pins[:-1])} and {relay_pins[-1]}")
+        raise ValueError(f"the project needs one supported ESP32 with GPIO {pins} connected")
 
 
 def runtime_for(image: str, docker: str) -> emulator.Runtime:
@@ -391,13 +418,15 @@ def launch_once(private: Path, *, template: emulator.Launch, runtime: emulator.R
 
 
 def _observe(private: Path, *, template: emulator.Launch, runtime: emulator.Runtime,
-             expected: dict) -> tuple[str, bool, scenarios.Run]:
+             expected: dict, profile=None) -> tuple[str, bool, scenarios.Run]:
     launched = launch_once(private, template=template, runtime=runtime, expected=expected)
     if not launched.environment_ok:
         return launched.status, False, _unobserved_run(template.end_ns)
     try:
-        decoded = tap.decode(launched.tap_text, pins=scenarios.PINS, duration_ns=template.end_ns,
-                             method="emulated-peripheral")
+        pins = scenarios.PINS if profile is None else scenarios._profile_pins(profile)
+        kwargs = {} if profile is None else {"sequence_pads": tuple(pulse.gpio for pulse in profile.pulses)}
+        decoded = tap.decode(launched.tap_text, pins=pins, duration_ns=template.end_ns,
+                             method="emulated-peripheral", **kwargs)
     except Exception:  # noqa: BLE001 - an undecodable tap is not an observation
         return launched.status, False, _unobserved_run(template.end_ns)
     return launched.status, True, scenarios.Run(decoded=decoded, uart=launched.uart_text, status=launched.status)

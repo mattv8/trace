@@ -144,6 +144,46 @@ def test_boot_resets_detail_names_what_was_found():
     check_ = next(item for item in scenarios([run, run, run])["A1"].checks if item.name == "boot-resets-only")
     assert check_.status == "fail"
     assert "digital" in check_.detail and "363811176" in check_.detail
+    assert "GPIO25, 27 or 32" in check_.detail
+
+
+def test_boot_reset_detail_names_single_pad_without_conjunction():
+    from tracecad.esp32.scenarios import _boot_resets
+
+    run = good_run()
+    run.decoded.trace.resets[0].scope = "digital"
+    check_ = _boot_resets([run], (25,))
+    assert check_.status == "fail"
+    assert "on GPIO25 (" in check_.detail
+
+
+@pytest.mark.parametrize(("write", "status"), [
+    ("W 1 18 hold-clear\nR 2 2 1 12\nW 3 18 out\n", "pass"),
+    ("W 1 18 rtcio\nR 2 2 1 12\nW 3 18 out\n", "fail"),
+    ("W 1 18 hold-clear\nW 1 18 out\nR 2 2 1 12\n", "fail"),
+    ("W 1 18 hold-clear\nR 2 2 1 12\nW 2 18 out\n", "fail"),
+    ("W 1 18 hold-clear\nR 2 2 1 12\n", "fail"),
+])
+def test_boot_reset_with_decoded_hold_clear(write, status):
+    from esp32_fixtures import initial_pads
+
+    from tracecad.esp32.scenarios import Run, _boot_resets
+
+    text = "trace-tap 1\n" + initial_pads() + "R 0 f 1 1\n" + write
+    decoded = tap.decode(text, pins=[18], duration_ns=100, method="emulated-peripheral")
+    check_ = _boot_resets([Run(decoded=decoded, uart="", status="ended")], (18,))
+    assert check_.status == status
+
+
+def test_hold_clear_only_on_one_output_does_not_hide_other_setup():
+    from esp32_fixtures import initial_pads
+
+    from tracecad.esp32.scenarios import Run, _boot_resets
+
+    text = ("trace-tap 1\n" + initial_pads() + "R 0 f 1 1\nW 1 18 hold-clear\n"
+            "R 2 2 1 12\nW 3 19 out\n")
+    decoded = tap.decode(text, pins=[18, 19], duration_ns=100, method="emulated-peripheral")
+    assert _boot_resets([Run(decoded=decoded, uart="", status="ended")], (18, 19)).status == "pass"
 
 
 @pytest.mark.parametrize(("case", "scenario", "checks"), [
@@ -545,3 +585,85 @@ def test_peripheral_timed_detail_names_the_closing_edge(scenario, gpio):
     check = next(item for item in scenarios(runs)[scenario].checks if item.name == "peripheral-timed")
     assert check.status == "fail"
     assert "closing edge" in check.detail and "peripheral-timed" in check.detail
+def test_custom_profile_exposes_observation_independent_checks():
+    from pathlib import Path
+
+    from tracecad.esp32 import scenarios
+    from tracecad.esp32.acceptance_profile import parse_profile
+
+    profile = parse_profile(Path("firmware/esp32_profile_example/acceptance.json").read_bytes())
+    expected = scenarios.pulse_checks(profile)
+    results = scenarios.tier_a([], profile=profile)
+    assert list(expected) == [scenario.id for scenario in results]
+    assert all(expected[scenario.id] == tuple(check.name for check in scenario.checks) for scenario in results)
+    assert all(not scenario.passed for scenario in results)
+
+
+def test_legacy_profile_round_trips_with_repeated_busy_markers():
+    from tracecad.circuits.registry import legacy_acceptance_profile
+    from tracecad.esp32.acceptance_profile import parse_profile
+
+    profile = legacy_acceptance_profile()
+    assert profile.markers.count("busy") == 3
+    assert parse_profile(profile.model_dump_json().encode()) == profile
+
+
+def test_legacy_pins_are_read_from_registry_at_use(monkeypatch):
+    from pathlib import Path
+
+    from tracecad.circuits import registry
+    from tracecad.esp32 import scenarios as module
+    from tracecad.esp32.acceptance_profile import parse_profile
+
+    profile = parse_profile(Path("firmware/esp32_profile_example/acceptance.json").read_bytes())
+    monkeypatch.setattr(registry, "legacy_acceptance_profile", lambda: profile)
+    assert module.PINS == (18, 19, 33)
+    common, *_ = module.common_observation_checks([good_run()] * 3)
+    assert next(check for check in common if check.name == "pins").status == "fail"
+
+
+def test_custom_profile_accepts_its_pulses_and_rejects_wrong_contract():
+    from pathlib import Path
+
+    from tracecad.esp32 import scenarios as module
+    from tracecad.esp32.acceptance_profile import parse_profile
+
+    profile = parse_profile(Path("firmware/esp32_profile_example/acceptance.json").read_bytes())
+    run = good_run()
+    trace = run.decoded.trace
+    trace.pins = [18, 19, 33]
+    trace.initial = {str(pin): trace.initial["25"].model_copy() for pin in trace.pins}
+    trace.audits = {str(pin): trace.audits["25"].model_copy() for pin in trace.pins}
+    trace.events = [event for event in trace.events if event.gpio in (25, 27)]
+    for event in trace.events:
+        old_gpio = event.gpio
+        event.gpio = {25: 18, 27: 19}[old_gpio]
+        if event.source.startswith("sig"):
+            event.source = {25: "sig89", 27: "sig90"}[old_gpio]
+        if event.drive == "low" and event.timed_by == "peripheral":
+            event.t_ns -= {25: 150_000_000, 27: 100_000_000}[old_gpio]
+    run.uart = ("TRACE_TARGET native-rmt\nTRACE_CHECK ready 1\nTRACE_CHECK fan 1\n"
+                "TRACE_CHECK pump 1\nTRACE_CHECK done 1\nTRACE_WAIT fan 0 123\nTRACE_WAIT pump 0 123\n")
+    results = module.tier_a([run, run, run], profile=profile)
+    assert all(result.passed for result in results)
+    assert not all(result.passed for result in module.tier_a([run, run, run]))
+    mutants = []
+    wrong_wait = run.model_copy(deep=True)
+    wrong_wait.uart = wrong_wait.uart.replace("TRACE_WAIT pump 0", "TRACE_WAIT pump 1")
+    mutants.append((wrong_wait, "profile-sequence", "waits"))
+    wrong_marker = run.model_copy(deep=True)
+    wrong_marker.uart = wrong_marker.uart.replace("TRACE_CHECK done 1", "TRACE_CHECK done 0")
+    mutants.append((wrong_marker, "profile-sequence", "markers"))
+    wrong_signal = run.model_copy(deep=True)
+    next(event for event in wrong_signal.decoded.trace.events if event.source == "sig89").source = "sig87"
+    mutants.append((wrong_signal, "profile-pulse-fan", "source"))
+    wrong_width = run.model_copy(deep=True)
+    next(event for event in wrong_width.decoded.trace.events
+         if event.gpio == 18 and event.timed_by == "peripheral").t_ns -= 10_000
+    mutants.append((wrong_width, "profile-pulse-fan", "width"))
+    touched = run.model_copy(deep=True)
+    touched.decoded.trace.audits["33"].register_writes = 1
+    mutants.append((touched, "profile-idle", "gpio33-untouched"))
+    for mutant, scenario_id, check_name in mutants:
+        results = module.tier_a([mutant, mutant, mutant], profile=profile)
+        assert failed({result.id: result for result in results}, scenario_id, check_name)

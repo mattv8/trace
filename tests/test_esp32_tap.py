@@ -202,6 +202,35 @@ def test_first_write_per_pad_is_the_earliest_one():
     assert run(BASE + "W 5 25 pin\nW 7 25 out\n").first_writes == {"25": 5}
 
 
+@pytest.mark.parametrize("gpio", [1, 3, *range(5, 12), *range(16, 20), *range(21, 24)])
+def test_hold_clear_is_audited_but_not_a_configuring_write(gpio):
+    result = decode(BASE + f"W 1 {gpio} hold-clear\nW 3 {gpio} rtcio\n",
+                    pins=[gpio], duration_ns=100, method=METHOD)
+    assert result.trace.audits[str(gpio)].register_writes == 2
+    assert result.first_writes == {str(gpio): 3}
+
+
+def test_hold_clear_alone_still_makes_a_pad_touched():
+    from tracecad.pintrace import untouched
+
+    result = decode(BASE + "W 1 21 hold-clear\n", pins=[21], duration_ns=100, method=METHOD)
+    assert result.first_writes == {}
+    assert not untouched(result.trace, 21)
+
+
+def test_hold_clear_inside_fault_pair_remains_in_fault_writes():
+    result = decode(BASE + "F 1 0 begin\nW 1 18 hold-clear\nF 1 0 end\n",
+                    pins=[18], duration_ns=100, method=METHOD)
+    assert result.faults[0].writes[0].field == "hold-clear"
+    assert result.trace.audits["18"].register_writes == 1
+
+
+@pytest.mark.parametrize("gpio", [0, 2, 4, *range(12, 16), 20, *range(24, 40)])
+def test_hold_clear_rejects_unmapped_gpio(gpio):
+    with pytest.raises(ValueError, match="register"):
+        run(BASE + f"W 1 {gpio} hold-clear\n")
+
+
 def test_write_inside_fault_pair_is_recorded_as_a_first_write():
     assert run(BASE + "F 1 0 begin\nW 1 25 out\nF 1 0 end\n").first_writes == {"25": 1}
 
@@ -427,6 +456,35 @@ def test_reset_pad_provenance_accepts_initial_and_ordered_digital_release():
     assert result.trace.events[0].source == "reset-pad"
 
 
+def test_custom_sequence_and_reset_pad_are_independent():
+    text = BASE + "R 1 7 8 8\nP 1 18 Z N reset-pad c\nP 2 25 H N gpio c\nP 3 18 H N gpio c\n"
+    result = decode(text, pins=[18, 25, 26], duration_ns=100, method=METHOD, sequence_pads=(18,))
+    assert [item for item in result.sequence if item.startswith("P")] == ["P18 hiz", "P18 high"]
+
+
+@pytest.mark.parametrize("gpio", [*range(20), *range(21, 24), *range(25, 28), 32, 33])
+def test_new_reset_pad_is_valid_even_when_not_a_sequence_pad(gpio):
+    pads = list(_INITIAL)
+    pads[gpio] = f"P 0 {gpio} Z N reset-pad c"
+    text = "\n".join(["trace-tap 1", *pads, "R 0 f 1 1",
+                      "R 1 7 8 8", f"P 1 {gpio} Z N reset-pad c", ""])
+    result = decode(text, pins=[gpio], duration_ns=100, method=METHOD, sequence_pads=())
+    assert result.trace.events[0].source == "reset-pad"
+    assert not any(item.startswith("P") for item in result.sequence)
+
+
+@pytest.mark.parametrize("gpio", [20, 24, *range(28, 32), *range(34, 40)])
+@pytest.mark.parametrize("initial", [True, False])
+def test_reset_pad_rejects_unowned_gpio(gpio, initial):
+    pads = list(_INITIAL)
+    if initial:
+        pads[gpio] = f"P 0 {gpio} Z N reset-pad c"
+    tail = "" if initial else f"R 1 7 8 8\nP 1 {gpio} Z N reset-pad c\n"
+    with pytest.raises(ValueError, match="reset-pad"):
+        decode("\n".join(["trace-tap 1", *pads, "R 0 f 1 1", tail]),
+               pins=[gpio], duration_ns=100, method=METHOD, sequence_pads=())
+
+
 @pytest.mark.parametrize("records", [
     "P 1 25 Z N reset-pad c\n",
     "P 1 25 Z N reset-pad c\nR 1 7 8 8\n",
@@ -437,7 +495,7 @@ def test_reset_pad_provenance_accepts_initial_and_ordered_digital_release():
     "R 1 7 8 8\nP 1 25 H N reset-pad c\n",
     "R 1 7 8 8\nP 1 25 Z U reset-pad c\n",
     "R 1 7 8 8\nP 1 25 Z N reset-pad p\n",
-    "R 1 7 8 8\nP 1 26 Z N reset-pad c\n",
+    "R 1 7 8 8\nP 1 20 Z N reset-pad c\n",
     "R 1 7 8 8\nP 1 25 Z N reset-pad c\nP 1 25 Z N reset-pad c\n",
     "R 1 7 8 8\nP 1 25 H N gpio c\nP 1 25 Z N reset-pad c\n",
 ])

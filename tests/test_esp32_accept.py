@@ -16,7 +16,7 @@ from test_esp32_scenarios import SPECS, UART
 
 from tracecad import evidence, pintrace
 from tracecad.cli import example
-from tracecad.esp32 import accept, emulator, flash, runs
+from tracecad.esp32 import accept, emulator, flash, runs, scenarios
 from tracecad.lab_evidence import firmware_view
 from tracecad.store import Store
 
@@ -255,6 +255,115 @@ def test_pulse_subject_uses_the_fixture_record_profile(world):
     write_fixture_record(world, subject="fixture", profile="fixture-native-rmt")
     result = run_accept(world)
     assert read_record(world, result.record_sha256).subject.target == "fixture-native-rmt"
+
+
+def install_profile_record(world, profile):
+    raw = profile.model_dump_json().encode()
+    source = b"// Synthetic source for the emulator stand-in.\n"
+    source_hash = hashlib.sha256(source).hexdigest()
+    sources = dict.fromkeys(profile.sources, source_hash)
+    write_fixture_record(world, profile="fixture-profile-rmt", controller_sources=sources, pio_env="native-rmt",
+                         fixture_commit=SOURCE, fixture_commit_verified=True,
+                         acceptance_profile={"sha256": profile.sha256, "file_sha256": hashlib.sha256(raw).hexdigest()})
+    for name in CONTROLLER:
+        (world.fixture.sources / name).unlink()
+    for name in profile.sources:
+        for root in (world.build / "sources", world.fixture.sources):
+            destination = root / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(source)
+    (world.build / "acceptance.json").write_bytes(raw)
+
+
+def test_pulse_runtime_binds_custom_profile(world):
+    from tracecad.circuits.registry import legacy_acceptance_profile
+
+    profile = legacy_acceptance_profile()
+    install_profile_record(world, profile)
+    result = run_accept(world)
+    record = read_record(world, result.record_sha256)
+    assert result.gate.gate == "firmware-profile-pulses"
+    assert result.gate.passed, result.gate.blockers
+    assert record.acceptance_profile == profile
+    assert record.acceptance_profile_sha256 == profile.sha256
+    assert record.acceptance_kind == "pulses"
+    assert record.subject.controller_sources_sha256 == {
+        name: hashlib.sha256((world.fixture.sources / name).read_bytes()).hexdigest() for name in profile.sources
+    }
+    build = next(item.description for item in record.interventions if item.id == "build-record")
+    assert profile.sha256 in build
+    assert hashlib.sha256((world.build / "build.json").read_bytes()).hexdigest() in build
+    assert any(item.id == item.kind == "acceptance-profile" and item.image_sha256 == profile.sha256
+               for item in record.interventions)
+
+
+def test_project_pin_check_uses_profile_pulses(world, monkeypatch):
+    from tracecad.circuits.registry import legacy_acceptance_profile
+
+    profile = legacy_acceptance_profile().model_copy(update={
+        "pulses": (legacy_acceptance_profile().pulses[0].model_copy(update={"gpio": 26}),),
+    })
+    seen = []
+    monkeypatch.setattr(accept, "esp32_with_pins", lambda design, pins: seen.append(tuple(pins)) or object())
+    accept.require_esp32(world.store, PROJECT, profile=profile)
+    assert seen == [(26,)]
+
+
+def test_project_pin_check_formats_one_profile_pin(world):
+    from tracecad.circuits.registry import legacy_acceptance_profile
+
+    legacy = legacy_acceptance_profile()
+    profile = legacy.model_copy(update={"pulses": (legacy.pulses[0].model_copy(update={"gpio": 18}),)})
+    with pytest.raises(ValueError, match=r"GPIO 18 connected$"):
+        accept.require_esp32(world.store, PROJECT, profile=profile)
+
+
+def test_prepare_reads_profile_before_checking_real_project_pins(world):
+    from tracecad.esp32 import accept_faults
+    from tracecad.esp32.acceptance_profile import parse_profile
+
+    example_path = Path(__file__).resolve().parents[1] / "firmware/esp32_profile_example"
+    raw = (example_path / "acceptance.json").read_bytes()
+    profile = parse_profile(raw)
+    sources = {}
+    for name in profile.sources:
+        content = (example_path / name).read_bytes()
+        sources[name] = hashlib.sha256(content).hexdigest()
+        for root in (world.build / "sources", world.fixture.sources):
+            destination = root / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(content)
+    (world.build / "acceptance.json").write_bytes(raw)
+    write_fixture_record(world, profile="fixture-profile-rmt", controller_sources=sources, pio_env="native-rmt",
+                         fixture_commit=SOURCE, fixture_commit_verified=True,
+                         acceptance_profile={"sha256": profile.sha256, "file_sha256": hashlib.sha256(raw).hexdigest()})
+    for name in CONTROLLER:
+        (world.fixture.sources / name).unlink()
+    design = esp32_board("profile-board")
+    pins = next(part for part in design["components"] if part["ref"] == "U1")["pins"]
+    for pad in ("11", "13", "15"):
+        del pins[pad]
+    pins.update({"30": "GPIO18", "32": "GPIO19"})
+    world.store.save(design, None)
+    with pytest.raises(ValueError, match="unknown fault case"):
+        accept_faults.accept_faults(world.store, "profile-board", world.fixture, image=IMAGE, qemu=world.qemu,
+                                   docker=str(world.docker), cases=["A6-pro"], query_timeout_s=30.0)
+    assert world.calls() == []
+
+    def prepare(project):
+        return accept.prepare(world.store, project, world.fixture, image=IMAGE, qemu=world.qemu,
+                              docker=str(world.docker), end_ns=END_NS, seed=1,
+                              wall_timeout_s=30.0, query_timeout_s=30.0)
+
+    assert prepare("profile-board").record.acceptance_profile == profile
+    with pytest.raises(ValueError, match="GPIO 18 and 19 connected"):
+        prepare(PROJECT)
+    result = run_accept(world, project="profile-board")
+    record = evidence.parse((world.store.evidence_dir("profile-board") / f"{result.record_sha256}.json").read_text())
+    assert result.gate.gate == "firmware-profile-pulses"
+    assert record.acceptance_profile == profile
+    assert [item.id for item in record.scenarios] == list(scenarios.pulse_checks(profile))
+    assert not result.gate.passed  # The stand-in runs the garage fixture, not this profile.
 
 
 def test_pulse_production_record_runs_but_cannot_pass_fixture_gate(world):
