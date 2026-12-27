@@ -8,10 +8,10 @@ import sexpdata
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import unary_union
 
+from tracecad.circuits.garage.policy import layout_matches
 from tracecad.cli import example
 from tracecad.jobs import Jobs
 from tracecad.pcb import _prepare
-from tracecad.qualification import garage_layout_matches
 from tracecad.sim.parity import board_parity
 from tracecad.store import Store
 from tracecad.worker import _schematic_wire_counts, run_job
@@ -132,7 +132,7 @@ def test_native_garage_keeps_its_routing_when_every_unused_pad_becomes_a_no_conn
     assert not [f for f in project["findings"] if f.get("severity") == "error"]
     assert not any(f["code"] == "routing_stale" for f in project["findings"])
     assert project["design"]["routing"]["fingerprint"] != routed["design"]["routing"]["fingerprint"]
-    assert garage_layout_matches(project["design"])
+    assert layout_matches(project["design"])
     source = store.source(project["name"], project["revision"])
     board = source / "board.kicad_pcb"
     assert copper(board) == copper(store.source(routed["name"], routed["revision"]) / "board.kicad_pcb")

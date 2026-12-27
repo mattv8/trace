@@ -224,7 +224,7 @@ class Jobs:
                 evidence_stale = (gate.get("firmware_binding") != current
                                   or gate.get("firmware") != current.get("evaluation")
                                   or bool(_firmware_reasons(design, job["revision"], current)))
-                self._verify_garage_gate(directory, design, job["revision"], gate)
+                self._verify_model_gate(directory, design, job["revision"], gate)
             except Exception:  # noqa: BLE001 - unavailable evidence must invalidate the package
                 evidence_stale = True
             if newer or self.store.inspect(name)["revision"] != job["revision"] or evidence_stale:
@@ -329,7 +329,7 @@ class Jobs:
             with (_lock(directory.parent / ".queue.lock"),
                   self.store.release_read(name, revision) as design,
                   ledger.frozen(revision) as snapshot):
-                self._verify_garage_gate(directory, design, revision, gate)
+                self._verify_model_gate(directory, design, revision, gate)
                 newer = any(other.get("kind") == "manufacturing" and other.get("revision") == revision
                             and other["id"] != job_id and other["created_at"] >= job["created_at"]
                             for other in self._jobs(directory.parent))
@@ -357,7 +357,7 @@ class Jobs:
             handle.close()
             raise
 
-    def _verify_garage_gate(self, directory: Path, design: dict, revision: str, gate: dict) -> None:
+    def _verify_model_gate(self, directory: Path, design: dict, revision: str, gate: dict) -> None:
         from . import lab
         from .pcbway import _read_json, _simulation_reasons
 
@@ -369,7 +369,10 @@ class Jobs:
             model = lab.model_for(design)
         except (KeyError, TypeError, ValueError):
             model = None
-        if (model is None or model.id != "garage") and (report or {}).get("profile") != "garage":
+        profile = (report or {}).get("profile")
+        report_model = lab.model_named(profile) if isinstance(profile, str) else None
+        if ((model is None or model.export is None)
+                and (report_model is None or report_model.export is None)):
             return
         if (not _regular_file(report_path) or gate.get("simulation_sha256") != _digest(report_path)
                 or _simulation_reasons(report_path.parent, design, revision)):

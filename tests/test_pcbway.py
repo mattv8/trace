@@ -10,6 +10,7 @@ import pytest
 from pypdf import PdfWriter
 
 from tracecad import pcbway
+from tracecad.circuits.garage import policy
 from tracecad.firmware.inventory import inventory
 from tracecad.firmware.qualification import digest as firmware_digest
 from tracecad.firmware.qualification import evaluate
@@ -619,11 +620,11 @@ def test_export_rechecks_layout_even_with_matching_report_digest(tmp_path):
 
 def test_garage_policy_requires_current_inventory_and_named_checks():
     runs = passing_garage_runs()
-    assert pcbway._garage_policy_reasons(runs) == []
-    assert pcbway._garage_policy_reasons(runs[:-1])
+    assert policy.run_reasons(runs) == []
+    assert policy.run_reasons(runs[:-1])
     command = next(run for run in runs if run["settings"]["scenario"] == "handover_command")
     command["checks"] = [check for check in command["checks"] if check["name"] != "Command pulse width"]
-    assert pcbway._garage_policy_reasons(runs)
+    assert policy.run_reasons(runs)
 
 
 def test_failed_handover_continuity_check_blocks_archive(ready):

@@ -36,25 +36,12 @@ def example(name: str) -> dict:
         raise ValueError("unknown example")
     bundled = Path(__file__).parent / "examples"
     directory = (bundled if bundled.is_dir() else ROOT / "examples") / name
-    data = json.loads((directory / "design.json").read_text())
-    if name == "garage-controller":
-        for block in ("power", "usb"):
-            fragment = json.loads((directory / f"{block}.json").read_text())
-            for key in ("components", "notes"):
-                data[key].extend(fragment[key])
-        layout = json.loads((directory / "layout.json").read_text())
-        data["routing"] = json.loads((directory / "routing.json").read_text())
-        parts = {part["ref"]: part for part in data["components"]}
-        for ref, part in parts.items():
-            part["x"], part["y"] = layout["positions"][ref]
-            part["rotation"] = layout["rotation"].get(ref, 0)
-        for footprint, refs in layout["packages"].items():
-            for ref in refs:
-                parts[ref]["footprint"] = footprint
-        data["notes"].extend(layout["notes"])
-        data["constraints"]["assembly_references_only"] = True
-        data["autoroute"] = True
-    return data
+    from .circuits import registry
+
+    model = next((model for model in registry.CIRCUIT_MODELS if model.example == name), None)
+    if model is not None and model.assemble is not None:
+        return model.assemble(directory)
+    return json.loads((directory / "design.json").read_text())
 
 
 def configure_kicad() -> None:

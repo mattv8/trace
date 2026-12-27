@@ -8,21 +8,21 @@ from tracecad.cli import example
 
 
 def test_garage_layout_is_the_stamped_one_or_its_restamp():
-    from tracecad.qualification import garage_layout_matches
+    from tracecad.circuits.garage.policy import layout_matches
 
     design = example("garage-controller")
-    assert garage_layout_matches(design)
+    assert layout_matches(design)
     # What a save stores once further unused pads of this board are listed as no-connects.
     design["routing"]["fingerprint"] = "8759a364639c6d72a571b8c68c804c166f9c884e3a65356cd7090d99de12d9e7"
-    assert garage_layout_matches(design)
+    assert layout_matches(design)
     design["routing"]["fingerprint"] = "0" * 64
-    assert not garage_layout_matches(design)
+    assert not layout_matches(design)
     design = example("garage-controller")
     design["routing"]["segments"][0][1] += 0.1
-    assert not garage_layout_matches(design)
+    assert not layout_matches(design)
     design = example("garage-controller")
     design["components"][0]["x"] += 0.1
-    assert not garage_layout_matches(design)
+    assert not layout_matches(design)
 
 
 def divider():

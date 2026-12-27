@@ -27,10 +27,12 @@ from tracecad import cosim
 from tracecad.cosim import Drive
 from tracecad.engine import Record
 from tracecad.evidence import StimulusInput
-from tracecad.lab_models import CircuitModel, number, select
+from tracecad.lab_models import CircuitModel, FaultReplay, number, select
 from tracecad.pintrace import PinTrace
 from tracecad.sim.characterization.records import Limit
 
+from . import policy
+from .example import assemble
 from .parts import (
     ASSUMPTIONS,
     BULK_STORAGE,
@@ -1473,6 +1475,23 @@ GARAGE_QUALIFICATION = (
       for scenario in ("handover", "handover_command") for voltage in _INPUT_RANGE_V),
 )
 
+def _fault_settings(settings: dict) -> dict:
+    if settings.get("scenario", "door") != "door" or settings.get("fault", "none") != "none":
+        raise ValueError("Recorded fault replay requires scenario door and fault none.")
+    return GarageSettings.model_validate({**settings, "scenario": "door", "fault": "none"}).model_dump()
+
+
+def _fault_run(design, settings, trace, declared, scenario):
+    timeline = cosim.fault_timeline(trace, declared, scenario, command_s=DRIVE_COMMAND_S, channels=CHANNEL_GPIO)
+    from .fault_replay import run_fault
+
+    result = run_fault(design, settings, timeline)
+    refused = {"kind": "pin-trace", "sha256": timeline.identity["sha256"]}
+    result["stimulus"] = refused if result["status"] == "unavailable" else timeline.identity
+    result["fault_case"] = timeline.scenario_id
+    return result
+
+
 GARAGE = CircuitModel(
     id="garage",
     label="Garage",
@@ -1484,4 +1503,10 @@ GARAGE = CircuitModel(
     qualification=GARAGE_QUALIFICATION,
     replay=replay_model,
     capture_sha256=_capture_sha256,
+    assemble=assemble,
+    export=policy.EXPORT,
+    fault_replay=FaultReplay(settings=_fault_settings, run=_fault_run),
+    # Preserve the exact pre-supervisor circuit and its failing transfer evidence
+    # for saved projects. A changed part, value, package or connection is a new circuit.
+    earlier_circuits=frozenset({"ea815ff0847d72578fe7b1b827af24a98bf5d9cf5c34b694c6325d5956fc07a6"}),
 )
