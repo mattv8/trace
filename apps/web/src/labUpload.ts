@@ -51,7 +51,7 @@ export function checkFile(probe: UploadProbe, role: UploadRole, flashBytes: numb
   return ''
 }
 
-export function checkSet(files: { probe: UploadProbe; role: UploadRole | null }[], _flashBytes: number): string {
+export function checkSet(files: { probe: UploadProbe; role: UploadRole | null }[]): string {
   if (!files.length) return 'Choose the firmware files.'
   const unknown = files.find(file => !file.role)
   if (unknown) return `Can't tell what ${unknown.probe.name} is. Choose its type.`
