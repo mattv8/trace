@@ -186,30 +186,31 @@ need an explanation:
 
 ## Results and accuracy
 
-All 108 cases pass. Runs on 2026-12-24 gave:
+All 108 cases pass. Runs on 2026-12-26, with R15 at 33 kΩ, gave:
 
-| Metric | ngspice 47, macOS arm64 | ngspice 45.2, Ubuntu arm64 |
+| Metric | ngspice 47, macOS arm64 | Release ngspice 45.2, Linux x86-64 |
 |---|---|---|
-| Lowest 3V3, typical delay | 3.08830595 V | 3.08832699 V |
-| Lowest 3V3, doubled delay | 3.04408096 V | 3.04410128 V |
+| Lowest 3V3, typical delay | 3.09128157 V | 3.09130048 V |
+| Lowest 3V3, doubled delay | 3.04702039 V | 3.04703926 V |
 | Highest 3V3 | 3.49986597 V | 3.49986570 V |
-| Contact closure | 249.187–249.826 ms | 249.184–249.827 ms |
+| Contact closure | 249.191–249.826 ms | 249.184–249.827 ms |
 
 The weakest cases are an abrupt loss at 500 mA in the low corner. The input
 voltage hardly matters there: 12, 20 and 30 V differ by less than 0.05 mV. They
-leave 88 mV of margin above 3.0 V, or 44 mV with the doubled delay.
+leave 91 mV of margin above 3.0 V, or 47 mV with the doubled delay. With the
+earlier 51 kΩ it was 88 and 44 mV.
 
 Three comparisons support these minima. The tests repeat the first two and allow
 0.5 mV:
 
 - **Finer time steps, three cases.** Solver time points every 250 ns around the
-  change move the weakest minimum of each direction by at most 0.13 mV.
+  change move the weakest minimum of each direction by at most 0.29 mV.
 - **A separate solution, three cases.** A fixed-step Runge-Kutta program for the
   mux, storage and USB regulator differs by at most 0.13 mV and 0.05 µs. It covers
   an abrupt loss at 500 mA in the low corner: 12 V with both delays, and 30 V with
   the doubled one.
 - **Other solver builds, all 108 cases.** The two ngspice versions differ by at most
-  0.23 mV. CI solves every case again on x86-64 and keeps the report as the
+  0.25 mV. CI solves every case again on x86-64 and keeps the report as the
   artifact `transfer-gate`.
 
 These comparisons check the solution of the model, not the model. The
@@ -225,8 +226,8 @@ The tests also solve circuits and commands that the gate must reject:
 | Changed | Result |
 |---|---|
 | Original circuit without U7, 20 V, 100 mA, nominal corner | 3V3 falls to 1.4 V. The contact closes for 101 ms instead of 250 ms. |
-| Storage bank C28 removed, doubled delay | 3V3 falls to 2.96 V. The supervisor resets the MCU. |
-| C28 and the MCU rail capacitors at a fifth of their value | 3V3 falls to 2.89 V. The supervisor resets the MCU. |
+| Storage bank C28 removed, doubled delay | 3V3 falls to 2.97 V. The supervisor resets the MCU. |
+| C28 and the MCU rail capacitors at a fifth of their value | 3V3 falls to 2.90 V. The supervisor resets the MCU. |
 | Mux 20 times slower | 3V3 falls to 2.3 V on a loss and 2.5 V on a return. |
 | No USB | No source takes the load over. |
 | Command 1 ms too short or too long, or a captured command of 249 ms | The width check fails, although the command spans the change. |
@@ -234,13 +235,17 @@ The tests also solve circuits and commands that the gate must reject:
 | A run counted for another voltage, load, corner, direction or delay | The samples contradict the declared case. |
 | Samples removed around the change | The samples left do not show the break. |
 
-Removing C28 alone at the typical delay still passes with 3.037 V. The gate does
+Removing C28 alone at the typical delay still passes with 3.041 V. The gate does
 not prove that every part is necessary.
 
 With a light load the rail can stay above the new source for up to 0.16 ms. The
 new path then waits much longer than the mux delay, which only the release of the
 old path still shows.
 
-In 39 cases the USB path starts with reverse current, because the Lab's mux model
-blocks only above 42 mV. `reverse_path_a` reports its peak: up to 0.31 A on
-ngspice 47 and 0.38 A on 45.2. No check limits it.
+In 37 cases the USB path starts with reverse current, because the Lab's mux model
+blocks only above 42 mV. `reverse_path_a` reports its peak: up to 0.82 A on
+ngspice 47 and 0.50 A on 45.2. The peak depends on the solver's time steps, so do not
+read it as a rating. With steps 4 and 16 times finer, two 12 V cases give 0.50 and
+0.32 A at the typical delay, and 0.67 and 0.59 A at the doubled one. With 51 kΩ both stay
+between 0.30 and 0.33 A, so the peak may be higher now. The pulse lasts about 1 to 3 µs
+and carries about 0.1 µC with either resistor. No check limits it.

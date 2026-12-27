@@ -154,7 +154,7 @@ def test_every_loss_of_the_storage_multiplies_its_marked_value(design, ambient, 
 
 
 @pytest.mark.parametrize("divider, percent, upper, lower", [
-    ("feedback-divider", 0.2375, {"R10": 100e3}, {"R11": 42.2e3}), ("monitor-divider", 1.55, {"R12": 100e3}, {"R13": 13.3e3, "R15": 51e3})])
+    ("feedback-divider", 0.2375, {"R10": 100e3}, {"R11": 42.2e3}), ("monitor-divider", 1.55, {"R12": 100e3}, {"R13": 13.3e3, "R15": 33e3})])
 def test_the_arms_of_a_divider_move_apart(design, divider, percent, upper, lower):
     compiled = service._compile(case_with(design, **{divider: percent}), {})[2]["models"]
     for arm, sign in ((upper, 1), (lower, -1)):
