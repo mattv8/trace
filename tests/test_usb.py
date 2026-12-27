@@ -1,4 +1,5 @@
 import json
+import os
 import re
 from pathlib import Path
 
@@ -61,12 +62,9 @@ def test_esd_protection_covers_both_data_lines():
     }
 
 
-def test_part_footprints_exist_and_all_connected_pads_exist(monkeypatch):
-    root = Path(__file__).resolve().parents[1]
-    library = root / ".sessions/trace/kicad/KiCad/KiCad.app/Contents/SharedSupport/footprints"
-    if not library.exists():
-        pytest.skip("local KiCad footprint library is unavailable")
-    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(library))
+@pytest.mark.kicad("KICAD10_FOOTPRINT_DIR")
+def test_part_footprints_exist_and_all_connected_pads_exist():
+    library = Path(os.environ["KICAD10_FOOTPRINT_DIR"])
 
     for part in components().values():
         lib, name = part["footprint"].split(":")
@@ -76,14 +74,10 @@ def test_part_footprints_exist_and_all_connected_pads_exist(monkeypatch):
         assert set(part["pins"]) <= pads, part["ref"]
 
 
-def test_usb_edge_variant_preserves_non_silkscreen_geometry(monkeypatch):
-    library = Path(__file__).resolve().parents[1] / (
-        ".sessions/trace/kicad/KiCad/KiCad.app/Contents/SharedSupport/footprints"
-    )
+@pytest.mark.kicad("KICAD10_FOOTPRINT_DIR")
+def test_usb_edge_variant_preserves_non_silkscreen_geometry():
+    library = Path(os.environ["KICAD10_FOOTPRINT_DIR"])
     source = library / "Connector_USB.pretty/USB_C_Receptacle_HRO_TYPE-C-31-M-12.kicad_mod"
-    if not source.is_file():
-        pytest.skip("local pinned KiCad footprint is unavailable")
-    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(library))
     original = sexpdata.loads(source.read_text())
     variant = edge_footprint(EDGE_USB)
 

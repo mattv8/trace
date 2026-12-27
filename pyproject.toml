@@ -33,5 +33,6 @@ build-backend = "hatchling.build"
 dev = ["pytest>=8", "ruff>=0.11"]
 
 [tool.pytest.ini_options]
+markers = ["kicad(*variables): needs KiCad; skipped unless KICAD_CLI resolves to an executable and each named variable is set"]
 testpaths = ["tests"]
 pythonpath = ["."]

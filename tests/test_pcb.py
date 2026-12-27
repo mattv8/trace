@@ -56,7 +56,7 @@ def test_generated_project_contains_routing_rules(tmp_path, monkeypatch, layers,
     }]
 
 
-@pytest.mark.skipif(not os.getenv("KICAD_CLI"), reason="requires KiCad")
+@pytest.mark.kicad
 def test_native_drc_enforces_generated_rules(tmp_path, monkeypatch):
     library(tmp_path, monkeypatch)
     generate({**design(), "layers": 4}, tmp_path)
@@ -174,7 +174,7 @@ def test_invalid_plane_cutout(tmp_path, monkeypatch, cutout, layers, ground):
     assert any(f["code"] == "invalid_plane_cutout" and f["severity"] == "error" for f in findings)
 
 
-@pytest.mark.skipif(not os.getenv("KICAD_CLI"), reason="requires KiCad")
+@pytest.mark.kicad
 def test_native_refill_excludes_design_keepout(tmp_path, monkeypatch):
     from tracecad.worker import run_job
 
@@ -459,7 +459,7 @@ def test_unrelated_footprint_zone_is_rejected(tmp_path, monkeypatch):
     assert "(segment " not in dest.read_text()
 
 
-@pytest.mark.skipif(not os.getenv("KICAD_CLI"), reason="requires KiCad")
+@pytest.mark.kicad
 def test_clockwise_rotation_matches_native_pad_placement_and_route(tmp_path, monkeypatch):
     library(tmp_path, monkeypatch)
     path = tmp_path / "footprints" / "Test.pretty" / "R.kicad_mod"

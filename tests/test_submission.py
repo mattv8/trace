@@ -1,6 +1,5 @@
 import copy
 import json
-import os
 import shutil
 
 import pytest
@@ -253,11 +252,8 @@ def test_assumption_reviews_reopen_on_design_or_generated_source_change(tmp_path
     assert entries["contacts"]["status"] == "resolved"
 
 
-@pytest.mark.skipif(
-    not shutil.which(os.getenv("KICAD_CLI", "kicad-cli")) or not shutil.which("ngspice")
-    or not os.getenv("KICAD10_FOOTPRINT_DIR"),
-    reason="requires KiCad and ngspice",
-)
+@pytest.mark.kicad("KICAD10_FOOTPRINT_DIR")
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 def test_real_passive_submission_http_and_staleness(tmp_path):
     store = Store(tmp_path / "store")
     project = store.save(passive_design(), None)

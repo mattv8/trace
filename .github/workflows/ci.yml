@@ -343,7 +343,7 @@ jobs:
             if [ "${#parent_list[@]}" -ne 3 ]; then
               echo "changed=true" >> "$GITHUB_OUTPUT"
             else
-              changes=$(git diff --name-only HEAD^1 HEAD -- .github/workflows/ci.yml docker docker-compose.yml .env.example tools/esp32/qemu tools/ngspice tracecad examples firmware/rmt_host firmware/esp32_guest tests/stack tests/test_coupling_native.py tests/coupling_fixtures.py tests/test_firmware_confine.py tests/test_sim_private.py tools/renode tools/mcu apps/web pyproject.toml uv.lock LICENSE .dockerignore)
+              changes=$(git diff --name-only HEAD^1 HEAD -- .github/workflows/ci.yml docker docker-compose.yml .env.example tools/esp32/qemu tools/ngspice tracecad examples firmware/rmt_host firmware/esp32_guest tests tools/renode tools/mcu apps/web pyproject.toml uv.lock LICENSE .dockerignore)
               if [ -n "$changes" ]; then
                 echo "changed=true" >> "$GITHUB_OUTPUT"
               else
@@ -390,6 +390,10 @@ jobs:
       - name: Smoke test release image and patched emulator
         if: steps.changes.outputs.changed == 'true'
         run: docker run --rm --network none trace:ci sh docker/scripts/smoke.sh
+      - name: Run the tests that need KiCad in the release image
+        if: steps.changes.outputs.changed == 'true'
+        timeout-minutes: 30
+        run: bash tests/stack/kicad.sh trace:ci
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         if: steps.changes.outputs.changed == 'true'
         with:

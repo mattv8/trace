@@ -1,6 +1,5 @@
 import copy
 import json
-import os
 import re
 
 import pytest
@@ -16,10 +15,7 @@ from tracecad.sim.parity import board_parity
 from tracecad.store import Store
 from tracecad.worker import _schematic_wire_counts, run_job
 
-pytestmark = pytest.mark.skipif(
-    not os.getenv("KICAD_CLI") or not os.getenv("KICAD10_FOOTPRINT_DIR"),
-    reason="requires native KiCad and footprint libraries",
-)
+pytestmark = pytest.mark.kicad("KICAD10_FOOTPRINT_DIR")
 
 GARAGE_FOOTPRINTS = 62
 CONTACT_NETS = ["DOOR_A", "DOOR_B", "LIGHT_A", "LIGHT_B", "LOCK_A", "LOCK_B"]
