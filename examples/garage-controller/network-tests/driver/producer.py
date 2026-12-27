@@ -1,10 +1,11 @@
 """Produces the stored observation files and pin taps of the four scenarios: the real scripts (driver.script) run
 against the deterministic fake peers of fakes.py, writing the observation file and the tap. Nothing is written by hand.
 
-    python examples/garage-controller/network-tests/driver/producer.py <empty output directory> [scenario-id]
+    PYTHONPATH=examples/garage-controller/network:tools/esp32/netsim python examples/garage-controller/network-tests/driver/producer.py <empty output directory> [scenario-id]
     -> <scenario-id>-observations.jsonl, <scenario-id>-tap.txt, <scenario-id>-run.json (all four without an id)
 
-The tests regenerate the same bytes and compare them with the stored files in network-tests/data.
+Install the pinned netsim test dependencies from tools/esp32/netsim/requirements.txt first. The tests regenerate the
+same bytes and compare them with the stored files in network-tests/data.
 """
 
 import contextlib

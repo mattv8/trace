@@ -295,7 +295,8 @@ from each other. For an absolute time after boot, look at `known_to_s` before se
 
 **An answer that ends its own cause needs time.** In an oscillator the firmware turns a capacitor around as soon as a
 comparator flips. If it answers faster than about four times the tolerance, a moved output comes before the flip, the comparator
-never flips, and the result is inconclusive. That is why the firmware of the oscillator example debounces its input for 100 µs.
+never flips, and the result is inconclusive. That is why the firmware of the oscillator example samples its input twice,
+100 µs apart, before responding. It does not check for changes between the samples.
 Without this it answers after 0.42 µs, and at the declared tolerance of 5 µs the verdict is inconclusive and names these
 0.42 µs, although the waveform looks perfect. Such a board needs a tolerance below a quarter of the answering time, and a solver
 that is as exact.
@@ -307,20 +308,22 @@ solver shows the difference, so look at `switching_s` and use a shorter step for
 ### Which events are the same
 
 Trace compares the events of one solve with those of another: the nominal loop, the finer loop, and each variant.
-It takes two events to be the same only when all of these hold:
+Its matching uses the following evidence, depending on the kind of event:
 
 - **Same causes so far.** Both solves had the same outputs and told the firmware the same on and off times, up to that event.
 - **Same crossing.** A variant's settled crossing of an input or the enable lies within the window where it can fall, or it is placed.
-- **Confirmed by the corrected solve.** The nominal loop is solved again with every output where the finer loop shows it.
-  That solve must show the crossing where its correction puts it, within `tolerance_s`.
-- **Within tolerance.** The event moves by no more than the declared `tolerance_s` between the two solves.
+- **Refined crossing.** A crossing before the first difference in drive is confirmed. Otherwise, when the fixed-output
+  solve matches the nominal crossing, it is confirmed if the finer crossing is within `tolerance_s` of the fixed-output
+  crossing, or if the corrected solve confirms the predicted correction within `tolerance_s`. The nominal and finer
+  crossings can therefore move by more than the tolerance.
 - **Outputs by reaction.** An output is matched by its reaction, how many inputs of each channel the chip was told in its
   boot before it, and by the nearest counterpart in the same state.
 - **Low-voltage periods by start.** A period below the supply range is matched by its starting crossing, in the same boot.
 - **Orders by placement.** An order counts as tried only if a loop credited with it places the two crossings. The placed
   times are the physical switch times. Gating after switch-off is allowed.
 
-Where one of these fails, Trace adds a reason, and the corner ends without a verdict. The reasons are:
+If the evidence for an event does not establish a match, Trace adds a reason and the corner ends without a verdict.
+The reasons are:
 
 - **one-sided change:** a change that only one loop has, and that can enter the run;
 - **distance without the correction:** a distance checked without the correction it would borrow, using the largest

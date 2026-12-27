@@ -78,6 +78,13 @@ doesn't become healthy, run `docker compose logs web`. Compose doesn't roll
 back automatically. Going back to an older release means restoring the backup
 made before the upgrade, with that release's image and Compose file.
 
+A readiness 503 does not say which check failed. Independently check that the
+web process can list the project store and that its `/data` mount has space and
+the permissions needed for writing. Check the identity database connection and
+schema separately when accounts are enabled. These read-only checks can narrow
+the cause, but permissions and free space alone do not prove that a write will
+succeed: readiness also writes and flushes a temporary file.
+
 Releases that upgrade the bundled ngspice solver (for example from 42 to 45.2)
 keep existing stored Lab reports readable, while new runs record the new solver
 version. Operator manufacturing approvals in `TRACE_SIM_APPROVALS` match an
@@ -322,14 +329,15 @@ Set `backup=.` and [select the backup image](#select-the-backup-image-for-a-rest
 before starting anything. Inspect `docker compose -p rehearsal config` and
 verify the rendered published port binds to `127.0.0.1` and the rendered
 `TRACE_PUBLIC_URL` matches the selected localhost port. Stop if either is
-incorrect.
+incorrect. Start with fresh rehearsal volumes, including when you retry after a
+failed step. Data from an earlier attempt can mask a missing backup record.
 
 Keep `-p rehearsal` on every command:
 
 ```sh
-docker compose -p rehearsal up -d --wait db
-docker compose -p rehearsal exec -T db pg_restore -U trace -d trace --exit-on-error --no-owner < identity.dump
-docker compose -p rehearsal run --rm -T --no-deps web tar -C /data -xf - < projects.tar
+docker compose -p rehearsal up -d --wait db &&
+docker compose -p rehearsal exec -T db pg_restore -U trace -d trace --exit-on-error --no-owner < identity.dump &&
+docker compose -p rehearsal run --rm -T --no-deps web tar -C /data -xf - < projects.tar &&
 docker compose -p rehearsal up -d --wait
 ```
 
