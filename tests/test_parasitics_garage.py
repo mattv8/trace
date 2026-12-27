@@ -1,6 +1,5 @@
 """What the extractor says about every net of a dense board at its default limits. docs/lab-fidelity.md and docs/parasitics.md quote it."""
 
-import os
 import re
 from collections import Counter
 
@@ -13,8 +12,7 @@ from tracecad.sim.parasitics.layout import Layout
 from tracecad.sim.parasitics.stack import Stackup
 from tracecad.store import Store
 
-pytestmark = pytest.mark.skipif(not os.getenv("KICAD_CLI") or not os.getenv("KICAD10_FOOTPRINT_DIR"),
-                                reason="requires native KiCad and footprint libraries")
+pytestmark = pytest.mark.kicad("KICAD10_FOOTPRINT_DIR")
 
 # As the design orders it: 1 oz finished copper, prepreg pressed to 0.19 mm and a core of 1.03 mm.
 ORDERED = Stackup({"F.Cu": (0.0, 0.035), "In1.Cu": (0.225, 0.035), "In2.Cu": (1.29, 0.035), "B.Cu": (1.515, 0.035)},

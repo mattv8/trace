@@ -67,7 +67,7 @@ def test_identity_database_rejects_both_sources(tmp_path, monkeypatch):
         identity_database(argparse.ArgumentParser())
 
 
-@pytest.mark.skipif(not os.getenv("KICAD_CLI"), reason="requires KiCad")
+@pytest.mark.kicad
 def test_native_garage_footprints_parse(tmp_path):
     from tracecad.cli import example
 
@@ -86,7 +86,7 @@ def test_native_garage_footprints_parse(tmp_path):
         assert not violations.intersection({"shorting_items", "copper_edge_clearance", "courtyards_overlap"})
 
 
-@pytest.mark.skipif(not os.getenv("KICAD_CLI"), reason="requires KiCad")
+@pytest.mark.kicad
 def test_native_led_preview_and_fabrication(tmp_path):
     from tracecad.cli import example
     from tracecad.jobs import Jobs

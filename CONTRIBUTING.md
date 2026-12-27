@@ -104,6 +104,9 @@ Set `TRACE_TEST_DATABASE_URL` to a disposable PostgreSQL 16 database to run
 the account integration tests. The test role needs permission to create and
 drop schemas. CI provides its own service. Never point tests at hosted data.
 Set `KICAD_CLI` and `KICAD10_FOOTPRINT_DIR` to include native KiCad tests.
+These tests carry the `kicad` marker. CI runs them in the release image and
+fails if one is skipped. To do the same locally, build the image from the
+checkout and run `bash tests/stack/kicad.sh trace:local`.
 Adapter-specific prerequisites and checks are in [MCU](docs/mcu.md),
 [Renode](docs/renode.md) and [ESP32](docs/esp32-lab.md). For browser checks,
 serve the seeded store on port 18300 and run
