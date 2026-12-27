@@ -346,7 +346,7 @@ simulation model; see [how the forms work](buck-model.md#how-the-forms-work). Se
 With R15 at 33 kΩ, the 58-input `every-range` search passes all
 2,785 cases on release ngspice 45.2, Linux x86-64, with a lowest rail of
 3.066299 V against the 3.0 V limit. On Linux arm64 all 3,052 cases pass,
-with a lowest rail of 3.066280 V. With 51 kΩ, the value until 26 December 2026,
+with a lowest rail of 3.066280 V. With the earlier 51 kΩ
 the lowest rail was 3.0253 V. The search cannot
 prove there is no worse combination. A stricter check with a trial model, whose
 current limit recovers as in TI's simulation model, found no case below 3.066 V.

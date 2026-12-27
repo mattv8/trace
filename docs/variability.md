@@ -290,9 +290,9 @@ look for the lowest rail. `every-range` allows every combination.
 [1 A rule](#why-the-second-study-restricts-the-model). The peak and valley
 current limits of the converter move together, so each study has 57 independent axes.
 
-Both studies pass. The lowest rail is 3.066 V, 66 mV above the limit. Until
-26 December 2026 R15 had 51 kΩ, and the lowest rail was 3.025 V. With 33 kΩ
-the supply monitor asks for the change to USB at 4.68 V instead of 4.24 V, while the
+Both studies pass. The lowest rail is 3.066 V, 66 mV above the limit. Before
+R15 changed from 51 kΩ, the lowest rail was 3.025 V. With 33 kΩ
+the supply monitor asks for the change to USB at 4.68 V (4.50 to 4.86 V in the Lab's corners) instead of 4.24 V, while the
 converter has more input voltage left. This is the result with
 the model as released. A stricter check with a current limit that recovers found
 no case below 3.066 V, but it is
@@ -395,9 +395,9 @@ supply monitor decided it. None of the converter's inputs is among these five.
   contain, gave 3.066309 V as the lowest rail of 2,614 x86-64 cases, but four
   of them have no result: the solver stopped. We looked at three of them again.
   It stopped 1.9 to 3.3 ms after the start, long before the loss of the supply at
-  100 ms. The fourth stopped only with the finer settings. On arm64 the trial solves
-  all four combinations, at 3.066 V or more, and so does the released model on both
-  machines. Six arm64 studies with the trial, 17,808 cases, pass without a gap;
+  100 ms. The fourth stopped only with the finer settings. With the normal
+  settings the trial solves all four combinations on arm64, at 3.066 V or more, and so
+  does the released model on both machines. Six arm64 studies with the trial, 17,808 cases, pass without a gap;
   their lowest rail is 3.066267 V. Our rules asked for a result in every case, so
   the stricter check counts as not complete.
 - **Input below 4.2 V:** After the loss of the 12 V supply, the converter's

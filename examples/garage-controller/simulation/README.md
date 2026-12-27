@@ -133,7 +133,7 @@ x86-64 both **pass**:
   `every-range` failed and stays for comparison. The rule cannot tell which
   combinations a real part can have.
 
-Until 26 December 2026 R15 had 51 kΩ instead of 33 kΩ, and the lowest rail was
+With the earlier 51 kΩ for R15 instead of 33 kΩ, the lowest rail was
 3.025327 V. The supply monitor now asks for the change to USB at 4.68 V instead of
 4.24 V.
 
@@ -141,7 +141,7 @@ This is the result with the model as released. A stricter check with a current
 limit that recovers found no case below 3.066 V, but it is
 [not complete](../../../docs/variability.md#what-the-result-does-not-cover).
 
-Before that, with a wider range of one input, `every-range` **failed**: 343 of 2,715 cases fell below
+Until 26 December 2026, also with 51 kΩ but with a wider range of one input, `every-range` **failed**: 343 of 2,715 cases fell below
 3.0 V, the lowest to 2.907651 V. The range was too wide. Slope
 compensation lowers the converter's peak current limit during each pulse, and
 the range let it take away 1.9 A in one clock period. TI's documents support

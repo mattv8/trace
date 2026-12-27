@@ -245,6 +245,7 @@ old path still shows.
 In 37 cases the USB path starts with reverse current, because the Lab's mux model
 blocks only above 42 mV. `reverse_path_a` reports its peak: up to 0.82 A on
 ngspice 47 and 0.50 A on 45.2. The peak depends on the solver's time steps, so do not
-read it as a rating. In the case with the largest peak, steps 4 and 16 times finer give
-0.50 and 0.32 A. The pulse lasts about 1 to 3 µs and carries about 0.1 µC, as it
-did with 51 kΩ. No check limits it.
+read it as a rating. With steps 4 and 16 times finer, two 12 V cases give 0.50 and
+0.32 A at the typical delay, and 0.67 and 0.59 A at the doubled one. With 51 kΩ both stay
+between 0.30 and 0.33 A, so the peak may be higher now. The pulse lasts about 1 to 3 µs
+and carries about 0.1 µC with either resistor. No check limits it.
