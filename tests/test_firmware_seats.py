@@ -88,8 +88,11 @@ def emulator(short, tmp_path):
 
     def start(mode="complete", host="a", *arguments, **options):
         binary = tmp_path / f"qemu-{mode}"
-        binary.write_text(STUB.format(python=sys.executable, mode=mode, pidfile=str(start.pidfile)))
-        binary.chmod(0o755)
+        # Replaced in one step: an earlier emulator may be reading it, and keeps the digest of what it finds.
+        draft = tmp_path / f".{binary.name}"
+        draft.write_text(STUB.format(python=sys.executable, mode=mode, pidfile=str(start.pidfile)))
+        draft.chmod(0o755)
+        os.replace(draft, binary)
         files = Path(tempfile.mkdtemp(prefix="own-", dir=short))
         prepare = "import faulthandler, signal; faulthandler.register(signal.SIGUSR1)\n" + options.pop("prepare", "")
         process = start_seat_service(short / "all", files, binary, host, *arguments, prepare=prepare, **options)
