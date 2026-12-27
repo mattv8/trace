@@ -161,12 +161,21 @@ def design_digest(design: dict) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-# The supervised board with the fingerprint its routing was stamped with, and with the one a save gives it
-# once further unused pads are listed as no-connects.
-GARAGE_LAYOUTS = frozenset({
-    "b2d67a4a627173e2e697aaba8e7582f9d5ea013b89043a53228644df521c23bb",
-    "cee6f305718d81cf22977a37cd4ef824b94ed41b478cea9cad8677413ec02d0f",
-})
+# What decides the copper of the supervised board: size, layers, constraints, the parts in order with their places
+# and footprints, the net of every pin, and the saved routing. Values and other text are left out. Once with the
+# fingerprint the routing was stamped with, and once with the one a save gives it after unused pads become no-connects.
+GARAGE_STAMPED_LAYOUT = "cd3195ac2fce2f31ede6463732fe3a8bf2545e790178c49e15ecd5204d6df8b1"
+GARAGE_RESTAMPED_LAYOUT = "3a2546eaf975864a4435474d085e7fafd34a15dbb8f783cb2e29a324a6f09851"
+# The pads of its footprints that the supervised design does not list.
+GARAGE_UNUSED_PADS = frozenset(
+    (ref, pin)
+    for ref, pads in {
+        "J1": "MP", "J2": "MP", "J3": "A8 B8",
+        "U1": "10 12 14 16 17 18 19 20 22 23 24 25 26 28 29 30 31 32 33 34 37 4 5 6 7 9",
+        "U4": "1 10 11 12 13 14 15 16 17 18 22 24", "U5": "4",
+    }.items()
+    for pin in pads.split()
+)
 
 
 def garage_layout_matches(design: dict) -> bool:
@@ -176,13 +185,18 @@ def garage_layout_matches(design: dict) -> bool:
     board = Design.model_validate(design)
     if board.routing is None:
         return False
-    # The router fingerprint describes pads and obstacles, not the copper itself.
+    # Saved routing reaches the board only while its fingerprint fits the pads. The stamped fingerprint fits one
+    # no-connect listing; the restamped one also fits when unused pads are listed, and nothing else may change.
     geometry = [
         board.width, board.height, board.layers, board.autoroute, board.constraints.model_dump(mode="json"),
-        sorted((part.ref, part.x, part.y, part.rotation, part.footprint) for part in board.components),
+        [(part.ref, part.x, part.y, part.rotation, part.footprint) for part in board.components],
         board.routing.model_dump(mode="json"),
     ]
-    return hashlib.sha256(json.dumps(geometry, sort_keys=True).encode()).hexdigest() in GARAGE_LAYOUTS
+    pins = sorted((part.ref, pin, net) for part in board.components for pin, net in part.pins.items())
+    stamped = hashlib.sha256(json.dumps([*geometry, pins], sort_keys=True).encode()).hexdigest()
+    restamped_pins = [(ref, pin, net) for ref, pin, net in pins if net or (ref, pin) not in GARAGE_UNUSED_PADS]
+    restamped = hashlib.sha256(json.dumps([*geometry, restamped_pins], sort_keys=True).encode()).hexdigest()
+    return stamped == GARAGE_STAMPED_LAYOUT or restamped == GARAGE_RESTAMPED_LAYOUT
 
 
 def simulate(design: dict, revision: str) -> dict:
