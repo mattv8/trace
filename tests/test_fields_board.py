@@ -49,3 +49,16 @@ def test_the_board_must_match_the_design(tmp_path):
     text.components[0]["pins"]["1"] = "OTHER"
     with pytest.raises(ValueError, match="does not match"):
         Board.read(text.design, path, FOUR_LAYERS)
+
+
+def test_same_number_no_connect_pads_stay_on_separate_nets(tmp_path):
+    text = BoardText()
+    text.components.append({"ref": "J1", "pins": {"MP": ""}})
+    text.raw('(footprint "Test:J1" (layer "F.Cu") (at 0 0) (property "Reference" "J1") '
+             '(pad "MP" smd rect (at 5 5) (size 0.8 0.8) (layers "F.Cu") (net "unconnected-(J1-PadMP)")) '
+             '(pad "MP" smd rect (at 10 5) (size 0.8 0.8) (layers "F.Cu") (net "unconnected-(J1-PadMP)_1")))')
+    result = _read(text, tmp_path)
+    first = result.nets["unconnected-(J1-PadMP)"].pads["J1", "MP"]
+    second = result.nets["unconnected-(J1-PadMP)_1"].pads["J1", "MP"]
+    assert first.at == (5, 5) and second.at == (10, 5)
+    assert first.shape.disjoint(second.shape)

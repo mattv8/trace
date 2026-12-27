@@ -102,19 +102,19 @@ def _compare(expected: dict[str, dict[str, str]], root: list) -> tuple[list[str]
             if len(pad) < 2 or not isinstance(pad[1], str):
                 raise ValueError("invalid pad")
             number, actual = pad[1], _pad_net(pad, nets)
+            pads_on[actual] = pads_on.get(actual, 0) + 1
             if not number:
                 if actual:
                     differences.append(f"{ref} has an unnumbered pad on {actual}")
                 continue
-            pads_on.setdefault(actual, set()).add((ref, number))
             if number not in expected[ref]:
                 unlisted.setdefault(ref, {}).setdefault(number, set()).add(actual)
                 continue
             seen[ref].add(number)
             wanted = expected[ref][number]
             open_net = f"unconnected-({ref}-Pad{number})"
-            if actual == open_net:
-                no_connects.append((open_net, ref, number))
+            if actual == open_net or re.fullmatch(re.escape(open_net) + r"_[1-9][0-9]*", actual):
+                no_connects.append((actual, ref, number))
                 actual = ""
             if actual != wanted:
                 differences.append(f"{ref}.{number} is {_connection(actual)}, not {_connection(wanted)}")
@@ -125,7 +125,7 @@ def _compare(expected: dict[str, dict[str, str]], root: list) -> tuple[list[str]
         elif missing:
             differences.append(f"{ref} has no pad {_pad_names(missing)}")
     differences.extend(f"{ref}.{number} is not the only pad on {net}"
-                       for net, ref, number in no_connects if pads_on[net] != {(ref, number)})
+                       for net, ref, number in no_connects if pads_on[net] != 1)
     findings = []
     for ref in sorted(unlisted, key=_natural):
         pads = unlisted[ref]

@@ -24,7 +24,7 @@ from .multilayer import (
     VIA_DRILL_MM,
     VIA_RADIUS_MM,
 )
-from .pcb import generate_pcb
+from .pcb import write_board
 from .routing import CLEARANCE, EDGE_CLEARANCE, TRACE_WIDTH
 from .schematic import generate_schematic
 from .sim.contracts import SimulationSpec
@@ -245,9 +245,8 @@ def review_findings(data: dict) -> list[dict]:
     return findings
 
 
-def generate(design: dict, dest: Path) -> list[dict]:
+def generate(design: dict, dest: Path, earlier_no_connects=()) -> list[dict]:
     data = Design.model_validate(design).model_dump(exclude_none=True)
-    (dest / "design.json").write_text(json.dumps(data, indent=2) + "\n")
     clearance, edge_clearance, track_width = (
         (CLEARANCE_MM, EDGE_CLEARANCE_MM, SIGNAL_WIDTH_MM)
         if data["layers"] == 4 else (CLEARANCE, EDGE_CLEARANCE, TRACE_WIDTH)
@@ -271,7 +270,11 @@ def generate(design: dict, dest: Path) -> list[dict]:
         }]},
     }) + "\n")
     generate_schematic(data, dest / "board.kicad_sch")
-    findings = generate_pcb(data, dest / "board.kicad_pcb")
+    board = write_board(data, dest / "board.kicad_pcb", earlier_no_connects)
+    if board.restamped is not None:
+        data["routing"]["fingerprint"] = board.restamped
+    (dest / "design.json").write_text(json.dumps(data, indent=2) + "\n")
+    findings = board.findings
     findings.extend(review_findings(data))
     findings.append({"severity": "warning", "code": "generic_symbols",
                      "message": "Generated pins are passive. Verify pin types and package mappings against datasheets."})

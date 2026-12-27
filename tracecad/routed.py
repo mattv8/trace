@@ -25,21 +25,46 @@ EPSILON = 1e-8
 
 def fingerprint(pads, keepouts, width, height):
     """Bind routing to actual transformed pad envelopes and keepout regions."""
-    def geometry(shape):
-        # Match KiCad's nanometre precision across native geometry libraries.
-        snapped = shapely.set_precision(shape, 1e-6, mode="pointwise")
-        return shapely.to_wkb(shapely.normalize(snapped), hex=True, byte_order=1)
+    return Fingerprints(pads, keepouts, width, height).current
 
-    content = {
-        "width": float(width), "height": float(height),
-        "pads": [{"shape": geometry(pad["shape"]), "center": [round(float(value), 6) for value in pad["center"]],
-                  "net": pad["net"], "front": pad["front"],
-                  "through": pad["through"], "stencil_only": pad.get("stencil_only", False)}
-                 for pad in pads],
-        "keepouts": [geometry(region) for region in keepouts],
-    }
-    return hashlib.sha256(json.dumps(content, sort_keys=True, separators=(",", ":"),
-                                     allow_nan=False).encode()).hexdigest()
+
+class Fingerprints:
+    """Fingerprints of one board's pads and keepouts. They differ only in which unused pads carry a no-connect name."""
+
+    def __init__(self, pads, keepouts, width, height):
+        def geometry(shape):
+            # Match KiCad's nanometre precision across native geometry libraries.
+            snapped = shapely.set_precision(shape, 1e-6, mode="pointwise")
+            return shapely.to_wkb(shapely.normalize(snapped), hex=True, byte_order=1)
+
+        self._identities = [(pad.get("ref"), pad.get("number")) for pad in pads]
+        self._content = {
+            "width": float(width), "height": float(height),
+            "pads": [{"shape": geometry(pad["shape"]), "center": [round(float(value), 6) for value in pad["center"]],
+                      "net": "" if pad.get("no_connect", False) else pad["net"], "front": pad["front"],
+                      "through": pad["through"], "stencil_only": pad.get("stencil_only", False)}
+                     for pad in pads],
+            "keepouts": [geometry(region) for region in keepouts],
+        }
+        self.current = self.naming(())
+
+    def naming(self, no_connects):
+        """The fingerprint as stamped while the unused pads in no_connects, given as (ref, number), carried their KiCad name."""
+        listing = set(no_connects)
+        pads = []
+        for pad, (ref, number) in zip(self._content["pads"], self._identities):
+            net = pad["net"]
+            if not net and ref is not None and (ref, number) in listing:
+                net = f"unconnected-({ref}-Pad{number})"
+            pads.append({**pad, "net": net})
+        content = {**self._content, "pads": pads}
+        return hashlib.sha256(json.dumps(content, sort_keys=True, separators=(",", ":"),
+                                         allow_nan=False).encode()).hexdigest()
+
+
+def unlisted_as_no_connects(pads):
+    """The same pads, each pad without a net on a net of its own, so that it blocks only the side it is on."""
+    return [pad if pad["net"] else {**pad, "net": f"unconnected-(unlisted-{index})"} for index, pad in enumerate(pads)]
 
 
 def validate(routing, pads, keepouts, width, height):

@@ -10,9 +10,120 @@ import pytest
 from tracecad.store import RevisionConflict, Store
 
 
+def test_earlier_no_connects_are_lazy_distinct_and_bounded(tmp_path, monkeypatch):
+    from tracecad import store as module
+
+    store = Store(tmp_path)
+    revisions = [f"{i:032x}" for i in range(35)]
+    project = tmp_path / "projects" / "board"
+    (project / "revisions").mkdir(parents=True)
+    (project / "head.json").write_text(json.dumps({"revision": revisions[0], "history": revisions}))
+    for index, revision in enumerate(revisions):
+        folder = project / "revisions" / revision
+        folder.mkdir()
+        value = index if index != 1 else 0
+        (folder / "design.json").write_text(json.dumps({
+            "components": [{"ref": "J1", "pins": {str(value): ""}}],
+        }))
+    (project / "revisions" / revisions[2] / "design.json").write_text("{")
+    (project / "revisions" / revisions[4] / "design.json").write_text("[" * 100_000)
+    reads = []
+    read = module._read_json
+
+    def record(path):
+        reads.append(path)
+        return read(path)
+
+    monkeypatch.setattr(module, "_read_json", record)
+    hints = store._earlier_no_connects("board", revisions[0])
+    assert not reads
+    listings = list(hints)
+    assert listings[0] == frozenset({("J1", "0")})
+    assert listings[1] == frozenset({("J1", "3")})
+    assert frozenset({("J1", "4")}) not in listings
+    assert len(listings) == 29
+    assert frozenset({("J1", "32")}) not in listings
+    reads.clear()
+    assert list(store._earlier_no_connects("board", None)) == []
+    assert not reads
+
+
+def test_routing_recovers_through_no_connect_history(tmp_path, monkeypatch):
+    import sexpdata
+    from shapely.geometry import box
+
+    from tracecad.routed import Fingerprints
+
+    library = tmp_path / "library" / "X.pretty"
+    library.mkdir(parents=True)
+    library.joinpath("Y.kicad_mod").write_text(
+        '(footprint "Y" (layer "F.Cu") '
+        + " ".join(f'(pad "{n}" smd rect (at {2 * (n - 1)} 0) (size 1 1) (layers "F.Cu"))'
+                   for n in range(1, 6))
+        + ")"
+    )
+    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(library.parent))
+    pads = [
+        {"ref": "R1", "number": str(n), "net": "A" if n <= 2 else "", "no_connect": n == 3,
+         "shape": box(4.5 + 2 * (n - 1), 4.5, 5.5 + 2 * (n - 1), 5.5),
+         "center": (5 + 2 * (n - 1), 5), "front": True, "through": False, "stencil_only": False}
+        for n in range(1, 6)
+    ]
+    fingerprints = Fingerprints(pads, [], 20, 20)
+    stamp = fingerprints.naming({("R1", "3")})
+    design = {
+        "name": "board", "width": 20, "height": 20, "layers": 4, "autoroute": True,
+        "components": [{"ref": "R1", "value": "R", "footprint": "X:Y", "x": 5, "y": 5,
+                        "pins": {"1": "A", "2": "A", "3": ""}}],
+        "routing": {"fingerprint": stamp, "segments": [["A", 5, 5, 7, 5, "F.Cu"]], "vias": []},
+    }
+    store = Store(tmp_path / "projects")
+
+    def stale(result):
+        return any(finding["code"] == "routing_stale" for finding in result["findings"])
+
+    first = store.save(design, None)
+    assert not stale(first)
+    assert first["design"]["routing"]["fingerprint"] == stamp
+    design["components"][0]["pins"]["4"] = ""
+    second = store.save(design, first["revision"])
+    assert not stale(second)
+    assert second["design"]["routing"]["fingerprint"] == fingerprints.current
+    first_board = (store.source("board", first["revision"]) / "board.kicad_pcb").read_text()
+    second_board = (store.source("board", second["revision"]) / "board.kicad_pcb").read_text()
+    for node in ("segment", "via"):
+        assert [part for part in sexpdata.loads(first_board) if isinstance(part, list) and str(part[0]) == node] == [
+            part for part in sexpdata.loads(second_board) if isinstance(part, list) and str(part[0]) == node
+        ]
+    store._revision("board", second["revision"])
+    repeated = store.save(second["design"], second["revision"])
+    assert repeated["design"]["routing"]["fingerprint"] == fingerprints.current
+    assert repeated["findings"] == second["findings"]
+    resubmitted = store.save(design, repeated["revision"])
+    assert not stale(resubmitted)
+    assert resubmitted["design"]["routing"]["fingerprint"] == fingerprints.current
+    with monkeypatch.context() as context:
+        context.setattr(store, "_earlier_no_connects", lambda name, expected: iter(()))
+        stale_head = store.save(design, resubmitted["revision"])
+    assert stale(stale_head)
+    recovered_head = store.save(design, stale_head["revision"])
+    assert not stale(recovered_head)
+    assert recovered_head["design"]["routing"]["fingerprint"] == fingerprints.current
+    moved = json.loads(json.dumps(design))
+    moved["components"][0]["x"] += 1
+    detour = store.save(moved, recovered_head["revision"])
+    assert stale(detour)
+    design["components"][0]["pins"]["5"] = ""
+    recovered = store.save(design, detour["revision"])
+    assert not stale(recovered)
+    changed = json.loads(json.dumps(design))
+    changed["components"][0]["pins"]["2"] = "B"
+    assert stale(store.save(changed, recovered["revision"]))
+
+
 @pytest.fixture
 def store(tmp_path, monkeypatch):
-    def generate(design, dest):
+    def generate(design, dest, earlier_no_connects=()):
         (dest / "design.json").write_text(json.dumps(design))
         for name in ("board.kicad_pro", "board.kicad_sch", "board.kicad_pcb"):
             (dest / name).write_text(f"{name}:{design.get('width')}")
@@ -71,8 +182,8 @@ def test_restore_verifies_selected_source_once(store, monkeypatch):
     engine = sys.modules["tracecad.engine"]
     generate = engine.generate
 
-    def generate_distinct_findings(design, dest):
-        findings = generate(design, dest)
+    def generate_distinct_findings(design, dest, earlier_no_connects=()):
+        findings = generate(design, dest, earlier_no_connects)
         return [{**finding, "message": str(design["width"])} for finding in findings]
 
     monkeypatch.setattr(engine, "generate", generate_distinct_findings)
@@ -144,7 +255,7 @@ def test_concurrent_compare_and_swap(store):
 def test_failed_generation_preserves_head(store, monkeypatch):
     first = store.save({"name": "example"}, None)
 
-    def fail(design, dest):
+    def fail(design, dest, earlier_no_connects=()):
         (dest / "design.json").write_text("incomplete")
         raise ValueError("invalid design")
 

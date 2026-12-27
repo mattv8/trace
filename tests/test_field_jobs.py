@@ -49,9 +49,9 @@ def report(number: int = 0, bench: str = "load-step", **values) -> dict:
 @pytest.fixture
 def project(tmp_path, monkeypatch):
     monkeypatch.delenv("KICAD_CLI", raising=False)
-    def routed(design, destination):
+    def routed(design, destination, earlier_no_connects=()):
         """Without KiCad's footprints the generator routes nothing, so the board gets a track of its own."""
-        findings = engine.generate(design, destination)
+        findings = engine.generate(design, destination, earlier_no_connects)
         board = destination / "board.kicad_pcb"
         track = '(segment (start 1 1) (end 9 1) (width 0.5) (layer "F.Cu") (net 1))'
         board.write_text(board.read_text().rstrip().removesuffix(")") + track + ")")

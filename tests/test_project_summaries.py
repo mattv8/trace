@@ -15,7 +15,7 @@ from tracecad.store import Store
 def project(tmp_path, monkeypatch):
     from tracecad import engine
 
-    def generate(design, dest):
+    def generate(design, dest, earlier_no_connects=()):
         (dest / "design.json").write_text(json.dumps(design))
         for filename in ("board.kicad_pro", "board.kicad_sch", "board.kicad_pcb"):
             (dest / filename).write_text(filename)

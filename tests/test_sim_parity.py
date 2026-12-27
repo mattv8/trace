@@ -165,6 +165,73 @@ def name_only_board(path):
     return root
 
 
+def board_with_mp_pads(path, names, numbers=None):
+    root = sexpdata.loads(path.read_text())
+    footprint = next(x for x in root if isinstance(x, list) and x and str(x[0]) == "footprint")
+    template = pads(root)[1]
+    for index, (number, name) in enumerate(zip(numbers or ["MP"] * len(names), names), start=100):
+        pad = copy.deepcopy(template)
+        pad[1] = number
+        net = next(x for x in pad if isinstance(x, list) and x and str(x[0]) == "net")
+        net[:] = [sexpdata.Symbol("net"), index, name]
+        root.append([sexpdata.Symbol("net"), index, name])
+        footprint.append(pad)
+    path.write_text(sexpdata.dumps(root))
+
+
+@pytest.mark.parametrize("count,name_only", [(2, False), (3, False), (2, True), (3, True)])
+def test_same_number_no_connect_pads_have_separate_nets(tmp_path, count, name_only):
+    path = board(tmp_path)
+    base = "unconnected-(R1-PadMP)"
+    board_with_mp_pads(path, [base, *(f"{base}_{i}" for i in range(1, count))])
+    expected = design()
+    expected["components"][0]["pins"]["MP"] = ""
+    if name_only:
+        path.write_text(sexpdata.dumps(name_only_board(path)))
+    assert board_parity(expected, path) == []
+
+
+@pytest.mark.parametrize("numbers,name", [(["MP", "MP"], "unconnected-(R1-PadMP)"),
+                                         (["MP", "2"], "unconnected-(R1-PadMP)_1")])
+def test_shared_no_connect_net_is_a_mismatch(tmp_path, numbers, name):
+    path = board(tmp_path)
+    board_with_mp_pads(path, [name, name], numbers)
+    expected = design()
+    expected["components"][0]["pins"]["MP"] = ""
+    finding = board_parity(expected, path)[0]
+    assert finding["code"] == "simulation_parity_mismatch"
+    assert f"R1.MP is not the only pad on {name}" in finding["message"]
+
+
+@pytest.mark.parametrize("suffix", ["_0", "_01", "_x", "_1_1", "1"])
+def test_invalid_no_connect_suffix_is_a_mismatch(tmp_path, suffix):
+    path = board(tmp_path)
+    board_with_mp_pads(path, ["unconnected-(R1-PadMP)" + suffix])
+    expected = design()
+    expected["components"][0]["pins"]["MP"] = ""
+    assert board_parity(expected, path)[0]["code"] == "simulation_parity_mismatch"
+
+
+def test_no_connect_net_named_for_another_pad_is_a_mismatch(tmp_path):
+    path = board(tmp_path)
+    board_with_mp_pads(path, ["unconnected-(R1-PadMP)_1"], ["2"])
+    assert board_parity(design(), path)[0]["code"] == "simulation_parity_mismatch"
+
+
+def test_unlisted_pad_on_suffixed_no_connect_net_is_a_mismatch(tmp_path):
+    path = board(tmp_path)
+    board_with_mp_pads(path, ["unconnected-(R1-PadMP)_1"])
+    finding = board_parity(design(), path)[0]
+    assert finding["code"] == "simulation_parity_mismatch"
+    assert "R1.MP is on unconnected-(R1-PadMP)_1, but the design does not list it" in finding["message"]
+
+
+def test_suffixed_real_net_is_a_mismatch(tmp_path):
+    path = board(tmp_path)
+    board_with_mp_pads(path, ["GND_1"], ["1"])
+    assert board_parity(design(), path)[0]["code"] == "simulation_parity_mismatch"
+
+
 def test_kicad_name_only_nets_match_including_no_connect(tmp_path):
     path = board(tmp_path)
     path.write_text(sexpdata.dumps(name_only_board(path)))

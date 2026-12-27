@@ -7,6 +7,7 @@ import os
 import re
 import uuid
 from pathlib import Path
+from typing import NamedTuple
 
 import sexpdata
 from shapely import affinity
@@ -186,9 +187,28 @@ def _leaves_fewer_nets_open(grid_findings, simple_findings):
             and len(grid_findings) < len(simple_findings))
 
 
+def _no_connects(design):
+    """Every pad the design lists with an empty net, as (ref, pad number)."""
+    return {(component["ref"], pin) for component in design["components"]
+            for pin, net in component["pins"].items() if net == ""}
+
+
+class Board(NamedTuple):
+    """What writing a board found, and the fingerprint to store if its routing was stamped under an earlier listing."""
+
+    findings: list[dict]
+    restamped: str | None
+
+
 def generate_pcb(design: dict, dest: Path) -> list[dict]:
     """Write a board and return placement, footprint and routing findings."""
+    return write_board(design, dest).findings
+
+
+def write_board(design: dict, dest: Path, earlier_no_connects=()) -> Board:
+    """Write a board. Routing stamped while the pads of one of earlier_no_connects were the no-connects still binds."""
     findings, all_pads, shapes = [], [], []
+    restamped = None
     width, height = float(design["width"]), float(design["height"])
     board_area = box(0, 0, width, height)
     keepouts, embedded_keepouts = [], []
@@ -245,6 +265,7 @@ def generate_pcb(design: dict, dest: Path) -> list[dict]:
         node.extend([[S("uuid"), _uuid("footprint:" + ref)],
                      [S("path"), "/" + _uuid(ref)]])
         board_pads = [part for part in node if isinstance(part, list) and part and str(part[0]) == "pad"]
+        no_connect_counts = {}
         for pad, (shape, center, front) in zip(board_pads, geometry):
             at = _item(pad, "at")
             angle = float(at[3]) if len(at) > 3 else 0
@@ -252,12 +273,21 @@ def generate_pcb(design: dict, dest: Path) -> list[dict]:
                 at[3] = angle - float(component.get("rotation", 0))
             elif component.get("rotation", 0):
                 at.append(-float(component["rotation"]))
-            net = _pad_net(component, str(pad[1]))
+            number = str(pad[1])
+            no_connect = component["pins"].get(number) == ""
+            net = _pad_net(component, number)
+            if no_connect:
+                count = no_connect_counts.get(number, 0)
+                no_connect_counts[number] = count + 1
+                if count:
+                    net = f"{net}_{count}"
+                    nets[net] = len(nets) + 1
             if net:
                 pad.append([S("net"), nets[net], net])
             stencil_only = (not pad[1] and str(pad[2]) == "smd"
                             and set(_item(pad, "layers")[1:]) <= {"F.Paste", "B.Paste", "F.Mask", "B.Mask"})
-            all_pads.append({"net": net, "shape": shape, "center": center, "front": front,
+            all_pads.append({"net": net, "ref": ref, "number": number, "no_connect": no_connect,
+                             "shape": shape, "center": center, "front": front,
                              "through": str(pad[2]) != "smd", "stencil_only": stencil_only})
         pad_envelope = unary_union([shape for shape, _, _ in geometry]).convex_hull
         footprint_shape = pad_envelope
@@ -357,15 +387,28 @@ def generate_pcb(design: dict, dest: Path) -> list[dict]:
             if explicit:
                 from . import routed
 
-                if explicit["fingerprint"] != routed.fingerprint(all_pads, keepouts, width, height):
+                fingerprints = routed.Fingerprints(all_pads, keepouts, width, height)
+                stored = explicit["fingerprint"]
+                stamped_as_listed = stored in (fingerprints.current, fingerprints.naming(_no_connects(design)))
+                # Only an exact hash binds the copper; earlier revisions merely say which pads to name.
+                stamped_earlier = not stamped_as_listed and any(
+                    stored == fingerprints.naming(listing) for listing in earlier_no_connects)
+                stale = not (stamped_as_listed or stamped_earlier)
+                if not stale:
+                    traces, vias, route_findings = routed.validate(explicit, all_pads, keepouts, width, height)
+                    # A pad the design no longer lists blocks every layer: copper that passed under it is stale, not wrong.
+                    stale = bool(route_findings) and not routed.validate(
+                        explicit, routed.unlisted_as_no_connects(all_pads), keepouts, width, height)[2]
+                if stale:
                     findings.append({"severity": "warning", "code": "routing_stale",
-                                     "message": "Explicit routing is stale; using the regular router."})
+                                     "message": "The saved routing no longer fits the pads or keepouts. "
+                                                "Its copper was left out and the regular router was used."})
                     explicit = None
-            if explicit:
-                traces, vias, route_findings = routed.validate(explicit, all_pads, keepouts, width, height)
-            elif layers == 4:
+                elif stamped_earlier and not route_findings:
+                    restamped = fingerprints.current
+            if not explicit and layers == 4:
                 traces, vias, route_findings = route_multilayer(all_pads, keepouts, width, height)
-            else:
+            elif not explicit:
                 segments, route_findings = route_nets(all_pads, keepouts, width, height)
                 traces = [(*segment, TRACE_WIDTH, "F.Cu") for segment in segments]
                 vias = []
@@ -386,4 +429,4 @@ def generate_pcb(design: dict, dest: Path) -> list[dict]:
             findings.append({"severity": "warning", "code": "route_unsupported",
                              "message": "Routing skipped due to footprint or placement errors."})
     dest.write_text(sexpdata.dumps(board) + "\n")
-    return findings
+    return Board(findings, restamped)

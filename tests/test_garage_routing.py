@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 import re
@@ -10,6 +11,8 @@ from shapely.ops import unary_union
 from tracecad.cli import example
 from tracecad.jobs import Jobs
 from tracecad.pcb import _prepare
+from tracecad.qualification import garage_layout_matches
+from tracecad.sim.parity import board_parity
 from tracecad.store import Store
 from tracecad.worker import _schematic_wire_counts, run_job
 
@@ -96,3 +99,56 @@ def test_native_garage_generates_fully_routed_board_without_violations(tmp_path)
     assert not drc["violations"], drc["violations"][:10]
     assert not drc["schematic_parity"], drc["schematic_parity"][:10]
     assert not [v for sheet in erc["sheets"] for v in sheet["violations"]]
+
+
+def copper(board):
+    """Every track and via of a board file with its net by name: Trace writes net numbers, KiCad saves names."""
+    root = sexpdata.loads(board.read_text())
+    names = {part[1]: part[2] for part in root if isinstance(part, list) and len(part) == 3 and str(part[0]) == "net"}
+    found = []
+    for part in root:
+        if isinstance(part, list) and part and str(part[0]) in {"segment", "via"}:
+            fields = {str(item[0]): item[1:] for item in part if isinstance(item, list) and item}
+            net = fields["net"][0]
+            found.append((str(part[0]), *fields.get("start", fields.get("at")), *fields.get("end", ()),
+                          *fields.get("layer", fields.get("layers")), names.get(net, net)))
+    return sorted(found)
+
+
+def test_native_garage_keeps_its_routing_when_every_unused_pad_becomes_a_no_connect(tmp_path):
+    store = Store(tmp_path / "store")
+    routed = store.save(example("garage-controller"), None)
+    marked = copy.deepcopy(routed["design"])
+    for component in marked["components"]:
+        _, pads, _ = _prepare(component)
+        for pad in pads:
+            if str(pad[1]):
+                component["pins"].setdefault(str(pad[1]), "")
+    unused = {(c["ref"], pin) for c in marked["components"] for pin, net in c["pins"].items() if net == ""}
+    assert {("J1", "MP"), ("J2", "MP"), ("J3", "A8"), ("U1", "4"), ("U4", "1"), ("U5", "4")} <= unused
+
+    project = store.save(marked, routed["revision"])
+
+    assert not [f for f in project["findings"] if f.get("severity") == "error"]
+    assert not any(f["code"] == "routing_stale" for f in project["findings"])
+    assert project["design"]["routing"]["fingerprint"] != routed["design"]["routing"]["fingerprint"]
+    assert garage_layout_matches(project["design"])
+    source = store.source(project["name"], project["revision"])
+    board = source / "board.kicad_pcb"
+    assert copper(board) == copper(store.source(routed["name"], routed["revision"]) / "board.kicad_pcb")
+    for ref in ("J1", "J2"):
+        assert f'"unconnected-({ref}-PadMP)"' in board.read_text() and f'"unconnected-({ref}-PadMP)_1"' in board.read_text()
+
+    jobs = Jobs(store)
+    queued = jobs.submit(project["name"], project["revision"], "checks")
+    assert jobs.run_once()
+    key = project["name"], queued["id"]
+    assert not [f for f in jobs.get(*key)["findings"] if f.get("severity") == "error"]
+    drc = json.loads(jobs.file(*key, "drc.json").read_text())
+    erc = json.loads(jobs.file(*key, "erc.json").read_text())
+    assert not drc["unconnected_items"], drc["unconnected_items"][:10]
+    assert not drc["violations"], drc["violations"][:10]
+    assert not drc["schematic_parity"], drc["schematic_parity"][:10]
+    assert not [v for sheet in erc["sheets"] for v in sheet["violations"]]
+    assert board_parity(project["design"], jobs.file(*key, "board.kicad_pcb")) == []
+    assert copper(jobs.file(*key, "board.kicad_pcb")) == copper(board)

@@ -37,7 +37,7 @@ def test_snapshot_authentication_cas_and_body_limit():
 def test_snapshot_uses_real_store_validation_and_cas(tmp_path, monkeypatch):
     from tracecad.store import SOURCE_FILES, Store
 
-    def generate(design, destination):
+    def generate(design, destination, earlier_no_connects=()):
         if design.get("invalid"):
             raise ValueError("invalid design")
         for filename in SOURCE_FILES:
