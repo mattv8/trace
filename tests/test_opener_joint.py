@@ -68,22 +68,22 @@ def test_the_studies_differ_only_in_the_rated_current(joint, design):
     assert not free.orderings and [rule.gap for rule in rated.orderings] == [joint.RATED_OUTPUT_A]
 
 
-# At the edge of the rule: peak limit, slope compensation and clock of a converter, and whether the rule allows it.
-CONVERTERS = [(2.0, 0.32e6, 340e3, True), (2.4, 0.60e6, 460e3, True), (1.6, 0.32e6, 400e3, False), (2.4, 0.64e6, 400e3, False)]
+# At the edge of the rule: peak limit, ramp per period and clock of a converter, and whether the rule allows it.
+CONVERTERS = [(2.0, 0.96, 340e3, True), (1.85, 0.8, 460e3, True), (1.6, 0.8, 400e3, False), (1.7, 0.96, 400e3, False)]
 
 
-@pytest.mark.parametrize("peak, slope, clock, allowed", CONVERTERS)
-def test_the_rule_reads_the_limit_that_a_whole_period_leaves(design, peak, slope, clock, allowed):
+@pytest.mark.parametrize("peak, ramp, clock, allowed", CONVERTERS)
+def test_the_rule_reads_the_limit_that_a_whole_period_leaves(design, peak, ramp, clock, allowed):
     space = Space(study_of(design, "rated-converter"))
-    changes = {"buck-peak-limit": peak, "buck-slope": slope, "buck-clock": clock}
-    assert (peak - slope / clock >= 1.0) == allowed == (not space.violated(space.values(space.vector(space.nominal) | changes)))
+    changes = {"buck-peak-limit": peak, "buck-ramp": ramp, "buck-clock": clock}
+    assert (peak - ramp >= 1.0) == allowed == (not space.violated(space.values(space.vector(space.nominal) | changes)))
 
 
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
-@pytest.mark.parametrize("peak, slope, clock, allowed", CONVERTERS)
-def test_four_full_period_examples_against_the_figure_8_10_operating_point(peak, slope, clock, allowed):
+@pytest.mark.parametrize("peak, ramp, clock, allowed", CONVERTERS)
+def test_four_full_period_examples_against_the_figure_8_10_operating_point(peak, ramp, clock, allowed):
     """Of these four examples, the two admitted ones match TI SNVSBD7B figure 8-10: 4.095 V at 4.51 V in and 1 A."""
-    parameters = {**REGULATOR.parameters, "peak_limit": peak, "slope_compensation": slope, "switching_frequency": clock}
+    parameters = {**REGULATOR.parameters, "peak_limit": peak, "slope_compensation": ramp * clock, "switching_frequency": clock}
     output = solve(replace(REGULATOR, vin=4.51, parameters=parameters), {"analysis": "op", "loads": [current(1.0)]})["output"][0]
     assert output == pytest.approx(4.095, rel=0.006) if allowed else output < 0.9 * 4.095
 
@@ -107,13 +107,22 @@ def test_full_period_rule_excludes_a_point_within_the_figure_8_10_tolerance(desi
 
 
 def test_every_corner_describes_a_converter_that_can_exist(design):
-    """The declared slope arrives in the circuit, and the start threshold stays above the stop threshold."""
+    """One period of any clock takes the declared ramp off the limit, and the start threshold stays above the stop threshold."""
     space = Space(study_of(design))
     for row in screening(space.axes):
         values = space.values(space.vector(row))
-        assert values["buck-slope-set"] == pytest.approx(values["buck-slope"], rel=1e-9)
-        assert values["buck-ramp"] == pytest.approx(values["buck-slope"] / values["buck-clock"], rel=1e-9)
+        assert 0.64 * 0.999 < values["buck-ramp"] < 0.96 * 1.001
+        assert values["buck-slope-set"] == pytest.approx(values["buck-ramp"] * values["buck-clock"], rel=1e-9)
         assert values["start-threshold"] >= values["buck-shutdown"] + 0.1 - 1e-9
+
+
+@pytest.mark.parametrize(("ramp", "clock", "slope"), [
+    (0.64, 340e3, 217600), (0.64, 460e3, 294400), (0.96, 340e3, 326400), (0.96, 460e3, 441600)])
+def test_ramp_endpoints_reach_the_compiled_converter(design, ramp, clock, slope):
+    parameter = next(p for p in study_of(design).parameters if p.id == "buck-ramp")
+    assert (parameter.low, parameter.nominal, parameter.high) == pytest.approx((0.64, 0.8, 0.96))
+    compiled = service._compile(case_with(design, **{"buck-ramp": ramp, "buck-clock": clock}), {})[2]
+    assert compiled["models"]["U2"]["parameters"]["slope_compensation"] == slope
 
 
 def test_copper_moves_through_the_range_that_its_extraction_declares(design):
@@ -164,9 +173,11 @@ def test_typical_board_changes_to_usb_within_its_limits(design):
 
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 def test_search_0023_finishes_and_meets_its_checks(design):
-    """ARM64 passes either way; native ngspice 45.2 x86-64 stopped before the ramp reference fix."""
+    """The ramp is outside today's range on purpose; native ngspice 45.2 x86-64 stopped on this earlier case."""
     inputs = json.loads(Path(__file__).with_name("joint_search_0023.json").read_text())
-    solution = service.solve(case_with(design, **inputs), {}, timeout_s=60)
+    case = case_with(design, **inputs)
+    assert service._compile(case, {})[2]["models"]["U2"]["parameters"]["slope_compensation"] == 590680.8605621372
+    solution = service.solve(case, {}, timeout_s=60)
     assert solution.wave["x"][-1] == pytest.approx(solution.bench["duration_s"])
     checks = {check["name"]: check["status"] for check in solution.checks()}
     assert checks == {"rail-lowest": "pass", "rail-highest": "pass", "usb-carries-load": "pass"}

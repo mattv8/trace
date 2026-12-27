@@ -1,7 +1,8 @@
-"""Averaged LMR36510A in three released versions.
+"""Averaged LMR36510A in four released versions.
 
-Version 3 is the shared averaged converter with the LMR36510A parameter set. Versions 1 and 2 are
-kept so that saved designs reproduce: they use assumed loop constants and a fixed efficiency.
+Versions 3 and 4 are the shared averaged converter with the LMR36510A parameter set and differ only in the
+range that their record gives for the slope compensation. Versions 1 and 2 are kept so that saved designs
+reproduce: they use assumed loop constants and a fixed efficiency.
 """
 
 import math
@@ -61,8 +62,14 @@ VERSIONS = {
     },
     "3": {
         "digest": "2bbcb5b69cff540779bbf223ab410e67180cb5d5ad874ae20709c0d7879aa464",
+        "effects": ["op", "tran", "ac"],
+        **buck_lmr36510.wide_slope_release(buck_average.LIMITATIONS),
+    },
+    "4": {
+        "digest": "13ef4b0e67cf421eb2d63120d2548e7da7c3d12b8d3a40236cef1f8a2a1a7459",
         "characterization": buck_lmr36510.CHARACTERIZATION,
         "effects": ["op", "tran", "ac"],
+        "named_in_results": True,
     },
 }
 _ASSUMED_LOOP_BOUNDS = {

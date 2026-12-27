@@ -8,9 +8,20 @@ from tracecad.sim.devices import DEVICES, known_fault, versions
 from tracecad.sim.models import inspect, resolve
 
 
+def test_every_release_since_results_name_their_models_says_so():
+    """Otherwise the search for the versions behind an older result would try combinations that never existed."""
+    unnamed = {name: [version for version, entry in versions(name).items() if not entry.get("named_in_results")] for name in DEVICES}
+    assert {name: found[-1] for name, found in unnamed.items() if found} == {
+        "aqy212sx": "2", "ss110": "1", "smaj33a": "2", "fuse0466": "2", "lmr36510a": "3", "lmr36510a_switching": "1",
+        "buck_averaged": "1", "buck_switching": "1", "power_mux": "1", "thermal_fuse": "1", "tvs": "1", "tps2116": "3",
+        "ap2112": "1", "tlv803ea29": "2", "tps3808g01": "2"}
+
+
 @pytest.mark.parametrize(("name", "version", "old_digest"), [
     ("lmr36510a", "1", "31bc72b13b643a90c9771b97f254275ba59e14afdddee34af8adf55b47b8f841"),
     ("lmr36510a", "2", "d412cf755438f6ffcadc7e2c03f1558c207eac08426e8911d33ce815ac2d59a0"),
+    ("lmr36510a", "3", "2bbcb5b69cff540779bbf223ab410e67180cb5d5ad874ae20709c0d7879aa464"),
+    ("lmr36510a_switching", "1", "edebb8d5d2a0dfc91bd330f0d4c7bc3c5e478995725a992110fa4e953b2d667c"),
     ("tps2116", "1", "f7c056836bd87e356bbc113f0997320f8af99f5ac674e26b6de98dc90a03bb5e"),
     ("tps2116", "2", "6cce08bc9ca4fad9a754f6ac75f6fcaa29a6e27d610fdd9a96fdee29625799ec"),
 ])

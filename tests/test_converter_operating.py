@@ -30,7 +30,7 @@ from converter_designs import (
 from converter_designs import design as board
 from converter_designs import waveforms as waves_of
 
-from tracecad.sim.devices import DEVICES, buck_average, versions
+from tracecad.sim.devices import DEVICES, buck_average
 from tracecad.sim.models import inspect
 
 pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
@@ -170,12 +170,12 @@ def test_only_the_averaged_forms_judge_their_operating_point():
     class Part:
         ref, manifest, parameters = "U4", inspect("lmr36510a"), {}
 
-    assert len(DEVICES["lmr36510a"].guards(Part, 0)) == len(DEVICES["buck_averaged"].guards(Part, 0)) == 1
+    assert len(DEVICES["buck_averaged"].guards(Part, 0)) == 1
+    for version, checks in {"1": 0, "2": 0, "3": 1, "4": 1}.items():
+        Part.manifest = {**inspect("lmr36510a"), "version": version}
+        assert len(DEVICES["lmr36510a"].guards(Part, 0)) == checks
     Part.parameters = {"forced_pwm": 1.0}
     assert len(DEVICES["buck_averaged"].guards(Part, 0)) == 2
-    for version in list(versions("lmr36510a"))[:-1]:
-        Part.manifest = {**inspect("lmr36510a"), "version": version}
-        assert DEVICES["lmr36510a"].guards(Part, 0) == []
 
 
 @pytest.mark.parametrize("method", ["trap", "gear"])

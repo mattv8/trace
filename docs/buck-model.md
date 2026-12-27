@@ -205,6 +205,28 @@ about 35 %. The model lowers it from the first moment on. At 35 % duty the
 reduction is 12 % of the declared limit with the default values and 14 % for
 the LMR36510A. If the two slopes then agree, that difference in amperes remains.
 
+The limit never recovers in this model. TI's simulation model (SNVMBX9 Rev. A,
+[see below](#tis-simulation-model)) adds the ramp of the last pulses back to the
+command, averaged over about 200 pulses; beyond one clock period its ramp goes
+on at 22.5 % of its slope. Figure 7-6 of SNVSBD7B shows a rise of similar
+duration on one part of TI: at a constant valley of 1.43 A the peak climbs to
+2.20 A with time constants of 5.7 and 6.5 ms in two bursts, read from the
+figure. A trial of this model with that recovery, which is not part of this
+repository, gave 7.7, 6.6, 5.6 and 4.5 ms at 12, 24, 48 and 60 V in. Its peak
+rose by 285 to 107 mA, that of the figure by 92 and 32 mA. TI does not state
+the input voltage of the figure, so the size of the rise stays open.
+
+What that costs, for the averaged form with 0.8 A per period at 400 kHz: with
+typical limits nothing in dropout at 4.5 V in and a 5 V set point, up to the
+rated 1 A. With the lowest limits of SNVSBD7B, section 6.5 (1.6 A peak, 1.0 A
+valley), it holds 3.3 V within 1 % only up to 0.92, 0.96 and 1.08 A at 4.5, 5
+and 7 V in, where TI's equation 1 allows 1.05, 1.06 and 1.10 A. With 0.96 A
+per period at 340 kHz it holds only 0.79 A at 4.5 V in. In dropout at 4.5 V in
+and a 5 V set point it gives 3.41 V at 0.9 A, where the longest pulse allows
+4.14 V. With the recovery, both forms of the trial held 3.3 V within 1 % at
+97 % of the load of equation 1, with the lowest limits, at both ends of the ramp
+range and at 4.5, 5, 7 and 12 V in.
+
 **Power.** At every moment the input takes the power that the switches put into the
 switch pin, and losses that are never negative. This also holds during a start, an
 unplugged supply or a reconnection. The averaged form has a small capacitance
@@ -273,7 +295,7 @@ They are assumptions with a range, derived from published curves and equations:
 
 | Assumption | Value (range) | Derivation |
 |---|---|---|
-| Slope compensation | 0.32 A/µs (0.32–0.64) | Equation 5 bounds the inductance that avoids subharmonic oscillation |
+| Slope compensation | 0.8 A per clock period (0.64–0.96); 0.32 A/µs at 400 kHz | Half the falling slope at the bound of equation 5, M = 0.625; ±20 % assumes the relative spread of ISC in SNVSBD7B, section 6.5 |
 | Loop gain above the zero | 22 A/V (20–34) | Load steps in figures 8-17 and 8-19 |
 | Compensation zero | 8.8 kHz (5.3–9.1) | Same fit |
 | Delay before a short circuit stops it | 4 ms (3–5) | First burst in figure 7-5, 1 ms per pixel |
@@ -281,6 +303,10 @@ They are assumptions with a range, derived from published curves and equations:
 | Smallest pulse in operation | 0.40 A (0.28–0.45) | Figure 6-2 |
 | Output rise without load | 0.54 % (0.45–0.60) | Figures 8-5, 8-7 and 8-9 less half of the ripple |
 | Switching losses | 186 pF (171–218), 11.1 nC (10.5–11.2), 7.7 ns (5.1–10.5) | Efficiency above 0.3 A in figures 8-4, 8-6 and 8-8 |
+
+The ramp is 0.8 A per clock period at any clock frequency. If you change
+`switching_frequency`, change `slope_compensation` in A/s in proportion: 0.8 A
+times the frequency, for example 0.368 A/µs at 460 kHz.
 
 ## Evidence
 
@@ -366,7 +392,7 @@ times the processor time of version 2 in five garage stress cases. In
 - For the 1 A cases in figures 8-10 and 8-11, a conservative screen for the
   averaged LMR36510A subtracts a full period of slope compensation:
   `peak_limit` − `slope_compensation` / `switching_frequency` ≥ 1 A.
-  At 400 kHz, 1.6 A with 0.32 A/µs or 2.4 A with 0.64 A/µs leaves 0.8 A.
+  At 400 kHz, 1.6 A with 0.8 A per period leaves 0.8 A.
   The screen cannot predict actual dropout or tell whether a combination of
   parameters is physically possible. For example, it excludes a case that
   leaves 0.999 A yet matches figure 8-10 within 0.6 % at 4.51 V in and a
@@ -413,25 +439,42 @@ times the processor time of version 2 in five garage stress cases. In
 ## Versions of `lmr36510a`
 
 A design that pins a model digest keeps its version. Every other design uses
-version 3. That version reads the real feedback divider and refuses the
+version 4. Version 3 and later read the real feedback divider and refuse the
 parameters `feedback_ratio`, `efficiency`, `current_limit`, `maximum_duty`,
 `loop_r`, `kp` and `ki` of the older ones. Remove them, or pin version 2 with
 the digest `d412cf755438f6ffcadc7e2c03f1558c207eac08426e8911d33ce815ac2d59a0`.
+To pin version 3, use digest
+`2bbcb5b69cff540779bbf223ab410e67180cb5d5ad874ae20709c0d7879aa464`.
 
 | Version | Loop | Differences |
 |---|---|---|
 | 1, 2 | Assumed constants, fixed efficiency of 80 % | Overstate load steps two to four times. The output floats up without load, further in an operating point than in a transient. Version 3 holds it as the switching form does |
-| 3 | Derived from published curves | Conduction modes, losses and dropout as described here. Needs the inductor at the switch pin |
+| 3 | Derived from published curves | Conduction modes, losses and dropout as described here. Needs the inductor at the switch pin. Stated slope compensation range: 0.32 to 0.64 A/µs |
+| 4 | Derived from published curves | Same circuits as version 3; only the stated slope compensation range differs |
 
 The built-in garage circuit model has its own averaged converter with the
 constants of version 2 and shares its errors. The example in
-`examples/garage-controller` uses version 3. Pass `--model lmr36510a=2` to its
+`examples/garage-controller` uses version 4. Pass `--model lmr36510a=2` to its
 scripts to repeat an older result.
+
+The switching form's version 2 likewise writes the same circuits as version 1;
+only the stated range of the slope compensation differs. Version 3 of the
+averaged form and version 1 of the switching form keep their old range in the
+record. Lab shows a notice that the upper end of that range was twice TI's
+value.
 
 ## TI's simulation model
 
 TI offers an [unencrypted PSpice transient model, SNVMBX9 Rev. A](https://www.ti.com/lit/zip/SNVMBX9)
-for the LMR36510A. No value above was taken from it.
+for the LMR36510A. Its ramp confirms the estimate above: 0.79 A per period,
+ending at a fixed voltage, so it follows the clock. The earlier range reached
+1.6 A per period at 400 kHz, twice that value. TI's loop gain and zero, 34 A/V
+and 5.3 kHz, equal ends of the ranges above. TI's model gives the ramp back
+([Peak limit](#how-the-forms-work)), ours does not. The trial with that
+recovery met every published value that the tests check except the overshoot of
+figure 8-18: 141.83 to 141.95 mV, where the test needs at least 141.96 mV
+(TI: 167 mV, read in steps of 5 mV). It was not adopted, because the test
+keeps its bound.
 
 - Archive SHA-256
   `8d08e4990f5d2a681f9dffb0e5253c5fa054a32e965e1d35626844e1bb0008d8`,

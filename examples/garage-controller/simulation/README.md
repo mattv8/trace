@@ -121,23 +121,48 @@ because its I²t limit holds only for pulses up to 1 ms.**
 
 ## When the tolerances move together
 
-The original [58-input search](../../../docs/variability.md) (`every-range`)
-found **2.907717 V**, below 3.0 V. The separate built-in Lab study also failed,
-at **2.9997 V**. **After seeing the unrestricted failure**, we added a 1 A
-full-period headroom rule to the converter model for `rated-converter`. The
-original minimum under that condition was 3.066333 V.
+Two studies move 58 inputs of this circuit together and look for the lowest
+3.3 V rail. The ESP32 needs at least 3.0 V. With release ngspice 45.2 on Linux
+x86-64 both **pass**:
 
-With release ngspice 45.2, `every-range` **fails** in 343 of 2,715 cases
-and finds a minimum of 2.907651 V. An earlier bounded run on `0f8836b`
-reached 2.907505 V, so the search did not prove a worst case.
-`rated-converter` passes all 2,771 cases tried under the 1 A rule, with a
-minimum of 3.066316 V. See the
-[study page](../../../docs/variability.md#example-the-garage-transfer).
+- `every-range` allows every combination. The lowest rail of its 2,669 cases
+  is 3.025327 V, 25 mV above the limit.
+- `rated-converter` leaves out combinations in which the calculation leaves
+  the converter less than 1 A over a full clock period. The lowest rail of its
+  3,220 cases is 3.025478 V. It dates from the time when
+  `every-range` failed and stays for comparison. The rule cannot tell which
+  combinations a real part can have.
 
-The rule can exclude combinations that pass the modeled dropout check. One
-with 0.999 A of headroom gives 4.113994 V at 4.51 V in and 1 A out, within
-the Figure 8-10 test tolerance. The restricted search cannot establish actual
-dropout compliance, physical feasibility or production yield.
+This is the result with the model as released. A stricter check with a current
+limit that recovers is not complete, so whether the board needs a change
+[stays open](../../../docs/variability.md#what-the-result-does-not-cover).
+
+Until 26 December 2026 `every-range` **failed**: 343 of 2,715 cases fell below
+3.0 V, the lowest to 2.907651 V. The range of one input was too wide. Slope
+compensation lowers the converter's peak current limit during each pulse, and
+the range let it take away 1.9 A in one clock period. TI's documents support
+0.8 A. We solved 40 failing combinations again with less of it: they fall below
+3.0 V from 1.47 A at the earliest, and at 0.96 A, the top of today's range, all
+stay at or above 3.0258 V. The [study page](../../../docs/variability.md#example-the-garage-transfer)
+has the details.
+
+What this does not show:
+
+- 25 mV is little, and a search does not prove that no worse combination
+  exists. On arm64 the `rated-converter` search missed the lowest rail that the
+  x86-64 search found, and ended 41 mV higher. The counts say nothing about
+  yield, and nothing was measured on a board.
+- Slope compensation lowers the model's current limit for good. TI's simulation
+  model gives it back over time. A trial with that recovery, which Trace does
+  not contain, gave 3.027623 V as the lowest rail of 3,000
+  x86-64 cases. One of them has no result, because the solver stopped. That
+  leaves open whether the board needs a change.
+- After the loss of the 12 V supply, the converter's input falls below 4.2 V,
+  the lowest that TI recommends. How the part behaves there is not specified.
+  With a resistance of its high-side switch of up to 0.70 Ω, 1.5 times TI's
+  maximum, all 3,205 cases on arm64 pass, and the lowest rail is 3.024594 V.
+- TI states no spread for the slope compensation. 20 % is assumed.
+- The separate built-in Lab study still fails, at 2.9997 V.
 
 ## Assumptions and missing evidence
 

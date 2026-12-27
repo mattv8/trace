@@ -83,7 +83,8 @@ def start_facts(kind: str) -> StartFacts:
 
 
 # What a version entry says about the release itself. It stays out of the manifest, so no digest and no deck changes.
-_RELEASE_NOTES = ("digest", "known_fault", "cured_by", "limitation_correction")
+# `named_in_results` marks a release from after 24 December 2026. Results have named their models since then.
+_RELEASE_NOTES = ("digest", "known_fault", "cured_by", "limitation_correction", "named_in_results")
 
 
 def versions(name: str) -> dict[str, dict]:

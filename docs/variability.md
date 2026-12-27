@@ -284,69 +284,127 @@ source. They are typical curves. The spread is your assumption, so vary it.
 ## Example: the garage transfer
 
 The garage controller loses its 12 V accessory supply while USB is present.
-The ESP32 module needs at least 3.0 V. In both studies, varying one input
-at a time gave a minimum of 3.116401 V across 96 single changes. Only
-moving inputs together exposed the failure. The `every-range` study
-fails with the solver shipped in the Trace image. `rated-converter` passes for the
-tested combinations that meet the [1 A rule](#why-the-second-study-restricts-the-model).
-Both studies use 58 input ranges, with the peak and valley current limits
-on one axis. Neither search had an unavailable case.
+The ESP32 module needs at least 3.0 V. Two studies move 58 inputs together and
+look for the lowest rail. `every-range` allows every combination.
+`rated-converter` leaves out those that break the
+[1 A rule](#why-the-second-study-restricts-the-model). The peak and valley
+current limits of the converter move together, so each study has 57 independent axes.
+
+Both studies pass since 26 December 2026. The lowest rail is 3.025 V, 25 mV
+above the limit. Until then `every-range` failed, because the range of one
+input was [wider than TI's documents support](#why-the-old-range-failed). This is
+the result with the model as released. A stricter check with a current limit that
+recovers is not complete, so whether the board needs a change
+[stays open](#what-the-result-does-not-cover).
 
 | Solver and machine | Study | Cases | Lowest rail on the study grid | Lowest on the finer grid | Verdict |
 |---|---|---|---|---|---|
-| Release ngspice 45.2, Linux x86-64, before the merge at `08d9378` (v0.45.0) | `every-range` | 2,715; 343 fail | 2.907651 V (`search-0940`) | 2.907794 V | `FAIL` |
-| Release ngspice 45.2, same code and machine | `rated-converter` | 2,771; all pass | 3.066316 V (`attribution-0294`) | 3.066352 V | `PASS` under the 1 A rule |
-| Archived ngspice 47, macOS arm64, `0f8836b` | `every-range` | 2,807; 343 fail | 2.907649 V, with 28.5 µs below 3.0 V | 2.907850 V | `FAIL` |
-| Archived ngspice 47, macOS arm64, `0f8836b` | `rated-converter` | 2,896; all pass | 3.066293 V | 3.066340 V | `PASS` under the 1 A rule |
+| Release ngspice 45.2, Linux x86-64, `5c5be2d` | `every-range` | 2,669; all pass | 3.025327 V (`attribution-0281`) | 3.025444 V | `PASS` |
+| Release ngspice 45.2, Linux x86-64, `5c5be2d` | `rated-converter` | 3,220; all pass | 3.025478 V (`search-1598`) | 3.025699 V | `PASS` |
+| Release ngspice 45.2, Linux arm64, `5c5be2d` | `every-range` | 2,904; all pass | 3.025310 V (`attribution-0306`) | 3.025557 V | `PASS` |
+| Release ngspice 45.2, Linux arm64, `5c5be2d` | `rated-converter` | 2,838; all pass | 3.066312 V (`search-0914`) | 3.066352 V | `PASS` |
 
-The release studies used the combined code before it was merged as `08d9378`.
-The study inputs and the simulation code they use match that commit.
-The only imported simulation file that differs is `tracecad/sim/host.py`,
-which gained a helper the studies do not call.
+The runs were made at `58c08d1`, which became `5c5be2d` in a rebase. The
+converter model, the study code and the garage design are the same in both.
 
-Both `every-range` rows count 343 failures because the searches took equally
-many steps around their worst points, but they visited different inputs after
-the first 400 search points.
+No case lacked a result. Varying one input at a time in 97 single changes gave
+a minimum of 3.116401 V. The 108-case transfer
+gate does not bound the study: 303 of the 2,669 x86-64 cases fell below its
+lowest rail of 3.04408 V.
 
-The 108-case transfer gate's lowest rail, 3.04408 V, does not bound the
-study: 365 of 2,715 release `every-range` cases fell below it, and none of
-the 2,771 `rated-converter` cases did.
+The two `rated-converter` searches ended 41 mV apart. The rail has two separate
+low points: one where the converter runs as long as possible, and a lower one
+where it stops as early as possible. The arm64 search stayed at the first. So a
+search can miss the lowest combination, here by more than the margin of 25 mV.
 
-Earlier 45.2 runs left 11 of 5,849 cases unavailable across the two studies:
-the solver could lose tiny charge increments as the multiplexer ramp began.
-Connecting its ramp capacitor to ground let the solver resolve those increments.
+### Why the old range failed
 
-The release runs used `reltol=1e-5` on the study grid, then a four-times
-shorter maximum step and `reltol=1e-6` for the finer checks. The largest
-change in the low-rail margin was 0.143 mV in `every-range` and 0.036 mV in
-`rated-converter`. The searches can visit different inputs on a different
-solver build or model. The minima are not guaranteed worst cases: an earlier
-bounded run on `0f8836b` reached 2.907505 V. Use the verdict for the cases
-and ranges tested. The counts do not estimate manufacturing yield.
+Slope compensation lowers the converter's peak current limit during each
+pulse, so a long pulse gets less current. The old range let it reach
+0.64 A/µs at any clock. At the lowest clock, 340 kHz, that is 1.9 A in one
+period. TI's documents support 0.8 A per period, and TI's simulation model
+keeps it at any clock ([derivation](buck-model.md#lmr36510a-values)). The
+`buck-ramp` input now covers 0.64 to 0.96 A per period. The other 57 inputs
+kept their ranges and no circuit of the model changed.
 
-On `0f8836b`, the finer `rated-converter` solve gave 3.066351 V at the
-search minimum and 3.066340 V at the lowest of the tied points. The sampled time below 3.0 V in `every-range` lay between
-26.973 and 28.747 µs, with an interpolated duration of 28.548 µs. No direct
-neighbour of either search minimum was lower, but bounded checks around earlier
-points found 2.907505 V (around `0425b6b`) and 2.907633 V (around `1518d4d`).
-The step and tolerance controls shifted the archived results by up to 1.28 mV
-for `every-range` and 0.016 mV for `rated-converter`. Replaying an older minimum
-checks that input only; it does not redo the search.
+| Solver and machine | Study | Cases | Lowest rail on the study grid | Lowest on the finer grid | Below 3.0 V |
+|---|---|---|---|---|---|
+| Release ngspice 45.2, Linux x86-64, `92fbc41` | `every-range` | 2,715 | 2.907651 V (`search-0940`) | 2.907794 V | 343 |
+| Release ngspice 45.2, Linux arm64, `92fbc41` | `every-range` | 2,983 | 2.907507 V (`search-0689`) | 2.907793 V | 640 |
+| Release ngspice 45.2, Linux x86-64, before `08d9378` | `rated-converter` | 2,771 | 3.066316 V (`attribution-0294`) | 3.066352 V | none |
+| Archived ngspice 47, macOS arm64, `0f8836b` | `every-range` | 2,807 | 2.907649 V | 2.907850 V | 343 |
+| Archived ngspice 47, macOS arm64, `0f8836b` | `rated-converter` | 2,896 | 3.066293 V | 3.066340 V | none |
 
-The preliminary ngspice 47 studies at `1518d4d` depended on two local overlays,
-`joint.py` (`b6df907a998c`) and `copper.json` (`f66dfca9fd31`). A clean checkout
-has different SHA-256 prefixes (`8e8eee2a826e` and `8a783586a5d8`) and does not
-reproduce those inputs. The studies gave 3.1164 V when varying one input at a time and 2.907717 V when
-varying inputs together in `every-range`, below 3.0 V for 28.53 µs. Under
-`rated-converter` the minimum was 3.066333 V and none fell below 3.0 V.
+Both release `every-range` rows were run at `92fbc41` on 26 December 2026. The
+x86-64 row equals the result that this page gave for v0.45.0. The release
+`rated-converter` row is that earlier result; it was not run again. Its 3.0663 V
+was not the lowest rail of the old range either: the combination that gives
+3.0255 V today was part of it and met the rule.
+
+Every failing case of the two release searches has a ramp of at least 1.6 A
+per period, twice the supported value. To see how far away the failure is, we
+solved 40 of the 640 failing arm64 combinations again with less ramp and
+everything else unchanged: the 20 with the smallest ramp and the 20 with the
+lowest rail. They fall below 3.0 V from 1.47 A per period in the least
+favorable case, 1.8 times the supported value, and from 1.81 A in the most
+favorable one. At 0.96 A, the top of today's range, all 40 stay at or above
+3.0258 V. This was not a search for the smallest failing ramp. Today's worst
+case falls below 3.0 V from 1.8 A per period on x86-64 and from 2.7 A on arm64.
+
+### What decides the worst case now
+
+Five inputs decide the worst case of the x86-64 search. The last column says how
+much higher its lowest rail is with that one input back at nominal:
+
+| Input | End of its range | Gain at nominal |
+|---|---|---|
+| Multiplexer | slowest | 47.5 mV |
+| Converter reference | lowest | 46.4 mV |
+| Supply monitor | slowest | 43.2 mV |
+| Stop threshold | highest | 39.9 mV |
+| Board temperature | hottest | 36.5 mV |
+
+The current limits hardly matter in that case: the x86-64 search ended at their
+lowest values and the arm64 search at their highest, with rails within 0.02 mV.
+
+### What the result does not cover
+
+- **Margin and search:** 25 mV is small, and no search proves that a worse
+  combination does not exist. An additional x86-64 search with ten starts for the
+  lowest rail alone took 2,421 cases and ended at 3.025327 V,
+  like the x86-64 search above. Counts do not estimate yield; nothing was
+  measured on a board.
+- **Current limit:** The ramp lowers the model's current limit for good. TI's
+  simulation model gives it back over time. A part that does the same can deliver
+  more current than the model. A trial with that recovery, which Trace does not
+  contain, gave 3.027623 V as the lowest rail of 3,000 x86-64
+  cases. None is below 3.0 V, but one has no result: the solver stopped 3.4 ms
+  after the start, while the converter was still off. In one of six further runs
+  on arm64 another case stopped before the loss of the supply. Two earlier
+  versions of the trial solve both cases. Our rules asked for a result in every
+  case, so whether the board needs a change stays open.
+- **Input below 4.2 V:** After the loss of the 12 V supply, the converter's
+  input falls below 4.2 V, the lowest that TI recommends. How the part behaves
+  there is not specified. A weaker gate drive would raise the resistance of its
+  high-side switch. With up to 0.70 Ω, 1.5 times TI's maximum, the lowest rail
+  of 3,205 arm64 cases is 3.024594 V, and all pass.
+- **Ramp spread:** TI states none, so 20 % is assumed. The study also assumes
+  that a part with a slower clock keeps its ramp per period, as TI's simulation
+  model does.
+
+The studies use the averaged converter form. To compare it with the switching
+form, we solved the converter alone in both forms, fed with the input voltage and
+the load current of the x86-64 worst case. Averaged over a clock period, both
+agree within 4 mV until the multiplexer disconnects the converter. The rail
+reaches its lowest point after that.
 
 ### Run the garage studies
 
 From the repository root, generate the design once with the
 [current generator](../examples/garage-controller/simulation/joint.py) and
 [copper data](../examples/garage-controller/simulation/copper.json). The
-generated `joint.json` matches the original input byte for byte (SHA-256
-`1b2ea1ea739e771631dc86ef19b1cade63e74aa3793ef7cda4910d9af1dd223b`).
+generated `joint.json` has SHA-256
+`d97dd6e3a120587a7f51778f8795bf9a8a8f22b39e41f2f3f9a5ede463c57bc4`.
 The commands below use the models in your checkout and the ngspice on
 `PATH`. Use the release build for a comparison with the release rows above.
 
@@ -358,16 +416,19 @@ uv run --frozen python -m tracecad.sim.study joint.json \
   --study rated-converter --workers 6 --report rated-converter-report.json
 ```
 
-Run the commands separately. A failed study writes its report and exits
-with code 1. Keep that report and run the second study too. Its 1 A
-restriction was added **after** the unrestricted search exposed the failure.
+Run the commands separately. `every-range` exits with code 0 when it passes;
+a failed study writes its report and exits with code 1. To repeat the old
+range, check out `92fbc41`. Its `joint.json` has SHA-256
+`1b2ea1ea739e771631dc86ef19b1cade63e74aa3793ef7cda4910d9af1dd223b`.
 
 ### Why the second study restricts the model
 
-**We added the rule after the unrestricted failure.** We recorded it at
-12:53 on 24 December 2026, before the first run with it. In `rated-converter`
-the peak limit minus the slope compensation over one **full clock period**
-must be at least 1.0 A. A switch can turn off before the period ends.
+**We added the rule after the old unrestricted failure.** We recorded it at
+12:53 on 24 December 2026, before the first run with it. Today `every-range`
+passes without the rule; `rated-converter` remains for comparison with older
+results. In `rated-converter` the peak limit minus the slope compensation over
+one **full clock period** must be at least 1.0 A. A switch can turn off before
+the period ends.
 
 [TI's data sheet SNVSBD7B](https://www.ti.com/lit/ds/symlink/lmr36510.pdf)
 lists a 1 A output current and a 4.2 V minimum input (§6.3). It describes
@@ -378,17 +439,17 @@ high side limit current at **low** input voltage, when pulses get longer.
 Figures 8-10 and 8-11 show typical 1 A dropout points of 4.095 V and
 11.020 V from 4.51 V and 11.44 V. The preliminary model gave 4.114 V and
 10.965 V at nominal, but only 2.729 V and 7.237 V with the peak and valley
-limits at 1.6 A and 1.0 A, a slope of 0.32 A/µs and a 400 kHz clock.
+limits at 1.6 A and 1.0 A, 0.8 A per period and a 400 kHz clock.
 
 The full-period rule cannot identify actual dropout or establish which
-combinations are physically possible. For example, at 400 kHz with a slope
-of 0.32 A/µs, a 1.799 A peak limit and its linked 1.14925 A valley limit,
+combinations are physically possible. For example, at 400 kHz with 0.8 A
+per period, a 1.799 A peak limit and its linked 1.14925 A valley limit,
 the calculation leaves 1.799 − 0.800 = **0.999 A**. The rule excludes this
 combination. Yet at 4.51 V in and 1 A out the model gives **4.113994 V**,
 within the [test's 0.6 % tolerance](../tests/test_opener_joint.py) of the
 point in figure 8-10.
 
-The separate built-in Lab study also fails: **2.9997 V**, `FAIL`, exit code 1.
+The separate built-in Lab study still fails: **2.9997 V**, `FAIL`, exit code 1.
 Its monitor delay is fixed and its low corner counts the converter reference
 tolerance twice. Using 0.985 V instead of 0.970 V alone gives 3.0445 V.
 The packaged model uses a monitor delay that depends on overdrive. Its 3V3

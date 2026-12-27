@@ -8,8 +8,10 @@ a board for manufacturing.
 
 **Circuit verification with release ngspice 45.2:**
 the same nine of 427 checks fail in 53 packaged garage cases. The converter
-and multiplexer campaigns have the same verdicts as on `0f8836b`. The unrestricted tolerance
-search still fails, and the restricted search passes in the tested range. The [study results](variability.md#example-the-garage-transfer)
+and multiplexer campaigns have the same verdicts as on `0f8836b`. With the corrected ramp range,
+the unrestricted tolerance search passes with about 25 mV to spare in the tested cases;
+the restricted search also passes. A stricter check of the converter's current limit is
+[not complete](variability.md#what-the-result-does-not-cover). The [study results](variability.md#example-the-garage-transfer)
 name the tested revision. The declared `100 → 53.3 µs` packaged firmware pair remains unverified.
 These results apply to the tested designs and conditions; none approves the current garage board.
 
@@ -154,10 +156,6 @@ same nine that failed on `0f8836b` with ngspice 45.2 and 47. Two have to, becaus
   inputs stand at their worst ends at once (12 V, 500 mA, 80 °C). Its corners count the tolerance of the converter's
   reference twice, 0.970 V instead of TI's 0.985 V. With the published tolerance the same case gives 3.0445 V, 45 mV to
   spare. [The study](variability.md#example-the-garage-transfer) compares it with the packaged circuit.
-- **The packaged circuit fails its 58-input `every-range` study:** with release ngspice 45.2, 343 of
-  2,715 cases break the 3.0 V check limit. The lowest rail found by that search is 2.907651 V;
-  the search does not prove that no worse combination exists.
-  See the [two searches](variability.md#example-the-garage-transfer) for the tested ranges and finer checks.
 
 **Comparisons with published data that the models miss**
 
@@ -340,32 +338,36 @@ See the [converter evidence](buck-model.md#evidence) for the separate expanded c
 
 Open: with an input close to the output, the real part lowers its frequency at half load where the model does not, so
 its ripple can be twice the modelled one. In an overload the averaged form shows too little current where a pulse would
-have to be shorter than the minimum on-time. See the [limits](buck-model.md#limits).
+have to be shorter than the minimum on-time. The model's current limit does not give the ramp back, unlike TI's
+simulation model; see [how the forms work](buck-model.md#how-the-forms-work). See also the [limits](buck-model.md#limits).
 
 ### 5. Combined tolerances
 
-Both searches use the same 58 input ranges. The peak and valley current limits move
-together, leaving 57 independent axes. New model equations changed the generated
-circuits, so the earlier minima cannot stand in for the current searches.
+With the corrected ramp range, the 58-input `every-range` search passes all
+2,669 cases on release ngspice 45.2, Linux x86-64, with a lowest rail of
+3.025327 V against the 3.0 V limit. On Linux arm64 all 2,904 cases pass,
+with a lowest rail of 3.025310 V. The margin is small and the search cannot
+prove there is no worse combination. A stricter check with a trial model, whose
+current limit recovers as in TI's simulation model, found no case below 3.0 V.
+But one of its 3,000 x86-64 cases has no result, because the solver
+stopped. So whether the board needs a change
+[stays open](variability.md#what-the-result-does-not-cover). The 20 % ramp
+spread is assumed. TI recommends no input below 4.2 V, and the part is not
+specified there. See the
+[study results](variability.md#example-the-garage-transfer) for finer checks and
+further limits.
 
-The original 58-input `every-range` search found **2.907717 V**, below 3.0 V. **After seeing that failure**
-we restricted `rated-converter` to combinations with at least 1 A of headroom over a full switching period
-in the model. The original search under that condition found 3.066333 V. The separate built-in Lab study
-also failed, at **2.9997 V**.
+The [old range](variability.md#why-the-old-range-failed) allowed slope
+compensation of 0.64 A/µs at any clock, reaching 1.9 A per period at the lowest
+clock. TI's documents support 0.8 A per period, and TI's simulation model keeps
+it at any clock. Every failing case of the old release searches had at least
+1.6 A per period. After the old failure, `rated-converter` added a full-period
+1 A headroom rule; it remains for comparison, though `every-range` now passes
+without it. The [rule](variability.md#why-the-second-study-restricts-the-model)
+cannot establish which combinations are physically possible. The separate
+built-in Lab study still fails at 2.9997 V.
 
-With release ngspice 45.2, both studies varied one input at a time in 96 single changes
-and found a minimum of 3.116401 V. Only moving inputs together exposed the failure.
-In `every-range`, 365 of 2,715 cases fell below 3.04408 V, the lowest rail of the
-108-case transfer gate. `rated-converter` passed all 2,771 cases and none fell below
-that level. Neither search left a case unavailable. See the
-[study results](variability.md#example-the-garage-transfer) for the minima, the finer checks and
-the archived ngspice 47 comparison.
-
-The rule excludes some combinations that pass the modeled dropout check. For example, a 1.799 A peak,
-1.14925 A valley, 0.32 A/µs slope and 400 kHz clock give 0.999 A of full-period headroom. Yet the model
-produces 4.113994 V with 4.51 V in and 1 A out, within the Figure 8-10 test tolerance. The rule cannot tell
-which combinations are physically possible, whether a real part meets its dropout specification or what
-fraction of boards would pass. A declared study blocks qualification and manufacturing download even if
+A declared study blocks qualification and manufacturing download even if
 the study and every declared corner pass. The qualification report covers only the corners.
 
 Changing a part can move the worst case. [Run both garage searches](variability.md#run-the-garage-studies),
