@@ -519,7 +519,7 @@ still fails: its delayed PR1 decision lets the rail fall to about 1.3 V
 and cuts the nominal 250 ms command to about 101 ms of contact closure.
 
 The revised board monitors the protected accessory input with U7. USB
-turns on Q3, changing the nominal falling threshold from 3.45 to 4.24 V.
+turns on Q3, changing the nominal falling threshold from 3.45 to 4.68 V.
 This requests transfer before the buck output collapses. Without USB the
 lower threshold allows accessory startup. A low PR1 with VIN2 absent
 [can turn both paths off](https://e2e.ti.com/support/power-management-group/power-management/f/power-management-forum/1437587/tps2116-priority-when-vin2-is-absent).
@@ -541,8 +541,8 @@ but blocks qualification with those extracted resistances.
 The [transfer gate](transfer-gate.md) runs the 250 ms door command through
 abrupt loss, a 150 ms ramp down and accessory return with USB already powering
 the board. CI requires all 108 cases: 12, 20 and 30 V, 100 and 500 mA, three
-component corners and two mux delays. The minimum rail is 3.088 V at 6.2 µs and
-3.044 V at 12.4 µs, both on abrupt loss at 500 mA. EN stays valid and the MCU
+component corners and two mux delays. The minimum rail is 3.091 V at 6.2 µs and
+3.047 V at 12.4 µs, both on abrupt loss at 500 mA. EN stays valid and the MCU
 keeps running. The command is open-loop replay; turn-on and release delays
 yield 249.18–249.83 ms of contact closure. Doubling a typical delay tests
 sensitivity, not a guaranteed worst case. The gate does not change

@@ -8,8 +8,8 @@ a board for manufacturing.
 
 **Circuit verification with release ngspice 45.2:**
 the same nine of 427 checks fail in 53 packaged garage cases. The converter
-and multiplexer campaigns have the same verdicts as on `0f8836b`. With the corrected ramp range,
-the unrestricted tolerance search passes with about 25 mV to spare in the tested cases;
+and multiplexer campaigns have the same verdicts as on `0f8836b`. With R15 at 33 kΩ,
+the unrestricted tolerance search passes with about 66 mV to spare in the tested cases;
 the restricted search also passes. A stricter check of the converter's current limit is
 [not complete](variability.md#what-the-result-does-not-cover). The [study results](variability.md#example-the-garage-transfer)
 name the tested revision. The declared `100 → 53.3 µs` packaged firmware pair remains unverified.
@@ -152,9 +152,9 @@ same nine that failed on `0f8836b` with ngspice 45.2 and 47. Two have to, becaus
   value holds only for pulses up to 1 ms.
 - During an automatic reset EN stays above 0.6 V for 2.3 ms while the rail is below 3 V. That comes from the bench, which
   drives two pins before their chip has power.
-- **The built-in Lab model of the supply transfer falls 0.3 mV below 3.0 V, to 2.9997 V,** when its 54 uncertain
-  inputs stand at their worst ends at once (12 V, 500 mA, 80 °C). Its corners count the tolerance of the converter's
-  reference twice, 0.970 V instead of TI's 0.985 V. With the published tolerance the same case gives 3.0445 V, 45 mV to
+- **The built-in Lab model of the supply transfer stays only 2.7 mV above 3.0 V, at 3.0027 V,** when its 54 uncertain
+  inputs stand at their worst ends at once (12 V, 500 mA, 80 °C). With R15 at 51 kΩ it fell to 2.9997 V. Its corners count the tolerance of the converter's
+  reference twice, 0.970 V instead of TI's 0.985 V. With the published tolerance the same case gives 3.0473 V, 47 mV to
   spare. [The study](variability.md#example-the-garage-transfer) compares it with the packaged circuit.
 
 **Comparisons with published data that the models miss**
@@ -343,15 +343,16 @@ simulation model; see [how the forms work](buck-model.md#how-the-forms-work). Se
 
 ### 5. Combined tolerances
 
-With the corrected ramp range, the 58-input `every-range` search passes all
-2,669 cases on release ngspice 45.2, Linux x86-64, with a lowest rail of
-3.025327 V against the 3.0 V limit. On Linux arm64 all 2,904 cases pass,
-with a lowest rail of 3.025310 V. The margin is small and the search cannot
+With R15 at 33 kΩ, the 58-input `every-range` search passes all
+2,785 cases on release ngspice 45.2, Linux x86-64, with a lowest rail of
+3.066299 V against the 3.0 V limit. On Linux arm64 all 3,052 cases pass,
+with a lowest rail of 3.066280 V. With 51 kΩ, the value until 26 December 2026,
+the lowest rail was 3.0253 V. The search cannot
 prove there is no worse combination. A stricter check with a trial model, whose
-current limit recovers as in TI's simulation model, found no case below 3.0 V.
-But one of its 3,000 x86-64 cases has no result, because the solver
-stopped. So whether the board needs a change
-[stays open](variability.md#what-the-result-does-not-cover). The 20 % ramp
+current limit recovers as in TI's simulation model, found no case below 3.066 V.
+But four of its 2,614 x86-64 cases have no result, because the solver
+stopped, so that check is
+[not complete](variability.md#what-the-result-does-not-cover). The 20 % ramp
 spread is assumed. TI recommends no input below 4.2 V, and the part is not
 specified there. See the
 [study results](variability.md#example-the-garage-transfer) for finer checks and
@@ -365,7 +366,7 @@ it at any clock. Every failing case of the old release searches had at least
 1 A headroom rule; it remains for comparison, though `every-range` now passes
 without it. The [rule](variability.md#why-the-second-study-restricts-the-model)
 cannot establish which combinations are physically possible. The separate
-built-in Lab study still fails at 2.9997 V.
+built-in Lab study passes by 2.7 mV, at 3.0027 V.
 
 A declared study blocks qualification and manufacturing download even if
 the study and every declared corner pass. The qualification report covers only the corners.
@@ -460,7 +461,7 @@ corners, and the typical and the doubled multiplexer delay. Each case sends one 
 | Value | Result |
 |---|---|
 | Matrix | All 108 passed on Linux x86-64 with the release build and with an unpatched build of ngspice 45.2. The two runs agreed on measured values and waveform digests. All 108 also passed with ngspice 47 at `0425b6b`. [Grounding the packaged model's ramp capacitor](power-mux.md#parameters) changes none of these built-in circuits. CI solves all 108 again for every change. |
-| Lowest 3V3, limit 3.0 V | 3.088 V. With the doubled delay 3.044 V |
+| Lowest 3V3, limit 3.0 V | 3.091 V. With the doubled delay 3.047 V |
 | Highest 3V3, limit 3.6 V | 3.500 V |
 | Contact closure | 249.18 to 249.83 ms |
 | Difference to a separate Runge-Kutta solution of the weakest cases | 0.13 mV |
@@ -520,7 +521,7 @@ contact was open. The capacitors lost energy during the step. A passive replay w
 put the peak about 3.62 µV from the original. Dividing each step into four removed the reversal in that replay
 alone. Neither the peak nor the pulse is a converged result or a physical measurement.
 
-Open: the built-in Lab decides 12 to 21 µs late, so its rail dips up to 28 mV deeper with nominal parts. That is on
+Open: the built-in Lab decides 12 to 21 µs late, so its rail dips up to 26 mV deeper with nominal parts. That is on
 the safe side for the lowest voltage, but it is not physical. No response time is published for the part, so chatter
 is indicative only. Across a few milliohms the solver can show a
 [reverse current that is not there](power-mux.md#false-reverse-current). See also
