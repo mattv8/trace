@@ -1,7 +1,35 @@
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
-from tracecad.circuits.garage.parts import ASSUMPTIONS, PARTS
+import tracecad
 from tracecad.sim.characterization import lookup
+from tracecad.sim.characterization.parts import PART_ASSUMPTIONS as ASSUMPTIONS
+from tracecad.sim.characterization.parts import PARTS
+
+
+def test_lookup_does_not_load_garage_package():
+    package_file = Path(tracecad.__file__).resolve()
+    snippet = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import tracecad
+if Path(tracecad.__file__).resolve() != Path(sys.argv[2]):
+    sys.exit(f"Unexpected tracecad package: {tracecad.__file__}")
+import tracecad.sim.characterization as c
+c.lookup("lmr36510a")
+loaded = [name for name in sys.modules if name.startswith("tracecad.circuits.garage")]
+if loaded:
+    sys.exit(f"Unexpected modules: {', '.join(loaded)}")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", snippet, str(package_file.parents[1]), str(package_file)],
+        check=False, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize(
