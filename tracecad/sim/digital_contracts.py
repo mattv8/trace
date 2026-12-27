@@ -11,9 +11,7 @@ from pydantic import (
     model_validator,
 )
 
-Name = Annotated[str, Field(min_length=1, max_length=128)]
-Positive = Annotated[FiniteFloat, Field(gt=0)]
-Nonnegative = Annotated[FiniteFloat, Field(ge=0)]
+from tracecad.sim.contract_base import Name, Nonnegative, Positive
 
 
 class Contract(BaseModel):
