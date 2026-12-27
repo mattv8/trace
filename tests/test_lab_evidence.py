@@ -459,6 +459,23 @@ def test_a_project_with_a_supported_esp32_lists_its_firmware_and_the_accept_comm
     assert view["records"] == view["unreadable"] == []
 
 
+@pytest.mark.parametrize(("pads", "expected"), [
+    ({"30": "GPIO18", "32": "GPIO19"}, "tracecad esp32 accept --project esp32-board"),
+    ({"9": "GPIO34"}, None),
+])
+def test_accept_command_requires_an_eligible_connected_gpio(tmp_path, pads, expected):
+    from tracecad.lab_evidence import firmware_view
+
+    design = esp32_board()
+    mcu = next(part for part in design["components"] if part["ref"] == "U1")
+    for pad in ("11", "13", "15", "21", "35", "36"):
+        mcu["pins"].pop(pad)
+    mcu["pins"].update(pads)
+    store = Store(tmp_path)
+    store.save(design, None)
+    assert firmware_view(store, "esp32-board")["record_command"] == expected
+
+
 def test_a_stored_pin_trace_of_any_project_is_read(tmp_path):
     from tracecad.lab_evidence import pin_trace_view
 
