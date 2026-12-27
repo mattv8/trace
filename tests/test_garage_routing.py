@@ -1,6 +1,5 @@
 import copy
 import json
-import os
 import re
 
 import pytest
@@ -8,7 +7,7 @@ import sexpdata
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import unary_union
 
-from tracecad.circuits.garage.policy import layout_matches
+from tracecad.circuits.garage import policy
 from tracecad.cli import example
 from tracecad.jobs import Jobs
 from tracecad.pcb import _prepare
@@ -16,10 +15,7 @@ from tracecad.sim.parity import board_parity
 from tracecad.store import Store
 from tracecad.worker import _schematic_wire_counts, run_job
 
-pytestmark = pytest.mark.skipif(
-    not os.getenv("KICAD_CLI") or not os.getenv("KICAD10_FOOTPRINT_DIR"),
-    reason="requires native KiCad and footprint libraries",
-)
+pytestmark = pytest.mark.kicad("KICAD10_FOOTPRINT_DIR")
 
 GARAGE_FOOTPRINTS = 62
 CONTACT_NETS = ["DOOR_A", "DOOR_B", "LIGHT_A", "LIGHT_B", "LOCK_A", "LOCK_B"]
@@ -125,6 +121,8 @@ def test_native_garage_keeps_its_routing_when_every_unused_pad_becomes_a_no_conn
             if str(pad[1]):
                 component["pins"].setdefault(str(pad[1]), "")
     unused = {(c["ref"], pin) for c in marked["components"] for pin, net in c["pins"].items() if net == ""}
+    originally_empty = {(c["ref"], pin) for c in routed["design"]["components"] for pin, net in c["pins"].items() if net == ""}
+    assert unused - originally_empty == policy.UNUSED_PADS
     assert {("J1", "MP"), ("J2", "MP"), ("J3", "A8"), ("U1", "4"), ("U4", "1"), ("U5", "4")} <= unused
 
     project = store.save(marked, routed["revision"])
@@ -132,7 +130,7 @@ def test_native_garage_keeps_its_routing_when_every_unused_pad_becomes_a_no_conn
     assert not [f for f in project["findings"] if f.get("severity") == "error"]
     assert not any(f["code"] == "routing_stale" for f in project["findings"])
     assert project["design"]["routing"]["fingerprint"] != routed["design"]["routing"]["fingerprint"]
-    assert layout_matches(project["design"])
+    assert policy.layout_matches(project["design"])
     source = store.source(project["name"], project["revision"])
     board = source / "board.kicad_pcb"
     assert copper(board) == copper(store.source(routed["name"], routed["revision"]) / "board.kicad_pcb")

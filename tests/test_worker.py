@@ -1,7 +1,6 @@
 import csv
 import io
 import json
-import os
 import re
 import xml.etree.ElementTree as ET
 import zipfile
@@ -480,7 +479,7 @@ def test_schematic_crop_rejects_unsupported_geometry(tmp_path):
         _crop_schematic(svg)
 
 
-@pytest.mark.skipif(not os.getenv("KICAD_CLI"), reason="requires KiCad")
+@pytest.mark.kicad
 @pytest.mark.parametrize("name", ["led-circuit", "garage-controller"])
 def test_native_preview_fits_schematic_and_pcb_content(tmp_path, name):
     from tracecad.cli import example
@@ -551,7 +550,7 @@ def test_cli_does_not_inherit_secret_environment(project, tmp_path, fake_cli, mo
     assert run_job(project, tmp_path / "out", "checks")["status"] == "ready"
 
 
-@pytest.mark.skipif(not os.getenv("KICAD_CLI"), reason="requires KiCad")
+@pytest.mark.kicad
 def test_native_review_contains_actual_gerber(tmp_path):
     from tracecad.cli import example
     from tracecad.store import Store

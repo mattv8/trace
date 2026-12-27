@@ -116,8 +116,7 @@ def test_routed_return_loop_matches_direct_integration():
     assert result.closed_inductance_h[0][0] == pytest.approx(reference.wire_inductance(loop), rel=0.01, abs=0)
 
 
-@pytest.mark.skipif(not os.getenv("KICAD_CLI") or not os.getenv("KICAD10_FOOTPRINT_DIR"),
-                    reason="requires native KiCad and footprint libraries")
+@pytest.mark.kicad("KICAD10_FOOTPRINT_DIR")
 @pytest.mark.parametrize("name", PINS)
 def test_native_kicad_rebuilds_the_same_network_without_findings(tmp_path, name):
     from tracecad.jobs import Jobs
@@ -190,7 +189,7 @@ def _unfilled(net, x0, y0, x1, y1, more=""):
             f'(fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3)) (polygon (pts {corners})))')
 
 
-@pytest.mark.skipif(not os.getenv("KICAD_CLI"), reason="requires native KiCad")
+@pytest.mark.kicad
 def test_native_fill_keeps_clear_of_everything_the_extractor_checks(tmp_path):
     board = BoardText().part("J1", p1=("GND", 2, 6), p2=("NEXT", 24, 16)).via("GND", 2, 8).track("GND", (2, 6), (2, 8))
     board.raw(_unfilled("GND", 0, 0, 34, 20)).raw(_unfilled("NEXT", 22, 10, 31, 14, "(priority 1)"))
@@ -222,8 +221,7 @@ def test_native_fill_keeps_clear_of_everything_the_extractor_checks(tmp_path):
     assert areas["GND"].distance(box(32.5, 17, 32.5001, 17.0001)) < 0.8
 
 
-@pytest.mark.skipif(not os.getenv("KICAD_CLI") or not os.getenv("KICAD10_FOOTPRINT_DIR"),
-                    reason="requires native KiCad and footprint libraries")
+@pytest.mark.kicad("KICAD10_FOOTPRINT_DIR")
 def test_native_checks_report_a_network_that_the_board_does_not_give(tmp_path):
     from tracecad.jobs import Jobs
     from tracecad.store import Store

@@ -1,7 +1,6 @@
 import copy
 import hashlib
 import math
-import os
 
 import pytest
 
@@ -247,8 +246,7 @@ def test_unlisted_unconnected_pad_warning_is_retained(tmp_path):
     assert "J1 has pads that the design does not list: MP" in result.source
 
 
-@pytest.mark.skipif(not os.getenv("KICAD_CLI") or not os.getenv("KICAD10_FOOTPRINT_DIR"),
-                    reason="requires native KiCad and footprint libraries")
+@pytest.mark.kicad("KICAD10_FOOTPRINT_DIR")
 def test_optional_native_garage_board_extraction(tmp_path):
     from tracecad.cli import example
     from tracecad.jobs import Jobs

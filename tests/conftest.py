@@ -1,6 +1,7 @@
 """PostgreSQL integration tests use a fresh schema, never the application DSN."""
 
 import os
+import shutil
 from copy import deepcopy
 from pathlib import Path
 from uuid import uuid4
@@ -12,6 +13,15 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 _TESTS_DIR = Path(__file__).resolve().parent
+
+
+def pytest_runtest_setup(item):
+    marker = item.get_closest_marker("kicad")
+    if marker:
+        missing = ([] if shutil.which(os.getenv("KICAD_CLI", "")) else ["KICAD_CLI"])
+        missing.extend(name for name in marker.args if not os.getenv(name))
+        if missing:
+            pytest.skip(f"Set {', '.join(missing)} for KiCad tests")
 
 
 def pytest_addoption(parser):

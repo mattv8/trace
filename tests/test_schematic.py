@@ -214,7 +214,7 @@ def _wide_design():
     }).model_dump(exclude_none=True)
 
 
-@pytest.mark.skipif(not os.environ.get("KICAD_CLI"), reason="KICAD_CLI not configured")
+@pytest.mark.kicad
 def test_native_wide_schematic_netlist_matches_every_pin(tmp_path):
     design = _wide_design()
     schematic = tmp_path / "board.kicad_sch"
@@ -241,7 +241,7 @@ def test_native_wide_schematic_netlist_matches_every_pin(tmp_path):
     assert actual == expected
 
 
-@pytest.mark.skipif(not os.environ.get("KICAD_CLI"), reason="KICAD_CLI not configured")
+@pytest.mark.kicad
 def test_long_group_title_svg_artwork_fits_paper(tmp_path):
     title = "W" * 96
     design = {
@@ -272,7 +272,7 @@ def test_long_group_title_svg_artwork_fits_paper(tmp_path):
     assert all(0 <= x <= paper[2] and 0 <= y <= paper[3] for x, y in coordinates)
 
 
-@pytest.mark.skipif(not os.environ.get("KICAD_CLI"), reason="KICAD_CLI not configured")
+@pytest.mark.kicad
 def test_native_kicad_netlist_matches_design(tmp_path):
     design = {
         "components": [
@@ -305,7 +305,7 @@ def test_native_kicad_netlist_matches_design(tmp_path):
     ]
 
 
-@pytest.mark.skipif(not os.environ.get("KICAD_CLI"), reason="KICAD_CLI not configured")
+@pytest.mark.kicad
 def test_native_garage_netlist_matches_all_design_pins(tmp_path):
     design = _garage_design()
     schematic = tmp_path / "board.kicad_sch"
@@ -351,7 +351,7 @@ def test_native_garage_netlist_matches_all_design_pins(tmp_path):
             assert pins.isdisjoint(set().union(*actual.values(), actual_unconnected))
 
 
-@pytest.mark.skipif(not os.environ.get("KICAD_CLI"), reason="KICAD_CLI not configured")
+@pytest.mark.kicad
 def test_native_led_schematic_pcb_parity_has_no_net_conflicts(tmp_path):
     from tracecad.engine import generate
 

@@ -25,6 +25,42 @@ def test_garage_layout_is_the_stamped_one_or_its_restamp():
     assert not layout_matches(design)
 
 
+@pytest.mark.parametrize("restamped", [False, True])
+def test_garage_layout_pins_connected_nets_and_stamped_no_connects(restamped):
+    from tracecad.circuits.garage.policy import layout_matches
+
+    design = example("garage-controller")
+    if restamped:
+        design["routing"]["fingerprint"] = "8759a364639c6d72a571b8c68c804c166f9c884e3a65356cd7090d99de12d9e7"
+    parts = {part["ref"]: part for part in design["components"]}
+    parts["J1"]["pins"]["MP"] = ""
+    assert layout_matches(design) is restamped
+    del parts["J1"]["pins"]["MP"]
+    parts["J1"]["pins"]["ZZZ"] = ""
+    assert not layout_matches(design)
+    del parts["J1"]["pins"]["ZZZ"]
+
+    design["components"][0], design["components"][1] = design["components"][1], design["components"][0]
+    assert not layout_matches(design)
+    design["components"][0], design["components"][1] = design["components"][1], design["components"][0]
+
+    for ref, pin in (("U3", "8"), ("U7", "4")):
+        del parts[ref]["pins"][pin]
+        assert not layout_matches(design)
+        parts[ref]["pins"][pin] = ""
+
+    original_net = parts["J1"]["pins"]["1"]
+    parts["J1"]["pins"]["1"] = ""
+    assert not layout_matches(design)
+    parts["J1"]["pins"]["1"] = "different-net"
+    assert not layout_matches(design)
+    del parts["J1"]["pins"]["1"]
+    assert not layout_matches(design)
+    parts["J1"]["pins"]["1"] = original_net
+    parts["J1"]["pins"]["3"] = original_net
+    assert not layout_matches(design)
+
+
 def divider():
     design = example("led-circuit")
     _, first, second = design["components"]
