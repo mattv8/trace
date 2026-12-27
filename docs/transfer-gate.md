@@ -21,7 +21,7 @@ are unchanged. A pass does not cover parts, layouts or loads outside its cases.
 You need `uv` and `ngspice` on PATH.
 
 ```sh
-uv run --frozen python -m tracecad.garage_transfer --workers 3 --out transfer.json
+uv run --frozen python -m tracecad.circuits.garage.transfer --workers 3 --out transfer.json
 ```
 
 The command prints one line per case, then the verdict and the worst case of
@@ -35,9 +35,9 @@ machine reports timeouts.
 To split the work, run each shard and then judge all reports together:
 
 ```sh
-uv run --frozen python -m tracecad.garage_transfer --workers 2 --shard 1/2 --out part-1.json
-uv run --frozen python -m tracecad.garage_transfer --workers 2 --shard 2/2 --out part-2.json
-uv run --frozen python -m tracecad.garage_transfer --merge part-1.json part-2.json --out transfer.json
+uv run --frozen python -m tracecad.circuits.garage.transfer --workers 2 --shard 1/2 --out part-1.json
+uv run --frozen python -m tracecad.circuits.garage.transfer --workers 2 --shard 2/2 --out part-2.json
+uv run --frozen python -m tracecad.circuits.garage.transfer --merge part-1.json part-2.json --out transfer.json
 ```
 
 | Exit code | Meaning |

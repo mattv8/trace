@@ -3,7 +3,7 @@
 import copy
 import math
 
-from tracecad.lab_garage_parts import ASSUMPTIONS, PARTS
+from tracecad.circuits.garage.parts import ASSUMPTIONS, PARTS
 from tracecad.sim.models import resolve
 
 _CHANNELS = {

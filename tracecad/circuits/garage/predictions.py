@@ -16,10 +16,11 @@ from pathlib import Path
 
 import sexpdata
 
-from tracecad.garage_sensitivity import Input, predict
-from tracecad.sim.garage_correlation import GaragePlan, compare_garage
 from tracecad.sim.measurements import Capture, Channel, Prediction
 from tracecad.sim.parity import board_parity
+
+from .correlation import GaragePlan, compare_garage
+from .sensitivity import Input, predict
 
 _VECTORS = {
     ("supply", "3V3"): ("v(3V3)", "V"),

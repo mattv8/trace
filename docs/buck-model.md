@@ -396,7 +396,7 @@ times the processor time of version 2 in five garage stress cases. In
   The screen cannot predict actual dropout or tell whether a combination of
   parameters is physically possible. For example, it excludes a case that
   leaves 0.999 A yet matches figure 8-10 within 0.6 % at 4.51 V in and a
-  1 A load (`tests/test_opener_joint.py`).
+  1 A load (`tests/test_garage_example_joint.py`).
 - Avoid holding the input or enable pin exactly at a threshold: solver rounding
   can switch the converter on and off, give a false output or exhaust the run time.
 - At half load and an input between about 1.05 and 1.7 times the output, figure

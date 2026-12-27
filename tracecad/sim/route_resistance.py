@@ -6,7 +6,7 @@ This calculation, neither a measurement nor a DRC, applies `tracecad.sim.parasit
 import math
 from pathlib import Path
 
-from tracecad.garage_characterization import Point, RouteIdentity, Series
+from tracecad.sim.characterization.series import Point, RouteIdentity, Series
 from tracecad.sim.parasitics.layout import Layout, UnsupportedCopper
 from tracecad.sim.parasitics.network import connect, potentials
 from tracecad.sim.parasitics.stack import Stackup, checked

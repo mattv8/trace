@@ -13,11 +13,11 @@ from pathlib import Path
 
 import pytest
 
-from tracecad import garage_transfer as gate
-from tracecad import lab_garage as garage
+from tracecad.circuits.garage import model as garage
+from tracecad.circuits.garage import transfer as gate
+from tracecad.circuits.garage.parts import ASSUMPTIONS, PARTS
+from tracecad.circuits.garage.rmt import pulses
 from tracecad.cli import example
-from tracecad.lab_garage_parts import ASSUMPTIONS, PARTS
-from tracecad.lab_rmt import pulses
 from tracecad.sim.matrix import (
     Case,
     CaseResult,
@@ -762,7 +762,7 @@ def test_a_solver_that_hides_its_version_is_unavailable(monkeypatch, good):
 @requires_ngspice
 def test_a_shard_runs_from_the_command_line_but_is_not_the_gate(tmp_path):
     report = tmp_path / "part.json"
-    command = [sys.executable, "-m", "tracecad.garage_transfer"]
+    command = [sys.executable, "-m", "tracecad.circuits.garage.transfer"]
     ran = subprocess.run([*command, "--workers", "2", "--shard", "3/54", "--out", report],
                          cwd=ROOT, capture_output=True, text=True, check=False)
     assert ran.returncode == 0, ran.stdout + ran.stderr

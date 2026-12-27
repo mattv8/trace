@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 
-from tracecad.garage_characterization import (
+from tracecad.sim.characterization.series import (
     Point,
     Series,
     independent_variants,

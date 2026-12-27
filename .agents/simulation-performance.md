@@ -156,7 +156,7 @@ running QEMU with `fork`; it has several threads.
 | OpenMP | ngspice has no parallel loop in the code that these decks use |
 | Binary output | 3,900 of 9,924 numbers differ, by up to 5e-15. It would save the parsing, 0.08 s of a `pump` solve, and take about 40 % of the space |
 | Longer steps, fewer saved vectors | Steps change the results. Dropping vectors saved nothing measurable |
-| A cache of waveforms | 14 of 985 decks repeat. Margin moves never do. The one small cache that pays is in `sim/firmware/garage.py` |
+| A cache of waveforms | 14 of 985 decks repeat. Margin moves never do. The one small cache that pays is in `tracecad/circuits/garage/coupling.py` |
 | Shifting known samples in time | Not exact: steps, stops and feedback depend on absolute time |
 | One queue for all solvers of a host | Failed five reviews, see [idea 2](#2-shorten-the-waits-between-batches). macOS and the Linux VM of Docker Desktop do not see each other's file locks, so it could not cover both |
 
@@ -196,7 +196,7 @@ verification must run again. They are the evidence that the result repeats.
    the coordinating thread and measured only `pump`. Nobody noticed that the oscillator now took 1,049 instead of
    813 s at 4 slots. #52 runs whole sibling loops in the workers again: 700 s, same report. `pump`, corner
    `unplugged`, took 181 s before #52 and 167 s after it.
-4. All 108 transfer cases, with one worker and with many: `python -m tracecad.garage_transfer --workers N`.
+4. All 108 transfer cases, with one worker and with many: `python -m tracecad.circuits.garage.transfer --workers N`.
 5. Kill the coordinator while a study, gate or native moved solve is running. Check that its workers, solvers and
    scratch folders go away. Other stages of a coupled run have their own limits; a killed coordinator can leave an
    emulator container running for up to 130 s.

@@ -10,12 +10,10 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import Field, field_validator
 
 from . import lab_runs, pintrace
+from .circuits import registry
 from .engine import Net, Record
 from .evidence import StimulusInput
-from .lab_garage import GARAGE
 from .lab_models import (
-    LED_FIELDS,
-    LED_PART,
     PASSIVE_FIELDS,
     PASSIVE_LABEL,
     PASSIVE_PART,
@@ -41,10 +39,6 @@ class PassiveSettings(Record):
     output: Net
     voltage: float = Field(default=3.3, ge=0.001, le=1000)
     duration_s: float = Field(default=0.01, ge=1e-9, le=1000)
-
-
-class LedSettings(Record):
-    voltage: float = Field(default=3.3, ge=0, le=12)
 
 
 class Run(Record):
@@ -73,13 +67,11 @@ def circuit_model(design: dict) -> CircuitModel | None:
     from .cli import example
 
     circuit = _circuit(design)
-    # Preserve the exact pre-supervisor circuit and its failing transfer evidence
-    # for saved projects. A changed part, value, package or connection is a new circuit.
-    if "U7" not in circuit and "MUX_PR1" in circuit.get("R12", (None, None, {}))[2].values():
-        digest = hashlib.sha256(json.dumps(circuit, sort_keys=True).encode()).hexdigest()
-        if digest == "ea815ff0847d72578fe7b1b827af24a98bf5d9cf5c34b694c6325d5956fc07a6":
-            return GARAGE
-    return next((model for model in CIRCUIT_MODELS if circuit == _circuit(example(model.example))), None)
+    digest = hashlib.sha256(json.dumps(circuit, sort_keys=True).encode()).hexdigest()
+    earlier = next((model for model in registry.CIRCUIT_MODELS if digest in model.earlier_circuits), None)
+    if earlier is not None:
+        return earlier
+    return next((model for model in registry.CIRCUIT_MODELS if circuit == _circuit(example(model.example))), None)
 
 
 def model_for(design: dict) -> CircuitModel | None:
@@ -88,7 +80,7 @@ def model_for(design: dict) -> CircuitModel | None:
 
 
 def model_named(profile: str) -> CircuitModel | None:
-    return next((model for model in CIRCUIT_MODELS if model.id == profile), None)
+    return next((model for model in registry.CIRCUIT_MODELS if model.id == profile), None)
 
 
 def _profile(design: dict) -> tuple[str, dict, str]:
@@ -153,33 +145,6 @@ def inspect_lab(store: Store, name: str, revision: str | None = None) -> dict:
             "defaults": defaults, "models": models, "backends": backends()}
 
 
-def _led(voltage: float) -> dict:
-    x = [voltage * index / 100 for index in range(101)] if voltage else [0.0]
-    current = [max(0, v - 2) * 1000 / 330 for v in x]
-    return {
-        "status": "partial", "engine": "Fixed-drop LED sweep", "axis": "V", "x": x,
-        "traces": [
-            {"name": "LED_A", "unit": "V", "values": [min(v, 2) for v in x]},
-            {"name": "D1 current", "unit": "mA", "values": current},
-            {"name": "R1 power", "unit": "mW", "values": [i * i * 0.33 for i in current]},
-        ],
-        "events": [], "checks": [{"name": "Part ratings", "status": "unknown",
-                                  "detail": "No exact LED or resistor power rating specified."}],
-        "limitations": ["Assumes an ideal 2 V LED and 330 Ω resistor. No temperature or breakdown model."],
-    }
-
-
-def _run_led(design: dict, settings: dict) -> dict:
-    return _led(settings["voltage"])
-
-
-LED = CircuitModel(
-    id="led", label="LED", example="led-circuit", settings=LedSettings, fields=LED_FIELDS, part=LED_PART,
-    run=_run_led, qualification=({},),
-)
-CIRCUIT_MODELS = (GARAGE, LED)
-
-
 def _analyze(design: dict, settings: dict, stimulus: tuple[PinTrace, StimulusInput] | None = None,
              allowance: "Allowance | None" = None, record: bool = False) -> dict:
     if design.get("simulation_spec") is not None and stimulus is None:
@@ -236,25 +201,15 @@ def _has_private_models(design: dict) -> bool:
 
 
 def _analyze_fault(design: dict, settings: dict, fault_stimulus: tuple) -> dict:
-    from . import cosim
-    from .lab_garage import CHANNEL_GPIO, DRIVE_COMMAND_S
-
     trace, declared, scenario = fault_stimulus
     refused = {"kind": "pin-trace", "sha256": pintrace.digest(trace)}
     normalized = {}
     try:
-        if model_for(design) is not GARAGE:
-            raise ValueError("Recorded fault replay requires the built-in garage circuit model.")
-        if settings.get("scenario", "door") != "door" or settings.get("fault", "none") != "none":
-            raise ValueError("Recorded fault replay requires scenario door and fault none.")
-        normalized = GARAGE.settings.model_validate({**settings, "scenario": "door", "fault": "none"}).model_dump()
-        timeline = cosim.fault_timeline(trace, declared, scenario, command_s=DRIVE_COMMAND_S,
-                                        channels=CHANNEL_GPIO)
-        from .garage_fault_replay import run_fault
-
-        result = run_fault(design, normalized, timeline)
-        result["stimulus"] = refused if result["status"] == "unavailable" else timeline.identity
-        result["fault_case"] = timeline.scenario_id
+        model = model_for(design)
+        if model is None or model.fault_replay is None:
+            raise ValueError("Recorded fault replay needs a circuit model that can replay faults.")
+        normalized = model.fault_replay.settings(settings)
+        result = model.fault_replay.run(design, normalized, trace, declared, scenario)
         result["limitations"].extend([
             _SCHEMATIC,
             "Experimental recorded fault replay is not physical validation or electrical qualification.",
@@ -264,6 +219,15 @@ def _analyze_fault(design: dict, settings: dict, fault_stimulus: tuple) -> dict:
         return {"status": "unavailable", "engine": "none", "settings": normalized, "axis": "s",
                 "x": [], "traces": [], "events": [], "checks": [], "limitations": [str(error)],
                 "fault_case": scenario.id, "stimulus": refused, "qualifying": False}
+
+
+def _replay_profile(design: dict) -> str:
+    """Queue replays even when lookup fails; the worker reports the failure."""
+    try:
+        model = model_for(design)
+    except Exception:  # noqa: BLE001 - advisory lookup must not prevent queueing
+        return "unsupported"
+    return model.id if model is not None else "unsupported"
 
 
 def order(store: Store, name: str, request: Run, stimulus: tuple[PinTrace, StimulusInput] | None = None, *,
@@ -280,9 +244,9 @@ def order(store: Store, name: str, request: Run, stimulus: tuple[PinTrace, Stimu
     shared = {"name": name, "revision": revision, "settings": settings, "design": design, "source": source, "kind": kind,
               "id": request.id, "max_seconds": request.max_seconds, "is_private": _has_private_models(design)}
     if fault_stimulus is not None:
-        return Order(**shared, profile=GARAGE.id, work=lambda: _analyze_fault(design, settings, fault_stimulus))
+        return Order(**shared, profile=_replay_profile(design), work=lambda: _analyze_fault(design, settings, fault_stimulus))
     if stimulus is not None or design.get("simulation_spec") is None:
-        return Order(**shared, profile=_profile(design)[0] if stimulus is None else GARAGE.id,
+        return Order(**shared, profile=_profile(design)[0] if stimulus is None else _replay_profile(design),
                      work=lambda: _analyze(design, settings, stimulus))
     analysis = _analysis_of(design["simulation_spec"], settings)
 

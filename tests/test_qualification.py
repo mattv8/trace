@@ -8,57 +8,57 @@ from tracecad.cli import example
 
 
 def test_garage_layout_is_the_stamped_one_or_its_restamp():
-    from tracecad.qualification import garage_layout_matches
+    from tracecad.circuits.garage.policy import layout_matches
 
     design = example("garage-controller")
-    assert garage_layout_matches(design)
+    assert layout_matches(design)
     # What a save stores once further unused pads of this board are listed as no-connects.
     design["routing"]["fingerprint"] = "8759a364639c6d72a571b8c68c804c166f9c884e3a65356cd7090d99de12d9e7"
-    assert garage_layout_matches(design)
+    assert layout_matches(design)
     design["routing"]["fingerprint"] = "0" * 64
-    assert not garage_layout_matches(design)
+    assert not layout_matches(design)
     design = example("garage-controller")
     design["routing"]["segments"][0][1] += 0.1
-    assert not garage_layout_matches(design)
+    assert not layout_matches(design)
     design = example("garage-controller")
     design["components"][0]["x"] += 0.1
-    assert not garage_layout_matches(design)
+    assert not layout_matches(design)
 
 
 @pytest.mark.parametrize("restamped", [False, True])
 def test_garage_layout_pins_connected_nets_and_stamped_no_connects(restamped):
-    from tracecad.qualification import garage_layout_matches
+    from tracecad.circuits.garage.policy import layout_matches
 
     design = example("garage-controller")
     if restamped:
         design["routing"]["fingerprint"] = "8759a364639c6d72a571b8c68c804c166f9c884e3a65356cd7090d99de12d9e7"
     parts = {part["ref"]: part for part in design["components"]}
     parts["J1"]["pins"]["MP"] = ""
-    assert garage_layout_matches(design) is restamped
+    assert layout_matches(design) is restamped
     del parts["J1"]["pins"]["MP"]
     parts["J1"]["pins"]["ZZZ"] = ""
-    assert not garage_layout_matches(design)
+    assert not layout_matches(design)
     del parts["J1"]["pins"]["ZZZ"]
 
     design["components"][0], design["components"][1] = design["components"][1], design["components"][0]
-    assert not garage_layout_matches(design)
+    assert not layout_matches(design)
     design["components"][0], design["components"][1] = design["components"][1], design["components"][0]
 
     for ref, pin in (("U3", "8"), ("U7", "4")):
         del parts[ref]["pins"][pin]
-        assert not garage_layout_matches(design)
+        assert not layout_matches(design)
         parts[ref]["pins"][pin] = ""
 
     original_net = parts["J1"]["pins"]["1"]
     parts["J1"]["pins"]["1"] = ""
-    assert not garage_layout_matches(design)
+    assert not layout_matches(design)
     parts["J1"]["pins"]["1"] = "different-net"
-    assert not garage_layout_matches(design)
+    assert not layout_matches(design)
     del parts["J1"]["pins"]["1"]
-    assert not garage_layout_matches(design)
+    assert not layout_matches(design)
     parts["J1"]["pins"]["1"] = original_net
     parts["J1"]["pins"]["3"] = original_net
-    assert not garage_layout_matches(design)
+    assert not layout_matches(design)
 
 
 def divider():
@@ -118,7 +118,7 @@ REQUIRED_GARAGE_SCENARIOS = {
 
 
 def garage_run_count():
-    from tracecad.lab_garage import GARAGE_QUALIFICATION
+    from tracecad.circuits.garage.model import GARAGE_QUALIFICATION
 
     return len(GARAGE_QUALIFICATION)
 
@@ -129,11 +129,11 @@ def check_statuses(run):
 
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 def test_garage_runs_scenarios_and_faults(monkeypatch):
-    from tracecad import lab_garage
+    from tracecad.circuits.garage import model as garage_model
     from tracecad.qualification import simulate
 
     # This test judges results; the 12 s per-solve limit protects the server, and CI machines differ in speed by >2x.
-    monkeypatch.setattr(lab_garage, "_TIMEOUT_S", lab_garage._BUDGET_S)
+    monkeypatch.setattr(garage_model, "_TIMEOUT_S", garage_model._BUDGET_S)
     report = simulate(example("garage-controller"), "revision")
     incomplete = [
         f"Run {index} ({run['status']}): {run['limitations']}"
@@ -142,7 +142,7 @@ def test_garage_runs_scenarios_and_faults(monkeypatch):
     ]
     assert report["passed"] and not report["blockers"], "\n".join([*incomplete, *report["blockers"]])
     assert len(report["runs"]) == garage_run_count()
-    assert all(run["stimulus"] == lab_garage.capture_identity() for run in report["runs"])
+    assert all(run["stimulus"] == garage_model.capture_identity() for run in report["runs"])
     assert not incomplete and all(run["engine"] == "ngspice" for run in report["runs"]), incomplete
     scenarios = {run["settings"]["scenario"] for run in report["runs"]}
     assert REQUIRED_GARAGE_SCENARIOS <= scenarios
@@ -161,10 +161,11 @@ def test_garage_runs_scenarios_and_faults(monkeypatch):
 @pytest.mark.parametrize(("continuity", "passed"), [("pass", True), ("fail", False)])
 def test_handover_continuity_gates_garage_qualification(monkeypatch, continuity, passed):
     """Known-good fixture (all checks explicitly pass) and the same fixture with only continuity failing."""
-    from tracecad import lab, lab_garage
+    from tracecad import lab
+    from tracecad.circuits.garage import model as garage_model
     from tracecad.qualification import simulate
 
-    identity = lab_garage.capture_identity()
+    identity = garage_model.capture_identity()
 
     def fake_analyze(design, settings):
         checks = [{"name": "Source handover", "status": "pass"}]
@@ -256,11 +257,12 @@ def test_lab_exception_is_reported(monkeypatch):
     "not a stimulus",
 ])
 def test_garage_qualification_rejects_wrong_stimulus(monkeypatch, stimulus):
-    from tracecad import lab, lab_garage
+    from tracecad import lab
+    from tracecad.circuits.garage import model as garage_model
     from tracecad.qualification import simulate
 
     if isinstance(stimulus, dict) and stimulus.get("sha256") == "pinned":
-        stimulus = {**stimulus, "sha256": lab_garage.capture_identity()["sha256"]}
+        stimulus = {**stimulus, "sha256": garage_model.capture_identity()["sha256"]}
 
     def fake_analyze(design, settings):
         result = {"status": "simulated", "engine": "ngspice", "x": [0.0, 1.0],
@@ -283,10 +285,11 @@ def test_garage_qualification_rejects_wrong_stimulus(monkeypatch, stimulus):
 
 
 def test_garage_qualification_blocks_capture_read_failure(monkeypatch):
-    from tracecad import lab, lab_garage
+    from tracecad import lab
+    from tracecad.circuits.garage import model as garage_model
     from tracecad.qualification import simulate
 
-    monkeypatch.setattr(lab_garage, "capture_identity", lambda: (_ for _ in ()).throw(OSError("capture unavailable")))
+    monkeypatch.setattr(garage_model, "capture_identity", lambda: (_ for _ in ()).throw(OSError("capture unavailable")))
     monkeypatch.setattr(lab, "_analyze", lambda *_args: pytest.fail("capture read failure must stop qualification"))
     report = simulate(example("garage-controller"), "revision")
     assert not report["passed"]
@@ -294,10 +297,11 @@ def test_garage_qualification_blocks_capture_read_failure(monkeypatch):
 
 
 def test_garage_cannot_qualify_capture_with_declared_intervention(monkeypatch):
-    from tracecad import lab, lab_garage
+    from tracecad import lab
+    from tracecad.circuits.garage import model as garage_model
     from tracecad.qualification import simulate
 
-    stimulus = {**lab_garage.capture_identity(), "interventions": ["guest-state"], "steered": True}
+    stimulus = {**garage_model.capture_identity(), "interventions": ["guest-state"], "steered": True}
     monkeypatch.setattr(lab, "_analyze", lambda design, settings: {
         "status": "simulated", "engine": "ngspice", "x": [0.0, 1.0],
         "traces": [{"values": [0.0, 0.0]}], "checks": [{"status": "pass"}],
@@ -309,17 +313,18 @@ def test_garage_cannot_qualify_capture_with_declared_intervention(monkeypatch):
 
 
 def test_capture_reference_is_read_once_per_garage_qualification(monkeypatch):
-    from tracecad import lab, lab_garage
+    from tracecad import lab
+    from tracecad.circuits.garage import model as garage_model
     from tracecad.qualification import simulate
 
-    identity = lab_garage.capture_identity()
+    identity = garage_model.capture_identity()
     calls = []
 
     def capture():
         calls.append(True)
         return identity
 
-    monkeypatch.setattr(lab_garage, "capture_identity", capture)
+    monkeypatch.setattr(garage_model, "capture_identity", capture)
     monkeypatch.setattr(lab, "_analyze", lambda design, settings: {
         "status": "simulated", "engine": "ngspice", "x": [0.0, 1.0],
         "traces": [{"values": [0.0, 0.0]}], "checks": [{"status": "pass"}],
@@ -357,10 +362,11 @@ def test_refused_undigestible_trace_identity_is_summarized(monkeypatch):
     ({"oversized": "x" * 10000}, "oversized"),
 ])
 def test_noncanonical_stimulus_is_rejected_with_specific_reason(monkeypatch, change, expected):
-    from tracecad import lab, lab_garage
+    from tracecad import lab
+    from tracecad.circuits.garage import model as garage_model
     from tracecad.qualification import simulate
 
-    stimulus = {**lab_garage.capture_identity(), **change}
+    stimulus = {**garage_model.capture_identity(), **change}
     monkeypatch.setattr(lab, "_analyze", lambda design, settings: {
         "status": "simulated", "engine": "ngspice", "x": [0.0, 1.0],
         "traces": [{"values": [0.0, 0.0]}], "checks": [{"status": "pass"}],
@@ -398,7 +404,8 @@ def test_hostile_colliding_stimulus_key_blocks_each_run(monkeypatch):
 
 
 def test_unprintable_stimulus_exception_blocks_each_run(monkeypatch):
-    from tracecad import evidence, lab, lab_garage
+    from tracecad import evidence, lab
+    from tracecad.circuits.garage import model as garage_model
     from tracecad.qualification import simulate
 
     class BrokenError(Exception):
@@ -408,7 +415,7 @@ def test_unprintable_stimulus_exception_blocks_each_run(monkeypatch):
     def fail(*args, **kwargs):
         raise BrokenError()
 
-    stimulus = lab_garage.capture_identity()
+    stimulus = garage_model.capture_identity()
     monkeypatch.setattr(evidence, "evaluate_stimulus", fail)
     monkeypatch.setattr(lab, "_analyze", lambda design, settings: {
         "status": "simulated", "engine": "ngspice", "x": [0.0, 1.0],
@@ -421,7 +428,7 @@ def test_unprintable_stimulus_exception_blocks_each_run(monkeypatch):
 
 
 def test_unprintable_capture_error_fails_closed(monkeypatch):
-    from tracecad import lab_garage
+    from tracecad.circuits.garage import model as garage_model
     from tracecad.qualification import simulate
 
     class BrokenError(Exception):
@@ -431,6 +438,6 @@ def test_unprintable_capture_error_fails_closed(monkeypatch):
     def fail():
         raise BrokenError()
 
-    monkeypatch.setattr(lab_garage, "capture_identity", fail)
+    monkeypatch.setattr(garage_model, "capture_identity", fail)
     report = simulate(example("garage-controller"), "revision")
     assert not report["passed"] and report["blockers"]

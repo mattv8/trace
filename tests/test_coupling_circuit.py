@@ -15,8 +15,8 @@ from coupling_fixtures import (
     schmitt_design,
 )
 
+from tracecad.circuits.garage import coupling as garage
 from tracecad.sim import service
-from tracecad.sim.firmware import garage
 from tracecad.sim.firmware.circuit import BenchCircuit, _with_stops
 from tracecad.sim.firmware.history import GuestRun, InputEvent, PadChange
 from tracecad.sim.firmware.loop import Limits, close

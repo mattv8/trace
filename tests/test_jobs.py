@@ -145,7 +145,8 @@ def test_submission_download_requires_current_complete_evidence(tmp_path, monkey
 def test_legacy_garage_submission_rechecks_current_policy(tmp_path, monkeypatch):
     import hashlib
 
-    from tracecad import lab, lab_garage
+    from tracecad import lab
+    from tracecad.circuits.garage import model as garage_model
     from tracecad.qualification import design_digest
 
     store = Store(tmp_path)
@@ -157,7 +158,7 @@ def test_legacy_garage_submission_rechecks_current_policy(tmp_path, monkeypatch)
     })
     firmware = jobs._firmware("project", store.revision)
     monkeypatch.setattr(jobs, "_firmware", lambda name, revision: firmware)
-    monkeypatch.setattr(lab, "model_for", lambda design: lab_garage.GARAGE)
+    monkeypatch.setattr(lab, "model_for", lambda design: garage_model.GARAGE)
     job = jobs.submit("project", store.revision, "manufacturing")
     folder = store.job_dir("project", job["id"])
     files = folder / "files"
@@ -166,10 +167,10 @@ def test_legacy_garage_submission_rechecks_current_policy(tmp_path, monkeypatch)
     archive.write_bytes(b"fixture")
     checks = [{"name": name, "status": "pass"} for name in
               ("Source handover", "Handover continuity", "Command pulse width")]
-    runs = [{"settings": lab_garage.GarageSettings.model_validate(request).model_dump(),
+    runs = [{"settings": garage_model.GarageSettings.model_validate(request).model_dump(),
              "status": "simulated", "engine": "ngspice", "checks": checks,
-             "blockers": [], "passed": True, "stimulus": lab_garage.capture_identity()}
-            for request in lab_garage.GARAGE_QUALIFICATION]
+             "blockers": [], "passed": True, "stimulus": garage_model.capture_identity()}
+            for request in garage_model.GARAGE_QUALIFICATION]
     report = {"revision": store.revision, "design_sha256": design_digest(design), "profile": "garage",
               "passed": True, "blockers": [], "runs": runs}
     path = files / "simulation.json"

@@ -3,6 +3,8 @@
 These values describe exploratory models, not physical measurements or approval.
 """
 
+from .parts import PART_ASSUMPTIONS, PARTS
+
 _MODELS = {
     "aqy212sx": ("AQY212S", ()),
     "lmr36510a": ("LMR36510A", (
@@ -20,14 +22,11 @@ _MODELS = {
 
 def lookup(model: str) -> dict:
     """Return independent copies of documented limits and explicit assumptions."""
-    # The parts module uses this package's record types.
-    from tracecad.lab_garage_parts import ASSUMPTIONS, PARTS
-
     if not isinstance(model, str) or model not in _MODELS:
         raise ValueError("unknown characterization model")
     part, assumptions = _MODELS[model]
     return {
         "part": part,
         "facts": {name: limit._asdict() for name, limit in PARTS[part].items()},
-        "assumptions": {name: ASSUMPTIONS[name]._asdict() for name in assumptions},
+        "assumptions": {name: PART_ASSUMPTIONS[name]._asdict() for name in assumptions},
     }

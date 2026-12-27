@@ -2,9 +2,14 @@ import hashlib
 
 import pytest
 
-from tracecad import cosim, evidence, lab_rmt, pintrace
+from tracecad import cosim, evidence, pintrace
+from tracecad.circuits.garage import rmt as garage_rmt
+from tracecad.circuits.garage.model import (
+    CHANNEL_GPIO,
+    TRACE_SCENARIOS,
+    capture_identity,
+)
 from tracecad.esp32 import tap
-from tracecad.lab_garage import CHANNEL_GPIO, TRACE_SCENARIOS, capture_identity
 
 
 def drive_from_trace(value, scenario, command_s, lead_out_s):
@@ -324,7 +329,7 @@ def test_low_in_window_adds_limitation():
 
 def test_capture_identity_uses_file_bytes():
     assert capture_identity() == {
-        "kind": "capture", "method": "calculation", "sha256": hashlib.sha256(lab_rmt.CAPTURE.read_bytes()).hexdigest(),
+        "kind": "capture", "method": "calculation", "sha256": hashlib.sha256(garage_rmt.CAPTURE.read_bytes()).hexdigest(),
     }
 
 

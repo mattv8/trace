@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 
 from tracecad import cosim, pintrace
+from tracecad.circuits.garage.model import CHANNEL_GPIO, TRACE_SCENARIOS
 from tracecad.esp32 import emulator, faults, netrun, tap
-from tracecad.lab_garage import CHANNEL_GPIO, TRACE_SCENARIOS
 
 SECOND = 1_000_000_000
 NETWORK_LIMIT = 900 * SECOND

@@ -7,12 +7,12 @@ from dataclasses import replace
 import pytest
 import sexpdata
 
+from tracecad.circuits.garage.correlation import CaptureDeclaration, GaragePlan
+from tracecad.circuits.garage.model import GarageSettings
+from tracecad.circuits.garage.predictions import compare_frozen, solver_prediction
+from tracecad.circuits.garage.rmt import pulses
 from tracecad.cli import example
 from tracecad.kicad_libraries import EDGE_USB
-from tracecad.lab_garage import GarageSettings
-from tracecad.lab_rmt import pulses
-from tracecad.sim.garage_correlation import CaptureDeclaration, GaragePlan
-from tracecad.sim.garage_predictions import compare_frozen, solver_prediction
 from tracecad.sim.measurements import Channel, Limit, Metadata, Plan, import_csv
 from tracecad.store import Store
 
@@ -108,7 +108,7 @@ def test_native_solver_and_anchored_held_out_comparison(board_setup):
 
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 def test_contact_and_converter_vectors_are_native_solver_outputs(board_setup):
-    from tracecad.garage_sensitivity import predict
+    from tracecad.circuits.garage.sensitivity import predict
 
     design, board = board_setup
     settings, timing = GarageSettings().model_dump(), pulses()
@@ -130,8 +130,8 @@ def test_contact_and_converter_vectors_are_native_solver_outputs(board_setup):
 
 @pytest.mark.parametrize("mismatch", ["board", "source", "destination", "missing"])
 def test_prediction_rejects_unrelated_calculated_feed(board_setup, mismatch):
-    from tracecad.garage_characterization import Point, RouteIdentity, Series
-    from tracecad.garage_sensitivity import Input
+    from tracecad.circuits.garage.sensitivity import Input
+    from tracecad.sim.characterization.series import Point, RouteIdentity, Series
 
     design, board = board_setup
     digest = hashlib.sha256(board.read_bytes()).hexdigest()

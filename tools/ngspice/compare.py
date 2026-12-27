@@ -286,9 +286,9 @@ def trace_compiled_cases() -> list[CircuitCase]:
     tests_dir = str(REPO_ROOT / "tests")
     if tests_dir not in sys.path:
         sys.path.insert(0, tests_dir)
-    from opener_cases import fixture
+    from garage_example_cases import fixture
 
-    from tracecad import garage_transfer
+    from tracecad.circuits.garage import transfer as garage_transfer
     from tracecad.sim import service
 
     cases: list[CircuitCase] = []

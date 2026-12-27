@@ -1,4 +1,4 @@
-"""Structural checks for opt-in exploratory opener simulations."""
+"""Structural checks for opt-in exploratory garage example simulations."""
 
 import hashlib
 import importlib.util
@@ -118,7 +118,7 @@ def test_command_line_builds_the_earlier_fixture(loader, script):
     assert "tps2116" in refused.stderr
 
 
-def test_opener_fixture_is_opt_in_and_has_actual_relays(loader):
+def test_garage_example_fixture_is_opt_in_and_has_actual_relays(loader):
     assert "simulation_spec" not in example("garage-controller")
     design = loader.load_design()
     spec = SimulationSpec.model_validate(design["simulation_spec"])

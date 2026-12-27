@@ -1,10 +1,15 @@
 # Simulate a new circuit
 
 Use `simulation_spec` to describe electrical behavior separately from board
-placement. It takes precedence over legacy `simulation` targets and the
-legacy Lab circuits: the built-in garage and LED circuit models and the
-passive R/C profile. `lab_inspect` names the circuit in `label` and lists the
-settings it accepts in `fields`. An incomplete specification is useful while
+placement. It takes precedence over legacy `simulation` targets, the built-in
+circuit models and the passive R/C profile. A built-in circuit model is written
+for one board; the garage controller and LED example models live in
+`tracecad/circuits/`. A run with `simulation_spec` does not use a built-in
+model. Without it, Lab chooses a built-in circuit model if one matches.
+Otherwise it uses the passive profile if the circuit is eligible, or reports
+the circuit as unsupported.
+`lab_inspect` names the circuit in `label` and lists the settings it accepts in
+`fields`. An incomplete specification is useful while
 building a design: Trace reports missing bindings rather than guessing models
 or falling back to a different circuit.
 
@@ -465,7 +470,7 @@ trace exceeds `reference_threshold`. `delay` accepts `direction` and
 reference threshold. `settling_time` uses an absolute band around the
 last sample of the selected window; it cannot establish future stability.
 
-See the [opener fixture](../examples/garage-controller/simulation/README.md)
+See the [garage example fixture](../examples/garage-controller/simulation/README.md)
 for complete examples and [hardware correlation](hardware-correlation.md)
 for local comparison against independently collected captures.
 
@@ -562,7 +567,7 @@ for run-specific assumptions.
 
 ### Explore a characterized input
 
-Use `tracecad.garage_characterization.Series` for external measurements,
+Use `tracecad.sim.characterization.series.Series` for external measurements,
 datasheet points, estimates or calculations. Declare the exact part and
 reference, quantity, unit, source, one varying condition, fixed conditions
 and absolute uncertainty per point. The resolver interpolates only inside
@@ -572,7 +577,7 @@ point cannot track load, bias or temperature throughout a transient.
 Supported inputs include capacitor bias derating, buck efficiency, GPIO
 source resistance, PR1 hysteresis and 3V3 feed resistance. The solver uses
 a 4 mV minimum hysteresis for numerical stability and reports substitutions.
-The [opener stress bench](../examples/garage-controller/simulation/stress.py)
+The [garage example stress bench](../examples/garage-controller/simulation/stress.py)
 also accepts the first three through `sensitivity_design`. It takes an
 efficiency only with `{"lmr36510a": "2"}`, because version 3 and later compute
 their losses.
@@ -583,10 +588,10 @@ Specify each copper layer's depth and thickness in mm, resistivity in Ω·m
 at the stated temperature, via plating in mm and relative uncertainty.
 
 ```python
+from tracecad.circuits.garage.model import GarageSettings
+from tracecad.circuits.garage.rmt import pulses
+from tracecad.circuits.garage.sensitivity import Input, predict
 from tracecad.cli import example
-from tracecad.garage_sensitivity import Input, predict
-from tracecad.lab_garage import GarageSettings
-from tracecad.lab_rmt import pulses
 from tracecad.sim.route_resistance import feed_resistance
 
 design = example("garage-controller")
@@ -608,13 +613,13 @@ sources and full-resolution vectors. This does not change qualification.
 Before examining holdout measurements, choose channel mappings, limits,
 timing offsets and separate calibration and holdout acquisition IDs.
 Use `solver_prediction(design, settings, pulses(), inputs, channels, board=board)`
-from [garage_predictions](../tracecad/sim/garage_predictions.py) to bind
+from [garage_predictions](../tracecad/circuits/garage/predictions.py) to bind
 native vectors to the model, operating conditions and exact PCB bytes.
 The board check verifies pad/net parity and the presence of routed copper;
 it does not establish routing completeness or DRC compliance. Calculated
 feed resistance must come from this PCB's U3.7 to U1.3 path.
 
-Create a [GaragePlan](../tracecad/sim/garage_correlation.py) with a
+Create a [GaragePlan](../tracecad/circuits/garage/correlation.py) with a
 `CaptureDeclaration` for each acquisition and preserve its digest separately.
 Import the instrument CSVs with `tracecad.sim.measurements.import_csv`.
 Call `compare_frozen(plan, captures, predictions_by_id, saved_digest)`.

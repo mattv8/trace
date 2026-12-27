@@ -13,12 +13,12 @@ from pathlib import Path
 from typing import NamedTuple
 
 from tracecad import evidence, pintrace
+from tracecad.circuits.garage.firmware import FAULT_CASES
+from tracecad.circuits.garage.firmware import FAULT_TRIGGER as TRIGGER
 from tracecad.esp32 import accept, emulator, faults, scenarios, tap
 from tracecad.esp32 import record as records
 from tracecad.store import Store
 
-# The trigger of every case: 125 ms after GPIO25 is first driven high.
-TRIGGER = "gpio25=H+125000000"
 # After a reset the firmware boots again and repeats its pulses, and those closures must end inside this window.
 FAULT_RUN_END_NS = evidence.FAULT_RUN_END_NS
 
@@ -30,25 +30,7 @@ class FaultCase(NamedTuple):
     action: str
 
 
-CASES = (
-    FaultCase("A6-pro", "stall=pro"),
-    FaultCase("A6-app", "stall=app"),
-    FaultCase("A6-both", "stall=both"),
-    FaultCase("A7-dig", "reset=dig"),
-    FaultCase("A7-mwdt0-sys", "reset=mwdt0-sys"),
-    FaultCase("A7-mwdt1-sys", "reset=mwdt1-sys"),
-    FaultCase("A7-mwdt0-cpu", "reset=mwdt0-cpu"),
-    FaultCase("A7-mwdt1-cpu", "reset=mwdt1-cpu"),
-    FaultCase("A7-rtcwdt-sys", "reset=rtcwdt-sys"),
-    FaultCase("A7-rtcwdt-rtc", "reset=rtcwdt-rtc"),
-    FaultCase("A7-poweron", "reset=poweron"),
-    FaultCase("A8", "brownout"),
-    FaultCase("A9-gpio-out", "poke=gpio.out.25=0"),
-    FaultCase("A9-gpio-enable", "poke=gpio.enable.25=0"),
-    FaultCase("A9-gpio-out-sel", "poke=gpio.out_sel.25=256"),
-    FaultCase("A9-idle-level", "poke=rmt.idle_level.0=1"),
-    FaultCase("A9-end-marker", "poke=rmt.end_marker.0=0"),
-)
+CASES = tuple(FaultCase(*row) for row in FAULT_CASES)
 
 
 def schedule_of(case: FaultCase) -> str:

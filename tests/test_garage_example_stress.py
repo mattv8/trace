@@ -8,7 +8,7 @@ from dataclasses import replace
 from itertools import pairwise
 
 import pytest
-from opener_cases import (
+from garage_example_cases import (
     SIMULATION_DIR,
     assert_case_checks,
     cases,
@@ -18,7 +18,7 @@ from opener_cases import (
 )
 from power_transients_reference import FuseReference, Run, SeriesRlc
 
-from tracecad.garage_characterization import Point, Series
+from tracecad.sim.characterization.series import Point, Series
 from tracecad.sim.connectivity import resolve_elements
 
 pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")

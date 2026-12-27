@@ -9,9 +9,11 @@ import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .firmware import CHANNEL_PIN
+
 CAPTURE = Path(__file__).with_name("rmt_capture.json")
-HOST = Path(__file__).resolve().parents[1] / "firmware" / "rmt_host"
-PINS = {"door": 25, "light": 27, "lock": 32}
+HOST = Path(__file__).resolve().parents[3] / "firmware" / "rmt_host"
+PINS = dict(CHANNEL_PIN)
 SOURCES = ("relay_controller.cpp", "relay_controller.h", "pulse_state.h")
 
 
@@ -51,7 +53,7 @@ def capture(firmware: Path, build_dir: Path) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(prog="python -m tracecad.circuits.garage.rmt", description=__doc__)
     parser.add_argument("firmware", type=Path, help="local garage-door-opener checkout")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()

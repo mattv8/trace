@@ -10,6 +10,7 @@ import pytest
 from pypdf import PdfWriter
 
 from tracecad import pcbway
+from tracecad.circuits.garage import policy
 from tracecad.firmware.inventory import inventory
 from tracecad.firmware.qualification import digest as firmware_digest
 from tracecad.firmware.qualification import evaluate
@@ -189,7 +190,7 @@ def make_run(**overrides):
             "kind": "capture",
             "method": "calculation",
             "sha256": hashlib.sha256(
-                (Path(__file__).resolve().parents[1] / "tracecad" / "rmt_capture.json").read_bytes()
+                (Path(__file__).resolve().parents[1] / "tracecad" / "circuits" / "garage" / "rmt_capture.json").read_bytes()
             ).hexdigest(),
         },
     }
@@ -202,7 +203,7 @@ GARAGE_CHECK_NAMES = ("Source handover", "Handover continuity", "Command pulse w
 
 def passing_garage_runs():
     """One passing run per GARAGE_QUALIFICATION request, each with its own checks."""
-    from tracecad.lab_garage import GARAGE_QUALIFICATION, GarageSettings
+    from tracecad.circuits.garage.model import GARAGE_QUALIFICATION, GarageSettings
 
     return [
         make_run(
@@ -514,14 +515,14 @@ def test_noncanonical_stimulus_blocks_archive(ready, stimulus):
 
 
 def test_unreadable_capture_blocks_archive(ready, monkeypatch):
-    from tracecad import lab_garage
+    from tracecad.circuits.garage import model as garage_model
 
     directory, design = ready
 
     def fail():
         raise OSError("private detail")
 
-    monkeypatch.setattr(lab_garage, "capture_identity", fail)
+    monkeypatch.setattr(garage_model, "capture_identity", fail)
     assert prepare_qualified(directory, design, REVISION, []) == ["simulation: pinned capture unreadable"]
     assert not (directory / pcbway.SUBMISSION).exists()
 
@@ -619,11 +620,11 @@ def test_export_rechecks_layout_even_with_matching_report_digest(tmp_path):
 
 def test_garage_policy_requires_current_inventory_and_named_checks():
     runs = passing_garage_runs()
-    assert pcbway._garage_policy_reasons(runs) == []
-    assert pcbway._garage_policy_reasons(runs[:-1])
+    assert policy.run_reasons(runs) == []
+    assert policy.run_reasons(runs[:-1])
     command = next(run for run in runs if run["settings"]["scenario"] == "handover_command")
     command["checks"] = [check for check in command["checks"] if check["name"] != "Command pulse width"]
-    assert pcbway._garage_policy_reasons(runs)
+    assert policy.run_reasons(runs)
 
 
 def test_failed_handover_continuity_check_blocks_archive(ready):

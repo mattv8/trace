@@ -7,7 +7,6 @@ import math
 import shutil
 
 from . import evidence, lab
-from .engine import Design
 
 _SETTINGS = {"supply", "output", "voltage", "duration_s", "min_v", "max_v"}
 _LIMITATION = "Simulation is not physical validation or a manufacturing safety certification."
@@ -161,44 +160,6 @@ def design_digest(design: dict) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-# What decides the copper of the supervised board: size, layers, constraints, the parts in order with their places
-# and footprints, the net of every pin, and the saved routing. Values and other text are left out. Once with the
-# fingerprint the routing was stamped with, and once with the one a save gives it after unused pads become no-connects.
-GARAGE_STAMPED_LAYOUT = "cd3195ac2fce2f31ede6463732fe3a8bf2545e790178c49e15ecd5204d6df8b1"
-GARAGE_RESTAMPED_LAYOUT = "3a2546eaf975864a4435474d085e7fafd34a15dbb8f783cb2e29a324a6f09851"
-# The pads of its footprints that the supervised design does not list.
-GARAGE_UNUSED_PADS = frozenset(
-    (ref, pin)
-    for ref, pads in {
-        "J1": "MP", "J2": "MP", "J3": "A8 B8",
-        "U1": "10 12 14 16 17 18 19 20 22 23 24 25 26 28 29 30 31 32 33 34 37 4 5 6 7 9",
-        "U4": "1 10 11 12 13 14 15 16 17 18 22 24", "U5": "4",
-    }.items()
-    for pin in pads.split()
-)
-
-
-def garage_layout_matches(design: dict) -> bool:
-    """Only the supervised board uses extracted feed and reservoir resistances."""
-    if not any(part["ref"] == "U7" for part in design["components"]):
-        return True
-    board = Design.model_validate(design)
-    if board.routing is None:
-        return False
-    # Saved routing reaches the board only while its fingerprint fits the pads. The stamped fingerprint fits one
-    # no-connect listing; the restamped one also fits when unused pads are listed, and nothing else may change.
-    geometry = [
-        board.width, board.height, board.layers, board.autoroute, board.constraints.model_dump(mode="json"),
-        [(part.ref, part.x, part.y, part.rotation, part.footprint) for part in board.components],
-        board.routing.model_dump(mode="json"),
-    ]
-    pins = sorted((part.ref, pin, net) for part in board.components for pin, net in part.pins.items())
-    stamped = hashlib.sha256(json.dumps([*geometry, pins], sort_keys=True).encode()).hexdigest()
-    restamped_pins = [(ref, pin, net) for ref, pin, net in pins if net or (ref, pin) not in GARAGE_UNUSED_PADS]
-    restamped = hashlib.sha256(json.dumps([*geometry, restamped_pins], sort_keys=True).encode()).hexdigest()
-    return stamped == GARAGE_STAMPED_LAYOUT or restamped == GARAGE_RESTAMPED_LAYOUT
-
-
 def simulate(design: dict, revision: str) -> dict:
     """Run qualifying lab analyses, keeping the returned report bounded."""
     if isinstance(design, dict) and design.get("simulation_spec") is not None:
@@ -212,13 +173,15 @@ def simulate(design: dict, revision: str) -> dict:
         report["design_sha256"] = design_digest(design)
         profile, _, reason = lab._profile(design)
         report["profile"] = profile
-        if profile == "garage" and not garage_layout_matches(design):
-            report["blockers"].append("Garage layout differs from the board used for copper resistance extraction.")
-            return report
+        model = lab.model_named(profile)
+        if model is not None and model.export is not None:
+            blockers = model.export.blockers(design)
+            if blockers:
+                report["blockers"].extend(blockers)
+                return report
         if not shutil.which("ngspice"):
             report["blockers"].append("ngspice is unavailable.")
         capture_sha256 = None
-        model = lab.model_named(profile)
         if model is not None:
             capture_sha256 = model.capture_sha256() if model.capture_sha256 is not None else None
             requests = [dict(request) for request in model.qualification]

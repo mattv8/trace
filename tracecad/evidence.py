@@ -17,6 +17,9 @@ from pydantic import (
     model_validator,
 )
 
+from tracecad.circuits.garage.firmware import RELAY_PINS as FAULT_RELAY_PINS
+from tracecad.circuits.garage.firmware import TRIGGER_PIN as FAULT_TRIGGER_PIN
+
 from .engine import Record
 
 Method = Literal["calculation", "mock", "emulated-peripheral", "emulated-system"]
@@ -299,8 +302,6 @@ FAULT_ACTIONS = MappingProxyType({
 })
 FAULT_RUN_END_NS = 20_000_000_000
 CLOSURE_ROWS_LIMIT = 256
-FAULT_RELAY_PINS = (25, 27, 32)
-FAULT_TRIGGER_PIN = 25
 FAULT_UNKNOWN_SUFFIX = " (pad state unknown)"
 MIN_FAULT_RUNS = 3
 MAX_FAULT_RUNS = 5

@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from coupling_fixtures import DRIVE, LEVELS, coupling, later_edges, schmitt_design
 
+from tracecad.circuits.garage.coupling import couple_garage
 from tracecad.cli import example
 from tracecad.sim.firmware.circuit import BenchCircuit, select
 from tracecad.sim.firmware.corner import limits
@@ -22,7 +23,6 @@ from tracecad.sim.firmware.esp32 import (
     assemble_flash,
     qemu_adapter,
 )
-from tracecad.sim.firmware.garage import couple_garage
 from tracecad.sim.firmware.history import InputEvent
 from tracecad.sim.firmware.loop import close
 from tracecad.sim.firmware.validity import problems

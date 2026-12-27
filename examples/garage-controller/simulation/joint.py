@@ -10,7 +10,7 @@ from pathlib import Path
 from loader import accessory_startup, power_bench
 from loader import load_design as core_design
 
-from tracecad.lab_garage_parts import ASSUMPTIONS, BULK_STORAGE, PARTS
+from tracecad.circuits.garage.parts import ASSUMPTIONS, BULK_STORAGE, PARTS
 from tracecad.sim import models
 from tracecad.sim.contracts import SimulationSpec
 

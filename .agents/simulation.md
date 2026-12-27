@@ -7,6 +7,36 @@ the compiler, the closed loop of firmware and circuit, or a test that runs ngspi
 The guides describe how the simulation behaves; start with [how far to trust it](../docs/lab-fidelity.md). To make
 it faster, read [the hand-over on performance](simulation-performance.md).
 
+## Where the garage lives
+
+- **Garage code lives in `tracecad/circuits/garage/`.** No other Python module under `tracecad/` imports that
+  package or contains the word "garage" outside imports, apart from the exceptions below. The guard excludes
+  `tracecad/examples/`; tests, docs, tools and examples may name the garage.
+  - **`MAY_IMPORT`** in `tests/test_circuit_boundaries.py` permits `tracecad/circuits/registry.py` to import the
+    model. It also permits `tracecad/evidence.py`, `tracecad/cosim.py`, `tracecad/lab_firmware.py`,
+    `tracecad/esp32/scenarios.py`, `tracecad/esp32/accept_faults.py` and `tracecad/esp32/tap.py` to import
+    `tracecad/circuits/garage/firmware.py`. They import its constants by name, so that the word appears
+    only in their import lines; the test does not enforce that form. It matches "garage" in upper or lower
+    case, inside longer words too.
+  - **`MAY_NAME`** permits `GARAGE` in `tracecad/circuits/registry.py`, `garage-controller` in
+    `tracecad/cli.py`, and the released version 1 limitation text in `tracecad/sim/devices/supervisor.py`.
+    That limitation is part of a digest and must not be edited.
+  - **Keep the allowlists current.** Put a new exception in the appropriate list with its reason; an entry
+    that no longer applies fails the test. A built-in circuit reaches generic code through the registry and the
+    `CircuitModel` hooks `assemble`, `export`, `fault_replay` and `earlier_circuits` in `tracecad/lab_models.py`.
+- **Part data has a shared home.** The datasheet table for all device models is
+  `tracecad/sim/characterization/parts.py`; the garage board's assumptions are in
+  `tracecad/circuits/garage/parts.py`.
+- **The firmware lab still uses the garage firmware's pins and cases.** They live in
+  `tracecad/circuits/garage/firmware.py` until a project can declare its own.
+- **Stored identifiers must not be renamed.** These are the profile id `garage`, schema `trace.garage-coupling/2`,
+  report key `garage_plan_digest`, example name `garage-controller`, the two pinned layout digests, the pinned
+  circuit digest, and the package's `GarageSettings`, `GaragePlan`, `GarageCircuit`, `GarageSolution`,
+  `couple_garage` and `compare_garage` names. Changing them can stop saved projects, stored reports and gates
+  from matching their circuit or policy.
+- **The RMT guest stays in place.** `firmware/esp32_guest/lab_rmt_stream/` is a guest fixture directory, not a
+  leftover of the moved `rmt` module.
+
 ## Solver builds, and none stands for the others
 
 | Where | ngspice | SHA-256 of the executable |
@@ -116,7 +146,7 @@ uv run python tools/ngspice/compare.py --require-different --left docker:trace-s
 - **A test that judges results must not depend on a time limit.** GitHub's machines differ by a factor of about
   2.4. In one run four garage tests stopped at the 20 s limit although nothing was wrong. The limits protect the
   server. If a solve needs more than a quarter of its limit on a fast desktop, let the test pass
-  `ngspice.MAX_TIMEOUT_SECONDS`, as `tests/opener_cases.py` does. The price: CI no longer notices when a bench
+  `ngspice.MAX_TIMEOUT_SECONDS`, as `tests/garage_example_cases.py` does. The price: CI no longer notices when a bench
   gets too slow for the product.
 - **Split the suite by file, never by test.** `pytest-xdist` spreads the cases of one module over its workers, and
   each one repeats the module's fixture. One of them solves 72 circuits.

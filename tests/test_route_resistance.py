@@ -4,7 +4,7 @@ import math
 
 import pytest
 
-from tracecad.garage_characterization import resolve
+from tracecad.sim.characterization.series import resolve
 from tracecad.sim.route_resistance import Stackup, feed_resistance
 
 DESIGN = {"components": [

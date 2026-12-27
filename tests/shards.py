@@ -7,7 +7,7 @@ from collections.abc import Iterable
 # Approximate wall-clock seconds of slow files on a 4-vCPU CI runner with ngspice.
 # A wrong value makes one part longer than the others; it never loses a test.
 MEASURED_S = {
-    "test_opener_simulation.py": 225, "test_opener_stress.py": 210,
+    "test_garage_example_simulation.py": 225, "test_garage_example_stress.py": 210,
     "test_garage_coupling.py": 150, "test_lab_garage.py": 140,
     "test_converter_averaged.py": 120, "test_coupling_campaign.py": 120,
     "test_fields_engine.py": 110, "test_parasitics_plane.py": 110, "test_study_examples.py": 105,
@@ -19,7 +19,7 @@ MEASURED_S = {
     "test_converter_edges.py": 60, "test_mux_decisions.py": 60,
     "test_parasitics_neighbours.py": 60, "test_power_transients_fuse.py": 60, "test_converter_loop.py": 55,
     "test_garage_transfer.py": 55, "test_lab_run_interfaces.py": 55, "test_parasitics_extraction.py": 55,
-    "test_opener_joint.py": 50, "test_firmware_kisi.py": 45,
+    "test_garage_example_joint.py": 50, "test_firmware_kisi.py": 45,
     "test_coupling_locate.py": 45, "test_coupling_verdicts.py": 45, "test_converter_examples.py": 40,
     "test_garage_sensitivity.py": 40, "test_power_transients_examples.py": 40, "test_converter_campaign.py": 35,
     "test_converter_protection.py": 35, "test_esp32_accept_faults.py": 35,

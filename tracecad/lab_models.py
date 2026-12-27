@@ -2,10 +2,28 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 from .engine import Record
-from .evidence import StimulusInput
+from .evidence import Scenario, StimulusInput
 from .pintrace import PinTrace
+
+
+@dataclass(frozen=True)
+class ExportPolicy:
+    """What a built-in circuit demands before its board may be exported, beyond the checks every circuit gets."""
+
+    blockers: Callable[[dict], list[str]]
+    design_reasons: Callable[[dict, object], list[str]]
+    run_reasons: Callable[[object], list[str]]
+
+
+@dataclass(frozen=True)
+class FaultReplay:
+    """How a built-in circuit replays one recorded fault case."""
+
+    settings: Callable[[dict], dict]
+    run: Callable[[dict, dict, PinTrace, StimulusInput, Scenario], dict]
 
 
 @dataclass(frozen=True)
@@ -20,6 +38,10 @@ class CircuitModel:
     qualification: tuple[dict, ...]
     replay: Callable[[dict, dict, PinTrace, StimulusInput], dict] | None = None
     capture_sha256: Callable[[], str] | None = None
+    assemble: Callable[[Path], dict] | None = None
+    export: ExportPolicy | None = None
+    fault_replay: FaultReplay | None = None
+    earlier_circuits: frozenset[str] = frozenset()
 
 
 def analytical(model: str) -> Callable[[str], dict]:

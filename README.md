@@ -372,8 +372,9 @@ calculation. A project keeps
 up to 128 MiB of field data, oldest removed first, and loses it with its Lab
 result. Fields are calculated, never measured, and are no qualification evidence.
 
-The included Garage Controller runs **Lab** scenarios with an ngspice circuit
-model at three corners. Lab results are approximations, not hardware measurements. Local
+The included Garage Controller is one example with a built-in circuit model; it runs **Lab**
+scenarios with ngspice at three corners. Other designs can declare general simulations with a `simulation_spec`.
+Lab results are approximations, not hardware measurements. Local
 firmware adapters are documented for [AVR and RP2040](docs/mcu.md),
 [STM32/Renode](docs/renode.md), and [ESP32/QEMU](docs/esp32-lab.md); what firmware evidence is worth is
 described in [firmware evidence](docs/firmware-evidence.md).

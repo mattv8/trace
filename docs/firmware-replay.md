@@ -237,9 +237,9 @@ import json
 import sys
 from pathlib import Path
 
+from tracecad.circuits.garage.coupling import couple_garage
 from tracecad.cli import example
 from tracecad.sim.firmware.esp32 import assemble_flash, qemu_adapter
-from tracecad.sim.firmware.garage import couple_garage
 
 TARGET = "esp32-mini-1-n4"
 IMAGE = "trace-emulator:local"
@@ -355,9 +355,9 @@ from types import SimpleNamespace
 
 from loader import load_design, power_bench
 from replay_garage import EDGE_S, IMAGE, RELAY_PINS, TARGET, WORK, flash, save_report
+from tracecad.circuits.garage.coupling import declaration
 from tracecad.sim.firmware.couple import couple
 from tracecad.sim.firmware.esp32 import Esp32Firmware, Esp32Guest, check_mapping
-from tracecad.sim.firmware.garage import declaration
 
 
 def main():
