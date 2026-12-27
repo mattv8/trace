@@ -8,10 +8,13 @@ import pytest
 from fastapi.testclient import TestClient
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from starlette.requests import Request
+from starlette.responses import Response
 
 from tracecad import system_notes
 from tracecad.api import create_app
 from tracecad.cli import example
+from tracecad.hosted_mcp import FirmwareUploadLimit
 from tracecad.identity.context import Principal, bind
 from tracecad.identity.scoped_store import ScopedStore
 from tracecad.identity.tool_policy import HOSTED_TOOLS, authorize_call
@@ -301,6 +304,34 @@ def test_hosted_limits_chunked_requests_without_content_length(tmp_path):
                 "Accept": "application/json, text/event-stream",
             })
             assert response.status_code == 413
+
+    anyio.run(run)
+
+
+@pytest.mark.parametrize(("extra", "status"), [(0, 200), (1, 413)])
+def test_chunked_firmware_upload_at_size_limit(extra, status):
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "firmware_register", "arguments": {
+                   "name": "demo", "expected": "a" * 32, "ref": "U1", "flash_b64": "AAAA"}}}
+    body = json.dumps(request).encode().ljust(8 * 1024 * 1024 + extra)
+    received = []
+
+    async def receiver(scope, receive, send):
+        received.append(await Request(scope, receive).body())
+        await Response()(scope, receive, send)
+
+    async def run():
+        async def chunks():
+            yield body[:-1]
+            yield body[-1:]
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=FirmwareUploadLimit(receiver)), base_url="http://localhost"
+        ) as client:
+            response = await client.post("/mcp", content=chunks())
+        assert "content-length" not in response.request.headers
+        assert response.status_code == status
+        assert received == ([body] if extra == 0 else [])
 
     anyio.run(run)
 

@@ -8,6 +8,7 @@ from tracecad.cli import example
 from tracecad.identity import scoped_store
 from tracecad.identity.context import Principal, bind
 from tracecad.identity.db import connect, now
+from tracecad.identity.policy import effective_role
 from tracecad.identity.projects import adopt, authorize
 from tracecad.identity.scoped_store import ScopedStore
 from tracecad.store import Store
@@ -172,6 +173,22 @@ def test_inspect_recovers_initial_publication_after_commit_failure(identity_db, 
         assert conn.execute(
             "SELECT user_id FROM revision_authors WHERE revision_id = %s", (recovered["revision"],)
         ).fetchone()["user_id"] == "owner"
+
+
+@pytest.mark.parametrize(("direct", "workspace", "active_role", "paused_role"), [
+    (None, "private", None, None),
+    (None, "viewer", "viewer", None),
+    (None, "editor", "editor", None),
+    ("viewer", "private", "viewer", "viewer"),
+    ("viewer", "viewer", "viewer", "viewer"),
+    ("viewer", "editor", "editor", "viewer"),
+    ("editor", "private", "editor", "editor"),
+    ("editor", "viewer", "editor", "editor"),
+    ("editor", "editor", "editor", "editor"),
+])
+def test_disabling_the_owner_pauses_only_workspace_access(direct, workspace, active_role, paused_role):
+    assert effective_role("owner", "member", direct, workspace) == active_role
+    assert effective_role("owner", "member", direct, workspace, owner_active=False) == paused_role
 
 
 def test_workspace_access_and_direct_precedence(identity_db, tmp_path):

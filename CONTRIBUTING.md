@@ -125,6 +125,37 @@ Report which checks ran and distinguish simulated results from native tool and
 physical hardware evidence. See the [hosting reference](docs/hosting.md) for
 storage and deployment considerations.
 
+### Check access and resource limits
+
+For changes to sign-in, sharing, hosted tools or worker limits, run the
+following checks with the disposable database described above. Use GNU `patch`
+for the QEMU patch tests. Record the commit, results and skips in the pull
+request. A skipped database test needs a result from CI before you can count
+it as verified.
+
+```sh
+uv run pytest -q -rs tests/test_sessions.py tests/test_credentials.py \
+  tests/test_project_acl.py tests/test_hosted_mcp.py \
+  tests/test_firmware_hosted_limits.py \
+  tests/test_accounting.py::test_firmware_pending_limit_is_atomic_and_per_user \
+  tests/test_lab_runs.py::test_stop_while_it_works \
+  tests/test_lab_runs.py::test_stop_while_the_result_is_stored_changes_nothing \
+  tests/test_compose_emulators.py tests/test_esp32_qemu_inputs.py tests/test_release_image.py
+```
+
+When adding a project operation, test the **effective** role. The stronger of
+direct and workspace access applies. Disabling the owner pauses workspace
+access but leaves direct grants in place.
+
+| Project capability | Viewer | Editor | Owner |
+| --- | --- | --- | --- |
+| Read | Yes | Yes | Yes |
+| Write and run | No | Yes | Yes |
+| Share | No | No | Yes |
+
+Check the [operation-specific rules](docs/accounts.md) too. For example,
+an MCP client with edit access can change only notes written by agents.
+
 ## Merging
 
 Changes reach `development` only through a pull request whose `required` check has
@@ -151,6 +182,23 @@ failed, rerun **Release**; it reuses an image it already signed. The build needs
 the `HARBOR_USERNAME` and `HARBOR_PASSWORD` secrets. Tagging and README sync share
 the `README_SYNC_DEPLOY_KEY` deploy key. The tag rulesets let that key create `v*`
 tags, but not move or delete them.
+
+### Record release evidence
+
+1. [Verify the signed release](docs/hosting.md#verify-a-release). Record the tag,
+   commit, release workflow link and verified image digest together. For a
+   reused image, keep the link to the run that smoke-tested that digest.
+2. On an authorized deployment, look up the image by its verified digest
+   reference. Compare its local image ID with the `Image` field of the running
+   worker and each emulator. A matching `latest` tag alone cannot tell you
+   which image a container started from.
+3. For matching containers, compare the settings with the release's
+   `docker-compose.yml`. Check that networking is disabled,
+   the root filesystem is read-only, all capabilities are dropped and
+   `no-new-privileges` is set. Compare memory, CPU and process limits too.
+4. Record differences and any checks you could not make. Keep credentials
+   and environment dumps out of the record. A passing Compose file test
+   establishes configuration only, not the state of a running container.
 
 ## Transactional email
 
