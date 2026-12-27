@@ -152,12 +152,16 @@ def evaluate(design: dict, revision: str, snapshot: dict) -> dict:
             rows.append(row)
 
     # A removed requirement or replaced image must not erase a recorded failure.
+    fail_keys = {(row["ref"], row["scenario"], row["image"])
+                 for row in rows if row["status"] == "fail"}
+    unhashable_fail_keys = []
     for failure in failures:
         ref = failure.get("ref")
         scenario_id = failure.get("scenario", {}).get("id", "")
-        if not any(row["ref"] == ref and row["scenario"] == scenario_id
-                   and row["image"] == failure.get("image") and row["status"] == "fail"
-                   for row in rows):
+        key = (ref, scenario_id, failure.get("image"))
+        malformed_id = isinstance(scenario_id, (list, dict))
+        emitted = key in unhashable_fail_keys if malformed_id else key in fail_keys
+        if not emitted:
             issues = next((mcu["issues"] for mcu in mcus if mcu["ref"] == ref), [])
             detail = "Unresolved historical failed test"
             if issues:
@@ -165,6 +169,11 @@ def evaluate(design: dict, revision: str, snapshot: dict) -> dict:
             rows.append({"ref": ref, "scenario": scenario_id, "image": failure.get("image", ""),
                          "status": "fail", "detail": detail,
                          "exception": None, "can_except": False})
+            emitted_key = (ref, scenario_id, failure.get("image", ""))
+            if malformed_id:
+                unhashable_fail_keys.append(emitted_key)
+            else:
+                fail_keys.add(emitted_key)
     blockers = [f'{row["ref"]}: {row["scenario"]}: {row["detail"]}'
                 for row in rows if row["status"] not in ("pass", "exception")]
     status = ("blocked" if blockers else "not-applicable" if not rows else

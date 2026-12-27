@@ -196,6 +196,8 @@ class Scheduler:
     def _free_place(self, job: Job, ready: Collection["Place"]) -> "Place | None":
         taken = {other.place for other in self._placed}
         free = [place for place in self.places if job.kind in place.serves and place in ready and place not in taken]
+        if not free:
+            return None
         if job.kind is Kind.SHORT and len(self.places) > 2:
             own = [place for place in free if place not in self._long_places]
             return next(iter(own or (free if self._may_borrow(job) else [])), None)
