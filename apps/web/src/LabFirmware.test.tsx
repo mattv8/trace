@@ -8,6 +8,41 @@ import { classifyStimulus } from './labFirmwareGuard'
 import type { FirmwareEvidenceRecordView, FirmwareEvidenceView } from './labFirmware'
 import { DIGEST_RECORD, DIGEST_TRACE, NOT_EVIDENCE, gate, pinTrace, record, scenario, view } from './labFirmware.fixtures.test-utils'
 
+describe('acceptance profile evidence', () => {
+  it('binds profile identity and avoids repeating identical scenario id and title', () => {
+    const digest = 'a'.repeat(64)
+    const item = record({ acceptance_profile: { version: 1, sha256: digest }, scenarios: [scenario({ id: 'custom', title: 'custom' })] })
+    const root = loaded([item])
+    const fields = all(root, (element) => element.attrs['data-lab-field'] === 'acceptance-profile')
+    expect(fields).toHaveLength(1)
+    expect(fields[0].text).toContain('Digest ')
+    expect(fields[0].text).toContain(', format 1')
+    expect(textOf(fields[0])).toContain(digest.slice(0, 12))
+    expect(all(fields[0], (element) => element.attrs.title === digest)).toHaveLength(1)
+    const row = all(root, (element) => element.attrs['data-scenario-id'] === 'custom')[0]
+    expect(textOf(all(row, (element) => element.tag === 'strong')[0]).trim()).toBe('custom')
+  })
+
+  it('names the pulse gate and explains the profile intervention', () => {
+    const item = record({ gates: [gate({ gate: 'firmware-profile-pulses' })],
+      interventions: [{ id: 'acceptance-profile', kind: 'acceptance-profile', image_sha256: 'a'.repeat(64), description: 'Profile', count: null, confirmed_by: null }] })
+    const root = loaded([item])
+    const gateRow = all(root, (element) => element.attrs['data-gate-id'] === 'firmware-profile-pulses')[0]
+    expect(textOf(gateRow)).toContain('Output pulses, acceptance profile')
+    const intervention = all(root, (element) => element.attrs['data-intervention-id'] === 'acceptance-profile')[0]
+    expect(textOf(intervention)).toContain('identifies the criteria used to judge this record, not a change to the firmware')
+  })
+
+  it.each([true, false])('labels profile fault observations without a safety pass (%s)', (passed) => {
+    const item = record({ gates: [gate({ gate: 'firmware-profile-faults', passed })] })
+    const root = loaded([item])
+    const row = all(root, (element) => element.attrs['data-gate-id'] === 'firmware-profile-faults')[0]
+    expect(textOf(row)).toContain('Fault runs, acceptance profile')
+    expect(textOf(row)).toContain(passed ? 'Recorded' : 'Incomplete')
+    expect(textOf(row)).toContain('No pass or fail on safety.')
+  })
+})
+
 // A small element tree over the static markup, so assertions can check ancestry
 // (inside a details, inside a design item) without a DOM dependency.
 type Element = { tag: string; attrs: Record<string, string>; children: Element[]; text: string; parent: Element | null }

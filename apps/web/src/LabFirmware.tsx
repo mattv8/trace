@@ -8,7 +8,7 @@ import type { StimulusView } from './labFirmwareGuard'
 import {
   GATE_NAMES, INTERVENTION_KIND_WORDS, METHOD_COPY, MOCK_BLOCKER, NOT_RECOGNIZED_REASON, NS_PER_MS, PROFILE_IMAGE_SENTENCE, SCENARIO_REPEAT_NOTE, STEERED_HEADER_SENTENCE, STEERED_WORD, UNKNOWN_STIMULUS_SENTENCE,
   checkBadge, findStimulusScenario, gateBadge, gateReproducibilityLine, guestStateSentence, interventionConsequence,
-  isSteered, milliseconds, mockPassReason, physicalBadge, recordHeadingLead, scenarioBadge, scenarioRunsLine, shortHash, unreadableSentence, unrecognizedSentence,
+  isFaultGate, isSteered, milliseconds, mockPassReason, physicalBadge, recordHeadingLead, scenarioBadge, scenarioRunsLine, shortHash, unreadableSentence, unrecognizedSentence,
   type EvidenceRule, type EvidenceScenario, type FaultClosure, type FirmwareEvidenceRecordView, type FirmwareEvidenceView, type FirmwareGateView,
   type FirmwareLoad, type OpenTrace, type PhysicalDesignItem,
 } from './labFirmware'
@@ -157,6 +157,10 @@ function EvidenceRecord({ record, physicalIds, onShowTrace }: {
     <dl className="kv" data-evidence-part="build">
       <dt>Firmware</dt>
       <dd><span className="mono" title={subject.firmware_sha256}>{shortHash(subject.firmware_sha256)}</span></dd>
+      {record.acceptance_profile && <>
+        <dt>Acceptance profile</dt>
+        <dd data-lab-field="acceptance-profile">Digest <span className="mono" title={record.acceptance_profile.sha256}>{shortHash(record.acceptance_profile.sha256)}</span>, format {record.acceptance_profile.version}</dd>
+      </>}
       <dt>Source</dt>
       <dd><span className="mono">{subject.source_commit.slice(0, 7)}</span> <span className="muted">{subject.source_commit_verified ? 'per the image\'s build record' : 'build record does not confirm this commit'}</span></dd>
       {subject.kind === 'fixture' && controllerSources.length > 0 && <>
@@ -251,7 +255,7 @@ function GateRow({ gate, record }: { gate: FirmwareGateView; record: FirmwareEvi
         Suite {record.network_suite.title} (<span className="mono">{record.network_suite.id}</span>), digest <span className="mono" title={record.network_suite.sha256}>{shortHash(record.network_suite.sha256)}</span>
       </p>}
       {reasons.length > 0 && <ul className="lab-evidence-blockers">{reasons.map((reason) => <li key={`${gate.gate}|${reason}`}>{reason}</li>)}</ul>}
-      {gate.gate === 'firmware-faults' && <p className="muted">No pass or fail on safety. See the closure durations below.</p>}
+      {isFaultGate(gate.gate) && <p className="muted">No pass or fail on safety. See the closure durations below.</p>}
     </div>
     {repeat && <span className="muted">{repeat}</span>}
   </div>
@@ -287,7 +291,7 @@ function ScenarioRow({ scenario, record, onShowTrace }: {
   return <div className="record-row" data-scenario-id={scenario.id}>
     <span><span className="badge" data-status={badge.status}>{badge.word}</span></span>
     <div>
-      <strong>{scenario.id} {scenario.title}</strong>
+      <strong>{scenario.id}{scenario.id !== scenario.title && ` ${scenario.title}`}</strong>
       <p className="muted">{scenario.checks.length === 0 ? 'No checks recorded' : `${passing} of ${scenario.checks.length} checks pass`}</p>
       {scenario.checks.length > 0 && <ul className="lab-evidence-checks" data-evidence-part="checks">
         {scenario.checks.map((check) => {

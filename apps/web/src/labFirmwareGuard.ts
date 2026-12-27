@@ -123,7 +123,6 @@ function isEmulator(value: unknown): boolean {
 }
 
 const NETWORK_ID = /^[a-z0-9][a-z0-9-]{0,63}$/
-const NETWORK_DIGEST = /^[0-9a-f]{64}$/
 const isNetworkId = (value: unknown): value is string => isString(value) && NETWORK_ID.test(value)
 const isTitle = (value: unknown): boolean => {
   if (!isString(value)) return false
@@ -134,8 +133,8 @@ const isTitle = (value: unknown): boolean => {
 
 function isNetworkSuite(value: unknown): boolean {
   if (!isObject(value) || !isNetworkId(value.id) || !isTitle(value.title)
-    || !isString(value.sha256) || !NETWORK_DIGEST.test(value.sha256)
-    || !isString(value.driver_sha256) || !NETWORK_DIGEST.test(value.driver_sha256)
+    || !isString(value.sha256) || !DIGEST.test(value.sha256)
+    || !isString(value.driver_sha256) || !DIGEST.test(value.driver_sha256)
     || !Array.isArray(value.scenarios) || value.scenarios.length < 1 || value.scenarios.length > NETWORK_SCENARIOS_LIMIT) return false
   const ids = new Set<string>()
   return value.scenarios.every((scenario: unknown) => {
@@ -148,9 +147,25 @@ function isNetworkSuite(value: unknown): boolean {
   })
 }
 
+function isAcceptanceProfileBinding(value: Json): boolean {
+  if (!Array.isArray(value.gates) || !Array.isArray(value.interventions) || !isObject(value.subject)) return false
+  const profileGates = value.gates.filter((gate: unknown) => isObject(gate) && (gate.gate === 'firmware-profile-pulses' || gate.gate === 'firmware-profile-faults'))
+  const interventions = value.interventions.filter((item: unknown) => isObject(item) && (item.id === 'acceptance-profile' || item.kind === 'acceptance-profile'))
+  const targetIsProfile = value.subject.target === 'fixture-profile-rmt'
+  if (!targetIsProfile && profileGates.length === 0 && interventions.length === 0) return value.acceptance_profile === undefined
+  const profile = value.acceptance_profile
+  const intervention = interventions[0]
+  return targetIsProfile && value.gates.length === 1 && profileGates.length === 1 && isObject(profile)
+    && Object.keys(profile).length === 2 && profile.version === 1
+    && isString(profile.sha256) && DIGEST.test(profile.sha256)
+    && interventions.length === 1 && isObject(intervention) && intervention.id === 'acceptance-profile'
+    && intervention.kind === 'acceptance-profile' && intervention.image_sha256 === profile.sha256
+}
+
 // A record this version cannot show in full is refused whole, never rendered in part.
 export function understoodRecord(value: unknown): value is FirmwareEvidenceRecordView {
   return isObject(value) && isString(value.sha256) && isOneOf(Object.keys(METHOD_COPY), value.method)
+    && isAcceptanceProfileBinding(value)
     && (value.method === 'emulated-system' ? isNetworkSuite(value.network_suite) : value.network_suite === undefined)
     && isSubject(value.subject) && isEmulator(value.emulator)
     && isListOf(value.models, isModel) && isListUpTo(value.scenarios, value.method === 'emulated-system' ? NETWORK_SCENARIOS_LIMIT : 32, (item) => isScenario(item, String(value.method)))
