@@ -64,23 +64,38 @@ def _release_notices(models_by_ref: dict[str, dict]) -> list[dict]:
     return notices
 
 
+def _unnamed_release_digest(name: str, age: int) -> str | None:
+    """The digest of a part's last release from before results named their models, or of the one `age` releases before it.
+
+    None means its current version.
+    """
+    releases = versions(name)
+    unnamed = [(version, entry) for version, entry in releases.items() if not entry.get("named_in_results")]
+    if not unnamed:
+        return None
+    version, entry = unnamed[-1 - age] if len(unnamed) > age else unnamed[-1]
+    return entry.get("digest") if version != next(reversed(releases)) else None
+
+
 def _legacy_digests(design: dict, report: dict) -> dict[str, str] | None:
     """Check the whole compilation, never a solver or a product of per-part versions."""
     spec = design["simulation_spec"]
     bindings = spec["bindings"]
     if not report.get("compiled_sha256") or any(b["model"].startswith("private-") for b in bindings.values()):
         return None
-    # The current and two previous releases cover the three generations of packaged devices.
+    # Before results named their models, packaged devices had three generations: the last release of that time and the two before it.
+    # Only an exact compilation counts. A release that was replaced under the same version number cannot be found again.
+    tried = []
     for age in range(3):
         candidate = dict(bindings)
         for ref, binding in bindings.items():
             if binding.get("digest") or binding["model"] not in models.DEVICES:
                 continue
-            releases = list(versions(binding["model"]).values())
-            if age and len(releases) > age:
-                candidate[ref] = {**binding, "digest": releases[-1 - age]["digest"]}
-        if age and candidate == bindings:
-            break
+            if digest := _unnamed_release_digest(binding["model"], age):
+                candidate[ref] = {**binding, "digest": digest}
+        if candidate in tried:
+            continue
+        tried.append(candidate)
         try:
             _, _, compiled = _compile({**design, "simulation_spec": {**spec, "bindings": candidate}}, report["settings"])
         except (ValueError, ArithmeticError):

@@ -426,12 +426,13 @@ return and reference path. Relay isolation does not establish dielectric
 withstand. The [converter models](buck-model.md) show the loop response or the
 ripple, depending on the form, but not EMI.
 
-New `lmr36510a` and `tps2116` bindings use version 3. New `aqy212sx`,
-`tlv803ea29` and `tps3808g01` bindings use version 2. The mux uses the MODE
-voltage and PR1 decision even when VIN2 is absent. It leaves both paths off
-for the typical switchover delay and starts with the typical turn-on delay and
-10–90% rise. Saved digests select the earlier emitters, whose mux has no gap
-between the sources; regenerate a fixture to adopt the new models.
+New `lmr36510a` bindings use version 4, `lmr36510a_switching` version 2 and
+`tps2116` version 3. New `aqy212sx`, `tlv803ea29` and `tps3808g01` bindings
+use version 2. The mux uses the MODE voltage and PR1 decision even when VIN2
+is absent. It leaves both paths off for the typical switchover delay and starts
+with the typical turn-on delay and 10–90% rise. Saved digests select the
+earlier emitters, whose mux has no gap between the sources; regenerate a
+fixture to adopt the new models.
 
 Rated passives such as `4.7uF 100V` and `220Ω 1%` use their nominal value.
 Ratings do not create limits or automatic corners. For example, a corner
@@ -573,7 +574,8 @@ source resistance, PR1 hysteresis and 3V3 feed resistance. The solver uses
 a 4 mV minimum hysteresis for numerical stability and reports substitutions.
 The [opener stress bench](../examples/garage-controller/simulation/stress.py)
 also accepts the first three through `sensitivity_design`. It takes an
-efficiency only with `{"lmr36510a": "2"}`, because version 3 computes its losses.
+efficiency only with `{"lmr36510a": "2"}`, because version 3 and later compute
+their losses.
 
 For a routed feed estimate, supply `board` as the generated KiCad PCB
 `Path` and `stack` as a [Stackup](../tracecad/sim/route_resistance.py).

@@ -46,6 +46,15 @@ NEW_PASSWORD = "another synthetic smoke password"
 PROJECT = "led-circuit"
 OTHER_PROJECT = "other-circuit"
 LONG_PROJECT = "m" * 64
+# Playwright and uvicorn both drop an idle connection after 5 s. A request at that moment can meet a connection that the server is closing (ECONNRESET),
+# so here the server keeps it longer.
+SERVE = """
+from functools import partial
+import uvicorn
+from tracecad.cli import main
+uvicorn.run = partial(uvicorn.run, timeout_keep_alive=75)
+main()
+"""
 
 
 @contextmanager
@@ -1260,6 +1269,7 @@ def exercise_system_notes(admin: Page, member: Page, url: str) -> None:
     menu(admin, "Account…")
     admin.locator("#account-panel").get_by_role("button", name="Close").click()
     menu(admin, "Settings…")
+    # The panel moves the focus to its title a frame after it opens. Escape has to reach the text field.
     expect(panel.locator(".page-title")).to_be_focused()
     expect(field).to_have_value(draft)
     expect(admin.locator("#system-notes-status")).to_contain_text("unsaved")
@@ -1739,7 +1749,7 @@ def main() -> None:
                         env.pop(name)
                 env.update(smtp_env)
                 with subprocess.Popen(
-                    [sys.executable, "-c", "from tracecad.cli import main; main()", "serve", "--host", "127.0.0.1", "--port", str(port)],
+                    [sys.executable, "-c", SERVE, "serve", "--host", "127.0.0.1", "--port", str(port)],
                     cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 ) as server:
                     try:

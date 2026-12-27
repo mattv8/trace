@@ -7,6 +7,7 @@ import zlib
 from pathlib import Path
 
 import pytest
+from converter_designs import part
 from fastapi.testclient import TestClient
 from lab_run_fakes import until
 from lab_submit import run_report, submit
@@ -46,13 +47,14 @@ def test_stored_run_keeps_the_solved_models_when_the_default_changes(tmp_path, m
     revision = store.save(design, None)["revision"]
     releases = versions("lmr36510a")
     with monkeypatch.context() as old:
-        old.delitem(releases, "3")
+        for later in ("4", "3"):  # The last one is restored first, which keeps the order of the releases.
+            old.delitem(releases, later)
         old.delitem(releases["2"], "known_fault")
         report = run_report(store, name, revision, {})
         assert report["status"] == "simulated"
         assert report["models"] == service.compile_report(design, {})["models"]
         assert report["models"]["U1"] == releases["2"]["digest"]
-    assert service.compile_report(design, {})["models"]["U1"] == releases["3"]["digest"]
+    assert service.compile_report(design, {})["models"]["U1"] == releases["4"]["digest"]
     client = TestClient(create_app(store, "secret"), base_url="http://localhost")
     client.headers["Authorization"] = "Bearer secret"
     url = f"/api/projects/{name}/lab/results"
@@ -69,7 +71,7 @@ def test_archived_faults_use_the_pins_of_the_saved_revision_only_once(tmp_path):
     binding = design["simulation_spec"]["bindings"]["U1"]
     binding["digest"] = versions("lmr36510a")["2"]["digest"]
     old = store.save(design, None)["revision"]
-    binding["digest"] = versions("lmr36510a")["3"]["digest"]
+    binding["digest"] = versions("lmr36510a")["4"]["digest"]
     current = store.save(design, old)["revision"]
     report = {"status": "simulated", "settings": {"bench": "dc"}, "diagnostics": []}
     notice, = archived(store, name, old, report)
@@ -79,6 +81,42 @@ def test_archived_faults_use_the_pins_of_the_saved_revision_only_once(tmp_path):
     binding["digest"] = versions("lmr36510a")["1"]["digest"]
     store.save(design, current)
     assert not archived(store, name, current, {"status": "simulated", "settings": {"bench": "dc"}})
+
+
+def test_legacy_result_keeps_companion_at_its_last_unnamed_release(monkeypatch):
+    design = converter()
+    component, binding = part("U9", {"gnd": "GND", "out": "MUXOUT", "in1": "VIN24", "pr1": "GND", "mode": "GND",
+                                     "in2": "GND"},
+                              {"gnd": "1", "out": "2", "in1": "3", "pr1": "4", "mode": "5", "in2": "6"}, "power_mux", {})
+    design["components"].append(component)
+    design["simulation_spec"]["bindings"]["U9"] = binding
+    bindings = design["simulation_spec"]["bindings"]
+    bindings["U1"]["digest"] = versions("lmr36510a")["2"]["digest"]
+    bindings["U9"]["digest"] = versions("power_mux")["1"]["digest"]
+    compiled = service.compile_report(design, {})
+    report = {"status": "simulated", "settings": compiled["settings"], "compiled_sha256": compiled["compiled_sha256"]}
+    del bindings["U1"]["digest"], bindings["U9"]["digest"]
+    monkeypatch.setitem(versions("power_mux"), "2", {"named_in_results": True, "effects": ["op", "tran"], "digest": "c" * 64})
+    monkeypatch.setattr(service, "solve", lambda *_: pytest.fail("readback ran a solver"))
+    notices = service.archived_diagnostics(report, design)
+    assert len(notices) == 1
+    assert notices[0]["code"] == "KNOWN_FAULT" and "U1: lmr36510a version 2:" in notices[0]["message"]
+
+
+def test_legacy_result_finds_version_one_before_later_named_releases(tmp_path, monkeypatch):
+    store, design = Store(tmp_path), converter()
+    name = design["name"]
+    revision = store.save(design, None)["revision"]
+    design["simulation_spec"]["bindings"]["U1"]["digest"] = versions("lmr36510a")["1"]["digest"]
+    compiled = service.compile_report(design, {})
+    report = {"status": "simulated", "settings": compiled["settings"], "compiled_sha256": compiled["compiled_sha256"]}
+    releases = versions("lmr36510a")
+    for version, digest in (("4", "a" * 64), ("5", "b" * 64)):
+        monkeypatch.setitem(releases, version, {"named_in_results": True, "effects": ["op", "tran", "ac"], "digest": digest})
+    monkeypatch.setattr(service, "solve", lambda *_: pytest.fail("readback ran a solver"))
+    notices = archived(store, name, revision, report)
+    assert len(notices) == 1
+    assert notices[0]["code"] == "KNOWN_FAULT" and "U1: lmr36510a version 1:" in notices[0]["message"]
 
 
 def test_legacy_unlocked_result_needs_an_exact_compiled_match_without_running_a_solver(tmp_path, monkeypatch):
