@@ -78,7 +78,7 @@ function emptyTitle(view: FirmwareEvidenceView): string {
 function NoRecords({ view }: { view: FirmwareEvidenceView }) {
   return <div id="lab-firmware-empty" className="empty-state" data-inline>
     <p className="empty-state-title">{emptyTitle(view)}</p>
-    {view.record_command !== null && <p>Records are made on your computer with <span className="mono">{view.record_command}</span> and appear here when it finishes. The browser cannot run firmware.</p>}
+    {view.record_command !== null && <p>Use this command template on your computer, replacing the placeholders with your values: <span className="mono">{view.record_command}{' --fixture-build <dir> --fixture-sources <dir>/sources --source-commit <commit> --image <image>'}</span>. Records appear here when it finishes. The browser cannot run firmware.</p>}
   </div>
 }
 
@@ -151,7 +151,9 @@ function EvidenceRecord({ record, physicalIds, onShowTrace }: {
       <h3 id={headingId} tabIndex={-1}>{recordHeadingLead(record)}<span className="mono lab-evidence-target" translate="no">{subject.target}</span></h3>
       {steered && <span className="lab-evidence-badges"><SteeredBadge /></span>}
       {steered && <p className="muted lab-evidence-steered">{STEERED_HEADER_SENTENCE}</p>}
-      <p className="muted lab-evidence-method">{METHOD_COPY[record.method].sentence}</p>
+      <p className="muted lab-evidence-method">{record.acceptance_profile && record.method === 'emulated-peripheral'
+        ? "Fixture firmware on Trace's patched QEMU emulator without network."
+        : METHOD_COPY[record.method].sentence}</p>
       {subject.kind === 'profile-image' && <p className="muted lab-evidence-kind">{PROFILE_IMAGE_SENTENCE}</p>}
     </header>
     <dl className="kv" data-evidence-part="build">

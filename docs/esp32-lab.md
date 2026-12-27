@@ -127,6 +127,8 @@ for two RMT outputs and GPIO33 as an untouched pin. For example:
 ### Profile reference
 
 - `version` is `1`, `target` is `native-rmt`, and `divider` is `250`.
+  The divider is a timing assumption: the width check allows one 3,125 ns tick.
+  The check measures the emulated pulse; it does not read back the programmed divider.
 - `sources` lists one to 16 distinct relative C/C++ source and header paths under
   `src/` or `include/`, including `src/main.cpp`. Paths cannot contain `.git` or
   `.pio` components.

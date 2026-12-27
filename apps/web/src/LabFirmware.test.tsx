@@ -9,6 +9,15 @@ import type { FirmwareEvidenceRecordView, FirmwareEvidenceView } from './labFirm
 import { DIGEST_RECORD, DIGEST_TRACE, NOT_EVIDENCE, gate, pinTrace, record, scenario, view } from './labFirmware.fixtures.test-utils'
 
 describe('acceptance profile evidence', () => {
+  it('describes profile fixture emulation without claiming the real IDF driver', () => {
+    const profile = record({ acceptance_profile: { version: 1, sha256: 'a'.repeat(64) } })
+    const profileRoot = loaded([profile])
+    const legacyRoot = loaded([record()])
+    expect(textOf(profileRoot)).toContain("Fixture firmware on Trace's patched QEMU emulator without network.")
+    expect(textOf(profileRoot)).not.toContain('real IDF driver')
+    expect(textOf(legacyRoot)).toContain('real IDF driver')
+  })
+
   it('binds profile identity and avoids repeating identical scenario id and title', () => {
     const digest = 'a'.repeat(64)
     const item = record({ acceptance_profile: { version: 1, sha256: digest }, scenarios: [scenario({ id: 'custom', title: 'custom' })] })
@@ -40,6 +49,18 @@ describe('acceptance profile evidence', () => {
     expect(textOf(row)).toContain('Fault runs, acceptance profile')
     expect(textOf(row)).toContain(passed ? 'Recorded' : 'Incomplete')
     expect(textOf(row)).toContain('No pass or fail on safety.')
+  })
+})
+
+describe('record command template', () => {
+  it('shows the required placeholders alongside the server command prefix', () => {
+    const root = render({ load: { status: 'loaded', view: view({ record_command: 'tracecad esp32 accept --project example' }) } })
+    const content = textOf(root)
+    expect(content).toContain('template')
+    expect(content).toContain('tracecad esp32 accept --project example')
+    for (const placeholder of ['--fixture-build <dir>', '--fixture-sources <dir>/sources', '--source-commit <commit>', '--image <image>']) {
+      expect(content).toContain(placeholder)
+    }
   })
 })
 

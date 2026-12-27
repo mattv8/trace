@@ -91,6 +91,7 @@ class Decoded(Record):
     faults: list[FaultMark] = Field(default_factory=list)
     # Time of the first configuring write (a W record) per requested pin, keyed by GPIO number.
     first_writes: dict[str, int] = Field(default_factory=dict)
+    # Per-pin counts included in the write audit but excluded from first configuration time.
     hold_clear_writes: dict[str, int] = Field(default_factory=dict)
     # The fault-relevant records in the tap's own order, without times (the `sequence` field): each fault
     # boundary (`F<index> begin|end`), each reset with its scope and both causes (`R <mask> <PRO> <APP>`), and each

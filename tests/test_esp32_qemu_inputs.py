@@ -233,7 +233,7 @@ MODELS_PATH = ROOT / "models.json"
 ASSUMED_PHRASE = "If this assumption is wrong,"
 SCRATCH_MARKERS = (r"\.sessions", "reports/", "refs/", "ledger", r"\blane\b", "L1-", "review/", "/Users", "orchestrator")
 ALLOWED_BASES = {"documented", "assumed"}
-SOURCE_NAMES = ("Technical Reference Manual", "TRM", "ESP-IDF", "IEEE", "RFC")
+SOURCE_NAMES = ("Technical Reference Manual", "TRM", "ESP-IDF", "ESP32 Series Datasheet", "IEEE", "RFC")
 MIN_CONSEQUENCE_TAIL = 40
 
 
