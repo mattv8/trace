@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 from converter_designs import (
     PROBES,
+    RECOVERY,
     REGULATOR,
     Converter,
     current,
@@ -32,6 +33,7 @@ from tracecad.sim.contracts import SimulationSpec
 from tracecad.sim.devices import buck_lmr36510, versions
 
 needs_ngspice = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+LIMITS = pytest.mark.parametrize("limit", [{}, RECOVERY], ids=["fixed-limit", "recovering-limit"])
 # Table 8-4: 22 uH with 99.65 milliohm and three or two 22 uF, 25 V capacitors at 3.3 V and 5 V.
 OUTPUT_5V = replace(REGULATOR, vin=24.0)
 OUTPUT_3V3 = replace(OUTPUT_5V, capacitance=48e-6, top_ohm=46.4e3)
@@ -127,8 +129,9 @@ def test_input_current_without_load(vin, input_a):
     (OUTPUT_5V, 4.51, 0.1, 4.439), (OUTPUT_5V, 4.51, 0.5, 4.289), (OUTPUT_5V, 4.51, 1.0, 4.095),
     (OUTPUT_12V, 11.44, 0.1, 11.323), (OUTPUT_12V, 11.44, 0.5, 11.192), (OUTPUT_12V, 11.44, 1.0, 11.020),
 ])
-def test_dropout(converter, vin, load, output):
-    assert operating_point(replace(converter, vin=vin), load)["output"] == pytest.approx(output, rel=0.006)
+@LIMITS
+def test_dropout(converter, vin, load, output, limit):
+    assert operating_point(replace(converter, vin=vin, parameters=limit), load)["output"] == pytest.approx(output, rel=0.006)
 
 
 # Figure 7-10: 151 kHz deep in dropout and 417 kHz with headroom, at 1 A.
@@ -143,13 +146,8 @@ def test_switching_frequency(vin, frequency):
     assert 1 / np.mean(np.diff(found[:, 0])) == pytest.approx(frequency, rel=0.08)
 
 
-# Figures 8-16 to 8-19 at 24 V, 1 A/us: load before the step, dip and overshoot in millivolts.
-@needs_ngspice
-@pytest.mark.parametrize("form", ["averaged", "switching"])
-@pytest.mark.parametrize(("converter", "light", "dip", "overshoot"), [
-    (OUTPUT_3V3, 0.1, 99, 86), (OUTPUT_3V3, 0.5, 54, 57), (OUTPUT_5V, 0.1, 167, 167), (OUTPUT_5V, 0.5, 94, 97),
-], ids=["fig-8-16", "fig-8-17-fitted", "fig-8-18", "fig-8-19-fitted"])
-def test_load_transient(form, converter, light, dip, overshoot):
+def load_transient(form: str, converter: Converter, light: float) -> tuple[float, float]:
+    """Dip and overshoot in millivolts as the load steps to 1 A and back, at 24 V and 1 A/us."""
     period, settle = converter.period, 0.2e-3 if form == "averaged" else 0.8e-3
     release, edge = settle + 0.3e-3, (1 - light) * 1e-6
     load = {"net": "RAIL", "id": "load", "current": {"kind": "pwl", "value": light, "knee_v": 0.3, "points": [
@@ -161,8 +159,50 @@ def test_load_transient(form, converter, light, dip, overshoot):
     time, output = wave["x"], wave["output"]
     stepped, released = (time > settle) & (time < release), time > release
     held, rest = mean(wave, "output", release - 25e-6, release), mean(wave, "output", time[-1] - 25e-6, time[-1])
-    assert 1e3 * (held - output[stepped].min()) == pytest.approx(dip, abs=0.12 * dip + 5)
-    assert 1e3 * (output[released].max() - rest) == pytest.approx(overshoot, abs=0.12 * overshoot + 5)
+    return 1e3 * (held - output[stepped].min()), 1e3 * (output[released].max() - rest)
+
+
+FORMS = pytest.mark.parametrize("form", ["averaged", "switching"])
+FIGURE_LOADS = {
+    "fig-8-16": (OUTPUT_3V3, 0.1, 99, 86),
+    "fig-8-17-fitted": (OUTPUT_3V3, 0.5, 54, 57),
+    "fig-8-18": (OUTPUT_5V, 0.1, 167, 167),
+    "fig-8-19-fitted": (OUTPUT_5V, 0.5, 94, 97),
+}
+
+
+def figure_tolerance(value: float) -> float:
+    return 0.12 * value + 5
+
+
+# Figures 8-16 to 8-19: load before the step, dip and overshoot.
+@needs_ngspice
+@FORMS
+@pytest.mark.parametrize(("converter", "light", "dip", "overshoot"), FIGURE_LOADS.values(), ids=FIGURE_LOADS.keys())
+def test_load_transient(form, converter, light, dip, overshoot):
+    assert load_transient(form, converter, light) == (pytest.approx(dip, abs=figure_tolerance(dip)),
+                                                      pytest.approx(overshoot, abs=figure_tolerance(overshoot)))
+
+
+@needs_ngspice
+@FORMS
+@pytest.mark.parametrize(("converter", "light", "dip", "overshoot"),
+                         [row for name, row in FIGURE_LOADS.items() if name != "fig-8-18"],
+                         ids=[name for name in FIGURE_LOADS if name != "fig-8-18"])
+def test_load_transient_with_the_recovering_limit(form, converter, light, dip, overshoot):
+    assert load_transient(form, replace(converter, parameters=RECOVERY), light) == (
+        pytest.approx(dip, abs=figure_tolerance(dip)), pytest.approx(overshoot, abs=figure_tolerance(overshoot)))
+
+
+@needs_ngspice
+@FORMS
+def test_the_recovering_limit_narrowly_misses_the_overshoot_of_figure_8_18(form):
+    """TI: 167 mV each way, read in steps of 5 mV. The check asks for 141.96 mV or more. This miss is why the option is off by default."""
+    converter, light, expected_dip, expected_overshoot = FIGURE_LOADS["fig-8-18"]
+    allowed = figure_tolerance(expected_overshoot)
+    dip, overshoot = load_transient(form, replace(converter, parameters=RECOVERY), light)
+    assert dip == pytest.approx(expected_dip, abs=figure_tolerance(expected_dip))
+    assert 141.75 < overshoot < expected_overshoot - allowed
 
 
 @needs_ngspice

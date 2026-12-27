@@ -74,22 +74,49 @@ ASSUMPTIONS = {
     "diode_voltage": Assumption(0.6, 0.7, 0.9, "V", "Unpublished body-diode drop; conducts for two dead times only."),
     "forced_pwm": Assumption(0.0, 0.0, 0.0, "", "The A variant has diode emulation (section 4, FPWM: No)."),
 }
-TYPICAL = ({name: limit.typ for name, limit in FACTS.items()}
-           | {name: assumption.nominal for name, assumption in ASSUMPTIONS.items()})
-CHARACTERIZATION = {
-    "part": "LMR36510A",
-    "facts": {name: limit._asdict() for name, limit in (FACTS | RATINGS).items()},
-    "assumptions": {name: assumption._asdict() for name, assumption in ASSUMPTIONS.items()},
+# Options since version 5 of the averaged and version 3 of the switching form. The upper ends are those of TI's simulation model.
+RECOVERY = {
+    "slope_recovery": Assumption(
+        0.0, 0.0, 200.0, "pulses", "The command gets back what the slope compensation took off, averaged over this many earlier pulses. "
+        "0, the default, gives nothing back. The datasheet does not say; TI's simulation model SNVMBX9 Rev. A has about 200 pulses, and "
+        "the peak in figure 7-6 rises for about as long on one part."),
+    "slope_after_period": Assumption(
+        0.0, 0.0, 0.225, "ratio", "Share of the slope compensation that goes on when a pulse outlasts the clock period. 0, the default, "
+        "ends it there. The datasheet does not say; TI's simulation model SNVMBX9 Rev. A has 0.225."),
 }
+
+
+def _record(assumptions: dict[str, Assumption]) -> dict:
+    return {
+        "part": "LMR36510A",
+        "facts": {name: limit._asdict() for name, limit in (FACTS | RATINGS).items()},
+        "assumptions": {name: assumption._asdict() for name, assumption in assumptions.items()},
+    }
+
+
+TYPICAL = ({name: limit.typ for name, limit in FACTS.items()}
+           | {name: assumption.nominal for name, assumption in (ASSUMPTIONS | RECOVERY).items()})
+CHARACTERIZATION = _record(ASSUMPTIONS | RECOVERY)
 _VALUES_NOTE = ("LMR36510A values are datasheet typicals. Compensation and loss terms are derived from published curves, not "
                 "disclosed by TI; vary them over the ranges in the characterization. The slope compensation is taken as 0.8 A "
                 "per clock period at any clock: if you change the switching frequency, change slope_compensation (A/s) in proportion.")
-_LIMIT_NOTE = ("During a pulse the peak limit falls by slope_compensation times the on-time, for at most one clock period, "
-               "and this model never gives that back. TI's simulation model SNVMBX9 Rev. A adds back what the ramp took off "
-               "in about 200 earlier pulses, averaged. Figure 7-6 shows a rise of similar duration on one part, so a part "
-               "may carry more than this model. With the lowest limits of section 6.5 and 0.8 A per period at 400 kHz, "
-               "the averaged form holds 3.3 V from 4.5 V within 1 % only up to about 0.92 A of load; equation 1, "
-               "for the low-side limit, gives 1.05 A.")
+_FALLING_LIMIT = "During a pulse the peak limit falls by slope_compensation times the on-time, for at most one clock period, "
+_WEAKEST_LOAD = ("the lowest limits of section 6.5 and 0.8 A per period at 400 kHz, "
+                 "the averaged form holds 3.3 V from 4.5 V within 1 % only up to about 0.92 A of load; equation 1, "
+                 "for the low-side limit, gives 1.05 A.")
+_FIXED_LIMIT_NOTE = (_FALLING_LIMIT + "and this model never gives that back. TI's simulation model SNVMBX9 Rev. A adds back what the "
+                     "ramp took off in about 200 earlier pulses, averaged. Figure 7-6 shows a rise of similar duration on one part, "
+                     "so a part may carry more than this model. With " + _WEAKEST_LOAD)
+_LIMIT_NOTE = ("During a pulse the peak limit falls by slope_compensation times the on-time. By default that ends after one clock period "
+               "and nothing gives it back. TI's simulation model SNVMBX9 Rev. A adds back what the ramp took off within the first clock "
+               "period of about 200 earlier pulses, averaged, and its ramp goes on at 22.5 % beyond one period; slope_recovery 200 and "
+               "slope_after_period 0.225 do the same here. Figure 7-6 shows a rise of similar duration on one part, so a part may carry "
+               "more than the default. By default and with " + _WEAKEST_LOAD)
+_AVERAGED_RECOVERY_NOTE = ("With slope_recovery or slope_after_period the averaged form reads the input voltage and the diode drop of its "
+                           "pulse formulas through a lag of a tenth of a clock period, which keeps the solver from stopping. Settled values "
+                           "are the same. An input that moves within that time reaches the pulses late: when the input fell from 5.25 V "
+                           "to 3.7 V for 0.4 us, the lowest output moved by 3 mV. With forced_pwm these options are not qualified in "
+                           "dropout or with a reverse current.")
 _FREQUENCY_NOTE = ("Between about 1.05 and 1.7 times the output voltage at half load, figure 7-10 shows a lower switching "
                    "frequency than this model, which holds 400 kHz until the minimum off-time is reached.")
 _PINS_NOTE = "PG, VCC and BOOT are not functional; the bootstrap and internal supply are assumed present."
@@ -101,10 +128,10 @@ def _form_limitations(shared: list[str], notes: list[str]) -> list[str]:
     return [shared[0], *notes, *shared[2:]]
 
 
-AVERAGED_LIMITATIONS = _form_limitations(buck_average.LIMITATIONS, LIMITATIONS)
+AVERAGED_LIMITATIONS = _form_limitations(buck_average.LIMITATIONS, [*LIMITATIONS[:2], _AVERAGED_RECOVERY_NOTE, *LIMITATIONS[2:]])
 SWITCHING_LIMITATIONS = _form_limitations(switching.LIMITATIONS, LIMITATIONS)
 
-# What version 3 and the first switching form were released with. Their circuits equal those of the current versions.
+# What the earlier releases of both forms were recorded with. By default the current versions write the same circuits.
 _WIDE_SLOPE = Assumption(
     _RAMP, _RAMP, 2 * _RAMP, "A/s",
     "Equation 5 bounds the inductance that avoids subharmonic oscillation. Half the falling slope at that "
@@ -113,17 +140,30 @@ _WIDE_NOTE = ("LMR36510A values are datasheet typicals. Compensation, slope comp
               "published curves, not disclosed by TI; vary them over the ranges in the characterization.")
 
 
-def wide_slope_release(shared: list[str]) -> dict:
+def _without_recovery(defaults: dict) -> dict:
+    return {name: value for name, value in defaults.items() if name not in RECOVERY}
+
+
+def fixed_limit_release(shared: list[str], defaults: dict) -> dict:
+    """The record of a release that could not give the slope compensation back."""
+    return {
+        "parameters": _without_recovery(defaults),
+        "characterization": _record(ASSUMPTIONS),
+        "limitations": _form_limitations(shared, [_VALUES_NOTE, _FIXED_LIMIT_NOTE, _FREQUENCY_NOTE, _PINS_NOTE]),
+    }
+
+
+def wide_slope_release(shared: list[str], defaults: dict) -> dict:
     """The record of a release whose range of the slope compensation reached twice TI's value, and the later advice."""
     return {
-        "characterization": CHARACTERIZATION | {
-            "assumptions": CHARACTERIZATION["assumptions"] | {"slope_compensation": _WIDE_SLOPE._asdict()}},
+        "parameters": _without_recovery(defaults),
+        "characterization": _record(ASSUMPTIONS | {"slope_compensation": _WIDE_SLOPE}),
         "limitations": _form_limitations(shared, [_WIDE_NOTE, _FREQUENCY_NOTE, _PINS_NOTE]),
         "limitation_correction": {
             "message": ("Correction to the range of the slope compensation: its upper end is 1.6 A per clock period at 400 kHz, "
                         "twice the 0.80 A that follow from equation 5. TI's simulation model SNVMBX9 Rev. A has 0.79 A. "
-                        "TI states no tolerance. " + _LIMIT_NOTE),
-            "replacements": {_WIDE_NOTE: f"{_VALUES_NOTE} {_LIMIT_NOTE}"},
+                        "TI states no tolerance. " + _FIXED_LIMIT_NOTE),
+            "replacements": {_WIDE_NOTE: f"{_VALUES_NOTE} {_FIXED_LIMIT_NOTE}"},
         },
     }
 
@@ -155,10 +195,16 @@ class SwitchingLMR36510A:
         "1": {
             "digest": "edebb8d5d2a0dfc91bd330f0d4c7bc3c5e478995725a992110fa4e953b2d667c",
             "effects": ["tran"],
-            **wide_slope_release(switching.LIMITATIONS),
+            **wide_slope_release(switching.LIMITATIONS, DEFAULTS),
         },
         "2": {
             "digest": "92f865df5e5791e7c6c9661ad08a3ed44c56f4194f6ccb49af53b09150c9a612",
+            "effects": ["tran"],
+            "named_in_results": True,
+            **fixed_limit_release(switching.LIMITATIONS, DEFAULTS),
+        },
+        "3": {
+            "digest": "2c3e375b5d449457213f545d07c1241f161debd67d93e64d71a750cef37b30b1",
             "characterization": CHARACTERIZATION,
             "effects": ["tran"],
             "named_in_results": True,
@@ -170,9 +216,15 @@ class SwitchingLMR36510A:
         buck_controller.validate(parameters)
 
     @staticmethod
-    def emit(part: Element, index: int, fault: str | None) -> list[str]:
+    def context(part: Element, parts: list[Element], corner: dict) -> dict:
+        """The output of the converter where the bench declares its voltage. Any other voltage there says nothing about the past."""
+        output = buck_controller.output_node(functional_pins(part).switch, parts, corner)
+        return {"output": output if output in corner.get("held_nodes", frozenset()) else None}
+
+    @staticmethod
+    def emit(part: Element, index: int, fault: str | None, *, output: str | None = None) -> list[str]:
         if fault is not None:
             raise ValueError("unsupported converter fault")
         buck_controller.validate(part.parameters)
         parameters = SwitchingLMR36510A.DEFAULTS | part.parameters
-        return [*switching.switching_lines(index, functional_pins(part), parameters), *passive_pins(part, index)]
+        return [*switching.switching_lines(index, functional_pins(part), parameters, output), *passive_pins(part, index)]

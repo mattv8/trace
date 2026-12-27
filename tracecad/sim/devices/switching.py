@@ -28,6 +28,8 @@ from .buck_controller import (
     limit_demand,
     number,
     period,
+    recovers,
+    returned_at_start,
     reverse_limit,
     rise_delay,
     validate,
@@ -85,7 +87,8 @@ def emit(part: Element, index: int, fault: str | None) -> list[str]:
     return switching_lines(index, Pins(*part.nodes), DEFAULTS | part.parameters)
 
 
-def switching_lines(index: int, pins: Pins, p: dict) -> list[str]:
+def switching_lines(index: int, pins: Pins, p: dict, output: str | None = None) -> list[str]:
+    """`output` is the far end of the inductor if its voltage is declared. It tells slope_recovery what the last pulses were like."""
     for name in ("minimum_on", "minimum_off"):
         if p[name] < _SHORTEST_S:
             raise ValueError(f"the switching form cannot time a converter {name} below {_SHORTEST_S * 1e9:.0f} ns")
@@ -94,6 +97,7 @@ def switching_lines(index: int, pins: Pins, p: dict) -> list[str]:
         # The stage is open while the operating point is solved, so that one says nothing about the past.
         *controller_lines(scope, pins, p, starts_cold=True),
         *_timing(scope, p),
+        *(_returned_ramp(scope, pins, p, output) if recovers(p) else []),
         *_current_sense(scope, p),
         *_sequencer(scope, pins, p),
         *_current_limit(scope, p),
@@ -177,6 +181,10 @@ def _current_sense(scope: Scope, p: dict) -> list[str]:
     slope = p["slope_compensation"] * period(p) / _PERCENT
     level = (f"{number(p['current_gain'])}*{scope.state('cmp')}"
              f"-{number(slope)}*min({scope.state('on')},{_PERCENT})")
+    if late := p.get("slope_after_period"):
+        level += f"-{number(slope * late)}*max({scope.state('on')}-{_PERCENT},0)"
+    if recovers(p):
+        level += f"+{number(slope)}*{scope.state('returned')}"
     floored = f"max({level},{number(p['minimum_peak'])})"
     # A jump of the margin towards its guard would stall the solver, so forced PWM takes the floor away gradually.
     level = f"({floored}+{forced_share(scope)}*({level}-{floored}))" if p["forced_pwm"] else floored
@@ -187,6 +195,26 @@ def _current_sense(scope: Scope, p: dict) -> list[str]:
         *scope.guard("sensedvalley", sensed, gain * p["valley_limit"]),
         *scope.guard("sensedzero", sensed, gain * p["zero_cross"]),
     ]
+
+
+def _returned_ramp(scope: Scope, pins: Pins, p: dict, output: str | None) -> list[str]:
+    """`returned`, the ramp that the last pulses had used up, averaged over slope_recovery of them, in percent of a period.
+
+    Two capacitors hand the average on from pulse to pulse. `returned` takes the newest pulse in while it lasts, and `before`
+    copies it while the high side is off. Each step is that small share of an on-time, and so is all that can ring after it.
+    """
+    returned, before, high = (scope.state(label) for label in ("returned", "before", "high"))
+    newest = f"{before}+(min({scope.state('on')},{_PERCENT})-{before})*{number(-math.expm1(-1 / p['slope_recovery']))}"
+    start = f"{_PERCENT}*{returned_at_start(scope, pins, output)}"
+    return [*_follower(scope, "returned", f"{high}>0.5", newest, start), *_follower(scope, "before", f"{high}<0.5", returned, start)]
+
+
+def _follower(scope: Scope, label: str, condition: str, target: str, start: str) -> list[str]:
+    """A level that follows its target within nanoseconds under a condition and otherwise stays."""
+    node, level = scope.name(label), scope.state(label)
+    return [f"c{node} {node} {scope.name('base')} 1p",
+            f"b{node} 0 {node} i=time>0 ? ({condition} ? 1m*({target}-{level}) : 0) : 1m*({start}-{level})",
+            f"r{node} {node} 0 1e15"]
 
 
 def _sequencer(scope: Scope, pins: Pins, p: dict) -> list[str]:

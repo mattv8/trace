@@ -47,14 +47,14 @@ def test_stored_run_keeps_the_solved_models_when_the_default_changes(tmp_path, m
     revision = store.save(design, None)["revision"]
     releases = versions("lmr36510a")
     with monkeypatch.context() as old:
-        for later in ("4", "3"):  # The last one is restored first, which keeps the order of the releases.
+        for later in ("5", "4", "3"):  # The last one is restored first, which keeps the order of the releases.
             old.delitem(releases, later)
         old.delitem(releases["2"], "known_fault")
         report = run_report(store, name, revision, {})
         assert report["status"] == "simulated"
         assert report["models"] == service.compile_report(design, {})["models"]
         assert report["models"]["U1"] == releases["2"]["digest"]
-    assert service.compile_report(design, {})["models"]["U1"] == releases["4"]["digest"]
+    assert service.compile_report(design, {})["models"]["U1"] == releases["5"]["digest"]
     client = TestClient(create_app(store, "secret"), base_url="http://localhost")
     client.headers["Authorization"] = "Bearer secret"
     url = f"/api/projects/{name}/lab/results"
@@ -111,7 +111,7 @@ def test_legacy_result_finds_version_one_before_later_named_releases(tmp_path, m
     compiled = service.compile_report(design, {})
     report = {"status": "simulated", "settings": compiled["settings"], "compiled_sha256": compiled["compiled_sha256"]}
     releases = versions("lmr36510a")
-    for version, digest in (("4", "a" * 64), ("5", "b" * 64)):
+    for version, digest in (("5", "a" * 64), ("6", "b" * 64)):
         monkeypatch.setitem(releases, version, {"named_in_results": True, "effects": ["op", "tran", "ac"], "digest": digest})
     monkeypatch.setattr(service, "solve", lambda *_: pytest.fail("readback ran a solver"))
     notices = archived(store, name, revision, report)

@@ -10,6 +10,7 @@ import math
 from dataclasses import dataclass
 from typing import NamedTuple
 
+from ..connectivity import Element
 from .decisions import decision, held, reference, yes
 
 PEAK_LIMIT = (
@@ -96,6 +97,8 @@ _BOUNDS = {
     "hiccup_on": (1e-6, 10),
     "hiccup_off": (1e-6, 10),
     "initial_load": (0, 100),
+    "slope_recovery": (0, 1e5),
+    "slope_after_period": (0, 1),
 }
 _ORDERED = (
     ("uvlo_falling", "uvlo_rising"),
@@ -232,6 +235,8 @@ def validate(parameters: dict) -> None:
     for smaller, larger in _ORDERED:
         if p[smaller] >= p[larger]:
             raise ValueError(f"converter {smaller} must be below {larger}")
+    if 0 < p.get("slope_recovery", 0.0) < 1:
+        raise ValueError("converter slope_recovery counts pulses: declare 0 or at least 1")
     if rise_delay(p) >= p["minimum_off"]:
         raise ValueError("converter dead and overlap times must fit in the minimum off-time")
     if p["minimum_on"] + p["minimum_off"] >= period(p):
@@ -282,6 +287,38 @@ def forced(scope: Scope) -> str:
 def forced_share(scope: Scope) -> str:
     """The same from 0 to 1 with rounded edges, for the averaged power stage and the amplifier."""
     return held(scope.name("regular"))
+
+
+def recovers(p: dict) -> bool:
+    """Whether the command gets back what the slope compensation took off in earlier pulses."""
+    return p.get("slope_recovery", 0.0) > 0
+
+
+def counts_on_time(p: dict) -> bool:
+    """Whether the peak limit depends on how long a pulse really lasts, also in dropout, where it outlasts the period."""
+    return recovers(p) or p.get("slope_after_period", 0.0) > 0
+
+
+def returned_at_start(scope: Scope, pins: Pins, output: str | None) -> str:
+    """The share of the ramp that a run with a declared output starts with, in periods.
+
+    A settled output tells how long the pulses were. A converter that starts from rest had none.
+    """
+    if output is None:
+        return "0"
+    return f"({_settled(scope)} ? min(max({scope.volts(output)}/max({scope.volts(pins.vin)},1m),0),1) : 0)"
+
+
+def output_node(switch: str, parts: list[Element], corner: dict) -> str | None:
+    """The far end of the only unfaulted inductor at the switch pin, or None when it is ambiguous."""
+    outputs = []
+    for inductor in parts:
+        if inductor.kind != "inductor" or inductor.ref in corner.get("faults", {}):
+            continue
+        first, second = inductor.nodes
+        if first != second and switch in inductor.nodes:
+            outputs.append(second if first == switch else first)
+    return outputs[0] if len(outputs) == 1 else None
 
 
 def highest_command(p: dict) -> float:
@@ -453,9 +490,10 @@ def _amplifier(scope: Scope, pins: Pins, p: dict, starts_cold: bool) -> list[str
     current = (f"{run}*{number(p['amplifier_gm'])}*{error}"
                f"+{clamp}*(min(max({level},{lowest}),{number(highest)})-{level})-(1-{run})*{clamp}*{level}")
     if starts_cold:
-        # A declared steady load belongs to a settled output.
-        load = p.get("initial_load", 0.0)
-        steady = (load + p["minimum_peak"]) / p["current_gain"] if load else rest
+        # A declared steady load belongs to a settled output. The command stands above it by half a ripple and by the ramp,
+        # each about half of the minimum peak. A controller that gives the ramp back asks for the half ripple only.
+        load, above = p.get("initial_load", 0.0), p["minimum_peak"] * (0.5 if recovers(p) else 1.0)
+        steady = (load + above) / p["current_gain"] if load else rest
         start = f"{run}*({_settled(scope)} ? {number(steady)} : {number(rest)})"
         current = f"time>0 ? {current} : {clamp}*({start}-{level})"
     command = scope.name("cmp")

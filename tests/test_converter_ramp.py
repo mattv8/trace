@@ -11,11 +11,12 @@ from tracecad.sim import models, service
 from tracecad.sim.compiler import compile_circuit
 from tracecad.sim.contracts import SimulationSpec
 from tracecad.sim.devices import versions
-from tracecad.sim.devices.buck_lmr36510 import _LIMIT_NOTE, _VALUES_NOTE
+from tracecad.sim.devices.buck_lmr36510 import _FIXED_LIMIT_NOTE, _VALUES_NOTE
 from tracecad.sim.study.testbench import bench_problem
 
 FORMS = pytest.mark.parametrize("converter", [REGULATOR, switching(REGULATOR, 0.5)], ids=["averaged", "switching"])
 EARLIER = {"lmr36510a": "3", "lmr36510a_switching": "1"}
+SAME_CIRCUIT = {"lmr36510a": ["3", "4", "5"], "lmr36510a_switching": ["1", "2", "3"]}
 
 
 def pinned(converter, version: str) -> dict:
@@ -40,17 +41,18 @@ def test_the_ramp_is_eight_tenths_of_an_ampere_per_clock_period(converter):
 @FORMS
 @pytest.mark.parametrize("settled", [False, True], ids=["declared", "settled"])
 @pytest.mark.parametrize("forced_pwm", [0.0, 1.0], ids=["auto", "forced-pwm"])
-def test_the_new_record_changes_no_circuit(converter, settled, forced_pwm):
-    """Only the stated range moved. A design that is pinned to the earlier version gets the same lines."""
+def test_a_new_record_or_option_changes_no_default_circuit(converter, settled, forced_pwm):
+    """First the stated range moved, then the option came. A design that is pinned to an earlier version gets the same lines."""
     converter, decks = replace(converter, parameters=converter.parameters | {"forced_pwm": forced_pwm}), []
-    for version in (EARLIER[converter.model], list(versions(converter.model))[-1]):
+    assert SAME_CIRCUIT[converter.model][-1] == list(versions(converter.model))[-1]
+    for version in SAME_CIRCUIT[converter.model]:
         circuit = pinned(converter, version)
         if settled:
             del circuit["simulation_spec"]["testbenches"][0]["initial_v"]
         spec = SimulationSpec.model_validate(circuit["simulation_spec"]).model_dump(exclude_none=True)
         [bench] = spec["testbenches"]
         decks.append(compile_circuit({**circuit, "simulation_spec": spec}, bench, bench["corners"][0])["deck"])
-    assert decks[0] == decks[1]
+    assert decks[0] == decks[1] == decks[2]
 
 
 @FORMS
@@ -92,7 +94,7 @@ def test_correction_appears_once_in_live_archived_and_study_results(converter, o
         original = manifest["limitations"]
         shown = next(model for model in info["models"] if model["ref"] == "U4")["limitations"]
         index = next(i for i, text in enumerate(original) if "Compensation, slope compensation and loss terms" in text)
-        assert shown[index] == f"{_VALUES_NOTE} {_LIMIT_NOTE}"
+        assert shown[index] == f"{_VALUES_NOTE} {_FIXED_LIMIT_NOTE}"
         assert shown[index] in report["limitations"]
         assert shown[:index] == original[:index] and shown[index + 1:] == original[index + 1:]
 
