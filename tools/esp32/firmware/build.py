@@ -118,12 +118,18 @@ class BuildSpec:
     fixture_verified: bool = False
     expected_version: str = ""
 
+    @property
+    def custom_profile(self) -> bool:
+        return self.profile == "fixture-profile-rmt"
+
 
 @dataclass(frozen=True)
 class FixtureInputs:
     """The fixture's files as the tool put them in the build context: SHA-256 by name."""
     fixture_files: dict[str, str]
     controller_sources: dict[str, str]
+    acceptance_sha256: str | None = None
+    acceptance_file_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -222,7 +228,7 @@ def tree_sha256(root: Path, exclude: frozenset[str]) -> str:
     return digest.hexdigest()
 
 
-def tool_content_sha256(tool_dir: Path = TOOL_DIR) -> str:
+def tool_content_sha256(tool_dir: Path = TOOL_DIR, *, custom_profile: bool = False) -> str:
     """SHA-256 over the files that decide what a build does: the Dockerfile, build.py, the
     container scripts, the locks and the profiles. The README and other files do not count."""
     listed = [tool_dir / name for name in TOOL_HASH_FILES]
@@ -235,6 +241,14 @@ def tool_content_sha256(tool_dir: Path = TOOL_DIR) -> str:
         relative = path.relative_to(tool_dir).as_posix()
         data = path.read_bytes()
         digest.update(relative.encode() + b"\0" + len(data).to_bytes(8, "big") + data)
+    if custom_profile:
+        for path in (TRACE_ROOT / "tracecad/esp32/acceptance_profile.py", TRACE_ROOT / "tracecad/esp32/faults.py",
+                     TRACE_ROOT / "tracecad/esp32/record.py",
+                     *sorted((tool_dir / "native-rmt").glob("*"))):
+            if path.is_symlink() or not path.is_file():
+                raise BuildError(f"invalid custom build tool input: {path}")
+            data = path.read_bytes()
+            digest.update(path.name.encode() + b"\0" + len(data).to_bytes(8, "big") + data)
     return digest.hexdigest()
 
 
@@ -258,7 +272,10 @@ def summary_lines(record: dict, profile: dict) -> list[str]:
     """What a finished build says about itself, for the person who ran it."""
     subject_line = f"subject: {record.get('subject')}"
     if profile["source_config"] == "fixture":
-        return [subject_line, *fixture_summary_lines(record)]
+        lines = fixture_summary_lines(record)
+        if profile["name"] == "fixture-profile-rmt":
+            lines[0] = "This image is a custom acceptance fixture; it is not the production firmware"
+        return [subject_line, *lines]
     commit = record.get("source_commit") or "none (not a git repository)"
     verified = "verified" if record.get("source_commit_verified") else "NOT verified"
     lines = [subject_line, f"source: commit {commit}, {verified}"]
@@ -353,19 +370,32 @@ def prepare_empty_dir(path: Path, what: str) -> None:
 
 def is_work_tree(source: Path) -> bool:
     top = git(source, "rev-parse", "--show-toplevel")
+    if top.returncode != 0 and "not a git repository" not in top.stderr.lower():
+        raise BuildError(f"git cannot inspect the source work tree: {top.stderr.strip()}")
+    if top.returncode == 0 and not top.stdout.strip():
+        raise BuildError("git returned an empty source work tree")
     return top.returncode == 0 and Path(top.stdout.strip()).resolve() == source.resolve()
 
 
 def is_inside_work_tree(source: Path) -> bool:
-    return git(source, "rev-parse", "--is-inside-work-tree").stdout.strip() == "true"
+    result = git(source, "rev-parse", "--is-inside-work-tree")
+    if result.returncode != 0 and "not a git repository" not in result.stderr.lower():
+        raise BuildError(f"git cannot inspect the source work tree: {result.stderr.strip()}")
+    if result.returncode == 0 and result.stdout.strip() not in ("true", "false"):
+        raise BuildError("git returned an invalid work tree state")
+    return result.returncode == 0 and result.stdout.strip() == "true"
 
 
 def git_state(source: Path) -> tuple[str | None, bool]:
     if not is_work_tree(source):
         return None, False
-    commit = git(source, "rev-parse", "HEAD").stdout.strip()
-    status = git(source, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all").stdout
-    return commit, status == ""
+    head = git(source, "rev-parse", "HEAD")
+    if head.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", head.stdout.strip()):
+        raise BuildError("git cannot resolve a valid source HEAD")
+    status = git(source, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all")
+    if status.returncode != 0:
+        raise BuildError(f"git cannot read source status: {status.stderr.strip()}")
+    return head.stdout.strip(), status.stdout == ""
 
 
 def resolve_source(source: Path, allow_uncommitted: bool) -> tuple[str | None, bool]:
@@ -596,7 +626,7 @@ def build_arguments(spec: BuildSpec) -> dict[str, str]:
         "PROFILE": spec.profile,
         "SOURCE_COMMIT": spec.commit or "",
         "SOURCE_VERIFIED": "true" if spec.verified else "false",
-        "TOOL_SHA256": tool_content_sha256(),
+        "TOOL_SHA256": tool_content_sha256(custom_profile=spec.custom_profile),
         "SOURCE_TREE_SHA256": spec.source_tree_sha256,
         "BASE_IMAGE": spec.base_image,
         "SUBJECT": spec.subject,
@@ -660,19 +690,61 @@ def sha256_file(path: Path) -> str:
 def check_result(spec: BuildSpec, result: Path, fixture: FixtureInputs | None) -> None:
     """Refuse a build whose record or files differ from what was asked for: the container's
     Dockerfile and record script are not trusted to return the request unchanged."""
-    record = read_record(result / "build.json")
+    if spec.custom_profile != (fixture is not None and fixture.acceptance_sha256 is not None):
+        raise BuildError("the build profile and acceptance fixture do not match")
+    if not spec.custom_profile and os.path.lexists(result / "acceptance.json"):
+        raise BuildError("a legacy build must not contain an acceptance profile")
+    if spec.custom_profile:
+        from tracecad.esp32.record import BUILD_RECORD_LIMIT, _read_file
+        from tracecad.evidence import _json_loads
+
+        try:
+            record = _json_loads(_read_file(result / "build.json", limit=BUILD_RECORD_LIMIT).decode("utf-8"))
+        except (OSError, ValueError, RecursionError):
+            raise BuildError("the build's build.json cannot be read") from None
+        if type(record) is not dict:
+            raise BuildError("the build's build.json is not a JSON object")
+    else:
+        record = read_record(result / "build.json")
+        if "acceptance_profile" in record:
+            raise BuildError("a legacy build must not declare an acceptance profile")
     for key, value in expected_record(spec, fixture).items():
         if key not in record or record[key] != value:
             shown = repr(record[key]) if key in record else "missing"
             raise BuildError(f"the build's {key} is {shown}, not {value!r} as requested")
     for name in pins.ARTIFACTS:
         path = result / name
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             raise BuildError(f"the build wrote no {name}")
         entry = record.get("outputs", {}).get(name, {})
-        if entry.get("sha256") != sha256_file(path) or entry.get("size") != path.stat().st_size:
+        if spec.custom_profile:
+            from tracecad.esp32.record import ELF_LIMIT, FLASH_PART_LIMIT, _hash_file
+
+            try:
+                output_digest = _hash_file(path, limit=ELF_LIMIT if name == "firmware.elf" else FLASH_PART_LIMIT)
+            except (OSError, ValueError):
+                raise BuildError(f"the build's {name} is invalid") from None
+        else:
+            output_digest = sha256_file(path)
+        if entry.get("sha256") != output_digest or entry.get("size") != path.stat().st_size:
             raise BuildError(f"{name} does not match the sha256 and size that its record gives")
-    check_sources(result / "sources", fixture)
+    if fixture is not None and fixture.acceptance_sha256 is not None:
+        from tracecad.esp32.acceptance_profile import MAX_PROFILE_BYTES, parse_profile
+        from tracecad.esp32.record import _check_profile_sources, _read_file
+
+        try:
+            raw = _read_file(result / "acceptance.json", limit=MAX_PROFILE_BYTES)
+            found = parse_profile(raw)
+        except (OSError, ValueError):
+            raise BuildError("the build's acceptance profile is unreadable") from None
+        if found.sha256 != fixture.acceptance_sha256 or hashlib.sha256(raw).hexdigest() != fixture.acceptance_file_sha256:
+            raise BuildError("the build's acceptance profile differs from the snapshot")
+        try:
+            _check_profile_sources(fixture.controller_sources, found, result / "sources")
+        except (OSError, ValueError):
+            raise BuildError("the build's fixture sources differ from the snapshot") from None
+    else:
+        check_sources(result / "sources", fixture)
 
 
 def read_record(path: Path) -> dict:
@@ -692,7 +764,7 @@ def expected_record(spec: BuildSpec, fixture: FixtureInputs | None) -> dict:
         "subject": spec.subject, "profile": spec.profile, "pio_env": spec.pio_env,
         "build_arch": spec.arch, "base_image": spec.base_image,
         "source_commit": spec.commit or None, "source_commit_verified": spec.verified,
-        "tool_content_sha256": tool_content_sha256(),
+        "tool_content_sha256": tool_content_sha256(custom_profile=spec.custom_profile),
     }
     if spec.source_tree_sha256:
         expected["source_tree_sha256"] = spec.source_tree_sha256
@@ -705,18 +777,26 @@ def expected_record(spec: BuildSpec, fixture: FixtureInputs | None) -> dict:
     if fixture is not None:
         expected |= {"fixture_commit": spec.fixture_commit or None, "fixture_commit_verified": spec.fixture_verified,
                      "fixture_files": fixture.fixture_files, "controller_sources": fixture.controller_sources}
+        if fixture.acceptance_sha256 is not None:
+            expected["acceptance_profile"] = {"sha256": fixture.acceptance_sha256,
+                                               "file_sha256": fixture.acceptance_file_sha256}
     return expected
 
 
 def check_sources(sources: Path, fixture: FixtureInputs | None) -> None:
     if fixture is None:
-        if sources.exists():
+        if os.path.lexists(sources):
             raise BuildError("a firmware build must not hold a sources directory")
         return
+    if sources.is_symlink():
+        raise BuildError("sources/ is a symbolic link")
     names = sorted(path.name for path in sources.iterdir()) if sources.is_dir() else []
-    if names != sorted(CONTROLLER_FILES):
+    if names != sorted(fixture.controller_sources):
         raise BuildError(f"sources/ holds {names}, not exactly the controller files {sorted(CONTROLLER_FILES)}")
-    for name in CONTROLLER_FILES:
+    for name in fixture.controller_sources:
+        refuse_link_path(sources, name, "the build output")
+        if not (sources / name).is_file():
+            raise BuildError(f"sources/{name} is not a regular file")
         if sha256_file(sources / name) != fixture.controller_sources[name]:
             raise BuildError(f"sources/{name} is not the file the tool sent to the build")
 
@@ -738,12 +818,28 @@ def print_summary(record_path: Path, profile: dict) -> None:
         print(line)
 
 
-def copy_outputs(result: Path, out_dir: Path) -> None:
+def copy_outputs(result: Path, out_dir: Path, fixture: FixtureInputs | None = None) -> None:
+    sidecar = result / "acceptance.json"
+    profile_data = None
+    if fixture is not None and fixture.acceptance_sha256 is not None:
+        from tracecad.esp32.acceptance_profile import MAX_PROFILE_BYTES
+        from tracecad.esp32.record import _read_file
+
+        try:
+            profile_data = _read_file(sidecar, limit=MAX_PROFILE_BYTES)
+        except (OSError, ValueError):
+            raise BuildError("the build's acceptance profile is unreadable") from None
+        if hashlib.sha256(profile_data).hexdigest() != fixture.acceptance_file_sha256:
+            raise BuildError("the build's acceptance profile differs from the snapshot")
+    elif os.path.lexists(sidecar):
+        raise BuildError("a legacy build must not contain an acceptance profile")
     out_dir.mkdir(parents=True, exist_ok=True)
     for name in OUTPUT_FILES:
         shutil.copy2(result / name, out_dir / name)
     if (result / "sources").is_dir():
         shutil.copytree(result / "sources", out_dir / "sources")
+    if profile_data is not None:
+        (out_dir / "acceptance.json").write_bytes(profile_data)
 
 
 def scratch_root() -> Path:
@@ -775,8 +871,102 @@ def run_build(source: Path, profile_name: str, out_dir: Path, options: Options) 
     run_profile_build(source, out_dir, profile, options)
 
 
-def run_build_fixture(source: Path, out_dir: Path, options: Options) -> None:
+def run_build_fixture(source: Path, out_dir: Path, options: Options, acceptance_profile: str | None = None) -> None:
+    if acceptance_profile is not None:
+        run_custom_fixture(source, out_dir, options, acceptance_profile)
+        return
     run_profile_build(source, out_dir, load_profile(FIXTURE_PROFILE), options)
+
+
+def write_profile_fixture_project(project: Path, source: Path, profile_path: str) -> FixtureInputs:
+    from tracecad.esp32.acceptance_profile import MAX_PROFILE_BYTES, parse_profile
+    from tracecad.esp32.record import (
+        _DIR_FLAGS,
+        SOURCE_FILE_LIMIT,
+        _read_child,
+        _require_dir_fd,
+    )
+
+    def read_relative(root: int, name: str, limit: int) -> bytes:
+        if (not re.fullmatch(r"[A-Za-z0-9_.+/-]+", name)
+                or any(part in ("", ".", "..") for part in name.split("/"))):
+            raise BuildError(f"invalid profile input path: {name}")
+        directory = os.dup(root)
+        try:
+            parts = name.split("/")
+            for part in parts[:-1]:
+                child = os.open(part, _DIR_FLAGS, dir_fd=directory)
+                os.close(directory)
+                directory = child
+            return _read_child(directory, parts[-1], limit)
+        finally:
+            os.close(directory)
+
+    try:
+        _require_dir_fd()
+        root = os.open(source, _DIR_FLAGS)
+        try:
+            raw = read_relative(root, profile_path, MAX_PROFILE_BYTES)
+            profile = parse_profile(raw)
+            files = {name: read_relative(root, name, SOURCE_FILE_LIMIT) for name in profile.sources}
+        finally:
+            os.close(root)
+    except (OSError, ValueError) as error:
+        raise BuildError(f"invalid acceptance profile or source: {error}") from None
+    project.mkdir(parents=True)
+    for name, content in files.items():
+        target = project / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+    (project / "platformio.ini").write_text(
+        "[env:native-rmt]\nplatform = espressif32@6.12.0\nboard = tinypico\nframework = arduino\n"
+        "board_build.partitions = min_spiffs.csv\nbuild_unflags = -std=gnu++11\n"
+        "build_flags = -std=gnu++17 -Wall -Wextra\n", encoding="utf-8")
+    (project / "acceptance.json").write_bytes(raw)
+    file_sha256 = hashlib.sha256(raw).hexdigest()
+    (project / "trace-profile.json").write_text(json.dumps({"sources": list(profile.sources), "sha256": profile.sha256,
+                                                           "file_sha256": file_sha256}), encoding="utf-8")
+    return FixtureInputs(fixture_files={}, controller_sources={name: hashlib.sha256(data).hexdigest()
+                                                               for name, data in files.items()},
+                         acceptance_sha256=profile.sha256, acceptance_file_sha256=file_sha256)
+
+
+def run_custom_fixture(source: Path, out_dir: Path, options: Options, acceptance_profile: str) -> None:
+    source, out_dir = absolute(source), absolute(out_dir)
+    prepare_empty_dir(out_dir, OUTPUT_DIRECTORY)
+    commit, verified = resolve_source(source, options.allow_uncommitted)
+    if commit is None:
+        raise BuildError("a custom fixture requires a Git source with a valid HEAD")
+    profile = {**load_profile(FIXTURE_PROFILE), "name": "fixture-profile-rmt"}
+    with scratch_directory() as scratch:
+        workspace = make_workspace(scratch, options.no_cache)
+        firmware = workspace.source_context
+        if verified:
+            export_source(source, firmware, commit)
+        else:
+            firmware = source
+        project = scratch / "project"
+        fixture = write_profile_fixture_project(project, firmware, acceptance_profile)
+        trusted = TOOL_DIR / "native-rmt"
+        pin_source = scratch / "trusted"
+        (pin_source / "tools").mkdir(parents=True)
+        for name in ("platformio-ci.lock", "install_toolchain.py", "esptool-ci.txt"):
+            shutil.copyfile(trusted / name, pin_source / "tools" / name)
+        shutil.copyfile(trusted / "requirements-ci.txt", pin_source / "requirements-ci.txt")
+        arch = docker_arch()
+        check_platform_pin((project / "platformio.ini").read_text(encoding="utf-8"),
+                           (trusted / "platformio-ci.lock").read_text(encoding="utf-8"), "native-rmt")
+        workspace = replace(workspace, source_context=project)
+        write_context(workspace, arch, profile, pin_source=pin_source)
+        build_fetch_image(workspace, arch)
+        spec = BuildSpec(profile="fixture-profile-rmt", pio_env="native-rmt", pio_config="", arch=arch,
+                         base_image=base_image(), commit=commit, verified=verified, subject="fixture",
+                         source_tree_sha256="" if verified else tree_sha256(project, CACHE_NAMES),
+                         fixture_commit=commit, fixture_verified=verified)
+        result = scratch / "result"
+        build_firmware(workspace, spec, result, fixture)
+        copy_outputs(result, out_dir, fixture)
+        print_summary(result / "build.json", profile)
 
 
 def run_profile_build(source: Path, out_dir: Path, profile: dict, options: Options) -> None:
@@ -855,11 +1045,15 @@ def resolve_fixture(root: Path, allow_uncommitted: bool) -> tuple[str, bool]:
     Only the files the build reads count: an uncommitted README does not make a build unverified."""
     if not is_work_tree(root):
         raise BuildError(f"this repository is not a git work tree at {root}; the fixture needs it")
-    commit = git(root, "rev-parse", "HEAD").stdout.strip()
+    head = git(root, "rev-parse", "HEAD")
+    if head.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", head.stdout.strip()):
+        raise BuildError("git cannot resolve a valid fixture HEAD")
+    commit = head.stdout.strip()
     inputs = [f"{FIXTURE_DIRECTORY}/{name}" for name in FIXTURE_FILES]
-    status = git(root, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all", "--",
-                 *inputs).stdout
-    if not status.strip():
+    status = git(root, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all", "--", *inputs)
+    if status.returncode != 0:
+        raise BuildError(f"git cannot read fixture status: {status.stderr.strip()}")
+    if not status.stdout.strip():
         return commit, True
     if not allow_uncommitted:
         raise BuildError(f"the fixture's input files in {FIXTURE_DIRECTORY} have uncommitted changes; "
@@ -1092,6 +1286,7 @@ def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
                               "build.json says each one is not verified")
     fixture.add_argument("source", type=Path)
     fixture.add_argument("out_dir", type=Path)
+    fixture.add_argument("--acceptance-profile")
     pair = commands.add_parser("build-test-pair", parents=[shared])
     pair.add_argument("--allow-uncommitted", action="store_true",
                       help="build a source with uncommitted changes; build.json says it is not verified")
@@ -1109,7 +1304,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "build":
             run_build(args.source, args.profile, args.out_dir, options)
         elif args.command == "build-fixture":
-            run_build_fixture(args.source, args.out_dir, options)
+            run_build_fixture(args.source, args.out_dir, options, args.acceptance_profile)
         else:
             run_build_test_pair(args.source, args.profile, args.key_dir, args.out_dir, options)
     except BuildError as error:

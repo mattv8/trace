@@ -204,6 +204,21 @@ def fixture_facts(work: Path, export: Path, commit: str, verified: bool) -> dict
             "fixture_files": fixture_files, "controller_sources": controllers}
 
 
+def profile_fixture_facts(work: Path, export: Path, commit: str, verified: bool) -> dict:
+    declaration = json.loads((work / "trace-profile.json").read_text(encoding="utf-8"))
+    controllers = {}
+    for name in declaration["sources"]:
+        data = (work / name).read_bytes()
+        destination = export / "sources" / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(data)
+        controllers[name] = hashlib.sha256(data).hexdigest()
+    (export / "acceptance.json").write_bytes((work / "acceptance.json").read_bytes())
+    return {"fixture_commit": commit or None, "fixture_commit_verified": verified,
+            "fixture_files": {}, "controller_sources": controllers,
+            "acceptance_profile": {"sha256": declaration["sha256"], "file_sha256": declaration["file_sha256"]}}
+
+
 def count_trace_line(image: bytes) -> int:
     return len(pins.TRACE_TARGET_PATTERN.findall(image))
 
@@ -266,7 +281,8 @@ def main() -> int:
             print("error: a fixture image must contain TRACE_TARGET native-rmt exactly once", file=sys.stderr)
             return 1
         target, origin = None, "not-applicable"
-        fixture = fixture_facts(args.work, export, args.fixture_commit, args.fixture_verified == "true")
+        fixture_reader = profile_fixture_facts if args.profile == "fixture-profile-rmt" else fixture_facts
+        fixture = fixture_reader(args.work, export, args.fixture_commit, args.fixture_verified == "true")
     else:
         try:
             target, origin = resolve_target(image, read_source_literal(args.source_file))

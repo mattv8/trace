@@ -1770,6 +1770,13 @@ def test_the_summary_says_what_a_fixture_image_is_in_one_line():
     assert "WARNING" not in "\n".join(lines)
 
 
+def test_custom_fixture_summary_does_not_claim_garage_sources():
+    profile = {**build.load_profile("fixture-native-rmt"), "name": "fixture-profile-rmt"}
+    lines = build.summary_lines({"subject": "fixture", "outputs": {}}, profile)
+    assert "acceptance fixture" in lines[1]
+    assert "links the controller sources" not in lines[1]
+
+
 # --- the fix round for build-fixture: result checks, exports, inputs, platform, target text ---
 
 CONTAINER_DIR = TOOL / "container"
@@ -1827,7 +1834,11 @@ def container_result(argv: list[str], mutate) -> dict:
         record["test_key_public_sha256"] = args["TEST_KEY_SHA256"]
     if args["SUBSTITUTED_HEADERS"]:
         record["substituted_headers"] = args["SUBSTITUTED_HEADERS"].split(",")
-    if fixture:
+    if fixture and args["PROFILE"] == "fixture-profile-rmt":
+        writer = load_module(RECORD, "profile_container_result")
+        record.update(writer.profile_fixture_facts(named, dest, args["FIXTURE_COMMIT"],
+                                                   args["FIXTURE_VERIFIED"] == "true"))
+    elif fixture:
         record.update(
             fixture_commit=args["FIXTURE_COMMIT"] or None,
             fixture_commit_verified=args["FIXTURE_VERIFIED"] == "true",
@@ -2363,6 +2374,97 @@ def test_a_fixture_build_copies_its_sources_into_the_output_directory(tmp_path, 
         assert (tmp_path / "out" / "sources" / name).read_text() == text
 
 
+@pytest.mark.parametrize("sidecar", ["file", "symlink", "dangling"])
+def test_legacy_build_refuses_profile_sidecar(tmp_path, monkeypatch, sidecar):
+    _, firmware = fixture_setup(tmp_path, monkeypatch)
+
+    def add_sidecar(record, dest):
+        path = dest / "acceptance.json"
+        if sidecar != "file":
+            path.symlink_to(dest / ("firmware.bin" if sidecar == "symlink" else "missing"))
+        else:
+            path.write_text("{}")
+
+    faithful_docker(monkeypatch, add_sidecar)
+    with pytest.raises(build.BuildError):
+        build.run_build_fixture(firmware, tmp_path / "out", build.Options())
+
+
+def test_legacy_fixture_refuses_extra_empty_directory(tmp_path, monkeypatch):
+    _, firmware = fixture_setup(tmp_path, monkeypatch)
+    faithful_docker(monkeypatch, lambda record, dest: (dest / "sources" / "extra").mkdir())
+    with pytest.raises(build.BuildError):
+        build.run_build_fixture(firmware, tmp_path / "out", build.Options())
+
+
+def test_legacy_fixture_refuses_directory_named_as_source(tmp_path, monkeypatch):
+    _, firmware = fixture_setup(tmp_path, monkeypatch)
+
+    def replace_source(record, dest):
+        path = dest / "sources" / "relay_controller.cpp"
+        path.unlink()
+        path.mkdir()
+
+    faithful_docker(monkeypatch, replace_source)
+    with pytest.raises(build.BuildError, match="regular file"):
+        build.run_build_fixture(firmware, tmp_path / "out", build.Options())
+
+
+def test_legacy_firmware_refuses_dangling_sources_symlink(tmp_path, monkeypatch):
+    firmware = tmp_path / "firmware"
+    firmware_repo(firmware)
+    faithful_docker(monkeypatch, lambda record, dest: (dest / "sources").symlink_to(dest / "missing"))
+    with pytest.raises(build.BuildError, match="sources directory"):
+        build.run_build(firmware, "tinypico", tmp_path / "out", build.Options())
+
+
+@pytest.mark.parametrize("command", ["status", "rev-parse HEAD", "rev-parse --show-toplevel"])
+def test_git_state_refuses_failed_commands(tmp_path, monkeypatch, command):
+    repo = git_repo(tmp_path / "repo", dirty=False)
+    original = build.git
+
+    def failing_git(source, *args):
+        if (command == "status" and "status" in args
+                or command == "rev-parse HEAD" and args == ("rev-parse", "HEAD")
+                or command == "rev-parse --show-toplevel" and args == ("rev-parse", "--show-toplevel")):
+            return subprocess.CompletedProcess(args, 1, "", "failed")
+        return original(source, *args)
+
+    monkeypatch.setattr(build, "git", failing_git)
+    with pytest.raises(build.BuildError):
+        build.resolve_source(repo, True)
+
+
+@pytest.mark.parametrize("command", ["status", "rev-parse HEAD"])
+def test_fixture_git_state_refuses_failed_commands(tmp_path, monkeypatch, command):
+    repo = git_repo(tmp_path / "repo", dirty=False)
+    original = build.git
+
+    def failing_git(source, *args):
+        if (command == "status" and "status" in args
+                or command == "rev-parse HEAD" and args == ("rev-parse", "HEAD")):
+            return subprocess.CompletedProcess(args, 1, "", "failed")
+        return original(source, *args)
+
+    monkeypatch.setattr(build, "git", failing_git)
+    with pytest.raises(build.BuildError):
+        build.resolve_fixture(repo, True)
+
+
+def test_git_state_refuses_empty_work_tree_output(tmp_path, monkeypatch):
+    repo = git_repo(tmp_path / "repo", dirty=False)
+    original = build.git
+
+    def empty_top(source, *args):
+        if args == ("rev-parse", "--show-toplevel"):
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return original(source, *args)
+
+    monkeypatch.setattr(build, "git", empty_top)
+    with pytest.raises(build.BuildError, match="empty source work tree"):
+        build.resolve_source(repo, True)
+
+
 def test_a_fixture_asking_for_another_platform_is_refused_before_docker(tmp_path, monkeypatch):
     trace, firmware = fixture_setup(tmp_path, monkeypatch)
     text = FIXTURE_FILES_TEXT["platformio.ini"].replace("espressif32@6.12.0", "espressif32@6.13.0")
@@ -2392,6 +2494,149 @@ def test_a_fixture_build_passes_no_platformio_config(tmp_path, monkeypatch):
     docker = faithful_docker(monkeypatch)
     build.run_build_fixture(firmware, tmp_path / "out", build.Options())
     assert docker.builds[0]["args"]["PIO_CONFIG"] == ""
+
+
+def test_custom_fixture_project_uses_only_declared_snapshot_files(tmp_path):
+    example = Path(__file__).resolve().parents[1] / "firmware/esp32_profile_example"
+    project = tmp_path / "project"
+    snapshot = build.write_profile_fixture_project(project, example, "acceptance.json")
+    assert snapshot.controller_sources == {"src/main.cpp": build.sha256_file(example / "src/main.cpp")}
+    assert (project / "src/main.cpp").read_bytes() == (example / "src/main.cpp").read_bytes()
+    assert "extra_scripts" not in (project / "platformio.ini").read_text()
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+def test_custom_fixture_command_round_trip(tmp_path, monkeypatch, dirty):
+    from tracecad.esp32.record import read_build_record
+
+    example = Path(__file__).resolve().parents[1] / "firmware/esp32_profile_example"
+    source = git_repo(tmp_path / "source", dirty=False)
+    commit = commit_files(source, {"acceptance.json": (example / "acceptance.json").read_text(),
+                                   "src/main.cpp": (example / "src/main.cpp").read_text()})
+    if dirty:
+        with (source / "src/main.cpp").open("a") as stream:
+            stream.write("\n// dirty fixture\n")
+    faithful_docker(monkeypatch)
+    output = tmp_path / "output"
+    args = ["build-fixture", str(source), str(output), "--acceptance-profile", "acceptance.json"]
+    if dirty:
+        args.append("--allow-uncommitted")
+    assert build.main(args) == 0
+    record = read_build_record(output, commit)
+    assert record.verified is not dirty
+    assert record.acceptance_profile is not None
+    assert record.validated_sources == {"src/main.cpp": hash_of(source / "src/main.cpp")}
+
+
+def test_custom_fixture_command_requires_git_head(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    docker = faithful_docker(monkeypatch)
+    assert build.main(["build-fixture", str(source), str(tmp_path / "out"),
+                       "--allow-uncommitted", "--acceptance-profile", "acceptance.json"]) == 2
+    assert not docker.calls
+
+
+@pytest.mark.parametrize("name", ["../acceptance.json", "/acceptance.json", "a//b", "./acceptance.json"])
+def test_custom_fixture_rejects_ambiguous_profile_path(tmp_path, name):
+    with pytest.raises(build.BuildError):
+        build.write_profile_fixture_project(tmp_path / "project", tmp_path, name)
+
+
+@pytest.mark.parametrize("part", ["profile", "source", "directory"])
+def test_custom_fixture_rejects_symlinked_inputs(tmp_path, part):
+    example = Path(__file__).resolve().parents[1] / "firmware/esp32_profile_example"
+    source = tmp_path / "source"
+    shutil.copytree(example, source)
+    if part == "directory":
+        shutil.rmtree(source / "src")
+        (source / "src").symlink_to(example / "src", target_is_directory=True)
+    else:
+        name = "acceptance.json" if part == "profile" else "src/main.cpp"
+        (source / name).unlink()
+        (source / name).symlink_to(example / name)
+    with pytest.raises(build.BuildError):
+        build.write_profile_fixture_project(tmp_path / "project", source, "acceptance.json")
+
+
+def test_custom_tool_identity_covers_profile_validator(tmp_path, monkeypatch):
+    root = tmp_path / "trace"
+    validation = root / "tracecad/esp32"
+    validation.mkdir(parents=True)
+    (validation / "acceptance_profile.py").write_text("validator v1")
+    (validation / "faults.py").write_text("faults v1")
+    (validation / "record.py").write_text("record v1")
+    monkeypatch.setattr(build, "TRACE_ROOT", root)
+    before = build.tool_content_sha256(custom_profile=True)
+    (validation / "acceptance_profile.py").write_text("validator v2")
+    assert build.tool_content_sha256(custom_profile=True) != before
+
+
+def test_custom_fixture_container_records_snapshot_bytes(tmp_path):
+    example = Path(__file__).resolve().parents[1] / "firmware/esp32_profile_example"
+    project = tmp_path / "project"
+    snapshot = build.write_profile_fixture_project(project, example, "acceptance.json")
+    record = load_module(RECORD, "profile_fixture_record")
+    actual = record.profile_fixture_facts(project, tmp_path / "export", "a" * 40, True)
+    assert actual["controller_sources"] == snapshot.controller_sources
+    assert actual["acceptance_profile"] == {"sha256": snapshot.acceptance_sha256,
+                                            "file_sha256": snapshot.acceptance_file_sha256}
+    assert (tmp_path / "export/acceptance.json").read_bytes() == (example / "acceptance.json").read_bytes()
+
+
+def test_custom_fixture_result_is_checked_before_copy(tmp_path):
+    example = Path(__file__).resolve().parents[1] / "firmware/esp32_profile_example"
+    project = tmp_path / "project"
+    snapshot = build.write_profile_fixture_project(project, example, "acceptance.json")
+    record_module = load_module(RECORD, "profile_fixture_result_record")
+    result = tmp_path / "result"
+    result.mkdir()
+    facts = record_module.profile_fixture_facts(project, result, "a" * 40, True)
+    spec = build.BuildSpec(profile="fixture-profile-rmt", pio_env="native-rmt", pio_config="", arch="arm64",
+                           base_image="base", commit="a" * 40, verified=True, subject="fixture",
+                           fixture_commit="a" * 40, fixture_verified=True)
+    for name in pins.ARTIFACTS:
+        (result / name).write_bytes(name.encode())
+    data = {**build.expected_record(spec, snapshot), **facts,
+            "outputs": {name: {"sha256": build.sha256_file(result / name), "size": (result / name).stat().st_size}
+                        for name in pins.ARTIFACTS}}
+    (result / "build.json").write_text(json.dumps(data))
+    build.check_result(spec, result, snapshot)
+    (result / "acceptance.json").write_bytes((result / "acceptance.json").read_bytes() + b" ")
+    with pytest.raises(build.BuildError, match="acceptance profile"):
+        build.check_result(spec, result, snapshot)
+    with pytest.raises(build.BuildError, match="acceptance profile"):
+        build.copy_outputs(result, tmp_path / "copy", snapshot)
+    (result / "acceptance.json").write_bytes((example / "acceptance.json").read_bytes())
+    (result / "acceptance.json").unlink()
+    (result / "acceptance.json").symlink_to(example / "acceptance.json")
+    with pytest.raises(build.BuildError, match="acceptance profile"):
+        build.copy_outputs(result, tmp_path / "copy", snapshot)
+    (result / "acceptance.json").unlink()
+    (result / "acceptance.json").write_bytes((example / "acceptance.json").read_bytes())
+    (result / "firmware.bin").unlink()
+    (result / "firmware.bin").symlink_to(example / "src/main.cpp")
+    with pytest.raises(build.BuildError, match="firmware.bin"):
+        build.check_result(spec, result, snapshot)
+
+
+@pytest.mark.parametrize("extra", ["empty-directory", "symlink"])
+def test_custom_fixture_output_rejects_extra_entries(tmp_path, extra):
+    from tracecad.esp32.acceptance_profile import parse_profile
+    from tracecad.esp32.record import _check_profile_sources
+
+    example = Path(__file__).resolve().parents[1] / "firmware/esp32_profile_example"
+    project = tmp_path / "project"
+    snapshot = build.write_profile_fixture_project(project, example, "acceptance.json")
+    sources = tmp_path / "sources"
+    shutil.copytree(project / "src", sources / "src")
+    if extra == "empty-directory":
+        (sources / "extra").mkdir()
+    else:
+        (sources / "extra").symlink_to(example / "src", target_is_directory=True)
+    with pytest.raises(ValueError):
+        _check_profile_sources(snapshot.controller_sources, parse_profile((project / "acceptance.json").read_bytes()),
+                               sources)
 
 
 def test_the_fixture_summary_states_its_commit_its_verified_state_and_the_firmware_commit():
