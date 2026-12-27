@@ -3,7 +3,7 @@ import hashlib
 import pytest
 from starlette.requests import Request
 
-from tracecad.identity import auth, db
+from tracecad.identity import auth, db, routes
 
 
 def request(path, headers=()):
@@ -78,3 +78,44 @@ def test_authenticate_cookie_and_bearer(identity_db):
         assert conn.execute("SELECT revoked_at FROM sessions WHERE id='s'").fetchone()["revoked_at"] is not None
     assert auth.authenticate(identity_db, request("/api/projects", cookie)) is None
     assert auth.authenticate(identity_db, request("/mcp", bearer)) is None
+
+
+@pytest.fixture
+def browser_session(identity_db):
+    user = auth.bootstrap(identity_db, "session@example.com", "secure password", "Admin")
+    with db.connect(identity_db, write=True) as conn:
+        token = routes.issue_session(conn, user)
+        created = conn.execute(
+            "SELECT created_at FROM sessions WHERE token_hash=%s", (auth.digest(token),)
+        ).fetchone()["created_at"]
+    return user, created, request("/api/projects", [(b"cookie", f"trace_session={token}".encode())])
+
+
+@pytest.mark.parametrize(("seconds_before_cutoff", "accepted"), [(1, True), (0, False)])
+def test_session_expires_after_seven_idle_days(identity_db, browser_session, monkeypatch, seconds_before_cutoff, accepted):
+    _, created, cookie_request = browser_session
+    cutoff = created + 7 * 24 * 60 * 60
+    monkeypatch.setattr(db, "now", lambda: cutoff - seconds_before_cutoff)
+    assert (auth.authenticate(identity_db, cookie_request) is not None) is accepted
+
+
+def test_session_expires_after_30_days_despite_activity(identity_db, browser_session, monkeypatch):
+    _, created, cookie_request = browser_session
+    day = 24 * 60 * 60
+    timestamp = created
+    monkeypatch.setattr(db, "now", lambda: timestamp)
+    for elapsed_days in (6, 12, 18, 24):
+        timestamp = created + elapsed_days * day
+        assert auth.authenticate(identity_db, cookie_request) is not None
+    timestamp = created + 30 * day - 1
+    assert auth.authenticate(identity_db, cookie_request) is not None
+    timestamp += 1
+    assert auth.authenticate(identity_db, cookie_request) is None
+
+
+def test_revoked_active_session_is_rejected(identity_db, browser_session):
+    user, _, cookie_request = browser_session
+    assert auth.authenticate(identity_db, cookie_request) is not None
+    with db.connect(identity_db, write=True) as conn:
+        auth.revoke_all(conn, user)
+    assert auth.authenticate(identity_db, cookie_request) is None
