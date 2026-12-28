@@ -58,7 +58,8 @@ uses for a design without `simulation_spec` is not stored.
 The Lab shows the original diagnostics and adds any `KNOWN_FAULT` notices
 for the models that ran. The notices don't change the saved report or its ID.
 New general simulations record each part's model digest, because even the
-same revision can use a different default model later.
+same revision can use a different default model later. A new run can also give
+a different waveform after an update of Trace or of the solver.
 
 For an older result the Lab reads the bindings of the saved revision. For
 unlocked parts it tries up to three compilations (no solver run) and requires

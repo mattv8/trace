@@ -112,7 +112,11 @@ because its I²t limit holds only for pulses up to 1 ms.**
 - **The fuse** comes closest to melting in `input-inrush`, at 7 % of its melting
   rise at 25 °C. The slowest decay here takes 0.6 s; slower ones are not tested.
 - **Insertion peaks** depend on the supply impedance, which nobody has measured.
-  The three corners are examples, not limits.
+  The three corners are examples, not limits. With the stiff 30 V supply, the
+  lowest voltage at the connector near 15 µs, when D10 turns off, also depends on
+  the solver: 28.7 V as shipped, 29.1 V with `gear` and 27.8 V at a quarter of
+  the step (ngspice 47, arm64). Don't use it, or the diode's reverse peak, as a
+  rating.
 - In the [closed loop with firmware](../../../docs/firmware-coupling.md), the chip's
   brown-out detector acts 7 to 10 µs before the supervisor resets the chip if all
   three relays are driven as the supply collapses (about 26 µs after it with the

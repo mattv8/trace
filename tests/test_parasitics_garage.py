@@ -1,4 +1,4 @@
-"""What the extractor says about every net of a dense board at its default limits. docs/lab-fidelity.md and docs/parasitics.md quote it."""
+"""What the extractor says about every net of a dense board at its default limits. docs/parasitics.md quotes it."""
 
 import re
 from collections import Counter
@@ -46,7 +46,7 @@ def _answer(layout, net, pads):
 
 
 def test_every_net_is_extracted_or_refused_with_a_reason(garage):
-    """With all pads of each net listed. A new layout or KiCad may move nets near a limit: then the counts in the overview change too."""
+    """With all pads of each net listed. A new layout or KiCad may move nets near a limit: then the counts in the guide change too."""
     pads = {}
     for part in garage.design["components"]:
         for pad, net in part["pins"].items():

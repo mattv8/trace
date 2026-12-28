@@ -241,6 +241,9 @@ is `DIFFERENT`, shows both results and ends with 1.
 
 The plan fixes the nominal case, the single changes, the combinations of the bounds
 and the samples, so the replay looks their names up. What a search, an explanation
+After you change the design or a part model, run the study again too. The change can
+move the worst case to other inputs, and a replay of the old one misses that.
+
 or a run with finer settings takes depends on the results of other cases, and so does
 the corner that a screening design predicts. For these
 the replay checks only that the study could run such a case, and says so. A replay

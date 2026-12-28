@@ -280,6 +280,18 @@ aggregate scorer were scratch tools. `TRACE_MUX_CAMPAIGN=20 uv run --frozen pyte
 runs a larger maintained sample with seeds starting at zero, different counts and offsets,
 and early exit from some loops after three findings. It does not reproduce the historical campaigns.
 
+On release ngspice 45.2, x86-64, 18,479 of the 23,450 cases completed their checks, 584 starts were refused as
+expected and 4,384 cases stayed unresolved. The other three are the first three seeds below. These seeds need an
+explanation. The [command for one seed](#run-representative-controls) ran them again on current code, on arm64 with
+ngspice 47 and 45.2:
+
+| Seed | What it shows |
+|---|---|
+| `restart_levels 600139` | Refused as `UNDECIDED`. The output keeps crossing the threshold of a path faster than the model follows |
+| `storms 603937` | Hit the solver's time limit in the campaign. It now runs to the end, and the rules find nothing wrong |
+| `storms 606211` | A false alarm of `warm_gaps`. Near the end of a soft start the current pauses for about 0.3 µs, because the ramp is still below the output. The check takes the pause for an open path that has to wait for the whole delay. The campaign's own rules find nothing wrong, and with a soft start 10 % shorter the flag is gone |
+| `storms 604164` | One output sample lies above the higher source, by 48.6 mV on 47 and 15.3 mV on 45.2, although no current flows back into a source. The cause is not known. A passive replay with the same gate history gave the same peak on 47. It is not a converged result, so do not read it as a voltage of the part |
+
 ### Verify the historical input order
 
 The same list was used on native arm64 ngspice 47 and native Linux amd64 ngspice 45.2. The

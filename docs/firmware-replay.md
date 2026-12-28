@@ -199,9 +199,9 @@ checks were `unknown`, with this reason:
 
 Before the supply rises, the input voltage and its thresholds are all close to 0 V. Rounding can
 change which is higher, so the coarse and finer loops can count different numbers of threshold
-crossings and compare crossings that do not belong together. The comparison pairs changes in
-order and includes the noise before power-on. See [where matching by number can miss a timing
-shift](firmware-coupling.md#times-are-not-exact).
+crossings and compare crossings that do not belong together. This estimate pairs changes in order and
+includes the noise before power-on. See [which events are the
+same](firmware-coupling.md#which-events-are-the-same).
 
 ```sh
 pump_build=firmware/esp32_guest/lab_oscillator/.pio/build/lab-pump
@@ -424,8 +424,11 @@ step directly. Both use `reltol` of `1e-5` → `1e-6` and a 10 µs allowance, wi
 the `200 → 100 µs` override (`step_ratio=2.0`) that closed once on `5f2db63`
 (ngspice 47, nominal corner, all four checks passing, 4.43 ms `press-length` margin)
 after the per-solve limit was raised from 20 s to 120 s for coupled runs only; checks,
-the 16 MiB raw limit and the 100,000-point limit are unchanged. Under the earlier 20 s
-limit on `0f8836b`, `STEP=1e-4` failed on the first solve (`5344b5`, ngspice 45.2) and
+the 16 MiB raw limit and the 100,000-point limit are unchanged. The same run also
+closed on the release solver, ngspice 45.2 on Linux x86-64, at `e83fb3b`, with the
+same checks and margin. A later release run, with the multiplexer's ramp capacitor
+grounded, closed in 2,497 solves; only the press length changed, by 9.9 ps. Under the
+earlier 20 s limit on `0f8836b`, `STEP=1e-4` failed on the first solve (`5344b5`, ngspice 45.2) and
 `STEP=2e-4` was inconclusive in the 100 µs finer loop (`6f4cd2`, ngspice 47). Setting
 `STEP=1e-4` selects the declared `100 → 53.333… µs` pair (requested ratio 2.5, capped
 by the 60,000-step limit), which has not been repeated under the 120 s limit: scaling

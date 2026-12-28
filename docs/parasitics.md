@@ -212,6 +212,11 @@ Every limit must be finite and not negative.
 
 ### Refused copper
 
+Expect refusals on a dense board. Of the 40 nets of a four-layer controller board of 40 × 30 mm, 14 can be extracted at
+the default limits, with all pads of each net listed. The other 26 are refused with the reason: 12 for holes and edges
+of the return plane, 7 because the plane ends under the route, 6 for copper beside the route and 1 because two of its
+pads share their copper. Trace refuses:
+
 - a net or return net whose copper comes within 5 µm of another net's
 - curved tracks, teardrops and copper zones on the net itself
 - zones that are not filled or not solid

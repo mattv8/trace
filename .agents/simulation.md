@@ -4,8 +4,8 @@ Each point on this page cost a wrong result, a failed CI run or hours of search 
 were built in December 2026. The code alone does not tell you. Read this page before you change a part model,
 the compiler, the closed loop of firmware and circuit, or a test that runs ngspice.
 
-The guides describe how the simulation behaves; start with [how far to trust it](../docs/lab-fidelity.md). To make
-it faster, read [the hand-over on performance](simulation-performance.md).
+The guides describe how the simulation behaves; start with [Simulate a new circuit](../docs/simulation.md). To
+make it faster, read [the hand-over on performance](simulation-performance.md).
 
 ## Where the garage lives
 
@@ -106,8 +106,9 @@ uv run python tools/ngspice/compare.py --require-different --left docker:trace-s
   derivative too. The quotient rule multiplies before it divides by the squared denominator. If an expression
   cannot overflow, look at its derivative.
 - **`Timestep too small` names a place, not a cause.** In one case the named node belonged to a coil, and the
-  cause was a guard elsewhere that never acted. It had [changed the order of the
-  equations](../docs/lab-fidelity.md#what-does-not-pass).
+  cause was a guard elsewhere that never acted. Adding it had changed the order of the equations. ngspice 47 then
+  had to find a current of about 80 µA as the difference of two numbers of about ten million amperes with `trap`, or
+  59 million with `gear`. The smallest step between such numbers is larger than the tolerance.
 - **No line you emit is neutral.** Test every change with shuffled elements, with `trap` and `gear`, at the
   default and at a tight `reltol`, on both architectures.
 
