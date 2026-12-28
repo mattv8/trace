@@ -98,7 +98,7 @@
     {
       "type": "shell",
       "label": "Run All Tests",
-      "command": "uv run --frozen pytest && uv run --frozen ruff check && npm --prefix apps/web test && npm --prefix apps/web run build && bash tests/check_readme_sync.sh",
+      "command": "uv run --frozen pytest && uv run --frozen ruff check && npm --prefix apps/web test && npm --prefix apps/web run build && npm --prefix docs test && npm --prefix docs run build",
       "isBackground": false,
       "problemMatcher": [],
       "options": {
@@ -115,8 +115,8 @@
     },
     {
       "type": "shell",
-      "label": "Sync README",
-      "command": "bash tests/check_readme_sync.sh --write",
+      "label": "Build user guides",
+      "command": "npm --prefix docs run build",
       "isBackground": false,
       "problemMatcher": [],
       "options": {

@@ -525,7 +525,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - run: bash tests/check_readme_sync.sh --check
       - name: Validate Compose configurations
         run: |
           cp .env.example "$RUNNER_TEMP/trace.env"
@@ -553,7 +552,7 @@ jobs:
           done
           bash tests/stack/emulator_count.sh "$RUNNER_TEMP/compose-2.23.1" "$RUNNER_TEMP/compose-2.34.0"
           bash tests/stack/emulator_count.sh
-      - run: shellcheck tests/check_readme_sync.sh docker/scripts/smoke.sh .github/scripts/*.sh tests/stack/*.sh tools/ngspice/*.sh
+      - run: shellcheck docker/scripts/smoke.sh .github/scripts/*.sh tests/stack/*.sh tools/ngspice/*.sh
 
   # All 108 cases of docs/transfer-gate.md. Two workers leave each solver a physical core.
   transfer-cases:
