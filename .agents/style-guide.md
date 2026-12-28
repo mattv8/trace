@@ -85,11 +85,14 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `[data-note-id]` with `[data-author-kind]` and `id="note-<id>"`; its Edit button is
   `id="note-edit-<id>"` and its edit field `id="note-text-<id>"`. Its Remove button is `id="note-remove-<id>"`.
   The loading, error and no-match states are
-  `#notes-loading`, `#notes-load-error` and `#notes-no-match`. `#notes-open-settings` in the empty state opens Settings.
-- Settings hooks: `#menu-settings` (the "Settings…" item of `#app-menu`), `#settings-view` (its wrapper, hidden while
-  another page is open) and `#settings-panel` (the page; its title is `#settings-panel-title`).
-- System notes hooks, all in the Settings page: `#system-notes-layout` (the grid), `#system-notes-guide` ("What to
-  include"), `#system-notes` (the panel; its title `#system-notes-title`), `#system-notes-status` (live region),
+  `#notes-loading`, `#notes-load-error` and `#notes-no-match`. `#notes-open-system-notes` in the empty state opens
+  System notes.
+- App menu hooks: `#menu-project`, `#menu-connection`, `#menu-agents` and `#menu-account` are the labelled groups of
+  `#app-menu`, each labelled by its `-label` id (`#menu-project-label`, and so on).
+- System notes page hooks: `#menu-system-notes` (the "System notes…" item of `#app-menu`), `#system-notes-view` (its
+  wrapper, hidden while another page is open) and `#system-notes-page` (the page; its title is `#system-notes-page-title`).
+- System notes hooks, all in the System notes page: `#system-notes-layout` (the grid), `#system-notes-guide` ("What to
+  include"), `#system-notes` (the panel "Parts and preferences"; its title `#system-notes-title`), `#system-notes-status` (live region),
   `#system-notes-loading`, `#system-notes-load-error`, `#system-notes-empty`, `#system-notes-setup-actions`,
   `#system-notes-outline`, `#system-notes-setup-prompt`, `#system-notes-photo-limits`, `#system-notes-topics`,
   `#system-notes-saved`, `#system-notes-add-parts`, `#system-notes-add-prompt`, `#system-notes-body`, `#system-notes-disclaimer`,
@@ -231,7 +234,7 @@ No fallback values inside `var()`.
 - Scale: `--text-xs` 11px, `--text-sm` 12px, `--text-base` 13px, `--text-lg` 16px.
 - One `h2.page-title` per view: `sr-only` for tabbed Files, Checks, Notes, Components, Nets, BOM, Lab and
   ProjectHome, preserving `tabIndex={-1}` focus targets and `aria-labelledby`; visible 13px
-  (`--text-base`) for Account, Share, Admin, Settings and menu Onboarding; visible 16px (`--text-lg`) for
+  (`--text-base`) for Account, Share, Admin, System notes and menu Onboarding; visible 16px (`--text-lg`) for
   AccountGate, first-login Welcome to Trace and server-rendered OAuth pages. Mono (`.mono`,
   ligatures off) is for refs, nets, revisions and file names.
 
@@ -318,8 +321,11 @@ No fallback values inside `var()`.
   disabled name. Presets, focus stepping and "Reset view" leave the group alone. Opacity, slice height
   and scale stand under the list. On 3D View the drawer holds Results, Copper (visibility and focus
   shared with Layout) and KiCad model.
-- Menus: `.menu` with `.menu-item` buttons. Keep the Escape, outside-click and focus-return path in
-  `main.tsx`; do not add a second dismissal path in a view. Native `[popover]` elements (`.popover`,
+- Menus: `.menu` with `.menu-item` buttons. App menu groups, in order: All projects and Refresh with no heading, then
+  Project, Connection (servers without accounts), Agents, Account (account servers) and Appearance. Project, Connection,
+  Agents and Account are `role="group"` divs labelled by their `.menu-label`; `#theme-switch` carries its own label. Share project… and Project details belong to Project. An item
+  that opens a page or form ends in "…"; one that only navigates does not. Keep the Escape, outside-click and
+  focus-return path in `main.tsx`; do not add a second dismissal path in a view. Native `[popover]` elements (`.popover`,
   InfoTips) dismiss themselves on Escape, outside click and focus return; `main.tsx`
   returns early from its Escape handler while one is open, and no view writes dismissal code for
   them. Appearance is the last group of the app menu, and the menu stays open when the mode
@@ -356,8 +362,8 @@ button for its form.
 ## Management pages
 
 - Account and Administration are account- or site-scoped; Share is project-scoped.
-- Settings is person-scoped with accounts and workspace-scoped without. It is in the app menu in both modes. Once
-  opened, it stays mounted while hidden, so that a draft survives. While an earlier version is being viewed, Escape
+- System notes is person-scoped with accounts and workspace-scoped without. It is in the app menu's Agents group in
+  both modes. Once opened, it stays mounted while hidden, so that a draft survives. While an earlier version is being viewed, Escape
   goes back to the current one before it closes the page, wherever the focus is.
 - System notes: Versions and the banner of an earlier version show the version number and a clock time, because rows that
   all say "just now" cannot be told apart. In a conflict the choices stand directly under the banner, before the field.
