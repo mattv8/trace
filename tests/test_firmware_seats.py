@@ -987,6 +987,29 @@ def test_without_a_filter_no_emulator_asks_for_a_seat(shared, reception, emulato
     assert names_in(shared) == [seats.RECEPTION]
 
 
+def test_without_a_filter_an_emulated_image_waits_without_a_seat(shared, reception, emulator, tmp_path, monkeypatch):
+    reception()
+    machine = tmp_path / "arch"
+    machine.write_text("another\n")
+    process = emulator(prepare="from pathlib import Path; from tracecad.firmware import emulator_health\n"
+                               f"emulator_health.KERNEL_MACHINE = Path({str(machine)!r}); confine.is_possible = lambda: False")
+    said = process.stderr.readline().decode()
+    assert "waits without work" in said
+    assert "ends with code" not in said
+    assert "on an ARM computer, build Trace there. See docs/hosting.md." in said
+    with pytest.raises(subprocess.TimeoutExpired):
+        process.wait(timeout=1)
+    assert names_in(shared) == [seats.RECEPTION]
+    assert os.listdir(process.files) == []
+    monkeypatch.setattr(emulator_health, "KERNEL_MACHINE", machine)
+    monkeypatch.setattr(emulator_health, "is_closed", lambda: True)
+    monkeypatch.setenv("TRACE_EMULATOR_FILES", str(process.files))
+    emulator_health.main()
+    process.send_signal(signal.SIGTERM)
+    assert process.wait(timeout=5) == 0
+    assert process.stderr.read() == b""
+
+
 # --- health, and other emulators ---------------------------------------------------------------------------
 
 def test_health_idle_and_during_a_run(shared, reception, emulator):
