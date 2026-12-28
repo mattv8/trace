@@ -260,6 +260,23 @@ def _serial_result(check: SerialCheck, serial: bytes) -> dict:
     return {"kind": "serial", key: text, "status": status, "detail": detail}
 
 
+def _pull_intervals(events: list[dict], pins: set[int], start_ns: int) -> dict[int, tuple[int, int | None]]:
+    """Keep the first uncertainty reaching observation, or the last before it. None means still open."""
+    intervals: dict[int, tuple[int, int | None]] = {}
+    for event in events:
+        gpio = event.get("gpio")
+        if type(gpio) is not int or gpio not in pins:
+            continue
+        begin, end = intervals.get(gpio, (None, None))
+        if event.get("kind") == "unknown" and event.get("reason") == "undriven_pull":
+            if begin is None or (end is not None and end < start_ns):
+                intervals[gpio] = (event["at_ns"], None)
+        elif (begin is not None and end is None and event.get("kind") == "gpio"
+              and type(event.get("level")) is int and event["level"] in (0, 1)):
+            intervals[gpio] = (begin, event["at_ns"])
+    return intervals
+
+
 def evaluate(scenario: Scenario, events: list[dict], *, serial: bytes = b"",
              inconclusive_feedback: bool = False, restarted: bool = False) -> dict:
     valid_events = [
@@ -268,6 +285,8 @@ def evaluate(scenario: Scenario, events: list[dict], *, serial: bytes = b"",
     ]
     valid_events.sort(key=lambda event: event["at_ns"])
     start_ns = scenario.observe_from_ns
+    pins = {check.gpio for check in scenario.checks if isinstance(check, Check)}
+    pull_intervals = _pull_intervals(valid_events, pins, start_ns)
     preceding = [event for event in valid_events if event["at_ns"] < start_ns]
     window = [event for event in valid_events if event["at_ns"] >= start_ns]
     states: dict[int, dict] = {}
@@ -291,20 +310,35 @@ def evaluate(scenario: Scenario, events: list[dict], *, serial: bytes = b"",
         and link.input not in boundary_feedback
         for link in scenario.feedback
     )
+    for gpio, (begin, end) in pull_intervals.items():
+        if begin < start_ns and (end is None or end >= start_ns):
+            states[gpio] = {"kind": "gpio", "gpio": gpio, "level": "X", "at_ns": start_ns}
     initial = [{**event, "at_ns": start_ns} for event in states.values()]
     initial.extend(
         {**event, "at_ns": start_ns} for gpio, event in feedback_states.items()
         if gpio not in boundary_feedback
     )
     window = initial + window
-    uncertain = inconclusive_feedback or missing_feedback or len(valid_events) != len(events) or any(
-        (event.get("kind") == "unknown" and event.get("gpio") is None)
-        or event.get("kind") not in ("gpio", "input", "feedback", "reset", "uart", "unknown", "analog")
-        for event in valid_events
-    ) or any(_is_runtime_reset(event) for event in window) or any(
-        event.get("kind") == "feedback"
-        and (type(event.get("level")) is not int or event["level"] not in (0, 1))
-        for event in window
+    feedback_sources = {link.output for link in scenario.feedback}
+    undriven_source = next((
+        event for event in valid_events
+        if event.get("kind") == "unknown" and event.get("reason") == "undriven_pull"
+        and type(event.get("gpio")) is int and event["gpio"] in feedback_sources
+    ), None)
+    uncertain = (
+        inconclusive_feedback or missing_feedback or undriven_source is not None
+        or len(valid_events) != len(events)
+        or any(
+            (event.get("kind") == "unknown" and event.get("gpio") is None)
+            or event.get("kind") not in ("gpio", "input", "feedback", "reset", "uart", "unknown", "analog")
+            for event in valid_events
+        )
+        or any(_is_runtime_reset(event) for event in window)
+        or any(
+            event.get("kind") == "feedback"
+            and (type(event.get("level")) is not int or event["level"] not in (0, 1))
+            for event in window
+        )
     )
     checks = [
         _check_result(check, window, start_ns, scenario.end_ns) if isinstance(check, Check)
@@ -323,9 +357,19 @@ def evaluate(scenario: Scenario, events: list[dict], *, serial: bytes = b"",
         for check in checks:
             if check["status"] == "pass":
                 detail = "unmodeled or incomplete observations"
+                if undriven_source is not None:
+                    detail += (f'; undriven pull on feedback source GPIO {undriven_source["gpio"]}'
+                               f' at {undriven_source["at_ns"]} ns')
                 if check["kind"] == "serial":
                     detail = f'{check["detail"]}; {detail}'
                 check.update(status="unknown", detail=detail)
+    for check in checks:
+        gpio = check.get("gpio")
+        if gpio in pull_intervals:
+            begin, end = pull_intervals[gpio]
+            ending = f"{end} ns" if end is not None else f"end of run ({scenario.end_ns} ns)"
+            note = " (ended before observation)" if end is not None and end < start_ns else ""
+            check["detail"] += f"; GPIO {gpio} uncertainty from undriven pull, {begin} ns to {ending}{note}"
     statuses = {check["status"] for check in checks}
     status = "fail" if "fail" in statuses else "unknown" if not checks or "unknown" in statuses else "pass"
     return {"status": status, "checks": checks}

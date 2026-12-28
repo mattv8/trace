@@ -429,9 +429,17 @@ def test_zero_time_reset_blocks_checks_in_observation_window(tmp_path, scope, ma
     assert stream.restarted is restarted
 
 
-@pytest.mark.parametrize("start_ns", [0, 20])
-@pytest.mark.parametrize("pull,status", [("N", "pass"), ("X", "unknown"), ("U", "unknown"), ("D", "unknown")])
-def test_undriven_output_pull_cannot_qualify_pulse(tmp_path, pull, status, start_ns):
+@pytest.mark.parametrize("pull,start_ns,recovery_ns,status", [
+    ("N", 0, 10, "pass"), ("N", 0, 20, "pass"), ("N", 0, 30, "pass"),
+    ("N", 20, 10, "pass"), ("N", 20, 20, "pass"), ("N", 20, 30, "pass"),
+    ("U", 0, 10, "unknown"), ("U", 0, 20, "unknown"), ("U", 0, 30, "unknown"),
+    ("U", 20, 10, "pass"), ("U", 20, 20, "unknown"), ("U", 20, 30, "unknown"),
+    ("D", 0, 10, "unknown"), ("D", 0, 20, "unknown"), ("D", 0, 30, "unknown"),
+    ("D", 20, 10, "pass"), ("D", 20, 20, "unknown"), ("D", 20, 30, "unknown"),
+    ("X", 0, 10, "unknown"), ("X", 0, 20, "unknown"), ("X", 0, 30, "unknown"),
+    ("X", 20, 10, "pass"), ("X", 20, 20, "unknown"), ("X", 20, 30, "unknown"),
+])
+def test_pulse_pull_recovery_must_precede_observation(tmp_path, pull, start_ns, recovery_ns, status):
     fixture(tmp_path)
     scenario = Scenario(id="test", end_ns=100, observe_from_ns=start_ns, pulls={"27": 1}, inputs=[
         {"at_ns": 0, "gpio": 27, "level": 1},
@@ -440,7 +448,7 @@ def test_undriven_output_pull_cannot_qualify_pulse(tmp_path, pull, status, start
         "trace-tap 1\n" + initial_pads() + "R 0 f 1 1\n"
         "P 0 27 Z X reset-oe c\n"
         f"P 5 25 Z {pull} reset-oe c\n"
-        "P 10 25 L N gpio c\nP 40 25 H N gpio p\nP 60 25 L N gpio p\n"
+        f"P {recovery_ns} 25 L N gpio c\nP 40 25 H N gpio p\nP 60 25 L N gpio p\n"
     )
     (tmp_path / "lab.events").write_text("trace-lab 1\nI 0 27 1\nI 0 27 1\n")
     stream = Stream(folder(tmp_path), scenario, {25, 27})
@@ -448,15 +456,41 @@ def test_undriven_output_pull_cannot_qualify_pulse(tmp_path, pull, status, start
     assert evaluate(scenario, events)["status"] == status
 
 
-def test_unmodeled_pull_on_feedback_source_blocks_scenario_pass(tmp_path):
+def test_scoped_pull_annotations_only_for_observed_undriven_outputs(tmp_path):
+    fixture(tmp_path)
+    scenario = Scenario(id="test", end_ns=100)
+    (tmp_path / "tap.txt").write_text(
+        "trace-tap 1\n" + initial_pads() + "R 0 f 1 1\n"
+        "P 5 4 Z U gpio c\nP 6 4 H D gpio c\nP 7 4 Z N gpio c\n"
+        "P 8 5 Z U gpio c\nP 9 6 Z X gpio c\n"
+    )
+    (tmp_path / "lab.events").write_text("trace-lab 1\n")
+    stream = Stream(folder(tmp_path), scenario, {4, 5}, output_pins={4, 6})
+    polled = stream.poll()
+    finished = stream.finish()
+    assert [event for event in polled if event["kind"] != "uart"] == [
+        event for event in finished if event["kind"] != "uart"
+    ]
+    unknown = [event for event in finished if event["kind"] == "unknown"]
+    assert [{key: event[key] for key in ("at_ns", "kind", "gpio", "reason", "pull")} for event in unknown] == [{
+        "at_ns": 5, "kind": "unknown", "gpio": 4, "reason": "undriven_pull", "pull": "U",
+    }]
+
+
+@pytest.mark.parametrize("check", [
+    {"kind": "serial", "contains": "READY"},
+    {"kind": "pulse", "gpio": 26, "min_ns": 10, "max_ns": 30},
+])
+def test_unmodeled_pull_on_feedback_source_blocks_scenario_pass(tmp_path, check):
     fixture(tmp_path)
     scenario = Scenario(id="test", end_ns=100, pulls={"27": 1}, feedback=[
         {"output": 25, "input": 27, "delay_ns": 1, "inverted": False},
-    ], checks=[{"kind": "serial", "contains": "READY"}])
+    ], checks=[check])
     (tmp_path / "tap.txt").write_text(
-        "trace-tap 1\n" + initial_pads(g25="Z X") + "R 0 f 1 1\nP 10 25 H N gpio c\n"
+        "trace-tap 1\n" + initial_pads(g25="Z X", g26="L N") + "R 0 f 1 1\n"
+        "P 10 25 H N gpio c\nP 20 26 H N gpio p\nP 40 26 L N gpio p\n"
     )
     (tmp_path / "lab.events").write_text("trace-lab 1\nI 0 27 1\nF 1 25 27 1\nF 11 25 27 1\n")
     (tmp_path / "uart.log").write_bytes(b"READY")
-    stream = Stream(folder(tmp_path), scenario, {25, 27})
+    stream = Stream(folder(tmp_path), scenario, {25, 26, 27})
     assert evaluate(scenario, stream.finish(), serial=stream.serial)["status"] == "unknown"
