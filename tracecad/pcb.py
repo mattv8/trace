@@ -19,6 +19,7 @@ from .multilayer import TWO_LAYERS, VIA_DRILL_MM, VIA_RADIUS_MM, route_multilaye
 from .routing import TRACE_WIDTH, route_nets
 
 S = sexpdata.Symbol
+UNUSABLE_FOOTPRINT = (OSError, ValueError, TypeError, IndexError, sexpdata.ExpectClosingBracket)
 MIN_PLANE_CUTOUT_MM = 0.5
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.+-]+$")
 STOCK_MODEL = re.compile(
@@ -193,6 +194,48 @@ def _silkscreen_text(label):
             [S("layer"), "B.SilkS" if bottom else "F.SilkS"], effects, [S("uuid"), _uuid("label:" + label["id"])]]
 
 
+class PlacedPart(NamedTuple):
+    """Board coordinates for pads as routers and copper checks see them, keepouts, and courtyard."""
+
+    pads: list[dict]
+    keepouts: list[Polygon]
+    courtyard: Polygon | None
+
+
+def _placed_pads(component, pads, geometry):
+    result, counts = [], {}
+    for pad, (shape, center, front) in zip(pads, geometry):
+        number = str(pad[1])
+        no_connect = component["pins"].get(number) == ""
+        net = _pad_net(component, number)
+        if no_connect:
+            count = counts.get(number, 0)
+            counts[number] = count + 1
+            if count:
+                net = f"{net}_{count}"
+        stencil_only = (not pad[1] and str(pad[2]) == "smd"
+                        and set(_item(pad, "layers")[1:]) <= {"F.Paste", "B.Paste", "F.Mask", "B.Mask"})
+        result.append({"net": net, "ref": component["ref"], "number": number, "no_connect": no_connect,
+                       "shape": shape, "center": center, "front": front,
+                       "through": str(pad[2]) != "smd", "stencil_only": stencil_only})
+    return result
+
+
+def _placed_keepout(zone, component):
+    pts = _item(_item(zone, "polygon"), "pts")
+    area = Polygon([(float(point[1]), float(point[2])) for point in pts[1:]])
+    area = affinity.rotate(area, float(component.get("rotation", 0)), origin=(0, 0))
+    return affinity.translate(area, float(component["x"]), float(component["y"]))
+
+
+def place_part(component: dict) -> PlacedPart:
+    """Read a part's placed geometry, raising one of UNUSABLE_FOOTPRINT for an unusable footprint."""
+    node, pads, geometry = _prepare(component)
+    keepouts = [_placed_keepout(part, component) for part in node
+                if isinstance(part, list) and part and str(part[0]) == "zone"]
+    return PlacedPart(_placed_pads(component, pads, geometry), keepouts, _courtyard(node, component))
+
+
 def _leaves_fewer_nets_open(grid_findings, simple_findings):
     """Both routers report one finding per open net, unless the grid router stopped early."""
     return (all(finding["code"] == "route_blocked" for finding in grid_findings)
@@ -238,7 +281,7 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
         ref = component["ref"]
         try:
             node, pads, geometry = _prepare(component)
-        except (OSError, ValueError, TypeError, IndexError, sexpdata.ExpectClosingBracket) as error:
+        except UNUSABLE_FOOTPRINT as error:
             findings.append(_finding("footprint_unavailable", f"{ref}: {error}; approximate pads are schematic-review-only.", ref))
             node = _approximate(component)
             pads = [part for part in node if isinstance(part, list) and part and str(part[0]) == "pad"]
@@ -246,9 +289,7 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
             routing_safe = False
         for zone in (part for part in node if isinstance(part, list) and part and str(part[0]) == "zone"):
             pts = _item(_item(zone, "polygon"), "pts")
-            area = Polygon([(float(point[1]), float(point[2])) for point in pts[1:]])
-            area = affinity.rotate(area, float(component.get("rotation", 0)), origin=(0, 0))
-            area = affinity.translate(area, float(component["x"]), float(component["y"]))
+            area = _placed_keepout(zone, component)
             # KiCad stores footprint zone vertices in board coordinates, unlike pads.
             for point, (x, y) in zip(pts[1:], area.exterior.coords):
                 point[1:3] = [round(x, 6), round(y, 6)]
@@ -277,30 +318,20 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
         node.extend([[S("uuid"), _uuid("footprint:" + ref)],
                      [S("path"), "/" + _uuid(ref)]])
         board_pads = [part for part in node if isinstance(part, list) and part and str(part[0]) == "pad"]
-        no_connect_counts = {}
-        for pad, (shape, center, front) in zip(board_pads, geometry):
+        placed_pads = _placed_pads(component, board_pads, geometry)
+        for pad, placed_pad in zip(board_pads, placed_pads):
             at = _item(pad, "at")
             angle = float(at[3]) if len(at) > 3 else 0
             if len(at) > 3:
                 at[3] = angle - float(component.get("rotation", 0))
             elif component.get("rotation", 0):
                 at.append(-float(component["rotation"]))
-            number = str(pad[1])
-            no_connect = component["pins"].get(number) == ""
-            net = _pad_net(component, number)
-            if no_connect:
-                count = no_connect_counts.get(number, 0)
-                no_connect_counts[number] = count + 1
-                if count:
-                    net = f"{net}_{count}"
-                    nets[net] = len(nets) + 1
+            net = placed_pad["net"]
+            if placed_pad["no_connect"] and net != _pad_net(component, placed_pad["number"]):
+                nets[net] = len(nets) + 1
             if net:
                 pad.append([S("net"), nets[net], net])
-            stencil_only = (not pad[1] and str(pad[2]) == "smd"
-                            and set(_item(pad, "layers")[1:]) <= {"F.Paste", "B.Paste", "F.Mask", "B.Mask"})
-            all_pads.append({"net": net, "ref": ref, "number": number, "no_connect": no_connect,
-                             "shape": shape, "center": center, "front": front,
-                             "through": str(pad[2]) != "smd", "stencil_only": stencil_only})
+        all_pads.extend(placed_pads)
         pad_envelope = unary_union([shape for shape, _, _ in geometry]).convex_hull
         footprint_shape = pad_envelope
         try:
