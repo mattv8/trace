@@ -10,7 +10,9 @@ In **Lab → Circuit**, select a result under **Simulation results**. Read its b
 
 When the fields are ready, open **3D View** and select **Show** beside the result. In **View → Results**, choose **Voltage drop**. Drag the time slider to see how the drop changes during the run.
 
-Select **Play** to follow the current. With Reduce Motion on, the dashes move slowly while the result plays. Select **Pause** to show stationary arrows pointing in the current’s direction. This works on the board in **Lab**, **Layout**, and **3D View**. An operating point has no playback.
+Select **Play** to follow the current on the board in **Lab**, **Layout**, or **3D View**. With your system’s Reduce Motion setting on, stationary arrows show the current’s direction until you start playback. The dashes then move slowly. **Pause** or moving the slider brings the arrows back.
+
+Turn off **Peak over run** to play. An operating point has no playback.
 
 ![Garage controller playing voltage-drop results in 3D View, with Pause beside the time slider](shot:results)
 
