@@ -1,0 +1,84 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { build } from './generator.js'
+
+function fixture() {
+  const root = mkdtempSync(join(tmpdir(), 'trace-guides-'))
+  for (const dir of ['content', 'shots']) mkdirSync(join(root, dir))
+  writeFileSync(join(root, 'nav.json'), JSON.stringify({ Guides: ['connect'] }))
+  writeFileSync(join(root, 'content/index.md'), '# Guides\n\nWelcome.\n\n[Connect](/docs/connect/)\n')
+  writeFileSync(join(root, 'content/connect.md'), '# Connect\n\nStart here.\n\n![Connection guide](shot:connect)\n')
+  for (const mode of ['light', 'dark']) writeFileSync(join(root, `shots/connect-${mode}.webp`), 'fixture')
+  return root
+}
+
+test('builds canonical pages and theme-aware screenshots', () => {
+  const root = fixture()
+  try {
+    build(root)
+    const page = readFileSync(join(root, 'dist/docs/connect/index.html'), 'utf8')
+    assert.match(page, /\/docs\/assets\/connect-dark\.webp/)
+    assert.match(page, /alt="Connection guide"/)
+    assert.match(page, /href="\/docs\/assets\/connect-dark\.webp"/)
+    assert.match(page, /href="\/docs\/assets\/connect-light\.webp"/)
+    assert.match(page, /aria-label="Open full-size: Connection guide"/)
+    assert.match(page, /aria-current="page"/)
+    assert.ok(readFileSync(join(root, 'dist/docs/index.html')))
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('navigation accepts safe new slugs and rejects traversal or reserved slugs', () => {
+  const root = fixture()
+  try {
+    writeFileSync(join(root, 'nav.json'), JSON.stringify({ Guides: ['new-guide'] }))
+    writeFileSync(join(root, 'content/index.md'), '# Guides\n\nWelcome.\n')
+    writeFileSync(join(root, 'content/new-guide.md'), '# New guide\n\n![Guide](shot:connect)\n')
+    build(root)
+    assert.ok(readFileSync(join(root, 'dist/docs/new-guide/index.html')))
+    for (const slug of ['../private', 'index', 'assets', 'Bad', 'a/b', '', '-bad', 'bad-']) {
+      writeFileSync(join(root, 'nav.json'), JSON.stringify({ Guides: [slug] }))
+      assert.throws(() => build(root), /navigation/i)
+    }
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('first circuit requires a screenshot', () => {
+  const root = fixture()
+  try {
+    writeFileSync(join(root, 'nav.json'), JSON.stringify({ Guides: ['first-circuit'] }))
+    writeFileSync(join(root, 'content/index.md'), '# Guides\n\nWelcome.\n')
+    writeFileSync(join(root, 'content/first-circuit.md'), '# First circuit\n\nStart here.\n')
+    assert.throws(() => build(root), /missing shot/i)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('rejects links outside the public pages', () => {
+  const root = fixture()
+  try {
+    writeFileSync(join(root, 'content/index.md'), '# Guides\n\n[Secret](/docs/private/)\n')
+    assert.throws(() => build(root), /link/i)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('rejects missing screenshot files and empty alt', () => {
+  const root = fixture()
+  try {
+    rmSync(join(root, 'shots/connect-dark.webp'))
+    assert.throws(() => build(root), /shot/i)
+    writeFileSync(join(root, 'content/connect.md'), '# Connect\n\n![](shot:connect)\n')
+    assert.throws(() => build(root), /alt/i)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('rejects raw HTML and non-shot images', () => {
+  const root = fixture()
+  try {
+    writeFileSync(join(root, 'content/index.md'), '# Guides\n\n<script>alert(1)</script>\n')
+    assert.throws(() => build(root), /html/i)
+    writeFileSync(join(root, 'content/index.md'), '# Guides\n\n![image](https://example.com/a.png)\n')
+    assert.throws(() => build(root), /shot/i)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})

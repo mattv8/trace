@@ -6,7 +6,7 @@ accounts and permissions in the private `identity-data` volume.
 
 ## Install
 
-Follow the [Quick Start](../README.md#quick-start), and keep `.env` at mode
+Follow the [installation guide](content/hosting.md), and keep `.env` at mode
 `0600`. Anyone with Docker access can inspect its database password. Changing
 `POSTGRES_PASSWORD` later doesn't rotate the password in an existing database.
 

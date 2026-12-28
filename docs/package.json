@@ -1,0 +1,12 @@
+{
+  "name": "trace-guides",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node site/build.js",
+    "test": "node --test site/*.test.js"
+  },
+  "dependencies": {
+    "marked": "15.0.12"
+  }
+}

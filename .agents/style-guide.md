@@ -1,5 +1,8 @@
 # Trace web style guide
 
+For each change to a user workflow, update its [public guide and screenshots](docs-style-guide.md)
+in both themes. Check labels against the running app.
+
 Use this guide to review a change to the Trace web UI (`apps/web`). It is a review aid, not a
 replacement for the source. Mark each applicable checklist item **Pass**, **Fail** or **N/A**.
 Report each failure with its user impact and an exact `path:line`. Separate a required contract

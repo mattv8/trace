@@ -1,0 +1,18 @@
+services:
+  guides:
+    image: nginxinc/nginx-unprivileged:1.27.5-alpine@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${GUIDES_BIND_IP:-127.0.0.1}:18302:8080"
+    volumes:
+      - ${GUIDES_ROOT:-/opt/trace-guides}:/srv/guides:ro
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    tmpfs:
+      - /tmp
+    logging:
+      driver: none
