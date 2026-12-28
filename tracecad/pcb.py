@@ -205,7 +205,7 @@ def generate_pcb(design: dict, dest: Path) -> list[dict]:
     return write_board(design, dest).findings
 
 
-def write_board(design: dict, dest: Path, earlier_no_connects=()) -> Board:
+def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_routing=False, fingerprint_supplied=False) -> Board:
     """Write a board. Routing stamped while the pads of one of earlier_no_connects were the no-connects still binds."""
     findings, all_pads, shapes = [], [], []
     restamped = None
@@ -389,22 +389,27 @@ def write_board(design: dict, dest: Path, earlier_no_connects=()) -> Board:
 
                 fingerprints = routed.Fingerprints(all_pads, keepouts, width, height)
                 stored = explicit["fingerprint"]
-                stamped_as_listed = stored in (fingerprints.current, fingerprints.naming(_no_connects(design)))
+                stamped_as_listed = (strict_routing and not fingerprint_supplied) or stored in (
+                    fingerprints.current, fingerprints.naming(_no_connects(design)))
                 # Only an exact hash binds the copper; earlier revisions merely say which pads to name.
-                stamped_earlier = not stamped_as_listed and any(
+                stamped_earlier = not strict_routing and not stamped_as_listed and any(
                     stored == fingerprints.naming(listing) for listing in earlier_no_connects)
                 stale = not (stamped_as_listed or stamped_earlier)
                 if not stale:
                     traces, vias, route_findings = routed.validate(explicit, all_pads, keepouts, width, height)
                     # A pad the design no longer lists blocks every layer: copper that passed under it is stale, not wrong.
-                    stale = bool(route_findings) and not routed.validate(
+                    stale = not strict_routing and bool(route_findings) and not routed.validate(
                         explicit, routed.unlisted_as_no_connects(all_pads), keepouts, width, height)[2]
                 if stale:
-                    findings.append({"severity": "warning", "code": "routing_stale",
-                                     "message": "The saved routing no longer fits the pads or keepouts. "
-                                                "Its copper was left out and the regular router was used."})
-                    explicit = None
-                elif stamped_earlier and not route_findings:
+                    if strict_routing:
+                        route_findings = [_finding("routing_stale", "Routing fingerprint does not match current pad and keepout geometry.")]
+                        traces, vias = [], []
+                    else:
+                        findings.append({"severity": "warning", "code": "routing_stale",
+                                         "message": "The saved routing no longer fits the pads or keepouts. "
+                                                    "Its copper was left out and the regular router was used."})
+                        explicit = None
+                elif (strict_routing or stamped_earlier) and not route_findings:
                     restamped = fingerprints.current
             if not explicit and layers == 4:
                 traces, vias, route_findings = route_multilayer(all_pads, keepouts, width, height)

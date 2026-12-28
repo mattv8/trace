@@ -354,7 +354,7 @@ def _tool_names(server) -> set[str]:
 
 
 def test_hosted_exposes_exactly_the_registered_capability_map(tmp_path):
-    names = _tool_names(create_server(Store(tmp_path), hosted=True))
+    names = _tool_names(create_server(ScopedStore(Store(tmp_path)), hosted=True))
     assert names == set(HOSTED_TOOLS)
 
 
@@ -469,6 +469,75 @@ def test_hosted_calls_are_isolated_by_request_principal(identity_db, tmp_path):
         _call_as(server, identity_db, bob, "project_create", design=design)
     with pytest.raises(Exception, match="Sign in required"):
         _call_as(server, identity_db, None, "project_list")
+
+
+def test_route_candidates_share_hosted_job_quota_and_revision_ownership(identity_db, tmp_path, monkeypatch):
+    from tracecad.identity.db import connect
+    from tracecad.jobs import Jobs
+
+    owner = _user(identity_db, "owner@example.test")
+    other = _user(identity_db, "other@example.test")
+    library = tmp_path / "X.pretty"
+    library.mkdir()
+    (library / "Y.kicad_mod").write_text(
+        '(footprint "Y" (layer "F.Cu") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))'
+    )
+    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(tmp_path))
+    store = Store(tmp_path)
+    server = create_server(ScopedStore(store), hosted=True)
+    pad = {"ref": "J1", "value": "Test", "footprint": "X:Y", "x": 5, "y": 5, "pins": {"1": "A"}}
+    head = _call_as(server, identity_db, owner, "project_create", design={
+        "name": "test", "width": 20, "height": 20, "layers": 4, "components": [pad],
+    })
+    request = {"name": "test", "expected": head["revision"], "upsert": [dict(pad, ref="J2", x=10)],
+               "remove": [], "routing": {"segments": [["A", 5, 5, 10, 5, "F.Cu"]], "vias": []}}
+    with pytest.raises(Exception, match="test"):
+        _call_as(server, identity_db, other, "pcb_route_check", **request)
+    job = _call_as(server, identity_db, owner, "pcb_route_check", **request)
+    _call_as(server, identity_db, owner, "pcb_validate", name="test")
+    with pytest.raises(Exception, match="too many pending"):
+        _call_as(server, identity_db, owner, "pcb_route_check", **request)
+    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args: {"status": "ready", "findings": []})
+    jobs = Jobs(store)
+    assert jobs.run_once() and jobs.run_once()
+    _call_as(server, identity_db, owner, "pcb_validate", name="test")
+    apply = {"name": "test", "expected": head["revision"], "id": job["id"]}
+    with pytest.raises(Exception, match="test"):
+        _call_as(server, identity_db, other, "pcb_route_apply", **apply)
+    saved = _call_as(server, identity_db, owner, "pcb_route_apply", **apply)
+    with connect(identity_db) as conn:
+        assert conn.execute("SELECT status FROM job_usage WHERE job_id = %s", (job["id"],)).fetchone()["status"] == "ready"
+        author = conn.execute("SELECT user_id, source FROM revision_authors WHERE revision_id = %s",
+                              (saved["revision"],)).fetchone()
+    assert author == {"user_id": owner, "source": "mcp"}
+
+
+def test_project_archive_requires_owner_and_records_mcp_audit(identity_db, tmp_path):
+    from tracecad.identity.db import connect, now
+
+    owner = _user(identity_db, "owner@example.test")
+    editor = _user(identity_db, "editor@example.test")
+    server = create_server(ScopedStore(Store(tmp_path)), hosted=True)
+    _call_as(server, identity_db, owner, "project_create", design=example("led-circuit"))
+    with connect(identity_db, write=True) as conn:
+        project_id = conn.execute("SELECT id FROM projects WHERE slug = %s", ("led-circuit",)).fetchone()["id"]
+        conn.execute("""INSERT INTO project_members (project_id, user_id, role, granted_by, created_at, updated_at)
+                        VALUES (%s, %s, %s, %s, %s, %s)""",
+                     (project_id, editor, "editor", owner, now(), now()))
+    with pytest.raises(Exception, match="insufficient project permissions"):
+        _call_as(server, identity_db, editor, "project_archive", name="led-circuit")
+    assert _call_as(server, identity_db, owner, "project_archive", name="led-circuit") == {}
+    assert not _call_as(server, identity_db, owner, "project_list")
+    with connect(identity_db) as conn:
+        project = conn.execute("SELECT state, archived_at FROM projects WHERE id = %s", (project_id,)).fetchone()
+        event = conn.execute("SELECT actor_user_id, source FROM audit_events WHERE project_id = %s AND action = %s",
+                             (project_id, "project.archive")).fetchone()
+    assert project["state"] == "archived" and project["archived_at"] is not None
+    assert event == {"actor_user_id": owner, "source": "mcp"}
+
+
+def test_project_archive_requires_account_store_for_discovery(tmp_path):
+    assert "project_archive" not in _tool_names(create_server(Store(tmp_path)))
 
 
 def test_project_inspect_shows_each_account_its_system_notes(identity_db, tmp_path):
