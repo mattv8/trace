@@ -17,6 +17,7 @@ from shapely.ops import unary_union
 from .kicad_libraries import EDGE_ESP, EDGE_USB, edge_footprint
 from .multilayer import TWO_LAYERS, VIA_DRILL_MM, VIA_RADIUS_MM, route_multilayer
 from .routing import TRACE_WIDTH, route_nets
+from .sim.parasitics.outlines import drawn
 
 S = sexpdata.Symbol
 UNUSABLE_FOOTPRINT = (OSError, ValueError, TypeError, IndexError, sexpdata.ExpectClosingBracket)
@@ -43,6 +44,11 @@ def _finding(code, message, ref=None):
     if ref is not None:
         finding["ref"] = ref
     return finding
+
+
+def footprint_problem(error: BaseException) -> str:
+    """Describe an unusable footprint without disclosing library paths."""
+    return "Trace's KiCad library has no such footprint" if isinstance(error, OSError) else str(error)
 
 
 def _footprint(component):
@@ -148,16 +154,29 @@ def _sanitize(node, prefix):
     return result
 
 
+def _courtyard_curve(part):
+    try:
+        return drawn(part)
+    except ZeroDivisionError:
+        raise ValueError(f"its courtyard uses {part[0]}, which Trace cannot measure") from None
+    except (ValueError, TypeError, IndexError):
+        raise ValueError("its courtyard has a shape without coordinates") from None
+
+
 def _courtyard(node, component):
-    points = []
+    points, curves = [], []
     for part in node:
         if not isinstance(part, list) or not part:
             continue
         layer = _item(part, "layer")
         if not layer or len(layer) < 2 or layer[1] not in {"F.CrtYd", "B.CrtYd"}:
             continue
-        if str(part[0]) not in {"fp_line", "fp_rect", "fp_poly"}:
-            raise ValueError("Unsupported courtyard geometry")
+        kind = str(part[0])
+        if kind in {"fp_circle", "fp_arc"}:
+            curves.append(_courtyard_curve(part))
+            continue
+        if kind not in {"fp_line", "fp_rect", "fp_poly"}:
+            raise ValueError(f"its courtyard uses {kind}, which Trace cannot measure")
         coordinates = [item for item in part if isinstance(item, list) and item
                        and str(item[0]) in {"start", "end"}]
         pts = _item(part, "pts")
@@ -165,12 +184,19 @@ def _courtyard(node, component):
             coordinates.extend(item for item in pts[1:] if isinstance(item, list)
                                and item and str(item[0]) == "xy")
         if not coordinates or any(len(item) < 3 for item in coordinates):
-            raise ValueError("Incomplete courtyard geometry")
+            raise ValueError("its courtyard has a shape without coordinates")
         points.extend((float(item[1]), float(item[2])) for item in coordinates)
-    if not points:
+    if not points and not curves:
         return None
-    xs, ys = zip(*points)
-    shape = box(min(xs), min(ys), max(xs), max(ys))
+    if points:
+        xs, ys = zip(*points)
+        straight_box = box(min(xs), min(ys), max(xs), max(ys))
+        if not curves:
+            shape = straight_box
+        else:
+            shape = unary_union([*curves, straight_box]).convex_hull
+    else:
+        shape = unary_union(curves).convex_hull
     shape = affinity.rotate(shape, float(component.get("rotation", 0)), origin=(0, 0))
     return affinity.translate(shape, float(component["x"]), float(component["y"]))
 
@@ -270,7 +296,7 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
         try:
             node, pads, geometry = _prepare(component)
         except UNUSABLE_FOOTPRINT as error:
-            findings.append(_finding("footprint_unavailable", f"{ref}: {error}; approximate pads are schematic-review-only.", ref))
+            findings.append(_finding("footprint_unavailable", f"{ref}: {footprint_problem(error)}; approximate pads are schematic-review-only.", ref))
             node = _approximate(component)
             pads = [part for part in node if isinstance(part, list) and part and str(part[0]) == "pad"]
             geometry = [_pad_geometry(pad, component) for pad in pads]
@@ -330,7 +356,8 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
             else:
                 footprint_shape = unary_union([footprint_shape, courtyard]).convex_hull
         except (ValueError, TypeError) as error:
-            findings.append(_finding("courtyard_unsupported", f"{ref}: {error}; placement cannot be verified.", ref))
+            findings.append(_finding("courtyard_unsupported", f"{ref}: {error}; placement cannot be verified "
+                                     "and the board stays unrouted until the footprint is replaced.", ref))
         if not board_area.covers(pad_envelope):
             findings.append(_finding("placement_out_of_bounds", f"{ref}: pads extend outside the board.", ref))
         elif not board_area.covers(footprint_shape):
@@ -462,7 +489,12 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
                               [S("layers"), "F.Cu", "B.Cu"], [S("net"), nets[net]],
                               [S("uuid"), _uuid(f"via:{index}")]])
         else:
+            errors = [f for f in findings if f["severity"] == "error"]
+            reasons = list(dict.fromkeys(f"{f['ref']} {f['code']}" if f.get("ref") else f["code"] for f in errors))
+            description = ", ".join(reasons[:5])
+            if len(reasons) > 5:
+                description += f" and {len(reasons) - 5} more"
             findings.append({"severity": "warning", "code": "route_unsupported",
-                             "message": "Routing skipped due to footprint or placement errors."})
+                             "message": f"Routing skipped until these errors are fixed: {description}."})
     dest.write_text(sexpdata.dumps(board) + "\n")
     return Board(findings, restamped)

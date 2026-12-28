@@ -240,6 +240,10 @@ def test_missing_footprint_is_explicitly_approximate(tmp_path, monkeypatch):
     dest = tmp_path / "board"
     findings = generate_pcb(design(), dest)
     assert any(f["severity"] == "error" and "footprint" in f["code"] for f in findings)
+    unavailable = [f for f in findings if f["code"] == "footprint_unavailable"]
+    assert unavailable
+    assert all(str(tmp_path) not in f["message"] for f in unavailable)
+    assert all("Trace's KiCad library has no such footprint; approximate pads" in f["message"] for f in unavailable)
     assert "SCHEMATIC-REVIEW-ONLY" in dest.read_text()
 
 
@@ -369,6 +373,119 @@ def test_a_placed_part_matches_the_keepouts_the_router_gets(tmp_path, monkeypatc
     pcb.write_board(board, tmp_path / "board")
     assert captured
     assert captured == pcb.place_part(component).keepouts
+
+
+@pytest.mark.parametrize("graphic", [
+    '(fp_circle (center 0 0) (end 3 0) (layer "F.CrtYd"))',
+    ('(fp_arc (start -3 0) (mid 0 3) (end 3 0) (layer "F.CrtYd"))'
+     '(fp_line (start -3 0) (end 3 0) (layer "F.CrtYd"))'),
+])
+def test_round_courtyards_are_measured(tmp_path, monkeypatch, graphic):
+    library(tmp_path, monkeypatch)
+    path = tmp_path / "footprints/Test.pretty/R.kicad_mod"
+    path.write_text(FOOTPRINT.replace('(model "/unsafe/model.wrl")', graphic))
+    board = design()
+    board["components"][1]["x"] = 9.9
+    findings = generate_pcb(board, tmp_path / "board")
+    assert any(f["code"] == "placement_overlap" for f in findings)
+    board["components"][1]["x"] = 10.1
+    findings = generate_pcb(board, tmp_path / "board")
+    assert not any(f["code"] in {"placement_overlap", "courtyard_unsupported"} for f in findings)
+
+
+@pytest.mark.parametrize(("rotation", "center"), [(0, (10, 10)), (90, (6, 10))])
+def test_round_courtyard_does_not_block_its_box_corners(tmp_path, monkeypatch, rotation, center):
+    library(tmp_path, monkeypatch)
+    root = tmp_path / "footprints/Test.pretty"
+    (root / "R.kicad_mod").write_text(
+        '(footprint "R" (layer "F.Cu")'
+        ' (fp_circle (center 2 2) (end 7 2) (layer "F.CrtYd"))'
+        ' (pad "1" smd rect (at 2 2) (size 0.2 0.2) (layers "F.Cu")))')
+    (root / "Small.kicad_mod").write_text(
+        '(footprint "Small" (layer "F.Cu")'
+        ' (pad "1" smd rect (at 0 0) (size 0.2 0.2) (layers "F.Cu")))')
+    board = design()
+    board.update(width=30, height=30, autoroute=False)
+    board["components"] = [
+        {**board["components"][0], "x": 8, "y": 8, "rotation": rotation, "pins": {"1": "A"}},
+        {**board["components"][1], "footprint": "Test:Small", "pins": {"1": "B"},
+         "x": center[0] + 4, "y": center[1] + 4},
+    ]
+    findings = generate_pcb(board, tmp_path / "board")
+    assert not any(f["code"] == "placement_overlap" for f in findings)
+    board["components"][1].update(x=center[0] + 5.1, y=center[1])
+    findings = generate_pcb(board, tmp_path / "board")
+    assert any(f["code"] == "placement_overlap" for f in findings)
+
+
+def test_arc_and_lines_courtyard_covers_its_bulge(tmp_path, monkeypatch):
+    from shapely.geometry import Point
+
+    from tracecad.pcb import place_part
+
+    library(tmp_path, monkeypatch)
+    path = tmp_path / "footprints/Test.pretty/R.kicad_mod"
+    path.write_text(FOOTPRINT.replace('(model "/unsafe/model.wrl")',
+                    '(fp_arc (start -3 0) (mid 0 3) (end 3 0) (layer "F.CrtYd"))'
+                    '(fp_line (start -3 0) (end 3 0) (layer "F.CrtYd"))'))
+    courtyard = place_part(design()["components"][0]).courtyard
+    assert courtyard.covers(Point(4, 7.9))
+    assert not courtyard.covers(Point(6.8, 7.8))
+
+
+def test_unmeasurable_courtyard_names_the_shape(tmp_path, monkeypatch):
+    library(tmp_path, monkeypatch)
+    path = tmp_path / "footprints/Test.pretty/R.kicad_mod"
+    path.write_text(FOOTPRINT.replace('(model "/unsafe/model.wrl")',
+                                      '(fp_curve (layer "F.CrtYd"))'))
+    findings = generate_pcb(design(), tmp_path / "board")
+    assert next(f["message"] for f in findings if f["code"] == "courtyard_unsupported") == (
+        "R1: its courtyard uses fp_curve, which Trace cannot measure; placement cannot be verified "
+        "and the board stays unrouted until the footprint is replaced.")
+    path.write_text(FOOTPRINT.replace('(model "/unsafe/model.wrl")',
+                                      '(fp_circle (center 0 0) (layer "F.CrtYd"))'))
+    findings = generate_pcb(design(), tmp_path / "board")
+    assert any("its courtyard has a shape without coordinates" in f["message"] for f in findings)
+    path.write_text(FOOTPRINT.replace('(model "/unsafe/model.wrl")',
+                                      '(fp_circle (center 0 0) (end 0 0) (layer "F.CrtYd"))'))
+    findings = generate_pcb(design(), tmp_path / "board")
+    assert any(f["code"] == "courtyard_unsupported" and "fp_circle" in f["message"] for f in findings)
+
+
+def test_skipped_routing_names_what_blocks_it(tmp_path, monkeypatch):
+    library(tmp_path, monkeypatch)
+    board = design()
+    board["components"] = [{**board["components"][0], "x": -5}]
+    findings = generate_pcb(board, tmp_path / "board")
+    assert next(f["message"] for f in findings if f["code"] == "route_unsupported") == (
+        "Routing skipped until these errors are fixed: R1 placement_out_of_bounds.")
+    board["height"] = 40
+    board["components"] = [{**board["components"][0], "ref": f"R{i}", "y": i * 4} for i in range(1, 9)]
+    findings = generate_pcb(board, tmp_path / "board")
+    message = next(f["message"] for f in findings if f["code"] == "route_unsupported")
+    assert message == ("Routing skipped until these errors are fixed: R1 placement_out_of_bounds, "
+                       "R2 placement_out_of_bounds, R3 placement_out_of_bounds, R4 placement_out_of_bounds, "
+                       "R5 placement_out_of_bounds and 3 more.")
+    board = design()
+    board["constraints"]["plane_cutouts"] = [{"x": 1, "y": 1, "width": 0.1, "height": 1}]
+    findings = generate_pcb(board, tmp_path / "board")
+    assert next(f["message"] for f in findings if f["code"] == "route_unsupported") == (
+        "Routing skipped until these errors are fixed: invalid_plane_cutout.")
+    board = design()
+    board["components"] = [{**board["components"][0], "footprint": "Test:Missing"}]
+    findings = generate_pcb(board, tmp_path / "board")
+    assert next(f["message"] for f in findings if f["code"] == "route_unsupported") == (
+        "Routing skipped until these errors are fixed: R1 footprint_unavailable.")
+
+
+def test_skipped_routing_lists_each_ref_and_code_only_once(tmp_path, monkeypatch):
+    library(tmp_path, monkeypatch)
+    board = design()
+    board["components"] = [{**board["components"][0], "ref": f"R{i}"} for i in range(1, 9)]
+    findings = generate_pcb(board, tmp_path / "board")
+    assert next(f["message"] for f in findings if f["code"] == "route_unsupported") == (
+        "Routing skipped until these errors are fixed: R2 placement_overlap, R3 placement_overlap, "
+        "R4 placement_overlap, R5 placement_overlap, R6 placement_overlap and 2 more.")
 
 
 def test_only_safe_stock_models_are_retained(tmp_path, monkeypatch):

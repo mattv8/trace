@@ -82,3 +82,10 @@ def test_movable_component_avoids_keepout_and_board_edge(footprint):
     component = result["design"]["components"][0]
     assert 1 <= component["x"] <= 6 and 1 <= component["y"] <= 6
     assert component["x"] - 1 > 3 or component["y"] - 1 > 3
+
+
+def test_round_courtyard_can_be_placed(footprint, tmp_path):
+    path = tmp_path / "Test.pretty/Part.kicad_mod"
+    path.write_text(path.read_text().replace(
+        '(fp_rect (start -1 -1) (end 1 1)', '(fp_circle (center 0 0) (end 1 0)'))
+    assert propose(design((3, 3)), [])["unplaced"] == []
