@@ -26,8 +26,9 @@ and mount it read-only.
 [Hosting](../docs/hosting.md#what-works-at-the-same-time) says which emulator takes which runs.
 
 QEMU and kisi run in there without the right to open a socket. If the computer can't
-enforce that, the emulator doesn't start. This is the case for the amd64 image
-[on an ARM computer](../docs/hosting.md#arm-computers).
+enforce that, the emulator doesn't start. The exception is the amd64 image
+[on an ARM computer](../docs/hosting.md#arm-computers): there the emulator starts, but only
+waits and runs nothing.
 
 One of the emulators also runs kisi, which calculates the impedance
 of traces, differential pairs and crosstalk. `worker` hands over two copies of the
