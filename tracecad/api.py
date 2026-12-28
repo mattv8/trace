@@ -273,11 +273,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
     def inspected_project(name: str, revision: str | None = None) -> dict:
         project_data = store.inspect(name, revision)
         project_data["project_notes"] = project_notes.summary(store, name)
-        project_data["jobs"] = [
-            jobs.get(name, job["id"]) if job.get("kind") == "manufacturing" else job
-            for job in project_data.get("jobs", [])
-        ]
-        return project_data
+        return jobs.refreshed(project_data)
 
     @app.get("/api/projects/{name}/lab")
     def lab_profile(name: str, revision: str | None = None):

@@ -219,6 +219,26 @@ def test_project_and_schematic_cas(server):
     assert restored["design"] == design
 
 
+def test_inspection_and_record_refresh_superseded_package(tmp_path):
+    store = Store(tmp_path)
+    server = create_server(store)
+    created = call(server, "project_create", design=example("led-circuit"))
+    identifier = "a" * 32
+    folder = store.job_dir("led-circuit", identifier)
+    folder.mkdir(parents=True)
+    job = {"id": identifier, "kind": "manufacturing", "revision": created["revision"],
+           "created_at": "2020-01-01", "status": "ready", "files": ["pcbway-submission.zip"],
+           "gate": {"status": "eligible", "submission_files": ["pcbway-submission.zip"]}}
+    (folder / "job.json").write_text(json.dumps(job))
+    saved = call(server, "project_record", name="led-circuit", expected=created["revision"], note="A fact")
+    inspected = call(server, "project_inspect", name="led-circuit")
+    for project in (saved, inspected):
+        package = next(row for row in project["jobs"] if row["id"] == identifier)
+        assert package["gate"]["status"] == "blocked"
+        assert package["gate"]["submission_files"] == []
+        assert "pcbway-submission.zip" not in package["files"]
+
+
 def test_route_check_keeps_model_rules_on_its_candidate(tmp_path, monkeypatch):
     from tracecad import engine, engineering
 

@@ -46,6 +46,122 @@ class Store:
         yield self.inspect(name, revision)["design"]
 
 
+def test_refreshed_only_reads_eligible_jobs(monkeypatch):
+    jobs = Jobs(None)
+    calls = []
+    monkeypatch.setattr(jobs, "get", lambda name, identifier: calls.append((name, identifier)) or {"id": identifier})
+    blocked = {"id": "blocked", "gate": {"status": "blocked"}}
+    project = {"name": "board", "jobs": [blocked, {"id": "eligible", "revision": "1" * 32, "created_at": "2026-01-01",
+                                                  "gate": {"status": "eligible"}}]}
+    result = jobs.refreshed(project)
+    assert result["jobs"][0] is blocked
+    assert calls == [("board", "eligible")]
+    assert project["jobs"][1]["gate"]["status"] == "eligible"
+
+
+def test_refreshed_withdraws_older_revisions_without_reading_jobs(monkeypatch):
+    jobs = Jobs(None)
+    calls = []
+    rows = [{"id": str(i), "revision": str(i), "kind": "manufacturing", "created_at": "2020",
+             "gate": {"status": "eligible", "submission_files": ["pcbway-submission.zip"]},
+             "files": ["pcbway-submission.zip"]} for i in range(3)]
+    monkeypatch.setattr(jobs, "get", lambda name, identifier: calls.append(identifier) or rows[int(identifier)])
+    result = jobs.refreshed({"name": "project", "history": ["2", "1", "0"], "jobs": rows})
+    assert calls == ["2"]
+    assert [row["gate"]["status"] for row in result["jobs"]] == ["blocked", "blocked", "eligible"]
+    assert rows[0]["gate"]["status"] == "eligible"
+    assert result["jobs"][0]["gate"]["submission_files"] == []
+    assert result["jobs"][0]["files"] == []
+
+
+@pytest.mark.parametrize("missing", ["id", "revision", "created_at"])
+@pytest.mark.parametrize("status", ["blocked", "eligible"])
+@pytest.mark.parametrize("invalid", [None, 12, "missing"])
+def test_refreshed_handles_missing_manufacturing_identity(missing, status, invalid):
+    job = {"id": "a" * 32, "revision": "b" * 32, "created_at": "2026", "kind": "manufacturing",
+           "gate": {"status": status}, "files": []}
+    if invalid == "missing":
+        job.pop(missing)
+    else:
+        job[missing] = invalid
+    result = Jobs(None).refreshed({"name": "board", "jobs": [job]})["jobs"][0]
+    assert result["gate"]["status"] == "blocked"
+
+
+def test_refreshed_withdraws_a_superseded_attempt_without_history(monkeypatch):
+    jobs = Jobs(None)
+    older = {"id": "old", "revision": "rev", "kind": "manufacturing", "created_at": "1",
+             "gate": {"status": "eligible", "submission_files": []}, "files": []}
+    newer = {"id": "new", "revision": "rev", "kind": "manufacturing", "created_at": "2"}
+    monkeypatch.setattr(jobs, "get", lambda *_: pytest.fail("superseded job was read"))
+    result = jobs.refreshed({"name": "project", "jobs": [older, newer]})
+    assert result["jobs"][0]["gate"]["status"] == "blocked"
+
+
+def test_refreshed_withdraws_tied_manufacturing_attempts(monkeypatch):
+    jobs = Jobs(None)
+    rows = [{"id": identifier, "revision": "rev", "kind": "manufacturing", "created_at": "1",
+             "gate": {"status": "eligible"}, "files": []} for identifier in ("first", "second")]
+    monkeypatch.setattr(jobs, "get", lambda *_: pytest.fail("superseded job was read"))
+    result = jobs.refreshed({"name": "project", "jobs": rows})
+    assert all(row["gate"]["status"] == "blocked" for row in result["jobs"])
+
+
+@pytest.mark.parametrize(("key", "value"), [("revision", []), ("created_at", []), ("revision", None), ("created_at", None)])
+def test_refreshed_preserves_blocked_and_withdraws_malformed_eligible_jobs(key, value, monkeypatch):
+    jobs = Jobs(None)
+    blocked = {"id": "blocked", "kind": "manufacturing", "revision": "rev", "created_at": "1",
+               "gate": {"status": "blocked"}, key: value}
+    eligible = {"id": "eligible", "kind": "manufacturing", "revision": "rev", "created_at": "1",
+                "gate": {"status": "eligible", "submission_files": ["pcbway-submission.zip"]},
+                "files": ["pcbway-submission.zip"], key: value}
+    monkeypatch.setattr(jobs, "get", lambda *_: pytest.fail("malformed job was read"))
+    result = jobs.refreshed({"name": "project", "jobs": [blocked, eligible]})
+    assert result["jobs"][0] is blocked
+    withdrawn = result["jobs"][1]
+    assert withdrawn["gate"]["status"] == "blocked"
+    assert withdrawn["gate"]["blockers"][0]["message"] == "Qualification evidence changed or is unavailable."
+    assert withdrawn["gate"]["submission_files"] == []
+    assert withdrawn["files"] == []
+
+
+def test_project_api_reads_malformed_job_revisions(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from tracecad.api import create_app
+    from tracecad.cli import example
+    from tracecad.store import Store as ProjectStore
+
+    store = ProjectStore(tmp_path)
+    store.save(example("led-circuit"), None)
+    for identifier, status in (("a" * 32, "blocked"), ("b" * 32, "eligible")):
+        folder = store.job_dir("led-circuit", identifier)
+        folder.mkdir(parents=True)
+        job = {"id": identifier, "revision": [], "kind": "manufacturing", "created_at": "2020",
+               "gate": {"status": status, "submission_files": []}, "files": []}
+        (folder / "job.json").write_text(json.dumps(job))
+    client = TestClient(create_app(store, "secret"), base_url="http://localhost")
+    response = client.get("/api/projects/led-circuit", headers={"Authorization": "Bearer secret"})
+    assert response.status_code == 200
+    rows = {row["id"]: row for row in response.json()["jobs"]}
+    assert rows["a" * 32]["gate"]["status"] == "blocked"
+    assert rows["b" * 32]["gate"]["status"] == "blocked"
+    assert rows["b" * 32]["gate"]["blockers"][0]["message"] == "Qualification evidence changed or is unavailable."
+
+
+def test_get_ignores_a_manufacturing_attempt_with_malformed_timestamp(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    jobs = Jobs(store)
+    job = jobs.submit("project", store.revision, "manufacturing")
+    job.update(status="ready", files=[], gate={"status": "eligible"})
+    (store.job_dir("project", job["id"]) / "job.json").write_text(json.dumps(job))
+    monkeypatch.setattr(jobs, "_jobs", lambda _: iter([
+        {"id": "other", "kind": "manufacturing", "revision": store.revision, "created_at": []},
+    ]))
+    monkeypatch.setattr(jobs, "_firmware", lambda *_: (_ for _ in ()).throw(ValueError("unavailable")))
+    assert jobs.get("project", job["id"])["gate"]["status"] == "blocked"
+
+
 def test_queue_runs_and_serves_only_safe_artifacts(tmp_path, monkeypatch):
     store = Store(tmp_path)
     jobs = Jobs(store)

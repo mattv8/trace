@@ -164,7 +164,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
     def project_create(design: dict) -> dict:
         """Create from structured GPIO, footprint and placement data; call design_schema first, and system_notes for the
         parts and connectors the user prefers."""
-        return store.save(design, None)
+        return jobs.refreshed(store.save(design, None))
 
     @expose
     def project_evidence(name: str, expected: str, entry: dict) -> dict:
@@ -176,18 +176,18 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         entries = {row["id"]: row for row in design.get("evidence", [])}
         entries[item["id"]] = item
         design["evidence"] = list(entries.values())
-        return store.save(design, expected)
+        return jobs.refreshed(store.save(design, expected))
 
     @expose
     def project_rules(name: str, expected: str, rules: dict | None) -> dict:
         """Replace the rules the design states for itself; null removes them. See design_schema."""
-        return store.save({**design_at(name, expected), "rules": rules}, expected)
+        return jobs.refreshed(store.save({**design_at(name, expected), "rules": rules}, expected))
 
     @expose
     def project_inspect(name: str, revision: str | None = None) -> dict:
         """Read a revision (default: the head) with its design, findings, history and recent jobs. The returned revision
         is the `expected` value for the next change. system_notes gives the version and, while empty, next_step: an offer."""
-        return {**store.inspect(name, revision), "project_notes": notes.summary(store, name),
+        return {**jobs.refreshed(store.inspect(name, revision)), "project_notes": notes.summary(store, name),
                 "system_notes": own_notes.summary(store)}
 
     @expose
@@ -298,7 +298,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         restored = store.restore(name, revision, expected)
         _, before, _ = next(store.designs(name, expected))
         dropped = relaxed_rules(before, restored["design"]) if before is not None else None
-        return {**restored, "dropped_rules": dropped}
+        return {**jobs.refreshed(restored), "dropped_rules": dropped}
 
     @expose
     def project_record(name: str, expected: str, note: str) -> dict:
@@ -309,7 +309,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
             raise ValueError("note must not be empty")
         design = design_at(name, expected)
         design.setdefault("notes", []).append(note)
-        return store.save(design, expected)
+        return jobs.refreshed(store.save(design, expected))
 
     @expose
     def schematic_read(name: str, revision: str | None = None) -> dict:
@@ -329,7 +329,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         """
         design = design_at(name, expected)
         replace_components(design, upsert, remove)
-        return store.save(design, expected)
+        return jobs.refreshed(store.save(design, expected))
 
     def replace_components(design: dict, upsert: list[dict], remove: list[str]) -> None:
         refs = [component.get("ref") for component in upsert]
@@ -380,7 +380,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         if component is None:
             raise ValueError("unknown component reference")
         component.update(x=x, y=y, rotation=rotation)
-        return store.save(design, expected)
+        return jobs.refreshed(store.save(design, expected))
 
     @expose
     def pcb_route_check(name: str, expected: str, upsert: list[dict], remove: list[str], routing: dict) -> dict:
@@ -415,7 +415,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         design, digests = jobs.checked_route(name, expected, id)
         if design["name"] != name:
             raise ValueError("candidate project mismatch")
-        return store.save(design, expected, checked_route=digests)
+        return jobs.refreshed(store.save(design, expected, checked_route=digests))
 
     @expose
     def pcb_route(name: str, expected: str) -> dict:
@@ -428,7 +428,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         """
         design = design_at(name, expected)
         design["autoroute"] = True
-        return store.save(design, expected)
+        return jobs.refreshed(store.save(design, expected))
 
     @expose
     def pcb_arrange(name: str, expected: str, locked: list[str]) -> dict:
