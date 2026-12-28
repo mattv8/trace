@@ -589,9 +589,15 @@ current Compose file runs no firmware and calculates no impedance there: the emu
 a Linux function (seccomp) to stay apart from each other, and it is missing under this
 emulation. You notice it by two signs:
 
-- `docker compose ps` shows the `emulator` containers as `Restarting`, and
-  `docker compose logs emulator` gives the reason. `docker compose up --wait` fails.
 - Trace says "Firmware runs are not available on this server."
+- `docker compose logs emulator` gives the reason, once for each emulator. The `emulator`
+  containers wait without work and count as healthy, so `docker compose up --wait` succeeds.
+
+Everything else works. A waiting emulator needs about 44 MiB of memory under emulation,
+so seven need about 300 MiB. `TRACE_EMULATORS=0` in `.env` [saves them](#add-emulators).
+
+With an older image or a Linux kernel before 6.1, `docker compose ps` shows the `emulator`
+containers as `Restarting` instead, and `docker compose up --wait` fails.
 
 To run firmware on such a computer, **build Trace there**. In a checkout of the release's
 tag, run:
