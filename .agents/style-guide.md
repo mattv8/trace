@@ -511,7 +511,9 @@ button for its form.
   of KiCad's layers is drawn.
 - Impedance labels: the chosen net's, else at most 12 pieces more than 10% off their net's usual value.
 - 3D View opens with the long side across and all corners of the board in view, with and without results.
-- With reduced motion, current flow is still arrowheads every 2 mm. Play still works.
+- With reduced motion, current flow uses still arrowheads every 2 mm until Play is pressed.
+  During playback, dashes follow the calculated current at a fixed slow speed, slower still
+  for AC phase playback. Pause or scrubbing restores the arrows. Peak over run hides flow.
 - Choosing a result never moves the board. Choosing a place moves it only if the place is out of view, marks it with
   the dashed ring alone, without boxes around the parts of its net, and focuses its copper layer only if
   that layer is hidden or behind another focus.
