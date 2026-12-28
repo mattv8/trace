@@ -10,7 +10,7 @@ import type { FlowTrack } from './fieldPicture'
 import { besideTrack, facingLayer, layerStrength, sliceHeight, type BoardSide } from './fieldModelGeometry'
 import { ResultLayers, type LayerColours } from './fieldModelLayers'
 import { BoardMarks, type MarksLens, type MarksShown } from './fieldModelMarks'
-import { framesInView, type Frames } from './flowMarks'
+import { flowMotion, framesInView, type Frames } from './flowMarks'
 
 const MM = 1000
 const MOVE_MS = 250
@@ -49,7 +49,6 @@ export interface SceneEvents {
 }
 
 const calm = () => window.matchMedia('(prefers-reduced-motion: reduce)')
-const isStillWanted = () => calm().matches
 
 export class BoardScene {
   private readonly renderer: THREE.WebGLRenderer
@@ -105,7 +104,11 @@ export class BoardScene {
     this.apply(this.poseFrom(start))
     this.controls.addEventListener('change', this.invalidate)
     this.controls.addEventListener('start', this.stopFlight)
-    this.observer = new ResizeObserver(() => { this.resize(); this.draw() })
+    this.observer = new ResizeObserver(() => {
+      this.resize()
+      this.draw()
+      if (this.layers?.isMoving) this.invalidate()
+    })
     this.observer.observe(host)
     const canvas = this.renderer.domElement
     canvas.addEventListener('pointerdown', this.press)
@@ -160,7 +163,7 @@ export class BoardScene {
   }
 
   private readonly followMotion = () => {
-    this.side = null
+    this.isValueStale = true
     this.invalidate()
   }
 
@@ -169,12 +172,12 @@ export class BoardScene {
   }
 
   private readonly advance = (now: number): boolean => {
+    const wasMoving = !!this.layers?.isMoving
     const isOnlyDashes = !this.isValueStale && !this.flight && now - this.drawnAt < DASH_FRAME_MS && this.layers?.isMoving && !this.isCameraMoved
     if (!isOnlyDashes) {
       if (this.flight) this.fly(now)
-      if (this.layers?.isMoving) this.layers.moveDashes(Math.min((now - this.drawnAt) / 1000, LONGEST_STEP_S))
+      this.draw(wasMoving ? Math.min((now - this.drawnAt) / 1000, LONGEST_STEP_S) : 0)
       this.drawnAt = now
-      this.draw()
     }
     return !!this.flight || !!this.layers?.isMoving
   }
@@ -185,7 +188,13 @@ export class BoardScene {
 
   private readonly drawnFrom = new THREE.Matrix4()
 
-  private draw(): void {
+  private motion(): 'normal' | 'still' | number {
+    if (!this.shown) return 'still'
+    const { picture, clock } = this.shown
+    return flowMotion({ reduced: this.calm.matches, playing: clock.get().playing, analysis: picture.data.header.analysis, sampleCount: picture.data.axis.length })
+  }
+
+  private draw(seconds = 0): void {
     if (!this.host.clientWidth || !this.host.clientHeight) return
     this.camera.updateMatrixWorld()
     const isMoved = this.isCameraMoved || this.side === null
@@ -197,10 +206,13 @@ export class BoardScene {
       return
     }
     this.updateSide(this.shown, this.layers)
+    const motion = this.motion()
+    this.layers.setFlowMotion(this.shown.isFlowShown && !this.shown.isPeak, motion)
     if (this.isValueStale) {
       this.layers.show(this.shown.clock.get(), this.shown.isPeak, this.shown.colours.field)
       this.isValueStale = false
     }
+    if (seconds && this.layers.isMoving && motion !== 'still') this.layers.moveDashes(seconds, motion)
     this.lens.uMmPerPixel.value = this.pixelSize(this.camera.position.distanceTo(this.controls.target)) * MM
     this.drawResults(this.shown.model)
     if (isMoved) this.marks.place(this.marksLens())
@@ -212,7 +224,6 @@ export class BoardScene {
     this.side = side
     layers.arrange({
       side, isBoardShown: shown.model.board, isCopperShown: shown.isCopperShown, focus: shown.focus, selectedNet: shown.selectedNet,
-      isFlowShown: shown.isFlowShown && !shown.isPeak, isStill: isStillWanted(),
     }, shown.colours)
     this.isValueStale = true
   }
@@ -278,7 +289,7 @@ export class BoardScene {
   }
 
   private moveTo(to: Pose): void {
-    if (isStillWanted()) this.apply(to)
+    if (this.calm.matches) this.apply(to)
     else {
       this.flight = { from: { target: this.controls.target.clone(), offset: this.camera.position.clone().sub(this.controls.target) }, to, start: performance.now() }
       this.invalidate()

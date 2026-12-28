@@ -1,4 +1,5 @@
 import { toScreen, type BoardView } from './boardView'
+import type { FieldData } from './fieldData'
 import type { FlowTrack } from './fieldPicture'
 
 interface MarkRequest {
@@ -13,7 +14,7 @@ interface MarkRequest {
 
 export interface FlowMarks {
   /** Returns whether any dash is on the move in the view. */
-  drawDashes(request: MarkRequest & { seconds: number }): boolean
+  drawDashes(request: MarkRequest & { seconds: number; speed?: number }): boolean
   drawArrows(request: MarkRequest): void
 }
 
@@ -26,10 +27,21 @@ const NARROW_TRACK_PX = 6
 const ARROW_MM = 2
 const LEAST_ARROW_PX = 14
 const ARROW_PX = 3.5
+const FLOW_SPEED_PX_S = 12
+const AC_FLOW_SPEED_PX_S = 6
+
+/** Returns a reduced playback speed in CSS px/s, or the normal/still rendering mode. */
+export function flowMotion({ reduced, playing, analysis, sampleCount }: {
+  reduced: boolean; playing: boolean; analysis: FieldData['header']['analysis']; sampleCount: number
+}): 'normal' | 'still' | number {
+  if (!reduced) return 'normal'
+  if (!playing || analysis === 'op' || (analysis !== 'ac' && sampleCount < 2)) return 'still'
+  return analysis === 'ac' ? AC_FLOW_SPEED_PX_S : FLOW_SPEED_PX_S
+}
 
 /** Pixels a second. It follows the logarithm of the current, so that small currents still move. */
 export function flowSpeed(ampere: number): number {
-  return 12 + 16 * Math.log10(1 + 20 * Math.abs(ampere))
+  return FLOW_SPEED_PX_S + 16 * Math.log10(1 + 20 * Math.abs(ampere))
 }
 
 /** Where arrowheads stand along a track, as shares of its length: evenly, and at least one in the middle. */
@@ -40,32 +52,36 @@ export function arrowPlaces(length: number, spacing: number): number[] {
 
 export function flowMarks(tracks: FlowTrack[]): FlowMarks {
   const offsets = new Float32Array(tracks.length)
+  const reducedOffsets = new Float32Array(tracks.length)
 
-  function eachVisible({ view, isMoving, amperes }: MarkRequest, draw: (index: number, from: number[], to: number[]) => void) {
+  function eachVisible({ view, isMoving, amperes }: MarkRequest, draw: (index: number, from: number[], to: number[]) => void, fixedOrigin = false) {
     tracks.forEach((track, index) => {
       if (!isMoving(index)) return
       const ends = [toScreen(view, track.from), toScreen(view, track.to)]
-      const [from, to] = amperes[index] > 0 ? ends : ends.reverse()
+      const [from, to] = fixedOrigin || amperes[index] > 0 ? ends : ends.reverse()
       if (Math.max(from[0], to[0]) < 0 || Math.min(from[0], to[0]) > view.width || Math.max(from[1], to[1]) < 0 || Math.min(from[1], to[1]) > view.height) return
       draw(index, from, to)
     })
   }
   return {
     drawDashes(request) {
-      const { pen, view, ratio, amperes, seconds } = request
+      const { pen, view, ratio, amperes, seconds, speed } = request
+      const reduced = speed !== undefined
+      const phase = reduced ? reducedOffsets : offsets
       pen.lineCap = 'round'
       pen.setLineDash(DASH_PX.map(length => length * ratio))
       let isAnyMoving = false
       eachVisible(request, (index, from, to) => {
         isAnyMoving = true
-        offsets[index] = (offsets[index] + flowSpeed(amperes[index]) * seconds) % PERIOD_PX
+        const rate = reduced ? speed * Math.sign(amperes[index]) : flowSpeed(amperes[index])
+        phase[index] = (phase[index] + rate * seconds) % PERIOD_PX
         pen.lineWidth = (tracks[index].widthMm * view.scale < NARROW_TRACK_PX * ratio ? THIN_WIDTH_PX : WIDTH_PX) * ratio
-        pen.lineDashOffset = -offsets[index] * ratio
+        pen.lineDashOffset = -phase[index] * ratio
         pen.beginPath()
         pen.moveTo(from[0], from[1])
         pen.lineTo(to[0], to[1])
         pen.stroke()
-      })
+      }, reduced)
       pen.setLineDash([])
       return isAnyMoving
     },

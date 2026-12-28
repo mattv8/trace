@@ -6,7 +6,7 @@ import type { FieldClock } from './fieldClock'
 import {
   paint, readFieldColours, showFlow, showMoment, showPeak, trackFlow, type FieldColours, type FieldPicture, type FlowTrack,
 } from './fieldPicture'
-import { flowMarks, framesInView } from './flowMarks'
+import { flowMarks, flowMotion, framesInView } from './flowMarks'
 import { useTheme } from './theme'
 import { drawsInSoftware } from './webGl'
 import './FieldCopper.css'
@@ -123,7 +123,7 @@ export interface FieldFlowProps {
   tracks: FlowTrack[]
 }
 
-/** Dashes that move with the current. With reduced motion, still arrowheads. */
+/** Dashes that move with the current, or still arrowheads when reduced motion is at rest. */
 export function FieldFlow({ picture: { data }, view, clock, layers, tracks }: FieldFlowProps) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const { resolved } = useTheme()
@@ -144,17 +144,24 @@ export function FieldFlow({ picture: { data }, view, clock, layers, tracks }: Fi
     const calm = matchMedia('(prefers-reduced-motion: reduce)')
     const marks = flowMarks(flow.tracks)
     let shownAt = performance.now()
+    let wasReducedPlaying = false
     const frames = framesInView(element, now => {
       const seconds = Math.min(LONGEST_STEP_S, (now - shownAt) / 1000)
       shownAt = now
       const seen = latest.current, ratio = ratioFor(seen), device = deviceView(seen, ratio)
       if (element.width !== device.width) element.width = device.width
       if (element.height !== device.height) element.height = device.height
-      showFlow(flow, clock.get())
+      const instant = clock.get()
+      showFlow(flow, instant)
       pen.clearRect(0, 0, device.width, device.height)
       pen.strokeStyle = pen.fillStyle = colour
       const request = { pen, view: device, ratio, amperes: flow.amperes, isMoving: (index: number) => Math.abs(flow.densities[index]) >= LEAST_FLOW * flow.highest }
-      if (!calm.matches) return marks.drawDashes({ ...request, seconds })
+      const motion = flowMotion({ reduced: calm.matches, playing: instant.playing, analysis: data.header.analysis, sampleCount: data.axis.length })
+      const advancing = typeof motion === 'number'
+      const reducedSeconds = wasReducedPlaying ? seconds : 0
+      wasReducedPlaying = advancing
+      if (motion === 'normal') return marks.drawDashes({ ...request, seconds })
+      if (advancing) return marks.drawDashes({ ...request, seconds: reducedSeconds, speed: motion })
       marks.drawArrows(request)
       return false
     })
@@ -168,7 +175,7 @@ export function FieldFlow({ picture: { data }, view, clock, layers, tracks }: Fi
       frames.stop()
       wake.current = () => {}
     }
-  }, [flow, clock, resolved])
+  }, [flow, clock, resolved, data])
   useLayoutEffect(() => { wake.current() }, [view])
   return <canvas ref={canvas} className="field-flow" aria-hidden="true" />
 }
