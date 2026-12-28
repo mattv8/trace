@@ -19,8 +19,6 @@ export interface LayerView {
   side: BoardSide
   /** Without the board nothing lies behind it. */
   isBoardShown: boolean
-  isFlowShown: boolean
-  isStill: boolean
 }
 
 export interface LayerColours {
@@ -244,6 +242,7 @@ export class ResultLayers {
     const lines = flow.tracks.map(track => this.line(track.from, track.to, track.layer, 0))
     const moving = this.addLines(lines, 'flow', null, null, lineMaterial(lens, 'moving', { leastPixels: FLOW.pixels, dash: [FLOW.dash, FLOW.period] }))
     const still = this.addLines(lines, 'flow', null, null, lineMaterial(lens, 'arrows', { leastPixels: FLOW.arrowPixels, dash: [1, FLOW.arrowMm] }))
+    moving.renderOrder = still.renderOrder = ORDER.flow
     this.dashes.push(moving, still)
   }
 
@@ -294,16 +293,18 @@ export class ResultLayers {
       this.barrels.order = this.barrels.sides[view.side]
       this.barrels.mesh.userData.write(this.barrels.order)
     }
-    this.dashes.forEach((object, index) => {
-      object.visible = view.isFlowShown && view.isStill === (index === 1)
-      object.renderOrder = ORDER.flow
-    })
     this.shownTracks = this.flow?.tracks.map(({ layer }) => layerStrength(layer, view.focus, view.isCopperShown)) ?? []
     this.dashColour = bytes(colours.dash)
   }
 
   private shownTracks: number[] = []
   private dashColour: number[] = [0, 0, 0, 0]
+
+  setFlowMotion(isShown: boolean, motion: 'normal' | 'still' | number): void {
+    this.dashes.forEach((object, index) => {
+      object.visible = isShown && (motion === 'still') === (index === 1)
+    })
+  }
 
   /** Writes the values and colours of a moment, or of the peak over the run. */
   show(instant: FieldInstant, isPeak: boolean, colours: FieldColours): void {
@@ -334,14 +335,15 @@ export class ResultLayers {
 
   /** Whether dashes are on the move, so that the picture needs another frame. */
   get isMoving(): boolean {
-    return !!this.dashes[0]?.visible && this.flow!.densities.some((density, index) =>
+    return !!this.dashes[0]?.visible && this.flow!.highest > 0 && this.flow!.densities.some((density, index) =>
       Math.abs(density) >= FLOW.leastShare * this.flow!.highest && this.shownTracks[index] > 0)
   }
 
-  moveDashes(seconds: number): void {
+  moveDashes(seconds: number, motion: 'normal' | number = 'normal'): void {
     const { amperes } = this.flow!
     for (let index = 0; index < amperes.length; index++) {
-      this.phases[index] = (this.phases[index] + Math.sign(amperes[index]) * flowSpeed(amperes[index]) * seconds) % FLOW.period
+      const speed = motion === 'normal' ? flowSpeed(amperes[index]) : motion
+      this.phases[index] = (this.phases[index] + Math.sign(amperes[index]) * speed * seconds) % FLOW.period
     }
     this.writePhases()
   }

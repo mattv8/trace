@@ -10,7 +10,11 @@ In **Lab → Circuit**, select a result under **Simulation results**. Read its b
 
 When the fields are ready, open **3D View** and select **Show** beside the result. In **View → Results**, choose **Voltage drop**. Drag the time slider to see how the drop changes during the run.
 
-![Garage Controller in 3D View with calculated copper results](shot:results)
+Select **Play** to follow the current on the board in **Lab**, **Layout**, or **3D View**. With your system’s Reduce Motion setting on, stationary arrows show the current’s direction until you start playback. The dashes then move slowly. **Pause** or moving the slider brings the arrows back.
+
+Turn off **Peak over run** to play. An operating point has no playback.
+
+![Garage controller playing voltage-drop results in 3D View, with Pause beside the time slider](shot:results)
 
 In this run, the largest listed drop on the 3.3 V supply was 8.46 mV from U3 to U1. Ask your agent which traces carry that current and how the drop compares with the supply limits. **Don’t fabricate or power the garage controller draft.**
 

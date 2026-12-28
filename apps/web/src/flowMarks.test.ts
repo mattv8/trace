@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { BoardView } from './boardView'
-import { arrowPlaces, flowMarks, flowSpeed, framesInView } from './flowMarks'
+import { arrowPlaces, flowMarks, flowMotion, flowSpeed, framesInView } from './flowMarks'
 
 const view: BoardView = { width: 1000, height: 400, scale: 20, x: 0, y: 0, mirrored: false }
 const track = { net: 'V5', layer: 'F.Cu', from: [5, 10] as [number, number], to: [25, 10] as [number, number], widthMm: 1 }
@@ -17,6 +17,24 @@ const request = (own: ReturnType<typeof pen>, ampere: number, isMoving = true) =
   ({ pen: own as unknown as CanvasRenderingContext2D, view, ratio: 1, amperes: Float32Array.of(ampere), isMoving: () => isMoving })
 
 describe('current flow', () => {
+  it('allows slow motion only during playable reduced-motion results', () => {
+    expect(flowMotion({ reduced: false, playing: false, analysis: 'op', sampleCount: 1 })).toBe('normal')
+    expect(flowMotion({ reduced: true, playing: false, analysis: 'tran', sampleCount: 2 })).toBe('still')
+    expect(flowMotion({ reduced: true, playing: true, analysis: 'op', sampleCount: 2 })).toBe('still')
+    expect(flowMotion({ reduced: true, playing: true, analysis: 'dc', sampleCount: 1 })).toBe('still')
+    expect(flowMotion({ reduced: true, playing: true, analysis: 'tran', sampleCount: 2 })).toBe(12)
+    expect(flowMotion({ reduced: true, playing: true, analysis: 'dc', sampleCount: 2 })).toBe(12)
+    expect(flowMotion({ reduced: true, playing: true, analysis: 'ac', sampleCount: 1 })).toBe(6)
+  })
+  it('keeps reduced dashes anchored and reverses their motion even on a mirrored board', () => {
+    const own = pen(), marks = flowMarks([track])
+    const mirrored = { ...view, x: 600, mirrored: true }
+    marks.drawDashes({ ...request(own, 1), view: mirrored, seconds: 0.1, speed: 6 })
+    marks.drawDashes({ ...request(own, -1), view: mirrored, seconds: 0.1, speed: 6 })
+    expect(own.moves[0]).toEqual(own.moves[1])
+    expect(own.offsets[0]).toBeCloseTo(-0.6)
+    expect(own.offsets[1]).toBeCloseTo(0)
+  })
   it('starts at the end where current enters', () => {
     const own = pen(), marks = flowMarks([track])
     marks.drawDashes({ ...request(own, 1), seconds: 0.1 })
