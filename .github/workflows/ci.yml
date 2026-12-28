@@ -9,6 +9,12 @@ on:
 permissions:
   contents: read
 
+# Pull requests cancel the run of an older commit. Other runs fall back to
+# their run ID, so every push to development still finishes.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   solver:
     runs-on: ubuntu-latest
