@@ -34,8 +34,9 @@ export type TestView = Partial<FieldView> & Partial<Pick<ShownFields, 'summary' 
 /** A finished calculation without its pictures, for tests of the parts around them. */
 export function testView({ summary = testSummary, data = null, ...more }: TestView = {}): FieldView {
   const nothing = () => {}
+  const result = more.result === undefined ? { id: 'r1', label: 'load-step, nominal', revision: 'v1', bench: 'load-step', axis: { unit: 's', from: 0, to: 4 * MICRO } } : more.result
   return {
-    result: { id: 'r1', label: 'load-step, nominal', revision: 'v1', bench: 'load-step', axis: { unit: 's', from: 0, to: 4 * MICRO } }, selectResult: nothing,
+    runs: [], shownRun: more.runs?.find(run => run.id === result?.id) ?? null, pickedRun: null, pickRun: nothing, result, selectResult: nothing,
     state: 'ready', code: '', reason: '', endedBy: null, needsS: null, elapsedS: 5, progress: 1, limitS: 600, projectLimitS: 600, ahead: null, isStopping: false, options: {}, shown: summary || data ? testShown({ summary, data }) : null, dataFailed: false, retryData: nothing,
     calculate: nothing, recalculateWith: nothing, stop: nothing, limitChanged: nothing, traces: [], moments: [], tracesState: 'ready', tracesReason: '', retryTraces: nothing, trace: () => Promise.reject(new Error('no trace')),
     quantity: 'voltage-drop', setQuantity: nothing, scale: 'auto', setScale: nothing, peak: false, setPeak: nothing, sliceMm: 0.5, setSliceMm: nothing,

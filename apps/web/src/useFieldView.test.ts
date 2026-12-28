@@ -13,6 +13,14 @@ const channel = (number: FieldChannel['number'], id: string, shown = true): Fiel
 
 describe('the result for Layout and 3D View', () => {
   const results = [listed('new', 'r1', 'none'), listed('other', 'r2', 'ready'), listed('ready', 'r1', 'ready'), listed('old', 'r1', 'ready')]
+  const pick = { ...listed('picked', 'older'), created: '', checks: { pass: 0, fail: 0, unknown: 0 } }
+
+  it.each(['none', 'failed', 'refused'] as const)('shows an explicit older pick with fields %s', fields => {
+    expect(boardResult(chosen, 'ready', results, { revision: 'r1', followed: null, picked: { ...pick, fields } })).toMatchObject({ id: 'picked', revision: 'older' })
+  })
+  it('keeps the Lab axis when the pick is the shown run', () => {
+    expect(boardResult(chosen, 'none', results, { revision: 'r1', followed: null, picked: { ...pick, id: chosen.id } })).toBe(chosen)
+  })
 
   it.each([null, 'ready', 'waiting', 'recording', 'calculating'] as const)('is the one chosen in Lab in state %s', state => {
     expect(boardResult(chosen, state, results, { revision: 'r1', followed: null })).toBe(chosen)

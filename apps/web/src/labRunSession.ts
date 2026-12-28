@@ -834,6 +834,12 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
       held = null
       void loadDetail(id)
     },
+    /** Shows a result that was chosen on a board. That is a use of Lab, so a run that ended meanwhile joins the list and is told of on return. */
+    followPick: (id: string) => {
+      if (isClosed) return
+      isTouched = true
+      if (state.selected !== id) void loadDetail(id)
+    },
     retryDetail: () => { if (state.selected) void loadDetail(state.selected) },
     retryList: () => { void askResults() },
     dismissError: () => { change({ error: '' }) },

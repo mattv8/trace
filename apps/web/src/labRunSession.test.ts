@@ -80,6 +80,87 @@ beforeEach(() => {
 })
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 
+describe('a result chosen outside Lab', () => {
+  it('follows while hidden, ignores the same choice and stops after close', async () => {
+    const test = setup({ isVisible: false })
+    test.session.followPick('chosen')
+    await settle()
+    expect(test.state()).toMatchObject({ selected: 'chosen', shown: { id: 'chosen' } })
+    expect(test.api.labResult).toHaveBeenCalledTimes(1)
+    test.session.followPick('chosen')
+    expect(test.api.labResult).toHaveBeenCalledTimes(1)
+    test.session.close()
+    test.session.followPick('other')
+    expect(test.api.labResult).toHaveBeenCalledTimes(1)
+  })
+  it.each([false, true])('keeps a later pick over a held arrival (cached: %s)', async cached => {
+    const test = setup()
+    test.server.results = [row('old'), row('other')]
+    await settle()
+    if (cached) {
+      test.session.select('other')
+      await settle()
+      test.session.select('old')
+      await settle()
+    }
+    let answer!: (value: LabRunAnswer) => void
+    test.api.labRunStart.mockReturnValue(new Promise(done => { answer = done }))
+    const pressed = test.session.press(request)
+    await settle()
+    test.look({ isVisible: false })
+    test.server.results = [row('new'), ...test.server.results]
+    answer({ run: openRun({ id: lastId(test.api), state: 'done', result: 'new' }) })
+    await pressed
+    await settle()
+    test.session.followPick('other')
+    await settle()
+    const calls = test.api.labResult.mock.calls.length
+    test.session.followPick('other')
+    expect(test.api.labResult).toHaveBeenCalledTimes(calls)
+    test.look({ isVisible: true })
+    await settle()
+    expect(test.state()).toMatchObject({ selected: 'other', shown: { id: 'other' } })
+    expect(test.spoken.at(-1)).toBe('load-step, nominal is done. It is in Simulation results.')
+  })
+  /** A run is pressed in Lab and ends after the person went to a board, which still shows the old one. */
+  async function runEndsBehindABoard(beforeItEnds: (test: ReturnType<typeof setup>) => void = () => {}) {
+    const test = setup()
+    test.server.results = [row('old')]
+    await settle()
+    let answer!: (value: LabRunAnswer) => void
+    test.api.labRunStart.mockReturnValue(new Promise(done => { answer = done }))
+    const pressed = test.session.press(request)
+    await settle()
+    test.look({ isVisible: false })
+    beforeItEnds(test)
+    test.server.results = [row('new'), row('old')]
+    answer({ run: openRun({ id: lastId(test.api), state: 'done', result: 'new' }) })
+    await pressed
+    await settle()
+    return test
+  }
+  it('stays on display when it was there already and a run pressed before it ends', async () => {
+    const test = await runEndsBehindABoard(({ session }) => session.followPick('old'))
+    test.look({ isVisible: true })
+    await settle()
+    expect(test.state().selected).toBe('old')
+  })
+  it('stays on display when the other run has ended before somebody asks to see it', async () => {
+    const test = await runEndsBehindABoard()
+    test.session.touch()
+    test.look({ isVisible: true })
+    await settle()
+    expect(test.state().selected).toBe('old')
+    expect(test.spoken.at(-1)).toBe('load-step, nominal is done. It is in Simulation results.')
+  })
+  it('gives way to the run that was pressed when nobody used the results since', async () => {
+    const test = await runEndsBehindABoard()
+    test.look({ isVisible: true })
+    await settle()
+    expect(test.state().selected).toBe('new')
+  })
+})
+
 describe('a run of less than a second', () => {
   const quick = (test: ReturnType<typeof setup>, answer = report()) => test.api.labRunStart.mockResolvedValue({ report: answer })
   it('shows its report at once and finds the stored copy, without an entry', async () => {

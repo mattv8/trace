@@ -249,6 +249,8 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   }, [general, displayedId, report])
   // Before the browser paints, so that a new report never stands beside the fields of an earlier one.
   useLayoutEffect(() => selectResult(shownResult), [selectResult, shownResult])
+  // It runs only when the shown result changes, not when a pick does: right after a pick on a board, Lab still shows the earlier result.
+  useLayoutEffect(() => { if (result && result.id !== field.pickedRun) field.pickRun(null) }, [result])
   const hasBench = general && !!report && report.status !== 'unavailable'
   const canHaveFields = !!displayedId || !!expected
   const shownList = (expected ? withExpected(list, expected) : list).map(item => item.id === field.result?.id && field.state ? { ...item, fields: field.state, fields_code: field.code || null } : item)
@@ -336,6 +338,14 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
     counts[check.status]++
     return counts
   }, { fail: 0, unknown: 0, pass: 0 }))
+  function chooseRun(id: string) {
+    // A run whose result is not stored yet stands in the list without an id.
+    const run = id ? shownList.find(item => item.id === id) : undefined
+    if (!run) return
+    // The boards have nothing to show of a built-in circuit.
+    if (general) field.pickRun(run)
+    session.select(id)
+  }
 
   return <div>
     {isOpenPart && <LabLimitForm />}
@@ -353,7 +363,7 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
         {info.profile !== 'unsupported' && formOpen !== null && <details id="lab-new-simulation" className="details-panel" open={formOpen} onToggle={event => setFormOpen(event.currentTarget.open)}><summary ref={simSummaryRef}>New simulation</summary><form id="lab-settings" noValidate onSubmit={run}><fieldset><legend>Settings</legend><LabFields info={info} settings={settings} nets={nets} onChange={updateSettings} />{noBenches && <p className="empty-state" data-inline id="lab-no-benches">This design has no testbenches. Add one to the simulation spec to run the Lab.</p>}{general && <p className="muted" id="lab-settings-notice" aria-live="polite">{notice}</p>}{signal.generator && signal.bench && <LabGenerator generator={signal.generator} bench={signal.bench} refusal={signal.refusal} onChange={signal.change} />}</fieldset><div id="lab-settings-footer" className="lab-settings-footer"><button className="btn lab-run" data-variant="primary" type="submit" disabled={!canWrite || staleRevision || !canRunSettings} aria-disabled={!!starting || undefined} aria-describedby={runDescribedBy}>{starting && !starting.again ? 'Running…' : general ? 'Run bench' : info.fields.some((field) => field.key === 'scenario') ? 'Run scenario' : 'Run analysis'}</button>{!canWrite && <p id="lab-viewer-reason" className="muted">Viewers cannot run simulations.</p>}{staleRevision && <p id="lab-run-reason" className="muted">Lab runs only on the current revision. Switch to latest to run.</p>}{!signal.ready && <p id="lab-generator-reason" className="muted">{signal.blockedReason}</p>}{general && isOpenPart && <LabLimit limitS={runs.limitS} canChange={canWrite} isChanging={isChangingLimit} onChanging={setChangingLimit} onSave={session.saveLimit} />}</div></form></details>}
         {info.profile !== 'unsupported' && formOpen === true && simSplit.active && <ResizeHandle id="lab-new-simulation-resize" controls="lab-new-simulation" direction="vertical" ariaLabel="Resize new simulation and result list" value={simSplit.value} defaultValue={simSplit.defaultValue} min={simSplit.min} max={simSplit.max} valueUnit="pixels" onResize={simSplit.onResize} onResizeTo={simSplit.onResizeTo} onResizeEnd={simSplit.onResizeEnd} onResizeCancel={simSplit.onResizeCancel} onResizeReset={simSplit.onResizeReset} />}
         <LabResultList results={shownList} revision={revision} selected={expected ? expected.id : runs.selected} fresh={fresh} loading={!isListLoaded} error={listError} unsupported={noSidebar} showsFields={general}
-          onSelect={id => { if (id) session.select(id) }} onRetry={session.retryList} hasRuns={entries.length > 0}>
+          onSelect={chooseRun} onRetry={session.retryList} hasRuns={entries.length > 0}>
           {isOpenPart && <LabOpenRuns session={session} state={runs} entries={entries} revision={revision} isCurrentRevision={isCurrentRevision} canRun={canWrite} />}
         </LabResultList>
         </div>}

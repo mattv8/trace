@@ -4,7 +4,7 @@ import { createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { createApi } from './api'
-import type { FieldAnswer, ImpedanceAnswer } from './fieldApi'
+import type { FieldAnswer, FieldRunState, ImpedanceAnswer } from './fieldApi'
 import { useImpedance } from './FieldImpedance.tsx'
 import { parseFieldData, type FieldData } from './fieldData'
 import { fieldPicture, isPeakReady, needsPreparation } from './fieldPicture'
@@ -63,6 +63,160 @@ async function open(api: object) {
   await someTasks()
   return views
 }
+
+it('keeps a board pick while Lab reports no result and drops it when the revision changes', async () => {
+  const labFields = vi.fn(async () => answerOf('none', { code: 'STOPPED' }))
+  const layout = { fieldDisplay: {}, setFieldDisplay: () => {}, flipped: false } as unknown as Parameters<typeof useFieldView>[0]['layout']
+  const options = {
+    api: { labResults: async () => [], labFields, labTraces: async () => ({ traces: [], moments: [] }) } as unknown as ReturnType<typeof createApi>,
+    name: 'board', storageKey: 'key', revision: 'r1', tab: 'PCB', canRun: false, selectedNet: '', layout, onError: () => {},
+  }
+  let view!: FieldView
+  const render = () => draw(() => { view = useFieldView(options) })
+  await render()
+  view.pickRun({ id: 'picked', revision: 'r1', created: '', settings: null, checks: { pass: 0, fail: 0, unknown: 0 } })
+  await someTasks()
+  view.selectResult(null)
+  await someTasks()
+  expect(view.result?.id).toBe('picked')
+  options.revision = 'r2'
+  await render()
+  options.revision = 'r1'
+  await render()
+  expect(view.pickedRun).toBeNull()
+})
+
+describe('picking a run across views', () => {
+  const picked = { id: 'picked', revision: 'r1', created: '', settings: null, checks: { pass: 0, fail: 0, unknown: 0 } }
+  const result: FieldResult = { id: 'lab', label: 'lab', revision: 'r1', bench: null, axis: null }
+  function fixture(canRun = false) {
+    const labFieldsRun = vi.fn(async () => answerOf('calculating'))
+    const labFields = vi.fn(async () => answerOf('none', { code: 'NOT_CALCULATED' }))
+    const labResults = vi.fn(async () => [] as { id: string; revision: string; created: string; settings: null; checks: typeof picked.checks; fields: FieldRunState }[])
+    const options = {
+      api: { labResults, labFields, labFieldsRun, labTraces: async () => ({ traces: [], moments: [] }) } as unknown as ReturnType<typeof createApi>,
+      name: 'board', storageKey: 'key', revision: 'r1', tab: 'PCB', canRun, selectedNet: '',
+      layout: { fieldDisplay: {}, setFieldDisplay: () => {}, flipped: false } as unknown as Parameters<typeof useFieldView>[0]['layout'], onError: () => {},
+    }
+    let view!: FieldView
+    let draws = 0
+    const Reader = () => { view = useFieldView(options); draws++; return null }
+    const render = async () => { root.render(createElement(Reader)); await someTasks() }
+    return { options, labFields, labFieldsRun, labResults, render, view: () => view, draws: () => draws }
+  }
+
+  it.each([true, false])('starts missing fields only when allowed: %s', async canRun => {
+    const test = fixture(canRun)
+    await test.render()
+    test.view().pickRun(picked)
+    await someTasks()
+    expect(test.view().result?.id).toBe('picked')
+    expect(test.labFieldsRun).toHaveBeenCalledTimes(canRun ? 1 : 0)
+  })
+
+  it('drops a pick across project changes and does not draw for an empty pick', async () => {
+    const test = fixture()
+    await test.render()
+    const before = test.draws()
+    test.view().pickRun(null)
+    await someTasks()
+    expect(test.draws()).toBe(before)
+    test.view().pickRun(picked)
+    await someTasks()
+    test.options.name = 'other'
+    await test.render()
+    test.options.name = 'board'
+    await test.render()
+    expect(test.view().pickedRun).toBeNull()
+  })
+
+  it('drops a pick across revision changes', async () => {
+    const test = fixture()
+    await test.render()
+    test.view().pickRun(picked)
+    await someTasks()
+    test.options.revision = 'r2'
+    await test.render()
+    test.options.revision = 'r1'
+    await test.render()
+    expect(test.view().pickedRun).toBeNull()
+  })
+
+  it('knows the checks of the run on display, also of one of another revision', async () => {
+    const test = fixture()
+    const checks = { pass: 3, fail: 1, unknown: 0 }
+    test.labResults.mockResolvedValue([{ ...picked, id: 'old', revision: 'r0', checks, fields: 'ready' }])
+    await test.render()
+    test.view().selectResult({ ...result, id: 'old', revision: 'r0' })
+    await someTasks()
+    expect(test.view().runs).toEqual([])
+    expect(test.view().shownRun).toMatchObject({ id: 'old', checks })
+    test.view().selectResult(null)
+    await someTasks()
+    expect(test.view().shownRun).toBeNull()
+  })
+
+  it('uses the whole list to know that an older Lab result lacks fields', async () => {
+    const test = fixture()
+    test.labFields.mockResolvedValue(answerOf('calculating'))
+    test.labResults.mockResolvedValue([
+      { ...picked, id: 'ready', fields: 'ready' },
+      { ...picked, id: 'old', revision: 'r0', fields: 'none' },
+    ])
+    await test.render()
+    test.view().selectResult({ ...result, id: 'old', revision: 'r0' })
+    await someTasks()
+    expect(test.view().result?.id).toBe('ready')
+  })
+
+  it('keeps a pick while Lab loads, then follows Lab after the pick ends', async () => {
+    const test = fixture()
+    await test.render()
+    test.view().pickRun(picked)
+    await someTasks()
+    test.options.tab = 'Lab'
+    await test.render()
+    test.view().selectResult(null)
+    await someTasks()
+    expect(test.view().result?.id).toBe('picked')
+    test.view().selectResult(result)
+    await someTasks()
+    test.view().pickRun(null)
+    await someTasks()
+    expect(test.view().result?.id).toBe('lab')
+  })
+
+  it('refreshes only the list, preserves its identity, and stops off the board or while hidden', async () => {
+    const nativeTimeout = globalThis.setTimeout
+    const timer = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, ms?: number) =>
+      nativeTimeout(callback, ms === 10_000 ? 60 : ms)) as typeof setTimeout)
+    const documentState = { ...page, hidden: true }
+    vi.stubGlobal('document', documentState)
+    const test = fixture()
+    try {
+      await test.render()
+      expect(test.labResults).toHaveBeenCalledTimes(1)
+      await new Promise(done => nativeTimeout(done, 150))
+      expect(test.labResults).toHaveBeenCalledTimes(1)
+      documentState.hidden = false
+      await new Promise(done => nativeTimeout(done, 100))
+      const before = test.view().runs
+      await new Promise(done => nativeTimeout(done, 100))
+      expect(test.view().runs).toBe(before)
+      test.labResults.mockResolvedValue([{ ...picked, id: 'new', fields: 'ready' }])
+      await new Promise(done => nativeTimeout(done, 100))
+      expect(test.view().runs.map(run => run.id)).toEqual(['new'])
+      expect(test.view().result).toBeNull()
+      test.options.tab = 'Lab'
+      await test.render()
+      const calls = test.labResults.mock.calls.length
+      await new Promise(done => nativeTimeout(done, 150))
+      expect(test.labResults).toHaveBeenCalledTimes(calls)
+    } finally {
+      timer.mockRestore()
+    }
+  })
+})
 
 it('asks for the impedance of the fields on display while others are calculated, also after a reload', async () => {
   const earlier = { data_id: 'data 1', options: { detail: 'standard' }, summary: testSummary, limit_s: 600 } as const
