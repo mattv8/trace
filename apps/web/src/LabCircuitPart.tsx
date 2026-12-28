@@ -9,7 +9,7 @@ import { LabFields } from './LabFields.tsx'
 import { numberRows, retainGeneralSettings, validSettings } from './labFields'
 import { LabGenerator } from './LabGenerator.tsx'
 import { LabGeneratorCaveat, LabGeneratorResult } from './LabGeneratorResult.tsx'
-import { LabLimit, LabLimitForm } from './LabLimit'
+import { LabLimit, LabLimitForm, useSharedLimit } from './LabLimit'
 import { LabOpenRuns } from './LabOpenRuns.tsx'
 import { LabScope } from './LabScope.tsx'
 import { ResizeHandle } from './ResizeHandle'
@@ -171,9 +171,7 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   const count = isListLoaded && !listError ? list.filter(item => item.revision === revision).length : null
   useEffect(() => { if (count !== null) onCount(count) }, [count, onCount])
 
-  const { limitChanged, projectLimitS } = board.field
-  useEffect(() => { if (runs.limitS !== null) limitChanged(runs.limitS) }, [runs.limitS])
-  useEffect(() => { if (projectLimitS !== null) session.limitChanged(projectLimitS) }, [session, projectLimitS])
+  useSharedLimit({ ofRuns: runs.limitS, ofFields: board.field.projectLimitS, tellRuns: session.limitChanged, tellFields: board.field.limitChanged })
   useEffect(() => {
     if (!limitRequest || !canWrite || answeredLimitRequests.has(limitRequest)) return
     answeredLimitRequests.add(limitRequest)
