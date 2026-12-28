@@ -1,5 +1,6 @@
 // @ts-expect-error Node types are not installed in the web package.
 import { readFileSync } from 'node:fs'
+import type { ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { parseFieldData } from './fieldData'
@@ -12,6 +13,8 @@ import type { Assets } from './useLayerAssets'
 import Viewer from './Viewer'
 
 vi.mock('./webGl', () => ({ hasWebGl: () => true }))
+// The drawer is portaled into the page; without a page the portal is drawn in place.
+vi.mock('react-dom', async original => ({ ...await original<object>(), createPortal: (children: ReactNode) => children }))
 
 const file = readFileSync(new URL('../../../tests/data/fields/plane-feed.trcf', import.meta.url))
 const parsed = parseFieldData(file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength) as ArrayBuffer)
@@ -26,6 +29,7 @@ const viewer = (tab: string, more: TestView = {}, layers = testLayout().layers, 
   renderToStaticMarkup(<Viewer {...shared} project={shown} tab={tab} latest layout={testLayout({ layers })} field={testView({ data, ...more })} />)
 const board = (more: TestView = {}) => renderToStaticMarkup(<FieldBoard {...shared} field={testView({ data, ...more })} layout={testLayout({ layers: [] })} visible mode="traces" onMode={() => {}} onPlaceNet={() => {}} onOpen={() => {}} onChangeLimit={() => {}} placesHost={null} />)
 const times = (html: string, text: string) => html.split(text).length - 1
+const drawer = (tab: string, more: TestView = {}) => renderToStaticMarkup(<Viewer {...shared} project={project} tab={tab} latest layout={testLayout({ layers: [] })} field={testView({ data, ...more })} viewPanel={{} as HTMLElement} />)
 
 describe('a result of an older revision', () => {
   beforeAll(() => { vi.stubGlobal('window', { matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }) }) })
@@ -98,5 +102,22 @@ describe('a result of the shown revision without renders', () => {
     const html = board(current)
     expect(times(html, 'No renders for this revision')).toBe(1)
     expect(html).not.toContain('class="viewer-notice"')
+  })
+})
+
+describe('the drawer of Layout and 3D View', () => {
+  it('links to Visualization in the inspector while a run is on display', () => {
+    for (const tab of ['PCB', '3D']) {
+      const html = drawer(tab)
+      expect(html).toContain('id="view-open-visualization"')
+      expect(html).toContain('Open Visualization in Inspect')
+    }
+  })
+  it.each([
+    ['without a run', { result: null, state: null, data: null }],
+    ['for a run whose fields failed', { state: 'failed', data: null, summary: undefined }],
+    ['for a run that can have none', { state: 'refused', data: null, summary: undefined }],
+  ] as [string, TestView][])('has no link %s, as the inspector has no such section', (_, view) => {
+    expect(drawer('3D', view)).not.toContain('view-open-visualization')
   })
 })

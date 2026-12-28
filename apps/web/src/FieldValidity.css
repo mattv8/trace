@@ -2,6 +2,8 @@
 .field-fold > summary::-webkit-details-marker { display: none; }
 .field-fold > summary svg { flex: none; margin-inline-start: auto; }
 .field-fold:not([open]) > summary svg { transform: rotate(-90deg); }
+/* A problem is never cut off, so the folded line may take several. */
+.field-validity-value { display: block; white-space: normal; text-align: end; }
 .field-validity { display: grid; gap: var(--space-3); min-width: 0; padding-top: var(--space-1); overflow-wrap: anywhere; }
 .field-validity section { display: grid; gap: var(--space-2); min-width: 0; }
 .field-validity p, .field-validity ul { margin: 0; }

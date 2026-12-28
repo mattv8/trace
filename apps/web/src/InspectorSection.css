@@ -1,0 +1,14 @@
+.details-heading { min-height: var(--h-titlebar); display: flex; justify-content: space-between; align-items: center; gap: var(--space-2); padding: 0 var(--space-3); border-bottom: 1px solid var(--color-border); font-weight: 700; }
+.details-heading h2 { font-size: inherit; }
+.details-body { padding: var(--space-3); }
+#component-details, #project-details, #net-details { overflow-wrap: anywhere; }
+.inspector-accordion > .details-heading { min-width: 0; padding-block: var(--space-1); cursor: pointer; list-style: none; }
+.inspector-accordion > .details-heading::-webkit-details-marker { display: none; }
+.inspector-accordion > .details-heading h2 { flex: none; white-space: nowrap; margin-right: auto; }
+.inspector-section-value { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; color: var(--color-text-secondary); }
+.inspector-section-mark { flex: none; font-weight: 400; color: var(--color-text-secondary); }
+.inspector-section-action, .inspector-section-chevron { flex: none; }
+.inspector-section-chevron { display: flex; transform: rotate(-90deg); }
+.inspector-section-chevron svg { flex: none; stroke-width: 2; }
+.inspector-accordion[open] > .details-heading .inspector-section-chevron { transform: none; }
+@media (pointer: coarse) { .inspector-accordion > .details-heading { min-height: var(--h-touch); } }

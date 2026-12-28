@@ -1,7 +1,9 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { Inspector } from './EditorShell'
+import { testView } from './fieldTestView'
 import type { Component, Job, Project } from './types'
+import type { FieldView } from './useFieldView'
 
 const revision = 'revision123456789'
 const part: Component = { ref: 'R1', value: '10k', footprint: '0603', x: 1, y: 2, rotation: 0, pins: { '1': 'GND' } }
@@ -12,12 +14,15 @@ const project = (jobs: Job[]): Project => ({
   name: 'Unique project name', revision, history: [revision, 'older'], findings: [], jobs,
   design: { name: 'board', width: 40, height: 30, layers: 4, components: [part] },
 })
-const render = (jobs: Job[], options: { files?: boolean; selected?: boolean; revisions?: boolean; viewed?: string } = {}) => renderToStaticMarkup(
+const render = (jobs: Job[], options: { files?: boolean; selected?: boolean; net?: boolean; revisions?: boolean; viewed?: string; field?: FieldView } = {}) => renderToStaticMarkup(
   <Inspector project={{ ...project(jobs), revision: options.viewed ?? revision }} part={options.selected ? part : undefined} selected={options.selected ? 'R1' : ''}
-    selectedNet={options.selected ? 'GND' : ''} nets={new Map([['GND', [{ ref: 'R1', pin: '1' }]]])}
+    selectedNet={options.selected || options.net ? 'GND' : ''} nets={new Map([['GND', [{ ref: 'R1', pin: '1' }]]])}
     comparisonRevision="" onClose={() => {}} onClear={() => {}} onNet={() => {}} onSelect={() => {}}
-    onCompare={() => {}} onFiles={options.files ? () => {} : undefined} onRevision={options.revisions ? () => {} : undefined} />,
+    onCompare={() => {}} onFiles={options.files ? () => {} : undefined} onRevision={options.revisions ? () => {} : undefined}
+    fieldDetails={options.field && { field: options.field, tab: 'PCB', canRun: true, hasKicad: false, onPlaceNet: () => {}, onOpenLab: () => {}, onChangeLimit: () => {} }} />,
 )
+const sectionIds = (html: string) => [...html.matchAll(/<details id="([^"]+)"/g)].map(match => match[1])
+const projectFold = (html: string) => html.match(/<details[^>]*id="project-details"[^>]*>/)?.[0] ?? ''
 
 describe('Inspector', () => {
   it('renders project facts without repeating the project name', () => {
@@ -55,8 +60,10 @@ describe('Inspector', () => {
   it('preserves selected component and net details and folds project details', () => {
     const html = render([], { selected: true })
     expect(html).toContain('id="component-details"')
+    expect(html).toContain('data-inspector-section="component"')
     expect(html).toContain('10k')
     expect(html).toContain('id="net-details"')
+    expect(html).toContain('data-inspector-section="net"')
     expect(html).toContain('R1.1')
     expect(html).toMatch(/<details[^>]*id="project-details"[^>]*>/)
     expect(html.match(/<details[^>]*id="project-details"[^>]*>/)?.[0]).not.toContain('open=')
@@ -83,5 +90,25 @@ describe('Inspector', () => {
     expect(html.match(/<button[^>]*data-revision="older"[^>]*>/)?.[0]).toContain('aria-current="true"')
     expect(html.match(/aria-current="true"/g)).toHaveLength(1)
     expect(html.match(/<details[^>]*id="project-revisions"[^>]*>/)?.[0]).not.toContain('open=')
+  })
+})
+
+describe('Inspector sections', () => {
+  it('stands the field sections before the component on Layout and 3D View', () => {
+    expect(sectionIds(render([], { selected: true, revisions: true, field: testView() }))).toEqual([
+      'inspector-simulation', 'inspector-visualization', 'inspector-places', 'inspector-connections', 'field-validity',
+      'component-details', 'net-details', 'project-details', 'project-revisions',
+    ])
+  })
+
+  it('has no field sections on Schematic', () => {
+    expect(sectionIds(render([], { selected: true, revisions: true }))).toEqual(['component-details', 'net-details', 'project-details', 'project-revisions'])
+  })
+
+  it('opens Project only without a simulation to choose and without a selection', () => {
+    expect(projectFold(render([]))).toContain('open=')
+    expect(projectFold(render([], { field: testView() }))).not.toContain('open=')
+    expect(projectFold(render([], { selected: true }))).not.toContain('open=')
+    expect(projectFold(render([], { net: true }))).toContain('open=')
   })
 })

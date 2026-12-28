@@ -8,11 +8,13 @@ export interface FieldPlacesProps {
   field: FieldView
   selectedNet: string
   onNet: (net: string) => void
+  /** Leaves out the heading where the surrounding section already has its title. */
+  withHeading?: boolean
 }
 
 const FIRST_ROWS = 5
 
-export function FieldPlaces({ field, selectedNet, onNet }: FieldPlacesProps) {
+export function FieldPlaces({ field, selectedNet, onNet, withHeading = true }: FieldPlacesProps) {
   const heading = useId()
   const [showsAll, setShowsAll] = useState(false)
   const places = field.shown?.data?.header.places ?? field.shown?.summary?.places
@@ -31,8 +33,8 @@ export function FieldPlaces({ field, selectedNet, onNet }: FieldPlacesProps) {
     requestAnimationFrame(() => row.scrollIntoView({ block: 'nearest' }))
   }
 
-  return <section className="field-places" aria-labelledby={heading}>
-    <h3 id={heading}>Places</h3>
+  return <section className="field-places" aria-labelledby={withHeading ? heading : undefined}>
+    {withHeading && <h3 id={heading}>Places</h3>}
     {!places.length && <p className="muted">No places to show.</p>}
     <ol id="field-places">{rows.map(place => <li key={place.id}>
       <button type="button" className="list-row field-place" data-field-place={place.id} aria-label={place.text} aria-current={field.place === place.id || undefined} onClick={event => choose(place, event.currentTarget)}>

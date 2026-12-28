@@ -74,7 +74,7 @@ export function tallyChecks(checks: LabCheck[]): CheckTally {
 }
 
 /** The one count that matters most: what failed, else what is not verified, else what passed. */
-function countBadge(checks: Checks): { word: string; tone: Tone } | undefined {
+export function countBadge(checks: Checks): { word: string; tone: Tone } | undefined {
   if (checks.fail > 0) return { word: `${checks.fail} fail`, tone: 'fail' }
   if (checks.unknown > 0) return { word: `${checks.unknown} not verified`, tone: 'warning' }
   if (checks.pass > 0) return { word: `${checks.pass} pass`, tone: 'pass' }

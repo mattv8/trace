@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { FieldChannel, FieldCode, FieldRunState, FieldTrace } from './fieldApi'
 import type { FieldPlace } from './fieldData'
-import { boardResult, channelFor, firstChannels, firstMoment, followedResult, putChannel, statesBesideList, viewedSlice, withProbe, type FieldResult } from './useFieldView'
+import { boardResult, channelFor, choosePlace, firstChannels, firstMoment, followedResult, placeBeside, putChannel, statesBesideList, viewedSlice, withProbe, type FieldResult } from './useFieldView'
+import { testPlace } from './fieldTestView'
 
 vi.mock('./fieldPicture', () => ({ fieldTrace: () => null }))
 
@@ -65,6 +66,25 @@ describe('the result for Layout and 3D View', () => {
   })
   it('is none without a choice and without fields', () => {
     expect(boardResult(null, null, [listed('new', 'r1', 'none'), listed('other', 'r2', 'calculating')], { revision: 'r1', followed: null })).toBeNull()
+  })
+})
+
+describe('places', () => {
+  const places = [testPlace({ id: 'a' }), testPlace({ id: 'b' }), testPlace({ id: 'c' })]
+  it('follow each other round the ends', () => {
+    expect(placeBeside(places, 'a', 1)?.id).toBe('b')
+    expect(placeBeside(places, 'c', 1)?.id).toBe('a')
+    expect(placeBeside(places, 'a', -1)?.id).toBe('c')
+    expect([placeBeside(places, null, 1)?.id, placeBeside(places, null, -1)?.id, placeBeside([], null, 1)]).toEqual(['a', 'c', undefined])
+  })
+  it('bring their result and leave the peak view for their moment', () => {
+    const field = { setQuantity: vi.fn(), setPeak: vi.fn(), setPlace: vi.fn() }
+    choosePlace(field, testPlace({ id: 'gap', kind: 'gap', at: null }))
+    expect(field.setQuantity).toHaveBeenCalledWith('electric-stress')
+    expect(field.setPeak).not.toHaveBeenCalled()
+    choosePlace(field, testPlace({ id: 'drop' }))
+    expect(field.setPeak).toHaveBeenCalledWith(false)
+    expect(field.setPlace).toHaveBeenLastCalledWith('drop')
   })
 })
 

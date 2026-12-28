@@ -8,13 +8,19 @@ import { crosstalkNote, impedanceQuality, segmentRows, viaRows } from './FieldIm
 import { FieldPlaces } from './FieldPlaces.tsx'
 import { FieldStatus } from './FieldStatus.tsx'
 import { testShown, testSummary, testView, type TestView } from './fieldTestView'
-import { detailNote, meshText, otherNotes, stackAsked } from './FieldValidity.tsx'
+import { detailNote, meshText, otherNotes, stackAsked, validityValue } from './FieldValidity.tsx'
+import type { InspectorFolds } from './inspectorSections'
+import type { FieldRun, FieldRunState } from './useFieldView'
 
 const text = (html: string) => html.replace(/<[^>]+>/g, '').replace(/\u00a0/g, ' ')
 const places = (more: TestView = {}, net = '') => renderToStaticMarkup(<FieldPlaces field={testView(more)} selectedNet={net} onNet={() => {}} />)
 const connections = (more: TestView = {}, canRun = true) => renderToStaticMarkup(<FieldConnections field={testView(more)} canRun={canRun} />)
-const details = (canRun = true, more: TestView = {}) => renderToStaticMarkup(
-  <FieldDetails field={testView(more)} canRun={canRun} selectedNet="V5" onPlaceNet={() => {}} onOpenLab={() => {}} onChangeLimit={() => {}} />)
+const openFolds: InspectorFolds = { isOpen: () => true, setOpen: () => {} }
+const details = (canRun = true, more: TestView = {}, folds: InspectorFolds = openFolds) => renderToStaticMarkup(
+  <FieldDetails field={testView(more)} tab="PCB" revision="v1" hasKicad={false} canRun={canRun} selectedNet="V5" folds={folds} onPlaceNet={() => {}} onOpenLab={() => {}} onChangeLimit={() => {}} />)
+const listed = (fields: FieldRunState): FieldRun => ({ id: 'r1', revision: 'v1', created: '2026-01-01T12:00:00Z', settings: { bench: 'same' }, checks: { pass: 0, fail: 0, unknown: 0 }, fields })
+/** The sections of the inspector, in order, as they stand in the markup. */
+const sections = (more: TestView = {}, canRun = true, folds: InspectorFolds = openFolds) => [...details(canRun, more, folds).matchAll(/<details id="([^"]+)"/g)].map(match => match[1])
 
 describe('FieldStatus', () => {
   it('offers the action to members only', () => {
@@ -121,25 +127,31 @@ describe('FieldDetails', () => {
     expect(meshText({ pitch_mm: 0.2, error_pct: 7, limited_by: 'time', automatic: true }).replace(/\u00a0/g, ' ')).toBe('0.2 mm on copper, automatic, ended by the time limit.')
     expect(meshText({ pitch_mm: 0.2, error_pct: 7, limited_by: 'memory', automatic: true }).replace(/\u00a0/g, ' ')).toBe('0.2 mm on copper, automatic.')
   })
-  it('repeats above Places what is wrong with the shown fields, with its action', () => {
+  it('says in the simulation what is wrong with the shown fields, above Places', () => {
     const limits = { ...testSummary.limits, mesh: { limited_by: 'time', error_pct: 7.94 } }
     const limited = { summary: { ...testSummary, limits } }
-    expect(details()).not.toMatch(/field-limited|field-last-calculation/)
+    expect(details()).not.toContain('id="simulation-status"')
     expect(text(details(true, limited))).toMatch(/Fields cut short by the 10 minute limit, up to 7.94 % off\. Calculated, not measured\.Recalculate with 20 minutes.*Places/)
-    expect(details(true, limited)).toContain('id="field-limited"')
+    expect(details(true, limited)).toContain('id="simulation-status"')
     expect(text(details(false, limited))).toContain('Viewers cannot recalculate the fields.')
     const stopped = details(true, { code: 'STOPPED' })
-    expect(stopped).toContain('id="field-last-calculation"')
+    expect(stopped).toContain('id="simulation-status"')
     expect(text(stopped)).toContain('The last recalculation was stopped.')
   })
-  it('leaves the line to the strip while others are calculated or loaded, and keeps the impedance of the shown fields', () => {
+  it('keeps the impedance of the shown fields while others are calculated or ready', () => {
     const limits = { ...testSummary.limits, mesh: { limited_by: 'time', error_pct: null } }
     const shown = testShown({ summary: { ...testSummary, limits }, isEarlier: true })
     for (const state of ['calculating', 'ready'] as const) {
-      const html = details(true, { shown, state, quantity: 'impedance' })
-      expect(html).not.toContain('id="field-limited"')
-      expect(html).toContain('id="field-precise"')
+      expect(details(true, { shown, state, quantity: 'impedance' })).toContain('id="field-precise"')
     }
+  })
+  it('folds the validity into its value, with the problems first', () => {
+    const limits = { ...testSummary.limits, mesh: { limited_by: 'time', error_pct: 7.94 } }
+    const value = (summary: typeof testSummary) => text(renderToStaticMarkup(<>{validityValue(summary)}</>))
+    expect(value(testSummary)).toBe('1 net without a value, Stack assumed')
+    expect(value({ ...testSummary, limits })).toBe('1 net without a value, Up to 7.94 % off, Stack assumed')
+    expect(value({ ...testSummary, nets: { V5: { state: 'ok' } }, stack: { ...testSummary.stack, assumed: false } })).toBe('Stack declared')
+    expect(text(details(true, {}, { isOpen: () => false, setOpen: () => {} }))).toContain('1 net without a value, Stack assumed')
   })
   it('names the time limit of the project and leads members to it', () => {
     expect(text(details(true, { limitS: 60, projectLimitS: 900 }))).toContain('Time limit: 15 minutes for this project. Change in Lab, time limit')
@@ -181,6 +193,40 @@ describe('FieldDetails', () => {
   })
 })
 
+describe('the sections of the field results', () => {
+  it('stand in order, with Places and Connections where there are some', () => {
+    expect(sections()).toEqual(['inspector-simulation', 'inspector-visualization', 'inspector-places', 'inspector-connections', 'field-validity'])
+  })
+  it('keep the picture, and leave out what needs the results on, with them off', () => {
+    expect(sections({ shownIn: () => false })).toEqual(['inspector-simulation', 'inspector-visualization'])
+  })
+  it('show no picture for a run that has no fields and is not to be calculated', () => {
+    expect(sections({ state: null, runs: [listed('failed')] })).not.toContain('inspector-visualization')
+    expect(sections({ state: null, runs: [listed('none')] }, false)).not.toContain('inspector-visualization')
+    expect(sections({ state: null, runs: [listed('none')] }, true)).toContain('inspector-visualization')
+    expect(sections({ state: null, runs: [listed('ready')] }, false)).toContain('inspector-visualization')
+  })
+  it('stand the simulation only with a run on display, or one that is not refused', () => {
+    expect(sections({ result: null, summary: null, runs: [listed('refused')] })).toEqual([])
+    expect(sections({ result: null, summary: null, runs: [listed('none')] })).toEqual(['inspector-simulation'])
+  })
+  it('say that Places appear when the fields are calculated', () => {
+    const html = details(true, { summary: null })
+    expect(sections({ summary: null })).toEqual(['inspector-simulation', 'inspector-visualization', 'inspector-places'])
+    expect(text(html)).toContain('They appear when the fields are calculated.')
+  })
+  it('mount the impedance only while its section is open', () => {
+    const impedance = { quantity: 'impedance' as const }
+    expect(sections(impedance)).toContain('inspector-impedance')
+    expect(details(true, impedance, { isOpen: name => name !== 'impedance', setOpen: () => {} })).not.toContain('id="field-precise"')
+    expect(details(true, impedance)).toContain('id="field-precise"')
+  })
+  it('leaves the heading of Places to the section', () => {
+    expect(places({}, '')).toContain('<h3')
+    expect(renderToStaticMarkup(<FieldPlaces field={testView()} selectedNet="" onNet={() => {}} withHeading={false} />)).not.toContain('<h3')
+  })
+})
+
 describe('impedance of a net', () => {
   const segment = (layer: string, ohm: number, to: number, uncertainty = 2): FieldImpedance => ({
     net: 'V5', layer, from_mm: [0, 0], to_mm: [to, 0], width_mm: 0.3, ohm, source: 'kisi', uncertainty_pct: uncertainty,
@@ -196,7 +242,7 @@ describe('impedance of a net', () => {
   })
   it('lists the pieces that the board shows, before kisi has answered', () => {
     const impedance = [segment('F.Cu', 54.8, 20, 5), { ...segment('F.Cu', 90, 5), net: 'CLK' }]
-    const data = { header: { ...testSummary, impedance } } as unknown as FieldData
+    const data = { header: { ...testSummary, impedance }, copper: [] } as unknown as FieldData
     const shown = text(details(true, { quantity: 'impedance', data }))
     expect(shown).toContain('Formula, typically within 5 %F.Cu, 20 mm54.8 Ω')
     expect(shown).not.toContain('90 Ω')
