@@ -229,7 +229,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         """Change the system notes once the user asked for it or agreed to your draft. Pass the version you read, 0 if there
         are none yet, and either edits or text. edits is a list of {find, replace}: find has to occur exactly once, and
         everything else stays as it is, so use it to add parts. text replaces everything. The user sees and changes the notes
-        in Trace under Open menu, Settings…, where the last 50 versions are kept."""
+        in Trace under Open menu, System notes…, where the last 50 versions are kept."""
         if (edits is None) == (text is None):
             raise ValueError("pass either edits or text")
         state = (own_notes.edit(store, edits, version, agent=True) if edits is not None
