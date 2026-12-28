@@ -58,6 +58,208 @@ def test_rejects_short_between_tracks_and_via_inside_pad():
     assert routed.validate(routing, pads, [], 20, 20)[2]
 
 
+def test_reports_every_violation_not_only_the_first():
+    pads = [{"net": net, "shape": box(15, y, 16, y + 1), "front": True, "through": False}
+            for net, y in (("A", 10), ("B", 13))]
+    routing = {"segments": [["A", 3, 3, 7, 3, "F.Cu"], ["B", 5, 2, 5, 4, "F.Cu"],
+                            ["A", 3, 7, 7, 7, "F.Cu"], ["B", 5, 6, 5, 8, "F.Cu"],
+                            ["UNKNOWN", 3, 9, 4, 9, "F.Cu"]], "vias": []}
+    traces, vias, findings = routed.validate(routing, pads, [], 20, 20)
+    assert traces == vias == []
+    assert len(findings) == 3
+    assert any("Segment 4 names the net UNKNOWN" in finding["message"] for finding in findings)
+    assert {(f["net"], tuple(f["at"]), f["against"]) for f in findings if "against" in f} == {
+        ("A", (5, 3), "the B track on F.Cu"), ("A", (5, 7), "the B track on F.Cu")}
+
+
+def test_clearance_finding_states_gap_width_and_clearance():
+    pads = [{"net": "A", "shape": box(15, 15, 16, 16), "front": True, "through": False},
+            {"net": "VBAT", "shape": box(17, 15, 18, 16), "front": True, "through": False}]
+    routing = {"segments": [["VBAT", 3, 3, 7, 3, "F.Cu"], ["A", 3, 3.41, 7, 3.41, "F.Cu"]], "vias": []}
+    finding = routed.validate(routing, pads, [], 20, 20)[2][0]
+    assert finding["net"] == "VBAT"
+    assert finding["layer"] == "F.Cu"
+    assert finding["gap_mm"] == 0.16
+    assert finding["clearance_mm"] == 0.2
+    assert finding["against"] == "the A track on F.Cu"
+    assert "0.16 mm from the A track" in finding["message"]
+    assert "VBAT tracks 0.3 mm and A tracks 0.2 mm wide." in finding["message"]
+
+
+def test_missing_copper_lists_every_net_and_still_checks_geometry():
+    pads = [{"net": net, "shape": box(x, y, x + 0.5, y + 0.5), "front": True, "through": False}
+            for net, y in (("A", 10), ("B", 13)) for x in (10, 12)]
+    routing = {"segments": [["A", 0.5, 3, 3, 3, "F.Cu"]], "vias": []}
+    findings = routed.validate(routing, pads, [], 20, 20)[2]
+    assert len(findings) == 2
+    assert findings[0]["message"].startswith("No copper for net B.")
+    assert findings[1]["against"] == "board edge"
+
+
+def test_reports_are_capped():
+    pads = [{"net": "A", "shape": box(15, 15, 16, 16), "front": True, "through": False}]
+    routing = {"segments": [["UNKNOWN", 1, 1, 2, 2, "F.Cu"]] * 53, "vias": []}
+    findings = routed.validate(routing, pads, [], 20, 20)[2]
+    assert len(findings) == 51
+    assert findings[-1]["message"] == "3 more problems are not listed."
+
+
+def test_one_omitted_problem_uses_singular():
+    pads = [{"net": "A", "shape": box(15, 15, 16, 16), "front": True, "through": False}]
+    routing = {"segments": [["UNKNOWN", 1, 1, 2, 2, "F.Cu"]] * 51, "vias": []}
+    assert routed.validate(routing, pads, [], 20, 20)[2][-1]["message"] == "1 more problem is not listed."
+
+
+@pytest.mark.parametrize(("segment", "via", "text"), [
+    (["UNKNOWN", 1, 1, 2, 2, "F.Cu"], None, "Segment 0 names the net UNKNOWN, which no pad is on."),
+    (["A", 1, 1, 2, 2, "In1.Cu"], None, "Segment 0 is on In1.Cu, the GND plane; only GND copper may be drawn there."),
+    (["A", 1, 1, 1, 1, "F.Cu"], None, "Segment 0 of net A has no length."),
+    (None, ["UNKNOWN", 1, 1], "Via 0 names the net UNKNOWN, which no pad is on."),
+])
+def test_segment_errors_name_the_segment_and_reason(segment, via, text):
+    pads = [{"net": "A", "shape": box(15, 15, 16, 16), "front": True, "through": False}]
+    routing = {"segments": [segment] if segment else [], "vias": [via] if via else []}
+    assert routed.validate(routing, pads, [], 20, 20)[2][0]["message"] == text
+
+
+def test_a_via_keeps_its_distance_from_its_own_net():
+    pads = [{"net": "A", "ref": "J1", "number": "1", "shape": box(4, 4, 5, 5),
+             "front": True, "through": False}]
+    routing = {"segments": [], "vias": [["A", 4.5, 4.5], ["A", 4.6, 4.5]]}
+    findings = routed.validate(routing, pads, [], 20, 20)[2]
+    assert len(findings) == 3
+    assert any("pad J1.1 of its own net" in f["message"] for f in findings)
+    assert all("Vias keep this distance from every pad and via, also of their own net." in f["message"] for f in findings)
+
+
+def test_an_unlisted_pad_says_that_it_blocks_every_layer():
+    pads = [{"net": "A", "shape": box(15, 15, 16, 16), "front": True, "through": False},
+            {"net": "", "ref": "J1", "number": "MP", "shape": box(4, 4, 6, 6), "front": True, "through": False}]
+    routing = {"segments": [["A", 3, 5, 7, 5, "B.Cu"]], "vias": []}
+    assert "which the design does not list and which therefore blocks every layer" in (
+        routed.validate(routing, pads, [], 20, 20)[2][0]["message"])
+
+
+def test_a_gap_never_prints_as_the_required_clearance():
+    pads = [{"net": "A", "shape": box(15, 15, 16, 16), "front": True, "through": False},
+            {"net": "B", "shape": box(3, 3.29999, 7, 4), "front": True, "through": False}]
+    routing = {"segments": [["A", 3, 3, 7, 3, "F.Cu"]], "vias": []}
+    finding = routed.validate(routing, pads, [], 20, 20)[2][0]
+    assert finding["gap_mm"] == 0.1999
+    assert "0.1999 mm from" in finding["message"]
+
+
+def test_an_exhausted_budget_is_reported(monkeypatch):
+    monkeypatch.setattr(routed, "MAX_CHECKS", 0)
+    monkeypatch.setattr(routed, "MAX_REPORTED", 1)
+    pads = [{"net": "A", "shape": box(15, 15, 16, 16), "front": True, "through": False}]
+    routing = {"segments": [["UNKNOWN", 1, 1, 2, 2, "F.Cu"], ["UNKNOWN", 2, 2, 3, 3, "F.Cu"],
+                            ["A", 3, 3, 4, 3, "F.Cu"]], "vias": []}
+    findings = routed.validate(routing, pads, [], 20, 20)[2]
+    assert findings[0]["message"] == "Segment 0 names the net UNKNOWN, which no pad is on."
+    assert findings[1]["message"] == "The copper is too dense to check completely; the check stopped after 0 comparisons."
+    assert findings[2]["message"] == "1 more problem is not listed."
+
+
+def test_full_cap_precedes_budget_and_omitted_count(monkeypatch):
+    monkeypatch.setattr(routed, "MAX_CHECKS", 0)
+    pads = [{"net": "A", "shape": box(20, 20, 21, 21), "front": True, "through": False}]
+    routing = {"segments": [["UNKNOWN", 1, 1, 2, 2, "F.Cu"]] * 51 + [["A", 3, 3, 4, 3, "F.Cu"]], "vias": []}
+    findings = routed.validate(routing, pads, [], 30, 30)[2]
+    assert len(findings) == 52
+    assert findings[49]["message"].startswith("Segment 49 ")
+    assert findings[50]["message"] == "The copper is too dense to check completely; the check stopped after 0 comparisons."
+    assert findings[51]["message"] == "1 more problem is not listed."
+
+
+def test_plural_missing_nets_message():
+    pads = [{"net": net, "shape": box(x, y, x + 0.5, y + 0.5), "front": True, "through": False}
+            for net, y in (("A", 10), ("B", 13), ("C", 16)) for x in (10, 12)]
+    findings = routed.validate({"segments": [], "vias": []}, pads, [], 30, 30)[2]
+    assert findings[0]["message"] == ("No copper for 3 nets: A, B, C. Every net with two or more pads needs "
+                                       "segments or vias, unchanged nets included.")
+
+
+def test_tiny_positive_gap_is_described_as_touching():
+    pads = [{"net": net, "shape": box(x, 25, x + 1, 26), "front": True, "through": False}
+            for net, x in (("A", 20), ("B", 23))]
+    routing = {"segments": [["A", 10, 10, 10, 20, "F.Cu"],
+                            ["B", 10.20005, 10, 10.20005, 20, "F.Cu"]], "vias": []}
+    finding = routed.validate(routing, pads, [], 30, 30)[2][0]
+    assert finding["message"] == ("A track on F.Cu at (10, 10) touches the B track on F.Cu; "
+                                   "0.2 mm is required. Trace draws A tracks 0.2 mm wide.")
+    assert finding["at"] == [10, 10]
+    assert finding["gap_mm"] == 0
+
+
+@pytest.mark.parametrize(("segment", "at"), [
+    ([-5, -5, -4, -5], [-5, -5]),
+    ([50, 10, 52, 10], [52, 10]),
+    ([-3, 10, 5, 10], [-3, 10]),
+])
+def test_track_outside_board_names_position(segment, at):
+    pads = [{"net": "A", "shape": box(20, 20, 21, 21), "front": True, "through": False}]
+    routing = {"segments": [["A", *segment, "F.Cu"]], "vias": []}
+    finding = routed.validate(routing, pads, [], 30, 30)[2][0]
+    assert finding["message"] == (f"A track on F.Cu at ({at[0]}, {at[1]}) runs outside the board; "
+                                   "copper keeps 0.5 mm from its edge.")
+    assert finding["at"] == at
+    assert finding["gap_mm"] == 0
+
+
+def test_via_outside_board_names_position():
+    pads = [{"net": "A", "shape": box(20, 20, 21, 21), "front": True, "through": False}]
+    finding = routed.validate({"segments": [], "vias": [["A", -1, 5]]}, pads, [], 30, 30)[2][0]
+    assert finding["message"] == "A via at (-1, 5) lies outside the board; copper keeps 0.5 mm from its edge."
+    assert finding["gap_mm"] == 0
+
+
+def test_via_near_board_corner_reports_exact_gap():
+    pads = [{"net": "A", "shape": box(20, 20, 21, 21), "front": True, "through": False}]
+    finding = routed.validate({"segments": [], "vias": [["A", 0.7, 0.7]]}, pads, [], 30, 30)[2][0]
+    assert finding["message"] == "A via at (0.7, 0.7) is 0.4 mm from the board edge; 0.5 mm is required."
+    assert finding["gap_mm"] == 0.4
+    assert finding["at"] == [0.7, 0.7]
+
+
+def test_copper_edge_reaching_board_edge_still_touches():
+    pads = [{"net": "A", "shape": box(20, 20, 21, 21), "front": True, "through": False}]
+    finding = routed.validate({"segments": [["A", 0.05, 5, 3, 5, "F.Cu"]], "vias": []},
+                              pads, [], 30, 30)[2][0]
+    assert finding["message"] == "A track on F.Cu at (0.05, 5) touches the board edge; 0.5 mm is required."
+
+
+def test_exact_gap_between_vias_has_no_float_noise():
+    pads = [{"net": "A", "shape": box(20, 20, 21, 21), "front": True, "through": False}]
+    finding = routed.validate({"segments": [], "vias": [["A", 10, 10], ["A", 10.7, 10]]},
+                              pads, [], 30, 30)[2][0]
+    assert finding["message"] == ("A via at (10, 10) is 0.1 mm from the A via at (10.7, 10); "
+                                   "0.2 mm is required. Vias keep this distance from every pad and via, also of their own net.")
+    assert finding["gap_mm"] == 0.1
+
+
+@pytest.mark.parametrize(("other", "keepouts", "expected"), [
+    ({"net": "B", "ref": "U1", "number": "3", "no_connect": True}, [],
+     "pad U1.3 (not connected)"),
+    ({"net": "", "ref": "J1", "number": ""}, [], "a hole of J1"),
+    ({"net": "", "ref": "U5", "number": "", "stencil_only": True}, [], "a paste opening of U5"),
+    (None, [box(4, 4, 5, 5)], "a keepout from (4, 4) to (5, 5)"),
+])
+def test_via_reports_other_object(other, keepouts, expected):
+    pads = [{"net": "A", "shape": box(20, 20, 21, 21), "front": True, "through": False}]
+    if other:
+        pads.append({"shape": box(4, 4, 5, 5), "front": True, "through": False, **other})
+    finding = routed.validate({"segments": [], "vias": [["A", 4.5, 4.5]]}, pads, keepouts, 30, 30)[2][0]
+    assert finding["message"] == f"A via at (4.5, 4.5) touches {expected}; 0.2 mm is required."
+    assert finding["at"] == [4.5, 4.5]
+
+
+def test_point_never_displays_negative_zero():
+    pads = [{"net": "A", "shape": box(20, 20, 21, 21), "front": True, "through": False}]
+    finding = routed.validate({"segments": [], "vias": [["A", -0.00001, 5]]}, pads, [], 30, 30)[2][0]
+    assert finding["message"] == "A via at (0, 5) lies outside the board; copper keeps 0.5 mm from its edge."
+
+
 @pytest.mark.parametrize("segment", [
     ["A", 0.5, 4, 5, 4, "F.Cu"],
     ["A", 4, 4, 6, 4, "In1.Cu"],
@@ -251,7 +453,7 @@ def test_copper_under_a_pad_that_is_no_longer_listed_is_stale_not_invalid(tmp_pa
 
     data["routing"]["segments"] = [["A", 0.5, 5, 11, 5, "B.Cu"]]
     wrong = pcb.write_board(data, tmp_path / "wrong")
-    assert [f["code"] for f in wrong.findings if f["code"] in {"routing_stale", "invalid_routing"}] == ["invalid_routing"]
+    assert {f["code"] for f in wrong.findings if f["code"] in {"routing_stale", "invalid_routing"}} == {"invalid_routing"}
     assert "(segment " not in (tmp_path / "wrong").read_text()
 
 
