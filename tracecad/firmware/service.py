@@ -91,6 +91,12 @@ def ledger_for(store, name: str) -> Ledger:
     return Ledger(_ledger_root(store, name))
 
 
+def recorded_qualification(store, name: str, design: dict, revision: str) -> dict:
+    """The firmware qualification of a revision; a project that never used firmware gets no ledger."""
+    is_recorded = (_ledger_root(store, name) / "ledger.sqlite3").exists()
+    return evaluate(design, revision, ledger_for(store, name).snapshot(revision) if is_recorded else {})
+
+
 def _ledger_root(store, name: str) -> Path:
     return store.evidence_dir(name).parent / "firmware-lab"
 

@@ -24,6 +24,7 @@ HOSTED_TOOLS: dict[str, str | None] = {
     "project_evidence": "write",
     "project_rules": "write",
     "project_inspect": "read",
+    "project_review": "read",
     "project_notes": "read",
     "project_note": "write",
     "project_note_remove": "write",

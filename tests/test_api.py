@@ -53,6 +53,29 @@ def client(monkeypatch, tmp_path):
     return TestClient(create_app(StubStore(tmp_path), "secret"), base_url="http://localhost")
 
 
+def test_review_route_passes_revision_to_reader(client, monkeypatch):
+    from tracecad import review
+
+    monkeypatch.setattr(review, "read", lambda store, jobs, name, revision: store.inspect(name, revision))
+    headers = {"Authorization": "Bearer secret"}
+    response = client.get("/api/projects/demo/review?revision=rev2", headers=headers)
+    assert response.status_code == 200 and response.json()["revision"] == "rev2"
+    assert client.get("/api/projects/missing/review", headers=headers).status_code == 404
+
+
+def test_review_route_reads_a_real_project(tmp_path):
+    from tracecad.cli import example
+    from tracecad.store import Store
+
+    store = Store(tmp_path)
+    revision = store.save(example("led-circuit"), None)["revision"]
+    client = TestClient(create_app(store, "secret"), base_url="http://localhost")
+    response = client.get("/api/projects/led-circuit/review", headers={"Authorization": "Bearer secret"})
+    assert response.status_code == 200
+    assert response.json()["revision"] == revision
+    assert response.json()["kicad"]["state"] == "unknown"
+
+
 def test_api_requires_token_but_health_is_public(client):
     assert client.get("/api/health/ready").status_code == 200
     assert client.get("/api/projects").status_code == 401

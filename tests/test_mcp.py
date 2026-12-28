@@ -48,6 +48,28 @@ def call(server, tool_name, **arguments):
     return anyio.run(invoke)
 
 
+def test_review_tool_and_prompt(server, monkeypatch):
+    from tracecad import review
+    from tracecad.review_prompt import REVIEW_PROMPT
+
+    monkeypatch.setattr(review, "read", lambda store, jobs, name, revision: {"revision": revision, "name": name})
+    assert call(server, "project_review", name="board", revision="rev") == {"name": "board", "revision": "rev"}
+
+    async def prompt():
+        result = await server.get_prompt("review_engineering_warnings", {"project": "board"})
+        assert result.messages[0].content.text == REVIEW_PROMPT.replace("[project]", "board")
+
+    anyio.run(prompt)
+
+
+def test_review_tool_reads_a_real_project(tmp_path):
+    store = Store(tmp_path)
+    created = store.save(example("led-circuit"), None)
+    result = call(create_server(store), "project_review", name="led-circuit")
+    assert result["revision"] == created["revision"]
+    assert result["kicad"]["state"] == "unknown"
+
+
 def test_restore_reports_rules_lost_from_the_current_revision(tmp_path):
     from tracecad.engineering import evidence_rules
 

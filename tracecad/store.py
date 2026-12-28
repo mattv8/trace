@@ -8,7 +8,7 @@ import re
 import shutil
 import tempfile
 import uuid
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,6 +16,7 @@ from pathlib import Path
 SOURCE_FILES = ("design.json", "board.kicad_pro", "board.kicad_sch", "board.kicad_pcb")
 NO_CONNECT_HISTORY_LIMIT = 32
 HISTORY_LIMIT = 200
+UNREVIEWED_KEYS = frozenset({"evidence", "notes"})
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 IDENTIFIER = re.compile(r"[0-9a-f]{32}\Z")
 
@@ -71,6 +72,12 @@ def _modified_at(directory):
         return None
 
 
+def reopens(identifier: str, ruled: Collection[str]) -> bool:
+    """Say whether a design change reopens this record."""
+    return (identifier in {"engineering-review", "pin-review"} or identifier in ruled
+            or identifier.startswith(("pcbway-", "overhang-")))
+
+
 def _reopen_reviews(design: dict, previous: Path, *, source_changed=False) -> dict:
     from .engine import Design
     from .engineering import reopened_ids
@@ -80,14 +87,10 @@ def _reopen_reviews(design: dict, previous: Path, *, source_changed=False) -> di
     if not isinstance(prior, dict):
         prior = {}
     if source_changed or any(current.get(key) != prior.get(key) for key in current.keys() | prior.keys()
-                             if key not in {"evidence", "notes"}):
+                             if key not in UNREVIEWED_KEYS):
         reopened = reopened_ids(current) | reopened_ids(prior)
         for entry in current["evidence"]:
-            if (
-                entry["id"] in {"engineering-review", "pin-review"}
-                or entry["id"] in reopened
-                or entry["id"].startswith(("pcbway-", "overhang-"))
-            ):
+            if reopens(entry["id"], reopened):
                 entry["status"] = "open"
     return current
 

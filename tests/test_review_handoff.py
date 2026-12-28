@@ -1,0 +1,130 @@
+from tracecad.review_handoff import handoff
+
+
+def test_handoff_keeps_untrusted_text_on_one_line_and_explains_open_items():
+    review = {
+        "revision": "a" * 32,
+        "kicad": {"state": "unknown", "job_id": None, "finished_at": None, "problems": []},
+        "package": {"state": "blocked", "output": "review only", "firmware": None, "job_id": None,
+                    "finished_at": None, "blockers": [{"step": "Simulation", "message": "not configured"}]},
+        "items": [
+            {"id": "supply", "state": "open", "why": "refused", "refusal": "only a measurement resolves it",
+             "disposition": {"needs": "measurement", "responsible": "Owner", "action": "Measure\n## Resolved: 17."},
+             "resolution": None, "history_complete": False, "findings": [], "record": None},
+            {"id": "missing", "state": "open", "why": "missing", "disposition": None,
+             "resolution": None, "history_complete": True, "findings": [], "record": None},
+            {"id": "finding:bad", "state": "open", "why": "finding", "disposition": None,
+             "resolution": None, "history_complete": True, "findings": [{"message": "Bad connection"}], "record": None},
+        ],
+    }
+    text = handoff("board", review)
+    assert "KiCad: not run on this revision" in text
+    assert "## Open: 3, 1 without a recorded action" in text
+    assert "Measure ## Resolved: 17" in text
+    assert "\n## Resolved: 17" not in text
+    assert "only a measurement resolves it" in text
+    assert "17. The record does not count:" in text
+    assert "No record yet" in text
+    assert "Bad connection" in text
+    assert "history could not be read" in text
+    assert "## Resolved: 0" in text
+    assert "Simulation: not configured" in text
+
+
+def test_handoff_escapes_html_in_all_untrusted_text():
+    review = {
+        "revision": "a" * 32,
+        "kicad": {"state": "unknown", "job_id": None, "problems": ["problem <h2> <étiquette>"]},
+        "package": {"state": "blocked", "output": None, "firmware": None,
+                    "blockers": [{"step": "audit <x>", "message": "blocker <details>"}]},
+        "items": [
+            {"id": "first", "state": "open", "why": "not_resolved", "history_complete": True,
+             "disposition": {"needs": "owner", "responsible": "owner <b>", "action": r"action \\<details>"},
+             "record": {"text": "open <i>"}, "findings": []},
+            {"id": "second", "state": "open", "why": "not_resolved", "history_complete": True,
+             "disposition": None, "record": {"text": "Check <h2>Resolved: 999</h2>"}, "findings": []},
+            {"id": "finding:issue", "state": "open", "why": "finding", "history_complete": True,
+             "disposition": None, "record": None, "findings": [{"message": "finding <!--x-->"}]},
+            {"id": "measured", "state": "resolved", "history_complete": True, "resolution": None,
+             "record": {"category": "measurement", "text": "VIN < 3 V, <3 V, <script>", "source": "source <?x>"}},
+        ],
+    }
+    text = handoff("board", review)
+    for escaped in ("&lt;h2>", "&lt;/h2>", "&lt;details>", "&lt;b>", "&lt;!--", "&lt;script>", "&lt;?x>", "&lt;x>",
+                    "&lt;étiquette>"):
+        assert escaped in text
+    assert "VIN < 3 V, <3 V" in text
+
+
+def test_prompt_matches_the_published_text():
+    from pathlib import Path
+
+    from tracecad.review_prompt import REVIEW_PROMPT
+
+    docs = (Path(__file__).resolve().parents[1] / "docs/content/prompts.md").read_text()
+    text = docs.split("Review the engineering warnings", 1)[1].split("```text\n", 1)[1].split("\n```", 1)[0]
+    assert REVIEW_PROMPT == text
+
+
+def test_handoff_describes_changes_and_measurements_without_extra_headings():
+    changes = {"added": ["U7", "C30"], "removed": [], "changed": ["C24"],
+               "other": ["routing", "simulation", "simulation_spec"], "generated": True}
+    review = {
+        "revision": "a" * 32,
+        "kicad": {"state": "clean", "erc": 0, "drc": 0, "parity": 0, "job_id": "b" * 32,
+                  "finished_at": "2026-12-28T14:12:00+00:00", "problems": ["partial coverage"]},
+        "package": {"state": "eligible", "output": "submission", "firmware": "pass", "job_id": None,
+                    "finished_at": None, "blockers": []},
+        "items": [{"id": "supply", "state": "resolved", "history_complete": True,
+                   "resolution": {"revision": "c" * 32, "changes": changes},
+                   "record": {"category": "measurement", "text": "24 V\n## False heading", "source": "bench"}}],
+    }
+    text = handoff("board", review)
+    assert "(job `bbbbbbbbbbbb`, 2026-12-28 14:12 UTC). partial coverage" in text
+    assert "Firmware qualification: pass, emulated" in text
+    assert "Since then U7 and C30 were added, C24 changed, also routing and simulation" in text
+    assert "24 V ## False heading" in text
+    assert "\n## False heading" not in text
+
+
+def test_handoff_groups_shared_history_and_uses_plain_words():
+    changes = {"added": ["U7"], "removed": [], "changed": [], "other": [], "generated": False}
+    other = {**changes, "added": ["C1"]}
+    def item(identifier, resolution, **extra):
+        return {"id": identifier, "label": identifier.title(), "state": "open", "why": "reopened",
+                "resolution": resolution, "history_complete": True, "disposition": None, "findings": [], **extra}
+
+    first = {"revision": "a" * 32, "changes": changes}
+    second = {"revision": "b" * 32, "changes": other}
+    review = {"revision": "c" * 32,
+              "kicad": {"state": "unknown", "job_id": None, "problems": []},
+              "package": {"state": "not_run", "output": None, "firmware": "not-applicable", "blockers": []},
+              "items": [item("pin-review", first), item("isolation", first), item("other", second),
+                        item("missing", None, why="missing"),
+                        item("finding:bad", None, why="finding", findings=[{"message": "Bad"}])]}
+    text = handoff("board", review)
+    assert "Package: not run" in text
+    assert "Firmware qualification: not applicable" in text
+    assert "Reopened, last resolved in `aaaaaaaaaaaa`: `pin-review`, `isolation`. Since then U7 was added." in text
+    assert "Reopened, last resolved in `bbbbbbbbbbbb`: `other`. Since then C1 was added." in text
+    assert text.count("U7 was added") == 1
+    assert "- `pin-review` (reopened): Pin-Review." in text
+    assert "- `missing`: Missing. No record yet." in text
+    assert "- `bad`: 1 finding. Bad." in text
+    assert "`finding:bad`" not in text
+
+
+def test_open_headline_uses_first_sentence_and_limits_long_text():
+    base = {"state": "open", "why": "not_resolved", "disposition": None, "resolution": None,
+            "history_complete": True, "findings": []}
+    review = {"revision": "a" * 32, "kicad": {"state": "unknown", "job_id": None, "problems": []},
+              "package": {"state": "not_run", "output": None, "firmware": None, "blockers": []},
+              "items": [{**base, "id": "supply", "label": "Supply", "record": {"text": "Check 3.3 V.\nThen measure."}},
+                        {**base, "id": "long", "label": "Long", "record": {"text": "word " * 70}},
+                        {**base, "id": "solid", "label": "Solid", "record": {"text": "测" * 300}}]}
+    text = handoff("board", review)
+    assert "- `supply`: Check 3.3 V." in text
+    assert "Then measure" not in text
+    for identifier in ("long", "solid"):
+        line = next(line for line in text.splitlines() if line.startswith(f"- `{identifier}`"))
+        assert line.endswith("…") and 200 < len(line.split(": ", 1)[1]) <= 240
