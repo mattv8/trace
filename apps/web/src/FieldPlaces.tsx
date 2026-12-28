@@ -46,6 +46,6 @@ export function FieldPlaces({ field, selectedNet, onNet }: FieldPlacesProps) {
     {places.length > FIRST_ROWS && (showsAll || rows.length < places.length) && <button type="button" className="btn" data-variant="link" aria-expanded={showsAll} aria-controls="field-places"
       onClick={() => setShowsAll(!showsAll)}>{showsAll ? 'Show fewer' : `Show ${places.length - rows.length} more`}</button>}
     {isApproximate(selectedNet) && <p className="muted" data-field-approximate={selectedNet}>
-      {selectedNet} is ideal in this circuit. The picture shows its resistive drop only, and the split between parallel parts is approximate.</p>}
+      <span className="mono">{selectedNet}</span> is approximate.{nets[selectedNet].reason && ` ${nets[selectedNet].reason}`}</p>}
   </section>
 }

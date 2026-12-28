@@ -284,6 +284,24 @@ def test_current_between_touching_pads_only_is_no_reason_to_refuse(tmp_path):
     assert summary["nets"]["SIG"]["state"] != "missing"
 
 
+def test_a_routed_net_with_one_known_voltage_is_not_said_to_lack_copper(tmp_path):
+    """The circuit gives SIG one voltage. Its track still has a drop and a density."""
+    summary = _summary(tmp_path, _record(_pads(STEP)), mesh_mm=0.4)
+    net = summary["nets"]["SIG"]
+    assert {"drop", "density"} <= {place["kind"] for place in summary["places"] if place["net"] == "SIG"}
+    assert net["state"] == "approximate" and net["drop_range"][1] > 0
+    assert net["reason"] == (
+        "The simulated circuit has one voltage for all pads of this net. The drop along its copper is therefore "
+        "calculated from resistance alone, and parallel parts share its current as if their pads were joined directly.")
+
+
+def test_a_net_with_open_copper_names_its_pads(tmp_path):
+    text = BoardText().part("J1", p1=("SIG", 3, 5)).part("R1", p1=("SIG", 27, 5)).track("SIG", (3, 5), (12, 5))
+    text.plane("GND", (0, 0, 30, 10))
+    net = _summary(tmp_path, _record({("J1", "1"): STEP, ("R1", "1"): -STEP}), text, mesh_mm=0.4)["nets"]["SIG"]
+    assert (net["state"], net["reason"]) == ("missing", "the copper of SIG is open between J1.1 and R1.1")
+
+
 def _strips(count=24):
     """Pours of 0.9 mm: too narrow for a plane at 0.4 mm, and wide enough at 0.2 mm."""
     text = BoardText().part("J1", p1=("SIG", 3, 5), p2=("GND", 1, 5)).part("R1", p1=("SIG", 47, 5), p2=("GND", 49, 5))
