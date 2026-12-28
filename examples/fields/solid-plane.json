@@ -1,0 +1,56 @@
+{
+  "name": "solid-plane",
+  "width": 50,
+  "height": 26,
+  "layers": 4,
+  "autoroute": true,
+  "notes": [
+    "Exploratory field example, not a fabrication approval. One 5 V trace over a ground plane that has no slot. Compare it with slotted-plane: both have the same circuit, so ngspice gives the same waveform for both.",
+    "Only the V5 trace is routed. Ground is the In1.Cu plane, so the plane carries the whole return current."
+  ],
+  "components": [
+    {"ref": "J1", "value": "Supply", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", "x": 5, "y": 13, "pins": {"1": "V5", "2": "GND"}},
+    {"ref": "J2", "value": "Load", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", "x": 44, "y": 13, "pins": {"1": "V5", "2": "GND"}}
+  ],
+  "routing": {
+    "fingerprint": "7d2e72383b799a6fa8675af79dd7b5aad60c486af596aa79c4252b1f80e70edb",
+    "segments": [["V5", 5, 13, 44, 13, "F.Cu"]],
+    "vias": []
+  },
+  "simulation_spec": {
+    "version": 1,
+    "ground": "GND",
+    "bindings": {
+      "J1": {"model": "port", "pin_map": {"supply": "1", "ground": "2"}},
+      "J2": {"model": "port", "pin_map": {"load": "1", "ground": "2"}}
+    },
+    "requirements": {
+      "load-voltage": "Source: illustrative limit for this example, not a device specification. The load pad keeps 4.75 V (5 V - 5 %) while its current steps by 1 A."
+    },
+    "testbenches": [
+      {
+        "id": "load-step",
+        "analysis": "tran",
+        "duration_s": 4e-06,
+        "step_s": 1e-09,
+        "sources": [{"id": "supply", "net": "V5", "kind": "dc", "value": 5, "resistance_ohm": 0.02}],
+        "loads": [
+          {
+            "id": "device",
+            "net": "V5",
+            "current": {"kind": "pulse", "value": 1.1, "low": 0.1, "delay_s": 5e-07, "rise_s": 5e-08, "fall_s": 5e-08, "width_s": 2e-06, "period_s": 0.001, "knee_v": 1}
+          }
+        ],
+        "probes": [
+          {"id": "input", "kind": "voltage", "net": "V5"},
+          {"id": "supply-current", "kind": "current", "source": "supply"}
+        ],
+        "corners": [{"id": "nominal"}],
+        "assertions": [
+          {"id": "load-stays-in-range", "requirement": "load-voltage", "probe": "input", "metric": "min", "minimum": 4.75},
+          {"id": "step-happens", "requirement": "load-voltage", "probe": "supply-current", "metric": "peak_abs", "minimum": 1}
+        ]
+      }
+    ]
+  }
+}
