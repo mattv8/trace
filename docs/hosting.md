@@ -92,6 +92,8 @@ exact `solver_version`, so submissions stay blocked until the operator reviews
 runs from the new solver and updates the approval record. The image's 45.2 carries
 three speed patches of Trace and still reports `45.2`, so the version in an approval
 is `45.2` as well. The version alone does not show which build of 45.2 solved a run.
+Upgrade `web` and `worker` together before you add `characterized` to an approval:
+a release that does not know this key refuses the whole file.
 
 Identity migration `004_github.sql` adds GitHub identities, sign-in attempts
 and access requests, and allows a linked account to have no password.

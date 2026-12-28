@@ -172,6 +172,35 @@ def test_capabilities_and_inspect_return_revision_and_safe_summary(store, monkey
     assert "/Users" not in json.dumps(result)
 
 
+def test_inspect_names_what_the_design_lacks_without_reading_the_approvals(store, monkeypatch):
+    from tracecad.sim import qualification
+
+    monkeypatch.setattr(qualification, "load_approvals", lambda: pytest.fail("a reader of the design learned about the approvals"))
+    set_spec(store)
+    found = tools.inspect_design(store, "demo", None, hosted=True)["qualification"]
+    assert found["packaged"] == []
+    assert "Bindings that do not pin the digest of their model: R1. Bind these parts again." in found["blockers"]
+    assert not any("operator" in blocker for blocker in found["blockers"])
+
+
+def test_inspect_preserves_long_preflight_instruction(store, monkeypatch):
+    from tracecad.sim import qualification
+
+    set_spec(store)
+    design = store.inspect("demo")["design"]
+    binding = design["simulation_spec"]["bindings"]["R1"]
+    design["components"] = [{**design["components"][0], "ref": f"R{i}"} for i in range(1, 221)]
+    design["simulation_spec"]["bindings"] = {
+        f"R{i}": {**binding, "parameters": {"value": 1000}} for i in range(1, 221)
+    }
+    monkeypatch.setattr(tools, "_select", lambda *args: ("revision", design))
+    fake_service(monkeypatch, inspect_design=lambda design: {})
+    expected = qualification.preflight(design)
+    row = next(line for line in expected["blockers"] if line.startswith("Passive parts whose binding sets the value:"))
+    assert len(row) > 1000 and row.endswith("Remove it there; the value comes from the BOM.")
+    assert tools.inspect_design(store, "demo")["qualification"] == expected
+
+
 def test_model_search_and_inspect_exclude_private_on_hosted(monkeypatch):
     private = {
         "id": PRIVATE,

@@ -669,7 +669,8 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
     @expose
     def simulation_inspect(name: str, revision: str | None = None) -> dict:
         """Show benches, corners and model coverage for a revision's simulation_spec. Parts without a bound model appear
-        as missing; bind them with model_bind before trusting a result."""
+        as missing; bind them with model_bind before trusting a result. qualification lists what the design still lacks
+        for manufacturing, before any approval exists."""
         return simulation.inspect_design(store, name, revision, hosted=hosted)
 
     @expose
@@ -687,7 +688,8 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         """Bind a component to a model with pin_map {model terminal: component pin} and parameters, and save a revision.
         Needed for every part of a simulated design: add the part with schematic_apply, then bind it. pin_map must
         cover the part's connected pins. Read model_inspect for terminals and parameters; compare the pin numbers with
-        the datasheet."""
+        the datasheet. A packaged part also takes operating_limits, for example {"vdd-gnd": [-0.3, 3.6], "sink": [0, 0.001],
+        "temperature_c": [20, 30]}: a run in which the part leaves them gives no result."""
         return simulation.model_bind(store, name, expected, ref, binding, hosted=hosted)
 
     @expose
@@ -725,7 +727,8 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def simulation_qualify(name: str, revision: str | None = None) -> dict:
-        """Queue the existing manufacturing job, whose simulation gate decides. Follow job_status."""
+        """Queue the existing manufacturing job, whose simulation gate decides. Follow job_status. simulation_inspect shows
+        beforehand what the design still lacks."""
         return simulation.qualify(store, name, revision, hosted=hosted)
 
     @expose

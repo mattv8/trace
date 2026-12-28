@@ -13,7 +13,9 @@ findings before choosing any files.
    limitations. The worker runs the models itself. Missing, partial, failed
    or unsupported simulations block the submission ZIP. The garage controller's
    circuit model has a three-corner ngspice qualification; see [buck-model.md](buck-model.md)
-   for its limits. The LED example currently has a partial model.
+   for its limits. The LED example currently has a partial model. For a design
+   with `simulation_spec`, the blockers name what the design still lacks, even
+   before an operator approval exists.
 3. Compare the BOM, manufacturer part numbers, fitted quantities and placement
    against the assembly drawing. Confirm the stackup, copper weights, finish,
    tolerances, slots, assembly sides and sourcing choices with
