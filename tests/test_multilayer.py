@@ -104,6 +104,7 @@ def test_oversized_board_fails_explicitly():
     segments, vias, findings = route_multilayer([smd("SIG", 3, 5), smd("SIG", 50, 5)], [], 61, 10)
     assert segments == [] and vias == []
     assert [finding["code"] for finding in errors(findings)] == ["route_limit"]
+    assert "61 x 10 mm with 2 pads" in findings[0]["message"]
 
 
 def test_routing_is_deterministic():
@@ -217,3 +218,15 @@ def test_two_layer_vias_keep_the_wider_clearance_to_each_other():
     allowed = [(x, y) for x in range(85, 116) for y in range(85, 116) if router._via_ok("A", x, y)]
     assert allowed
     assert min(((x - 100) ** 2 + (y - 100) ** 2) ** 0.5 * 0.1 for x, y in allowed) >= 0.6 + 0.25
+
+
+def test_router_limits_include_the_board_dimensions():
+    from tracecad.multilayer import beyond_limits
+
+    assert beyond_limits(300, 60, 60) is None
+    assert beyond_limits(301, 60, 60) is not None
+    assert beyond_limits(300, 60.1, 60) is not None
+    assert beyond_limits(300, 60, 60.1) is not None
+    assert "50 x 40 mm with 389 pads" in beyond_limits(389, 50, 40)
+    assert "60.0001 x 60 mm" in beyond_limits(300, 60.0001, 60)
+    assert "60.0000001 x 60 mm" in beyond_limits(300, 60.0000001, 60)

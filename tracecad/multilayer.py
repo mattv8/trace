@@ -74,11 +74,20 @@ class _BudgetExceeded(Exception):
     pass
 
 
+def beyond_limits(pad_count: int, width: float, height: float) -> str | None:
+    """Why the automatic router cannot take this board, or None."""
+    if width <= MAX_BOARD_MM and height <= MAX_BOARD_MM and pad_count <= MAX_PADS:
+        return None
+    return (f"The automatic router takes boards up to {MAX_BOARD_MM:g} x {MAX_BOARD_MM:g} mm with {MAX_PADS} pads; "
+            f"this one is {str(width).removesuffix('.0')} x {str(height).removesuffix('.0')} mm with {pad_count} pads. "
+            "An external router can do it: "
+            "pcb_route_export writes a four-layer board for one, and pcb_route_check takes the copper back.")
+
+
 def route_multilayer(pads, keepouts, width, height, stackup=FOUR_LAYERS):
     """Return (segments, vias, findings) for every net with two or more pads."""
-    if width > MAX_BOARD_MM or height > MAX_BOARD_MM or len(pads) > MAX_PADS:
-        return [], [], [_finding("route_limit", f"Routing supports up to {MAX_BOARD_MM:g} mm "
-                                 f"boards with {MAX_PADS} pads.")]
+    if reason := beyond_limits(len(pads), width, height):
+        return [], [], [_finding("route_limit", reason)]
     router = _Router(pads, keepouts, width, height, stackup)
     nets = {}
     for pad in pads:
