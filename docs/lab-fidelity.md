@@ -10,8 +10,9 @@ a board for manufacturing.
 the same nine of 427 checks fail in 53 packaged garage cases. The converter
 and multiplexer campaigns have the same verdicts as on `0f8836b`. With R15 at 33 kΩ,
 the unrestricted tolerance search passes with about 66 mV to spare in the tested cases;
-the restricted search also passes. A stricter check of the converter's current limit is
-[not complete](variability.md#what-the-result-does-not-cover). The [study results](variability.md#example-the-garage-transfer)
+the restricted search also passes. With the converter's current limit set to
+recover, the lowest simulated rail was 3.06626 V
+([details](variability.md#what-the-result-does-not-cover)). The [study results](variability.md#example-the-garage-transfer)
 name the tested revision. The declared `100 → 53.3 µs` packaged firmware pair remains unverified.
 These results apply to the tested designs and conditions; none approves the current garage board.
 
@@ -338,7 +339,7 @@ See the [converter evidence](buck-model.md#evidence) for the separate expanded c
 
 Open: with an input close to the output, the real part lowers its frequency at half load where the model does not, so
 its ripple can be twice the modelled one. In an overload the averaged form shows too little current where a pulse would
-have to be shorter than the minimum on-time. The model's current limit does not give the ramp back, unlike TI's
+have to be shorter than the minimum on-time. By default the model's current limit does not give the ramp back, unlike TI's
 simulation model; see [how the forms work](buck-model.md#how-the-forms-work). See also the [limits](buck-model.md#limits).
 
 ### 5. Combined tolerances
@@ -348,11 +349,9 @@ With R15 at 33 kΩ, the 58-input `every-range` search passes all
 3.066299 V against the 3.0 V limit. On Linux arm64 all 3,052 cases pass,
 with a lowest rail of 3.066280 V. With the earlier 51 kΩ
 the lowest rail was 3.0253 V. The search cannot
-prove there is no worse combination. A stricter check with a trial model, whose
-current limit recovers as in TI's simulation model, found no case below 3.066 V.
-But four of its 2,614 x86-64 cases have no result, because the solver
-stopped, so that check is
-[not complete](variability.md#what-the-result-does-not-cover). The 20 % ramp
+prove there is no worse combination. With a recovering current limit, the
+lowest simulated rail was 3.06626 V across six variants on two machines
+([details](variability.md#what-the-result-does-not-cover)). The 20 % ramp
 spread is assumed. TI recommends no input below 4.2 V, and the part is not
 specified there. See the
 [study results](variability.md#example-the-garage-transfer) for finer checks and

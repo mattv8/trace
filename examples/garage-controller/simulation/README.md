@@ -121,9 +121,9 @@ because its I²t limit holds only for pulses up to 1 ms.**
 
 ## When the tolerances move together
 
-Two studies move 58 inputs of this circuit together and look for the lowest
+Three studies move 58 inputs of this circuit together and look for the lowest
 3.3 V rail. The ESP32 needs at least 3.0 V. With release ngspice 45.2 on Linux
-x86-64 both **pass**:
+x86-64 the two default-limit studies **pass**:
 
 - `every-range` allows every combination. The lowest rail of its 2,785 cases
   is 3.066299 V, 66 mV above the limit.
@@ -132,14 +132,17 @@ x86-64 both **pass**:
   3,022 cases is 3.066293 V. It dates from the time when
   `every-range` failed and stays for comparison. The rule cannot tell which
   combinations a real part can have.
+- `recovering-limit` uses `every-range` with the `recovering` bench corner,
+  setting U2's `slope_recovery` to 200 and `slope_after_period` to 0.225.
 
 With the earlier 51 kΩ for R15 instead of 33 kΩ, the lowest rail was
 3.025327 V. The supply monitor now asks for the change to USB at 4.68 V instead of
 4.24 V.
 
-This is the result with the model as released. A stricter check with a current
-limit that recovers found no case below 3.066 V, but it is
-[not complete](../../../docs/variability.md#what-the-result-does-not-cover).
+With a recovering current limit, the lowest simulated rail was 3.06626 V,
+66.26 mV above the limit. The first x86-64 attempt was incomplete. All six
+variants passed on arm64 and in the full x86-64 repeat at lower machine load
+([details](../../../docs/variability.md#what-the-result-does-not-cover)).
 
 Until 26 December 2026, also with 51 kΩ but with a wider range of one input, `every-range` **failed**: 343 of 2,715 cases fell below
 3.0 V, the lowest to 2.907651 V. The range was too wide. Slope
@@ -156,11 +159,9 @@ What this does not show:
   exists. With 51 kΩ the `rated-converter` search on arm64 missed the lowest rail that the
   x86-64 search found, and ended 41 mV higher. The counts say nothing about
   yield, and nothing was measured on a board.
-- Slope compensation lowers the model's current limit for good. TI's simulation
-  model gives it back over time. A trial with that recovery, which Trace does
-  not contain, gave 3.066309 V as the lowest rail of 2,614
-  x86-64 cases. Four of them have no result, because the solver stopped. The
-  same four combinations have a result on arm64, at 3.066 V or more.
+- By default slope compensation lowers the model's current limit for good.
+  Optional recovery approximates TI's simulation model; see the
+  [stricter check](../../../docs/variability.md#what-the-result-does-not-cover).
 - After the loss of the 12 V supply, the converter's input falls below 4.2 V,
   the lowest that TI recommends. How the part behaves there is not specified.
   With a resistance of its high-side switch of up to 0.70 Ω, 1.5 times TI's

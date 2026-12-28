@@ -145,6 +145,8 @@ Values are in SI units. Currents refer to the inductor.
 | `compensation_resistance`, `compensation_capacitance`, `compensation_hf_capacitance` | 20 kΩ, 1.5 nF, 10 pF | Series R and C, and the parallel C, at the amplifier output |
 | `current_gain` | 10 A/V | Peak inductor current per volt of amplifier output |
 | `slope_compensation` | 1 A/µs | Ramp subtracted from the peak command |
+| `slope_recovery` | 0 | 0 disables recovery; otherwise 1 to 100,000 pulses over which the first-period ramp returns to the command. TI's simulation model uses about 200 |
+| `slope_after_period` | 0 | Share of the ramp that continues beyond one period, from 0 to 1. TI's simulation model uses 0.225 |
 | `peak_limit`, `valley_limit` | 6 A, 4.5 A | High-side limit [at a very short on-time](#how-the-forms-work), and the current below which the next pulse may start |
 | `minimum_peak` | 0.6 A | Smallest pulse in light-load operation |
 | `zero_cross` | 50 mA | Current at which the low side turns off with diode emulation |
@@ -191,7 +193,8 @@ and a deep dropout do not reach the current limit.
 
 **Peak limit.** The slope compensation lowers the limit during the pulse. After an
 on-time t, counted from the request of the pulse, the pulse ends at
-`peak_limit` − `slope_compensation` · t. One period is the longest t that counts.
+`peak_limit` − `slope_compensation` · t by default. One period is the longest t
+that counts with the defaults.
 
 | Converter | Declared | Overload at a duty cycle of 40 to 45 % | Drop-out, from one period on |
 |---|---|---|---|
@@ -205,14 +208,28 @@ about 35 %. The model lowers it from the first moment on. At 35 % duty the
 reduction is 12 % of the declared limit with the default values and 14 % for
 the LMR36510A. If the two slopes then agree, that difference in amperes remains.
 
-The limit never recovers in this model. TI's simulation model (SNVMBX9 Rev. A,
-[see below](#tis-simulation-model)) adds the ramp of the last pulses back to the
-command, averaged over about 200 pulses; beyond one clock period its ramp goes
-on at 22.5 % of its slope. Figure 7-6 of SNVSBD7B shows a rise of similar
+By default the limit never recovers. Set `slope_recovery` to 200 and
+`slope_after_period` to 0.225 to approximate TI's simulation model (SNVMBX9
+Rev. A, [see below](#tis-simulation-model)). It returns the first-period ramp
+of earlier pulses to the command, averaged over the given number of pulses, and
+continues the ramp at 22.5 % beyond one period. The option is off by default
+because it narrowly misses the figure 8-18 overshoot check.
+
+For period T and slope S, the turn-off level is command − S·T times
+`min(t/T, 1) + slope_after_period * max(t/T - 1, 0) - returned`.
+After each pulse, `returned` moves toward `min(t_on/T, 1)` by
+`1 - exp(-1/slope_recovery)`. The command is capped at `peak_limit` and, with
+diode emulation, the level is at least `minimum_peak`. A pulse begins only below
+the valley limit; maximum on-time can end it below both limits. The converter
+retains `returned` while off. A declared output voltage initializes it to output
+over input voltage if soft start has finished, otherwise zero. An externally held
+output or a declared switch-pin voltage alone does not establish pulse history.
+
+Figure 7-6 of SNVSBD7B shows a rise of similar
 duration on one part of TI: at a constant valley of 1.43 A the peak climbs to
 2.20 A with time constants of 5.7 and 6.5 ms in two bursts, read from the
-figure. A trial of this model with that recovery, which is not part of this
-repository, gave 7.7, 6.6, 5.6 and 4.5 ms at 12, 24, 48 and 60 V in. Its peak
+figure. An earlier trial of recovery gave 7.7, 6.6, 5.6 and 4.5 ms at
+12, 24, 48 and 60 V in. Its peak
 rose by 285 to 107 mA, that of the figure by 92 and 32 mA. TI does not state
 the input voltage of the figure, so the size of the rise stays open.
 
@@ -225,7 +242,24 @@ per period at 340 kHz it holds only 0.79 A at 4.5 V in. In dropout at 4.5 V in
 and a 5 V set point it gives 3.41 V at 0.9 A, where the longest pulse allows
 4.14 V. With the recovery, both forms of the trial held 3.3 V within 1 % at
 97 % of the load of equation 1, with the lowest limits, at both ends of the ramp
-range and at 4.5, 5, 7 and 12 V in.
+range and at 4.5, 5, 7 and 12 V in. We did not repeat the trial's rise
+and load tests with the final model.
+
+With recovery enabled, the averaged form follows input voltage and diode drop
+through two states with a tenth-period time constant. Without these states the
+pulse formulas depend on each other at one instant beyond one period, and
+rounding while off or a source resistance can stop ngspice with "Timestep too
+small". Settled values are unchanged, but a fast input reaches the pulses late:
+in a simulated 5.25 V to 3.7 V dip lasting 0.4 µs, the lowest output moved by
+3 mV. With `forced_pwm`, recovery is not qualified in dropout or reverse current.
+
+The following comparison used a development version before the final peak
+and pulse timing corrections. We did not repeat it with the final model.
+At 756 simulated steady dropout and overload points, the averaged form
+was at most 20 mV above the pulse-by-pulse form. With a constant-current
+overload it was more than 20 mV lower at 30 points, by up to 84 mV, and by
+1.07 V at one collapsed output (lowest limits, late share 0, 5.5 V input,
+1.3 A). In 360 simulated supply losses it was never more than 10 mV above.
 
 **Power.** At every moment the input takes the power that the switches put into the
 switch pin, and losses that are never negative. This also holds during a start, an
@@ -439,7 +473,7 @@ times the processor time of version 2 in five garage stress cases. In
 ## Versions of `lmr36510a`
 
 A design that pins a model digest keeps its version. Every other design uses
-version 4. Version 3 and later read the real feedback divider and refuse the
+version 5. Version 3 and later read the real feedback divider and refuse the
 parameters `feedback_ratio`, `efficiency`, `current_limit`, `maximum_duty`,
 `loop_r`, `kp` and `ki` of the older ones. Remove them, or pin version 2 with
 the digest `d412cf755438f6ffcadc7e2c03f1558c207eac08426e8911d33ce815ac2d59a0`.
@@ -451,13 +485,16 @@ To pin version 3, use digest
 | 1, 2 | Assumed constants, fixed efficiency of 80 % | Overstate load steps two to four times. The output floats up without load, further in an operating point than in a transient. Version 3 holds it as the switching form does |
 | 3 | Derived from published curves | Conduction modes, losses and dropout as described here. Needs the inductor at the switch pin. Stated slope compensation range: 0.32 to 0.64 A/µs |
 | 4 | Derived from published curves | Same circuits as version 3; only the stated slope compensation range differs |
+| 5 | Derived from published curves | Optional slope recovery and late ramp; defaults write the same circuits as version 4 |
 
 The built-in garage circuit model has its own averaged converter with the
 constants of version 2 and shares its errors. The example in
-`examples/garage-controller` uses version 4. Pass `--model lmr36510a=2` to its
+`examples/garage-controller` uses version 5 with the same default circuit; its
+`recovering-limit` study enables recovery. Pass `--model lmr36510a=2` to its
 scripts to repeat an older result.
 
-The switching form's version 2 likewise writes the same circuits as version 1;
+The switching form's version 3 adds the same options and writes the same default
+circuits as version 2. Version 2 likewise writes the same circuits as version 1;
 only the stated range of the slope compensation differs. Version 3 of the
 averaged form and version 1 of the switching form keep their old range in the
 record. Lab shows a notice that the upper end of that range was twice TI's
@@ -469,12 +506,12 @@ TI offers an [unencrypted PSpice transient model, SNVMBX9 Rev. A](https://www.ti
 for the LMR36510A. Its ramp confirms the estimate above: 0.79 A per period,
 ending at a fixed voltage, so it follows the clock. The earlier range reached
 1.6 A per period at 400 kHz, twice that value. TI's loop gain and zero, 34 A/V
-and 5.3 kHz, equal ends of the ranges above. TI's model gives the ramp back
-([Peak limit](#how-the-forms-work)), ours does not. The trial with that
-recovery met every published value that the tests check except the overshoot of
-figure 8-18: 141.83 to 141.95 mV, where the test needs at least 141.96 mV
-(TI: 167 mV, read in steps of 5 mV). It was not adopted, because the test
-keeps its bound.
+and 5.3 kHz, equal ends of the ranges above. The optional recovery
+([Peak limit](#how-the-forms-work)) meets the other published values that the
+tests check, but its figure 8-18 overshoot is 141.93 mV in the averaged and
+141.83 mV in the pulse-by-pulse form, where the test needs at least 141.96 mV
+(TI: 167 mV, read in steps of 5 mV). It misses by up to 0.13 mV, so recovery
+is off by default and the test bound is unchanged.
 
 - Archive SHA-256
   `8d08e4990f5d2a681f9dffb0e5253c5fa054a32e965e1d35626844e1bb0008d8`,
