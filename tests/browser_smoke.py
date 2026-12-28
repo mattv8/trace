@@ -1180,6 +1180,7 @@ def exercise_firmware_lost_start(page: Page, fake: FirmwareFake) -> None:
     title = page.locator("#firmware-run-title")
     checking = "The server gave no answer. Checking whether the run started…"
     lost = "Connection lost. Try again."
+    expect(seconds).to_be_visible()  # The first answers must get through before others are withheld.
 
     def lose_answer(reaches_server: bool, **more):
         def handler(route) -> None:
