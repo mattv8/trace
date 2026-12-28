@@ -29,7 +29,7 @@ from tracecad.esp32.tap import (
 from tracecad.firmware.adapter import lab_events
 from tracecad.firmware.models import LONGEST_NS, Check, Scenario, SerialCheck
 from tracecad.firmware.records import MAX_BATCH_EVENTS
-from tracecad.firmware.stream import _ICOUNT_ROUNDING_NS, _LEVEL
+from tracecad.firmware.stream import _ICOUNT_ROUNDING_NS, _pin_events
 
 Batch = tuple[list[dict], bytes]
 _CHUNK = 64 * 1024
@@ -244,11 +244,7 @@ class _Tap(_Lines):
             self._reset_pads.add(gpio)
         if gpio not in self.pins:
             return
-        self.waiting.append((at_ns, {"at_ns": at_ns, "kind": "gpio", "gpio": gpio, "level": _LEVEL[fields[3]]}))
-        if gpio in self.outputs and drive == "hiz" and pull != "none":
-            # A disabled output with a pull is no evidence that the attached circuit is idle.
-            self.waiting.append((at_ns, {"at_ns": at_ns, "kind": "unknown",
-                                         "detail": f"unmodeled pull on undriven output GPIO{gpio}"}))
+        self.waiting.extend((at_ns, event) for event in _pin_events(at_ns, gpio, fields[3], fields[4], self.outputs))
 
     def _reset(self, at_ns: int, fields: list[str], number: int) -> None:
         mask = _number(fields[2], number, base=16)

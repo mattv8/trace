@@ -396,6 +396,25 @@ def test_a_floating_output_applies_the_pull_of_its_input(tmp_path):
         os.close(stage.descriptor)
 
 
+@pytest.mark.parametrize("pull", ["U", "D", "X"])
+def test_scoped_undriven_pull_matches_stream_including_raw_level(tmp_path, stage, pull):
+    scenario = Scenario(id="s", end_ns=END_NS, checks=[{"kind": "level", "gpio": 4}])
+    contents = {
+        "tap.txt": ("trace-tap 1\n" + initial_pads(g4="L N") + "R 0 f 1 1\n"
+                    + f"P 100 4 Z {pull} gpio c\nP 100 4 Z {pull} gpio c\n").encode(),
+        "lab.events": b"trace-lab 1\n",
+        "uart.log": b"",
+    }
+    recorder, events, serial = replay(stage, contents, scenario, {4}, [(101, 0)])
+    same_as_evidence(recorder, events, serial, tmp_path, scenario, {4})
+    selected = [{key: value for key, value in event.items() if key != "detail"}
+                for event in events if event["at_ns"] == 100]
+    assert selected == [
+        {"at_ns": 100, "kind": "gpio", "gpio": 4, "level": "Z"},
+        {"at_ns": 100, "kind": "unknown", "gpio": 4, "reason": "undriven_pull", "pull": pull},
+    ] * 2
+
+
 def ended(tmp_path, tap, lab="", **changes):
     """The recorder after a whole run, compared with evidence."""
     scenario = Scenario.model_validate({"id": "s", "end_ns": END_NS, **changes})

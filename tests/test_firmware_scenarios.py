@@ -2,6 +2,7 @@ import pytest
 from pydantic import ValidationError
 
 from tracecad.firmware.adapter import lab_script
+from tracecad.firmware.checking import relevant
 from tracecad.firmware.models import LONGEST_NS, Scenario, evaluate, validate_scenario
 from tracecad.firmware.qualification import digest
 
@@ -185,6 +186,117 @@ def test_pulse_timeout_remains_failure_if_pin_later_becomes_unknown():
         {"at_ns": 30, "kind": "gpio", "gpio": 1, "level": "X"},
     ]
     assert evaluate(check, events)["status"] == "fail"
+
+
+def test_undriven_feedback_source_blocks_serial_even_with_input_pull():
+    case = scenario(observe_from_ns=50, pulls={"2": 0},
+                    feedback=[{"output": 1, "input": 2, "delay_ns": 0, "inverted": False}],
+                    checks=[{"kind": "serial", "contains": "ok"}])
+    events = [{"kind": "gpio", "gpio": 1, "level": "Z", "at_ns": 10},
+              {"kind": "unknown", "gpio": 1, "at_ns": 10, "reason": "undriven_pull", "pull": "U"}]
+    result = evaluate(case, events, serial=b"ok")
+    assert result["status"] == "unknown"
+    assert "GPIO 1" in result["checks"][0]["detail"] and "10 ns" in result["checks"][0]["detail"]
+    assert evaluate(case, relevant(case, iter(events)), serial=b"ok") == result
+
+
+@pytest.mark.parametrize(("drive", "expected"), [(40, "pass"), (50, "unknown"), (60, "unknown")])
+def test_undriven_interval_at_observation_boundary(drive, expected):
+    case = scenario(observe_from_ns=50, checks=[{"kind": "quiet", "gpio": 1}])
+    events = [{"kind": "gpio", "gpio": 1, "level": "Z", "at_ns": 10},
+              {"kind": "unknown", "gpio": 1, "at_ns": 10, "reason": "undriven_pull", "pull": "U"},
+              {"kind": "gpio", "gpio": 1, "level": 1, "at_ns": drive}]
+    check = evaluate(case, events)["checks"][0]
+    assert check["status"] == expected
+    assert "GPIO 1" in check["detail"] and "10" in check["detail"] and str(drive) in check["detail"]
+    if drive < 50:
+        assert "before" in check["detail"]
+
+
+@pytest.mark.parametrize("later", [False, True])
+def test_repeated_undriven_observations_end_only_at_known_drive(later):
+    case = scenario(observe_from_ns=50, checks=[{"kind": "quiet", "gpio": 1}])
+    events = [
+        {"kind": "gpio", "gpio": 1, "level": "Z", "at_ns": 10},
+        {"kind": "unknown", "gpio": 1, "at_ns": 10, "reason": "undriven_pull", "pull": "U"},
+        {"kind": "gpio", "gpio": 1, "level": "Z", "at_ns": 20},
+        {"kind": "unknown", "gpio": 1, "at_ns": 20, "reason": "undriven_pull", "pull": "U"},
+        {"kind": "gpio", "gpio": 1, "level": 1, "at_ns": 40},
+    ]
+    if later:
+        events.extend([
+            {"kind": "gpio", "gpio": 1, "level": "Z", "at_ns": 60},
+            {"kind": "unknown", "gpio": 1, "at_ns": 60, "reason": "undriven_pull", "pull": "U"},
+            {"kind": "gpio", "gpio": 1, "level": 1, "at_ns": 70},
+        ])
+    result = evaluate(case, events)
+    detail = result["checks"][0]["detail"]
+    assert result["status"] == ("unknown" if later else "pass")
+    begin, end = (60, 70) if later else (10, 40)
+    assert f"{begin} ns" in detail and f"{end} ns" in detail
+    assert "20 ns" not in detail
+    assert evaluate(case, relevant(case, iter(events))) == result
+
+
+def test_undriven_interval_preserves_failure_and_scoped_level_rule():
+    case = scenario(checks=[{"kind": "level", "gpio": 1, "level": 1}])
+    events = [{"kind": "gpio", "gpio": 1, "level": "Z", "at_ns": 10},
+              {"kind": "unknown", "gpio": 1, "at_ns": 10, "reason": "undriven_pull", "pull": "D"},
+              {"kind": "gpio", "gpio": 1, "level": 0, "at_ns": 20}]
+    check = evaluate(case, events)["checks"][0]
+    assert check["status"] == "fail"
+    assert "observed final level" in check["detail"] and "10" in check["detail"] and "20" in check["detail"]
+    events[-1]["level"] = 1
+    assert evaluate(case, events)["status"] == "unknown"
+
+
+def test_undriven_open_interval_and_tied_repetition_keep_order():
+    case = scenario(observe_from_ns=50, checks=[{"kind": "pulse", "gpio": 1, "max_ns": 30}])
+    events = [
+        {"kind": "gpio", "gpio": 1, "level": "Z", "at_ns": 10},
+        {"kind": "unknown", "gpio": 1, "at_ns": 10, "reason": "undriven_pull", "pull": "U"},
+        {"kind": "gpio", "gpio": 1, "level": 0, "at_ns": 50},
+        {"kind": "gpio", "gpio": 1, "level": 1, "at_ns": 60},
+        {"kind": "gpio", "gpio": 1, "level": 0, "at_ns": 70},
+        {"kind": "gpio", "gpio": 1, "level": "Z", "at_ns": 80},
+        {"kind": "unknown", "gpio": 1, "at_ns": 80, "reason": "undriven_pull", "pull": "D"},
+    ]
+    result = evaluate(case, events)
+    assert result["status"] == "unknown"
+    assert "10 ns" in result["checks"][0]["detail"]
+    assert "50 ns" in result["checks"][0]["detail"]
+    assert evaluate(case, relevant(case, iter(events))) == result
+    open_case = scenario(checks=[{"kind": "quiet", "gpio": 1}])
+    detail = evaluate(open_case, events[-2:])["checks"][0]["detail"]
+    assert "80 ns" in detail and "100 ns" in detail
+
+
+@pytest.mark.parametrize("intermediate", [
+    pytest.param({"kind": "gpio", "gpio": 1, "level": "Z", "at_ns": 30}, id="Z N"),
+    {"kind": "reset", "at_ns": 30},
+])
+def test_undriven_state_survives_non_drive_before_boundary(intermediate):
+    case = scenario(observe_from_ns=50, checks=[{"kind": "pulse", "gpio": 1, "max_ns": 30}])
+    events = [
+        {"kind": "gpio", "gpio": 1, "level": "Z", "at_ns": 10},
+        {"kind": "unknown", "gpio": 1, "at_ns": 10, "reason": "undriven_pull", "pull": "U"},
+        intermediate,
+        {"kind": "gpio", "gpio": 1, "level": 0, "at_ns": 50},
+        {"kind": "gpio", "gpio": 1, "level": 1, "at_ns": 60},
+        {"kind": "gpio", "gpio": 1, "level": 0, "at_ns": 70},
+    ]
+    result = evaluate(case, events)
+    assert result["status"] == "unknown"
+    detail = result["checks"][0]["detail"]
+    assert "uncertainty" in detail and "10 ns" in detail and "50 ns" in detail
+
+
+def test_tied_pull_after_drive_and_carried_level_follow_existing_rules():
+    case = scenario(observe_from_ns=50, checks=[{"kind": "level", "gpio": 1}])
+    pull = {"kind": "unknown", "gpio": 1, "at_ns": 50, "reason": "undriven_pull", "pull": "U"}
+    drive = {"kind": "gpio", "gpio": 1, "level": 1, "at_ns": 50}
+    assert evaluate(case, [drive, pull])["status"] == "unknown"
+    assert evaluate(case, [{**pull, "at_ns": 10}, drive])["status"] == "pass"
 
 
 def test_explicit_observation_window_matches_diagnostic_pulse():

@@ -452,12 +452,36 @@ model supports direct GPIO input reads, not GPIO input matrix routing to
 peripherals. GPIO traces include modeled 0, 1, `Z` and `X`; reset and
 unmodeled events can make otherwise passing checks unknown. Only the initial
 power-on marker is ignored. A second reset at time zero counts as a reset.
-An undriven checked output or feedback source with an active or unknown
-pull makes the result inconclusive, even if the pull predates the observation
-window. Empty observations do not establish quiet. Events cover `[0, end_ns)`
-and trace pages contain at
-most 512 events. UART events report untimed byte counts with an approximate
-associated trace timestamp, not serial bytes or timed UART activity.
+Empty observations do not establish quiet. Events cover `[0, end_ns)` and
+trace pages contain at most 512 events. UART events report untimed byte
+counts with an approximate associated trace timestamp, not serial bytes or
+timed UART activity.
+
+### Undriven outputs
+
+`Z` means the chip isn't driving the pin. If a checked output or feedback
+source also has a pull-up, a pull-down or an unknown pull, the trace keeps
+`Z` and records a separate `unknown` event with the same `gpio` and `at_ns`,
+`reason: "undriven_pull"` and `pull` (`U`, `D` or `X`). Scenario `pulls`
+set input bias. Neither they nor a resistor in the schematic establish the
+voltage on an undriven output in Firmware Lab.
+
+The check detail shows the first interval of uncertainty that reaches the
+observation window, or the last one before it. Only a known drive on that
+pin ends the uncertainty. The trace retains every event.
+
+For example, suppose GPIO27 has an unknown pull at power-on and the firmware
+drives it low at 422.1 ms. A **quiet** check starting at 1.5 s can pass if
+the pin stays low. The check detail still reports the startup interval. A
+quiet check covering startup stays `unknown` unless a transition proves it
+failed. A drive exactly at the start of observation can still hide an edge;
+quiet and pulse checks need the uncertainty to end **before** that boundary.
+
+Other pins and serial checks use their own observations. If the pin feeds
+an input through `feedback`, its earlier state could have changed what the
+firmware did. In that case even a startup pull makes otherwise passing
+checks `unknown`. Rerun a saved scenario to get new results; earlier runs
+keep their original verdicts.
 
 For experimental electrical feedback and recorded fault replay, see
 [the ESP32 lab guide](esp32-lab.md#scheduled-faults). These sampled,

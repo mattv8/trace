@@ -155,21 +155,22 @@ def test_stop_while_it_works(store, quick, while_):
 
 
 def test_a_long_run_gives_way_and_can_be_stopped_while_paused(store, quick, short_turns):
-    runs, solver, short = runs_with(store), Solver(), Solver()
+    runs, solver, other_solver = runs_with(store), Solver(), Solver()
     solver.share = 0.42
     run = runs.start(ordered(store, solver))
-    time.sleep(0.25)
-    other = runs.start(ordered(store, short))
-    assert short.has_begun.wait(5)
+    other_solver.evaluate()  # Hold the place even if another turn elapses before we check the clock.
+    other = runs.start(ordered(store, other_solver))
+    assert other_solver.has_begun.wait(5)
     paused = shown(runs, run)
     assert (paused["state"], paused["progress"]) == ("waiting", 0.42) and paused["started"]
-    until(lambda: row_of(store, run)["state"] == "waiting")
-    time.sleep(0.1)
+    until(lambda: (row_of(store, run) or {}).get("state") == "waiting")
+    elapsed = shown(runs, other)["seconds"]
+    until(lambda: shown(runs, other)["seconds"] > elapsed + turns.LONG_SECONDS)
     assert shown(runs, run)["seconds"] == paused["seconds"], "the clock stands"
     runs.stop(NAME, run.id)
     run.finished.result(1)
     assert text_of(runs, run)[0] == "stopped"
-    short.finish()
+    other_solver.finish()
     other.finished.result(5)
     assert other.state == "done"
 

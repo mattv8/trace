@@ -12,6 +12,10 @@ Open a project with a supported microcontroller and choose **Lab → Firmware**.
 
 If **Scenarios** is empty, use **Copy prompt** to ask your agent for a test. Once a run finishes, select it under **Runs** and compare the pin states and serial output with what you expected.
 
+Scroll to **Checks**. In this example, the firmware drove GPIO27 low about 349 ms after power-on and kept it low. The **quiet** check passed because observation began at 1.5 s. It doesn't establish the voltage during startup. If a pin feeds back into the firmware, uncertainty on that pin can affect other checks too.
+
+![Five passing checks with GPIO27’s uncertainty ending before observation](shot:firmware-checks)
+
 After a design change, firmware is bound to its previous revision. Ask your agent to inspect whether it can be reused on the new revision.
 
 ## Next

@@ -7,7 +7,7 @@ import pytest
 from esp32_fixtures import initial_pads
 from firmware_fakes import FakeBackend, run_one
 
-from tracecad.firmware import execution, runner, worker
+from tracecad.firmware import execution, qualification, runner, worker
 from tracecad.firmware.adapter import lab_events, lab_script
 from tracecad.firmware.models import Scenario
 from tracecad.firmware.qualification import digest
@@ -331,6 +331,39 @@ def test_staging_is_cleaned_after_execution_error(tmp_path, monkeypatch):
     run_one(store, "test", "local", backend)
     assert ledger.get(item["id"])["status"] == "error"
     assert len(paths) == 1 and not paths[0].exists()
+
+
+@pytest.mark.parametrize(("kind", "start_ns", "serial", "verdicts", "gate"), [
+    ("qualification", 1_500_000_000, b"Ready\n", ["pass"] * 5, "pass"),
+    ("qualification", 410_000_000, b"Ready\n", ["pass", "unknown", "pass", "pass", "pass"], "blocked"),
+    ("qualification", 1_500_000_000, b"abort()\n", ["pass"] * 4 + ["fail"], "blocked"),
+    ("experiment", 1_500_000_000, b"Ready\n", ["pass"] * 5, "blocked"),
+])
+def test_startup_pull_only_affects_dependent_firmware_checks(tmp_path, kind, start_ns, serial, verdicts, gate):
+    checks = [{"kind": "quiet", "gpio": gpio} for gpio in (25, 27, 32)]
+    checks.extend({"kind": "serial", "excludes": text} for text in ("Guru Meditation", "abort()"))
+    store, ledger, item = prepared_runner(
+        tmp_path, kind, checks, end_ns=15_000_000_000, observe_from_ns=start_ns, inputs=[], pulls={},
+    )
+
+    def execute(root, image, end_ns, pump, *_identity):
+        tap = root.path / "tap.txt"
+        tap.write_text("trace-tap 1\n" + initial_pads(g25="Z N", g27="Z X", g32="Z N") + "R 0 f 1 1\n")
+        (root.path / "lab.events").write_text("trace-lab 1\n")
+        (root.path / "uart.log").write_bytes(serial)
+        pump()
+        with tap.open("a") as output:
+            output.write("R 363000000 2 3 3\nP 400000000 25 L N gpio c\n"
+                         "P 405000000 32 L N gpio c\nP 422100000 27 L N gpio c\n")
+        return "engine"
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    result = ledger.get(item["id"])
+    assert [check["status"] for check in result["checks"]] == verdicts
+    events = ledger.trace(item["id"])["events"]
+    assert [(event["at_ns"], event["gpio"]) for event in events if event["kind"] == "unknown"] == [(0, 27)]
+    decision = qualification.evaluate(store.design, store.revision, ledger.snapshot(store.revision))
+    assert decision["status"] == gate
 
 
 def test_runner_restart_before_window_downgrades_serial(tmp_path):

@@ -15,6 +15,15 @@ _PRO_CPU_BIT = 1
 _LEVEL = {"H": 1, "L": 0, "Z": "Z", "X": "X"}
 
 
+def _pin_events(at_ns: int, gpio: int, drive: str, pull: str, outputs: set[int] | frozenset[int]) -> list[dict]:
+    events = [{"at_ns": at_ns, "kind": "gpio", "gpio": gpio, "level": _LEVEL[drive]}]
+    if gpio in outputs and drive == "Z" and pull in ("U", "D", "X"):
+        events.append({"at_ns": at_ns, "kind": "unknown",
+                       "detail": f"unmodeled pull on undriven output GPIO{gpio}",
+                       "gpio": gpio, "reason": "undriven_pull", "pull": pull})
+    return events
+
+
 class Stream:
     def __init__(self, folder: RunFolder, scenario: Scenario, pins: set[int], *,
                  output_pins: set[int] | frozenset[int] = frozenset()):
@@ -86,13 +95,7 @@ class Stream:
                     continue
             if kind == "P" and int(fields[2]) in self.pins:
                 gpio = int(fields[2])
-                events.append({"at_ns": time, "kind": "gpio", "gpio": gpio,
-                               "level": _LEVEL[fields[3]]})
-                if gpio in self._outputs and fields[3] == "Z" and fields[4] != "N":
-                    # Keep drive and pull separate: a disabled output with a
-                    # pull is not evidence that the attached circuit is idle.
-                    events.append({"at_ns": time, "kind": "unknown",
-                                   "detail": f"unmodeled pull on undriven output GPIO{gpio}"})
+                events.extend(_pin_events(time, gpio, fields[3], fields[4], self._outputs))
             elif kind == "R":
                 reset = next(resets)
                 events.append({"at_ns": time, "kind": "reset",
