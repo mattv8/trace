@@ -573,11 +573,11 @@ uv run --project . python tools/esp32/firmware/build.py build <firmware-source-d
 - `<profile>` is the profile of the board whose firmware you test. The tool ships `tinypico` and `mini`, for the firmware of the controller example. The fixture profile, `fixture-native-rmt`, is refused here: the fixture is built with `build-fixture`.
 - `<out-dir>` must be empty, and it must lie outside every git repository.
 
-The `build` command was written for that firmware. It reads the [pinned packages](../tools/esp32/firmware/README.md#pinning) and `src/ota/image.cpp` from the firmware repository. To build other firmware with it, give its repository the same files and add a profile in `tools/esp32/firmware/profiles`.
+The `build` command was written for that firmware. It takes the [pinned packages](../tools/esp32/firmware/README.md#pinning) from four files in the firmware repository. To build other firmware with it, add these files to its repository and a profile to `tools/esp32/firmware/profiles`.
 
 The build writes `build.json` into `<out-dir>`. Its `source_commit` is the value for `--source-commit`. The command refuses the build when the record names another commit.
 
-A scenario can need the build record to name the firmware version or the manifest target. The tool reads both from [markers in the image](../tools/esp32/firmware/README.md#buildjson). The suite says so in the scenario's [`needs`](#suitejson). A build that does not name what a scenario needs is refused before any launch, with a message that names the scenario. Whenever the record names them, the command passes the firmware version and the manifest target to every scenario, whether or not the scenario needs them; a scenario's `needs` only makes one of them required.
+A scenario can need the build record to name the firmware version or the manifest target. The suite says so in the scenario's [`needs`](#suitejson). The tool reads both from [markers in the image](../tools/esp32/firmware/README.md#buildjson), so other firmware needs the same markers. A build that does not name what a scenario needs is refused before any launch, with a message that names the scenario. Whenever the record names them, the command passes the firmware version and the manifest target to every scenario, whether or not the scenario needs them; a scenario's `needs` only makes one of them required.
 
 The build record may state a toolchain, as name and version pairs. The stored subject lists it. A record that states none gives an empty toolchain.
 
