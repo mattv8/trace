@@ -2,6 +2,7 @@
 
 Code that broke out of a run has the same user as this check. So `closed-python -I -S` runs it: a copy of Python that the
 user can start but not read, which the kernel therefore protects, and which loads nothing that a run could have written.
+In an emulated image no emulator that lacks the system call filter takes a seat. It waits without work, and that is healthy.
 It stands alone, with the standard library only.
 """
 
@@ -17,6 +18,8 @@ from pathlib import Path
 SCHEMA = "trace.emulator/1"
 SEAT_FILE = "seat"
 ANSWER_SECONDS = 2
+# The machine that the kernel itself names, since Linux 6.1. `uname` names that of an emulated image instead.
+KERNEL_MACHINE = Path("/proc/sys/kernel/arch")
 _MAX_SEAT_BYTES = 64
 _MAX_ANSWER_BYTES = 4096
 _PR_GET_DUMPABLE = 3
@@ -82,6 +85,20 @@ def _read_line(connection: socket.socket, deadline: float) -> bytes:
     return data
 
 
+def is_emulated() -> bool:
+    """Whether this image is built for another processor than the computer has. A kernel that does not say so counts as no."""
+    try:
+        machine = KERNEL_MACHINE.read_text(encoding="ascii").strip()
+    except (OSError, ValueError):
+        return False
+    return machine not in ("", os.uname().machine)  # A masked file is empty.
+
+
+def _has_no_seat(files: Path) -> bool:
+    """Whether nothing at all is in the place of the seat file. A folder that cannot be read is an OSError."""
+    return SEAT_FILE not in os.listdir(files)
+
+
 def is_closed() -> bool:
     """Whether the kernel keeps other processes of this user out of this one. Only Linux can say so."""
     return sys.platform == "linux" and ctypes.CDLL(None).prctl(_PR_GET_DUMPABLE, 0, 0, 0, 0) in _CLOSED
@@ -91,6 +108,11 @@ def main() -> None:
     if not is_closed():
         sys.exit("unhealthy: other processes could take over this check")
     try:
+        # Emulation has no system call filter, and without one no emulator takes a seat. The missing file alone does not show
+        # that there never was a run: one that broke out can delete it.
+        if is_emulated() and _has_no_seat(Path(os.environ["TRACE_EMULATOR_FILES"])):
+            print("healthy: the emulator waits without work, because the image is built for another kind of processor")
+            return
         check(Path(os.environ["TRACE_EMULATOR_DIR"]), Path(os.environ["TRACE_EMULATOR_FILES"]))
     except (OSError, KeyError, Unhealthy) as error:
         sys.exit(f"unhealthy: {error}")

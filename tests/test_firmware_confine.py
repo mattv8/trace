@@ -353,6 +353,101 @@ def test_closed_is_what_the_kernel_keeps_other_processes_out_of(monkeypatch, dum
     assert emulator_health.is_closed() is closed
 
 
+@pytest.fixture
+def kernel(tmp_path, monkeypatch):
+    """Puts this into the file in which the kernel names its machine. None: it is older than the file."""
+    def name(content: bytes | None) -> None:
+        file = tmp_path / "arch"
+        if content is not None:
+            file.write_bytes(content)
+        monkeypatch.setattr(emulator_health, "KERNEL_MACHINE", file)
+
+    return name
+
+
+OWN_MACHINE = f"{os.uname().machine}\n".encode()
+# The machine of the image, no file, a masked file, and nonsense.
+NOT_EMULATED = pytest.mark.parametrize("content", [OWN_MACHINE, None, b"", b"\n", b"\xff\n"])
+
+
+def test_an_image_is_emulated_when_the_kernel_names_another_machine(kernel):
+    kernel(b"another\n")
+    assert emulator_health.is_emulated()
+
+
+@NOT_EMULATED
+def test_an_image_is_not_emulated_unless_the_kernel_says_so(kernel, content):
+    kernel(content)
+    assert not emulator_health.is_emulated()
+
+
+@ON_LINUX
+def test_the_kernel_names_the_machine_of_this_image():
+    if tuple(map(int, re.findall(r"\d+", platform.release())[:2])) < (6, 1):
+        pytest.skip("this system itself has a kernel from before 6.1, which does not name its machine")
+    assert emulator_health.KERNEL_MACHINE.exists()
+    assert not emulator_health.is_emulated()
+
+
+@pytest.fixture
+def verdict_of_main(folders, monkeypatch, capsys):
+    """The exit code and the output of the whole check, protected or not."""
+    def run(is_closed: bool = True) -> tuple[int, str]:
+        monkeypatch.setenv("TRACE_EMULATOR_DIR", str(folders[0]))
+        monkeypatch.setenv("TRACE_EMULATOR_FILES", str(folders[1]))
+        monkeypatch.setattr(emulator_health, "is_closed", lambda: is_closed)
+        try:
+            emulator_health.main()
+        except SystemExit as end:
+            return 1, str(end.code)
+        return 0, capsys.readouterr().out
+
+    return run
+
+
+def test_an_emulated_image_is_healthy_without_a_seat_and_says_why(kernel, verdict_of_main):
+    kernel(b"another\n")
+    code, said = verdict_of_main()
+    assert code == 0
+    assert "waits without work" in said
+    assert said.count("\n") == 1
+
+
+def test_an_unprotected_check_is_unhealthy_without_a_seat_too(kernel, verdict_of_main):
+    kernel(b"another\n")
+    assert verdict_of_main(is_closed=False) == (1, "unhealthy: other processes could take over this check")
+
+
+@NOT_EMULATED
+def test_no_other_image_is_healthy_without_a_seat(kernel, verdict_of_main, content):
+    kernel(content)
+    code, said = verdict_of_main()
+    assert code == 1
+    assert said.startswith("unhealthy: ")
+
+
+def test_an_emulated_image_with_a_seat_is_judged_by_the_seat(kernel, folders, serve, verdict_of_main):
+    kernel(b"another\n")
+    seat = folders[1] / "seat"
+    seat.symlink_to("nowhere")
+    assert verdict_of_main()[0] == 1
+    seat.unlink()
+    seat.write_text(f"3 {NAME}")
+    assert verdict_of_main()[0] == 1
+    asked = serve(3, answer_of())
+    assert verdict_of_main(is_closed=False)[0] == 1
+    assert asked == []
+    assert verdict_of_main() == (0, "")
+    assert len(asked) == 1
+
+
+def test_an_emulated_image_without_its_own_folder_is_unhealthy(kernel, folders, verdict_of_main):
+    kernel(b"another\n")
+    folders[1].rmdir()
+    assert verdict_of_main()[0] == 1
+    folders[1].mkdir()
+
+
 def test_the_image_and_the_service_agree_with_the_check():
     assert emulator_health.SCHEMA == protocol.SCHEMA
     dockerfile = (ROOT / "docker" / "Dockerfile").read_text()

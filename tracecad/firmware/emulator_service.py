@@ -30,8 +30,9 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NoReturn
 
-from tracecad.firmware import confine, kisi, seats
+from tracecad.firmware import confine, emulator_health, kisi, seats
 from tracecad.firmware.protocol import MAX_LINE, SCHEMA, ProtocolError, decode, encode
 
 SOCKET = "control.sock"
@@ -1014,8 +1015,13 @@ def run_files(inputs: tuple[str, ...], outputs: tuple[str, ...]) -> list[str]:
 
 
 def _say(reason: str) -> None:
-    """One line on stderr before the service ends with code 1, for `docker logs`. It must never fail itself."""
-    line = f"emulator service ends with code 1: {reason}"[:MAX_LINE].encode("ascii", "backslashreplace").replace(b"\n", b" ")
+    """Why the service ends with code 1."""
+    _log(f"emulator service ends with code 1: {reason}")
+
+
+def _log(text: str) -> None:
+    """One line on stderr, for `docker logs`. It must never fail itself."""
+    line = text[:MAX_LINE].encode("ascii", "backslashreplace").replace(b"\n", b" ")
     try:
         os.write(2, line + b"\n")
     except OSError:
@@ -1167,6 +1173,19 @@ def _terminate(_signum, _frame):
     raise SystemExit(0)
 
 
+def _end_on_termination() -> None:
+    for signum in _TERMINATION:
+        signal.signal(signum, _terminate)
+
+
+def _wait_without_work() -> NoReturn:
+    """Stay without a seat until a signal ends the service, so that Docker does not start it again and again."""
+    _end_on_termination()
+    _log(f"emulator service waits without work: {_NOT_APART}")
+    while True:
+        signal.pause()
+
+
 def main(argv: list[str] | None = None) -> int:
     """The volume comes from TRACE_EMULATOR_DIR; only --check is an option. With TRACE_EMULATOR_FILES it takes a seat."""
     parser = argparse.ArgumentParser(prog="python -m tracecad.firmware.emulator_service")
@@ -1178,13 +1197,14 @@ def main(argv: list[str] | None = None) -> int:
     files = os.environ.get("TRACE_EMULATOR_FILES")
     started = time.monotonic()
     if files and not confine.is_possible():
+        if emulator_health.is_emulated():
+            _wait_without_work()
         _say(_NOT_APART)
         return 1
     if not _harden():
         _say("the process could not be protected from others of its user")
         return 1
-    for signum in _TERMINATION:
-        signal.signal(signum, _terminate)
+    _end_on_termination()
     try:
         service = SeatService(volume, Path(files), Path(BINARY)) if files else Service(volume, Path(BINARY))
         service.open()
