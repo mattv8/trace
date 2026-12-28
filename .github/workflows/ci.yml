@@ -200,6 +200,22 @@ jobs:
           uv run --frozen --with playwright==1.66.0 python tests/browser_accounts.py
           TRACE_TEST_SMTP=1 uv run --frozen --with playwright==1.66.0 --with aiosmtpd==1.4.6 python tests/browser_accounts.py
 
+  guides:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: docs
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
   mcu:
     runs-on: ubuntu-latest
     defaults:
@@ -552,7 +568,9 @@ jobs:
           done
           bash tests/stack/emulator_count.sh "$RUNNER_TEMP/compose-2.23.1" "$RUNNER_TEMP/compose-2.34.0"
           bash tests/stack/emulator_count.sh
-      - run: shellcheck docker/scripts/smoke.sh .github/scripts/*.sh tests/stack/*.sh tools/ngspice/*.sh
+      - run: docker compose -f docker/docs/compose.yml config --quiet
+      - run: bash tests/stack/guides.sh
+      - run: shellcheck docker/docs/update.sh docker/scripts/smoke.sh .github/scripts/*.sh tests/stack/*.sh tools/ngspice/*.sh
 
   # All 108 cases of docs/transfer-gate.md. Two workers leave each solver a physical core.
   transfer-cases:
@@ -626,7 +644,7 @@ jobs:
 
   required:
     if: always()
-    needs: [solver, solver-compare, backend, web, mcu, renode, netsim, esp32-emulator, image, stack, transfer-cases, transfer-gate]
+    needs: [solver, solver-compare, backend, web, guides, mcu, renode, netsim, esp32-emulator, image, stack, transfer-cases, transfer-gate]
     runs-on: ubuntu-latest
     steps:
       - name: Require all CI jobs
