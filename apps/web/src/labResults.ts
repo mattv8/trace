@@ -37,8 +37,8 @@ function hasValue(value: string | number | undefined): value is string | number 
   return value !== undefined && value !== ''
 }
 
+// A simulated result has no badge: nearly every result is one, so the badge would say nothing.
 const STATUS_BADGES: Record<string, { word: string; tone: Tone }> = {
-  simulated: { word: 'Simulated', tone: 'info' },
   partial: { word: 'Partial', tone: 'warning' },
   unavailable: { word: 'Unavailable', tone: 'neutral' },
 }
@@ -47,7 +47,7 @@ type ResultBadge = { word: string; tone: Tone; variant?: 'tag' }
 
 export function resultBadges(summary: { status: string | null; checks: Checks; fault_case?: string }): ResultBadge[] {
   const badges: ResultBadge[] = []
-  if (summary.status) badges.push(STATUS_BADGES[summary.status] ?? { word: summary.status, tone: 'neutral' })
+  if (summary.status && summary.status !== 'simulated') badges.push(STATUS_BADGES[summary.status] ?? { word: summary.status, tone: 'neutral' })
   if (summary.fault_case) badges.push({ word: 'Experimental', tone: 'warning', variant: 'tag' })
   const count = countBadge(summary.checks)
   if (count) badges.push(count)
@@ -73,6 +73,7 @@ export function tallyChecks(checks: LabCheck[]): CheckTally {
   return { pass: count('pass'), fail: count('fail'), unknown: count('unknown'), failed: checks.filter(check => check.status === 'fail').map(check => check.name) }
 }
 
+/** The one count that matters most: what failed, else what is not verified, else what passed. */
 function countBadge(checks: Checks): { word: string; tone: Tone } | undefined {
   if (checks.fail > 0) return { word: `${checks.fail} fail`, tone: 'fail' }
   if (checks.unknown > 0) return { word: `${checks.unknown} not verified`, tone: 'warning' }

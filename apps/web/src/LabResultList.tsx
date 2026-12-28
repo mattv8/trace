@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import type { LabResultSummary } from './lab'
-import { fieldWords, groupResults, resultBadges, resultTitle, SOURCE_WORDS } from './labResults'
+import { fieldWords, groupResults, resultBadges, resultTitle } from './labResults'
 import { relativeTime } from './labRuns'
 import { MetaRow } from './MetaRow'
 
@@ -22,19 +22,25 @@ type Props = {
   children?: ReactNode
 }
 
+const SOURCE_SHORT = { page: 'Page', agent: 'Agent', cli: 'Command line' }
+
 export function LabResultList({ results, revision, selected, fresh, loading, error, unsupported, showsFields = false, onSelect, onRetry, hasRuns = false, children }: Props) {
   if (unsupported && !results.length && !loading && !error) return null
   const groups = groupResults(results, revision)
   const now = new Date()
   const row = (result: LabResultSummary, older: boolean) => <button type="button" className="list-row lab-result-row" data-lab-result={result.id} key={result.id} aria-current={selected === result.id} onClick={() => onSelect(result.id)}>
-    <span>{resultTitle(result)}</span>
-    <span className="lab-result-badges">
-      {resultBadges(result).map(badge => <span key={badge.word} className="badge" data-status={badge.tone} data-variant={badge.variant}>{badge.word}</span>)}
+    <span className="lab-result-title">
+      <span>{resultTitle(result)}</span>
       {fresh.has(result.id) && <span className="badge" data-status="info" data-variant="tag">New</span>}
-      {showsFields && <span className="muted">{fieldWords(result)}</span>}
-      {older && <span className="mono muted">{result.revision.slice(0, 12)}</span>}
     </span>
-    <span className="muted"><MetaRow items={[SOURCE_WORDS[result.source], relativeTime(result.created, now)]} /></span>
+    <span className="lab-result-meta">
+      <span className="lab-result-badges">
+        {resultBadges(result).map(badge => <span key={badge.word} className="badge" data-status={badge.tone} data-variant={badge.variant}>{badge.word}</span>)}
+        {showsFields && <span className="muted">{fieldWords(result)}</span>}
+        {older && <span className="mono muted">{result.revision.slice(0, 12)}</span>}
+      </span>
+      <span className="muted"><MetaRow items={[SOURCE_SHORT[result.source], relativeTime(result.created, now)]} /></span>
+    </span>
   </button>
   return <nav id="lab-result-list" className="panel lab-result-panel" aria-label="Simulation results">
     <div className="pane-header"><h3 id="lab-result-list-title" tabIndex={-1}>Simulation results</h3><span className="badge" data-status="neutral" data-variant="count">{results.length}</span></div>
