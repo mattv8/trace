@@ -17,7 +17,7 @@ function setup(notes: ProjectNote[] = [note]) {
   const api = { notes: async () => notes } as unknown as NotesApi
   const store = createNotesStore('board', api)
   const html = (canWrite = true, history: string[] = []) => renderToStaticMarkup(
-    <NotesView state={store.getState()} store={store} history={history} canWrite={canWrite} onRevision={() => {}} onSettings={() => {}} now={now} />,
+    <NotesView state={store.getState()} store={store} history={history} canWrite={canWrite} onRevision={() => {}} onSystemNotes={() => {}} now={now} />,
   )
   return { store, html }
 }
@@ -64,7 +64,7 @@ function viewTree(props: Parameters<typeof NotesView>[0]) {
   return view
 }
 function tree(current: NotesState, store: NotesStore, onRevision = vi.fn(), canWrite = true) {
-  return viewTree({ state: current, store, history: [], canWrite, onRevision, onSettings: vi.fn(), now })
+  return viewTree({ state: current, store, history: [], canWrite, onRevision, onSystemNotes: vi.fn(), now })
 }
 function byId(node: ReactNode, id: string): Props {
   const result = find(node, props => props.id === id)
@@ -83,7 +83,7 @@ function keyEvent(key: string, options: { ctrlKey?: boolean; metaKey?: boolean; 
 describe('NotesView', () => {
   it('shows the loading state', () => {
     const store = createNotesStore('board', {} as NotesApi)
-    const html = renderToStaticMarkup(<NotesView state={store.getState()} store={store} history={[]} canWrite onRevision={() => {}} onSettings={() => {}} now={new Date()} />)
+    const html = renderToStaticMarkup(<NotesView state={store.getState()} store={store} history={[]} canWrite onRevision={() => {}} onSystemNotes={() => {}} now={new Date()} />)
     expect(html).toContain('Loading notes…')
     expect(html).toContain('id="notes-status"')
   })
@@ -92,16 +92,18 @@ describe('NotesView', () => {
     await store.load()
     expect(html()).toContain('No notes yet')
     expect(html()).toContain("Notes don&#x27;t change the design.")
+    expect(html()).toContain('Parts and preferences for all projects are in System notes.')
+    expect(html()).toContain('Open System notes')
     expect(html()).toContain('id="notes-add"')
     expect(html(false)).toContain('Viewers cannot add or change notes.')
     expect(html(false)).not.toContain('id="notes-add"')
   })
-  it('opens settings from empty notes for editors and viewers', () => {
+  it('opens system notes from empty notes for editors and viewers', () => {
     for (const canWrite of [true, false]) {
-      const onSettings = vi.fn()
-      const node = viewTree({ state: state({ notes: [] }), store: fakeStore(), history: [], canWrite, onRevision: vi.fn(), onSettings, now })
-      ;(byId(node, 'notes-open-settings').onClick as () => void)()
-      expect(onSettings).toHaveBeenCalledOnce()
+      const onSystemNotes = vi.fn()
+      const node = viewTree({ state: state({ notes: [] }), store: fakeStore(), history: [], canWrite, onRevision: vi.fn(), onSystemNotes, now })
+      ;(byId(node, 'notes-open-system-notes').onClick as () => void)()
+      expect(onSystemNotes).toHaveBeenCalledOnce()
     }
   })
   it('renders notes, metadata, revision, and viewer permissions', async () => {
@@ -137,14 +139,14 @@ describe('NotesView', () => {
     expect(html()).toContain('Remove this note for everyone, including agents?')
     const failed = createNotesStore('board', { notes: async () => { throw new Error('offline') } } as unknown as NotesApi)
     await failed.load()
-    const output = renderToStaticMarkup(<NotesView state={failed.getState()} store={failed} history={[]} canWrite onRevision={() => {}} onSettings={() => {}} now={now} />)
+    const output = renderToStaticMarkup(<NotesView state={failed.getState()} store={failed} history={[]} canWrite onRevision={() => {}} onSystemNotes={() => {}} now={now} />)
     expect(output).toContain('Couldn&#x27;t load notes')
     expect(output).toContain('Retry')
   })
   it('renders changed and removed conflicts without losing the draft', async () => {
     let current = [note]
     const store = createNotesStore('board', { notes: async () => current } as unknown as NotesApi)
-    const render = () => renderToStaticMarkup(<NotesView state={store.getState()} store={store} history={[]} canWrite onRevision={() => {}} onSettings={() => {}} now={now} />)
+    const render = () => renderToStaticMarkup(<NotesView state={store.getState()} store={store} history={[]} canWrite onRevision={() => {}} onSystemNotes={() => {}} now={now} />)
     await store.load()
     store.openEdit('abc')
     store.type('My draft')
@@ -164,7 +166,7 @@ describe('NotesView', () => {
   it('places confirmation instead of actions and exposes conflict and field descriptions', async () => {
     let current = [note]
     const store = createNotesStore('board', { notes: async () => current } as unknown as NotesApi)
-    const render = () => renderToStaticMarkup(<NotesView state={store.getState()} store={store} history={[]} canWrite onRevision={() => {}} onSettings={() => {}} now={now} />)
+    const render = () => renderToStaticMarkup(<NotesView state={store.getState()} store={store} history={[]} canWrite onRevision={() => {}} onSystemNotes={() => {}} now={now} />)
     await store.load()
     store.askRemove('abc')
     expect(render()).not.toContain('id="note-remove-abc"')
@@ -346,7 +348,7 @@ describe('Notes interactions', () => {
   it('renders rows, older-revision hint, state hooks and DOM reading order', () => {
     const store = fakeStore()
     const current = state({ form })
-    const view = viewTree({ state: current, store, history: ['newrevision12345'], viewed: 'old', canWrite: true, onRevision: vi.fn(), onSettings: vi.fn(), now })
+    const view = viewTree({ state: current, store, history: ['newrevision12345'], viewed: 'old', canWrite: true, onRevision: vi.fn(), onSystemNotes: vi.fn(), now })
     expect(byId(view, 'notes-new').rows).toBe(4)
     expect(byId(view, 'notes-new')['aria-describedby']).toContain('notes-new-older')
     expect(renderToStaticMarkup(view)).toContain('You&#x27;re viewing an older revision.')
@@ -371,7 +373,7 @@ describe('Notes interactions', () => {
     const store = fakeStore()
     const onRevision = vi.fn()
     const recordProps = (form: NotesState['form'], history: string[], seconds: number) => {
-      const view = viewTree({ state: state({ form }), store, history, canWrite: true, onRevision, onSettings: vi.fn(), now: new Date(now.getTime() + seconds * 1000) })
+      const view = viewTree({ state: state({ form }), store, history, canWrite: true, onRevision, onSystemNotes: vi.fn(), now: new Date(now.getTime() + seconds * 1000) })
       let type: unknown
       const props = find(view, (candidate, candidateType) => { type = candidateType; return candidate.note === note })
       expect(type).toMatchObject({ $$typeof: Symbol.for('react.memo') })

@@ -1539,25 +1539,34 @@ def exercise_mobile_add_view_pointer(page: Page) -> None:
         fresh.close()
 
 
-def exercise_settings(page: Page, label: str) -> None:
+def open_app_menu_by_keyboard(page: Page) -> None:
     page.get_by_role("button", name="Open menu").press("Enter")
-    page.locator("#app-menu").get_by_role("button", name="Settings…").press("Enter")
-    panel = page.locator("#settings-panel")
+    # The menu focuses its first item a frame after it opens; pressing earlier would act on that item.
+    expect(page.locator("#app-menu button").first).to_be_focused()
+
+
+def exercise_system_notes(page: Page, label: str) -> None:
+    open_app_menu_by_keyboard(page)
+    expect(page.locator("#app-menu .menu-label")).to_have_text(["Project", "Connection", "Agents", "Appearance"])
+    page.locator("#app-menu").get_by_role("button", name="System notes…").press("Enter")
+    panel = page.locator("#system-notes-page")
     expect(panel.locator(".page-title")).to_be_focused()
+    expect(page.locator("#system-notes-page-title")).to_have_text("System notes")
+    expect(page.locator("#system-notes-title")).to_have_text("Parts and preferences")
     expect(page.locator("#system-notes-empty")).to_contain_text("No system notes yet")
     expect(page.locator("#system-notes-topics [data-guide-topic]").first).to_be_visible()
     expect(page.locator("#system-notes-empty [data-prompt]")).to_be_visible()
     assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
     assert panel.evaluate("el => el.scrollWidth <= el.clientWidth")
-    page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-settings.png"))
+    page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-system-notes.png"))
     page.locator("#system-notes-outline").press("Enter")
     field = page.locator("#system-notes-text")
     expect(field).to_be_focused()
     draft = "## Parts on hand\n- Diodes: 1N4148"
     field.fill(draft)
     panel.get_by_role("button", name="Close", exact=True).press("Enter")
-    page.get_by_role("button", name="Open menu").press("Enter")
-    page.locator("#app-menu").get_by_role("button", name="Settings…").press("Enter")
+    open_app_menu_by_keyboard(page)
+    page.locator("#app-menu").get_by_role("button", name="System notes…").press("Enter")
     expect(panel).to_be_visible()
     expect(panel.locator(".page-title")).to_be_focused()
     expect(field).to_be_visible()
@@ -1677,7 +1686,7 @@ def main() -> None:
                             page = context.new_page()
                             exercise_home(page, label)
                             exercise_onboarding(page, label)
-                            exercise_settings(page, label)
+                            exercise_system_notes(page, label)
                             exercise_empty_onboarding(page, label)
                             exercise_workspace(page, label)
                             if viewport_name == "desktop":

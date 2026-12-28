@@ -203,10 +203,10 @@ function NotesContent({ state, store, now }: Pick<ViewProps, 'state' | 'store' |
 export function SystemNotesView({ state, store, personal, isWide, now }: ViewProps) {
   const notes = state.notes
   const empty = !!notes && !notes.text && !state.draft && !state.viewing
-  const description = personal ? 'Your parts and preferences, for all your projects. Only you and the agents you connect can read or change them.' : 'Parts and preferences for all projects here. Anyone who can open Trace here, and every connected agent, can read and change them.'
+  const description = personal ? 'For all your projects. Only you and the agents you connect can read or change them.' : 'Used by every project here. Anyone who can open Trace here, and every connected agent, can read and change them.'
   return <div id="system-notes-layout" data-sidebar={!empty && !!notes || !!notes?.versions.length || undefined}>
     {notes && !empty && <Guide topics={notes.guide.topics} initiallyOpen={!!state.draft && !state.draft.base.text && isWide} />}
-    <Panel id="system-notes" title="System notes" description={description} action={notes?.text && !state.draft && !state.viewing ? <button id="system-notes-edit" className="btn" data-variant="secondary" type="button" onClick={store.edit}>Edit</button> : undefined}>
+    <Panel id="system-notes" title="Parts and preferences" description={description} action={notes?.text && !state.draft && !state.viewing ? <button id="system-notes-edit" className="btn" data-variant="secondary" type="button" onClick={store.edit}>Edit</button> : undefined}>
       <span id="system-notes-status" className="sr-only" role="status">{state.message}</span>
       <NotesContent state={state} store={store} now={now} />
     </Panel>

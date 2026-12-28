@@ -1231,14 +1231,17 @@ def exercise_system_notes(admin: Page, member: Page, url: str) -> None:
     finally:
         consent_page.close()
 
-    menu(admin, "Settings…")
-    panel = admin.locator("#settings-panel")
+    admin.get_by_role("button", name="Open menu").click()
+    expect(admin.locator("#menu-account")).to_contain_text("Administration…")
+    expect(admin.locator("#menu-project")).to_contain_text("Share project…")
+    admin.locator("#app-menu").get_by_role("button", name="System notes…", exact=True).click()
+    panel = admin.locator("#system-notes-page")
     expect(panel.locator(".page-title")).to_be_focused()
     expect(admin.locator("#system-notes-empty")).to_contain_text("No system notes yet")
     expect(admin.locator("#system-notes-empty [data-guide-topic]").first).to_be_visible()
     expect(admin.locator("#system-notes-setup-prompt")).to_have_count(1)
     check_fit(admin, "#main-view .page:visible")
-    check_close_uncovered(admin, "#settings-panel")
+    check_close_uncovered(admin, "#system-notes-page")
     admin.set_viewport_size(viewport)
     outline = admin.locator("#system-notes-outline")
     outline.click()
@@ -1268,7 +1271,7 @@ def exercise_system_notes(admin: Page, member: Page, url: str) -> None:
     panel.get_by_role("button", name="Close", exact=True).click()
     menu(admin, "Account…")
     admin.locator("#account-panel").get_by_role("button", name="Close").click()
-    menu(admin, "Settings…")
+    menu(admin, "System notes…")
     # The panel moves the focus to its title a frame after it opens. Escape has to reach the text field.
     expect(panel.locator(".page-title")).to_be_focused()
     expect(field).to_have_value(draft)
@@ -1344,7 +1347,7 @@ def exercise_system_notes(admin: Page, member: Page, url: str) -> None:
     expect(panel).to_be_visible()
     admin.keyboard.press("Escape")
     expect(panel).to_be_hidden()
-    menu(admin, "Settings…")
+    menu(admin, "System notes…")
     earlier.click()
     admin.get_by_role("button", name="Use this version").click()
     expect(admin.locator("#system-notes-title")).to_be_focused()
@@ -1368,11 +1371,11 @@ def exercise_system_notes(admin: Page, member: Page, url: str) -> None:
     admin.get_by_role("button", name="Keep theirs").click()
     admin.get_by_role("button", name="Discard changes").click()
 
-    menu(member, "Settings…")
+    menu(member, "System notes…")
     expect(member.locator("#system-notes-empty")).to_contain_text("No system notes yet")
-    expect(member.locator("#settings-panel")).not_to_contain_text("USB-C")
+    expect(member.locator("#system-notes-page")).not_to_contain_text("USB-C")
     assert member.request.get(f"{url}/api/system-notes").json()["text"] == ""
-    member.locator("#settings-panel").get_by_role("button", name="Close").click()
+    member.locator("#system-notes-page").get_by_role("button", name="Close").click()
     panel.get_by_role("button", name="Close").click()
 
 
@@ -1397,7 +1400,7 @@ def exercise_system_notes_account_switch(admin: Page, member: Page, url: str) ->
         first.goto(url)
         sign_in(first, ADMIN)
         expect(first.locator("#project-home")).to_be_visible()
-        menu(first, "Settings…")
+        menu(first, "System notes…")
         first.locator("#system-notes-edit").click()
         first.locator("#system-notes-text").fill(admin_notes["text"] + "\n- Boards: private draft")
         second = context.new_page()
@@ -1418,7 +1421,7 @@ def exercise_system_notes_account_switch(admin: Page, member: Page, url: str) ->
         expect(first.locator("#project-home")).to_be_visible()
         expect(first.locator("#system-notes-text")).to_have_count(0)
         expect(first.locator("body")).not_to_contain_text("private draft")
-        menu(first, "Settings…")
+        menu(first, "System notes…")
         expect(first.locator("#system-notes-body")).to_contain_text(member_notes["text"].split("\n")[-1][2:])
         assert second.request.get(notes_url).json() == member_notes
     finally:

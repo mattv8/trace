@@ -12,7 +12,7 @@ import { fieldQuantities } from './fieldApi'
 import { useLayoutView } from './useLayoutView'
 import { Checks } from './Checks'
 import { Notes } from './Notes'
-import { Settings } from './Settings'
+import { SystemNotesPage } from './SystemNotesPage'
 import { DesignTable } from './DesignTable'
 import { MetaRow } from './MetaRow'
 import { Drawers, Icon, Inspector, ToolRail, ViewTabs, extraTabs, fixedTabs, orderedTabs, tabLabel } from './EditorShell'
@@ -45,7 +45,7 @@ const DEFAULT_RAIL_WIDTH_PX = 40
 const DEFAULT_DRAWER_WIDTH_PX = 274
 
 const REFRESH_INTERVAL_MS = 5000
-const accountPanelLabels = { account: 'Account', share: 'Share project', archived: 'Project archived', admin: 'Administration', settings: 'Settings' }
+const accountPanelLabels = { account: 'Account', share: 'Share project', archived: 'Project archived', admin: 'Administration', systemNotes: 'System notes' }
 type ViewState = { tab: string; openTabs: string[] }
 const defaultViews: ViewState = { tab: 'Schematic', openTabs: ['Checks', 'Notes'] }
 
@@ -83,7 +83,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const inaccessibleProject = useRef('')
   const shareClosedByPoll = useRef('')
   const panelOpener = useRef<'menu' | 'share-trigger'>('menu')
-  const settingsEscape = useRef<() => boolean>(() => false)
+  const systemNotesEscape = useRef<() => boolean>(() => false)
   const [checkingProjects, setCheckingProjects] = useState(false)
   const [onboardingOpen, setOnboardingOpen] = useState(false)
   const [autoWelcome, setAutoWelcome] = useState(false)
@@ -110,7 +110,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   })
   const [labVisited, setLabVisited] = useState(false)
   const [notesVisited, setNotesVisited] = useState(false)
-  const [settingsVisited, setSettingsVisited] = useState(false)
+  const [systemNotesVisited, setSystemNotesVisited] = useState(false)
   const [packageVisited, setPackageVisited] = useState(false)
   const [selected, setSelected] = useState('')
   const [selectedNet, setSelectedNet] = useState('')
@@ -158,7 +158,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       setProjects([]); setProject(null); setComparison(null); setViews({}); setOnboardingInfo(null)
       setSelected(''); setSelectedNet(''); setSearch(''); setRevision(''); setComparisonRevision('')
       setToken(''); setTokenDraft('')
-      setSettingsVisited(false); setAccountPanel(current => current === 'settings' ? null : current)
+      setSystemNotesVisited(false); setAccountPanel(current => current === 'systemNotes' ? null : current)
       if (!user) { setProjectsStatus('unauthorized'); setAuthRequired(true) }
     }
     window.addEventListener('trace:unauthorized', clear)
@@ -466,12 +466,12 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       requestAnimationFrame(() => document.querySelector<HTMLElement>(projects.length ? '#project-home .page-title' : '#onboarding-title')?.focus())
     }
   }
-  const openAccountPanel = (panel: 'account' | 'admin' | 'share' | 'settings', opener: 'menu' | 'share-trigger' = 'menu') => {
+  const openAccountPanel = (panel: 'account' | 'admin' | 'share' | 'systemNotes', opener: 'menu' | 'share-trigger' = 'menu') => {
     panelOpener.current = opener
     shareClosedByPoll.current = ''
-    if (panel === 'settings') setSettingsVisited(true)
+    if (panel === 'systemNotes') setSystemNotesVisited(true)
     setAccountPanel(panel); setMenuOpen(false)
-    requestAnimationFrame(() => document.querySelector<HTMLElement>(`#${panel}-panel .page-title`)?.focus())
+    requestAnimationFrame(() => document.querySelector<HTMLElement>(panel === 'systemNotes' ? '#system-notes-page .page-title' : `#${panel}-panel .page-title`)?.focus())
   }
   // Drawers and Inspect are both bottom sheets on phones, so opening a drawer replaces Inspect.
   const clearPhoneSheet = () => { if (window.matchMedia('(max-width: 719px)').matches) setInspectorOpen(false) }
@@ -500,7 +500,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         if (addOpen) { setAddOpen(false); document.getElementById('add-view-trigger')?.focus() }
         else if (menuOpen) { setMenuOpen(false); document.getElementById('menu-trigger')?.focus() }
         else if (accountPanel) {
-          if (accountPanel === 'settings' && settingsEscape.current()) return
+          if (accountPanel === 'systemNotes' && systemNotesEscape.current()) return
           if (!target?.closest('input, textarea, select, [contenteditable="true"]')) closeAccountPanel()
         }
         else if (onboardingOpen && projects.length > 0) { setOnboardingOpen(false); document.getElementById('menu-trigger')?.focus() }
@@ -665,28 +665,44 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         <button id="menu-trigger" className="icon-btn" aria-label="Open menu" aria-expanded={menuOpen} aria-controls="app-menu" onClick={() => { setMenuOpen(!menuOpen); if (!menuOpen) requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('#app-menu button')?.focus()) }}><Icon name="Menu" /></button>
         {menuOpen && <div id="app-menu" className="menu">
           {name && <button className="menu-item" onClick={() => { chooseProject(''); setMenuOpen(false) }}>All projects</button>}
-          {project && <label id="mobile-revision">Revision
-            <select value={revision || project.revision} onChange={event => { chooseRevision(event.target.value); setMenuOpen(false) }}>
-              {project.history.map(item => <option key={item} value={item}>{item.slice(0, 12)}</option>)}
-            </select>
-          </label>}
           <button className="menu-item" onClick={() => { refreshData(); setMenuOpen(false) }}>Refresh</button>
-          {name && <><button className="menu-item" disabled={renderInactive} title={renderTitle} onClick={() => { void startJob('preview'); setMenuOpen(false) }}>Update renders</button>
-          <button className="menu-item" disabled={!canWrite || !project || busy} onClick={() => { void startJob('checks'); setMenuOpen(false) }}>Run checks</button>
-          <button className="menu-item" onClick={() => { activateTab('Files'); setMenuOpen(false); requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('#package-panel button')?.focus()) }}>Generate manufacturing files…</button>
+          {name && <>
+            <div className="menu-separator" />
+            <div id="menu-project" role="group" aria-labelledby="menu-project-label">
+              <div id="menu-project-label" className="menu-label">Project</div>
+              {project && <label id="mobile-revision">Revision
+                <select value={revision || project.revision} onChange={event => { chooseRevision(event.target.value); setMenuOpen(false) }}>
+                  {project.history.map(item => <option key={item} value={item}>{item.slice(0, 12)}</option>)}
+                </select>
+              </label>}
+              <button className="menu-item" disabled={renderInactive} title={renderTitle} onClick={() => { void startJob('preview'); setMenuOpen(false) }}>Update renders</button>
+              <button className="menu-item" disabled={!canWrite || !project || busy} onClick={() => { void startJob('checks'); setMenuOpen(false) }}>Run checks</button>
+              <button className="menu-item" onClick={() => { activateTab('Files'); setMenuOpen(false); requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('#package-panel button')?.focus()) }}>Manufacturing files</button>
+              <button className="menu-item" onClick={() => { setAccountPanel(null); setSelected(''); setSelectedNet(''); setInspectorOpen(true); setMenuOpen(false) }}>Project details</button>
+              {user && <button className="menu-item" onClick={() => openAccountPanel('share', 'menu')}>Share project…</button>}
+            </div>
+          </>}
+          {!user && <>
+            <div className="menu-separator" />
+            <div id="menu-connection" role="group" aria-labelledby="menu-connection-label">
+              <div id="menu-connection-label" className="menu-label">Connection</div>
+              <button className="menu-item" onClick={() => { setAuthRequired(true); setMenuOpen(false) }}>Connection token…</button>
+            </div>
           </>}
           <div className="menu-separator" />
-          {!user && <button className="menu-item" onClick={() => { setAuthRequired(true); setMenuOpen(false) }}>Connection token…</button>}
-          <button className="menu-item" onClick={() => { setAccountPanel(null); setOnboardingOpen(true); setMenuOpen(false); requestAnimationFrame(() => document.getElementById('onboarding-title')?.focus()) }}>Connect AI harness…</button>
-          <button id="menu-settings" className="menu-item" onClick={() => openAccountPanel('settings')}>Settings…</button>
-          {name && <button className="menu-item" onClick={() => { setAccountPanel(null); setSelected(''); setSelectedNet(''); setInspectorOpen(true); setMenuOpen(false) }}>Project details</button>}
+          <div id="menu-agents" role="group" aria-labelledby="menu-agents-label">
+            <div id="menu-agents-label" className="menu-label">Agents</div>
+            <button className="menu-item" onClick={() => { setAccountPanel(null); setOnboardingOpen(true); setMenuOpen(false); requestAnimationFrame(() => document.getElementById('onboarding-title')?.focus()) }}>Connect AI harness…</button>
+            <button id="menu-system-notes" className="menu-item" onClick={() => openAccountPanel('systemNotes')}>System notes…</button>
+          </div>
           {user && <>
             <div className="menu-separator" />
-            <div className="menu-label">Account</div>
-            <button className="menu-item" onClick={() => openAccountPanel('account')}>Account…</button>
-            {name && <button className="menu-item" onClick={() => openAccountPanel('share', 'menu')}>Share project…</button>}
-            {user.site_role === 'admin' && <button className="menu-item" onClick={() => openAccountPanel('admin')}>Administration…</button>}
-            <button className="menu-item" onClick={() => { setMenuOpen(false); logout() }}>Sign out</button>
+            <div id="menu-account" role="group" aria-labelledby="menu-account-label">
+              <div id="menu-account-label" className="menu-label">Account</div>
+              <button className="menu-item" onClick={() => openAccountPanel('account')}>Account…</button>
+              {user.site_role === 'admin' && <button className="menu-item" onClick={() => openAccountPanel('admin')}>Administration…</button>}
+              <button className="menu-item" onClick={() => { setMenuOpen(false); logout() }}>Sign out</button>
+            </div>
           </>}
           <div className="menu-separator" />
           <div className="menu-label">Appearance</div>
@@ -718,7 +734,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         {accountPanel === 'admin' && user && <AdminPanel currentUserId={user.id} onClose={closeAccountPanel} />}
         {accountPanel === 'share' && name && user && <SharePanel name={name} currentUserId={user.id} listRole={role} listDirectRole={currentProjectSummary?.direct_role} listAccessSource={currentProjectSummary?.access_source} listGeneralAccess={currentProjectSummary?.general_access} onClose={closeAccountPanel} onChanged={refreshData} onArchived={archiveProject} onLeft={leftProject} />}
         {accountPanel === 'archived' && <ArchivedPanel name={archivedProject} onClose={closeAccountPanel} onRestored={restoreArchivedProject} />}
-        {settingsVisited && <div id="settings-view" hidden={accountPanel !== 'settings'}><Settings api={api} isOpen={accountPanel === 'settings'} hasAccounts={!!user} onClose={closeAccountPanel} escapeRef={settingsEscape} /></div>}
+        {systemNotesVisited && <div id="system-notes-view" hidden={accountPanel !== 'systemNotes'}><SystemNotesPage api={api} isOpen={accountPanel === 'systemNotes'} hasAccounts={!!user} onClose={closeAccountPanel} escapeRef={systemNotesEscape} /></div>}
         {!accountPanel && <>
         {canvasActive && <ToolRail objectsOpen={objectsOpen} viewOpen={viewOpen}
           onObjects={() => { setObjectsOpen(!objectsOpen); clearPhoneSheet(); if (!objectsOpen) requestAnimationFrame(() => document.querySelector<HTMLInputElement>('#objects-panel input')?.focus()) }}
@@ -753,7 +769,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         </>}
         {project && labVisited && <div id="lab-view" hidden={!!accountPanel || tab !== 'Lab' || showOnboarding}><Lab project={project} api={api} onError={handleError} requestedRevision={revision || project.revision} canWrite={canWrite} storageKey={`${name}${suffix}`}
           active={tab === 'Lab' && !accountPanel && !showOnboarding} field={field} layout={layout} load={load} selected={selected} onSelect={markRef} selectedNet={selectedNet} chosenNet={chosenNet} onNet={markNet} onPlaceNet={markPlaceNet} onOpen={openResultsIn} generatorTarget={generatorTarget} limitRequest={limitRequest} onChangeLimit={changeLimit} /></div>}
-        {!!name && notesVisited && <div id="notes-view" hidden={!project || !!accountPanel || tab !== 'Notes' || showOnboarding}><Notes key={name} name={name} change={project?.project_notes?.change} history={project?.history ?? []} viewed={project?.revision} canWrite={canWrite} api={api} onRevision={chooseRevision} onSettings={() => openAccountPanel('settings')} /></div>}
+        {!!name && notesVisited && <div id="notes-view" hidden={!project || !!accountPanel || tab !== 'Notes' || showOnboarding}><Notes key={name} name={name} change={project?.project_notes?.change} history={project?.history ?? []} viewed={project?.revision} canWrite={canWrite} api={api} onRevision={chooseRevision} onSystemNotes={() => openAccountPanel('systemNotes')} /></div>}
       </section>
       {inspectorVisible && inspectorSplit.active && <ResizeHandle id="inspector-resize" controls="inspector" direction="horizontal" ariaLabel="Resize Inspector" value={inspectorSplit.value} defaultValue={inspectorSplit.defaultValue} min={inspectorSplit.min} max={inspectorSplit.max} valueUnit="pixels" onResize={inspectorSplit.onResize} onResizeTo={inspectorSplit.onResizeTo} onResizeEnd={inspectorSplit.onResizeEnd} onResizeCancel={inspectorSplit.onResizeCancel} onResizeReset={inspectorSplit.onResizeReset} flexGutter />}
       {inspectorVisible && <Inspector project={project} part={part} selected={selected}
