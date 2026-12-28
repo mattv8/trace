@@ -429,7 +429,7 @@ against a migrated database.
 ## Move an existing workspace to accounts
 
 Accounts start without system notes. If the workspace has some, copy their text
-from **Settings…** before you stop `web`, and paste it there after you have signed
+from **System notes…** before you stop `web`, and paste it there after you have signed
 in. The old text stays in `system-notes/workspace` and accounts don't read it.
 
 Stop web and worker, back up `trace-data`, and keep the same Compose project

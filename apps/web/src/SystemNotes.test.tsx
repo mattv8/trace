@@ -17,6 +17,9 @@ const render = (state: SystemNotesState, personal = false, isWide = false) => re
 const elementIn = (page: ReturnType<typeof createTestPage>, id: string) => page.place.all().find(node => node.handlers?.id as unknown === id)!
 
 describe('SystemNotesView', () => {
+  it('titles the panel Parts and preferences', () => {
+    expect(render(initial)).toContain('Parts and preferences')
+  })
   it('offers retry only after a failed load', () => {
     expect(render(initial)).toContain('id="system-notes-loading"')
     expect(render({ ...initial, loadFailed: true })).toContain('id="system-notes-load-error"')

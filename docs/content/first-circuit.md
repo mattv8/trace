@@ -12,7 +12,7 @@ Create a draft in Trace called door-indicator. Use a separate 5 V supply on J1 a
 Ask me about missing part numbers before choosing a resistor. Check the pin assignments against the datasheets. Generate a preview, run the board checks and send me the project link with any unresolved findings.
 ```
 
-Answer the agent's questions before it creates the design. If you have parts on hand, you can offer photos for system notes so future projects can use your preferences.
+Answer the agent's questions before it creates the design. If you have parts on hand, you can offer photos for system notes so future projects can use your preferences. You can read and edit them later from **System notes…** in the menu.
 
 ## 2. Open the project
 
