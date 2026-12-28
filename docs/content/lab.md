@@ -1,0 +1,28 @@
+# Simulate a circuit
+
+Use **Lab** to try a door command on a model of the garage door controller. This example is separate from the reed-switch indicator.
+
+## 1. Open a project with a model
+
+Open `garage-simulation-full` and choose **Lab**, then **Circuit**. This [full example](https://github.com/mattv8/trace/tree/development/examples/garage-controller/simulation) adds testbenches to the garage controller. If you have the simpler `garage-controller` example instead, you can run its built-in scenarios.
+
+**Don’t fabricate or power the garage controller draft.**
+
+## 2. Run the door command
+
+On the latest revision, open **New simulation**. Choose the `door-command` testbench and the `nominal` corner, then select **Run bench**. The testbench defines the inputs and what to check. The corner sets the operating conditions.
+
+![New simulation with door-command and nominal selected above Run bench](shot:bench)
+
+For `garage-controller`, choose the door scenario and select **Run scenario** instead.
+
+## 3. Check the result
+
+Open the completed run under **Simulation results**. Look at the checks above the waveforms. In this example, all seven passed, but the models are still unverified. The copper overlay requires a routed board and a general circuit simulation.
+
+![Circuit Lab showing the door-command testbench at the nominal corner](shot:lab)
+
+## Next
+
+- [Read Lab results](/docs/results/)
+- [Explore Firmware Lab](/docs/firmware/)

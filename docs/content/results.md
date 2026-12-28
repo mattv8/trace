@@ -1,0 +1,20 @@
+# Read Lab results
+
+Lab results describe a model under the selected conditions. They are simulations and calculations, not measurements on a physical board.
+
+## 1. Inspect a simulation
+
+In **Lab → Circuit**, select a result under **Simulation results**. Read its bench, corner, checks and model limitations before interpreting the waveforms. A completed run doesn't make failed or unknown checks pass.
+
+## 2. Explore copper results
+
+When the fields are ready, open **3D View** and select **Show** beside the result. In **View → Results**, choose **Voltage drop**. Drag the time slider to see how the drop changes during the run.
+
+![Garage Controller in 3D View with calculated copper results](shot:results)
+
+In this run, the largest listed drop on the 3.3 V supply was 8.46 mV from U3 to U1. Ask your agent which traces carry that current and how the drop compares with the supply limits. **Don’t fabricate or power the garage controller draft.**
+
+## Next
+
+- [Simulate a circuit](/docs/lab/)
+- [Use a result prompt](/docs/prompts/)
