@@ -471,6 +471,26 @@ def test_general_design_clears_no_validation_profile_with_review():
     design["evidence"] = []
     findings = engineering.validate(design)
     assert [finding["code"] for finding in findings] == ["no_validation_profile"]
+    assert findings[0]["evidence"] == "engineering-review"
+    assert findings[0]["message"] == (
+        "The general simulation profile applies, but no resolved engineering-review decision with a source exists."
+    )
+
+
+def test_manufacturing_gate_names_required_evidence_and_file_blockers(tmp_path, monkeypatch):
+    from tracecad import manufacturing, pcbway, qualification
+
+    design = base_design()
+    monkeypatch.setattr(qualification, "simulate", lambda *_: {"blockers": [], "passed": True})
+    monkeypatch.setattr(pcbway, "prepare", lambda *_args, **_kwargs: [
+        "evidence: pcbway-stackup must be resolved with a source", "file: missing board",
+    ])
+    monkeypatch.setattr(pcbway, "_firmware_reasons", lambda *_: [])
+    result = manufacturing.qualify(tmp_path, design, "revision", [])
+    assert next(item for item in result["required_evidence"] if item["id"] == "pcbway-stackup")["satisfied"] is False
+    evidence, file = [item for item in result["blockers"] if item["step"] == "pcbway_rules"]
+    assert evidence["evidence"] == "pcbway-stackup"
+    assert "evidence" not in file
 
 
 def test_binding_cannot_override_bom_passive_value(policy, service):

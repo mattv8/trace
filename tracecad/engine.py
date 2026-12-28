@@ -242,7 +242,8 @@ class Design(Record):
 def review_findings(data: dict) -> list[dict]:
     findings = engineering.validate(data)
     findings.extend({"severity": "warning", "code": "open_" + entry["category"],
-                     "message": entry["text"]} for entry in data["evidence"] if entry["status"] == "open")
+                     "message": entry["text"], "evidence": entry["id"]}
+                    for entry in data["evidence"] if entry["status"] == "open")
     return findings
 
 

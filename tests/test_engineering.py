@@ -7,7 +7,7 @@ import pytest
 from pydantic import ValidationError
 
 from tracecad.cli import example
-from tracecad.engine import Design
+from tracecad.engine import Design, review_findings
 from tracecad.engineering import _measurement_issue, evidence_rules, validate
 from tracecad.mcp_server import create_server
 from tracecad.store import Store
@@ -45,6 +45,35 @@ def test_the_rules_in_force_are_the_design_own_and_its_circuit_models():
     design = garage()
     assert [rule["id"] for rule in evidence_rules(design)] == [
         rule["id"] for rule in design["rules"]["evidence"]] * 2
+
+
+def test_open_findings_identify_their_records():
+    entries = [{"id": identifier, "category": "task", "text": "Same", "status": "open"}
+               for identifier in ("one", "two")]
+    findings = review_findings({"evidence": entries})
+    assert [finding["evidence"] for finding in findings if finding["code"] == "open_task"] == ["one", "two"]
+
+
+def test_an_unsupported_design_with_null_evidence_has_no_validation_profile():
+    assert [finding["code"] for finding in validate({"evidence": None})] == ["no_validation_profile"]
+
+
+def test_rule_states_report_refusal_and_measurement_limits():
+    from tracecad.engineering import rule_states
+
+    design = garage()
+    design["evidence"] = [{"id": "contacts", "category": "decision", "status": "resolved",
+                           "source": "memo", "text": "reviewed"}]
+    contact = next(state for state in rule_states(design) if state.id == "contacts")
+    assert contact.refusal == "only a measurement resolves it"
+    assert contact.is_unverified
+    assert not contact._breaks_limits
+    design["evidence"][0].update(category="measurement", text="49 V 0.1 A")
+    contact = next(state for state in rule_states(design) if state.id == "contacts")
+    assert contact.refusal == "48 V voltage limit exceeded"
+    assert contact._breaks_limits
+    design["evidence"][0]["source"] = ""
+    assert next(state for state in rule_states(design) if state.id == "contacts").refusal == "a source is required"
 
 
 @pytest.mark.parametrize(("change", "expected"), [
@@ -125,7 +154,7 @@ def test_a_general_simulation_does_not_lift_the_rules_of_the_circuits_model():
         {"id": "engineering-review", "category": "decision", "status": "resolved", "source": "review", "text": "Done"},
         {"id": "contacts", "category": "decision", "status": "resolved", "source": "panel", "text": "Looks fine"},
     ]
-    assert [finding["ref"] for finding in physical_findings(design)] == ["contacts"]
+    assert [finding["evidence"] for finding in physical_findings(design)] == ["contacts"]
     assert "(contacts)" in unverified(design)
 
 
@@ -149,7 +178,7 @@ def test_physical_only_evidence(identifier, category, status, error):
     design["evidence"] = [{"id": identifier, "category": category, "status": status,
                            "source": "test record"}]
     expected = [{
-        "severity": "error", "code": "physical_only_evidence", "ref": identifier,
+        "severity": "error", "code": "physical_only_evidence", "evidence": identifier,
         "message": f"{identifier} can be resolved only by a measurement on the built board; "
                    "simulation, emulation, calculation and decisions do not resolve it.",
     }] if error else []
@@ -160,7 +189,7 @@ def test_physical_only_evidence(identifier, category, status, error):
 def test_other_nonmeasurement_categories_are_rejected(category):
     design = garage()
     design["evidence"] = [{"id": "startup", "category": category, "status": "resolved"}]
-    assert [item["ref"] for item in physical_findings(design)] == ["startup"]
+    assert [item["evidence"] for item in physical_findings(design)] == ["startup"]
 
 
 def test_a_design_without_rules_is_not_restricted():
@@ -188,7 +217,7 @@ def test_physical_findings_are_sorted_and_include_each_matching_entry():
         {"id": identifier, "category": "decision", "status": "resolved"}
         for identifier in ("supply", "contacts", "contacts", "startup")
     ]
-    assert [f["ref"] for f in physical_findings(design)] == ["contacts", "contacts", "startup", "supply"]
+    assert [f["evidence"] for f in physical_findings(design)] == ["contacts", "contacts", "startup", "supply"]
 
 
 @pytest.mark.parametrize(("text", "expected"), [

@@ -59,7 +59,7 @@ SUBMISSION = "pcbway-submission.zip"
 def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
             firmware: dict | None = None) -> dict:
     """Produce review evidence even when the simulation or a fabrication check fails."""
-    from .pcbway import _firmware_reasons, prepare
+    from .pcbway import _evidence_reason, _firmware_reasons, prepare, required_evidence
     from .qualification import simulate
 
     # Only this attempt's fresh report may be archived; a pre-existing report is an orphan.
@@ -80,7 +80,10 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
                     for reason in report["blockers"])
     blockers.extend({"code": "firmware", "message": reason, "step": "firmware"}
                     for reason in firmware_reasons)
-    blockers.extend({"code": "pcbway_blocked", "message": reason, "step": "pcbway_rules"}
+    required = required_evidence(design)
+    evidence_reasons = {_evidence_reason(item["id"]): item["id"] for item in required}
+    blockers.extend({"code": "pcbway_blocked", "message": reason, "step": "pcbway_rules",
+                     **({"evidence": evidence_reasons[reason]} if reason in evidence_reasons else {})}
                     for reason in file_reasons)
     submission = directory / SUBMISSION
     eligible = bool(revision and not blockers and not reasons and report["passed"] is True and submission.is_file())
@@ -112,6 +115,7 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
                    "detail": next((b["message"] for b in blockers if b["step"] == key), "")}
                   for key, label, ok in steps],
         "blockers": blockers,
+        "required_evidence": required,
         "review_files": ["pcbway-review.zip", "simulation.json", "pcbway-checklist.md", "manifest.json"]
                         + (["firmware-qualification.json"] if firmware is not None else []),
         "submission_files": [SUBMISSION] if eligible else [],

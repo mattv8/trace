@@ -2,8 +2,11 @@
 
 import re
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from fractions import Fraction
+
+from .sim.parity import UNLISTED_PADS
 
 _UNIT = (
     r"(?P<unit>(?i:[kmgmunpµμ]?[va](?:dc|ac|rms|pk|pp|peak)?|volts?|amps?|amperes?|"
@@ -86,6 +89,55 @@ def _connections(components: list[dict], net: str) -> list[tuple[str, str]]:
 
 
 ENGINEERING_REVIEW_ID = "engineering-review"
+PIN_REVIEW_ID = "pin-review"
+OVERHANG_PREFIX = "overhang-"
+
+
+def settled_by(finding: dict) -> str | None:
+    """Return the record that can accept a warning, if any."""
+    if finding.get("severity") != "warning":
+        return None
+    if finding.get("code") in ("generic_symbols", UNLISTED_PADS):
+        return PIN_REVIEW_ID
+    ref = finding.get("ref")
+    if finding.get("code") == "courtyard_overhang" and isinstance(ref, str) and ref.strip():
+        return OVERHANG_PREFIX + ref.strip().lower()
+    return None
+
+
+def accepted_records(design: dict) -> set[str]:
+    """Return the sourced records that can accept findings."""
+    return {
+        entry.get("id") for entry in design.get("evidence", [])
+        if entry.get("status") == "resolved"
+        and isinstance(entry.get("source"), str) and entry["source"].strip()
+        and (not str(entry.get("id", "")).startswith(OVERHANG_PREFIX)
+             or (entry.get("category") == "decision" and isinstance(entry.get("text"), str) and entry["text"].strip()))
+    }
+
+
+def accepts(finding: dict, records: set[str]) -> bool:
+    """Tell whether an accepted record settles this finding."""
+    identifier = settled_by(finding)
+    return identifier is not None and identifier in records
+
+
+@dataclass(frozen=True)
+class BuiltInReview:
+    """Describe a built-in review and its accepted categories."""
+    about: str
+    categories: tuple[str, ...] | None
+
+
+def built_in_review(identifier: str) -> BuiltInReview | None:
+    """Describe the built-in review for this record, if any."""
+    if identifier == ENGINEERING_REVIEW_ID:
+        return BuiltInReview("Independent engineering review", ("decision",))
+    if identifier == PIN_REVIEW_ID:
+        return BuiltInReview("Pin types and package mappings", None)
+    if identifier.startswith(OVERHANG_PREFIX) and identifier[len(OVERHANG_PREFIX):]:
+        return BuiltInReview(f"{identifier[len(OVERHANG_PREFIX):].upper()} crosses the board edge", ("decision",))
+    return None
 
 
 def engineering_review_valid(design: dict) -> bool:
@@ -209,7 +261,7 @@ def _wiring_findings(components: list[dict], rules: object) -> list[dict]:
 def _physical_findings(evidence_items: list[dict], identifiers: list[str]) -> list[dict]:
     return [
         {
-            "severity": "error", "code": "physical_only_evidence", "ref": identifier,
+            "severity": "error", "code": "physical_only_evidence", "evidence": identifier,
             "message": f"{identifier} can be resolved only by a measurement on the built board; "
                        "simulation, emulation, calculation and decisions do not resolve it.",
         }
@@ -220,8 +272,30 @@ def _physical_findings(evidence_items: list[dict], identifiers: list[str]) -> li
     ]
 
 
-def _assumption_findings(evidence_items: list[dict], rules: list[dict]) -> list[str]:
-    pending, issues = [], []
+@dataclass(frozen=True)
+class RuleState:
+    """Describe whether a rule's record satisfies it."""
+    id: str
+    about: str
+    categories: tuple[str, ...]
+    required: bool
+    max_voltage_v: float | None
+    max_current_a: float | None
+    is_unverified: bool
+    refusal: str | None
+    _breaks_limits: bool
+
+
+def category_refusal(categories: Sequence[str]) -> str:
+    """Name the only categories that resolve a record, as a fragment without a period."""
+    if not categories:
+        return "no category resolves it"
+    *others, last = [f"a {category}" for category in categories]
+    return f"only {', '.join(others)} or {last} resolves it" if others else f"only {last} resolves it"
+
+
+def _rule_states(evidence_items: list[dict], rules: list[dict]) -> list[RuleState]:
+    states = []
     for rule in rules:
         identifier, categories = rule["id"], _listed(rule.get("categories"))
         settled = [entry for entry in evidence_items if entry.get("id") == identifier and entry.get("status") == "resolved"]
@@ -230,21 +304,49 @@ def _assumption_findings(evidence_items: list[dict], rules: list[dict]) -> list[
             if entry.get("category") in categories
             and isinstance(entry.get("source"), str) and entry["source"].strip()
         ), None)
-        if resolved is None:
-            # An error already names an entry that only a measurement may resolve.
-            if rule.get("required", True) or (settled and categories != ["measurement"]):
-                pending.append(f"{rule.get('about')} ({identifier})")
-        elif rule.get("max_voltage_v") is not None:
-            issue = _measurement_issue(str(resolved.get("text") or ""), rule["max_voltage_v"], rule["max_current_a"])
-            if issue:
-                issues.append(f"{rule.get('about')} ({identifier}): {issue}")
+        refusal = None
+        breaks_limits = False
+        if settled and resolved is None:
+            if any(entry.get("category") in categories for entry in settled):
+                refusal = "a source is required"
+            else:
+                refusal = category_refusal(categories)
+        elif resolved is not None and rule.get("max_voltage_v") is not None:
+            refusal = _measurement_issue(str(resolved.get("text") or ""), rule["max_voltage_v"], rule["max_current_a"])
+            breaks_limits = refusal is not None
+        # An error already names an entry that only a measurement may resolve.
+        unverified = ((resolved is None and (rule.get("required", True) or (settled and categories != ["measurement"])))
+                      or (resolved is not None and refusal is not None))
+        states.append(RuleState(
+            id=identifier, about=rule.get("about"), categories=tuple(categories), required=rule.get("required", True),
+            max_voltage_v=rule.get("max_voltage_v"), max_current_a=rule.get("max_current_a"),
+            is_unverified=bool(unverified), refusal=refusal, _breaks_limits=breaks_limits,
+        ))
+    return states
+
+
+def rule_states(design: dict) -> list[RuleState]:
+    """Return each own and model evidence rule's current state."""
+    return _rule_states(_listed(design.get("evidence")), evidence_rules(design))
+
+
+def _assumption_findings(evidence_items: list[dict], rules: list[dict]) -> list[str]:
+    pending, issues = [], []
+    for state in _rule_states(evidence_items, rules):
+        if not state.is_unverified:
+            continue
+        label = f"{state.about} ({state.id})"
+        if state._breaks_limits:
+            issues.append(f"{label}: {state.refusal}")
+        else:
+            pending.append(label)
     return list(dict.fromkeys([*pending, *issues]))
 
 
-def _profile_available(design: dict, has_model_rules: bool) -> bool:
+def _applicable_profile(design: dict) -> str | None:
     if design.get("simulation_spec") is not None:
         # The general spec is qualified by its gate, which separately requires operator policy.
-        return engineering_review_valid(design)
+        return "general"
     from .engine import SimulationTarget
     from .lab import _profile
     from .lab_spice import validate_network
@@ -253,11 +355,11 @@ def _profile_available(design: dict, has_model_rules: bool) -> bool:
         target = SimulationTarget.model_validate(design.get("simulation")).model_dump()
         profile, _, _ = _profile(design)
         validate_network(design, {**target, "mode": "tran"})
-        if profile == "passive" and engineering_review_valid(design):
-            return True
+        if profile == "passive":
+            return "passive"
     except (ValueError, TypeError, KeyError):
         pass
-    return has_model_rules
+    return None
 
 
 def validate(design: dict) -> list[dict]:
@@ -274,7 +376,15 @@ def validate(design: dict) -> list[dict]:
             "severity": "warning", "code": "unverified_assumptions",
             "message": f"Unverified assumptions: {', '.join(unverified)}; connectivity alone does not establish safety.",
         })
-    if not _profile_available(design, bool(model_rules)):
-        findings.append({"severity": "warning", "code": "no_validation_profile",
-                         "message": "No engineering validation profile is available for this design."})
+    profile = _applicable_profile(design)
+    reviewed = engineering_review_valid(design) if profile else False
+    available = reviewed if profile == "general" else (profile == "passive" and reviewed) or bool(model_rules)
+    if not available:
+        finding = {"severity": "warning", "code": "no_validation_profile",
+                   "message": "No engineering validation profile is available for this design."}
+        if profile and not reviewed:
+            finding["message"] = (f"The {profile} simulation profile applies, but no resolved engineering-review "
+                                  "decision with a source exists.")
+            finding["evidence"] = ENGINEERING_REVIEW_ID
+        findings.append(finding)
     return findings
