@@ -1,5 +1,5 @@
 import { Fragment, useState } from 'react'
-import type { LabCheck, LabCoverage, LabDiagnostic } from './lab'
+import type { LabCoverage, LabDiagnostic } from './lab'
 
 export type CoverageRow = { key: string; label: string; value: string; numeric: boolean; warning: boolean }
 
@@ -77,13 +77,4 @@ export function LabCoverageSection({ coverage }: { coverage: LabCoverage | undef
       </Fragment>)}
     </dl>
   </section>
-}
-
-export function CheckRows({ checks, general, empty = true }: { checks: LabCheck[]; general: boolean; empty?: boolean }) {
-  if (general && !checks.length) return empty ? <p className="empty-state" data-inline>No assertions. Exploration only; nothing is verified.</p> : null
-  const order = { fail: 0, unknown: 1, pass: 2 }
-  return <>{[...checks].sort((a, b) => order[a.status] - order[b.status]).map((check, index) => <div className="record-row" data-check-name={check.name} key={`${check.name}-${index}`}>
-    <span><span className="badge" data-status={check.status === 'unknown' ? 'warning' : check.status}>{check.status === 'unknown' ? 'Not verified' : check.status === 'fail' ? 'Fail' : 'Pass'}</span></span>
-    <div><strong>{check.name}</strong>{check.requirement && <> <span className="muted mono">{check.requirement}</span></>}<p>{check.detail}{check.margin !== undefined && ` Margin ${check.margin}.`}</p></div>
-  </div>)}</>
 }

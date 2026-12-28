@@ -1,4 +1,5 @@
 import type { FieldRunState } from './fieldApi'
+import type { LabCheck } from './lab'
 import { signalName } from './labGenerator'
 
 type Tone = 'pass' | 'fail' | 'warning' | 'info' | 'neutral'
@@ -62,6 +63,14 @@ const FIELD_WORDS: Record<FieldRunState, string> = {
 export function fieldWords({ status, fields, fields_code: code }: { status: string | null; fields?: FieldRunState; fields_code?: string | null }): string {
   if (fields === 'none' && code === 'STOPPED') return 'Fields stopped'
   return fields && status !== 'unavailable' ? FIELD_WORDS[fields] : ''
+}
+
+/** The counts of a result's checks, with the names of the failed ones. */
+export type CheckTally = Checks & { failed: string[] }
+
+export function tallyChecks(checks: LabCheck[]): CheckTally {
+  const count = (status: LabCheck['status']) => checks.filter(check => check.status === status).length
+  return { pass: count('pass'), fail: count('fail'), unknown: count('unknown'), failed: checks.filter(check => check.status === 'fail').map(check => check.name) }
 }
 
 function countBadge(checks: Checks): { word: string; tone: Tone } | undefined {

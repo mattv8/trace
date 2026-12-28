@@ -1,5 +1,18 @@
 import { describe, expect, it } from 'vitest'
-import { changedChecks, checkWords, comparisonLine, faultReplayNotice, groupResults, previousResult, resultBadges, resultTitle, SOURCE_WORDS } from './labResults'
+import type { LabCheck } from './lab'
+import { changedChecks, checkWords, comparisonLine, faultReplayNotice, groupResults, previousResult, resultBadges, resultTitle, SOURCE_WORDS, tallyChecks } from './labResults'
+
+describe('the tally of checks', () => {
+  it('counts each status and names the failed ones', () => {
+    const checks: LabCheck[] = [
+      { name: 'duration', status: 'fail', detail: '' },
+      { name: 'rail', status: 'unknown', detail: '' },
+      { name: 'clock', status: 'pass', detail: '' },
+    ]
+    expect(tallyChecks(checks)).toEqual({ pass: 1, fail: 1, unknown: 1, failed: ['duration'] })
+    expect(tallyChecks([])).toEqual({ pass: 0, fail: 0, unknown: 0, failed: [] })
+  })
+})
 
 describe('source words', () => {
   it.each([

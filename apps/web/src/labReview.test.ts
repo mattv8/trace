@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { CheckRows, coverageRows, LabDiagnostics } from './LabReview.tsx'
+import { coverageRows, LabDiagnostics } from './LabReview.tsx'
 import type { LabCoverage } from './lab'
 
 describe('lab review rendering', () => {
@@ -59,24 +59,5 @@ describe('lab review rendering', () => {
 
   it('shows the pair text in the coverage list', () => {
     expect(coverageRows({ pins: { covered: 2, total: 3 } })[0].value).toBe('2 of 3')
-  })
-
-  it('says exploration only when a general run has no assertions', () => {
-    const html = renderToStaticMarkup(createElement(CheckRows, { checks: [], general: true }))
-    expect(html).toContain('Exploration only; nothing is verified.')
-  })
-
-  it('keeps garage empty checks silent', () => {
-    expect(renderToStaticMarkup(createElement(CheckRows, { checks: [], general: false }))).toBe('')
-  })
-
-  it('suppresses the exploration message on an unavailable run', () => {
-    expect(renderToStaticMarkup(createElement(CheckRows, { checks: [], general: true, empty: false }))).toBe('')
-  })
-
-  it('shows requirement and margin when the service sends them', () => {
-    const html = renderToStaticMarkup(createElement(CheckRows, { checks: [{ name: 'rail', status: 'pass', detail: 'ok', requirement: 'REQ-1', margin: 0.2 }], general: true }))
-    expect(html).toContain('REQ-1')
-    expect(html).toContain('Margin 0.2.')
   })
 })

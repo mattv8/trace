@@ -5,10 +5,11 @@ import type { createApi } from './api'
 import { FieldStatus } from './FieldStatus'
 import { LabBench } from './LabBench'
 import type { BenchBoard } from './LabBench'
+import { LabChecks } from './LabChecks'
 import { LabFields } from './LabFields.tsx'
 import { numberRows, retainGeneralSettings, validSettings } from './labFields'
 import { LabGenerator } from './LabGenerator.tsx'
-import { LabGeneratorCaveat, LabGeneratorResult } from './LabGeneratorResult.tsx'
+import { LabGeneratorResult } from './LabGeneratorResult.tsx'
 import { LabLimit, LabLimitForm, useSharedLimit } from './LabLimit'
 import { LabOpenRuns } from './LabOpenRuns.tsx'
 import { LabScope } from './LabScope.tsx'
@@ -16,7 +17,7 @@ import { ResizeHandle } from './ResizeHandle'
 import { GUTTER_PX, labCircuitSidebarBounds, labEventsStackBounds, labNewSimulationBounds, labResultListBounds, labScopeHeightBounds } from './panelSizes'
 import { useContainerWidthBand, useResizablePane } from './useResizablePane'
 import { LabStimulusLine, stimulusSummary } from './LabFirmware.tsx'
-import { CheckRows, LabDiagnostics } from './LabReview.tsx'
+import { LabDiagnostics } from './LabReview.tsx'
 import { LabCircuitModel } from './LabCircuitModel'
 import { LabResultList } from './LabResultList'
 import { benchResult, freshResults, reportDiagnostics, withExpected } from './labCircuitState'
@@ -420,7 +421,7 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
               {!hasBench && isNarrowScope && <div id="lab-scope-events" ref={showScopeEventsHost} data-resized={scopeEventsSplit.hasCustomSize || undefined}
                 style={scopeEventsSplit.hasCustomSize ? { '--lab-events-stack-height': `${scopeEventsSplit.value}px` } as CSSProperties : undefined} />}
               {hasNarrowEvents && scopeEventsSplit.active && <ResizeHandle id="lab-events-stack-resize" controls="lab-events" direction="vertical" ariaLabel="Resize events and checks" value={scopeEventsSplit.value} defaultValue={scopeEventsSplit.defaultValue} min={scopeEventsSplit.min} max={scopeEventsSplit.max} valueUnit="pixels" onResize={scopeEventsSplit.onResize} onResizeTo={scopeEventsSplit.onResizeTo} onResizeEnd={scopeEventsSplit.onResizeEnd} onResizeCancel={scopeEventsSplit.onResizeCancel} onResizeReset={scopeEventsSplit.onResizeReset} flexGutter />}
-              <section id="lab-checks" className="panel"><h2 className="section-title">Lab checks <span className="muted"><MetaRow items={checks} /></span></h2><LabGeneratorCaveat report={report} /><CheckRows checks={report.checks} general={general} empty={report.status !== 'unavailable'} /></section>
+              <LabChecks report={report} general={!!general} />
             </> : <div className="panel"><div className="empty-state" data-inline>{info.profile === 'unsupported' ? 'No circuit model for this revision.' : awaited ? awaitedText(awaited) : `Set inputs and run. Results apply to revision ${revision.slice(0, 12)}.`}</div></div>}
             <LabCircuitModel info={info} coverage={report?.coverage ?? info.coverage} />
           </div>
