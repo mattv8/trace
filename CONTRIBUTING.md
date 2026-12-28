@@ -45,9 +45,25 @@ If port 8300 is taken, stop native serving or a stack started from the earlier
 root Compose file. Find that one with `docker compose ls -a` and remove its
 containers with `docker compose -p <name> down`, without `-v` to keep its data.
 
-Edit `.env.example` or `docker-compose.yml`, not their README snippets. For PRs
-from branches in this repository, a workflow commits refreshed snippets; fork
-contributors should run `bash tests/check_readme_sync.sh --write`.
+## User guides
+
+When you change a user-facing feature, update its [guide](docs/content) in
+the same PR. Follow the [guide and screenshot conventions](.agents/docs-style-guide.md).
+The files directly under `docs/` are technical references. Only the index and
+pages listed in `docs/nav.json` appear on the public site.
+
+```sh
+npm --prefix docs ci
+npm --prefix docs test
+npm --prefix docs run build
+python3 -m http.server 8030 --bind 127.0.0.1 --directory docs/dist
+```
+
+Open [the local guides](http://127.0.0.1:8030/docs/). Check the affected
+walkthroughs in both themes at desktop and phone widths. Keep build output
+out of Git. The [guides host](docker/docs/README.md) serves the signed
+archive from each release independently of the user Compose stack. The app
+and guides ship together, so a failed build of either blocks publication.
 
 ## Native development
 
@@ -182,7 +198,7 @@ For a patch or major version, push that `v*` tag yourself to a commit on
 
 If no tag appeared, rerun **Tag release**. If the tag exists but its release
 failed, rerun **Release**; it reuses an image it already signed. The build needs
-the `HARBOR_USERNAME` and `HARBOR_PASSWORD` secrets. Tagging and README sync share
+the `HARBOR_USERNAME` and `HARBOR_PASSWORD` secrets. Tagging uses
 the `README_SYNC_DEPLOY_KEY` deploy key. The tag rulesets let that key create `v*`
 tags, but not move or delete them.
 

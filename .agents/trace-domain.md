@@ -1,5 +1,8 @@
 # Trace design and review context
 
+Update the [user guides](docs-style-guide.md) with new features. Show real
+results from the same revision as the board in each Lab screenshot.
+
 - Trace regenerates native KiCad files from its versioned design; it does not
   import manual KiCad edits. Mutations use an expected revision and a restore
   creates a new revision rather than moving history backward.
