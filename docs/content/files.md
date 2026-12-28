@@ -12,7 +12,7 @@ Select **Files** and inspect the grouped files and their source status. Download
 
 Select **Run checks and build package**. When it is done, expand step 3, **Checks**, in **PCBWay package** and scroll to the rows named `simulation`. Each one names what is missing and what to do about it.
 
-![Simulation blockers of the garage controller, from missing effects to the operator approval](shot:blockers)
+![Simulation blockers of an example project, from missing effects to the operator approval](shot:blockers)
 
 The rows follow the order of the work. Fix the design first. Then have the packaged models compared with the real parts and the engineering review done. The operator’s approval comes last, because every change to the design needs a new one.
 

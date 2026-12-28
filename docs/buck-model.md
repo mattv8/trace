@@ -418,8 +418,8 @@ what they accept. The others were compared once with this version, on 2026-12-24
 | 8-21, ripple at 5 V, 1 A | 0.53 A and 7 to 8 mV | 0.47 A and 5 mV | |
 
 On 2026-12-24 with ngspice 47 on arm64, `lmr36510a` version 3 took 1.2 to 1.6
-times the processor time of version 2 in five garage stress cases. In
-`door-stress` at the nominal corner it took a tenth (1.2 s against 12.9 s).
+times the processor time of version 2 in five stress cases of a controller board.
+In another case it took a tenth (1.2 s against 12.9 s).
 
 ## Limits
 
@@ -487,10 +487,11 @@ To pin version 3, use digest
 | 4 | Derived from published curves | Same circuits as version 3; only the stated slope compensation range differs |
 | 5 | Derived from published curves | Optional slope recovery and late ramp; defaults write the same circuits as version 4 |
 
-The built-in garage circuit model has its own averaged converter with the
-constants of version 2 and shares its errors. The example in
-`examples/garage-controller` uses version 5 with the same default circuit; its
-`recovering-limit` study enables recovery. Pass `--model lmr36510a=2` to its
+The built-in circuit model of the [controller example](../examples/garage-controller/simulation/built-in-model.md)
+has its own averaged converter with the constants of version 2 and shares its
+errors. The example's [benches](../examples/garage-controller/simulation/README.md)
+use version 5 with the same default circuit; its `recovering-limit` study enables
+recovery. Pass `--model lmr36510a=2` to its
 scripts to repeat an older result.
 
 The switching form's version 3 adds the same options and writes the same default

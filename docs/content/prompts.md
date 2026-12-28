@@ -11,7 +11,7 @@ Inspect my indicator project's current revision and notes. Explain its supply, r
 ## 2. Make a bounded change
 
 ```text
-Inspect my indicator project and its current revision. I want this change: [describe it]. Keep the indicator isolated from the opener and its wiring. Explain any missing information before editing, use the current revision for the change, then run validation and report the actual findings and the new revision.
+Inspect my indicator project and its current revision. I want this change: [describe it]. Keep the indicator isolated from mains wiring. Explain any missing information before editing, use the current revision for the change, then run validation and report the actual findings and the new revision.
 ```
 
 ## 3. Examine a result

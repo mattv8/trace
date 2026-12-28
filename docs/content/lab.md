@@ -1,14 +1,14 @@
 # Simulate a circuit
 
-Use **Lab** to try a door command on a model of the garage door controller. This example is separate from the reed-switch indicator.
+**Lab** simulates the circuit of any project that has a model. This walkthrough uses an example controller board, separate from the reed-switch indicator.
 
 ## 1. Open a project with a model
 
-Open `garage-simulation-full` and choose **Lab**, then **Circuit**. This [full example](https://github.com/mattv8/trace/tree/development/examples/garage-controller/simulation) adds testbenches to the garage controller. If you have the simpler `garage-controller` example instead, you can run its built-in scenarios.
+Open your project and choose **Lab**, then **Circuit**. To follow along, use `garage-simulation-full`. This [full example](https://github.com/mattv8/trace/tree/development/examples/garage-controller/simulation) adds testbenches to the board. If you have the simpler `garage-controller` example instead, you can run its built-in scenarios.
 
-**Don’t fabricate or power the garage controller draft.**
+**Don’t fabricate or power this example board. It is a draft.**
 
-## 2. Run the door command
+## 2. Run a testbench
 
 On the latest revision, open **New simulation**. Choose the `door-command` testbench and the `nominal` corner, then select **Run bench**. The testbench defines the inputs and what to check. The corner sets the operating conditions.
 
@@ -22,7 +22,7 @@ Open the completed run under **Simulation results**. The line above the board co
 
 ![Circuit Lab showing the door-command run at the nominal corner, with the board beside the scope](shot:lab)
 
-Does the 3.3 V rail stay above 3.0 V when USB takes over? The [garage transfer studies](https://github.com/mattv8/trace/blob/development/docs/variability.md#example-the-garage-transfer) show the results and how to repeat them from the command line. In `recovering-limit`, the converter gradually restores its current limit. In `every-range`, recovery is off by default.
+To vary all uncertain inputs of a circuit together, use a [study](https://github.com/mattv8/trace/blob/development/docs/variability.md). The [studies of the example board](https://github.com/mattv8/trace/blob/development/examples/garage-controller/simulation/tolerance-studies.md) show whether its 3.3 V rail stays above 3.0 V when USB takes over, and how to repeat them from the command line. In `recovering-limit`, the converter gradually restores its current limit. In `every-range`, recovery is off by default.
 
 On a board with a [TPS389001DSER supervisor](https://github.com/mattv8/trace/blob/development/docs/simulation.md#check-a-tps389001dser-reset), ask your agent to bind the six pins and probe the rail and EN. For a brownout check, add up **all** the time EN exceeds 0.6 V while the rail is below 3.0 V. Two short dips can exceed a 1 ms limit together. If the run says **Timestep too small**, the solver could not finish. The check has no result. The same holds if the board states operating limits for the part and a run leaves them: the result is **Unavailable** and names the limit.
 

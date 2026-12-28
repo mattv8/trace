@@ -7,7 +7,7 @@ Design a 5 V door indicator with a reed switch and a red LED. The example assume
 Send this prompt after [checking the connection](/docs/connect/):
 
 ```text
-Create a draft in Trace called door-indicator. Use a separate 5 V supply on J1 and a reed switch on J2. The switch closes when the door opens. Light a red LED when the switch closes. Keep the circuit completely separate from the opener and its wiring.
+Create a draft in Trace called door-indicator. Use a separate 5 V supply on J1 and a reed switch on J2. The switch closes when the door opens. Light a red LED when the switch closes. Keep the circuit completely separate from mains wiring.
 
 Ask me about missing part numbers before choosing a resistor. Check the pin assignments against the datasheets. Generate a preview, run the board checks and send me the project link with any unresolved findings.
 ```

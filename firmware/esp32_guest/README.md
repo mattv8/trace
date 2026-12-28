@@ -1,8 +1,12 @@
 # Pulse acceptance fixture
 
-This directory is the legacy garage application that firmware pulse acceptance runs. It is a
-**trusted, local-only** test input. It is not a hosted firmware service, not a security
-sandbox, and not the garage controller. Do not give it credentials or attach hardware. The
+This directory is the built-in fixture of the [controller
+example](../../examples/garage-controller/firmware/README.md): the application that pulse and fault
+acceptance run for that board. For any other project, write a fixture with an [acceptance
+profile](../../docs/esp32-lab.md#acceptance-profiles) instead of editing this one.
+
+The fixture is a **trusted, local-only** test input. It is not a hosted firmware service, not a
+security sandbox, and not the garage controller. Do not give it credentials or attach hardware. The
 build's only network use is the tool's pinned fetch stage; the run has no network.
 
 ## What the fixture is
@@ -72,7 +76,7 @@ fixture files, and the SHA-256 of every controller file and fixture file.
 The acceptance takes the outputs directly:
 
 ```sh
-uv run --project . tracecad esp32 accept --project <garage-project> \
+uv run --project . tracecad esp32 accept --project garage-controller \
   --fixture-build <out-dir> --fixture-sources <out-dir>/sources \
   --source-commit <source_commit from build.json> --image <emulator-image>
 ```
@@ -80,6 +84,3 @@ uv run --project . tracecad esp32 accept --project <garage-project> \
 The acceptance assembles the fixture's flash itself in the production 4 MiB layout. It passes or
 fails on the pin trace the emulator image produces, so the image must carry the pulse generator
 model. Build that image from this repository's `tools/esp32/qemu`.
-
-For a different fixture, use a source-owned acceptance profile rather than editing this garage
-application. See [acceptance profiles](../../docs/esp32-lab.md#acceptance-profiles).

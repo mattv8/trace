@@ -16,7 +16,7 @@ Find out which kind you have before you change anything.
 
 | Run | Waits for | Measured |
 |---|---|---|
-| Large circuit: garage cases, studies, the packaged board with firmware | the solver | One `slow-decay` solve: 5.6 s solver, 0.13 s Python. The packaged board kept 3.7 of 4 slots busy |
+| Large circuit: benches, studies and firmware runs of the packaged board, the controller example | the solver | One `slow-decay` solve: 5.6 s solver, 0.13 s Python. The packaged board kept 3.7 of 4 slots busy |
 | Small circuit with firmware: `pump` | Python's interpreter lock | Corner `unplugged` with one slot: solver 327 s, Python 150 s, emulator 82 s (profile of `d625337` without the hashes that `345de54` removed). Corner `weak` kept 2.0 of 8 slots busy |
 | Firmware that answers every edge: `oscillator` | the emulator | 259 to 423 emulator runs per corner, about 4 s each. With two slots, solver and Python together used 0.5 to 0.9 processors |
 
@@ -39,7 +39,7 @@ Gains marked *estimated* follow from the measurements above and were not tried.
 | 1 | [Move Python work out of the threads](#1-move-python-work-out-of-the-threads) | `pump` | 1.25× at 4 slots, 1.44× at 8, measured | more memory |
 | 2 | [Shorten the waits between batches](#2-shorten-the-waits-between-batches) | studies with many workers | unknown | high |
 | 3 | [Give large boards more cores](#3-give-large-boards-more-cores) | packaged board | 2 h to about 1 h at 16 slots, estimated | none, no code |
-| 4 | [Cheaper formulas in the part models](#4-cheaper-formulas-in-the-part-models) | every garage run | 16 % once, measured; more is unknown | high |
+| 4 | [Cheaper formulas in the part models](#4-cheaper-formulas-in-the-part-models) | every run of the packaged board | 16 % once, measured; more is unknown | high |
 | 5 | [Start the emulator after its boot](#5-start-the-emulator-after-its-boot) | `oscillator` | large, unknown | high |
 
 ### 1. Move Python work out of the threads
@@ -88,8 +88,8 @@ with it. Against new workers for each batch, on macOS, medians of three runs tha
 - **Keep it that small.** No queue, no registry, no watcher thread, no reuse between studies. With one shared count of
   processes, file handles and memory, idle workers of one pool starved the next, in the same process or in another
   one, until its queue timed out.
-- **An idle worker keeps its memory,** about 100 MB after garage cases, until the study ends. Over 200 cases neither that
-  nor its open files grew.
+- **An idle worker keeps its memory,** about 100 MB after cases of the packaged board, until the study ends. Over
+  200 cases neither that nor its open files grew.
 - **An evaluator must not keep state between batches.** What it leaves behind, such as a file or a child process, stays
   until the study ends.
 - **A worker keeps the code that it imported at its start.** One that starts later, as a replacement or for a larger
@@ -103,7 +103,7 @@ with it. Against new workers for each batch, on macOS, medians of three runs tha
 ### 3. Give large boards more cores
 
 The packaged board took 1 h 57 min for 2,497 solves at 4 slots. Nothing in the code stops 16. Count physical
-cores: 108 garage cases took 69.3 s with one worker, 8.3 s with 16 and with 24, and 9.1 s with 64 on the 7950X.
+cores: the 108 transfer cases took 69.3 s with one worker, 8.3 s with 16 and with 24, and 9.1 s with 64 on the 7950X.
 
 Its declared step pair, 100 and 53.3 µs, meets another limit first. The text output would be about 19.5 MiB, and
 the limit is 16 MiB. Lab runs with an allowance read binary output without new digits (`backends/pipe.py`,
@@ -112,7 +112,7 @@ the evidence. Somebody has to decide. Time is no longer the obstacle.
 
 ### 4. Cheaper formulas in the part models
 
-About 85 % of a garage solve evaluates behavioural sources: 61 % while loading the matrix, 23 % in convergence
+About 85 % of a solve of that board evaluates behavioural sources: 61 % while loading the matrix, 23 % in convergence
 tests. Factoring and solving the matrix takes 5 %. Of all visits to expression nodes, 77 % belong to derivatives.
 By part: LMR36510A 56 %, TPS2116 23 %, every other part at most 4 %. On an earlier state the converter alone had
 76 %, so measure again before you pick a target.
@@ -151,7 +151,7 @@ running QEMU with `fork`; it has several threads.
 | Idea | Result |
 |---|---|
 | CUDA or Metal | The largest circuit has 528 unknowns. An RTX 4090 wins in double precision from 2,500 on. Many small circuits at once win from about 2,000 on; the project solves 6 to 108. A solver at no cost would save 4 to 11 %. Single precision fails: states sit at −100,000 V, where one step is 7.8 mV |
-| `.options klu` | Two transients took 2 and 11 times as long. A garage run stopped at 26 ms. On 45.2 one exited with 0 after `out of range for ^` |
+| `.options klu` | Two transients took 2 and 11 times as long. A run of the packaged board stopped at 26 ms. On 45.2 one exited with 0 after `out of range for ^` |
 | Other compiler flags | `-O3 -march=native` with LTO saved 0.9 % and changed 5 of 5 waveforms. Profile-guided builds gained nothing on long runs |
 | OpenMP | ngspice has no parallel loop in the code that these decks use |
 | Binary output | 3,900 of 9,924 numbers differ, by up to 5e-15. It would save the parsing, 0.08 s of a `pump` solve, and take about 40 % of the space |

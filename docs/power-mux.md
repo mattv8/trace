@@ -154,8 +154,8 @@ Before the 26 December 2026 correction, a cold start of `tps2116` version 3 coul
 x86-64 taking tiny steps until the run reached its time limit without a result. `power_mux` used the
 same calculation when the wait before the output begins to rise is at least as long as the rise from
 zero to full voltage. The fix applies to both models, including saved designs that use version 3.
-The declared timing stays the same, but the solver takes different steps. In a replay of 5,849 garage
-study cases, the lowest rail moved by a median of 0.1 µV and at most 0.36 mV among the 5,838 cases with
+The declared timing stays the same, but the solver takes different steps. In a replay of 5,849 study
+cases of a controller board, the lowest rail moved by a median of 0.1 µV and at most 0.36 mV among the 5,838 cases with
 a result before the fix ([what that means for a close limit](variability.md#how-far-to-trust-it)).
 The circuit text changes in affected designs, so any [qualification approval](simulation.md#qualification)
 for the old text must be given again.
@@ -191,8 +191,9 @@ because a comparator has no reason to stop. For PR1 going low while MODE is low,
 higher input is passed to the output, and it names no margin. Within the margins a real part may therefore
 take the higher input where the models keep the last result.
 
-The built-in garage Lab has its own multiplexer. In 24 cases with identical inputs and nominal parts both
-switch in the same order and settle within 0.1 mV. The Lab decides 12 to 21 µs late and connects the new input
+The built-in circuit model of the [controller example](../examples/garage-controller/simulation/built-in-model.md)
+has a multiplexer of its own. In 24 cases with identical inputs and nominal parts both
+switch in the same order and settle within 0.1 mV. That model decides 12 to 21 µs late and connects the new input
 gradually, so its rail dips up to 26 mV deeper. Without those two simplifications the lowest voltages agree
 within 1 mV.
 
@@ -280,6 +281,18 @@ aggregate scorer were scratch tools. `TRACE_MUX_CAMPAIGN=20 uv run --frozen pyte
 runs a larger maintained sample with seeds starting at zero, different counts and offsets,
 and early exit from some loops after three findings. It does not reproduce the historical campaigns.
 
+On release ngspice 45.2, x86-64, 18,479 of the 23,450 cases completed their checks, 584 starts were refused as
+expected and 4,384 cases stayed unresolved. The other three are the first three seeds below. These seeds need an
+explanation. The [command for one seed](#run-representative-controls) ran them again on current code, on arm64 with
+ngspice 47 and 45.2:
+
+| Seed | What it shows |
+|---|---|
+| `restart_levels 600139` | Refused as `UNDECIDED`. The output keeps crossing the threshold of a path faster than the model follows |
+| `storms 603937` | Hit the solver's time limit in the campaign. It now runs to the end, and the rules find nothing wrong |
+| `storms 606211` | A false alarm of `warm_gaps`. Near the end of a soft start the current pauses for about 0.3 µs, because the ramp is still below the output. The check takes the pause for an open path that has to wait for the whole delay. The campaign's own rules find nothing wrong, and with a soft start 10 % shorter the flag is gone |
+| `storms 604164` | One output sample lies above the higher source, by 48.6 mV on 47 and 15.3 mV on 45.2, although no current flows back into a source. The cause is not known. A passive replay with the same gate history gave the same peak on 47. It is not a converged result, so do not read it as a voltage of the part |
+
 ### Verify the historical input order
 
 The same list was used on native arm64 ngspice 47 and native Linux amd64 ngspice 45.2. The
@@ -337,7 +350,8 @@ Set `PATH` to the recorded native ngspice executable on each machine and check
 `ngspice -n --version`. Run the same commands on both. The tests fix the stimulus and solver
 settings in source. They cover generic warm timing and nonclosing deadlines, restart ripple,
 TPS2116 timing across moving pins (including six Gear requests), and Lab versus packaged
-handover. The last file is a parity test, not the official 108-case board run.
+handover. The last file is a parity test. It does not replace the 108-case
+[gate of the controller example](../examples/garage-controller/simulation/transfer-gate.md).
 
 ```bash
 uv run --frozen pytest -q \
