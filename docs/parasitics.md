@@ -74,16 +74,16 @@ component. Name another one with `returns={("L1", "2"): ("C4", "2")}`.
 every value and its range as factors, for example `resistance_ohm` and
 `resistance`. The values count each track up to the middle of its pad. A pad is
 wide copper under a component, so the true resistance and inductance are lower,
-by a fixed piece for each pad. In a long loop that is little: on the garage
-controller, the loops to the microcontroller and to the power multiplexer have
+by a fixed piece for each pad. In a long loop that is little: on a controller
+board of 40 × 30 mm, the loops to the microcontroller and to the power multiplexer have
 0.86 and 0.90 of the counted resistance. Between neighbouring pads it is most
 of the value: the copper from `L1` to `C17` has a fifth of the counted
 resistance. The range contains the true value. Judge a bench that depends on
 the copper between two neighbouring capacitors by the range, not by the value.
 
 `extract` refuses copper it cannot represent and says why. This is its answer
-for `3V3` on the garage controller from `U3.7` to `U1.3` and `C28.1`, with the
-stack ordered for that board (copper layers 0.225, 1.065 and 0.225 mm apart):
+for `3V3` on the same controller board from `U3.7` to `U1.3` and `C28.1`, with
+the stack ordered for it (copper layers 0.225, 1.065 and 0.225 mm apart):
 
 ```text
 loop to C28.1: copper beside the route could take 49% of its inductance,

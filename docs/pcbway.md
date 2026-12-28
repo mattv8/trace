@@ -11,10 +11,11 @@ findings before choosing any files.
    string on the relevant pad.
 2. Inspect `simulation.json` for the design digest, settings, checks and
    limitations. The worker runs the models itself. Missing, partial, failed
-   or unsupported simulations block the submission ZIP. The garage controller's
-   circuit model has a three-corner ngspice qualification; see [buck-model.md](buck-model.md)
-   for its limits. The LED example currently has a partial model. For a design
-   with `simulation_spec`, the blockers name what the design still lacks, even
+   or unsupported simulations block the submission ZIP. A built-in circuit
+   model brings its own qualification. That of the controller example runs
+   ngspice at three corners; see [buck-model.md](buck-model.md) for its limits.
+   The LED example currently has a partial model. For a design with
+   `simulation_spec`, the blockers name what the design still lacks, even
    before an operator approval exists.
 3. Compare the BOM, manufacturer part numbers, fitted quantities and placement
    against the assembly drawing. Confirm the stackup, copper weights, finish,
@@ -93,7 +94,7 @@ characters) and `action` (up to 240 characters). A resolved record has none.
 `project_evidence` takes one record or a list and saves one revision. An older
 Trace release can read a project with dispositions, but not save it.
 
-The garage example states its requirements as `rules.evidence`: `contacts` (a
+A design states its requirements as `rules.evidence`. The controller example has `contacts` (a
 measurement of external load voltage/current against PhotoMOS ratings, limited
 to 48 V and 0.5 A), `led-drive` (calculation or datasheet), `component-values`
 (datasheet or decision), and `isolation` (decision). Design or generated-source

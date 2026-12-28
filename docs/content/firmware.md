@@ -6,7 +6,7 @@ Firmware Lab runs an uploaded program on a virtual device and shows its recorded
 
 Open a project with a supported microcontroller and choose **Lab → Firmware**. Check the device name before you choose **Upload firmware**. Use only firmware you trust.
 
-![The garage controller’s U1 device with Upload firmware and no runs yet](shot:firmware)
+![The U1 device of an example project with Upload firmware and no runs yet](shot:firmware)
 
 ## 2. Review a run
 

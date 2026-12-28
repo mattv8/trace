@@ -154,8 +154,8 @@ Before the 26 December 2026 correction, a cold start of `tps2116` version 3 coul
 x86-64 taking tiny steps until the run reached its time limit without a result. `power_mux` used the
 same calculation when the wait before the output begins to rise is at least as long as the rise from
 zero to full voltage. The fix applies to both models, including saved designs that use version 3.
-The declared timing stays the same, but the solver takes different steps. In a replay of 5,849 garage
-study cases, the lowest rail moved by a median of 0.1 µV and at most 0.36 mV among the 5,838 cases with
+The declared timing stays the same, but the solver takes different steps. In a replay of 5,849 study
+cases of a controller board, the lowest rail moved by a median of 0.1 µV and at most 0.36 mV among the 5,838 cases with
 a result before the fix ([what that means for a close limit](variability.md#how-far-to-trust-it)).
 The circuit text changes in affected designs, so any [qualification approval](simulation.md#qualification)
 for the old text must be given again.
@@ -191,8 +191,9 @@ because a comparator has no reason to stop. For PR1 going low while MODE is low,
 higher input is passed to the output, and it names no margin. Within the margins a real part may therefore
 take the higher input where the models keep the last result.
 
-The built-in garage Lab has its own multiplexer. In 24 cases with identical inputs and nominal parts both
-switch in the same order and settle within 0.1 mV. The Lab decides 12 to 21 µs late and connects the new input
+The built-in circuit model of the [controller example](../examples/garage-controller/simulation/built-in-model.md)
+has a multiplexer of its own. In 24 cases with identical inputs and nominal parts both
+switch in the same order and settle within 0.1 mV. That model decides 12 to 21 µs late and connects the new input
 gradually, so its rail dips up to 26 mV deeper. Without those two simplifications the lowest voltages agree
 within 1 mV.
 
@@ -349,7 +350,8 @@ Set `PATH` to the recorded native ngspice executable on each machine and check
 `ngspice -n --version`. Run the same commands on both. The tests fix the stimulus and solver
 settings in source. They cover generic warm timing and nonclosing deadlines, restart ripple,
 TPS2116 timing across moving pins (including six Gear requests), and Lab versus packaged
-handover. The last file is a parity test, not the official 108-case board run.
+handover. The last file is a parity test. It does not replace the 108-case
+[gate of the controller example](../examples/garage-controller/simulation/transfer-gate.md).
 
 ```bash
 uv run --frozen pytest -q \
