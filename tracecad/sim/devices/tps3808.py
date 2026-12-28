@@ -18,6 +18,7 @@ from .supervisor import (
     reset_timing_correction,
 )
 
+CATEGORY = "supervisor"
 TERMINALS = ("reset", "gnd", "mr", "sense", "vdd")
 CURRENTS = ("sink",)
 FAULTS = ()

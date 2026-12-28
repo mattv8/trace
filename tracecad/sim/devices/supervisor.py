@@ -7,6 +7,7 @@ from ..characterization.records import Assumption, Limit
 from ..connectivity import Element
 from .decisions import decision, doubt, doubt_guard, held, margin, reference, timer, yes
 
+CATEGORY = "supervisor"
 TERMINALS = ("gnd", "reset", "vdd")
 CURRENTS = ("sink",)
 FAULTS = ()

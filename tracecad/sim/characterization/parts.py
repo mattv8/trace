@@ -17,6 +17,7 @@ _CP = "Silicon Labs CP2102N datasheet Rev. 1.5, https://www.silabs.com/documents
 _SRP = "Bourns SRP7028A REV. 11/26, https://www.bourns.com/docs/Product-Datasheets/SRP7028A.pdf"
 _SUP = "TI TLV803E datasheet SLVSES2J, https://www.ti.com/lit/ds/symlink/tlv803e.pdf"
 _SENSE = "TI TPS3808G01 sections 6.5–6.6, https://www.ti.com/lit/ds/symlink/tps3808.pdf"
+_TPS3890 = "TI TPS3890 datasheet SLVSD65A, https://www.ti.com/lit/ds/symlink/tps3890.pdf"
 _SHUNT = "Nexperia PMZ290UNE static characteristics, https://assets.nexperia.com/documents/data-sheet/PMZ290UNE.pdf"
 RC_SOURCE = "Yageo RC_L series datasheet V.14, https://yageogroup.com/content/Resource%20Library/Datasheet/PYU-RC_GROUP_51_ROHS_L.pdf"
 _FUSE = "Littelfuse 466 series datasheet rev. 06/21/23, https://www.littelfuse.com/assetdocs/fuse-466-datasheet?assetguid=dbe9bcd7-6072-4adf-bf5b-d33e52a6b90f"
@@ -60,6 +61,22 @@ PARTS: dict[str, dict[str, Limit]] = {
         "assert_delay": Limit(None, 20e-6, None, "s", _SENSE),
         "supply_voltage": Limit(1.7, None, 6.5, "V", _SENSE),
         "sink_resistance": Limit(None, None, 400, "ohm", f"{_SENSE}, 0.4 V at 1 mA"),
+    },
+    "TPS389001DSER": {
+        "threshold": Limit(1.1385, 1.15, 1.1615, "V", f"{_TPS3890} sections 5 and 7.5, VITN ±1 %"),
+        "hysteresis": Limit(0.00325, 0.00575, 0.00825, "ratio", f"{_TPS3890} section 7.5"),
+        "supply_voltage": Limit(1.5, None, 5.5, "V", f"{_TPS3890} section 7.3"),
+        "power_on_reset": Limit(None, None, 0.8, "V", f"{_TPS3890} section 7.5, 15 µA"),
+        "ct_capacitance": Limit(0, None, 22e-6, "F", f"{_TPS3890} section 7.3"),
+        "ct_current": Limit(0.9e-6, 1.15e-6, 1.35e-6, "A", f"{_TPS3890} section 7.5"),
+        "ct_threshold": Limit(1.17, 1.23, 1.29, "V", f"{_TPS3890} section 7.5"),
+        "ct_pulldown": Limit(None, 200, None, "ohm", f"{_TPS3890} sections 7.5 and 8.3.1"),
+        "assertion_delay": Limit(None, 18e-6, None, "s", f"{_TPS3890} section 7.6, 3.3 V, CT open, 5 % overdrive"),
+        "release_delay": Limit(None, 25e-6, None, "s", f"{_TPS3890} sections 7.6 and 8.3.1, CT open"),
+        "startup_delay": Limit(None, 325e-6, None, "s", f"{_TPS3890} section 7.6"),
+        "mr_delay": Limit(None, 250e-9, None, "s", f"{_TPS3890} section 7.6"),
+        "output_low_resistance": Limit(None, None, 125, "ohm", f"{_TPS3890} section 7.5, 0.25 V at 2 mA, VDD ≥ 2.7 V"),
+        "output_leakage": Limit(None, None, 250e-9, "A", f"{_TPS3890} section 7.5, 5.5 V"),
     },
     "TPS2116": {
         "priority_reference": Limit(0.92, 1.0, 1.08, "V", f"{_TPS} section 6.5"),
@@ -127,6 +144,11 @@ PARTS: dict[str, dict[str, Limit]] = {
 }
 
 PART_ASSUMPTIONS: dict[str, Assumption] = {
+    "tps3890_assertion_delay": Assumption(8e-6, 18e-6, 18e-6, "s", (
+        "Fixed delay and minimum dip duration; the 5.5 V and 3.3 V typical delays in SLVSD65A section 7.6 "
+        "bound the adjustment, not the device timing.")),
+    "tps3890_sink_resistance": Assumption(100, 125, 625, "ohm", (
+        "Constant resistance from the three VOL test points in SLVSD65A section 7.5; not a transistor curve.")),
     "buck_efficiency": Assumption(0.8, 0.8, 0.8, "ratio", "TI publishes efficiency only as a graph; affects input current only."),
     "buck_current_loop_gain": Assumption(2.0, 2.0, 2.0, "ohm", "Averaged current-mode model constant, not a TI value."),
     "buck_proportional_gain": Assumption(6.9, 6.9, 6.9, "A/V", "Averaged loop crossover near 5 kHz; loop stability is not assessed."),

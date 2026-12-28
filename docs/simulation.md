@@ -424,6 +424,7 @@ digest also covers the emitted circuit, including overrides.
 | `lmr36510a_switching`, `buck_switching` | `input`, `inductor` | The same converters pulse by pulse, for short windows: ripple, peak current and input current edges |
 | `tps2116`, `power_mux` | `primary`, `secondary` | [Two-input supply selection](power-mux.md) with a gap between the inputs, hysteresis, reverse blocking and cold start |
 | `tps3808g01` | `sink` | Adjustable supervisor with CT open and MR tied to VDD. Ignores short dips as its datasheet curve says; a longer one restarts the whole release delay |
+| `tps389001dser` | `sink` | [Adjustable supervisor](#check-a-tps389001dser-reset) with separate SENSE, manual reset, external timing capacitor and open-drain RESET |
 | `ap2112` | `output` | Load-dependent dropout and shutdown discharge |
 | `tlv803ea29` | `sink` | Fixed reset threshold with hysteresis. Ignores short dips as its datasheet curve says; a longer one restarts the whole release delay |
 
@@ -475,6 +476,59 @@ last sample of the selected window; it cannot establish future stability.
 See the [garage example fixture](../examples/garage-controller/simulation/README.md)
 for complete examples and [hardware correlation](hardware-correlation.md)
 for local comparison against independently collected captures.
+
+### Check a TPS389001DSER reset
+
+Search for `TPS3890` or `supervisor` on hosted or local Lab. Bind the
+**TPS389001DSER** with footprint `Package_SON:WSON-6_1.5x1.5mm_P0.5mm`
+using the DSE pads in [TI SLVSD65A](https://www.ti.com/lit/ds/symlink/tps3890.pdf),
+section 6. For example, the binding for U7 is:
+
+```json
+{"model":"tps389001dser","pin_map":{"sense":"1","gnd":"2","mr":"3","vdd":"4","ct":"5","reset":"6"}}
+```
+
+Connect the divider midpoint to SENSE. Tie MR to VDD if unused. Put a
+low-leakage capacitor from CT to GND and a pull-up from RESET to the desired
+logic rail. The model sinks current through RESET or lets the board pull it
+high. Probe the rail and RESET/EN as `rail` and `en`. With a requirement
+named `reset`, this assertion totals **all** intervals that overlap:
+
+```json
+{"id":"overlap","requirement":"reset","probe":"rail","metric":"below_while_enabled",
+ "threshold":3.0,"reference":"en","reference_threshold":0.6,"maximum":0.001}
+```
+
+For a cold start, ramp VDD from zero. A run starting powered assumes settled
+inputs. The model holds RESET low between 0.8 V and 1.5 V VDD and allows
+325 µs for startup after reaching 1.5 V. Below 0.8 V the physical output is
+undefined. Use 1.5–5.5 V for operation, 0–5.5 V on SENSE and RESET, and
+no more than 5 mA of sink current. MR counts low below 0.25 × VDD and high
+at or above 0.7 × VDD. The model uses 250 ns for MR and supply loss.
+
+SENSE trips at 1.15 V falling and about 1.157 V rising. The time below
+the falling threshold accumulates until assertion, pauses inside the band
+and clears above it with MR high and startup complete. Once clear, the
+model waits 25 µs and charges the board's CT capacitor (up to 22 µF).
+From empty, release takes `25 µs + C × ct_threshold / ct_current`, about
+5.052 ms with 4.7 nF (sections 7.5–7.6 and 8.3.1). A new reset discharges
+CT through 200 Ω. Residual charge can shorten the next delay.
+
+| Binding parameter | Default | Accepted range |
+|---|---:|---:|
+| `threshold` (V) | 1.15 | 1.1385–1.1615 |
+| `hysteresis` (fraction of falling threshold) | 0.00575 | 0.00325–0.00825 |
+| `ct_current` (A) | 1.15e-6 | 0.9e-6–1.35e-6 |
+| `ct_threshold` (V) | 1.23 | 1.17–1.29 |
+| `assertion_delay` (s) | 18e-6 | 8e-6–18e-6 |
+| `sink_resistance` (Ω) | 125 | 100–625 |
+
+The last two ranges are modeling choices based on typical delays and
+output-low test points, not guaranteed device limits. This is an exploratory
+Trace model, not TI's PSpice netlist or manufacturing qualification. It
+omits temperature and overdrive dependence, input and supply currents and
+accurate leakage. Don't use it to predict glitch rejection, the final CT
+voltage or precise timing close to a limit.
 
 ### Digital and firmware boundaries
 
