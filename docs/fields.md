@@ -176,3 +176,24 @@ that shares no code with this package. Run `uv run --frozen pytest -q tests/test
 ## Examples
 
 `tests/data/fields/plane-feed.trcf` is the bench `load-step` of `examples/interconnect/plane-feed`, below 1 MiB.
+
+`examples/fields` holds three boards to calculate fields on. They are exploratory, not reviewed products.
+
+```sh
+uv run tracecad import examples/fields/solid-plane.json
+uv run tracecad import examples/fields/slotted-plane.json
+uv run tracecad import examples/fields/switching-converter.json
+```
+
+Then run a bench and look at its fields:
+
+```sh
+uv run tracecad lab slotted-plane --settings '{"bench":"load-step","corner":"nominal"}'
+uv run tracecad fields slotted-plane
+```
+
+The worker calculates the fields after the Lab run; `tracecad fields` shows how far it is, and then the ranked results.
+
+- [`solid-plane`](../examples/fields/solid-plane.json): the return current of one trace in an unbroken ground plane, while its load goes from 0.1 A to 1.1 A in 50 ns.
+- [`slotted-plane`](../examples/fields/slotted-plane.json): the same circuit and trace. The return current has to go around a 1.5 x 15 mm slot in the plane.
+- [`switching-converter`](../examples/fields/switching-converter.json): the currents of a converter that turns 24 V into 5 V, pulse by pulse.
