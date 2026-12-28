@@ -572,7 +572,7 @@ jobs:
       - run: bash tests/stack/guides.sh
       - run: shellcheck docker/docs/update.sh docker/scripts/smoke.sh .github/scripts/*.sh tests/stack/*.sh tools/ngspice/*.sh
 
-  # All 108 cases of docs/transfer-gate.md. Two workers leave each solver a physical core.
+  # All 108 cases of examples/garage-controller/simulation/transfer-gate.md. Two workers leave each solver a physical core.
   transfer-cases:
     needs: solver
     runs-on: ubuntu-latest
