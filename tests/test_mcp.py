@@ -48,6 +48,53 @@ def call(server, tool_name, **arguments):
     return anyio.run(invoke)
 
 
+def test_restore_reports_rules_lost_from_the_current_revision(tmp_path):
+    from tracecad.engineering import evidence_rules
+
+    server = create_server(Store(tmp_path))
+    design = example("garage-controller")
+    original_rules = [rule["id"] for rule in evidence_rules(design)]
+    assert original_rules
+    unrelated = {**example("led-circuit"), "name": design["name"]}
+    unrelated.pop("rules", None)
+    first = call(server, "project_create", design=unrelated)
+    design.pop("rules", None)
+    matching = Store(tmp_path).save(design, first["revision"])
+    restored = call(server, "project_restore", name=design["name"], expected=matching["revision"],
+                    revision=first["revision"])
+    assert restored["dropped_rules"] == list(dict.fromkeys(original_rules))
+    assert restored["design"] == first["design"]
+
+
+@pytest.mark.parametrize("damaged", ["board.kicad_sch", "design.json"])
+def test_restore_accepts_damaged_head_and_keeps_conflict_behavior(tmp_path, damaged):
+    store = Store(tmp_path)
+    server = create_server(store)
+    first = store.save(example("led-circuit"), None)
+    changed = {**first["design"], "notes": ["changed"]}
+    head = store.save(changed, first["revision"])
+    path = tmp_path / "projects" / "led-circuit" / "revisions" / head["revision"] / damaged
+    path.write_text("damaged")
+    with pytest.raises(Exception, match="conflict"):
+        call(server, "project_restore", name="led-circuit", revision=first["revision"], expected=first["revision"])
+    restored = call(server, "project_restore", name="led-circuit", revision=first["revision"], expected=head["revision"])
+    assert restored["design"] == first["design"]
+    assert restored["dropped_rules"] == (None if damaged == "design.json" else [])
+
+
+def test_restore_reports_a_weaker_rule(tmp_path):
+    store = Store(tmp_path)
+    server = create_server(store)
+    design = example("led-circuit")
+    rule = {"id": "contacts", "about": "Contacts", "categories": ["measurement"], "required": True,
+            "max_voltage_v": 48, "max_current_a": 1}
+    first = store.save({**design, "rules": {"evidence": [rule]}}, None)
+    strict = {**first["design"], "rules": {"evidence": [{**rule, "max_voltage_v": 24}]}}
+    head = store.save(strict, first["revision"])
+    restored = call(server, "project_restore", name="led-circuit", revision=first["revision"], expected=head["revision"])
+    assert restored["dropped_rules"] == ["contacts"]
+
+
 def test_system_notes_tools_and_prompts(server):
     from tracecad.mcp_server import SERVER_INSTRUCTIONS
     from tracecad.system_notes_guide import ADD_PARTS_PROMPT, SETUP_PROMPT
@@ -170,6 +217,21 @@ def test_project_and_schematic_cas(server):
         call(server, "pcb_route", name="test", expected=revision)
     restored = call(server, "project_restore", name="test", revision=revision, expected=changed["revision"])
     assert restored["design"] == design
+
+
+def test_route_check_keeps_model_rules_on_its_candidate(tmp_path, monkeypatch):
+    from tracecad import engine, engineering
+
+    store = Store(tmp_path)
+    server = create_server(store)
+    created = call(server, "project_create", design=example("led-circuit"))
+    candidates = []
+    monkeypatch.setattr(engineering, "keep_model_rules", lambda design, previous: {**design, "rules": {"evidence": []}})
+    monkeypatch.setattr(engine, "generate_route_candidate",
+                        lambda design, routing, source: candidates.append(design) or [{"severity": "error"}])
+    call(server, "pcb_route_check", name="led-circuit", expected=created["revision"],
+         upsert=[], remove=[], routing={})
+    assert candidates[0]["rules"] == {"evidence": []}
 
 
 def test_project_rules_replaces_and_removes_the_rules_of_a_design(tmp_path):

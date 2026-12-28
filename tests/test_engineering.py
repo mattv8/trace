@@ -47,6 +47,88 @@ def test_the_rules_in_force_are_the_design_own_and_its_circuit_models():
         rule["id"] for rule in design["rules"]["evidence"]] * 2
 
 
+def test_lost_model_rules_are_kept_and_merged():
+    from tracecad.engineering import keep_model_rules
+
+    previous = garage()
+    design = garage()
+    design.pop("rules")
+    design["components"].append({**design["components"][0], "ref": "R999"})
+    result = keep_model_rules(design, previous)
+    assert len(result["rules"]["evidence"]) == 8
+    contacts = next(row for row in result["rules"]["evidence"] if row["id"] == "contacts")
+    assert contacts["categories"] == ["measurement"]
+    assert (contacts["max_voltage_v"], contacts["max_current_a"]) == (48, 0.5)
+    Design.model_validate(result)
+    design["rules"] = {"evidence": [contacts]}
+    merged = keep_model_rules(design, previous)["rules"]["evidence"][0]
+    assert Design.model_validate({**design, "rules": {"evidence": [merged]}}).rules.evidence[0] == (
+        Design.model_validate({**design, "rules": {"evidence": [contacts]}}).rules.evidence[0]
+    )
+    assert keep_model_rules(previous, previous) is previous
+    assert keep_model_rules({}, {}) == {}
+    for invalid in (None, [], {}, {"rules": []}, {"rules": {"evidence": [None, {"id": "contacts", "categories": None}]}}):
+        keep_model_rules(invalid, previous)
+
+
+def _merge_model_rule(identifier, **changes):
+    from tracecad.engineering import keep_model_rules
+
+    previous = garage()
+    design = garage()
+    rule = next(row for row in design["rules"]["evidence"] if row["id"] == identifier)
+    rule.update(changes)
+    design["rules"]["evidence"] = [rule]
+    design["components"].append({**design["components"][0], "ref": "R999"})
+    return keep_model_rules(design, previous)["rules"]["evidence"][0]
+
+
+@pytest.mark.parametrize(("voltage", "current", "expected"), [(1000, 2, (48, 0.5)), (24, 0.1, (24, 0.1))])
+def test_the_stricter_measurement_limits_survive_a_model_change(voltage, current, expected):
+    row = _merge_model_rule("contacts", max_voltage_v=voltage, max_current_a=current, required=False)
+    assert (row["max_voltage_v"], row["max_current_a"]) == expected
+    assert row["required"] is True
+
+
+def test_a_measurement_only_own_rule_stays_measurement_only_without_common_categories():
+    row = _merge_model_rule("isolation", categories=["measurement"])
+    assert row["categories"] == ["measurement"]
+
+
+def test_a_measurement_only_model_rule_survives_a_decision_only_own_rule():
+    row = _merge_model_rule("contacts", categories=["decision"], max_voltage_v=None, max_current_a=None)
+    assert row["categories"] == ["measurement"]
+    assert (row["max_voltage_v"], row["max_current_a"]) == (48, 0.5)
+
+
+def test_rules_with_common_categories_keep_only_the_intersection():
+    row = _merge_model_rule("led-drive", categories=["datasheet", "decision"])
+    assert row["categories"] == ["datasheet"]
+
+
+@pytest.mark.parametrize("changes", [{"categories": []}, {"max_voltage_v": "48"}])
+def test_malformed_own_rules_are_not_repaired_by_the_model(changes):
+    row = _merge_model_rule("contacts", **changes)
+    for key, value in changes.items():
+        assert row[key] == value
+    from tracecad.engine import EvidenceRule
+    with pytest.raises(ValidationError):
+        EvidenceRule.model_validate(row)
+
+
+def test_lost_model_rules_fit_after_128_own_rules(tmp_path):
+    design = garage()
+    design["rules"] = {"evidence": [
+        {"id": f"own-{number}", "about": "Check", "categories": ["decision"]} for number in range(128)
+    ]}
+    store = Store(tmp_path)
+    original = store.save(design, None)
+    changed = original["design"]
+    changed["components"].append({**changed["components"][0], "ref": "R999"})
+    saved = store.save(changed, original["revision"])
+    assert len(saved["design"]["rules"]["evidence"]) > 128
+
+
 def test_open_findings_identify_their_records():
     entries = [{"id": identifier, "category": "task", "text": "Same", "status": "open"}
                for identifier in ("one", "two")]
@@ -432,3 +514,36 @@ def test_design_schema_over_mcp_shows_the_rules_field(tmp_path):
     schema = result[1].get("result", result[1]) if isinstance(result, tuple) else json.loads(result[0].text)
     assert schema["properties"]["rules"]["anyOf"][0]["$ref"].endswith("/Rules")
     assert {"EvidenceRule", "Rules"} <= set(schema["$defs"])
+def test_relaxed_rules_compare_combined_restrictions(monkeypatch):
+    from tracecad.engineering import relaxed_rules
+
+    def design(*rules):
+        return {"rules": {"evidence": list(rules)}}
+
+    base = {"id": "contacts", "categories": ["measurement"], "required": True,
+            "max_voltage_v": 24, "max_current_a": 1}
+    before = design(base)
+    for after in (design(), design({**base, "categories": ["measurement", "datasheet"]}),
+                  design({**base, "required": False}), design({**base, "max_voltage_v": 48}),
+                  design({**base, "max_voltage_v": None}), design({**base, "max_current_a": 2})):
+        assert relaxed_rules(before, after) == ["contacts"]
+    assert relaxed_rules(before, design(base)) == []
+    assert relaxed_rules(before, design({**base, "max_voltage_v": 12})) == []
+    model = {**base, "categories": ["measurement", "datasheet"], "max_voltage_v": 48}
+    monkeypatch.setattr("tracecad.engineering._model_evidence", lambda row: row.get("_model", []))
+    assert relaxed_rules({**design(base), "_model": [model]},
+                         {**design(model), "_model": [base]}) == []
+    assert relaxed_rules({**design(base), "_model": [model]}, design(model)) == ["contacts"]
+
+
+def test_relaxed_rules_compare_the_real_model_and_own_rule_together():
+    from tracecad.engineering import relaxed_rules
+
+    design = example("garage-controller")
+    design.pop("rules")
+    strict = {**design, "rules": {"evidence": [
+        {"id": "contacts", "about": "Contacts", "categories": ["measurement"], "required": True,
+         "max_voltage_v": 24, "max_current_a": 0.5},
+    ]}}
+    assert relaxed_rules(strict, design) == ["contacts"]
+    assert relaxed_rules(design, strict) == []

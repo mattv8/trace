@@ -168,6 +168,8 @@ def _section(rules: object, key: str) -> dict:
 
 def _model_evidence(design: dict) -> list[dict]:
     """The evidence rules of the circuit model the design matches; none for other designs."""
+    if not isinstance(design, dict) or "components" not in design:
+        return []
     from .cli import example
     from .lab import circuit_model
 
@@ -181,6 +183,51 @@ def _model_evidence(design: dict) -> list[dict]:
 def evidence_rules(design: dict) -> list[dict]:
     """The evidence rules in force: the design's own, and its circuit model's. Both apply."""
     return [*_evidence_rows(design.get("rules")), *_model_evidence(design)]
+
+
+def keep_model_rules(design: dict, previous: object) -> dict:
+    """Keep model rules a changed circuit would silently lose, merging stricter rules in the own rule's place."""
+    from pydantic import ValidationError
+
+    inherited = _model_evidence(previous)
+    still = {rule["id"] for rule in _model_evidence(design)}
+    lost = {rule["id"]: rule for rule in inherited if rule["id"] not in still}
+    if not lost or not isinstance(design, dict):
+        return design
+    rules = design.get("rules")
+    if rules is not None and not isinstance(rules, dict):
+        return design
+    rules = dict(rules or {})
+    rows = rules.get("evidence", [])
+    if not isinstance(rows, list):
+        return design
+    result = []
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str) or row["id"] not in lost:
+            result.append(row)
+            continue
+        inherited_rule = lost.pop(row["id"])
+        from .engine import EvidenceRule
+
+        try:
+            own_rule = EvidenceRule.model_validate(row)
+        except ValidationError:
+            result.append(row)
+            continue
+        categories = own_rule.categories
+        allowed = inherited_rule["categories"]
+        common = [category for category in categories if category in allowed]
+        categories = common or (["measurement"] if ["measurement"] in (categories, allowed) else allowed)
+        merged = {**row, "categories": categories, "required": row.get("required", True) or inherited_rule.get("required", True)}
+        for key in ("max_voltage_v", "max_current_a"):
+            merged.pop(key, None)
+            if categories == ["measurement"]:
+                values = [value for value in (row.get(key), inherited_rule.get(key)) if isinstance(value, (int, float))]
+                if values:
+                    merged[key] = min(values)
+        result.append(merged)
+    rules["evidence"] = [*result, *lost.values()]
+    return {**design, "rules": rules}
 
 
 def _measurement_only(rules: list[dict]) -> list[str]:
@@ -328,6 +375,31 @@ def _rule_states(evidence_items: list[dict], rules: list[dict]) -> list[RuleStat
 def rule_states(design: dict) -> list[RuleState]:
     """Return each own and model evidence rule's current state."""
     return _rule_states(_listed(design.get("evidence")), evidence_rules(design))
+
+
+def relaxed_rules(before: dict, after: dict) -> list[str]:
+    """Name rules no longer enforced at their previous strength."""
+    later: dict[str, list[RuleState]] = {}
+    for state in rule_states(after):
+        later.setdefault(state.id, []).append(state)
+    relaxed = []
+    for previous in rule_states(before):
+        current = later.get(previous.id, [])
+        if not current:
+            relaxed.append(previous.id)
+            continue
+        categories = set(current[0].categories).intersection(*(set(rule.categories) for rule in current[1:]))
+        weaker = not categories.issubset(previous.categories) or (
+            previous.required and not any(rule.required for rule in current)
+        )
+        for field in ("max_voltage_v", "max_current_a"):
+            limit = getattr(previous, field)
+            limits = [getattr(rule, field) for rule in current if getattr(rule, field) is not None]
+            if limit is not None and (not limits or min(limits) > limit):
+                weaker = True
+        if weaker:
+            relaxed.append(previous.id)
+    return list(dict.fromkeys(relaxed))
 
 
 def _assumption_findings(evidence_items: list[dict], rules: list[dict]) -> list[str]:

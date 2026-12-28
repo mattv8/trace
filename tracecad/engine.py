@@ -138,7 +138,8 @@ class Rules(Record):
     pads: dict[Pad, Net | Literal[""]] = Field(default_factory=dict, max_length=256,
                                                description="Pad to the net it must be on; an empty string means unconnected.")
     values: dict[Reference, Label] = Field(default_factory=dict, max_length=256, description="Component to its required value.")
-    evidence: list[EvidenceRule] = Field(default_factory=list, max_length=128, description="Evidence this design requires.")
+    # Lost circuit-model rules can be retained alongside the design's own rules.
+    evidence: list[EvidenceRule] = Field(default_factory=list, max_length=256, description="Evidence this design requires.")
 
     @model_validator(mode="after")
     def validate_rules(self):

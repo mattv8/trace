@@ -290,8 +290,15 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
     def project_restore(name: str, revision: str, expected: str) -> dict:
         """Make an earlier revision current again by saving it as a new head; no history is lost. Firmware and its
         scenarios belong to their revision and do not carry over: copy them with firmware_reuse. A failed firmware run
-        of the same circuit still blocks."""
-        return store.restore(name, revision, expected)
+        of the same circuit still blocks. The revision comes back exactly as it was. dropped_rules names evidence rules
+        that were in force and are now gone or weaker; save them again with project_rules if they still apply.
+        It is null if the replaced revision could not be read."""
+        from .engineering import relaxed_rules
+
+        restored = store.restore(name, revision, expected)
+        _, before, _ = next(store.designs(name, expected))
+        dropped = relaxed_rules(before, restored["design"]) if before is not None else None
+        return {**restored, "dropped_rules": dropped}
 
     @expose
     def project_record(name: str, expected: str, note: str) -> dict:
@@ -386,12 +393,14 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         with the same expected head and job id.
         """
         from .engine import generate_route_candidate
+        from .engineering import keep_model_rules
 
         project = store.inspect(name)
         if project["revision"] != expected:
             raise RevisionConflict("revision conflict")
-        design = project["design"]
+        design = dict(project["design"])
         replace_components(design, upsert, remove)
+        design = keep_model_rules(design, project["design"])
         with tempfile.TemporaryDirectory(prefix="trace-route-") as temporary:
             source = Path(temporary)
             findings = generate_route_candidate(design, routing, source)

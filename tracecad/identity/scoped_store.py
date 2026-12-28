@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
 import psycopg
 
-from tracecad.store import _identifier, _slug
+from tracecad.store import HISTORY_LIMIT, _identifier, _slug
 
 from .context import require
 from .db import audit, connect, now, uid
@@ -97,6 +98,13 @@ class ScopedStore:
 
         authorize(name, "read")
         return self._store.source(name, revision)
+
+    def designs(self, name: str, revision: str, limit: int = HISTORY_LIMIT) -> Iterator[tuple[str, dict | None, dict[str, str]]]:
+        """Authorize immediately, then walk the project's revision designs."""
+        from .policy import authorize
+
+        authorize(name, "read")
+        return self._store.designs(name, revision, limit)
 
     def job_dir(self, name: str, id: str) -> Path:
         from .policy import authorize
