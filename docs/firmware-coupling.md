@@ -111,7 +111,7 @@ error was 23.85 µs. The 5 µs tolerance does not tell you how accurately you kn
 | `shortest_pulse_s` | The shortest pulse on an input, or dip of the supply, that matters. The finer solver must take at least two steps in it. |
 | `corners` | Chip spread of one bench corner: `drive_scale`, `pull_scale`, `detector_offset_v`. |
 | `prior_run_s` | How long the device has run before. Without it every run starts from a blank flash, and the first boot formats its storage. |
-| `fault` | One [scheduled fault](esp32-lab.md#fault-acceptance), such as `t=2000000000:stall=pro`. |
+| `fault` | One [scheduled fault](esp32-lab.md#scheduled-faults), such as `t=2000000000:stall=pro`. |
 | `image_sha256` | Pins the flash image. |
 | `repeats`, `step_ratio`, `reltol_ratio` | How often the loop repeats and the divisors for the finer solver's maximum step and relative tolerance. `reltol_ratio` divides the tolerance actually used in the first solve, with a floor of `1e-7`. The sample budget can limit the step reduction. |
 | `budget` | What the loop may cost: `rounds`, `events` and `emulated_s` limit each loop, the time that it goes on after the bench included. `variants` limits the loops and solutions that settle other valid outcomes (1024), and `chips` is the size of the sample (8). `solvers` is how many circuit solutions or emulator runs may run at the same time (1); it changes no result, and `--solvers` sets it for one run. |
@@ -149,8 +149,8 @@ the requested solver settings, the tolerance for finding an edge or the chip's s
 For a declared bench, the first maximum is `solver.max_step_s` if given, otherwise `step_s`. The finer maximum
 cannot be less than `duration_s` divided by 60,000, to leave room for edges and extra stops. For example, the
 2.6 s pump asks for a reduction from 100 to 25 µs, but gets 43.333… µs, a ratio of 30/13. A 3.2 s bench that
-requests a ratio of 2.5 from 100 µs gets 53.333… µs instead of 40 µs, a ratio of 1.875. The built-in garage
-circuit sets its own maxima directly. A solver can take much shorter steps locally. The ratio of configured
+requests a ratio of 2.5 from 100 µs gets 53.333… µs instead of 40 µs, a ratio of 1.875. An adapter with
+a circuit of its own sets its maxima directly. A solver can take much shorter steps locally. The ratio of configured
 maxima does not establish that every step, or the error in every step, shrank by that factor.
 
 Each circuit adapter must expose its configured maximum as `max_step_s` in seconds. The two finer solves, with
@@ -178,8 +178,8 @@ Trace returns an empty `checks` list and no history digests. If a later observat
 nominal failures, marks nominal passes `unknown` and retains usable timing measurements. Neither case earns
 refinement credit. The command exits nonzero even with empty checks or another corner that closed.
 
-Normally the first sample must be at zero. The built-in garage solver starts with uncharged storage and reports
-its first point after the initial integration step. The adapter must account for the interval from zero using
+Normally the first sample must be at zero. An adapter's solver may start with uncharged storage and report
+its first point after the initial integration step. The adapter must then account for the interval from zero using
 the declared supply ramps, the disabled power path and the absence of early jig, pad or pull changes. It does
 not insert a voltage sample or infer the initial state from the first measured voltage.
 
@@ -202,7 +202,7 @@ and `largest_gap_s` is the largest observed step across those observations. A co
 | `known_to_s` | Estimated error of an absolute time. Take the largest absolute shift of a matched input or pad change between the two loops, multiply by `effective_ratio` / (`effective_ratio` − 1), then add `tolerance_s`, `untold_s` and `finer_left_s`. This assumes the error shrinks in proportion to the step. Both loops can miss [accumulated error](#when-each-edge-causes-the-next). |
 | `untold_s` | What the firmware of the nominal loop was not told: moves that were left when it closed, and inputs that pass their undefined range quickly. |
 | `finer_left_s` | The moves that were left when the finer solver's own loop closed, by the same factor. Its pads follow the times that its firmware was told, so it can point beside the true time by that much. |
-| `smallest_turn_v` | The finer loop's voltage allowance for judging a turn and the room at a level. It is twice the sum of `reltol` times the largest absolute supply voltage and `vntol`. A declared bench uses its requested `reltol` divided by `reltol_ratio`, with a floor of `1e-7`; the built-in garage uses its deck's tolerance. A smaller reversal between guaranteed levels counts as part of one edge. |
+| `smallest_turn_v` | The finer loop's voltage allowance for judging a turn and the room at a level. It is twice the sum of `reltol` times the largest absolute supply voltage and `vntol`. A declared bench uses its requested `reltol` divided by `reltol_ratio`, with a floor of `1e-7`; an adapter with a deck of its own uses that deck's tolerance. A smaller reversal between guaranteed levels counts as part of one edge. |
 
 ## What `closed` covers
 
@@ -290,8 +290,8 @@ Two changes farther apart than twice the tolerance can still be closer than thei
 opposite order in that gap, so the result is inconclusive.
 
 **The length of an emulated boot depends on nanoseconds of the enable.** In the finer loop, events after boot moved by
-57 µs in the pump example and 200 µs in the garage with contact feedback. Events that move together keep their distance
-from each other. For an absolute time after boot, look at `known_to_s` before setting a limit.
+57 µs in the pump example and 200 µs on a controller board with contact feedback. Events that move together keep their
+distance from each other. For an absolute time after boot, look at `known_to_s` before setting a limit.
 
 **An answer that ends its own cause needs time.** In an oscillator the firmware turns a capacitor around as soon as a
 comparator flips. If it answers faster than about four times the tolerance, a moved output comes before the flip, the comparator
@@ -424,8 +424,9 @@ These are limits of the matching above that remain open.
 - The corrected solve keeps the nominal loop's supply current, which follows the told on and off times.
 - ESP32 outputs caused by timers are matched by the input they follow, not by a proven cause.
 - A pulse that really moves with its output is told apart from a replacement only by the corrected solve.
-- The order of three close changes near a reset is unchanged. The low corner in
-  [Losing power during a door command](#losing-power-during-a-door-command) has no verdict for that reason.
+- The order of three close changes near a reset stays open, because Trace tries the order of two. One corner of the
+  [controller example](../examples/garage-controller/simulation/firmware-loop.md#losing-power-during-a-door-command)
+  has no verdict for that reason.
 
 ### What a verdict assumes
 
@@ -468,95 +469,18 @@ A comparator or a switch flips between two solver steps. Trace finds these place
 with steps up to 4096 times shorter around them. This locates individual flips. It does not bound the error of a
 [chain of flips](#when-each-edge-causes-the-next).
 
-## The built-in garage circuit
+## Adapters with checks of their own
 
-`tracecad.circuits.garage.coupling` closes the same loop with the deck of the garage example. `couple_garage` verifies it at every
-corner. `run_coupled` closes it once and reports it on a grid of times, as `trace.garage-coupling/2`. Reports from before had
-no `schema` and came from a loop with one step of delay. These fields differ:
-
-| Field | Before | Now |
-|---|---|---|
-| `events` | A pad's change, seen by the circuit up to one step later | The exact time of each change. A state that the emulator cannot give is listed as `X`, `Z0` or `Z1`, no longer as released. |
-| `samples` | At most 16 steps. A dip between two of them made the result inconclusive. | At most 10,000 times, each with the state at that time. The grid has no influence on the events. |
-| `limitations` | The error of the sampling | What nobody can vouch for, with its time, and when the chip is assumed to keep working below its range |
-
-An adapter like this one brings checks of its own. A check that is made of times states its margin as `margin_s`: how far, in
+An adapter can bring checks of its own. A check that is made of times states its margin as `margin_s`: how far, in
 seconds, the closest length that it compares is from its limit. In `lengths` it can state all of them, each with the two pad
-changes between which it lies, as the garage's checks do. Then its circuit is only solved at the
-[corrected times](#times-are-not-exact). For any other check Trace also moves the outputs around these times.
+changes between which it lies. Then its circuit is only solved at the [corrected times](#times-are-not-exact). For any
+other check Trace also moves the outputs around these times.
 
 A check that has nothing to measure must say `unknown`, not `pass`. If a moved circuit then gives it something to measure, its
 status changes, and Trace sees that.
 
-### Losing power during a door command
-
-Cut the built-in garage circuit's 20 V supply from 3.1 to 3.6 s during a door command. The replay
-uses release ngspice 45.2, a budget of 4,096 variants and the real
-[request-pin controller](../firmware/esp32_guest/lab_controller/README.md) in the emulator.
-It covers neither the production image nor a physical board.
-
-| Corner | Timing code used | Verdict | Report SHA-256 prefix |
-|---|---|---|---|
-| Nominal | `a326964`, with the finer-loop and replay-order fixes only | `closed`; all three checks passed in 1,607 variants and 1,657 solver runs | `d8027477` |
-| Low | `a326964`, with the finer-loop and replay-order fixes only | `inconclusive`; all three checks were `unknown`. The report warns that the detector may see other edges with the finer output timing. | `90a4650b` |
-| High | `d8578db`, with both timing fixes | `closed`; all three checks passed in 1,033 variants | `4bcb0b27` |
-
-Both passing verdicts [assume the chip keeps working below 3 V](#what-a-verdict-assumes) until reset.
-Across the alternatives, the nominal report assumes operation down to 2.763 V and for up to 366 µs;
-the high report assumes operation down to 2.687 V and for up to 582 µs. The high report warns that
-the emulator would not notice a flash command below the flash's 2.7 V operating limit.
-
-Before the timing fixes, the earlier ngspice 45.2 replay was `inconclusive` at nominal. Trace
-left the checks unknown because the detector and reset were 20.6 µs apart and the estimated
-uncertainty was 21.1 µs. Trace only tries both orders
-within 20 µs for this bench. The remaining shift in the finer loop was 281 ns; at the achieved
-step ratio of 2 it added 1.124 µs to the two-event allowance. One more round with the fix
-cleared that particular doubt.
-
-At low, a third nearby transition used to make Trace lose the selected detector/reset order during
-replay. The follow-up at `a326964` found that replaying the same waveform while retaining the
-selected order removed the reported difference in detector edges. It did not settle the three
-transitions: with the finer output times the raw detector crossings were 17.1 µs before switch-off
-and 19.9 µs after. Each time was known to 10 µs, so both falls could reach the running chip.
-
-**Earlier comparison with ngspice 47.** The nominal corner closed. The interruption cut the
-first door contact closure short at 101 ms. After the reboot, a new request at 6.6 s closed it for 250 ms. The light and lock
-contacts stayed open. All three checks passed. The low corner was inconclusive and the high corner closed on that build.
-
-The earlier nominal verdict [assumes the chip keeps working below 3 V](#what-a-verdict-assumes) until reset. In the history shown,
-`outside_range` spans 316 µs, down to 2.796 V. Across the alternatives, `assumes` covers up to 366 µs and down to
-2.763 V. Neither the simulation nor the emulator establishes how a physical chip behaves there.
-
-The declared 10 µs tolerance allows for unseen error. The estimated error of an **absolute** time (`known_to_s`)
-is 17.1 µs after including the finer loop's shift and the remaining differences. The checks ask whether each contact
-follows its pad. Moving both together leaves that delay unchanged. The closest door timing limit in the history shown
-was 323 µs away. All 1,607 variants agreed on the checks and resets, even when individual events differed.
-
-Each boot leaves some relay pad states unknown. An earlier attempt had only six of the default
-1,024 variants left when the next set needed 144. Its three checks were `unknown` and the run was
-`inconclusive`. The archived
-ngspice 47 comparison used 4,096 variants with the same 10 µs tolerance.
-
-That comparison used the `lab-controller` application (`firmware.bin` SHA-256 prefix `ee54c72be241`,
-Trace fixture `130dc6c`) and the [pinned controller source](firmware-replay.md#build-the-guests).
-Its initial 4 MiB flash image was `4edace2cc8ba`;
-the flash after the 1.5 s prior run was `eb1ee4e0d09f`.
-The separate emulator tests used `native-rmt` (`e286ae185f92`, Trace fixture `6807ebf`) from the same controller
-source. With the recorded pad history, the built-in circuit generated identical decks at both steps on the run's
-frozen source (`1143299`) and on `5b98dcb`, before the solver added stops to locate events. The historical
-report did not retain every time axis. Matching these decks cannot establish coverage; the verdict needs fresh verification.
-
-Two other nominal scenarios were documented as `inconclusive` in `2228888` and were not repeated here: a loss of supply with
-the production image, and a supply that bounces at the start. If all three relay pads were high in the last 0.3 ms
-before the reset, the rail would fall faster, and the chip's own
-brown-out detector would act 7 to 10 µs before the supervisor's reset. The tolerance of 10 µs cannot order these two, and the
-[test with all outputs low and high](#what-closed-covers) may leave nothing open.
-
-A run of `couple_garage` that lasts longer than 4.5 s gets longer solver steps, so that a solution stays short.
-`estimates.shortest_seen_s` says how short a pulse still shows.
-
-`power`, `reset`, the command on GPIO27 and the contact on GPIO32 mean what they did: they show the circuit and the fixture,
-also while the chip is off. An adapter that can only step is refused, because the loop runs the firmware again from power-on.
+An adapter that can only step is refused, because the loop runs the firmware again from power-on. The
+[controller example](../examples/garage-controller/simulation/firmware-loop.md) has an adapter with its own circuit and checks.
 
 ## Limits
 
