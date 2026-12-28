@@ -72,6 +72,9 @@ FAST = Converter(
         "maximum_on": 5e-6})
 REGULATOR = Converter("lmr36510a", vin=24.0, inductance=22e-6, winding_ohm=0.09965, capacitance=30e-6, esr_ohm=2e-3,
                       top_ohm=80.4e3, bottom_ohm=20e3, rated_a=1.0)
+# With the current limit of TI's simulation model SNVMBX9 Rev. A, which gives the slope compensation back.
+RECOVERY = {"slope_recovery": 200.0, "slope_after_period": 0.225}
+RECOVERING = replace(REGULATOR, parameters=RECOVERY)
 _SWITCHING = {"buck_averaged": "buck_switching", "lmr36510a": "lmr36510a_switching"}
 
 
@@ -121,6 +124,8 @@ def reference_control(converter: Converter) -> Control:
              "compensation_f": "compensation_capacitance", "rolloff_f": "compensation_hf_capacitance",
              "slope": "slope_compensation", **{name: name for name in (
                  "current_gain", "valley_limit", "minimum_peak", "zero_cross", "minimum_on", "minimum_off", "maximum_on")}}
+    if "slope_recovery" in models.inspect(converter.model)["parameters"]:
+        names |= {"recovery_pulses": "slope_recovery", "late_slope": "slope_after_period"}
     dead_time = converter.value("dead_time")
     return Control(**{field: converter.value(parameter) for field, parameter in names.items()},
                    rise_delay=dead_time + converter.value("overlap_time"), fall_delay=dead_time)

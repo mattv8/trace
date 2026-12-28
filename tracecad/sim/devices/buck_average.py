@@ -22,6 +22,7 @@ from .buck_controller import (
     Pins,
     Scope,
     controller_lines,
+    counts_on_time,
     elapsed,
     forced_share,
     highest_command,
@@ -30,6 +31,8 @@ from .buck_controller import (
     number,
     period,
     pulse_lead,
+    recovers,
+    returned_at_start,
     reverse_limit,
     rise_delay,
     running_share,
@@ -76,6 +79,8 @@ _LARGE_ERROR = 0.01  # A regulation error that needs a reason at an operating po
 _CONTINUOUS_DAMPING, _INTERRUPTED_DAMPING, _REVERSE_DAMPING = 0.01, 2.0, 20.0
 _REVERSE_MARGIN = 0.02  # As a share of the peak limit, how much more is asked for once the reverse limit counts.
 _LONGEST_REVERSE = 100  # Periods at the reverse limit that the averaged form may show.
+_LAG_PERIODS = 0.1  # Short beside a pulse, and long beside the shortest steps of the solver.
+_LEAST_RATE = 1e-3  # Of the clock, for an average over pulses at an operating point.
 _FLOOR_MARGIN = 0.1  # The peak counts as commanded once it exceeds the minimum by this share.
 _VALLEY_MARGIN = 0.1  # The average current counts as below the valley limit when it is lower by this share.
 # Shares of the reference: the regulation error that turns a watched phase by one radian, and the range watched.
@@ -93,7 +98,9 @@ def surroundings(converter: Element, switch: str, parts: list[Element], corner: 
     """
     inductor = own_inductor(converter, switch, parts, corner)
     held = inductor is not None and not corner.get("held_nodes", frozenset()).isdisjoint(inductor.nodes)
-    return {"inductor": inductor, "output_held": held}
+    output = next((node for node in inductor.nodes if node != switch), None) if inductor else None
+    declared_output = output if output in corner.get("held_nodes", frozenset()) else None
+    return {"inductor": inductor, "output_held": held, "declared_output": declared_output}
 
 
 def own_inductor(converter: Element, switch: str, parts: list[Element], corner: dict) -> Element | None:
@@ -133,12 +140,13 @@ def _switch_pin(part: Element) -> str | None:
 
 
 def emit(part: Element, index: int, fault: str | None, *, inductor: Element | None = None,
-         output_held: bool = False) -> list[str]:
+         output_held: bool = False, declared_output: str | None = None) -> list[str]:
     if fault is not None:
         raise ValueError("unsupported converter fault")
     validate(part.parameters)
     require_inductor(part, inductor)
-    return average_lines(index, Pins(*part.nodes), DEFAULTS | part.parameters, inductor, output_held=output_held)
+    return average_lines(index, Pins(*part.nodes), DEFAULTS | part.parameters, inductor,
+                         output_held=output_held, declared_output=declared_output)
 
 
 def require_inductor(part: Element, inductor: Element | None) -> None:
@@ -146,12 +154,14 @@ def require_inductor(part: Element, inductor: Element | None) -> None:
         raise ValueError(f"INDUCTOR: {part.ref}: the averaged converter needs exactly one inductor at its switch pin")
 
 
-def average_lines(index: int, pins: Pins, p: dict, inductor: Element, *, output_held: bool) -> list[str]:
+def average_lines(index: int, pins: Pins, p: dict, inductor: Element, *, output_held: bool,
+                  declared_output: str | None = None) -> list[str]:
     scope = Scope(index, pins.ground)
     return [
         *controller_lines(scope, pins, p, starts_cold=output_held),
         *([] if output_held else _command_aid(scope, pins, p)),
         *_conduction(scope, p, inductor),
+        *(_returned_ramp(scope, pins, p, output_held, declared_output) if recovers(p) else []),
         *_activity(scope, pins, p, output_held),
         *_switch_node(scope, pins, p, inductor.parameters["value"], output_held),
         *_input(scope, pins, p),
@@ -235,9 +245,10 @@ def _conduction(scope: Scope, p: dict, inductor: Element) -> list[str]:
     diode conducts less often. The commanded on-time `pulse` is shorter than `duty` when the current starts
     from zero and longer when the period stretches until the current has fallen to the valley
     limit. `peak` is the level at which the pulse ends, `centre` the middle of the triangle.
+    With slope_recovery the command gets back `returned`, see `_returned_ramp`.
     """
     current, node = scope.current("inductor"), scope.power("swx")
-    supply, cycle = scope.power("in"), period(p)
+    supply, cycle = _pulse_supply(scope, p), period(p)
     high, low = number(p["high_resistance"]), number(p["low_resistance"])
     diode, stretched = _diode_drop(scope, p, inductor), number(_diode_volt_seconds(p) / p["minimum_off"])
     if p["forced_pwm"]:
@@ -245,8 +256,10 @@ def _conduction(scope: Scope, p: dict, inductor: Element) -> list[str]:
         # would then be that of dropout everywhere.
         reversible = f"max({_reversible_volt_seconds(scope, p)}*{number(1 / p['minimum_off'])},{scope.state('drop')})"
         stretched = _once_forced(scope, p, stretched, reversible)
-    slope, fine, lead = number(p["slope_compensation"] * cycle), 1e-3 * p["peak_limit"], pulse_lead(p)
+    slope, fine = number(p["slope_compensation"] * cycle), 1e-3 * p["peak_limit"]
     highest = f"{number(p['current_gain'])}*min({scope.state('cmp')},{number(highest_command(p))})"
+    if recovers(p):
+        highest = f"({highest}+{slope}*{scope.state('returned')})"
     # What is left of the command when the current begins to rise.
     command = f"({highest}-{number(p['slope_compensation'] * rise_delay(p))})"
     duty, rise, pulse = (scope.state(label) for label in ("duty", "rise", "pulse"))
@@ -254,21 +267,98 @@ def _conduction(scope: Scope, p: dict, inductor: Element) -> list[str]:
     span = f"max({supply}-{current}*{number(p['high_resistance'] - p['low_resistance'])},0.5)"
     drop, off_drop = scope.state("drop"), scope.state("offdrop")
     volt_seconds = f"min(({freewheeling}+{drop})/{span},({freewheeling}+{off_drop})/({span}+{off_drop}))"
-    from_valley = _larger(duty, f"({command}-{number(p['valley_limit'])})/({slope}+{rise})", _FINE_SHARE)
-    level, floor = f"{highest}-{slope}*min({pulse}+{number(lead)},1)", number(p["minimum_peak"])
+    valley, from_valley = number(p["valley_limit"]), _time_to_turn_off(p, f"({command}-{number(p['valley_limit'])})", rise)
+    level, floor = f"{highest}-{slope}*{_used_ramp(scope, p)}", number(p["minimum_peak"])
+    peak = _once_forced(scope, p, _larger(level, floor, fine), level)
+    if counts_on_time(p):
+        from_valley = f"min({from_valley},{number(p['maximum_on'] / cycle)})"
+        # No pulse begins above the valley limit, so one that the maximum on-time ends can stop short of the turn-off level
+        # and of the least peak.
+        peak = f"min({peak},{valley}+{rise}*{pulse})"
+    from_valley = _larger(duty, from_valley, _FINE_SHARE)
     # The node itself can be negative while Newton's method is still searching.
-    slowest = number(cycle * _LEAST_RAMP_V / inductor.parameters["value"])
-    from_zero = f"max({command}/({slope}+max({rise},{slowest})),{floor}/max({rise},{slowest}))"
+    rising = f"max({rise},{number(cycle * _LEAST_RAMP_V / inductor.parameters['value'])})"
+    from_zero = f"max({_time_to_turn_off(p, command, rising)},{floor}/{rising})"
     return [
-        _define(scope, "drop", diode),
+        *(_opened_loops(scope, p, diode) if counts_on_time(p) else [_define(scope, "drop", diode)]),
         _define(scope, "offdrop", stretched),
         _define(scope, "duty", f"min(max({volt_seconds},{_SMALLEST_DUTY}),1)"),
         _define(scope, "rise", (f"{number(cycle)}*max({supply}-{current}*{high}-{node},{_LEAST_RAMP_V})"
                                f"/{_inductance(scope, inductor)}")),
         _define(scope, "pulse", _once_forced(scope, p, _smaller(from_zero, from_valley, _FINE_SHARE), from_valley)),
-        _define(scope, "peak", _once_forced(scope, p, _larger(level, floor, fine), level)),
+        _define(scope, "peak", peak),
         _define(scope, "centre", f"{scope.state('peak')}-0.5*{rise}*{pulse}"),
+        *([_on_time(scope, p)] if counts_on_time(p) else []),
     ]
+
+
+def _time_to_turn_off(p: dict, distance: str, rise: str) -> str:
+    """Periods in which a current rises to the turn-off level, which slope compensation lowers from this distance above it."""
+    ramp = p["slope_compensation"] * period(p)
+    within = f"{distance}/({number(ramp)}+{rise})"
+    if not counts_on_time(p):
+        return within
+    # Only the late share of the ramp goes on once a period has passed since the request.
+    late = p.get("slope_after_period", 0.0)
+    spared = number((1 - late) * ramp * (1 - pulse_lead(p)))
+    return f"max({within},({distance}-{spared})/({number(late * ramp)}+{rise}))"
+
+
+def _used_ramp(scope: Scope, p: dict) -> str:
+    """How much of the slope compensation a pulse has used up when it ends, in periods of it."""
+    if not counts_on_time(p):
+        return f"min({scope.state('pulse')}+{number(pulse_lead(p))},1)"
+    on, late = scope.state("ontime"), p.get("slope_after_period", 0.0)
+    return f"(min({on},1)+{number(late)}*max({on}-1,0))" if late else f"min({on},1)"
+
+
+def _on_time(scope: Scope, p: dict) -> str:
+    """`ontime`, from the request of a pulse to its end, in periods. In dropout the period stretches around the shortest off-time."""
+    cycle, duty, pulse = period(p), scope.state("duty"), scope.state("pulse")
+    shortest = number(p["minimum_off"] / cycle)
+    stretched = f"{duty}*{shortest}/max(min(1-{duty},{shortest}),{number(1 - maximum_duty(p))})"
+    longer = f"max({stretched}-max({pulse},{duty}),0)"
+    return _define(scope, "ontime", f"min({pulse}+{longer},{number(p['maximum_on'] / cycle)})+{number(pulse_lead(p))}")
+
+
+def _pulse_supply(scope: Scope, p: dict) -> str:
+    """The input voltage in the formulas of a pulse; see `_opened_loops`."""
+    return scope.state("line") if counts_on_time(p) else scope.power("in")
+
+
+def _opened_loops(scope: Scope, p: dict, diode: str) -> list[str]:
+    """The diode drop and the input voltage of the pulses, `drop` and `line`, follow what they stand for within a tenth of a period.
+
+    The formulas of a pulse depend on each other in two circles: through that drop, and through the input voltage, which the
+    current of the pulse pulls down. On-times beyond one period make both steep. Within one instant such a circle can be
+    without a solution that Newton's method finds, or the duty cycle cancels from its own equation and the solver divides by
+    a rounding error. Then it gives up at any step size. In a short step these two levels stand still, so that a pulse
+    depends on nothing but states.
+    """
+    lines = []
+    for label, target in (("drop", diode), ("line", scope.power("in"))):
+        node = scope.name(label)
+        lines += [f"c{node} {node} {scope.name('base')} 1u",
+                  f"b{node} 0 {node} i=1u*{number(p['switching_frequency'] / _LAG_PERIODS)}*({target}-{scope.state(label)})",
+                  f"r{node} {node} 0 1g"]
+    return lines
+
+
+def _returned_ramp(scope: Scope, pins: Pins, p: dict, output_held: bool, declared_output: str | None) -> list[str]:
+    """`returned`, the ramp that the last pulses had used up, averaged over slope_recovery of them, in periods of it.
+
+    Only pulses change it, so a converter that is off keeps it, as the switching form does. `declared_output` is the output
+    if its voltage is declared. Without a held inductor the run starts settled. An AC analysis solves that branch too, so it
+    has the true rate, except that one without any pulses would leave the level open.
+    """
+    node, level, run = scope.name("returned"), scope.state("returned"), scope.state("run")
+    used, rate, pulses = f"min({scope.state('ontime')},1)", _pulse_rate(scope, p), number(p["slope_recovery"])
+    start = f"1u*max({rate},{number(_LEAST_RATE * p['switching_frequency'])})*({run}*{used}-{level})/{pulses}"
+    if output_held:
+        start = f"1m*({returned_at_start(scope, pins, declared_output)}-{level})"
+    return [f"c{node} {node} {scope.name('base')} 1u",
+            f"b{node} 0 {node} i=time>0 ? 1u*{run}*{rate}*({used}-{level})/{pulses} : {start}",
+            f"r{node} {node} 0 1g"]
 
 
 def _activity(scope: Scope, pins: Pins, p: dict, output_held: bool) -> list[str]:
@@ -391,11 +481,11 @@ def _highest_pin_voltage(scope: Scope, p: dict, inductance: float) -> str:
     inductor current and not the pin voltage. A flat piece in the current of the stage would send Newton's method back
     and forth.
     """
-    share, diode = maximum_duty(p), _diode_volt_seconds(p) / (p["maximum_on"] + p["minimum_off"])
-    reached = f"{number(share)}*{scope.power('in')}-{number(diode)}"
+    share, diode, supply = maximum_duty(p), _diode_volt_seconds(p) / (p["maximum_on"] + p["minimum_off"]), _pulse_supply(scope, p)
+    reached = f"{number(share)}*{supply}-{number(diode)}"
     if p["forced_pwm"]:
         return reached
-    gap = f"({number(1 - share)}*max({scope.power('in')},0)+{number(diode)})"
+    gap = f"({number(1 - share)}*max({supply},0)+{number(diode)})"
     # The largest average of pulses that begin and end at zero, per volt of that gap.
     pulses = 0.5 * p["maximum_on"] * share / inductance
     return f"{reached}+max({gap}-max({scope.current('inductor')},0)/{number(pulses)},0)"
@@ -470,6 +560,8 @@ def _command_aid(scope: Scope, pins: Pins, p: dict) -> list[str]:
     node, peak = scope.name("amp"), p["minimum_peak"]
     slope = number(p["slope_compensation"] * period(p))
     pulse = f"(min({scope.state('duty')},{number(peak)}/{scope.state('rise')})+{number(pulse_lead(p))})"
+    if recovers(p):
+        pulse = f"({pulse}-{scope.state('returned')})"
     end = f"({number(peak)}+{slope}*{pulse})/{number(p['current_gain'])}"
     missing = _beyond(f"{end}-{scope.state('amp')}", 0.02 * peak / p["current_gain"])
     below = f"min({_shortfall(scope, pins, p)}/{number(0.01 * p['reference'])},1)"
@@ -594,7 +686,9 @@ def _pulse_rate(scope: Scope, p: dict) -> str:
     # In dropout the amplifier asks for long pulses too, but the valley limit acts only on a current that reaches it.
     below = f"min(max({number(1 / _VALLEY_MARGIN)}*(1-abs({scope.current('inductor')})/{number(p['valley_limit'])}),0),1)"
     valley = f"max(min({duty}/{pulse},1),{below})"
-    return f"{number(p['switching_frequency'])}*{scope.state('activity')}*{dropout}*{valley}"
+    # A pulse beyond one period that ends with the maximum on-time stretches the period for both reasons, but only once.
+    longer = f"min({dropout},{valley})" if counts_on_time(p) else f"{dropout}*{valley}"
+    return f"{number(p['switching_frequency'])}*{scope.state('activity')}*{longer}"
 
 
 def _step_control(scope: Scope, pins: Pins, p: dict) -> list[str]:

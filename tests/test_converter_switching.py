@@ -11,6 +11,7 @@ from converter_designs import (
     GENERIC,
     HIGH_VOLTAGE,
     PROBES,
+    RECOVERING,
     REGULATOR,
     Converter,
     current,
@@ -36,7 +37,8 @@ def settled(converter: Converter, load: dict, cycles: int = 40, settle: int = 26
                      loads=[load], **{"initial_v": {"RAIL": converter.output_v}, **bench})
 
 
-@ALL
+@pytest.mark.parametrize("averaged", [GENERIC, HIGH_VOLTAGE, FAST, REGULATOR, RECOVERING],
+                         ids=["12-1.8V-500kHz", "48-12V-200kHz", "5-1V-1.5MHz", "24-5V-LMR36510A", "24-5V-LMR36510A-recovering"])
 @pytest.mark.parametrize("method", ["gear", "trap"])
 def test_every_pulse_follows_an_exact_event_driven_solver(averaged, method):
     load = averaged.output_v / (0.75 * averaged.rated_a)
@@ -49,8 +51,10 @@ def test_every_pulse_follows_an_exact_event_driven_solver(averaged, method):
                      initial_v={"RAIL": converter.output_v}, sources=[line])
 
     plant, control = reference_plant(converter, load), reference_control(converter)
+    # The command of a declared start stands above the load by half a ripple and, if it is not given back, by the ramp.
+    above = control.minimum_peak * (0.5 if control.recovery_pulses else 1.0)
     exact = simulate([(0, plant), (step_at, replace(plant, vin=raised))], control, duration=duration,
-                     output_v=converter.output_v, command_a=0.75 * averaged.rated_a + control.minimum_peak,
+                     output_v=converter.output_v, command_a=0.75 * averaged.rated_a + above,
                      first_clock=period / 4 - min(5e-9, period / 100))
     measured = pulses(wave, converter.vin / 2)
     expected = np.array([[pulse.start, pulse.stop, pulse.valley, pulse.peak] for pulse in exact.pulses])[:len(measured)]

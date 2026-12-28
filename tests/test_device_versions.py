@@ -21,7 +21,9 @@ def test_every_release_since_results_name_their_models_says_so():
     ("lmr36510a", "1", "31bc72b13b643a90c9771b97f254275ba59e14afdddee34af8adf55b47b8f841"),
     ("lmr36510a", "2", "d412cf755438f6ffcadc7e2c03f1558c207eac08426e8911d33ce815ac2d59a0"),
     ("lmr36510a", "3", "2bbcb5b69cff540779bbf223ab410e67180cb5d5ad874ae20709c0d7879aa464"),
+    ("lmr36510a", "4", "13ef4b0e67cf421eb2d63120d2548e7da7c3d12b8d3a40236cef1f8a2a1a7459"),
     ("lmr36510a_switching", "1", "edebb8d5d2a0dfc91bd330f0d4c7bc3c5e478995725a992110fa4e953b2d667c"),
+    ("lmr36510a_switching", "2", "92f865df5e5791e7c6c9661ad08a3ed44c56f4194f6ccb49af53b09150c9a612"),
     ("tps2116", "1", "f7c056836bd87e356bbc113f0997320f8af99f5ac674e26b6de98dc90a03bb5e"),
     ("tps2116", "2", "6cce08bc9ca4fad9a754f6ac75f6fcaa29a6e27d610fdd9a96fdee29625799ec"),
 ])

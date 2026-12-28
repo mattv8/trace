@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 from converter_designs import (
     GENERIC,
+    RECOVERING,
     REGULATOR,
     Converter,
     injected_loop,
@@ -52,8 +53,8 @@ def test_loop_gain_of_unrelated_converters_matches_sampled_data_theory(seed):
 # In discontinuous conduction the injected measurement itself scatters by 3% with the solver settings.
 @pytest.mark.parametrize(("converter", "share", "tolerance"), [(GENERIC, 0.8, 0.03), (REGULATOR, 0.8, 0.03), (
     replace(REGULATOR, capacitance=60e-6, feedforward_f=100e-12), 0.8, 0.03), (
-    replace(GENERIC, parameters={"minimum_peak": 0.15, "zero_cross": 0.02}), 0.12, 0.06)],
-    ids=["continuous-1.8V", "continuous-5V", "feed-forward-5V", "discontinuous-1.8V"])
+    replace(GENERIC, parameters={"minimum_peak": 0.15, "zero_cross": 0.02}), 0.12, 0.06), (RECOVERING, 0.8, 0.03)],
+    ids=["continuous-1.8V", "continuous-5V", "feed-forward-5V", "discontinuous-1.8V", "recovering-limit-5V"])
 def test_loop_gain_matches_a_sine_injected_into_the_switching_form(converter, share, tolerance):
     load, frequency = share * converter.rated_a, 1 / converter.period
     resistance = resistive(converter.output_v / load)

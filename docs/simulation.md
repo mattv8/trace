@@ -431,7 +431,7 @@ return and reference path. Relay isolation does not establish dielectric
 withstand. The [converter models](buck-model.md) show the loop response or the
 ripple, depending on the form, but not EMI.
 
-New `lmr36510a` bindings use version 4, `lmr36510a_switching` version 2 and
+New `lmr36510a` bindings use version 5, `lmr36510a_switching` version 3 and
 `tps2116` version 3. New `aqy212sx`, `tlv803ea29` and `tps3808g01` bindings
 use version 2. The mux uses the MODE voltage and PR1 decision even when VIN2
 is absent. It leaves both paths off for the typical switchover delay and starts

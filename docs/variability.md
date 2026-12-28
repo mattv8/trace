@@ -284,19 +284,21 @@ source. They are typical curves. The spread is your assumption, so vary it.
 ## Example: the garage transfer
 
 The garage controller loses its 12 V accessory supply while USB is present.
-The ESP32 module needs at least 3.0 V. Two studies move 58 inputs together and
+The ESP32 module needs at least 3.0 V. Three studies move 58 inputs together and
 look for the lowest rail. `every-range` allows every combination.
 `rated-converter` leaves out those that break the
 [1 A rule](#why-the-second-study-restricts-the-model). The peak and valley
 current limits of the converter move together, so each study has 57 independent axes.
+`recovering-limit` uses `every-range` with the `recovering` bench corner, which
+sets U2's `slope_recovery` to 200 and `slope_after_period` to 0.225.
 
-Both studies pass. The lowest rail is 3.066 V, 66 mV above the limit. Before
+Both default studies pass. The lowest rail is 3.066 V, 66 mV above the limit. Before
 R15 changed from 51 kΩ, the lowest rail was 3.025 V. With 33 kΩ
 the supply monitor asks for the change to USB at 4.68 V (4.50 to 4.86 V in the Lab's corners) instead of 4.24 V, while the
 converter has more input voltage left. This is the result with
-the model as released. A stricter check with a current limit that recovers found
-no case below 3.066 V, but it is
-[not complete](#what-the-result-does-not-cover).
+the default current limit. With recovery, the lowest simulated rail across
+the six variants on both machines was 3.06626 V, 66.26 mV above the limit;
+see [what the result does not cover](#what-the-result-does-not-cover).
 
 | Solver and machine, R15 = 33 kΩ | Study | Cases | Lowest rail on the study grid | Lowest on the finer grid | Verdict |
 |---|---|---|---|---|---|
@@ -389,17 +391,30 @@ supply monitor decided it. None of the converter's inputs is among these five.
 
 - **Margin and search:** No search proves that a worse combination does not
   exist. Counts do not estimate yield; nothing was measured on a board.
-- **Current limit:** The ramp lowers the model's current limit for good. TI's
-  simulation model gives it back over time. A part that does the same can deliver
-  more current than the model. A trial with that recovery, which Trace does not
-  contain, gave 3.066309 V as the lowest rail of 2,614 x86-64 cases, but four
-  of them have no result: the solver stopped. We looked at three of them again.
-  It stopped 1.9 to 3.3 ms after the start, long before the loss of the supply at
-  100 ms. The fourth stopped only with the finer settings. With the normal
-  settings the trial solves all four combinations on arm64, at 3.066 V or more, and so
-  does the released model on both machines. Six arm64 studies with the trial, 17,808 cases, pass without a gap;
-  their lowest rail is 3.066267 V. Our rules asked for a result in every case, so
-  the stricter check counts as not complete.
+- **Current limit:** By default the ramp lowers the model's current limit for
+  good; the optional recovery approximates TI's simulation model. A part that
+  recovers can deliver more current than the default model. The stricter check
+  uses `recovering-limit` in six variants: as shipped, averaging over 50 pulses,
+  no averaging during the event (100,000 pulses), late share 0 and 1, and
+  high-side resistance up to 0.70 Ω. Each runs on release ngspice 45.2 on arm64
+  and natively on x86-64. A pass requires every case to have a result at or above
+  3.0 V, every finer run to pass, and each margin to be at least ten times the
+  change under finer settings. A negative control with the four storage capacitors
+  at one fifth of their value must fail. The two states' time constant is varied
+  from 0.02 to 1 period on the 40 lowest cases, and every report's circuits are
+  compiled again from the commit and compared.
+
+  The first x86-64 attempt was **incomplete**. With four studies running at
+  once, 64 of 2,906 cases in the main study and 87 of 2,625 with 50 pulses
+  reached the solver's 20 s limit. All 151 passed in isolation in at most
+  9.38 s. Those diagnostic results do not fill gaps in the first attempt.
+  We repeated all seven x86-64 runs with two studies at a time, keeping the
+  same circuits, limits and rules. We kept the original arm64 runs.
+
+  All 19,072 arm64 and 18,332 repeated x86-64 cases across the six variants
+  passed, including 169 finer runs in total. The negative controls caught
+  676 and 728 cases below 3.0 V respectively. Varying the time constant
+  moved the lowest rail by at most 0.050 mV in the 40 cases tested.
 - **Input below 4.2 V:** After the loss of the 12 V supply, the converter's
   input falls below 4.2 V, the lowest that TI recommends. How the part behaves
   there is not specified. A weaker gate drive would raise the resistance of its
@@ -421,8 +436,9 @@ From the repository root, generate the design once with the
 [current generator](../examples/garage-controller/simulation/joint.py) and
 [copper data](../examples/garage-controller/simulation/copper.json). The
 generated `joint.json` has SHA-256
-`234d222e410000f3fba37f97a30350b3f88e8312517aee6e85f35a5fbd548b5a`.
-The runs above used the same circuit and studies with an older text in its design notes, SHA-256
+`f5b63bef726147c8bbbb67b2616334af6caaf7d16c71c84b84b9af7aa7139812`.
+The main `recovering-limit` runs used this design at `9f26c4a` before rebase.
+The earlier `every-range` and `rated-converter` runs used the design with SHA-256
 `260ede7dcc8dc464f898ca3b8230d263e7c2cbc1ad62e3cc0085c3e6f7cb058c`.
 The commands below use the models in your checkout and the ngspice on
 `PATH`. Use the release build for a comparison with the release rows above.
@@ -433,6 +449,8 @@ uv run --frozen python -m tracecad.sim.study joint.json \
   --study every-range --workers 6 --report every-range-report.json
 uv run --frozen python -m tracecad.sim.study joint.json \
   --study rated-converter --workers 6 --report rated-converter-report.json
+uv run --frozen python -m tracecad.sim.study joint.json \
+  --study recovering-limit --workers 6 --report recovering-limit-report.json
 ```
 
 Run the commands separately. `every-range` exits with code 0 when it passes;

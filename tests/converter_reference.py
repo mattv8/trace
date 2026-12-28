@@ -57,6 +57,8 @@ class Control:
     maximum_on: float
     rise_delay: float  # From the request of a pulse to the rise of the switch node.
     fall_delay: float  # From the end of a pulse until the low side conducts.
+    recovery_pulses: float = 0.0  # The command gets back the ramp of that many earlier pulses, averaged.
+    late_slope: float = 0.0  # Share of the slope that goes on after one period.
 
     @property
     def period(self) -> float:
@@ -210,20 +212,26 @@ def simulate(schedule: list[tuple[float, Plant]], control: Control, *, duration:
     start = np.array([0.0, output_v, command, command, output_v - control.reference])
     run = _Run([(begin, _Stage(plant, control)) for begin, plant in schedule], start)
     pulses: list[Pulse] = []
-    clock = first_clock
+    # The pulses of a settled converter were this long before the start.
+    # Each one replaces a small part of the average by its own ramp while it lasts.
+    weight = -math.expm1(-1 / control.recovery_pulses) if control.recovery_pulses else 0.0
+    clock, returned = first_clock, control.period * output_v / schedule[0][1].vin if control.recovery_pulses else 0.0
     run.freewheel(clock)
     while run.time < duration:
         requested = run.time
         run.freewheel(requested + control.rise_delay)
         began, valley = run.time, float(run.state[_CURRENT])
 
-        def headroom(state: np.ndarray, time: float, since: float = requested) -> float:
-            slope = control.slope * min(time - since, control.period)
+        def headroom(state: np.ndarray, time: float, since: float = requested, old: float = returned) -> float:
+            on = time - since
+            given = old + (min(on, control.period) - old) * weight
+            slope = control.slope * (min(on, control.period) + control.late_slope * max(on - control.period, 0.0) - given)
             return max(control.current_gain * state[_COMMAND] - slope, control.minimum_peak) - state[_CURRENT]
 
         run.follow("high", began + control.minimum_on)
         run.follow("high", began + control.maximum_on, headroom)
         pulses.append(Pulse(began, run.time, valley, float(run.state[_CURRENT])))
+        returned += (min(run.time - requested, control.period) - returned) * weight
         clock += control.period
         resume = max(clock, run.time + control.minimum_off - control.rise_delay)
         while clock + control.period <= resume:

@@ -15,7 +15,7 @@ MEASURED_S = {
     "test_converter_start.py": 85, "test_field_jobs.py": 85, "test_field_lane.py": 85,
     "test_converter_robustness.py": 80, "test_qualification.py": 80,
     "test_study_circuits.py": 75, "test_sim_allowance.py": 70,
-    "test_converter_switching.py": 65, "test_esp32_netrun.py": 65,
+    "test_converter_limit.py": 190, "test_converter_switching.py": 65, "test_esp32_netrun.py": 65,
     "test_converter_edges.py": 60, "test_mux_decisions.py": 60,
     "test_parasitics_neighbours.py": 60, "test_power_transients_fuse.py": 60, "test_converter_loop.py": 55,
     "test_garage_transfer.py": 55, "test_lab_run_interfaces.py": 55, "test_parasitics_extraction.py": 55,

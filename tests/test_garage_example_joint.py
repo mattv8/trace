@@ -1,4 +1,4 @@
-"""The two joint studies of the packaged garage model: their inputs, their pinned models and some of their corners."""
+"""The three joint studies of the packaged garage model: their inputs, their pinned models and some of their corners."""
 
 import importlib
 import json
@@ -21,7 +21,7 @@ from tracecad.sim.study.testbench import case_design
 from tracecad.sim.study_contracts import Study
 
 SIMULATION_DIR = Path(__file__).resolve().parents[1] / "examples/garage-controller/simulation"
-STUDIES = ("every-range", "rated-converter")
+STUDIES = ("every-range", "rated-converter", "recovering-limit")
 
 
 @pytest.fixture(scope="module")
@@ -42,9 +42,9 @@ def study_of(design, name="every-range"):
     return Study.model_validate(next(study for study in design["simulation_spec"]["studies"] if study["id"] == name))
 
 
-def case_with(design, **changes):
-    """The simulated design with all inputs at nominal except these."""
-    space = Space(study_of(design))
+def case_with(design, study="every-range", **changes):
+    """The simulated design of a study with all inputs at nominal except these."""
+    space = Space(study_of(design, study))
     return case_design(design, space.plan, space.values(space.vector(space.nominal) | changes))
 
 
@@ -62,10 +62,11 @@ def test_study_belongs_to_a_valid_design_with_pinned_models(joint, design):
         assert bindings[kind] == (versions(kind)[release].get("digest") or models.inspect(kind)["digest"])
 
 
-def test_the_studies_differ_only_in_the_rated_current(joint, design):
-    free, rated = (study_of(design, name) for name in STUDIES)
+def test_the_studies_differ_only_in_the_rated_current_and_in_the_current_limit(joint, design):
+    free, rated, recovering = (study_of(design, name) for name in STUDIES)
     assert free.model_dump(exclude={"id", "orderings"}) == rated.model_dump(exclude={"id", "orderings"})
     assert not free.orderings and [rule.gap for rule in rated.orderings] == [joint.RATED_OUTPUT_A]
+    assert free.model_dump(exclude={"id", "corner"}) == recovering.model_dump(exclude={"id", "corner"})
 
 
 # At the edge of the rule: peak limit, ramp per period and clock of a converter, and whether the rule allows it.
@@ -90,7 +91,7 @@ def test_four_full_period_examples_against_the_figure_8_10_operating_point(peak,
 
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 def test_full_period_rule_excludes_a_point_within_the_figure_8_10_tolerance(design):
-    free, rated = (Space(study_of(design, name)) for name in STUDIES)
+    free, rated = (Space(study_of(design, name)) for name in STUDIES[:2])
     # Move both current limits 50.25% of the way from nominal to their lower bounds.
     position = tuple(-0.5025 if axis.id == "buck-limits" else 0.0 for axis in free.axes)
     assert free.contains(position) and not rated.contains(position)
@@ -138,9 +139,9 @@ def test_copper_moves_through_the_range_that_its_extraction_declares(design):
 
 
 def test_published_bias_curves_agree_with_the_value_that_the_lab_uses(design):
-    [corner] = design["simulation_spec"]["testbenches"][0]["corners"]
+    typical, _ = design["simulation_spec"]["testbenches"][0]["corners"]
     for ref, limit in BULK_STORAGE.items():
-        assert dict(corner["variations"][ref]["bias"])[3.3] == pytest.approx(limit.nominal, abs=0.01)
+        assert dict(typical["variations"][ref]["bias"])[3.3] == pytest.approx(limit.nominal, abs=0.01)
 
 
 @pytest.mark.parametrize("ambient, change, temperature", [(80.0, 1.0, 0.85), (-20.0, 1.0, 0.85), (80.0, -1.0, 1.15), (25.0, 1.0, 1.0)])
@@ -189,3 +190,22 @@ def test_corners_of_the_study_can_be_solved(design, row):
     space = Space(study_of(design))
     checks = solved(design, space.vector(list(screening(space.axes))[row]))
     assert checks["usb-carries-load"]["status"] == "pass" and 2.9 < checks["rail-lowest"]["value"] < 3.5
+
+
+def test_the_recovering_corner_differs_in_the_current_limit_only(joint, design):
+    typical, recovering = design["simulation_spec"]["testbenches"][0]["corners"]
+    assert recovering == typical | {"id": "recovering", "parameters": {"U2": joint.RECOVERING_LIMIT}}
+    record = models.inspect("lmr36510a")["characterization"]["assumptions"]
+    assert joint.RECOVERING_LIMIT == {name: record[name]["high"] for name in ("slope_recovery", "slope_after_period")}
+    fixed, recovers = (service._compile(case_with(design, study), {})[2]["deck"] for study in ("every-range", "recovering-limit"))
+    assert "buckreturned" not in fixed and "buckreturned" in recovers
+
+
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+@pytest.mark.parametrize("case", ["extremes-0007", "search-1261", "search-1283"])
+def test_cases_that_once_stopped_the_solver_finish_with_the_recovering_limit(design, case):
+    """Native ngspice 45.2 x86-64 gave them up while the input of the converter still rose, see `test_converter_limit.py`."""
+    inputs = json.loads(Path(__file__).with_name("joint_recovering_limit.json").read_text())[case]
+    solution = service.solve(case_with(design, "recovering-limit", **inputs), {}, ngspice.MAX_TIMEOUT_SECONDS)
+    assert solution.wave["x"][-1] == pytest.approx(solution.bench["duration_s"])
+    assert {check["status"] for check in solution.checks()} == {"pass"}

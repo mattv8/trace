@@ -22,6 +22,8 @@ Open the completed run under **Simulation results**. Look at the checks above th
 
 ![Circuit Lab showing the door-command testbench at the nominal corner](shot:lab)
 
+Does the 3.3 V rail stay above 3.0 V when USB takes over? The [garage transfer studies](https://github.com/mattv8/trace/blob/development/docs/variability.md#example-the-garage-transfer) show the results and how to repeat them from the command line. In `recovering-limit`, the converter gradually restores its current limit. In `every-range`, recovery is off by default.
+
 ## Next
 
 - [Read Lab results](/docs/results/)
