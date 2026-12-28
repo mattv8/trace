@@ -1,0 +1,209 @@
+import { describe, expect, it } from 'vitest'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { checkBadges, correctionParts, correctionWords, failureNames, LabResultHeader, type LabResultHeaderProps, type ResultLine, tallyRow } from './LabResultHeader'
+import type { LabDiagnostic, LabReport, LabResultSummary } from './lab'
+import type { CheckTally } from './labResults'
+
+const plain = (text: string) => text.replace(/\u00a0/g, ' ')
+const empty = { corrections: [], unverified: [], run: [] }
+const report = {
+  revision: 'a'.repeat(40), status: 'simulated', engine: 'ngspice', version: '42', settings: {}, axis: 's', x: [], traces: [], checks: [], limitations: [], events: [],
+  waveform_sha256: 'f'.repeat(64),
+} as unknown as LabReport
+const line: ResultLine = {
+  title: 'firmware-lock-pulse, slow-contact', status: { label: 'Simulated (unverified models)', tone: 'warning' }, exploratory: false,
+  checks: { pass: 7, fail: 0, unknown: 0, failed: [] }, unmodeled: 0, source: 'From an agent', age: '2 h ago',
+}
+const base: LabResultHeaderProps = { models: [], notes: empty, limitations: [], comparison: '', differences: [], detailsOpen: false, onToggleDetails: () => {} }
+const render = (props: Partial<LabResultHeaderProps> = {}) => plain(renderToStaticMarkup(<LabResultHeader {...base} {...props} />))
+const tally = (overrides: Partial<CheckTally> = {}): CheckTally => ({ pass: 0, fail: 0, unknown: 0, failed: [], ...overrides })
+const note = (code: string, message: string, ref?: string): LabDiagnostic => ({ code, message, ref })
+
+describe('check counts', () => {
+  it('names the failed checks of a result row from its check status', () => {
+    const row = { checks: { pass: 1, fail: 2, unknown: 0 }, check_status: { a: 'fail', b: 'pass', c: 'fail' } } as unknown as LabResultSummary
+    expect(tallyRow(row)).toEqual({ pass: 1, fail: 2, unknown: 0, failed: ['a', 'c'] })
+  })
+
+  it.each([
+    [['a'], 'a'],
+    [['a', 'b'], 'a and b'],
+    [['a', 'b', 'c'], 'a, b and 1 more'],
+    [['a', 'b', 'c', 'd'], 'a, b and 2 more'],
+  ])('shortens the names %j to %s', (names, expected) => {
+    expect(failureNames(names)).toBe(expected)
+  })
+
+  it('shows one failure with its name and leaves out the zero counts', () => {
+    expect(checkBadges(tally({ pass: 6, fail: 1, failed: ['duration'] }))).toEqual([
+      { word: '1 fail: duration', tone: 'fail' },
+      { word: '6 pass', tone: 'pass' },
+    ])
+  })
+
+  it('shows three failures with two names and the rest counted', () => {
+    expect(checkBadges(tally({ fail: 3, failed: ['a', 'b', 'c'] }))[0].word).toBe('3 fail: a, b and 1 more')
+  })
+
+  it('shows checks that are not verified as a warning', () => {
+    expect(checkBadges(tally({ pass: 2, unknown: 1 }))).toEqual([
+      { word: '1 not verified', tone: 'warning' },
+      { word: '2 pass', tone: 'pass' },
+    ])
+  })
+
+  it('says there are no checks when there are none', () => {
+    expect(checkBadges(tally())).toEqual([{ word: 'No checks', tone: 'neutral' }])
+  })
+})
+
+describe('model correction words and parts', () => {
+  it.each([[1, '1 model correction'], [2, '2 model corrections']])('writes %i', (count, expected) => {
+    expect(correctionWords(count)).toBe(expected)
+  })
+
+  it('shows the part once, without the prefix the server writes in front', () => {
+    expect(correctionParts(note('LIMITATION_CORRECTION', 'U2: lmr36510a version 3: model replaced', 'U2'))).toEqual({
+      part: 'U2', text: 'lmr36510a version 3: model replaced',
+    })
+  })
+
+  it('keeps a message without the prefix whole', () => {
+    expect(correctionParts(note('LIMITATION_CORRECTION', 'Model replaced', 'U2'))).toEqual({ part: 'U2', text: 'Model replaced' })
+    expect(correctionParts(note('LIMITATION_CORRECTION', 'Model replaced'))).toEqual({ part: undefined, text: 'Model replaced' })
+  })
+})
+
+describe('result line', () => {
+  it('shows the title, status, counts, source and age in one line, with Run details closed', () => {
+    const html = render({ line, report })
+    expect(html).toContain('id="lab-result-header"')
+    expect(html).toContain('firmware-lock-pulse, slow-contact')
+    expect(html).toContain('Simulated (unverified models)')
+    expect(html).toContain('7 pass')
+    expect(html).toContain('From an agent')
+    expect(html).toContain('2 h ago')
+    expect(html).toContain('aria-expanded="false"')
+    expect(html).toContain('aria-controls="lab-run-details"')
+  })
+
+  it('keeps the status and counts in the live region, but not the source and age', () => {
+    const html = render({ line, report })
+    const start = html.indexOf('id="lab-run-summary"')
+    const live = html.slice(start, html.indexOf('</div>', start))
+    expect(live).toContain('7 pass')
+    expect(live).toContain('Simulated (unverified models)')
+    expect(live).not.toContain('From an agent')
+    expect(live).not.toContain('2 h ago')
+  })
+
+  it('shows the completion sentence for screen readers only', () => {
+    const html = render({ line: { ...line, completion: 'Run complete: Simulated, 0 fail, 0 not verified, 7 pass.' }, report })
+    expect(html).toContain('<span class="sr-only">Run complete: Simulated, 0 fail, 0 not verified, 7 pass.</span>')
+  })
+
+  it('shows an exploratory run and unmodeled parts as their own words', () => {
+    const html = render({ line: { ...line, exploratory: true, unmodeled: 3 }, report })
+    expect(html).toContain('Exploratory')
+    expect(html).toContain('3 not modeled')
+  })
+
+  it('shows no counts for an unavailable run', () => {
+    const html = render({ line: { ...line, checks: null, status: { label: 'Unavailable', tone: 'neutral' } }, report: { ...report, status: 'unavailable' } })
+    expect(html).not.toContain('pass')
+    expect(html).not.toContain('No checks')
+  })
+
+  it('names a loading run from its row, with no status, notes or Run details button', () => {
+    const html = render({ line: { title: 'firmware-lock-pulse', exploratory: false, checks: tally({ pass: 4 }), unmodeled: 0, source: 'From the page', age: '5 min ago' } })
+    expect(html).toContain('firmware-lock-pulse')
+    expect(html).toContain('4 pass')
+    expect(html).toContain('From the page')
+    expect(html).not.toContain('Run details')
+    expect(html).not.toContain('Simulated')
+  })
+})
+
+describe('Run details', () => {
+  it('counts the model corrections on the button, and keeps the panel hidden while closed', () => {
+    const html = render({ line, report, notes: { corrections: [note('LIMITATION_CORRECTION', 'U2: a'), note('LIMITATION_CORRECTION', 'U3: b')], unverified: [], run: [] } })
+    expect(html).toContain('2 model corrections')
+    expect(html).toMatch(/id="lab-run-details"[^>]* hidden=""/)
+  })
+
+  it('opens when the person has opened it', () => {
+    const html = render({ line, report, detailsOpen: true })
+    expect(html).toContain('aria-expanded="true"')
+    expect(html).not.toMatch(/id="lab-run-details"[^>]* hidden/)
+  })
+
+  it('lists the facts without bench or corner, with unmodeled parts flagged', () => {
+    const html = render({ line, report, models: [{ label: 'SPICE', count: 46, missing: false }, { label: 'not modeled', count: 3, missing: true }] })
+    expect(html).toContain('Engine')
+    expect(html).toContain('ngspice 42')
+    expect(html).toContain('aaaaaaaaaaaa')
+    expect(html).toContain('title="' + 'f'.repeat(64) + '"')
+    expect(html).toContain('46 SPICE')
+    expect(html).toContain('<span class="lab-warning">3 not modeled</span>')
+    expect(html).not.toContain('Bench')
+    expect(html).not.toContain('Corner')
+  })
+
+  it('puts the corrections, the unverified sentence and the comparison in full', () => {
+    const html = render({
+      line, report, detailsOpen: true, comparison: 'Previous result with these settings: no check changed.',
+      notes: { corrections: [note('LIMITATION_CORRECTION', 'U2: lmr36510a version 3: model replaced', 'U2')], unverified: [note('UNVERIFIED', 'Two models are not verified.')], run: [] },
+    })
+    expect(html).toContain('<section id="lab-model-corrections">')
+    expect(html).toContain('<span class="mono">U2</span> lmr36510a version 3: model replaced')
+    expect(html).not.toContain('U2: lmr36510a')
+    expect(html).toContain('Two models are not verified.')
+    expect(html).toContain('id="lab-comparison"')
+  })
+
+  it('folds the limitations under All limitations with their count, for a run that worked', () => {
+    const html = render({ line, report, limitations: ['Thermal effects are not modeled.'] })
+    expect(html).toContain('<details id="lab-limitations"')
+    expect(html).toContain('All limitations (1)')
+    expect(html).toContain('id="lab-limitations-list"')
+  })
+
+  it('lists the limitations openly for an unavailable run', () => {
+    const html = render({ line: { ...line, checks: null }, report: { ...report, status: 'unavailable' }, detailsOpen: true, limitations: ['Thermal effects are not modeled.'] })
+    expect(html).not.toContain('<details id="lab-limitations"')
+    expect(html).toContain('>Limitations</h3>')
+    expect(html).toContain('Thermal effects are not modeled.')
+  })
+})
+
+describe('notes below the line', () => {
+  it('shows what concerns this run in full, with unknown codes too', () => {
+    const html = render({ line, report, notes: { corrections: [], unverified: [], run: [note('KNOWN_FAULT', 'Fault A7 applied.'), note('FUTURE_CODE', 'Something new.')] } })
+    expect(html).toContain('id="lab-diagnostics"')
+    expect(html).toContain('data-diagnostic-code="FUTURE_CODE"')
+    expect(html.indexOf('Something new.')).toBeLessThan(html.indexOf('id="lab-run-details"'))
+  })
+
+  it('shows the notes of the design in full before any run', () => {
+    const html = render({ notes: { corrections: [], unverified: [], run: [note('NO_BENCH', 'Add a bench.')] } })
+    expect(html).toContain('Add a bench.')
+    expect(html).not.toContain('Run details')
+  })
+
+  it('shows the fault replay, the server adjustments and the stimulus in order', () => {
+    const html = render({ line, report, faultCase: 'A7-dig', differences: ['duration 2 → 3'], notes: { corrections: [], unverified: [], run: [note('KNOWN_FAULT', 'Fault A7 applied.')] } })
+    expect(html.indexOf('id="lab-fault-replay"')).toBeLessThan(html.indexOf('Server adjusted: duration 2 → 3'))
+    expect(html.indexOf('Server adjusted')).toBeLessThan(html.indexOf('id="lab-diagnostics"'))
+  })
+
+  it('is hidden when there is nothing to show, but keeps its live region for the first result', () => {
+    const html = render()
+    expect(html).toMatch(/id="lab-result-header"[^>]* hidden=""/)
+    expect(html).toMatch(/id="lab-run-summary"[^>]* aria-live="polite"><\/div>/)
+  })
+
+  it('shows notes with the same words each time', () => {
+    const twice = [note('KNOWN_FAULT', 'Fault A7 applied.'), note('KNOWN_FAULT', 'Fault A7 applied.')]
+    expect(render({ line, report, notes: { corrections: [], unverified: [], run: twice } }).split('Fault A7 applied.')).toHaveLength(3)
+  })
+})

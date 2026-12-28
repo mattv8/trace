@@ -1,0 +1,8 @@
+.simulation-runs { display: grid; gap: var(--space-2); min-width: 0; }
+.simulation-select { width: 100%; min-width: 0; }
+.simulation-meta { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); flex-wrap: wrap; }
+.simulation-meta .meta-row { align-items: center; }
+/* Only the title is ever cut off. Where there is no room for it and all problems, they take a second line. */
+.simulation-value { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 0 var(--space-2); min-width: 0; }
+.simulation-value-title { flex: 1 1 60px; max-width: max-content; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.simulation-value .badge { flex: none; }

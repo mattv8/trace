@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent, type Ref } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode, type Ref } from 'react'
 import { createPortal } from 'react-dom'
 import { BoardModel, type ModelControls } from './BoardModel'
 import { boardTracks, resultTracks } from './boardView'
@@ -48,6 +48,8 @@ export interface FieldBoardProps {
   /** Draws Places and Connections here. */
   placesHost: HTMLElement | null
   paneRef?: Ref<HTMLElement>
+  /** A line above the legend. */
+  statusLine?: ReactNode
 }
 
 const HOME: Viewport = { zoom: 1, x: 0, y: 0 }
@@ -81,10 +83,9 @@ export function FieldBoard(props: FieldBoardProps) {
         <button type="button" aria-pressed={shownMode === 'traces'} onClick={() => onMode('traces')}>Traces</button>
         <button type="button" aria-pressed={shownMode === 'model'} disabled={!canShowModel} aria-describedby={canShowModel ? undefined : reason} onClick={() => onMode('model')}>3D model</button>
       </div>
-      <label className="field-board-result"><span>Result</span>
-        <select id="field-name" value={field.quantity} onChange={event => field.setQuantity(event.target.value as FieldQuantity)}>
-          {fieldQuantities.map(quantity => <option key={quantity} value={quantity} disabled={!available.includes(quantity)}>{fieldResults[quantity].name}</option>)}
-        </select></label>
+      <select id="field-name" className="field-board-quantity" aria-label="Visualization" value={field.quantity} onChange={event => field.setQuantity(event.target.value as FieldQuantity)}>
+        {fieldQuantities.map(quantity => <option key={quantity} value={quantity} disabled={!available.includes(quantity)}>{fieldResults[quantity].name}</option>)}
+      </select>
       <button id="lab-open-board" type="button" className="icon-btn" aria-label={openLabel} title={openLabel} onClick={() => props.onOpen(shownMode === 'model' ? '3D' : 'PCB')}>
         <Icon name={shownMode === 'model' ? '3D' : 'PCB'} /></button>
       {!canShowModel && <p id={reason} className="muted">{NO_WEBGL}</p>}
@@ -94,6 +95,7 @@ export function FieldBoard(props: FieldBoardProps) {
     <div className="field-board-canvas" style={{ '--board-aspect': width / height } as CSSProperties} data-resolved-theme={resolved}>
       {shownMode === 'model' ? <ModelCanvas {...props} {...state} /> : <TracesCanvas {...props} {...state} />}
     </div>
+    {props.statusLine != null && <div id="lab-field-status">{props.statusLine}</div>}
     <div className="field-board-strip"><FieldStrip field={field} tab="Lab" selectedNet={props.selectedNet} canRun={props.canRun} onOpenResults={() => {}} ground={shownMode === 'model' ? 'model' : 'canvas'} /></div>
     {placesHost && createPortal(<>
       <FieldPlaces field={field} selectedNet={props.selectedNet} onNet={props.onPlaceNet} />

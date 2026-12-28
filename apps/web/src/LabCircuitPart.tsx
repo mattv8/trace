@@ -1,35 +1,33 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { CSSProperties, FormEvent, MutableRefObject, PointerEvent, ReactNode } from 'react'
+import type { CSSProperties, FormEvent, MutableRefObject, PointerEvent } from 'react'
 import { ApiError } from './api'
 import type { createApi } from './api'
-import { FieldStatus } from './FieldStatus'
 import { LabBench } from './LabBench'
 import type { BenchBoard } from './LabBench'
+import { LabChecks } from './LabChecks'
 import { LabFields } from './LabFields.tsx'
 import { numberRows, retainGeneralSettings, validSettings } from './labFields'
 import { LabGenerator } from './LabGenerator.tsx'
-import { LabGeneratorCaveat, LabGeneratorResult } from './LabGeneratorResult.tsx'
-import { LabLimit, LabLimitForm } from './LabLimit'
+import { LabLimit, LabLimitForm, useSharedLimit } from './LabLimit'
 import { LabOpenRuns } from './LabOpenRuns.tsx'
 import { LabScope } from './LabScope.tsx'
 import { ResizeHandle } from './ResizeHandle'
 import { GUTTER_PX, labCircuitSidebarBounds, labEventsStackBounds, labNewSimulationBounds, labResultListBounds, labScopeHeightBounds } from './panelSizes'
 import { useContainerWidthBand, useResizablePane } from './useResizablePane'
-import { LabStimulusLine, stimulusSummary } from './LabFirmware.tsx'
-import { CheckRows, LabDiagnostics } from './LabReview.tsx'
+import { stimulusSummary } from './LabFirmware.tsx'
+import { splitDiagnostics } from './LabReview.tsx'
+import { LabResultHeader, tallyRow } from './LabResultHeader'
+import type { ModelLine, ResultLine, Tone } from './LabResultHeader'
 import { LabCircuitModel } from './LabCircuitModel'
 import { LabResultList } from './LabResultList'
 import { benchResult, freshResults, reportDiagnostics, withExpected } from './labCircuitState'
 import { isOpen, runEntries } from './labOpenRuns'
 import type { LabRunSession, LabRunSessionState } from './labRunSession'
 import { awaitedText } from './openRunTexts'
-import { checkWords, comparisonLine, faultReplayNotice, previousResult, resultTitle, SOURCE_WORDS } from './labResults'
+import { checkWords, comparisonLine, previousResult, resultTitle, SOURCE_WORDS, tallyChecks } from './labResults'
 import { relativeTime } from './labRuns'
 import { readLabState, writeLabState } from './labPart'
-import { MetaRow } from './MetaRow'
-import { Icon } from './EditorShell'
 import { useLabGenerator } from './useLabGenerator'
-import { useMedia } from './useMedia'
 import type { GeneratorPad } from './useLabGenerator'
 import type { LabInfo, LabReport, LabSettings } from './lab'
 import type { FirmwareLoad, OpenTrace } from './labFirmware'
@@ -79,21 +77,21 @@ const modelFidelities = ['spice', 'analytical', 'behavioral', 'unsupported']
 const modelCountLabels: Record<string, string> = { spice: 'SPICE', analytical: 'analytical', behavioral: 'behavioral', unsupported: 'not modeled' }
 const statusLabels: Record<string, string> = { partial: 'Partial', simulated: 'Simulated', unavailable: 'Unavailable' }
 
-function modelCounts(models: LabInfo['models']) {
+/** The models a result used, without the kinds it had none of. An unmodeled part is flagged. */
+function modelsInUse(models: LabInfo['models']): ModelLine[] {
   const unknown = [...new Set(models.map((model) => model.fidelity as string).filter((fidelity) => !modelFidelities.includes(fidelity)))]
-  return [...modelFidelities, ...unknown].map((fidelity) => ({
-    fidelity,
-    count: models.filter((model) => model.fidelity === fidelity).length,
-    label: modelCountLabels[fidelity] ?? fidelity,
-  }))
+  return [...modelFidelities, ...unknown]
+    .map((fidelity) => ({ fidelity, count: models.filter((model) => model.fidelity === fidelity).length, label: modelCountLabels[fidelity] ?? fidelity }))
+    .filter(({ count }) => count > 0)
+    .map(({ fidelity, count, label }) => ({ label, count, missing: fidelity === 'unsupported' }))
 }
 
-type ModelCount = ReturnType<typeof modelCounts>[number]
-const isMissingModel = ({ fidelity, count }: ModelCount) => fidelity === 'unsupported' && count > 0
-
-function ModelCounts({ models }: { models: ModelCount[] }) {
-  return <span className="lab-summary-counts"><span className="muted">Models</span>{models.map(model =>
-    <span key={model.fidelity} className={isMissingModel(model) ? 'lab-warning' : undefined}>{model.count} {model.label}</span>)}</span>
+function statusTag(report: LabReport, general: boolean, unverifiedModels: boolean): { label: string; tone: Tone } {
+  const simulatedUnverified = report.status === 'simulated' && general && unverifiedModels
+  return {
+    label: simulatedUnverified ? 'Simulated (unverified models)' : statusLabels[report.status] ?? report.status,
+    tone: report.status === 'simulated' ? (general ? 'warning' : 'pass') : report.status === 'partial' ? 'warning' : 'neutral',
+  }
 }
 
 // Outlives this part, so that an old request does not open the form again.
@@ -127,11 +125,6 @@ function naturalContentHeight(container: Element | null): number {
   return Math.max(0, Math.round(padY + childrenHeight + gaps))
 }
 
-/** On a phone the board comes before what identifies the run. */
-function RunDetails({ isFolded, children }: { isFolded: boolean; children: ReactNode }) {
-  return isFolded ? <details id="lab-run-details" className="lab-run-details"><summary>Run details</summary>{children}</details> : children
-}
-
 export function LabCircuitPart({ project, api, onError, revision, canWrite, firmware, onShowTrace, onLabel, storageKey, onCount, generatorTarget, limitRequest, board, session, runs, whenShown, isOpenPart }: LabCircuitPartProps) {
   const identity = `${project.name}\0${revision}`
   const previous = useRef<{ profile: LabInfo['profile']; settings: LabSettings } | null>(null)
@@ -140,7 +133,9 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   const [noticeState, setNoticeState] = useState<{ identity: string; text: string } | null>(null)
   const [inspectError, setInspectError] = useState('')
   const [retry, setRetry] = useState(0)
-  const [limitationsChoice, setLimitationsChoice] = useState<{ report: LabReport; isOpen: boolean } | null>(null)
+  const [isDetailsOpen, setDetailsOpen] = useState(false)
+  // An unavailable run has nothing else to show, so its details open by themselves, until the person closes them for that run.
+  const [closedRun, setClosedRun] = useState<string | LabReport | null>(null)
   const [formOpen, setFormOpen] = useState<boolean | null>(null)
   const [seen] = useState(() => readLabState(storageKey).seenCircuit)
   const [isChangingLimit, setChangingLimit] = useState(false)
@@ -171,9 +166,7 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   const count = isListLoaded && !listError ? list.filter(item => item.revision === revision).length : null
   useEffect(() => { if (count !== null) onCount(count) }, [count, onCount])
 
-  const { limitChanged, projectLimitS } = board.field
-  useEffect(() => { if (runs.limitS !== null) limitChanged(runs.limitS) }, [runs.limitS])
-  useEffect(() => { if (projectLimitS !== null) session.limitChanged(projectLimitS) }, [session, projectLimitS])
+  useSharedLimit({ ofRuns: runs.limitS, ofFields: board.field.projectLimitS, tellRuns: session.limitChanged, tellFields: board.field.limitChanged })
   useEffect(() => {
     if (!limitRequest || !canWrite || answeredLimitRequests.has(limitRequest)) return
     answeredLimitRequests.add(limitRequest)
@@ -251,6 +244,8 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   }, [general, displayedId, report])
   // Before the browser paints, so that a new report never stands beside the fields of an earlier one.
   useLayoutEffect(() => selectResult(shownResult), [selectResult, shownResult])
+  // It runs only when the shown result changes, not when a pick does: right after a pick on a board, Lab still shows the earlier result.
+  useLayoutEffect(() => { if (result && result.id !== field.pickedRun) field.pickRun(null) }, [result])
   const hasBench = general && !!report && report.status !== 'unavailable'
   const canHaveFields = !!displayedId || !!expected
   const shownList = (expected ? withExpected(list, expected) : list).map(item => item.id === field.result?.id && field.state ? { ...item, fields: field.state, fields_code: field.code || null } : item)
@@ -260,14 +255,10 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   const coverage = report?.coverage ?? (reportIsCurrent ? info?.coverage : undefined)
   const unverifiedCount = Array.isArray(coverage?.unverified) ? coverage.unverified.length : 0
   const unverifiedModels = (reportIsCurrent && !!info?.models.some(model => model.verified === false)) || unverifiedCount > 0
-  const statusLabel = report && (report.status === 'simulated' && general && unverifiedModels ? 'Simulated (unverified models)' : statusLabels[report.status] ?? report.status)
-  const statusTone = report && (report.status === 'simulated' ? (general ? 'warning' : 'pass') : report.status === 'partial' ? 'warning' : 'neutral')
-  const shown = (key: string) => String(report?.settings[key] ?? result?.sent[key] ?? '—')
+  const status = report && statusTag(report, general, unverifiedModels)
   const diagnostics = reportDiagnostics(result, info)
   const shownDiagnostics = diagnostics.filter(item => !(!result && noBenches && item.code === 'NO_BENCH'))
   const shownLimitations = !report ? [] : general && report.status === 'unavailable' ? report.limitations.filter(item => !shownDiagnostics.some(diagnostic => diagnostic.message === item)) : report.limitations
-  const hasLimitations = shownLimitations.length > 0
-  const limitationsOpen = (limitationsChoice?.report === report ? limitationsChoice?.isOpen : undefined) ?? (report?.status === 'unavailable')
   const runDescribedBy = [noBenches && 'lab-no-benches', staleRevision && 'lab-run-reason', !canWrite && 'lab-viewer-reason', !signal.ready && 'lab-generator-reason'].filter(Boolean).join(' ') || undefined
   const selectedSummary = shownList.find(item => item.id === displayedId)
   const faultCase = report ? (report.fault_case ?? selectedSummary?.fault_case) : undefined
@@ -276,8 +267,7 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   const entries = runEntries({ runs: runs.runs, results: list, dismissed: runs.dismissed, canRun: canWrite })
   const awaited = runs.runs.find(run => run.revision === revision && isOpen(run) && entries.some(entry => entry.kind === 'own' && entry.run === run))
   const noSidebar = info?.profile === 'unsupported' && !list.length && !entries.length && isListLoaded && !listError
-  const isPhone = useMedia('(max-width: 719px)')
-  const models = report && report.revision === revision && info ? modelCounts(info.models) : []
+  const models = report && report.revision === revision && info ? modelsInUse(info.models) : []
   const layoutBand = useContainerWidthBand(layoutRef, SIDEBAR_BESIDE_PX, Boolean(info) && !noSidebar)
   const isStackedLayout = layoutBand === 'narrow'
   const hasNonBenchScope = Boolean(info && report && report.status !== 'unavailable' && !hasBench)
@@ -334,10 +324,42 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
     ...(sidebarSplit.hasCustomSize && { '--lab-sidebar-size': `${sidebarSplit.value}px` }),
     ...(resultListSplit.hasCustomSize && { '--lab-result-list-height': `${resultListSplit.value}px` }),
   } as CSSProperties
-  const checks = checkWords((report?.checks ?? []).reduce((counts, check) => {
-    counts[check.status]++
-    return counts
-  }, { fail: 0, unknown: 0, pass: 0 }))
+  const reportTally = report ? tallyChecks(report.checks) : null
+  const pendingSummary = !report && runs.selected ? shownList.find(item => item.id === runs.selected) : undefined
+  const stimulusNote = stimulus ? { view: stimulus, load: firmware, onShowTrace } : undefined
+  const line: ResultLine | undefined = report ? {
+    title: resultTitle(selectedSummary ?? report),
+    status,
+    exploratory: !!report.generator,
+    checks: report.status === 'unavailable' ? null : reportTally,
+    unmodeled: models.find(model => model.missing)?.count ?? 0,
+    source: selectedSummary && SOURCE_WORDS[selectedSummary.source],
+    age: selectedSummary && relativeTime(selectedSummary.created, new Date()),
+    completion: status && result?.isFromRun && reportTally ? `Run complete: ${status.label}, ${checkWords(reportTally).join(', ')}${stimulus ? `, stimulus ${stimulusSummary(stimulus)}` : ''}.` : undefined,
+  } : pendingSummary && {
+    title: resultTitle(pendingSummary),
+    exploratory: false,
+    checks: pendingSummary.status === 'unavailable' ? null : tallyRow(pendingSummary),
+    unmodeled: 0,
+    source: SOURCE_WORDS[pendingSummary.source],
+    age: relativeTime(pendingSummary.created, new Date()),
+  }
+  // What concerns this run is in full. Before any run of the design, the notes of the design are in full, but not while a run loads.
+  const notes = report ? splitDiagnostics(shownDiagnostics) : { corrections: [], unverified: [], run: pendingSummary ? [] : shownDiagnostics }
+  const reuse = report && signal.bench ? () => signal.reuse(report.settings) : undefined
+  const isUnavailable = report?.status === 'unavailable'
+  // The report of a stored run is asked for again and is another object then.
+  const thisRun = displayedId || report || null
+  const showsDetails = isUnavailable ? closedRun !== thisRun : isDetailsOpen
+  const toggleDetails = () => isUnavailable ? setClosedRun(showsDetails ? thisRun : null) : setDetailsOpen(!showsDetails)
+  function chooseRun(id: string) {
+    // A run whose result is not stored yet stands in the list without an id.
+    const run = id ? shownList.find(item => item.id === id) : undefined
+    if (!run) return
+    // The boards have nothing to show of a built-in circuit.
+    if (general) field.pickRun(run)
+    session.select(id)
+  }
 
   return <div>
     {isOpenPart && <LabLimitForm />}
@@ -355,48 +377,15 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
         {info.profile !== 'unsupported' && formOpen !== null && <details id="lab-new-simulation" className="details-panel" open={formOpen} onToggle={event => setFormOpen(event.currentTarget.open)}><summary ref={simSummaryRef}>New simulation</summary><form id="lab-settings" noValidate onSubmit={run}><fieldset><legend>Settings</legend><LabFields info={info} settings={settings} nets={nets} onChange={updateSettings} />{noBenches && <p className="empty-state" data-inline id="lab-no-benches">This design has no testbenches. Add one to the simulation spec to run the Lab.</p>}{general && <p className="muted" id="lab-settings-notice" aria-live="polite">{notice}</p>}{signal.generator && signal.bench && <LabGenerator generator={signal.generator} bench={signal.bench} refusal={signal.refusal} onChange={signal.change} />}</fieldset><div id="lab-settings-footer" className="lab-settings-footer"><button className="btn lab-run" data-variant="primary" type="submit" disabled={!canWrite || staleRevision || !canRunSettings} aria-disabled={!!starting || undefined} aria-describedby={runDescribedBy}>{starting && !starting.again ? 'Running…' : general ? 'Run bench' : info.fields.some((field) => field.key === 'scenario') ? 'Run scenario' : 'Run analysis'}</button>{!canWrite && <p id="lab-viewer-reason" className="muted">Viewers cannot run simulations.</p>}{staleRevision && <p id="lab-run-reason" className="muted">Lab runs only on the current revision. Switch to latest to run.</p>}{!signal.ready && <p id="lab-generator-reason" className="muted">{signal.blockedReason}</p>}{general && isOpenPart && <LabLimit limitS={runs.limitS} canChange={canWrite} isChanging={isChangingLimit} onChanging={setChangingLimit} onSave={session.saveLimit} />}</div></form></details>}
         {info.profile !== 'unsupported' && formOpen === true && simSplit.active && <ResizeHandle id="lab-new-simulation-resize" controls="lab-new-simulation" direction="vertical" ariaLabel="Resize new simulation and result list" value={simSplit.value} defaultValue={simSplit.defaultValue} min={simSplit.min} max={simSplit.max} valueUnit="pixels" onResize={simSplit.onResize} onResizeTo={simSplit.onResizeTo} onResizeEnd={simSplit.onResizeEnd} onResizeCancel={simSplit.onResizeCancel} onResizeReset={simSplit.onResizeReset} />}
         <LabResultList results={shownList} revision={revision} selected={expected ? expected.id : runs.selected} fresh={fresh} loading={!isListLoaded} error={listError} unsupported={noSidebar} showsFields={general}
-          onSelect={id => { if (id) session.select(id) }} onRetry={session.retryList} hasRuns={entries.length > 0}>
+          onSelect={chooseRun} onRetry={session.retryList} hasRuns={entries.length > 0}>
           {isOpenPart && <LabOpenRuns session={session} state={runs} entries={entries} revision={revision} isCurrentRevision={isCurrentRevision} canRun={canWrite} />}
         </LabResultList>
         </div>}
         {!noSidebar && resultListSplit.active && <ResizeHandle id="lab-result-list-resize" controls="lab-result-list" direction="vertical" ariaLabel="Resize result list and results" value={resultListSplit.value} defaultValue={resultListSplit.defaultValue} min={resultListSplit.min} max={resultListSplit.max} valueUnit="pixels" onResize={resultListSplit.onResize} onResizeTo={resultListSplit.onResizeTo} onResizeEnd={resultListSplit.onResizeEnd} onResizeCancel={resultListSplit.onResizeCancel} onResizeReset={resultListSplit.onResizeReset} />}
         {!noSidebar && sidebarSplit.active && <ResizeHandle id="lab-circuit-sidebar-resize" controls="lab-circuit-sidebar" direction="horizontal" ariaLabel="Resize simulation sidebar" value={sidebarSplit.value} defaultValue={sidebarSplit.defaultValue} min={sidebarSplit.min} max={sidebarSplit.max} valueUnit="pixels" onResize={sidebarSplit.onResize} onResizeTo={sidebarSplit.onResizeTo} onResizeEnd={sidebarSplit.onResizeEnd} onResizeCancel={sidebarSplit.onResizeCancel} onResizeReset={sidebarSplit.onResizeReset} stickyGrip />}
         <div id="lab-results" ref={resultsRef} aria-busy={runs.isDetailBusy} {...touches}>
-          <section id="lab-result-header" className="panel" hidden={!report && !comparison && !shownDiagnostics.length}>
-            <div id="lab-run-summary" aria-live="polite">
-              {report ? <>
-                <div className="panel-header">
-                  <strong>{resultTitle(selectedSummary ?? report)}</strong>
-                  <span className="lab-status">
-                    <span className="badge" data-status={statusTone} data-variant="tag">{statusLabel}</span>
-                    {report.generator && <span className="badge" data-status="neutral" data-variant="tag">Exploratory</span>}
-                    {hasLimitations && <button id="lab-limitations-toggle" type="button" className="icon-btn"
-                      aria-label="Simulation limitations" aria-expanded={limitationsOpen} aria-controls="lab-limitations"
-                      title="Simulation limitations" onClick={() => setLimitationsChoice({ report, isOpen: !limitationsOpen })}><Icon name="Info" /></button>}
-                  </span>
-                  {selectedSummary && <span className="muted"><MetaRow items={[SOURCE_WORDS[selectedSummary.source], relativeTime(selectedSummary.created, new Date())]} /></span>}
-                </div>
-                <RunDetails isFolded={isPhone}>
-                  <div className="lab-summary-facts"><span><span className="muted">Engine</span> {report.engine}{report.version ? ` ${report.version}` : ''}</span>{general && <><span><span className="muted">Bench</span> <span className="mono">{shown('bench')}</span></span><span data-lab-meta="corner" className="lab-meta-corner"><span className="muted">Corner</span> <span className="mono">{shown('corner')}</span></span></>}<span><span className="muted">Revision</span> <span className="mono">{report.revision.slice(0, 12)}</span></span>{report.waveform_sha256 && <span><span className="muted">Waveform</span> <span className="mono" title={report.waveform_sha256}>{report.waveform_sha256.slice(0, 12)}</span></span>}</div>
-                  {isPhone && models.length > 0 && <ModelCounts models={models} />}
-                </RunDetails>
-                <div className="lab-summary-counts">{checks.map(count => <span key={count}>{count}</span>)}{isPhone ? models.filter(isMissingModel).map(({ count, label }) => <span key={label} className="lab-warning">{count} {label}</span>) : models.length > 0 && <ModelCounts models={models} />}</div>
-                {result?.isFromRun && <span className="sr-only">{`Run complete: ${statusLabel}, ${checks.join(', ')}${stimulus ? `, stimulus ${stimulusSummary(stimulus)}` : ''}.`}</span>}
-              </> : null}
-            </div>
-            {hasBench && <div id="lab-field-status">{canHaveFields ? <FieldStatus field={field} canRun={canWrite} isStarting={runs.isJustShown || !!expected} /> : <p className="muted">This result is not stored, so it has no fields.</p>}</div>}
-            {report && <LabGeneratorResult report={report} onReuse={signal.bench ? () => signal.reuse(report.settings) : undefined} />}
-            {faultCase && <div id="lab-fault-replay" className="banner" data-tone="warning">{faultReplayNotice(faultCase)}</div>}
-            {hasLimitations && <div id="lab-limitations" className="lab-limitations" role="region"
-              aria-labelledby="lab-limitations-title" hidden={!limitationsOpen}>
-              <h3 id="lab-limitations-title" className="section-title">Limitations</h3>
-              <ul id="lab-limitations-list">{shownLimitations.map((item, index) => <li key={`${item}-${index}`}>{item}</li>)}</ul>
-            </div>}
-            {comparison && <p id="lab-comparison" className="muted">{comparison}</p>}
-            {!!differences?.length && <div className="banner" data-tone="info">Server adjusted: {differences.join(', ')}</div>}
-            {stimulus && <LabStimulusLine stimulus={stimulus} load={firmware} onShowTrace={onShowTrace} />}
-            <LabDiagnostics key={displayedId} diagnostics={shownDiagnostics} showsAll={!report || report.status === 'unavailable'} />
-          </section>
+          <LabResultHeader line={line} report={report} models={models} notes={notes} limitations={shownLimitations} comparison={comparison}
+            differences={differences ?? []} faultCase={faultCase} stimulus={stimulusNote} onReuse={reuse} detailsOpen={showsDetails} onToggleDetails={toggleDetails} />
           {report && report.revision !== revision && <div className="banner" data-tone="info">This result used revision {report.revision.slice(0, 12)}, before the latest design change. It may not hold now.</div>}
           {runs.detailError && <div role="alert" className="banner" data-tone="error">{runs.detailError} <button className="btn" data-variant="link" type="button" onClick={session.retryDetail}>Retry</button></div>}
           {runs.error && <div role="alert" className="banner" data-tone="error">{runs.error} <button className="btn" data-variant="ghost" type="button" onClick={session.dismissError}>Dismiss</button></div>}
@@ -406,13 +395,13 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
             {report ? <>
               {report.status === 'partial' && <div className="banner" data-tone="warning">Partial result. Some parts use simplified or no models; passing checks cover only the modeled behavior. <button type="button" className="btn" data-variant="link" onClick={() => { const details = document.getElementById('lab-about-model') as HTMLDetailsElement | null; if (details) details.open = true; document.getElementById('lab-models')?.scrollIntoView({ block: 'start' }) }}>View models</button></div>}
               {hasBench
-                ? <LabBench board={board} report={report} canHaveFields={canHaveFields} storageKey={storageKey} project={project} canRun={canWrite} onConnectGenerator={signal.connect} />
+                ? <LabBench board={board} report={report} canHaveFields={canHaveFields} isStarting={runs.isJustShown || !!expected} storageKey={storageKey} project={project} canRun={canWrite} onConnectGenerator={signal.connect} />
                 : report.status !== 'unavailable' && <LabScope report={report} eventsHost={isNarrowScope ? scopeEventsHost : undefined} />}
               {scopeHeightSplit.active && <ResizeHandle id="lab-scope-height-resize" controls="lab-scope-grid" direction="vertical" ariaLabel={hasNarrowEvents ? 'Resize scope and events' : 'Resize scope and checks'} value={scopeHeightSplit.value} defaultValue={scopeHeightSplit.defaultValue} min={scopeHeightSplit.min} max={scopeHeightSplit.max} valueUnit="pixels" onResize={scopeHeightSplit.onResize} onResizeTo={scopeHeightSplit.onResizeTo} onResizeEnd={scopeHeightSplit.onResizeEnd} onResizeCancel={scopeHeightSplit.onResizeCancel} onResizeReset={scopeHeightSplit.onResizeReset} flexGutter />}
               {!hasBench && isNarrowScope && <div id="lab-scope-events" ref={showScopeEventsHost} data-resized={scopeEventsSplit.hasCustomSize || undefined}
                 style={scopeEventsSplit.hasCustomSize ? { '--lab-events-stack-height': `${scopeEventsSplit.value}px` } as CSSProperties : undefined} />}
               {hasNarrowEvents && scopeEventsSplit.active && <ResizeHandle id="lab-events-stack-resize" controls="lab-events" direction="vertical" ariaLabel="Resize events and checks" value={scopeEventsSplit.value} defaultValue={scopeEventsSplit.defaultValue} min={scopeEventsSplit.min} max={scopeEventsSplit.max} valueUnit="pixels" onResize={scopeEventsSplit.onResize} onResizeTo={scopeEventsSplit.onResizeTo} onResizeEnd={scopeEventsSplit.onResizeEnd} onResizeCancel={scopeEventsSplit.onResizeCancel} onResizeReset={scopeEventsSplit.onResizeReset} flexGutter />}
-              <section id="lab-checks" className="panel"><h2 className="section-title">Lab checks <span className="muted"><MetaRow items={checks} /></span></h2><LabGeneratorCaveat report={report} /><CheckRows checks={report.checks} general={general} empty={report.status !== 'unavailable'} /></section>
+              <LabChecks report={report} general={!!general} />
             </> : <div className="panel"><div className="empty-state" data-inline>{info.profile === 'unsupported' ? 'No circuit model for this revision.' : awaited ? awaitedText(awaited) : `Set inputs and run. Results apply to revision ${revision.slice(0, 12)}.`}</div></div>}
             <LabCircuitModel info={info} coverage={report?.coverage ?? info.coverage} />
           </div>

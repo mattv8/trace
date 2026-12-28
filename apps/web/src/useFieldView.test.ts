@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { FieldChannel, FieldCode, FieldRunState, FieldTrace } from './fieldApi'
 import type { FieldPlace } from './fieldData'
-import { boardResult, channelFor, firstChannels, firstMoment, followedResult, putChannel, statesBesideList, viewedSlice, withProbe, type FieldResult } from './useFieldView'
+import { boardResult, channelFor, choosePlace, firstChannels, firstMoment, followedResult, placeBeside, putChannel, statesBesideList, viewedSlice, withProbe, type FieldResult } from './useFieldView'
+import { testPlace } from './fieldTestView'
 
 vi.mock('./fieldPicture', () => ({ fieldTrace: () => null }))
 
@@ -13,6 +14,14 @@ const channel = (number: FieldChannel['number'], id: string, shown = true): Fiel
 
 describe('the result for Layout and 3D View', () => {
   const results = [listed('new', 'r1', 'none'), listed('other', 'r2', 'ready'), listed('ready', 'r1', 'ready'), listed('old', 'r1', 'ready')]
+  const pick = { ...listed('picked', 'older'), created: '', checks: { pass: 0, fail: 0, unknown: 0 } }
+
+  it.each(['none', 'failed', 'refused'] as const)('shows an explicit older pick with fields %s', fields => {
+    expect(boardResult(chosen, 'ready', results, { revision: 'r1', followed: null, picked: { ...pick, fields } })).toMatchObject({ id: 'picked', revision: 'older' })
+  })
+  it('keeps the Lab axis when the pick is the shown run', () => {
+    expect(boardResult(chosen, 'none', results, { revision: 'r1', followed: null, picked: { ...pick, id: chosen.id } })).toBe(chosen)
+  })
 
   it.each([null, 'ready', 'waiting', 'recording', 'calculating'] as const)('is the one chosen in Lab in state %s', state => {
     expect(boardResult(chosen, state, results, { revision: 'r1', followed: null })).toBe(chosen)
@@ -57,6 +66,25 @@ describe('the result for Layout and 3D View', () => {
   })
   it('is none without a choice and without fields', () => {
     expect(boardResult(null, null, [listed('new', 'r1', 'none'), listed('other', 'r2', 'calculating')], { revision: 'r1', followed: null })).toBeNull()
+  })
+})
+
+describe('places', () => {
+  const places = [testPlace({ id: 'a' }), testPlace({ id: 'b' }), testPlace({ id: 'c' })]
+  it('follow each other round the ends', () => {
+    expect(placeBeside(places, 'a', 1)?.id).toBe('b')
+    expect(placeBeside(places, 'c', 1)?.id).toBe('a')
+    expect(placeBeside(places, 'a', -1)?.id).toBe('c')
+    expect([placeBeside(places, null, 1)?.id, placeBeside(places, null, -1)?.id, placeBeside([], null, 1)]).toEqual(['a', 'c', undefined])
+  })
+  it('bring their result and leave the peak view for their moment', () => {
+    const field = { setQuantity: vi.fn(), setPeak: vi.fn(), setPlace: vi.fn() }
+    choosePlace(field, testPlace({ id: 'gap', kind: 'gap', at: null }))
+    expect(field.setQuantity).toHaveBeenCalledWith('electric-stress')
+    expect(field.setPeak).not.toHaveBeenCalled()
+    choosePlace(field, testPlace({ id: 'drop' }))
+    expect(field.setPeak).toHaveBeenCalledWith(false)
+    expect(field.setPlace).toHaveBeenLastCalledWith('drop')
   })
 })
 

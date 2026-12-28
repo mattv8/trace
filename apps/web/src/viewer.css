@@ -2,6 +2,8 @@
 .viewer-options { display: flex; flex-direction: column; gap: var(--space-3); font-size: var(--text-sm); }
 .viewer-source { color: var(--color-text-secondary); }
 .viewer-options label { display: flex; align-items: center; gap: var(--space-2); }
+#view-open-visualization { align-self: start; }
+@media (pointer: coarse) { #view-open-visualization { min-height: var(--h-touch); } }
 .viewer-actions { position: absolute; bottom: var(--gutter); left: var(--gutter); z-index: 1; display: flex; align-items: center; gap: var(--space-1); height: var(--h-zoombar); max-width: calc(100% - 72px); padding: var(--space-1); border: 1px solid var(--color-border); border-radius: var(--radius-pane); background: var(--color-widget); box-shadow: var(--shadow-overlay); font-size: var(--text-sm); }
 .viewer-actions span { padding: 0 var(--space-1); color: var(--color-text-secondary); }
 .viewer-stage { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; }

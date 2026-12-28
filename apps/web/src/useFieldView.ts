@@ -19,6 +19,9 @@ import { useSession } from './useSession'
 export type { FieldChannel, FieldMoment, FieldOptions, FieldQuantity, FieldRunState, FieldSamples, FieldScale, FieldSummary, FieldTab, FieldTrace } from './fieldApi'
 export type { FieldClock } from './fieldClock'
 
+/** A listed run and the best known state of its fields. */
+export type FieldRun = Pick<LabResultSummary, 'id' | 'revision' | 'created' | 'settings' | 'checks' | 'fault_case'> & { fields?: FieldRunState }
+
 export interface FieldAxis { unit: string; from: number; to: number }
 export interface FieldResult {
   id: string
@@ -43,7 +46,15 @@ export interface FieldDisplay {
 }
 
 export interface FieldView {
+  /** The runs of the viewed revision, newest first, with what is known of their fields. Loaded while Layout or 3D View is open. */
+  runs: FieldRun[]
+  /** The id of the run that a person chose last, in Lab or on a board. Null once the viewed revision changes or Lab shows another one. */
+  pickedRun: string | null
+  /** Shows this run in Lab, Layout and 3D View, also without fields. Null leaves the choice to the page again. */
+  pickRun(run: FieldRun | null): void
   result: FieldResult | null
+  /** What is listed about the run on display, which may belong to another revision than `runs`. Null while nothing is. */
+  shownRun: FieldRun | null
   /** Lab only: the result it shows, or null. */
   selectResult(result: FieldResult | null): void
   /** Null until the first answer. */
@@ -125,23 +136,31 @@ export interface FieldView {
 type ListedResult = Pick<LabResultSummary, 'id' | 'revision' | 'settings' | 'fault_case'> & { fields?: FieldRunState }
 
 const channelNumbers = [1, 2, 3, 4] as const
+/** How often the board asks for new runs while the document is visible. */
+const LIST_AGAIN_MS = 10_000
 const DEFAULT_SLICES_MM = { 'magnetic-field': 0.5, 'electric-stress': 0 }
 const sliceKey = (quantity: FieldQuantity) => quantity === 'electric-stress' ? quantity : 'magnetic-field'
 const savedAs = { PCB: 'shownInLayout', '3D': 'shownIn3D' } as const
 
 const hasFields = (state: FieldRunState | null) => state === 'ready' || isActive(state)
 
+function listedResult(run: ListedResult): FieldResult {
+  const { bench, corner } = run.settings ?? {}
+  return { id: run.id, label: resultTitle(run), revision: run.revision, bench: bench === undefined ? null : String(bench), corner: corner === undefined ? undefined : String(corner), axis: null }
+}
+
 /**
- * The result Layout and 3D View show: the one chosen in Lab while it has fields or gets some, otherwise the newest such one.
+ * The result Layout and 3D View show. What a person picked comes first, also without fields; Lab's own copy of it knows the axis.
+ * Otherwise it is the one that Lab shows while it has fields or gets some, or else the newest such one.
  * `followed` stays as well, so that whoever waits for its fields sees how they ended and can try again.
  */
-export function boardResult(chosen: FieldResult | null, chosenState: FieldRunState | null, results: ListedResult[], { revision, followed }: { revision: string; followed: string | null }): FieldResult | null {
+export function boardResult(chosen: FieldResult | null, chosenState: FieldRunState | null, results: ListedResult[], { revision, followed, picked }: { revision: string; followed: string | null; picked?: FieldRun | null }): FieldResult | null {
+  if (picked) return chosen?.id === picked.id ? chosen : listedResult(picked)
   if (chosen && (chosenState === null || hasFields(chosenState) || chosen.id === followed)) return chosen
   const ofRevision = results.filter(item => item.revision === revision)
   const newest = ofRevision.find(item => item.id === followed) ?? ofRevision.find(item => hasFields(item.fields ?? null))
   if (!newest) return chosen
-  const { bench, corner } = newest.settings ?? {}
-  return { id: newest.id, label: resultTitle(newest), revision, bench: bench === undefined ? null : String(bench), corner: corner === undefined ? undefined : String(corner), axis: null }
+  return listedResult(newest)
 }
 
 /** The result that a person waits for, or whose calculation ended without fields before their eyes. Also after a reload a stopped one is meant. */
@@ -300,7 +319,10 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, sel
   if (settings.key !== storageKey) setSettings(loadSettings(storageKey))
   const [choice, setChoice] = useState<{ project: string; result: FieldResult | null }>({ project: name, result: null })
   const chosen = choice.project === name ? choice.result : null
-  const [listed, setListed] = useState<{ project: string; results: ListedResult[] }>({ project: name, results: [] })
+  const [pick, setPick] = useState<{ project: string; revision: string; run: FieldRun | null }>({ project: name, revision, run: null })
+  if (pick.project !== name || pick.revision !== revision) setPick({ project: name, revision, run: null })
+  const picked = pick.project === name && pick.revision === revision ? pick.run : null
+  const [listed, setListed] = useState<{ project: string; latest: LabResultSummary[]; atVisit: LabResultSummary[] }>({ project: name, latest: [], atVisit: [] })
   const lastWanted = useRef<{ session: FieldSession; result: FieldResult | null } | null>(null)
   const seenStates = useRef(new Map<string, FieldRunState>())
   const onBoard = tab === 'PCB' || tab === '3D'
@@ -312,26 +334,45 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, sel
   useEffect(() => {
     if (!name || !revision || !onBoard) return
     let active = true
-    api.labResults(name).then(next => {
-      if (!active) return
-      const { result: followed, state } = session.get()
-      seenStates.current = statesBesideList(seenStates.current, followed)
-      setListed({ project: name, results: next })
-      // Somebody else may have calculated it again after the session heard the end.
-      const listedState = next.find(item => item.id === followed)?.fields
-      if (state && !isActive(state) && listedState && listedState !== state) session.retryData()
-    }).catch(() => { /* Without the list only Lab's result can be shown. */ })
-    return () => { active = false }
+    let hasAnswer = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    async function ask() {
+      try {
+        const next = await api.labResults(name)
+        if (!active) return
+        const { result: followed, state } = session.get()
+        seenStates.current = statesBesideList(seenStates.current, followed)
+        const isFirst = !hasAnswer
+        hasAnswer = true
+        setListed(previous => {
+          if (isFirst || previous.project !== name) return { project: name, latest: next, atVisit: next }
+          return JSON.stringify(previous.latest) === JSON.stringify(next) ? previous : { ...previous, latest: next }
+        })
+        // Somebody else may have calculated it again after the session heard the end.
+        const listedState = next.find(item => item.id === followed)?.fields
+        if (state && !isActive(state) && listedState && listedState !== state) session.retryData()
+      } catch { /* Without the list only Lab's result can be shown. */ }
+      if (active) timer = setTimeout(askAgain, LIST_AGAIN_MS)
+    }
+    function askAgain() {
+      if (document.hidden) timer = setTimeout(askAgain, LIST_AGAIN_MS)
+      else void ask()
+    }
+    void ask()
+    return () => { active = false; clearTimeout(timer) }
   }, [api, name, onBoard, revision, session])
 
   if (answered.result && answered.state) seenStates.current.set(answered.result, answered.state)
-  // The session has heard more of its results than the list, which is loaded once per visit.
-  const results = useMemo(() => listed.project !== name ? [] : listed.results.map(item => ({ ...item, fields: seenStates.current.get(item.id) ?? item.fields })), [listed, name, answered.result, answered.state])
-  const knownState = chosen && (seenStates.current.get(chosen.id) ?? results.find(item => item.id === chosen.id)?.fields ?? null)
+  // The session may have heard more about a result than the list, which is some seconds old.
+  const [latest, atVisit] = useMemo(() => [listed.latest, listed.atVisit].map(list => listed.project !== name ? [] : list.map(item => ({ ...item, fields: seenStates.current.get(item.id) ?? item.fields }))), [listed, name, answered.result, answered.state])
+  const runs = useMemo(() => latest.filter(item => item.revision === revision), [latest, revision])
+  const knownState = chosen && (seenStates.current.get(chosen.id) ?? latest.find(item => item.id === chosen.id)?.fields ?? null)
   const onOtherTab = lastWanted.current?.session === session ? lastWanted.current.result : null
   const followed = followedResult(answered)
-  const forBoard = useMemo(() => boardResult(chosen, knownState, results, { revision, followed }), [chosen, knownState, results, revision, followed])
-  const wanted = tab === 'Lab' ? chosen : onBoard ? forBoard : onOtherTab
+  // Decided with the list at the start of the visit: a run that comes later must not change the picture by itself.
+  const forBoard = useMemo(() => boardResult(chosen, knownState, atVisit, { revision, followed, picked }), [chosen, knownState, atVisit, revision, followed, picked])
+  // The fields of a pick stay loaded from a board to Lab, while Lab still loads the report.
+  const wanted = tab === 'Lab' ? picked ? forBoard : chosen : onBoard ? forBoard : onOtherTab
   const wantedId = wanted?.id ?? null
   useEffect(() => {
     lastWanted.current = { session, result: wanted }
@@ -343,6 +384,7 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, sel
   const ownData = server.shown?.data ?? null, summary = server.shown?.summary ?? null
   const result = useMemo(() => wanted && (wanted.axis || !ownData ? wanted : { ...wanted, axis: dataAxis(ownData) }), [wanted, ownData])
   const id = result?.id ?? null
+  const shownRun = useMemo(() => latest.find(item => item.id === id) ?? (picked?.id === id ? picked : null), [latest, picked, id])
   const [ofResult, setOfResult] = useState(() => fresh(null))
   if (ofResult.id !== id) setOfResult(fresh(id))
 
@@ -404,6 +446,7 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, sel
   const trace = useCallback((id: string) => session.trace(id), [session, server.record])
   const actions = useMemo(() => ({
     selectResult: (next: FieldResult | null) => setChoice({ project: name, result: next }),
+    pickRun: (run: FieldRun | null) => setPick(previous => previous.project === name && previous.revision === revision && previous.run === run ? previous : { project: name, revision, run }),
     retryData: session.retryData, calculate: session.calculate, recalculateWith: session.recalculateWith, stop: session.stop, limitChanged: session.limitChanged, retryTraces: session.retryTraces,
     setQuantity: (quantity: FieldQuantity) => {
       setSettings(previous => ({ ...previous, quantity }))
@@ -416,10 +459,10 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, sel
     impedance: (net: string) => askKisi(api.labImpedance, net),
     impedanceRun: (net: string) => askKisi(api.labImpedanceRun, net),
     setWindow: (window: [number, number] | null) => { clock.limit(window); setOfResult(previous => ({ ...previous, window })) },
-  }), [api, askKisi, clock, name, session, storageKey])
+  }), [api, askKisi, clock, name, revision, session, storageKey])
 
   return useMemo<FieldView>(() => ({
-    ...actions, trace, result, clock,
+    ...actions, trace, result, shownRun, clock, runs, pickedRun: picked?.id ?? null,
     state: server.state, code: server.code, reason: server.reason, endedBy: server.endedBy, needsS: server.needsS, elapsedS: server.elapsedS, progress: server.progress,
     limitS: server.limitS, projectLimitS: server.projectLimitS, ahead: server.ahead, isStopping: server.isStopping,
     options: server.options, shown, kisiNets: fromKisi, dataFailed: server.dataFailed,
@@ -450,5 +493,5 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, sel
     window: ofResult.window,
     shownIn: view => view === 'Lab' || fieldDisplay[savedAs[view]],
     setShownIn: (view, shown) => setFieldDisplay({ [savedAs[view]]: shown }),
-  }), [actions, trace, result, clock, server, shown, fromKisi, settings, quantity, sliceMm, fieldDisplay, setFieldDisplay, ofResult, place, places, channels, setChannels])
+  }), [actions, trace, result, shownRun, clock, runs, picked, server, shown, fromKisi, settings, quantity, sliceMm, fieldDisplay, setFieldDisplay, ofResult, place, places, channels, setChannels])
 }

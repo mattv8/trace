@@ -1,5 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react'
 import { FieldDetails, type FieldDetailsProps } from './FieldDetails'
+import { CountMark, InspectorSection } from './InspectorSection'
+import { showsSimulation, takeRequest, useInspectorFolds } from './inspectorSections'
 import { MetaRow } from './MetaRow'
 import { ResizeHandle } from './ResizeHandle'
 import { viewPanelBounds } from './panelSizes'
@@ -197,14 +199,30 @@ export function Drawers({ objectsOpen, viewOpen, components, filtered, selected,
   </div>
 }
 
-export function Inspector({ project, part, selected, selectedNet, nets, comparisonRevision, onClose, onClear, onNet, onSelect, onCompare, onFiles, onRevision, fieldDetails }: {
+/** Answers each visualization request once, also when the inspector mounts again. */
+const answeredVisualizationRequests = new WeakSet<object>()
+/** Where the focus goes for such a request: the chosen quantity, else one that this run has. A run without fields has no such section, and Simulation says why. */
+const VISUALIZATION_TARGETS = [
+  '#inspector-visualization input[name="field-result"]:checked:enabled', '#inspector-visualization input[name="field-result"]:enabled',
+  '#inspector-visualization > summary', '#inspector-simulation > summary',
+]
+
+function ClearButton({ label, onClick }: { label: string; onClick: () => void }) {
+  return <button className="icon-btn" aria-label={label} onClick={onClick}><Icon name="Close" /></button>
+}
+
+export function Inspector({ project, part, selected, selectedNet, nets, comparisonRevision, onClose, onClear, onNet, onSelect, onCompare, onFiles, onRevision, fieldDetails, visualizationRequest, storageKey = 'trace-inspector-sections' }: {
   project: Project | null; part?: Component; selected: string; selectedNet: string; nets: NetPins
   comparisonRevision: string; onClose: () => void; onClear: () => void
   onNet: (net: string) => void; onSelect: (ref: string) => void; onCompare: (revision: string) => void; onFiles?: () => void; onRevision?: (revision: string) => void
-  /** Only where Lab results are shown: Layout and 3D View with results on. */
-  fieldDetails?: Omit<FieldDetailsProps, 'selectedNet'>
+  /** Only where Lab results are shown: Layout and 3D View. */
+  fieldDetails?: Omit<FieldDetailsProps, 'revision' | 'selectedNet' | 'folds'>
+  /** Asks to open the Visualization section and focus its quantity. Each request is a new object. */
+  visualizationRequest?: object | null
+  storageKey?: string
 }) {
   const runs = project?.jobs.filter(job => job.revision === project.revision) ?? []
+  const folds = useInspectorFolds(storageKey, { hasSimulation: !!fieldDetails && showsSimulation(fieldDetails.field), hasSelection: !!selected })
   const revisionToFocus = useRef('')
   const viewedRevision = project?.revision ?? ''
   useEffect(() => {
@@ -213,6 +231,12 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
     revisionToFocus.current = ''
     document.querySelector<HTMLElement>(`#project-revision-list [data-revision="${CSS.escape(viewedRevision)}"]`)?.focus()
   }, [viewedRevision])
+  useEffect(() => {
+    if (!takeRequest(visualizationRequest ?? null, answeredVisualizationRequests)) return
+    folds.setOpen('visualization', true)
+    // The quantity can take the focus only once its fold is open, so the focus waits for the next frame.
+    requestAnimationFrame(() => VISUALIZATION_TARGETS.map(target => document.querySelector<HTMLElement>(target)).find(element => element)?.focus())
+  }, [visualizationRequest])
   const switchRevision = (revision: string) => {
     if (!onRevision || revision === viewedRevision) return
     revisionToFocus.current = revision
@@ -221,10 +245,8 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
   return <aside id="inspector">
     <div className="pane-header"><h2>Inspect</h2><button className="icon-btn" aria-label="Close inspector" onClick={onClose}><Icon name="Close" /></button></div>
     <div id="inspector-body">
-    {fieldDetails && <FieldDetails {...fieldDetails} selectedNet={selectedNet} />}
-    {part ? <section id="component-details" aria-label={`Component ${part.ref} details`}>
-      <div className="details-heading"><h2 className="mono">{part.ref}</h2><button className="icon-btn" onClick={onClear} aria-label="Clear selection"><Icon name="Close" /></button></div>
-      <div className="details-body">
+    {fieldDetails && <FieldDetails {...fieldDetails} revision={viewedRevision} selectedNet={selectedNet} folds={folds} />}
+    {part ? <InspectorSection id="component-details" name="component" folds={folds} title={<span className="mono">{part.ref}</span>} value={part.value} action={<ClearButton label="Clear selection" onClick={onClear} />}>
       <p>{part.value}</p>
       <dl className="kv">
         <dt>Footprint</dt><dd>{part.footprint}</dd>
@@ -235,15 +257,11 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
       {Object.entries(part.pins ?? {}).map(([pin, net]) => net
         ? <button className="list-row inspector-row mono" key={pin} aria-label={`Trace net ${net}, pin ${pin}`} aria-pressed={selectedNet === net} onClick={() => onNet(net)}><span>{pin}</span><span>{net}</span></button>
         : <div className="list-row inspector-row" key={pin}><span>{pin}</span><span>Not connected</span></div>)}
-      </div>
-    </section> : selected ? <section id="component-details"><div className="details-heading"><h2 className="mono">{selected}</h2><button className="icon-btn" onClick={onClear} aria-label="Clear selection"><Icon name="Close" /></button></div><div className="details-body">Not in this revision.</div></section> : null}
-    {selectedNet && <section id="net-details">
-      <div className="details-heading"><h2><MetaRow items={[<>Net <span className="mono">{selectedNet}</span></>, `${nets.get(selectedNet)?.length ?? 0} pins`]} /></h2><button className="icon-btn" aria-label="Clear net" onClick={() => onNet('')}><Icon name="Close" /></button></div>
-      <div className="details-body">{(nets.get(selectedNet) ?? []).map(entry => <button className="list-row inspector-row mono" key={`${entry.ref}.${entry.pin}`} onClick={() => onSelect(entry.ref)}><span>{entry.ref}.{entry.pin}</span><span>{selectedNet}</span></button>)}</div>
-    </section>}
-    {project && <details open={!selected} id="project-details" className="inspector-accordion">
-      <summary className="details-heading"><h2>Project</h2><Icon name="Chevron" /></summary>
-      <div className="details-body">
+    </InspectorSection> : selected ? <InspectorSection id="component-details" name="component" folds={folds} title={<span className="mono">{selected}</span>} action={<ClearButton label="Clear selection" onClick={onClear} />}>Not in this revision.</InspectorSection> : null}
+    {selectedNet && <InspectorSection id="net-details" name="net" folds={folds} title={<>Net <span className="mono">{selectedNet}</span></>} mark={`${nets.get(selectedNet)?.length ?? 0} pins`} action={<ClearButton label="Clear net" onClick={() => onNet('')} />}>
+      {(nets.get(selectedNet) ?? []).map(entry => <button className="list-row inspector-row mono" key={`${entry.ref}.${entry.pin}`} onClick={() => onSelect(entry.ref)}><span>{entry.ref}.{entry.pin}</span><span>{selectedNet}</span></button>)}
+    </InspectorSection>}
+    {project && <InspectorSection id="project-details" name="project" folds={folds} title="Project" value={`${project.design.width} × ${project.design.height} mm, ${project.design.layers} layers`}>
       <dl className="kv" id="project-facts"><dt>Board</dt><dd>{project.design.width} × {project.design.height} mm</dd><dt>Layers</dt><dd>{project.design.layers}</dd><dt>Components</dt><dd>{project.design.components.length}</dd><dt>Revision</dt><dd className="mono">{project.revision.slice(0, 12)}</dd></dl>
       <section id="project-compare">
       <h2 className="section-title">Compare</h2>
@@ -263,19 +281,15 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
       })}</div> : <p className="muted" id="project-runs-empty">No runs for this revision.</p>}
       {onFiles && <button className="btn project-open-files" data-variant="link" onClick={onFiles}>Open Files</button>}
       </section>
-      </div>
-    </details>}
-    {project && onRevision && <details open={!selected} id="project-revisions" className="inspector-accordion">
-      <summary className="details-heading"><h2>Revisions</h2><span className="badge" data-status="neutral" data-variant="count">{project.history.length}</span><Icon name="Chevron" /></summary>
-      <div className="details-body">
+    </InspectorSection>}
+    {project && onRevision && <InspectorSection id="project-revisions" name="revisions" folds={folds} title="Revisions" mark={<CountMark count={project.history.length} />}>
         <nav id="project-revision-list" className="project-revision-list" aria-label="Revisions">
           {project.history.map(item => <button type="button" className="list-row project-revision-row" key={item} data-revision={item}
             aria-current={item === project.revision ? 'true' : undefined}
             aria-label={`Revision ${item.slice(0, 12)}${item === project.history[0] ? ', latest' : ''}`}
             onClick={() => switchRevision(item)}><span className="mono">{item.slice(0, 12)}</span>{item === project.history[0] && <span className="muted">Latest</span>}</button>)}
         </nav>
-      </div>
-    </details>}
+    </InspectorSection>}
     </div>
   </aside>
 }

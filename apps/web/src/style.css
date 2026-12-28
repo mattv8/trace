@@ -69,16 +69,7 @@
 #inspector { width: var(--inspector-size); flex: none; display: flex; flex-direction: column; min-height: 0; background: var(--color-panel); border: 1px solid var(--color-border); border-radius: var(--radius-pane); overflow: hidden; }
 #inspector-body { flex: 1; min-height: 0; overflow: auto; }
 #inspector-peek { position: absolute; z-index: var(--z-overlay); right: calc(var(--gutter) * 2); bottom: calc(var(--gutter) * 2 + var(--field-strip-height, 0px)); display: inline-flex; gap: var(--space-2); max-width: calc(100% - 72px); background: var(--color-widget); border: 1px solid var(--color-border); border-radius: var(--radius-pane); box-shadow: var(--shadow-overlay); }
-#component-details, #project-details, #net-details { overflow-wrap: anywhere; }
-.details-heading { min-height: var(--h-titlebar); display: flex; justify-content: space-between; align-items: center; gap: var(--space-2); padding: 0 var(--space-3); border-bottom: 1px solid var(--color-border); font-weight: 700; }
-.details-heading h2 { font-size: inherit; }
-.details-body { padding: var(--space-3); }
 .inspector-row { display: grid; grid-template-columns: minmax(max-content, 78px) minmax(0, 1fr); gap: 12px; width: calc(100% + 2px); margin-inline-start: -2px; padding-inline: 0; }
-.inspector-accordion summary { cursor: pointer; list-style: none; }
-.inspector-accordion summary::-webkit-details-marker { display: none; }
-.inspector-accordion summary svg { flex: none; stroke-width: 2; }
-.inspector-accordion:not([open]) summary svg { transform: rotate(-90deg); }
-.inspector-accordion summary h2 { margin-inline-end: auto; }
 .project-revision-list { max-block-size: min(40vh, 320px); overflow-y: auto; }
 .project-revision-row { display: flex; flex-wrap: wrap; gap: var(--space-2); min-width: 0; }
 .project-revision-row .muted { margin-inline-start: auto; }

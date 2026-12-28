@@ -43,6 +43,8 @@ type LabProps = {
   generatorTarget: GeneratorTarget | null
   /** Asks to change the time limit. Each request is a new object. */
   limitRequest: object | null
+  /** Asks to open the Circuit part. Each request is a new object. */
+  circuitRequest?: object | null
   onChangeLimit: () => void
 }
 
@@ -53,7 +55,7 @@ function countedLabel(name: string, count: number | null): string {
 // Outlives Lab, which mounts again when the project was gone for a moment: an old request must not change the part then.
 const openedFor = new WeakSet<object>()
 
-export function Lab({ project, api, onError, requestedRevision, canWrite = true, storageKey, active, generatorTarget, limitRequest, onChangeLimit, field, layout, load, selected, onSelect, selectedNet, chosenNet, onNet, onPlaceNet, onOpen }: LabProps) {
+export function Lab({ project, api, onError, requestedRevision, canWrite = true, storageKey, active, generatorTarget, limitRequest, circuitRequest, onChangeLimit, field, layout, load, selected, onSelect, selectedNet, chosenNet, onNet, onPlaceNet, onOpen }: LabProps) {
   const revision = requestedRevision || project.revision
   const identity = `${project.name}\0${revision}`
   const [selection, setSelection] = useState<{ identity: string; part: LabPart | undefined }>(() => ({
@@ -87,7 +89,11 @@ export function Lab({ project, api, onError, requestedRevision, canWrite = true,
     return session.close
   }, [session])
   const showsResults = active && part === 'circuit'
+  // Before the results come into view: whoever asks to see a run uses them, so one that ended meanwhile must not take its place.
+  useLayoutEffect(() => { if (circuitRequest && !openedFor.has(circuitRequest)) session.touch() }, [session, circuitRequest])
   useLayoutEffect(() => session.look({ revision, isVisible: active, showsResults, canRun: canWrite }), [session, revision, active, showsResults, canWrite])
+  // Also while Lab is hidden or on its Firmware part, so that fields, time and channels stay when the person comes here.
+  useEffect(() => { if (field.pickedRun) session.followPick(field.pickedRun) }, [session, field.pickedRun])
 
   useEffect(() => { setFirmwareCount(null); setCircuitCount(null) }, [identity])
 
@@ -112,11 +118,11 @@ export function Lab({ project, api, onError, requestedRevision, canWrite = true,
   }, [part])
 
   useEffect(() => {
-    const requests = [generatorTarget, limitRequest].filter(request => request !== null && !openedFor.has(request)) as object[]
+    const requests = [generatorTarget, limitRequest, circuitRequest].filter(request => request != null && !openedFor.has(request)) as object[]
     if (!requests.length) return
     requests.forEach(request => openedFor.add(request))
     choosePart('circuit')
-  }, [generatorTarget, limitRequest, identity, storageKey])
+  }, [generatorTarget, limitRequest, circuitRequest, identity, storageKey])
 
   useEffect(() => {
     let active = true

@@ -91,6 +91,10 @@ export type LabCheck = {
   detail: string
   requirement?: string
   margin?: number
+  value?: number
+  unit?: string | null
+  minimum?: number | null
+  maximum?: number | null
 }
 
 export type LabEvent = {

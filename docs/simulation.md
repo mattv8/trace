@@ -618,8 +618,8 @@ above 0.6 V directly. At 29.5 mA it gave 1.3 ms, beyond the assumed 1 ms
 allowance. Neither check observes firmware execution. Nobody has measured
 what the board draws while its supply fades. See
 [failing checks in detail](../examples/garage-controller/simulation/README.md#failing-checks-in-detail)
-for this case, the fuse and the unloaded buck. In Lab, open **Simulation limitations**
-for run-specific assumptions.
+for this case, the fuse and the unloaded buck. In Lab, open **Run details**, then
+**All limitations**, for run-specific assumptions.
 
 ### Explore a characterized input
 

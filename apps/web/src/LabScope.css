@@ -35,12 +35,13 @@
 #lab-legend { gap: 6px var(--space-2); }
 /* The names of the pads take more room than the report's, and the chart must not move when they arrive. */
 #lab-legend[data-beside-board] { min-height: calc(3 * var(--h-control) + 12px); align-content: start; }
-.lab-legend-others { display: contents; }
+.lab-legend-others { display: flex; flex-wrap: wrap; align-items: center; gap: 6px var(--space-2); min-width: 0; }
+.lab-signal-group { display: contents; }
+#lab-more-signals[aria-expanded='false'] svg { transform: rotate(-90deg); }
 @media (min-width: 720px) {
   /* Equal cells, so that a longer name or value moves nothing beside it. */
   #lab-legend[data-beside-board] { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   [data-beside-board] .lab-channel-name { flex: 1; }
-  [data-beside-board] #lab-channel-add { justify-self: start; }
   [data-beside-board] .lab-channel-value { min-width: 10ch; text-align: end; }
   [data-beside-board] > .lab-legend-others { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px var(--space-2); min-height: var(--h-control); }
   .lab-bench-grid #lab-trigger { inline-size: 262px; justify-content: flex-start; }
@@ -93,7 +94,8 @@
   .lab-scope-header > .section-title { flex-basis: 100%; }
   .lab-scope-header .lab-scope-group:has(> #lab-trigger) { flex-wrap: wrap; }
 }
-/* On a phone each of three channels, the button and the hint has a line. */
+/* Three channel rows, one controls row and a text-height hint, with four gaps. */
+@media (max-width: 719px) { #lab-legend[data-beside-board] { min-height: calc(4 * var(--h-control) + 45px); } }
 @media (pointer: coarse) and (max-width: 719px) { #lab-legend[data-beside-board] { min-height: calc(4 * var(--h-touch) + 45px); } }
 @media (pointer: coarse) {
   :is(.lab-channel-problem, .lab-scope-popover) .btn[data-variant='link'] { min-height: var(--h-touch); }

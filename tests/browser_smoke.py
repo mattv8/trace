@@ -104,6 +104,29 @@ def open_inspector(page: Page) -> None:
         toggle.click()
 
 
+def close_inspector(page: Page) -> None:
+    page.get_by_role("button", name="Close inspector", exact=True).click()
+    expect(page.locator("#inspector")).to_have_count(0)
+
+
+def set_fold(section: Locator, opened: bool) -> None:
+    """Opens or folds a section of the inspector by its summary, as a person does."""
+    if (section.get_attribute("open") is not None) != opened:
+        section.locator("summary").click()
+
+
+def result_ids(page: Page, project: str, count: int) -> list[str]:
+    """The ids of the newest results of a project, the newest first."""
+    results = page.request.get(f"http://127.0.0.1:18300/api/projects/{project}/lab/results").json()["results"]
+    return [result["id"] for result in results[:count]]
+
+
+def expect_picture_ready(page: Page) -> None:
+    """The run on display has its fields: no status line in the inspector, and a legend."""
+    expect(page.locator("#simulation-status")).to_have_count(0)
+    expect(page.locator("#field-legend")).to_be_visible()
+
+
 def open_layers(page: Page) -> None:
     if not page.locator("#layer-list").is_visible():
         page.get_by_role("button", name="View", exact=True).click()
@@ -271,6 +294,8 @@ def exercise_workspace(page: Page, label: str) -> None:
     board.locator('[data-component-ref="D1"]').click()
     open_inspector(page)
     expect(page.locator("#component-details")).to_contain_text("D1")
+    if page.viewport_size and page.viewport_size["width"] < 720:
+        close_inspector(page)
     page.get_by_role("button", name="View", exact=True).click()
     expect(page.locator("#layer-list [data-layer]").first).to_be_visible()
     exercise_layers(page)
@@ -417,6 +442,25 @@ def exercise_tables(page: Page) -> None:
     expect(pins.nth(1)).to_have_accessible_name("D1.2 LED_A")
 
 
+def exercise_more_signals(page: Page) -> None:
+    """Signals that are off share one button. Switched on, one is drawn and keeps a button of its own."""
+    signals_off = page.locator('#lab-signal-group button[aria-pressed="false"]')
+    more = page.locator("#lab-more-signals")
+    expect(more).to_have_text(re.compile(r"^\d+ more signals$"))
+    expect(signals_off).to_have_count(0)
+    more.press("Enter")
+    expect(more).to_have_text("Fewer signals")
+    name = signals_off.first.inner_text().strip()
+    signal = page.locator("#lab-legend").get_by_role("button", name=name, exact=True)
+    signal.press("Enter")
+    expect(signal).to_be_focused()
+    expect(page.locator(f'#lab-scope [data-lab-trace="{name}"]')).to_have_count(1)
+    more.click()
+    expect(more).to_have_text(re.compile(r"^\d+ more signals$"))
+    expect(signals_off).to_have_count(0)
+    expect(signal).to_be_visible()
+
+
 def exercise_lab(page: Page, label: str) -> None:
     page.goto(URL.replace("led-circuit", "garage-controller"))
     expect(page.get_by_role("combobox", name="Project", exact=True)).to_have_value("garage-controller")
@@ -446,14 +490,17 @@ def exercise_lab(page: Page, label: str) -> None:
         run.click()
     expect_run_ends(page)
     expect(page.locator("#lab-run-summary")).to_contain_text("Simulated")
+    details = page.locator("#lab-run-details")
+    toggle = page.locator("#lab-run-details-toggle")
+    expect(details).to_be_hidden()
+    toggle.press("Enter")
+    expect(details).to_be_visible()
+    expect(toggle).to_have_attribute("aria-expanded", "true")
     limitations = page.locator("#lab-limitations")
-    expect(limitations).to_be_hidden()
-    info = page.get_by_role("button", name="Simulation limitations")
-    info.press("Enter")
-    expect(limitations).to_be_visible()
+    limitations.locator("summary").click()
     expect(limitations.get_by_role("listitem")).to_have_text(newest_report(page, "garage-controller")["limitations"])
-    info.click()
-    expect(limitations).to_be_hidden()
+    toggle.click()
+    expect(details).to_be_hidden()
     first_result = page.locator("#lab-result-list [data-lab-result]").first
     expect(first_result).to_have_attribute("aria-current", "true")
     expect(page.locator('[data-check-name="Command pulse width"]')).to_contain_text("2200")
@@ -462,6 +509,7 @@ def exercise_lab(page: Page, label: str) -> None:
     expect(page.locator("#lab-readout")).to_contain_text("2800 ms")
     expect(page.locator('[data-lab-trace="LOCK LED current"]')).to_have_count(1)
     expect(page.locator('[data-lab-trace="LOCK contact"]')).to_have_count(1)
+    exercise_more_signals(page)
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     assert page.locator("#lab-panel").evaluate("el => el.scrollWidth <= el.clientWidth")
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-lab.png"))
@@ -478,18 +526,18 @@ def exercise_lab(page: Page, label: str) -> None:
     supply.fill("18")
     expect(page.locator("#lab-scope")).to_be_visible()
 
-    info.click()
-    expect(limitations).to_be_visible()
     previous_id = first_result.get_attribute("data-lab-result")
     page.locator('[data-lab-field="scenario"] select').select_option("sweep")
     supply.fill("0")
     run.click()
     expect_run_ends(page)
     expect(page.locator("#lab-run-summary")).to_contain_text("Unavailable")
-    expect(limitations).to_be_visible()
+    expect(details).to_be_visible()  # An unavailable run opens its details by itself, with the limitations in the open.
+    expect(page.locator("#lab-limitations-list")).to_be_visible()
+    expect(page.locator("details#lab-limitations")).to_have_count(0)
     page.locator(f'[data-lab-result="{previous_id}"]').click()
     expect(page.locator("#lab-run-summary")).to_contain_text("Simulated")
-    expect(limitations).to_be_hidden()
+    expect(details).to_be_hidden()  # The earlier run keeps the details as they were left: closed.
 
 
 def open_bench(page: Page) -> None:
@@ -509,7 +557,7 @@ def run_bench(page: Page) -> None:
 def expect_fields(page: Page) -> None:
     board = page.locator("#lab-bench-board")
     expect(board).to_have_attribute("data-field-state", "ready", timeout=FIELD_TIMEOUT_MS)
-    expect(page.locator("#lab-field-status")).to_have_text("Fields ready. Calculated, not measured.")
+    expect(board.locator("#lab-field-status")).to_have_text("Fields ready. Calculated, not measured.")
     expect(board.locator(".field-copper")).to_be_visible()
 
 
@@ -562,17 +610,29 @@ def exercise_field_layers(page: Page, tab: str, label: str) -> None:
         expect(page.locator(".viewer-model canvas")).to_be_visible()
     else:
         expect(page.locator(".trace-viewer")).to_contain_text("3D needs WebGL")
-    if not page.locator("[data-field-layer]").first.is_visible():
-        page.get_by_role("button", name="View", exact=True).click()
+    open_inspector(page)
+    visualization = page.locator("#inspector-visualization")
+    set_fold(visualization, True)
     for layer, name in (("impedance", "Impedance"), ("magnetic-field", "Magnetic field"), ("voltage-drop", "Voltage drop")):
-        page.locator(f'[data-field-layer="{layer}"] input').check()
+        visualization.locator(f'[data-field-layer="{layer}"] input').check()
         expect(strip.locator("#field-name")).to_have_text(name)
-    page.get_by_role("button", name="View", exact=True).click()
+    close_inspector(page)
+    page.locator("#field-name").click()
+    expect(page.locator("#inspector")).to_be_visible()
+    expect(visualization).to_be_visible()
+    expect(visualization.locator('[data-field-layer="voltage-drop"] input')).to_be_focused()
+    close_inspector(page)
     time_control = strip.locator("#field-time")
     time_control.press("Home")
     start = time_control.get_attribute("aria-valuetext")
     time_control.press("End")
     expect(time_control).not_to_have_attribute("aria-valuetext", start or "")
+    if tab == "3D View":
+        page.get_by_role("button", name="View", exact=True).click()
+        page.locator("#view-open-visualization").click()
+        expect(visualization).to_be_visible()
+        expect(visualization.locator('[data-field-layer="voltage-drop"] input')).to_be_focused()
+        close_inspector(page)
     expect_unique_ids(page)
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-fields-{tab.split()[0].lower()}.png"))
@@ -600,7 +660,7 @@ def exercise_field_states(page: Page) -> None:
         page.route(pattern, partial(answer_with, answer))
         page.reload(wait_until="domcontentloaded")
         open_view(page, "Lab")
-        status = page.locator("#lab-field-status")
+        status = page.locator("#lab-bench-board #lab-field-status")
         expect(status).to_contain_text(text)
         expect(page.locator("#lab-bench-board .field-copper")).to_have_count(0)
         expect(status.get_by_role("button")).to_have_text([action] if action else [])
@@ -698,7 +758,47 @@ def exercise_open_runs(page: Page) -> None:
     page.unroute_all()
 
 
-def exercise_fields(context: BrowserContext, label: str) -> None:
+def exercise_pick(page: Page) -> None:
+    """A simulation chosen in the inspector is the one on display in 3D View, Layout and Lab, and the other way round."""
+    newest, earlier = result_ids(page, "plane-feed", 2)
+    run = page.locator("#inspector-run")
+    simulation = page.locator("#inspector-simulation")
+    open_inspector(page)
+    run.select_option(earlier)
+    expect(run).to_have_value(earlier)
+    expect_picture_ready(page)
+
+    page.get_by_role("tab", name="Layout", exact=True).click()
+    expect(run).to_have_value(earlier)
+    expect(page.locator(".trace-viewer .field-copper")).to_be_visible()
+    expect_picture_ready(page)
+    page.locator("#field-show-lab").click()
+
+    expect(page.get_by_role("tab", name="Lab", exact=True)).to_have_attribute("aria-selected", "true")
+    expect(page.locator(f'#lab-result-list [data-lab-result="{earlier}"]')).to_have_attribute("aria-current", "true")
+    expect(page.locator("#lab-result-generator")).to_have_count(0)
+    expect_fields(page)
+
+    newest_row = page.locator(f'#lab-result-list [data-lab-result="{newest}"]')
+    newest_row.click()
+    expect(newest_row).to_have_attribute("aria-current", "true")
+    expect(page.locator("#lab-result-generator")).to_contain_text("into J2.1")
+    page.get_by_role("tab", name="3D View", exact=True).click()
+    open_inspector(page)
+    expect(run).to_have_value(newest)
+    expect_picture_ready(page)
+
+    set_fold(simulation, False)
+    expect(run).to_be_hidden()
+    close_inspector(page)
+    open_inspector(page)
+    expect(run).to_be_hidden()
+    expect(simulation.locator(".inspector-section-value")).to_contain_text("load-step")
+    set_fold(simulation, True)
+    expect(run).to_be_visible()
+
+
+def exercise_fields(context: BrowserContext, label: str, desktop: bool) -> None:
     page = context.new_page()  # The 3D model of the other page is broken on purpose.
     open_bench(page)
     open_simulation(page)
@@ -716,6 +816,8 @@ def exercise_fields(context: BrowserContext, label: str) -> None:
     exercise_generator(page)
     for tab in ("Layout", "3D View"):
         exercise_field_layers(page, tab, label)
+    if desktop:
+        exercise_pick(page)
     exercise_field_states(page)
     exercise_open_runs(page)
     page.close()
@@ -1202,6 +1304,7 @@ def exercise_firmware_lost_start(page: Page, fake: FirmwareFake) -> None:
     title = page.locator("#firmware-run-title")
     checking = "The server gave no answer. Checking whether the run started…"
     lost = "Connection lost. Try again."
+    expect(seconds).to_be_visible()  # The first answers must get through before others are withheld.
 
     def lose_answer(reaches_server: bool, **more):
         def handler(route) -> None:
@@ -1716,7 +1819,7 @@ def main() -> None:
                             exercise_model_fallback(page)
                             exercise_lab(page, label)
                             exercise_firmware(page, label)
-                            exercise_fields(context, label)
+                            exercise_fields(context, label, viewport_name == "desktop")
                             if viewport_name == "desktop":
                                 exercise_late_response(page)
                                 exercise_appearance_switch(page)

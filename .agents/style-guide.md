@@ -63,8 +63,16 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#firmware-gpio-lanes`, `#firmware-readout`, `#firmware-run-list-items`,
   `#lab-firmware-evidence`, `#lab-firmware-records`, `#lab-header`, `#lab-firmware-bench`,
   `#lab-firmware-instrument`, `#lab-firmware-idle`, `#lab-circuit-sidebar`, `#lab-result-header`,
-  `#lab-firmware-devices`, `#firmware-run-columns`,
-  `#lab-diagnostics` (last block of the result header), `#lab-run-details` (phones only).
+  `#lab-firmware-devices`, `#firmware-run-columns`.
+- Result header: `#lab-result-header` holds the one line `.lab-result-line` (`#lab-run-summary`, a live region;
+  `#lab-run-details-toggle`, "Run details", with the count of model corrections). Below it stand in full
+  `#lab-fault-replay`, the server's adjustments, `#lab-diagnostics` (notes that are not about a model in general),
+  the generator and the stimulus. `#lab-run-details` (closed at first) holds `.kv` facts, `#lab-model-corrections`,
+  `#lab-comparison` and `#lab-limitations` ("All limitations (n)", `#lab-limitations-list`). An unavailable run opens it.
+- Checks: `#lab-checks` is the section with its heading; general circuits have the table `#lab-checks-table` (Check,
+  Value, Allowed, Margin, Requirement), built-in circuits keep rows. `[data-check-name]` stays on every check.
+- Signals that are off stand behind `#lab-more-signals` ("2 more signals"; open: "Fewer signals").
+- `#lab-field-status` stands in `#lab-bench-board`, above the legend.
 - Record, one per device: `#lab-record-seconds-<ref>`, `#lab-record-note-<ref>` (also its error).
 - Long records: `#lab-pin-span` (the select "Show" of the pins), `#firmware-serial-pages` (the form below the serial
   output) and `#firmware-serial-part` (its number).
@@ -123,16 +131,18 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `[data-lab-run]` with `[data-run-kind]` (own, other, ended, live) and `[data-run-state]` (each open or ended simulation, each open firmware run),
   `[data-run-action]` (stop, raise, again, dismiss, show), `[data-io-ref]`, `[data-io-mark]`, `[data-upload-for]`.
 - Field ids. Strip: `#field-strip`, `#field-name`, `#field-legend`, `#field-play`, `#field-time`,
-  `#field-peak`, `#field-status`, `#field-show`, `#field-show-lab`, `#field-announce`. View drawer:
-  `#field-opacity`, `#field-scale`, `#field-slice`. Inspect and Lab: `#field-details`, `#field-places`,
-  `#field-connections`, `#field-validity`, `#field-limited`, `#field-last-calculation` (above Places: what is wrong with
-  the shown fields, or what became of a later calculation), `#field-limit`, `#field-limit-change`. Canvas: `#field-pad-actions`, `#camera-top`, `#camera-bottom`,
+  `#field-peak`, `#field-status`, `#field-show`, `#field-announce`. Inspector sections, each a
+  native `details` with `data-inspector-section`, in this order: `#inspector-simulation` (`#inspector-run`, a select;
+  `#field-show-lab`), `#inspector-visualization` (`#visualization-shown`, the quantities, the marks, then `#field-opacity`,
+  `#field-slice`, `#field-scale`), `#inspector-places`, `#inspector-impedance`, `#inspector-connections`, `#field-validity`
+  (Validity and stack; `#field-limit`, `#field-limit-change`), `#component-details`, `#net-details`, `#project-details`,
+  `#project-revisions`. `#field-places` and `#field-connections` stay inside their sections. Canvas: `#field-pad-actions`, `#camera-top`, `#camera-bottom`,
   `#camera-3d`. Lab's board: `#lab-bench-board`, `#lab-board-mode`, `#lab-open-board`; `#lab-board`
-  belongs to Firmware. In Lab, `#field-name` is the "Result" select. Lab's board and the viewers share
+  belongs to Firmware. In Lab, `#field-name` is the select "Visualization". Lab's board and the viewers share
   these ids, so only one of them may be mounted.
 - Field data hooks: `[data-field-state]` on `.trace-viewer` and `#lab-bench-board` (the calculation's
   state, `off` or `older`), `[data-viewer-stage]` (canvas, hint and zoom bar), `[data-field-layer]` (each
-  Results row), `[data-model-layer]` (`board`, `components`), `[data-field-copper]` (the coloured canvas,
+  quantity and mark in Visualization), `[data-model-layer]` (`board`, `components`), `[data-field-copper]` (the coloured canvas,
   with the drawn copper layers), `[data-field-pad]` (pad ring), `[data-field-place]` (row and gap mark),
   `[data-field-connection]` (row and triangle), `[data-probe-id]` (channel flag),
   `[data-field-limited]` (tag in the legend instead of Approximate), `[data-field-action]` (calculate, load, stop, raise). `[data-layer]` stays
@@ -140,7 +150,8 @@ vendor's assets or branding, except the monochrome agent icons with their notice
 - DOM order matters to focus code: the first button in `#app-menu` is an action, and the theme
   switch is last. The first button in `#zoom-controls` is Fit.
 - Do not add `role="menu"` or `role="menuitem"`. The smoke test finds menu items by `role=button`.
-- Storage keys: `trace-project-views`, `trace-inspector`, `trace.designTables.v1:<project>`,
+- Storage keys: `trace-project-views`, `trace-inspector`, `trace-inspector-sections` (the folds of the inspector, one
+  decision per section, with the user's suffix), `trace.designTables.v1:<project>`,
   `trace-layout-view:<project>` (also results on or off per tab, opacities and model parts),
   `trace-lab:<project>` (also result, scale, channels per bench, board mode and the last 20 dismissed runs), `trace-theme`,
   `trace-panel-sizes`.
@@ -288,8 +299,14 @@ No fallback values inside `var()`.
   beside it. Each opens with a `.pane-header`: an `h2` title (Objects with its count) and a close
   `.icon-btn`. Only the lists scroll.
 - Inspect in project views: `#inspector` on `--color-panel`, a flex column. Only the body under its
-  `.pane-header` scrolls (`scrollbar-gutter: stable`). Sections, in order: Fields (Layout and
-  3D View, while results are on), component, net, Project, Revisions, each under the same `h2` heading. "Project" (`#project-details`) holds the facts
+  `.pane-header` scrolls (`scrollbar-gutter: stable`). Sections are native `details`, each with an `h2` in its
+  `summary`, in this order: Simulation, Visualization, Places, Impedance of a net, Connections, Validity and stack
+  (Layout and 3D View, while a result stands), component, net, Project, Revisions. Each folds on its own; until a person
+  decides, all are open except Connections and Validity, and Project and Revisions are open only without a simulation
+  and without a selected component. Decisions are kept under `trace-inspector-sections`. A folded section says its
+  value (`.inspector-section-value`), with an ellipsis where there is no room. A problem is never cut off, such as a failed check,
+  fields that failed or nets without a value: it takes another line.
+  "Project" (`#project-details`) holds the facts
   (`#project-facts`), Compare (`#project-compare`) and Runs (`#project-runs`): read-only
   `[data-run-id]` rows for the viewed
   revision. "Open Files" appears only off the Files tab. Revisions switches using the same handler as
@@ -311,21 +328,24 @@ No fallback values inside `var()`.
   On Layout the order is Fit, zoom out, zoom in, percent, Bottom, Measure. On 3D View with results it is
   Fit, zoom out, zoom in, Top, Bottom, 3D. With results, at 719px or less, the bar scrolls sideways when it is too long.
 - Field strip: `#field-strip` is docked at the foot of the viewer pane, below `[data-viewer-stage]`. It
-  has a 1px top border and no shadow, and never floats over the canvas. Below 480px of its own width the
+  has a 1px top border and no shadow, and never floats over the canvas. On Layout and 3D View, the name is the button
+  `#field-name`: it opens the inspector with Visualization unfolded. Below 480px of its own width the
   name, tags and place stand above the bar, and the ends are numbers with a sign ("−203 mV", "from J1.1").
 - Layout hint: `#layout-hint` is bottom centre. It exists only while a layer is focused or a
   measurement is running.
 - Escape closes an open combobox list first, then the topmost thing only, in this order: open menus, measuring, layer focus, the panel
   holding focus, net, selection, then drawers.
 - An open note form handles Escape itself, before that order: it closes when unchanged and asks when changed.
-- View drawer: presets (All, Copper, Top, Bottom), then the grouped layer list `#layer-list`, then
-  `#display-options`. Groups follow the panel order: Results, Board, Top, Inner copper, Bottom, Documentation.
-- Results group: only while a result has fields or is being calculated. Six native radios named "Result"
-  with their units, then independent checkboxes for Current flow, Places and Probes; the group's checkbox
-  turns results on or off in this tab. A result without data says "Not in this result." under its
-  disabled name. Presets, focus stepping and "Reset view" leave the group alone. Opacity, slice height
-  and scale stand under the list. On 3D View the drawer holds Results, Copper (visibility and focus
-  shared with Layout) and KiCad model.
+- View drawer holds only what the board has. On Layout: presets (All, Copper, Top, Bottom), then the grouped layer
+  list `#layer-list`, then `#display-options`. Groups follow the panel order: Board, Top, Inner copper, Bottom,
+  Documentation. On 3D View: Copper (visibility and focus shared with Layout) and KiCad model (`ModelPanel.tsx`).
+  While Inspect has the section Visualization, both start with the link `#view-open-visualization` ("Open Visualization in
+  Inspect"). It and `#field-name` put the focus on the chosen quantity.
+- Visualization (inspector): "Show on board" (`#visualization-shown`) turns the picture on or off in this tab. The six
+  quantities are native radios named `field-result` in the group "Visualization"; choosing one turns the picture on. A
+  quantity without data says "Not in this result." under its disabled name. Current flow, Places and Probes are
+  independent checkboxes below. Then opacity, slice height and scale, each on one row. Presets, focus stepping and
+  "Reset view" leave all of it alone.
 - Menus: `.menu` with `.menu-item` buttons. App menu groups, in order: All projects and Refresh with no heading, then
   Project, Connection (servers without accounts), Agents, Account (account servers) and Appearance. Project, Connection,
   Agents and Account are `role="group"` divs labelled by their `.menu-label`; `#theme-switch` carries its own label. Share project… and Project details belong to Project. An item
@@ -391,7 +411,9 @@ button for its form.
   opaque (`--color-editor`). The `data-reflow='cards'` variant becomes cards on phones and its
   header may use `--color-widget`. Give each cell after the first a `data-label` for its card label.
 - Sort: a `summary` in its `th`, labelled `Sort <Column>`, with an arrow on the sorted column.
-- Lists: `.list-row`, with `aria-pressed`, `aria-current` or `.selected` for the current row.
+- Lists: `.list-row`, with `aria-pressed`, `aria-current` or `.selected` for the current row. A row of the Lab result
+  list takes two lines: the title, then its badges at the start and its source and age at the end. The list has no
+  "Simulated" badge.
 - Findings are rows of `#finding-table` (`.data-table`); on phones CSS reflows them into cards.
 - Files puts the numbered package path (`#package-path`: chips, firmware, checks, package files;
   each a native `details`) beside the design files of the viewed revision, merged from its runs and
@@ -435,6 +457,11 @@ button for its form.
   used since, or if none is shown. Otherwise it is on top of the list with the tag New,
   which goes for good once the result was on display. A press that the server refuses
   does not count: what was pressed and used before it holds again.
+- A run that a person picks, in `#inspector-run` or in Lab's list, is on display in Lab, Layout and 3D View until the viewed
+  revision changes or Lab shows another run. A pick is a use of `#lab-results`. With the mouse it counts at once, with the
+  keyboard after 400 ms of rest, because it starts the calculation of missing fields. In `#inspector-run` new runs join the list,
+  but the picture changes only by a pick or by the rule for arriving results. An option names what is wrong with its run
+  ("auto-reset, nominal, 1 fail"). Built-in circuits have no fields, so nothing of theirs is picked for the boards.
 - An entry keeps its height while its text changes by the second or by the minute; the bar's 4px are always reserved.
   Clock left, reached value right, tabular figures. The reached value keeps its decimals. Durations are rounded up and say
   "about". The limit stands in an entry until there is an estimate, and after that only if it is not the project's.
@@ -446,8 +473,10 @@ button for its form.
 - Everything on display (picture, legend, Places, readings, probes, impedance, validity) belongs to one finished calculation:
   `field.shown`. While others are calculated or loaded, it stays at full strength with the neutral tag "Earlier fields" in
   the legend, and changes in one step. Only the line with Stop and the choices in Detail, Layer stack and Connections belong
-  to the calculation that goes on; in Layout and 3D View that line stands above the legend.
-- Lab checks, backends, package steps and blockers: `.record-row`, with a badge close to the name.
+  to the calculation that goes on; in Lab, Layout and 3D View that line stands above the legend.
+- Lab checks of a general circuit are the `.data-table` `#lab-checks-table` (Check, Value, Allowed, Margin, Requirement),
+  failed checks first; on phones it reflows into cards (`data-reflow='cards'`). Built-in circuits keep `.record-row`
+  checks. Backends, package steps and blockers are `.record-row`, with a badge close to the name.
   The Lab models table is `.data-table`; "Not modeled" is a neutral badge.
 - Key and value pairs: `.kv` on a `dl`, with `overflow-wrap: anywhere`.
 - System notes render headings as `h4` (levels 1 and 2) and `h5` (deeper levels); Notes shows the same headings as
@@ -516,8 +545,9 @@ button for its form.
   the picture stays and the legend bar is hatched, with a note.
 - The sentence at Connections names up to two of them. With more it counts them, and "Show" opens the list, also when
   nothing in it can be changed.
-- Long notes about a model start on one line in `#lab-diagnostics` (two on phones), so that board and scope stay in view.
-  What concerns this run always shows in full.
+- Corrections to a model stand in full in Run details, and their number on `#lab-run-details-toggle`. The note on unverified
+  models stands there too, because the status tag says it already. Every other note concerns this run: it stays in view in
+  full, in `#lab-diagnostics`, also with a code nobody knows yet.
 - Gold pad rings: up to 12 pads that can be probed all have one. On a denser board only pads with a channel, both
   ends of the shown place, pads of the part or net the person chose, and the pad under the pointer or
   considered in Connections. Return pads have none, except under the pointer.

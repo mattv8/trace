@@ -120,6 +120,10 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const [generatorTarget, setGeneratorTarget] = useState<GeneratorTarget | null>(null)
   /** Asks Lab to show the time limit for changing. Each request is a new object. */
   const [limitRequest, setLimitRequest] = useState<object | null>(null)
+  /** Asks Lab to open the Circuit part. Each request is a new object. */
+  const [circuitRequest, setCircuitRequest] = useState<object | null>(null)
+  /** Asks the inspector to open Visualization. Each request is a new object. */
+  const [visualizationRequest, setVisualizationRequest] = useState<object | null>(null)
   const [objectsOpen, setObjectsOpen] = useState(false)
   const [viewOpen, setViewOpen] = useState(false)
   const [viewPanel, setViewPanel] = useState<HTMLElement | null>(null)
@@ -190,7 +194,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       // Losing access closes Share, which belongs to the project, but not Account or Administration.
       setAccountPanel(current => (nextName || current === 'share') ? null : current)
       nameRef.current = nextName
-      setSearch(''); setRevision(''); setComparisonRevision(''); setSelected(''); setSelectedNet(''); setProject(null); setComparison(null); setGeneratorTarget(null); setLimitRequest(null); setLabVisited(false); setNotesVisited(false); setPackageVisited(false); setName(nextName)
+      setSearch(''); setRevision(''); setComparisonRevision(''); setSelected(''); setSelectedNet(''); setProject(null); setComparison(null); setGeneratorTarget(null); setLimitRequest(null); setCircuitRequest(null); setVisualizationRequest(null); setLabVisited(false); setNotesVisited(false); setPackageVisited(false); setName(nextName)
     }
     if (updateHash) window.location.hash = nextName ? `/projects/${encodeURIComponent(nextName)}` : '/projects'
   }, [])
@@ -435,7 +439,18 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const connectGenerator = (target: GeneratorTarget) => { setGeneratorTarget({ ...target }); activateTab('Lab') }
   const changeLimit = () => { setLimitRequest({}); activateTab('Lab') }
   const openResultsIn = (view: 'PCB' | '3D') => { field.setShownIn('PCB', true); field.setShownIn('3D', true); activateTab(view) }
-  const openResultList = () => { setViewOpen(true); clearPhoneSheet() }
+  /** Lab shows the run on display, not the one it had, and opens the Circuit part. */
+  const showInLab = () => {
+    if (field.shownRun) field.pickRun(field.shownRun)
+    setCircuitRequest({})
+    activateTab('Lab')
+  }
+  /** Opens the inspector at Visualization. On phones the drawers are sheets in the same place, so they close. */
+  const openVisualization = () => {
+    if (window.matchMedia('(max-width: 719px)').matches) { setObjectsOpen(false); setViewOpen(false) }
+    setInspectorOpen(true)
+    setVisualizationRequest({})
+  }
   const isCanvas = ['Schematic', 'PCB', '3D'].includes(tab)
   const canvasActive = !!name && isCanvas && !showOnboarding && !accountPanel
   const drawersOpen = canvasActive && (objectsOpen || viewOpen)
@@ -750,7 +765,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         {!showOnboarding && !(!name && projects.length > 0) && (loading && !project ? <div className="empty-state">{name ? 'Loading project…' : 'Loading projects…'}</div> : !project ? error || unreachable ? <div className="empty-state"><strong className="empty-state-title">Could not load projects</strong><span>Check the connection and try again.</span><button className="btn" data-variant="secondary" onClick={refreshData}>Retry</button></div> : <div className="empty-state">{projects.length ? 'Select a project to begin.' : 'No projects available.'}</div> : <>
           {historicalRevision && <div className="banner" data-tone="warning">Viewing an older revision. <button className="btn" data-variant="link" onClick={() => chooseRevision('')}>Return to latest</button></div>}
           {comparison && <div id="comparison-summary" className="banner" data-tone="info"><span>Compared with {comparison.revision.slice(0, 12)}: {added.length} added, {removed.length} removed, {changed.length} changed</span>{([...added, ...removed, ...changed].length > 0) && <span>{[...added, ...removed, ...changed].map((item) => item.ref).join(', ')}</span>}</div>}
-          {canvasActive && <Viewer tab={tab} project={viewerProject(project)} selected={selected} onSelect={selectRef} onMark={markRef} selectedNet={selectedNet} chosenNet={chosenNet} onNet={selectNet} layout={layout} latest={!historicalRevision} load={load} highlightedRefs={highlightedRefs} viewPanel={viewOpen ? viewPanel : null} field={field} canRun={canWrite} onConnectGenerator={connectGenerator} onOpenResults={openResultList} />}
+          {canvasActive && <Viewer tab={tab} project={viewerProject(project)} selected={selected} onSelect={selectRef} onMark={markRef} selectedNet={selectedNet} chosenNet={chosenNet} onNet={selectNet} layout={layout} latest={!historicalRevision} load={load} highlightedRefs={highlightedRefs} viewPanel={viewOpen ? viewPanel : null} field={field} canRun={canWrite} onConnectGenerator={connectGenerator} onOpenResults={openVisualization} />}
           {(tab === 'Components' || tab === 'Nets' || tab === 'BOM') &&
             <DesignTable key={`${name}:${tab}`} projectName={`${name}${suffix}`} kind={tab} components={components} onSelect={(ref) => { selectRef(ref); setTab('PCB') }} onNet={selectNet} />}
           {tab === 'Checks' && <Checks
@@ -771,15 +786,19 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         </>)}
         </>}
         {project && labVisited && <div id="lab-view" hidden={!!accountPanel || tab !== 'Lab' || showOnboarding}><Lab project={project} api={api} onError={handleError} requestedRevision={revision || project.revision} canWrite={canWrite} storageKey={`${name}${suffix}`}
-          active={tab === 'Lab' && !accountPanel && !showOnboarding} field={field} layout={layout} load={load} selected={selected} onSelect={markRef} selectedNet={selectedNet} chosenNet={chosenNet} onNet={markNet} onPlaceNet={markPlaceNet} onOpen={openResultsIn} generatorTarget={generatorTarget} limitRequest={limitRequest} onChangeLimit={changeLimit} /></div>}
+          active={tab === 'Lab' && !accountPanel && !showOnboarding} field={field} layout={layout} load={load} selected={selected} onSelect={markRef} selectedNet={selectedNet} chosenNet={chosenNet} onNet={markNet} onPlaceNet={markPlaceNet} onOpen={openResultsIn} generatorTarget={generatorTarget} limitRequest={limitRequest} circuitRequest={circuitRequest} onChangeLimit={changeLimit} /></div>}
         {!!name && notesVisited && <div id="notes-view" hidden={!project || !!accountPanel || tab !== 'Notes' || showOnboarding}><Notes key={name} name={name} change={project?.project_notes?.change} history={project?.history ?? []} viewed={project?.revision} canWrite={canWrite} api={api} onRevision={chooseRevision} onSystemNotes={() => openAccountPanel('systemNotes')} /></div>}
       </section>
       {inspectorVisible && inspectorSplit.active && <ResizeHandle id="inspector-resize" controls="inspector" direction="horizontal" ariaLabel="Resize Inspector" value={inspectorSplit.value} defaultValue={inspectorSplit.defaultValue} min={inspectorSplit.min} max={inspectorSplit.max} valueUnit="pixels" onResize={inspectorSplit.onResize} onResizeTo={inspectorSplit.onResizeTo} onResizeEnd={inspectorSplit.onResizeEnd} onResizeCancel={inspectorSplit.onResizeCancel} onResizeReset={inspectorSplit.onResizeReset} flexGutter />}
-      {inspectorVisible && <Inspector project={project} part={part} selected={selected}
+      {inspectorVisible && <Inspector project={project} part={part} selected={selected} storageKey={`trace-inspector-sections${suffix}`}
         selectedNet={selectedNet} nets={nets} comparisonRevision={comparisonRevision}
         onClose={() => setInspectorOpen(false)} onClear={() => { setSelected(''); setSelectedNet('') }}
         onNet={selectNet} onSelect={selectRef} onCompare={setComparisonRevision} onFiles={tab !== 'Files' ? () => activateTab('Files') : undefined} onRevision={chooseRevision}
-        fieldDetails={(tab === 'PCB' || tab === '3D') && field.shownIn(tab) ? { field, canRun: canWrite, onPlaceNet: markPlaceNet, onOpenLab: () => activateTab('Lab'), onChangeLimit: changeLimit } : undefined} />}
+        visualizationRequest={visualizationRequest}
+        fieldDetails={tab === 'PCB' || tab === '3D' ? {
+          field, tab, canRun: canWrite, onPlaceNet: markPlaceNet, onOpenLab: showInLab, onChangeLimit: changeLimit,
+          hasKicad: tab === '3D' || (layout.layers.length > 0 && !!field.result && field.result.revision === project?.revision),
+        } : undefined} />}
       {!inspectorOpen && canvasActive && project && <button id="inspector-peek" className="icon-btn" aria-label="Open inspector" onClick={() => setInspectorOpen(true)}><Icon name="Inspect" /> <MetaRow items={[project.name, `${project.design.width} × ${project.design.height} mm`, `${project.design.layers} layers`]} /></button>}
     </main>
   </div>

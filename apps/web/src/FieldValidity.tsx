@@ -1,8 +1,8 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import type { FieldOptions, FieldStackOption, FieldSummary } from './fieldApi'
 import { Icon } from './EditorShell'
 import { layerNames, stackFromDraft, stackGaps, stackToDraft, typicalStack, type StackDraft } from './fieldStack'
-import { threeDigits } from './fieldTexts'
+import { endedAtLimit, limitedText, threeDigits } from './fieldTexts'
 import { areFieldsPending } from './labCircuitState'
 import { minutesText } from './openRunTexts'
 import { formatSi } from './labScope'
@@ -37,28 +37,45 @@ export function meshText({ pitch_mm: pitch, error_pct: error, limited_by: limit,
   return parts.length ? `${parts.join(', ')}.` : ''
 }
 
-export function FieldValidity({ field, canRun, ...limit }: Props & LimitProps) {
+/** The fold of Lab's Places panel. The inspector shows the body under its own section title. */
+export function FieldValidity(props: Props & LimitProps) {
+  if (!props.field.shown?.summary) return null
+  return <details className="field-fold">
+    <summary>Validity and stack <Icon name="Chevron" /></summary>
+    <FieldValidityBody {...props} />
+  </details>
+}
+
+/** The folded line of the section: what is missing or cut short, then the stack, which is normal to assume. */
+export function validityValue(summary: FieldSummary): ReactNode {
+  const missing = Object.values(summary.nets).filter(net => net.state === 'missing').length
+  const limit = endedAtLimit(summary)
+  const problems = [
+    missing > 0 && `${missing} ${missing === 1 ? 'net' : 'nets'} without a value`,
+    limit && limitedText(limit.errorPct),
+  ].filter((problem): problem is string => typeof problem === 'string')
+  return <span className="field-validity-value">{[...problems, summary.stack.assumed ? 'Stack assumed' : 'Stack declared'].join(', ')}</span>
+}
+
+export function FieldValidityBody({ field, canRun, ...limit }: Props & LimitProps) {
   const summary = field.shown?.summary
   if (!summary) return null
   const { highest_hz: highest, reproduction_error_pct: error, notes, mesh } = summary.limits
   const rest = otherNotes(notes)
   const without = Object.entries(summary.nets).filter(([, net]) => net.state === 'missing')
-  return <details id="field-validity" className="field-fold">
-    <summary>Validity and stack <Icon name="Chevron" /></summary>
-    <div className="field-validity">
-      <p>Not release evidence. No radiation and no antenna effects.</p>
-      {isNumber(highest) && <p>Valid up to {formatSi(threeDigits(highest), 'Hz')} on this board.</p>}
-      {isNumber(error) && <p>The fields repeat the circuit simulation within {Number(error.toPrecision(2))}{'\u00a0'}%. A real board can differ more: models, layer stack and temperature are not measured.</p>}
-      <p>Electric stress ranks copper on the same layer only. The insulation between layers is not ranked.</p>
-      {rest.length > 0 && <ul aria-label="Notes">{rest.map(note => <li key={note}>{note}</li>)}</ul>}
-      {without.length > 0 && <section data-field-missing>
-        <h3>Nets without a value</h3>
-        <ul>{without.map(([net, { reason }]) => <li key={net}><span className="mono">{net}</span>{reason && `: ${reason}`}</li>)}</ul>
-      </section>}
-      <Stack stack={summary.stack} field={field} canRun={canRun} />
-      <Mesh used={meshText(mesh ?? {})} field={field} canRun={canRun} {...limit} />
-    </div>
-  </details>
+  return <div className="field-validity">
+    <p>Not release evidence. No radiation and no antenna effects.</p>
+    {isNumber(highest) && <p>Valid up to {formatSi(threeDigits(highest), 'Hz')} on this board.</p>}
+    {isNumber(error) && <p>The fields repeat the circuit simulation within {Number(error.toPrecision(2))}{'\u00a0'}%. A real board can differ more: models, layer stack and temperature are not measured.</p>}
+    <p>Electric stress ranks copper on the same layer only. The insulation between layers is not ranked.</p>
+    {rest.length > 0 && <ul aria-label="Notes">{rest.map(note => <li key={note}>{note}</li>)}</ul>}
+    {without.length > 0 && <section data-field-missing>
+      <h3>Nets without a value</h3>
+      <ul>{without.map(([net, { reason }]) => <li key={net}><span className="mono">{net}</span>{reason && `: ${reason}`}</li>)}</ul>
+    </section>}
+    <Stack stack={summary.stack} field={field} canRun={canRun} />
+    <Mesh used={meshText(mesh ?? {})} field={field} canRun={canRun} {...limit} />
+  </div>
 }
 
 const isStack = (asked: FieldStackOption | Record<string, never>): asked is FieldStackOption => 'layers' in asked

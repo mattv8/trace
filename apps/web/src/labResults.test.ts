@@ -1,5 +1,18 @@
 import { describe, expect, it } from 'vitest'
-import { changedChecks, checkWords, comparisonLine, faultReplayNotice, groupResults, previousResult, resultBadges, resultTitle, SOURCE_WORDS } from './labResults'
+import type { LabCheck } from './lab'
+import { changedChecks, checkWords, comparisonLine, faultReplayNotice, groupResults, previousResult, resultBadges, resultTitle, SOURCE_WORDS, tallyChecks } from './labResults'
+
+describe('the tally of checks', () => {
+  it('counts each status and names the failed ones', () => {
+    const checks: LabCheck[] = [
+      { name: 'duration', status: 'fail', detail: '' },
+      { name: 'rail', status: 'unknown', detail: '' },
+      { name: 'clock', status: 'pass', detail: '' },
+    ]
+    expect(tallyChecks(checks)).toEqual({ pass: 1, fail: 1, unknown: 1, failed: ['duration'] })
+    expect(tallyChecks([])).toEqual({ pass: 0, fail: 0, unknown: 0, failed: [] })
+  })
+})
 
 describe('source words', () => {
   it.each([
@@ -57,15 +70,16 @@ describe('fault replay notice', () => {
 describe('result badges', () => {
   const clean = { pass: 0, fail: 0, unknown: 0 }
   it.each([
-    ['simulated', 'simulated', clean, [{ word: 'Simulated', tone: 'info' }]],
+    ['simulated', 'simulated', clean, []],
     ['partial', 'partial', clean, [{ word: 'Partial', tone: 'warning' }]],
     ['unavailable', 'unavailable', clean, [{ word: 'Unavailable', tone: 'neutral' }]],
     ['other status text', 'ok', clean, [{ word: 'ok', tone: 'neutral' }]],
     ['no status', null, clean, []],
-    ['a fail count', 'simulated', { pass: 4, fail: 2, unknown: 1 }, [{ word: 'Simulated', tone: 'info' }, { word: '2 fail', tone: 'fail' }]],
-    ['an unknown count', 'simulated', { pass: 4, fail: 0, unknown: 1 }, [{ word: 'Simulated', tone: 'info' }, { word: '1 not verified', tone: 'warning' }]],
-    ['a pass count', 'simulated', { pass: 4, fail: 0, unknown: 0 }, [{ word: 'Simulated', tone: 'info' }, { word: '4 pass', tone: 'pass' }]],
-    ['no count', 'simulated', clean, [{ word: 'Simulated', tone: 'info' }]],
+    ['a fail count', 'simulated', { pass: 4, fail: 2, unknown: 1 }, [{ word: '2 fail', tone: 'fail' }]],
+    ['an unknown count', 'simulated', { pass: 4, fail: 0, unknown: 1 }, [{ word: '1 not verified', tone: 'warning' }]],
+    ['a pass count', 'simulated', { pass: 4, fail: 0, unknown: 0 }, [{ word: '4 pass', tone: 'pass' }]],
+    ['no count', 'simulated', clean, []],
+    ['a partial run with a pass count', 'partial', { pass: 4, fail: 0, unknown: 0 }, [{ word: 'Partial', tone: 'warning' }, { word: '4 pass', tone: 'pass' }]],
   ])('%s', (_label, status, checks, expected) => {
     expect(resultBadges({ status, checks })).toEqual(expected)
   })

@@ -1,5 +1,6 @@
 import { useCallback, useRef, useState, type CSSProperties } from 'react'
 import { FieldBoard } from './FieldBoard'
+import { FieldStatus } from './FieldStatus'
 import type { FieldBoardProps } from './FieldBoard'
 import type { LabReport } from './lab'
 import { areFieldsPending } from './labCircuitState'
@@ -23,6 +24,8 @@ type LabBenchProps = Pick<FieldBoardProps, 'project' | 'canRun' | 'onConnectGene
   report: LabReport
   /** False for a run that is not stored, which never gets fields. */
   canHaveFields: boolean
+  /** The first moment after a run of this page. */
+  isStarting: boolean
   storageKey: string
 }
 
@@ -83,7 +86,7 @@ function useBenchDividers(hasEvents: boolean, isVisible: boolean, showsPlaces: b
 const handleProps = ({ value, defaultValue, min, max, onResize, onResizeTo, onResizeEnd, onResizeCancel, onResizeReset }: ResizablePaneState) =>
   ({ value, defaultValue, min, max, onResize, onResizeTo, onResizeEnd, onResizeCancel, onResizeReset })
 
-export function LabBench({ board, report, canHaveFields, storageKey, project, canRun, onConnectGenerator }: LabBenchProps) {
+export function LabBench({ board, report, canHaveFields, isStarting, storageKey, project, canRun, onConnectGenerator }: LabBenchProps) {
   const { field } = board
   const [mode, setMode] = useState<BoardMode>(() => readLabState(storageKey).boardMode ?? 'traces')
   const [placesHost, setPlacesHost] = useState<HTMLElement | null>(null)
@@ -124,7 +127,8 @@ export function LabBench({ board, report, canHaveFields, storageKey, project, ca
       data-places-resizable={placesHeight.active || undefined} data-places-resized={placesHeight.hasCustomSize || undefined} style={sizes}>
       <div className="lab-bench-pair">
         <FieldBoard {...board} project={project} canRun={canRun} onConnectGenerator={onConnectGenerator}
-          mode={mode} onMode={changeMode} placesHost={placesHost} paneRef={boardPane} />
+          mode={mode} onMode={changeMode} placesHost={placesHost} paneRef={boardPane}
+          statusLine={canHaveFields ? <FieldStatus field={field} canRun={canRun} isStarting={isStarting} /> : <p className="muted">This result is not stored, so it has no fields.</p>} />
         {boardHeight.active && <ResizeHandle id="lab-board-height-resize" controls="lab-bench-board" direction="vertical" ariaLabel={showsPlaces ? 'Resize board and places' : 'Resize board and scope'} valueUnit="pixels" {...handleProps(boardHeight)} heir={STATUS_LINE} />}
         {!isPhone && places}
         {columns.active && <ResizeHandle id="lab-bench-resize" controls="lab-bench-board" direction="horizontal" ariaLabel="Resize board and scope" valueUnit="percent" {...handleProps(columns)} stickyGrip />}
