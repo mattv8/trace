@@ -56,10 +56,15 @@ describe('FieldPlaces', () => {
     expect(text(html)).toContain('Show 1 more')
     expect(html).toMatch(/data-field-place="drop-7"[^>]*aria-current="true"/)
   })
-  it('marks approximate nets and explains the selected one', () => {
+  it('marks approximate nets and gives the reason of the selected one', () => {
+    const explained = (reason?: string) => {
+      const nets = { ...testSummary.nets, GND: { state: 'approximate' as const, reason } }
+      return text(places({ summary: { ...testSummary, nets } }, 'GND'))
+    }
     expect(places().match(/>Approximate</g)).toHaveLength(4)
-    expect(places()).not.toContain('is ideal in this circuit')
-    expect(text(places({}, 'GND'))).toContain('GND is ideal in this circuit. The picture shows its resistive drop only, and the split between parallel parts is approximate.')
+    expect(places()).not.toContain('data-field-approximate')
+    expect(explained('U1 is an ideal block.')).toMatch(/GND is approximate\. U1 is an ideal block\.$/)
+    expect(explained()).toMatch(/GND is approximate\.$/)
   })
   it('says when there are none, and stays away before there is an answer', () => {
     expect(text(places({ summary: { ...testSummary, places: [] } }))).toContain('No places to show.')
