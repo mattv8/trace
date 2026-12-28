@@ -150,15 +150,41 @@ class Rules(Record):
         return self
 
 
+class Disposition(Record):
+    needs: Literal["measurement", "vendor", "owner", "review", "design", "software"] = Field(
+        description="Measurement means a measurement on the built board; vendor means an answer from a board house or "
+        "part maker; owner means a project owner's decision; review means a reviewer's check against datasheets or "
+        "drawings; design means a design change; software means a software or firmware change."
+    )
+    responsible: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)] = Field(
+        description="The person or role responsible for the next action."
+    )
+    action: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)] = Field(
+        description="The one action that remains."
+    )
+
+    @model_validator(mode="after")
+    def printable_lines(self):
+        if not self.responsible.isprintable() or not self.action.isprintable():
+            raise ValueError("responsible and action must each be one line of printable text")
+        return self
+
+
 class Evidence(Record):
     id: str = Field(pattern=r"^[a-z0-9-]{1,64}$")
     category: Category
     text: str = Field(min_length=1, max_length=2048)
     status: Literal["open", "resolved"]
     source: str | None = Field(default=None, max_length=1024)
+    disposition: Disposition | None = Field(
+        default=None, description="For an open entry, who must act and how; a resolved entry has none. "
+        "An entry replaces the whole record."
+    )
 
     @model_validator(mode="after")
     def require_source(self):
+        if self.status == "resolved" and self.disposition is not None:
+            raise ValueError("only an open entry can have a disposition")
         if self.status == "resolved" and not (self.source or "").strip():
             raise ValueError("resolved entries require supporting evidence")
         return self

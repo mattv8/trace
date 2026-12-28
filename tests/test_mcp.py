@@ -219,6 +219,27 @@ def test_project_and_schematic_cas(server):
     assert restored["design"] == design
 
 
+def test_project_evidence_saves_a_batch_and_rejects_invalid_batches(tmp_path):
+    store = Store(tmp_path)
+    server = create_server(store)
+    created = call(server, "project_create", design=example("led-circuit"))
+    rows = [{"id": f"task-{number}", "category": "task", "text": "Review", "status": "open"}
+            for number in range(3)]
+    rows[0]["disposition"] = {"needs": "review", "responsible": "Alice", "action": "Check"}
+    saved = call(server, "project_evidence", name="led-circuit", expected=created["revision"], entry=rows)
+    assert [row["id"] for row in saved["design"]["evidence"]][-3:] == [row["id"] for row in rows]
+    assert store.inspect("led-circuit")["design"]["evidence"][-3]["disposition"] == rows[0]["disposition"]
+    assert saved["reopened"] == []
+    assert len(saved["history"]) == len(created["history"]) + 1
+    for entries, message in (([], "pass at least one entry"), ([rows[0], rows[0]], "duplicate evidence ID")):
+        with pytest.raises(Exception, match=message):
+            call(server, "project_evidence", name="led-circuit", expected=saved["revision"], entry=entries)
+        assert store.inspect("led-circuit")["revision"] == saved["revision"]
+    with pytest.raises(Exception, match="conflict"):
+        call(server, "project_evidence", name="led-circuit", expected=created["revision"], entry=rows[0])
+    assert "disposition" in call(server, "design_schema")["$defs"]["Evidence"]["properties"]
+
+
 def test_inspection_and_record_refresh_superseded_package(tmp_path):
     store = Store(tmp_path)
     server = create_server(store)
@@ -237,6 +258,28 @@ def test_inspection_and_record_refresh_superseded_package(tmp_path):
         assert package["gate"]["status"] == "blocked"
         assert package["gate"]["submission_files"] == []
         assert "pcbway-submission.zip" not in package["files"]
+
+
+def test_project_evidence_reports_reviews_reopened_by_generated_changes(tmp_path, monkeypatch):
+    from tracecad import engine
+
+    store = Store(tmp_path)
+    server = create_server(store)
+    design = example("led-circuit")
+    design["evidence"] = [{"id": "pin-review", "category": "decision", "text": "Checked",
+                           "status": "resolved", "source": "report"}]
+    created = call(server, "project_create", design=design)
+    generate = engine.generate_schematic
+
+    def changed_schematic(data, destination):
+        generate(data, destination)
+        with destination.open("a") as stream:
+            stream.write("\n")
+
+    monkeypatch.setattr(engine, "generate_schematic", changed_schematic)
+    saved = call(server, "project_evidence", name="led-circuit", expected=created["revision"],
+                 entry={"id": "other", "category": "task", "text": "Check", "status": "open"})
+    assert saved["reopened"] == ["pin-review"]
 
 
 def test_route_check_keeps_model_rules_on_its_candidate(tmp_path, monkeypatch):

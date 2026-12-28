@@ -167,16 +167,35 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         return jobs.refreshed(store.save(design, None))
 
     @expose
-    def project_evidence(name: str, expected: str, entry: dict) -> dict:
-        """Record or update one engineering task or decision by stable ID. See design_schema."""
+    def project_evidence(name: str, expected: str, entry: dict | list[dict]) -> dict:
+        """Save one entry or a list as one revision. Each entry replaces the whole record.
+
+        Give each entry that stays open a disposition with what it needs, who is responsible and the one action that
+        remains; a resolved entry has none. Only a source applying to this revision resolves an entry; a simulated or
+        emulated result is never a measurement. The answer's reopened lists IDs of resolved records that Trace opened
+        again in this save because generated files changed. See design_schema.
+        """
         from .engine import Evidence
 
-        item = Evidence.model_validate(entry).model_dump(exclude_none=True)
+        incoming = entry if isinstance(entry, list) else [entry]
+        if not incoming:
+            raise ValueError("pass at least one entry")
+        items = [Evidence.model_validate(row).model_dump(exclude_none=True) for row in incoming]
+        seen = set()
+        for item in items:
+            if item["id"] in seen:
+                raise ValueError(f"duplicate evidence ID: {item['id']}")
+            seen.add(item["id"])
         design = design_at(name, expected)
         entries = {row["id"]: row for row in design.get("evidence", [])}
-        entries[item["id"]] = item
+        for item in items:
+            entries[item["id"]] = item
         design["evidence"] = list(entries.values())
-        return jobs.refreshed(store.save(design, expected))
+        resolved = {row["id"] for row in entries.values() if row["status"] == "resolved"}
+        saved = jobs.refreshed(store.save(design, expected))
+        reopened = [row["id"] for row in saved["design"].get("evidence", [])
+                    if row["id"] in resolved and row["status"] == "open"]
+        return {**saved, "reopened": reopened}
 
     @expose
     def project_rules(name: str, expected: str, rules: dict | None) -> dict:
