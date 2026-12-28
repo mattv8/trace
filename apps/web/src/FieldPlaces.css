@@ -1,5 +1,5 @@
 .field-places { display: grid; gap: var(--space-1); min-width: 0; }
-.field-places > p { margin: 0; }
+.field-places > p { margin: 0; overflow-wrap: anywhere; }
 .field-places ol { display: grid; margin: 0; padding: 0; list-style: none; }
 .field-place { border-radius: var(--radius-control); padding-inline: var(--space-2); }
 .field-place > :first-child { display: grid; min-width: 0; overflow-wrap: anywhere; }

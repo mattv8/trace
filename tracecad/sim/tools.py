@@ -228,7 +228,7 @@ def capabilities() -> dict:
 def inspect_design(
     store, name: str, revision: str | None = None, *, hosted: bool = False
 ) -> dict:
-    from . import service
+    from . import qualification, service
 
     selected, design = _select(store, name, revision)
     check_private(design, hosted)
@@ -245,7 +245,7 @@ def inspect_design(
                 }
             ],
         }
-    return {**_safe(service.inspect_design(design)), "revision": selected}
+    return {**_safe(service.inspect_design(design)), "qualification": qualification.preflight(design), "revision": selected}
 
 
 @_public

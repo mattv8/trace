@@ -1,0 +1,156 @@
+import { Fragment } from 'react'
+import type { LabDiagnostic, LabReport, LabResultSummary } from './lab'
+import type { FirmwareLoad, OpenTrace } from './labFirmware'
+import type { StimulusView } from './labFirmwareGuard'
+import { Icon } from './EditorShell'
+import { LabGeneratorResult } from './LabGeneratorResult.tsx'
+import { LabStimulusLine } from './LabFirmware.tsx'
+import { LabDiagnostics } from './LabReview.tsx'
+import { MetaRow } from './MetaRow'
+import { faultReplayNotice, type CheckTally } from './labResults'
+import './LabResultHeader.css'
+
+export type Tone = 'pass' | 'fail' | 'warning' | 'info' | 'neutral'
+
+export type ResultLine = {
+  title: string
+  status?: { label: string; tone: Tone }
+  exploratory: boolean
+  /** Null when the run has no counts to show, as an unavailable run has none. */
+  checks: CheckTally | null
+  unmodeled: number
+  source?: string
+  age?: string
+  /** The sentence that screen readers hear when a run has just completed. */
+  completion?: string
+}
+
+export type ModelLine = { label: string; count: number; missing: boolean }
+
+export type ResultNotes = { corrections: LabDiagnostic[]; unverified: LabDiagnostic[]; run: LabDiagnostic[] }
+
+export type StimulusLine = { view: StimulusView; load: FirmwareLoad | null; onShowTrace: (trace: OpenTrace, opener: HTMLElement) => void }
+
+export type LabResultHeaderProps = {
+  line?: ResultLine
+  report?: LabReport
+  models: ModelLine[]
+  notes: ResultNotes
+  limitations: string[]
+  comparison: string
+  differences: string[]
+  faultCase?: string
+  stimulus?: StimulusLine
+  onReuse?: () => void
+  detailsOpen: boolean
+  onToggleDetails: () => void
+}
+
+/** Names shown in full in a count; a longer list shows two and counts the rest. */
+const NAMES_SHOWN = 2
+/** The start of a revision or a waveform digest that a person can compare by eye. */
+const SHORT_DIGEST = 12
+
+/** A row of the result list keeps the counts and the status of each check, but not the checks. */
+export function tallyRow(row: LabResultSummary): CheckTally {
+  return {
+    ...row.checks,
+    failed: Object.entries(row.check_status).filter(([, status]) => status === 'fail').map(([name]) => name),
+  }
+}
+
+export function failureNames(names: string[]): string {
+  if (names.length <= NAMES_SHOWN) return names.join(' and ')
+  return `${names.slice(0, NAMES_SHOWN).join(', ')} and ${names.length - NAMES_SHOWN} more`
+}
+
+/** One badge per kind of check that is there, so that a zero never reads as news. */
+export function checkBadges(tally: CheckTally): { word: string; tone: Tone }[] {
+  const badges: { word: string; tone: Tone }[] = []
+  if (tally.fail > 0) badges.push({ word: tally.failed.length ? `${tally.fail} fail: ${failureNames(tally.failed)}` : `${tally.fail} fail`, tone: 'fail' })
+  if (tally.unknown > 0) badges.push({ word: `${tally.unknown} not verified`, tone: 'warning' })
+  if (tally.pass > 0) badges.push({ word: `${tally.pass} pass`, tone: 'pass' })
+  return badges.length ? badges : [{ word: 'No checks', tone: 'neutral' }]
+}
+
+export function correctionWords(count: number): string {
+  return `${count} model ${count === 1 ? 'correction' : 'corrections'}`
+}
+
+/** The server writes the part in front of the message, so the part is shown once, in mono. */
+export function correctionParts({ ref, message }: LabDiagnostic): { part?: string; text: string } {
+  const prefix = ref ? `${ref}: ` : ''
+  return { part: ref, text: prefix && message.startsWith(prefix) ? message.slice(prefix.length) : message }
+}
+
+function DetailsToggle({ corrections, open, onToggle }: { corrections: number; open: boolean; onToggle: () => void }) {
+  return <button id="lab-run-details-toggle" type="button" className="btn lab-run-details-toggle" data-variant="link" aria-expanded={open} aria-controls="lab-run-details" onClick={onToggle}>
+    <span>Run details</span>
+    {corrections > 0 && <span className="badge" data-status="warning">{correctionWords(corrections)}</span>}
+    <Icon name="Chevron" />
+  </button>
+}
+
+function LineSummary({ line }: { line: ResultLine }) {
+  return <>
+    <strong>{line.title}</strong>
+    {line.status && <span className="badge" data-status={line.status.tone} data-variant="tag">{line.status.label}</span>}
+    {line.exploratory && <span className="badge" data-status="neutral" data-variant="tag">Exploratory</span>}
+    {line.checks && checkBadges(line.checks).map(badge => <span key={badge.word} className="badge" data-status={badge.tone}>{badge.word}</span>)}
+    {line.unmodeled > 0 && <span className="badge" data-status="warning">{line.unmodeled} not modeled</span>}
+    {line.completion && <span className="sr-only">{line.completion}</span>}
+  </>
+}
+
+function Limitations({ items, openly }: { items: string[]; openly: boolean }) {
+  const list = <ul id="lab-limitations-list">{items.map((item, index) => <li key={`${item}-${index}`}>{item}</li>)}</ul>
+  if (openly) return <section id="lab-limitations" className="lab-limitations" aria-labelledby="lab-limitations-title">
+    <h3 id="lab-limitations-title" className="section-title">Limitations</h3>{list}
+  </section>
+  return <details id="lab-limitations" className="lab-limitations"><summary>All limitations ({items.length}) <Icon name="Chevron" /></summary>{list}</details>
+}
+
+function RunDetails({ report, models, notes, limitations, comparison, open }: { report: LabReport; models: ModelLine[]; notes: ResultNotes; limitations: string[]; comparison: string; open: boolean }) {
+  return <section id="lab-run-details" className="lab-run-details" aria-label="Run details" hidden={!open}>
+    <div className="lab-details-columns">
+      <dl className="kv">
+        <dt>Engine</dt><dd>{[report.engine, report.version].filter(Boolean).join(' ')}</dd>
+        <dt>Revision</dt><dd className="mono">{report.revision.slice(0, SHORT_DIGEST)}</dd>
+        {report.waveform_sha256 && <><dt>Waveform</dt><dd className="mono" title={report.waveform_sha256}>{report.waveform_sha256.slice(0, SHORT_DIGEST)}</dd></>}
+        {models.length > 0 && <><dt>Models</dt><dd>{models.map((model, index) => <Fragment key={model.label}>
+          {index > 0 && ', '}<span className={model.missing ? 'lab-warning' : undefined}>{model.count} {model.label}</span>
+        </Fragment>)}</dd></>}
+      </dl>
+      <div className="lab-details-notes">
+        {notes.corrections.length > 0 && <section id="lab-model-corrections">
+          <h3 className="section-title">Model corrections</h3>
+          <ul>{notes.corrections.map((item, index) => {
+            const { part, text } = correctionParts(item)
+            return <li key={`${item.message}-${index}`}>{part && <><span className="mono">{part}</span> </>}{text}</li>
+          })}</ul>
+        </section>}
+        {notes.unverified.map((item, index) => <p key={`${item.message}-${index}`}>{item.message}</p>)}
+        {comparison && <p id="lab-comparison" className="muted">{comparison}</p>}
+        {limitations.length > 0 && <Limitations items={limitations} openly={report.status === 'unavailable'} />}
+      </div>
+    </div>
+  </section>
+}
+
+/** The result of the page: its line, then, in full, what concerns this run, then the run's details when there is a report. */
+export function LabResultHeader({ line, report, models, notes, limitations, comparison, differences, faultCase, stimulus, onReuse, detailsOpen, onToggleDetails }: LabResultHeaderProps) {
+  return <section id="lab-result-header" className="panel" hidden={!line && !notes.run.length}>
+    <div className="lab-result-line">
+      {/* It also stands here while it is empty: a live region tells only of what changes after it was added. */}
+      <div id="lab-run-summary" className="lab-run-summary" aria-live="polite">{line && <LineSummary line={line} />}</div>
+      {line?.source && <span className="muted"><MetaRow items={[line.source, line.age].filter(Boolean)} /></span>}
+      {report && <DetailsToggle corrections={notes.corrections.length} open={detailsOpen} onToggle={onToggleDetails} />}
+    </div>
+    {faultCase && <div id="lab-fault-replay" className="banner" data-tone="warning">{faultReplayNotice(faultCase)}</div>}
+    {differences.length > 0 && <div className="banner" data-tone="info">Server adjusted: {differences.join(', ')}</div>}
+    <LabDiagnostics diagnostics={notes.run} />
+    {report && <LabGeneratorResult report={report} onReuse={onReuse} />}
+    {stimulus && <LabStimulusLine stimulus={stimulus.view} load={stimulus.load} onShowTrace={stimulus.onShowTrace} />}
+    {report && <RunDetails report={report} models={models} notes={notes} limitations={limitations} comparison={comparison} open={detailsOpen} />}
+  </section>
+}

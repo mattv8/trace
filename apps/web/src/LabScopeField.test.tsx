@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createFieldClock } from './fieldClock'
 import { testView } from './fieldTestView'
@@ -6,6 +7,16 @@ import type { LabReport } from './lab'
 import { LabScope } from './LabScope.tsx'
 import { clockInUnit, isFieldOf, scopeRecord } from './LabScopeField'
 import { channelOf, initialSetup, shownSignals } from './labChannels'
+import { signalButtons } from './LabScopeChannels'
+
+let scopeChannels: Parameters<typeof import('./LabScopeChannels').ScopeChannels>[0]
+vi.mock('./LabScopeChannels', async importOriginal => {
+  const actual = await importOriginal<typeof import('./LabScopeChannels')>()
+  return { ...actual, ScopeChannels: (props: typeof scopeChannels) => {
+    scopeChannels = props
+    return createElement(actual.ScopeChannels, props)
+  } }
+})
 
 const report: LabReport = {
   revision: 'v1', settings: { bench: 'load-step' }, status: 'simulated', engine: 'ngspice', axis: 's', x: [0, 1e-6, 4e-6],
@@ -70,7 +81,8 @@ describe('LabScope beside a board', () => {
   })
 
   it('keeps traces of the report that no pad shows', () => {
-    expect(html).toMatch(/aria-pressed="false"[^>]*><svg[^>]*><line[^>]*><\/line><\/svg>inner</)
+    expect(html).toContain('1 more signal')
+    expect(signalButtons(scopeChannels.others, scopeChannels.setup.others, true).traces.map(item => item.name)).toEqual(['inner'])
     expect(html).not.toMatch(/<\/svg>load</)
   })
 

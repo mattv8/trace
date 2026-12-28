@@ -92,6 +92,8 @@ exact `solver_version`, so submissions stay blocked until the operator reviews
 runs from the new solver and updates the approval record. The image's 45.2 carries
 three speed patches of Trace and still reports `45.2`, so the version in an approval
 is `45.2` as well. The version alone does not show which build of 45.2 solved a run.
+Upgrade `web` and `worker` together before you add `characterized` to an approval:
+a release that does not know this key refuses the whole file.
 
 Identity migration `004_github.sql` adds GitHub identities, sign-in attempts
 and access requests, and allows a linked account to have no password.
@@ -429,7 +431,7 @@ against a migrated database.
 ## Move an existing workspace to accounts
 
 Accounts start without system notes. If the workspace has some, copy their text
-from **Settings…** before you stop `web`, and paste it there after you have signed
+from **System notes…** before you stop `web`, and paste it there after you have signed
 in. The old text stays in `system-notes/workspace` and accounts don't read it.
 
 Stop web and worker, back up `trace-data`, and keep the same Compose project

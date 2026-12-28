@@ -2,7 +2,8 @@
 
 A guard is `{"quantity": ..., "limit": ..., "message": ...}`. The quantity is `v(node)`, `v(node,node)` or
 `i(voltage source)`, and its magnitude may not exceed the limit at the operating point or at any time point that the
-solver accepts, also before the recording starts. A guard with `"final": True` judges only the end of the run.
+solver accepts, also before the recording starts. `"range": (low, high)` in place of the limit keeps the quantity between
+two values. A guard with `"final": True` judges only the end of the run.
 """
 
 import math
@@ -13,6 +14,9 @@ from ..contracts import LOOSEST_RELTOL, LOOSEST_VNTOL_V
 _QUANTITY = re.compile(r"v\(\w+(?:,\w+)?\)|i\(\w+\)")
 # The solver reads about 11 digits of a constant in an expression, far more than this margin of the limit needs.
 _TOLERANCE = 1e-6
+# What rests at an end of zero is only as exact as the solver. These are its default tolerances.
+_VOLTAGE_FLOOR_V = 1e-6
+_CURRENT_FLOOR_A = 1e-12
 # The solver accepts a solution once no node changes by more than `reltol` of its voltage plus `vntol`. A changed guard moves
 # the sum on its node by at least 1 V. This many guards on a node keep that beyond the loosest settings of a bench, so
 # the recorded sum belongs to the recorded time point.
@@ -51,6 +55,14 @@ def lower_guards(guards: list[dict], bench: dict) -> tuple[list[str], list[dict]
 def _outside(guard: dict) -> str:
     if not _QUANTITY.fullmatch(guard["quantity"]):
         raise ValueError(f"unsupported quantity of a range check: {guard['quantity']}")
+    if "range" in guard:
+        # Each end has a tolerance of its own. One from the width would let a far end loosen the near one.
+        low, high = guard["range"]
+        quantity = guard["quantity"]
+        floor = _VOLTAGE_FLOOR_V if quantity.startswith("v(") else _CURRENT_FLOOR_A
+        lower = low - (_TOLERANCE * abs(low) or floor)
+        upper = high + (_TOLERANCE * abs(high) or floor)
+        return f"({quantity}<({lower:.17g})) || ({quantity}>({upper:.17g}))"
     return f"abs({guard['quantity']})>{guard['limit'] * (1 + _TOLERANCE):.17g}"
 
 

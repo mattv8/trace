@@ -136,7 +136,11 @@ the header, and a value is the stored number times the scale.
   highest value, so a finer mesh keeps raising it (12 to 24 % per halving at a 0.5 ps step of the garage board), and skin effect adds to it.
 - If there are more than 128 connections between planes, pours that tracks cut into strips keep their resistive current too. A note names them.
 - `limits.highest_hz` is where the board's diagonal reaches a twentieth of the wavelength in the board. Radiation is not calculated.
-- A net without extracted copper in the circuit shows the resistive drop only and is `approximate`.
+- A net without an [`interconnect` entry](parasitics.md) is ideal in the circuit, however well it is routed: all its pads share one voltage. If it carries current,
+  the drop along its copper is calculated from resistance alone, parallel parts share its current as if their pads were joined directly, and the net is
+  `approximate`. More voltage probes do not change that. A net through which an entry returns cannot have an entry of its own.
+- A net whose current is wrong because of an ideal block is `approximate`, too. Its reason names the block and, if known, the size of the error, see [simulation.md](simulation.md).
+- A net whose copper is open between pads that exchange current is `missing`, and its reason names the pads.
 - A run that changes more often than the samples shown can follow gets a note with how far currents and voltages can be off between them. `limits.reproduction_error_pct` and
   `limits.voltage_error_v` contain it.
 - If a large board or many layers need more memory, the electric field is calculated on coarser squares, and a note names their size.

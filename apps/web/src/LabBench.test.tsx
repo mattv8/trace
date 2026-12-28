@@ -16,16 +16,26 @@ const styles = readFileSync(new URL('./LabBench.css', import.meta.url), 'utf8') 
 const scopeStyles = readFileSync(new URL('./LabScope.css', import.meta.url), 'utf8') as string
 const source = readFileSync(new URL('./LabBench.tsx', import.meta.url), 'utf8') as string
 const report = { revision: 'r', settings: { bench: 'a' }, status: 'simulated', axis: 's', x: [0, 1e-6], traces: [{ name: 'out', unit: 'V', values: [0, 1] }], checks: [], events: [], limitations: [] } as unknown as LabReport
-const project = { name: 'p', revision: 'r', jobs: [], design: { components: [], width: 50, height: 18 } } as unknown as Project
-function render(view: TestView, canHaveFields = true) {
-  const board: BenchBoard = { field: testView(view), layout: { layers: [], isVisible: () => true, fillShown: () => true } as unknown as LayoutView, load: () => new Promise(() => {}), selected: '', onSelect: () => {}, selectedNet: '', chosenNet: '', onNet: () => {}, onPlaceNet: () => {}, onOpen: () => {}, onChangeLimit: () => {}, visible: false }
-  return renderToStaticMarkup(<LabBench board={board} report={report} canHaveFields={canHaveFields} storageKey="p" project={project} canRun onConnectGenerator={() => {}} />)
+const project = { name: 'p', revision: 'r', history: [], jobs: [], design: { components: [], width: 50, height: 18 } } as unknown as Project
+function render(view: TestView, canHaveFields = true, visible = false) {
+  const board: BenchBoard = { field: testView(view), layout: { layers: [], points: [], isVisible: () => true, fillShown: () => true } as unknown as LayoutView, load: () => new Promise(() => {}), selected: '', onSelect: () => {}, selectedNet: '', chosenNet: '', onNet: () => {}, onPlaceNet: () => {}, onOpen: () => {}, onChangeLimit: () => {}, visible }
+  return renderToStaticMarkup(<LabBench board={board} report={report} canHaveFields={canHaveFields} isStarting={false} storageKey="p" project={project} canRun onConnectGenerator={() => {}} />)
 }
 const placesPanel = (html: string) => /<div id="lab-bench-places"[^>]*>/.exec(html)![0]
 const benchGrid = (html: string) => /<div id="lab-bench-grid"[^>]*>/.exec(html)![0]
 const nothingYet = { data: null, summary: null }
 
 describe('LabBench', () => {
+  it('puts the field status between the board picture and legend', () => {
+    const html = render({ ...nothingYet, state: 'waiting' }, true, true)
+    expect(html.indexOf('class="field-board-canvas"')).toBeLessThan(html.indexOf('id="lab-field-status"'))
+    expect(html.indexOf('id="lab-field-status"')).toBeGreaterThan(-1)
+    expect(html.indexOf('id="lab-field-status"')).toBeLessThan(html.indexOf('class="field-board-strip"'))
+    expect(html).toContain('data-field-action="stop"')
+    expect(render({ data: null, summary: testSummary, state: 'ready' }, true, true)).toContain('Calculated, not measured.')
+    expect(render({ ...nothingYet, state: 'failed', reason: 'Calculation failed' }, true, true)).toContain('Try again')
+    expect(render({ ...nothingYet, state: 'none' }, false, true)).toContain('This result is not stored, so it has no fields.')
+  })
   it('holds the room of the places while the fields are on their way', () => {
     for (const state of [null, 'waiting', 'recording', 'calculating'] as const) {
       const html = render({ ...nothingYet, state })

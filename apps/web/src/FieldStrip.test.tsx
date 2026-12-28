@@ -25,6 +25,7 @@ describe('FieldStrip', () => {
   it('shows name, both ends of the scale, Play and the time', () => {
     const html = render()
     expect(html).toContain('id="field-name"')
+    expect(html).toContain('aria-label="Voltage drop, choose a visualization"')
     expect(text(html)).toMatch(/^Voltage drop.*203 mV below J1\.1.*0 µs of 4 µs/)
     expect(html).toContain('aria-label="Play"')
     expect(html).toMatch(/id="field-time"[^>]*aria-label="Time"/)

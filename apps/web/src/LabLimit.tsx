@@ -18,6 +18,28 @@ type Props = {
   onSave: (seconds: number) => Promise<boolean>
 }
 
+type SharedLimit = {
+  /** What the runs and the fields know of the one limit of the project. Null until it is known there. */
+  ofRuns: number | null
+  ofFields: number | null
+  tellRuns: (seconds: number) => void
+  tellFields: (seconds: number) => void
+}
+
+/**
+ * Passes a new limit on to where it is not known yet. If both sides hear of another one at once, that of the runs counts, because
+ * they are asked for again and again. Passed on both ways, the two would trade places for ever.
+ */
+export function useSharedLimit({ ofRuns, ofFields, tellRuns, tellFields }: SharedLimit) {
+  const passedOn = useRef<number | null>(null)
+  useEffect(() => {
+    const isNewOfRuns = ofRuns !== passedOn.current
+    passedOn.current = ofRuns
+    if (ofRuns !== null && isNewOfRuns) tellFields(ofRuns)
+    else if (ofFields !== null) tellRuns(ofFields)
+  }, [ofRuns, ofFields])
+}
+
 /** The time limit of the project, below Run bench and above the runs of the chip. */
 export function LabLimit({ limitS, canChange, isChanging, onChanging, onSave }: Props) {
   const changeButton = useRef<HTMLButtonElement>(null)

@@ -28,11 +28,16 @@ describe('LabResultList', () => {
     expect(html).toContain('aria-current="true"')
     expect(html).toContain('data-status="info" data-variant="tag">New')
     expect(html).toContain('data-variant="count">3')
-    expect(html).toContain('Simulated')
+    expect(html).not.toContain('Simulated')
     expect(html).toContain('1 pass')
-    expect(html).toContain('From the page')
-    expect(html).toContain('From an agent')
-    expect(html).toContain('From the command line')
+    expect(html).toContain('>Page<')
+    expect(html).toContain('>Agent<')
+    expect(html).toContain('>Command line<')
+  })
+  it('puts the badges and the source on a second line after the title', () => {
+    const html = render({ results: [row('a', 'current', 'agent')] })
+    expect(html.indexOf('>a<')).toBeLessThan(html.indexOf('class="lab-result-meta"'))
+    expect(html.indexOf('class="lab-result-meta"')).toBeLessThan(html.indexOf('>Agent<'))
   })
   it('groups old revisions and opens them for an older selection', () => {
     const results = [row('old', '1234567890123456', 'page')]

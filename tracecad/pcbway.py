@@ -13,22 +13,19 @@ from pathlib import Path
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
-from . import evidence, lab
+from . import engineering, evidence, lab
 from .qualification import design_digest
-from .sim.parity import UNLISTED_PADS
 
 SIMULATION = "simulation.json"
 CHECKLIST = "pcbway-checklist.md"
 SUBMISSION = "pcbway-submission.zip"
-REQUIRED_EVIDENCE = (
-    "pcbway-stackup",
-    "pcbway-assembly",
-    "pcbway-pinout",
-    "pcbway-footprints",
-    "pcbway-placement-origin",
-)
-PIN_REVIEW = "pin-review"
-GENERIC_SYMBOLS = "generic_symbols"
+REQUIRED_EVIDENCE = {
+    "pcbway-stackup": "Board stackup",
+    "pcbway-assembly": "Assembly process",
+    "pcbway-pinout": "Pad numbering and pin 1",
+    "pcbway-footprints": "Land patterns",
+    "pcbway-placement-origin": "Placement origin",
+}
 WARNING_ONLY_CODE = "review_required"
 SIMULATED_STATUS = "simulated"
 NGSPICE_ENGINE = "ngspice"
@@ -215,23 +212,14 @@ def _axis_values(text: str, scale: float) -> dict[str, list[float]]:
 
 
 def _resolved_evidence(design: dict) -> set[str]:
-    return {
-        entry.get("id")
-        for entry in design.get("evidence", [])
-        if entry.get("status") == "resolved"
-        and _nonempty_text(entry.get("source"))
-        and (
-            entry.get("id") != "pcbway-placement-origin"
-            or (
-                entry.get("category") == "decision"
-                and _nonempty_text(entry.get("text"))
-            )
-        )
-        and (
-            not str(entry.get("id", "")).startswith("overhang-")
-            or (entry.get("category") == "decision" and _nonempty_text(entry.get("text")))
-        )
-    }
+    resolved = engineering.accepted_records(design)
+    if "pcbway-placement-origin" in resolved and not any(
+        entry.get("id") == "pcbway-placement-origin" and entry.get("status") == "resolved"
+        and _nonempty_text(entry.get("source")) and entry.get("category") == "decision"
+        and _nonempty_text(entry.get("text")) for entry in design.get("evidence", [])
+    ):
+        resolved.discard("pcbway-placement-origin")
+    return resolved
 
 
 def _simulation_reasons(
@@ -331,12 +319,24 @@ def _run_problems(run: object) -> list[str]:
     return problems
 
 
+def _evidence_reason(identifier: str) -> str:
+    return f"evidence: {identifier} must be resolved with a source"
+
+
 def _evidence_reasons(resolved: set[str]) -> list[str]:
     return [
-        f"evidence: {identifier} must be resolved with a source"
+        _evidence_reason(identifier)
         for identifier in REQUIRED_EVIDENCE
         if identifier not in resolved
     ]
+
+
+def required_evidence(design: dict) -> list[dict]:
+    """Describe the package's required records and whether each is satisfied."""
+    resolved = _resolved_evidence(design)
+    return [{"id": identifier, "about": about,
+             "categories": ["decision"] if identifier == "pcbway-placement-origin" else None,
+             "satisfied": identifier in resolved} for identifier, about in REQUIRED_EVIDENCE.items()]
 
 
 def _finding_reasons(findings: list[dict], resolved: set[str]) -> list[str]:
@@ -348,19 +348,7 @@ def _finding_reasons(findings: list[dict], resolved: set[str]) -> list[str]:
         code = str(finding.get("code", "unknown"))
         if code == WARNING_ONLY_CODE and finding.get("severity") == "warning":
             continue
-        if (
-            code in (GENERIC_SYMBOLS, UNLISTED_PADS)
-            and finding.get("severity") == "warning"
-            and PIN_REVIEW in resolved
-        ):
-            continue
-        ref = finding.get("ref")
-        if (
-            code == "courtyard_overhang"
-            and finding.get("severity") == "warning"
-            and _nonempty_text(ref)
-            and f"overhang-{ref.strip().lower()}" in resolved
-        ):
+        if engineering.accepts(finding, resolved):
             continue
         reasons.append(f"finding {code}: {finding.get('message', 'no message')}")
     return reasons

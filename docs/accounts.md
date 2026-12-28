@@ -124,7 +124,7 @@ leaves you on the current page. Members regain their previous access.
 ## Your system notes
 
 Every account has its own [system notes](system-notes.md), set up under
-**Settings…**. Other members, project owners and administrators can't open them
+**System notes…**. Other members, project owners and administrators can't open them
 in Trace. Agents use the notes of the account that connected them, also in
 projects that others share with you.
 

@@ -378,7 +378,9 @@ class Picture:
             elif name in refused:
                 state, reason = "missing", refused[name]
             elif voltage.state == "approximate":
-                state, reason = "approximate", "The circuit has no copper for this net, so only the resistive drop shows."
+                state, reason = "approximate", (
+                    "The simulated circuit has one voltage for all pads of this net. The drop along its copper is therefore "
+                    "calculated from resistance alone, and parallel parts share its current as if their pads were joined directly.")
             else:
                 state, reason = "ok", None
             pin = voltage.reference or (self._run.reference(name) if voltage.pads else None)

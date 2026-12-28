@@ -35,6 +35,9 @@ def client(monkeypatch, tmp_path):
         def __init__(self, store):
             self.store = store
 
+        def refreshed(self, project):
+            return project
+
         def submit(self, name, revision, kind):
             return {"id": "a" * 32, "revision": revision, "kind": kind}
 
@@ -48,6 +51,29 @@ def client(monkeypatch, tmp_path):
 
     monkeypatch.setitem(sys.modules, "tracecad.jobs", types.SimpleNamespace(Jobs=StubJobs))
     return TestClient(create_app(StubStore(tmp_path), "secret"), base_url="http://localhost")
+
+
+def test_review_route_passes_revision_to_reader(client, monkeypatch):
+    from tracecad import review
+
+    monkeypatch.setattr(review, "read", lambda store, jobs, name, revision: store.inspect(name, revision))
+    headers = {"Authorization": "Bearer secret"}
+    response = client.get("/api/projects/demo/review?revision=rev2", headers=headers)
+    assert response.status_code == 200 and response.json()["revision"] == "rev2"
+    assert client.get("/api/projects/missing/review", headers=headers).status_code == 404
+
+
+def test_review_route_reads_a_real_project(tmp_path):
+    from tracecad.cli import example
+    from tracecad.store import Store
+
+    store = Store(tmp_path)
+    revision = store.save(example("led-circuit"), None)["revision"]
+    client = TestClient(create_app(store, "secret"), base_url="http://localhost")
+    response = client.get("/api/projects/led-circuit/review", headers={"Authorization": "Bearer secret"})
+    assert response.status_code == 200
+    assert response.json()["revision"] == revision
+    assert response.json()["kicad"]["state"] == "unknown"
 
 
 def test_api_requires_token_but_health_is_public(client):
@@ -70,6 +96,33 @@ def test_project_and_jobs_contract(client):
     assert response.json()["kind"] == "preview"
     assert client.get("/api/projects/missing", headers=headers).status_code == 404
     assert "private path" not in client.get("/api/projects/missing", headers=headers).text
+
+
+def test_project_http_refreshes_a_superseded_package(tmp_path):
+    import json
+
+    from tracecad.cli import example
+    from tracecad.store import Store
+
+    store = Store(tmp_path)
+    created = store.save(example("led-circuit"), None)
+    identifier = "a" * 32
+    folder = store.job_dir("led-circuit", identifier)
+    folder.mkdir(parents=True)
+    job = {"id": identifier, "kind": "manufacturing", "revision": created["revision"],
+           "created_at": "2020-01-01", "status": "ready", "files": ["pcbway-submission.zip"],
+           "gate": {"status": "eligible", "submission_files": ["pcbway-submission.zip"]}}
+    (folder / "job.json").write_text(json.dumps(job))
+    design = created["design"]
+    design["notes"].append("A new revision")
+    store.save(design, created["revision"])
+    client = TestClient(create_app(store, "secret"), base_url="http://localhost")
+    response = client.get("/api/projects/led-circuit", headers={"Authorization": "Bearer secret"})
+    assert response.status_code == 200
+    package = next(row for row in response.json()["jobs"] if row["id"] == identifier)
+    assert package["gate"]["status"] == "blocked"
+    assert package["gate"]["submission_files"] == []
+    assert "pcbway-submission.zip" not in package["files"]
 
 
 def test_artifact_is_authenticated_and_sandboxed(client):

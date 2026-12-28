@@ -7,7 +7,8 @@ what you have, not how many.
 
 ## Set them up
 
-1. In Trace, open the menu in the top bar and select **Settings…**.
+1. In Trace, open the menu in the top bar and select **System notes…**. It is in
+   the menu's Agents group.
 2. Select **Copy prompt** and paste the prompt into your
    [connected agent](byoh.md).
 3. Send the agent photos of your parts, such as drawers, bags or kits. It lists
@@ -15,7 +16,7 @@ what you have, not how many.
 4. Answer its questions about connectors and boards. Read the draft, and tell the
    agent to save it.
 
-The notes now appear under **Settings…**. To write them yourself instead, select
+The notes now appear on the **System notes** page. To write them yourself instead, select
 **Start from an outline**. It starts with one heading for each topic.
 
 You can also start in the agent. While there are no system notes, Trace tells
@@ -28,7 +29,7 @@ system notes** and **Add parts to system notes**.
 ## Add parts later
 
 Send your agent a photo of the new parts and ask it to add them to your system
-notes. **Settings…** has a prompt for this too, under **New parts?**. The agent
+notes. The **System notes** page has a prompt for this too, under **New parts?**. The agent
 is asked to show you the lines before it saves them.
 
 Trace doesn't receive or keep photos. They go to your agent's own chat:
@@ -59,7 +60,7 @@ what you have.
 
 ## Change them and go back
 
-Select **Edit** in **Settings…**. A draft stays while you use other pages of
+Select **Edit** on the **System notes** page. A draft stays while you use other pages of
 Trace, but not when you reload or close the tab. Most browsers ask first if you
 have unsaved changes; on a phone they may not. **Cancel** asks before it discards
 your changes. If an agent saves in the meantime, Trace shows which lines changed,

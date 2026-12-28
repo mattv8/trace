@@ -1,0 +1,28 @@
+#lab-result-header { padding-block: var(--space-2); }
+#lab-result-header[hidden] { display: none; }
+.lab-result-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); min-width: 0; }
+.lab-run-summary { display: flex; flex: 1 1 280px; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); min-width: 0; }
+.lab-run-summary > strong { overflow-wrap: anywhere; }
+/* Before the first run the line is empty, and must not leave a gap above the notes. */
+.lab-result-line:has(> .lab-run-summary:empty) { position: absolute; }
+.lab-run-details-toggle { max-width: 100%; }
+/* The count inside is no part of the link's words. */
+.lab-run-details-toggle:hover { text-decoration: none; }
+.lab-run-details-toggle:hover > :first-child { text-decoration: underline; }
+.lab-run-details-toggle[aria-expanded='false'] > svg { transform: rotate(-90deg); }
+@media (pointer: coarse) { .lab-run-details-toggle, .lab-limitations > summary { min-height: var(--h-touch); } }
+#lab-result-header #lab-stimulus { margin: 0; }
+.lab-summary-facts { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-3); min-width: 0; }
+#lab-diagnostics { display: grid; justify-items: start; gap: var(--space-1); min-width: 0; }
+.lab-diagnostic { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-3); margin: 0; min-width: 0; }
+.lab-diagnostic > :last-child { flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; }
+.lab-run-details { container-type: inline-size; min-width: 0; border-top: 1px solid var(--color-border); padding-top: var(--space-2); }
+.lab-details-columns { display: grid; align-items: start; gap: var(--space-3); min-width: 0; }
+@container (min-width: 720px) { .lab-details-columns { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); } }
+.lab-details-notes { display: grid; align-content: start; gap: var(--space-2); min-width: 0; }
+.lab-details-notes .section-title { margin: 0; }
+#lab-model-corrections ul, .lab-limitations ul { margin: 0; padding-inline-start: var(--space-5); color: var(--color-text-secondary); line-height: 1.6; overflow-wrap: anywhere; }
+.lab-limitations { min-width: 0; }
+.lab-limitations > summary { display: flex; align-items: center; gap: var(--space-1); min-height: var(--h-control); color: var(--color-text-secondary); cursor: pointer; list-style: none; }
+.lab-limitations > summary::-webkit-details-marker { display: none; }
+.lab-limitations:not([open]) > summary svg { transform: rotate(-90deg); }

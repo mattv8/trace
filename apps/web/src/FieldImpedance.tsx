@@ -71,7 +71,6 @@ export function FieldImpedance({ field, net, canRun }: Props) {
   const { answer, failed, calculatePrecisely, retry } = useImpedance(field, net)
   const pieces = (field.shown?.data?.header.impedance ?? []).filter(piece => piece.net === net)
   return <section id="field-precise" className="field-impedance" aria-label={`Impedance of ${net}`}>
-    <h3>Impedance of <span className="mono">{net}</span></h3>
     {pieces.length > 0 && <>
       <p className="muted">{impedanceQuality(pieces, field.kisiNets[net])}</p>
       <ul aria-label="Trace">{segmentRows(pieces).map(({ layer, ohm, lengthMm }) => <li key={`${layer} ${ohm}`}>

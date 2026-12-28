@@ -1,0 +1,6 @@
+.model-row { display: flex; align-items: center; gap: var(--space-2); min-height: var(--h-control); padding: 0 var(--space-2); border-radius: var(--radius-control); cursor: pointer; }
+.model-row > span { flex: 1; min-width: 0; }
+.model-row input { flex: none; margin: 0; }
+.model-row:has(:focus-visible) { outline: 2px solid var(--color-focus); outline-offset: -2px; }
+@media (hover: hover) { .model-row:hover { background: var(--color-hover); } }
+@media (pointer: coarse) { .model-row { min-height: var(--h-touch); } }

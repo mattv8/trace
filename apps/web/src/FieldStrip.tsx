@@ -17,6 +17,7 @@ export interface FieldStripProps {
   selectedNet: string
   /** Decides the status text: viewers cannot start a calculation. */
   canRun?: boolean
+  /** Opens Visualization in the inspector, where the result is chosen. */
   onOpenResults: () => void
   /** What the shown board lies on, for the grey of idle copper. */
   ground?: FieldGround
@@ -39,14 +40,14 @@ function ShownStrip({ field, tab, selectedNet, canRun, onOpenResults, ground }: 
   const { shown, quantity, dataFailed } = field
   const picture = useFieldPicture(field, selectedNet)
   const { name } = fieldResults[quantity]
-  // Lab names the state in the header of its result, and its scope needs the time before the fields are there.
+  // Lab's board has the state on a line of its own above this strip, and its scope needs the time before the fields are there.
   const status = tab !== 'Lab' && <div id="field-status"><FieldStatus field={field} canRun={canRun} heir="field-name" /></div>
   return <section id="field-strip" className="field-strip" aria-label="Simulation result">
     {shown?.data && (shown.isEarlier || dataFailed) && status}
     <div className="field-strip-row" data-field-legend-row>
       {tab === 'Lab'
         ? <span className="field-strip-name">{name}</span>
-        : <button id="field-name" type="button" className="field-strip-name" aria-label={`${name}, choose a result`} onClick={onOpenResults}>{name}</button>}
+        : <button id="field-name" type="button" className="field-strip-name" aria-label={`${name}, choose a visualization`} onClick={onOpenResults}>{name}</button>}
       {picture && <Legend picture={picture} field={field} selectedNet={selectedNet} ground={ground} />}
       {dataFailed && field.reason && <span className="field-strip-note">{field.reason}</span>}
     </div>

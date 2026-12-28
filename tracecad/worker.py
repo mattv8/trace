@@ -173,6 +173,27 @@ def _violation_message(violation: dict) -> str:
     return message + (": " + "; ".join(details) if details else "")
 
 
+def report_findings(report: dict):
+    """Yield the findings in a KiCad report in report order."""
+    def visit(value):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if key in {"violations", "unconnected_items", "schematic_parity"}:
+                    if not isinstance(child, list) or any(not isinstance(item, dict) for item in child):
+                        raise ValueError(f"invalid {key} list")
+                    for item in child:
+                        severity = item.get("severity", "error")
+                        if severity not in {"error", "warning", "info"}:
+                            severity = "info" if severity == "exclusion" else "error"
+                        yield _finding(severity, str(item.get("type", "kicad_violation")), _violation_message(item))
+                else:
+                    yield from visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                yield from visit(child)
+    yield from visit(report)
+
+
 def _ground_plane_findings(board: Path, design: dict) -> list[dict]:
     if design.get("layers", 2) != 4 or not any(
         "GND" in component.get("pins", {}).values() for component in design.get("components", [])
@@ -354,24 +375,6 @@ class _Job:
             self.failed = True
 
     def _report_findings(self, report: dict, name: str) -> None:
-        def visit(value):
-            if isinstance(value, dict):
-                for key, child in value.items():
-                    if key in {"violations", "unconnected_items", "schematic_parity"}:
-                        if not isinstance(child, list) or any(not isinstance(item, dict) for item in child):
-                            raise ValueError(f"invalid {key} list")
-                        for item in child:
-                            severity = item.get("severity", "error")
-                            if severity not in {"error", "warning", "info"}:
-                                severity = "info" if severity == "exclusion" else "error"
-                            self.findings.append(_finding(severity, str(item.get("type", "kicad_violation")), _violation_message(item)))
-                            if severity == "error":
-                                self.failed = True
-                    else:
-                        visit(child)
-            elif isinstance(value, list):
-                for child in value:
-                    visit(child)
         required = ("sheets",) if name == "erc.json" else ("violations", "unconnected_items", "schematic_parity")
         if not all(isinstance(report.get(key), list) for key in required):
             self.findings.append(_finding("error", "invalid_report", f"{name}: unrecognized report"))
@@ -384,7 +387,10 @@ class _Job:
             )
         ):
             raise ValueError("invalid sheets list")
-        visit(report)
+        for finding in report_findings(report):
+            self.findings.append(finding)
+            if finding["severity"] == "error":
+                self.failed = True
 
     def _preview_layers(self, board: str, layers: list[str], directory: str, suffix: str = "") -> None:
         args = ["pcb", "export", "svg", "--mode-multi", "--exclude-drawing-sheet",

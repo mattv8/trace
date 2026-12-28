@@ -1009,3 +1009,39 @@ def test_archive_excludes_private_sources(ready):
         names = set(archive.namelist())
     assert "design.json" not in names and "board.kicad_pcb" not in names
     assert names == EXPECTED_ARCHIVE
+
+
+@pytest.mark.parametrize(("finding", "record", "accepted"), [
+    ({"code": "courtyard_overhang", "severity": "warning", "ref": "U1"}, {"id": "overhang-u1"}, True),
+    ({"code": "courtyard_overhang", "severity": "warning", "ref": " U1 "}, {"id": "overhang-u1"}, True),
+    ({"code": "courtyard_overhang", "severity": "warning", "ref": "U1"}, {"id": "overhang-u1", "category": "datasheet"}, False),
+    ({"code": "courtyard_overhang", "severity": "warning", "ref": "U1"}, {"id": "overhang-u1", "text": " "}, False),
+    ({"code": "courtyard_overhang", "severity": "warning", "ref": "U1"}, {"id": "overhang-u1", "source": ""}, False),
+    ({"code": "courtyard_overhang", "severity": "warning", "ref": "U1"}, {"id": "overhang-u1", "status": "open"}, False),
+    ({"code": "courtyard_overhang", "severity": "warning", "ref": "U2"}, {"id": "overhang-u1"}, False),
+    ({"code": "courtyard_overhang", "severity": "error", "ref": "U1"}, {"id": "overhang-u1"}, False),
+    ({"code": "courtyard_overhang", "severity": "warning"}, {"id": "overhang-u1"}, False),
+    *[({"code": code, "severity": severity}, record, accepted)
+      for code in ("generic_symbols", "unlisted_pads")
+      for severity, record, accepted in (("warning", {"id": "pin-review"}, True), ("warning", {}, False),
+                                          ("error", {"id": "pin-review"}, False))],
+    *[({"code": code, "severity": "warning"}, {"id": "pin-review"}, False)
+      for code in ("no_validation_profile", "open_decision", "unverified_assumptions")],
+    ({"code": "review_required", "severity": "warning"}, {}, True),
+    ({"code": "review_required", "severity": "error"}, {}, False),
+    (None, {}, False),
+])
+def test_finding_acceptance_baseline(finding, record, accepted):
+    record = {"status": "resolved", "source": "source", "category": "decision", "text": "text", **record}
+    reasons = pcbway._finding_reasons([finding], pcbway._resolved_evidence({"evidence": [record]}))
+    assert (not reasons) is accepted
+
+
+@pytest.mark.parametrize(("category", "text", "satisfied"), [
+    ("decision", "text", True), ("datasheet", "text", False), ("decision", " ", False),
+])
+def test_placement_origin_acceptance_baseline(category, text, satisfied):
+    design = {"evidence": [{"id": "pcbway-placement-origin", "status": "resolved", "source": "source",
+                            "category": category, "text": text}]}
+    reasons = pcbway._evidence_reasons(pcbway._resolved_evidence(design))
+    assert any("pcbway-placement-origin" in reason for reason in reasons) is not satisfied

@@ -1,6 +1,6 @@
 {
   "Get started": ["connect", "scope", "first-circuit", "prompts"],
-  "Explore a project": ["schematic", "layout", "checks", "files"],
+  "Explore a project": ["schematic", "layout", "checks", "review", "files"],
   "Test a design": ["lab", "results", "firmware"],
   "Run Trace": ["hosting"]
 }

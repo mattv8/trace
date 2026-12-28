@@ -1,16 +1,25 @@
 import { FieldConnections } from './FieldConnections'
 import { FieldImpedance } from './FieldImpedance'
 import { FieldPlaces } from './FieldPlaces'
-import { FieldStatus } from './FieldStatus'
-import { FieldValidity } from './FieldValidity'
-import { endedAtLimit } from './fieldTexts'
+import { FieldValidityBody, validityValue } from './FieldValidity'
+import { CountMark, InspectorSection } from './InspectorSection'
+import { showsSimulation, showsVisualization, type InspectorFolds, type ResultTab } from './inspectorSections'
+import { SimulationRuns, SimulationValue } from './SimulationRuns'
 import type { FieldView } from './useFieldView'
+import { Visualization, visualizationValue } from './Visualization'
 import './FieldDetails.css'
 
 export interface FieldDetailsProps {
   field: FieldView
+  /** Layout or 3D View, whose inspector shows these sections. */
+  tab: ResultTab
+  /** The revision on view. Runs of another revision are listed apart. */
+  revision: string
   canRun: boolean
+  /** Whether the board has KiCad pictures to show with the fields. */
+  hasKicad: boolean
   selectedNet: string
+  folds: InspectorFolds
   /** Selects the net of a chosen place. */
   onPlaceNet: (net: string) => void
   onOpenLab: () => void
@@ -18,28 +27,32 @@ export interface FieldDetailsProps {
   onChangeLimit: () => void
 }
 
-export function FieldDetails({ field, canRun, selectedNet, onPlaceNet, onOpenLab, onChangeLimit }: FieldDetailsProps) {
-  if (!field.result) return null
-  return <section id="field-details" aria-labelledby="field-details-title">
-    <div className="details-heading"><h2 id="field-details-title">Fields</h2></div>
-    <div className="details-body field-details">
-      <div className="field-details-result">
-        <span>{field.result.label}</span>
-        <button id="field-show-lab" type="button" className="btn" data-variant="link" onClick={onOpenLab}>Show in Lab</button>
-      </div>
-      <ShownFieldsNote field={field} canRun={canRun} />
-      <FieldPlaces field={field} selectedNet={selectedNet} onNet={onPlaceNet} />
-      {field.quantity === 'impedance' && field.shown && selectedNet && <FieldImpedance field={field} net={selectedNet} canRun={canRun} />}
+/** The sections of the field results, in the order of the inspector. Each stands only where its rule says. */
+export function FieldDetails({ field, tab, revision, canRun, hasKicad, selectedNet, folds, onPlaceNet, onOpenLab, onChangeLimit }: FieldDetailsProps) {
+  const isShown = field.shownIn(tab)
+  const hasPicture = showsVisualization(field, canRun)
+  const places = field.shown?.data?.header.places ?? field.shown?.summary?.places
+  const connections = field.shown?.data?.header.connections ?? field.shown?.summary?.connections
+  const summary = field.shown?.summary
+  const showsImpedance = isShown && field.quantity === 'impedance' && !!field.shown && !!selectedNet
+  return <>
+    {showsSimulation(field) && <InspectorSection id="inspector-simulation" name="simulation" folds={folds} title="Simulation" value={<SimulationValue field={field} />}>
+      <SimulationRuns field={field} revision={revision} tab={tab} canRun={canRun} onOpenLab={onOpenLab} />
+    </InspectorSection>}
+    {hasPicture && <InspectorSection id="inspector-visualization" name="visualization" folds={folds} title="Visualization" value={visualizationValue(field, tab)}>
+      <Visualization field={field} tab={tab} hasKicad={hasKicad} />
+    </InspectorSection>}
+    {hasPicture && isShown && <InspectorSection id="inspector-places" name="places" folds={folds} title="Places" mark={places && <CountMark count={places.length} />}>
+      {places ? <FieldPlaces field={field} selectedNet={selectedNet} onNet={onPlaceNet} withHeading={false} /> : <p className="muted">They appear when the fields are calculated.</p>}
+    </InspectorSection>}
+    {showsImpedance && <InspectorSection id="inspector-impedance" name="impedance" folds={folds} title={<>Impedance of <span className="mono">{selectedNet}</span></>}>
+      {folds.isOpen('impedance') && <FieldImpedance field={field} net={selectedNet} canRun={canRun} />}
+    </InspectorSection>}
+    {isShown && !!connections?.length && <InspectorSection id="inspector-connections" name="connections" folds={folds} title="Connections" mark={<CountMark count={connections.length} />}>
       <FieldConnections field={field} canRun={canRun} />
-      <FieldValidity field={field} canRun={canRun} changeLabel="Change in Lab" onChangeLimit={onChangeLimit} />
-    </div>
-  </section>
-}
-
-/** The strip shows the picture in place of its status line. So what is wrong with the fields in it, or became of a later calculation, stands here. */
-function ShownFieldsNote({ field, canRun }: Pick<FieldDetailsProps, 'field' | 'canRun'>) {
-  if (field.state !== 'ready' || field.shown?.isEarlier) return null
-  const isLimited = !!endedAtLimit(field.shown?.summary ?? null)
-  if (!isLimited && !field.code) return null
-  return <div id={isLimited ? 'field-limited' : 'field-last-calculation'}><FieldStatus field={field} canRun={canRun} heir="field-name" /></div>
+    </InspectorSection>}
+    {isShown && summary && <InspectorSection id="field-validity" name="validity" folds={folds} title="Validity and stack" value={validityValue(summary)}>
+      <FieldValidityBody field={field} canRun={canRun} changeLabel="Change in Lab" onChangeLimit={onChangeLimit} />
+    </InspectorSection>}
+  </>
 }

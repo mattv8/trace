@@ -5,7 +5,8 @@ import { FieldStrip } from './FieldStrip'
 import { FieldPadActions, type GeneratorTarget, type PadTarget } from './FieldPadActions'
 import { boardTracks, boardView, needsFocus, resultTracks, toScreen } from './boardView'
 import { FieldTraces, olderNote } from './FieldTraces'
-import { ResultsPanel } from './ResultsPanel'
+import { ModelPanel } from './ModelPanel'
+import { showsVisualization } from './inspectorSections'
 import { hasResults, type FieldView } from './useFieldView'
 import { useFieldPicture } from './useFieldPicture'
 import { useNetChoice } from './useNetChoice'
@@ -37,6 +38,7 @@ interface Props {
   field?: FieldView
   canRun?: boolean
   onConnectGenerator?: (target: GeneratorTarget) => void
+  /** Opens Visualization in the inspector, where the result is chosen. */
   onOpenResults?: () => void
 }
 
@@ -251,8 +253,9 @@ export default function Viewer({ tab, project, selected, onSelect, onMark = onSe
 
   return <section className="trace-viewer" data-viewer={tab.toLowerCase()} data-resolved-theme={resolved} data-field-state={!offersResults ? undefined : !showsResults ? 'off' : isOlder ? 'older' : field.state} aria-label={`${tab} viewer`}>
     {viewPanel && createPortal(<div className="viewer-options" data-viewer-toolbar="controls">
-      {layered && <LayerPanel key={project.name} view={layout} states={layers.states} latest={latest} onRetry={layers.retry} results={offersResults ? field : undefined} isOlder={isOlder} />}
-      {!layered && offersResults && <ResultsPanel key={project.name} field={field} tab={fieldTab} view={layout} states={layers.states} onRetry={layers.retry} />}
+      {fieldTab && field && onOpenResults && showsVisualization(field, canRun) && <button id="view-open-visualization" type="button" className="btn" data-variant="link" onClick={onOpenResults}>Open Visualization in Inspect</button>}
+      {layered && <LayerPanel key={project.name} view={layout} states={layers.states} latest={latest} onRetry={layers.retry} />}
+      {!layered && offersResults && <ModelPanel key={project.name} field={field} tab={fieldTab} view={layout} states={layers.states} onRetry={layers.retry} />}
       {fallback && <><label><input type="checkbox" checked={showNets} onChange={event => setShowNets(event.target.checked)} /> Net lines</label><label><input type="checkbox" checked={showRefs} onChange={event => setShowRefs(event.target.checked)} /> Ref labels</label></>}
       {(layered || fallback) && <label><input type="checkbox" checked={showSelection} onChange={event => setShowSelection(event.target.checked)} /> Selection highlight</label>}
       <span className="viewer-source"><MetaRow items={source} /></span>

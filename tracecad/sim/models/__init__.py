@@ -9,6 +9,7 @@ import stat
 from pathlib import Path
 
 from ..devices import DEVICES, describe, versions
+from ..operating_limits import check_names
 
 _BUILTINS = {
     "resistor": (["p", "n"], {"value": 1000.0}),
@@ -379,4 +380,7 @@ def resolve(component: dict, binding: dict) -> dict:
         raise ValueError("nmos threshold must be positive")
     if name in DEVICES:
         DEVICES[name].validate(manifest["parameters"])
+    if limits := binding.get("operating_limits"):
+        check_names(limits, manifest)
+        manifest["operating_limits"] = limits
     return manifest
