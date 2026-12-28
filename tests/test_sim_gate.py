@@ -14,6 +14,7 @@ from tracecad import manufacturing, pcbway
 from tracecad.qualification import design_digest
 from tracecad.sim import models
 from tracecad.sim import qualification as gate
+from tracecad.sim.devices import current_limitations, describe, known_fault, versions
 from tracecad.sim.qualification import APPROVALS_ENV
 
 REVISION = "a" * 32
@@ -139,15 +140,354 @@ def test_operator_digest_cannot_qualify_exploratory_device(policy, service):
     assert_blocked(design)
 
 
+def test_digital_model_is_unsupported_in_preflight():
+    design = base_design()
+    design["components"].append({"ref": "U1", "value": "logic", "pins": {"1": "VIN", "2": "OUT"},
+                                 "footprint": "", "mpn": "", "x": 3, "y": 1, "rotation": 0})
+    design["simulation_spec"]["bindings"]["U1"] = {"model": "digital", "pin_map": {"a": "1", "out": "2"}}
+    lock_bindings(design)
+    assert ("Models that are private or unsupported for qualification: U1 digital. Bind a built-in electrical model, "
+            "or declare the part as a port.") in gate.preflight(design)["blockers"]
+
+
+@pytest.mark.parametrize(("change", "row"), [
+    ("missing_part", "Bindings without a part: R1. Remove each binding or add its part."),
+    ("no_source", "Requirements without a source: REQ-1. State where each one comes from."),
+    ("no_benches", "no testbenches to qualify"),
+    ("other_effect", "Assertions whose effect is not the analysis of their bench: dc/out-level. Set each one to that analysis."),
+])
+def test_preflight_names_design_gaps(change, row):
+    design = base_design()
+    spec = design["simulation_spec"]
+    if change == "missing_part":
+        design["components"] = [part for part in design["components"] if part["ref"] != "R1"]
+    elif change == "no_source":
+        spec["requirements"]["REQ-1"] = ""
+    elif change == "no_benches":
+        spec["testbenches"] = []
+    else:
+        spec["testbenches"][0]["assertions"][0]["effect"] = "tran"
+    assert row in gate.preflight(design)["blockers"]
+
+
+def test_qualification_names_unreviewed_assertion_effect(policy, service):
+    design = base_design()
+    policy([approval(design, effects={"R1": [], "R2": []})])
+    assert ("Assertions whose effect the operator's approval does not cover: dc/out-level. "
+            "The operator has to review it.") in gate.qualify(design, REVISION)["blockers"]
+
+
+def test_qualification_names_missing_revision(policy, service):
+    design = base_design()
+    policy([approval(design)])
+    assert "revision: missing" in gate.qualify(design, "")["blockers"]
+
+
+LIMITS = {"vdd-gnd": [-0.3, 3.6], "sink": [-1e-6, 1e-3], "temperature_c": [20.0, 30.0]}
+
+
+def packaged_design(model="tps389001dser", **binding):
+    """The divider with one packaged part beside it, whose binding states its limits."""
+    design, manifest = base_design(), models.inspect(model)
+    nets = {terminal: "GND" if terminal in {"gnd", "n"} else "VIN" for terminal in manifest["terminals"]}
+    pads = manifest["pin_map"] or {terminal: str(pad) for pad, terminal in enumerate(manifest["terminals"], 1)}
+    design["components"].append({"ref": "U7", "value": "part", "mpn": manifest["mpn"], "footprint": manifest["footprint"], "x": 3, "y": 1,
+                                 "rotation": 0, "pins": {pad: nets[terminal] for terminal, pad in pads.items()}})
+    design["simulation_spec"]["bindings"]["U7"] = {"model": model, "pin_map": pads, "operating_limits": LIMITS, **binding}
+    lock_bindings(design)
+    return design
+
+
+def characterization(design, **changes):
+    """What an operator writes down after somebody has compared the model with the real part."""
+    [part] = gate.preflight(design)["packaged"]
+    return {"evidence": "Bench report 7", "operating_limits": LIMITS, "limitations_sha256": part["limitations_sha256"], **changes}
+
+
+@pytest.mark.parametrize("record", [
+    {"parameters": {"threshhold /srv/private": [0, 0.5]}}, {"operating_limits": LIMITS | {"vddgnd /srv/private": [0, 1]}},
+])
+def test_a_record_with_a_name_that_the_model_does_not_have_is_refused_without_repeating_it(policy, service, record):
+    """A misspelled range would restrict nothing. What the operator wrote stays in the operator's file."""
+    design = packaged_design()
+    policy([approval(design, characterized={"U7": characterization(design, **record)})])
+    assert assert_blocked(design)["blockers"] == [
+        "Characterizations with a limit or parameter that the model does not have: U7 tps389001dser. The operator has to correct the approval."]
+
+
+def test_preflight_names_unbound_parts_in_natural_order():
+    design = base_design()
+    design["components"] += [{**design["components"][0], "ref": ref} for ref in ("R10", "R2A", "R3")]
+    assert ("Parts without a model: R2A, R3, R10. Bind each one; declare connectors and parts without a model as a port."
+            in gate.preflight(design)["blockers"])
+
+
+def test_preflight_names_packaged_limits_without_temperature():
+    design = packaged_design(operating_limits={"vdd-gnd": [-0.3, 3.6]})
+    assert ("Packaged models whose operating limits name no temperature: U7 tps389001dser. "
+            "Add temperature_c; every characterization states it.") in gate.preflight(design)["blockers"]
+
+
+@pytest.mark.parametrize(("corners", "limits", "names"), [
+    ([{"id": "hot", "temperature_c": 85}], LIMITS, "dc/hot U7"),
+    ([], LIMITS | {"temperature_c": [30, 40]}, "dc U7"),
+    ([{"id": "broken", "temperature_c": 85, "faults": {"U7": "open"}},
+      {"id": "hot", "temperature_c": 85}], LIMITS, "dc/hot U7"),
+])
+def test_preflight_names_temperature_outside_limits_without_compiling(monkeypatch, corners, limits, names):
+    design = packaged_design(operating_limits=limits)
+    design["simulation_spec"]["testbenches"][0]["corners"] = corners
+    monkeypatch.setattr(gate, "_service", lambda: pytest.fail("preflight must not compile or run"))
+    row = ("Corners outside the operating temperature of a part: "
+           f"{names}. Such a run gives no result; keep it in another project.")
+    assert row in gate.preflight(design)["blockers"]
+
+
+def test_oversized_integer_in_characterization_fails_closed(policy, service):
+    design = packaged_design()
+    record = characterization(design, operating_limits=LIMITS | {"sink": [0, 10**400]})
+    policy([approval(design, characterized={"U7": record})])
+    assert not gate.approved(design)
+    assert "approval 1: characterized ranges are invalid" in gate.qualify(design, REVISION)["blockers"]
+    assert "simulation: approval 1: characterized ranges are invalid" in gate.recheck(design)
+
+
+@pytest.mark.parametrize("where", ["characterization", "approval"])
+def test_duplicate_approval_members_fail_closed(policy, service, where):
+    design = packaged_design()
+    path = policy([approval(design, characterized={"U7": characterization(design)})])
+    text = path.read_text()
+    key = '"operating_limits":' if where == "characterization" else '"reviewer":'
+    path.write_text(text.replace(key, f'{key} {{}}, {key}', 1))
+    assert not gate.approved(design)
+    assert "approval policy is not valid JSON or repeats a key" in gate.qualify(design, REVISION)["blockers"]
+    assert "simulation: approval policy is not valid JSON or repeats a key" in gate.recheck(design)
+
+
+def test_preflight_orders_part_rows_and_packaged_naturally():
+    design = packaged_design()
+    spec = design["simulation_spec"]
+    resistor = design["components"][0]
+    packaged = design["components"][-1]
+    design["components"] = [{**part, "ref": ref} for ref, part in [
+        ("U10", packaged), ("R10", resistor), ("U2", packaged), ("R2", resistor), ("R²", resistor),
+    ]]
+    spec["bindings"] = {
+        "U10": copy.deepcopy(spec["bindings"]["U7"]),
+        "R10": {**spec["bindings"]["R1"], "parameters": {"value": 1000}},
+        "U2": copy.deepcopy(spec["bindings"]["U7"]),
+        "R2": {**spec["bindings"]["R1"], "parameters": {"value": 1000}},
+        "R²": {**spec["bindings"]["R1"], "parameters": {"value": 1000}},
+    }
+    found = gate.preflight(design)
+    assert ("Passive parts whose binding sets the value: R2, R10, R². "
+            "Remove it there; the value comes from the BOM.") in found["blockers"]
+    assert [part["ref"] for part in found["packaged"]] == ["U2", "U10"]
+
+
+def test_preflight_groups_unsupported_and_unasserted_benches():
+    design = base_design()
+    bench = design["simulation_spec"]["testbenches"][0]
+    design["simulation_spec"]["testbenches"] = [
+        {**copy.deepcopy(bench), "id": name, "analysis": "digital", "duration_s": 1, "assertions": []}
+        for name in ("first", "second")
+    ]
+    blockers = gate.preflight(design)["blockers"]
+    assert ("Benches with a digital or mixed analysis: first, second. They cannot count for manufacturing; "
+            "keep such benches in another project.") in blockers
+    assert ("Benches without assertions: first, second. Their coverage is unverified; "
+            "state what each one has to prove.") in blockers
+
+
+def test_a_characterized_packaged_part_qualifies_within_its_limits(policy, service):
+    design = packaged_design()
+    policy([approval(design, characterized={"U7": characterization(design)})])
+    assert gate.approved(design)
+    report = gate.qualify(design, REVISION)
+    assert report["passed"], report["blockers"]
+    [part] = report["packaged"]
+    manifest = models.inspect("tps389001dser")
+    assert (part["ref"], part["model"], part["version"], part["digest"]) == ("U7", "tps389001dser", "1", manifest["digest"])
+    assert part["operating_limits"] == LIMITS and part["limitations"] == manifest["limitations"]
+    assert "Bench report" not in json.dumps(report)  # The review package goes to people who may not read the approvals.
+    assert gate.reasons(json.loads(json.dumps(report)), design, REVISION) == [] and gate.recheck(design) == []
+
+
+def test_an_approval_without_a_characterization_does_not_carry_a_packaged_part(policy, service):
+    design = packaged_design()
+    policy([approval(design)])
+    assert assert_blocked(design)["blockers"] == [
+        "Packaged models without a characterization in the operator's approval: U7 tps389001dser. The operator has to name the independent evidence for each."]
+
+
+@pytest.mark.parametrize(("record", "line"), [
+    ({"operating_limits": LIMITS | {"vdd-gnd": [-0.3, 3.5]}}, "Operating limits that are missing or wider than the characterized ones: U7 vdd-gnd."),
+    ({"operating_limits": LIMITS | {"ct-gnd": [0, 5]}}, "Operating limits that are missing or wider than the characterized ones: U7 ct-gnd."),
+    ({"operating_limits": LIMITS | {"temperature_c": [22, 30]}}, "Operating limits that are missing or wider than the characterized ones: U7 temperature_c."),
+    ({"parameters": {"threshold": [1.10, 1.14]}}, "Model parameters outside their characterized range: U7 threshold."),
+    ({"parameters": {"threshold": [1.16, 1.20]}}, "Model parameters outside their characterized range: U7 threshold."),
+    ({"limitations_sha256": "0" * 64}, "Packaged models whose warnings differ from the reviewed ones: U7 tps389001dser."),
+])
+def test_the_gate_holds_a_design_to_the_recorded_characterization(policy, service, record, line):
+    design = packaged_design()
+    policy([approval(design, characterized={"U7": characterization(design, **record)})])
+    [reason] = assert_blocked(design)["blockers"]
+    assert reason.startswith(line)
+
+
+def test_an_operator_may_record_more_than_the_design_uses(policy, service):
+    design = packaged_design(parameters={"threshold": 1.14})
+    wider = {name: [low - 1, high + 1] for name, (low, high) in LIMITS.items()}
+    policy([approval(design, characterized={"U7": characterization(design, operating_limits=wider, parameters={"threshold": [1.13, 1.16]})})])
+    assert gate.approved(design)
+
+
+@pytest.mark.parametrize("where", ["binding", "corner"])
+def test_a_changed_parameter_needs_a_characterized_range(policy, service, where):
+    """The digest of a model does not cover its parameters, so an approved digest alone says nothing about them."""
+    design = packaged_design(**({"parameters": {"threshold": 1.14}} if where == "binding" else {}))
+    if where == "corner":
+        design["simulation_spec"]["testbenches"][0]["corners"] = [{"id": "low", "parameters": {"U7": {"threshold": 1.14}}}]
+    policy([approval(design, characterized={"U7": characterization(design)})])
+    [reason] = assert_blocked(design)["blockers"]
+    assert reason.startswith("Model parameters outside their characterized range: U7 threshold.")
+    policy([approval(design, characterized={"U7": characterization(design, parameters={"threshold": [1.14, 1.15]})})])
+    assert gate.approved(design)
+
+
+def test_only_values_that_a_run_uses_need_a_range(policy, service):
+    """Each corner sets the threshold, so the default never runs and the evidence need not cover it."""
+    design = packaged_design()
+    design["simulation_spec"]["testbenches"][0]["corners"] = [{"id": "low", "parameters": {"U7": {"threshold": 1.14}}}]
+    policy([approval(design, characterized={"U7": characterization(design, parameters={"threshold": [1.139, 1.141]})})])
+    assert gate.approved(design)
+    del design["simulation_spec"]["testbenches"][0]["corners"]
+    policy([approval(design, characterized={"U7": characterization(design, parameters={"threshold": [1.139, 1.141]})})])
+    assert not gate.approved(design)
+
+
+def test_a_parameter_that_the_model_does_not_have_is_a_reason_and_no_error(policy, service):
+    design = packaged_design()
+    design["simulation_spec"]["testbenches"][0]["corners"] = [{"id": "odd", "parameters": {"U7": {"unknown": 1.0}}}]
+    policy([approval(design, characterized={"U7": characterization(design)})])
+    [reason] = assert_blocked(design)["blockers"]
+    assert reason.startswith("Model parameters outside their characterized range: U7 unknown.")
+
+
+@pytest.mark.parametrize(("design", "line"), [
+    (lambda: packaged_design("thermal_fuse", operating_limits={"fuse": [0, 1], "temperature_c": [20, 30]}),
+     "Models that stand for no particular product: U7 thermal_fuse."),
+    (lambda: packaged_design("fuse0466", operating_limits={"fuse": [0, 1], "temperature_c": [20, 30]}, digest=next(
+        entry["digest"] for version, entry in versions("fuse0466").items() if known_fault("fuse0466", version))),
+     "Packaged models with a known fault: U7 fuse0466."),
+])
+def test_some_packaged_models_never_qualify(policy, service, design, line):
+    design = design()
+    policy([approval(design, characterized={"U7": characterization(
+        design, operating_limits=design["simulation_spec"]["bindings"]["U7"]["operating_limits"])})])
+    [reason] = assert_blocked(design)["blockers"]
+    assert reason.startswith(line)
+
+
+def test_a_corner_that_breaks_a_packaged_part_never_qualifies(policy, service):
+    design = packaged_design()
+    design["simulation_spec"]["testbenches"][0]["corners"] = [{"id": "stuck", "faults": {"U7": "open"}}]
+    policy([approval(design, characterized={"U7": characterization(design)})])
+    [reason] = assert_blocked(design)["blockers"]
+    assert reason.startswith("Corners that open or short a packaged part: dc/stuck.")
+
+
+def test_a_later_correction_of_a_model_closes_the_gate_again(policy, service, monkeypatch):
+    design = packaged_design()
+    policy([approval(design, characterized={"U7": characterization(design)})])
+    report = gate.qualify(design, REVISION)
+    assert report["passed"]
+    note = models.inspect("tps389001dser")["limitations"][0]
+    monkeypatch.setitem(versions("tps389001dser"), "1", versions("tps389001dser")["1"] | {
+        "limitation_correction": {"message": "Corrected.", "replacements": {note: "It reacts later than stated."}}})
+    assert not gate.approved(design) and gate.reasons(report, design, REVISION)
+
+
+def test_every_released_correction_changes_the_warnings_that_the_gate_compares():
+    """The gate notices a correction by its warnings alone, so one that only adds a message would leave an old review in force."""
+    corrected = [(kind, version) for kind in models.DEVICES for version, entry in versions(kind).items() if "limitation_correction" in entry]
+    assert corrected
+    for kind, version in corrected:
+        manifest = describe(kind, version)
+        assert current_limitations(manifest) != manifest["limitations"], (kind, version)
+
+
+@pytest.mark.parametrize("record", [
+    None, [], {"U9": {}}, {"U7": {}}, {"U7": {"evidence": ""}}, {"U7": {"limitations_sha256": "x"}}, {"U7": {"operating_limits": {"vdd-gnd": [0, 5]}}},
+    {"U7": {"operating_limits": LIMITS | {"sink": [1, 0]}}}, {"U7": {"operating_limits": LIMITS | {"sink": [0, None]}}},
+    {"U7": {"operating_limits": LIMITS | {"sink": [0, 1, 2]}}},
+    {"U7": {"operating_limits": LIMITS | {"sink": [float("-inf"), float("inf")]}}},
+    {"U7": {"parameters": {"threshold": 1.15}}}, {"U7": {"approved": True}},
+])
+def test_a_malformed_characterization_fails_closed(policy, service, record):
+    design = packaged_design()
+    if isinstance(record, dict) and record.get("U7"):
+        record = {"U7": characterization(design) | record["U7"]}
+    policy([approval(base_design()), approval(design, characterized=record)])
+    assert not gate.approved(design)
+    assert any(reason.startswith("approval 2: ") for reason in gate.qualify(design, REVISION)["blockers"])
+
+
+def board_with_every_gap():
+    """What a board from Lab usually lacks before anybody thinks of manufacturing."""
+    design = packaged_design()
+    design["evidence"] = []
+    spec = design["simulation_spec"]
+    del spec["bindings"]["U7"]["operating_limits"]
+    spec["bindings"]["R1"]["parameters"] = {"value": 1000.0}
+    [bench] = spec["testbenches"]
+    [assertion] = bench["assertions"]
+    del assertion["effect"]
+    bench["assertions"].append({**assertion, "id": "again"})
+    bench["corners"] = [{"id": "low", "parameters": {"R1": {"value": 900.0}, "R2": {"value": 900.0}}}, {"id": "weak", "source_resistance_ohm": {"VS": 5.0}}]
+    return design
+
+
+def test_every_gap_of_the_design_is_named_before_an_approval_exists(service):
+    design = board_with_every_gap()
+    gaps = [
+        "Assertions without an effect: dc (2). Set each one to the analysis of its bench.",
+        "Passive parts whose binding sets the value: R1. Remove it there; the value comes from the BOM.",
+        "Corners that change a BOM value: dc/low. They cannot count for manufacturing; keep such cases in another project.",
+        "Corners with exploratory variations: dc/weak. They cannot count for manufacturing; keep such cases in another project.",
+        ("Packaged models without an independent characterization: U7 tps389001dser. Compare each with the real part and state the "
+         "limits it holds for in its binding."),
+        "The engineering review is missing or names no source. Record it as the evidence engineering-review.",
+    ]
+    assert gate.preflight(design)["blockers"] == gaps
+    blockers = assert_blocked(design)["blockers"]
+    assert blockers[:-1] == gaps and blockers[-1].startswith("No operator approval file is configured")
+
+
+def test_preflight_never_looks_at_the_approvals(policy, monkeypatch):
+    design = packaged_design()
+    policy([approval(design, characterized={"U7": characterization(design)})])
+    monkeypatch.setattr(gate, "load_approvals", lambda: pytest.fail("a reader of the design learned about the approvals"))
+    result = gate.preflight(design)
+    assert result["blockers"] == []
+    assert [part["ref"] for part in result["packaged"]] == ["U7"] and "limitations" not in result["packaged"][0]
+
+
 @pytest.mark.parametrize("variation", [
     {"variations": {"R1": {"tolerance_pct": 1}}},
     {"source_resistance_ohm": {"VS": 1}},
+    {"source_inductance_h": {"VS": 1e-6}},
+    {"load_scale": {"load": 1.1}},
 ])
 def test_exploratory_variations_block_even_with_matching_digest(policy, service, variation):
     design = base_design()
+    if "load_scale" in variation:
+        design["simulation_spec"]["testbenches"][0]["loads"] = [{"id": "load", "net": "OUT", "resistance_ohm": 1000}]
     design["simulation_spec"]["testbenches"][0]["corners"] = [{"id": "corner", **variation}]
     policy([approval(design)])
-    assert_blocked(design)
+    assert "Corners with exploratory variations: dc/corner. They cannot count for manufacturing; keep such cases in another project." in (
+        assert_blocked(design)["blockers"]
+    )
 
 
 @pytest.mark.parametrize("studies_field", [{}, {"studies": None}], ids=["absent", "null"])
@@ -217,7 +557,8 @@ def test_qualification_refuses_a_declared_study_even_with_matching_approval(poli
 def test_missing_policy_fails_closed(service):
     design = base_design()
     assert not gate.approved(design)
-    assert any("not configured" in reason for reason in assert_blocked(design)["blockers"])
+    assert assert_blocked(design)["blockers"] == [
+        "No operator approval file is configured, so no simulation counts for manufacturing yet. The operator installs it once the design is final."]
 
 
 def test_group_writable_policy_fails_closed(policy, service):
@@ -507,6 +848,13 @@ def test_compiled_digest_mismatch_never_runs_solver(policy, service, monkeypatch
     monkeypatch.setattr(service, "run", lambda d, s: pytest.fail("solver must not run"))
     report = assert_blocked(design)
     assert report["runs"][0]["blockers"] == ["compiled digest is not the approved digest"]
+
+
+def test_a_run_that_does_not_compile_says_so(policy, service, monkeypatch):
+    design = base_design()
+    policy([approval(design)])
+    monkeypatch.setattr(service, "compile_report", lambda d, s: {"status": "unavailable"})
+    assert assert_blocked(design)["blockers"] == ["Run 1: does not compile. Run this bench in Lab to see why."]
 
 
 def test_approved_compiled_list_must_cover_every_run(policy, service):

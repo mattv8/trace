@@ -474,9 +474,10 @@ The value scales by `(1 + tolerance_pct/100) × derating × (1 + tempco_ppm × (
 inductance to capacitors and resistors. `bias` and `temperature` take [curves
 from a datasheet](variability.md#describe-real-capacitors-and-inductors)
 instead of one number. An inductor with `saturation_a` needs a `bias` curve
-that reaches this current, otherwise the bench does not compile. The packaged
-models and these physical variations are excluded from manufacturing
-qualification even with a matching approval.
+that reaches this current, otherwise the bench does not compile. These physical
+variations are excluded from manufacturing qualification even with a matching
+approval. A packaged model needs [a characterization](#characterize-a-packaged-part)
+as well.
 
 A run is refused if a part leaves the data of its model, for example the
 [`bias` curve](variability.md) of a capacitor. The curve has to reach at least
@@ -754,7 +755,8 @@ in the regression tests covers only a powered LED input.
 The worker and service read `TRACE_SIM_APPROVALS`, an absolute operator-owned
 JSON file outside the checkout and store. Protect it from agents and service
 writes. Use a regular file, not a symlink, without group or other write
-permissions. Never store approval records in design JSON. The file contains
+permissions, and no key twice in one object. Never store approval records in
+design JSON. The file contains
 an array of independently reviewed records:
 
 - `reviewer`, `source`: reviewer identity and external review reference.
@@ -764,6 +766,8 @@ an array of independently reviewed records:
 - `compiled_sha256`: ordered list of compiled digests, in testbench order
   then corner order. Review the values and pin maps from `simulation_compile`.
 - `solver_version`: the exact ngspice version reported by the runner.
+- `characterized`: only for packaged parts, see
+  [below](#characterize-a-packaged-part).
 
 Every binding must pin its model digest. For qualification, take passive
 values from the BOM; a `value` override in a binding or corner blocks the
@@ -797,5 +801,63 @@ services:
     volumes:
       - /etc/trace/review:/run/trace-review:ro
 ```
+
+### See what is missing
+
+`simulation_inspect` returns `qualification`. Its `blockers` name what the design
+itself lacks, whether or not an approval exists. It compiles and runs nothing, so
+run every bench and corner as well. `packaged` lists the parts that need a
+characterization, with the digests that its record repeats. The package under
+**Files** shows the same rows in the order of the work, followed by what the
+approval lacks.
+
+`qualification_eligible` in a model manifest is `false` for every model, because
+no model counts by itself.
+
+### Characterize a packaged part
+
+A packaged model approximates a datasheet. It counts only if somebody has compared
+exactly this model with the real part, for example with
+[captures from the bench](hardware-correlation.md). The datasheet that the model
+was built from is not independent evidence.
+
+1. State `operating_limits` in the binding, no wider than the comparison reached.
+2. Read the part's `limitations` under `models` in `simulation_inspect`. These
+   include later corrections that `model_inspect` omits. The comparison has to
+   cover what the design relies on.
+3. The operator adds `characterized` to the approval of this design. For example
+   (replace the evidence and digest with the actual record):
+
+```json
+{"characterized": {
+  "U7": {
+    "evidence": "Bench report TPS389001-01, 2027-01-14",
+    "operating_limits": {"vdd-gnd": [-0.3, 3.8], "sink": [-1e-6, 0.002], "temperature_c": [20, 30]},
+    "parameters": {"threshold": [1.14, 1.16]},
+    "limitations_sha256": "the digest from simulation_inspect"
+  }
+}}
+```
+
+| Key | Meaning |
+|---|---|
+| `evidence` | Where the comparison is recorded. Reports never repeat it |
+| `operating_limits` | What the comparison covers, always with `temperature_c`. The design has to state each of these limits, at most as wide |
+| `parameters` | Covered parameter ranges. Optional; a parameter without a range must keep its model default in every run |
+| `limitations_sha256` | The digest of that exact `limitations` list, returned under `qualification.packaged` in `simulation_inspect` |
+
+The gate stays closed for a model without a part number, a version with a known
+fault, or a corner that opens or shorts the part. It closes again when a later
+release corrects the warnings. A model digest does not cover the code that writes
+the circuit: if compiled digests change after an upgrade, check that the comparison
+still holds before you approve them.
+
+### When a part cannot be characterized
+
+Declare it as a `port`. Drive the nets of its outputs with sources that repeat a
+capture or the worst case of the datasheet, and load the nets of its inputs. The
+operator names the part in `boundary_refs`. The simulation then covers the circuit
+around the part, not the part itself, so require a
+[measurement on the board](pcbway.md#rules-a-design-states-for-itself) as well.
 
 The amplifier example is for schematic simulation. Its board is unrouted.

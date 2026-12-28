@@ -624,7 +624,8 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
     @expose
     def simulation_inspect(name: str, revision: str | None = None) -> dict:
         """Show benches, corners and model coverage for a revision's simulation_spec. Parts without a bound model appear
-        as missing; bind them with model_bind before trusting a result."""
+        as missing; bind them with model_bind before trusting a result. qualification lists what the design still lacks
+        for manufacturing, before any approval exists."""
         return simulation.inspect_design(store, name, revision, hosted=hosted)
 
     @expose
@@ -681,7 +682,8 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def simulation_qualify(name: str, revision: str | None = None) -> dict:
-        """Queue the existing manufacturing job, whose simulation gate decides. Follow job_status."""
+        """Queue the existing manufacturing job, whose simulation gate decides. Follow job_status. simulation_inspect shows
+        beforehand what the design still lacks."""
         return simulation.qualify(store, name, revision, hosted=hosted)
 
     @expose
