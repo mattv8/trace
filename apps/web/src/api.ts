@@ -7,6 +7,7 @@ import type { FieldAnswer, FieldOptions, FieldSamples, FieldTrace, FieldTraceLis
 import type { OnboardingInfo } from './onboarding'
 import type { FirmwareAssignment, FirmwareCapabilities, FirmwareExceptionRequest, FirmwareHistory, FirmwareLiveAnswer, FirmwareMarks, FirmwareQualification, FirmwareReuse, FirmwareRun, FirmwareSerial, FirmwareSerialPage, FirmwareTrace, SessionPhase } from './firmwareLive'
 import type { ChipsAnswer, DeclareChipsAnswer, DeclareChipsRequest, SupplierAnswer } from './chips'
+import type { ProjectReview } from './engineeringReview'
 
 export function projectFromHash(hash: string): string {
   const match = /^#\/projects\/([^/]+)\/?$/.exec(hash)
@@ -156,6 +157,8 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
     onboarding: async (): Promise<OnboardingInfo> => (await request('/api/onboarding')).json(),
     projects: async (): Promise<ProjectSummary[]> => (await request('/api/projects')).json(),
     project: async (name: string, revision?: string): Promise<Project> => (await request(`${projectPath(name)}${revision ? `/revisions/${encodeURIComponent(revision)}` : ''}`)).json(),
+    projectReview: async (name: string, revision: string, signal?: AbortSignal): Promise<ProjectReview> =>
+      (await request(`${projectPath(name)}/review?revision=${encodeURIComponent(revision)}`, signal ? { signal } : {})).json(),
     startJob: async (name: string, revision: string, kind: string): Promise<Job> => (await request(`${projectPath(name)}/jobs`, { method: 'POST', body: JSON.stringify({ revision, kind }) })).json(),
     file: async (name: string, jobId: string, file: string): Promise<Blob> => (await request(`${projectPath(name)}/jobs/${encodeURIComponent(jobId)}/files/${encodeURIComponent(file)}`)).blob(),
     labInspect: async (name: string, revision: string): Promise<LabInfo> => (await request(`${projectPath(name)}/lab?revision=${encodeURIComponent(revision)}`)).json(),

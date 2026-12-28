@@ -234,7 +234,6 @@ describe('revision selection', () => {
     const view = packageView(data)
     expect(view.state).toBe('stale')
     expect(view.submissionFiles).toEqual([])
-    expect(view.checksLine).toBe('Submission: Viewing an older revision')
     expect(view.summary).toContain(shortCurrent)
     const guard = packageRunGuard(data, older, false, view)
     expect(guard.enabled).toBe(false)
@@ -339,7 +338,6 @@ describe('eligibility', () => {
     const view = packageView(project([job({ gate: gate() })]))
     expect(view.state).toBe('eligible')
     expect(view.summary).toBe(`Ready for operator review at revision ${shortCurrent}`)
-    expect(view.checksLine).toBe('Submission: Ready for operator review')
     expect(view.submissionFiles).toEqual(['pcbway-submission.zip'])
   })
 
@@ -412,7 +410,9 @@ describe('guards, history and checks line', () => {
 
   it('summarises a failed latest run on the Checks tab', () => {
     const data = project([job({ status: 'failed', files: [] })])
-    expect(packageView(data).checksLine).toBe('Submission: Blocked by 1 issue')
+    const view = packageView(data)
+    expect(view.state).toBe('blocked')
+    expect(view.summary).toBe('Blocked by 1 issue')
   })
 })
 

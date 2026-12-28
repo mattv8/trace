@@ -23,6 +23,7 @@ import { Lab } from './Lab.tsx'
 import { FilesPanel } from './FilesPanel'
 import { useFirmwareQualification } from './FirmwareExceptions'
 import { useChips } from './useChips'
+import { useEngineeringReview } from './useEngineeringReview'
 import { Onboarding } from './Onboarding.tsx'
 import { ProjectHome } from './ProjectHome.tsx'
 import { sortProjects } from './projectHome'
@@ -582,6 +583,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   // Drops a chosen revision and follows the head; the package page and the chip drafts stay mounted.
   const showLatest = () => { setRevision(''); refreshData() }
   const chips = useChips(project, api, packageVisited, showLatest)
+  const review = useEngineeringReview(project, api, tab === 'Checks')
   const leftProject = (projectName: string, remainingRole: 'viewer' | 'editor' | null) => {
     if (remainingRole === null && (nameRef.current === projectName || shareClosedByPoll.current === projectName)) {
       shareClosedByPoll.current = ''
@@ -740,7 +742,8 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
             groups={groupedFindings}
             notes={project.design.notes}
             revision={project.revision}
-            submission={pkg?.checksLine}
+            pkg={pkg}
+            review={review}
             busy={busy}
             readOnly={!canWrite}
             running={project.jobs.some(job => job.kind === 'checks' && job.revision === project.revision && (job.status === 'queued' || job.status === 'running'))}
