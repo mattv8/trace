@@ -4,7 +4,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from itertools import permutations
 
-from . import buck, buck_average, photomos, supervisor, switching, tps3808
+from . import buck, buck_average, photomos, supervisor, switching, tps3808, tps3890
 from .buck_lmr36510 import SwitchingLMR36510A
 from .fuse import FUSE0466, ThermalFuse
 from .power_path import AP2112, TPS2116, PowerMux
@@ -29,6 +29,7 @@ _PACKAGES = {
     "ap2112": (AP2112, "AP2112K-3.3TRG1", "1235", "Diodes Incorporated", "Package_TO_SOT_SMD:SOT-23-5"),
     "tlv803ea29": (supervisor, "TLV803EA29DBZR", "123", "Texas Instruments", "Package_TO_SOT_SMD:SOT-23"),
     "tps3808g01": (tps3808, "TPS3808G01DBVR", "12356", "Texas Instruments", "Package_TO_SOT_SMD:SOT-23-6"),
+    "tps389001dser": (tps3890, "TPS389001DSER", "123456", "Texas Instruments", "Package_SON:WSON-6_1.5x1.5mm_P0.5mm"),
 }
 DEVICES = {name: package[0] for name, package in _PACKAGES.items()}
 
@@ -69,6 +70,7 @@ _START_FACTS = {
     "tps2116": StartFacts(feeds=((("in1",), "out1"), (("in2",), "out1"), *_among("out1", "out2"))),
     "ap2112": StartFacts(feeds=((("vin", "gnd"), "out"),)),
     "tlv803ea29": _SUPERVISOR_START, "tps3808g01": _SUPERVISOR_START,
+    "tps389001dser": StartFacts(feeds=((("gnd",), "reset"), (("vdd", "gnd"), "ct")), settled_delays=True),
     # Elements of the simulator, which are no packaged parts.
     "regulator": StartFacts(feeds=((("in", "gnd"), "out"),)),
     "opamp": _AMPLIFIER_START, "comparator": _AMPLIFIER_START,

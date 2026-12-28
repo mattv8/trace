@@ -303,7 +303,8 @@ def search(query: str) -> list[dict]:
     result = [_builtin(name) for name in _BUILTINS if query.lower() in name]
     for name in DEVICES:
         item = _builtin(name)
-        if any(query.lower() in item[key].lower() for key in ("id", "mpn", "manufacturer", "footprint")):
+        fields = (item["id"], item["mpn"], item["manufacturer"], item["footprint"], getattr(DEVICES[name], "CATEGORY", ""))
+        if any(query.lower() in field.lower() for field in fields):
             result.append(item)
     if os.environ.get("TRACE_MODEL_DIR"):
         for path in sorted(_registry().glob("*.json")):

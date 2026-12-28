@@ -12,6 +12,7 @@ _MODELS = {
     )),
     "tps2116": ("TPS2116", ("mux_priority_hysteresis",)),
     "tps3808g01": ("TPS3808G01", ()),
+    "tps389001dser": ("TPS389001DSER", ("tps3890_assertion_delay", "tps3890_sink_resistance")),
     "ap2112": ("AP2112K-3.3", ("ldo_current_limit",)),
     "ss110": ("SS110", ()),
     "smaj33a": ("SMAJ33A", ("tvs_dynamic_resistance",)),

@@ -30,17 +30,19 @@ MAX_TIMEOUT_SECONDS = 120
 VECTOR = re.compile(r"^[a-zA-Z][a-zA-Z0-9_#().,+-]*$")
 _OF_A_PART = re.compile(r"@[a-z0-9_]+\[[a-z]+\]")  # Such as the current of a resistor, for a record.
 RAW_VERSION = re.compile(rb"(?im)^Command:\s*ngspice[-\s]+(\d+(?:\.\d+)*)")
+TIMESTEP_DIAGNOSTIC = re.compile(rb"(?i:\btimestep too small\b)")
 FAILURE_DIAGNOSTIC = re.compile(
-    rb"(?im)^\s*(?:fatal|error|timestep too small)|"
+    rb"(?im)^\s*(?:fatal|error)|"
     rb"singular\s+matrix|(?:convergence|converging)[^\r\n]*fail|"
     rb"fail(?:ed|ure)?[^\r\n]*converg|no\s+convergence|"
-    rb"(?:gmin|source|dynamic)[^\r\n]*stepping[^\r\n]*fail"
+    rb"(?:gmin|source|dynamic)[^\r\n]*stepping[^\r\n]*fail|" + TIMESTEP_DIAGNOSTIC.pattern
 )
 # The steppings are ways to an operating point. One that failed refuses the run, even if the next one got there, so it
 # stays the reason if the run also dies later.
 START_DIAGNOSTIC = re.compile(rb"(?i)operating point could not be simulated|finding the operating point|initial timepoint|"
                               rb"(?:gmin|source|dynamic)[^\r\n]*stepping[^\r\n]*fail")
-PATTERNS = {"failure": FAILURE_DIAGNOSTIC.pattern.decode("ascii"), "start": START_DIAGNOSTIC.pattern.decode("ascii")}
+PATTERNS = {"failure": FAILURE_DIAGNOSTIC.pattern.decode("ascii"), "start": START_DIAGNOSTIC.pattern.decode("ascii"),
+            "timestep": TIMESTEP_DIAGNOSTIC.pattern.decode("ascii")}
 UNSAFE_NATIVE_LINE = re.compile(r"(?i)^\s*(?:\+|a\S*(?:\s|$)|\.(?:control|endc|inc|include|lib)\b)")
 COMPILER_TITLE = "Trace electrical analysis"
 LIMITED_EXEC = (
@@ -75,9 +77,18 @@ class NoSettledState(ValueError):
                          "transient, declare the voltage of that supply's output with initial_v, for example 0 V, to see how it behaves")
 
 
+class TimestepTooSmall(ValueError):
+    """A sanitized explanation of an explicit transient convergence failure."""
+
+    def __init__(self) -> None:
+        super().__init__("CONVERGENCE: Timestep too small; the transient simulation could not converge")
+
+
 def _failure(diagnostic: bytes) -> ValueError:
     """Why a failed run failed, as far as the user can act on it."""
-    return NoSettledState() if START_DIAGNOSTIC.search(diagnostic) else ValueError()
+    if START_DIAGNOSTIC.search(diagnostic):
+        return NoSettledState()
+    return TimestepTooSmall() if TIMESTEP_DIAGNOSTIC.search(diagnostic) else ValueError()
 
 
 def refuse_failed(code: int, found: Container[str], text: str) -> None:
@@ -85,7 +96,9 @@ def refuse_failed(code: int, found: Container[str], text: str) -> None:
     if "failure" not in found and is_ended_by_signal(code):
         raise Broken(f"The solver was ended from outside with {code}")
     if code or "failure" in found:
-        raise NoSettledState if "start" in found else ValueError(text)
+        if "start" in found:
+            raise NoSettledState
+        raise TimestepTooSmall() if "timestep" in found else ValueError(text)
 
 
 def is_ended_by_signal(code: int) -> bool:
@@ -226,7 +239,7 @@ def _execute(executable: str, deck: str, timeout_s: float | None = None) -> byte
             if stopped or FAILURE_DIAGNOSTIC.search(printed):
                 raise _failure(printed)
             return (path / "result.raw").read_bytes()
-    except NoSettledState:
+    except (NoSettledState, TimestepTooSmall):
         raise
     except (OSError, UnicodeError, subprocess.SubprocessError, ValueError):
         raise ValueError("Simulation failed or exceeded its limits") from None
@@ -278,6 +291,8 @@ def _container_io(command: list[str], deck: bytes, name: str, timeout_s: float |
     except (TimeoutError, subprocess.TimeoutExpired):
         if START_DIAGNOSTIC.search(stdout + stderr):
             raise NoSettledState from None
+        if TIMESTEP_DIAGNOSTIC.search(stdout + stderr):
+            raise TimestepTooSmall from None
         raise
     finally:
         if not completed:
@@ -376,7 +391,7 @@ def _execute_private(deck: str, vectors: int, timeout_s: float | None = None) ->
             return _container_raw(output, stderr, vectors)
         except ValueError:
             raise _failure(output + stderr) from None
-    except NoSettledState:
+    except (NoSettledState, TimestepTooSmall):
         raise
     except (OSError, UnicodeError, subprocess.SubprocessError, ValueError, TimeoutError):
         raise ValueError("Isolated simulation failed or exceeded its limits") from None
