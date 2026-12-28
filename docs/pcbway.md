@@ -20,7 +20,11 @@ findings before choosing any files.
    [PCBWay](https://www.pcbway.com/capabilities.html). Record the decisions
    and sources in project evidence. The required IDs are `pcbway-stackup`,
    `pcbway-assembly`, `pcbway-pinout`, `pcbway-footprints` and
-   `pcbway-placement-origin`. For the last decision, confirm the assembler
+   `pcbway-placement-origin`. The gate lists these records in
+   `required_evidence`, each marked satisfied or not. A package built by an
+   older Trace release has no such list; build it again. **Checks**,
+   **Review** and the MCP tool `project_review` show every open item with
+   what can close it. For `pcbway-placement-origin`, confirm the assembler
    accepts KiCad footprint origins in `Mid X` and `Mid Y`. An axial resistor's
    origin, for example, can be pad 1 rather than the body center. Generated
    passive schematic pins require a separate `pin-review` against datasheets.
@@ -81,6 +85,12 @@ A courtyard overhang warning can be accepted with a resolved `decision` named
 and source. The software checks only those fields; a human reviewer must check
 the source. Errors and findings without a reference still block.
 
+An open record can carry a `disposition` with `needs` (`measurement`,
+`vendor`, `owner`, `review`, `design` or `software`), `responsible` (up to 80
+characters) and `action` (up to 240 characters). A resolved record has none.
+`project_evidence` takes one record or a list and saves one revision. An older
+Trace release can read a project with dispositions, but not save it.
+
 The garage example states its requirements as `rules.evidence`: `contacts` (a
 measurement of external load voltage/current against PhotoMOS ratings, limited
 to 48 V and 0.5 A), `led-drive` (calculation or datasheet), `component-values`
@@ -113,6 +123,12 @@ unless the rule only asks for no connection.
 Rules only add findings, and each such finding blocks the manufacturing
 package. A design whose circuit is one of the Lab's circuit models gets the
 evidence rules of that model's example too, with or without rules of its own.
+If a change makes the circuit differ from the model, Trace saves the model's
+evidence rules with the design, so that they stay in force. If the design has
+its own rule for the same record, the stricter of both holds. `project_rules`
+can change or remove them afterwards. Restoring an earlier revision copies it
+exactly, so rules that only the newer revision had, or had more strictly, no
+longer apply. `project_restore` names them in `dropped_rules`.
 Call `design_schema` for the exact fields. In an existing project, the MCP tool
 `project_rules` replaces all rules at once.
 
