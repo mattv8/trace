@@ -434,6 +434,29 @@ return and reference path. Relay isolation does not establish dielectric
 withstand. The [converter models](buck-model.md) show the loop response or the
 ripple, depending on the form, but not EMI.
 
+A packaged binding can state the range in which the design uses the part, for example:
+
+```json
+{"operating_limits": {"vdd-gnd": [-0.3, 3.6], "sink": [-1e-6, 0.001], "temperature_c": [20, 30]}}
+```
+
+`vdd-gnd` is the voltage from terminal `vdd` to terminal `gnd`, `sink` a current
+from the table above and `temperature_c` the temperature of a corner. If any part
+has a temperature limit, a corner without a temperature runs the whole circuit at
+25 °C instead of the solver's 27 °C. A run in which the part leaves a limit gives
+no result. Its diagnostic `OPERATING_LIMITS` names the part and the limit.
+
+Voltages and currents are checked at every time point that the solver accepts, and
+in an `ac` bench at the operating point. A limit may be passed by a millionth of
+its value, one at zero by 1 µV or 1 pA. A corner that opens or shorts the part does
+not check it. The limits hold for all benches, so keep deliberate overloads in
+another project.
+
+A limit judges what the model simulates. An averaged converter has the average at
+`sw` and no switching edges. On a pin whose function the model leaves out, such as
+PG of the LMR36510A, it judges only the voltage that the circuit around it sets.
+The `limitations` of the model name such pins.
+
 New `lmr36510a` bindings use version 5, `lmr36510a_switching` version 3 and
 `tps2116` version 3. New `aqy212sx`, `tlv803ea29` and `tps3808g01` bindings
 use version 2. The mux uses the MODE voltage and PR1 decision even when VIN2

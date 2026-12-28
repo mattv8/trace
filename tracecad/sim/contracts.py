@@ -28,10 +28,22 @@ LOOSEST_RELTOL, LOOSEST_VNTOL_V = 1e-2, 1e-3
 
 
 class Binding(Contract):
+    """The model of a part. `operating_limits` is the range in which the design uses a packaged part: the least and the
+    largest voltage from one terminal to another (`vdd-gnd`), current that the model reports (`sink`) or temperature of a
+    corner (`temperature_c`). A run in which the intact part leaves it gives no result.
+    """
+
     model: Name
     pin_map: dict[Name, Name] = Field(default_factory=dict, max_length=128)
     parameters: dict[Identifier, Number] = Field(default_factory=dict, max_length=128)
     digest: Annotated[str, Field(pattern=r"^[0-9a-fA-F]{64}$")] | None = None
+    operating_limits: dict[Name, Pair] | None = Field(default=None, min_length=1, max_length=64)
+
+    @model_validator(mode="after")
+    def validate_limits(self):
+        if any(not -1e100 <= low < high <= 1e100 for low, high in (self.operating_limits or {}).values()):
+            raise ValueError("operating limits must increase and stay within 1e100, as model parameters do")
+        return self
 
 
 class Contact(Contract):

@@ -24,7 +24,7 @@ Open the completed run under **Simulation results**. Look at the checks above th
 
 Does the 3.3 V rail stay above 3.0 V when USB takes over? The [garage transfer studies](https://github.com/mattv8/trace/blob/development/docs/variability.md#example-the-garage-transfer) show the results and how to repeat them from the command line. In `recovering-limit`, the converter gradually restores its current limit. In `every-range`, recovery is off by default.
 
-On a board with a [TPS389001DSER supervisor](https://github.com/mattv8/trace/blob/development/docs/simulation.md#check-a-tps389001dser-reset), ask your agent to bind the six pins and probe the rail and EN. For a brownout check, add up **all** the time EN exceeds 0.6 V while the rail is below 3.0 V. Two short dips can exceed a 1 ms limit together. If the run says **Timestep too small**, the solver could not finish. The check has no result.
+On a board with a [TPS389001DSER supervisor](https://github.com/mattv8/trace/blob/development/docs/simulation.md#check-a-tps389001dser-reset), ask your agent to bind the six pins and probe the rail and EN. For a brownout check, add up **all** the time EN exceeds 0.6 V while the rail is below 3.0 V. Two short dips can exceed a 1 ms limit together. If the run says **Timestep too small**, the solver could not finish. The check has no result. The same holds if the board states operating limits for the part and a run leaves them: the result is **Unavailable** and names the limit.
 
 ## Next
 

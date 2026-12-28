@@ -7,6 +7,7 @@ from itertools import combinations
 from ..connectivity import Element, Wiring, graph, resolve_elements
 from ..devices import DEVICES
 from ..devices.decisions import shortest_decision
+from ..operating_limits import check_temperature, circuit_temperature, range_checks
 from .guards import lower_guards
 from .pads import emit_pads
 from .passives import PASSIVES, bias_guard, check_series, emit_passive
@@ -78,16 +79,18 @@ def _context(part: Element, parts: list[Element], corner: dict) -> dict:
     return derive(part, parts, corner) if derive else {}
 
 
-def _guards(parts: list[Element], faults: dict) -> list[dict]:
+def _guards(parts: list[Element], corner: dict) -> list[dict]:
     """The range checks of all parts, for `lower_guards`. A part with a fault does not use its data."""
     found = []
     for index, part in enumerate(parts):
-        if part.ref in faults:
+        if part.ref in corner.get("faults", {}):
             continue
+        check_temperature(part, corner)
         bias = bias_guard(part, index)
         declared = getattr(DEVICES.get(part.kind), "guards", None)
         found += [bias] if bias else []
         found += declared(part, index) if declared else []
+        found += range_checks(part, index)
     return found
 
 
@@ -243,8 +246,9 @@ def assemble(design: dict, bench: dict, corner: dict) -> Assembly:
         if within := shortest_decision(emitted):
             decides[part.ref] = within
     lines.extend(wiring.lines)
-    if "temperature_c" in corner:
-        lines.append(f".temp {corner['temperature_c']:.17g}")
+    temperature = circuit_temperature(parts, corner)
+    if temperature is not None:
+        lines.append(f".temp {temperature:.17g}")
     try:
         bench, located = _attach(design, bench, nodes, wiring.pins)
         bench, tolerances = tightened(bench, parts)
@@ -258,7 +262,7 @@ def assemble(design: dict, bench: dict, corner: dict) -> Assembly:
     circuit = [*lines[1:], *stimuli]
     if start:
         circuit = [*start.lower(circuit), start.hold(parts, bench["loads"], located)]
-    memories, guards = lower_guards(_guards(parts, faults), bench)
+    memories, guards = lower_guards(_guards(parts, corner), bench)
     circuit = [lines[0], *circuit, *pads, *probes, *memories]
     deck = "\n".join([*circuit, directive])
     if len(deck) > 1_048_576 or any(not math.isfinite(v) for p in parts for v in p.parameters.values()):

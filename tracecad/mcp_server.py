@@ -642,7 +642,8 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         """Bind a component to a model with pin_map {model terminal: component pin} and parameters, and save a revision.
         Needed for every part of a simulated design: add the part with schematic_apply, then bind it. pin_map must
         cover the part's connected pins. Read model_inspect for terminals and parameters; compare the pin numbers with
-        the datasheet."""
+        the datasheet. A packaged part also takes operating_limits, for example {"vdd-gnd": [-0.3, 3.6], "sink": [0, 0.001],
+        "temperature_c": [20, 30]}: a run in which the part leaves them gives no result."""
         return simulation.model_bind(store, name, expected, ref, binding, hosted=hosted)
 
     @expose
