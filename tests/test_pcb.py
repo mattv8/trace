@@ -326,6 +326,51 @@ def test_courtyard_overlap_is_reported(tmp_path, monkeypatch):
     assert any(f["code"] == "placement_overlap" for f in findings)
 
 
+def test_a_placed_part_matches_the_pads_the_router_gets(tmp_path, monkeypatch):
+    from tracecad import pcb
+
+    library(tmp_path, monkeypatch)
+    path = tmp_path / "footprints/Test.pretty/R.kicad_mod"
+    extra = '(pad "1" smd rect (at 0 2) (size 1 1) (layers "F.Cu"))'
+    path.write_text(FOOTPRINT.replace("(model", extra + "\n  (model"))
+    board = design()
+    board["components"] = board["components"][:1]
+    component = board["components"][0]
+    component["rotation"] = 90
+    component["pins"] = {"1": ""}
+    board["layers"] = 4
+    captured = []
+
+    def capture(pads, *args):
+        captured.extend(pads)
+        return [], [], []
+
+    monkeypatch.setattr(pcb, "route_multilayer", capture)
+    pcb.write_board(board, tmp_path / "board")
+    assert captured == pcb.place_part(component).pads
+    assert [pad["net"] for pad in captured] == ["unconnected-(R1-Pad1)", "", "unconnected-(R1-Pad1)_1"]
+
+
+def test_a_placed_part_matches_the_keepouts_the_router_gets(tmp_path, monkeypatch):
+    from tracecad import pcb
+
+    board = design()
+    board.update(width=60, height=60, layers=4)
+    component = {**board["components"][0], "footprint": "Espressif:ESP32-MINI-1",
+                 "x": 30, "y": 30, "rotation": 90, "pins": {}}
+    board["components"] = [component]
+    captured = []
+
+    def capture(pads, keepouts, *args):
+        captured.extend(keepouts)
+        return [], [], []
+
+    monkeypatch.setattr(pcb, "route_multilayer", capture)
+    pcb.write_board(board, tmp_path / "board")
+    assert captured
+    assert captured == pcb.place_part(component).keepouts
+
+
 def test_only_safe_stock_models_are_retained(tmp_path, monkeypatch):
     library(tmp_path, monkeypatch)
     path = tmp_path / "footprints" / "Test.pretty" / "R.kicad_mod"
