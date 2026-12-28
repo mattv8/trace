@@ -82,6 +82,18 @@ def adopt(db: str, store, name: str, email: str) -> None:
                               [owner["id"], *([existing["owner_id"]] if existing else [])]))
 
 
+def archive_project(name: str) -> dict:
+    principal = require()
+    with connect(principal.db, write=True) as conn:
+        project_id, _ = project_access(conn, name, principal.user_id, "share", lock=True)
+        timestamp = now()
+        conn.execute("UPDATE projects SET state = 'archived', updated_at = %s, archived_at = %s WHERE id = %s",
+                     (timestamp, timestamp, project_id))
+        audit(conn, principal.user_id, "project.archive", project_id=project_id,
+              target_type="project", target_id=project_id, source=principal.source)
+    return {}
+
+
 def install(app, store) -> None:
     @app.get("/api/archived-projects")
     def archived_projects():
@@ -324,15 +336,7 @@ def install(app, store) -> None:
 
     @app.post("/api/projects/{name}/archive")
     def archive(name: str):
-        principal = require()
-        with connect(principal.db, write=True) as conn:
-            project_id, _ = project_access(conn, name, principal.user_id, "share", lock=True)
-            timestamp = now()
-            conn.execute("UPDATE projects SET state = 'archived', updated_at = %s, archived_at = %s WHERE id = %s",
-                         (timestamp, timestamp, project_id))
-            audit(conn, principal.user_id, "project.archive", project_id=project_id,
-                  target_type="project", target_id=project_id, source=principal.source)
-        return {}
+        return archive_project(name)
 
     @app.post("/api/projects/{name}/unarchive")
     def unarchive(name: str):

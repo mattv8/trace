@@ -167,6 +167,9 @@ class Store:
                     job = _read_json(directory / "job.json")
                 except FileNotFoundError:
                     continue
+                # A candidate's files describe an unpublished edit, never its base revision.
+                if job.get("kind") == "route_candidate":
+                    continue
                 if revision is None or job.get("revision") == selected:
                     jobs.append((job, directory.stat().st_mtime_ns))
         jobs.sort(key=lambda item: (item[0].get("created_at", ""), item[1]), reverse=True)
@@ -310,7 +313,8 @@ class Store:
                 seen.add(listing)
                 yield listing
 
-    def save(self, design: dict, expected: str | None, *, attribution: dict | None = None) -> dict:
+    def save(self, design: dict, expected: str | None, *, attribution: dict | None = None,
+             checked_route: dict[str, str] | None = None) -> dict:
         if not isinstance(design, dict):
             raise ValueError("design must be an object")  # noqa: TRY004 - invalid project input
         name = _slug(design.get("name"))
@@ -323,7 +327,18 @@ class Store:
             candidate = design
             if expected is not None and design.get("evidence"):
                 candidate = _reopen_reviews(design, destination.parent / expected)
-            findings = generate_design(candidate, destination, self._earlier_no_connects(name, expected))
+            if checked_route is None:
+                findings = generate_design(candidate, destination, self._earlier_no_connects(name, expected))
+            else:
+                from tracecad.engine import generate_route_candidate
+
+                findings = generate_route_candidate(candidate, candidate["routing"], destination)
+                # Review status can reopen in design.json; KiCad must see exactly the checked native files.
+                if any(item["severity"] == "error" for item in findings) or any(
+                    hashlib.sha256((destination / filename).read_bytes()).hexdigest() != checked_route[filename]
+                    for filename in SOURCE_FILES if filename != "design.json"
+                ):
+                    raise RevisionConflict("candidate sources changed; run pcb_route_check again")
             if expected is not None and candidate.get("evidence"):
                 previous, manifest = self._revision(name, expected)
                 source_changed = any(

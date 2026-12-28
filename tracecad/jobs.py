@@ -163,10 +163,16 @@ class Jobs:
         return self.store.source(name, revision)
 
     def submit(self, name: str, revision: str, kind: str) -> dict:
-        from .identity.accounting import submit_job
-
         if not isinstance(kind, str) or kind not in KINDS:
             raise ValueError("invalid job kind")
+        return self._submit(name, revision, kind)
+
+    def submit_route_candidate(self, name: str, revision: str, source: Path) -> dict:
+        return self._submit(name, revision, "route_candidate", source)
+
+    def _submit(self, name: str, revision: str, kind: str, source: Path | None = None) -> dict:
+        from .identity.accounting import submit_job
+
         self._revision(name, revision)
         root = self._project_jobs(name)
         with _lock(root / ".queue.lock"):
@@ -183,12 +189,50 @@ class Jobs:
                 with submit_job(self.store, name, job):
                     directory.mkdir(mode=0o700, parents=True)
                     created = True
+                    if source is not None:
+                        candidate = directory / "candidate"
+                        candidate.mkdir(mode=0o700)
+                        for filename in SOURCE_FILES:
+                            original = source / filename
+                            if not _regular_file(original):
+                                raise ValueError(f"invalid source file: {filename}")
+                            shutil.copyfile(original, candidate / filename)
+                        job["source_digests"] = {
+                            filename: _digest(candidate / filename) for filename in SOURCE_FILES
+                        }
                     _write_job(directory / "job.json", job)
             except BaseException:
                 if created:
                     shutil.rmtree(directory)
                 raise
             return job
+
+    def checked_route(self, name: str, revision: str, job_id: str) -> tuple[dict, dict]:
+        try:
+            job = self.get(name, job_id)
+            if (job.get("kind") != "route_candidate" or job.get("revision") != revision
+                    or job.get("status") != "ready" or not isinstance(job.get("findings"), list)
+                    or any(not isinstance(f, dict) or f.get("severity") == "error" for f in job["findings"])):
+                raise ValueError("route candidate is not checked")
+            self._revision(name, revision)
+            source = self._directory(name, job_id) / "candidate"
+            digests = job.get("source_digests")
+            if not isinstance(digests, dict) or set(digests) != set(SOURCE_FILES):
+                raise ValueError("route candidate inputs changed")
+            contents = {}
+            for filename in SOURCE_FILES:
+                path = source / filename
+                if not _regular_file(path):
+                    raise ValueError("route candidate inputs changed")
+                contents[filename] = path.read_bytes()
+                if hashlib.sha256(contents[filename]).hexdigest() != digests[filename]:
+                    raise ValueError("route candidate inputs changed")
+            design = json.loads(contents["design.json"])
+            if not isinstance(design, dict):
+                raise TypeError("invalid candidate design")
+            return design, digests
+        except (OSError, TypeError, KeyError) as exc:
+            raise ValueError("route candidate is unavailable") from exc
 
     def _jobs(self, root: Path):
         if not root.exists():
@@ -247,7 +291,8 @@ class Jobs:
         source = self.store.source(name, revision) / "board.kicad_pcb"
         for job in self._jobs(self._project_jobs(name)):
             path = self._directory(name, job["id"]) / "files" / source.name
-            if (job.get("revision") != revision or job.get("status") not in {"ready", "partial", "failed"}
+            if (job.get("kind") == "route_candidate" or job.get("revision") != revision
+                    or job.get("status") not in {"ready", "partial", "failed"}
                     or source.name not in job.get("files", []) or not _regular_file(path)):
                 continue
             # A job whose zones were not filled publishes its copy of the source.
@@ -422,9 +467,11 @@ class Jobs:
         job.pop("duration_ms", None)
         _write_job(directory / "job.json", job)
         try:
-            if job["kind"] not in KINDS:
+            if job["kind"] not in KINDS | {"route_candidate"}:
                 raise ValueError("invalid job kind")
             source = self._revision(name, job["revision"])
+            if job["kind"] == "route_candidate":
+                source = directory / "candidate"
             with tempfile.TemporaryDirectory(prefix=".work-", dir=directory) as temporary:
                 work = Path(temporary)
                 source_copy, output = work / "source", work / "output"
@@ -435,6 +482,10 @@ class Jobs:
                     if not _regular_file(original):
                         raise ValueError(f"invalid source file: {filename}")
                     shutil.copyfile(original, source_copy / filename)
+                if job["kind"] == "route_candidate":
+                    digests = {filename: _digest(source_copy / filename) for filename in SOURCE_FILES}
+                    if digests != job.get("source_digests"):
+                        raise ValueError("route candidate inputs changed")
                 self._revision(name, job["revision"])
                 if job["kind"] == "manufacturing":
                     findings = self.store.inspect(name, job["revision"]).get("findings", [])
@@ -442,7 +493,13 @@ class Jobs:
                     result = run_job(source_copy, output, job["kind"], generation_findings=findings,
                                      revision=job["revision"], firmware=firmware)
                 else:
-                    result = run_job(source_copy, output, job["kind"])
+                    kind = "checks" if job["kind"] == "route_candidate" else job["kind"]
+                    result = run_job(source_copy, output, kind)
+                if job["kind"] == "route_candidate" and any(
+                    not _regular_file(source_copy / filename) or _digest(source_copy / filename) != digests[filename]
+                    for filename in SOURCE_FILES
+                ):
+                    raise ValueError("checked inputs changed")
                 if result.get("status") not in {"ready", "partial", "failed"} or not isinstance(result.get("findings"), list):
                     raise ValueError("invalid worker result")
                 files = directory / "files"

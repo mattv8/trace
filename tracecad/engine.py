@@ -10,6 +10,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
+    ValidationError,
     field_validator,
     model_validator,
 )
@@ -246,7 +247,20 @@ def review_findings(data: dict) -> list[dict]:
 
 
 def generate(design: dict, dest: Path, earlier_no_connects=()) -> list[dict]:
-    data = Design.model_validate(design).model_dump(exclude_none=True)
+    return _generate(Design.model_validate(design), dest, earlier_no_connects)
+
+
+def generate_route_candidate(design: dict, routing: dict, dest: Path) -> list[dict]:
+    try:
+        explicit = {"fingerprint": "0" * 64, **routing}
+        data = Design.model_validate({**design, "autoroute": True, "routing": explicit})
+    except ValidationError as error:
+        return [{"severity": "error", "code": "invalid_routing", "message": str(error)}]
+    return _generate(data, dest, (), strict_routing=True, fingerprint_supplied="fingerprint" in routing)
+
+
+def _generate(design: Design, dest: Path, earlier_no_connects, *, strict_routing=False, fingerprint_supplied=False):
+    data = design.model_dump(exclude_none=True)
     clearance, edge_clearance, track_width = (
         (CLEARANCE_MM, EDGE_CLEARANCE_MM, SIGNAL_WIDTH_MM)
         if data["layers"] == 4 else (CLEARANCE, EDGE_CLEARANCE, TRACE_WIDTH)
@@ -270,7 +284,8 @@ def generate(design: dict, dest: Path, earlier_no_connects=()) -> list[dict]:
         }]},
     }) + "\n")
     generate_schematic(data, dest / "board.kicad_sch")
-    board = write_board(data, dest / "board.kicad_pcb", earlier_no_connects)
+    board = write_board(data, dest / "board.kicad_pcb", earlier_no_connects,
+                        strict_routing=strict_routing, fingerprint_supplied=fingerprint_supplied)
     if board.restamped is not None:
         data["routing"]["fingerprint"] = board.restamped
     (dest / "design.json").write_text(json.dumps(data, indent=2) + "\n")

@@ -159,7 +159,7 @@ class ScopedStore:
         authorize(name, "read")
         return self._store.pin_trace_dir(name)
 
-    def save(self, design: dict, expected: str | None) -> dict:
+    def save(self, design: dict, expected: str | None, *, checked_route: dict[str, str] | None = None) -> dict:
         principal = require()
         if not isinstance(design, dict):
             raise ValueError("design must be an object")  # noqa: TRY004 - invalid project input
@@ -179,7 +179,7 @@ class ScopedStore:
                     result = self._store.inspect(name)
                 else:
                     receipt = self._receipt(project_id, principal, "project.save")
-                    result = self._store.save(design, expected, attribution=receipt)
+                    result = self._store.save(design, expected, attribution=receipt, checked_route=checked_route)
                 self._recover(conn, name, project_id, result["history"])
                 if expected is None:
                     conn.execute("UPDATE projects SET state = 'active', updated_at = %s WHERE id = %s", (now(), project_id))

@@ -5,7 +5,9 @@ import inspect
 import json
 import os
 import shlex
+import tempfile
 from functools import partial, wraps
+from pathlib import Path
 from typing import Annotated
 from urllib.parse import quote
 
@@ -30,7 +32,7 @@ from .lab_runs.texts import invalid_text
 from .onboarding import mcp_workspace_status, sanitize_base_url
 from .parts import create_lookup
 from .sim import tools as simulation
-from .store import Store
+from .store import RevisionConflict, Store
 from .system_notes_guide import ADD_PARTS_PROMPT, SETUP_PROMPT
 
 LAYOUT_GUIDANCE = (
@@ -137,6 +139,14 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
     def project_list() -> list[dict]:
         """List the projects you can open, each with its current head revision."""
         return store.list()
+
+    if enforced:
+        @expose
+        def project_archive(name: str) -> dict:
+            """Archive a project owned by the caller. The owner can restore it from the web account page."""
+            from .identity.projects import archive_project
+
+            return archive_project(name)
 
     @expose
     def workspace_status() -> dict[str, object]:
@@ -311,6 +321,10 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         an ideal model stays ideal. A new part in a design with a simulation_spec needs model_bind.
         """
         design = design_at(name, expected)
+        replace_components(design, upsert, remove)
+        return store.save(design, expected)
+
+    def replace_components(design: dict, upsert: list[dict], remove: list[str]) -> None:
         refs = [component.get("ref") for component in upsert]
         if any(not isinstance(ref, str) or not ref for ref in refs) or len(set(refs)) != len(refs):
             raise ValueError("upsert references must be unique nonempty strings")
@@ -325,7 +339,6 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
             replacements.pop(component["ref"], component)
             for component in components if component["ref"] not in remove
         ] + list(replacements.values())
-        return store.save(design, expected)
 
     @expose
     def schematic_trace_net(name: str, net: str, revision: str | None = None) -> list[dict]:
@@ -361,6 +374,39 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
             raise ValueError("unknown component reference")
         component.update(x=x, y=y, rotation=rotation)
         return store.save(design, expected)
+
+    @expose
+    def pcb_route_check(name: str, expected: str, upsert: list[dict], remove: list[str], routing: dict) -> dict:
+        """Check a four-layer component edit and complete explicit copper without changing the head.
+
+        Use schematic_apply's full component replacements and removed refs (or empty lists). Supply routing as
+        {segments: [[net,x1,y1,x2,y2,layer], ...], vias: [[net,x,y], ...]} in mm, including unchanged copper.
+        Omit fingerprint to bind to the edited pads; a supplied fingerprint must match. No autoroute fallback.
+        Fix rejected findings or follow job_status for native ERC, DRC and parity. If ready, call pcb_route_apply
+        with the same expected head and job id.
+        """
+        from .engine import generate_route_candidate
+
+        project = store.inspect(name)
+        if project["revision"] != expected:
+            raise RevisionConflict("revision conflict")
+        design = project["design"]
+        replace_components(design, upsert, remove)
+        with tempfile.TemporaryDirectory(prefix="trace-route-") as temporary:
+            source = Path(temporary)
+            findings = generate_route_candidate(design, routing, source)
+            if any(item["severity"] == "error" for item in findings):
+                return {"status": "rejected", "findings": findings}
+            return jobs.submit_route_candidate(name, expected, source)
+
+    @expose
+    def pcb_route_apply(name: str, expected: str, id: str) -> dict:
+        """Save the ready pcb_route_check job's components and copper as one revision. If the head or native
+        sources changed, inspect the current design and check a new candidate. Firmware must be reused separately."""
+        design, digests = jobs.checked_route(name, expected, id)
+        if design["name"] != name:
+            raise ValueError("candidate project mismatch")
+        return store.save(design, expected, checked_route=digests)
 
     @expose
     def pcb_route(name: str, expected: str) -> dict:

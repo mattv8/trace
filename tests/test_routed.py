@@ -24,6 +24,15 @@ def test_routing_accepts_json_lists_and_rejects_coercion():
         Design.model_validate(data)
 
 
+def test_only_through_hole_ground_can_rely_on_the_inner_plane_without_tracks():
+    pads = [{"net": "GND", "shape": box(x, 2, x + 1, 3), "front": True, "through": True}
+            for x in (3, 8)]
+    empty = {"segments": [], "vias": []}
+    assert not routed.validate(empty, pads, [], 20, 20)[2]
+    pads[0]["through"] = False
+    assert routed.validate(empty, pads, [], 20, 20)[2][0]["code"] == "invalid_routing"
+
+
 def test_fingerprint_tracks_geometry_and_flags():
     pad = {"net": "A", "shape": box(2, 2, 3, 3), "center": (2.5, 2.5), "front": True,
            "through": False, "stencil_only": False}

@@ -67,7 +67,7 @@ def _reconcile(conn, store, user_id=None):
     rows = conn.execute(
         """SELECT j.id, j.job_id, p.slug FROM job_usage j
            JOIN projects p ON p.id = j.project_id
-           WHERE j.job_kind IN ('preview', 'checks', 'manufacturing')
+           WHERE j.job_kind IN ('preview', 'checks', 'manufacturing', 'route_candidate')
              AND j.status IN ('queued', 'running')
              AND (%s::text IS NULL OR j.user_id = %s) FOR UPDATE OF j""", (user_id, user_id),
     ).fetchall()
@@ -358,7 +358,7 @@ def submit_job(store, name, job):
         _reconcile(conn, getattr(store, "_store", store), principal.user_id)
         pending = conn.execute(
             """SELECT count(*) AS n FROM job_usage WHERE user_id = %s
-               AND job_kind IN ('preview', 'checks', 'manufacturing')
+               AND job_kind IN ('preview', 'checks', 'manufacturing', 'route_candidate')
                AND status IN ('queued', 'running')""", (principal.user_id,),
         ).fetchone()["n"]
         if pending >= 2:

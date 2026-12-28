@@ -17,6 +17,7 @@ _CHECKERS = CapacityLimiter(4)  # The account database may be slow, and an async
 
 HOSTED_TOOLS: dict[str, str | None] = {
     "project_list": None,
+    "project_archive": "share",
     "workspace_status": None,
     "design_schema": None,
     "project_create": None,
@@ -41,6 +42,8 @@ HOSTED_TOOLS: dict[str, str | None] = {
     "pcb_read": "read",
     "pcb_place": "write",
     "pcb_route": "write",
+    "pcb_route_check": "write",
+    "pcb_route_apply": "write",
     "pcb_arrange": "write",
     "component_lookup": None,
     "component_search": None,

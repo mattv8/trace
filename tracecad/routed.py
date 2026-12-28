@@ -87,6 +87,9 @@ def validate(routing, pads, keepouts, width, height):
             vias.append((net, x, y))
             copper.append((net, Point(x, y), VIA_RADIUS_MM, set(range(4)), True))
         supplied = {item[0] for item in copper}
+        # Through-hole pads can connect directly to the generated In1.Cu plane. DRC checks the fill.
+        if "GND" in nets and all(pad["through"] for pad in pads if pad["net"] == "GND"):
+            supplied.add("GND")
         for name, count in nets.items():
             if count > 1 and name not in supplied:
                 raise ValueError(f"missing explicit copper for {name}")
