@@ -37,8 +37,10 @@ coverage counts requirements with assertions, including failing assertions.
 `KNOWN_FAULT` names a part whose pinned model version can show a wrong state
 without any other message, and the version that cures it. Remove the binding's
 `digest` to use the current version, and check your results again.
-An unavailable run has no usable measurements. Checks use the full solver
-waveform; the chart may show fewer points.
+An unavailable run has no usable measurements. `CONVERGENCE: Timestep too
+small` means ngspice stopped before it could solve the transient. Even if it
+wrote samples, Lab returns no waveform or checks for that run. For a completed
+run, checks use the full solver waveform; the chart may show fewer points.
 
 ## Stored results
 

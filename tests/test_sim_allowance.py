@@ -580,7 +580,8 @@ assert not select.select([sys.stdin], [], [], 0.1)[0], "the input has ended, whi
 out = sys.stdout.buffer
 out.write(b"Note: a message\\n Reference value :  5.00000e-01\\r"); out.flush()
 time.sleep({pause})
-if {code}: sys.stderr.write("{message}"); sys.exit({code})
+sys.stderr.write("{message}"); sys.stderr.flush()
+if {code}: sys.exit({code})
 out.write(b"\\nTitle: t\\nCommand: ngspice-42, Build\\nFlags: real\\nNo. Variables: 2\\nNo. Points: 3       \\nVariables:\\n\\t0\\ttime\\ttime\\n\\t1\\tv(out)\\tvoltage\\nBinary:\\n")
 out.write(struct.pack("<6d", 0, 0, 0.5, 1, 1, 0.1 + 0.2) + b"\\nngspice-42 done\\n")
 """
@@ -632,6 +633,24 @@ def test_an_imported_model_can_be_ended(isolated_run, options, code):
 def test_a_failed_imported_model_shows_no_message_of_its_solver(isolated_run):
     with pytest.raises(ValueError, match="^Isolated simulation failed or exceeded its limits$"):
         isolated_run(code=1, message="Error: secretfixture")
+
+
+@pytest.mark.parametrize("code", [0, 1])
+@pytest.mark.parametrize("prefix", ["", "doAnalyses: TRAN: "])
+def test_an_imported_timestep_abort_refuses_even_a_complete_plot(isolated_run, code, prefix):
+    with pytest.raises(ValueError, match="Timestep too small.*converg") as error:
+        isolated_run(code=code, message=f"{prefix}Timestep too small; secret_node", pause=0)
+    assert "secret_node" not in str(error.value)
+
+
+def test_streamed_operating_point_takes_precedence_over_timestep():
+    messages = pipe.Messages(ngspice.PATTERNS)
+    messages.feed(b"Warning: source stepping failed\n"
+                  b"doAnalyses: TRAN: Timestep too small; secret_node\n")
+    messages.finish()
+    with pytest.raises(ValueError, match="^OPERATING_POINT: ") as error:
+        ngspice.refuse_failed(0, messages.found, "generic")
+    assert "secret_node" not in str(error.value)
 
 
 @pytest.mark.parametrize("path", ["study", "coupling", "qualification", "gate", "loop gain"])

@@ -230,7 +230,7 @@ def test_a_run_that_stops_later_is_not_blamed_on_its_start():
         pytest.skip("ngspice is not installed")
     deck = WITHOUT_START.replace("v=(v(a)>0.5) ? 0 : 1", "i=(time>0.4m) ? 1e3*(((v(a)>0.5) ? 0 : 1)-v(a)) : 0")
     directive, settings = ANALYSES["tran"]
-    with pytest.raises(ValueError, match="^Simulation failed or exceeded its limits$"):
+    with pytest.raises(ValueError, match="Timestep too small.*converg"):
         ngspice.run({"deck": deck + directive, "vectors": ["v(a)"]},
                     {"analysis": "tran", "probes": [{"id": "v", "kind": "voltage"}], **settings})
 
@@ -255,7 +255,7 @@ def test_a_private_model_without_a_settled_state_shows_none_of_its_text(monkeypa
 
 GMIN_FAILED = ("Warning: True gmin stepping failed", "^OPERATING_POINT: ")
 SOURCE_FAILED = ("Warning: source stepping failed; doAnalyses: TRAN:  Timestep too small; time = 0.00042", "^OPERATING_POINT: ")
-STOPPED_LATER = ("doAnalyses: TRAN:  Timestep too small; time = 0.00042", "imulation failed or exceeded its limits$")
+STOPPED_LATER = ("doAnalyses: TRAN:  Timestep too small; time = 0.00042", "Timestep too small.*converg")
 
 
 @pytest.mark.parametrize(("private", "ending", "printed", "message"), [
@@ -413,6 +413,28 @@ def install_solver(path, version, on_probe="", on_run=""):
         f"{on_run}\ncat > result.raw <<'EOF'\n{RAW}EOF\n"
     )
     path.chmod(0o755)
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("code", [0, 1])
+@pytest.mark.parametrize("prefix", ["", "doAnalyses: TRAN: "])
+def test_batch_timestep_abort_refuses_even_a_complete_plot(tmp_path, monkeypatch, private, code, prefix):
+    solver = tmp_path / "solver"
+    plot = f"cat <<'EOF'\n{RAW}EOF\n"
+    solver.write_text(
+        "#!/bin/sh\n"
+        f"echo '{prefix}Timestep too small; secret_node' >&2\n"
+        + (plot if private else plot.replace("cat <<", "cat > result.raw <<"))
+        + f"echo 'ngspice-42 done'\nexit {code}\n"
+    )
+    solver.chmod(0o755)
+    monkeypatch.setattr(ngspice.shutil, "which", lambda _: str(solver))
+    monkeypatch.setattr(ngspice, "_version", lambda _: "42")
+    monkeypatch.setattr(ngspice, "_image_without_volumes", lambda *_: True)
+    monkeypatch.setenv("TRACE_NGSPICE_IMAGE", "sha256:" + "a" * 64)
+    with pytest.raises(ValueError, match="Timestep too small.*converg") as error:
+        ngspice._solve("Trace electrical analysis\n.tran 1 1", ["v(n1)", "v(n2)"], private)
+    assert "secret_node" not in str(error.value)
 
 
 def solve_version():
