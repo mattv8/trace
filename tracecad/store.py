@@ -8,12 +8,15 @@ import re
 import shutil
 import tempfile
 import uuid
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
 SOURCE_FILES = ("design.json", "board.kicad_pro", "board.kicad_sch", "board.kicad_pcb")
 NO_CONNECT_HISTORY_LIMIT = 32
+HISTORY_LIMIT = 200
+UNREVIEWED_KEYS = frozenset({"evidence", "notes"})
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 IDENTIFIER = re.compile(r"[0-9a-f]{32}\Z")
 
@@ -69,6 +72,12 @@ def _modified_at(directory):
         return None
 
 
+def reopens(identifier: str, ruled: Collection[str]) -> bool:
+    """Say whether a design change reopens this record."""
+    return (identifier in {"engineering-review", "pin-review"} or identifier in ruled
+            or identifier.startswith(("pcbway-", "overhang-")))
+
+
 def _reopen_reviews(design: dict, previous: Path, *, source_changed=False) -> dict:
     from .engine import Design
     from .engineering import reopened_ids
@@ -78,14 +87,10 @@ def _reopen_reviews(design: dict, previous: Path, *, source_changed=False) -> di
     if not isinstance(prior, dict):
         prior = {}
     if source_changed or any(current.get(key) != prior.get(key) for key in current.keys() | prior.keys()
-                             if key not in {"evidence", "notes"}):
+                             if key not in UNREVIEWED_KEYS):
         reopened = reopened_ids(current) | reopened_ids(prior)
         for entry in current["evidence"]:
-            if (
-                entry["id"] in {"engineering-review", "pin-review"}
-                or entry["id"] in reopened
-                or entry["id"].startswith(("pcbway-", "overhang-"))
-            ):
+            if reopens(entry["id"], reopened):
                 entry["status"] = "open"
     return current
 
@@ -181,6 +186,40 @@ class Store:
 
     def source(self, name: str, revision: str) -> Path:
         return self._source_revision(name, revision)[0]
+
+    def designs(self, name: str, revision: str, limit: int = HISTORY_LIMIT) -> Iterator[tuple[str, dict | None, dict[str, str]]]:
+        """Walk verified designs newest first, marking unreadable or truncated revisions."""
+        _identifier(revision)
+        history = self._head(name)["history"]
+        if revision not in history:
+            raise FileNotFoundError(revision)
+        revisions = history[history.index(revision):]
+
+        def walk():
+            for index, item in enumerate(revisions):
+                if index >= limit:
+                    yield item, None, {}
+                    return
+                try:
+                    directory = self._project(name) / "revisions" / _identifier(item)
+                    manifest = _read_json(directory / "manifest.json")
+                    digests = manifest["digests"]
+                    if not isinstance(digests, dict) or not all(
+                        isinstance(digests.get(filename), str) for filename in SOURCE_FILES
+                    ):
+                        raise TypeError("invalid revision digests")
+                    content = (directory / "design.json").read_bytes()
+                    if hashlib.sha256(content).hexdigest() != digests["design.json"]:
+                        raise ValueError("revision design has changed")
+                    design = json.loads(content)
+                    if not isinstance(design, dict):
+                        raise TypeError("invalid revision")
+                except (OSError, ValueError, KeyError, TypeError, RecursionError, UnicodeError):
+                    yield item, None, {}
+                    continue
+                yield item, design, digests
+
+        return walk()
 
     def _source_revision(self, name, revision):
         _identifier(revision)
@@ -323,10 +362,17 @@ class Store:
 
         def generate(destination):
             from tracecad.engine import generate as generate_design
+            from tracecad.engineering import keep_model_rules
 
             candidate = design
-            if expected is not None and design.get("evidence"):
-                candidate = _reopen_reviews(design, destination.parent / expected)
+            if expected is not None:
+                try:
+                    previous_design = _read_json(destination.parent / expected / "design.json")
+                except (OSError, ValueError, TypeError, RecursionError):
+                    previous_design = None
+                candidate = keep_model_rules(candidate, previous_design)
+                if candidate.get("evidence"):
+                    candidate = _reopen_reviews(candidate, destination.parent / expected)
             if checked_route is None:
                 findings = generate_design(candidate, destination, self._earlier_no_connects(name, expected))
             else:

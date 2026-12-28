@@ -109,7 +109,6 @@ export interface DisplayStep { id: GateStepId; label: string; status: DisplaySte
 export interface PackageView {
   state: PackageState
   summary: string
-  checksLine: string
   jobId: string
   evidenceRevision?: string
   steps: DisplayStep[]
@@ -261,19 +260,19 @@ function errorBlockers(findings: Finding[]): GateBlocker[] {
     .map((finding) => ({ code: finding.code, message: finding.message, step: 'checks', ...(finding.ref ? { ref: finding.ref } : {}) }))
 }
 
-function emptyView(state: PackageState, summary: string, checksLine: string): PackageView {
-  return { state, summary, checksLine, jobId: '', steps: [], blockers: [], submissionFiles: [], reviewFiles: [] }
+function emptyView(state: PackageState, summary: string): PackageView {
+  return { state, summary, jobId: '', steps: [], blockers: [], submissionFiles: [], reviewFiles: [] }
 }
 
 function notRunView(current: string, older: boolean): PackageView {
   const summary = older ? `Viewing an older revision. Current is ${shortRevision(current)}.` : 'Not run for this revision'
-  return emptyView('idle', summary, older ? 'Submission: Viewing an older revision' : 'Submission: Not run for this revision')
+  return emptyView('idle', summary)
 }
 
 function jobWithoutGateView(job: Job, current: string, older: boolean): PackageView {
   if (job.status === 'ready') return notRunView(current, older)
   const blockers = [blocker('job_not_ready', `The manufacturing job finished as ${job.status}, not ready.`, 'manufacturing'), ...errorBlockers(job.findings)]
-  return { ...emptyView('blocked', blockedSummary(blockers.length), `Submission: ${blockedSummary(blockers.length)}`), jobId: job.id, blockers }
+  return { ...emptyView('blocked', blockedSummary(blockers.length)), jobId: job.id, blockers }
 }
 
 function staleView(gate: Gate, current: string, older: boolean): PackageView {
@@ -283,7 +282,6 @@ function staleView(gate: Gate, current: string, older: boolean): PackageView {
   return {
     state: 'stale',
     summary,
-    checksLine: older ? 'Submission: Viewing an older revision' : 'Submission: Not run for this revision',
     jobId: gate.job_id,
     evidenceRevision: gate.revision,
     steps: displaySteps(gate),
@@ -309,7 +307,7 @@ export function packageView(project: Project): PackageView {
   const gate = job.gate
   const historical = job.revision !== project.revision
   if (!historical && (isActive(job) || (gate && isInProgress(gate)))) {
-    return { ...emptyView('running', 'Running…', 'Submission: Running'), jobId: gate?.job_id ?? '', steps: gate ? displaySteps(gate) : [], evidenceRevision: gate?.revision }
+    return { ...emptyView('running', 'Running…'), jobId: gate?.job_id ?? '', steps: gate ? displaySteps(gate) : [], evidenceRevision: gate?.revision }
   }
   if (!gate) return historical ? notRunView(current, older) : jobWithoutGateView(job, current, older)
   if (older || hasRevisionMismatch(current, gate)) return staleView(gate, current, older)
@@ -318,12 +316,12 @@ export function packageView(project: Project): PackageView {
   const base = { jobId: gate.job_id, evidenceRevision: gate.revision, steps: displaySteps(gate), reviewFiles: reviewFilesOf(gate) }
   if (gate.status === 'eligible' && gate.blockers.length === 0 && issues.length === 0) {
     return {
-      ...base, state: 'eligible', summary: `Ready for operator review${gate.firmware?.status === 'exception' ? ' with firmware exceptions' : ''} at revision ${shortRevision(gate.revision)}`, checksLine: gate.firmware?.status === 'exception' ? 'Submission: Ready for operator review with firmware exceptions' : 'Submission: Ready for operator review',
+      ...base, state: 'eligible', summary: `Ready for operator review${gate.firmware?.status === 'exception' ? ' with firmware exceptions' : ''} at revision ${shortRevision(gate.revision)}`,
       blockers: [], submissionFiles: unique(gate.submission_files),
     }
   }
   const blockers = [...gate.blockers, ...issues]
-  return { ...base, state: 'blocked', summary: blockedSummary(blockers.length), checksLine: `Submission: ${blockedSummary(blockers.length)}`, blockers, submissionFiles: [] }
+  return { ...base, state: 'blocked', summary: blockedSummary(blockers.length), blockers, submissionFiles: [] }
 }
 
 function canonical(value: unknown): string {
@@ -340,7 +338,7 @@ export function revalidatePackageView(project: Project, view: PackageView, quali
   const { can_review: _canReview, ...evaluation } = qualification ?? { can_review: false }
   if (qualification && gate?.firmware && canonical(gate.firmware) === canonical(evaluation)) return view
   const message = qualification ? 'Firmware qualification changed. Run the package again.' : 'Checking current firmware qualification.'
-  return { ...view, state: 'blocked', summary: message, checksLine: `Submission: ${message}`, submissionFiles: [],
+  return { ...view, state: 'blocked', summary: message, submissionFiles: [],
     steps: view.steps.map(step => step.id === 'firmware' ? { ...step, status: 'stale', detail: message } : step),
     blockers: [...view.blockers, blocker('firmware_changed', message, 'firmware')] }
 }

@@ -102,6 +102,17 @@ def _firmware_binding(design: dict, revision: str, snapshot: dict) -> dict:
             "evaluation": evaluate(design, revision, snapshot), "snapshot": {"runs": snapshot["runs"]}}
 
 
+def _withdraw(job: dict, message: str) -> dict:
+    return {**job, "gate": {**job["gate"], "status": "blocked", "submission_files": [], "blockers": [{
+        "step": "submission_package", "code": "stale", "message": message,
+    }]}, "files": [filename for filename in job.get("files", []) if filename != SUBMISSION]}
+
+
+def _identified(job: dict) -> bool:
+    """Only complete string identities can participate in package ordering."""
+    return all(isinstance(job.get(key), str) for key in ("id", "revision", "created_at"))
+
+
 class Jobs:
     def __init__(self, store):
         self.store = store
@@ -250,6 +261,37 @@ class Jobs:
             except (OSError, ValueError, RecursionError):
                 continue
 
+    def refreshed(self, project: dict) -> dict:
+        """Inspect returns stored jobs; get detects packages superseded or invalidated by changed evidence.
+
+        Refresh eligible packages and leave all other jobs as they are.
+        """
+        if "jobs" not in project:
+            return dict(project)
+        latest = {}
+        for job in project["jobs"]:
+            if job.get("kind") == "manufacturing" and _identified(job):
+                revision, created = job["revision"], job["created_at"]
+                if revision not in latest or created > latest[revision][0]:
+                    latest[revision] = (created, {job["id"]})
+                elif created == latest[revision][0]:
+                    latest[revision][1].add(job["id"])
+        history = project.get("history") or []
+        result = []
+        for job in project["jobs"]:
+            if not isinstance(job.get("gate"), dict) or job["gate"].get("status") != "eligible":
+                result.append(job)
+                continue
+            if not _identified(job):
+                result.append(_withdraw(job, "Qualification evidence changed or is unavailable."))
+                continue
+            newest = latest.get(job["revision"])
+            if (history and job["revision"] != history[0]) or (newest is not None and newest[1] != {job["id"]}):
+                result.append(_withdraw(job, "A newer revision or manufacturing attempt supersedes this package."))
+            else:
+                result.append(self.get(project["name"], job["id"]))
+        return {**project, "jobs": result}
+
     def get(self, name: str, job_id: str) -> dict:
         directory = self._directory(name, job_id)
         job = json.loads((directory / "job.json").read_text())
@@ -258,7 +300,8 @@ class Jobs:
         gate = job.get("gate")
         if isinstance(gate, dict) and gate.get("status") == "eligible":
             newer = any(other.get("kind") == "manufacturing" and other.get("revision") == job["revision"]
-                        and other["id"] != job_id and other["created_at"] >= job["created_at"]
+                        and other["id"] != job_id and isinstance(other.get("created_at"), str)
+                        and other["created_at"] >= job["created_at"]
                         for other in self._jobs(directory.parent))
             try:
                 from .pcbway import _firmware_reasons
@@ -269,16 +312,17 @@ class Jobs:
                                   or gate.get("firmware") != current.get("evaluation")
                                   or bool(_firmware_reasons(design, job["revision"], current)))
                 self._verify_model_gate(directory, design, job["revision"], gate)
+                if design.get("simulation_spec") is not None:
+                    from .sim.qualification import reasons as general_reasons
+
+                    report = self._read_general_report(directory, gate, SUBMISSION)
+                    if general_reasons(report, design, job["revision"]):
+                        raise FileNotFoundError(SUBMISSION)
             except Exception:  # noqa: BLE001 - unavailable evidence must invalidate the package
                 evidence_stale = True
             if newer or self.store.inspect(name)["revision"] != job["revision"] or evidence_stale:
-                gate.update(status="blocked", submission_files=[], blockers=[{
-                    "step": "submission_package", "code": "stale",
-                    "message": ("Qualification evidence changed or is unavailable."
-                                if evidence_stale else
-                                "A newer revision or manufacturing attempt supersedes this package."),
-                }])
-                job["files"] = [f for f in job["files"] if f != SUBMISSION]
+                return _withdraw(job, "Qualification evidence changed or is unavailable." if evidence_stale else
+                                 "A newer revision or manufacturing attempt supersedes this package.")
         return job
 
     def is_pending(self) -> bool:
@@ -429,16 +473,19 @@ class Jobs:
         from .sim.qualification import reasons as general_reasons
         from .sim.qualification import recheck
 
-        report_path = self._directory(name, job_id) / "files" / "simulation.json"
+        report = self._read_general_report(self._directory(name, job_id), gate, filename)
+        # The full re-derivation first: an approval that is revoked while it compiles must still count.
+        if recheck(design) or general_reasons(report, design, job["revision"]):
+            raise FileNotFoundError(filename)
+
+    def _read_general_report(self, directory: Path, gate: dict, filename: str) -> dict:
+        report_path = directory / "files" / "simulation.json"
         if not _regular_file(report_path) or gate.get("simulation_sha256") != _digest(report_path):
             raise FileNotFoundError(filename)
         try:
-            report = json.loads(report_path.read_text(encoding="utf-8"))
+            return json.loads(report_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             raise FileNotFoundError(filename) from None
-        # Digests, then the full re-derivation (solver version, approval and compiled digests).
-        if recheck(design) or general_reasons(report, design, job["revision"]):
-            raise FileNotFoundError(filename)
 
     def run_once(self) -> bool:
         for project in self.store.list():

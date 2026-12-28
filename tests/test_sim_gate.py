@@ -471,6 +471,26 @@ def test_general_design_clears_no_validation_profile_with_review():
     design["evidence"] = []
     findings = engineering.validate(design)
     assert [finding["code"] for finding in findings] == ["no_validation_profile"]
+    assert findings[0]["evidence"] == "engineering-review"
+    assert findings[0]["message"] == (
+        "The general simulation profile applies, but no resolved engineering-review decision with a source exists."
+    )
+
+
+def test_manufacturing_gate_names_required_evidence_and_file_blockers(tmp_path, monkeypatch):
+    from tracecad import manufacturing, pcbway, qualification
+
+    design = base_design()
+    monkeypatch.setattr(qualification, "simulate", lambda *_: {"blockers": [], "passed": True})
+    monkeypatch.setattr(pcbway, "prepare", lambda *_args, **_kwargs: [
+        "evidence: pcbway-stackup must be resolved with a source", "file: missing board",
+    ])
+    monkeypatch.setattr(pcbway, "_firmware_reasons", lambda *_: [])
+    result = manufacturing.qualify(tmp_path, design, "revision", [])
+    assert next(item for item in result["required_evidence"] if item["id"] == "pcbway-stackup")["satisfied"] is False
+    evidence, file = [item for item in result["blockers"] if item["step"] == "pcbway_rules"]
+    assert evidence["evidence"] == "pcbway-stackup"
+    assert "evidence" not in file
 
 
 def test_binding_cannot_override_bom_passive_value(policy, service):
@@ -698,6 +718,44 @@ def test_general_download_succeeds_when_archive_is_current(policy, service, tmp_
     policy([approval(design)])
     jobs, job, archive, _, _ = general_download(tmp_path, design)
     assert jobs.file("project", job["id"], archive.name) == archive
+
+
+def test_download_rechecks_approval_after_compilation(policy, service, tmp_path, monkeypatch):
+    design = base_design()
+    policy([approval(design)])
+    jobs, job, _, _, _ = general_download(tmp_path, design)
+
+    def revoke_during_recheck(_design):
+        policy([])
+        return []
+
+    monkeypatch.setattr(gate, "recheck", revoke_during_recheck)
+    with pytest.raises(FileNotFoundError), jobs.open_submission("project", job["id"]):
+        pass
+
+
+def test_package_status_withdraws_revoked_general_approval(policy, service, tmp_path, monkeypatch):
+    design = base_design()
+    policy([approval(design)])
+    jobs, job, archive, _, _ = general_download(tmp_path, design)
+    monkeypatch.setattr(gate, "recheck", lambda *_: pytest.fail("status must not compile benches"))
+    assert jobs.get("project", job["id"])["gate"]["status"] == "eligible"
+    policy([])
+    project = {"name": "project", "history": [job["revision"]], "jobs": [job]}
+    for result in (jobs.get("project", job["id"]), jobs.refreshed(project)["jobs"][0]):
+        assert result["gate"]["status"] == "blocked"
+        assert result["gate"]["submission_files"] == []
+        assert archive.name not in result["files"]
+
+
+def test_package_status_withdraws_changed_general_report(policy, service, tmp_path):
+    design = base_design()
+    policy([approval(design)])
+    jobs, job, archive, report, _ = general_download(tmp_path, design)
+    report.write_text("{}")
+    result = jobs.get("project", job["id"])
+    assert result["gate"]["status"] == "blocked"
+    assert archive.name not in result["files"]
 
 
 def test_open_submission_refuses_archive_approved_before_studies_were_blocked(policy, service, tmp_path):

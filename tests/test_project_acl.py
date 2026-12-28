@@ -22,6 +22,8 @@ def test_anonymous_cannot_list_or_access_projects(tmp_path):
         store.inspect("private")
     with pytest.raises(PermissionError):
         store.job_dir("private", "0" * 32)
+    with pytest.raises(PermissionError):
+        store.designs("private", "0" * 32)
 
 
 def _user(db, user_id):
@@ -52,6 +54,7 @@ def test_project_roles_and_revision_attribution(identity_db, tmp_path):
             )
     with bind(Principal(identity_db, "viewer", "member", "web")):
         assert store.inspect("led-circuit")["revision"] == created["revision"]
+        assert next(store.designs("led-circuit", created["revision"]))[1] == created["design"]
         assert store.list()[0]["role"] == "viewer"
         with pytest.raises(PermissionError):
             authorize("led-circuit", "run")
@@ -63,6 +66,8 @@ def test_project_roles_and_revision_attribution(identity_db, tmp_path):
             store.inspect("led-circuit")
         with pytest.raises(FileNotFoundError):
             store.job_dir("led-circuit", "0" * 32)
+        with pytest.raises(FileNotFoundError):
+            store.designs("led-circuit", created["revision"])
     with bind(Principal(identity_db, "editor", "member", "mcp")):
         assert authorize("led-circuit", "run") == "editor"
         updated = store.restore("led-circuit", created["revision"], created["revision"])

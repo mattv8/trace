@@ -336,6 +336,88 @@ def test_an_evidence_only_edit_of_an_old_project_reopens_nothing(tmp_path):
     assert {entry["id"]: entry["status"] for entry in second["design"]["evidence"]} == statuses
 
 
+def test_old_model_rules_are_kept_when_the_board_outgrows_the_model(tmp_path):
+    from tracecad.cli import example
+
+    design = example("garage-controller")
+    design.pop("rules")
+    store = Store(tmp_path)
+    first = store.save(design, None)
+    changed = copy.deepcopy(first["design"])
+    resistor = copy.deepcopy(next(part for part in changed["components"] if part["ref"].startswith("R")))
+    resistor["ref"] = "R999"
+    changed["components"].append(resistor)
+    second = store.save(changed, first["revision"])
+    rules = second["design"]["rules"]["evidence"]
+    assert len(rules) == 8
+    contacts = next(rule for rule in rules if rule["id"] == "contacts")
+    assert contacts["categories"] == ["measurement"]
+    assert contacts["max_voltage_v"] == 48
+    assert contacts["max_current_a"] == 0.5
+    assert "unverified_assumptions" in {finding["code"] for finding in second["findings"]}
+    moved = copy.deepcopy(second["design"])
+    next(part for part in moved["components"] if part["ref"] == "K1")["x"] += 1
+    isolation = next(entry for entry in moved["evidence"] if entry["id"] == "isolation")
+    isolation.update(status="resolved", source="review")
+    third = store.save(moved, second["revision"])
+    assert next(entry for entry in third["design"]["evidence"] if entry["id"] == "isolation")["status"] == "open"
+    removed = copy.deepcopy(third["design"])
+    removed["rules"] = None
+    fourth = store.save(removed, third["revision"])
+    assert "rules" not in fourth["design"]
+
+
+def test_checked_route_applies_while_old_model_rules_are_kept(tmp_path, monkeypatch):
+    import hashlib
+
+    from tracecad import engine
+    from tracecad.cli import example
+    from tracecad.store import SOURCE_FILES
+
+    design = example("garage-controller")
+    design.pop("rules")
+    footprints = {}
+    for component in design["components"]:
+        footprints.setdefault(component["footprint"], set()).update(component["pins"])
+    library = tmp_path / "library"
+    for identifier, pins in footprints.items():
+        group, name = identifier.split(":")
+        directory = library / f"{group}.pretty"
+        directory.mkdir(parents=True, exist_ok=True)
+        pads = " ".join(
+            f'(pad "{pin}" smd rect (at {index * 2} 0) (size 1 1) (layers "F.Cu"))'
+            for index, pin in enumerate(sorted(pins))
+        )
+        (directory / f"{name}.kicad_mod").write_text(f'(footprint "{name}" (layer "F.Cu") {pads})')
+    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(library))
+    store = Store(tmp_path / "store")
+    first = store.save(design, None)
+    candidate = copy.deepcopy(first["design"])
+    part = copy.deepcopy(next(part for part in candidate["components"] if part["ref"].startswith("R")))
+    part["ref"] = "R999"
+    candidate["components"].append(part)
+    routing = {"segments": [candidate["routing"]["segments"][0]], "vias": []}
+    directory = tmp_path / "candidate"
+    directory.mkdir()
+    generate_route_candidate = engine.generate_route_candidate
+
+    def generate_without_synthetic_footprint_errors(design, route, dest):
+        findings = generate_route_candidate(design, route, dest)
+        synthetic_errors = {"placement_overlap", "placement_out_of_bounds", "footprint_unavailable"}
+        return [finding for finding in findings if finding["code"] not in synthetic_errors]
+
+    monkeypatch.setattr(engine, "generate_route_candidate", generate_without_synthetic_footprint_errors)
+    findings = engine.generate_route_candidate(candidate, routing, directory)
+    assert not [finding for finding in findings if finding["severity"] == "error"]
+    checked = json.loads((directory / "design.json").read_text())
+    digests = {name: hashlib.sha256((directory / name).read_bytes()).hexdigest() for name in SOURCE_FILES}
+    saved = store.save(checked, first["revision"], checked_route=digests)
+    assert len(saved["design"]["rules"]["evidence"]) == 8
+    assert saved["design"]["routing"]["segments"] == routing["segments"]
+    for name in SOURCE_FILES[1:]:
+        assert hashlib.sha256((store.source(saved["name"], saved["revision"]) / name).read_bytes()).hexdigest() == digests[name]
+
+
 @pytest.mark.parametrize("previous", [
     "[]",
     '{"name": "relay"}',

@@ -197,7 +197,7 @@ describe('panel sizing', () => {
     const inspector = (viewportWidth: number, workspaceWidth: number) => inspectorBounds({ viewportWidth, workspaceWidth, isCanvas: false, drawersOpen: false, railWidth: 40, drawerWidth: 274 });
     const drawers = (viewportWidth: number, mainViewWidth: number) => drawersBounds({ viewportWidth, mainViewWidth, railWidth: 40 });
     const view = (viewportWidth: number, drawersHeight: number) => viewPanelBounds({ viewportWidth, drawersHeight });
-    const notes = (viewportWidth: number, panelHeight: number) => designNotesBounds({ viewportWidth, panelHeight, toolbarHeight: 40, summaryHeight: 40 });
+    const notes = (viewportWidth: number, panelHeight: number) => designNotesBounds({ viewportWidth, panelHeight, keptHeights: [40], notesSummaryHeight: 40 });
     const simulation = (containerWidth: number, budgetHeight: number) => labNewSimulationBounds({ containerWidth, budgetHeight, summaryHeight: 40, viewportWidth: 0, viewportHeight: 0, contentHeight: 0 });
     for (const bounds of [inspector(719, 1600), drawers(1023, 1200), view(719, 1000), notes(719, 1000), simulation(959, 1000), packagePanelBounds({ containerWidth: 1099 }), labFirmwareBenchBounds({ containerWidth: 959 }), labCircuitSidebarBounds({ containerWidth: 959 }), labEventsBounds({ containerWidth: 879 })]) expect(bounds.active).toBe(false);
     for (const bounds of [inspector(720, 1600), drawers(1024, 1200), view(720, 1000), notes(720, 1000), simulation(960, 1000), packagePanelBounds({ containerWidth: 1100 }), labFirmwareBenchBounds({ containerWidth: 960 }), labCircuitSidebarBounds({ containerWidth: 960 }), labEventsBounds({ containerWidth: 880 }), labIoBounds({ containerWidth: 600 })]) expect(bounds.active).toBe(true);
@@ -212,13 +212,20 @@ describe('panel sizing', () => {
       [inspectorBounds({ workspaceWidth: 810, viewportWidth: 1024, isCanvas: false, drawersOpen: false, railWidth: 40, drawerWidth: 274 }), inspectorBounds({ workspaceWidth: 811, viewportWidth: 1024, isCanvas: false, drawersOpen: false, railWidth: 40, drawerWidth: 274 })],
       [drawersBounds({ mainViewWidth: 701, viewportWidth: 1024, railWidth: 40 }), drawersBounds({ mainViewWidth: 702, viewportWidth: 1024, railWidth: 40 })],
       [viewPanelBounds({ drawersHeight: 372, viewportWidth: 720 }), viewPanelBounds({ drawersHeight: 373, viewportWidth: 720 })],
-      [designNotesBounds({ panelHeight: 503, toolbarHeight: 40, summaryHeight: 0, viewportWidth: 720 }), designNotesBounds({ panelHeight: 504, toolbarHeight: 40, summaryHeight: 0, viewportWidth: 720 })],
+      [designNotesBounds({ panelHeight: 503, keptHeights: [40], notesSummaryHeight: 0, viewportWidth: 720 }), designNotesBounds({ panelHeight: 504, keptHeights: [40], notesSummaryHeight: 0, viewportWidth: 720 })],
       [labNewSimulationBounds({ containerWidth: 960, budgetHeight: 432, summaryHeight: 40, viewportWidth: 0, viewportHeight: 0, contentHeight: 0 }), labNewSimulationBounds({ containerWidth: 960, budgetHeight: 433, summaryHeight: 40, viewportWidth: 0, viewportHeight: 0, contentHeight: 0 })],
     ]) {
       expect(narrow.active).toBe(false);
       expect(exact.active).toBe(true);
       expect(exact.max - exact.min).toBe(64);
     }
+  });
+
+  it('leaves room for every panel that keeps its height, each with its gutter', () => {
+    const base = { viewportWidth: 720, panelHeight: 1000, notesSummaryHeight: 40 };
+    expect(designNotesBounds({ ...base, keptHeights: [40] }).max).toBe(640);
+    expect(designNotesBounds({ ...base, keptHeights: [40, 36, 120] }).max).toBe(466);
+    expect(designNotesBounds({ ...base, keptHeights: [] }).max).toBe(689);
   });
 
   it('covers wide and breakpoint states for fixed-minimum range calculators', () => {

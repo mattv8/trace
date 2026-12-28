@@ -4,6 +4,22 @@ import type { Project } from './types'
 import { openRun } from './labOpenRunsTestRuns'
 import { pinTrace } from './labFirmware.fixtures.test-utils'
 
+test('loads the engineering review for the encoded project and revision', async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response('{"revision":"rev / 1"}'))
+  vi.stubGlobal('fetch', fetcher)
+  const signal = new AbortController().signal
+  await expect(createApi('secret').projectReview('a/b', 'rev / 1', signal)).resolves.toEqual({ revision: 'rev / 1' })
+  expect(fetcher).toHaveBeenCalledWith('/api/projects/a%2Fb/review?revision=rev%20%2F%201', { headers: { Authorization: 'Bearer secret' }, signal })
+})
+
+test('groups identical findings whatever record they are about, as the findings table shows them', () => {
+  const finding = { severity: 'warning' as const, code: 'open', message: 'Open record' }
+  expect(groupFindings([
+    { ...finding, evidence: 'first' }, { ...finding, evidence: 'first' },
+    { ...finding, evidence: 'second' }, finding,
+  ]).map(group => group.count)).toEqual([4])
+})
+
 test('binds only system notes requests to the current account', async () => {
   const fetcher = vi.fn().mockImplementation(() => Promise.resolve(new Response('{}')))
   vi.stubGlobal('fetch', fetcher)

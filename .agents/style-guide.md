@@ -77,8 +77,13 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#job-history`, `#job-files`, `#job-files-filter`, `#job-files-fallback`, `#job-files-pending`,
   `[data-file-group]`, `[data-files-layout]`, `[data-info-tip]` (each (i) popover). `[data-job-id]` on each file button
   names its source job.
-- Checks hooks: `#checks-findings-panel`, `#checks-rules`, `[data-rule-filter]`,
-  `[data-rule-list-toggle]`.
+- Checks hooks: `#checks-summary` (`[data-summary-part]` kicad, review and package; `#checks-package-status`),
+  `#checks-review-caveat`, `#checks-mode` (`[data-checks-mode]`, review or findings; labelled "Checks view"),
+  `#checks-findings-panel`,
+  `#checks-review-master-detail`, `#checks-review-list` (`[data-review-group]`, `[data-review-item]` with
+  `[data-review-state]` and `[data-review-why]`, `[data-review-list-toggle]`), `#checks-review-detail` (its title
+  `#checks-review-detail-title`), `#checks-review-loading`, `#checks-review-error`, `#checks-review-empty`,
+  `#checks-handoff` (`#checks-handoff-text`), `#checks-rules`, `[data-rule-filter]`, `[data-rule-list-toggle]`.
 - Notes hooks: `#notes-view`, `#notes-panel`, `#notes-title`, `#notes-status`, `#notes-toolbar`,
   `#notes-search`, `#notes-count`, `#notes-add`, `#notes-read-only`, `#notes-composer`, `#notes-new`,
   `#notes-composer-error`, `#notes-list-panel`, `#notes-list`, `#notes-empty`. Each note is
@@ -392,8 +397,12 @@ button for its form.
   each a native `details`) beside the design files of the viewed revision, merged from its runs and
   grouped by purpose. A group heading names a non-ready source status and a `submission` or
   `review only` tag. There is no job picker. Each step has one fold and no nested disclosure.
-  A step body never restates its summary. Checks uses rule-family master-detail,
-  a 78ch finding measure and a sibling `#design-notes` panel labelled "Board notes". Notes has a
+  A step body never restates its summary. Checks opens on the engineering review: a summary of three separate
+  parts (KiCad checks, engineering review, release package), a grouped list beside a detail that scrolls on its own,
+  and a folded handoff. The summary stacks by the width of the Checks page, so a docked Inspect counts. The chosen
+  item is kept per project, and the list scrolls itself to it. Its Findings mode keeps the rule-family master-detail
+  and a 78ch finding measure. The sibling `#design-notes` panel labelled "Board notes" stays in both modes and
+  never shrinks. Notes has a
   toolbar panel, a composer panel while adding, and a list panel of `.record` notes with a 78ch
   measure. Notes are a small part of Markdown, rendered as elements and never as HTML; the page
   stays mounted while hidden, so a draft survives. Lab splits Firmware Bench and
