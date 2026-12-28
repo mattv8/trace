@@ -35,7 +35,7 @@
   .lab-bench-grid[data-columns-resized] { grid-template-columns: calc((100% - var(--gap-panel)) * var(--lab-bench-board) / 100) var(--gap-panel) minmax(0, 1fr); }
   .lab-bench-grid > .lab-bench-pair > #lab-bench-resize { display: flex; }
   /* The first place stays in the window. A board made wider by its divider still gets higher; 44.4 is the divider's own start. */
-  .lab-bench-grid { --h-board-limit: calc(max(240px, 100dvh - 555px) * max(1, var(--lab-bench-board, 44.4) / 44.4)); }
+  .lab-bench-grid { --h-board-limit: calc(max(240px, 100dvh - 434px) * max(1, var(--lab-bench-board, 44.4) / 44.4)); }
   .lab-bench-grid[data-height-resized] { height: var(--lab-scope-height); grid-template-rows: auto minmax(0, 1fr); }
   .lab-bench-grid[data-height-resized] .lab-scope-grid { height: 100%; min-height: 0; }
   .lab-bench-grid[data-height-resized] #lab-bench-places { min-height: 0; max-height: 100%; overflow-y: auto; }
@@ -54,11 +54,14 @@
   /* Not a grid: there a sticky item stays inside its own row. */
   .lab-bench-pair { grid-area: pair; display: flex; flex-direction: column; gap: var(--gap-panel); min-width: 0; }
   /* The title scrolls away, two rows of controls, so that the chart fits below board and strip. */
-  .lab-bench-grid { --h-bench-title: calc(2 * var(--h-control) + 28px); }
+  .lab-bench-grid { --h-bench-title: calc(3 * var(--h-control) + 28px); }
   #lab-bench-board { position: sticky; top: calc(-1 * var(--h-bench-title)); z-index: 1; }
   #lab-bench-board .field-board-title { row-gap: var(--space-1); }
   #lab-bench-board .field-board-title::after { content: ''; order: 1; flex-basis: 100%; }
-  #lab-bench-board :is(.field-board-result, #lab-open-board) { order: 2; }
+  #lab-bench-board :is(.field-board-quantity, #lab-open-board) { order: 2; }
+  #lab-bench-board #lab-field-status { order: 1; }
+  #lab-bench-board .field-board-canvas { order: 2; }
+  #lab-bench-board .field-board-strip { order: 3; }
   #lab-bench-places { min-height: 490px; }
   #lab-bench-board, .lab-bench-grid .lab-scope-grid { grid-area: auto; }
 }
@@ -66,4 +69,4 @@
 .lab-bench-grid { --legend-lines: 44px; --h-field-strip-lab: calc(var(--legend-lines) + var(--h-control) + 21px); }
 .lab-bench-grid .field-board-strip { display: grid; }
 @container (max-width: 639px) { .lab-bench-grid .field-strip-row[data-field-legend-row] { min-height: var(--legend-lines); align-content: start; } }
-@media (pointer: coarse) { .lab-bench-grid { --h-field-strip-lab: calc(var(--legend-lines) + var(--h-touch) + 21px); --h-bench-title: calc(2 * var(--h-touch) + 28px); } }
+@media (pointer: coarse) { .lab-bench-grid { --h-field-strip-lab: calc(var(--legend-lines) + var(--h-touch) + 21px); --h-bench-title: calc(3 * var(--h-touch) + 28px); } }

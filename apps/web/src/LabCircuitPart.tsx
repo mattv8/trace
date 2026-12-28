@@ -2,7 +2,6 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { CSSProperties, FormEvent, MutableRefObject, PointerEvent, ReactNode } from 'react'
 import { ApiError } from './api'
 import type { createApi } from './api'
-import { FieldStatus } from './FieldStatus'
 import { LabBench } from './LabBench'
 import type { BenchBoard } from './LabBench'
 import { LabChecks } from './LabChecks'
@@ -393,7 +392,6 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
                 {result?.isFromRun && <span className="sr-only">{`Run complete: ${statusLabel}, ${checks.join(', ')}${stimulus ? `, stimulus ${stimulusSummary(stimulus)}` : ''}.`}</span>}
               </> : null}
             </div>
-            {hasBench && <div id="lab-field-status">{canHaveFields ? <FieldStatus field={field} canRun={canWrite} isStarting={runs.isJustShown || !!expected} /> : <p className="muted">This result is not stored, so it has no fields.</p>}</div>}
             {report && <LabGeneratorResult report={report} onReuse={signal.bench ? () => signal.reuse(report.settings) : undefined} />}
             {faultCase && <div id="lab-fault-replay" className="banner" data-tone="warning">{faultReplayNotice(faultCase)}</div>}
             {hasLimitations && <div id="lab-limitations" className="lab-limitations" role="region"
@@ -415,7 +413,7 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
             {report ? <>
               {report.status === 'partial' && <div className="banner" data-tone="warning">Partial result. Some parts use simplified or no models; passing checks cover only the modeled behavior. <button type="button" className="btn" data-variant="link" onClick={() => { const details = document.getElementById('lab-about-model') as HTMLDetailsElement | null; if (details) details.open = true; document.getElementById('lab-models')?.scrollIntoView({ block: 'start' }) }}>View models</button></div>}
               {hasBench
-                ? <LabBench board={board} report={report} canHaveFields={canHaveFields} storageKey={storageKey} project={project} canRun={canWrite} onConnectGenerator={signal.connect} />
+                ? <LabBench board={board} report={report} canHaveFields={canHaveFields} isStarting={runs.isJustShown || !!expected} storageKey={storageKey} project={project} canRun={canWrite} onConnectGenerator={signal.connect} />
                 : report.status !== 'unavailable' && <LabScope report={report} eventsHost={isNarrowScope ? scopeEventsHost : undefined} />}
               {scopeHeightSplit.active && <ResizeHandle id="lab-scope-height-resize" controls="lab-scope-grid" direction="vertical" ariaLabel={hasNarrowEvents ? 'Resize scope and events' : 'Resize scope and checks'} value={scopeHeightSplit.value} defaultValue={scopeHeightSplit.defaultValue} min={scopeHeightSplit.min} max={scopeHeightSplit.max} valueUnit="pixels" onResize={scopeHeightSplit.onResize} onResizeTo={scopeHeightSplit.onResizeTo} onResizeEnd={scopeHeightSplit.onResizeEnd} onResizeCancel={scopeHeightSplit.onResizeCancel} onResizeReset={scopeHeightSplit.onResizeReset} flexGutter />}
               {!hasBench && isNarrowScope && <div id="lab-scope-events" ref={showScopeEventsHost} data-resized={scopeEventsSplit.hasCustomSize || undefined}

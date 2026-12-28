@@ -55,12 +55,33 @@ type Props = {
 
 const focusAdd = () => document.getElementById('lab-channel-add')?.focus()
 
+/** The signals with a button of their own, and the words of the button that folds the rest. It is there only while some signals are off. */
+export function signalButtons(others: ScopeTrace[], shown: string[], isOpen: boolean) {
+  const visible = others.filter(trace => shown.includes(trace.name))
+  const hiddenCount = others.length - visible.length
+  const moreLabel = `${hiddenCount} more ${hiddenCount === 1 ? 'signal' : 'signals'}`
+  return {
+    traces: isOpen ? others : visible,
+    label: hiddenCount === 0 ? null : isOpen ? 'Fewer signals' : moreLabel,
+  }
+}
+
 export function ScopeChannels({ setup, onSetup, offersFor, others, onOther, traces, signals, pads, isBesideBoard, stateOf, onRetry, hint, clock, whole, units }: Props) {
   const [opened, setOpened] = useState<ChannelNumber | null>(null)
+  const [moreSignals, setMoreSignals] = useState(false)
+  const buttons = signalButtons(others, setup.others, moreSignals)
   const openedChannel = setup.channels.find(channel => channel.number === opened)
   function remove(number: ChannelNumber) {
     onSetup(removeChannel(setup, number))
     focusAdd()
+  }
+  /** The pressed button goes when its signal gets a number or is folded away. The focus then goes where the signal went. */
+  function press(trace: ScopeTrace, button: HTMLElement) {
+    flushSync(() => onOther(trace))
+    if (button.isConnected) return
+    const channel = document.querySelector<HTMLElement>(`#lab-legend [data-channel-trace="${CSS.escape(trace.name)}"]`)
+    const heir = channel ?? document.getElementById('lab-more-signals')
+    heir?.focus()
   }
   return <>
     <div id="lab-legend" className="toolbar" role="group" aria-label="Trace visibility" data-beside-board={isBesideBoard || undefined}>
@@ -69,7 +90,7 @@ export function ScopeChannels({ setup, onSetup, offersFor, others, onOther, trac
         const signal = signals.find(item => item.number === number)
         const bandwidth = setup.settings[trace]?.bandwidthHz
         return <span key={number} className="lab-channel" data-lab-channel={number}>
-          <button type="button" className="lab-channel-name" aria-pressed={shown} title={shown ? `Hide ${label}` : `Show ${label}`} onClick={() => onSetup(toggleChannel(setup, number))}>
+          <button type="button" className="lab-channel-name" data-channel-trace={trace} aria-pressed={shown} title={shown ? `Hide ${label}` : `Show ${label}`} onClick={() => onSetup(toggleChannel(setup, number))}>
             <b style={{ color: channelColor(number) }}>{number}</b><span>{label}</span></button>
           {bandwidth && <span className="badge" data-status="neutral" data-variant="tag">{formatSi(bandwidth, 'Hz')}</span>}
           {shown ? <ChannelState status={stateOf(channel)} label={label} onRetry={() => onRetry(trace)} /> : <span className="muted lab-channel-value">Hidden</span>}
@@ -79,18 +100,23 @@ export function ScopeChannels({ setup, onSetup, offersFor, others, onOther, trac
           <button type="button" className="icon-btn" aria-label={`Remove channel ${number}`} title={`Remove channel ${number}`} onClick={() => remove(number)}><Icon name="Close" /></button>
         </span>
       })}
-      <button id="lab-channel-add" type="button" className="btn" data-variant="ghost" popoverTarget="lab-channel-list"><Icon name="Plus" />Add channel</button>
-      {(others.length > 0 || hint) && <div className="lab-legend-others">
-        {others.map(trace => {
+      <div className="lab-legend-others" data-lab-signal-controls>
+        <button id="lab-channel-add" type="button" className="btn" data-variant="ghost" popoverTarget="lab-channel-list"><Icon name="Plus" />Add channel</button>
+        <span id="lab-signal-group" className="lab-signal-group">
+        {buttons.traces.map(trace => {
           const isShown = setup.others.includes(trace.name)
           const { color, dash } = otherStyle(traces, trace.name)
-          return <button key={trace.name} className="btn lab-legend-button" data-variant="secondary" type="button" aria-pressed={isShown} onClick={() => onOther(trace)}>
+          return <button key={trace.name} className="btn lab-legend-button" data-variant="secondary" type="button" aria-pressed={isShown} onClick={event => press(trace, event.currentTarget)}>
             <svg aria-hidden="true" width="22" height="10"><line x1="0" x2="22" y1="5" y2="5" style={{ stroke: color }} strokeWidth="2" strokeDasharray={dash} /></svg>
             {trace.name}
           </button>
         })}
+        </span>
+        {buttons.label && <button id="lab-more-signals" type="button" className="btn" data-variant="secondary" aria-expanded={moreSignals} aria-controls="lab-signal-group" onClick={() => setMoreSignals(!moreSignals)}>
+          {buttons.label}<Icon name="Chevron" />
+        </button>}
         {hint && <span className="muted">{hint}</span>}
-      </div>}
+      </div>
     </div>
     <AddChannel setup={setup} offersFor={offersFor} pads={pads} onSetup={onSetup} />
     <ChannelPopover key={opened} setup={setup} channel={openedChannel} offersFor={offersFor} signal={signals.find(item => item.number === opened)} units={units} onSetup={onSetup} onRemove={remove} />
