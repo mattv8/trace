@@ -24,6 +24,8 @@ Ask your agent to check a new board size, keepouts, plane cutouts and placements
 
 For an unplated hole, bare test pad or fiducial, ask for a **board-only** feature. Check the hole clearance and test-pad nets in **Layout**. These features stay on the PCB but do not appear in the purchasing or placement files. Use an ordinary component for a soldered test point.
 
+If a track or via passes too close to a drill, the route check names the footprint and shows the actual and required gaps. Move the copper away from the hole or slot and rerun the native checks.
+
 If a footprint is missing, give your agent the maker’s drawing and page. It can save a project footprint with pads, an outline and a courtyard. Compare the dimensions and pin numbers with the drawing before recording the decision under **Checks → Review** through your agent.
 
 ## 4. Review the board

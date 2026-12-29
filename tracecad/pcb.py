@@ -11,13 +11,13 @@ from typing import NamedTuple
 
 import sexpdata
 from shapely import affinity
-from shapely.geometry import Polygon, box
+from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import unary_union
 
 from .kicad_libraries import EDGE_ESP, EDGE_USB, PCB_FORMAT_VERSION, edge_footprint
 from .multilayer import TWO_LAYERS, VIA_DRILL_MM, VIA_RADIUS_MM, route_multilayer
 from .project_footprints import footprint_node
-from .routing import TRACE_WIDTH, route_nets
+from .routing import TRACE_WIDTH, Hole, pad_copper, route_nets
 from .sim.parasitics.outlines import drawn
 
 S = sexpdata.Symbol
@@ -114,6 +114,54 @@ def _pad_geometry(pad, component):
     point = affinity.rotate(box(x, y, x, y).centroid, rotation, origin=(0, 0))
     center = (point.x + float(component["x"]), point.y + float(component["y"]))
     return shape, center, "F.Cu" in layers[1:] or "*.Cu" in layers[1:]
+
+
+def _capsule(center, size, angle):
+    width, height = size
+    if width == height:
+        return Point(center)
+    half_span = abs(width - height) / 2
+    dx, dy = (half_span, 0) if width > height else (0, half_span)
+    axis = LineString([(-dx, -dy), (dx, dy)])
+    return affinity.translate(affinity.rotate(axis, angle, origin=(0, 0)), *center)
+
+
+def _drilled_pad(pad, component, shape, center):
+    at = _item(pad, "at")
+    local_angle = float(at[3]) if len(at) > 3 else 0
+    angle = float(component.get("rotation", 0)) - local_angle
+    copper_size = tuple(map(float, _item(pad, "size")[1:3]))
+    drill = _item(pad, "drill")
+    oval = drill and len(drill) > 1 and str(drill[1]) == "oval"
+    values = [value for value in (drill or [])[2 if oval else 1:] if not isinstance(value, list)]
+    if len(values) not in ((1, 2) if oval else (1,)):
+        raise ValueError("Pad has incomplete drill geometry")
+    size = tuple(map(float, values if len(values) == 2 else values * 2))
+    if not all(math.isfinite(value) and value > 0 for value in size):
+        raise ValueError("Invalid pad drill size")
+    offset = _item(drill, "offset")
+    if offset and len(offset) != 3:
+        raise ValueError("Invalid pad drill offset")
+    shift = tuple(map(float, offset[1:])) if offset else (0, 0)
+    if not all(math.isfinite(value) for value in shift):
+        raise ValueError("Invalid pad drill offset")
+    plated = str(pad[2]) == "thru_hole"
+    hole = Hole(_capsule(center, size, angle), min(size) / 2, plated)
+    # KiCad's drill offset moves the copper about the hole's anchor, not the hole.
+    shift = affinity.rotate(Point(shift), angle, origin=(0, 0))
+    copper_kind = str(pad[3])
+    bare_hole = (not plated and shift.x == shift.y == 0
+                 and copper_kind == ("oval" if oval else "circle")
+                 and all(drill_dim >= pad_dim for drill_dim, pad_dim in zip(size, copper_size)))
+    layers = _item(pad, "layers")[1:]
+    if bare_hole or not any(str(layer).endswith(".Cu") for layer in layers):
+        return {"hole": hole, "copper_shape": None}
+    if not plated and copper_kind in {"circle", "oval"}:
+        copper = _capsule((center[0] + shift.x, center[1] + shift.y), copper_size, angle)
+        return {"hole": hole, "copper_shape": copper.buffer(min(copper_size) / 2, quad_segs=64)}
+    if shift.x or shift.y:
+        return {"hole": hole, "copper_shape": affinity.translate(shape, shift.x, shift.y)}
+    return {"hole": hole}
 
 
 def _prepare(component, project_footprints=None):
@@ -261,10 +309,22 @@ def _placed_pads(component, pads, geometry):
                 net = f"{net}_{count}"
         stencil_only = (not pad[1] and str(pad[2]) == "smd"
                         and set(_item(pad, "layers")[1:]) <= {"F.Paste", "B.Paste", "F.Mask", "B.Mask"})
+        through = str(pad[2]) != "smd"
+        drill = _drilled_pad(pad, component, shape, center) if through else {}
         result.append({"net": net, "ref": component["ref"], "number": number, "no_connect": no_connect,
                        "shape": shape, "center": center, "front": front,
-                       "through": str(pad[2]) != "smd", "stencil_only": stencil_only})
+                       "through": through, "stencil_only": stencil_only, **drill})
     return result
+
+
+def _pad_envelope(pads):
+    shapes = [pad["shape"] for pad in pads]
+    for pad in pads:
+        if hole := pad.get("hole"):
+            shapes.append(hole.placement_outline())
+            if "copper_shape" in pad and (copper := pad_copper(pad)) is not None:
+                shapes.append(copper)
+    return unary_union(shapes).convex_hull
 
 
 def _placed_keepout(zone, component):
@@ -327,11 +387,13 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
         ref = component["ref"]
         try:
             node, pads, geometry = _prepare(component, design.get("project_footprints"))
+            placed_pads = _placed_pads(component, pads, geometry)
         except UNUSABLE_FOOTPRINT as error:
             findings.append(_finding("footprint_unavailable", f"{ref}: {footprint_problem(error)}; approximate pads are schematic-review-only. Choose an available name or supply project geometry.", ref))
             node = _approximate(component)
             pads = [part for part in node if isinstance(part, list) and part and str(part[0]) == "pad"]
             geometry = [_pad_geometry(pad, component) for pad in pads]
+            placed_pads = _placed_pads(component, pads, geometry)
             routing_safe = False
         for zone in (part for part in node if isinstance(part, list) and part and str(part[0]) == "zone"):
             pts = _item(_item(zone, "polygon"), "pts")
@@ -366,7 +428,6 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
         node.extend([[S("uuid"), _uuid("footprint:" + ref)],
                      [S("path"), "/" + _uuid(ref)]])
         board_pads = [part for part in node if isinstance(part, list) and part and str(part[0]) == "pad"]
-        placed_pads = _placed_pads(component, board_pads, geometry)
         for pad, placed_pad in zip(board_pads, placed_pads):
             at = _item(pad, "at")
             angle = float(at[3]) if len(at) > 3 else 0
@@ -380,7 +441,7 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
             if net:
                 pad.append([S("net"), nets[net], net])
         all_pads.extend(placed_pads)
-        pad_envelope = unary_union([shape for shape, _, _ in geometry]).convex_hull
+        pad_envelope = _pad_envelope(placed_pads)
         footprint_shape = pad_envelope
         try:
             courtyard = _courtyard(node, component)
@@ -393,7 +454,7 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
             findings.append(_finding("courtyard_unsupported", f"{ref}: {error}; placement cannot be verified "
                                      "and the board stays unrouted until the footprint is replaced.", ref))
         if not board_area.covers(pad_envelope):
-            findings.append(_finding("placement_out_of_bounds", f"{ref}: pads extend outside the board.", ref))
+            findings.append(_finding("placement_out_of_bounds", f"{ref}: pads or drills extend outside the board.", ref))
         elif not board_area.covers(footprint_shape):
             findings.append({"severity": "warning", "code": "courtyard_overhang", "ref": ref,
                              "message": f"{ref}: courtyard crosses the board edge. Check mechanical clearance."})
@@ -486,12 +547,17 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
 
                 fingerprints = routed.Fingerprints(all_pads, keepouts, width, height)
                 stored = explicit["fingerprint"]
+                listed = _no_connects(design)
                 stamped_as_listed = (strict_routing and not fingerprint_supplied) or stored in (
-                    fingerprints.current, fingerprints.naming(_no_connects(design)))
+                    fingerprints.current, fingerprints.naming(listed))
+                # Legacy stamps never included drills; re-check them against native holes even when they bind.
+                stamped_legacy = not stamped_as_listed and stored in (
+                    fingerprints.naming((), legacy=True), fingerprints.naming(listed, legacy=True))
                 # Only an exact hash binds the copper; earlier revisions merely say which pads to name.
-                stamped_earlier = not strict_routing and not stamped_as_listed and any(
-                    stored == fingerprints.naming(listing) for listing in earlier_no_connects)
-                stale = not (stamped_as_listed or stamped_earlier)
+                stamped_earlier = None
+                if not strict_routing and not (stamped_as_listed or stamped_legacy):
+                    stamped_earlier = fingerprints.after_earlier(stored, earlier_no_connects)
+                stale = not (stamped_as_listed or stamped_legacy or stamped_earlier)
                 if not stale:
                     traces, vias, route_findings = routed.validate(explicit, all_pads, keepouts, width, height)
                     # A pad the design no longer lists blocks every layer: copper that passed under it is stale, not wrong.
@@ -506,8 +572,9 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
                                          "message": "The saved routing no longer fits the pads or keepouts. "
                                                     "Its copper was left out and the regular router was used."})
                         explicit = None
-                elif (strict_routing or stamped_earlier) and not route_findings:
-                    restamped = fingerprints.current
+                elif not route_findings:
+                    # Keep supplied legacy stamps on strict roundtrips and preserve the format of historical restamps.
+                    restamped = fingerprints.current if strict_routing and not stamped_legacy else stamped_earlier
             if not explicit and layers == 4:
                 traces, vias, route_findings = route_multilayer(all_pads, keepouts, width, height)
             elif not explicit:

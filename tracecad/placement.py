@@ -9,18 +9,18 @@ from shapely import affinity
 from shapely.geometry import box
 from shapely.ops import unary_union
 
-from .pcb import _courtyard, _prepare
+from .pcb import _pad_envelope, place_part
 
 GRID_MM = 1.0
 MAX_CANDIDATES = 10000
 
 
 def _envelope(component, project_footprints=None):
-    node, _, pads = _prepare(component, project_footprints)
-    courtyard = _courtyard(node, component)
+    part = place_part(component, project_footprints)
+    courtyard = part.courtyard
     if courtyard is None or courtyard.is_empty or courtyard.area <= 0:
         raise ValueError("Footprint has no usable courtyard")
-    shape = unary_union([courtyard, *(pad[0] for pad in pads)]).convex_hull
+    shape = unary_union([courtyard, _pad_envelope(part.pads)]).convex_hull
     if shape.is_empty or not all(math.isfinite(value) for value in shape.bounds):
         raise ValueError("Invalid footprint envelope")
     return shape

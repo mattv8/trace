@@ -114,6 +114,13 @@ For a KiCad mounting hole, bare `TestPoint_Pad_*` or fiducial, set
 has `pins: {}`. These features remain in the native checks, but the checklist
 lists them separately from purchased and placed parts.
 
+Trace checks the distance from copper to the **drilled edge** separately
+from pad copper clearance. This includes round alignment holes and slotted
+holes in footprints. When `pcb_route_check` rejects a segment or via, use
+the reported gap and pad reference to move it. Saved copper retains its
+historical identity but is checked against the current drill geometry.
+Native KiCad DRC still runs on each accepted candidate.
+
 `pcb_silkscreen` replaces all labels. Each has an `id`, `text` and centre
 `x`, `y` in mm. Choose `top` or `bottom` for `side`, a clockwise rotation
 in quarter turns (`0`, `90`, `180`, `270`), `height` of at least 0.8 mm
