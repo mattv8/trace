@@ -254,6 +254,9 @@ def _job_of(row: dict) -> Job:
 def _kind_of(row: dict) -> Kind:
     if row["kind"] in (Kind.LIVE, Kind.QUALIFICATION):
         return Kind(row["kind"])
+    if row["kind"] == "experiment" and {"network", "coupled"} & row["scenario"].keys():
+        # Like a live view, a guest exchanging feedback cannot acknowledge a scheduler pause.
+        return Kind.LIVE
     return Kind.SHORT if row["scenario"]["end_ns"] <= SHORT_NS else Kind.LONG
 
 

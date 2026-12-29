@@ -264,6 +264,26 @@ def test_a_qualification_waits_only_while_too_many_live_views_are_on(cores, wait
         assert runs[3].job.waits_for is WaitsFor.LIVE
 
 
+@pytest.mark.parametrize("mode", ["coupled", "network"])
+@pytest.mark.parametrize("duration", [1_000_000, 60_000_000_000])
+def test_experiment_without_pause_protocol_uses_a_fixed_processor(mode, duration):
+    from tracecad.firmware.worker import _job_of
+
+    job = _job_of({"kind": "experiment", "work": None, "submitted": 0,
+                   "scenario": {"end_ns": duration, mode: {"id": "example"}}})
+    machine = Machine(4, 4, [])
+    scheduler, places = machine.scheduler, set(machine.places)
+    scheduler.enter(job)
+    assert scheduler.update(places, 0) == [job]
+    qualification = Job("B", Kind.QUALIFICATION, 1)
+    scheduler.enter(qualification)
+    assert scheduler.update(places, 1) == []
+    assert scheduler.may_work(job, 2)
+    assert job.turn is None
+    scheduler.leave(job)
+    assert scheduler.update(places, 3) == [qualification]
+
+
 def test_a_live_view_that_would_be_too_many_waits_until_the_qualification_ends():
     qualification, live = play(7, 5, Run("D", "qualification", 0, 100), Run("A", "live", 1, 50), until=90)
     assert live.job.waits_for is WaitsFor.QUALIFICATION
