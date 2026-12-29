@@ -77,6 +77,12 @@ class Link:
             if before == 0 and self.lan.peer.report()["upgrade_count"] > 0 and replies:
                 self._handoff_remaining = len(self.outgoing)
         if self.outgoing:
+            tap_bytes = None
+            if self._handoff_remaining is not None:
+                info = folder.stat("tap.txt")
+                if info is not None and not stat.S_ISREG(info.st_mode):
+                    raise ValueError("invalid tap")
+                tap_bytes = info.st_size if info is not None else 0
             try:
                 sent = self.connection.send(self.outgoing)
             except BlockingIOError:
@@ -85,10 +91,7 @@ class Link:
             if self._handoff_remaining is not None:
                 self._handoff_remaining -= sent
                 if self._handoff_remaining <= 0:
-                    info = folder.stat("tap.txt")
-                    if info is not None and not stat.S_ISREG(info.st_mode):
-                        raise ValueError("invalid tap")
-                    self.message_tap_bytes = info.st_size if info is not None else 0
+                    self.message_tap_bytes = tap_bytes
                     self._handoff_remaining = None
 
     def report(self) -> dict:

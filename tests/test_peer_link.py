@@ -145,6 +145,7 @@ def test_upgrade_handoff_waits_for_final_byte(tmp_path):
 
     class Backpressure:
         limit = None
+        gpio = b""
 
         def setblocking(self, value):
             host.setblocking(value)
@@ -155,7 +156,11 @@ def test_upgrade_handoff_waits_for_final_byte(tmp_path):
         def send(self, data):
             if self.limit == 0:
                 raise BlockingIOError
-            return host.send(data[:self.limit])
+            sent = host.send(data[:self.limit])
+            if self.gpio:
+                with tap.open("ab") as target:
+                    target.write(self.gpio)
+            return sent
 
     try:
         sock = Backpressure()
@@ -178,8 +183,9 @@ def test_upgrade_handoff_waits_for_final_byte(tmp_path):
         assert link.report()["message_tap_bytes"] is None
         tap.write_bytes(b"before and during and after")
         sock.limit = None
+        sock.gpio = b"\ngpio 4 1\n"
         link.service(folder)
-        assert link.report()["message_tap_bytes"] == len(tap.read_bytes())
+        assert tap.read_bytes()[link.report()["message_tap_bytes"]:] == sock.gpio
     finally:
         guest.close()
         host.close()
