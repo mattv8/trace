@@ -20,6 +20,7 @@ from .store import IDENTIFIER, SLUG, SOURCE_FILES
 REF = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}\Z")
 TARGET = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+DIAGNOSTIC_FILE = "diagnostic-suite.json"
 SOURCE_DIRS = {"src", "include", "lib", "test", "tests", "tools", "components", "main"}
 ROOT_FILES = {"platformio.ini", "CMakeLists.txt", "sdkconfig.defaults", "Makefile", "partitions.csv"}
 EXCLUDED = {".git", ".github", "hardware", ".pio", "build", "dist", "__pycache__", "node_modules"}
@@ -105,12 +106,15 @@ def _firmware_digest(root: Path, mapping: str) -> str:
 def _validate_manifest(manifest: dict) -> None:
     try:
         if (not isinstance(manifest, dict)
-                or set(manifest) != {"version", "project", "revision", "files", "chips", "assignments"}
+                or set(manifest) - {"diagnostic_suite"} != {"version", "project", "revision", "files", "chips", "assignments"}
                 or not SLUG.fullmatch(manifest["project"]) or not IDENTIFIER.fullmatch(manifest["revision"])
                 or manifest["version"] != 1 or not isinstance(manifest["files"], dict)
                 or set(manifest["files"]) != set(SOURCE_FILES)
                 or not isinstance(manifest["chips"], dict) or not isinstance(manifest["assignments"], dict)):
             raise ValueError("invalid snapshot manifest")
+        if "diagnostic_suite" in manifest and (not isinstance(manifest["diagnostic_suite"], str)
+                                                or not DIGEST.fullmatch(manifest["diagnostic_suite"])):
+            raise ValueError("invalid diagnostic suite digest")
         if any(not isinstance(digest, str) or not DIGEST.fullmatch(digest)
                for digest in manifest["files"].values()):
             raise ValueError("invalid snapshot file digest")
@@ -131,7 +135,8 @@ def _validate_snapshot(data: dict, project: str | None = None, revision: str | N
         _validate_manifest(manifest)
         if ((project is not None and manifest["project"] != project)
                 or (revision is not None and manifest["revision"] != revision)
-                or not isinstance(data["files"], dict) or set(data["files"]) != set(SOURCE_FILES)
+                or not isinstance(data["files"], dict)
+                or set(data["files"]) != set(SOURCE_FILES) | ({DIAGNOSTIC_FILE} if "diagnostic_suite" in manifest else set())
                 or any(not isinstance(value, str) for value in data["files"].values())):
             raise ValueError("invalid snapshot manifest")
         return manifest
@@ -143,9 +148,10 @@ def _snapshot(data: dict, project: str | None = None, revision: str | None = Non
     try:
         manifest = _validate_snapshot(data, project, revision)
         files = {}
-        for name in SOURCE_FILES:
+        for name in data["files"]:
             content = base64.b64decode(data["files"][name], validate=True)
-            if hashlib.sha256(content).hexdigest() != manifest["files"][name]:
+            digest = manifest["diagnostic_suite"] if name == DIAGNOSTIC_FILE else manifest["files"][name]
+            if hashlib.sha256(content).hexdigest() != digest:
                 raise ValueError("snapshot digest mismatch")
             files[name] = content
         return dict(manifest), files
@@ -204,7 +210,10 @@ def checkout_project(root: Path) -> str:
 def _check(root: Path, *, update_firmware: bool) -> dict:
     root = _root(root)
     manifest = _read_manifest(root)
-    for name, digest in manifest["files"].items():
+    digests = dict(manifest["files"])
+    if "diagnostic_suite" in manifest:
+        digests[DIAGNOSTIC_FILE] = manifest["diagnostic_suite"]
+    for name, digest in digests.items():
         path = _safe_path(root, f"hardware/{name}")
         if (not isinstance(digest, str) or not DIGEST.fullmatch(digest) or not path.is_file()
                 or hashlib.sha256(path.read_bytes()).hexdigest() != digest):
@@ -243,10 +252,10 @@ def _replace_file(path: Path, content: bytes) -> None:
 
 
 def _write(root: Path, manifest: dict, files: dict) -> None:
-    for name in SOURCE_FILES:
+    for name, content in files.items():
         path = _safe_path(root, f"hardware/{name}")
         path.parent.mkdir(parents=True, exist_ok=True)
-        _replace_file(path, files[name])
+        _replace_file(path, content)
     content = json.dumps(manifest, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
     _replace_file(_safe_path(root, "trace.json"), content.encode("utf-8"))
 
@@ -281,7 +290,7 @@ def initialize(root: Path, data: dict, mappings: list[str]) -> dict:
     manifest, files = _snapshot(data)
     if _safe_path(root, "trace.json").exists():
         raise ValueError("checkout already initialized")
-    for name in SOURCE_FILES:
+    for name in files:
         if _safe_path(root, f"hardware/{name}").exists():
             raise ValueError("hardware file already exists")
     firmware = {}
@@ -303,7 +312,7 @@ def initialize(root: Path, data: dict, mappings: list[str]) -> dict:
             raise ValueError("firmware path must be a directory")
         firmware[ref] = {"path": path, "target": target,
                          "source_sha256": _firmware_digest(root, path), "provenance": "asserted"}
-    outputs = ["trace.json", *(f"hardware/{name}" for name in SOURCE_FILES)]
+    outputs = ["trace.json", *(f"hardware/{name}" for name in files)]
     outputs.extend(f"firmware/{ref}/README.md" for ref, _ in templates)
     _reserved_outputs(root, outputs)
     manifest["firmware"] = firmware
@@ -325,10 +334,19 @@ def sync(root: Path, data: dict) -> dict:
             raise ValueError(f"firmware reference is absent from new revision: {ref}")
     manifest["firmware"] = previous["firmware"]
     if manifest == _read_manifest(root) and all(
-        (root / "hardware" / name).read_bytes() == files[name] for name in SOURCE_FILES
+        (root / "hardware" / name).read_bytes() == content for name, content in files.items()
     ):
         return manifest
     paths = ["trace.json", *(f"hardware/{name}" for name in SOURCE_FILES)]
+    companion = f"hardware/{DIAGNOSTIC_FILE}"
+    if "diagnostic_suite" in previous:
+        paths.append(companion)
     _require_clean_managed(root, paths)
+    if "diagnostic_suite" not in previous and "diagnostic_suite" in manifest:
+        if _safe_path(root, companion).exists():
+            raise ValueError("hardware file already exists")
+        _reserved_outputs(root, [companion])
     _write(root, manifest, files)
+    if "diagnostic_suite" in previous and "diagnostic_suite" not in manifest:
+        _safe_path(root, companion).unlink()
     return manifest

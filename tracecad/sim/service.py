@@ -7,16 +7,23 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Literal
 
 from . import evaluation, generator, models
 from .allowance import Allowance, Course
 from .connectivity import resolve_elements
-from .contracts import SimulationSpec, excess
+from .contracts import (
+    DiagnosticSuiteSpec,
+    SimulationSpec,
+    excess,
+    validate_diagnostic_suite,
+)
 from .devices import current_limitations, known_fault, versions
 from .evaluation import DISPLAY_POINTS, Verdict, waveform_digest
 from .firmware import replay
 
 LIMIT = "Schematic simulation only. It does not check ratings, layout or physical operation."
+Purpose = Literal["release", "diagnostic"]
 
 
 def _hash(data: object) -> str:
@@ -136,7 +143,31 @@ def _bench_info(bench: dict) -> dict:
             "sources": [{key: source.get(key) for key in ("id", "net", "value", "resistance_ohm")} for source in bench.get("sources", [])]}
 
 
-def inspect_design(design: dict) -> dict:
+def _suite(design: dict, diagnostic_spec: dict | DiagnosticSuiteSpec | None) -> DiagnosticSuiteSpec | None:
+    """The companion suite, checked against its design. Without one only release benches exist."""
+    if diagnostic_spec is None:
+        return None
+    try:
+        spec = diagnostic_spec if isinstance(diagnostic_spec, DiagnosticSuiteSpec) else DiagnosticSuiteSpec.model_validate(diagnostic_spec)
+        return validate_diagnostic_suite(spec, design)
+    except ValueError as error:  # Pydantic's ValidationError is a ValueError too.
+        failure = ValueError("DIAGNOSTIC_SUITE: the diagnostic suite does not fit this design")
+        failure.add_note(str(error)[:500])
+        raise failure from error
+
+
+def _listed(release_benches: list[dict], suite: DiagnosticSuiteSpec | None) -> list[tuple[dict, Purpose]]:
+    """Release benches first, then diagnostic ones."""
+    diagnostic = [] if suite is None else [bench.model_dump(exclude_none=True) for bench in suite.testbenches]
+    return [(bench, "release") for bench in release_benches] + [(bench, "diagnostic") for bench in diagnostic]
+
+
+def inspect_design(design: dict, *, diagnostic_spec: dict | DiagnosticSuiteSpec | None = None,
+                   diagnostic_suite_digest: str | None = None) -> dict:
+    return _inspect(design, _suite(design, diagnostic_spec), diagnostic_suite_digest)
+
+
+def _inspect(design: dict, suite: DiagnosticSuiteSpec | None, diagnostic_suite_digest: str | None) -> dict:
     spec = design.get("simulation_spec") or {}
     bindings = spec.get("bindings", {})
     parts, diagnostics, missing, unverified, resolved = [], [], [], [], {}
@@ -164,11 +195,14 @@ def inspect_design(design: dict) -> dict:
         fidelity = "behavioral" if behavioral else "spice"
         parts.append({"ref": ref, "model": model["id"], "fidelity": fidelity,
                       **{key: model[key] for key in ("digest", "source", "verified", "private", "effects")},
+                      "mpn": model.get("mpn"), "footprint": model.get("footprint"), "pins": binding["pin_map"],
                       "limitations": current_limitations(model)})
     for ref in sorted(bindings.keys() - {p["ref"] for p in parts}):
         diagnostics.append({"code": "EXTRA_BINDING", "ref": ref, "message": f"{ref}: component removed"})
-    benches = [_bench_info(bench) for bench in spec.get("testbenches", [])]
-    defaults = {"bench": benches[0]["id"], "corner": benches[0]["corners"][0]} if benches else {}
+    benches = [{**_bench_info(bench), "purpose": purpose} for bench, purpose in _listed(spec.get("testbenches", []), suite)]
+    release = [bench for bench in benches if bench["purpose"] == "release"]
+    first = next(iter(release or benches), None)
+    defaults = {"bench": first["id"], "corner": first["corners"][0]} if first else {}
     if not benches:
         diagnostics.append({"code": "NO_BENCH", "message": "Declare a testbench to run this design."})
     diagnostics += _release_notices(resolved)
@@ -179,26 +213,34 @@ def inspect_design(design: dict) -> dict:
     coverage = {"resolved": len(parts) - len(missing), "total": len(parts), "missing": missing,
                 "unlocked": sorted(ref for ref, b in bindings.items() if not b.get("digest")),
                 "requirements": {"covered": len(required & exercised), "total": len(required)},
-                "runs": sum(len(b["corners"]) for b in benches),
+                "runs": sum(len(b["corners"]) for b in release),
                 "unverified": unverified, "terminals": {"covered": terminals, "total": total}}
-    return {"profile": "general", "defaults": defaults, "benches": benches, "models": parts,
-            "coverage": coverage, "diagnostics": diagnostics, "backends": _backends()}
+    report = {"profile": "general", "defaults": defaults, "benches": benches, "models": parts,
+              "coverage": coverage, "diagnostics": diagnostics, "backends": _backends()}
+    if suite is not None:
+        report["diagnostic_suite"] = {"digest": diagnostic_suite_digest,
+                                      "benches": [bench for bench in benches if bench["purpose"] == "diagnostic"],
+                                      "requirements": suite.requirements}
+    return report
 
 
-def _select(spec: dict, settings: dict) -> tuple[dict, dict]:
+def _select(benches: list[tuple[dict, Purpose]], settings: dict) -> tuple[dict, dict, Purpose]:
     if set(settings) - {"bench", "corner"} - generator.KEYS:
         raise ValueError("SETTINGS: select a declared bench and corner, and a generator if you want one")
-    benches = spec["testbenches"]
     if not benches:
         raise ValueError("NO_BENCH: no testbench declared")
-    bench = next((b for b in benches if b["id"] == settings.get("bench", benches[0]["id"])), None)
-    if not bench:
+    if "bench" in settings:
+        chosen = next((item for item in benches if item[0]["id"] == settings["bench"]), None)
+    else:
+        chosen = next((item for item in benches if item[1] == "release"), benches[0])
+    if not chosen:
         raise ValueError("UNKNOWN_BENCH: select a declared testbench")
+    bench, purpose = chosen
     corners = _corners(bench)
     corner = next((c for c in corners if c["id"] == settings.get("corner", corners[0]["id"])), None)
     if not corner:
         raise ValueError("UNKNOWN_CORNER: select a declared corner")
-    return bench, corner
+    return bench, corner, purpose
 
 
 @dataclass(frozen=True)
@@ -210,28 +252,44 @@ class Case:
     corner: dict
     generator: generator.Generator | None
     excess: str | None = None  # Why only a run with an allowance may solve it.
+    purpose: Purpose = "release"
+    diagnostic_suite_digest: str | None = None  # Set only for a diagnostic bench.
 
 
-def prepare(design: dict, settings: dict) -> Case:
+def prepare(design: dict, settings: dict, *, diagnostic_spec: dict | DiagnosticSuiteSpec | None = None,
+            diagnostic_suite_digest: str | None = None) -> Case:
+    return _prepare(design, settings, _suite(design, diagnostic_spec), diagnostic_suite_digest)
+
+
+def _prepare(design: dict, settings: dict, suite: DiagnosticSuiteSpec | None, diagnostic_suite_digest: str | None) -> Case:
     if not design.get("simulation_spec"):
         raise ValueError("NO_SPEC: declare a simulation specification")
     spec = SimulationSpec.model_validate(design["simulation_spec"]).model_dump(exclude_none=True)
-    bench, corner = _select(spec, settings)
-    design = {**design, "simulation_spec": spec}
+    bench, corner, purpose = _select(_listed(spec["testbenches"], suite), settings)
+    design = {**design, "simulation_spec": {**spec, "requirements": suite.requirements} if purpose == "diagnostic" else spec}
+    digest = diagnostic_suite_digest if purpose == "diagnostic" else None
     too_much = excess(bench)
     bench = replay(design, bench)
     connected = None
     if generator.is_wanted(settings):
         bench, corner, connected = generator.apply(design, bench, corner, settings)
         too_much = too_much or connected.excess
-    return Case(design, bench, corner, connected, too_much)
+    return Case(design, bench, corner, connected, too_much, purpose, digest)
 
 
-def _compile(design: dict, settings: dict) -> tuple[dict, dict, dict]:
-    return _compile_case(prepare(design, settings))
+def _compile(design: dict, settings: dict, suite: DiagnosticSuiteSpec | None = None,
+             diagnostic_suite_digest: str | None = None) -> tuple[dict, dict, dict]:
+    return _compile_case(_prepare(design, settings, suite, diagnostic_suite_digest))
 
 
 def _compile_case(case: Case) -> tuple[dict, dict, dict]:
+    bench, corner, compiled = _compile_bench(case)
+    if case.purpose == "diagnostic":
+        compiled = {**compiled, "purpose": case.purpose, "diagnostic_suite_digest": case.diagnostic_suite_digest}
+    return bench, corner, compiled
+
+
+def _compile_bench(case: Case) -> tuple[dict, dict, dict]:
     design, bench, corner = case.design, case.bench, case.corner
     spec = design["simulation_spec"]
     if not bench["probes"]:
@@ -273,6 +331,19 @@ def _generated(compiled: dict) -> dict:
     return {"generator": compiled["generator"]} if "generator" in compiled else {}
 
 
+def _device_provenance(design: dict, compiled: dict) -> dict:
+    bindings = design["simulation_spec"]["bindings"]
+    return {
+        ref: {
+            "model": model["id"], "version": model["version"], "digest": model["digest"],
+            "mpn": model["mpn"], "footprint": model["footprint"], "pins": bindings[ref]["pin_map"],
+            "source": model["source"], "verified": model["verified"], "limitations": model["limitations"],
+        }
+        for ref, model in compiled["models"].items()
+        if model.get("mpn") and model["kind"] in models.DEVICES and not model.get("private") and not model["id"].startswith("private-")
+    }
+
+
 def _blocked(error: ValueError, info: dict) -> dict:
     message, notes = str(error)[:500], getattr(error, "__notes__", [])
     code = message.partition(":")[0]
@@ -283,23 +354,30 @@ def _blocked(error: ValueError, info: dict) -> dict:
                 **({"source": error.source} if isinstance(error, generator.Conflict) else {})}]}
 
 
-def _unmodeled(design: dict, settings: dict) -> list[dict]:
+def _unmodeled(design: dict, settings: dict, suite: DiagnosticSuiteSpec | None, diagnostic_suite_digest: str | None) -> list[dict]:
     from .placement import unmodeled_drivers
 
+    case = _prepare(design, settings, suite, diagnostic_suite_digest)
     return [{"code": "GENERATOR_UNMODELED_DRIVER", "ref": ref,
              "message": f"{ref}.{pad} may also drive this net. It has no model, so the result ignores it."}
-            for ref, pad in unmodeled_drivers(prepare(design, settings))]
+            for ref, pad in unmodeled_drivers(case)]
 
 
-def compile_report(design: dict, settings: dict) -> dict:
-    info = inspect_design(design)
+def compile_report(design: dict, settings: dict, *, diagnostic_spec: dict | DiagnosticSuiteSpec | None = None,
+                   diagnostic_suite_digest: str | None = None) -> dict:
     try:
-        bench, corner, compiled = _compile(design, settings)
+        suite = _suite(design, diagnostic_spec)
+    except ValueError as error:
+        return _blocked(error, inspect_design(design))
+    info = _inspect(design, suite, diagnostic_suite_digest)
+    try:
+        bench, corner, compiled = _compile(design, settings, suite, diagnostic_suite_digest)
     except ValueError as error:
         return _blocked(error, info)
     resolved = {ref: {"parameters": model["parameters"], "pin_map": design["simulation_spec"]["bindings"][ref]["pin_map"],
                       "effects": model["effects"], "kind": model["kind"]} for ref, model in compiled["models"].items()}
     return {"status": "compiled", "settings": _echo(bench, corner, settings), **_generated(compiled),
+            "purpose": compiled.get("purpose", "release"), "diagnostic_suite_digest": compiled.get("diagnostic_suite_digest"),
             "design_sha256": _hash(design), "resolved": resolved,
             "analysis": bench["analysis"], "coverage": info["coverage"], "diagnostics": info["diagnostics"],
             "models": {ref: m["digest"] for ref, m in compiled["models"].items()},
@@ -341,13 +419,20 @@ def _with_notes(compiled: dict) -> Iterator[None]:
 
 
 def solve(design: dict, settings: dict, timeout_s: float | None = None, *,
-          allowance: Allowance | None = None, record: bool = False) -> Solution:
+          allowance: Allowance | None = None, record: bool = False, diagnostic_spec: dict | DiagnosticSuiteSpec | None = None,
+          diagnostic_suite_digest: str | None = None) -> Solution:
     """Solve the selected bench and corner, or raise ValueError with the reason it cannot run.
 
     With an allowance the run may take any number of samples, all of which end up in the memory of this process. `record`
     then leaves a record of all currents in its folder. `run` needs little memory for the same.
     """
-    case = prepare(design, settings)
+    return _solve(design, settings, _suite(design, diagnostic_spec), diagnostic_suite_digest, timeout_s,
+                  allowance=allowance, record=record)
+
+
+def _solve(design: dict, settings: dict, suite: DiagnosticSuiteSpec | None, diagnostic_suite_digest: str | None,
+           timeout_s: float | None = None, *, allowance: Allowance | None = None, record: bool = False) -> Solution:
+    case = _prepare(design, settings, suite, diagnostic_suite_digest)
     if allowance is None and case.excess:
         raise ValueError(case.excess)
     bench, corner, compiled = _compile_case(case)
@@ -381,15 +466,17 @@ def _recorded(case: Case, compiled: dict) -> list[str] | None:
         return None  # Such a circuit has no currents to record.
 
 
-def _judged(design: dict, settings: dict) -> tuple[dict, dict, dict, Verdict]:
-    solution = solve(design, settings)
+def _judged(design: dict, settings: dict, suite: DiagnosticSuiteSpec | None, diagnostic_suite_digest: str | None) -> tuple[dict, dict, dict, Verdict]:
+    solution = _solve(design, settings, suite, diagnostic_suite_digest)
     return solution.bench, solution.corner, solution.compiled, evaluation.judge(solution.bench, solution.compiled, solution.wave)
 
 
-def _judged_within(allowance: Allowance, design: dict, settings: dict, record: bool) -> tuple[dict, dict, dict, Verdict]:
+def _judged_within(allowance: Allowance, design: dict, settings: dict, record: bool, suite: DiagnosticSuiteSpec | None,
+                   diagnostic_suite_digest: str | None) -> tuple[dict, dict, dict, Verdict]:
     from . import metered
 
-    case, course = prepare(design, settings), Course(allowance)
+    case = _prepare(design, settings, suite, diagnostic_suite_digest)
+    course = Course(allowance)
     bench, corner, compiled = _compile_case(case)
     with _with_notes(compiled):
         if bench["analysis"] == "digital":
@@ -398,16 +485,23 @@ def _judged_within(allowance: Allowance, design: dict, settings: dict, record: b
             return bench, corner, compiled, solved.judged()
 
 
-def run(design: dict, settings: dict, allowance: Allowance | None = None, record: bool = False) -> dict:
+def run(design: dict, settings: dict, allowance: Allowance | None = None, record: bool = False, *,
+        diagnostic_spec: dict | DiagnosticSuiteSpec | None = None, diagnostic_suite_digest: str | None = None) -> dict:
     """The report of the selected bench and corner. A circuit that cannot run gives one that says why.
 
     Without an allowance the limits of released evidence hold. With one the run ends when it is done, or by the exception
     `Ended`. `record` then leaves `record.raw` and `record.json` in the folder of the allowance, for the currents of all pads.
+    A diagnostic bench of `diagnostic_spec` runs only when named; its report says so with `purpose` and the suite digest.
     """
-    info = inspect_design(design)
     try:
-        bench, corner, compiled, verdict = (_judged(design, settings) if allowance is None
-                                            else _judged_within(allowance, design, settings, record))
+        suite = _suite(design, diagnostic_spec)
+    except ValueError as error:
+        return _blocked(error, inspect_design(design))
+    info = _inspect(design, suite, diagnostic_suite_digest)
+    try:
+        bench, corner, compiled, verdict = (
+            _judged(design, settings, suite, diagnostic_suite_digest) if allowance is None
+            else _judged_within(allowance, design, settings, record, suite, diagnostic_suite_digest))
     except ValueError as error:
         return _blocked(error, info)
     wave = verdict.wave
@@ -425,7 +519,10 @@ def run(design: dict, settings: dict, allowance: Allowance | None = None, record
     return {**wave, "status": "simulated", "waveform_sha256": verdict.waveform_sha256,
             "compiled_sha256": _hash(compiled),
             "models": {ref: model["digest"] for ref, model in compiled["models"].items()},
+            "device_provenance": _device_provenance(design, compiled),
             "checks": verdict.checks, "limitations": limitations,
             "settings": _echo(bench, corner, settings), **_generated(compiled),
+            "purpose": compiled.get("purpose", "release"), "diagnostic_suite_digest": compiled.get("diagnostic_suite_digest"),
             "coverage": info["coverage"],
-            "diagnostics": info["diagnostics"] + (_unmodeled(design, settings) if "generator" in compiled else [])}
+            "diagnostics": info["diagnostics"] + (
+                _unmodeled(design, settings, suite, diagnostic_suite_digest) if "generator" in compiled else [])}

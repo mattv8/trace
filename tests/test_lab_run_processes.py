@@ -9,10 +9,11 @@ import time
 from pathlib import Path
 
 import pytest
-from lab_run_fakes import NAME, runs_with, saved_project, until
+from lab_run_fakes import NAME, REPORT, Solver, ordered, runs_with, saved_project, until
 
 from tracecad import field_store, lab_results, lab_runs
 from tracecad.lab_runs import answers, ending, rows, running
+from tracecad.sim import tools
 
 SCRIPT = Path(__file__).with_name("lab_run_process.py")
 
@@ -189,3 +190,81 @@ def test_the_server_says_that_it_restarted(store, program):
     until(lambda: here.listed(NAME)[0]["state"] == "interrupted")
     row = rows.read(store, NAME, "id = ?", (run_id,))[0]
     assert json.loads(row["reason"])["text"] == "The server restarted while it ran. There is no result."
+
+
+def record_of(store, run_row) -> dict:
+    return tools.read_result(store, NAME, run_row["submitted"], store.revision)
+
+
+def test_a_recovered_submission_is_the_record_a_normal_end_writes(store):
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver, kind=ending.SUBMISSION))
+    solver.finish()
+    run.finished.result(5)
+    normal = runs.find(NAME, run.id)
+    assert normal["state"] == "done" and normal["result"] in lab_results.ids(store, NAME)
+    # Settling a run whose submission is missing takes the same step, from the stored result alone.
+    recovered = ending._submission(store, NAME, {**normal, "submitted": None})["submitted"]
+    assert recovered == normal["submitted"]
+    assert record_of(store, {**normal, "submitted": recovered})["lab_result"] == normal["result"]
+
+
+def test_settle_publishes_the_same_submission_as_normal_completion(store, program, monkeypatch):
+    process, run_id = program("after the result", ending.SUBMISSION)
+    assert process.wait(10) == -signal.SIGKILL
+    row = rows.read(store, NAME, "id = ?", (run_id,))[0]
+    report = lab_results.get_result(store, NAME, row["result"])["report"]
+    normal_id = ending.submit(store, NAME, row["revision"], json.loads(row["settings"]),
+                              report, lab_result=row["result"])
+    summary_path = Path(store.root) / "simulation-results" / NAME / row["revision"] / f"{normal_id}.json"
+    expected_bytes = summary_path.read_bytes()
+    summary_path.unlink()
+    monkeypatch.setattr(field_store, "keep_record", lambda *_: None)
+    monkeypatch.setattr(field_store, "follow", lambda *_: None)
+    owner = rows.Owner(store)
+    ending.settle(store, NAME, row, owner.id, lambda *_: None, lambda: False)
+    settled = rows.read(store, NAME, "id = ?", (run_id,))[0]
+    assert settled["state"] == "done"
+    assert settled["submitted"] == normal_id
+    assert summary_path.read_bytes() == expected_bytes
+    assert record_of(store, settled)["lab_result"] == row["result"]
+
+
+def test_two_submissions_name_their_own_lab_results_in_any_order(store):
+    runs = runs_with(store, places=2)
+    first = Solver(report={**REPORT, "settings": {"bench": "b", "corner": "one"}})
+    second = Solver(report={**REPORT, "settings": {"bench": "b", "corner": "two"}})
+    early = runs.start(ordered(store, first, kind=ending.SUBMISSION))
+    late = runs.start(ordered(store, second, kind=ending.SUBMISSION))
+    second.finish()
+    late.finished.result(5)
+    first.finish()
+    early.finished.result(5)
+    stored = lab_results.ids(store, NAME)
+    for run in (early, late):
+        answer = answers.answer(store, NAME, runs.find(NAME, run.id), hosted=False)
+        assert answer["lab_result"] == run.result in stored
+        assert answer["id"] == runs.find(NAME, run.id)["submitted"]
+        assert tools.read_result(store, NAME, answer["id"], store.revision)["lab_result"] == run.result
+    assert early.result != late.result
+
+
+def test_a_private_submission_names_no_lab_result(store):
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver, kind=ending.SUBMISSION, is_private=True))
+    solver.finish()
+    run.finished.result(5)
+    row = runs.find(NAME, run.id)
+    assert row["result"] not in lab_results.ids(store, NAME)
+    assert record_of(store, row)["lab_result"] is None
+
+
+def test_a_result_too_large_to_store_names_no_lab_result(store, monkeypatch):
+    monkeypatch.setattr(lab_results, "is_too_large", lambda body: True)
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver, kind=ending.SUBMISSION))
+    solver.finish()
+    run.finished.result(5)
+    row = runs.find(NAME, run.id)
+    assert row["result"] not in lab_results.ids(store, NAME)
+    assert record_of(store, row)["lab_result"] is None

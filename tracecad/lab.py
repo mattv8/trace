@@ -129,12 +129,15 @@ def _presentation(profile: str) -> tuple[str, tuple[dict, ...], Callable[[str], 
 def inspect_lab(store: Store, name: str, revision: str | None = None) -> dict:
     from .lab_firmware import backends
 
-    project = store.inspect(name, revision)
+    project = getattr(store, "inspect_readonly", store.inspect)(name, revision)
     if project["design"].get("simulation_spec") is not None:
+        from .sim import diagnostic_suite
         from .sim.service import inspect_design
 
-        return {**inspect_design(project["design"]), "revision": project["revision"],
-                "label": "General", "fields": []}
+        suite = diagnostic_suite.current(store, name, project["revision"], recover=False)
+        return {**inspect_design(project["design"], diagnostic_spec=_suite_spec(suite),
+                                 diagnostic_suite_digest=suite["digest"]),
+                "revision": project["revision"], "label": "General", "fields": []}
     profile, defaults, reason = _profile(project["design"])
     label, fields, part = _presentation(profile)
     models = [part(c["ref"]) for c in project["design"]["components"]]
@@ -145,12 +148,19 @@ def inspect_lab(store: Store, name: str, revision: str | None = None) -> dict:
             "defaults": defaults, "models": models, "backends": backends()}
 
 
+def _suite_spec(suite: dict) -> dict | None:
+    """The companion suite's spec, or None when the design has no companion suite."""
+    return suite["spec"] if suite["digest"] else None
+
+
 def _analyze(design: dict, settings: dict, stimulus: tuple[PinTrace, StimulusInput] | None = None,
-             allowance: "Allowance | None" = None, record: bool = False) -> dict:
+             allowance: "Allowance | None" = None, record: bool = False, *,
+             diagnostic_spec: dict | None = None, diagnostic_suite_digest: str | None = None) -> dict:
     if design.get("simulation_spec") is not None and stimulus is None:
         from .sim.service import run
 
-        return run(design, settings, allowance, record)
+        return run(design, settings, allowance, record, diagnostic_spec=diagnostic_spec,
+                   diagnostic_suite_digest=diagnostic_suite_digest)
     profile, defaults, reason = _profile(design)
     model = model_for(design)
     if stimulus is not None:
@@ -248,26 +258,40 @@ def order(store: Store, name: str, request: Run, stimulus: tuple[PinTrace, Stimu
     if stimulus is not None or design.get("simulation_spec") is None:
         return Order(**shared, profile=_profile(design)[0] if stimulus is None else _replay_profile(design),
                      work=lambda: _analyze(design, settings, stimulus))
-    analysis = _analysis_of(design["simulation_spec"], settings)
+    from .sim import diagnostic_suite
+
+    # Pinned at queue time: an edit of the companion suite while the run waits changes nothing about this run.
+    suite = diagnostic_suite.current(store, name, revision)
+    diagnostic_spec, diagnostic_digest = _suite_spec(suite), suite["digest"]
+    analysis = _analysis_of(design["simulation_spec"], settings, diagnostic_spec)
+
+    # A design without a companion suite keeps the call it always had.
+    companion = {"diagnostic_spec": diagnostic_spec, "diagnostic_suite_digest": diagnostic_digest} if diagnostic_digest else {}
 
     def simulate(allowance: "Allowance") -> dict:
-        record = analysis != "digital" and _can_have_fields(store, name, revision, settings)
-        return _analyze(design, settings, None, allowance, record)
+        record = analysis != "digital" and _can_have_fields(store, name, revision, settings, diagnostic_digest)
+        return _analyze(design, settings, None, allowance, record, **companion)
 
     return Order(**shared, work=simulate, is_digital=analysis == "digital")
 
 
-def _analysis_of(spec: dict, settings: dict) -> str | None:
-    benches = spec.get("testbenches") or []
-    wanted = settings.get("bench", benches[0]["id"] if benches else None)
+def _analysis_of(spec: dict, settings: dict, diagnostic_spec: dict | None = None) -> str | None:
+    """The analysis of the wanted bench: a release bench first, then a companion diagnostic bench."""
+    release = spec.get("testbenches") or []
+    diagnostic = (diagnostic_spec or {}).get("testbenches") or []
+    benches = [*release, *diagnostic]
+    default = next((bench["id"] for bench in benches), None)
+    wanted = settings.get("bench", default)
     return next((bench["analysis"] for bench in benches if bench["id"] == wanted), None)
 
 
-def _can_have_fields(store: Store, name: str, revision: str, settings: dict) -> bool:
+def _can_have_fields(store: Store, name: str, revision: str, settings: dict,
+                     diagnostic_suite_digest: str | None = None) -> bool:
     """Whether the run should also leave the current of every pad, so that its fields need no second simulation."""
     from . import field_store
 
-    finished = {"revision": revision, "status": "simulated", "waveform_sha256": "0" * 64, "settings": settings}
+    finished = {"revision": revision, "status": "simulated", "waveform_sha256": "0" * 64, "settings": settings,
+                "diagnostic_suite_digest": diagnostic_suite_digest}
     try:
         return field_store.refusal(getattr(store, "_store", store), name, finished) is None
     except (OSError, ValueError, KeyError) as error:

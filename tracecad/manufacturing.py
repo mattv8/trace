@@ -63,7 +63,7 @@ def collect_blockers(directory: Path, design: dict, revision: str, findings: lis
     from .open_points import finding_kind
 
     return [
-        *({**finding, "step": "checks", "kind": finding_kind(finding)}
+        *({**finding, "step": pcbway.finding_step(finding), "kind": finding_kind(finding)}
           for finding in pcbway.unsettled_findings(findings, design)),
         *pcbway.simulation_blockers(directory, design, revision, report),
         *pcbway.firmware_blockers(design, revision, firmware),
@@ -116,8 +116,9 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
     can_be_signed = all(point["signable"] for point in points)
     if can_be_signed:
         pcbway.write_submission(directory, design)
+    # Design findings already sit in the run's findings, so only the gate's own blockers are added to them.
     findings.extend({"severity": "warning", **{key: item[key] for key in ("code", "message", "ref") if key in item}}
-                    for item in blockers if item["step"] != "checks")
+                    for item in blockers if item["step"] != "checks" and item["code"] not in pcbway.SIMULATION_FINDINGS)
     package_review(directory, findings)
     return {
         "revision": revision, "status": "needs_sign_off" if can_be_signed else "blocked",

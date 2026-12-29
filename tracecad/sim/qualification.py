@@ -19,6 +19,7 @@ from .devices import known_fault
 
 BUDGET_S = 300
 NOMINAL = "nominal"
+RELEASE = "release"  # Every run here belongs to a release bench of the design; diagnostic benches never run in a package.
 PASSIVE_MODELS = frozenset({"resistor", "capacitor", "inductor"})
 _UNREADABLE = "The simulation_spec of this design is missing or invalid, so nothing was simulated."
 
@@ -35,6 +36,7 @@ Finding = tuple[_Cause, str | None]  # The cause, and the name that it applies t
 
 _OUT_OF_TIME = f"did not run, because the package run stops simulating after {BUDGET_S // 60} minutes."
 _NO_TIME = _Cause(f"1 case {_OUT_OF_TIME}", f"{{n}} cases {_OUT_OF_TIME}")
+NOT_RUN = _OUT_OF_TIME  # The text that the open list gives a case that the time budget left out.
 _NO_BENCH = _Cause(*["No bench simulates this design."] * 2)
 _NO_ASSERTIONS = _Cause("1 bench checks nothing.", "{n} benches check nothing.")
 _NO_BOUND = _Cause("1 check has no minimum or maximum.", "{n} checks have no minimum or maximum.")
@@ -244,6 +246,7 @@ def _run_summary(settings: dict, result: dict) -> dict:
                "value": _finite(check.get("value")), "margin": _finite(check.get("margin"))} for check in result.get("checks", [])]
     return {
         "settings": settings,
+        "purpose": RELEASE,
         "compiled_sha256": result.get("compiled_sha256"),
         "status": result["status"][:200],
         "engine": result.get("engine", "")[:200],

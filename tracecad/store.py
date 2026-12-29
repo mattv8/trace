@@ -95,6 +95,57 @@ def _reopen_reviews(design: dict, previous: Path, *, source_changed=False) -> di
     return current
 
 
+def _release_coverage(previous: Path, candidate: dict, findings: list, *, allow_settlement: bool):
+    from . import engineering
+
+    try:
+        manifest = _read_json(previous / "manifest.json")
+        if not isinstance(manifest, dict):
+            manifest = {}
+    except (OSError, ValueError, TypeError, RecursionError):
+        manifest = {}
+    try:
+        data = (previous / "design.json").read_bytes()
+        if hashlib.sha256(data).hexdigest() != manifest.get("digests", {}).get("design.json"):
+            raise ValueError("previous design digest mismatch")
+        previous_design = json.loads(data)
+        if not isinstance(previous_design, dict):
+            raise TypeError("previous design is not an object")
+        reduced = engineering.reduced_release_coverage(previous_design, candidate)
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+        reduced = []
+
+    prior = manifest.get("release_coverage")
+    prior = prior if isinstance(prior, dict) else {}
+    benches = prior.get("benches")
+    if not isinstance(benches, list) or not benches or not all(isinstance(item, str) and item.strip() for item in benches):
+        stored_findings = manifest.get("findings")
+        benches = [
+            item
+            for finding in stored_findings
+            if isinstance(finding, dict) and finding.get("code") == "release_coverage"
+            and finding.get("severity") == "warning"
+            for item in (finding.get("benches") if isinstance(finding.get("benches"), list) else [])
+            if isinstance(item, str) and item.strip()
+        ] if isinstance(stored_findings, list) else []
+    benches = list(dict.fromkeys([*benches, *reduced]))
+    fingerprint = engineering.release_coverage_fingerprint(candidate) if benches else None
+    settled = (allow_settlement and not reduced and benches
+               and engineering.RELEASE_COVERAGE_REVIEW_ID in engineering.accepted_records(candidate)
+               and prior.get("release_fingerprint") == fingerprint)
+    pending = None if not benches or settled else {"benches": benches, "release_fingerprint": fingerprint}
+    reopened = False
+    if pending and (reduced or not allow_settlement or prior.get("release_fingerprint") != fingerprint):
+        for entry in candidate.get("evidence", []):
+            if entry.get("id") == engineering.RELEASE_COVERAGE_REVIEW_ID and entry.get("status") != "open":
+                entry["status"] = "open"
+                reopened = True
+    findings = [finding for finding in findings if finding.get("code") != "release_coverage"]
+    if pending:
+        findings.append(engineering.release_coverage_finding(benches))
+    return pending, findings, reopened
+
+
 def _write_json(path, value):
     path.write_text(json.dumps(value, sort_keys=True), encoding="utf-8")
 
@@ -268,6 +319,18 @@ class Store:
         head = self._head(name)
         yield self._project(name) / "notes", head["revision"]
 
+    def diagnostic_suites_dir(self, name: str) -> Path:
+        self._head(name)
+        return self._project(name) / "diagnostic-suites"
+
+    @contextmanager
+    def diagnostic_suite_write(self, name: str, revision: str):
+        _slug(name)
+        _identifier(revision)
+        with self._lock(name):
+            directory, _ = self._revision(name, revision)
+            yield self._project(name) / "diagnostic-suites", _read_json(directory / "design.json")
+
     def pin_trace_dir(self, name: str) -> Path:
         self._head(name)
         return self._project(name) / "pin-traces"
@@ -276,7 +339,7 @@ class Store:
         self._head(name)
         return self._project(name) / "firmware-observations"
 
-    def _publish(self, name, expected, populate, *, validate_current=True, attribution=None):
+    def _publish(self, name, expected, populate, *, validate_current=True, attribution=None, allow_settlement=True):
         with self._lock(name):
             try:
                 head = self._head(name)
@@ -298,13 +361,24 @@ class Store:
             temporary = Path(tempfile.mkdtemp(prefix=".revision-", dir=revisions))
             try:
                 findings = populate(temporary)
+                pending = None
+                if expected is not None:
+                    candidate = _read_json(temporary / "design.json")
+                    pending, findings, reopened = _release_coverage(
+                        revisions / expected, candidate, findings, allow_settlement=allow_settlement,
+                    )
+                    if reopened:
+                        (temporary / "design.json").write_text(json.dumps(candidate, indent=2) + "\n")
                 digests = {
                     filename: hashlib.sha256((temporary / filename).read_bytes()).hexdigest()
                     for filename in SOURCE_FILES
                 }
-                _write_json(temporary / "manifest.json", {
+                manifest = {
                     "digests": digests, "findings": findings, "created_at": datetime.now(UTC).isoformat(),
-                })
+                }
+                if pending is not None:
+                    manifest["release_coverage"] = pending
+                _write_json(temporary / "manifest.json", manifest)
                 if attribution is not None:
                     with (temporary / "attribution.json").open("w", encoding="utf-8") as receipt:
                         json.dump(attribution, receipt, sort_keys=True)
@@ -417,4 +491,5 @@ class Store:
                 shutil.copyfile(source / filename, destination / filename)
             return manifest["findings"]
 
-        return self._publish(name, expected, copy_revision, validate_current=False, attribution=attribution)
+        return self._publish(name, expected, copy_revision, validate_current=False, attribution=attribution,
+                             allow_settlement=False)

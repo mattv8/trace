@@ -643,6 +643,7 @@ def test_a_remembered_choice_survives_the_next_run_until_it_is_cleared(project, 
     second = run()
     assert field_store.state(project, NAME, second)["options"] == choice
     assert lane.run_once()
+    assert lane.run_once()
     summary = field_store.state(project, NAME, second)["summary"]
     assert summary["placement"] == {"source:supply": ["J1", "2"]}
     assert any("load:other-bench" in note for note in summary["limits"]["notes"])
@@ -1162,7 +1163,7 @@ def test_a_stopped_calculation_gives_way_to_a_newer_request(project, run, monkey
 
 
 @pytest.mark.parametrize("asked_again", [False, True])
-def test_the_calculation_of_a_killed_worker_gives_way_to_the_newest_request(project, run, asked_again):
+def test_interrupted_automatic_request_gives_way_unless_asked_again(project, run, asked_again):
     first = run()
     row, = field_store.query(project, NAME, "SELECT * FROM fields")
     field_store.update(project, NAME, row, state="calculating", attempts=1)
@@ -1173,7 +1174,7 @@ def test_the_calculation_of_a_killed_worker_gives_way_to_the_newest_request(proj
     while lane.run_once():
         pass
     codes = {result: field_store.state(project, NAME, result)["code"] for result in (first, second)}
-    assert codes == ({first: None, second: "REPLACED"} if asked_again else {first: "REPLACED", second: None})
+    assert codes == ({first: None, second: None} if asked_again else {first: "REPLACED", second: None})
 
 
 def test_missing_data_is_calculated_again(project, run):
@@ -1399,3 +1400,211 @@ def test_the_worker_runs_both_lanes_and_stops_them(project, run):
         wait_for(lambda: field_store.state(project, NAME, result)["state"] == "ready")
     assert not [thread for thread in threading.enumerate() if thread.name == "FieldLane"]
     assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+
+
+@pytest.mark.parametrize("diagnostic", [True, False])
+def test_a_companion_bench_reads_its_record_with_the_pinned_suite_and_is_not_reported_as_unreproduced(
+        tmp_path, monkeypatch, diagnostic):
+    import hashlib
+
+    from tracecad.sim import diagnostic_suite
+
+    digest = "e" * 64
+    spec = {"testbenches": [{"id": "wide", "analysis": "op"}], "requirements": {}}
+    report = {"waveform_sha256": "1" * 64, "compiled_sha256": "2" * 64}
+    if diagnostic:
+        report |= {"purpose": "diagnostic", "diagnostic_suite_digest": digest}
+    monkeypatch.setattr(lab_results, "get_result", lambda *_: {"report": report})
+    snapshots = []
+
+    def snapshot(_store, _name, requested):
+        snapshots.append(requested)
+        return {"revision": "revision", "spec": spec}
+
+    monkeypatch.setattr(diagnostic_suite, "get_snapshot", snapshot)
+    raw = tmp_path / "record.raw"
+    raw.write_bytes(b"plot")
+    proof = {"sha256": hashlib.sha256(b"plot").hexdigest(), "rows": 1, "share": None, **report}
+    entry = tmp_path / "record.json"
+    entry.write_text(json.dumps(proof))
+    monkeypatch.setattr(field_store, "missing_record", lambda *_: None)
+    monkeypatch.setattr(field_store, "record_paths", lambda *_: (raw, entry))
+    seen = []
+
+    def read(design, settings, plot, found, **companion):
+        seen.append(companion)
+        return "the record"
+
+    engine = SimpleNamespace(bytes_per_row=lambda *_, **__: 8, read=read)
+    request = {"root": str(tmp_path), "name": "project", "result": "r" * 32, "revision": "revision", "settings": {"bench": "wide"},
+               "memory_bytes": 10**9}
+    found, _ = field_jobs.Currents(request, {}, None, lambda *_, **__: None, engine).record()
+    assert found == "the record"
+    if diagnostic:
+        assert snapshots == [digest]
+        assert seen == [{"diagnostic_spec": spec, "diagnostic_suite_digest": digest}]
+    else:
+        assert snapshots == [] and seen == [{}]
+
+
+def test_pinned_diagnostic_suite_is_used_for_field_placement(tmp_path):
+    from test_lab_runs import NAME, general_store
+
+    from tracecad.sim import diagnostic_suite as suites
+    from tracecad.sim import placement
+
+    store = general_store(tmp_path)
+    revision = store.revision
+    design = store.inspect(NAME, revision)["design"]
+    bench = {"id": "wide", "analysis": "op",
+             "sources": [{"id": "supply", "kind": "dc", "net": "VIN24", "value": 24}],
+             "probes": [{"id": "output", "kind": "voltage", "net": "OUT5"}]}
+    snapshot = suites.apply(store, NAME, revision, {"testbenches": [bench], "requirements": {}})
+    pinned = suites.get_snapshot(store, NAME, snapshot["digest"])
+    extra = {"diagnostic_spec": pinned["spec"], "diagnostic_suite_digest": snapshot["digest"]}
+    settings = {"bench": "wide"}
+    engine = SimpleNamespace(place=placement.place)
+    placed, ignored = field_jobs._place(engine, design, settings, {}, extra)
+    assert placed and not ignored
+    first = placed[0]
+    again, ignored = field_jobs._place(engine, design, settings, {first.id: first.candidates[0]}, extra)
+    assert again and not ignored
+
+
+@pytest.mark.parametrize("diagnostic", [True, False])
+def test_run_request_forwards_pinned_companion_to_placement_and_traces(tmp_path, monkeypatch, diagnostic):
+    import hashlib
+
+    from test_lab_runs import NAME, general_store
+
+    from tracecad.sim import diagnostic_suite, placement
+
+    store = general_store(tmp_path)
+    revision = store.revision
+    design = store.inspect(NAME, revision)["design"]
+    bench = {"id": "wide", "analysis": "op",
+             "sources": [{"id": "supply", "kind": "dc", "net": "VIN24", "value": 24}],
+             "probes": [{"id": "output", "kind": "voltage", "net": "OUT5"}]}
+    snapshot = diagnostic_suite.apply(store, NAME, revision, {"testbenches": [bench], "requirements": {}})
+    pinned = diagnostic_suite.get_snapshot(store, NAME, snapshot["digest"])
+    expected = {"diagnostic_spec": pinned["spec"], "diagnostic_suite_digest": snapshot["digest"]} if diagnostic else {}
+    settings = {"bench": "wide" if diagnostic else design["simulation_spec"]["testbenches"][0]["id"]}
+    report = {"waveform_sha256": "1" * 64, "compiled_sha256": "2" * 64}
+    if diagnostic:
+        report.update(purpose="diagnostic", diagnostic_suite_digest=snapshot["digest"])
+    monkeypatch.setattr(lab_results, "get_result", lambda *_: {"report": report})
+    raw = tmp_path / "record.raw"
+    raw.write_bytes(b"plot")
+    proof = {"sha256": hashlib.sha256(b"plot").hexdigest(), "rows": 1, "share": None, **report}
+    proof_file = tmp_path / "record.json"
+    proof_file.write_text(json.dumps(proof))
+    monkeypatch.setattr(field_store, "missing_record", lambda *_: None)
+    monkeypatch.setattr(field_store, "record_paths", lambda *_: (raw, proof_file))
+    monkeypatch.setattr(field_store, "time_limit", lambda *_: 10)
+    monkeypatch.setattr(field_jobs.field_traces, "write", lambda *_: None)
+    monkeypatch.setattr(field_jobs, "_limit_memory", lambda *_: None)
+
+    seen = {}
+    record = SimpleNamespace(moved=lambda _placed: record)
+
+    def place(design, settings, overrides, **kwargs):
+        seen.setdefault("place", []).append(kwargs)
+        return placement.place(design, settings, overrides, **kwargs)
+
+    def trace_call(name):
+        def call(_design, _settings, _record, **kwargs):
+            seen[name] = kwargs
+            return []
+        return call
+
+    found = SimpleNamespace(summary={}, write=lambda *_args, **_kwargs: None)
+    engine = SimpleNamespace(read=lambda *_args, **_kwargs: record, bytes_per_row=lambda *_args, **_kwargs: 8,
+                             place=place, traces=trace_call("traces"), moments=trace_call("moments"),
+                             options=lambda options: options, calculate=lambda *_args: found)
+    board = tmp_path / "source-board.kicad_pcb"
+    board.write_text("board")
+    request = {"root": str(tmp_path), "name": NAME, "result": "r" * 32, "revision": revision,
+               "source": str(store.source(NAME, revision)), "work": str(tmp_path), "settings": settings,
+               "row": {"limit_s": 10}, "spent_s": 0, "options": {}, "traces_key": "key",
+               "filled": str(board), "memory_bytes": 10**9, "threads": 1, "room_bytes": 10**9}
+    events = []
+    field_jobs.run_request(request, lambda event, **_kwargs: events.append(event), engine)
+    assert seen == {"place": [expected], "traces": expected, "moments": expected}
+    assert events[-1] == "done"
+
+
+@pytest.mark.parametrize("failure", ["missing", "corrupt"])
+def test_unavailable_snapshot_blob_is_not_reproduced(tmp_path, monkeypatch, failure):
+    from test_lab_runs import NAME, general_store
+
+    from tracecad.sim import diagnostic_suite
+
+    store = general_store(tmp_path)
+    bench = {"id": "wide", "analysis": "op",
+             "probes": [{"id": "output", "kind": "voltage", "net": "OUT5"}]}
+    saved = diagnostic_suite.apply(store, NAME, store.revision, {"testbenches": [bench], "requirements": {}})
+    blob = store.diagnostic_suites_dir(NAME) / "snapshots" / f"{saved['digest']}.json"
+    if failure == "missing":
+        blob.unlink()
+    else:
+        blob.chmod(0o600)
+        blob.write_text("corrupt")
+    monkeypatch.setattr(lab_results, "get_result", lambda *_: {
+        "report": {"purpose": "diagnostic", "diagnostic_suite_digest": saved["digest"]}})
+    request = {"root": str(tmp_path), "name": NAME, "result": "r" * 32, "revision": store.revision}
+    currents = field_jobs.Currents(request, {}, None, lambda *_: pytest.fail("unexpected event"), None)
+    with pytest.raises(field_jobs.Refused) as caught:
+        currents.record()
+    assert caught.value.reason.code == field_store.Code.NOT_REPRODUCED
+
+
+@pytest.mark.parametrize("failure", ["missing", "corrupt", "revision"])
+def test_unavailable_pinned_suite_refuses_without_retry_or_recording(tmp_path, monkeypatch, failure):
+    import io
+
+    from tracecad.sim import diagnostic_suite
+
+    calls = []
+    events = []
+    monkeypatch.setattr(lab_results, "get_result", lambda *_: {
+        "report": {"purpose": "diagnostic", "diagnostic_suite_digest": "a" * 64}})
+
+    def snapshot(*args):
+        calls.append(args)
+        if failure == "missing":
+            raise FileNotFoundError("missing blob")
+        if failure == "corrupt":
+            raise sqlite3.DatabaseError("corrupt index")
+        return {"revision": "other", "spec": {}}
+
+    def unexpected(*_args):
+        pytest.fail("must not load the current suite or read a record")
+
+    monkeypatch.setattr(diagnostic_suite, "get_snapshot", snapshot)
+    monkeypatch.setattr(diagnostic_suite, "current", unexpected)
+    monkeypatch.setattr(field_store, "missing_record", unexpected)
+    request = {"root": str(tmp_path), "name": "project", "result": "r" * 32, "revision": "revision"}
+    currents = field_jobs.Currents(request, {}, None, lambda *args, **kwargs: events.append((args, kwargs)), None)
+    with pytest.raises(field_jobs.Refused) as caught:
+        currents.record()
+    assert caught.value.reason.code == field_store.Code.NOT_REPRODUCED
+    assert len(calls) == 1
+    assert events == []
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "design.json").write_text("{}")
+    request.update({"source": str(source), "work": str(tmp_path), "settings": {}, "row": {"limit_s": 1},
+                    "spent_s": 0, "worker": 1})
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(request)))
+    monkeypatch.setattr(field_jobs, "_end_with", lambda *_: None)
+    monkeypatch.setattr(field_jobs, "_yield_to_others", lambda: None)
+    monkeypatch.setattr(field_jobs.os, "dup", lambda *_: 1)
+    monkeypatch.setattr(field_jobs.os, "dup2", lambda *_: None)
+    monkeypatch.setattr(field_jobs.os, "fdopen", lambda *_: output)
+    calls.clear()
+    field_jobs.main(lambda: None)
+    event = json.loads(output.getvalue())
+    assert event["event"] == "refused" and event["code"] == "NOT_REPRODUCED"
+    assert len(calls) == 1

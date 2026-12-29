@@ -500,13 +500,17 @@ def test_an_agent_follows_a_long_run_to_its_answer(store, solver, monkeypatch, t
     else:
         assert call(server, "simulation_result", id=answer["id"]) == answer
         assert call(server, "simulation_compare", before=answer["id"], after=answer["id"])["same_waveform"]
+        if tool == "simulation_submit":
+            assert answer["lab_result"] == done["run"]["result"] in lab_results.ids(store, NAME)
 
 
 def test_an_agent_gets_a_short_run_as_before(store, solver):
     solver.finish()
     server = create_server(store)
     assert call(server, "lab_run", revision=store.revision, settings={"bench": "b"}) == {**REPORT, "revision": store.revision}
-    assert set(call(server, "simulation_submit", settings={"bench": "b"})) >= {"id", "status", "revision", "settings"}
+    submitted = call(server, "simulation_submit", settings={"bench": "b"})
+    assert set(submitted) >= {"id", "status", "revision", "settings", "lab_result"}
+    assert submitted["lab_result"] in lab_results.ids(store, NAME)
 
 
 def test_an_agent_stops_a_run_and_changes_the_limit(store, solver, monkeypatch):

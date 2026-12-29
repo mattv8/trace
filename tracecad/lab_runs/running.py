@@ -505,7 +505,10 @@ class Runs:
 
     def _submit(self, run: Run) -> None:
         if run.order.kind == SUBMISSION:
-            run.submitted = ending.submit(self.store, run.order.name, run.order.revision, run.order.settings, run.report)
+            lab_result = run.result if run.is_stored else None  # Only a stored result is named, as in recovery.
+            run.submitted = ending.submit(
+                self.store, run.order.name, run.order.revision, run.order.settings, run.report, lab_result=lab_result
+            )
 
     # The books
 

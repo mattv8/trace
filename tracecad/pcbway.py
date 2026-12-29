@@ -17,10 +17,15 @@ from pypdf.errors import PdfReadError
 
 from . import engineering, evidence, lab
 from .qualification import design_digest
+from .sim.qualification import NOMINAL, NOT_RUN
+from .sim.qualification import RELEASE as RELEASE_PURPOSE
 
 SIMULATION = "simulation.json"
 CHECKLIST = "pcbway-checklist.md"
 SUBMISSION = "pcbway-submission.zip"
+# Design findings that the Simulation step shows, rather than the engineering checks.
+SIMULATION_FINDINGS = frozenset({"release_coverage"})
+ReleaseCase = tuple[str, str, frozenset[str]]
 REQUIRED_EVIDENCE = {
     "pcbway-stackup": "Board stackup",
     "pcbway-assembly": "Assembly process",
@@ -108,6 +113,11 @@ def simulation_blockers(directory: Path, design: dict, revision: str, report: di
         if not entries and (report.get("passed") is not True or not 0 < result["cases"] == result["passed"]):
             reasons = [*reasons, "simulation: not passed, but the report does not say why"]
     return [*entries, *(blocker("broken", reason) for reason in reasons)]
+
+
+def finding_step(finding: dict) -> str:
+    """The sign-off step that shows a design finding."""
+    return "simulation" if finding.get("code") in SIMULATION_FINDINGS else "checks"
 
 
 def simulation_result(report: dict) -> dict:
@@ -279,7 +289,7 @@ def _simulation_reasons(
     if result is None:
         return ["simulation: simulation.json missing or unreadable"]
     if general:
-        return []
+        return _release_reasons(design, result)
     reasons = []
     if result.get("revision") != revision:
         reasons.append("simulation: revision does not match the current revision")
@@ -330,6 +340,90 @@ def _simulation_reasons(
                 if not accepted:
                     reasons.append(f"simulation: run {index} was not driven by the pinned calculation")
     return reasons
+
+
+def _release_cases(design: dict) -> list[ReleaseCase] | None:
+    """Every release case in the order its run takes, with the checks its bench reports. Only release benches count."""
+    spec = design.get("simulation_spec")
+    benches = spec.get("testbenches") if isinstance(spec, dict) else None
+    if not isinstance(benches, list):
+        return None
+    try:
+        return [(bench["id"], corner, frozenset(assertion["id"] for assertion in bench.get("assertions", [])))
+                for bench in benches
+                for corner in [corner["id"] for corner in bench.get("corners") or []] or [NOMINAL]]
+    except (KeyError, TypeError):
+        return None
+
+
+def _release_reasons(design: dict, report: dict) -> list[str]:
+    """Whether the report holds exactly the release cases of this design, each as a release run. No other run counts."""
+    cases = _release_cases(design)
+    if cases is None:
+        return ["simulation: the release benches of this design can't be read"]
+    reasons = []
+    if report.get("inventory") != [{"bench": bench, "corner": corner} for bench, corner, _ in cases]:
+        reasons.append("simulation: the declared cases are not the release cases of this design")
+    runs = report.get("runs")
+    if not isinstance(runs, list):
+        return [*reasons, "simulation: runs are malformed"]
+    for index, run in enumerate(runs, start=1):
+        case = cases[index - 1] if index <= len(cases) else None
+        reasons.extend(f"simulation: run {index} {problem}" for problem in _release_run_problems(run, case))
+    return [*reasons, *_unaccounted_cases(cases[len(runs):], report.get("open"))]
+
+
+def _unaccounted_cases(missing: list[ReleaseCase], open_entries: object) -> list[str]:
+    """Each release case without a run must be listed as not run; no other open point stands in for it."""
+    listed = [entry for entry in open_entries if isinstance(entry, dict)] if isinstance(open_entries, list) else []
+    reasons = []
+    for bench, corner, _ in missing:
+        name = f"{bench}/{corner}"
+        if not any(isinstance(entry.get("message"), str) and NOT_RUN in entry["message"]
+                   and isinstance(entry.get("names"), list) and name in entry["names"] for entry in listed):
+            reasons.append(f"simulation: case {name} is missing from the runs and is not listed as not run")
+    return reasons
+
+
+def _release_run_problems(run: object, case: ReleaseCase | None) -> list[str]:
+    """What stops one run from being release evidence for the case at its position."""
+    if not isinstance(run, dict):
+        return ["is malformed"]
+    if run.get("purpose") == "diagnostic" or run.get("diagnostic_suite_digest"):
+        return ["is a diagnostic run, which is never release evidence"]
+    if run.get("purpose") != RELEASE_PURPOSE:
+        return ["is not stamped as a release run"]
+    if case is None:
+        return ["is not a release case"]
+    bench, corner, assertions = case
+    settings = run.get("settings")
+    if not isinstance(settings, dict) or (settings.get("bench"), settings.get("corner")) != (bench, corner):
+        return [f"is not the release case {bench}/{corner}"]
+    return _verdict_problems(run, bench, assertions)
+
+
+def _verdict_problems(run: dict, bench: str, assertions: frozenset[str]) -> list[str]:
+    """Whether the status, the pass flag and the checks of one run agree with the checks that its bench declares."""
+    status = run.get("status")
+    if not isinstance(status, str) or not status:
+        return ["has no valid status"]
+    raw_checks = run.get("checks") if isinstance(run.get("checks"), list) else []
+    checks = [check for check in raw_checks if isinstance(check, dict) and isinstance(check.get("name"), str)]
+    names = [check["name"] for check in checks]
+    problems = []
+    if undeclared := sorted(set(names) - assertions):
+        problems.append(f"reports checks that bench {bench} does not declare: {', '.join(undeclared)}")
+    if status == SIMULATED_STATUS:
+        if missing := sorted(assertions - set(names)):
+            problems.append(f"does not report the checks of {bench}: {', '.join(missing)}")
+        if repeated := sorted({name for name in names if names.count(name) > 1}):
+            problems.append(f"reports the checks twice: {', '.join(repeated)}")
+    # Mirrors how the simulation sets the pass flag: honest failures stay signable, only a contradicting flag is broken.
+    supported = status == SIMULATED_STATUS and bool(checks) and all(check.get("status") == "pass" for check in checks)
+    if run.get("passed") is not supported:
+        problems.append("is marked passed, but its status and checks do not support that" if run.get("passed") is True
+                        else "is not marked passed, but its status and checks support it")
+    return problems
 
 
 def _run_problems(run: object) -> list[str]:

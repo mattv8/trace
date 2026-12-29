@@ -1324,3 +1324,65 @@ def test_the_books_say_of_a_settled_run_what_its_report_says(store, monkeypatch,
     until(lambda: ("others", set()) in steps)
     before = steps[:steps.index(("others", set()))]
     assert set(before) == {("job", succeeded), ("ended before", succeeded)}
+
+
+def general_store(tmp_path) -> Store:
+    design = json.loads((Path(__file__).resolve().parents[1] / "examples/converters/lmr36510a-5v.json").read_text())
+    store = Store(tmp_path)
+    store.revision = store.save({**design, "name": NAME}, None)["revision"]
+    return store
+
+
+def companion(digest: str) -> dict:
+    spec = {"testbenches": [{"id": "logic", "analysis": "digital"}], "requirements": {}}
+    return {"revision": "r", "digest": digest, "spec": spec}
+
+
+def test_inspect_lab_creates_no_companion_files_when_there_is_none(tmp_path, monkeypatch):
+    from tracecad.sim import service
+
+    store = general_store(tmp_path)
+    seen = {}
+    monkeypatch.setattr(service, "inspect_design", lambda design, **kwargs: seen.update(kwargs) or {"benches": []})
+    lab.inspect_lab(store, NAME)
+    assert seen == {"diagnostic_spec": None, "diagnostic_suite_digest": None}
+    assert not store.diagnostic_suites_dir(NAME).exists()
+
+
+def test_inspect_lab_lists_the_saved_companion_suite_with_both_purposes(tmp_path):
+    from tracecad.sim import diagnostic_suite
+
+    store = general_store(tmp_path)
+    release_ids = {bench["id"] for bench in lab.inspect_lab(store, NAME)["benches"]}
+    bench = {"id": "wide", "analysis": "op", "sources": [{"id": "supply", "kind": "dc", "net": "VIN24", "value": 24}],
+             "probes": [{"id": "output", "kind": "voltage", "net": "OUT5"}]}
+    saved = diagnostic_suite.apply(store, NAME, store.revision, {"testbenches": [bench], "requirements": {}})
+    report = lab.inspect_lab(store, NAME)
+    assert report["diagnostic_suite"]["digest"] == saved["digest"]
+    purposes = {item["id"]: item["purpose"] for item in report["benches"]}
+    assert {purposes[item] for item in release_ids} == {"release"}
+    assert purposes["wide"] == "diagnostic"
+
+
+def test_a_release_bench_is_wanted_before_a_companion_bench_of_the_same_id():
+    release = {"testbenches": [{"id": "dc", "analysis": "op"}]}
+    diagnostic = {"testbenches": [{"id": "dc", "analysis": "digital"}, {"id": "logic", "analysis": "digital"}]}
+    assert lab._analysis_of(release, {}, diagnostic) == "op"
+    assert lab._analysis_of({"testbenches": []}, {}, diagnostic) == "digital"
+    assert lab._analysis_of({"testbenches": []}, {"bench": "logic"}, diagnostic) == "digital"
+
+
+def test_an_order_runs_the_companion_suite_it_was_queued_with(tmp_path, monkeypatch):
+    from tracecad.sim import diagnostic_suite
+
+    store = general_store(tmp_path)
+    queued = companion("a" * 64)
+    monkeypatch.setattr(diagnostic_suite, "current", lambda *_: queued)
+    monkeypatch.setattr(lab, "_can_have_fields", lambda *_: False)
+    order = lab.order(store, NAME, lab.Run(revision=store.revision, settings={"bench": "logic"}))
+    assert order.is_digital
+    monkeypatch.setattr(diagnostic_suite, "current", lambda *_: companion("b" * 64))  # Edited while it waits.
+    seen = {}
+    monkeypatch.setattr(lab, "_analyze", lambda *args, **kwargs: seen.update(kwargs) or {"status": "simulated"})
+    order.work(None)
+    assert seen == {"diagnostic_spec": queued["spec"], "diagnostic_suite_digest": "a" * 64}

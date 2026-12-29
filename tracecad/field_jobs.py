@@ -285,7 +285,7 @@ class FieldLane:
             self._remove_left_behind()
             if not has_turn or (chosen := self._next()) is None:
                 return False
-            self._run(*chosen, lock, waits_for_kicad=True)
+            self._run(*chosen, lock, waits_for_kicad=True, min_turn=self._requests.max_turn)
             return True
 
     def run_result(self, name: str, result: str) -> None:
@@ -315,9 +315,9 @@ class FieldLane:
         self._tidy_at = time.monotonic() + TIDY_SECONDS
 
     def _next(self) -> tuple[str, dict] | None:
-        return self._requests.oldest()
+        return self._requests.next_request()
 
-    def _run(self, name: str, row: dict, lock: int, *, waits_for_kicad: bool) -> None:
+    def _run(self, name: str, row: dict, lock: int, *, waits_for_kicad: bool, min_turn: int | None = None) -> None:
         """`waits_for_kicad`: whether the next try comes only after the KiCad jobs. If not, each try counts."""
         # With the lock in hand, a row that says it is running was left behind by a worker that stopped.
         if row["state"] in ACTIVE and not field_store.put_back(self.store, name, row, row["attempts"]):
@@ -329,8 +329,8 @@ class FieldLane:
         try:
             begun = {"state": "calculating" if field_store.has_record(self.store, name, row["result"]) else "recording",
                      "key": field_store.fields_key(self.store, name, row), "limit_s": field_store.limit_now(self.store, name, row)}
-            if not field_store.update(self.store, name, row, **begun, code=None, reason=None, progress=0, started=time.time(),
-                                      finished=None, attempts=row["attempts"]):
+            if not field_store.claim(self.store, name, row, min_turn=min_turn, **begun, code=None, reason=None, progress=0, started=time.time(),
+                                     finished=None, attempts=row["attempts"]):
                 return
             row |= begun
             self._calculate(name, row, lock, waits_for_kicad)
@@ -527,10 +527,10 @@ class ImpedanceLane:
         self.stopping.set()
 
     def run_once(self) -> bool:
-        if self._requests.oldest() is None:
+        if self._requests.next_request() is None:
             return False
         with _exclusive(self.store, IMPEDANCE_LOCK) as lock:
-            if lock is None or (chosen := self._requests.oldest()) is None:
+            if lock is None or (chosen := self._requests.next_request()) is None:
                 return False
             name, row = chosen
             self._set(name, row, state="calculating")
@@ -695,16 +695,38 @@ class Currents:
         return Store(Path(self.request["root"]))
 
     @cached_property
+    def _report(self) -> dict:
+        return lab_results.get_result(self.store, self.request["name"], self.request["result"])["report"]
+
+    @cached_property
     def _stored(self) -> dict:
         """The digests that the stored result has of its waveform and its circuit. Very old ones lack the second."""
-        report = lab_results.get_result(self.store, self.request["name"], self.request["result"])["report"]
-        return {key: report[key] for key in ("waveform_sha256", "compiled_sha256") if report.get(key)}
+        return {key: self._report[key] for key in ("waveform_sha256", "compiled_sha256") if self._report.get(key)}
+
+    @cached_property
+    def companion(self) -> dict:
+        """The pinned companion suite of a diagnostic result, as keyword arguments. A release result has none, so its calls
+        stay the same."""
+        from .sim import diagnostic_suite
+
+        digest = self._report.get("diagnostic_suite_digest")
+        if not digest:
+            return {}
+        try:
+            snapshot = diagnostic_suite.get_snapshot(self.store, self.request["name"], digest)
+            if snapshot.get("revision") != self.request["revision"]:
+                raise ValueError("Diagnostic suite snapshot belongs to another revision.")
+            spec = snapshot["spec"]
+        except (sqlite3.Error, OSError, ValueError, KeyError) as error:
+            raise Refused(Code.NOT_REPRODUCED, "The diagnostic suite snapshot of this result is unavailable, so its currents cannot be reproduced.") from error
+        return {"diagnostic_spec": spec, "diagnostic_suite_digest": digest}
 
     def _is_ours(self, digests: dict) -> bool:
         return all(digests.get(key) == value for key, value in self._stored.items())
 
     def record(self) -> "tuple[Record, dict]":
         """The record and its proof, which says what was given up to make it fit."""
+        _ = self.companion
         try:
             return self._read()
         except NoRecord as found:
@@ -728,7 +750,7 @@ class Currents:
             if not self._is_ours(proof) or proof["sha256"] != _sha256(raw):
                 raise NoRecord("The record belongs to another run or is damaged.")
             proof = self._fitting(raw, proof)
-            return self.engine.read(self.design, self.request["settings"], raw, proof), proof
+            return self.engine.read(self.design, self.request["settings"], raw, proof, **self.companion), proof
         except Refused:
             raise
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
@@ -738,7 +760,8 @@ class Currents:
         """The proof of a record that fits into the memory. A longer one is replaced by the samples that count."""
         from .sim.backends.thinning import ROUNDING, Loss, TooManySamples
 
-        most_rows = rows_for(self.engine.bytes_per_row(self.design, self.request["settings"]), self.request["memory_bytes"])
+        most_rows = rows_for(self.engine.bytes_per_row(self.design, self.request["settings"], **self.companion),
+                             self.request["memory_bytes"])
         is_thinned = proof["share"] is not None
         if proof["rows"] <= (most_rows if is_thinned else LEAST_ROWS):
             return proof
@@ -766,7 +789,8 @@ class Currents:
         directory = Path(self.request["work"]) / "run"
         directory.mkdir()
         try:
-            report = self.engine.run(self.design, self.request["settings"], Repetition(directory, self.clock, self.emit), True)
+            report = self.engine.run(self.design, self.request["settings"], Repetition(directory, self.clock, self.emit), True,
+                                     **self.companion)
         except Ended as end:
             raise self._ended_early(end) from end
         if report["status"] != "simulated" or not self._is_ours(report):
@@ -800,11 +824,11 @@ def run_request(request: dict, emit: Callable[..., None], engine: Engine) -> Non
     record, proof = currents.record()
     options = dict(request["options"])
     with _refusing(Code.NOT_CALCULABLE):
-        placed, ignored = _place(engine, design, settings, options.pop("placement", {}))
+        placed, ignored = _place(engine, design, settings, options.pop("placement", {}), currents.companion)
     record = record.moved(placed)
     traces_key = field_store.key_with_record(request["traces_key"], proof["sha256"])
-    field_traces.write(work / "traces", traces_key, record, engine.traces(design, settings, record),
-                       engine.moments(design, settings, record))
+    field_traces.write(work / "traces", traces_key, record, engine.traces(design, settings, record, **currents.companion),
+                       engine.moments(design, settings, record, **currents.companion))
     emit("traced", record=proof["sha256"])
     emit("progress", value=0.1)
     board = work / "board.kicad_pcb"
@@ -845,15 +869,16 @@ def _thinned(proof: dict) -> str:
             "near fast edges, magnetic fields can differ by a few percent from those of all samples.")
 
 
-def _place(engine: Engine, design: dict, settings: dict, wanted: dict) -> tuple[tuple, list[str]]:
+def _place(engine: Engine, design: dict, settings: dict, wanted: dict, companion: dict | None = None) -> tuple[tuple, list[str]]:
     """Place the connections. The project's choices cover all its benches and older boards, so one that does not fit
     this run is named and left out instead of refusing the board."""
-    placed = engine.place(design, settings, {})
+    extra = companion or {}
+    placed = engine.place(design, settings, {}, **extra)
     possible = {item.id: {tuple(pin) for pin in item.candidates} for item in placed}
     fitting = {item: tuple(pin) for item, pin in wanted.items() if tuple(pin) in possible.get(item, ())}
     ignored = [f"The choice {'.'.join(pin)} for {item} does not fit this run and was left out."
                for item, pin in sorted(wanted.items()) if item not in fitting]
-    return (engine.place(design, settings, fitting) if fitting else placed), ignored
+    return (engine.place(design, settings, fitting, **extra) if fitting else placed), ignored
 
 
 def _limit_memory(reserved_bytes: int) -> None:

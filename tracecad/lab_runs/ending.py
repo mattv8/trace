@@ -49,12 +49,12 @@ def hand_over(store, name: str, result: str, design: dict, files: Path, tries_ag
             break
 
 
-def submit(store, name: str, revision: str, settings: dict, report: dict) -> str:
-    """Write the record of simulation_submit and return its id."""
+def submit(store, name: str, revision: str, settings: dict, report: dict, *, lab_result: str | None = None) -> str:
+    """Write the record of simulation_submit and return its id. `lab_result` is the stored Lab result, if there is one."""
     from ..sim import tools
 
     try:
-        return tools.persist_submission(store, name, revision, settings, report)["id"]
+        return tools.persist_submission(store, name, revision, settings, report, lab_result=lab_result)["id"]
     except ValueError:
         return TOO_LARGE
     except OSError as error:
@@ -121,7 +121,7 @@ def _submission(store, name: str, row: dict) -> dict:
     if row["kind"] != SUBMISSION or row["submitted"] is not None:
         return {}
     report = lab_results.get_result(store, name, row["result"])["report"]
-    return {"submitted": submit(store, name, row["revision"], json.loads(row["settings"]), report)}
+    return {"submitted": submit(store, name, row["revision"], json.loads(row["settings"]), report, lab_result=row["result"])}
 
 
 def tidy(store, settle_abandoned: Callable[[str, list[dict]], object]) -> None:

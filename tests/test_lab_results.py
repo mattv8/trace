@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from converter_designs import part
 from fastapi.testclient import TestClient
-from lab_run_fakes import until
+from lab_run_fakes import NAME, saved_project, until
 from lab_submit import run_report, submit
 
 from tracecad import cli, lab, lab_results
@@ -211,6 +211,20 @@ def test_retention_deduplication_and_limit(tmp_path):
     assert len(lab_results.list_results(store, name)) == 50
 
 
+def test_eviction_history_is_bounded_and_cleared_when_restored(tmp_path, monkeypatch):
+    store, name = Store(tmp_path), "led-circuit"
+    revision = store.save(example(name), None)["revision"]
+    monkeypatch.setattr(lab_results, "MAX_RESULTS", 1)
+    monkeypatch.setattr(lab_results, "MAX_EVICTED_RESULTS", 2)
+    bodies = [json.dumps({"x": [i]}) for i in range(4)]
+    digests = [lab_results.remember(store, name, revision, "cli", body) for body in bodies]
+    assert not lab_results.was_evicted(store, name, digests[0])
+    assert lab_results.was_evicted(store, name, digests[1])
+    assert lab_results.was_evicted(store, name, digests[2])
+    lab_results.remember(store, name, revision, "cli", bodies[2])
+    assert not lab_results.was_evicted(store, name, digests[2])
+
+
 def test_a_result_is_kept_while_another_process_holds_the_database(tmp_path):
     store, name = Store(tmp_path), "led-circuit"
     revision = store.save(example(name), None)["revision"]
@@ -311,12 +325,21 @@ def test_agent_result_identity_with_and_without_storage(tmp_path, monkeypatch):
     record = {key: value for key, value in first.items() if key != "id"}
     body = (json.dumps(record, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
     assert first["id"] == hashlib.sha256(body).hexdigest()
+    assert first["lab_result"] in lab_results.ids(store, "led-circuit")
 
     def fail(*args, **kwargs):
         raise OSError("storage unavailable")
 
     monkeypatch.setattr(lab_results, "remember", fail)
-    assert submit(store, "led-circuit", None, {"bench": "dc"})["id"] == first["id"]
+    second = submit(store, "led-circuit", None, {"bench": "dc"})
+    assert second["lab_result"] is None
+    assert second["id"] != first["id"]
+    record = {key: value for key, value in second.items() if key != "id"}
+    body = (json.dumps(record, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    assert second["id"] == hashlib.sha256(body).hexdigest()
+    assert {key: value for key, value in first.items() if key not in ("id", "lab_result")} == {
+        key: value for key, value in second.items() if key not in ("id", "lab_result")
+    }
 
 
 @pytest.mark.parametrize("name,settings", [
@@ -457,3 +480,17 @@ def test_4096_points_pass_over_http_and_stay_out_of_lists_and_descriptions(tmp_p
 @pytest.mark.parametrize(("points", "count"), [("0,0;1e-3,5", 2), ("0,0;1e-3,5;", 2), (";0,0; ;1e-3,5;2e-3,0;\n", 3), ("", 0)])
 def test_points_are_counted_as_the_generator_reads_them(points, count):
     assert lab_results.listed_settings({"gen_points": points})["gen_points_count"] == count
+
+
+def test_summary_keeps_the_purpose_and_suite_of_a_diagnostic_run(tmp_path):
+    store = saved_project(tmp_path)
+    report = {"status": "simulated", "settings": {"bench": "wide"}, "checks": [], "traces": [], "x": [],
+              "purpose": "diagnostic", "diagnostic_suite_digest": "d" * 64}
+    digest = lab_results.remember(store, NAME, store.revision, "agent", json.dumps(report), report)
+    summary = lab_results.get_summary(store, NAME, digest)
+    assert (summary["purpose"], summary["diagnostic_suite_digest"]) == ("diagnostic", "d" * 64)
+
+
+def test_legacy_summary_names_no_purpose():
+    summary = lab_results.summary_of({"status": "simulated", "settings": {}, "checks": [], "traces": [], "x": []})
+    assert "purpose" not in summary and "diagnostic_suite_digest" not in summary

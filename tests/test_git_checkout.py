@@ -42,6 +42,69 @@ def test_checkout_board_and_detect_modified_hardware(repo):
         check(repo)
 
 
+def test_diagnostic_snapshot_round_trip_and_sync(repo, tmp_path):
+    from test_diagnostic_suite import bench, design, make_revision
+
+    from tracecad.git_checkout import check, initialize, sync
+    from tracecad.git_tracking import snapshot as export
+    from tracecad.sim import diagnostic_suite
+    from tracecad.store import Store
+
+    store = Store(tmp_path / "store")
+    revision = make_revision(store, design())
+    legacy = export(store, "demo", revision)
+    initialize(repo, legacy, [])
+    git(repo, "add", "trace.json", "hardware")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "legacy")
+    diagnostic_suite.apply(store, "demo", revision, {"testbenches": [bench("diagnostic")]})
+    populated = export(store, "demo", revision)
+    sync(repo, populated)
+    path = repo / "hardware" / "diagnostic-suite.json"
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == check(repo)["diagnostic_suite"]
+    git(repo, "add", "trace.json", "hardware")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "suite")
+    sync(repo, legacy)
+    assert not path.exists()
+    assert "diagnostic_suite" not in check(repo)
+
+
+def test_diagnostic_snapshot_rejects_forged_content(repo):
+    from tracecad.git_checkout import initialize
+
+    data = snapshot()
+    data["manifest"]["diagnostic_suite"] = "a" * 64
+    data["files"]["diagnostic-suite.json"] = base64.b64encode(b"forged").decode()
+    with pytest.raises(ValueError, match="digest"):
+        initialize(repo, data, [])
+
+
+def test_diagnostic_snapshot_checkout_with_autocrlf(repo, tmp_path, monkeypatch, capsys):
+    from test_diagnostic_suite import bench, design, make_revision
+
+    from tracecad.cli import main
+    from tracecad.git_checkout import initialize
+    from tracecad.git_tracking import snapshot as export
+    from tracecad.sim import diagnostic_suite
+    from tracecad.store import Store
+
+    store = Store(tmp_path / "store")
+    revision = make_revision(store, design())
+    diagnostic_suite.apply(store, "demo", revision, {"testbenches": [bench("diagnostic")]})
+    initialize(repo, export(store, "demo", revision), [])
+    attributes = "".join(f"/hardware/{name} -text\n" for name in (*SOURCE_FILES, "diagnostic-suite.json"))
+    (repo / ".gitattributes").write_text(attributes + "/trace.json text eol=lf\n")
+    git(repo, "config", "core.autocrlf", "true")
+    git(repo, "add", ".gitattributes", "trace.json", "hardware")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "suite")
+    clone = repo / "fresh-suite"
+    git(repo, "-c", "core.autocrlf=true", "clone", "--no-local", str(repo), str(clone))
+    git(clone, "config", "core.autocrlf", "true")
+    monkeypatch.chdir(clone)
+    monkeypatch.setattr("sys.argv", ["tracecad", "git", "check"])
+    main()
+    assert json.loads(capsys.readouterr().out)["diagnostic_suite"]
+
+
 def test_index_firmware_digest_and_exclusions(repo):
     from tracecad.git_checkout import check, initialize
 

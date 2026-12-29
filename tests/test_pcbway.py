@@ -17,6 +17,9 @@ from tracecad.firmware.inventory import inventory
 from tracecad.firmware.qualification import digest as firmware_digest
 from tracecad.firmware.qualification import evaluate
 from tracecad.manufacturing import qualify
+from tracecad.sim import qualification as release_qualification
+from tracecad.sim import service
+from tracecad.store import SOURCE_FILES, Store
 
 REVISION = "a" * 32
 
@@ -1134,22 +1137,64 @@ def test_the_findings_of_a_run_repeat_its_other_blockers_once(ready):
           for blocker in gate["blockers"][1:])]
 
 
+def release_bench(bench_id, corners):
+    """A release bench that holds its rail between 0 V and 5 V in every corner."""
+    return {"id": bench_id, "analysis": "op", "corners": [{"id": corner} for corner in corners],
+            "probes": [{"id": "rail", "kind": "voltage", "net": "rail"}],
+            "assertions": [{"id": "rail", "requirement": "rail", "probe": "rail", "metric": "last", "minimum": 0, "maximum": 5}]}
+
+
+def release_design(benches, **changes):
+    """A design whose only content is its simulation, so that no part finding can hide what is under test."""
+    spec = {"version": 1, "ground": "GND", "bindings": {}, "requirements": {"rail": "The rail stays between 0 V and 5 V."},
+            "testbenches": benches}
+    return {"name": "release-test", "components": [], "simulation_spec": spec, **changes}
+
+
+GENERAL_DESIGN = release_design([release_bench("supply", ["hot"])])
+
+
+def general_run(**changes):
+    return {"settings": {"bench": "supply", "corner": "hot"}, "purpose": "release", "status": "simulated", "passed": True,
+            "checks": [{"name": "rail", "status": "pass", "value": 1.0, "margin": 0.5}], **changes}
+
+
 def general_report(**changes):
-    run = {"settings": {"bench": "supply", "corner": "hot"}, "passed": True}
-    return {"profile": "general", "passed": True, "blockers": [], "open": [], "runs": [run],
+    return {"profile": "general", "passed": True, "blockers": [], "open": [], "runs": [general_run()],
             "inventory": [{"bench": "supply", "corner": "hot"}], "limitations": [], **changes}
 
 
-def general_blockers(directory, report, archived=None):
+def general_blockers(directory, report, archived=None, design=GENERAL_DESIGN):
     (directory / pcbway.SIMULATION).write_text(json.dumps(report if archived is None else archived))
-    blockers = pcbway.simulation_blockers(directory, {"simulation_spec": {}}, REVISION, report)
+    blockers = pcbway.simulation_blockers(directory, design, REVISION, report)
     return [(blocker["kind"], blocker["names"]) for blocker in blockers]
+
+
+def release_report(monkeypatch, design, failing=(), calls=None):
+    """What the release qualification of a design reports, with a solver that fails the cases in `failing`."""
+    def run(_design, settings):
+        case = (settings["bench"], settings["corner"])
+        if calls is not None:
+            calls.append(case)
+        status = "fail" if case in failing else "pass"
+        return {"status": "simulated", "engine": "ngspice", "version": "test",
+                "checks": [{"name": "rail", "status": status, "value": 1.0, "margin": 0.5}], "limitations": []}
+
+    monkeypatch.setattr(service, "run", run)
+    return release_qualification.qualify(design, REVISION)
+
+
+def release_messages(directory, design, report):
+    """The blockers of a report as (kind, message), with the report stored for this run."""
+    (directory / pcbway.SIMULATION).write_text(json.dumps(report))
+    return [(blocker["kind"], blocker["message"]) for blocker in pcbway.simulation_blockers(directory, design, REVISION, report)]
 
 
 def test_a_general_simulation_names_everything_that_is_open(tmp_path):
     failed = {"message": "Check rail fails in 1 case.", "names": ["hot"], "failed": True}
     gap = {"message": "1 part has no simulation model.", "names": ["J1"], "failed": False}
-    report = general_report(passed=False, open=[failed, gap], runs=[{"passed": False}])
+    failing_run = general_run(passed=False, checks=[{"name": "rail", "status": "fail", "value": 9.0, "margin": -4.0}])
+    report = general_report(passed=False, open=[failed, gap], runs=[failing_run])
     assert general_blockers(tmp_path, report) == [("error", ["hot"]), ("simulation", ["J1"])]
     assert general_blockers(tmp_path, general_report()) == []
     inventory = [{"bench": "a", "corner": "b"}] * 3
@@ -1157,10 +1202,129 @@ def test_a_general_simulation_names_everything_that_is_open(tmp_path):
 
 
 @pytest.mark.parametrize("changes", [
-    {"passed": False}, {"open": None}, {"runs": []}, {"runs": [{"passed": False}]}, {"runs": [], "inventory": []},
+    {"passed": False}, {"open": None}, {"runs": []}, {"runs": [general_run(passed=False)]}, {"runs": [], "inventory": []},
 ])
 def test_a_general_report_that_contradicts_itself_is_broken(tmp_path, changes):
-    assert general_blockers(tmp_path, general_report(**changes)) == [("broken", [])]
+    blockers = general_blockers(tmp_path, general_report(**changes))
+    assert blockers and all(blocker == ("broken", []) for blocker in blockers)
+
+
+def test_release_qualification_simulates_only_release_benches(monkeypatch, tmp_path):
+    design = release_design([release_bench("supply", ["nominal", "hot"])])
+    design["diagnostic_suite"] = {"testbenches": [release_bench("diagnostic", ["override"])]}
+    calls = []
+    report = release_report(monkeypatch, design, calls=calls)
+    assert calls == [("supply", "nominal"), ("supply", "hot")]
+    assert report["inventory"] == [{"bench": "supply", "corner": "nominal"}, {"bench": "supply", "corner": "hot"}]
+    assert report["passed"] and all(run["purpose"] == "release" for run in report["runs"])
+    assert general_blockers(tmp_path, report, design=design) == []
+
+
+def test_a_passing_diagnostic_never_passes_a_failing_release_case(monkeypatch, tmp_path):
+    design = release_design([release_bench("supply", ["nominal", "hot"])])
+    design["diagnostic_suite"] = {"testbenches": [release_bench("diagnostic", ["override"])]}
+    report = release_report(monkeypatch, design, failing=[("supply", "hot")])
+    assert not report["passed"]
+    assert general_blockers(tmp_path, report, design=design) == [("error", ["hot"])]
+
+
+def test_a_diagnostic_suite_never_stands_in_for_missing_release_benches(monkeypatch, tmp_path):
+    design = release_design([])
+    design["diagnostic_suite"] = {"testbenches": [release_bench("diagnostic", ["hot"])]}
+    calls = []
+    report = release_report(monkeypatch, design, calls=calls)
+    assert calls == [] and not report["passed"]
+    assert {kind for kind, _ in general_blockers(tmp_path, report, design=design)} == {"simulation"}
+
+
+@pytest.mark.parametrize(("tamper", "expected"), [
+    (lambda report: report["runs"].append({**report["runs"][0], "settings": {"bench": "diagnostic", "corner": "override"},
+                                           "purpose": "diagnostic"}),
+     "is a diagnostic run"),
+    (lambda report: report["runs"][0].update(diagnostic_suite_digest="f" * 64), "is a diagnostic run"),
+    (lambda report: report["runs"][0]["settings"].update(bench="diagnostic"), "is not the release case supply/nominal"),
+    (lambda report: report["runs"][0].pop("purpose"), "is not stamped as a release run"),
+    (lambda report: report.update(inventory=[{"bench": "diagnostic", "corner": "override"}]),
+     "the declared cases are not the release cases"),
+    (lambda report: report["runs"][0].pop("status"), "has no valid status"),
+    (lambda report: report["runs"][0]["checks"][0].update(status="fail"), "do not support"),
+    (lambda report: report["runs"][0]["checks"].append({"name": "extra", "status": "fail", "value": None, "margin": None}),
+     "does not declare: extra"),
+])
+def test_tampered_reports_are_never_release_evidence(monkeypatch, tmp_path, tamper, expected):
+    design = release_design([release_bench("supply", ["nominal", "hot"])])
+    report = release_report(monkeypatch, design)
+    tamper(report)
+    blockers = release_messages(tmp_path, design, report)
+    assert blockers and {kind for kind, _ in blockers} == {"broken"}
+    assert any(expected in message for _, message in blockers)
+
+
+def test_an_assertion_free_bench_never_passes_with_an_undeclared_check(monkeypatch, tmp_path):
+    design = release_design([{"id": "supply", "analysis": "op", "corners": [{"id": "nominal"}]}])
+    report = release_report(monkeypatch, design)
+    assert report["runs"][0]["passed"] and report["runs"][0]["checks"]
+    blockers = release_messages(tmp_path, design, report)
+    assert any(kind == "broken" and "does not declare: rail" in message for kind, message in blockers)
+
+
+def test_an_unrelated_open_point_never_hides_a_missing_release_case(monkeypatch, tmp_path):
+    design = release_design([release_bench("supply", ["nominal", "hot"])])
+    report = release_report(monkeypatch, design)
+    report["runs"] = report["runs"][:1]
+    report["passed"] = False
+    report["open"] = [{"message": "1 part has no simulation model.", "names": ["J1"], "failed": False}]
+    blockers = release_messages(tmp_path, design, report)
+    assert any(kind == "broken" and "supply/hot" in message for kind, message in blockers)
+
+
+def test_a_case_left_out_by_the_time_budget_is_listed_not_broken(monkeypatch, tmp_path):
+    monkeypatch.setattr(release_qualification, "BUDGET_S", 0)
+    design = release_design([release_bench("supply", ["nominal", "hot"])])
+    report = release_report(monkeypatch, design)
+    assert report["runs"] == [] and not report["passed"]
+    blockers = release_messages(tmp_path, design, report)
+    assert blockers and {kind for kind, _ in blockers} == {"simulation"}
+
+
+def store_release_revision(store, design):
+    def populate(path):
+        (path / "design.json").write_text(json.dumps(design))
+        for filename in SOURCE_FILES[1:]:
+            (path / filename).write_text(filename)
+        return []
+
+    return store._publish(design["name"], None, populate)["revision"]
+
+
+def test_the_persisted_diagnostic_suite_is_never_release_evidence(monkeypatch, tmp_path):
+    from tracecad.sim import diagnostic_suite
+
+    design = release_design([release_bench("supply", ["nominal"])],
+                            components=[{"ref": "R1", "value": "1k", "pins": {"1": "OUT", "2": "GND"}}])
+    design["simulation_spec"]["bindings"] = {"R1": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}}}
+    store = Store(tmp_path / "store")
+    revision = store_release_revision(store, design)
+    saved = diagnostic_suite.apply(store, design["name"], revision, {"testbenches": [
+        {"id": "diagnostic", "analysis": "op", "corners": [{"id": "override"}],
+         "probes": [{"id": "out", "kind": "voltage", "net": "OUT"}]}]})
+    assert diagnostic_suite.current(store, design["name"], revision)["digest"] == saved["digest"]
+    stored = json.loads((store.source(design["name"], revision) / "design.json").read_text())
+    calls = []
+    report = release_report(monkeypatch, stored, calls=calls)
+    assert calls == [("supply", "nominal")]
+    assert all(run["purpose"] == "release" and "diagnostic_suite_digest" not in run for run in report["runs"])
+    assert release_messages(tmp_path, stored, report) == []
+
+
+def test_a_release_coverage_finding_is_a_simulation_point_not_an_engineering_check(ready):
+    directory, design = ready
+    finding = {"severity": "warning", "code": "release_coverage", "message": "Release coverage changed: power.", "benches": ["power"]}
+    gate = package(directory, design, findings=[finding])
+    steps = {step["id"]: step for step in gate["steps"]}
+    assert steps["simulation"]["status"] == "open" and steps["simulation"]["detail"] == "Release coverage changed: power."
+    assert steps["checks"]["status"] == "pass" and gate["status"] == "needs_sign_off"
+    assert pcbway.finding_step(finding) == "simulation" and pcbway.finding_step({"code": "clearance"}) == "checks"
 
 
 def test_the_archived_report_is_the_one_of_this_run(tmp_path):

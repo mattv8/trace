@@ -1,5 +1,7 @@
 """Checks the rules a design states for itself, and the evidence those rules require."""
 
+import hashlib
+import json
 import re
 import unicodedata
 from collections.abc import Iterator, Sequence
@@ -93,6 +95,7 @@ def _connections(components: list[dict], net: str) -> list[tuple[str, str]]:
 
 
 PIN_REVIEW_ID = "pin-review"
+RELEASE_COVERAGE_REVIEW_ID = "release-coverage"
 OVERHANG_PREFIX = "overhang-"
 # The sign-off of the project owner replaced this record.
 RETIRED_RECORDS = frozenset({"engineering-review"})
@@ -105,6 +108,8 @@ def settled_by(finding: dict) -> str | None:
         return None
     if finding.get("code") in ("generic_symbols", UNLISTED_PADS):
         return PIN_REVIEW_ID
+    if finding.get("code") == "release_coverage":
+        return RELEASE_COVERAGE_REVIEW_ID
     ref = finding.get("ref")
     if finding.get("code") == "courtyard_overhang" and isinstance(ref, str) and ref.strip():
         return OVERHANG_PREFIX + ref.strip().lower()
@@ -117,7 +122,8 @@ def accepted_records(design: dict) -> set[str]:
         entry.get("id") for entry in design.get("evidence", [])
         if entry.get("status") == "resolved"
         and isinstance(entry.get("source"), str) and entry["source"].strip()
-        and (not str(entry.get("id", "")).startswith(OVERHANG_PREFIX)
+        and (not (str(entry.get("id", "")).startswith(OVERHANG_PREFIX)
+                  or entry.get("id") == RELEASE_COVERAGE_REVIEW_ID)
              or (entry.get("category") == "decision" and isinstance(entry.get("text"), str) and entry["text"].strip()))
     }
 
@@ -139,6 +145,8 @@ def built_in_review(identifier: str) -> BuiltInReview | None:
     """Describe the built-in review for this record, if any."""
     if identifier == PIN_REVIEW_ID:
         return BuiltInReview("Pin types and package mappings", None)
+    if identifier == RELEASE_COVERAGE_REVIEW_ID:
+        return BuiltInReview("Release simulation coverage changed", ("decision",))
     if identifier.startswith(OVERHANG_PREFIX) and identifier[len(OVERHANG_PREFIX):]:
         return BuiltInReview(f"{identifier[len(OVERHANG_PREFIX):].upper()} crosses the board edge", ("decision",))
     return None
@@ -408,6 +416,95 @@ def is_review_finding(finding: dict) -> bool:
     """Whether engine.review_findings derives this finding from the design alone."""
     code = str(finding.get("code", ""))
     return code in REVIEW_CODES or code.startswith("open_")
+
+
+def _release_benches(design: dict | None) -> dict[str, dict]:
+    spec = (design or {}).get("simulation_spec") or {}
+    return {bench["id"]: bench for bench in spec.get("testbenches", [])
+            if bench.get("purpose", "release") == "release"}
+
+
+def _corners(bench: dict) -> dict[str, dict]:
+    return {corner["id"]: {key: value for key, value in corner.items() if value not in (None, {}, [])}
+            for corner in (bench.get("corners") or [{"id": "nominal"}])}
+
+
+def _shared_simulation_inputs(spec: dict) -> dict:
+    return {key: value for key, value in spec.items()
+            if key not in ("version", "testbenches", "requirements", "studies") and value not in (None, {}, [])}
+
+
+def _canonical_bench(bench: dict) -> dict:
+    result = {key: value for key, value in bench.items() if key not in ("purpose", "corners")}
+    result["corners"] = list(_corners(bench).values())
+    for key in ("corners", "assertions", "sources", "loads", "probes", "pads"):
+        if key in result:
+            result[key] = sorted(result[key] or [], key=lambda row: (row.get("id") or "", json.dumps(row, sort_keys=True)))
+    return result
+
+
+def release_coverage_fingerprint(design: dict) -> str:
+    """Fingerprint the canonical release simulation coverage."""
+    spec = design.get("simulation_spec")
+    projection = {}
+    if spec is not None:
+        projection = {"shared": _shared_simulation_inputs(spec),
+                      "testbenches": [_canonical_bench(bench) for _, bench in sorted(_release_benches(design).items())],
+                      "requirements": spec.get("requirements") or {}}
+    return hashlib.sha256(json.dumps(projection, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def _assertion_weakened(before: dict, after: dict) -> bool:
+    bounds = {"minimum", "maximum"}
+    if {k: v for k, v in before.items() if k not in bounds} != {
+        k: v for k, v in after.items() if k not in bounds
+    }:
+        return True
+    return ((before.get("minimum") is not None
+             and (after.get("minimum") is None or after["minimum"] < before["minimum"]))
+            or (before.get("maximum") is not None
+                and (after.get("maximum") is None or after["maximum"] > before["maximum"])))
+
+
+def reduced_release_coverage(before: dict | None, after: dict | None) -> list[str]:
+    """Name release benches and requirements whose coverage was reduced."""
+    old_benches, new_benches = _release_benches(before), _release_benches(after)
+    old_spec = (before or {}).get("simulation_spec") or {}
+    new_spec = (after or {}).get("simulation_spec") or {}
+    affected = []
+    shared_changed = bool(old_spec) and _shared_simulation_inputs(old_spec) != _shared_simulation_inputs(new_spec)
+    if shared_changed and not old_benches:
+        affected.append("simulation_spec")
+    for identifier, old in sorted(old_benches.items()):
+        new = new_benches.get(identifier)
+        if new is None:
+            affected.append(identifier)
+            continue
+        old_corners, new_corners = _corners(old), _corners(new)
+        ignored = {"id", "purpose", "corners", "assertions", "probes"}
+        old_inputs = _canonical_bench({k: v for k, v in old.items() if k not in ignored})
+        new_inputs = _canonical_bench({k: v for k, v in new.items() if k not in ignored})
+        old_assertions = {row["id"]: row for row in old.get("assertions", [])}
+        new_assertions = {row["id"]: row for row in new.get("assertions", [])}
+        old_probes = {row["id"]: row for row in old.get("probes", [])}
+        new_probes = {row["id"]: row for row in new.get("probes", [])}
+        if (shared_changed or old_inputs != new_inputs
+                or any(new_corners.get(key) != value for key, value in old_corners.items())
+                or any(new_probes.get(key) != value for key, value in old_probes.items())
+                or any(key not in new_assertions or _assertion_weakened(value, new_assertions[key])
+                       for key, value in old_assertions.items())):
+            affected.append(identifier)
+        old_links = {row.get("requirement") for row in old_assertions.values()} - {None}
+        new_links = {row.get("requirement") for row in new_assertions.values()} - {None}
+        affected.extend(sorted(old_links - new_links))
+    affected.extend(sorted(set(old_spec.get("requirements") or {}) - set(new_spec.get("requirements") or {})))
+    return list(dict.fromkeys(affected))
+
+
+def release_coverage_finding(benches: list[str]) -> dict:
+    """Describe a reviewable reduction in release coverage."""
+    return {"severity": "warning", "code": "release_coverage",
+            "message": f"Release coverage changed: {', '.join(benches)}.", "benches": list(benches)}
 
 
 def relaxed_rules(before: dict, after: dict) -> list[str]:

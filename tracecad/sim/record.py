@@ -69,6 +69,11 @@ class Record:
         return self.pad_volts.get(pin, self.nets[net])
 
 
+def _case(design: dict, settings: dict, diagnostic_spec: dict | None, diagnostic_suite_digest: str | None) -> service.Case:
+    """The case of a release or a pinned companion bench. Only a stored diagnostic result names a companion suite."""
+    return service.prepare(design, settings, diagnostic_spec=diagnostic_spec, diagnostic_suite_digest=diagnostic_suite_digest)
+
+
 def vectors(case: service.Case, compiled: dict) -> list[str]:
     """What a run has to save beside its probes, so that `read` finds every voltage and current. ValueError if there are none."""
     if case.bench["analysis"] == "digital":
@@ -79,13 +84,15 @@ def vectors(case: service.Case, compiled: dict) -> list[str]:
     return sorted({f"v({node})" for node in circuit.nodes} | circuit.reader.vectors)
 
 
-def read(design: dict, settings: dict, plot: Path, proof: dict) -> Record:
+def read(design: dict, settings: dict, plot: Path, proof: dict, *, diagnostic_spec: dict | None = None,
+         diagnostic_suite_digest: str | None = None) -> Record:
     """The record of a finished run from its binary plot, and from what the run left with it: `rows` and the digests of wave and circuit.
 
     ValueError says why the plot is not the whole one of this circuit. Its own hash is the caller's to check.
+    The companion suite is the pinned one of a diagnostic result; a release result passes none.
     """
-    case = service.prepare(design, settings)
-    _, _, compiled = service._compile(design, settings)
+    case = _case(design, settings, diagnostic_spec, diagnostic_suite_digest)
+    _, _, compiled = service._compile_case(case)
     if proof["compiled_sha256"] != service._hash(compiled):
         raise ValueError("The record of all currents belongs to another circuit.")
     whole = recording.Plot.open(plot)
@@ -178,10 +185,11 @@ def _is_ordered(x: np.ndarray) -> bool:
     return len(x) < 2 or bool(np.all(x[1:] > x[:-1]) or np.all(x[1:] < x[:-1]))
 
 
-def bytes_per_row(design: dict, settings: dict) -> int:
+def bytes_per_row(design: dict, settings: dict, *, diagnostic_spec: dict | None = None,
+                  diagnostic_suite_digest: str | None = None) -> int:
     """What one sample costs at the peak of `read`, which is what the Record keeps of it if every pad carries a current of its own."""
-    case = service.prepare(design, settings)
-    _, _, compiled = service._compile(design, settings)
+    case = _case(design, settings, diagnostic_spec, diagnostic_suite_digest)
+    _, _, compiled = service._compile_case(case)
     circuit = _Circuit.of(case, compiled["deck"])
     drivers = sum(len(body.nodes) > 2 for body in circuit.items.values())
     columns = len(("axis", "0", *circuit.nodes, *circuit.nets_by_pad, *circuit.items)) + drivers
@@ -527,12 +535,14 @@ class _Balance:
         return None
 
 
-def traces(design: dict, settings: dict, found: Record) -> list[dict]:
+def traces(design: dict, settings: dict, found: Record, *, diagnostic_spec: dict | None = None,
+           diagnostic_suite_digest: str | None = None) -> list[dict]:
     """The voltage and the current of every pad for a scope. The numbers in `default` say which to show first, in order."""
-    case = service.prepare(design, settings)
+    case = _case(design, settings, diagnostic_spec, diagnostic_suite_digest)
     nets = _nets_by_pad(case.design)
     reported = _reported(case, found)
-    first = [item["trace"] for item in moments(design, settings, found)] + list(reported)
+    companion = {"diagnostic_spec": diagnostic_spec, "diagnostic_suite_digest": diagnostic_suite_digest}
+    first = [item["trace"] for item in moments(design, settings, found, **companion)] + list(reported)
     for item in found.placed:
         first += [_trace_id("v", item.pads[0]), _trace_id("i", item.pads[0])]
     entries = [{"id": _trace_id(kind, pin), "label": f"{subject} at {'.'.join(pin)}", "unit": unit, "net": net, "ref": pin[0], "pad": pin[1],
@@ -545,9 +555,10 @@ def traces(design: dict, settings: dict, found: Record) -> list[dict]:
     return entries
 
 
-def moments(design: dict, settings: dict, found: Record) -> list[dict]:
+def moments(design: dict, settings: dict, found: Record, *, diagnostic_spec: dict | None = None,
+            diagnostic_suite_digest: str | None = None) -> list[dict]:
     """When each check that judges one point of a trace is tightest, the tightest check first."""
-    case = service.prepare(design, settings)
+    case = _case(design, settings, diagnostic_spec, diagnostic_suite_digest)
     probes = {probe["id"]: probe for probe in case.bench["probes"]}
     judged = []
     for check in case.bench.get("assertions", []):
