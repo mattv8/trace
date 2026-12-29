@@ -188,6 +188,52 @@ WROOM_PADS = {
     "22": "36", "23": "37",
 }
 
+NINA_PADS = {
+    "23": "1", "34": "2", "39": "3", "36": "4", "33": "5", "32": "7",
+    "21": "8", "25": "16", "26": "17", "27": "18", "22": "20", "19": "21",
+    "1": "22", "3": "23", "4": "24", "2": "25", "0": "27", "5": "28",
+    "18": "29", "14": "31", "15": "32", "35": "34", "13": "35", "12": "36",
+}
+
+
+@pytest.mark.parametrize(("suffix", "target", "size"), [
+    ("00B", "nina-w106-00b", 4), ("00B-01", "nina-w106-00b", 4),
+    ("10B", "nina-w106-10b", 8), ("10B-00", "nina-w106-10b", 8),
+])
+def test_nina_catalog(suffix, target, size):
+    mpn = f"NINA-W106-{suffix}"
+    assert EMULATOR_PARTS[mpn] == {
+        "target": target, "emulator": "qemu-esp32", "chip": "esp32",
+        "flash_bytes": size * 1024 * 1024, "package": "d0wd-v3", "pads": NINA_PADS,
+    }
+    assert target_module(target) == {"flash_bytes": size * 1024 * 1024, "package": "d0wd-v3"}
+    row = inventory({"components": [{"ref": "U1", "mpn": mpn, "pins": {"7": "SIGNAL"}}]})[0]
+    assert row["target"] == target and row["pins"] == {"32": "SIGNAL"} and not row["issues"]
+
+
+def test_nina_unreviewed_identities_and_mappings():
+    from tracecad.firmware.inventory import is_recognised_module
+
+    for mpn in ("NINA-W101", "NINA-W102", "NINA-W1060"):
+        assert not is_recognised_module({"mpn": mpn})
+    bare = {"ref": "U1", "mpn": "NINA-W106", "pins": {}}
+    assert is_recognised_module(bare)
+    assert inventory({"components": [bare]})[0]["issues"] == [
+        "Use the full ordering code, such as NINA-W106-00B, so that flash and PSRAM are known"]
+    for mpn in ("NINA-W106", "NINA-W106-00B"):
+        part = {"ref": "U1", "mpn": mpn, "pins": {},
+                "non_programmable": {**STATEMENT, "mpn": mpn}}
+        assert "Recognised microcontroller" in inventory({"components": [part]})[0]["issues"][0]
+    for target in ("esp32-mini-1-n4", "nina-w106-10b"):
+        part = {"ref": "U1", "mpn": "NINA-W106-00B", "pins": {"7": "SIGNAL"},
+                "mcu": {"target": target, "pads": {"32": "7"}}}
+        assert "Component identity and target lack a reviewed mapping" in inventory({"components": [part]})[0]["issues"]
+    part = {"ref": "U1", "mpn": "NINA-W106-00B", "pins": {"5": "A", "7": "B"},
+            "mcu": {"target": "nina-w106-00b", "pads": {"32": "5", "33": "7"}}}
+    issues = inventory({"components": [part]})[0]["issues"]
+    assert any("GPIO 32 pad 5 is not reviewed" in issue for issue in issues)
+    assert any("GPIO 33 pad 7 is not reviewed" in issue for issue in issues)
+
 
 @pytest.mark.parametrize("mpn", [
     "ESP32-WROOM-32E", "esp32-wroom-32ue", "ESP32-WROOM-32E-", "ESP32-WROOM-32UE-UNKNOWN",
@@ -210,11 +256,11 @@ def test_incomplete_wroom_ordering_code(mpn):
 
 
 @pytest.mark.parametrize("mpn", ["ESP32-WROOM-32", "ESP32-WROOM-32D", "ESP32-WROOM-32EX"])
-def test_other_wroom_families_remain_unrecognised(mpn):
+def test_other_wroom_families_require_classification_but_cannot_be_non_programmable(mpn):
     part = {"ref": "U1", "mpn": mpn, "pins": {}}
     assert "datasheet" in inventory({"components": [part]})[0]["issues"][0]
     part["non_programmable"] = {**STATEMENT, "mpn": mpn}
-    assert inventory({"components": [part]}) == []
+    assert "cannot be declared non-programmable" in inventory({"components": [part]})[0]["issues"][0]
 
 
 def test_wroom_n4_existing_design_transitions():
@@ -249,7 +295,7 @@ def test_wroom_catalog(family, suffix, size):
 
 def test_supported_targets_and_original_parts():
     assert SUPPORTED_TARGETS[:2] == ("esp32-mini-1-n4", "tinypico")
-    assert len(SUPPORTED_TARGETS) == len(set(SUPPORTED_TARGETS)) == 8
+    assert len(SUPPORTED_TARGETS) == len(set(SUPPORTED_TARGETS)) == 10
     for mpn, package in [("ESP32-MINI-1-N4", "u4wdh"), ("TINYPICO", "pico-d4")]:
         assert EMULATOR_PARTS[mpn]["flash_bytes"] == 4 * 1024 * 1024
         assert EMULATOR_PARTS[mpn]["package"] == package
