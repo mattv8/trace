@@ -435,3 +435,42 @@ def test_lookup_and_legacy_wrappers(server, monkeypatch):
     monkeypatch.delenv("KICAD10_SYMBOL_DIR")
     with pytest.raises(Exception, match="lookup was incomplete"):
         call(server, "component_inspect", mpn="missing")
+
+
+def test_layout_tools_say_what_they_do(server):
+    from tracecad import multilayer, routed
+
+    descriptions = {tool.name: " ".join((tool.description or "").split())
+                    for tool in anyio.run(server.list_tools)}
+    assert "pcb_route_export" in descriptions["pcb_route"]
+    assert "pcb_route_check" in descriptions["pcb_route"]
+    assert f"{multilayer.MAX_BOARD_MM:g} x {multilayer.MAX_BOARD_MM:g} mm" in descriptions["pcb_route"]
+    assert f"{multilayer.MAX_PADS} pads" in descriptions["pcb_route"]
+    assert "on a two-layer board a simple router still tries the nets with exactly two front pads" in descriptions["pcb_route"]
+    assert "route_limit" in descriptions["pcb_route"]
+    assert "pcb_capabilities" in descriptions["pcb_route_check"]
+    assert f"up to {routed.MAX_REPORTED} problems" in descriptions["pcb_route_check"]
+    assert "does not place by connection" in descriptions["pcb_arrange"]
+    assert "a footprint's own keepouts" in descriptions["pcb_arrange"]
+    assert "are not considered" in descriptions["pcb_arrange"]
+    assert "footprint_geometry" in descriptions["project_create"]
+    assert "pcb_capabilities" in descriptions["pcb_read"]
+
+
+def test_agents_are_told_to_keep_one_scratch_project(tmp_path):
+    server = create_server(Store(tmp_path))
+    instructions = " ".join(server.instructions.split())
+    assert "use one scratch project" in instructions
+    assert "project_archive" in instructions
+    assert "a project of their own" not in instructions
+
+
+def test_agents_are_told_where_the_copper_rules_are(server, monkeypatch):
+    from tracecad.jobs import Jobs
+    from tracecad.mcp_server import SERVER_INSTRUCTIONS
+
+    assert "pcb_capabilities" in SERVER_INSTRUCTIONS
+    report = {"kind": "checks", "revision": "original", "status": "failed",
+              "findings": [{"severity": "error", "code": "route_open", "message": "Net is open."}]}
+    monkeypatch.setattr(Jobs, "get", lambda *_: report)
+    assert "pcb_capabilities" in call(server, "job_status", name="demo", id="job")["next_step"]
