@@ -18,13 +18,26 @@ from tracecad.store import Store
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 def test_native_first_article_separates_installation_and_built_board_work(tmp_path):
     design = passive_design()
-    design["components"].append({
-        "ref": "H1", "value": "Mounting hole",
-        "footprint": "MountingHole:MountingHole_3.2mm_M3",
-        "pins": {}, "x": 32, "y": 23, "assembly": "board-only",
-    })
+    design["project_footprints"] = {"divider": {
+        "source": "Synthetic axial fixture, drawing 1",
+        "courtyard": {"x": -1.2, "y": -2, "width": 10, "height": 4},
+        "outline": {"x": 0.7, "y": -1.25, "width": 6.2, "height": 2.5},
+        "pads": [{"number": number, "x": x, "y": 0, "width": 1.6, "height": 1.6, "shape": "circle", "drill": 0.8}
+                 for number, x in (("1", 0), ("2", 7.62))],
+    }}
+    design["components"][1]["footprint"] = "Project:divider"
+    design["components"].extend([
+        {"ref": "H1", "value": "Mounting hole", "footprint": "MountingHole:MountingHole_3.2mm_M3",
+         "pins": {}, "x": 32, "y": 23, "assembly": "board-only"},
+        {"ref": "TP1", "value": "Probe", "footprint": "TestPoint:TestPoint_Pad_D1.5mm",
+         "pins": {"1": "OUT"}, "x": 24, "y": 13, "assembly": "board-only"},
+        {"ref": "FID1", "value": "Mark", "footprint": "Fiducial:Fiducial_1mm_Mask2mm",
+         "pins": {}, "x": 34, "y": 5, "assembly": "board-only"},
+    ])
     design["silkscreen"] = [{"id": "fixture", "text": "FIXTURE", "x": 25, "y": 4}]
     design["evidence"].extend([
+        {"id": "footprint-divider", "category": "decision", "text": "Matched pad centres and drill",
+         "status": "resolved", "source": "Synthetic drawing 1"},
         {"id": "built-board", "category": "measurement", "text": "Measure assembled output",
          "status": "open", "disposition": {"needs": "built-board", "responsible": "Test operator",
                                              "action": "Measure output", "limit": "2.4 to 2.6 V"}},
@@ -75,7 +88,7 @@ def test_native_first_article_separates_installation_and_built_board_work(tmp_pa
     assert jobs.run_once()
     prototype = jobs.get(name, job_id)
     assert prototype["gate"]["status"] == "eligible", prototype["gate"]["blockers"]
-    assert prototype["gate"]["excluded"] == ["H1"]
+    assert prototype["gate"]["excluded"] == ["FID1", "H1", "TP1"]
     url = f"{base}/jobs/{job_id}/files/pcbway-first-article.zip"
     assert client.get(url.replace("first-article", "submission")).status_code == 404
     download = client.get(url)
@@ -87,7 +100,10 @@ def test_native_first_article_separates_installation_and_built_board_work(tmp_pa
         assert json.loads(archive.read("first-article.json"))["approval"] == proposal
         for filename in ("pcbway-bom.csv", "pcbway-cpl.csv"):
             rows = list(csv.reader(io.StringIO(archive.read(filename).decode())))
-            assert "H1" not in {cell for row in rows for cell in row}
+            refs = {ref.strip() for row in rows[1:] for ref in row[0].split(",")}
+            assert refs == {"R1", "R2", "R3"}
+            if filename == "pcbway-bom.csv":
+                assert any("Project:divider" in row for row in rows)
     approval_path.unlink()
     assert client.get(url).status_code == 404
     assert not jobs.get(name, job_id)["gate"]["submission_files"]
