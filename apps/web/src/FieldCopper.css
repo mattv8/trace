@@ -12,3 +12,19 @@
 .field-net-outline { fill: var(--overlay-mark); }
 .field-note { position: absolute; top: calc(var(--gutter) + var(--h-control)); left: var(--gutter); right: var(--gutter); z-index: 1; display: flex; flex-direction: column; align-items: center; gap: var(--space-2); margin: 0; pointer-events: none; }
 .field-note > p { margin: 0; }
+.field-marks-dimmed { opacity: 0.4; }
+.field-flag[data-hint-active='true'] rect { stroke: var(--overlay-mark); stroke-width: 2; }
+.field-connection-mark[data-hint-active='true'] { opacity: 1; }
+.field-hint-far { opacity: 0.6; }
+.field-hint-far .field-hint-ring, .field-hint-far .field-hint-line { stroke-dasharray: 4 2; }
+.field-hint-casing { fill: none; stroke: var(--color-canvas); stroke-width: 4; }
+.field-hint-ring { fill: none; stroke: var(--overlay-mark); stroke-width: 2; }
+.field-hint-dot-casing { fill: var(--color-canvas); }
+.field-hint-dot { fill: var(--overlay-mark); }
+.field-hint-line-casing { stroke: var(--color-canvas); stroke-width: 4; }
+.field-hint-line { stroke: var(--overlay-mark); stroke-width: 2; }
+.field-hint-arrow { fill: var(--overlay-mark); }
+.field-hint-tag-bg { fill: color-mix(in srgb, var(--color-widget) 93%, transparent); stroke: var(--color-border-strong); stroke-width: 0.75; }
+.field-hint-tag-text, .field-hint-mono { fill: var(--overlay-mark); font-size: var(--text-sm); font-weight: 600; dominant-baseline: central; }
+.field-hint-mono { font-family: var(--font-mono); }
+.field-hint-ch-text { fill: var(--color-canvas); font-size: var(--text-xs); font-weight: 700; text-anchor: middle; dominant-baseline: central; }

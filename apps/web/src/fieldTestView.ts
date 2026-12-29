@@ -1,4 +1,5 @@
 import { createFieldClock } from './fieldClock'
+import { createBoardHintStore } from './boardHint'
 import type { FieldSummary } from './fieldApi'
 import type { FieldPlace } from './fieldData'
 import type { ShownFields } from './fieldSession'
@@ -41,7 +42,7 @@ export function testView({ summary = testSummary, data = null, ...more }: TestVi
     calculate: nothing, recalculateWith: nothing, stop: nothing, limitChanged: nothing, traces: [], moments: [], tracesState: 'ready', tracesReason: '', retryTraces: nothing, trace: () => Promise.reject(new Error('no trace')),
     quantity: 'voltage-drop', setQuantity: nothing, scale: 'auto', setScale: nothing, peak: false, setPeak: nothing, sliceMm: 0.5, setSliceMm: nothing,
     display: { flow: true, places: true, probes: true, kicadOpacity: 0.35, modelOpacity: 0.85, board: true, components: true }, setDisplay: nothing,
-    place: null, setPlace: nothing, pointed: null, setPointed: nothing, kisiNets: {}, impedance: () => new Promise(() => {}), impedanceRun: () => new Promise(() => {}), channels: [], setChannels: nothing, probe: () => 'added', replaceChannel: nothing, window: null, setWindow: nothing,
+    place: null, setPlace: nothing, hint: createBoardHintStore(), kisiNets: {}, impedance: () => new Promise(() => {}), impedanceRun: () => new Promise(() => {}), channels: [], setChannels: nothing, probe: () => 'added', replaceChannel: nothing, window: null, setWindow: nothing,
     clock: createFieldClock(), shownIn: () => true, setShownIn: nothing, ...more,
   } as FieldView
 }

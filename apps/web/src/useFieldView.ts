@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { createApi } from './api'
 import { fieldQuantities } from './fieldApi'
-import type { FieldAnswer, FieldChannel, FieldMoment, FieldOptions, FieldPin, FieldQuantity, FieldRunState, FieldSamples, FieldScale, FieldTab, FieldTrace, ImpedanceAnswer } from './fieldApi'
+import type { FieldAnswer, FieldChannel, FieldMoment, FieldOptions, FieldQuantity, FieldRunState, FieldSamples, FieldScale, FieldTab, FieldTrace, ImpedanceAnswer } from './fieldApi'
+import { createBoardHintStore, type BoardHintStore } from './boardHint'
 import { createFieldClock, type FieldClock } from './fieldClock'
 import type { FieldData, FieldPlace } from './fieldData'
 import { fieldHeights } from './fieldPicture'
@@ -119,8 +120,7 @@ export interface FieldView {
   /** Also moves the clock to the place's moment. */
   setPlace(id: string | null): void
   /** A pad to mark on the board while the person considers it. */
-  pointed: FieldPin | null
-  setPointed(pin: FieldPin | null): void
+  hint: BoardHintStore
   channels: FieldChannel[]
   setChannels(channels: FieldChannel[]): void
   probe(trace: string): 'added' | 'full'
@@ -291,8 +291,8 @@ function loadSettings(key: string): Settings {
 }
 
 /** What belongs to the shown result and goes with it. Until somebody chooses a place, the first one of the quantity is meant. */
-interface ResultSettings { id: string | null; place: string | null | undefined; window: [number, number] | null; channels: FieldChannel[] | null; pointed: FieldPin | null }
-const fresh = (id: string | null): ResultSettings => ({ id, place: undefined, window: null, channels: null, pointed: null })
+interface ResultSettings { id: string | null; place: string | null | undefined; window: [number, number] | null; channels: FieldChannel[] | null }
+const fresh = (id: string | null): ResultSettings => ({ id, place: undefined, window: null, channels: null })
 
 interface FieldViewOptions {
   api: ReturnType<typeof createApi>
@@ -309,6 +309,7 @@ interface FieldViewOptions {
 
 export function useFieldView({ api, name, storageKey, revision, tab, canRun, selectedNet, layout, onError }: FieldViewOptions): FieldView {
   const [clock] = useState(() => createFieldClock())
+  const [hint] = useState(() => createBoardHintStore())
   const reportError = useRef(onError)
   reportError.current = onError
   /** What would be shown of any fields, as the page is set now. */
@@ -384,6 +385,8 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, sel
   const ownData = server.shown?.data ?? null, summary = server.shown?.summary ?? null
   const result = useMemo(() => wanted && (wanted.axis || !ownData ? wanted : { ...wanted, axis: dataAxis(ownData) }), [wanted, ownData])
   const id = result?.id ?? null
+  useEffect(() => { hint.clear() }, [hint, id, tab])
+  useEffect(() => () => hint.clear(), [hint])
   const shownRun = useMemo(() => latest.find(item => item.id === id) ?? (picked?.id === id ? picked : null), [latest, picked, id])
   const [ofResult, setOfResult] = useState(() => fresh(null))
   if (ofResult.id !== id) setOfResult(fresh(id))
@@ -455,7 +458,6 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, sel
     },
     setScale: (scale: FieldScale) => { setSettings(previous => ({ ...previous, scale })); writeLabState(storageKey, { fieldScale: scale }) },
     setPeak: (peak: boolean) => setSettings(previous => ({ ...previous, peak })),
-    setPointed: (pointed: FieldPin | null) => setOfResult(previous => ({ ...previous, pointed })),
     impedance: (net: string) => askKisi(api.labImpedance, net),
     impedanceRun: (net: string) => askKisi(api.labImpedanceRun, net),
     setWindow: (window: [number, number] | null) => { clock.limit(window); setOfResult(previous => ({ ...previous, window })) },
@@ -467,7 +469,7 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, sel
     limitS: server.limitS, projectLimitS: server.projectLimitS, ahead: server.ahead, isStopping: server.isStopping,
     options: server.options, shown, kisiNets: fromKisi, dataFailed: server.dataFailed,
     traces: server.traces, moments: server.moments, tracesState: server.tracesState, tracesReason: server.tracesReason,
-    quantity, scale: settings.scale, peak: settings.peak, sliceMm, pointed: ofResult.pointed,
+    quantity, scale: settings.scale, peak: settings.peak, sliceMm, hint,
     setSliceMm: height => setSettings(previous => ({ ...previous, slices: { ...previous.slices, [sliceKey(quantity)]: height } })),
     display: { ...settings.marks, kicadOpacity: fieldDisplay.kicadOpacity, modelOpacity: fieldDisplay.modelOpacity, board: fieldDisplay.board, components: fieldDisplay.components },
     setDisplay: change => {
