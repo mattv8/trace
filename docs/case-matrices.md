@@ -4,13 +4,31 @@ A case matrix solves one circuit question at every combination of its
 conditions. It passes only when each declared case ran once and passed.
 
 A gate runs such a matrix from the command line. It is a regression test of a
-simulated board. It gives no package sign-off, and a pass does not cover
+simulated board. It grants no manufacturing approval, and a pass does not cover
 parts, layouts or loads outside its cases. Trace's CI runs one with 108 cases on
 the [controller example](../examples/garage-controller/simulation/transfer-gate.md).
 
 - [Build a gate](#build-a-gate)
 - [Run a gate](#run-a-gate)
 - [Read a failure](#read-a-failure)
+
+## Hosted campaigns
+
+`simulation_campaign_create(name, revision, extra_benches)` adds the supplied
+bench definitions to the saved ones for this experiment only. Use unique IDs
+and the revision's existing requirements and model bindings. An empty list
+runs just the saved cases. The campaign pins the ordered cases, circuit,
+resolved models, evaluator and installed solver. It accepts at most 128 cases
+and 1 MiB of manifest data. A project holds up to 32 distinct campaigns.
+
+Pass its `id` to `simulation_campaign_run(name, id, limit=32)`. The server
+starts one case at a time and may return before the batch finishes. Follow
+any active `run_id` with `lab_run_status`, then repeat the campaign call.
+`simulation_campaign_status(name, id)` names each bench and corner. Its
+compact checks survive eviction of the corresponding waveform. Missing
+cases are incomplete. Empty or unverified checks cannot pass. A change to
+the solver or model identity requires a new campaign. Campaigns don't
+replace the package's separate qualification run.
 
 ## Build a gate
 

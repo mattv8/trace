@@ -138,3 +138,48 @@ def test_pads_come_only_for_the_parts_asked_for(design):
     }
     with pytest.raises(ValueError, match="J9"):
         layout_geometry.board(design, ["J9"])
+
+
+def test_project_footprint_and_drill_details(design):
+    design["components"] = [{**design["components"][0], "footprint": "Project:part"}]
+    design["project_footprints"] = {"part": {
+        "source": "datasheet", "courtyard": {"x": -2, "y": -2, "width": 4, "height": 4},
+        "outline": {"x": -1, "y": -1, "width": 2, "height": 2},
+        "pads": [{"number": "1", "x": 0, "y": 0, "width": 1, "height": 1, "shape": "circle", "drill": 0.5}],
+    }}
+    pad = layout_geometry.board(design, ["J1"])["components"][0]["pads"][0]
+    assert pad["drill"] == {"axis_mm": [[5, 5]], "radius_mm": 0.25, "plated": True}
+    assert layout_geometry.rules({})["hole_clearance_mm"] == 0.25
+
+
+def test_bare_hole_blocks_all_layers_but_aperture_only_vias(design, tmp_path):
+    footprint = tmp_path / "X.pretty" / "Y.kicad_mod"
+    footprint.write_text(
+        '(footprint "Y" (layer "F.Cu") '
+        '(pad "" np_thru_hole circle (at 0 0) (size 1 1) (drill 1) (layers "*.Cu" "*.Mask")) '
+        '(pad "" smd rect (at 2 0) (size 1 1) (layers "F.Paste")))'
+    )
+    design["components"] = [{**design["components"][0], "pins": {}, "assembly": "board-only"}]
+    pads = layout_geometry.board(design, ["J1"])["components"][0]["pads"]
+    assert [pad["blocks"] for pad in pads] == ["all", "vias"]
+
+
+def test_undrilled_pad_keeps_original_center():
+    from shapely.geometry import Polygon
+
+    pad = {"number": "1", "shape": Polygon([(0, 0), (2, 0), (0, 1)]), "center": (1, 0.5),
+           "stencil_only": False, "through": False}
+    result = layout_geometry._pad(pad)
+    assert (result["x"], result["y"]) == (1, 0.5)
+
+
+def test_shifted_copper_reports_its_shifted_center(design, tmp_path):
+    footprint = tmp_path / "X.pretty" / "Y.kicad_mod"
+    footprint.write_text(
+        '(footprint "Y" (layer "F.Cu") '
+        '(pad "1" thru_hole circle (at 0 0) (size 3 3) (drill 1 (offset 0.3 0)) (layers "*.Cu" "*.Mask")))'
+    )
+    design["components"] = [design["components"][0]]
+    pad = layout_geometry.board(design, ["J1"])["components"][0]["pads"][0]
+    assert (pad["x"], pad["y"]) == (5, 5.3)
+    assert pad["drill"]["axis_mm"] == [[5, 5]]

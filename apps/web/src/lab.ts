@@ -99,6 +99,8 @@ export type LabCheck = {
   status: 'pass' | 'fail' | 'unknown'
   detail: string
   requirement?: string
+  requirement_text?: string
+  assumed?: boolean
   margin?: number
   value?: number
   unit?: string | null

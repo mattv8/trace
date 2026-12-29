@@ -54,6 +54,7 @@
       "L1": {"model": "inductor", "pin_map": {"p": "1", "n": "2"}},
       "C1": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}}
     },
+    "assumed_requirements": ["ripple", "emission"],
     "requirements": {
       "ripple": "Assumed: the filter may raise the 50 mV ripple at 36 kHz to 0.5 V at most. More than 10 mV has to arrive there, or the ripple never reached the filter.",
       "emission": "Assumed: at the converter's 400 kHz the filter passes at most 10 mV of the 50 mV."

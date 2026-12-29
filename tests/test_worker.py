@@ -224,15 +224,18 @@ def test_checks_and_preview_produce_flat_outputs(project, tmp_path, fake_cli):
     assert {"erc.json", "drc.json", "parity.json", "schematic.svg", "pcb.svg", "top.png", "iso.png", "board.glb"} <= {p.name for p in output.iterdir()}
 
 
-@pytest.mark.parametrize(("kind", "name"), [("preview", "iso.png"), ("manufacturing", "board.step")])
-def test_a_failed_optional_export_is_only_a_warning(project, tmp_path, fake_cli, kind, name):
+@pytest.mark.parametrize(("kind", "name", "status", "severity"), [
+    ("preview", "iso.png", "partial", "warning"),
+    ("manufacturing", "board.step", "failed", "error"),
+])
+def test_only_preview_export_can_fail_without_failing_the_job(project, tmp_path, fake_cli, kind, name, status, severity):
     fake_cli.write_text(fake_cli.read_text().replace(
         "if a[:2] == ['sch', 'erc']:",
         f"if out.name == {name!r}:\n    sys.exit(1)\nelif a[:2] == ['sch', 'erc']:",
     ))
     result = run_job(project, tmp_path / "out", kind)
-    assert result["status"] == "partial"
-    assert [f["severity"] for f in result["findings"] if name in f["message"]] == ["warning"]
+    assert result["status"] == status
+    assert [f["severity"] for f in result["findings"] if name in f["message"]] == [severity]
 
 
 def test_the_assembly_drawing_is_missing_when_its_bottom_page_fails(project, tmp_path, fake_cli):
@@ -341,35 +344,6 @@ def test_the_board_that_kicad_saved_is_checked_too(project, tmp_path, fake_cli, 
     assert result["status"] == status
     assert [finding["code"] for finding in result["findings"] if finding["severity"] == "warning"] == ["unlisted_pads"]
     assert [finding["message"] for finding in result["findings"] if finding["severity"] == "error"] == errors
-
-
-@pytest.mark.parametrize("fails", [False, True])
-@pytest.mark.parametrize("kind", ["checks", "manufacturing"])
-def test_warnings_about_simulated_copper_are_listed_once_and_signed_off(project, tmp_path, fake_cli, monkeypatch, kind, fails):
-    if fails:
-        fake_cli.write_text(fake_cli.read_text().replace(
-            "'violations': []", "'violations': [{'severity': 'error', 'type': 'bad', 'description': 'one violation'}]"))
-    monkeypatch.setattr("tracecad.worker.board_findings", lambda design, board: [])
-    plain = run_job(project, tmp_path / "plain", kind)
-    warning = {"severity": "warning", "code": "interconnect_differs", "message": "Extract the copper again"}
-    boards = []
-
-    def compare(design, board):
-        boards.append(board)
-        return [dict(warning)]
-
-    monkeypatch.setattr("tracecad.worker.board_findings", compare)
-    result = run_job(project, tmp_path / "out", kind)
-    assert len(boards) == 1
-    assert result["status"] == plain["status"] == ("failed" if fails else "ready" if kind == "checks" else "partial")
-    assert result["findings"].count(warning) == 1
-    assert [f for f in result["findings"] if f != warning] == plain["findings"]
-    if kind == "manufacturing":
-        point, = [point for point in result["gate"]["points"] if point.get("code") == warning["code"]]
-        assert (point["kind"], point["message"], point["count"]) == ("warning", warning["message"], 1)
-        assert warning["message"] in (tmp_path / "out/pcbway-checklist.md").read_text()
-        with zipfile.ZipFile(tmp_path / "out/pcbway-review.zip") as archive:
-            assert json.loads(archive.read("manifest.json"))["findings"].count(warning) == 1
 
 
 def test_check_violations_are_reported(project, tmp_path, fake_cli, monkeypatch):
@@ -686,13 +660,13 @@ def test_route_candidate_measures_routed_paths_but_stays_ready(project, tmp_path
     assert routed_findings(result) == []
 
 
-def test_manufacturing_keeps_a_failing_routed_path_as_a_signable_error_in_engineering_checks(
+def test_manufacturing_keeps_a_failing_routed_path_as_an_error_in_engineering_checks(
         project, tmp_path, fake_cli):
     routed_project(project, DETOUR_TRACE, routed_rule())
     result = run_job(project, tmp_path / "out", "manufacturing", revision="rev-1")
-    [point] = [point for point in result["gate"]["points"] if point.get("code") == "routed_path"]
-    assert point["kind"] == "error"
-    assert point["signable"] is True
+    [point] = [point for point in result["gate"]["blockers"] if point.get("code") == "routed_path"]
+    assert point["severity"] == "error"
+    assert point["step"] == "checks"
     [checks] = [step for step in result["gate"]["steps"] if step["id"] == "checks"]
     assert checks["status"] == "fail"
 

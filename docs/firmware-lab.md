@@ -92,17 +92,19 @@ unmodelled write, and the passing checks of the run become unknown. For 8 and
 
 The WROOM-32E and -32UE variants with PSRAM (-N4R2, -N8R2 and -N16R2)
 are recognised but cannot run. They can be declared with their own unsupported
-target and an HTTPS source. They cannot be declared
+target and an HTTPS source for an exception. They cannot be declared
 non-programmable.
 
 An existing undeclared WROOM-32E with a supported ordering code now needs
-firmware coverage. One declared non-programmable now has an inventory issue.
+firmware coverage. One declared with its own unsupported target keeps its
+exception; one declared non-programmable now has an inventory issue.
 
 Call `firmware_capabilities(name, revision)` to inspect inventory, issues,
 supported targets, the `flash` sizes in bytes, assignments, scenarios and
 recent runs. Omit `revision` for the current head. Its `mcus` list leaves out
 the chips that Trace accepts. Unsupported targets cannot execute, although an
-explicitly declared unsupported MCU can have an image of at most 4 MiB assigned.
+explicitly declared unsupported MCU can have an image of at most 4 MiB assigned
+for exception identity.
 
 Call `firmware_chips(name, revision)` to see the chips of a revision. It returns
 `stated`, `accepted` and `open` lists. An open chip has a `statement` prepared
@@ -361,6 +363,49 @@ levels. The trace still includes startup. Omit `observe_from_ns` to check
 from power-on. Changing the window creates a different test and cannot clear
 a previous failure.
 
+### Timed UART and simulated peers
+
+For a UART0 experiment at 115200 baud, 8N1, put these fields in a
+`firmware_scenario` and call `firmware_run` with `kind: "experiment"`:
+
+```json
+{
+  "id": "ping",
+  "end_ns": 2000000000,
+  "uart": [
+    {"at_ns": 1500000000, "uart": 0, "baud": 115200, "hex": "7069"},
+    {"at_ns": 1501000000, "uart": 0, "baud": 115200, "hex": "6e670a"}
+  ],
+  "checks": [{"kind": "serial", "contains": "ready", "after_ns": 1501260425}]
+}
+```
+
+The two writes send `pi` and `ng` followed by LF. Each byte completes
+86,806 ns after the preceding one. The check allows for up to 7 ns of chip
+clock rounding after the newline. It sees only later UART writes, not a
+boot message. The emulator timestamps writes to its transmit FIFO, not a
+physical serial wire. Use at most 64 non-overlapping writes, 1,024 bytes
+in total. An incomplete capture cannot verify a timed response. Once Trace
+has verified the entire capture, an empty reply window fails `contains`
+and passes `excludes`. A boot message does not count.
+
+`firmware_network` takes `name`, `expected`, `ref`, `hostname`, `path`,
+`message`, `gpio`, `level` and `end_ns`. Connect the assigned program to
+the open `trace-netsim` access point and use the chosen hostname on
+WebSocket port 80. The local peer offers DHCP, DNS and a single WebSocket
+message, closes the connection and observes a new upgrade. Use ASCII:
+100 bytes each for name and path, 256 for the message. The horizon is at
+most 60 seconds. There is no external server, TLS, real radio or general
+network transport. A GPIO event after handoff is a timing observation,
+not proof of causation. Inspect `observed_sequence` in the network report.
+
+On account-backed servers `firmware_storage(name, scenario_id)` reports
+owner-wide used, reserved and available bytes. Owners also get disposable
+records and, when available, an estimate from a previous scenario.
+`firmware_storage_clear(name, ids)` removes only selected finished records
+of that project. Use unprefixed run IDs. Quota can return before SQLite
+finishes purging the record.
+
 ### Serial checks
 
 Add either form to a scenario's `checks`:
@@ -378,7 +423,7 @@ Add either form to a scenario's `checks`:
 ```
 
 Each check has exactly one of `contains` or `excludes`, with 1 to 256
-printable ASCII characters. The latter is a useful crash check. Both search
+printable ASCII characters. The latter is a useful crash check. By default both search
 all UART0 output since power-on, including ROM and boot loader messages;
 `observe_from_ns` does not limit serial output. A missing `contains` or a
 found `excludes` fails. With no output, or output ending in the beginning of
@@ -390,9 +435,11 @@ check unknown. Set `observe_from_ns` after that startup for a scenario to pass,
 as in the example. A serial check shows what firmware printed, not what the
 board did.
 
-Trace stores all the UART0 output of recordings, experiments and powered-on
+Trace stores all the UART0 output of recordings, ordinary experiments and powered-on
 devices, and the first 64 KiB of a qualification run, with its total byte count.
-Its serial checks use the whole output. Runs of older versions kept the first 64
+Qualification checks use the whole output. A closed loop records hashes of
+its guest outputs. A network experiment is limited to 64 KiB of serial output
+and 10,000 events. Runs of older versions kept the first 64
 KiB only. Read the text with
 `firmware_serial(name, run_id)` or
 `GET /api/projects/{name}/firmware/runs/{run_id}/serial`. Both need permission to
@@ -503,7 +550,7 @@ which leaves room for a long run, one of an agent, a powered-on device and a sho
 run. A project may have eight.
 New firmware data is refused once the project owner's retained firmware data
 and reserved run space reach the 512 MiB admission threshold across their
-projects, even when an editor makes the request. Commands and
+projects, even when an editor makes the request. Exceptions, commands and
 bookkeeping can take usage slightly over that threshold.
 
 The records of long runs count too. While a recording, an experiment or a device
@@ -514,7 +561,7 @@ counts at once.
 To make room, the project being written may discard old finished experiments,
 finished recorded starts and sessions, and unused images. At most 50 finished
 recorded starts and sessions are kept per project; the oldest go first.
-Qualification runs and their events, current assignments, scenarios,
+Qualification runs and their events, current assignments, scenarios, exceptions,
 and queued or running runs are retained. Data in another project is not removed;
 write to that project to reduce its data. Images used only by older revisions
 may be removed; their run records and traces still identify the image by its
@@ -569,6 +616,7 @@ routes serve the page: on servers with accounts they need its browser session.
 Agents use the MCP tools instead.
 
 - GET `capabilities` and `qualification` accept optional `revision`.
+  Qualification also returns `can_review`.
 - GET `history` accepts optional `revision`. It returns `older` (runs of other
   revisions), `times` (ISO 8601 UTC times keyed by run ID) and `reusable`
   (older firmware that fits the current revision, with its scenario IDs).
@@ -594,7 +642,7 @@ Agents use the MCP tools instead.
   and `injectable`. It returns early when events, serial bytes or the phase
   change, and at the deadline otherwise. Phases are `waiting`, `starting`, `on`,
   `stopping` and `off`.
-- POST `register`, `build`, `scenario`, `run` and `inject` take the
+- POST `register`, `build`, `scenario`, `run`, `inject` and `exception` take the
   corresponding fields above. `inject` also accepts live sessions. It is refused
   once the emulator of the run has ended, also while its checks go on.
 - POST `start` takes `expected`, `ref` and optionally `end_ns`, 10 s of chip
@@ -615,10 +663,20 @@ Open runs are also in `GET /api/projects/{name}/lab/runs`, under `firmware`, wit
 `lab/runs/{id}/stop` and `lab/limit`, a firmware run has its ID with `fw-` before
 it. The routes under `firmware/` take the ID without it.
 
-## Firmware tests and the sign-off
+## Exceptions and manufacturing
 
-Missing and failed firmware tests go on the package sign-off list. The owner
-reads them alongside the other checks in **Files**. Emulation is not a
-physical measurement and does not prove the board works.
+A signed-in web owner with review permission can record a `hardware` or `risk`
+exception for eligible missing, unsupported, or unknown coverage, with a
+reason and the current qualification fingerprint. The server records the
+actor. Exceptions are not exposed through MCP; local or token-only access
+cannot record them. A failure, pending run, execution error, missing image, or
+inventory issue cannot be excepted. Changing or removing a scenario or image
+does not erase a known failure. A later passing identical test is needed to
+resolve it.
+
+Firmware qualification is independent of the PCB package's other checks:
+passing or excepting firmware coverage does not waive KiCad, simulation, or
+other manufacturing gates. Inspect the package gate and checklist separately.
+Neither emulation nor an exception is physical hardware proof.
 Packages made before v0.10.0 must be made again because the stored firmware
 qualification has a new shape.

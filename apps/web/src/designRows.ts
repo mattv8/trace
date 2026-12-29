@@ -40,6 +40,7 @@ export function buildDesignRows(kind: DesignTableKind, components: Component[]):
   }
   const groups = new Map<string, DesignRow>()
   for (const component of components) {
+    if (component.assembly === 'board-only') continue
     const key = JSON.stringify([component.mpn ?? '', component.value, component.footprint])
     const row = groups.get(key) ?? {
       key,

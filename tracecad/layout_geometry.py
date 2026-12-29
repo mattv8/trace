@@ -21,7 +21,7 @@ def _stackup(stack, edge, ground, own):
 
 def rules(pending_jobs: dict) -> dict:
     """Describe the routing rules and current job limits."""
-    from . import engine
+    from . import board_import, engine, repair
 
     return {
         "coordinates": "mm from the board's top-left corner, y down; rotation turns a part clockwise, seen from the front",
@@ -31,11 +31,20 @@ def rules(pending_jobs: dict) -> dict:
                        "note": f"The simple router first attempts nets with exactly two front pads at {routing.TRACE_WIDTH:g} mm, including power nets."},
         "via": {"diameter_mm": 2 * multilayer.VIA_RADIUS_MM, "drill_mm": multilayer.VIA_DRILL_MM,
                 "layers": "all", "note": "Vias keep clearance from every pad and via, including their own net."},
+        "hole_clearance_mm": routing.HOLE_CLEARANCE_MM,
         "power_nets": {"pattern": multilayer.POWER_NET.pattern, "case_sensitive": False,
                        "note": "Only track width depends on whether a net matches this pattern."},
         "pads": "For copper you submit, a pad blocks its side, a paste opening only vias, and a through-hole or unlisted pad every layer; list an unused pad with an empty net to free the other layers.",
         "automatic_router": {"max_board_mm": multilayer.MAX_BOARD_MM, "max_pads": multilayer.MAX_PADS,
                              "note": "On a two-layer board beyond these limits a simple router still tries the nets with exactly two front pads."},
+        "checked_edits": {
+            "tool": "pcb_edit_check", "apply": "pcb_route_apply", "artwork": "pcb_artwork", "fit": "pcb_fit",
+            "repair": {"layers": 4, "max_board_mm": multilayer.MAX_BOARD_MM, "max_pads": repair.MAX_REPAIR_PADS,
+                       "max_nets": repair.MAX_SELECTED_NETS, "max_selected_pads": repair.MAX_SELECTED_PADS,
+                       "note": "Select complete nets. An optional area must contain their pads and existing copper."},
+            "import": {"layers": 4, "max_board_bytes": board_import.MAX_BOARD_BYTES,
+                       "note": "Start from the checked board of the same revision. Keep track widths, via sizes and nets."},
+        },
         "own_copper": {"tool": "pcb_route_check", "max_segments": engine.MAX_ROUTING_SEGMENTS,
                        "max_vias": engine.MAX_ROUTING_VIAS, "max_reported_problems": MAX_REPORTED,
                        "widths": "Set net_widths_mm per net or add a seventh width_mm field to a segment; segment width overrides the net default. Widths must be 0.20..10.0 mm.",
@@ -49,15 +58,25 @@ def _box(shape):
 
 
 def _pad(pad):
-    left, top, right, bottom = pad["shape"].bounds
+    shape = routing.pad_copper(pad)
+    left, top, right, bottom = (shape if shape is not None else pad["hole"].placement_outline()).bounds
     x, y = pad["center"]
-    return {"number": pad["number"], "kind": "aperture" if pad["stencil_only"] else "through" if pad["through"] else "smd",
+    if shape is not None and "copper_shape" in pad:
+        original_center = pad["shape"].centroid
+        x += shape.centroid.x - original_center.x
+        y += shape.centroid.y - original_center.y
+    result = {"number": pad["number"], "kind": "aperture" if pad["stencil_only"] else "through" if pad["through"] else "smd",
             "x": round(x, 4), "y": round(y, 4), "width": round(right - left, 4), "height": round(bottom - top, 4)}
+    if hole := pad.get("hole"):
+        result["drill"] = {"axis_mm": [[round(x, 4), round(y, 4)] for x, y in hole.axis.coords],
+                           "radius_mm": round(hole.radius, 4), "plated": hole.plated}
+    return result
 
 
 def _board_pad(pad):
     layers = multilayer._pad_layers(pad)
-    blocks = ("vias" if not layers else "all" if len(layers) > 1 else multilayer.LAYERS[layers[0]])
+    blocks = ("all" if pad.get("hole") else "vias") if not layers else (
+        "all" if len(layers) > 1 else multilayer.LAYERS[layers[0]])
     return {**_pad(pad), "net": "" if pad["no_connect"] else pad["net"], "blocks": blocks}
 
 
@@ -74,12 +93,12 @@ def footprint(identifier: str) -> dict:
     return result
 
 
-def _part(component, include_pads):
+def _part(component, include_pads, project_footprints):
     item = {"ref": component["ref"], "footprint": component["footprint"],
             "x": round(component["x"], 4), "y": round(component["y"], 4),
             "rotation": round(component.get("rotation", 0), 4)}
     try:
-        placed = place_part(component)
+        placed = place_part(component, project_footprints)
     except UNUSABLE_FOOTPRINT as error:
         item.update(usable=False, reason=footprint_problem(error))
         return item, None
@@ -116,7 +135,8 @@ def board(design: dict, refs: list[str] | None = None) -> dict:
     keepouts = [[round(value, 4) for value in (item["x"], item["y"], item["x"] + item["width"], item["y"] + item["height"])]
                 for item in design.get("constraints", {}).get("keepouts", [])]
     for component in design["components"]:
-        item, placed = _part(component, refs is not None and component["ref"] in refs)
+        item, placed = _part(component, refs is not None and component["ref"] in refs,
+                             design.get("project_footprints"))
         if placed is None:
             unavailable.append(component["ref"])
         else:

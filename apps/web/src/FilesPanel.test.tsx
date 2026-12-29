@@ -1,28 +1,52 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { canSignPackage, FilesPanel } from './FilesPanel'
+import { FilesPanel } from './FilesPanel'
 import { packageView } from './package'
 import type { createApi } from './api'
-import type { useFirmwareQualification } from './FirmwareCoverage'
+import type { useFirmwareQualification } from './FirmwareExceptions'
 import type { useChips } from './useChips'
-import type { Gate, Job, Project } from './types'
+import type { Job, Project } from './types'
 
 const revision = 'revision123456789'
 const job = (id: string, files: string[], jobRevision = revision): Job => ({
   id, revision: jobRevision, kind: 'render', status: 'ready', findings: [], files,
 })
-const render = (jobs: Job[], withPackage = false, history = [revision]) => {
+const render = (jobs: Job[], withPackage = false, history = [revision], canWrite = true) => {
   const project: Project = { name: 'board', revision, history, design: { name: 'board', width: 40, height: 30, layers: 4, components: [] }, findings: [], jobs }
-  return renderToStaticMarkup(<FilesPanel project={project} api={{} as ReturnType<typeof createApi>} firmware={{ qualification: null, error: '', reload: () => {} } as ReturnType<typeof useFirmwareQualification>} chips={{ state: { load: 'loading', answer: null }, actions: {} } as ReturnType<typeof useChips>} pkg={withPackage ? packageView(project) : null} requestedRevision={revision} busy={false} canWrite canSign onSign={async () => {}} onRunPackage={() => {}} onDownload={() => {}} onSelectRef={() => {}} />)
+  return renderToStaticMarkup(<FilesPanel project={project} api={{} as ReturnType<typeof createApi>} firmware={{ qualification: null, error: '', reload: () => {} } as ReturnType<typeof useFirmwareQualification>} chips={{ state: { load: 'loading', answer: null }, actions: {} } as ReturnType<typeof useChips>} pkg={withPackage ? packageView(project) : null} requestedRevision={revision} busy={false} canWrite={canWrite} onRunPackage={() => {}} onDownload={() => {}} onSelectRef={() => {}} />)
 }
 
 describe('FilesPanel', () => {
-  it('permits only the owner on account servers and everyone locally', () => {
-    expect(canSignPackage(false, undefined)).toBe(true)
-    expect(canSignPackage(true, 'owner')).toBe(true)
-    expect(canSignPackage(true, 'editor')).toBe(false)
-    expect(canSignPackage(true, 'viewer')).toBe(false)
-    expect(canSignPackage(true, undefined)).toBe(false)
+  it('shows a historical sign-off with no recorded signer', () => {
+    const signed = {
+      ...job('anonymous', []), kind: 'manufacturing',
+      gate: { sign_off: { name: null, at: '2025-01-02T03:04:05+00:00', note: 'Historical note' } },
+    } as Job
+    const html = render([signed])
+    expect(html).toContain('data-sign-off-job-id="anonymous"')
+    expect(html).toContain('Name not recorded')
+    expect(html).toContain('<time dateTime="2025-01-02T03:04:05+00:00">')
+    expect(html).toContain('Historical note')
+  })
+
+  it('shows earlier sign-offs for the viewed revision even when superseded and without files', () => {
+    const signed = (id: string, jobRevision: string, note: string): Job => ({
+      ...job(id, [], jobRevision), kind: 'manufacturing',
+      gate: { sign_off: { name: 'Owner', at: '2025-01-02T03:04:05+00:00', note } } as Job['gate'],
+    })
+    const html = render([job('new', []), signed('old', revision, 'First\nSecond'), signed('blank', revision, ''), signed('other', 'another', 'excluded')], false, [revision], false)
+    expect(html).toContain('Earlier owner sign-offs')
+    expect(html).toContain('Historical record only. Does not authorize submission.')
+    expect(html).toContain('data-sign-off-job-id="old"')
+    expect(html).toContain('First\nSecond')
+    expect(html).toContain('No note recorded')
+    expect(html).toContain('<time dateTime="2025-01-02T03:04:05+00:00">')
+    expect(html).not.toContain('excluded')
+    expect(html).not.toContain('Download')
+    expect(render([job('ordinary', [])])).not.toContain('Earlier owner sign-offs')
+    const invalid = signed('invalid', revision, '')
+    invalid.gate!.sign_off!.at = 'not a date'
+    expect(render([invalid])).not.toContain('Earlier owner sign-offs')
   })
   it('merges runs without picker and preserves heading and source hooks', () => {
     const html = render([job('new', ['pcb.svg', 'pcb-F_Cu.svg']), job('old', ['pcb.svg', 'schematic.svg', 'pcbway-submission.zip'])])
@@ -47,23 +71,6 @@ describe('FilesPanel', () => {
     const group = html.match(/<section class="job-file-group" data-file-group="manufacturing">[\s\S]*?<\/section>/)?.[0] ?? ''
     expect(group).toContain('>Partial</span>')
     expect(group).toContain('data-variant="tag">review only</span>')
-  })
-
-  it('uses the signed-off package status in file groups', () => {
-    const gate: Gate = { revision, job_id: 'manufacture', status: 'signed_off', steps: [], blockers: [], review_files: [], submission_files: [], points: [] }
-    const html = render([{ ...job('manufacture', ['board.gbr']), kind: 'manufacturing', status: 'partial', gate }], true)
-    const group = html.match(/<section class="job-file-group" data-file-group="manufacturing">[\s\S]*?<\/section>/)?.[0] ?? ''
-    expect(group).toContain('data-status="pass">Signed off</span>')
-    expect(group).not.toContain('>Partial</span>')
-    const ready = render([{ ...job('manufacture', ['board.gbr']), kind: 'manufacturing', status: 'ready', gate }], true)
-    expect(ready).toContain('data-status="pass">Signed off</span>')
-  })
-
-  it('shows a withdrawn package file group as stale', () => {
-    const gate: Gate = { revision, job_id: 'manufacture', status: 'blocked', steps: [], blockers: [{ code: 'stale', message: 'Replaced', step: 'checks' }], review_files: [], submission_files: [] }
-    const html = render([{ ...job('manufacture', ['board.gbr']), kind: 'manufacturing', status: 'partial', gate }], true)
-    const group = html.match(/<section class="job-file-group" data-file-group="manufacturing">[\s\S]*?<\/section>/)?.[0] ?? ''
-    expect(group).toContain('data-status="warning">Stale</span>')
   })
 
   it('combines fallback and pending without suggesting another run', () => {

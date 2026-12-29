@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from test_sim_gate import REVISION, base_design
+from test_sim_gate import REVISION, approval, base_design
 
 from tracecad.sim import qualification, service
 
@@ -280,10 +280,27 @@ def test_a_generator_never_repeats_the_digest_of_the_declared_bench():
 
 
 @needs_ngspice
-def test_a_package_run_only_simulates_what_the_design_declares():
-    design = base_design()
-    generated = {"bench": "dc", "gen_wave": "dc", "gen_level": 3.3, "gen_net": "VIN", "gen_replaces": "VS", "gen_resistance_ohm": 1e-3}
-    declared, replaced = (service.run(design, settings)["compiled_sha256"] for settings in ({"bench": "dc"}, generated))
-    report = qualification.qualify(design, REVISION)
+def test_a_result_with_a_generator_never_qualifies(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    design, declared = base_design(), {"bench": "dc"}
+    generated = {**declared, "gen_wave": "dc", "gen_level": 3.3, "gen_net": "VIN", "gen_replaces": "VS", "gen_resistance_ohm": 1e-3}
+    honest, replaced = (service.run(design, settings) for settings in (declared, generated))
+    policy = tmp_path / "approvals.json"
+    monkeypatch.setenv(qualification.APPROVALS_ENV, str(policy))
+
+    def judged(approved_run):
+        policy.write_text(json.dumps([approval(design, compiled_sha256=[approved_run["compiled_sha256"]],
+                                               solver_version=approved_run["version"])]))
+        policy.chmod(0o600)
+        return qualification.qualify(design, REVISION)
+
+    report = judged(honest)
     assert report["passed"], report["blockers"]
-    assert [run["compiled_sha256"] for run in report["runs"]] == [declared] != [replaced]
+    assert qualification.reasons(report, design, REVISION) == []
+    assert not judged(replaced)["passed"], "an operator cannot approve the digest of a generator run"
+
+    judged(honest)
+    report["runs"][0] |= {"settings": replaced["settings"], "compiled_sha256": replaced["compiled_sha256"]}
+    assert qualification.reasons(report, design, REVISION)

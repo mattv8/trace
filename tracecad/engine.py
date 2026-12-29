@@ -21,6 +21,8 @@ from pydantic import (
 )
 
 from . import engineering
+from .artwork import ArtworkEdit
+from .enclosure import Enclosure
 from .links import source_url
 from .multilayer import (
     CLEARANCE_MM,
@@ -31,6 +33,7 @@ from .multilayer import (
     VIA_RADIUS_MM,
 )
 from .pcb import write_board
+from .project_footprints import ProjectFootprint
 from .routing import CLEARANCE, EDGE_CLEARANCE, TRACE_WIDTH
 from .schematic import generate_schematic
 from .sim.contracts import SimulationSpec
@@ -48,6 +51,7 @@ MAX_ROUTING_VIAS = 2000
 MIN_TRACK_WIDTH_MM = 0.20
 MAX_TRACK_WIDTH_MM = 10.0
 DispositionLine = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
+FootprintId = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,39}$")]
 MIN_TEXT_HEIGHT_MM = 0.8
 MIN_TEXT_LINE_MM = 0.15
 # Characters that KiCad's font draws. KiCad reads braces as variables or markup.
@@ -100,14 +104,36 @@ class Component(Record):
     x: Distance
     y: Distance
     rotation: Literal[0, 90, 180, 270] = 0
+    assembly: Literal["board-only"] | None = Field(
+        default=None, description="KiCad mounting hole, test point, or fiducial formed on the board, not bought or placed."
+    )
     pins: dict[Pin, Net | Literal[""]] = Field(
-        min_length=1, max_length=256, description="Pad number to net. An empty string marks an intentional no-connect."
+        max_length=256, description="Pad number to net. An empty string marks an intentional no-connect. "
+        "Only board-only footprints without numbered pads can have an empty map."
     )
 
     @model_validator(mode="after")
     def validate_programmability(self):
         if self.mcu is not None and self.non_programmable is not None:
             raise ValueError("mcu and non_programmable cannot both be set")
+        return self
+
+    @model_validator(mode="after")
+    def validate_assembly(self):
+        if self.assembly is None:
+            if not self.pins:
+                raise ValueError("Installed components must specify pins")
+            return self
+        library, _, name = self.footprint.partition(":")
+        bare_test_pad = library == "TestPoint" and name.startswith("TestPoint_Pad_")
+        if library not in {"MountingHole", "Fiducial"} and not bare_test_pad:
+            raise ValueError("A board-only footprint must be a KiCad mounting hole, fiducial, or bare TestPoint_Pad_*")
+        if self.mpn is not None:
+            raise ValueError("Board-only features cannot declare an mpn")
+        if self.mcu is not None or self.non_programmable is not None:
+            raise ValueError("Board-only features cannot declare mcu or non_programmable")
+        if len(set(self.pins.values()) - {""}) > 1:
+            raise ValueError("Board-only features can connect to at most one net")
         return self
 
 
@@ -214,9 +240,9 @@ class Rules(Record):
 
 class Disposition(Record):
     needs: Literal["measurement", "built-board", "vendor", "owner", "review", "design", "software"] = Field(
-        description="Measurement means a measurement that is possible before ordering; built-board means only the "
-        "finished board can show it; vendor means an answer from a board house or part maker; owner means a project "
-        "owner's decision; review means a check against datasheets or drawings; design means a design change; "
+        description="Measurement means a measurement possible before ordering; built-board means one that requires "
+        "the built board; vendor means an answer from a board house or part maker; owner means a project owner's "
+        "decision; review means a check against datasheets or drawings; design means a design change; "
         "software means a software or firmware change."
     )
     responsible: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)] = Field(
@@ -224,21 +250,18 @@ class Disposition(Record):
     )
     action: DispositionLine = Field(description="The one action that remains.")
     risk: DispositionLine | None = Field(
-        default=None, description="What can happen if this is wrong or never done, in one plain line. "
-        "The project owner cannot sign off an open entry without it."
+        default=None, description="What could happen if the measurement or decision is left open."
     )
     limit: DispositionLine | None = Field(
-        default=None, description="The measured limit that decides, such as 'below 70 °C at 2 A'; "
-        "required when needs is built-board."
+        default=None, description="The measurement limit that decides, required for built-board work."
     )
 
     @model_validator(mode="after")
-    def validate_lines(self):
-        lines = (self.responsible, self.action, self.risk, self.limit)
-        if not all(line.isprintable() for line in lines if line is not None):
+    def printable_lines(self):
+        if not all(line.isprintable() for line in (self.responsible, self.action, self.risk, self.limit) if line is not None):
             raise ValueError("responsible, action, risk and limit must each be one line of printable text")
         if self.needs == "built-board" and self.limit is None:
-            raise ValueError("built-board needs a limit: the measured limit that decides")
+            raise ValueError("built-board needs a measurement limit")
         return self
 
 
@@ -248,6 +271,7 @@ class Evidence(Record):
     text: str = Field(min_length=1, max_length=2048)
     status: Literal["open", "resolved"]
     source: str | None = Field(default=None, max_length=1024)
+    result: Literal["pass", "fail"] | None = Field(default=None, description="Result of a completed measurement.")
     disposition: Disposition | None = Field(
         default=None, description="For an open entry, who must act and how; a resolved entry has none. "
         "An entry replaces the whole record."
@@ -255,6 +279,8 @@ class Evidence(Record):
 
     @model_validator(mode="after")
     def require_source(self):
+        if self.result is not None and (self.status != "resolved" or self.category != "measurement"):
+            raise ValueError("only a resolved measurement can have a result")
         if self.status == "resolved" and self.disposition is not None:
             raise ValueError("only an open entry can have a disposition")
         if self.status == "resolved" and not (self.source or "").strip():
@@ -365,12 +391,15 @@ class Design(Record):
     simulation: SimulationTarget | None = None
     simulation_spec: SimulationSpec | None = None
     components: list[Component] = Field(min_length=1, max_length=256)
+    project_footprints: dict[FootprintId, ProjectFootprint] | None = Field(default=None, max_length=32)
     schematic_groups: dict[Label, Annotated[list[Reference], Field(max_length=256)]] = Field(
         default_factory=dict, max_length=256
     )
     constraints: Constraints = Field(default_factory=Constraints)
     autoroute: bool | None = None
     routing: Routing | None = None
+    artwork: list[ArtworkEdit] | None = Field(default=None, max_length=256)
+    enclosure: Enclosure | None = None
     notes: list[Annotated[str, Field(max_length=4096)]] = Field(
         default_factory=list, max_length=256,
         description="Facts about the board itself, saved with each revision. Hand-offs, failed attempts and reasons "
@@ -387,6 +416,8 @@ class Design(Record):
 
     @model_validator(mode="after")
     def check_components(self):
+        if self.enclosure and self.enclosure.thickness != 1.6:
+            raise ValueError("The generated board is 1.6 mm thick")
         if len({c.ref.upper() for c in self.components}) != len(self.components):
             raise ValueError("duplicate component reference")
         grouped_refs = [ref.upper() for refs in self.schematic_groups.values() for ref in refs]
@@ -401,6 +432,14 @@ class Design(Record):
         self.silkscreen = self.silkscreen or None
         if sum(len(c.pins) for c in self.components) > 2048:
             raise ValueError("design exceeds 2048 connected pins")
+        footprints = self.project_footprints or {}
+        placed_pads = 0
+        for component in self.components:
+            library, _, identifier = component.footprint.partition(":")
+            definition = footprints.get(identifier) if library == "Project" else None
+            placed_pads += max(len(component.pins), len(definition.pads) if definition else 0)
+        if placed_pads > 2048:
+            raise ValueError("design exceeds 2048 placed pads")
         if self.autoroute is None:
             self.autoroute = self.constraints.autoroute
         if self.routing is not None and (self.layers != 4 or not self.autoroute):
@@ -436,8 +475,7 @@ def review_findings(data: dict) -> list[dict]:
     findings = engineering.validate(data)
     findings.extend({"severity": "warning", "code": "open_" + entry["category"],
                      "message": entry["text"], "evidence": entry["id"]}
-                    for entry in data["evidence"]
-                    if entry["status"] == "open" and not engineering.is_retired(entry["id"], data))
+                    for entry in data["evidence"] if entry["status"] == "open")
     return findings
 
 
@@ -488,6 +526,10 @@ def _generate(design: Design, dest: Path, earlier_no_connects, *, strict_routing
         data["routing"]["fingerprint"] = board.restamped
     (dest / "design.json").write_text(json.dumps(data, indent=2) + "\n")
     findings = board.findings
+    if design.enclosure:
+        from .enclosure import report
+
+        findings.extend(report(data)["findings"])
     findings.extend(review_findings(data))
     findings.append({"severity": "warning", "code": "generic_symbols",
                      "message": "Generated pins are passive. Verify pin types and package mappings against datasheets."})

@@ -62,6 +62,16 @@ def test_study_belongs_to_a_valid_design_with_pinned_models(joint, design):
         assert bindings[kind] == (versions(kind)[release].get("digest") or models.inspect(kind)["digest"])
 
 
+def test_transfer_distinguishes_datasheet_rail_limits_from_assumed_usb_current(joint):
+    checks = joint.transfer_bench()["assertions"]
+    assert {check["id"]: check["requirement"] for check in checks} == {
+        "rail-lowest": "supply", "rail-highest": "supply", "usb-carries-load": "usb-takeover",
+    }
+    spec = joint.load_design()["simulation_spec"]
+    assert set(spec["requirements"]) == {"supply", "usb-takeover"}
+    assert spec["assumed_requirements"] == ["usb-takeover"]
+
+
 def test_the_studies_differ_only_in_the_rated_current_and_in_the_current_limit(joint, design):
     free, rated, recovering = (study_of(design, name) for name in STUDIES)
     assert free.model_dump(exclude={"id", "orderings"}) == rated.model_dump(exclude={"id", "orderings"})

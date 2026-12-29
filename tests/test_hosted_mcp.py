@@ -158,8 +158,8 @@ def test_system_notes_http_and_hosted_mcp_are_account_scoped(identity_db, tmp_pa
                             json={"email": "bob@example.com", "role": "viewer"}, headers=headers).status_code == 200
         assert bob_browser.get("/api/projects/led-circuit").status_code == 200
         review_url = "/api/projects/led-circuit/review"
-        assert bob_browser.get(review_url).status_code == 404
-        assert TestClient(app, base_url="http://localhost").get(review_url).status_code in {401, 404}
+        assert bob_browser.get(review_url).status_code == 200
+        assert TestClient(app, base_url="http://localhost").get(review_url).status_code == 401
         outsider_invite = browser.post("/api/admin/invitations", json={"email": "outsider@example.com"}, headers=headers).json()
         outsider_browser = TestClient(app, base_url="http://localhost", headers=headers)
         assert outsider_browser.post("/api/auth/accept", json={
@@ -352,6 +352,11 @@ def test_hosted_firmware_upload_limits(tmp_path):
         assert not response.json()["result"].get("isError", False)
         request["params"]["name"] = "project_inspect"
         assert client.post("/mcp", json=request, headers=headers).status_code == 413
+        board = {**request, "params": {"name": "pcb_edit_check", "arguments": {
+            "name": "demo", "expected": "b" * 32, "board": "(kicad_pcb)" + " " * (4 * 1024 * 1024)}}}
+        response = client.post("/mcp", json=board, headers=headers)
+        assert response.status_code == 200
+        assert "revision conflict" in response.text
         request["params"]["name"] = "firmware_build"
         assert client.post("/mcp", json=request, headers=headers).status_code == 200
         duplicate = json.dumps(request).replace(

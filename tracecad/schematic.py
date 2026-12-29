@@ -74,12 +74,16 @@ def _library_symbol(symbol: _Symbol) -> str:
     ref = component["ref"]
     pins = symbol.pins
     half_height = symbol.half_height
+    board_only = component.get("assembly") == "board-only"
     lines = [
         f'    (symbol {_text("Trace:" + ref)}',
-        '      (pin_names (offset 1.016)) (exclude_from_sim no) (in_bom yes) (on_board yes)',
+        (f'      (pin_names (offset 1.016)) (exclude_from_sim {"yes" if board_only else "no"}) '
+         f'(in_bom {"no" if board_only else "yes"}) (on_board yes)'),
         f'      (property "Reference" {_text(ref)} (at 0 {-half_height - 2.54:g} 0) (effects (font (size 1.27 1.27))))',
         f'      (property "Value" {_text(component.get("value", ""))} (at 0 {half_height + 2.54:g} 0) (effects (font (size 1.27 1.27))))',
         f'      (property "Footprint" {_text(component.get("footprint", ""))} (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))',
+        *([f'      (property "Datasheet" {_text(component["_package_datasheet"])} (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))']
+          if component.get("_package_datasheet") else []),
         f'      (symbol {_text(ref + "_0_1")}',
         f'        (rectangle (start -5.08 {-half_height:g}) (end 5.08 {half_height:g}) (stroke (width 0) (type default)) (fill (type background)))',
         '      )',
@@ -99,13 +103,17 @@ def _placed_symbol(symbol: _Symbol, x: float, y: float, project: str) -> str:
     component = symbol.component
     ref = component["ref"]
     half_height = symbol.half_height
+    board_only = component.get("assembly") == "board-only"
+    simulation_flag = '(exclude_from_sim yes) ' if board_only else ''
     lines = [
         f'  (symbol (lib_id {_text("Trace:" + ref)}) (at {x:.3f} {y:.3f} 0) (unit 1)',
-        '    (in_bom yes) (on_board yes) (dnp no)',
+        f'    {simulation_flag}(in_bom {"no" if board_only else "yes"}) (on_board yes) (dnp no)',
         f'    (uuid {_text(_id(ref))})',
         f'    (property "Reference" {_text(ref)} (at {x:.3f} {y - half_height - 2.54:.3f} 0) (effects (font (size 1.27 1.27))))',
         f'    (property "Value" {_text(component.get("value", ""))} (at {x:.3f} {y + half_height + 2.54:.3f} 0) (effects (font (size 1.27 1.27))))',
         f'    (property "Footprint" {_text(component.get("footprint", ""))} (at {x:g} {y:g} 0) (effects (font (size 1.27 1.27)) (hide yes)))',
+        *([f'    (property "Datasheet" {_text(component["_package_datasheet"])} (at {x:g} {y:g} 0) (effects (font (size 1.27 1.27)) (hide yes)))']
+          if component.get("_package_datasheet") else []),
     ]
     for number, _net, _side, _offset in symbol.pins:
         lines.append(f'    (pin {_text(number)} (uuid {_text(_id(f"{ref}:pin:{number}"))}))')
@@ -190,6 +198,26 @@ def _block_width(title, symbols):
 
 def generate_schematic(design: dict, dest: Path) -> None:
     """Write deterministic standalone symbols and named electrical connections."""
+    from .artwork import adjusted_node, edits_by_ref, package_datasheet
+    from .pcb import UNUSABLE_FOOTPRINT, _footprint
+
+    artwork = edits_by_ref(design)
+    components = []
+    for original in design.get("components", []):
+        component = dict(original)
+        try:
+            if not component.get("footprint"):
+                raise ValueError("No footprint")
+            node = _footprint(component, design.get("project_footprints"))
+        except UNUSABLE_FOOTPRINT:
+            if component["ref"] in artwork:
+                raise ValueError("Cannot apply artwork to an unavailable footprint") from None
+        else:
+            component["_package_datasheet"] = package_datasheet(node)
+            if component["ref"] in artwork:
+                component["footprint"], _ = adjusted_node(node, artwork[component["ref"]])
+        components.append(component)
+    design = {**design, "components": components}
     blocks = [(title, list(_symbols(parts))) for title, parts in _blocks(design)]
     columns = max(1, math.ceil(math.sqrt(2 * len(blocks))))
     heights = [15.24] * columns

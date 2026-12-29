@@ -40,6 +40,14 @@ def test_compile_reports_resolved_inputs_without_exposing_solver_text():
     assert result["coverage"]["requirements"]["covered"] == 2
     assert result["coverage"]["runs"] == 3
     assert result["coverage"]["unlocked"]
+    design["components"].extend([
+        {"ref": "H1", "pins": {}, "assembly": "board-only"},
+        {"ref": "TP1", "pins": {"1": "GND"}, "assembly": "board-only"},
+    ])
+    with_features = compile_report(design, {"bench": "operating-point"})
+    assert with_features["status"] == "compiled"
+    assert with_features["compiled_sha256"] == result["compiled_sha256"]
+    assert with_features["coverage"]["total"] == result["coverage"]["total"]
     design["components"][0]["x"] = 6
     moved = compile_report(design, {"bench": "operating-point"})
     assert moved["compiled_sha256"] == result["compiled_sha256"]
@@ -57,6 +65,7 @@ def test_unseen_active_design_tracks_corners_and_rejects_unmodeled_effect(tmp_pa
             "D1": {"model": "diode", "pin_map": {"a": "2", "k": "1"}},
         },
         requirements={"signal": "bias", "heat": "junction temperature"},
+        assumed_requirements=["signal"],
         testbenches=[{
             "id": "bias", "analysis": "op",
             "sources": [{"id": "supply", "net": "VCC", "kind": "dc", "value": 5}],
@@ -75,5 +84,8 @@ def test_unseen_active_design_tracks_corners_and_rejects_unmodeled_effect(tmp_pa
         result = run_report(store, "photometer", revision, {"bench": "bias", "corner": corner})
         assert result["status"] == "simulated", result
         assert [c["status"] for c in result["checks"]] == [expected, "unknown"]
+        assert result["checks"][0]["requirement_text"] == "bias"
+        assert result["checks"][0]["assumed"] is True
+        assert result["checks"][1]["requirement_text"] == "junction temperature"
         assert result["coverage"]["unverified"]
         assert len(result["waveform_sha256"]) == 64

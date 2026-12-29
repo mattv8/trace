@@ -1,9 +1,11 @@
 import json
 import runpy
+import shutil
 from pathlib import Path
 
 import pytest
 
+from tracecad.sim import service
 from tracecad.sim.placement import place
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
@@ -106,3 +108,35 @@ def test_a_generator_sits_where_the_settings_say():
     assert (items["generator"].kind, items["generator"].chosen, items["generator"].pads) == ("generator", "only", (("J2", "1"),))
     named = by_id(design, {**settings, "gen_ref": "J2", "gen_pad": "1"})
     assert named["generator"].chosen == "bench"
+
+
+def test_automatic_placement_keeps_unbound_test_pads_as_contacts():
+    design = {"components": [
+        {"ref": "R1", "value": "1k", "pins": {"1": "IN", "2": "GND"}},
+        {"ref": "TP10", "assembly": "board-only", "pins": {"1": "IN"}},
+        {"ref": "TP2", "assembly": "board-only", "pins": {"1": "IN"}}],
+        "simulation_spec": {"version": 1, "ground": "GND",
+                            "bindings": {"R1": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}}},
+                            "testbenches": [{"id": "b", "analysis": "op",
+                                             "sources": [{"id": "feed", "net": "IN", "kind": "dc", "value": 1}],
+                                             "probes": [{"id": "in", "kind": "voltage", "net": "IN"}]}]}}
+    [source] = place(design, {}, {})
+    assert (source.chosen, source.pads) == ("automatic", (("TP2", "1"),))
+    assert source.candidates == (("TP2", "1"), ("TP10", "1"), ("R1", "1"))
+    assert source.return_pads == (("R1", "2"),)
+
+
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+def test_generator_can_drive_a_board_only_test_pad_and_still_warn_about_chips():
+    design = example("amplifier/design.json")
+    design["components"] += [
+        {"ref": "TP1", "assembly": "board-only", "pins": {"1": "IN"}},
+        {"ref": "U99", "pins": {"7": "IN"}},
+    ]
+    design["simulation_spec"]["bindings"]["U99"] = {"model": "port", "pin_map": {"io": "7"}}
+    settings = {"bench": "operating-point", "gen_wave": "dc", "gen_level": 1.0, "gen_replaces": "signal",
+                "gen_net": "IN", "gen_ref": "TP1", "gen_pad": "1"}
+    report = service.run(design, settings)
+    assert report["status"] == "simulated", report["diagnostics"]
+    assert (report["generator"]["ref"], report["generator"]["pad"]) == ("TP1", "1")
+    assert [notice["ref"] for notice in report["diagnostics"] if notice["code"] == "GENERATOR_UNMODELED_DRIVER"] == ["U99"]

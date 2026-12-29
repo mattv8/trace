@@ -117,6 +117,8 @@ class BuildSpec:
     fixture_commit: str = ""
     fixture_verified: bool = False
     expected_version: str = ""
+    production_profile_sha256: str = ""
+    production_pins_sha256: str = ""
 
     @property
     def custom_profile(self) -> bool:
@@ -228,9 +230,10 @@ def tree_sha256(root: Path, exclude: frozenset[str]) -> str:
     return digest.hexdigest()
 
 
-def tool_content_sha256(tool_dir: Path = TOOL_DIR, *, custom_profile: bool = False) -> str:
+def tool_content_sha256(tool_dir: Path = TOOL_DIR, *, custom_profile: bool = False,
+                        production_pins_sha256: str = "") -> str:
     """SHA-256 over the files that decide what a build does: the Dockerfile, build.py, the
-    container scripts, the locks and the profiles. The README and other files do not count."""
+    container scripts, locks and profiles, plus the exact staged pin digest for project production."""
     listed = [tool_dir / name for name in TOOL_HASH_FILES]
     for directory, pattern in TOOL_HASH_DIRECTORIES:
         listed += sorted((tool_dir / directory).glob(pattern))
@@ -249,6 +252,8 @@ def tool_content_sha256(tool_dir: Path = TOOL_DIR, *, custom_profile: bool = Fal
                 raise BuildError(f"invalid custom build tool input: {path}")
             data = path.read_bytes()
             digest.update(path.name.encode() + b"\0" + len(data).to_bytes(8, "big") + data)
+    if production_pins_sha256:
+        digest.update(b"staged-production-pins\0" + bytes.fromhex(production_pins_sha256))
     return digest.hexdigest()
 
 
@@ -626,7 +631,8 @@ def build_arguments(spec: BuildSpec) -> dict[str, str]:
         "PROFILE": spec.profile,
         "SOURCE_COMMIT": spec.commit or "",
         "SOURCE_VERIFIED": "true" if spec.verified else "false",
-        "TOOL_SHA256": tool_content_sha256(custom_profile=spec.custom_profile),
+        "TOOL_SHA256": tool_content_sha256(custom_profile=spec.custom_profile,
+                                              production_pins_sha256=spec.production_pins_sha256),
         "SOURCE_TREE_SHA256": spec.source_tree_sha256,
         "BASE_IMAGE": spec.base_image,
         "SUBJECT": spec.subject,
@@ -764,10 +770,15 @@ def expected_record(spec: BuildSpec, fixture: FixtureInputs | None) -> dict:
         "subject": spec.subject, "profile": spec.profile, "pio_env": spec.pio_env,
         "build_arch": spec.arch, "base_image": spec.base_image,
         "source_commit": spec.commit or None, "source_commit_verified": spec.verified,
-        "tool_content_sha256": tool_content_sha256(custom_profile=spec.custom_profile),
+        "tool_content_sha256": tool_content_sha256(custom_profile=spec.custom_profile,
+                                              production_pins_sha256=spec.production_pins_sha256),
     }
     if spec.source_tree_sha256:
         expected["source_tree_sha256"] = spec.source_tree_sha256
+    if spec.production_profile_sha256:
+        expected["production_profile_sha256"] = spec.production_profile_sha256
+    if spec.production_pins_sha256:
+        expected["production_pins_sha256"] = spec.production_pins_sha256
     if spec.test_key_sha256:
         expected["test_key_public_sha256"] = spec.test_key_sha256
         expected["substituted_headers"] = list(spec.substituted)
@@ -865,6 +876,9 @@ def make_workspace(scratch: Path, no_cache: bool) -> Workspace:
 
 
 def run_build(source: Path, profile_name: str, out_dir: Path, options: Options) -> None:
+    if profile_name.endswith(".json"):
+        run_profile_build(source, out_dir, None, options, project_profile=profile_name)
+        return
     profile = load_profile(profile_name)
     if profile["source_config"] == "fixture":
         raise BuildError(f"{profile_name} is a test fixture; build it with build-fixture")
@@ -969,20 +983,127 @@ def run_custom_fixture(source: Path, out_dir: Path, options: Options, acceptance
         print_summary(result / "build.json", profile)
 
 
-def run_profile_build(source: Path, out_dir: Path, profile: dict, options: Options) -> None:
+def production_profile(source: Path, name: str) -> dict:
+    from tracecad.esp32.record import _read_file
+    from tracecad.evidence import _json_loads
+
+    if not re.fullmatch(r"[A-Za-z0-9_.+/-]+", name) or any(
+            part in ("", ".", "..") for part in name.split("/")):
+        raise BuildError("production profile must be a relative path under the source")
+    refuse_link_path(source, name, "the source")
+    try:
+        raw = _read_file(source / name, limit=4096)
+        data = _json_loads(raw.decode("utf-8"))
+    except (OSError, ValueError, UnicodeError, RecursionError) as error:
+        raise BuildError(f"cannot read production profile {name}: {error}") from None
+    if type(data) is not dict or set(data) != {"pio_env", "version_marker", "target_marker"}:
+        raise BuildError("production profile requires exactly pio_env, version_marker and target_marker")
+    if not isinstance(data["pio_env"], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", data["pio_env"]):
+        raise BuildError("production profile pio_env is invalid")
+    markers = [data["version_marker"], data["target_marker"]]
+    if any(not isinstance(marker, str) or not re.fullmatch(r"[\x20-\x7e]{1,64}", marker) for marker in markers):
+        raise BuildError("production profile markers must be printable ASCII prefixes of 1 to 64 characters")
+    if (markers[0] in markers[1] or markers[1] in markers[0]
+            or any(markers[0].endswith(markers[1][:size]) or markers[1].endswith(markers[0][:size])
+                   for size in range(1, min(map(len, markers))))):
+        raise BuildError("production profile markers must not overlap")
+    return data
+
+
+PROJECT_OVERRIDE_OPTIONS = frozenset({"extends", "extra_configs", "extra_script", "extra_scripts", "platform_packages"})
+ARDUINO_SOURCE_SUFFIXES = frozenset({".c", ".cc", ".cpp", ".cxx", ".ino", ".pde", ".s"})
+
+
+def validate_project_ini(source: Path, pio_env: str, lock: Path) -> None:
+    """Check the flat, pinned Arduino project before invoking Docker."""
+    ini = source / "platformio.ini"
+    if not ini.is_file():
+        raise BuildError("the production project is missing platformio.ini")
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        ini_text = ini.read_text(encoding="utf-8")
+        parser.read_string(ini_text)
+        lock_text = lock.read_text(encoding="utf-8")
+    except (OSError, UnicodeError, configparser.Error) as error:
+        raise BuildError(f"invalid platformio.ini or Trace pin: {error}") from None
+    if parser.defaults():
+        raise BuildError("production platformio.ini does not support DEFAULT options")
+    for section in parser.sections():
+        for name, value in parser.items(section):
+            if name in PROJECT_OVERRIDE_OPTIONS or (section == "platformio" and name != "default_envs"):
+                raise BuildError(f"production platformio.ini does not support {name} in [{section}]")
+            if "${" in value or "%(" in value or "$PROJECT_HASH" in value:
+                raise BuildError(f"production platformio.ini does not support interpolation in {name}")
+            if any(line.lstrip().startswith("!") for line in value.splitlines()):
+                raise BuildError(f"production platformio.ini does not support shell commands in {name}")
+    section = f"env:{pio_env}"
+    if not parser.has_section(section):
+        raise BuildError(f"platformio.ini lacks environment {pio_env}")
+    settings = dict(parser.items("env")) if parser.has_section("env") else {}
+    settings.update(parser.items(section))
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", settings.get("board", "")):
+        raise BuildError(f"production platformio.ini needs a board identifier for {pio_env}")
+    if settings.get("framework") != "arduino":
+        raise BuildError(f"production platformio.ini needs framework = arduino for {pio_env}")
+    if not any(path.is_file() and path.suffix.lower() in ARDUINO_SOURCE_SUFFIXES
+               for path in (source / "src").rglob("*")):
+        raise BuildError("the production Arduino project needs a source file under src/")
+    if (source / ".pio").exists():
+        raise BuildError("the production project must not commit PlatformIO build state under .pio/")
+    check_platform_pin(ini_text, lock_text, pio_env, project_production=True)
+
+
+def require_pin_files(source: Path) -> None:
+    for name in ("tools/platformio-ci.lock", "tools/install_toolchain.py", "requirements-ci.txt",
+                 "tools/esptool-ci.txt"):
+        if not (source / name).is_file():
+            raise BuildError(f"firmware pin file is missing: {name}")
+
+
+def run_profile_build(source: Path, out_dir: Path, profile: dict | None, options: Options,
+                      *, project_profile: str | None = None) -> None:
     """Build one profile from a firmware source. The two commands share every step; a fixture
     adds its own project (its files and the controller sources) and checks its platform pin."""
     source = absolute(source)
     out_dir = absolute(out_dir)
-    fixture = profile["source_config"] == "fixture"
-    subject = subject_word(profile)
+    subject = subject_word(profile) if profile is not None else None
     prepare_empty_dir(out_dir, OUTPUT_DIRECTORY)
     commit, verified = resolve_source(source, options.allow_uncommitted)
+    if project_profile is not None and not verified:
+        raise BuildError("a production project profile requires a clean committed source")
+    fixture = profile is not None and profile["source_config"] == "fixture"
     fixture_commit, fixture_verified = resolve_fixture(TRACE_ROOT, options.allow_uncommitted) if fixture else ("", False)
     with scratch_directory() as scratch:
         workspace = make_workspace(scratch, options.no_cache)
         firmware = workspace.source_context
         export_source(source, firmware, commit if verified else None)
+        pin_source = firmware
+        profile_sha256 = ""
+        pins_sha256 = ""
+        if project_profile is not None:
+            data = production_profile(firmware, project_profile)
+            marker_file = firmware / "trace-production-profile.json"
+            if os.path.lexists(marker_file):
+                raise BuildError("source already contains trace-production-profile.json")
+            trusted = TOOL_DIR / "native-rmt"
+            pin_source = scratch / "trusted"
+            (pin_source / "tools").mkdir(parents=True)
+            try:
+                for name in ("platformio-ci.lock", "install_toolchain.py", "esptool-ci.txt"):
+                    shutil.copyfile(trusted / name, pin_source / "tools" / name)
+                shutil.copyfile(trusted / "requirements-ci.txt", pin_source / "requirements-ci.txt")
+            except OSError as error:
+                raise BuildError(f"cannot stage Trace's production build pins: {error}") from None
+            validate_project_ini(firmware, data["pio_env"], pin_source / "tools" / "platformio-ci.lock")
+            profile_bytes = (json.dumps(data, sort_keys=True) + "\n").encode("utf-8")
+            marker_file.write_bytes(profile_bytes)
+            profile_sha256 = hashlib.sha256(profile_bytes).hexdigest()
+            profile = {"name": "project-production", "description": "Project production profile",
+                       "pio_env": data["pio_env"], "source_config": "repository"}
+        require_pin_files(pin_source)
+        assert profile is not None
+        if subject is None:
+            subject = subject_word(profile)
         arch = docker_arch()
         fixture_inputs = None
         if fixture:
@@ -996,7 +1117,9 @@ def run_profile_build(source: Path, out_dir: Path, profile: dict, options: Optio
                 fixture_files={name: sha256_file(project / name) for name in FIXTURE_FILES},
                 controller_sources={name: sha256_file(project / "src" / name) for name in CONTROLLER_FILES},
             )
-        write_context(workspace, arch, profile, pin_source=firmware)
+        write_context(workspace, arch, profile, pin_source=pin_source)
+        if project_profile is not None:
+            pins_sha256 = tree_sha256(workspace.context / "pins", frozenset())
         build_fetch_image(workspace, arch)
         spec = BuildSpec(
             profile=profile["name"], pio_env=profile["pio_env"], pio_config=profile_config_path(profile),
@@ -1004,6 +1127,7 @@ def run_profile_build(source: Path, out_dir: Path, profile: dict, options: Optio
             subject=subject,
             source_tree_sha256="" if verified else tree_sha256(firmware, CACHE_NAMES),
             fixture_commit=fixture_commit, fixture_verified=fixture_verified,
+            production_profile_sha256=profile_sha256, production_pins_sha256=pins_sha256,
         )
         result = scratch / "result"
         build_firmware(workspace, spec, result, fixture_inputs)
@@ -1061,7 +1185,7 @@ def resolve_fixture(root: Path, allow_uncommitted: bool) -> tuple[str, bool]:
     return commit, False
 
 
-def check_platform_pin(ini_text: str, lock_text: str, pio_env: str) -> None:
+def check_platform_pin(ini_text: str, lock_text: str, pio_env: str, *, project_production: bool = False) -> None:
     """The fixture must ask for the espressif32 platform the fetch stage installs: the one the
     firmware's lock pins. A mismatch is refused, naming both versions."""
     parser = configparser.ConfigParser(interpolation=None)
@@ -1069,11 +1193,14 @@ def check_platform_pin(ini_text: str, lock_text: str, pio_env: str) -> None:
     requested = next((parser.get(section, "platform") for section in (f"env:{pio_env}", "env")
                       if parser.has_option(section, "platform")), "")
     name, _, asked = requested.partition("@")
+    project = "production project" if project_production else "fixture"
     if name != "espressif32" or not asked:
-        raise BuildError(f"the fixture's platformio.ini names no espressif32 platform for {pio_env}")
+        raise BuildError(f"the {project}'s platformio.ini names no espressif32 platform for {pio_env}")
     pinned = PLATFORM_IN_LOCK.findall(lock_text)
     if len(pinned) != 1:
         raise BuildError("the firmware lock must name exactly one espressif32 platform")
+    if pinned[0] != asked and project_production:
+        raise BuildError(f"the production project asks for espressif32 {asked}, but Trace pins {pinned[0]}")
     if pinned[0] != asked:
         raise BuildError(f"the fixture asks for espressif32 {asked}, but the firmware's pin, which the fetch "
                          f"stage installs, is espressif32 {pinned[0]}; make the fixture's platformio.ini match")

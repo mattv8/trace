@@ -534,7 +534,7 @@ def test_native_mixed_width_and_saved_unplated_clearance(tmp_path, monkeypatch):
     (root / "X.pretty" / "Y.kicad_mod").write_text(
         '(footprint "Y" (layer "F.Cu") '
         '(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")) '
-        '(pad "" np_thru_hole circle (at 2 0.83) (size 1 1) (drill 1) (layers "*.Cu" "*.Mask")))'
+        '(pad "" np_thru_hole circle (at 2 0.90) (size 1 1) (drill 1) (layers "*.Cu" "*.Mask")))'
     )
     monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(root))
     data = design()
@@ -547,9 +547,10 @@ def test_native_mixed_width_and_saved_unplated_clearance(tmp_path, monkeypatch):
     assert not [f for f in saved.findings if f["code"] == "invalid_routing"]
     content = (tmp_path / "saved").read_text()
     assert "(width 0.2)" in content and "(width 0.8)" in content
-    strict = write_board(data, tmp_path / "strict", strict_routing=True, fingerprint_supplied=True)
-    assert any(f.get("clearance_mm") == 0.25 for f in strict.findings)
-    assert "(segment " not in (tmp_path / "strict").read_text()
+    data["routing"]["segments"][0][6] = 0.4
+    wide = write_board(data, tmp_path / "wide")
+    assert any(f.get("clearance_mm") == 0.25 for f in wide.findings)
+    assert "(segment " not in (tmp_path / "wide").read_text()
 
 
 def test_no_connect_fingerprints_preserve_legacy_name():

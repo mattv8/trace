@@ -161,6 +161,8 @@ def check_private(design: dict, hosted: bool) -> None:
 def _component(design: dict, ref) -> dict:
     for component in design.get("components", []):
         if isinstance(ref, str) and component.get("ref") == ref:
+            if component.get("assembly") == "board-only":
+                raise ValueError(f"{ref}: board-only features cannot have model bindings")
             return component
     raise ValueError("unknown component reference")
 
@@ -333,8 +335,19 @@ def persist_submission(store, name: str, revision: str, settings: dict, report: 
     safe_report = _safe_report(report)
     summary = _summary(safe_report)
     record = {**summary, "revision": revision, "settings": settings, "lab_result": lab_result}
-    record = _with_bounded_provenance(record, safe_report.get("device_provenance"))
-    return {**record, "id": _persist(store, name, revision, record)}
+    design = _inspect_readonly(store, name, revision)["design"]
+    requirements = (design.get("simulation_spec") or {}).get("requirements", {})
+    compact = {**record}
+    if isinstance(record.get("checks"), list):
+        compact["checks"] = [
+            {key: value for key, value in check.items() if key != "requirement_text"}
+            if isinstance(check, dict) and check.get("requirement") in requirements else check
+            for check in record["checks"]
+        ]
+    compact = _with_bounded_provenance(compact, safe_report.get("device_provenance"))
+    if "device_provenance" in compact:
+        record["device_provenance"] = compact["device_provenance"]
+    return {**record, "id": _persist(store, name, revision, compact)}
 
 
 @_public
@@ -356,7 +369,15 @@ def read_result(
     record = json.loads(body)
     if not isinstance(record, dict) or record.get("revision") != selected:
         raise ValueError("simulation result is invalid")
-    return {**record, "lab_result": record.get("lab_result"), "id": result_id}  # Older files have no lab_result.
+    requirements = (project["design"].get("simulation_spec") or {}).get("requirements", {})
+    if isinstance(record.get("checks"), list):
+        record["checks"] = [
+            {**check, "requirement_text": _safe(requirements[check["requirement"]])}
+            if isinstance(check, dict) and "requirement_text" not in check
+            and check.get("requirement") in requirements else check
+            for check in record["checks"]
+        ]
+    return {**record, "lab_result": record.get("lab_result"), "id": result_id}
 
 
 def _checks(record: dict) -> dict:
@@ -402,6 +423,7 @@ def _baselines(store, name: str, record: dict) -> dict:
             "direction": item.get("direction", "rising"),
             "reference_direction": item.get("reference_direction", "rising"),
             "requirement_text": requirements.get(item.get("requirement")),
+            "assumed": item.get("requirement") in (spec.get("assumed_requirements") or []),
         }
         for item in bench.get("assertions", [])
     }
@@ -500,7 +522,7 @@ def qualify(
     selected, design = _select(store, name, revision)
     check_private(design, hosted)
     if not isinstance(design.get("simulation_spec"), dict):
-        raise ValueError("simulation_spec is required for a package run")  # noqa: TRY004 - invalid request input
+        raise ValueError("simulation_spec is required before qualification")  # noqa: TRY004 - invalid request input
     job = Jobs(store).submit(name, selected, "manufacturing")
     return {
         "job": {
@@ -509,8 +531,8 @@ def qualify(
             "revision": job["revision"],
             "status": job["status"],
         },
-        "next_step": "Follow job_status for this revision. The package run simulates every declared case "
-        "and lists what failed, what is missing and what is only assumed.",
+        "next_step": "Follow job_status for this revision. The manufacturing gate decides "
+        "qualification; this call records no evidence.",
     }
 
 

@@ -25,6 +25,7 @@
       "R1": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
       "R2": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}}
     },
+    "assumed_requirements": ["nominal-output", "small-signal"],
     "requirements": {
       "nominal-output": "Source: illustrative design target based on the resistor ratio, not a device specification. With a 5 V supply and 1 V input, output should be near 3 V.",
       "small-signal": "Source: illustrative design target based on the resistor ratio, not a bandwidth specification. Ideal small-signal gain should be near 3 over the simulated range."

@@ -15,17 +15,20 @@ from collections.abc import Iterable, Sequence
 from itertools import batched
 
 from .corner import AT_A_TIME, Comparison, Loops
+from .enactment import unmatched_triples
 from .history import PadLevel, possible_levels
+from .lineage import placed_triple
 from .margins import Margins
 from .validity import spells_below_range, unknown_states
 from .variants import (
     NOMINAL,
-    Change,
+    Choice,
     Fact,
     Found,
     Pair,
     Period,
     Switching,
+    Triple,
     Variant,
     chips_between,
     listed,
@@ -45,7 +48,7 @@ def _pads_of(variant: Variant) -> tuple[frozenset, frozenset]:
     return _setting(variant), frozenset(variant.pads.items())
 
 
-def _switching(variant: Variant) -> dict[Fact, float | Change]:
+def _switching(variant: Variant) -> dict[Fact, Choice]:
     return {fact: outcome for fact, outcome in variant.settled.items() if isinstance(fact, Switching)}
 
 
@@ -83,7 +86,7 @@ class Outcomes:
     def _settle_all(self, waiting: list[Comparison]) -> None:
         while waiting and not self._loops.reasons:
             base = waiting.pop(0)
-            for kind in (Switching, Found | Pair):
+            for kind in (Switching, Found | Pair | Triple):
                 waiting += self._settle(base, [fact for fact in self._unsettled(base) if isinstance(fact, kind)])
             self._try_unknown_pads(base)
 
@@ -122,14 +125,17 @@ class Outcomes:
         return [fact for fact in base.open_facts if not all(
             any(self._settles(item, base, fact, outcome) for item in self._tree.values()) for outcome in fact.outcomes)]
 
-    @staticmethod
-    def _settles(item: Comparison, base: Comparison, fact: Fact, outcome: float | Change) -> bool:
+    def _settles(self, item: Comparison, base: Comparison, fact: Fact, outcome: Choice) -> bool:
         """Whether a loop shows this outcome of the fact with everything else as it is in the base.
 
         An order, or a level at a start, that was settled for the base does not matter to a loop that does not meet it.
         """
         own = item.variant.settled
         if own.get(fact) != outcome or not isinstance(fact, Switching) and _switching(item.variant) != _switching(base.variant):
+            return False
+        if isinstance(fact, Triple) and (not item.finished or item.problem or item.variant.pads != base.variant.pads):
+            return False
+        if isinstance(fact, Triple) and not placed_triple(fact, base, item, tolerance_s=self._loops.coupling["tolerance_s"]):
             return False
         return all(own.get(other) == way or not isinstance(other, Switching) and other not in item.found_facts
                    for other, way in base.variant.settled.items())
@@ -139,8 +145,11 @@ class Outcomes:
 
         The search should have left nothing.
         """
-        for item in self._tree.values():
-            left = [*self._unsettled(item), *self._untried(item)]
+        items = list(self._tree.values())
+        for doubt in unmatched_triples(items, self._settles):
+            self._loops.add(doubt.start_s, doubt.text)
+        for item in items:
+            left = [*(fact for fact in self._unsettled(item) if not isinstance(fact, Triple)), *self._untried(item)]
             if left:
                 where = f"the loop with {item.variant.name}" if item.variant.settled else "the nominal loop"
                 self._loops.add(item.from_s, f"{listed(left)} is open in {where} and is not settled there")

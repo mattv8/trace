@@ -4,6 +4,37 @@ import type { Project } from './types'
 import { openRun } from './labOpenRunsTestRuns'
 import { pinTrace } from './labFirmware.fixtures.test-utils'
 
+test('binds approval to the signed-in account, revision and exact first-article proposal', async () => {
+  const fetcher = vi.fn().mockImplementation(() => Promise.resolve(new Response('{}')))
+  vi.stubGlobal('fetch', fetcher)
+  const api = createApi('', () => true, true, 'alice')
+  await api.firstArticle('a/b', 'rev 3')
+  expect(fetcher.mock.lastCall![0]).toBe('/api/projects/a%2Fb/first-article?revision=rev%203')
+  await api.approveFirstArticle('a/b', 'rev 3', 'proposal')
+  const [path, init] = fetcher.mock.lastCall!
+  expect(path).toBe('/api/projects/a%2Fb/first-article')
+  expect(new Headers(init.headers).get('X-Trace-Account')).toBe('alice')
+  expect(JSON.parse(init.body)).toEqual({ expected: 'rev 3', fingerprint: 'proposal' })
+  await api.startJob('a/b', 'rev 3', 'manufacturing', 'first_article')
+  expect(JSON.parse(fetcher.mock.lastCall![1].body).release).toBe('first_article')
+})
+
+test('loads the engineering review for the encoded project and revision', async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response('{"revision":"rev / 1"}'))
+  vi.stubGlobal('fetch', fetcher)
+  const signal = new AbortController().signal
+  await expect(createApi('secret').projectReview('a/b', 'rev / 1', signal)).resolves.toEqual({ revision: 'rev / 1' })
+  expect(fetcher).toHaveBeenCalledWith('/api/projects/a%2Fb/review?revision=rev%20%2F%201', { headers: { Authorization: 'Bearer secret' }, signal })
+})
+
+test('groups identical findings whatever record they are about, as the findings table shows them', () => {
+  const finding = { severity: 'warning' as const, code: 'open', message: 'Open record' }
+  expect(groupFindings([
+    { ...finding, evidence: 'first' }, { ...finding, evidence: 'first' },
+    { ...finding, evidence: 'second' }, finding,
+  ]).map(group => group.count)).toEqual([4])
+})
+
 test('binds only system notes requests to the current account', async () => {
   const fetcher = vi.fn().mockImplementation(() => Promise.resolve(new Response('{}')))
   vi.stubGlobal('fetch', fetcher)
@@ -183,12 +214,6 @@ test('sends a job request for the selected revision', async () => {
   vi.stubGlobal('fetch', fetcher)
   await createApi('').startJob('board', 'r1', 'preview')
   expect(fetcher).toHaveBeenCalledWith('/api/projects/board/jobs', expect.objectContaining({ method: 'POST', body: JSON.stringify({ revision: 'r1', kind: 'preview' }) }))
-})
-test('posts the sign-off note to the selected package job', async () => {
-  const fetcher = vi.fn().mockResolvedValue(new Response('{"id":"job"}'))
-  vi.stubGlobal('fetch', fetcher)
-  expect(await createApi('').signOff('a/b', 'job 1', 'proceed')).toEqual({ id: 'job' })
-  expect(fetcher).toHaveBeenCalledWith('/api/projects/a%2Fb/jobs/job%201/sign-off', expect.objectContaining({ method: 'POST', body: JSON.stringify({ note: 'proceed' }) }))
 })
 test('surfaces unauthorized responses', async () => {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('Unauthorized', { status: 401 })))

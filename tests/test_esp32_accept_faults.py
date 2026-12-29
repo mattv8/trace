@@ -60,6 +60,28 @@ EXPECTED_ACTIONS = {
 SCHEDULES = {case_id: f"{TRIGGER}:{action}" for case_id, action in EXPECTED_ACTIONS.items()}
 
 
+def test_pro_reset_is_diagnostic_but_still_requires_complete_observations(clean_fault_run):
+    _, _, record = clean_fault_run
+    data = record.model_dump(mode="json", by_alias=True)
+    scenario = next(item for item in data["scenarios"] if item["id"] == "A7-mwdt0-cpu")
+    scenario["passed"] = False
+    next(check for check in scenario["checks"] if check["name"] == "modelled")["status"] = "fail"
+    result = evidence.evaluate("firmware-faults", data)
+    assert result.passed, result.blockers
+    assert result.diagnostic_cases == ["A7-mwdt0-cpu"]
+    modelled = next(check for check in scenario["checks"] if check["name"] == "modelled")
+    modelled["status"] = "unknown"
+    assert not evidence.evaluate("firmware-faults", data).passed
+    modelled["status"] = "fail"
+    next(check for check in scenario["checks"] if check["name"] == "complete")["status"] = "fail"
+    assert not evidence.evaluate("firmware-faults", data).passed
+    next(check for check in scenario["checks"] if check["name"] == "complete")["status"] = "pass"
+    other = next(item for item in data["scenarios"] if item["id"] == "A7-mwdt1-cpu")
+    other["passed"] = False
+    next(check for check in other["checks"] if check["name"] == "modelled")["status"] = "fail"
+    assert not evidence.evaluate("firmware-faults", data).passed
+
+
 def test_profile_cases_use_profile_trigger_and_actions():
     from tracecad.circuits.registry import legacy_acceptance_profile
     from tracecad.esp32.acceptance_profile import FaultCase

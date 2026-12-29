@@ -299,14 +299,12 @@ def test_a_job_keeps_its_status_findings_and_files_whatever_the_comparison_does(
     assert [reason in item["message"] and item["severity"] == "warning" for item in copper] == ([True] if reason else [])
 
 
-def test_a_failed_job_still_lists_the_warnings_about_simulated_copper(tmp_path, monkeypatch):
+def test_a_failed_job_is_not_followed_by_a_comparison(tmp_path, monkeypatch):
     design, board, _ = _example("plane-feed")
-    design["simulation_spec"]["interconnect"][0]["branches"][0]["resistance_ohm"] *= 1.01
     failing = FAKE_KICAD.replace('"severity": "warning"', '"severity": "error"')
     source = _job_source(design, board, tmp_path, monkeypatch, failing)
-    result = worker.run_job(source, tmp_path / "out", "checks")
-    assert result["status"] == "failed"
-    assert [item["code"] for item in result["findings"]].count("interconnect_differs") == 1
+    monkeypatch.setattr(worker, "board_findings", _crash)
+    assert worker.run_job(source, tmp_path / "out", "checks")["status"] == "failed"
 
 
 def test_a_warning_about_simulated_copper_leaves_a_clean_job_ready(tmp_path, monkeypatch):

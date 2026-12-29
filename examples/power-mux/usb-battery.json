@@ -48,6 +48,7 @@
       "C2": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
       "C3": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}}
     },
+    "assumed_requirements": ["system-supply"],
     "requirements": {
       "system-supply": "Assumed input limit of a downstream 2.5 V regulator: VSYS stays at or above 2.8 V while either source is present.",
       "isolation": "Neither source may feed the other or a disabled output. Off-state leakage of the part is not modelled; 1 uA is a numerical limit.",

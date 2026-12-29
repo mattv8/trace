@@ -1,16 +1,26 @@
 import type { LabFirmwareRun, LabRunReasonCode } from './lab'
 
-export type FirmwareQualification = {
-  status: 'pass' | 'blocked' | 'not-applicable'
-  rows: { ref: string; scenario: string; image: string; status: string; detail: string }[]
-  blockers: string[]
+export type FirmwareExceptionRequest = {
+  expected: string
+  ref: string
+  scenario: string
+  kind: 'hardware' | 'risk'
+  reason: string
   fingerprint: string
 }
 
+export type FirmwareQualification = {
+  status: 'pass' | 'blocked' | 'exception' | 'not-applicable'
+  rows: { ref: string; scenario: string; image: string; status: string; detail: string; exception: Record<string, unknown> | null; can_except: boolean }[]
+  blockers: string[]
+  fingerprint: string
+  can_review: boolean
+}
+
 export type FirmwareEvent = { at_ns: number; kind: string; gpio?: number; pin?: number; mv?: number; level?: number | 'Z' | 'X'; detail?: string }
-export type FirmwareScenario = { id: string; end_ns: number; inputs: { at_ns: number; gpio: number; level: number }[]; feedback: { output: number; input: number; delay_ns: number; inverted: boolean }[]; pulls: Record<string, number> }
+export type FirmwareScenario = { id: string; end_ns: number; inputs?: { at_ns: number; gpio: number; level: number }[]; feedback?: { output: number; input: number; delay_ns: number; inverted: boolean }[]; pulls?: Record<string, number>; coupled?: { coupling: string; corner: string }; network?: { hostname: string; path: string; message: string; gpio: number; level: number }; uart?: { at_ns: number; uart: number; baud: number; hex: string }[] }
 export type FirmwareRunKind = 'qualification' | 'experiment' | 'start' | 'live'
-export type FirmwareRun = { /** Its place in the order in which the project's runs were made. */ seq?: number; id: string; revision: string; ref: string; target: string; image: string; scenario: FirmwareScenario; digest?: string; kind: FirmwareRunKind; origin: 'hosted' | 'local'; status: string; checks: { status: string; detail: string; kind?: string; elapsed_ms?: number }[]; injectable?: number[]
+export type FirmwareRun = { /** Its place in the order in which the project's runs were made. */ seq?: number; id: string; revision: string; ref: string; target: string; image: string; scenario: FirmwareScenario; digest?: string; kind: FirmwareRunKind; origin: 'hosted' | 'local'; status: string; checks: { status: string; detail: string; kind?: string; elapsed_ms?: number; report?: Record<string, unknown> }[]; injectable?: number[]
   /** Only in the answer for one run, null for a run from before the time limit. */
   work?: LabFirmwareRun | null }
 export type FirmwareUpload = { image: string; uploaded: string | null; from_revision?: string | null; source_project?: string; source_revision?: string; source_ref?: string; source_redacted?: boolean }

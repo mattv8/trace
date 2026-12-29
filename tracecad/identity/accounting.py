@@ -43,7 +43,7 @@ AUDIT_CATEGORIES = {
     "projects": ["project.adopt", "project.save", "project.restore", "project.archive",
                  "project.unarchive", "project.member.grant", "project.member.revoke",
                  "project.access.update", "project.member.leave", "project.owner.transfer", "project.note.remove"],
-    "jobs": ["job.submit", "job.sign_off", "simulation.start", "simulation.finish", "firmware.run"],
+    "jobs": ["job.submit", "job.sign_off", "first_article.approve", "simulation.start", "simulation.finish", "firmware.run"],
 }
 _LOG = logging.getLogger(__name__)
 
@@ -168,6 +168,154 @@ def lock_firmware(conn, user_id: str) -> None:
     conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('firmware:' || %s, 0))", (user_id,))
 
 
+def _owner_firmware_scan(conn, store, owner_id, *, exclude_project: str | None = None):
+    projects = conn.execute("SELECT slug FROM projects WHERE owner_id = %s", (owner_id,)).fetchall()
+    unpublished = conn.execute(
+        """SELECT p.slug, j.job_id FROM job_usage j JOIN projects p ON p.id = j.project_id
+           WHERE p.owner_id=%s AND j.job_kind LIKE 'firmware:%%'
+             AND j.status IN ('queued', 'running')""", (owner_id,),
+    ).fetchall()
+    pending_by_project = defaultdict(list)
+    for row in unpublished:
+        pending_by_project[row["slug"]].append(row["job_id"])
+    used = reserved = 0
+    owner_inodes = {}
+    other_project_inodes = set()
+    try:
+        for project in projects:
+            name = project["slug"]
+            reader = Reader(store._project(name) / "firmware-lab")
+            known_runs = set()
+            pending = 0
+            if reader.path.exists():
+                with reader._db() as db:
+                    known_runs = {row[0] for row in db.execute("SELECT id FROM runs")}
+                    pending = db.execute(
+                        "SELECT count(*) FROM runs WHERE status IN ('queued', 'running')"
+                    ).fetchone()[0]
+            for run_id in pending_by_project[name]:
+                if run_id not in known_runs:
+                    reserved += RUN_RESERVE_BYTES
+            db_bytes, inodes = reader.retained_usage()
+            used += db_bytes
+            owner_inodes.update(inodes)
+            reserved += pending * RUN_RESERVE_BYTES
+            if name != exclude_project:
+                other_project_inodes.update(inodes)
+    except (sqlite3.Error, OSError) as error:
+        raise Conflict("storage-unavailable", "firmware storage unavailable") from error
+    return used, reserved, owner_inodes, other_project_inodes
+
+
+def _firmware_totals(conn, store, owner_id):
+    used, reserved, owner_inodes, _ = _owner_firmware_scan(conn, store, owner_id)
+    return used + sum(owner_inodes.values()), reserved
+
+
+def _storage_access(conn, principal, name, *, archived_owner=False):
+    owner_id = principal.user_id
+    project_id = None
+    if name is not None:
+        row = conn.execute("SELECT owner_id FROM projects WHERE slug = %s", (name,)).fetchone()
+        if not row:
+            raise FileNotFoundError(name)
+        owner_id = row["owner_id"]
+    for user_id in sorted({principal.user_id, owner_id}):
+        lock_firmware(conn, user_id)
+    if name is not None:
+        row = conn.execute("SELECT id, owner_id, state FROM projects WHERE slug = %s FOR UPDATE", (name,)).fetchone()
+        if not row:
+            raise FileNotFoundError(name)
+        if row["owner_id"] != owner_id:
+            raise RuntimeError("project owner changed; retry")
+        if archived_owner and row["state"] == "archived" and owner_id == principal.user_id:
+            project_id = row["id"]
+        else:
+            project_id, _ = project_access(conn, name, principal.user_id, "read")
+    return project_id, owner_id
+
+
+def _storage_clear(store, principal, name, ids):
+    with connect(principal.db, write=True) as conn:
+        project_id, owner_id = _storage_access(conn, principal, name, archived_owner=True)
+        if owner_id != principal.user_id:
+            raise PermissionError("only the project owner may delete firmware records")
+        _reconcile_firmware(conn, store._store, principal.user_id, owner_id)
+        with store._store._lock(name):
+            ledger = _firmware_ledger(store._store, name)
+            if ledger is None or not set(ids).issubset({row["id"] for row in ledger.disposable()}):
+                raise ValueError("run is missing or protected")
+            _ensure_settled(conn, project_id, ids)
+            audit(conn, principal.user_id, "firmware.storage.clear.intent", project_id=project_id,
+                  target_type="project", target_id=project_id, source=principal.source, metadata={"ids": ids})
+
+    with connect(principal.db, write=True) as conn:
+        checked_project, checked_owner = _storage_access(conn, principal, name, archived_owner=True)
+        if checked_project != project_id or checked_owner != principal.user_id:
+            raise PermissionError("only the project owner may delete firmware records")
+        with store._store._lock(name):
+            _ensure_settled(conn, project_id, ids)
+            ledger = _firmware_ledger(store._store, name)
+            if ledger is None:
+                raise ValueError("run is missing or protected")
+            freed = ledger.clear_selected(ids)
+
+    with connect(principal.db, write=True) as conn:
+        audit(conn, principal.user_id, "firmware.storage.clear", project_id=project_id,
+              target_type="project", target_id=project_id, source=principal.source,
+              metadata={"ids": ids, "freed_bytes": freed})
+    return freed
+
+
+def _ensure_settled(conn, project_id, ids):
+    pending = conn.execute(
+        """SELECT 1 FROM job_usage WHERE project_id=%s AND job_id=ANY(%s)
+           AND job_kind LIKE 'firmware:%%' AND status IN ('queued', 'running') LIMIT 1""",
+        (project_id, ids),
+    ).fetchone()
+    if pending:
+        raise Conflict("storage-unavailable", "firmware usage is not settled")
+
+
+def firmware_storage(store, name: str | None = None, ids: list[str] | None = None,
+                     scenario_id: str | None = None) -> dict:
+    from .scoped_store import ScopedStore
+
+    if not isinstance(store, ScopedStore):
+        raise TypeError("firmware storage requires a scoped store")
+    if ids is not None and name is None:
+        raise ValueError("project required for deletion")
+    principal = require()
+    freed = _storage_clear(store, principal, name, ids) if ids is not None else None
+    with connect(principal.db, write=True) as conn:
+        _, owner_id = _storage_access(conn, principal, name, archived_owner=ids is not None)
+        is_owner = owner_id == principal.user_id
+        _reconcile_firmware(conn, store._store, principal.user_id, owner_id)
+        used, reserved = _firmware_totals(conn, store._store, owner_id)
+        result = {"used_bytes": used, "reserved_bytes": reserved,
+                  "available_bytes": max(0, FIRMWARE_BUDGET_BYTES - used - reserved),
+                  "limit_bytes": FIRMWARE_BUDGET_BYTES}
+        if is_owner:
+            records = []
+            try:
+                for project in conn.execute("SELECT slug FROM projects WHERE owner_id = %s ORDER BY slug", (owner_id,)):
+                    ledger = _firmware_ledger(store._store, project["slug"])
+                    if ledger:
+                        records.extend({"project": project["slug"], **{k: row[k] for k in
+                                       ("id", "kind", "scenario", "estimated_bytes")}}
+                                       for row in ledger.disposable())
+            except (sqlite3.Error, OSError) as error:
+                raise Conflict("storage-unavailable", "firmware storage unavailable") from error
+            result["records"] = records
+            if scenario_id is not None and name is not None:
+                matches = [row for row in records if row["project"] == name and row["scenario"] == scenario_id]
+                if matches:
+                    result["estimate_bytes"] = matches[-1]["estimated_bytes"]
+            if freed is not None:
+                result["freed_bytes"] = freed
+        return result
+
+
 def _write_owner_list(conn, root: Path, owner_id: str) -> None:
     rows = conn.execute("SELECT slug FROM projects WHERE owner_id = %s", (owner_id,)).fetchall()
     owners.write(root, owner_id, (row["slug"] for row in rows))
@@ -242,39 +390,11 @@ class _FirmwareAccount:
             return 0 if image is None or image[2] else image[1]
         if not preserve_source:
             _reconcile_firmware(self.conn, self.store, self.principal.user_id, self.owner_id)
-        projects = self.conn.execute("SELECT slug FROM projects WHERE owner_id = %s", (self.owner_id,)).fetchall()
-        unpublished = self.conn.execute(
-            """SELECT p.slug, j.job_id FROM job_usage j JOIN projects p ON p.id = j.project_id
-               WHERE p.owner_id=%s AND j.job_kind LIKE 'firmware:%%'
-                 AND j.status IN ('queued', 'running')""", (self.owner_id,),
-        ).fetchall()
-        pending_by_project = defaultdict(list)
-        for row in unpublished:
-            pending_by_project[row["slug"]].append(row["job_id"])
-        total = 0
-        owner_inodes = {}
-        other_project_inodes = set()
+        db_bytes, reserved, owner_inodes, other_project_inodes = _owner_firmware_scan(
+            self.conn, self.store, self.owner_id, exclude_project=self.project_name
+        )
         try:
-            for project in projects:
-                root = self.store._project(project["slug"]) / "firmware-lab"
-                reader = Reader(root)
-                known_runs = set()
-                pending = 0
-                if reader.path.exists():
-                    with reader._db() as db:
-                        known_runs = {row[0] for row in db.execute("SELECT id FROM runs")}
-                        pending = db.execute(
-                            "SELECT count(*) FROM runs WHERE status IN ('queued', 'running')"
-                        ).fetchone()[0]
-                for run_id in pending_by_project[project["slug"]]:
-                    if run_id not in known_runs:
-                        total += RUN_RESERVE_BYTES
-                db_bytes, inodes = reader.retained_usage()
-                total += db_bytes + pending * RUN_RESERVE_BYTES
-                owner_inodes.update(inodes)
-                if project["slug"] != self.project_name:
-                    other_project_inodes.update(inodes)
-            total += sum(owner_inodes.values())
+            total = db_bytes + reserved + sum(owner_inodes.values())
             image_bytes = 0 if image is None or image[0] in owner_inodes else image[1]
             missing = total + incoming + image_bytes - FIRMWARE_BUDGET_BYTES
             if missing > 0 and not preserve_source:
@@ -340,6 +460,8 @@ def firmware_admission(store, name, expected, capability):
         with store.firmware_write(name, expected, capability) as design:
             yield design, _FirmwareAccount()
         return
+    if capability == "share" and (principal.source != "web" or not principal.session_id):
+        raise PermissionError("Firmware exceptions require an interactive session")
     account = None
     finished = False
     try:
@@ -405,36 +527,6 @@ def submit_job(store, name, job):
         audit(conn, principal.user_id, "job.submit", project_id=project_id,
               target_type="job", target_id=job["id"], source=principal.source)
         yield
-
-
-@contextmanager
-def admit_sign_off(store, name: str, job_id: str):
-    """Hold the project for its owner, who signs in the browser, and yield their name. None without accounts.
-
-    The row of the project stays locked meanwhile, so nothing inside may ask the database on another connection.
-    Accounts and sessions are read without a lock: other operations lock them before the project."""
-    from .scoped_store import ScopedStore
-
-    principal = current()
-    if principal is None:
-        if isinstance(store, ScopedStore):
-            require()
-        yield None
-        return
-    if principal.source != "web" or not principal.session_id:
-        raise PermissionError("Only the project owner can sign off a package, in the browser")
-    with connect(principal.db, write=True) as conn:
-        project_id, _ = project_access(conn, name, principal.user_id, "share", lock=True)
-        signer = conn.execute(
-            """SELECT u.display_name FROM users u JOIN sessions s ON s.user_id = u.id
-               WHERE u.id = %s AND u.status = 'active' AND s.id = %s AND s.revoked_at IS NULL AND s.expires_at > %s""",
-            (principal.user_id, principal.session_id, now()),
-        ).fetchone()
-        if signer is None:
-            raise PermissionError("The session has ended")
-        audit(conn, principal.user_id, "job.sign_off", project_id=project_id,
-              target_type="job", target_id=job_id, source=principal.source)
-        yield signer["display_name"]
 
 
 @dataclass(frozen=True)

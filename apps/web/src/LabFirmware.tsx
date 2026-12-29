@@ -287,13 +287,15 @@ function ScenarioRow({ scenario, record, onShowTrace }: {
   record: FirmwareEvidenceRecordView
   onShowTrace: (trace: OpenTrace, opener: HTMLElement) => void
 }) {
-  const badge = scenarioBadge(scenario)
+  const diagnostic = record.gates.some((gate) => gate.diagnostic_cases?.includes(scenario.id))
+  const badge = diagnostic ? { status: 'neutral', word: 'Diagnostic only' } : scenarioBadge(scenario)
   const passing = scenario.checks.filter((check) => check.status === 'pass').length
   const traceSha = scenario.pin_trace_sha256
   return <div className="record-row" data-scenario-id={scenario.id}>
     <span><span className="badge" data-status={badge.status}>{badge.word}</span></span>
     <div>
       <strong>{scenario.id}{scenario.id !== scenario.title && ` ${scenario.title}`}</strong>
+      {diagnostic && <p className="muted">The APP CPU keeps running during this reset; the outcome is not defined for this case.</p>}
       <p className="muted">{scenario.checks.length === 0 ? 'No checks recorded' : `${passing} of ${scenario.checks.length} checks pass`}</p>
       {scenario.checks.length > 0 && <ul className="lab-evidence-checks" data-evidence-part="checks">
         {scenario.checks.map((check) => {

@@ -8,7 +8,7 @@ from pathlib import Path
 
 _DIRECTORY = "firmware-workers"
 # What a worker shows itself as. A server only finds workers that follow the same rules for its runs.
-_SHOWN_AS = {"local": "local", "hosted": "hosted-2"}
+_SHOWN_AS = {"local": "local", "hosted": "hosted-2", "experiments": "hosted-experiments-1"}
 _MOST_DIGITS = 9
 _FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
 

@@ -41,7 +41,7 @@ def _records(design):
 
 
 def _signature(record):
-    return tuple(record.get(key) for key in ("category", "text", "source"))
+    return tuple(record.get(key) for key in ("category", "text", "source", "result"))
 
 
 def _components(design):

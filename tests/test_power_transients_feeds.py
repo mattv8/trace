@@ -29,9 +29,10 @@ RAILS = [{"id": net.lower(), "net": net, "kind": "dc", "value": volts} for net, 
 FED_V = 2e-5 * RAIL_V  # A net at less than this from ground is not fed: its resistor holds it there.
 KINDS = [kind for kind in (*models._BUILTINS, *DEVICES) if len(models.inspect(kind)["terminals"]) > 1]
 # A chip draws from its supply pins. They feed no net, and no other pin lies below the lowest of them.
-SUPPLY_PINS, LOWEST_PINS = {"in", "in1", "in2", "vin", "vdd", "vp", "vn", "gnd"}, {"vn", "gnd"}
-TIED = {"mr": "vdd", "pgnd": "gnd"}  # Pins that belong to the net of another one.
+SUPPLY_PINS, LOWEST_PINS = {"in", "in1", "in2", "vin", "vdd", "vp", "vn", "gnd", "vss"}, {"vn", "gnd", "vss"}
+TIED = {"mr": "vdd", "pgnd": "gnd", "ep": "vss"}  # Pins that belong to the net of another one.
 CELLS = 12  # Combinations of rails for each terminal that may feed a net, besides those with a single supply.
+MAX_EXHAUSTIVE = 100_000
 
 
 def _starts(design: dict) -> DeclaredStart:
@@ -65,18 +66,49 @@ def _at_time_zero(design: dict) -> dict[str, float]:
 def _surroundings(kind: str) -> list[tuple[str, dict[str, str]]]:
     """Terminals that may feed a net, each with combinations of rails for the others."""
     terminals, chosen = models.inspect(kind)["terminals"], []
+
+    def classify(rails, others, output):
+        around, supplies = dict(zip(others, rails, strict=True)), [rail for rail in rails if rail not in ("GND", "OPEN")]
+        lowest = [rail for terminal, rail in around.items() if terminal in LOWEST_PINS]
+        if supplies and all(rail == min(rails, key=("N5", "N3", "GND", "P5", "P12").index) for rail in lowest):
+            return (output, around), len(supplies) == 1 and len(set(rails)) <= 2
+        return None, False
+
     for output in (terminal for terminal in terminals if terminal not in SUPPLY_PINS | set(TIED)):
         others = [terminal for terminal in terminals if terminal != output and terminal not in TIED]
         # A chip gets 5 V, or 2 V, above a lowest pin that lies at ground or at -5 V. A converter starts with 12 V.
         levels = [("GND", "P12" if "sw" in terminals else "P5"), ("N5", "N3", "GND")] if LOWEST_PINS & set(others) else [("N5", "GND", "P5", "OPEN")]
         for level in levels:
             alone, more = [], []
-            for rails in product(level, repeat=len(others)):
-                around, supplies = dict(zip(others, rails, strict=True)), [rail for rail in rails if rail not in ("GND", "OPEN")]
-                lowest = [rail for terminal, rail in around.items() if terminal in LOWEST_PINS]
-                if supplies and all(rail == min(rails, key=("N5", "N3", "GND", "P5", "P12").index) for rail in lowest):
-                    (alone if len(supplies) == 1 and len(set(rails)) <= 2 else more).append((output, around))
-            chosen += alone + Random(1).sample(more, min(CELLS, len(more)))
+
+            if len(level) ** len(others) <= MAX_EXHAUSTIVE:
+                for rails in product(level, repeat=len(others)):
+                    case, single = classify(rails, others, output)
+                    if case:
+                        (alone if single else more).append(case)
+                more = Random(1).sample(more, min(CELLS, len(more)))
+            else:
+                for index in range(len(others)):
+                    for supply in (rail for rail in level if rail not in ("GND", "OPEN")):
+                        for base in (rail for rail in level if rail in ("GND", "OPEN")):
+                            rails = tuple(supply if i == index else base for i in range(len(others)))
+                            case, single = classify(rails, others, output)
+                            if case and single:
+                                alone.append(case)
+                rng, seen = Random(1), set()
+                for _ in range(CELLS * 1000):
+                    rails = tuple(rng.choice(level) for _ in others)
+                    case, single = classify(rails, others, output)
+                    if case and not single and rails not in seen:
+                        more.append(case)
+                        seen.add(rails)
+                        if len(more) == CELLS:
+                            break
+            chosen += alone + more
+    if kind == "bq24074":
+        # With VSS below the load's ground the open-drain CHG sink is visible while charging.
+        low = {"vss", "bat", "bat2", "ce", "en1", "en2"}
+        chosen.append(("chg", {pin: "N5" if pin in low else "GND" for pin in terminals if pin not in TIED and pin != "chg"}))
     return chosen
 
 
@@ -128,6 +160,12 @@ def _settled_cells(kind: str) -> tuple[dict, dict, dict]:
     """The cases of a kind, their cells, and the voltages that the solver finds without a coil."""
     cases = {f"A{number}": case for number, case in enumerate(_surroundings(kind))}
     cells = {net: _cell(kind, *case, net) for net, case in cases.items()}
+    if kind == "bq24074":
+        # Isolate IN → OUT: disable charging and clamp BAT so IN → BAT → OUT cannot mask it.
+        pins = dict.fromkeys(models.inspect(kind)["terminals"], "GND")
+        pins.update({"in": "P5", "ce": "P5", "out": "SYS", "out2": "SYS"})
+        cases["SYS"] = ("out", pins)
+        cells["SYS"] = ({"UIN": part(kind, **pins), "RLOAD": part("resistor", "30", p="SYS", n="GND")}, {})
     return cases, cells, _voltages(cells, coil=False)
 
 
@@ -174,6 +212,23 @@ def test_a_part_holds_what_it_states_to_rest(kind, terminal):
         del bench["simulation_spec"]["bindings"]["RREST"]
         starts.append(run(bench).traces["REST"][0])
     assert starts == pytest.approx([0.0, 0.1], abs=0.02)
+
+
+@pytest.mark.parametrize("pin", ["chg", "pgood"])
+def test_charger_status_needs_a_standing_input(pin):
+    rails = {name: "GND" for name in models.inspect("bq24074")["terminals"] if name not in TIED and name != pin}
+    rails.update({"vss": "N5", "in": "BEHIND"})
+    parts, declared = _cell("bq24074", pin, rails, "FLAG")
+    parts["L1"] = part("inductor", "10uH", p="BEHIND", n="P5")
+    assert "CFLAG (FLAG to GND)" in _refusal("FLAG", (parts, declared))
+
+
+def test_charger_output_alone_cannot_charge_the_cell():
+    around = {pin: "GND" for pin in models.inspect("bq24074")["terminals"] if pin not in TIED and pin != "bat"}
+    around.update(out="P5", out2="P5")
+    cell = _cell("bq24074", "bat", around, "CELL")
+    assert abs(_voltages({"CELL": cell}, coil=False)["CELL"]) < FED_V
+    assert "CCELL (CELL to GND)" in _refusal("CELL", cell)
 
 
 def test_a_chip_does_not_feed_its_own_ground_pin():

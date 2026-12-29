@@ -46,6 +46,7 @@
       "C8": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
       "C9": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}}
     },
+    "assumed_requirements": ["retention", "source-use"],
     "requirements": {
       "retention": "Assumed retention limit of the logger: VLOG stays at or above 2.4 V while the main supply fails or returns.",
       "source-use": "The backup carries the load only while the main supply is low. Charging a coin cell is limited to an assumed 1 mA.",

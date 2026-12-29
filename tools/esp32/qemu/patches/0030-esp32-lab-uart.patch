@@ -1,0 +1,291 @@
+--- a/hw/gpio/esp32_gpio.c
++++ b/hw/gpio/esp32_gpio.c
+@@ -1987,6 +1987,7 @@
+ #define LAB_ANALOG 'A'
+ #define LAB_ENABLE 'E'
+ #define LAB_SUPPLY 'V'
++#define LAB_UART 'U'
+ 
+ typedef struct {
+     int source;
+@@ -2008,6 +2009,8 @@
+     unsigned used;
+     unsigned emitted;
+     bool applying;
++    bool uart_enabled;
++    bool uart_ready;
+ } Esp32Lab;
+ 
+ static void lab_invalid(void)
+@@ -2027,6 +2030,19 @@
+     clock_file_show(now);
+ }
+ 
++void esp32_gpio_lab_uart_tx(void *opaque, uint8_t byte)
++{
++    Esp32GpioState *s = opaque;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    char line[80];
++
++    if (!s->lab || !s->lab->uart_enabled || !esp32_trace_in_window(now)) {
++        return;
++    }
++    snprintf(line, sizeof(line), "T %" PRId64 " %u\n", now, byte);
++    lab_emit(s, line, now);
++}
++
+ static void lab_apply_voltage(Esp32GpioState *s, LabEdge edge, int64_t now)
+ {
+     LabInput *input = &s->lab->inputs[edge.pin];
+@@ -2094,6 +2110,12 @@
+     char level = edge.level;
+     char line[80];
+ 
++    if (level == LAB_UART) {
++        esp32_uart_lab_receive(s->lab_uart, edge.value);
++        snprintf(line, sizeof(line), "U %" PRId64 " %u\n", now, edge.value);
++        lab_emit(s, line, now);
++        return;
++    }
+     if (level == LAB_ANALOG) {
+         lab_apply_voltage(s, edge, now);
+         return;
+@@ -2139,7 +2161,8 @@
+         GSequenceIter *head = g_sequence_get_begin_iter(lab->pending);
+         LabEdge edge = *(LabEdge *)g_sequence_get(head);
+ 
+-        if (edge.deadline > now || (edge.level == LAB_ENABLE && !may_reset)) {
++        if (edge.deadline > now || (edge.level == LAB_ENABLE && !may_reset) ||
++            (edge.level == LAB_UART && !lab->uart_ready)) {
+             timer_mod_ns(lab->timer, edge.deadline);
+             break;
+         }
+@@ -2147,6 +2170,14 @@
+         lab->applying = true;
+         lab_apply(s, edge, now);
+         lab->applying = false;
++    }
++}
++
++void esp32_gpio_lab_uart_ready(Esp32GpioState *s)
++{
++    if (s->lab && !s->lab->uart_ready) {
++        s->lab->uart_ready = true;
++        lab_run(s, true);
+     }
+ }
+ 
+@@ -2266,6 +2297,12 @@
+         }
+         input->scripted = !live;
+         lab_schedule(s, (LabEdge){ when, -1, pin, level });
++    } else if (!live && count == 3 && !strcmp(fields[0], "U")) {
++        int64_t when = lab_time(s, fields[1]);
++
++        s->lab->uart_enabled = true;
++        lab_schedule(s, (LabEdge){ when, -1, 0, LAB_UART,
++                                   lab_number(fields[2], 255) });
+     } else if (!live && count == 3 && s->lab_power &&
+                (!strcmp(fields[0], "E") || !strcmp(fields[0], "V"))) {
+         char kind = fields[0][0];
+--- a/hw/char/esp32_uart.c
++++ b/hw/char/esp32_uart.c
+@@ -153,6 +153,9 @@
+             error_report("esp_uart: write to UART FIFO while it is full");
+         } else {
+             fifo8_push(&s->tx_fifo, (uint8_t) (value & 0xff));
++            if (s->lab_tx) {
++                s->lab_tx(s->lab_tx_opaque, value & 0xff);
++            }
+             uart_transmit(NULL, G_IO_OUT, s);
+         }
+         break;
+@@ -266,6 +269,21 @@
+     esp32_uart_update_irq(s);
+ 
+     return FALSE;
++}
++
++void esp32_uart_lab_receive(ESP32UARTState *s, uint8_t byte)
++{
++    if (s->rx_cnt >= UART_FIFO_LENGTH) {
++        error_report("ESP32 lab UART0 RX FIFO overrun");
++        exit(EXIT_FAILURE);
++    }
++    s->rx_cnt++;
++    timer_del(&s->rx_timeout_timer);
++    s->rxfifo_tout = false;
++    s->rx_mem[s->rx_wr] = byte;
++    s->rx_wr = (s->rx_wr + 1) % UART_FIFO_LENGTH;
++    esp32_uart_set_rx_timeout(s);
++    esp32_uart_update_irq(s);
+ }
+ 
+ static void uart_receive(void *opaque, const uint8_t *buf, int size)
+--- a/hw/xtensa/esp32.c
++++ b/hw/xtensa/esp32.c
+@@ -713,6 +713,7 @@
+         qemu_set_irq(qdev_get_gpio_in_named(DEVICE(s), ESP32_FAULT_STALL_GPIO, 1), 0);
+     }
+     s->requested_reset = 0;
++    esp32_gpio_lab_uart_ready(&s->gpio);
+ }
+ 
+ static void esp32_cpu_stall(void* opaque, int n, int level)
+@@ -973,6 +974,9 @@
+                                     qdev_get_gpio_in_named(dev, ESP32_RTC_CPU_STALL_GPIO, i));
+     }
+ 
++    s->gpio.lab_uart = &s->uart[0];
++    s->uart[0].lab_tx = esp32_gpio_lab_uart_tx;
++    s->uart[0].lab_tx_opaque = &s->gpio;
+     qdev_realize(DEVICE(&s->gpio), &s->periph_bus, &error_fatal);
+     esp32_soc_add_periph_device(sys_mem, &s->gpio, DR_REG_GPIO_BASE);
+     /* IO_MUX and RTC IO: GPIO regions overlaying the stubs */
+--- a/include/hw/gpio/esp32_gpio.h
++++ b/include/hw/gpio/esp32_gpio.h
+@@ -4,6 +4,7 @@
+ #include "chardev/char-fe.h"
+ #include "hw/hw.h"
+ #include "hw/registerfields.h"
++#include "hw/char/esp32_uart.h"
+ 
+ #define TYPE_ESP32_GPIO "esp32.gpio"
+ #define ESP32_GPIO(obj)             OBJECT_CHECK(Esp32GpioState, (obj), TYPE_ESP32_GPIO)
+@@ -113,6 +114,7 @@
+     CharBackend lab_events;
+     CharBackend lab_control;
+     struct Esp32Lab *lab;
++    ESP32UARTState *lab_uart;
+     const Esp32LabPowerOps *lab_power;
+     void *lab_power_opaque;
+     /* The chip enable is low: every pad is released, whatever is configured */
+@@ -185,6 +187,8 @@
+  * there is none, or when the Hall sensor changes it. opaque is the Esp32GpioState (an Esp32SensVoltageFn).
+  */
+ bool esp32_gpio_lab_voltage(void *opaque, unsigned gpio, unsigned *mv);
++void esp32_gpio_lab_uart_tx(void *opaque, uint8_t byte);
++void esp32_gpio_lab_uart_ready(Esp32GpioState *s);
+ 
+ /* Sets the receiver of the script's E and V lines, before the device is realized */
+ void esp32_gpio_set_lab_power(Esp32GpioState *s, const Esp32LabPowerOps *ops,
+--- a/include/hw/char/esp32_uart.h
++++ b/include/hw/char/esp32_uart.h
+@@ -106,6 +106,8 @@
+     uint32_t rx_cnt;
+     Fifo8 tx_fifo;
+     guint tx_watch_handle;
++    void (*lab_tx)(void *opaque, uint8_t byte);
++    void *lab_tx_opaque;
+ 
+     uint32_t reg[UART_REG_CNT];
+     MemoryRegionOps uart_ops;
+@@ -142,3 +144,4 @@
+  * the configured threshold.
+  */
+ void esp32_uart_update_irq(ESP32UARTState *s);
++void esp32_uart_lab_receive(ESP32UARTState *s, uint8_t byte);
+--- a/tests/qtest/trace-esp32-power-test.c
++++ b/tests/qtest/trace-esp32-power-test.c
+@@ -334,6 +334,7 @@
+         "E 0", "E 0 2", "E 0 0 0", "E 01 1", "E -1 0", "E 60000000001 0", "E x 0", "E 0 ",
+         "V 0", "V 0 10001", "V 0 -1", "V 0 03300", "V 0 3.3", "V 60000000001 3300", "V 0 3300 0",
+         "e 0 1", "v 0 1",
++        "U 0", "U 0 256", "U 0 -1", "U 0 01", "U 0 1 2", "U 01 1",
+     };
+ 
+     for (size_t i = 0; i < G_N_ELEMENTS(bad); i++) {
+@@ -354,6 +355,82 @@
+         g_assert_nonnull(strstr(errors, "ESP32 lab stream"));
+         remove_files();
+     }
++}
++
++static void test_uart_script(void)
++{
++    g_autofree char *path = NULL;
++    g_autofree char *serial = NULL;
++    g_autofree char *arguments = NULL;
++    g_autofree char *output = NULL;
++    QTestState *qts;
++
++    esp32_tap_open(&tap);
++    path = g_build_filename(tap.dir, "uart.log", NULL);
++    serial = g_strdup_printf("-serial file:%s", path);
++    arguments = lab_arguments("U 100 65\nU 200 255\n", serial);
++    qts = esp32_tap_start_args(&tap, "esp32,trace-end-ns=" END_NS, arguments);
++
++    qtest_clock_step(qts, 99);
++    g_assert_cmpuint(qtest_readl(qts, 0x3ff4001c) & 0xff, ==, 0);
++    qtest_clock_step(qts, 1);
++    g_assert_cmpuint(qtest_readl(qts, 0x3ff40000) & 0xff, ==, 65);
++    qtest_writel(qts, 0x3ff40000, 42);
++    qtest_clock_step(qts, 100);
++    g_assert_cmpuint(qtest_readl(qts, 0x3ff40000) & 0xff, ==, 255);
++    expect_events("U 100 65\nT 100 42\nU 200 255\n");
++    g_assert_true(g_file_get_contents(path, &output, NULL, NULL));
++    g_assert_cmpstr(output, ==, "*");
++    g_unlink(path);
++    stop(qts);
++}
++
++static void test_uart_not_requested(void)
++{
++    QTestState *qts = start("");
++
++    qtest_writel(qts, 0x3ff40000, 42);
++    expect_events("");
++    stop(qts);
++}
++
++static void test_uart_zero(void)
++{
++    QTestState *qts = start("U 0 1\n");
++
++    g_assert_cmpuint(qtest_readl(qts, 0x3ff40000) & 0xff, ==, 1);
++    expect_events("U 0 1\n");
++    stop(qts);
++}
++
++static void test_uart_overrun_fails(void)
++{
++    g_autoptr(GString) script = g_string_new(NULL);
++    g_autofree char *arguments = NULL;
++    g_autofree char *command = NULL;
++    g_autofree char *errors = NULL;
++    g_autofree char *events = NULL;
++    g_auto(GStrv) lines = NULL;
++    int status = 0;
++
++    for (unsigned i = 0; i < 128; i++) {
++        g_string_append(script, "U 0 65\n");
++    }
++    g_string_append(script, "U 0 255\n");
++    esp32_tap_open(&tap);
++    arguments = lab_arguments(script->str, "");
++    command = g_strdup_printf("timeout 30 %s -machine esp32 -accel qtest -display none "
++                              "-monitor none -serial null -nic none %s",
++                              g_getenv("QTEST_QEMU_BINARY"), arguments);
++    g_assert_true(g_spawn_command_line_sync(command, NULL, &errors, &status, NULL));
++    g_assert_true(WIFEXITED(status));
++    g_assert_cmpint(WEXITSTATUS(status), ==, 1);
++    g_assert_nonnull(strstr(errors, "UART0 RX FIFO overrun"));
++    events = read_file("events");
++    g_assert_null(strstr(events, " 255\n"));
++    lines = g_strsplit(events, "\n", -1);
++    g_assert_cmpuint(g_strv_length(lines), ==, 130);
++    remove_files();
+ }
+ 
+ int main(int argc, char **argv)
+@@ -362,6 +439,10 @@
+         const char *path;
+         void (*run)(void);
+     } tests[] = {
++        { "uart/script", test_uart_script },
++        { "uart/not-requested", test_uart_not_requested },
++        { "uart/zero", test_uart_zero },
++        { "uart/overrun-fails", test_uart_overrun_fails },
+         { "enable/no-line", test_no_line },
+         { "enable/low-resets-the-chip", test_low_resets_the_chip },
+         { "enable/high-releases-the-chip", test_high_releases_the_chip },

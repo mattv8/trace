@@ -672,7 +672,8 @@ def test_every_path_to_evidence_names_the_limit_before_it_solves(monkeypatch, pa
     design, text = filter_design(1000, step_s=1e-6), "transient sample budget exceeded"
     spec = design["simulation_spec"]
     if path == "qualification":
-        assert f"1 case gave no result: {text}" in [entry["message"] for entry in qualification.qualify(design, "a" * 32)["open"]]
+        reasons, _, _ = qualification._static(design)
+        assert f"bench b: {text}" in reasons
         return
     if path == "gate":
         with pytest.raises(matrix.Unavailable, match=text):

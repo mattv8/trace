@@ -55,6 +55,7 @@
       "R4": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
       "R5": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}}
     },
+    "assumed_requirements": ["regulation", "loop", "transient"],
     "requirements": {
       "regulation": "Source: illustrative target of 2 % around 5.02 V, the value set by the divider and the 1 V reference.",
       "loop": "Source: illustrative target. The loop gain should cross one between 10 kHz and 60 kHz, below a sixth of the 400 kHz switching frequency.",

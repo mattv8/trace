@@ -20,8 +20,8 @@ switches a relay. **Don’t fabricate or power this board.**
    > What do you need to know before you draw the schematic?
 
 Use [Checks](https://trace.visnovsky.us/docs/checks/) to find routing and
-clearance problems, and [sign off the package](https://trace.visnovsky.us/docs/sign-off/)
-after reading what stays open. In
+clearance problems, and its [engineering review](https://trace.visnovsky.us/docs/review/)
+to see why a warning is still open and who has to act. In
 [Lab](https://trace.visnovsky.us/docs/lab/), you can try different operating
 conditions and see how the circuit model responds.
 Verify the parts, wiring and layout independently before building a board.

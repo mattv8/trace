@@ -24,7 +24,7 @@ from . import routed_paths
 from .kicad_libraries import prepare_libraries
 from .manufacturing import qualify
 from .sim.parasitics.board_check import board_findings
-from .sim.parity import board_parity
+from .sim.parity import board_parity, manufacturing_parity
 
 TIMEOUT_SECONDS = 45
 ASK_SECONDS = 1.0  # How often a longer limit is asked for again.
@@ -534,10 +534,12 @@ class _Job:
             writer = csv.writer(handle)
             writer.writerow(["Reference", "Value", "Footprint", "MPN"])
             for component in design.get("components", []):
+                if component.get("assembly") == "board-only":
+                    continue
                 cells = [str(component.get(key, "")) for key in ("ref", "value", "footprint", "mpn")]
                 writer.writerow(["'" + cell if cell.lstrip(" ").startswith(("=", "+", "-", "@", "\t", "\r", "\n")) else cell for cell in cells])
         self._assembly_drawing(design.get("silkscreen", []))
-        self.export_optional(["pcb", "export", "step", "board.kicad_pcb"], "board.step")
+        self.export(["pcb", "export", "step", "board.kicad_pcb"], "board.step")
 
 
 def fill_zones(source: Path, target: Path, seconds_left: Callable[[], float]) -> None:
@@ -576,7 +578,7 @@ def _copy_source(source: Path, work: Path) -> None:
 
 
 def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] | None = None,
-            *, revision: str = "", firmware: dict | None = None) -> dict:
+            *, revision: str = "", firmware: dict | None = None, first_article: dict | None = None) -> dict:
     """Execute an isolated, finite set of commands and return truthful status."""
     if kind not in {"checks", "preview", "manufacturing", "route_candidate"}:
         return {"status": "failed", "findings": [_finding("error", "unknown_job", f"Unknown job kind: {kind}")]}
@@ -606,14 +608,20 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
             job.findings.extend(generation_findings or [])
             if any(finding.get("severity") == "error" for finding in job.findings):
                 job.failed = True
-            parity_findings = board_parity(design, work / "board.kicad_pcb") if design.get("simulation_spec") is not None else []
+            has_board_only = kind == "manufacturing" and any(
+                part.get("assembly") == "board-only" for part in design.get("components", [])
+            )
+            parity = manufacturing_parity if has_board_only else board_parity
+            check_parity = has_board_only or design.get("simulation_spec") is not None
+            board_path = work / "board.kicad_pcb"
+            parity_findings = parity(design, board_path) if check_parity else []
             job.findings.extend(parity_findings)
             if any(finding["severity"] == "error" for finding in parity_findings):
                 job.failed = True
-            if not any(finding["code"] == "simulation_parity_unavailable" for finding in parity_findings):
+            if not any(finding["code"].endswith("_parity_unavailable") for finding in parity_findings):
                 job.checks()
-            if design.get("simulation_spec") is not None and job.board_filled:
-                for finding in board_parity(design, work / "board.kicad_pcb"):
+            if check_parity and job.board_filled:
+                for finding in parity(design, board_path):
                     if finding not in job.findings:
                         job.findings.append(finding)
                     if finding["severity"] == "error":
@@ -636,7 +644,12 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
                 job.preview(layers)
             elif kind == "manufacturing" and job.board_filled:
                 job.manufacturing(layers)
-                gate = qualify(artifacts, design, revision, job.findings, firmware=firmware)
+                if job.failed and not any(item.get("severity") == "error" for item in job.findings):
+                    job.findings.append(_finding("error", "job_failed", "Native manufacturing job failed"))
+                kwargs = {"firmware": firmware}
+                if first_article is not None:
+                    kwargs["first_article"] = first_article
+                gate = qualify(artifacts, design, revision, job.findings, **kwargs)
             for path in artifacts.iterdir():
                 if path.is_symlink() or not path.is_file() or not SAFE_NAME.fullmatch(path.name) or path.stat().st_size > MAX_FILE_BYTES:
                     raise ValueError("invalid or oversized job artifact")
@@ -649,6 +662,8 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
                 result["routed_paths"] = routed
             if gate:
                 result["gate"] = gate
+                if gate["status"] == "eligible" and not job.failed:
+                    result["status"] = "ready"
             return result
     except (OSError, ValueError, TypeError) as exc:
         return {"status": "failed", "findings": [_finding("error", "job_failed", str(exc))]}

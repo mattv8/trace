@@ -1,14 +1,14 @@
-"""A portable, plain-language summary of open points."""
+"""A portable, plain-language summary of one engineering review."""
 
 import re
 from datetime import UTC, datetime
 
 GROUPS = {
-    "measurement": "Needs a measurement",
     "built-board": "Needs the built board",
+    "measurement": "Needs a measurement",
     "vendor": "Needs a vendor answer",
     "owner": "Needs the project owner",
-    "review": "Needs a check against a datasheet or drawing",
+    "review": "Needs a reviewer",
     "design": "Needs a design change",
     "software": "Needs a software change",
     "unassigned": "Not assigned",
@@ -103,10 +103,11 @@ def _item(item: dict) -> str:
     why = item.get("why")
     line = f"- `{identifier.removeprefix('finding:')}`"
     if disposition:
-        line += f" ({_text(disposition['responsible'])}): {_text(disposition['action']).rstrip('.')}"
-        for field in ("risk", "limit"):
-            if disposition.get(field):
-                line += f". {field.capitalize()}: {_text(disposition[field]).rstrip('.')}"
+        line += f" ({_text(disposition['responsible'])}): {_text(disposition['action'])}"
+        if disposition.get("limit"):
+            line += f". Limit: {_text(disposition['limit'])}"
+        if disposition.get("risk"):
+            line += f". Risk: {_text(disposition['risk'])}"
     elif identifier.startswith("finding:"):
         findings = item.get("findings", [])
         line += f": {len(findings)} finding{'s' if len(findings) != 1 else ''}"
@@ -119,6 +120,23 @@ def _item(item: dict) -> str:
         line = line.rstrip(".") + ". No record yet"
     elif why == "refused":
         line = line.rstrip(".") + f". The record does not count: {_text(item.get('refusal') or 'not accepted')}"
+    if item.get("footprint_source"):
+        line = line.rstrip(".") + f". Drawing source: {_text(item['footprint_source'])}"
+    failed = (item.get("record") or {}).get("result") == "fail"
+    if (disposition or {}).get("needs") == "built-board" or failed:
+        line = line.rstrip(".") + ". A sourced physical measurement with explicit pass/fail and a passing result is required"
+        if failed:
+            line += ". Use a new source after the failure"
+        limits = item.get("limits") or {}
+        values = [f"{limits[key]} {unit}" for key, unit in (("max_voltage_v", "V"), ("max_current_a", "A"))
+                  if limits.get(key) is not None]
+        if values:
+            line += ". It must be within " + " and ".join(values)
+        categories = item.get("accepts")
+        if categories == []:
+            line += ". No record can close this; change the design and run the checks again"
+        elif categories is not None and "measurement" not in categories:
+            line += ". The rule also requires " + _list(categories)
     return line if line.endswith("…") else line.rstrip(".") + "."
 
 
@@ -126,7 +144,7 @@ def handoff(name: str, review: dict) -> str:
     """Describe checks, open work and release blockers without treating design text as Markdown."""
     kicad = review["kicad"]
     package = review["package"]
-    lines = [f"# Open points: {_text(name)}", "", f"Revision `{_text(review['revision'])}`", "",
+    lines = [f"# Engineering review: {_text(name)}", "", f"Revision `{_text(review['revision'])}`", "",
              "## Checks on this revision"]
     problems = kicad.get("problems", [])
     if kicad["state"] == "unknown":
@@ -142,9 +160,8 @@ def handoff(name: str, review: dict) -> str:
     lines.append(f"- Package: {_text(package['state']).replace('_', ' ')}{output}{_job(package)}")
     opened = [item for item in review["items"] if item["state"] == "open"]
     resolved = [item for item in review["items"] if item["state"] == "resolved"]
-    missing_risk = sum(not (item.get("disposition") or {}).get("risk")
-                       for item in opened if not item["id"].startswith("finding:"))
-    lines.extend(["", f"## Open: {len(opened)}, {missing_risk} without a written risk"])
+    unassigned = sum(not item.get("disposition") and not item["id"].startswith("finding:") for item in opened)
+    lines.extend(["", f"## Open: {len(opened)}, {unassigned} without a recorded action"])
     lines.extend(_history_groups([item for item in opened if item.get("why") == "reopened"], "Reopened, last resolved in"))
     for group, heading in GROUPS.items():
         members = [item for item in opened if (
@@ -169,6 +186,5 @@ def handoff(name: str, review: dict) -> str:
     blockers = package.get("blockers", [])
     if blockers:
         lines.extend(["", "## Release blockers", *[f"- {_text(row['step'])}: {_text(row['message'])}" for row in blockers]])
-    lines.extend(["", ("Simulated and emulated results are not measurements. The owner signs off in the browser. "
-                       "Trace places no orders.")])
+    lines.extend(["", "Simulated and emulated results are not measurements. Trace places no orders."])
     return "\n".join(lines)

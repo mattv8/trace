@@ -18,7 +18,7 @@ from .chip import SUPPLY as _SUPPLY
 from .chip import ChipBoundary, ChipView, Seen, value_at
 from .history import Doubt, common_shifts
 from .loop import Closure
-from .variants import Change, Pair
+from .variants import Change, Pair, Triple
 
 _ROUNDING_V = 1e-9
 _EDGE_S = 2e-9  # A net still moves during the edge of the pad that stops it.
@@ -143,6 +143,8 @@ def _between(one: Seen, other: Seen, errors: Errors[Change]) -> tuple[float, flo
 
 def _orders(view: ChipView, errors: Errors[Change]) -> Iterator[Doubt]:
     tried = {frozenset(fact.outcomes) for fact in view.uncertain if isinstance(fact, Pair)}
+    triples = {change: fact for fact in view.uncertain if isinstance(fact, Triple) and fact.probes_gaps()
+               and view._triple_plans.get(fact, {}).keys() == set(fact.outcomes) for change in fact.changes}
     changes = sorted(view.changes, key=lambda item: item[1].from_s)
     widest_s = 2 * errors.largest_s
     for number, one in enumerate(changes):
@@ -153,7 +155,13 @@ def _orders(view: ChipView, errors: Errors[Change]) -> Iterator[Doubt]:
             if other[1].from_s - one[1].to_s > widest_s:
                 break
             truly_s, needed_s, words = _between(one, other, errors)
-            if one[1].source != other[1].source and truly_s < needed_s and frozenset((one[0], other[0])) not in tried:
+            if one[1].source == other[1].source or truly_s >= needed_s or frozenset((one[0], other[0])) in tried:
+                continue
+            triple = triples.get(one[0])
+            correction_s = abs(errors.shown(one[0]) - errors.shown(other[0]))
+            # Only a plan with both gap extremes can defer a doubt to the final witness audit.
+            # Larger errors found by refinement or by moving outputs cannot use that plan.
+            if triple is None or other[0] not in triple.changes or needed_s + correction_s > view._triple_slack_s + 1e-15:
                 yield Doubt(one[1].time_s, f"the changes of {one[0].channel} and {other[0].channel} are apart by {words}, and nobody tried the other order")
 
 

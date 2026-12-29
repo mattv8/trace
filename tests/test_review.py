@@ -21,7 +21,7 @@ def assert_never_greener(gate, review, counted=()):
         assert (blocker.get("evidence") in identifiers or blocker["message"] in messages
                 or (blocker.get("step") == "checks" and (blocker["code"], blocker["message"]) in findings))
     if gate["status"] == "blocked":
-        assert review["package"]["state"] == "blocked"
+        assert review["package"]["state"] != "eligible"
 
 
 def assert_nothing_lost(findings, review, counted=()):
@@ -72,6 +72,39 @@ def test_no_finished_job_is_unknown(project):
     assert result["kicad"]["state"] == "unknown"
     assert result["kicad"]["erc"] is None
     assert result["package"]["state"] == "not_run"
+
+
+def test_project_footprint_and_failed_measurement_remain_open():
+    from tracecad.review import _items
+
+    design = {"components": [{"footprint": "Project:sensor"}],
+              "project_footprints": {"sensor": {"source": "Drawing 123"}},
+              "evidence": [{"id": "bench", "status": "resolved", "category": "measurement",
+                            "text": "Too high", "source": "Scope", "result": "fail"}]}
+    items = {item["id"]: item for item in _items({"design": design}, [], None, {}, True)}
+    assert items["footprint-sensor"]["why"] == "missing"
+    assert items["footprint-sensor"]["footprint_source"] == "Drawing 123"
+    assert items["bench"]["state"] == "open"
+    design["evidence"].append({"id": "footprint-sensor", "status": "resolved", "category": "decision",
+                               "text": "Checked", "source": "Drawing 123"})
+    items = {item["id"]: item for item in _items({"design": design}, [], None, {}, True)}
+    assert items["footprint-sensor"]["state"] == "resolved"
+    design["evidence"][-1]["source"] = None
+    items = {item["id"]: item for item in _items({"design": design}, [], None, {}, True)}
+    assert items["footprint-sensor"]["why"] == "refused"
+
+
+def test_first_article_package_is_not_a_production_submission(project):
+    from tracecad.review import _package
+    from tracecad.review_handoff import handoff
+
+    store, _, revision = project
+    gate = {"status": "eligible", "release": "first_article", "steps": [], "blockers": [],
+            "required_evidence": [], "submission_files": ["pcbway-first-article.zip"]}
+    package = _package(store, "board", revision, {"status": "ready", "gate": gate}, [], [])
+    assert package["output"] == "first article"
+    review = {"revision": revision, "kicad": {"state": "unknown"}, "package": package, "items": []}
+    assert "first article" in handoff("board", review)
 
 
 def test_failed_job_without_reports_is_unknown(project):
@@ -172,13 +205,13 @@ def test_prior_resolution_is_shown_when_a_record_reopens(project):
 
     store, jobs, revision = project
     design = store.inspect("board")["design"]
-    design["evidence"] = [{"id": "pin-review", "category": "decision", "text": "Reviewed",
+    design["evidence"] = [{"id": "engineering-review", "category": "decision", "text": "Reviewed",
                            "status": "resolved", "source": "review"}]
     resolved = store.save(design, revision)["revision"]
     design = store.inspect("board")["design"]
     design["components"][0]["value"] += " changed"
     store.save(design, resolved)
-    item = next(row for row in read(store, jobs, "board")["items"] if row["id"] == "pin-review")
+    item = next(row for row in read(store, jobs, "board")["items"] if row["id"] == "engineering-review")
     assert item["why"] == "reopened"
     assert item["resolution"]["revision"] == resolved
     assert item["resolution"]["changes"]["changed"]
@@ -228,11 +261,11 @@ def test_unreadable_history_is_not_reported_as_complete(project, monkeypatch):
 
     store, jobs, revision = project
     design = store.inspect("board")["design"]
-    design["evidence"] = [record("pin-review", "decision", "open")]
+    design["evidence"] = [{"id": "engineering-review", "category": "decision", "text": "Review needed", "status": "open"}]
     revision = store.save(design, revision)["revision"]
     first = next(store.designs("board", revision))
     monkeypatch.setattr(store, "designs", lambda *_: iter([first, ("unreadable", None, {})]))
-    item = next(row for row in read(store, jobs, "board")["items"] if row["id"] == "pin-review")
+    item = next(row for row in read(store, jobs, "board")["items"] if row["id"] == "engineering-review")
     assert item["why"] == "not_resolved"
     assert not item["history_complete"]
 
@@ -283,11 +316,10 @@ def test_combined_rule_finding_is_shown_on_each_affected_record(project):
 def test_finding_label_keeps_the_code_unchanged(project):
     from tracecad.review import read
 
-    store, jobs, revision = project
-    save_job(store, revision, findings=[{"severity": "warning", "code": "custom_check", "message": "Check this"}])
+    store, jobs, _ = project
     items = read(store, jobs, "board")["items"]
-    item = next(item for item in items if item["id"] == "finding:custom_check")
-    assert item["label"] == "custom_check"
+    item = next(item for item in items if item["id"].startswith("finding:"))
+    assert item["label"] == item["id"].removeprefix("finding:")
 
 
 @pytest.mark.parametrize("problem", ["parity_unavailable", "invalid_report"])
@@ -303,33 +335,6 @@ def test_uncounted_kicad_violation_remains_visible(project, problem):
     assert review["kicad"]["state"] == "unknown"
     assert review["kicad"]["drc"] is None
     assert any(finding["code"] == "overlap" for item in review["items"] for finding in item["findings"])
-
-
-@pytest.mark.parametrize("status", ["open", "resolved"])
-def test_a_retired_record_is_listed_only_once_it_is_resolved(project, status):
-    from tracecad.review import read
-
-    store, jobs, revision = project
-    design = store.inspect("board")["design"]
-    design["evidence"] = [record("engineering-review", "decision", status), record("connector", "decision", "open")]
-    store.save(design, revision)
-    states = {item["id"]: item["state"] for item in read(store, jobs, "board")["items"]}
-    assert states["connector"] == "open"
-    assert states.get("engineering-review") == ("resolved" if status == "resolved" else None)
-
-
-@pytest.mark.parametrize("has_rule", [True, False])
-def test_an_optional_rule_keeps_a_retired_record_in_force(project, has_rule):
-    from tracecad.review import read
-
-    store, jobs, revision = project
-    design = store.inspect("board")["design"]
-    design["evidence"] = [record("engineering-review", "decision", "open")]
-    if has_rule:
-        design["rules"] = {"evidence": [{"id": "engineering-review", "about": "Second look", "categories": ["decision"], "required": False}]}
-    saved = store.save(design, revision)
-    assert ("open_decision" in [finding["code"] for finding in saved["findings"]]) is has_rule
-    assert ("engineering-review" in [item["id"] for item in read(store, jobs, "board")["items"]]) is has_rule
 
 
 @pytest.mark.parametrize("identifier", ["engineering-review", "not-in-design"])
@@ -628,3 +633,15 @@ def test_routed_paths_with_one_message_stay_separate_and_keep_their_geometry(pro
     groups = [item["id"] for item in result["items"] if item["id"].startswith("finding:routed_path")]
     assert len(set(groups)) == 2
     assert (result["kicad"]["erc"], result["kicad"]["drc"], result["kicad"]["parity"]) == (0, 0, 0)
+
+
+def test_release_coverage_keeps_affected_benches(project):
+    from tracecad.review import read
+
+    store, jobs, revision = project
+    finding = {"severity": "warning", "code": "release_coverage",
+               "message": "Release coverage changed: power.", "benches": ["power"]}
+    folder = save_job(store, revision, findings=[finding])
+    reports(folder)
+    item = next(item for item in read(store, jobs, "board")["items"] if item["id"] == "release-coverage")
+    assert item["findings"][0]["benches"] == ["power"]

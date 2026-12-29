@@ -56,6 +56,11 @@ def test_an_agent_can_route_without_probing(workspace):
     server, _, design = workspace
     rules = call(server, "pcb_capabilities")
     assert rules["pending_jobs"] == {"limit": 8, "per": "project"}
+    edits = rules["checked_edits"]
+    assert edits["tool"] == "pcb_edit_check"
+    assert edits["repair"]["max_pads"] > rules["automatic_router"]["max_pads"]
+    assert edits["repair"]["max_selected_pads"] < edits["repair"]["max_pads"]
+    assert edits["apply"] == "pcb_route_apply"
     assert call(server, "footprint_geometry", footprints=["X:Y"])["footprints"][0]["usable"]
     for footprints in ([], ["X:Y"] * 33):
         with pytest.raises(ToolError):

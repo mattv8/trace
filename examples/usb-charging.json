@@ -1,0 +1,57 @@
+{
+  "name": "usb-charging",
+  "width": 50,
+  "height": 40,
+  "layers": 2,
+  "components": [
+    {"ref":"U1","value":"TPS22950C","mpn":"TPS22950CDDCR","footprint":"Package_TO_SOT_SMD:SOT-23-6","x":10,"y":10,"pins":{"1":"USB","2":"USB","3":"GND","4":"SET","5":"IN","6":"FLT"}},
+    {"ref":"U2","value":"BQ24074","mpn":"BQ24074RGTR","footprint":"Package_DFN_QFN:VQFN-16-1EP_3x3mm_P0.5mm_EP1.68x1.68mm","x":25,"y":15,"pins":{"1":"TS","2":"BAT","3":"BAT","4":"GND","5":"MODE","6":"GND","7":"PG","8":"GND","9":"CHG","10":"SYS","11":"SYS","12":"LIM","13":"IN","14":"TMR","15":"TERM","16":"ISET","17":"GND"}},
+    {"ref":"R1","value":"19.2k","footprint":"Resistor_SMD:R_0603_1608Metric","x":7,"y":20,"pins":{"1":"SET","2":"GND"}},
+    {"ref":"R2","value":"3k","footprint":"Resistor_SMD:R_0603_1608Metric","x":12,"y":20,"pins":{"1":"LIM","2":"GND"}},
+    {"ref":"R3","value":"1k","footprint":"Resistor_SMD:R_0603_1608Metric","x":17,"y":20,"pins":{"1":"ISET","2":"GND"}},
+    {"ref":"R4","value":"100k","footprint":"Resistor_SMD:R_0603_1608Metric","x":22,"y":25,"pins":{"1":"USB","2":"PG"}},
+    {"ref":"R5","value":"100k","footprint":"Resistor_SMD:R_0603_1608Metric","x":27,"y":25,"pins":{"1":"USB","2":"CHG"}},
+    {"ref":"R6","value":"100k","footprint":"Resistor_SMD:R_0603_1608Metric","x":32,"y":25,"pins":{"1":"USB","2":"FLT"}},
+    {"ref":"R7","value":"1k","footprint":"Resistor_SMD:R_0603_1608Metric","x":37,"y":25,"pins":{"1":"SYS","2":"GND"}},
+    {"ref":"R8","value":"10k","footprint":"Resistor_SMD:R_0603_1608Metric","x":37,"y":20,"pins":{"1":"TS","2":"GND"}},
+    {"ref":"R9","value":"0.1","footprint":"Resistor_SMD:R_0603_1608Metric","x":37,"y":15,"pins":{"1":"BAT","2":"CELL"}},
+    {"ref":"C1","value":"1u","footprint":"Capacitor_SMD:C_0603_1608Metric","x":10,"y":30,"pins":{"1":"IN","2":"GND"}},
+    {"ref":"C2","value":"4.7u","footprint":"Capacitor_SMD:C_0603_1608Metric","x":15,"y":30,"pins":{"1":"SYS","2":"GND"}},
+    {"ref":"C3","value":"4.7u","footprint":"Capacitor_SMD:C_0603_1608Metric","x":20,"y":30,"pins":{"1":"BAT","2":"GND"}}
+  ],
+  "simulation_spec": {
+    "version": 1,
+    "ground": "GND",
+    "bindings": {
+      "U1":{"model":"tps22950","pin_map":{"on":"1","vin":"2","gnd":"3","ilim":"4","vout":"5","flt":"6"},"parameters":{"current_scale":0.68}},
+      "U2":{"model":"bq24074","pin_map":{"ts":"1","bat":"2","bat2":"3","ce":"4","en2":"5","en1":"6","pgood":"7","vss":"8","chg":"9","out":"10","out2":"11","ilim":"12","in":"13","tmr":"14","iterm":"15","iset":"16","ep":"17"}},
+      "R1":{"model":"resistor","pin_map":{"p":"1","n":"2"},"parameters":{"value":19200}},
+      "R2":{"model":"resistor","pin_map":{"p":"1","n":"2"},"parameters":{"value":3000}},
+      "R3":{"model":"resistor","pin_map":{"p":"1","n":"2"},"parameters":{"value":1000}},
+      "R4":{"model":"resistor","pin_map":{"p":"1","n":"2"},"parameters":{"value":100000}},
+      "R5":{"model":"resistor","pin_map":{"p":"1","n":"2"},"parameters":{"value":100000}},
+      "R6":{"model":"resistor","pin_map":{"p":"1","n":"2"},"parameters":{"value":100000}},
+      "R7":{"model":"resistor","pin_map":{"p":"1","n":"2"},"parameters":{"value":1000}},
+      "R8":{"model":"resistor","pin_map":{"p":"1","n":"2"},"parameters":{"value":10000}},
+      "R9":{"model":"resistor","pin_map":{"p":"1","n":"2"},"parameters":{"value":0.1}},
+      "C1":{"model":"capacitor","pin_map":{"p":"1","n":"2"},"parameters":{"value":0.000001}},
+      "C2":{"model":"capacitor","pin_map":{"p":"1","n":"2"},"parameters":{"value":0.0000047}},
+      "C3":{"model":"capacitor","pin_map":{"p":"1","n":"2"},"parameters":{"value":0.0000047}}
+    },
+    "testbenches": [{
+      "id":"recover","analysis":"tran","duration_s":0.016,"step_s":0.000002,
+      "initial_v":{"IN":0,"SYS":2.66,"BAT":2.7},
+      "sources":[{"id":"usb","kind":"dc","net":"USB","value":5},{"id":"mode","kind":"dc","net":"MODE","value":0},{"id":"cell","kind":"dc","net":"CELL","value":2.7}],
+      "loads":[{"id":"system-load","net":"SYS","current":{"kind":"pwl","value":0,"knee_v":1,"points":[[0,0],[0.01,0],[0.0101,0.07],[0.016,0.07]]}}],
+      "corners":[{"id":"usb100"},{"id":"external-ilim","sources":{"mode":3.3}}],
+      "probes":[
+        {"id":"switch_input","kind":"device_current","ref":"U1","observable":"input"},
+        {"id":"charger_input","kind":"device_current","ref":"U2","observable":"input"},
+        {"id":"charge","kind":"device_current","ref":"U2","observable":"battery"},
+        {"id":"vin","kind":"voltage","net":"IN"},
+        {"id":"system","kind":"voltage","net":"SYS"},
+        {"id":"pgood","kind":"voltage","net":"PG"}
+      ]
+    }]
+  }
+}

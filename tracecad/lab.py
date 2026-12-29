@@ -57,6 +57,8 @@ def _circuit(design: dict) -> dict:
     # A placement-only revision retains its model. Electrical edits require requalification.
     circuit = {}
     for component in design["components"]:
+        if component.get("assembly") == "board-only":
+            continue
         connected = {pad: net for pad, net in component["pins"].items() if net != ""}
         circuit[component["ref"]] = (component["value"], component.get("mpn"), connected, component["footprint"])
     return circuit
@@ -92,7 +94,8 @@ def _profile(design: dict) -> tuple[str, dict, str]:
     if model is not None:
         return model.id, model.settings().model_dump(), ""
     circuit = _circuit(design)
-    nets = {net for part in design["components"] for net in part["pins"].values() if net}
+    nets = {net for part in design["components"] if part.get("assembly") != "board-only"
+            for net in part["pins"].values() if net}
     if ("GND" in nets and len(nets) > 1 and len(circuit) <= 64
             and all(re.fullmatch(r"[RC]\d+", ref) for ref in circuit)):
         signals = sorted(nets - {"GND"})
@@ -140,8 +143,8 @@ def inspect_lab(store: Store, name: str, revision: str | None = None) -> dict:
                 "revision": project["revision"], "label": "General", "fields": []}
     profile, defaults, reason = _profile(project["design"])
     label, fields, part = _presentation(profile)
-    models = [part(c["ref"]) for c in project["design"]["components"]]
-    if reason:
+    models = [part(c["ref"]) for c in project["design"]["components"] if c.get("assembly") != "board-only"]
+    if reason and models:
         affected = next((m for m in models if reason.startswith(m["ref"] + ":")), models[0])
         affected["model"] = reason
     return {"revision": project["revision"], "profile": profile, "label": label, "fields": list(fields),

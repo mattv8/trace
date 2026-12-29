@@ -8,16 +8,37 @@ Select **Files** and inspect the grouped files and their source status. Download
 
 ![Files view with package steps and design files](shot:files)
 
-## 2. Read what stays open
+For an older revision, look below the file groups for **Earlier owner sign-offs**. These records show when someone signed and any note they left. They cannot authorize a new submission. Run the current package checks before ordering.
 
-Select **Run checks and build package**, or **Run again** if a package has already run. When it is done, read the checks and the open points under **Sign-off**. Package runs and file groups show **Needs sign-off**, **Signed off**, **Blocked** or **Stale**. Follow [Sign off a package](/docs/sign-off/) to understand the list, write up missing risks and sign off.
+![Earlier owner sign-off shown below the filtered design files](shot:history)
 
-## 3. Keep the source of truth in mind
+## 2. Read what blocks the package
 
-Work on a copy in KiCad: Trace regenerates its files from the versioned design and doesn't import manual KiCad edits. Before sign-off, the review files can be available, but the submission ZIP cannot be downloaded. After sign-off, download the ZIP and inspect its contents before ordering anything.
+Leave **Production** selected and select **Run checks and build package**. When it is done, expand step 3, **Checks**, in **PCBWay package**. Read each blocker, including any missing firmware evidence or assembly decisions.
+
+![Open decisions, firmware qualification and placement blockers in an example project](shot:blockers)
+
+Under **Package files**, check which board-only features were excluded from purchasing and placement.
+
+## 3. Review a first article
+
+If a measurement needs a built prototype, ask your agent to record who will measure it, what to measure and the deciding limit. Select **First article** and read the proposed deferrals and exploratory simulations. Installation measurements and other pre-order work still block the package.
+
+Only the signed-in project owner can choose **Review approval…** and **Approve first article**. A shared token cannot approve. Then select **Build first-article package**.
+
+![The owner reviewing the startup measurement, its limit and the first-article confirmation](shot:first-article)
+
+Use `pcbway-first-article.zip` only for the prototype. Its checklist names the measurements that stay open. Record each result and source before requesting production. A failure needs a new passing capture. Changing the hardware reopens passing first-board tests and requires new approval.
+
+## 4. Check the archive
+
+Trace regenerates its files from the versioned design. For a checked edit on a four-layer board, start with the `.kicad_pcb` from a completed check of the current revision. Move parts and edit straight tracks and through vias in KiCad, keeping the original netlist, footprints, track widths and via sizes.
+
+Give your agent the edited file and base revision. Ask it to use `pcb_edit_check`, show the changes and follow the native checks. Unsupported edits or a newer revision require another check; only `pcb_route_apply` saves a ready proposal.
+
+A review-only archive isn't a submission package; inspect the package's blockers and checks before ordering anything.
 
 ## Next
 
 - [Review checks](/docs/checks/)
-- [Sign off a package](/docs/sign-off/)
 - [Simulate a circuit](/docs/lab/)

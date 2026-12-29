@@ -25,7 +25,7 @@ from tracecad.firmware.qualification import digest
 from tracecad.firmware.recorder import Recorder
 from tracecad.firmware.service import TARGETS, ledger_for, read_image
 from tracecad.firmware.stream import Stream
-from tracecad.sim.allowance import Ended
+from tracecad.sim.allowance import Ended, interruptible
 
 logger = logging.getLogger(__name__)
 _GPIO = set(range(20)) | {21, 22, 23, 25, 26, 27} | set(range(32, 40))
@@ -309,6 +309,8 @@ class _UsersRun(_Run):
             self._end_early(self.upkeep.ending.lower())
 
     def _work(self, backend, marker: RunFolder, turnstile: Turnstile) -> dict | None:
+        if self.run["kind"] == "experiment" and {"coupled", "network"} & self.run["scenario"].keys():
+            return self._experiment(backend, marker, turnstile)
         self.prepare()
         with backend.stage(self.id, marker) as folder:
             self.fill(folder)
@@ -337,6 +339,46 @@ class _UsersRun(_Run):
         except Ended as end:
             self.upkeep.settle(end.code)
             return None
+
+    def _experiment(self, backend, marker, turnstile):
+        from . import coupled, experiments
+        from .records import MAX_BATCH_EVENTS, MAX_SERIAL_BYTES
+
+        run = self.run
+        design = self.store.inspect(self.name, run["revision"])["design"]
+        if self.run["origin"] != "hosted" or digest(design) != run["design_sha256"] or digest(run["scenario"]) != run["digest"]:
+            raise ValueError("experiment identity mismatch")
+        flash = read_image(self.ledger.root, run["image"])
+        self.phase = "execution"
+        self.upkeep.accepted()
+        self._end_inputs()
+        try:
+            if "coupled" in run["scenario"]:
+                with interruptible(self.upkeep.look):
+                    self.engine, report = coupled.execute(design, run, flash, backend, marker, self.upkeep.look)
+                check = experiments.closed_loop(report)
+            else:
+                self.mcu = next(row for row in inventory(design) if row["ref"] == run["ref"])
+                self.part = target_module(run["target"])
+                self.flash, self.script = flash, ""
+                with backend.stage(self.id, marker) as folder:
+                    self.fill(folder)
+                    self.engine, check, events, serial = experiments.network(
+                        run, backend, folder, set(map(int, self.mcu["pins"])), self.upkeep.look)
+                    if len(events) > MAX_EVENTS or len(serial) > MAX_SERIAL_BYTES:
+                        raise Ended("OUTPUT")
+                    self.folder = folder
+                    for offset in range(0, max(len(events), 1), MAX_BATCH_EVENTS):
+                        self.upkeep.look()
+                        self._record(events[offset:offset + MAX_BATCH_EVENTS], serial if not offset else b"")
+            self.upkeep.look()
+            self.upkeep.settle(work.DONE)
+            return {"status": check["status"], "checks": [check]}
+        except Ended as end:
+            self.upkeep.settle(end.code)
+            return None
+        finally:
+            turnstile.give_back()
 
     def _emulate(self, backend, folder: RunFolder) -> None:
         self.phase = "execution"
@@ -388,16 +430,20 @@ class _UsersRun(_Run):
                 return
 
     def _write(self, events: list[dict], serial: bytes) -> None:
-        size = len(events) * EVENT_BYTES + len(serial)
-        self._look_at_disk(size)
-        if size:
-            self.ledger.record(self.id, events, serial)
-            self.storage.add(size)
+        self._record(events, serial)
+        if events:
             self.inputs.check(events)
         self.upkeep.reached_ns = self.recorder.reached_ns
         if self._live is not None and not self._has_begun and self.recorder.reached_ns and self.inputs.has_begun:
             self._live.begin(self.id)
             self._has_begun = True
+
+    def _record(self, events: list[dict], serial: bytes) -> None:
+        size = len(events) * EVENT_BYTES + len(serial)
+        self._look_at_disk(size)
+        if size:
+            self.ledger.record(self.id, events, serial)
+            self.storage.add(size)
 
     def _look_at_disk(self, size: int) -> None:
         now = time.monotonic()

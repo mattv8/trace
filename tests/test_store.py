@@ -152,10 +152,17 @@ def test_firmware_write_rejects_superseded_or_damaged_design(store):
         pytest.fail("accepted a modified design")
 
 
-def test_firmware_is_written_with_a_known_capability_only(store):
+def test_agent_cannot_approve_firmware_exceptions_even_as_owner(store):
+    from tracecad.identity.context import Principal, bind
+    from tracecad.identity.scoped_store import ScopedStore
+
     revision = store.save({"name": "board"}, None)["revision"]
-    with pytest.raises(ValueError, match="capability"), store.firmware_write("board", revision, "share"):
-        pytest.fail("accepted an unknown capability")
+    with (
+        bind(Principal("unused", "owner", "admin", "mcp")),
+        pytest.raises(PermissionError),
+        ScopedStore(store).firmware_write("board", revision, "share"),
+    ):
+        pytest.fail("agent opened the approval boundary")
 
 
 def test_save_history_and_restore(store):

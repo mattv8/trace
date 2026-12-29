@@ -8,6 +8,8 @@ from .records import Assumption, Limit
 _AQY = "Panasonic AQY21*S catalog ASCTB136E 202306, https://industry.panasonic.com/ac/cdn/e/control/relay/photomos/catalog/semi_eng_gu1a_aqy21_s.pdf"
 _LMR = "TI LMR36510 datasheet SNVSBD7B, https://www.ti.com/lit/ds/symlink/lmr36510.pdf"
 _TPS = "TI TPS2116 datasheet SLVSFG1A, https://www.ti.com/lit/ds/symlink/tps2116.pdf"
+_SWITCH = "TI SLVSFJ2B §§7.5, 9.3.3, https://www.ti.com/lit/ds/symlink/tps22950.pdf"
+_CHARGER = "TI SLUS810N §§8.5, 9.3.4, https://www.ti.com/lit/ds/symlink/bq24074.pdf"
 _AP = "Diodes AP2112 datasheet DS39724 Rev. 2-2, https://www.diodes.com/assets/Datasheets/AP2112.pdf"
 _ESP = "Espressif ESP32-MINI-1 datasheet v1.8, https://www.espressif.com/sites/default/files/documentation/esp32-mini-1_datasheet_en.pdf"
 _IDF = "ESP-IDF v5.3 Kconfig.system, https://raw.githubusercontent.com/espressif/esp-idf/release/v5.3/components/esp_system/port/soc/esp32/Kconfig.system"
@@ -23,6 +25,17 @@ RC_SOURCE = "Yageo RC_L series datasheet V.14, https://yageogroup.com/content/Re
 _FUSE = "Littelfuse 466 series datasheet rev. 06/21/23, https://www.littelfuse.com/assetdocs/fuse-466-datasheet?assetguid=dbe9bcd7-6072-4adf-bf5b-d33e52a6b90f"
 
 PARTS: dict[str, dict[str, Limit]] = {
+    "TPS22950C": {
+        "current_at_19k2": Limit(0.034, 0.050, 0.066, "A", _SWITCH),
+        "input_voltage": Limit(1.8, None, 5.5, "V", _SWITCH),
+    },
+    "BQ24074": {
+        "usb100": Limit(None, 0.095, None, "A", _CHARGER),
+        "usb_input_regulation": Limit(None, 4.5, None, "V", _CHARGER),
+        "precharge_transition": Limit(None, 3, None, "V", _CHARGER),
+        "fast_charge_factor": Limit(797, 890, 975, "A ohm", _CHARGER),
+        "supplement_drop": Limit(None, 0.04, None, "V", _CHARGER),
+    },
     "AQY212S": {
         "led_forward_voltage_5ma": Limit(None, 1.14, None, "V", f"{_AQY} p.2"),
         "led_forward_voltage_50ma": Limit(None, 1.25, 1.5, "V", f"{_AQY} p.2"),

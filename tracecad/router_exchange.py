@@ -1,11 +1,12 @@
 """A four-layer board as a Specctra DSN file, for routers outside Trace."""
 
 import json
+import math
 from dataclasses import dataclass, field
 
 from shapely.geometry import box
 
-from . import multilayer
+from . import multilayer, routing
 from .multilayer import LAYERS
 from .pcb import UNUSABLE_FOOTPRINT, place_part
 
@@ -43,6 +44,7 @@ class _Board:
     nets: dict = field(default_factory=dict)
     keepouts: list = field(default_factory=list)
     via_keepouts: list = field(default_factory=list)
+    hole_keepouts: list = field(default_factory=list)
     images: list = field(default_factory=list)
     stacks: dict = field(default_factory=dict)
 
@@ -52,7 +54,7 @@ def _placed_parts(design):
     unavailable = []
     for component in design["components"]:
         try:
-            parts.append((component, place_part(component)))
+            parts.append((component, place_part(component, design.get("project_footprints"))))
         except UNUSABLE_FOOTPRINT:
             unavailable.append(component["ref"])
     if unavailable:
@@ -68,15 +70,40 @@ def _unusable_message(unavailable):
 def _part_pins(board, component, part):
     pins = []
     for index, pad in enumerate(part.pads):
+        copper = routing.pad_copper(pad)
+        hole = pad.get("hole")
+        drill_keepout = None
+        if hole:
+            extra = max(0, routing.HOLE_CLEARANCE_MM - multilayer.CLEARANCE_MM) + ROUNDING_GUARD_UM / 1000
+            drill_keepout = hole.envelope.buffer(extra, join_style="mitre")
+            if copper is None or not hole.plated:
+                if copper is not None and pad["net"]:
+                    raise ValueError(f"Cannot safely export non-plated copper of {component['ref']}.{pad['number']}.")
+                board.keepouts.append(drill_keepout)
+                board.hole_keepouts.append(hole.envelope.buffer(
+                    routing.HOLE_CLEARANCE_MM + ROUNDING_GUARD_UM / 1000, join_style="mitre"))
+            # The polygonal buffer's sides must enclose, not inscribe, the clearance.
+            elif not copper.buffer(multilayer.CLEARANCE_MM).covers(
+                    hole.placement_outline().buffer(routing.HOLE_CLEARANCE_MM / math.cos(math.pi / 64))):
+                raise ValueError(f"Cannot safely export drill geometry of {component['ref']}.{pad['number']}.")
+        if drill_keepout is not None:
+            via_keepout = (drill_keepout.union(copper).convex_hull
+                           if copper is not None and pad["net"] and not pad["stencil_only"] else drill_keepout)
+            board.via_keepouts.append(via_keepout)
+        if copper is None:
+            continue
         if pad["stencil_only"]:
-            board.via_keepouts.append(pad["shape"])
+            board.via_keepouts.append(copper)
             continue
         if not pad["net"]:
-            board.keepouts.append(pad["shape"])
+            board.keepouts.append(copper)
             continue
-        board.via_keepouts.append(pad["shape"])
+        if not hole:
+            board.via_keepouts.append(copper)
         layers = LAYERS if pad["through"] else (LAYERS[multilayer.FRONT if pad["front"] else multilayer.BACK],)
-        shape = tuple(_polygon(layer, pad["shape"], pad["center"]) for layer in layers)
+        if copper.geom_type != "Polygon" or copper.interiors:
+            raise ValueError(f"Cannot safely export copper geometry of {component['ref']}.{pad['number']}.")
+        shape = tuple(_polygon(layer, copper, pad["center"]) for layer in layers)
         stack = board.stacks.setdefault(shape, f"P{len(board.stacks)}")
         number = f'{pad["number"]}@{index}'
         x, y = pad["center"]
@@ -108,8 +135,8 @@ def _structure(design, board):
                  for index, layer in enumerate(LAYERS))
     lines.append(f"  (boundary (path pcb 0 {_points(boundary)}))")
     if len(board.nets.get("GND", ())) >= 2:
-        windows = " ".join(f'(window {_polygon(ground_layer, _rectangle(area))})'
-                           for area in constraints.get("plane_cutouts", []))
+        areas = [_rectangle(area) for area in constraints.get("plane_cutouts", [])] + board.hole_keepouts
+        windows = " ".join(f'(window {_polygon(ground_layer, area)})' for area in areas)
         lines.append(f"  (plane GND {_polygon(ground_layer, boundary)} {windows})")
     lines.append("  (via Via)")
     for area in board.keepouts:

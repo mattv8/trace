@@ -27,9 +27,19 @@ Some behavioral models are unverified; a completed run does not verify them.
 
 ![Circuit Lab showing the door-command run at the nominal corner, with the board beside the scope](shot:lab)
 
+Check the **Requirement** column for **Assumed limit**. The [results guide](/docs/results/) shows a failure against an illustrative target.
+
 To vary uncertain inputs together, use a [study](https://github.com/mattv8/trace/blob/development/docs/variability.md). The [example studies](https://github.com/mattv8/trace/blob/development/examples/garage-controller/simulation/tolerance-studies.md) examine the 3.3 V rail during USB takeover and explain how to repeat them from the command line. In `recovering-limit`, the converter gradually restores its current limit; in `every-range`, recovery is off by default.
 
 For a [TPS389001DSER supervisor](https://github.com/mattv8/trace/blob/development/docs/simulation.md#check-a-tps389001dser-reset), ask your agent to bind the pins and probe the rail and EN. Add up **all** the time EN exceeds 0.6 V while the rail is below 3.0 V. **Timestep too small** means the solver could not finish; the check has no result. A run outside the part's stated operating limits is **Unavailable**.
+
+## 4. Resume a campaign
+
+Ask your agent to use `simulation_campaign_create` with your saved benches and any extra ones. A campaign keeps up to 128 cases on one revision. In **Circuit**, expand the campaign under **Simulation results**. **Run remaining batch** starts up to 32 missing cases. Choose **Refresh progress** to see which corners finished.
+
+![The USB recovery campaign has one completed case and one missing corner](shot:campaign)
+
+The [USB charging example](https://github.com/mattv8/trace/blob/development/docs/usb-charging.md) compares two charger modes under a weak source. Near input lockout, the simulated ILIM pin voltage falls even with the same setting resistor. Check the input current before and after the load step. A case with no assertions is unknown even when the solver finishes. Campaigns do not qualify the board.
 
 ## Next
 

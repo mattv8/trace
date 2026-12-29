@@ -5,6 +5,7 @@ import type { createApi } from './api'
 import { LabBench } from './LabBench'
 import type { BenchBoard } from './LabBench'
 import { LabChecks } from './LabChecks'
+import { LabCampaigns } from './LabCampaigns'
 import { LabFields } from './LabFields.tsx'
 import { numberRows, retainGeneralSettings, validSettings } from './labFields'
 import { LabGenerator } from './LabGenerator.tsx'
@@ -381,6 +382,7 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
         <LabResultList results={shownList} revision={revision} selected={expected ? expected.id : runs.selected} fresh={fresh} loading={!isListLoaded} error={listError} unsupported={noSidebar} showsFields={general}
           onSelect={chooseRun} onRetry={session.retryList} hasRuns={entries.length > 0}>
           {isOpenPart && <LabOpenRuns session={session} state={runs} entries={entries} revision={revision} isCurrentRevision={isCurrentRevision} canRun={canWrite} />}
+          <LabCampaigns api={api} project={project.name} revision={revision} canWrite={canWrite} staleRevision={staleRevision} />
         </LabResultList>
         </div>}
         {!noSidebar && resultListSplit.active && <ResizeHandle id="lab-result-list-resize" controls="lab-result-list" direction="vertical" ariaLabel="Resize result list and results" value={resultListSplit.value} defaultValue={resultListSplit.defaultValue} min={resultListSplit.min} max={resultListSplit.max} valueUnit="pixels" onResize={resultListSplit.onResize} onResizeTo={resultListSplit.onResizeTo} onResizeEnd={resultListSplit.onResizeEnd} onResizeCancel={resultListSplit.onResizeCancel} onResizeReset={resultListSplit.onResizeReset} />}

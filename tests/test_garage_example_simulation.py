@@ -40,6 +40,17 @@ def run(design, bench, corner="nominal"):
     return {**solution.wave, "checks": solution.checks()}
 
 
+def test_discharge_targets_do_not_relabel_the_esp32_operating_range(design):
+    spec = design["simulation_spec"]
+    assumptions = set(spec["assumed_requirements"])
+    for bench in spec["testbenches"]:
+        for check in bench["assertions"]:
+            if check["id"] in {"buck-after", "rail-off"}:
+                assert check["requirement"] in assumptions
+            if check["id"] in {"buck-before", "rail-before-cutoff"}:
+                assert check["requirement"] not in assumptions
+
+
 def test_usb_sense_shunt_uses_package_pin_mapping(loader, original_garage):
     components = [*original_garage["components"],
                   {"ref": "Q3", "pins": {"1": "USB_3V3", "2": "GND", "3": "SENSE_SHUNT"}}]

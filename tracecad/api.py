@@ -16,16 +16,10 @@ import psycopg
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import (
-    AfterValidator,
-    BaseModel,
-    ConfigDict,
-    StrictBool,
-    StringConstraints,
-)
+from pydantic import AfterValidator, BaseModel, ConfigDict, StrictBool
 from starlette.concurrency import run_in_threadpool
 
-from . import lab, lab_evidence, lab_runs
+from . import lab, lab_evidence, lab_runs, review
 from .identity.context import current
 from .lab_runs import answers
 from .lab_runs.rows import TooManyWaiting
@@ -60,12 +54,6 @@ class LabLimit(BaseModel):
     max_seconds: Annotated[Any, AfterValidator(lab_runs.checked_limit)]
     run: str | None = None
     raise_only: StrictBool = False
-
-
-class SignOff(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    note: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] = ""
 
 
 class SuiteEdit(BaseModel):
@@ -309,10 +297,18 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
     def revision(name: str, revision: str):
         return inspected_project(name, revision)
 
+    @app.get("/api/projects/{name}/review")
+    def project_review(name: str, revision: str | None = None):
+        return review.read(store, jobs, name, revision)
+
     def inspected_project(name: str, revision: str | None = None) -> dict:
         project_data = store.inspect(name, revision)
         project_data["project_notes"] = project_notes.summary(store, name)
         return jobs.refreshed(project_data)
+
+    @app.get("/api/projects/{name}/board-candidates")
+    def board_candidates(name: str, revision: str):
+        return {"candidates": jobs.candidates(name, revision)}
 
     @app.get("/api/projects/{name}/lab")
     def lab_profile(name: str, revision: str | None = None):
@@ -386,6 +382,19 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
     def authorize_run(name: str) -> None:
         if identity_db is not None:
             project_identity.authorize(name, "run")
+
+    @app.get("/api/projects/{name}/campaigns")
+    def campaigns(name: str, revision: str):
+        from .sim.campaigns import listed
+
+        return {"campaigns": listed(store, name, revision)}
+
+    @app.post("/api/projects/{name}/campaigns/{id}/run")
+    async def run_campaign(name: str, id: str):
+        from .sim.campaigns import run_batch
+
+        await answers.look(authorize_run, name)
+        return await run_batch(store, name, id, source="page")
 
     def binary(content: bytes) -> Response:
         return Response(content, media_type="application/octet-stream",
@@ -552,6 +561,19 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
 
         return await answers.look(change)
 
+    @app.get("/api/projects/{name}/first-article")
+    def first_article(name: str, revision: str | None = None):
+        return jobs.first_article_review(name, revision)
+
+    @app.post("/api/projects/{name}/first-article")
+    async def approve_first_article(name: str, request: Request):
+        data = json.loads(await limited_body(request, MAX_BODY_BYTES))
+        if (not isinstance(data, dict) or set(data) != {"expected", "fingerprint"}
+                or not isinstance(data["expected"], str) or not JOB_ID.fullmatch(data["expected"])
+                or not isinstance(data["fingerprint"], str) or not re.fullmatch("[0-9a-f]{64}", data["fingerprint"])):
+            raise HTTPException(status_code=400, detail="Invalid first-article proposal")
+        return await run_in_threadpool(jobs.approve_first_article, name, data["expected"], data["fingerprint"])
+
     @app.post("/api/projects/{name}/jobs")
     async def submit_job(name: str, request: Request):
         body = bytearray()
@@ -565,28 +587,23 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
             raise HTTPException(status_code=400, detail="Invalid request") from None
         if (
             not isinstance(data, dict)
-            or set(data) != {"revision", "kind"}
+            or set(data) - {"release"} != {"revision", "kind"}
             or not isinstance(data["revision"], str)
             or not 1 <= len(data["revision"]) <= 128
             or data["kind"] not in ("preview", "checks", "manufacturing")
+            or ("release" in data and (data["kind"] != "manufacturing" or data["release"] not in ("production", "first_article")))
         ):
             raise HTTPException(status_code=400, detail="Invalid request")
+        if data.get("release") == "first_article":
+            return await run_in_threadpool(jobs.submit, name, data["revision"], data["kind"], release="first_article")
         return await run_in_threadpool(jobs.submit, name, data["revision"], data["kind"])
-
-    @app.post("/api/projects/{name}/jobs/{job_id}/sign-off")
-    async def sign_off(name: str, job_id: str, request: Request):
-        if not JOB_ID.fullmatch(job_id):
-            raise HTTPException(status_code=404, detail="Not found")
-        body = await limited_body(request, MAX_BODY_BYTES)
-        wanted = checked(lambda: SignOff.model_validate_json(body))
-        return await run_in_threadpool(jobs.sign_off, name, job_id, wanted.note)
 
     @app.get("/api/projects/{name}/jobs/{job_id}/files/{filename}")
     def artifact(name: str, job_id: str, filename: str):
         from fastapi.responses import StreamingResponse
         from starlette.background import BackgroundTask
 
-        from tracecad.manufacturing import SUBMISSION
+        from tracecad.manufacturing import FIRST_ARTICLE_SUBMISSION, SUBMISSION
 
         if not JOB_ID.fullmatch(job_id) or not SAFE_NAME.fullmatch(filename) or ".." in filename:
             raise HTTPException(status_code=404, detail="Not found")
@@ -595,8 +612,8 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
             "Content-Security-Policy": "sandbox; default-src 'none'",
             "Cache-Control": "no-store",
         }
-        if filename == SUBMISSION:
-            handle = jobs.open_submission(name, job_id)
+        if filename in (SUBMISSION, FIRST_ARTICLE_SUBMISSION):
+            handle = jobs.open_submission(name, job_id) if filename == SUBMISSION else jobs.open_submission(name, job_id, filename)
 
             async def chunks():
                 try:
@@ -623,6 +640,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
 
     routes.install(app, identity_db)
     from tracecad.firmware.routes import install as install_firmware
+    from tracecad.firmware.storage import install as install_storage
     from tracecad.git_tracking import install as install_git_tracking
 
     install_git_tracking(app, store, hosted=(token is not None or identity_db is not None))
@@ -631,6 +649,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
     install_firmware(app, store, "hosted" if token is not None or identity_db is not None else "local",
                      identity_db is not None, lookup=lookup)
     if identity_db is not None:
+        install_storage(app, store)
         project_identity.install(app, raw_store)
         accounting.install(app, raw_store)
         oauth.install(app, identity_db)

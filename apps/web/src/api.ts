@@ -1,12 +1,13 @@
-import type { Component, Finding, Job, Project, ProjectNote, ProjectSummary, SystemNotes, SystemNotesText } from './types'
+import type { Component, Finding, FirstArticle, Job, Project, ProjectNote, ProjectSummary, Release, SystemNotes, SystemNotesText } from './types'
 import type { LabAnyRun, LabInfo, LabResultSummary, LabRun, LabRunAnswer, LabRunDetail, LabRunList, LabRunRequest, LabStoredResult } from './lab'
 import type { FirmwareEvidenceView, PinTraceView } from './labFirmware'
 import { parseFirmwareEvidence, parsePinTrace } from './labFirmwareGuard'
 import { decodeTrace } from './fieldApi'
 import type { FieldAnswer, FieldOptions, FieldSamples, FieldTrace, FieldTraceList, ImpedanceAnswer } from './fieldApi'
 import type { OnboardingInfo } from './onboarding'
-import type { FirmwareAssignment, FirmwareCapabilities, FirmwareHistory, FirmwareLiveAnswer, FirmwareMarks, FirmwareQualification, FirmwareReuse, FirmwareRun, FirmwareSerial, FirmwareSerialPage, FirmwareTrace, SessionPhase } from './firmwareLive'
+import type { FirmwareAssignment, FirmwareCapabilities, FirmwareExceptionRequest, FirmwareHistory, FirmwareLiveAnswer, FirmwareMarks, FirmwareQualification, FirmwareReuse, FirmwareRun, FirmwareSerial, FirmwareSerialPage, FirmwareTrace, SessionPhase } from './firmwareLive'
 import type { ChipsAnswer, DeclareChipsAnswer, DeclareChipsRequest, SupplierAnswer } from './chips'
+import type { ProjectReview } from './engineeringReview'
 
 export function projectFromHash(hash: string): string {
   const match = /^#\/projects\/([^/]+)\/?$/.exec(hash)
@@ -59,6 +60,23 @@ export class ApiError extends Error {
 }
 
 export class NetworkError extends Error {}
+
+export type LabCampaignCase = {
+  bench: string
+  corner: string
+  status: 'missing' | 'running' | 'pass' | 'fail' | 'unknown'
+  run_id?: string
+  result_id?: string
+}
+
+export type LabCampaign = {
+  id: string
+  revision: string
+  total: number
+  completed: number
+  status: 'incomplete' | 'pass' | 'fail' | 'unknown'
+  cases: LabCampaignCase[]
+}
 
 /** What the signal of a request hears each time a part of the answer arrives. */
 export const DATA_RECEIVED = 'datareceived'
@@ -152,12 +170,12 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
   const projectPath = (name: string) => `/api/projects/${encodeURIComponent(name)}`
   const withData = (dataId?: string | null, sign: '?' | '&' = '?') => dataId ? `${sign}data_id=${encodeURIComponent(dataId)}` : ''
   const resultPath = (name: string, id: string) => `${projectPath(name)}/lab/results/${encodeURIComponent(id)}`
-  // Bind personal notes to the account that opened the page.
-  const notesHeaders = account ? { 'X-Trace-Account': account } : undefined
+  // A tab opened by one account must not approve or write personal notes for another.
+  const accountHeaders = account ? { 'X-Trace-Account': account } : undefined
   return {
-    systemNotes: async (signal?: AbortSignal): Promise<SystemNotes> => (await request('/api/system-notes', { headers: notesHeaders, ...(signal ? { signal } : {}) })).json(),
-    systemNotesVersion: async (version: number): Promise<SystemNotesText> => (await request(`/api/system-notes/versions/${version}`, { headers: notesHeaders })).json(),
-    saveSystemNotes: async (text: string, version: number): Promise<SystemNotes> => (await request('/api/system-notes', { method: 'POST', headers: notesHeaders, body: JSON.stringify({ text, version }) }, true)).json(),
+    systemNotes: async (signal?: AbortSignal): Promise<SystemNotes> => (await request('/api/system-notes', { headers: accountHeaders, ...(signal ? { signal } : {}) })).json(),
+    systemNotesVersion: async (version: number): Promise<SystemNotesText> => (await request(`/api/system-notes/versions/${version}`, { headers: accountHeaders })).json(),
+    saveSystemNotes: async (text: string, version: number): Promise<SystemNotes> => (await request('/api/system-notes', { method: 'POST', headers: accountHeaders, body: JSON.stringify({ text, version }) }, true)).json(),
     notes: async (name: string): Promise<ProjectNote[]> => ((await (await request(`${projectPath(name)}/notes`)).json()) as { notes: ProjectNote[] }).notes,
     addNote: async (name: string, text: string): Promise<ProjectNote> => (await request(`${projectPath(name)}/notes`, { method: 'POST', body: JSON.stringify({ text }) })).json(),
     editNote: async (name: string, id: string, text: string, version: number): Promise<ProjectNote> => (await request(`${projectPath(name)}/notes/${encodeURIComponent(id)}`, { method: 'POST', body: JSON.stringify({ text, version }) })).json(),
@@ -165,10 +183,19 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
     onboarding: async (): Promise<OnboardingInfo> => (await request('/api/onboarding')).json(),
     projects: async (): Promise<ProjectSummary[]> => (await request('/api/projects')).json(),
     project: async (name: string, revision?: string): Promise<Project> => (await request(`${projectPath(name)}${revision ? `/revisions/${encodeURIComponent(revision)}` : ''}`)).json(),
-    startJob: async (name: string, revision: string, kind: string): Promise<Job> => (await request(`${projectPath(name)}/jobs`, { method: 'POST', body: JSON.stringify({ revision, kind }) })).json(),
-    signOff: async (name: string, jobId: string, note: string): Promise<Job> => (await request(`${projectPath(name)}/jobs/${encodeURIComponent(jobId)}/sign-off`, { method: 'POST', body: JSON.stringify({ note }) })).json(),
+    boardCandidates: async (name: string, revision: string): Promise<import('./BoardCandidates').BoardCandidate[]> => ((await (await request(`${projectPath(name)}/board-candidates?revision=${encodeURIComponent(revision)}`)).json()) as { candidates: import('./BoardCandidates').BoardCandidate[] }).candidates,
+    projectReview: async (name: string, revision: string, signal?: AbortSignal): Promise<ProjectReview> =>
+      (await request(`${projectPath(name)}/review?revision=${encodeURIComponent(revision)}`, signal ? { signal } : {})).json(),
+    firstArticle: async (name: string, revision: string): Promise<FirstArticle> =>
+      (await request(`${projectPath(name)}/first-article?revision=${encodeURIComponent(revision)}`, { headers: accountHeaders })).json(),
+    approveFirstArticle: async (name: string, expected: string, fingerprint: string): Promise<FirstArticle> =>
+      (await request(`${projectPath(name)}/first-article`, { method: 'POST', headers: accountHeaders, body: JSON.stringify({ expected, fingerprint }) })).json(),
+    startJob: async (name: string, revision: string, kind: string, release?: Release): Promise<Job> =>
+      (await request(`${projectPath(name)}/jobs`, { method: 'POST', body: JSON.stringify({ revision, kind, release }) })).json(),
     file: async (name: string, jobId: string, file: string): Promise<Blob> => (await request(`${projectPath(name)}/jobs/${encodeURIComponent(jobId)}/files/${encodeURIComponent(file)}`)).blob(),
     labInspect: async (name: string, revision: string): Promise<LabInfo> => (await request(`${projectPath(name)}/lab?revision=${encodeURIComponent(revision)}`)).json(),
+    labCampaigns: async (name: string, revision: string): Promise<LabCampaign[]> => ((await (await request(`${projectPath(name)}/campaigns?revision=${encodeURIComponent(revision)}`)).json()) as { campaigns: LabCampaign[] }).campaigns,
+    labCampaignRun: async (name: string, id: string): Promise<LabCampaign> => (await request(`${projectPath(name)}/campaigns/${encodeURIComponent(id)}/run`, { method: 'POST' })).json(),
     labRunStart: async (name: string, body: LabRunRequest, waitS: number, signal?: AbortSignal): Promise<LabRunAnswer> => {
       const response = await request(`${projectPath(name)}/lab?wait=${waitS}`, { method: 'POST', body: JSON.stringify(body), signal })
       return response.status === HTTP_ACCEPTED ? { run: ((await response.json()) as { run: LabRun }).run } : { report: await response.json() }
@@ -197,6 +224,7 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
     firmwareChips: async (name: string, revision: string): Promise<ChipsAnswer> => (await request(`${projectPath(name)}/firmware/chips?revision=${encodeURIComponent(revision)}`)).json(),
     firmwareDeclare: async (name: string, body: DeclareChipsRequest): Promise<DeclareChipsAnswer> => (await request(`${projectPath(name)}/firmware/declare`, { method: 'POST', body: JSON.stringify(body) })).json(),
     firmwareChipSuppliers: async (name: string, ref: string, revision: string): Promise<SupplierAnswer> => (await request(`${projectPath(name)}/firmware/chips/${encodeURIComponent(ref)}/suppliers?revision=${encodeURIComponent(revision)}`, { method: 'POST' }, true)).json(),
+    firmwareException: async (name: string, body: FirmwareExceptionRequest): Promise<FirmwareQualification> => (await request(`${projectPath(name)}/firmware/exception`, { method: 'POST', body: JSON.stringify(body) })).json(),
     firmwareCapabilities: async (name: string, revision: string, signal?: AbortSignal): Promise<FirmwareCapabilities> => (await request(`${projectPath(name)}/firmware/capabilities?revision=${encodeURIComponent(revision)}`, { signal })).json(),
     firmwareRegister: async (name: string, body: { expected: string; ref: string; flash: Uint8Array }): Promise<FirmwareAssignment> => (await request(`${projectPath(name)}/firmware/register`, { method: 'POST', body: JSON.stringify({ expected: body.expected, ref: body.ref, flash_b64: toBase64(body.flash) }) })).json(),
     firmwareBuild: async (name: string, body: { expected: string; ref: string; bootloader: Uint8Array; partitions: Uint8Array; firmware: Uint8Array }): Promise<FirmwareAssignment> => (await request(`${projectPath(name)}/firmware/build`, { method: 'POST', body: JSON.stringify({ expected: body.expected, ref: body.ref, bootloader_b64: toBase64(body.bootloader), partitions_b64: toBase64(body.partitions), firmware_b64: toBase64(body.firmware) }) })).json(),

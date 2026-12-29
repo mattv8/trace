@@ -445,6 +445,8 @@ class Runs:
         if run.is_stored:
             ending.hand_over(self.store, order.name, run.result, order.design, directory, self._patience())
         self._submit(run)
+        if order.on_result is not None:
+            order.on_result(report, run.result if run.is_stored else None)
         self._end(run, "done", failure and reason("NOT_STORED", failure))
 
     def _claim(self, run: Run) -> str | None:
