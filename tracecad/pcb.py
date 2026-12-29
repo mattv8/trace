@@ -17,8 +17,10 @@ from shapely.ops import unary_union
 from .kicad_libraries import EDGE_ESP, EDGE_USB, edge_footprint
 from .multilayer import TWO_LAYERS, VIA_DRILL_MM, VIA_RADIUS_MM, route_multilayer
 from .routing import TRACE_WIDTH, route_nets
+from .sim.parasitics.outlines import drawn
 
 S = sexpdata.Symbol
+UNUSABLE_FOOTPRINT = (OSError, ValueError, TypeError, IndexError, sexpdata.ExpectClosingBracket)
 MIN_PLANE_CUTOUT_MM = 0.5
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.+-]+$")
 STOCK_MODEL = re.compile(
@@ -42,6 +44,11 @@ def _finding(code, message, ref=None):
     if ref is not None:
         finding["ref"] = ref
     return finding
+
+
+def footprint_problem(error: BaseException) -> str:
+    """Describe an unusable footprint without disclosing library paths."""
+    return "Trace's KiCad library has no such footprint" if isinstance(error, OSError) else str(error)
 
 
 def _footprint(component):
@@ -147,16 +154,29 @@ def _sanitize(node, prefix):
     return result
 
 
+def _courtyard_curve(part):
+    try:
+        return drawn(part)
+    except ZeroDivisionError:
+        raise ValueError(f"its courtyard uses {part[0]}, which Trace cannot measure") from None
+    except (ValueError, TypeError, IndexError):
+        raise ValueError("its courtyard has a shape without coordinates") from None
+
+
 def _courtyard(node, component):
-    points = []
+    points, curves = [], []
     for part in node:
         if not isinstance(part, list) or not part:
             continue
         layer = _item(part, "layer")
         if not layer or len(layer) < 2 or layer[1] not in {"F.CrtYd", "B.CrtYd"}:
             continue
-        if str(part[0]) not in {"fp_line", "fp_rect", "fp_poly"}:
-            raise ValueError("Unsupported courtyard geometry")
+        kind = str(part[0])
+        if kind in {"fp_circle", "fp_arc"}:
+            curves.append(_courtyard_curve(part))
+            continue
+        if kind not in {"fp_line", "fp_rect", "fp_poly"}:
+            raise ValueError(f"its courtyard uses {kind}, which Trace cannot measure")
         coordinates = [item for item in part if isinstance(item, list) and item
                        and str(item[0]) in {"start", "end"}]
         pts = _item(part, "pts")
@@ -164,12 +184,19 @@ def _courtyard(node, component):
             coordinates.extend(item for item in pts[1:] if isinstance(item, list)
                                and item and str(item[0]) == "xy")
         if not coordinates or any(len(item) < 3 for item in coordinates):
-            raise ValueError("Incomplete courtyard geometry")
+            raise ValueError("its courtyard has a shape without coordinates")
         points.extend((float(item[1]), float(item[2])) for item in coordinates)
-    if not points:
+    if not points and not curves:
         return None
-    xs, ys = zip(*points)
-    shape = box(min(xs), min(ys), max(xs), max(ys))
+    if points:
+        xs, ys = zip(*points)
+        straight_box = box(min(xs), min(ys), max(xs), max(ys))
+        if not curves:
+            shape = straight_box
+        else:
+            shape = unary_union([*curves, straight_box]).convex_hull
+    else:
+        shape = unary_union(curves).convex_hull
     shape = affinity.rotate(shape, float(component.get("rotation", 0)), origin=(0, 0))
     return affinity.translate(shape, float(component["x"]), float(component["y"]))
 
@@ -191,6 +218,48 @@ def _silkscreen_text(label):
     angle = (label["rotation"] if bottom else -label["rotation"]) % 360
     return [S("gr_text"), label["text"], [S("at"), label["x"], label["y"], angle],
             [S("layer"), "B.SilkS" if bottom else "F.SilkS"], effects, [S("uuid"), _uuid("label:" + label["id"])]]
+
+
+class PlacedPart(NamedTuple):
+    """Board coordinates for pads as routers and copper checks see them, keepouts, and courtyard."""
+
+    pads: list[dict]
+    keepouts: list[Polygon]
+    courtyard: Polygon | None
+
+
+def _placed_pads(component, pads, geometry):
+    result, counts = [], {}
+    for pad, (shape, center, front) in zip(pads, geometry):
+        number = str(pad[1])
+        no_connect = component["pins"].get(number) == ""
+        net = _pad_net(component, number)
+        if no_connect:
+            count = counts.get(number, 0)
+            counts[number] = count + 1
+            if count:
+                net = f"{net}_{count}"
+        stencil_only = (not pad[1] and str(pad[2]) == "smd"
+                        and set(_item(pad, "layers")[1:]) <= {"F.Paste", "B.Paste", "F.Mask", "B.Mask"})
+        result.append({"net": net, "ref": component["ref"], "number": number, "no_connect": no_connect,
+                       "shape": shape, "center": center, "front": front,
+                       "through": str(pad[2]) != "smd", "stencil_only": stencil_only})
+    return result
+
+
+def _placed_keepout(zone, component):
+    pts = _item(_item(zone, "polygon"), "pts")
+    area = Polygon([(float(point[1]), float(point[2])) for point in pts[1:]])
+    area = affinity.rotate(area, float(component.get("rotation", 0)), origin=(0, 0))
+    return affinity.translate(area, float(component["x"]), float(component["y"]))
+
+
+def place_part(component: dict) -> PlacedPart:
+    """Read a part's placed geometry, raising one of UNUSABLE_FOOTPRINT for an unusable footprint."""
+    node, pads, geometry = _prepare(component)
+    keepouts = [_placed_keepout(part, component) for part in node
+                if isinstance(part, list) and part and str(part[0]) == "zone"]
+    return PlacedPart(_placed_pads(component, pads, geometry), keepouts, _courtyard(node, component))
 
 
 def _leaves_fewer_nets_open(grid_findings, simple_findings):
@@ -238,17 +307,15 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
         ref = component["ref"]
         try:
             node, pads, geometry = _prepare(component)
-        except (OSError, ValueError, TypeError, IndexError, sexpdata.ExpectClosingBracket) as error:
-            findings.append(_finding("footprint_unavailable", f"{ref}: {error}; approximate pads are schematic-review-only.", ref))
+        except UNUSABLE_FOOTPRINT as error:
+            findings.append(_finding("footprint_unavailable", f"{ref}: {footprint_problem(error)}; approximate pads are schematic-review-only.", ref))
             node = _approximate(component)
             pads = [part for part in node if isinstance(part, list) and part and str(part[0]) == "pad"]
             geometry = [_pad_geometry(pad, component) for pad in pads]
             routing_safe = False
         for zone in (part for part in node if isinstance(part, list) and part and str(part[0]) == "zone"):
             pts = _item(_item(zone, "polygon"), "pts")
-            area = Polygon([(float(point[1]), float(point[2])) for point in pts[1:]])
-            area = affinity.rotate(area, float(component.get("rotation", 0)), origin=(0, 0))
-            area = affinity.translate(area, float(component["x"]), float(component["y"]))
+            area = _placed_keepout(zone, component)
             # KiCad stores footprint zone vertices in board coordinates, unlike pads.
             for point, (x, y) in zip(pts[1:], area.exterior.coords):
                 point[1:3] = [round(x, 6), round(y, 6)]
@@ -277,30 +344,20 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
         node.extend([[S("uuid"), _uuid("footprint:" + ref)],
                      [S("path"), "/" + _uuid(ref)]])
         board_pads = [part for part in node if isinstance(part, list) and part and str(part[0]) == "pad"]
-        no_connect_counts = {}
-        for pad, (shape, center, front) in zip(board_pads, geometry):
+        placed_pads = _placed_pads(component, board_pads, geometry)
+        for pad, placed_pad in zip(board_pads, placed_pads):
             at = _item(pad, "at")
             angle = float(at[3]) if len(at) > 3 else 0
             if len(at) > 3:
                 at[3] = angle - float(component.get("rotation", 0))
             elif component.get("rotation", 0):
                 at.append(-float(component["rotation"]))
-            number = str(pad[1])
-            no_connect = component["pins"].get(number) == ""
-            net = _pad_net(component, number)
-            if no_connect:
-                count = no_connect_counts.get(number, 0)
-                no_connect_counts[number] = count + 1
-                if count:
-                    net = f"{net}_{count}"
-                    nets[net] = len(nets) + 1
+            net = placed_pad["net"]
+            if placed_pad["no_connect"] and net != _pad_net(component, placed_pad["number"]):
+                nets[net] = len(nets) + 1
             if net:
                 pad.append([S("net"), nets[net], net])
-            stencil_only = (not pad[1] and str(pad[2]) == "smd"
-                            and set(_item(pad, "layers")[1:]) <= {"F.Paste", "B.Paste", "F.Mask", "B.Mask"})
-            all_pads.append({"net": net, "ref": ref, "number": number, "no_connect": no_connect,
-                             "shape": shape, "center": center, "front": front,
-                             "through": str(pad[2]) != "smd", "stencil_only": stencil_only})
+        all_pads.extend(placed_pads)
         pad_envelope = unary_union([shape for shape, _, _ in geometry]).convex_hull
         footprint_shape = pad_envelope
         try:
@@ -311,7 +368,8 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
             else:
                 footprint_shape = unary_union([footprint_shape, courtyard]).convex_hull
         except (ValueError, TypeError) as error:
-            findings.append(_finding("courtyard_unsupported", f"{ref}: {error}; placement cannot be verified.", ref))
+            findings.append(_finding("courtyard_unsupported", f"{ref}: {error}; placement cannot be verified "
+                                     "and the board stays unrouted until the footprint is replaced.", ref))
         if not board_area.covers(pad_envelope):
             findings.append(_finding("placement_out_of_bounds", f"{ref}: pads extend outside the board.", ref))
         elif not board_area.covers(footprint_shape):
@@ -448,7 +506,12 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
                               [S("layers"), "F.Cu", "B.Cu"], [S("net"), nets[net]],
                               [S("uuid"), _uuid(f"via:{index}")]])
         else:
+            errors = [f for f in findings if f["severity"] == "error"]
+            reasons = list(dict.fromkeys(f"{f['ref']} {f['code']}" if f.get("ref") else f["code"] for f in errors))
+            description = ", ".join(reasons[:5])
+            if len(reasons) > 5:
+                description += f" and {len(reasons) - 5} more"
             findings.append({"severity": "warning", "code": "route_unsupported",
-                             "message": "Routing skipped due to footprint or placement errors."})
+                             "message": f"Routing skipped until these errors are fixed: {description}."})
     dest.write_text(sexpdata.dumps(board) + "\n")
     return Board(findings, restamped)

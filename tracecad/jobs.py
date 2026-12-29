@@ -227,7 +227,7 @@ class Jobs:
         with _lock(root / ".queue.lock"):
             pending = sum(job.get("status") in {"queued", "running"} for job in self._jobs(root))
             if pending >= PENDING_LIMIT:
-                raise RuntimeError("too many pending jobs")
+                raise RuntimeError(f"too many pending jobs: at most {PENDING_LIMIT} per project; wait until one finishes")
             job_id = uuid.uuid4().hex
             directory = self._directory(name, job_id)
             job = {"id": job_id, "revision": revision, "kind": kind,

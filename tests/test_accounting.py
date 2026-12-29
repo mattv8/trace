@@ -63,7 +63,7 @@ def test_queued_limit_reconciles_completed_offline_jobs(tmp_path, monkeypatch, a
     with bind(account):
         jobs.submit("project", store.revision, "checks")
         jobs.submit("project", store.revision, "checks")
-        with pytest.raises(RuntimeError, match="pending"):
+        with pytest.raises(RuntimeError, match="too many pending jobs: at most 2 per account; wait until one finishes"):
             jobs.submit("project", store.revision, "checks")
         assert jobs.run_once()
         jobs.submit("project", store.revision, "checks")

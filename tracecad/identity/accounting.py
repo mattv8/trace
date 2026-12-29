@@ -28,6 +28,7 @@ from .policy import project_access
 OFFLINE_KINDS = ("preview", "checks", "manufacturing")
 MONTH_SECONDS = 30 * 24 * 60 * 60
 MAX_PENDING_RUNS = 4  # Of a member: a long one, one of an agent, a live view and a short one.
+PENDING_JOBS = 2
 LISTS_AGAIN_SECONDS = (1, 5, 30, 60)
 RUN_RESERVE_BYTES = 5 * 1024 * 1024
 AUDIT_CATEGORIES = {
@@ -359,8 +360,8 @@ def submit_job(store, name, job):
                AND job_kind IN ('preview', 'checks', 'manufacturing', 'route_candidate')
                AND status IN ('queued', 'running')""", (principal.user_id,),
         ).fetchone()["n"]
-        if pending >= 2:
-            raise RuntimeError("too many pending jobs")
+        if pending >= PENDING_JOBS:
+            raise RuntimeError(f"too many pending jobs: at most {PENDING_JOBS} per account; wait until one finishes")
         conn.execute(
             """INSERT INTO job_usage
                (id, job_kind, job_id, project_id, user_id, submitted_at, status)

@@ -37,6 +37,8 @@ from .store import RevisionConflict, Store
 from .system_notes_guide import ADD_PARTS_PROMPT, SETUP_PROMPT
 
 LAYOUT_GUIDANCE = (
+    "Before you place or route, read pcb_capabilities for the copper rules; footprint_geometry and pcb_geometry give "
+    "footprint sizes and pad positions, so never fetch footprint libraries or probe for rules with failing boards. "
     "For authorized PCB design work, inspect project_inspect and job_status for the same revision. "
     "A saved route or rendered preview is not completion. Diagnose affected nets and pads, "
     "fix placement, routing or silkscreen artwork within the approved constraints, then run pcb_validate on the "
@@ -66,7 +68,9 @@ ONBOARDING_GUIDANCE = (
     "poll job_status through completion, and call preview_open for the browser URL. "
     "A new revision starts without firmware: after your last change, copy it with firmware_reuse. "
     "Use firmware_chips to see what is still open, and component_lookup to find documentation before declaring programmability. "
-    "Try test firmware and deliberate failures in a project of their own, not in the user's. "
+    "Keep test firmware and deliberate failures out of the user's project: use one scratch project, reuse it instead of "
+    "creating more, and say in its notes that it is scratch. When you are done, archive it with project_archive if that "
+    "tool is listed, and name it in your report. "
     "Before you work on a project, read project_notes. When you stop, when an approach fails, or when a choice needs its "
     "reason, leave a project_note. Notes never change the design. "
     "In reports, name the revision and say what was simulated or emulated; neither is a measurement on hardware."
@@ -163,8 +167,10 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         return function
 
     from .firmware.tools import register_tools
+    from .layout_tools import register_tools as register_layout_tools
 
     register_tools(expose, store, hosted=hosted)
+    register_layout_tools(expose, store, jobs)
 
     def design_at(name: str, revision: str | None = None) -> dict:
         return store.inspect(name, revision)["design"]
@@ -200,8 +206,12 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def project_create(design: dict) -> dict:
-        """Create from structured GPIO, footprint and placement data; call design_schema first, and system_notes for the
-        parts and connectors the user prefers."""
+        """Create a project from a design: components with footprints and nets, and a position for every part.
+
+        Call design_schema first, system_notes for the parts and connectors the user prefers, and footprint_geometry for
+        each footprint's size before you choose positions. Set autoroute to let Trace's router lay the tracks; if errors
+        keep the board unrouted, a route_unsupported finding names them. Size and layers can change later with pcb_board.
+        """
         return jobs.refreshed(store.save(design, None))
 
     @expose
@@ -456,7 +466,8 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def pcb_read(name: str, revision: str | None = None) -> dict:
-        """Read the design, as schematic_read does: board size, layers, placement, keepouts and routing settings."""
+        """Read the design, as schematic_read does: board size, layers, placement, keepouts and routing settings. The copper
+        rules are in pcb_capabilities, the pads of a part in pcb_geometry."""
         return design_at(name, revision)
 
     @expose
@@ -472,13 +483,19 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def pcb_route_check(name: str, expected: str, upsert: list[dict], remove: list[str], routing: dict) -> dict:
-        """Check a four-layer component edit and complete explicit copper without changing the head.
+        """Check your own copper on a four-layer board, with an optional component edit, without changing the head.
 
-        Use schematic_apply's full component replacements and removed refs (or empty lists). Supply routing as
-        {segments: [[net,x1,y1,x2,y2,layer], ...], vias: [[net,x,y], ...]} in mm, including unchanged copper.
-        Omit fingerprint to bind to the edited pads; a supplied fingerprint must match. No autoroute fallback.
-        Fix rejected findings or follow job_status for native ERC, DRC and parity. If ready, call pcb_route_apply
-        with the same expected head and job id.
+        Read pcb_capabilities for widths, clearances and layers, and pcb_geometry for where the pads are. Use
+        schematic_apply's full component replacements and removed refs (or empty lists). Supply routing as
+        {segments: [[net,x1,y1,x2,y2,layer], ...], vias: [[net,x,y], ...]} in mm, with every net that has two or more
+        pads, unchanged copper included; Trace sets each track's width from its net name. Omit fingerprint to bind to the
+        edited pads; a supplied fingerprint must match. No autoroute fallback.
+
+        A rejected answer lists up to 50 problems of the copper at once, distances with the gap that was measured. While a
+        footprint or its placement is wrong it names those errors instead, because the copper is not checked then; any
+        other error finding of the design rejects it too. Fix them all, then check again. An accepted answer is a queued
+        job that counts towards the limit of pending jobs: follow job_status for native ERC, DRC and parity, and if it is
+        ready call pcb_route_apply with the same expected head and job id.
         """
         from .engine import generate_route_candidate
         from .engineering import keep_model_rules
@@ -507,12 +524,19 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def pcb_route(name: str, expected: str) -> dict:
-        """Route the whole board, keep automatic routing on for later changes, and save a revision.
+        """Route the whole board with Trace's own router, keep automatic routing on for later changes, and save a revision.
 
-        Works on two or four layers up to 60 x 60 mm with 300 pads; a larger two-layer board gets only nets with two
-        front pads. Open nets appear as route_ findings, and identical inputs yield the same route: move parts with
-        pcb_place to make room before trying again. Two-layer boards get no ground plane. Then run
-        pcb_validate and follow job_status.
+        The router takes two or four layers up to 60 x 60 mm with 300 pads, holes and paste openings included; pcb_geometry
+        says whether this board is within these limits. Beyond them a four-layer board stays unrouted with a route_limit
+        error, and on a two-layer board a simple router still tries the nets with exactly two front pads. Then use an
+        external router: switch a two-layer board to four layers with pcb_board, export it with pcb_route_export and
+        submit the copper with pcb_route_check. That copper stays until pads, keepouts or the board's size change; then a
+        routing_stale warning says that it was left out, and this router takes over.
+
+        Nothing is routed while a footprint, its placement or a plane cutout is wrong; a route_unsupported finding names
+        what to fix. Open nets appear as route_ findings, and identical inputs yield the same route: move parts with
+        pcb_place to make room before trying again. Two-layer boards get no ground plane. Then run pcb_validate and
+        follow job_status.
         """
         design = design_at(name, expected)
         design["autoroute"] = True
@@ -520,7 +544,14 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def pcb_arrange(name: str, expected: str, locked: list[str]) -> dict:
-        """Generate a new placement revision, preserving fixed references. Check unplaced parts."""
+        """Clear placement conflicts and save a revision. A part that leaves the board, sits in one of the design's keepouts
+        or overlaps a locked part or a part listed before it moves to the first free position, tried in 1 mm steps from the
+        top-left corner, at most 10000 of them. It does not place by connection or shorten nets, parts without a conflict
+        stay put, and a footprint's own keepouts, such as an antenna's, are not considered: choose positions yourself
+        (footprint_geometry gives the sizes) and use this only to untangle overlaps. locked names the refs that must not
+        move. unplaced lists the parts that are still in conflict; if one footprint cannot be measured, nothing moves and
+        all parts are listed.
+        """
         from .placement import propose
 
         proposal = propose(design_at(name, expected), locked)
