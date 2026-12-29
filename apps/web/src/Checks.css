@@ -1,4 +1,9 @@
 #checks-panel { --checks-notes-height: 45cqh; display: flex; flex: 1; flex-direction: column; gap: var(--gap-panel); width: 100%; min-width: 0; min-height: 0; container-type: size; }
+#board-candidates { flex: none; min-width: 0; }
+#board-candidates .details-panel-body { max-height: 35cqh; overflow: auto; }
+.board-candidate { padding-block: var(--space-2); overflow-wrap: anywhere; }
+.board-candidate + .board-candidate { border-top: 1px solid var(--color-border); }
+.board-candidate-line { margin: var(--space-1) 0; }
 .checks-toolbar-panel { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); padding: var(--space-2) var(--space-3); flex: none; }
 #checks-filters { min-width: 0; max-width: 100%; overflow-x: auto; }
 .checks-search { min-width: 0; width: 220px; max-width: 100%; }

@@ -16,6 +16,50 @@ test('renders checks and content in order', () => {
   expect(positions).toEqual([...positions].sort((a, b) => a - b))
 })
 
+test('shows experiment provenance without exposing UART payloads', () => {
+  const scenario = { ...run.scenario, coupled: { coupling: 'supply', corner: 'hot' }, network: { hostname: 'peer.test', path: '/ws', message: 'secret', gpio: 4, level: 1 },
+    uart: [{ at_ns: 1000000000, uart: 0, baud: 115200, hex: '534543524554' }],
+    feedback: [{ output: 2, input: 3, delay_ns: 100, inverted: false }] }
+  const checks = [{ kind: 'network', status: 'pass', detail: 'Peer completed', report: { dns_count: 2, dns_answer_count: 1, upgrade_count: 3, reconnect_count: 2 } }]
+  const html = renderToStaticMarkup(<LabRunDetail {...props} run={{ ...run, kind: 'experiment', scenario, checks }} />)
+  for (const text of ['Closed loop', 'hot', 'supply', 'Simulated WebSocket peer', 'peer.test', 'DNS', 'upgrade', 'reconnect', 'UART0', '115200', '1 s']) expect(html).toContain(text)
+  expect(html).not.toContain('534543524554')
+  expect(html).not.toContain('/ws')
+  expect(html).toContain('Not used for package checks')
+  expect(html).toContain('replay')
+  const qualification = renderToStaticMarkup(<LabRunDetail {...props} run={{ ...run, scenario, checks }} />)
+  expect(qualification).not.toContain('Closed loop')
+})
+
+test('shows the first closed-loop feedback from the report when present', () => {
+  const scenario = { ...run.scenario, coupled: { coupling: 'supply', corner: 'hot' } }
+  const checks = [{ kind: 'coupled', status: 'pass', detail: 'Finished', report: { feedback: { input: { at_ns: 2000000000, observed: true }, result: { at_ns: 3000000000, observed: true } } } }]
+  const html = renderToStaticMarkup(<LabRunDetail {...props} run={{ ...run, kind: 'experiment', scenario, checks }} />)
+  expect(html).toContain('First feedback')
+  expect(html).toContain('2 s')
+  expect(html).toContain('3 s')
+  const withoutResponse = renderToStaticMarkup(<LabRunDetail {...props} run={{ ...run, kind: 'experiment', scenario, checks: [{ ...checks[0], report: { feedback: { input: { at_ns: 2000000000 }, result: null } } }] }} />)
+  expect(withoutResponse).toContain('No observed response')
+})
+
+test.each(['coupled', 'network'] as const)('custom %s experiments do not offer generic actions', kind => {
+  const scenario = { ...run.scenario, [kind]: kind === 'coupled' ? { coupling: 'c', corner: 'hot' } : { hostname: 'peer', path: '/', message: 'secret', gpio: 1, level: 1 } }
+  const work = chipRun({ state: 'limit', reason: { code: 'LIMIT', text: 'Ended early.' } })
+  const html = renderToStaticMarkup(<LabRunDetail {...props} run={{ ...run, kind: 'experiment', scenario, work }} ending={{ ...ending, code: 'LIMIT' }} experiment={<button>Start experiment from this run</button>} />)
+  expect(html).not.toContain('data-run-action="again"')
+  expect(html).not.toContain('Start experiment from this run')
+})
+
+test('network observations give GPIO time as correlation, not causation', () => {
+  const scenario = { ...run.scenario, network: { hostname: 'peer', path: '/', message: 'secret', gpio: 4, level: 1 } }
+  const checks = [{ kind: 'network', status: 'pass', detail: 'network', report: { dns_count: 2, upgrade_count: 1, reconnect_count: 0, gpio_at_ns: 4000000000 } }]
+  const html = renderToStaticMarkup(<LabRunDetail {...props} run={{ ...run, kind: 'experiment', scenario, checks }} />)
+  expect(html).toContain('Observed DNS queries: 2')
+  expect(html).toContain('GPIO 4')
+  expect(html).toContain('4 s')
+  expect(html).toContain('does not establish causation')
+})
+
 test('shows session end and hides checks for live and start', () => {
   const times = { submitted: null, started: '2025-01-01T00:00:00Z', finished: '2025-01-01T00:00:34Z' }
   const html = renderToStaticMarkup(<LabRunDetail {...props} times={times} run={{ ...run, kind: 'live', checks: [{ status: 'unknown', kind: 'session', detail: 'stopped', elapsed_ms: 34000 }] }} />)

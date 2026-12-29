@@ -5,6 +5,7 @@ import { designNotesBounds } from './panelSizes'
 import { useResizablePane } from './useResizablePane'
 import type { Finding } from './types'
 import type { packageStateBadge } from './package'
+import { BoardCandidatesLoader, type BoardCandidate } from './BoardCandidates'
 import './Checks.css'
 
 type Severity = 'all' | Finding['severity']
@@ -16,6 +17,7 @@ interface ChecksProps {
   groups: { finding: Finding; count: number }[]
   notes?: string[]
   revision?: string
+  candidateSource?: { project: string; load: (project: string, revision: string) => Promise<BoardCandidate[]> }
   submission?: ReturnType<typeof packageStateBadge>
   busy: boolean
   running: boolean
@@ -41,7 +43,7 @@ export function summarizeRules(items: { finding: Finding; count: number }[]): { 
   return [...summaries.values()].sort((a, b) => severityOrder[a.severity] - severityOrder[b.severity] || b.uniqueCount - a.uniqueCount || a.code.localeCompare(b.code))
 }
 
-export function Checks({ groups, notes, revision, submission, busy, running, readOnly = false, onRun, onPackage, onSelect }: ChecksProps) {
+export function Checks({ groups, notes, revision, candidateSource, submission, busy, running, readOnly = false, onRun, onPackage, onSelect }: ChecksProps) {
   const [query, setQuery] = useState('')
   const [severity, setSeverity] = useState<Severity>('all')
   const [selectedRule, setSelectedRule] = useState('')
@@ -94,6 +96,7 @@ export function Checks({ groups, notes, revision, submission, busy, running, rea
       </div>
       {readOnly && <p id="checks-read-only" className="muted checks-readonly-note">Viewers cannot run checks.</p>}
     </div>
+    {candidateSource && revision && <BoardCandidatesLoader project={candidateSource.project} revision={revision} load={candidateSource.load} />}
     <div id="checks-findings-panel" className="panel checks-findings-panel">
       {visible.length > 0 ? <>
         <div className="checks-rule-toggle" data-rule-list-toggle>

@@ -128,7 +128,7 @@ export function runEnd(run: FirmwareRun, { code, limitS, canRun, isCurrentRevisi
   const text = (code && work?.reason?.text) || sessionEnd(run)
   if (!text) return null
   const isError = code === 'CRASHED'
-  if (kind === 'live' || !canRun || !code || !REPEATABLE.includes(code)) return { text, isError, action: null }
+  if (kind === 'live' || run.scenario.coupled || run.scenario.network || !canRun || !code || !REPEATABLE.includes(code)) return { text, isError, action: null }
   if (!isCurrentRevision) return { text: `${text} ${OTHER_REVISION}`, isError, action: null }
   return { text, isError, action: againWithTime(work?.needs_seconds ?? null, code === 'LIMIT' ? work?.max_seconds ?? null : null, limitS) }
 }

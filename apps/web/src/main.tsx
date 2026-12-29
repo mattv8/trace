@@ -787,6 +787,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
             groups={groupedFindings}
             notes={project.design.notes}
             revision={project.revision}
+            candidateSource={{ project: name, load: api.boardCandidates }}
             submission={pkg ? packageStateBadge(pkg.state) : undefined}
             busy={busy}
             readOnly={!canWrite}

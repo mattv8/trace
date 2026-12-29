@@ -51,6 +51,23 @@ export class ApiError extends Error {
 
 export class NetworkError extends Error {}
 
+export type LabCampaignCase = {
+  bench: string
+  corner: string
+  status: 'missing' | 'running' | 'pass' | 'fail' | 'unknown'
+  run_id?: string
+  result_id?: string
+}
+
+export type LabCampaign = {
+  id: string
+  revision: string
+  total: number
+  completed: number
+  status: 'incomplete' | 'pass' | 'fail' | 'unknown'
+  cases: LabCampaignCase[]
+}
+
 /** What the signal of a request hears each time a part of the answer arrives. */
 export const DATA_RECEIVED = 'datareceived'
 
@@ -156,10 +173,13 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
     onboarding: async (): Promise<OnboardingInfo> => (await request('/api/onboarding')).json(),
     projects: async (): Promise<ProjectSummary[]> => (await request('/api/projects')).json(),
     project: async (name: string, revision?: string): Promise<Project> => (await request(`${projectPath(name)}${revision ? `/revisions/${encodeURIComponent(revision)}` : ''}`)).json(),
+    boardCandidates: async (name: string, revision: string): Promise<import('./BoardCandidates').BoardCandidate[]> => ((await (await request(`${projectPath(name)}/board-candidates?revision=${encodeURIComponent(revision)}`)).json()) as { candidates: import('./BoardCandidates').BoardCandidate[] }).candidates,
     startJob: async (name: string, revision: string, kind: string): Promise<Job> => (await request(`${projectPath(name)}/jobs`, { method: 'POST', body: JSON.stringify({ revision, kind }) })).json(),
     signOff: async (name: string, jobId: string, note: string): Promise<Job> => (await request(`${projectPath(name)}/jobs/${encodeURIComponent(jobId)}/sign-off`, { method: 'POST', body: JSON.stringify({ note }) })).json(),
     file: async (name: string, jobId: string, file: string): Promise<Blob> => (await request(`${projectPath(name)}/jobs/${encodeURIComponent(jobId)}/files/${encodeURIComponent(file)}`)).blob(),
     labInspect: async (name: string, revision: string): Promise<LabInfo> => (await request(`${projectPath(name)}/lab?revision=${encodeURIComponent(revision)}`)).json(),
+    labCampaigns: async (name: string, revision: string): Promise<LabCampaign[]> => ((await (await request(`${projectPath(name)}/campaigns?revision=${encodeURIComponent(revision)}`)).json()) as { campaigns: LabCampaign[] }).campaigns,
+    labCampaignRun: async (name: string, id: string): Promise<LabCampaign> => (await request(`${projectPath(name)}/campaigns/${encodeURIComponent(id)}/run`, { method: 'POST' })).json(),
     labRunStart: async (name: string, body: LabRunRequest, waitS: number, signal?: AbortSignal): Promise<LabRunAnswer> => {
       const response = await request(`${projectPath(name)}/lab?wait=${waitS}`, { method: 'POST', body: JSON.stringify(body), signal })
       return response.status === HTTP_ACCEPTED ? { run: ((await response.json()) as { run: LabRun }).run } : { report: await response.json() }

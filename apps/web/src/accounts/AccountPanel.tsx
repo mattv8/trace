@@ -3,6 +3,7 @@ import { request } from '../accountApi'
 import { MetaRow } from '../MetaRow'
 import { SignInMethods } from './SignInMethods'
 import { ConfirmAction, PageShell, Panel, ResourceStatus, formatDate, formatTime, useAction, useResource } from './shared'
+import { FirmwareStorage } from './FirmwareStorage'
 import './AccountPanel.css'
 
 interface Session { id: string; created_at: number; last_seen_at: number; current: boolean }
@@ -133,6 +134,7 @@ export function AccountPanel({ email, onClose, onProjectRestored }: { email: str
         </Panel>
       </div>
       <div className="account-column" id="account-security-column">
+        <FirmwareStorage />
         {identity.data?.github_enabled && <SignInMethods login={identity.data.user?.github_login ?? null} hasPassword={identity.data.user?.has_password !== false} verifiedAt={githubReturn === 'verified' ? verifiedAt : null} githubReturn={githubReturn} onDismissReturn={() => setGithubReturn(null)} onChanged={() => { setGithubReturn(null); identity.reload() }} />}
         {identity.data?.user?.has_password !== false && <PasswordPanel />}
         <Panel id="account-archived" title="Archived projects" description="Only you can see these." error={archivedAction.error} onDismissError={() => archivedAction.setError(null)}>

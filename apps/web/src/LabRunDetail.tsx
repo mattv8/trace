@@ -2,7 +2,7 @@ import { useRef, type CSSProperties, type ReactNode } from 'react'
 import type { FirmwareRun, FirmwareTimes } from './firmwareLive'
 import type { LabFirmwareRun } from './lab'
 import { isActive } from './labFirmwareState'
-import { endedBadge, evidenceLine, lastStep, openBadge, runEnd, runTitle, type RunEnding } from './labRuns'
+import { chipSecondsText, endedBadge, evidenceLine, lastStep, openBadge, runEnd, runTitle, type RunEnding } from './labRuns'
 import { MetaRow } from './MetaRow'
 import { labIoBounds, labRunColumnsBounds } from './panelSizes'
 import { ResizeHandle } from './ResizeHandle'
@@ -49,6 +49,13 @@ export function LabRunDetail({ run, times, now, revision, history, problem, onRe
   const isOlder = runIndex >= 0 && revisionIndex >= 0 && runIndex > revisionIndex
   const checks = run.checks.filter(check => check.kind !== 'session')
   const detail = run.checks[0]?.detail.replace(/\.+$/, '')
+  const feedback = run.checks.find(check => check.kind === 'coupled')?.report?.feedback
+  const feedbackInput = feedback && typeof feedback === 'object' && 'input' in feedback ? feedback.input : null
+  const feedbackTime = feedbackInput && typeof feedbackInput === 'object' && 'at_ns' in feedbackInput ? feedbackInput.at_ns : null
+  const feedbackResult = feedback && typeof feedback === 'object' && 'result' in feedback ? feedback.result : undefined
+  const responseTime = feedbackResult && typeof feedbackResult === 'object' && 'at_ns' in feedbackResult ? feedbackResult.at_ns : null
+  const responseObserved = feedbackResult && typeof feedbackResult === 'object' && 'observed' in feedbackResult ? feedbackResult.observed : undefined
+  const networkReport = run.checks.find(check => check.kind === 'network')?.report
   return <section id="firmware-run-detail" ref={detailRef} aria-labelledby="firmware-run-title" className="lab-run-detail"
     data-columns-resized={columnsHeightSplit.hasCustomSize || undefined}
     style={columnsHeightSplit.hasCustomSize ? { '--lab-run-columns-height': `${columnsHeightSplit.value}px` } as CSSProperties : undefined}>
@@ -69,6 +76,27 @@ export function LabRunDetail({ run, times, now, revision, history, problem, onRe
     {problem && <div role="alert" className="banner" data-tone="error"><span>{problem}</span> <button className="btn" data-variant="link" type="button" onClick={onRetry}>Retry</button></div>}
     {!io && <p className="muted">Lamps, buttons and relays are shown only for runs of this revision.</p>}
     </header>
+    {run.kind === 'experiment' && (run.scenario.coupled || run.scenario.network || run.scenario.uart?.length) && <section id="firmware-experiment-provenance" className="panel">
+      <h3 className="section-title">Experiment provenance</h3>
+      <p>These are experiment inputs, not a replay of a physical measurement or qualification evidence.</p>
+      {run.scenario.coupled && <div id="firmware-experiment-coupled">
+        <strong>Closed loop</strong>
+        <p>Coupling {run.scenario.coupled.coupling}, corner {run.scenario.coupled.corner}</p>
+        {typeof feedbackTime === 'number' && <p>First feedback input change at {chipSecondsText(feedbackTime)} chip time.</p>}
+        {typeof responseTime === 'number' && <p>First output difference at {chipSecondsText(responseTime)} chip time{responseObserved === false ? ' (no newer event at that time)' : ''}.</p>}
+        {feedbackResult === null && <p>No observed response difference was reported.</p>}
+      </div>}
+      {run.scenario.network && <div id="firmware-experiment-network">
+        <strong>Simulated WebSocket peer</strong>
+        <p>Host {run.scenario.network.hostname}</p>
+        {networkReport && <div id="firmware-experiment-network-observations">
+          {([['dns_count', 'DNS queries'], ['dns_answer_count', 'DNS answers'], ['upgrade_count', 'upgrades'], ['reconnect_count', 'reconnects']] as const).map(([key, label]) =>
+            typeof networkReport[key] === 'number' ? <p key={key}>Observed {label}: {networkReport[key]}</p> : null)}
+          {typeof networkReport.gpio_at_ns === 'number' && <p>Observed GPIO {run.scenario.network.gpio} at {chipSecondsText(networkReport.gpio_at_ns)} chip time after the peer message. Timing alone does not establish causation.</p>}
+        </div>}
+      </div>}
+      {!!run.scenario.uart?.length && <div id="firmware-experiment-uart">{run.scenario.uart.map(write => <p key={`${write.uart}-${write.at_ns}`}>UART{write.uart} timed write at {chipSecondsText(write.at_ns)}, {write.baud} baud</p>)}</div>}
+    </section>}
     <div id="firmware-run-columns" ref={columnsRef} className={`lab-run-columns${io ? '' : ' lab-run-columns-single'}`} data-firmware-run-columns
       data-resizable={io && ioSplit.active ? 'true' : undefined}
       style={io && ioSplit.hasCustomSize ? { '--lab-io-split': `${ioSplit.value}` } as CSSProperties : undefined}>
@@ -91,6 +119,6 @@ export function LabRunDetail({ run, times, now, revision, history, problem, onRe
         return <div className="record-row" data-firmware-check={check.detail} key={`${check.detail}-${index}`}><span><span className="badge" data-status={tone}>{word}</span></span> {check.detail}</div>
       }) : <p>{open || isActive(run) ? 'Checked when the run has ended.' : ending.code && ending.code !== 'CRASHED' ? 'Not checked, because the run ended early.' : 'No checks reported.'}</p>}
     </section>}
-    {experiment}
+    {!run.scenario.coupled && !run.scenario.network && experiment}
   </section>
 }
