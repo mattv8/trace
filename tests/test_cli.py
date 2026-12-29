@@ -462,7 +462,9 @@ def test_accept_faults_identifies_diagnostic_without_changing_stored_verdict(
     assert code == (0 if gate_passed else 1)
     assert summary["gate"]["diagnostic_cases"] == ["A7-mwdt0-cpu"]
     assert summary["gate"]["passed"] is gate_passed
-    assert summary["scenarios"] == [{"id": item.id, "passed": item.passed} for item in scenarios]
+    assert summary["scenarios"][0] == {"id": "A7-mwdt0-cpu", "passed": False, "disposition": "diagnostic"}
+    assert [item["id"] for item in summary["scenarios"] if item["passed"]] == (["A8"] if gate_passed else [])
+    assert result.scenarios[0].passed is scenario_passed
 
 
 def test_accept_faults_refuses_an_unknown_case_with_status_two(tmp_path, monkeypatch):

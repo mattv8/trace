@@ -206,6 +206,9 @@ def _esp32(parser: argparse.ArgumentParser, store: Store, args: argparse.Namespa
         summary["gate"]["closures"] = result.gate.closures
         if result.gate.diagnostic_cases:
             summary["gate"]["diagnostic_cases"] = result.gate.diagnostic_cases
+            for scenario in summary["scenarios"]:
+                if scenario["id"] in result.gate.diagnostic_cases:
+                    scenario.update(passed=False, disposition="diagnostic")
     print(json.dumps(summary, allow_nan=False))
     raise SystemExit(0 if result.gate.passed else 1)
 

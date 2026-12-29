@@ -84,6 +84,8 @@ scenario's failed status alone do not block the gate for that case; an unknown
 normal record, intervention, run, digest, repeatability and closure integrity
 checks still apply. At least one defined, non-diagnostic case is required. A
 profile need not declare a PRO CPU reset case; the built-in fixture does.
+In the CLI summary, exclude rows with `disposition: "diagnostic"` when
+counting passes and failures. These rows always have `passed: false`.
 
 ### Acceptance-profile gates
 

@@ -354,8 +354,9 @@ listed in the gate's `diagnostic_cases`, but never counted as passed. Its
 failed `modelled` check alone does not block the gate; all other checks and
 record integrity requirements still apply, including an unknown `modelled`
 check. The gate also requires at least one defined, non-diagnostic case. The
-built-in fixture requires its PRO CPU reset case. A recorded gate is not an
-approval of the observed behavior.
+built-in fixture requires its PRO CPU reset case. The CLI marks that scenario
+with `disposition: "diagnostic"` and `passed: false`, even if all of its
+individual checks pass. The stored evidence retains those check results.
 
 | Action | Written as | Intervention kind |
 |---|---|---|
