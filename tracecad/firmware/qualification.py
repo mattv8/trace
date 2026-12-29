@@ -20,9 +20,9 @@ def digest(data: dict) -> str:
 
 
 def circuit_digest(design: dict) -> str:
-    circuit.pop("silkscreen", None)
     """Hash the circuit without firmware classification metadata."""
     circuit = dict(design)
+    circuit.pop("silkscreen", None)
     circuit["components"] = []
     for component in design.get("components", []):
         part = dict(component)

@@ -242,7 +242,6 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         return notes.edit(store, name, id, text, version, agent=True)
 
     @expose
-    @expose
     def pcb_silkscreen(name: str, expected: str, texts: list[dict]) -> dict:
         """Replace all board labels; [] removes them. Copper stays as it is.
 
@@ -257,6 +256,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         """
         return jobs.refreshed(store.save({**design_at(name, expected), "silkscreen": texts}, expected))
 
+    @expose
     def project_note_remove(name: str, id: str, version: int) -> dict:
         """Permanently remove an agent's note; pass the version you read."""
         return notes.remove(store, name, id, version, agent=True)

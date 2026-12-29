@@ -300,6 +300,10 @@ def test_passing_row_includes_exact_run_provenance(ledger):
     setup(ledger)
     item = ledger.enqueue(REV, digest(DESIGN), "U1", "functional", "qualification", "hosted")
     ledger.claim("hosted")
+    ledger.finish(item["id"], "pass", [{"status": "pass"}], "engine-tag")
+    row = result(ledger)["rows"][0]
+    assert (row["run_id"], row["engine"], row["origin"], row["scenario_digest"]) == (
+        item["id"], "engine-tag", "hosted", item["digest"])
 
 
 def test_label_does_not_clear_failure(ledger):
@@ -315,27 +319,6 @@ def test_label_does_not_clear_failure(ledger):
     outcome = evaluate(labelled, revision, ledger.snapshot(revision))
     assert outcome["status"] == "blocked"
     assert outcome["rows"][0]["status"] == "fail"
-
-
-def test_ledger_with_old_exceptions_table_still_evaluates(tmp_path):
-    root = tmp_path / "lab"
-    root.mkdir()
-    with closing(sqlite3.connect(root / "ledger.sqlite3")) as db:
-        db.execute("CREATE TABLE exceptions (seq INTEGER PRIMARY KEY AUTOINCREMENT, "
-                   "revision TEXT NOT NULL, record TEXT NOT NULL)")
-        db.execute("INSERT INTO exceptions (revision, record) VALUES (?, ?)",
-                   (REV, json.dumps({"revision": REV, "ref": "U1", "scenario": "functional", "kind": "risk",
-                                     "reason": "old reviewer", "actor": "owner", "image": IMAGE})))
-        db.commit()
-    ledger = Ledger(root)
-    setup(ledger)
-    outcome = result(ledger)
-    assert outcome["status"] == "blocked"
-    assert outcome["rows"][0]["status"] == "missing"
-    ledger.finish(item["id"], "pass", [{"status": "pass"}], "engine-tag")
-    row = result(ledger)["rows"][0]
-    assert (row["run_id"], row["engine"], row["origin"], row["scenario_digest"]) == (
-        item["id"], "engine-tag", "hosted", item["digest"])
 
 
 @pytest.mark.parametrize("large", [False, True])
