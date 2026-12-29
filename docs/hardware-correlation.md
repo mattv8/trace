@@ -70,6 +70,140 @@ per-net absolute error limits. At least one holdout is required. The plan is an
 immutable record, not proof of when it was declared; preserve it independently
 before collecting or inspecting holdout data.
 
+### Physical measurement protocols
+
+These are starting points for a measurement plan, not observations or fixed
+acceptance limits. Before collecting holdouts, record the board and model
+revision, relevant schematic and test points, unit and assembly identities,
+instrument and probe calibration, bandwidth, sampling, trigger, loading,
+environment, supply and load conditions, alignment method, uncertainty budget,
+predicted values and numerical error limits. Preserve the dated plan and the
+predictions independently. Use at least three distinct physical units as
+holdouts for each comparison, separate from all units used for calibration or
+model fitting. Record every attempt, including missing, invalid and failed
+results; do not replace a failure with a selected passing capture. Independent
+engineering review is required before energizing or probing a board.
+
+For each of the following, identify the exact signals, thresholds and time
+windows in the plan. Capture the raw signals as well as derived values. Choose
+thresholds, windows and limits for the particular design before the holdouts
+are observed; none are prescribed by this guide.
+
+1. **Brown-out pulse and restart:** capture the supply, output pulse and a
+   firmware restart indicator on a common timebase. Declare edge polarity and
+   thresholds for pulse start, pulse end, brown-out and restart. Compare the
+   pulse duration and the delay from the declared brown-out event to restart
+   against the prediction, with timing uncertainty and resolution.
+2. **Rail decay:** capture rail voltage, enable voltage and supply current
+   through the declared fade. Declare the fade profile, load, voltage
+   thresholds, current convention and time window. Compare the time between
+   rail and enable threshold crossings and the current waveform; retain
+   captures where no crossing occurs as incomplete rather than estimating one.
+3. **Supply insertion:** capture connector voltage and current from before
+   connection through settling. Declare source impedance, connection method,
+   load, trigger and peak window. Compare peak current and voltage waveform;
+   include probe bandwidth and current-sensor uncertainty in the limits.
+4. **TPS2116 switchover:** capture both inputs and output during each declared
+   switchover direction. Declare input conditions, load, event and output
+   threshold. Compare the time for which output is below that threshold; a
+   missing or clipped interval is incomplete, not zero.
+5. **Routed-net resistance and inductance:** identify the exact net, endpoints,
+   return path, fixture, frequency or transient method and de-embedding
+   procedure. Declare how voltage and current yield resistance and inductance,
+   the predicted values, uncertainty and error limits. Include fixture and
+   probe effects; preserve the underlying voltage and current measurements.
+
+The pointwise `compare` API below does not calculate these derived metrics or
+enforce the three-unit campaign rule. `campaign(plan, captures, predictions)`
+in `tracecad.sim.correlation_report` wraps that comparison, retains its full
+report, and requires at least three different holdout unit IDs, separate from
+calibration unit IDs. It also flags identical complete holdout sample sets.
+It requires a `CampaignDeclaration` containing the plan digest, prediction
+digests indexed by capture ID, and expected derived metrics with units and
+positive absolute error limits. Capture IDs and metric names are sorted in the
+immutable declaration. Its `digest` is SHA-256 of the UTF-8 JSON dataclass
+record with sorted keys and compact separators. Save the declaration and
+predictions independently before taking holdout measurements; the digest
+does not prove when they were declared.
+
+Supply each holdout's derived metric value, matching unit, and nonnegative
+absolute uncertainty. The report retains each supplied valid metric value,
+including misses and results on synthetic captures. A metric passes only when
+absolute error plus uncertainty is within its predeclared limit. Missing
+declarations, predictions or metric values prevent completeness, and
+mismatched digests, units or exceeded limits fail the report. For example,
+using values from your own plan and calculations rather than a real capture
+included here:
+
+```python
+from tracecad.sim.correlation_report import (
+    CampaignDeclaration, MetricExpectation, MetricObservation, campaign,
+)
+
+declaration = CampaignDeclaration(
+    plan.digest,
+    tuple((capture_id, prediction.digest) for capture_id, prediction in predictions.items()),
+    (MetricExpectation("duration", "s", expected_duration_s, allowed_error_s),),
+)
+# Preserve the declaration before measuring; these inputs come from your campaign.
+observations = {
+    capture_id: {"duration": MetricObservation(duration_s, "s", uncertainty_s)}
+    for capture_id, duration_s, uncertainty_s in measured_durations
+}
+report = campaign(plan, captures, predictions, declaration, observations)
+```
+
+It cannot establish whether records are real or independent, detect altered
+copies, verify derived metric calculations, or authenticate supplied values. An individual passing report
+is not a completed physical campaign. Measurement provenance, independence,
+and the time at which a plan was fixed still need external review.
+
+### Derive timing and impedance separately
+
+`tracecad.sim.measurements.metrics` provides calculations, not acceptance
+checks. Supply values from your own predeclared window and preserve the raw
+observations. The following uses names you must supply; it does not represent
+an actual capture:
+
+```python
+from tracecad.sim.measurements.metrics import crossing, dc_resistance, ramp_inductance
+
+start_bounds_s = crossing(
+    start_times_s, start_values, start_threshold, "rising",
+    signal_uncertainty=start_signal_uncertainty, time_uncertainty_s=clock_uncertainty_s,
+)
+end_bounds_s = crossing(
+    end_times_s, end_values, end_threshold, "falling",
+    signal_uncertainty=end_signal_uncertainty, time_uncertainty_s=clock_uncertainty_s,
+)
+duration_bounds_s = (end_bounds_s[0] - start_bounds_s[1], end_bounds_s[1] - start_bounds_s[0])
+resistance_ohm = dc_resistance(steady_voltage_v, steady_current_a)
+inductance_h = ramp_inductance(
+    ramp_mean_voltage_v, ramp_start_current_a, ramp_end_current_a,
+    ramp_start_s, ramp_end_s, resistance_ohm,
+)
+```
+
+`crossing` accepts equal-length tuples of times and values, and returns the
+two adjacent sample times expanded by the absolute time uncertainty. It
+refuses missing, multiple or wrong-direction sampled transitions and any
+sample whose signal uncertainty overlaps the threshold. It does not establish
+what happened between samples; noise, bandwidth and unobserved crossings need
+independent assessment. The caller must select the declared event window.
+Subtracting two intervals as shown gives a conservative duration interval;
+assess timebase correlation separately.
+
+`dc_resistance` calculates signed V/I for a caller-verified steady DC
+observation. `ramp_inductance` uses the mean voltage over a caller-verified
+linear current ramp and the mean of its endpoint currents for
+`(V - R*I) / (dI/dt)`. Use consistent voltage and current polarity and
+de-embedded values. These functions do not verify steadiness or linearity,
+propagate impedance uncertainties, or reject a negative calculated value:
+retain and investigate it. They reject invalid numbers, zero DC current,
+zero ramp current change and invalid ramp duration. Compare results and their
+separately evaluated uncertainties against predeclared predictions and limits;
+no calculation approves hardware.
+
 ```python
 from tracecad.sim.correlation_report import compare
 from tracecad.sim.measurements import Limit, Plan, Prediction

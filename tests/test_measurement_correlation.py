@@ -1,8 +1,15 @@
+import json
 from dataclasses import FrozenInstanceError, replace
 
 import pytest
 
-from tracecad.sim.correlation_report import compare
+from tracecad.sim.correlation_report import (
+    CampaignDeclaration,
+    MetricExpectation,
+    MetricObservation,
+    campaign,
+    compare,
+)
 from tracecad.sim.measurements import (
     Channel,
     Limit,
@@ -121,6 +128,136 @@ def test_missing_or_synthetic_is_incomplete():
     cap = import_csv(b"time_s,ch1\n0,1\n", metadata(synthetic=True))
     assert compare(plan(), (cap,), {"holdout": prediction()})["status"] == "incomplete"
     assert compare(plan(), (), {})["status"] == "incomplete"
+
+
+def test_campaign_requires_distinct_holdouts_and_keeps_comparison():
+    cap = import_csv(b"time_s,ch1\n0,1\n", metadata())
+    report = campaign(plan(), (cap,), {"holdout": prediction()})
+    assert report["status"] == "incomplete"
+    assert report["comparison"]["holdout"]["holdout"]["out"]["pass"]
+    assert report["approved"] is False
+
+
+def test_campaign_rejects_reused_units_and_samples():
+    declared = replace(plan(), calibration_ids=(), holdout_ids=("one", "two", "three"))
+    captures = tuple(
+        import_csv(b"time_s,ch1\n0,1\n", metadata(name, unit_id=unit))
+        for name, unit in (("one", "a"), ("two", "b"), ("three", "a"))
+    )
+    report = campaign(declared, captures, {name: prediction() for name in declared.holdout_ids})
+    assert report["status"] == "incomplete"
+    assert "holdouts must use distinct units" in report["issues"]
+    assert "holdouts share parsed samples" in report["issues"]
+
+
+def test_campaign_preserves_failure_and_synthetic_incompleteness():
+    declared = replace(plan(), calibration_ids=(), holdout_ids=("one", "two", "three"))
+    captures = tuple(
+        import_csv(f"time_s,ch1\n0,{value}\n".encode(), metadata(name, unit_id=name, synthetic=name == "two"))
+        for name, value in (("one", 1), ("two", 2), ("three", 3))
+    )
+    report = campaign(declared, captures, {name: prediction() for name in declared.holdout_ids})
+    assert report["status"] == "fail"
+    assert report["comparison"]["holdout"]["three"]["out"]["pass"] is False
+    assert "synthetic capture: two" in report["comparison"]["issues"]
+
+
+def test_campaign_accepts_three_distinct_declared_units_without_approval():
+    declared = replace(plan(), calibration_ids=(), holdout_ids=("one", "two", "three"))
+    captures = tuple(
+        import_csv(f"time_s,ch1\n0,{value}\n".encode(), metadata(name, unit_id=name))
+        for name, value in (("one", 1), ("two", 2), ("three", 3))
+    )
+    predictions = {name: prediction((value,)) for name, value in (("one", 1), ("two", 2), ("three", 3))}
+    declaration = CampaignDeclaration(
+        declared.digest, tuple((name, pred.digest) for name, pred in predictions.items()),
+        (MetricExpectation("duration", "s", 10, 1),),
+    )
+    observations = {name: {"duration": MetricObservation(10, "s", 0.1)} for name in predictions}
+    report = campaign(declared, captures, predictions, declaration, observations)
+    assert report["status"] == "pass"
+    assert report["approved"] is False
+
+
+def test_campaign_declares_predictions_and_scores_all_holdout_metrics():
+    declared = replace(plan(), calibration_ids=(), holdout_ids=("one", "two", "three"))
+    predictions = {name: prediction((value,)) for name, value in (("one", 1), ("two", 2), ("three", 3))}
+    declaration = CampaignDeclaration(
+        declared.digest, tuple((name, pred.digest) for name, pred in reversed(list(predictions.items()))),
+        (MetricExpectation("duration", "s", 10, 1),),
+    )
+    assert declaration.predictions == tuple(sorted((name, pred.digest) for name, pred in predictions.items()))
+    assert len(declaration.digest) == 64
+    with pytest.raises(FrozenInstanceError):
+        declaration.plan_digest = "a" * 64
+    captures = tuple(import_csv(f"time_s,ch1\n0,{n}\n".encode(), metadata(name, unit_id=name))
+                     for name, n in (("one", 1), ("two", 2), ("three", 3)))
+    observations = {
+        "one": {"duration": MetricObservation(10, "s", 0.1)},
+        "two": {"duration": MetricObservation(12, "s", 0.1)},
+        "three": {"duration": MetricObservation(10, "s", 0.1)},
+    }
+    report = campaign(declared, captures, predictions, declaration, observations)
+    assert report["status"] == "fail"
+    assert report["declaration_digest"] == declaration.digest
+    assert report["metrics"]["two"]["duration"]["pass"] is False
+    assert report["metrics"]["three"]["duration"]["pass"] is True
+    assert report["approved"] is False
+    json.dumps(report, allow_nan=False)
+
+
+def test_campaign_missing_and_mismatched_declarations_fail_closed():
+    declared = replace(plan(), calibration_ids=(), holdout_ids=("one", "two", "three"))
+    predictions = {name: prediction((n,)) for name, n in (("one", 1), ("two", 2), ("three", 3))}
+    captures = tuple(import_csv(f"time_s,ch1\n0,{n}\n".encode(), metadata(name, unit_id=name))
+                     for name, n in (("one", 1), ("two", 2), ("three", 3)))
+    declaration = CampaignDeclaration(declared.digest, tuple((k, v.digest) for k, v in predictions.items()),
+                                      (MetricExpectation("duration", "s", 10, 1),))
+    observations = {name: {"duration": MetricObservation(10, "s", 0.1)} for name in predictions}
+    undeclared = campaign(declared, captures, predictions, None, observations)
+    assert undeclared["status"] == "incomplete"
+    assert undeclared["observations"]["one"]["duration"]["value"] == 10
+    assert campaign(declared, captures, predictions, declaration, {})["status"] == "incomplete"
+    changed = predictions | {"one": prediction((9,))}
+    assert campaign(declared, captures, changed, declaration, observations)["status"] == "fail"
+    assert campaign(replace(declared, board_digest="c" * 64), captures, predictions,
+                    declaration, observations)["status"] == "fail"
+    observations["one"] = {"duration": MetricObservation(10, "V", 0.1)}
+    assert campaign(declared, captures, predictions, declaration, observations)["status"] == "fail"
+
+
+def test_campaign_declaration_digest_and_validation():
+    metrics = (MetricExpectation("z", "ohm", 2, 0.1), MetricExpectation("a", "s", 3, 0.2))
+    digests = (("z", "a" * 64), ("a", "b" * 64))
+    first = CampaignDeclaration(plan().digest, digests, metrics)
+    assert first.digest == CampaignDeclaration(plan().digest, tuple(reversed(digests)), tuple(reversed(metrics))).digest
+    assert first.digest != replace(first, metrics=(MetricExpectation("a", "s", 3, 0.3), metrics[0])).digest
+    for args in (("", "s", 1, 1), ("x", "", 1, 1), ("x", "s", float("nan"), 1),
+                 ("x", "s", 1, 0), ("x", "s", 1, float("inf"))):
+        with pytest.raises(ValueError):
+            MetricExpectation(*args)
+    for args in ((float("inf"), "s", 0), (1, "s", -1), (1, "", 0)):
+        with pytest.raises(ValueError):
+            MetricObservation(*args)
+    with pytest.raises(ValueError):
+        CampaignDeclaration(plan().digest, (digests[0], digests[0]), metrics)
+    with pytest.raises(ValueError):
+        CampaignDeclaration(plan().digest, digests, (metrics[0], metrics[0]))
+
+
+def test_missing_predeclared_prediction_remains_incomplete():
+    declared = replace(plan(), calibration_ids=(), holdout_ids=("one", "two", "three"))
+    predictions = {name: prediction((n,)) for name, n in (("one", 1), ("two", 2), ("three", 3))}
+    captures = tuple(import_csv(f"time_s,ch1\n0,{n}\n".encode(), metadata(name, unit_id=name))
+                     for name, n in (("one", 1), ("two", 2), ("three", 3)))
+    declaration = CampaignDeclaration(
+        declared.digest, (("one", predictions["one"].digest), ("two", predictions["two"].digest)),
+        (MetricExpectation("duration", "s", 10, 1),),
+    )
+    observations = {name: {"duration": MetricObservation(10, "s", 0)} for name in predictions}
+    report = campaign(declared, captures, predictions, declaration, observations)
+    assert report["status"] == "incomplete"
+    assert "missing predeclared predictions" in report["issues"]
 
 
 def test_limits_identity_conditions_and_grid_fail_closed():
