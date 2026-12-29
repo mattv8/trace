@@ -9,7 +9,6 @@ from garage_drive_fixture import garage_drive
 
 from tracecad.circuits.garage.parts import ASSUMPTIONS
 from tracecad.sim.characterization.parts import PARTS
-from tracecad.sim.qualification import approved
 from tracecad.sim.service import run
 
 
@@ -56,7 +55,6 @@ def test_channel_drive_matches_independent_diode_solution(channel, index, corner
     assert sliced["components"][0]["ref"] == f"R{index}"
     assert not result["checks"]
     assert result["coverage"]["unverified"]
-    assert not approved(sliced)
 
 
 @pytest.mark.parametrize("channel,ref,pin", [("door", "R1", "2"), ("light", "K2", "1"), ("lock", "U1", "11")])

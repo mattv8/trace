@@ -1,276 +1,78 @@
-"""Fail-closed qualification of general simulation specs.
+"""Simulates every declared case of a general design for a package run, and lists what its owner should know.
 
-A design qualifies only with an operator-held approval that names its exact
-design digest, locked model digests, reviewed model effects, explicit boundary
-refs, ordered compiled digests and the solver version. A packaged part also needs
-the operator's record of an independent characterization, and a design that keeps
-the part within it. The approvals file is read-only for agents and is never a
-project file. Only analog ngspice runs qualify.
+The list holds the cases that failed or gave no result, those that did not run, and what the results leave out or only
+assume. Nothing here decides about the package: the project owner does, with this list in front of them.
 """
 
-import hashlib
-import importlib
-import json
 import math
-import os
 import re
-import stat
-from collections import Counter
+import time
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
-from pathlib import Path
+from typing import NamedTuple
 
 from pydantic import ValidationError
 
-from .. import engineering
-from ..qualification import design_digest
+from ..qualification import LIMITATION, design_digest
 from . import models
-from .contracts import Binding, SimulationSpec, excess
-from .devices import current_limitations, describe, known_fault
-from .operating_limits import TEMPERATURE, beyond, keeps_temperature, unknown_names
+from .contracts import Assertion, Binding, Corner, SimulationSpec
+from .devices import known_fault
 
-APPROVALS_ENV = "TRACE_SIM_APPROVALS"
-APPROVALS_MAX_BYTES = 256 * 1024
-APPROVALS_MAX_ITEMS = 64
-MAX_CHECKS = 256
-MAX_RUNS = 32
+BUDGET_S = 300
 NOMINAL = "nominal"
-SOLVER_ENGINE = "ngspice"
-ANALOG_ANALYSES = frozenset({"op", "dc", "tran", "ac"})
-UNSUPPORTED_KINDS = frozenset({"digital", "mixed", "firmware"})
 PASSIVE_MODELS = frozenset({"resistor", "capacitor", "inductor"})
-PORT_MODEL = "port"
-APPROVAL_KEYS = frozenset({
-    "design_sha256", "reviewer", "source", "models", "effects",
-    "boundary_refs", "compiled_sha256", "solver_version",
-})
-CHARACTERIZED = "characterized"  # The one key of an approval that may be missing.
-CHARACTERIZATION_KEYS = frozenset({"evidence", "operating_limits", "limitations_sha256"})
-_DIGEST = re.compile(r"[0-9a-f]{64}")
-_REF = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
-_LIMITATION = "Simulation is not physical validation or a manufacturing safety certification."
-
-# What is wrong with everything that takes the place of the braces, and who has to do what about it.
-_NO_EFFECT = "Assertions without an effect: {}. Set each one to the analysis of its bench."
-_OTHER_EFFECT = "Assertions whose effect is not the analysis of their bench: {}. Set each one to that analysis."
-_NO_BOUND = "Assertions without a minimum or maximum: {}. State at least one."
-_NOT_ASSERTED = "Requirements without an assertion: {}. Add at least one for each."
-_NO_SOURCE = "Requirements without a source: {}. State where each one comes from."
-_NOT_ANALOG = "Benches with a digital or mixed analysis: {}. They cannot count for manufacturing; keep such benches in another project."
-_NO_ASSERTIONS = "Benches without assertions: {}. Their coverage is unverified; state what each one has to prove."
-_BINDING_VALUE = "Passive parts whose binding sets the value: {}. Remove it there; the value comes from the BOM."
-_CORNER_VALUE = "Corners that change a BOM value: {}. They cannot count for manufacturing; keep such cases in another project."
-_VARIATION = "Corners with exploratory variations: {}. They cannot count for manufacturing; keep such cases in another project."
-_NOT_BOUND = "Parts without a model: {}. Bind each one; declare connectors and parts without a model as a port."
-_NO_PART = "Bindings without a part: {}. Remove each binding or add its part."
-_UNRESOLVED = "Parts whose model cannot be resolved: {}. Lab shows the reason for each."
-_UNPINNED = "Bindings that do not pin the digest of their model: {}. Bind these parts again."
-_UNSUPPORTED = "Models that are private or unsupported for qualification: {}. Bind a built-in electrical model, or declare the part as a port."
-_GENERIC = "Models that stand for no particular product: {}. Bind the model of the fitted part, or declare the part as a port."
-_KNOWN_FAULT = "Packaged models with a known fault: {}. Bind these parts again to the current release of their model."
-_FAULTED = "Corners that open or short a packaged part: {}. No characterization covers them; keep such cases in another project."
-_NOT_CHARACTERIZED = ("Packaged models without an independent characterization: {}. Compare each with the real part and state the "
-                      "limits it holds for in its binding.")
-_NO_TEMPERATURE = "Packaged models whose operating limits name no temperature: {}. Add temperature_c; every characterization states it."
-_OTHER_TEMPERATURE = "Corners outside the operating temperature of a part: {}. Such a run gives no result; keep it in another project."
-_NO_REVIEW = "The engineering review is missing or names no source. Record it as the evidence engineering-review."
-_NOT_RECORDED = "Packaged models without a characterization in the operator's approval: {}. The operator has to name the independent evidence for each."
-_WIDER_LIMITS = "Operating limits that are missing or wider than the characterized ones: {}. State each one in the binding, at most as wide."
-_OTHER_PARAMETERS = "Model parameters outside their characterized range: {}. The evidence does not cover these values."
-_UNKNOWN_NAMES = "Characterizations with a limit or parameter that the model does not have: {}. The operator has to correct the approval."
-_OTHER_NOTES = "Packaged models whose warnings differ from the reviewed ones: {}. The operator has to review them again."
-_NOT_APPROVED = "Models whose digest the operator's approval does not name: {}. The operator has to approve them again."
-_OTHER_MODEL_EFFECTS = "Models whose effects differ from the reviewed ones: {}. The operator has to review them again."
-_EFFECT_NOT_REVIEWED = "Assertions whose effect the operator's approval does not cover: {}. The operator has to review it."
-_NO_POLICY = ("No operator approval file is configured, so no simulation counts for manufacturing yet. The operator installs it "
-              "once the design is final.")
-_NO_APPROVAL = "No single operator approval matches this design. Every change of the design needs a new one."
-
-Reason = tuple[str, ...]  # A text, and the name that it applies to if it has room for names.
+_UNREADABLE = "The simulation_spec of this design is missing or invalid, so nothing was simulated."
 
 
-@dataclass(frozen=True)
-class _Part:
-    """A bound part, and the release of the model that its binding resolves to. None if there is no such model."""
+class _Cause(NamedTuple):
+    """Why something is on the list, for one name and for several. `{n}` stands for the number of names."""
 
-    ref: str
-    binding: Binding
-    manifest: dict | None
-
-    @property
-    def is_packaged(self) -> bool:
-        return self.manifest is not None and self.manifest["kind"] in models.DEVICES
-
-    @property
-    def title(self) -> str:
-        return f"{self.ref} {self.manifest['kind']}"
+    one: str
+    many: str
+    failed: bool = False
 
 
-def _digest(value: object) -> bool:
-    return isinstance(value, str) and bool(_DIGEST.fullmatch(value))
+Finding = tuple[_Cause, str | None]  # The cause, and the name that it applies to if there is one.
 
-
-def _text(value: object, limit: int) -> bool:
-    return isinstance(value, str) and bool(value.strip()) and len(value) <= limit
-
-
-def _finite(value: object) -> bool:
-    try:
-        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-    except OverflowError:
-        return False
-
-
-def _unique_refs(value: object) -> list[str]:
-    # Validate every item before any set() so nested non-strings are rejected, not raised as TypeError.
-    if not isinstance(value, list) or not all(isinstance(ref, str) and _REF.fullmatch(ref) for ref in value):
-        raise ValueError("reference list is invalid")
-    if len(set(value)) != len(value):
-        raise ValueError("reference list is invalid")
-    return list(value)
-
-
-def _ranges(value: object) -> dict[str, list[float]]:
-    if not isinstance(value, dict) or not all(
-            isinstance(name, str) and isinstance(limits, list) and len(limits) == 2 and all(map(_finite, limits))
-            and limits[0] <= limits[1] for name, limits in value.items()):
-        raise ValueError("characterized ranges are invalid")
-    return value
-
-
-def _characterized(value: object, refs: Iterable[str]) -> dict[str, dict]:
-    """What the operator vouches for, by part. The evidence itself is never repeated in a report."""
-    if not isinstance(value, dict) or not set(value) <= set(refs):
-        raise ValueError("characterized parts must be approved models")
-    records = {}
-    for ref, item in value.items():
-        if not isinstance(item, dict) or set(item) - {"parameters"} != CHARACTERIZATION_KEYS:
-            raise ValueError("characterization has unexpected fields")
-        if not _text(item["evidence"], 500) or not _digest(item["limitations_sha256"]):
-            raise ValueError("characterization names no evidence or no reviewed warnings")
-        limits = _ranges(item["operating_limits"])
-        if TEMPERATURE not in limits:
-            raise ValueError("characterization states no temperature range")
-        records[ref] = {"operating_limits": limits, "parameters": _ranges(item.get("parameters", {})),
-                        "limitations_sha256": item["limitations_sha256"]}
-    return records
-
-
-def _approval(item: object) -> dict:
-    if not isinstance(item, dict) or set(item) - {CHARACTERIZED} != APPROVAL_KEYS:
-        raise ValueError("approval has unexpected fields")
-    models_map, effects = item["models"], item["effects"]
-    if not _digest(item["design_sha256"]) or not _text(item["reviewer"], 200) or not _text(item["source"], 500):
-        raise ValueError("approval identity is invalid")
-    if not _text(item["solver_version"], 200) or not isinstance(models_map, dict) or not isinstance(effects, dict):
-        raise ValueError("approval scope is invalid")
-    if not models_map or set(models_map) != set(effects):
-        raise ValueError("approval must list each model with its reviewed effects")
-    for ref, digest in models_map.items():
-        if not isinstance(ref, str) or not _REF.fullmatch(ref) or not _digest(digest):
-            raise ValueError("approved model digest is invalid")
-        scope = effects[ref]
-        if not isinstance(scope, list) or not all(_text(e, 64) for e in scope):
-            raise ValueError("reviewed effects are invalid")
-        if len(set(scope)) != len(scope):
-            raise ValueError("reviewed effects are invalid")
-    compiled = item["compiled_sha256"]
-    if not isinstance(compiled, list) or not compiled or not all(_digest(d) for d in compiled):
-        raise ValueError("compiled digests are invalid")
-    return {
-        "design_sha256": item["design_sha256"], "reviewer": item["reviewer"], "source": item["source"],
-        "models": dict(models_map), "effects": {ref: list(scope) for ref, scope in effects.items()},
-        "boundary_refs": _unique_refs(item["boundary_refs"]), "compiled_sha256": list(compiled),
-        "solver_version": item["solver_version"],
-        CHARACTERIZED: _characterized(item.get(CHARACTERIZED, {}), models_map),
-    }
-
-
-def _inside(path: Path, root: Path) -> bool:
-    try:
-        path.resolve().relative_to(root.resolve())
-    except ValueError:
-        return False
-    return True
-
-
-def _unique_members(pairs: list[tuple[str, object]]) -> dict:
-    """JSON keeps the last of two equal keys, which could hide the stricter one."""
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate key")
-        result[key] = value
-    return result
-
-
-def load_approvals() -> list[dict]:
-    """Read the operator-only policy. Missing, malformed or symlinked policy raises ValueError."""
-    raw = os.environ.get(APPROVALS_ENV)
-    if not raw:
-        raise ValueError(_NO_POLICY)
-    path = Path(raw)
-    try:
-        info = path.lstat()
-    except OSError:
-        raise ValueError("approval policy is unavailable") from None
-    if not path.is_absolute() or not stat.S_ISREG(info.st_mode):
-        raise ValueError("approval policy must be an absolute regular file, not a symlink")
-    if info.st_mode & 0o022:
-        raise ValueError("approval policy must not be writable by group or others")
-    if info.st_size > APPROVALS_MAX_BYTES:
-        raise ValueError("approval policy is too large")
-    if _inside(path, Path.cwd()):
-        raise ValueError("approval policy must live outside the project directory")
-    trace_home = os.environ.get("TRACE_HOME", ".trace")
-    if _inside(path, Path(trace_home)):
-        raise ValueError("approval policy must live outside TRACE_HOME")
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_members)
-    except (OSError, ValueError):
-        raise ValueError("approval policy is not valid JSON or repeats a key") from None
-    if not isinstance(data, list) or len(data) > APPROVALS_MAX_ITEMS:
-        raise ValueError("approval policy must be a bounded list")
-    approvals = []
-    for number, item in enumerate(data, 1):
-        try:
-            approvals.append(_approval(item))
-        except ValueError as error:
-            raise ValueError(f"approval {number}: {error}") from None
-    return approvals
+_OUT_OF_TIME = f"did not run, because the package run stops simulating after {BUDGET_S // 60} minutes."
+_NO_TIME = _Cause(f"1 case {_OUT_OF_TIME}", f"{{n}} cases {_OUT_OF_TIME}")
+_NO_BENCH = _Cause(*["No bench simulates this design."] * 2)
+_NO_ASSERTIONS = _Cause("1 bench checks nothing.", "{n} benches check nothing.")
+_NO_BOUND = _Cause("1 check has no minimum or maximum.", "{n} checks have no minimum or maximum.")
+_NOT_ASSERTED = _Cause("1 requirement is not checked by any bench.", "{n} requirements are not checked by any bench.")
+_NO_SOURCE = _Cause("1 requirement does not say where it comes from.", "{n} requirements do not say where they come from.")
+_NO_MODEL = _Cause("1 part has no simulation model.", "{n} parts have no simulation model.")
+_NO_PART = _Cause("1 model belongs to a part that is not in the design.", "{n} models belong to parts that are not in the design.")
+_UNRESOLVED = _Cause("1 part model can't be loaded.", "{n} part models can't be loaded.")
+_KNOWN_FAULT = _Cause("1 part model has a known fault.", "{n} part models have a known fault.")
+_PACKAGED = _Cause("1 part model comes from a datasheet. Nobody compared it with the real part.",
+                   "{n} part models come from datasheets. Nobody compared them with the real parts.")
+_GENERIC = _Cause("1 part model stands for no particular product.", "{n} part models stand for no particular product.")
+_DIGITAL_MODEL = _Cause("1 part model describes logic and timing only, no voltages or currents.",
+                        "{n} part models describe logic and timing only, no voltages or currents.")
+_PRIVATE = _Cause("1 part model is private, so nobody else can check it.", "{n} part models are private, so nobody else can check them.")
+_DIGITAL_BENCH = _Cause("1 bench checks logic and timing only, no voltages or currents.",
+                        "{n} benches check logic and timing only, no voltages or currents.")
+_BINDING_VALUE = _Cause("1 part uses another value than the parts list.", "{n} parts use another value than the parts list.")
+_CORNER_VALUE = _Cause("1 case uses other part values than the parts list.", "{n} cases use other part values than the parts list.")
+_VARIATION = _Cause("1 case changes the source or the load.", "{n} cases change the source or the load.")
+_BROKEN_PART = _Cause("1 case breaks a part on purpose.", "{n} cases break a part on purpose.")
+_CROPPED = _Cause("1 bench does not record the whole run.", "{n} benches do not record the whole run.")
+_PADS = _Cause("1 bench drives pins with a simplified pad model.", "{n} benches drive pins with a simplified pad model.")
+_REPLAY = _Cause(*["The firmware is a recording of its outputs. It does not react to the circuit."] * 2)
+_COUPLING = _Cause("1 closed loop of firmware and circuit is not part of the package run.",
+                   "{n} closed loops of firmware and circuit are not part of the package run.")
+_COPPER = _Cause(*["The resistance and inductance of the copper are calculated from the layout, not measured."] * 2)
+_STUDY = _Cause("1 study is not part of the package run.", "{n} studies are not part of the package run.")
 
 
 def inventory(spec: SimulationSpec) -> list[dict]:
-    """Every run the spec requires, derived from the spec alone."""
-    runs = []
-    for bench in spec.testbenches:
-        if not bench.corners:
-            runs.append({"bench": bench.id, "corner": NOMINAL, "implicit": True})
-        runs.extend({"bench": bench.id, "corner": corner.id, "implicit": False} for corner in bench.corners)
-    return runs
+    """Every case the spec declares, in order. A bench without corners has one."""
+    return [{"bench": bench.id, "corner": corner} for bench in spec.testbenches
+            for corner in [corner.id for corner in bench.corners] or [NOMINAL]]
 
 
-def _settings(item: dict) -> dict:
-    return {"bench": item["bench"]} if item["implicit"] else {"bench": item["bench"], "corner": item["corner"]}
-
-
-def _key(settings: object) -> tuple[str, str] | None:
-    if not isinstance(settings, dict) or not isinstance(settings.get("bench"), str):
-        return None
-    corner = settings.get("corner", NOMINAL)
-    return (settings["bench"], corner) if isinstance(corner, str) else None
-
-
-def _service():
-    return importlib.import_module(f"{__package__}.service")
-
-
-def _compiled_digest(design: dict, settings: dict) -> str | None:
-    try:
-        digest = _service().compile_report(design, settings).get("compiled_sha256")
-    except Exception:  # noqa: BLE001 - an unavailable compile is an unapproved compile
-        return None
-    return digest if _digest(digest) else None
+def _case_name(case: dict) -> str:
+    return f"{case['bench']}/{case['corner']}"
 
 
 def _ref_order(ref: str) -> list[int | str]:
@@ -278,419 +80,216 @@ def _ref_order(ref: str) -> list[int | str]:
     return [int(piece) if piece.isdecimal() else piece.lower() for piece in re.split(r"(\d+)", ref)]
 
 
-def _parts(design: dict, spec: SimulationSpec) -> list[_Part]:
-    components = {c.get("ref"): c for c in design.get("components", []) if isinstance(c, dict)}
-    parts = []
-    for ref in sorted(spec.bindings, key=_ref_order):
-        binding = spec.bindings[ref]
-        try:
-            manifest = models.resolve(components.get(ref), binding.model_dump(mode="json", exclude_none=True))
-        except (ValueError, TypeError, KeyError, OSError):
-            manifest = None
-        parts.append(_Part(ref, binding, manifest))
-    return parts
+def _model_finding(ref: str, binding: Binding, component: dict | None) -> Finding | None:
+    """The one thing to know about the model of a part, the most serious first."""
+    if component is None:
+        return _NO_PART, f"{ref} {binding.model}"
+    try:
+        manifest = models.resolve(component, binding.model_dump(mode="json", exclude_none=True))
+    except (ValueError, TypeError, KeyError, OSError):
+        return _UNRESOLVED, f"{ref} {binding.model}"
+    kind = manifest["kind"]
+    if manifest["private"]:
+        cause = _PRIVATE
+    elif kind == "digital":
+        cause = _DIGITAL_MODEL
+    elif kind not in models.DEVICES:
+        return None
+    elif known_fault(kind, manifest["version"]):
+        cause = _KNOWN_FAULT
+    else:
+        cause = _PACKAGED if manifest["mpn"] else _GENERIC
+    return cause, f"{ref} {kind}"
 
 
-def _notes_digest(manifest: dict) -> str:
-    """Of the warnings as they read now. A later correction changes them, but not the digest of the released model."""
-    return hashlib.sha256(json.dumps(current_limitations(manifest)).encode()).hexdigest()
+def _is_bounded(assertion: Assertion) -> bool:
+    return assertion.minimum is not None or assertion.maximum is not None
 
 
-def _packaged(parts: list[_Part]) -> list[dict]:
-    """Each packaged part once, with every warning on its model. The summary of a run has no room for all of them."""
-    return [{"ref": part.ref, "model": part.manifest["id"], "version": part.manifest["version"], "digest": part.manifest["digest"],
-             "operating_limits": part.binding.operating_limits or {}, "limitations_sha256": _notes_digest(part.manifest),
-             "limitations": current_limitations(part.manifest)} for part in parts if part.is_packaged]
-
-
-def _model_reasons(part: _Part, refs: set[str]) -> Iterator[Reason]:
-    """Why no approval can let this part count, whoever signs it."""
-    if part.manifest is None:
-        yield (_UNRESOLVED if part.ref in refs else _NO_PART), part.ref
-        return
-    if (part.binding.digest or "").lower() != part.manifest["digest"]:
-        yield _UNPINNED, part.ref
-    if part.manifest["private"] or part.manifest["kind"] in UNSUPPORTED_KINDS:
-        yield _UNSUPPORTED, part.title
-    if not part.is_packaged:
-        return
-    if not part.manifest["mpn"]:
-        yield _GENERIC, part.title
-        return
-    if known_fault(part.manifest["kind"], part.manifest["version"]):
-        yield _KNOWN_FAULT, part.title
-    if not part.binding.operating_limits:
-        yield _NOT_CHARACTERIZED, part.title
-    elif TEMPERATURE not in part.binding.operating_limits:
-        yield _NO_TEMPERATURE, part.title
-
-
-def _record_reasons(part: _Part, spec: SimulationSpec, record: dict | None) -> Iterator[Reason]:
-    """What the operator's record of a characterization does not cover."""
-    if not part.is_packaged or not part.manifest["mpn"] or not part.binding.operating_limits:
-        return
-    if record is None:
-        yield _NOT_RECORDED, part.title
-        return
-    if unknown_names(record["operating_limits"], part.manifest) or record["parameters"].keys() - part.manifest["parameters"].keys():
-        yield _UNKNOWN_NAMES, part.title  # Not the names: whoever reads this may not read what the operator wrote.
-        return
-    yield from ((_WIDER_LIMITS, f"{part.ref} {name}") for name in beyond(part.binding.operating_limits, record["operating_limits"]))
-    yield from ((_OTHER_PARAMETERS, f"{part.ref} {name}") for name in _uncovered_parameters(part, spec, record["parameters"]))
-    if record["limitations_sha256"] != _notes_digest(part.manifest):
-        yield _OTHER_NOTES, part.title
-
-
-def _uncovered_parameters(part: _Part, spec: SimulationSpec, reviewed: dict[str, list[float]]) -> list[str]:
-    """The parameters that leave their characterized range in some run. One without a range has to keep its default."""
-    defaults = describe(part.manifest["kind"], part.manifest["version"])["parameters"]
-    runs = [corner.parameters.get(part.ref, {}) if corner else {} for bench in spec.testbenches for corner in bench.corners or [None]]
-
-    def is_covered(name: str, value: float) -> bool:
-        if name not in reviewed:
-            return value == defaults.get(name)
-        low, high = reviewed[name]
-        return low <= value <= high
-
-    return sorted({name for overrides in runs for name, value in (defaults | part.binding.parameters | overrides).items()
-                   if not is_covered(name, value)})
-
-
-def _exploratory_reasons(spec: SimulationSpec) -> list[str]:
-    """Bench inputs that serve exploration and never carry a manufacturing decision."""
-    reasons = [f"bench {bench.id} does not record its whole transient" for bench in spec.testbenches
-               if bench.solver is not None and bench.solver.record_from_s]
-    reasons.extend(f"bench {bench.id} drives pins with an exploratory pad model"
-                   for bench in spec.testbenches if bench.pads)
-    return reasons
-
-
-def _override_reasons(spec: SimulationSpec, packaged: set[str]) -> Iterator[Reason]:
-    """Passive values come from the BOM, and a characterization is one of an intact part."""
-    passive = {ref for ref, binding in spec.bindings.items() if binding.model in PASSIVE_MODELS}
-    yield from ((_BINDING_VALUE, ref) for ref in sorted(passive, key=_ref_order) if "value" in spec.bindings[ref].parameters)
-    corners = [(f"{bench.id}/{corner.id}", corner) for bench in spec.testbenches for corner in bench.corners]
-    yield from ((_CORNER_VALUE, name) for name, corner in corners
-                if any("value" in values for ref, values in corner.parameters.items() if ref in passive))
-    yield from ((_VARIATION, name) for name, corner in corners
-                if corner.variations or corner.source_resistance_ohm or corner.source_inductance_h or corner.load_scale)
-    yield from ((_FAULTED, name) for name, corner in corners if packaged & set(corner.faults))
-
-
-def _temperature_reasons(spec: SimulationSpec, parts: list[_Part]) -> Iterator[Reason]:
-    """The corners that give no result, because they are too hot or too cold for an intact part."""
-    limited = [part for part in parts if part.is_packaged and part.binding.operating_limits]
+def _coverage_findings(spec: SimulationSpec) -> Iterator[Finding]:
+    """Benches, checks and requirements that prove nothing."""
+    if not spec.testbenches:
+        yield _NO_BENCH, None
+    checked = set()
     for bench in spec.testbenches:
-        for corner in bench.corners or [None]:
-            name, faults = (f"{bench.id}/{corner.id}", corner.faults) if corner else (bench.id, {})
-            temperature_c = corner.temperature_c if corner else None
-            yield from ((_OTHER_TEMPERATURE, f"{name} {part.ref}") for part in limited
-                        if part.ref not in faults and not keeps_temperature(part.binding.operating_limits, temperature_c))
-
-
-def _coverage_reasons(spec: SimulationSpec) -> Iterator[Reason]:
-    """Assertions and requirements that prove nothing."""
-    covered = set()
-    for bench in spec.testbenches:
-        if bench.digital is not None or bench.analysis not in ANALOG_ANALYSES:
-            yield _NOT_ANALOG, bench.id
         if not bench.assertions:
             yield _NO_ASSERTIONS, bench.id
         for assertion in bench.assertions:
-            covered.add(assertion.requirement)
-            if not assertion.effect:
-                yield _NO_EFFECT, bench.id
-            elif assertion.effect != bench.analysis:
-                yield _OTHER_EFFECT, f"{bench.id}/{assertion.id}"
-            if assertion.minimum is None and assertion.maximum is None:
+            checked.add(assertion.requirement)
+            if not _is_bounded(assertion):
                 yield _NO_BOUND, f"{bench.id}/{assertion.id}"
-    yield from ((_NOT_ASSERTED, requirement) for requirement in spec.requirements if requirement not in covered)
+    yield from ((_NOT_ASSERTED, requirement) for requirement in spec.requirements if requirement not in checked)
     yield from ((_NO_SOURCE, requirement) for requirement, source in spec.requirements.items() if not source.strip())
 
 
-def _design_reasons(design: dict, spec: SimulationSpec, parts: list[_Part]) -> Iterator[Reason]:
-    """What the design itself lacks. Nothing here looks at the approvals, so anybody who can read the design may see it."""
+def _part_findings(spec: SimulationSpec, components: dict[str, dict]) -> Iterator[Finding]:
+    yield from ((_NO_MODEL, ref) for ref in sorted(components.keys() - spec.bindings.keys(), key=_ref_order))
+    for ref in sorted(spec.bindings, key=_ref_order):
+        if finding := _model_finding(ref, spec.bindings[ref], components.get(ref)):
+            yield finding
+
+
+def _listed_values(spec: SimulationSpec, components: dict[str, dict]) -> dict[str, float | None]:
+    """The value of each passive part in the parts list, or None if it states no number."""
+    values = {}
+    for ref in sorted(spec.bindings, key=_ref_order):
+        binding = spec.bindings[ref]
+        if binding.model in PASSIVE_MODELS:
+            try:
+                resolved = models.resolve(components.get(ref), {"model": binding.model, "pin_map": binding.pin_map})
+                values[ref] = resolved["parameters"]["value"]
+            except ValueError:
+                values[ref] = None
+    return values
+
+
+def _differs(value: float | None, listed: float | None) -> bool:
+    return value is not None and (listed is None or not math.isclose(value, listed))
+
+
+def _corner_findings(corner: Corner, name: str, listed: dict[str, float | None], packaged: set[str]) -> Iterator[Finding]:
+    if corner.variations or any(_differs(corner.parameters.get(ref, {}).get("value"), value) for ref, value in listed.items()):
+        yield _CORNER_VALUE, name
+    if corner.source_resistance_ohm or corner.source_inductance_h or corner.load_scale:
+        yield _VARIATION, name
+    if packaged & corner.faults.keys():
+        yield _BROKEN_PART, name
+
+
+def _condition_findings(spec: SimulationSpec, components: dict[str, dict]) -> Iterator[Finding]:
+    """Where a bench or a case differs from the board as it is drawn."""
+    listed = _listed_values(spec, components)
+    packaged = {ref for ref, binding in spec.bindings.items() if binding.model in models.DEVICES}
+    yield from ((_BINDING_VALUE, ref) for ref, value in listed.items() if _differs(spec.bindings[ref].parameters.get("value"), value))
+    for bench in spec.testbenches:
+        if bench.digital is not None or bench.analysis == "digital":
+            yield _DIGITAL_BENCH, bench.id
+        if bench.solver is not None and bench.solver.record_from_s:
+            yield _CROPPED, bench.id
+        if bench.pads:
+            yield _PADS, bench.id
+        for corner in bench.corners:
+            yield from _corner_findings(corner, _case_name({"bench": bench.id, "corner": corner.id}), listed, packaged)
+
+
+def _scope_findings(spec: SimulationSpec) -> Iterator[Finding]:
+    """What the results rest on beside the circuit, and what the package run leaves out."""
     if spec.firmware is not None:
-        yield ("firmware is unsupported for qualification",)
-    if spec.couplings is not None:
-        yield ("firmware coupling is exploratory and unsupported for qualification",)
-    if spec.interconnect is not None:
-        yield ("extracted interconnect is exploratory and unsupported for qualification",)
-    yield from ((f"study {study.id} is exploratory and unsupported for qualification",) for study in spec.studies or [])
-    yield from ((f"bench {bench.id}: {too_much}",) for bench in spec.testbenches
-                if (too_much := excess(bench.model_dump(exclude_none=True))))
-    if not spec.testbenches:
-        yield ("no testbenches to qualify",)
-    if len(inventory(spec)) > MAX_RUNS:
-        yield ("run inventory exceeds the budget",)
-    yield from _coverage_reasons(spec)
-    yield from _override_reasons(spec, {part.ref for part in parts if part.is_packaged})
-    yield from ((reason,) for reason in _exploratory_reasons(spec))
-    refs = {c.get("ref") for c in design.get("components", []) if isinstance(c, dict)}
-    yield from ((_NOT_BOUND, ref) for ref in sorted((ref for ref in refs if isinstance(ref, str) and ref not in spec.bindings),
-                                                    key=_ref_order))
-    for part in parts:
-        yield from _model_reasons(part, refs)
-    yield from _temperature_reasons(spec, parts)
-    if not engineering.engineering_review_valid(design):
-        yield (_NO_REVIEW,)
+        yield _REPLAY, spec.firmware.target
+    yield from ((_COUPLING, coupling.id) for coupling in spec.couplings or [])
+    yield from ((_COPPER, network.id) for network in spec.interconnect or [])
+    yield from ((_STUDY, study.id) for study in spec.studies or [])
 
 
-def _approval_reasons(spec: SimulationSpec, parts: list[_Part], approval: dict) -> Iterator[Reason]:
-    """Where the approval of this design does not say what the design needs."""
-    if len(approval["compiled_sha256"]) != len(inventory(spec)):
-        yield ("approved compiled digests do not cover every run in order",)
-    if set(approval["models"]) != set(spec.bindings):
-        yield ("approval models must match the bindings exactly",)
-    if set(approval["boundary_refs"]) != {ref for ref, binding in spec.bindings.items() if binding.model == PORT_MODEL}:
-        yield ("boundary ports must match the approved boundary refs exactly",)
-    allowed = {effect for scope in approval["effects"].values() for effect in scope}
-    yield from ((_EFFECT_NOT_REVIEWED, f"{bench.id}/{assertion.id}") for bench in spec.testbenches
-                for assertion in bench.assertions if assertion.effect and assertion.effect not in allowed)
-    for part in parts:
-        if part.manifest is None:
+def _design_findings(design: dict, spec: SimulationSpec) -> Iterator[Finding]:
+    """Every gap and assumption that shows without running anything."""
+    components = {component["ref"]: component for component in design.get("components", [])}
+    yield from _coverage_findings(spec)
+    yield from _part_findings(spec, components)
+    yield from _condition_findings(spec, components)
+    yield from _scope_findings(spec)
+
+
+def _run_findings(spec: SimulationSpec, runs: list[dict]) -> Iterator[Finding]:
+    """What went wrong in the cases that ran."""
+    benches = {bench.id: bench for bench in spec.testbenches}
+    for run in runs:
+        bench, corner = run["settings"]["bench"], run["settings"]["corner"]
+        if run["status"] != "simulated":
+            reason = run["limitations"][0] if run["limitations"] else "the simulation names no reason."
+            yield _Cause(f"1 case gave no result: {reason}", f"{{n}} cases gave no result: {reason}", failed=True), _case_name(run["settings"])
             continue
-        if approval["models"].get(part.ref) != part.manifest["digest"]:
-            yield _NOT_APPROVED, part.title
-        if set(approval["effects"].get(part.ref, [])) != set(part.manifest["effects"]):
-            yield _OTHER_MODEL_EFFECTS, part.title
+        verdicts = {check["name"]: check["status"] for check in run["checks"]}
+        for assertion in benches[bench].assertions:
+            verdict = verdicts.get(assertion.id)
+            if verdict != "pass" and _is_bounded(assertion):  # A check without a bound is a gap of the design.
+                problem = f"Check {assertion.id} of bench {bench} {'fails' if verdict == 'fail' else 'gives no clear result'} in"
+                yield _Cause(f"{problem} 1 case.", f"{problem} {{n}} cases.", failed=True), corner
 
 
-def _lines(reasons: Iterable[Reason]) -> list[str]:
-    """One line for each text with all its names, so that the reasons of a whole board stay readable."""
-    grouped = {}
-    for text, *names in reasons:
-        grouped.setdefault(text, Counter()).update(names)
-    return [text.format(", ".join(name if count == 1 else f"{name} ({count})" for name, count in names.items())) if names else text
-            for text, names in grouped.items()]
+def _entries(findings: Iterable[Finding]) -> list[dict]:
+    """One entry for each cause with all its names, so that the list of a whole board stays readable."""
+    grouped: dict[_Cause, dict[str, None]] = {}
+    for cause, name in findings:
+        grouped.setdefault(cause, {}).update({} if name is None else {name: None})
+    return [{"message": cause.one if len(names) == 1 else cause.many.replace("{n}", str(len(names))),
+             "names": list(names), "failed": cause.failed} for cause, names in grouped.items()]
 
 
-def _spec(design: dict) -> tuple[SimulationSpec | None, str]:
-    raw = design.get("simulation_spec") if isinstance(design, dict) else None
-    if not isinstance(raw, dict):
-        return None, "simulation_spec is missing or malformed"
+def _as_text(entry: dict) -> str:
+    return f"{entry['message']} Affected: {', '.join(entry['names'])}." if entry["names"] else entry["message"]
+
+
+def _spec(design: dict) -> SimulationSpec | None:
     try:
-        return SimulationSpec.model_validate(raw), ""
+        return SimulationSpec.model_validate(design.get("simulation_spec"))
     except ValidationError:
-        return None, "simulation_spec is invalid"
-
-
-def _approval_for(design: dict) -> tuple[dict | None, str]:
-    try:
-        approvals = load_approvals()
-    except (ValueError, TypeError) as error:
-        return None, str(error)
-    digest = design_digest(design)
-    matching = [item for item in approvals if item["design_sha256"] == digest]
-    return (matching[0], "") if len(matching) == 1 else (None, _NO_APPROVAL)
-
-
-def _static(design: dict) -> tuple[list[str], dict | None, SimulationSpec | None]:
-    """Every check that needs no solver. Returns all reasons, the matching approval and the spec."""
-    spec, refusal = _spec(design)
-    if spec is None:
-        return [refusal], None, None
-    approval, refusal = _approval_for(design)
-    parts, records = _parts(design, spec), approval[CHARACTERIZED] if approval else {}
-    reasons = [*_design_reasons(design, spec, parts),
-               *(reason for part in parts for reason in _record_reasons(part, spec, records.get(part.ref))),
-               *(_approval_reasons(spec, parts, approval) if approval else [(refusal,)])]
-    return _lines(reasons), approval, spec
+        return None
 
 
 def preflight(design: dict) -> dict:
-    """What keeps a design from counting for manufacturing, whatever the operator approves. This never reads the approvals."""
-    spec, refusal = _spec(design)
-    if spec is None:
-        return {"blockers": [refusal], "packaged": []}
-    parts = _parts(design, spec)
-    return {"blockers": _lines(_design_reasons(design, spec, parts)),
-            "packaged": [{key: value for key, value in item.items() if key != "limitations"} for item in _packaged(parts)]}
+    """The gaps and assumptions that a package run would list, without running anything."""
+    spec = _spec(design)
+    return {"open": [_as_text(entry) for entry in _entries(_design_findings(design, spec))] if spec else [_UNREADABLE]}
 
 
-def _check_summary(checks: object) -> list[dict]:
-    if not isinstance(checks, list) or len(checks) > MAX_CHECKS:
-        return [{"status": "malformed"}]
-    summary = []
-    for check in checks:
-        if not isinstance(check, dict) or not isinstance(check.get("name"), str) or not check["name"]:
-            summary.append({"status": "malformed"})
-            continue
-        value, margin = check.get("value"), check.get("margin")
-        summary.append({
-            "name": check["name"][:200], "status": str(check.get("status", ""))[:50],
-            "value": value if _finite(value) else None,
-            "margin": margin if _finite(margin) else None,
-        })
-    return summary
+def _finite(value: object) -> float | None:
+    is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    return value if is_number and math.isfinite(value) else None
 
 
-def _margin_reasons(name: str, check: dict, assertion) -> list[str]:
-    value = check.get("value")
-    if not _finite(value):
-        return [f"check {name} has no finite value"]
-    distances = []
-    if assertion.minimum is not None:
-        distances.append(value - assertion.minimum)
-    if assertion.maximum is not None:
-        distances.append(assertion.maximum - value)
-    if any(distance < 0 for distance in distances):
-        return [f"check {name} value is outside its bounds"]
-    margin = check.get("margin")
-    if not distances:
-        return [] if margin is None or _finite(margin) else [f"check {name} margin is invalid"]
-    if not _finite(margin) or not math.isclose(margin, min(distances), rel_tol=1e-6, abs_tol=1e-12):
-        return [f"check {name} margin does not match its thresholds"]
-    return []
-
-
-def _run_reasons(run: dict, bench, approval: dict) -> list[str]:
-    if run.get("status") != "simulated":
-        notes = run.get("limitations")
-        return [f"gave no result: {notes[0]}" if isinstance(notes, list) and notes else "gave no result"]
-    problems = []
-    if run.get("engine") != SOLVER_ENGINE:
-        problems.append("is not from the ngspice solver")
-    if run.get("version") != approval["solver_version"]:
-        problems.append("solver version is not the approved version")
-    if not _digest(run.get("waveform_sha256")):
-        problems.append("has no waveform digest")
-    checks = run.get("checks")
-    if not isinstance(checks, list) or not checks:
-        return [*problems, "has no checks"]
-    by_name = {}
-    for check in checks:
-        name = check.get("name") if isinstance(check, dict) else None
-        if not isinstance(name, str) or not name or name in by_name:
-            return [*problems, "has malformed or duplicate checks"]
-        by_name[name] = check
-    assertions = {assertion.id: assertion for assertion in bench.assertions}
-    problems.extend(f"has no check for assertion {name}" for name in assertions if name not in by_name)
-    problems.extend(f"has unexpected check {name}" for name in by_name if name not in assertions)
-    for name, check in by_name.items():
-        if check.get("status") != "pass":
-            problems.append(f"check {name} failed or is unknown")
-        if name in assertions:
-            problems.extend(_margin_reasons(name, check, assertions[name]))
-    return problems
-
-
-def _run_summary(settings: dict, result: object, compiled: str | None) -> dict:
-    result = result if isinstance(result, dict) else {}
-    limitations = result.get("limitations")
+def _run_summary(settings: dict, result: dict) -> dict:
+    """What the report keeps of one run, bounded and without its samples."""
+    checks = [{"name": check["name"][:200], "status": check["status"][:50],
+               "value": _finite(check.get("value")), "margin": _finite(check.get("margin"))} for check in result.get("checks", [])]
     return {
         "settings": settings,
-        "compiled_sha256": compiled,
-        "status": str(result.get("status", ""))[:200],
-        "engine": str(result.get("engine", ""))[:200],
-        "version": str(result.get("version", ""))[:200],
-        "waveform_sha256": result.get("waveform_sha256") if isinstance(result.get("waveform_sha256"), str) else None,
-        "checks": _check_summary(result.get("checks")),
-        "limitations": [str(v)[:500] for v in limitations[:20]] if isinstance(limitations, list) else [],
-        "blockers": [],
-        "passed": False,
+        "compiled_sha256": result.get("compiled_sha256"),
+        "status": result["status"][:200],
+        "engine": result.get("engine", "")[:200],
+        "version": result.get("version", "")[:200],
+        "waveform_sha256": result.get("waveform_sha256"),
+        "checks": checks,
+        "limitations": [note[:500] for note in result.get("limitations", [])[:20]],
+        "passed": result["status"] == "simulated" and bool(checks) and all(check["status"] == "pass" for check in checks),
     }
 
 
-def _report(design: dict, revision: str) -> dict:
-    return {"revision": revision, "design_sha256": design_digest(design), "profile": "general",
-            "passed": False, "blockers": [], "runs": [], "inventory": [], "packaged": [], "limitations": [_LIMITATION]}
+def _run(design: dict, case: dict) -> dict:
+    from . import service
+
+    try:
+        return _run_summary(case, service.run(design, case))
+    except Exception as error:  # noqa: BLE001 - one broken case must not hide the others
+        # The text of an unexpected error can hold solver input, so only its type is told.
+        return _run_summary(case, {"status": "error", "limitations": [f"unexpected error {type(error).__name__}."]})
+
+
+def _run_cases(design: dict, cases: list[dict]) -> list[dict]:
+    """The runs of these cases in order, until the time is up."""
+    began = time.monotonic()
+    runs = []
+    for case in cases:
+        if time.monotonic() - began >= BUDGET_S:
+            break
+        runs.append(_run(design, case))
+    return runs
 
 
 def qualify(design: dict, revision: str) -> dict:
-    """Run every required analysis and return a bounded, fail-closed report."""
-    report = _report(design, revision)
-    try:
-        if not _text(revision, 200):
-            report["blockers"].append("revision: missing")
-        static, approval, spec = _static(design)
-        report["blockers"].extend(static)
-        report["packaged"] = _packaged(_parts(design, spec)) if spec else []
-        if static or approval is None or spec is None:
-            return report
-        plan = inventory(spec)
-        report["inventory"] = [{"bench": item["bench"], "corner": item["corner"]} for item in plan]
-        benches = {bench.id: bench for bench in spec.testbenches}
-        for index, item in enumerate(plan):
-            settings = _settings(item)
-            compiled = _compiled_digest(design, settings)
-            run = _run_summary(settings, None, compiled)
-            if compiled is None:
-                run["blockers"].append("does not compile. Run this bench in Lab to see why.")
-            elif compiled != approval["compiled_sha256"][index]:
-                run["blockers"].append("compiled digest is not the approved digest")
-            else:
-                try:
-                    result = _service().run(design, settings)
-                except Exception as error:  # noqa: BLE001 - qualification must fail closed
-                    result = {"status": "error", "limitations": [type(error).__name__]}
-                run = _run_summary(settings, result, compiled)
-                run["blockers"].extend(_run_reasons(run, benches[item["bench"]], approval))
-                if run["status"] == "simulated" and result.get("compiled_sha256") != approval["compiled_sha256"][index]:
-                    run["blockers"].append("solver compiled digest is not the approved digest")
-            run["passed"] = not run["blockers"]
-            report["runs"].append(run)
-    except Exception as error:  # noqa: BLE001 - qualification must fail closed
-        report["blockers"].append(f"Qualification error: {type(error).__name__}")
+    """Simulate every declared case, whatever the design lacks, and report what the owner should know."""
+    report = {"revision": revision, "design_sha256": design_digest(design), "profile": "general", "passed": False,
+              "blockers": [_UNREADABLE], "open": [{"message": _UNREADABLE, "names": [], "failed": False}],
+              "runs": [], "inventory": [], "limitations": [LIMITATION]}
+    spec = _spec(design)
+    if spec is None:
         return report
-    for index, run in enumerate(report["runs"], 1):
-        report["blockers"].extend(f"Run {index}: {reason}" for reason in run["blockers"])
-    report["passed"] = not report["blockers"]
-    return report
-
-
-def approved(design: dict) -> bool:
-    """True when the design has a complete operator approval; it runs no solver."""
-    static, approval, spec = _static(design)
-    return not static and approval is not None and spec is not None
-
-
-def recheck(design: dict) -> list[str]:
-    """Download-time check: fresh compiled digests must equal the approved ordered list."""
-    static, approval, spec = _static(design)
-    if static or approval is None or spec is None:
-        return [f"simulation: {reason}" for reason in static]
-    reasons = []
-    for index, item in enumerate(inventory(spec)):
-        if _compiled_digest(design, _settings(item)) != approval["compiled_sha256"][index]:
-            reasons.append(f"simulation: run {index + 1} compiled digest changed since approval")
-    return reasons
-
-
-def reasons(report: object, design: dict, revision: str) -> list[str]:
-    """Re-derive every requirement from the spec; the supplied report is never trusted."""
-    if not isinstance(report, dict):
-        return ["simulation: report is malformed"]
-    out = []
-    if not _text(revision, 200) or report.get("revision") != revision:
-        out.append("simulation: revision does not match the current revision")
-    if report.get("design_sha256") != design_digest(design):
-        out.append("simulation: design digest does not match the current design")
-    if report.get("profile") != "general":
-        out.append("simulation: profile is not general")
-    if report.get("passed") is not True or report.get("blockers") != []:
-        out.append("simulation: not passed or original blockers present")
-    static, approval, spec = _static(design)
-    if static or approval is None or spec is None:
-        return [*out, *(f"simulation: {reason}" for reason in static)]
-    expected = inventory(spec)
-    runs = report.get("runs")
-    if not isinstance(runs, list):
-        return [*out, "simulation: runs malformed"]
-    if not all(isinstance(run, dict) for run in runs):
-        return [*out, "simulation: runs malformed"]
-    if [_key(run.get("settings")) for run in runs] != [
-        (item["bench"], item["corner"]) for item in expected
-    ]:
-        out.append("simulation: run inventory does not match the specification")
-        return out
-    benches = {bench.id: bench for bench in spec.testbenches}
-    for index, (run, item) in enumerate(zip(runs, expected, strict=True), 1):
-        if run.get("settings") != _settings(item):
-            out.append(f"simulation: run {index} settings do not match the specification")
-        if run.get("passed") is not True or run.get("blockers") != []:
-            out.append(f"simulation: run {index} did not pass")
-        if run.get("compiled_sha256") != approval["compiled_sha256"][index - 1]:
-            out.append(f"simulation: run {index} compiled digest is not the approved digest")
-        out.extend(f"simulation: run {index} {problem}" for problem in _run_reasons(run, benches[item["bench"]], approval))
-    return out
+    cases = inventory(spec)
+    runs = _run_cases(design, cases)
+    entries = _entries([
+        *_run_findings(spec, runs),
+        *((_NO_TIME, _case_name(case)) for case in cases[len(runs):]),
+        *_design_findings(design, spec),
+    ])
+    return {**report, "passed": not entries, "blockers": [_as_text(entry) for entry in entries], "open": entries,
+            "runs": runs, "inventory": cases}

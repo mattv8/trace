@@ -16,7 +16,7 @@ from .devices import current_limitations, known_fault, versions
 from .evaluation import DISPLAY_POINTS, Verdict, waveform_digest
 from .firmware import replay
 
-LIMIT = "Schematic simulation only. Ratings, layout and physical operation require independent review."
+LIMIT = "Schematic simulation only. It does not check ratings, layout or physical operation."
 
 
 def _hash(data: object) -> str:
@@ -173,7 +173,7 @@ def inspect_design(design: dict) -> dict:
         diagnostics.append({"code": "NO_BENCH", "message": "Declare a testbench to run this design."})
     diagnostics += _release_notices(resolved)
     if unverified:
-        diagnostics.append({"code": "UNVERIFIED", "message": "Model approximations are exploratory; qualification requires independent evidence."})
+        diagnostics.append({"code": "UNVERIFIED", "message": "The part models are approximations. Nobody compared them with the real parts."})
     required = set(spec.get("requirements", {}))
     exercised = {a["requirement"] for b in spec.get("testbenches", []) for a in b.get("assertions", [])}
     coverage = {"resolved": len(parts) - len(missing), "total": len(parts), "missing": missing,
@@ -416,7 +416,7 @@ def run(design: dict, settings: dict, allowance: Allowance | None = None, record
     if design["simulation_spec"].get("firmware"):
         limitations.append("Recorded GPIO replay, not live firmware execution or feedback.")
     if "generator" in compiled:
-        limitations.append("A signal generator drives this run beside or instead of the declared sources. It never counts for qualification.")
+        limitations.append("A signal generator drives this run beside or instead of the declared sources. Such a run is not part of the package run.")
     if info["coverage"]["unverified"]:
         limitations.append("Unverified models: results apply to the declared approximations only.")
     limitations = list(dict.fromkeys(limitations))
