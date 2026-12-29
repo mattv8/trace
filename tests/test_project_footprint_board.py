@@ -114,11 +114,14 @@ def test_sot666_rotated_pad_clearance_and_board_roundtrip(tmp_path):
 
 @pytest.mark.skipif(not shutil.which("kicad-cli"), reason="KiCad CLI unavailable")
 @pytest.mark.kicad
-def test_sot666_native_kicad_parity(tmp_path):
+@pytest.mark.parametrize("mask_margin", [None, 0.05], ids=["default", "footprint-mask-margin"])
+def test_sot666_native_kicad_parity(tmp_path, mask_margin):
     source, output = tmp_path / "source", tmp_path / "output"
     source.mkdir()
     data = design()
     data["components"][0].update(rotation=90, pins={str(i): f"N{i}" for i in range(1, 7)})
+    if mask_margin is not None:
+        data["project_footprints"]["part"]["solder_mask_margin"] = mask_margin
     data["project_footprints"]["part"]["pads"] = [
         {"number": str(i + 1), "x": -0.8 if i < 3 else 0.8, "y": (i % 3 - 1) * 0.5,
          "width": 0.99, "height": 0.30, "shape": "roundrect", "roundrect_rratio": 0.25,

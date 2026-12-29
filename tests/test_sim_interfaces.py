@@ -824,3 +824,41 @@ def test_result_rejects_record_claiming_another_revision(store):
     result_id = tools._persist(store, "demo", public_revision, {"revision": private_revision, "checks": []})
     with pytest.raises(ValueError, match="invalid"):
         tools.read_result(store, "demo", result_id, public_revision, hosted=True)
+
+
+def test_model_bind_cleans_boundary_refs_when_leaving_port(tmp_path, monkeypatch):
+    def generate(design, destination, earlier_no_connects=()):
+        (destination / "design.json").write_text(json.dumps(design))
+        for name in ("board.kicad_pro", "board.kicad_sch", "board.kicad_pcb"):
+            (destination / name).write_text(name)
+        return []
+
+    monkeypatch.setattr(engine, "generate", generate)
+    project = Store(tmp_path)
+    saved = project.save(
+        {
+            "name": "demo",
+            "components": [
+                {"ref": "P1", "value": "1k", "pins": {"1": "GND", "2": "VIN"},
+                 "footprint": "Resistor_SMD:R_0603_1608Metric"},
+                {"ref": "U1", "value": "1k", "pins": {"1": "GND", "2": "VIN"},
+                 "footprint": "Resistor_SMD:R_0603_1608Metric"},
+            ],
+        },
+        None,
+    )
+    spec = {
+        "version": 1,
+        "ground": "GND",
+        "bindings": {
+            "P1": {"model": "port", "pin_map": {"p": "1", "n": "2"}},
+            "U1": {"model": "port", "pin_map": {"p": "1", "n": "2"}},
+        },
+        "boundary_refs": ["P1", "U1"],
+        "testbenches": [{"id": "dc", "analysis": "op"}],
+    }
+    rev = tools.testbench_apply(project, "demo", saved["revision"], spec)["revision"]
+    rev = tools.model_bind(project, "demo", rev, "U1", {"model": "resistor", "pin_map": {"p": "1", "n": "2"}})["revision"]
+    assert project.inspect("demo", rev)["design"]["simulation_spec"]["boundary_refs"] == ["P1"]
+    rev = tools.model_bind(project, "demo", rev, "P1", {"model": "resistor", "pin_map": {"p": "1", "n": "2"}})["revision"]
+    assert "boundary_refs" not in project.inspect("demo", rev)["design"]["simulation_spec"]

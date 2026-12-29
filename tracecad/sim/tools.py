@@ -571,6 +571,12 @@ def model_bind(
     manifest = models.resolve(component, parsed)
     spec = _current_spec(design)
     spec.setdefault("bindings", {})[ref] = {**parsed, "digest": manifest["digest"]}
+    if parsed["model"] != "port" and isinstance(spec.get("boundary_refs"), list):
+        remaining = [item for item in spec["boundary_refs"] if item != ref]
+        if remaining:
+            spec["boundary_refs"] = remaining
+        else:
+            spec.pop("boundary_refs", None)
     revision = _save_spec(store, name, design, spec, expected)
     return {
         "revision": revision,
