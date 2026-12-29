@@ -67,6 +67,47 @@ def test_outline_and_constraints_are_checked_with_component_edits(board, monkeyp
     assert updated["design"]["constraints"]["plane_cutouts"] == saved["design"]["constraints"]["plane_cutouts"]
 
 
+def test_checked_project_footprint_replacement_and_clear(board, monkeypatch):
+    from test_project_footprint_board import design
+
+    store, server, request = board
+    definitions = design()["project_footprints"]
+    request["project_footprints"] = definitions
+    request["upsert"][0]["footprint"] = "Project:part"
+    job = call(server, "pcb_route_check", **request)
+    assert job["status"] == "queued", job
+    assert store.inspect("test")["history"] == [request["expected"]]
+    with pytest.raises(ToolError):
+        call(server, "pcb_route_apply", name="test", expected=request["expected"], id=job["id"])
+    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args, **kwargs: {"status": "ready", "findings": []})
+    assert Jobs(store).run_once()
+    saved = call(server, "pcb_route_apply", name="test", expected=request["expected"], id=job["id"])
+    assert saved["design"]["project_footprints"] == definitions
+    assert saved["design"]["components"][1]["footprint"] == "Project:part"
+    base = {"name": "test", "expected": saved["revision"], "upsert": [], "remove": [],
+            "routing": request["routing"]}
+    kept = call(server, "pcb_route_check", **base)
+    assert Jobs(store).run_once()
+    saved = call(server, "pcb_route_apply", name="test", expected=saved["revision"], id=kept["id"])
+    assert saved["design"]["project_footprints"] == definitions
+    base.update(expected=saved["revision"], upsert=[dict(request["upsert"][0], footprint="X:Y")],
+                project_footprints={})
+    cleared = call(server, "pcb_route_check", **base)
+    assert Jobs(store).run_once()
+    saved = call(server, "pcb_route_apply", name="test", expected=saved["revision"], id=cleared["id"])
+    assert not saved["design"].get("project_footprints")
+
+
+def test_checked_project_footprint_invalid_never_publishes(board):
+    store, server, request = board
+    request["project_footprints"] = {"part": {"source": "incomplete"}}
+    rejected = call(server, "pcb_route_check", **request)
+    assert rejected["status"] == "rejected"
+    assert any(f["severity"] == "error" for f in rejected["findings"])
+    assert store.inspect("test")["history"] == [request["expected"]]
+    assert store.inspect("test")["jobs"] == []
+
+
 def test_saved_copper_requires_resubmission_after_resize(board, monkeypatch):
     store, server, request = board
     job = call(server, "pcb_route_check", **request)

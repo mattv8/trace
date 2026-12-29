@@ -20,9 +20,9 @@ Labels do not move copper. Checks report text over pads or the board edge.
 
 ## 3. Change the board and its parts
 
-Use `pcb_route_check` to check size, keepouts, plane cutouts, placements and replacement copper together. If saved copper no longer fits, ask for a new route. `pcb_route_apply` saves only after native checks succeed. `pcb_board` saves a draft size or layer count immediately.
+Use `pcb_route_check` to check size, keepouts, plane cutouts, project footprints, placements and replacement copper together. If saved copper no longer fits, ask for a new route. `pcb_route_apply` saves only after native checks succeed. `pcb_board` saves a draft size or layer count immediately.
 
-Ask for **board-only** mounting holes, bare test pads or fiducials to keep them out of purchasing and placement files. Check the test-pad nets in **Layout**. Use an ordinary component for a soldered test point.
+Ask for **board-only** mounting holes, bare test pads or fiducials to keep them out of purchasing and placement files. If converting an existing pad, remove its old Lab model binding using `testbench_apply`. Check the test-pad nets in **Layout**. Use an ordinary component for a soldered test point.
 
 For a drill clearance error, use the reported pad and gap to move the track or via. Rerun native checks.
 

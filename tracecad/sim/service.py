@@ -167,8 +167,12 @@ def inspect_design(design: dict) -> dict:
         parts.append({"ref": ref, "model": model["id"], "fidelity": fidelity,
                       **{key: model[key] for key in ("digest", "source", "verified", "private", "effects")},
                       "limitations": current_limitations(model)})
+    board_only = {component["ref"] for component in design["components"]
+                  if component.get("assembly") == "board-only"}
     for ref in sorted(bindings.keys() - {p["ref"] for p in parts}):
-        diagnostics.append({"code": "EXTRA_BINDING", "ref": ref, "message": f"{ref}: component removed"})
+        message = ("board-only component; remove its binding with testbench_apply"
+                   if ref in board_only else "component removed")
+        diagnostics.append({"code": "EXTRA_BINDING", "ref": ref, "message": f"{ref}: {message}"})
     benches = [_bench_info(bench) for bench in spec.get("testbenches", [])]
     defaults = {"bench": benches[0]["id"], "corner": benches[0]["corners"][0]} if benches else {}
     if not benches:

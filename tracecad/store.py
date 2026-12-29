@@ -78,14 +78,32 @@ def reopens(identifier: str, ruled: Collection[str]) -> bool:
             or identifier.startswith(("pcbway-", "overhang-", "footprint-")))
 
 
+def _footprint_reviews(design: dict) -> set[str]:
+    from .engineering import FOOTPRINT_PREFIX
+
+    parts = design.get("components")
+    if not isinstance(parts, list):
+        return set()
+    return {FOOTPRINT_PREFIX + footprint.removeprefix("Project:") for part in parts
+            if isinstance(part, dict) and isinstance(footprint := part.get("footprint"), str)
+            and footprint.startswith("Project:")}
+
+
 def _reopen_reviews(design: dict, previous: Path, *, source_changed=False) -> dict:
     from .engine import Design
-    from .engineering import reopened_ids
+    from .engineering import evidence_rules, reopened_ids
 
     current = Design.model_validate(design).model_dump(mode="json", exclude_none=True)
     prior = _read_json(previous / "design.json")
     if not isinstance(prior, dict):
         prior = {}
+    retired = _footprint_reviews(prior) - _footprint_reviews(current)
+    if retired and isinstance(prior.get("evidence"), list):
+        retired.difference_update(rule["id"] for state in (prior, current) for rule in evidence_rules(state))
+        current["evidence"] = [
+            entry for entry in current["evidence"]
+            if not (entry["id"] in retired and entry["category"] == "decision" and entry in prior["evidence"])
+        ]
     if source_changed or any(current.get(key) != prior.get(key) for key in current.keys() | prior.keys()
                              if key not in UNREVIEWED_KEYS):
         reopened = reopened_ids(current) | reopened_ids(prior)

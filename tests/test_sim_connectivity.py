@@ -48,6 +48,22 @@ def test_board_only_features_keep_pads_but_need_no_model():
     assert {part["ref"] for part in info["models"]} == {"R1", "R2"}
 
 
+def test_stale_board_only_port_binding_explains_how_to_remove_it():
+    data = design()
+    data["components"].append({"ref": "TP1", "pins": {"1": "A"}, "assembly": "board-only"})
+    data["simulation_spec"]["bindings"]["TP1"] = {"model": "port", "pin_map": {"left": "1"}}
+    data["simulation_spec"]["bindings"]["X1"] = {"model": "port", "pin_map": {}}
+    diagnostics = {item["ref"]: item for item in inspect_design(data)["diagnostics"] if "ref" in item}
+    assert "board-only" in diagnostics["TP1"]["message"]
+    assert "testbench_apply" in diagnostics["TP1"]["message"]
+    assert diagnostics["X1"]["message"].endswith("component removed")
+    with pytest.raises(ValueError, match="TP1:.*board-only.*testbench_apply"):
+        resolve_elements(data, {})
+    del data["simulation_spec"]["bindings"]["TP1"]
+    with pytest.raises(ValueError, match="EXTRA_BINDING: X1: no matching component"):
+        resolve_elements(data, {})
+
+
 def test_ir_uses_terminal_order_and_corner_parameters_without_mutation():
     data = design()
     original = copy.deepcopy(data)

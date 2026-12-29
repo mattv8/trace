@@ -95,7 +95,10 @@ Wait for `job_status` to say `ready` and call `pcb_route_apply` on the same
 head. Revisit reopened reviews and reuse firmware explicitly. The separate
 `pcb_board` tool saves a draft size or layer change without native checks.
 
-`pcb_footprints` replaces the revision's `project_footprints` map. A
+`pcb_footprints` replaces the revision's `project_footprints` map. To change
+a pattern with its placement and copper, give `pcb_route_check` the full
+replacement map as `project_footprints` instead. Omit it to keep existing
+definitions or pass `{}` to clear them. A
 component names a definition as `Project:jack`. For example:
 
 ```json
@@ -108,7 +111,9 @@ component names a definition as `Project:jack`. For example:
 Rectangles start at their top left; pad positions are centres. Units are mm.
 Pads are `rect`, `circle` or `oval`; `drill` makes a plated hole. The source
 is a citation, never a file to fetch. Record a sourced `decision` under
-`footprint-jack` after comparing it to the drawing.
+`footprint-jack` after comparing it to the drawing. Removing the last use
+retires that decision into revision history unless an independent rule
+requires it. Using the pattern again needs a fresh review.
 
 For a KiCad mounting hole, bare `TestPoint_Pad_*` or fiducial, set
 `assembly` to `board-only` and map all numbered pads. An unnumbered hole

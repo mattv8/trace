@@ -459,12 +459,14 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
     @expose
     def pcb_route_check(name: str, expected: str, upsert: list[dict], remove: list[str],
                         routing: dict | None = None, width: float | None = None, height: float | None = None,
-                        keepouts: list[dict] | None = None, plane_cutouts: list[dict] | None = None) -> dict:
+                        keepouts: list[dict] | None = None, plane_cutouts: list[dict] | None = None,
+                        project_footprints: dict | None = None) -> dict:
         """Check board and component edits without changing the head.
 
         Read pcb_capabilities for widths, clearances and layers, and pcb_geometry for where the pads are. Use
         schematic_apply's full component replacements and removed refs (or empty lists). Optionally set width and
         height in mm. Supplied keepouts and plane cutouts replace their respective lists; [] clears a list.
+        Supplied project_footprints replace the complete dictionary; {} clears it.
         Omit routing to recheck the saved copper or retain the board's automatic routing settings.
 
         On four layers you can supply your own routing as
@@ -486,6 +488,8 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
             raise RevisionConflict("revision conflict")
         design = dict(project["design"])
         replace_components(design, upsert, remove)
+        if project_footprints is not None:
+            design["project_footprints"] = project_footprints or None
         for key, value in (("width", width), ("height", height)):
             if value is not None:
                 design[key] = value
