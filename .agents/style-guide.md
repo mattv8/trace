@@ -42,7 +42,7 @@ vendor's assets or branding, except the monochrome agent icons with their notice
 - "Lab" is a fixed tab, after "3D View" and before "Checks…"; it is not offered in "Add view".
 - "Checks…" and "Notes…" carry their counts after the name. Checks and Notes are open by default,
   closable and offered in "Add view".
-- Ids: `#app-bar`, `#brand-home`, `#project-home`, `#project-home-status`, `#project-list`, `#view-tabs`, `#app-menu`, `#theme-switch`, `#inspector`, `#inspector-peek`,
+- Ids: `#app-bar`, `#brand-home`, `#project-home`, `#project-home-status`, `#project-list`, `#view-tabs`, `#app-menu`, `#revision-picker`, `#theme-switch`, `#inspector`, `#inspector-peek`,
   `#objects-panel`, `#net-list`, `#view-panel`, `#zoom-controls`, `#finding-table`,
   `#finding-list`, `#lab-panel`, `#lab-title`, `#files-title`, `#checks-title`, `#checks-master-detail`,
   `#job-history-body`, `#error-banner`, `#render-status`, `#render-status-banner`,
@@ -130,7 +130,8 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   (each layer row), `[data-layer-group]` (each group), `[data-admin-view]`,
   `[data-archived-project]`, `[data-secret-for]`, `[data-access-level]`, `[data-member-option]`,
   `[data-project-owner]`, `[data-project-access]`, `[data-run-id]` (each Inspect run row),
-  `[data-revision]` (each Inspect revision row) and others the browser tests name.
+  `[data-project-revision-entry]` (each Inspect revision entry), `[data-revision]` (its view button)
+  and `[data-compare-revision]` (its Compare button) and others the browser tests name.
 - Lab data hooks: `[data-mcu-ref]`, `[data-power-for]`, `[data-power-button]`, `[data-power-status]`,
   `[data-power-allow]`, `[data-record-for]`, `[data-record-button]`, `[data-run-list-toggle]`, `[data-firmware-gpio]`, `[data-serial-layer]`,
   `[data-firmware-run]`, `[data-firmware-workbench]`, `[data-firmware-devices]`, `[data-lab-result]`,
@@ -331,8 +332,15 @@ No fallback values inside `var()`.
   "Project" (`#project-details`) holds the facts
   (`#project-facts`), Compare (`#project-compare`) and Runs (`#project-runs`): read-only
   `[data-run-id]` rows for the viewed
-  revision. "Open Files" appears only off the Files tab. Revisions switches using the same handler as
-  the app bar's Revision select.
+  revision. "Open Files" appears only off the Files tab. The app bar and mobile menu show "Rev." with
+  the accessible name "Revision". Its select and Compare show at most ten revisions, newest first, with a selected
+  older revision retained. Options show a short hash and creation date and time; an unavailable
+  timestamp says "Creation time unavailable", and a timestamp not yet loaded leaves the hash alone.
+  Compare has a "None" option, and each select adds a disabled hint when older history is available;
+  neither counts toward the ten-revision limit.
+  Revisions lists the full history: its revision buttons switch views using the app bar handler, and
+  eligible rows have a separate Compare action that does not navigate. Its pressed state marks the
+  comparison; pressing it again clears the comparison.
 - Inspect placement: 720px to 1023px docks it beside page views (Files, Checks, tables) with no
   shadow; canvas views still overlay. At 719px and below, opening a page view closes the sheet.
 - Header status: the right end of `#app-bar` holds one notice (`RenderNotice`, in `#render-status`);

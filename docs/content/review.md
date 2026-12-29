@@ -22,9 +22,13 @@ Routed-path errors and warnings appear as `routed_path` findings. A `release_cov
 
 ## 3. Assign the open items
 
-Ask your agent with the [review prompt](/docs/prompts/). For each open record, the agent saves what it needs, who is responsible and the one action that remains. It asks you before it resolves anything. Then it runs the checks again and leaves the handoff under **Notes**.
+Ask your agent with the [review prompt](/docs/prompts/). For each open record, the agent saves what it needs, who is responsible and the one action that remains. It asks you before it resolves anything. Then it runs the checks again and leaves the handoff under **Notes**. The summary says **All assigned** once no record is missing an action. You can't edit items on the Checks page.
 
-Saving creates a new revision. Open the newest one under **Revision**. The summary says **All assigned** once no record is missing an action. You can't edit items on the Checks page.
+Saving creates a new revision. Open the newest one using **Rev.** in the app bar or, on a phone, the app menu. Its accessible name is **Revision**. The picker shows up to ten revisions, newest first, with a short hash and creation date and time. If the time is unavailable, it says **Creation time unavailable**; while it loads, only the hash may appear.
+
+For older history, open **Inspect → Revisions**. Select a revision to view it, or use **Compare** beside another revision to compare it without changing the viewed revision. Press **Compare** again to clear it. The selected older revision stays in the picker.
+
+![Inspect shows revision history and a comparison with an older revision](shot:review-revisions)
 
 ## 4. Close items with evidence
 
