@@ -19,6 +19,7 @@ from .qualification import design_digest
 SIMULATION = "simulation.json"
 CHECKLIST = "pcbway-checklist.md"
 SUBMISSION = "pcbway-submission.zip"
+FIRST_ARTICLE_SUBMISSION = "pcbway-first-article.zip"
 REQUIRED_EVIDENCE = {
     "pcbway-stackup": "Board stackup",
     "pcbway-assembly": "Assembly process",
@@ -71,28 +72,54 @@ FIXED_GERBER_EXTENSIONS = {
 def prepare(
     directory: Path, design: dict, revision: str, findings: list[dict],
     report: dict | None = None, firmware: dict | None = None,
+    *, first_article: dict | None = None, exploratory: list[str] | None = None,
+    approval_reasons: list[str] | None = None,
 ) -> list[str]:
     """Write the PCBWay checklist; return blocking reasons and archive only when eligible.
 
     `report` is the fresh qualification run from this manufacturing attempt. It is the
     trusted linkage: the archived simulation.json must equal it exactly.
     """
+    if first_article is not None and approval_reasons is None:
+        from .manufacturing import _approval_reasons
+        approval_reasons = _approval_reasons(design, revision, first_article)
     resolved = _resolved_evidence(design)
     reasons = [
-        *_simulation_reasons(directory, design, revision, report),
+        *_simulation_reasons(directory, design, revision, report, first_article=first_article is not None),
         *_firmware_reasons(design, revision, firmware),
         *_evidence_reasons(resolved),
         *_finding_reasons(findings, resolved),
         *_artifact_reasons(directory, design),
+        *(approval_reasons or []),
     ]
-    (directory / CHECKLIST).write_text(_checklist(design, revision, reasons))
+    checklist = _checklist(design, revision, reasons)
+    if first_article is not None:
+        checklist = ("# First article only — not for production\n\n"
+                     + checklist.replace(SUBMISSION, FIRST_ARTICLE_SUBMISSION))
+        checklist += "\n## First article approval\n\n"
+        for key in ("approved_by", "approved_at", "fingerprint"):
+            value = first_article.get(key)
+            if isinstance(value, str):
+                checklist += f"- {key}: {_markdown_text(value)}\n"
+        checklist += "\n## First article: deferred measurements\n\n"
+        checklist += "\n".join(
+            f'- {_markdown_text(item["id"])}: {_markdown_text(item["responsible"])}; '
+            f'{_markdown_text(item["action"])}; limit: {_markdown_text(item["limit"])}'
+            for item in first_article.get("deferred", []) if isinstance(item, dict)
+            and all(isinstance(item.get(key), str) for key in ("id", "responsible", "action", "limit"))
+        ) or "- None."
+        checklist += "\n\n## Exploratory simulations (not physical validation)\n\n"
+        checklist += "\n".join(f"- {_markdown_text(item)}" for item in (exploratory or [])) or "- None."
+        checklist += "\n"
+    (directory / CHECKLIST).write_text(checklist)
     if firmware is not None:
         (directory / "firmware-qualification.json").write_text(json.dumps(firmware, indent=2) + "\n")
     else:
         (directory / "firmware-qualification.json").unlink(missing_ok=True)
     (directory / SUBMISSION).unlink(missing_ok=True)
+    (directory / FIRST_ARTICLE_SUBMISSION).unlink(missing_ok=True)
     if not reasons:
-        _write_submission(directory, design)
+        _write_submission(directory, design, first_article, exploratory)
     return reasons
 
 
@@ -223,7 +250,7 @@ def _resolved_evidence(design: dict) -> set[str]:
 
 
 def _simulation_reasons(
-    directory: Path, design: dict, revision: str, trusted: dict | None = None
+    directory: Path, design: dict, revision: str, trusted: dict | None = None, *, first_article: bool = False
 ) -> list[str]:
     if not _nonempty_text(revision):
         return ["revision: missing"]
@@ -240,6 +267,12 @@ def _simulation_reasons(
     if result is None:
         return ["simulation: simulation.json missing or unreadable"]
     if general:
+        if first_article:
+            try:
+                from .sim.qualification import first_article_reasons
+                return first_article_reasons(result, design, revision)
+            except Exception:  # noqa: BLE001 - policy failures must block release
+                return ["simulation: first-article evaluation unavailable"]
         from .sim.qualification import reasons as general_reasons
 
         return general_reasons(result, design, revision)
@@ -718,7 +751,8 @@ def _markdown_text(text: str) -> str:
     return "".join(f"&#{ord(char)};" if char in string.punctuation else char for char in text)
 
 
-def _write_submission(directory: Path, design: dict) -> None:
+def _write_submission(directory: Path, design: dict, first_article: dict | None = None,
+                      exploratory: list[str] | None = None) -> None:
     sources = [
         *_gerber_names(design["layers"]),
         *_drill_names(directory),
@@ -728,12 +762,18 @@ def _write_submission(directory: Path, design: dict) -> None:
     files["pcbway-bom.csv"] = _csv_bytes(BOM_FIELDS, _bom_rows(design))
     files["pcbway-cpl.csv"] = _csv_bytes(CPL_FIELDS, _cpl_rows(design))
     files[CHECKLIST] = (directory / CHECKLIST).read_bytes()
+    if first_article is not None:
+        files["first-article.json"] = json.dumps({
+            "release": "first_article", "approval": first_article, "exploratory": exploratory or [],
+            "production_blockers": [item["id"] for item in first_article["deferred"]] + (exploratory or []),
+        }, indent=2, sort_keys=True).encode()
     firmware = directory / "firmware-qualification.json"
     if firmware.is_file():
         files[firmware.name] = firmware.read_bytes()
     files["SHA256SUMS.txt"] = "".join(
         f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in files.items()
     ).encode()
-    with zipfile.ZipFile(directory / SUBMISSION, "w", zipfile.ZIP_DEFLATED) as archive:
+    filename = FIRST_ARTICLE_SUBMISSION if first_article is not None else SUBMISSION
+    with zipfile.ZipFile(directory / filename, "w", zipfile.ZIP_DEFLATED) as archive:
         for name, data in files.items():
             archive.writestr(name, data)

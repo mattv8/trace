@@ -74,6 +74,39 @@ def test_no_finished_job_is_unknown(project):
     assert result["package"]["state"] == "not_run"
 
 
+def test_project_footprint_and_failed_measurement_remain_open():
+    from tracecad.review import _items
+
+    design = {"components": [{"footprint": "Project:sensor"}],
+              "project_footprints": {"sensor": {"source": "Drawing 123"}},
+              "evidence": [{"id": "bench", "status": "resolved", "category": "measurement",
+                            "text": "Too high", "source": "Scope", "result": "fail"}]}
+    items = {item["id"]: item for item in _items({"design": design}, [], None, {}, True)}
+    assert items["footprint-sensor"]["why"] == "missing"
+    assert items["footprint-sensor"]["footprint_source"] == "Drawing 123"
+    assert items["bench"]["state"] == "open"
+    design["evidence"].append({"id": "footprint-sensor", "status": "resolved", "category": "decision",
+                               "text": "Checked", "source": "Drawing 123"})
+    items = {item["id"]: item for item in _items({"design": design}, [], None, {}, True)}
+    assert items["footprint-sensor"]["state"] == "resolved"
+    design["evidence"][-1]["source"] = None
+    items = {item["id"]: item for item in _items({"design": design}, [], None, {}, True)}
+    assert items["footprint-sensor"]["why"] == "refused"
+
+
+def test_first_article_package_is_not_a_production_submission(project):
+    from tracecad.review import _package
+    from tracecad.review_handoff import handoff
+
+    store, _, revision = project
+    gate = {"status": "eligible", "release": "first_article", "steps": [], "blockers": [],
+            "required_evidence": [], "submission_files": ["pcbway-first-article.zip"]}
+    package = _package(store, "board", revision, {"status": "ready", "gate": gate}, [], [])
+    assert package["output"] == "first article"
+    review = {"revision": revision, "kicad": {"state": "unknown"}, "package": package, "items": []}
+    assert "first article" in handoff("board", review)
+
+
 def test_failed_job_without_reports_is_unknown(project):
     from tracecad.review import read
 

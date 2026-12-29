@@ -90,8 +90,9 @@ def _reopen_reviews(design: dict, previous: Path, *, source_changed=False) -> di
                              if key not in UNREVIEWED_KEYS):
         reopened = reopened_ids(current) | reopened_ids(prior)
         for entry in current["evidence"]:
-            if reopens(entry["id"], reopened):
+            if reopens(entry["id"], reopened) and entry.get("result") != "fail":
                 entry["status"] = "open"
+                entry.pop("result", None)
     return current
 
 
@@ -387,6 +388,10 @@ class Store:
                 )
             ):
                 raise RevisionConflict("candidate sources changed; run pcb_route_check again")
+            if expected is not None and previous_design:
+                from .first_article import require_measurement_outcomes
+
+                require_measurement_outcomes(previous_design, candidate)
             if expected is not None and candidate.get("evidence"):
                 previous, manifest = self._revision(name, expected)
                 source_changed = any(
@@ -414,7 +419,16 @@ class Store:
         _identifier(expected)
 
         def copy_revision(destination):
+            from .first_article import require_measurement_outcomes
+
             source, manifest = self._source_revision(name, revision)
+            try:
+                previous = _read_json(destination.parent / expected / "design.json")
+            except (OSError, ValueError, RecursionError):
+                # Recovery from an unreadable head is itself a supported restore operation.
+                previous = None
+            if isinstance(previous, dict):
+                require_measurement_outcomes(previous, _read_json(source / "design.json"), restoring=True)
             for filename in SOURCE_FILES:
                 shutil.copyfile(source / filename, destination / filename)
             return manifest["findings"]

@@ -4,6 +4,7 @@ import re
 from datetime import UTC, datetime
 
 GROUPS = {
+    "built-board": "Needs the built board",
     "measurement": "Needs a measurement",
     "vendor": "Needs a vendor answer",
     "owner": "Needs the project owner",
@@ -103,6 +104,8 @@ def _item(item: dict) -> str:
     line = f"- `{identifier.removeprefix('finding:')}`"
     if disposition:
         line += f" ({_text(disposition['responsible'])}): {_text(disposition['action'])}"
+        if disposition.get("limit"):
+            line += f". Limit: {_text(disposition['limit'])}"
     elif identifier.startswith("finding:"):
         findings = item.get("findings", [])
         line += f": {len(findings)} finding{'s' if len(findings) != 1 else ''}"
@@ -115,6 +118,23 @@ def _item(item: dict) -> str:
         line = line.rstrip(".") + ". No record yet"
     elif why == "refused":
         line = line.rstrip(".") + f". The record does not count: {_text(item.get('refusal') or 'not accepted')}"
+    if item.get("footprint_source"):
+        line = line.rstrip(".") + f". Drawing source: {_text(item['footprint_source'])}"
+    failed = (item.get("record") or {}).get("result") == "fail"
+    if (disposition or {}).get("needs") == "built-board" or failed:
+        line = line.rstrip(".") + ". A sourced physical measurement with explicit pass/fail and a passing result is required"
+        if failed:
+            line += ". Use a new source after the failure"
+        limits = item.get("limits") or {}
+        values = [f"{limits[key]} {unit}" for key, unit in (("max_voltage_v", "V"), ("max_current_a", "A"))
+                  if limits.get(key) is not None]
+        if values:
+            line += ". It must be within " + " and ".join(values)
+        categories = item.get("accepts")
+        if categories == []:
+            line += ". No record can close this; change the design and run the checks again"
+        elif categories is not None and "measurement" not in categories:
+            line += ". The rule also requires " + _list(categories)
     return line if line.endswith("…") else line.rstrip(".") + "."
 
 

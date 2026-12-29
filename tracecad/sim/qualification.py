@@ -489,15 +489,42 @@ def _approval_for(design: dict) -> tuple[dict | None, str]:
 
 def _static(design: dict) -> tuple[list[str], dict | None, SimulationSpec | None]:
     """Every check that needs no solver. Returns all reasons, the matching approval and the spec."""
+    return _static_with_records(design, _record_reasons)
+
+
+def _prototype_record_reasons(part: _Part, spec: SimulationSpec, record: dict | None) -> Iterator[Reason]:
+    if part.is_packaged and record is None:
+        return
+    yield from _record_reasons(part, spec, record)
+
+
+def _prototype_static(design: dict) -> tuple[list[str], dict | None, SimulationSpec | None]:
+    return _static_with_records(design, _prototype_record_reasons)
+
+
+def _static_with_records(design: dict, record_reasons) -> tuple[list[str], dict | None, SimulationSpec | None]:
     spec, refusal = _spec(design)
     if spec is None:
         return [refusal], None, None
     approval, refusal = _approval_for(design)
     parts, records = _parts(design, spec), approval[CHARACTERIZED] if approval else {}
     reasons = [*_design_reasons(design, spec, parts),
-               *(reason for part in parts for reason in _record_reasons(part, spec, records.get(part.ref))),
+               *(reason for part in parts for reason in record_reasons(part, spec, records.get(part.ref))),
                *(_approval_reasons(spec, parts, approval) if approval else [(refusal,)])]
     return _lines(reasons), approval, spec
+
+
+def exploratory_models(design: dict) -> list[str]:
+    """Name uncharacterized packaged models and boundary ports for prototype review."""
+    spec, _ = _spec(design)
+    if spec is None:
+        return []
+    approval, _ = _approval_for(design)
+    records = approval[CHARACTERIZED] if approval else {}
+    return [f"{part.ref} {part.binding.model}: " +
+            ("boundary port" if part.binding.model == PORT_MODEL else "missing characterization")
+            for part in _parts(design, spec)
+            if part.binding.model == PORT_MODEL or (part.is_packaged and part.ref not in records)]
 
 
 def preflight(design: dict) -> dict:
@@ -601,11 +628,22 @@ def _report(design: dict, revision: str) -> dict:
 
 def qualify(design: dict, revision: str) -> dict:
     """Run every required analysis and return a bounded, fail-closed report."""
+    return _qualify(design, revision, _static)
+
+
+def qualify_first_article(design: dict, revision: str) -> dict:
+    """Run every required analysis under the first-article policy."""
+    return _qualify(design, revision, _prototype_static)
+
+
+def _qualify(design: dict, revision: str, static_policy) -> dict:
     report = _report(design, revision)
+    if static_policy is _prototype_static:
+        report["release"] = "first_article"
     try:
         if not _text(revision, 200):
             report["blockers"].append("revision: missing")
-        static, approval, spec = _static(design)
+        static, approval, spec = static_policy(design)
         report["blockers"].extend(static)
         report["packaged"] = _packaged(_parts(design, spec)) if spec else []
         if static or approval is None or spec is None:
@@ -649,7 +687,16 @@ def approved(design: dict) -> bool:
 
 def recheck(design: dict) -> list[str]:
     """Download-time check: fresh compiled digests must equal the approved ordered list."""
-    static, approval, spec = _static(design)
+    return _recheck(design, _static)
+
+
+def recheck_first_article(design: dict) -> list[str]:
+    """Recompile against the first-article approval at download time."""
+    return _recheck(design, _prototype_static)
+
+
+def _recheck(design: dict, static_policy) -> list[str]:
+    static, approval, spec = static_policy(design)
     if static or approval is None or spec is None:
         return [f"simulation: {reason}" for reason in static]
     reasons = []
@@ -661,9 +708,23 @@ def recheck(design: dict) -> list[str]:
 
 def reasons(report: object, design: dict, revision: str) -> list[str]:
     """Re-derive every requirement from the spec; the supplied report is never trusted."""
+    return _reasons(report, design, revision, _static)
+
+
+def first_article_reasons(report: object, design: dict, revision: str) -> list[str]:
+    """Re-derive the first-article requirements from the spec and approval."""
+    return _reasons(report, design, revision, _prototype_static)
+
+
+def _reasons(report: object, design: dict, revision: str, static_policy) -> list[str]:
     if not isinstance(report, dict):
         return ["simulation: report is malformed"]
     out = []
+    if static_policy is _prototype_static:
+        if report.get("release") != "first_article":
+            out.append("simulation: report is not for first article")
+    elif report.get("release") not in (None, "production"):
+        out.append("simulation: report is not for production")
     if not _text(revision, 200) or report.get("revision") != revision:
         out.append("simulation: revision does not match the current revision")
     if report.get("design_sha256") != design_digest(design):
@@ -672,7 +733,7 @@ def reasons(report: object, design: dict, revision: str) -> list[str]:
         out.append("simulation: profile is not general")
     if report.get("passed") is not True or report.get("blockers") != []:
         out.append("simulation: not passed or original blockers present")
-    static, approval, spec = _static(design)
+    static, approval, spec = static_policy(design)
     if static or approval is None or spec is None:
         return [*out, *(f"simulation: {reason}" for reason in static)]
     expected = inventory(spec)

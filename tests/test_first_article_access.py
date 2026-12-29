@@ -1,0 +1,113 @@
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from test_first_article import entry
+
+from tracecad.api import create_app
+from tracecad.cli import example
+from tracecad.identity.auth import bootstrap
+from tracecad.identity.db import connect
+from tracecad.jobs import Jobs
+from tracecad.store import Store
+
+BASE = "/api/projects/led-circuit"
+APPROVAL = BASE + "/first-article"
+
+
+def test_shared_token_cannot_approve_or_request_an_unapproved_prototype(tmp_path):
+    store = Store(tmp_path)
+    head = store.save(example("led-circuit"), None)["revision"]
+    client = TestClient(create_app(store, "token"), base_url="http://localhost",
+                        headers={"Authorization": "Bearer token", "X-Trace-Request": "1"})
+    proposal = client.get(APPROVAL).json()
+    assert not proposal["can_approve"]
+    assert client.post(APPROVAL, json={"expected": head, "fingerprint": proposal["fingerprint"]}).status_code == 403
+    assert client.post(BASE + "/jobs", json={"revision": head, "kind": "manufacturing",
+                                             "release": "first_article"}).status_code == 409
+    assert store.inspect("led-circuit")["jobs"] == []
+
+
+def test_only_an_interactive_owner_can_approve_the_current_proposal(identity_db, tmp_path, monkeypatch):
+    monkeypatch.setenv("TRACE_PUBLIC_URL", "http://localhost")
+    password = "a synthetic test password"
+    user = bootstrap(identity_db, "owner@example.org", password, "Owner")
+    store = Store(tmp_path)
+    app = create_app(store, None, identity_db=identity_db)
+    owner, editor = [TestClient(app, base_url="http://localhost", headers={"X-Trace-Request": "1"}) for _ in range(2)]
+    assert owner.post("/api/auth/login", json={"email": "owner@example.org", "password": password}).is_success
+    invite = owner.post("/api/admin/invitations", json={"email": "editor@example.org"}).json()
+    assert editor.post("/api/auth/accept", json={
+        "token": invite["token"], "password": password, "display_name": "Editor"
+    }).is_success
+    assert editor.post("/api/auth/login", json={"email": "editor@example.org", "password": password}).is_success
+    design = {**example("led-circuit"), "evidence": [entry()]}
+    head = owner.post("/api/snapshots", json={"design": design, "expected": None}).json()["revision"]
+    assert owner.post(BASE + "/members", json={"email": "editor@example.org", "role": "editor"}).is_success
+    proposal = owner.get(APPROVAL, params={"revision": head}).json()
+    assert proposal["can_approve"] and proposal["deferred"][0]["id"] == "scope"
+    assert not editor.get(APPROVAL).json()["can_approve"]
+    payload = {"expected": head, "fingerprint": proposal["fingerprint"]}
+    assert editor.post(APPROVAL, json=payload).status_code == 403
+    assert owner.post(APPROVAL, json={**payload, "fingerprint": "0" * 64}).status_code == 409
+    assert owner.post(APPROVAL, json={**payload, "approved_by": "me"}).status_code == 400
+    approved = owner.post(APPROVAL, json=payload)
+    assert approved.is_success, approved.text
+    assert approved.json()["approved_by"] == "Owner"
+    with connect(identity_db) as conn:
+        event = conn.execute("SELECT * FROM audit_events WHERE action='first_article.approve'").fetchone()
+        assert event["actor_user_id"] == user and event["target_id"] == head
+    request = {"revision": head, "kind": "manufacturing", "release": "first_article"}
+    job = owner.post(BASE + "/jobs", json=request)
+    assert job.is_success, job.text
+    assert job.json()["release"] == "first_article"
+    assert owner.post(BASE + "/jobs", json={**request, "kind": "checks"}).status_code == 400
+    current = store.save({**design, "notes": ["new revision"]}, head)
+    assert current["revision"] != head
+    assert owner.post(APPROVAL, json=payload).status_code == 409
+    assert owner.get(APPROVAL).json()["approved_by"] is None
+    assert Jobs(store).run_once()
+    stale = Jobs(store).get("led-circuit", job.json()["id"])
+    assert stale["status"] == "failed" and not stale["files"]
+
+
+def test_prototype_download_cannot_use_the_generic_file_route(tmp_path: Path):
+    store = Store(tmp_path)
+    revision = store.save(example("led-circuit"), None)["revision"]
+    jobs = Jobs(store)
+    job = jobs.submit("led-circuit", revision, "manufacturing")
+    with pytest.raises(FileNotFoundError):
+        jobs.file("led-circuit", job["id"], "pcbway-first-article.zip")
+
+
+def test_first_board_outcome_cannot_be_erased_by_replacement_or_restore(tmp_path):
+    store = Store(tmp_path)
+    design = example("led-circuit")
+    base = store.save(design, None)["revision"]
+    pending = store.save({**design, "evidence": [entry()]}, base)["revision"]
+    with pytest.raises(ValueError, match="measurement"):
+        store.save(design, pending)
+    failed = {"id": "scope", "category": "measurement", "status": "resolved",
+              "text": "Exceeds limit", "source": "Capture 1", "result": "fail"}
+    rev = store.save({**design, "evidence": [failed]}, pending)["revision"]
+    with pytest.raises(ValueError, match="measurement"):
+        store.restore(design["name"], base, rev)
+    with pytest.raises(ValueError, match="measurement"):
+        store.save({**design, "evidence": [entry()]}, rev)
+    with pytest.raises(ValueError, match="measurement"):
+        store.save({**design, "evidence": [dict(failed, result="pass", source=" Capture 1 ")]}, rev)
+    corrected = dict(failed, result="pass", source="Capture 2", text="Within limit")
+    saved = store.save({**design, "evidence": [corrected]}, rev)
+    assert not any(f["code"] == "failed_measurement" for f in saved["findings"])
+
+
+def test_changed_characterizations_require_a_new_owner_decision(monkeypatch):
+    from tracecad.first_article import proposal
+
+    design = {"simulation_spec": {"bindings": {}}, "components": []}
+    monkeypatch.setattr("tracecad.sim.qualification.exploratory_models", lambda _: [])
+    initial = proposal(design, "r", {})
+    monkeypatch.setattr("tracecad.sim.qualification.exploratory_models", lambda _: ["U1 missing characterization"])
+    updated = proposal(design, "r", {})
+    assert updated["fingerprint"] != initial["fingerprint"]
+    assert updated["exploratory"] == ["U1 missing characterization"]

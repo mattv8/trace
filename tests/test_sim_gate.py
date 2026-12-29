@@ -318,6 +318,56 @@ def test_an_approval_without_a_characterization_does_not_carry_a_packaged_part(p
     policy([approval(design)])
     assert assert_blocked(design)["blockers"] == [
         "Packaged models without a characterization in the operator's approval: U7 tps389001dser. The operator has to name the independent evidence for each."]
+    report = gate.qualify_first_article(design, REVISION)
+    assert report["passed"], report["blockers"]
+    assert report["release"] == "first_article"
+    assert gate.first_article_reasons(report, design, REVISION) == []
+    assert gate.recheck_first_article(design) == []
+    assert gate.reasons(report, design, REVISION)
+    assert any("U7" in caveat and "tps389001dser" in caveat for caveat in gate.exploratory_models(design))
+    policy([approval(design, compiled_sha256=["d" * 64])])
+    assert not gate.qualify_first_article(design, REVISION)["passed"]
+    assert gate.recheck_first_article(design)
+    assert gate.first_article_reasons(report, design, REVISION)
+
+
+def test_first_article_rejects_stale_failed_and_relabelled_reports(policy, service):
+    design = packaged_design()
+    policy([approval(design)])
+    report = gate.qualify_first_article(design, REVISION)
+    for mutate in (
+        lambda r: r.update(release="production"),
+        lambda r: r.update(revision="b" * 32),
+        lambda r: r["runs"][0]["checks"][0].update(status="fail"),
+        lambda r: r["runs"][0].update(compiled_sha256="d" * 64),
+        lambda r: r.update(runs=[]),
+    ):
+        changed = copy.deepcopy(report)
+        mutate(changed)
+        assert gate.first_article_reasons(changed, design, REVISION)
+
+
+def test_first_article_does_not_bypass_invalid_characterization_or_approval(policy, service):
+    design = packaged_design()
+    policy([approval(design, characterized={"U7": characterization(design, limitations_sha256="d" * 64)})])
+    assert not gate.qualify_first_article(design, REVISION)["passed"]
+    bad = approval(design)
+    bad["models"]["U7"] = "d" * 64
+    policy([bad])
+    assert not gate.qualify_first_article(design, REVISION)["passed"]
+    policy([])
+    assert not gate.qualify_first_article(design, REVISION)["passed"]
+
+
+def test_first_article_release_is_not_production_and_rechecks_compiled_digest(policy, service, monkeypatch):
+    design = base_design()
+    policy([approval(design)])
+    report = gate.qualify_first_article(design, REVISION)
+    assert gate.first_article_reasons(report, design, REVISION) == []
+    assert gate.reasons(report, design, REVISION)
+    assert gate.first_article_reasons(gate.qualify(design, REVISION), design, REVISION)
+    monkeypatch.setattr(service, "compile_report", lambda d, s: {"compiled_sha256": "d" * 64})
+    assert gate.recheck_first_article(design)
 
 
 @pytest.mark.parametrize(("record", "line"), [
@@ -733,6 +783,8 @@ def test_undeclared_port_is_denied_and_declared_port_is_scoped(policy, service):
     assert not gate.approved(design)
     policy([approval(design, boundary_refs=["P1"])])
     assert gate.approved(design)
+    assert any("P1" in caveat and "port" in caveat for caveat in gate.exploratory_models(design))
+    assert gate.first_article_reasons(gate.qualify_first_article(design, REVISION), design, REVISION) == []
 
 
 def test_declared_port_outside_policy_is_denied(policy, service):

@@ -475,6 +475,19 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
 
         return await answers.look(change)
 
+    @app.get("/api/projects/{name}/first-article")
+    def first_article(name: str, revision: str | None = None):
+        return jobs.first_article_review(name, revision)
+
+    @app.post("/api/projects/{name}/first-article")
+    async def approve_first_article(name: str, request: Request):
+        data = json.loads(await limited_body(request, MAX_BODY_BYTES))
+        if (not isinstance(data, dict) or set(data) != {"expected", "fingerprint"}
+                or not isinstance(data["expected"], str) or not JOB_ID.fullmatch(data["expected"])
+                or not isinstance(data["fingerprint"], str) or not re.fullmatch("[0-9a-f]{64}", data["fingerprint"])):
+            raise HTTPException(status_code=400, detail="Invalid first-article proposal")
+        return await run_in_threadpool(jobs.approve_first_article, name, data["expected"], data["fingerprint"])
+
     @app.post("/api/projects/{name}/jobs")
     async def submit_job(name: str, request: Request):
         body = bytearray()
@@ -488,12 +501,15 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
             raise HTTPException(status_code=400, detail="Invalid request") from None
         if (
             not isinstance(data, dict)
-            or set(data) != {"revision", "kind"}
+            or set(data) - {"release"} != {"revision", "kind"}
             or not isinstance(data["revision"], str)
             or not 1 <= len(data["revision"]) <= 128
             or data["kind"] not in ("preview", "checks", "manufacturing")
+            or ("release" in data and (data["kind"] != "manufacturing" or data["release"] not in ("production", "first_article")))
         ):
             raise HTTPException(status_code=400, detail="Invalid request")
+        if data.get("release") == "first_article":
+            return await run_in_threadpool(jobs.submit, name, data["revision"], data["kind"], release="first_article")
         return await run_in_threadpool(jobs.submit, name, data["revision"], data["kind"])
 
     @app.get("/api/projects/{name}/jobs/{job_id}/files/{filename}")
@@ -501,7 +517,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
         from fastapi.responses import StreamingResponse
         from starlette.background import BackgroundTask
 
-        from tracecad.manufacturing import SUBMISSION
+        from tracecad.manufacturing import FIRST_ARTICLE_SUBMISSION, SUBMISSION
 
         if not JOB_ID.fullmatch(job_id) or not SAFE_NAME.fullmatch(filename) or ".." in filename:
             raise HTTPException(status_code=404, detail="Not found")
@@ -510,8 +526,8 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
             "Content-Security-Policy": "sandbox; default-src 'none'",
             "Cache-Control": "no-store",
         }
-        if filename == SUBMISSION:
-            handle = jobs.open_submission(name, job_id)
+        if filename in (SUBMISSION, FIRST_ARTICLE_SUBMISSION):
+            handle = jobs.open_submission(name, job_id) if filename == SUBMISSION else jobs.open_submission(name, job_id, filename)
 
             async def chunks():
                 try:

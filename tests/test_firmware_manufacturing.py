@@ -226,6 +226,21 @@ def test_standalone_manufacturing_blocks_mcu_without_trusted_evaluation(tmp_path
     assert not (tmp_path / "pcbway-submission.zip").exists()
 
 
+def test_blocked_gate_reports_board_only_features(tmp_path, monkeypatch):
+    from test_pcbway import make_design
+
+    from tracecad.manufacturing import qualify
+
+    design = make_design()
+    design["components"].append({"ref": "H1", "assembly": "board-only", "x": 5, "y": 5})
+    monkeypatch.setattr("tracecad.qualification.simulate", lambda *args: {
+        "passed": False, "blockers": ["unavailable"],
+    })
+    gate = qualify(tmp_path, design, "a" * 32, [])
+    assert gate["excluded"] == ["H1"]
+    assert gate["status"] == "blocked"
+
+
 @pytest.mark.parametrize("decision", ["pass", "exception"])
 def test_current_qualified_firmware_allows_gate(tmp_path, decision):
     design = {"name": "board", "components": [

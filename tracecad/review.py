@@ -197,6 +197,12 @@ class _RecordReview:
         """Explain why a resolved record does not yet close the item."""
         if not self.record or self.record.get("status") != "resolved":
             return None
+        if self.record.get("result") == "fail":
+            return "the measurement failed"
+        if self.identifier.startswith(engineering.FOOTPRINT_PREFIX) and not (
+            isinstance(self.record.get("source"), str) and self.record["source"].strip()
+        ):
+            return "a source is required"
         rule_refusal = next((rule.refusal for rule in self.rules if rule.refusal), None)
         if rule_refusal:
             return rule_refusal
@@ -241,7 +247,9 @@ class _RecordReview:
                 "reopens": not self.is_check and reopens(self.identifier, self.ruled),
                 "required": bool(self.required), "disposition": record.get("disposition") if record and why else None,
                 "findings": findings,
-                "record": {key: record.get(key) for key in ("category", "text", "source")} if record else None}
+                "record": ({**{key: record.get(key) for key in ("category", "text", "source")},
+                            **({"result": record["result"]} if record.get("result") is not None else {})}
+                           if record else None)}
 
 
 def _items(project: dict, findings: list[dict], gate: dict | None,
@@ -255,18 +263,29 @@ def _items(project: dict, findings: list[dict], gate: dict | None,
     for finding in findings:
         for identifier in _owners(finding, rules):
             owners[identifier].append(finding)
+    footprints = {component["footprint"].removeprefix("Project:")
+                  for component in design.get("components", [])
+                  if isinstance(component.get("footprint"), str) and component["footprint"].startswith("Project:")}
     identifiers = list(records)
     for identifier in [*owners, *(rule.id for rule in rules if rule.is_unverified or rule.refusal),
-                       *(row["id"] for row in required)]:
+                       *(row["id"] for row in required),
+                       *(engineering.FOOTPRINT_PREFIX + name for name in sorted(footprints))]:
         if not identifier.startswith(CHECK) and identifier not in identifiers:
             identifiers.append(identifier)
     identifiers.extend(identifier for identifier in owners if identifier.startswith(CHECK))
     accepted = engineering.accepted_records(design)
     ruled = engineering.reopened_ids(design)
-    return [_RecordReview(identifier, records.get(identifier), [rule for rule in rules if rule.id == identifier],
-                          [row for row in required if row["id"] == identifier], owners[identifier],
-                          histories.get(identifier), complete, accepted, ruled).item()
-            for identifier in identifiers]
+    items = [_RecordReview(identifier, records.get(identifier), [rule for rule in rules if rule.id == identifier],
+                           [row for row in required if row["id"] == identifier], owners[identifier],
+                           histories.get(identifier), complete, accepted, ruled).item()
+             for identifier in identifiers]
+    for item in items:
+        name = item["id"].removeprefix(engineering.FOOTPRINT_PREFIX)
+        if item["id"].startswith(engineering.FOOTPRINT_PREFIX) and name in footprints:
+            source = design.get("project_footprints", {}).get(name, {}).get("source")
+            if source:
+                item["footprint_source"] = source
+    return items
 
 
 def _package(store, name: str, revision: str, job: dict | None, items: list[dict], violations: list[dict]) -> dict:
@@ -288,7 +307,10 @@ def _package(store, name: str, revision: str, job: dict | None, items: list[dict
         result.update(state="unknown", blockers=[{"step": "Package", "message": "The finished run has no release gate."}])
         return result
     result["state"] = "eligible" if gate.get("status") == "eligible" else "blocked"
-    result["output"] = "submission" if gate.get("submission_files") else "review only" if gate.get("review_files") else None
+    files = gate.get("submission_files") or []
+    first_article = gate.get("release") == "first_article" or "pcbway-first-article.zip" in files
+    result["output"] = ("first article" if first_article else "submission") if files else (
+        "review only" if gate.get("review_files") else None)
     result["steps"] = [{key: step.get(key, "") for key in ("id", "label", "status", "detail")}
                        for step in gate.get("steps", [])]
     labels = {step["id"]: step["label"] for step in result["steps"]}

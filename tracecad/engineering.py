@@ -445,6 +445,10 @@ def validate(design: dict) -> list[dict]:
     model_rules = _model_evidence(design)
     rules = [*_evidence_rows(design.get("rules")), *model_rules]
     findings = _wiring_findings(components, design.get("rules"))
+    findings.extend({"severity": "error", "code": "failed_measurement", "evidence": entry["id"],
+                     "message": f"{entry['id']}: the recorded measurement failed."}
+                    for entry in evidence_items if entry.get("category") == "measurement"
+                    and entry.get("status") == "resolved" and entry.get("result") == "fail")
     definitions = design.get("project_footprints") or {}
     used = {part.get("footprint", "").removeprefix("Project:") for part in components
             if isinstance(part.get("footprint"), str) and part["footprint"].startswith("Project:")}
@@ -464,10 +468,15 @@ def validate(design: dict) -> list[dict]:
     findings.extend(_physical_findings(evidence_items, _measurement_only(rules)))
     unverified = _assumption_findings(evidence_items, rules)
     if unverified:
-        findings.append({
+        finding = {
             "severity": "warning", "code": "unverified_assumptions",
             "message": f"Unverified assumptions: {', '.join(unverified)}; connectivity alone does not establish safety.",
-        })
+        }
+        if any((entry.get("disposition") or {}).get("needs") == "built-board" for entry in evidence_items):
+            finding["evidence_ids"] = list(dict.fromkeys(
+                state.id for state in _rule_states(evidence_items, rules) if state.is_unverified
+            ))
+        findings.append(finding)
     profile = _applicable_profile(design)
     reviewed = engineering_review_valid(design) if profile else False
     available = reviewed if profile == "general" else (profile == "passive" and reviewed) or bool(model_rules)

@@ -16,15 +16,22 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .manufacturing import SUBMISSION, _digest
+from . import first_article
+from .manufacturing import (
+    FIRST_ARTICLE_SUBMISSION,
+    SUBMISSION,
+    _digest,
+    verify_first_article,
+)
 from .worker import MAX_FILE_BYTES, run_job
 
 logger = logging.getLogger(__name__)
 
 KINDS = {"preview", "checks", "manufacturing"}
+SUBMISSIONS = {SUBMISSION, FIRST_ARTICLE_SUBMISSION}
 SOURCE_FILES = ("design.json", "board.kicad_pro", "board.kicad_sch", "board.kicad_pcb")
 OUTPUT_FILES = {
-    "simulation.json", "firmware-qualification.json", "pcbway-checklist.md", SUBMISSION,
+    "simulation.json", "firmware-qualification.json", "pcbway-checklist.md", *SUBMISSIONS,
     "erc.json", "drc.json", "parity.json", "schematic.svg", "pcb.svg", "board.kicad_pcb",
     "top.png", "iso.png", "board.glb", "position.csv", "bom.csv", "assembly.pdf",
     "board.step", "manifest.json", "pcbway-review.zip", "board.drl",
@@ -105,7 +112,7 @@ def _firmware_binding(design: dict, revision: str, snapshot: dict) -> dict:
 def _withdraw(job: dict, message: str) -> dict:
     return {**job, "gate": {**job["gate"], "status": "blocked", "submission_files": [], "blockers": [{
         "step": "submission_package", "code": "stale", "message": message,
-    }]}, "files": [filename for filename in job.get("files", []) if filename != SUBMISSION]}
+    }]}, "files": [filename for filename in job.get("files", []) if filename not in SUBMISSIONS]}
 
 
 def _identified(job: dict) -> bool:
@@ -173,15 +180,52 @@ class Jobs:
             raise ValueError("revision mismatch")
         return self.store.source(name, revision)
 
-    def submit(self, name: str, revision: str, kind: str) -> dict:
+    def first_article_review(self, name: str, revision: str | None = None) -> dict:
+        from .identity.context import current
+        from .identity.policy import authorize
+
+        project = self.store.inspect(name, revision)
+        selected = project["revision"]
+        proposed = first_article.proposal(project["design"], selected, self._firmware(name, selected))
+        approval = first_article.approved(self._project_jobs(name), proposed)
+        principal = current()
+        can_approve = False
+        if (principal and principal.source == "web" and principal.session_id
+                and selected == project["history"][0] and hasattr(self.store, "first_article_review")):
+            can_approve = authorize(name, "read") == "owner"
+        return {"approved_by": None, "approved_at": None, **(approval or proposed), "can_approve": can_approve}
+
+    def approve_first_article(self, name: str, expected: str, fingerprint: str) -> dict:
+        from .firmware.service import ledger_for
+        from .identity.scoped_store import ScopedStore
+
+        if not isinstance(self.store, ScopedStore):
+            raise PermissionError("An authenticated owner session is required")
+        root = self._project_jobs(name)
+        ledger = ledger_for(self.store, name)
+        with _lock(root / ".queue.lock"):
+            with self.store.first_article_review(name, expected, fingerprint) as (design, signer), \
+                    ledger.frozen(expected) as snapshot:
+                proposed = first_article.proposal(design, expected, _firmware_binding(design, expected, snapshot))
+                if proposed["fingerprint"] != fingerprint:
+                    raise RuntimeError("First-article evidence changed")
+                record = {**proposed, "approved_by": signer, "approved_at": datetime.now(UTC).isoformat()}
+            # The audit transaction must commit before a worker can see this approval.
+            _write_job(root / ".first-article.json", record)
+        return {**record, "can_approve": True}
+
+    def submit(self, name: str, revision: str, kind: str, *, release: str = "production") -> dict:
         if not isinstance(kind, str) or kind not in KINDS:
             raise ValueError("invalid job kind")
-        return self._submit(name, revision, kind)
+        if release not in ("production", "first_article") or (release == "first_article" and kind != "manufacturing"):
+            raise ValueError("invalid release")
+        return self._submit(name, revision, kind, release=release)
 
     def submit_route_candidate(self, name: str, revision: str, source: Path) -> dict:
         return self._submit(name, revision, "route_candidate", source)
 
-    def _submit(self, name: str, revision: str, kind: str, source: Path | None = None) -> dict:
+    def _submit(self, name: str, revision: str, kind: str, source: Path | None = None, *,
+                release: str = "production") -> dict:
         from .identity.accounting import submit_job
 
         self._revision(name, revision)
@@ -195,6 +239,13 @@ class Jobs:
             job = {"id": job_id, "revision": revision, "kind": kind,
                    "status": "queued", "findings": [], "files": [],
                    "created_at": datetime.now(UTC).isoformat()}
+            if release == "first_article":
+                project = self.store.inspect(name)
+                proposed = first_article.proposal(project["design"], revision, self._firmware(name, revision))
+                approval = first_article.approved(root, proposed)
+                if revision != project["revision"] or not approval:
+                    raise RuntimeError("First-article approval is missing or stale")
+                job.update(release=release, first_article=approval)
             created = False
             try:
                 with submit_job(self.store, name, job):
@@ -311,13 +362,26 @@ class Jobs:
                 evidence_stale = (gate.get("firmware_binding") != current
                                   or gate.get("firmware") != current.get("evaluation")
                                   or bool(_firmware_reasons(design, job["revision"], current)))
-                self._verify_model_gate(directory, design, job["revision"], gate)
-                if design.get("simulation_spec") is not None:
+                if job.get("release") == "first_article":
+                    self._verify_approval(directory, job, design, current)
+                    if design.get("simulation_spec") is not None:
+                        from .sim.qualification import first_article_reasons
+
+                        report = self._read_general_report(directory, gate, FIRST_ARTICLE_SUBMISSION)
+                        if first_article_reasons(report, design, job["revision"]):
+                            raise FileNotFoundError(FIRST_ARTICLE_SUBMISSION)
+                    else:
+                        self._verify_model_gate(directory, design, job["revision"], gate)
+                elif gate.get("release", "production") != "production":
+                    raise FileNotFoundError(SUBMISSION)
+                elif design.get("simulation_spec") is not None:
                     from .sim.qualification import reasons as general_reasons
 
                     report = self._read_general_report(directory, gate, SUBMISSION)
                     if general_reasons(report, design, job["revision"]):
                         raise FileNotFoundError(SUBMISSION)
+                else:
+                    self._verify_model_gate(directory, design, job["revision"], gate)
             except Exception:  # noqa: BLE001 - unavailable evidence must invalidate the package
                 evidence_stale = True
             if newer or self.store.inspect(name)["revision"] != job["revision"] or evidence_stale:
@@ -357,8 +421,8 @@ class Jobs:
 
     def file(self, name: str, job_id: str, filename: str) -> Path:
         """Return an artifact path; serving the submission must use open_submission."""
-        if filename == SUBMISSION:
-            with self.open_submission(name, job_id):
+        if filename in SUBMISSIONS:
+            with self.open_submission(name, job_id, filename):
                 return self._directory(name, job_id) / "files" / filename
         if not isinstance(filename, str) or filename not in OUTPUT_FILES | set(SOURCE_FILES):
             raise ValueError("invalid filename")
@@ -370,12 +434,15 @@ class Jobs:
             raise FileNotFoundError(filename)
         return path
 
-    def open_submission(self, name: str, job_id: str):
+    def open_submission(self, name: str, job_id: str, filename: str = SUBMISSION):
         """Open an authorized submission; published job files are never written in place."""
         from .firmware.service import ledger_for
         from .pcbway import _firmware_reasons
 
-        filename = SUBMISSION
+        if filename not in SUBMISSIONS:
+            raise FileNotFoundError(filename)
+        prototype = filename == FIRST_ARTICLE_SUBMISSION
+        release = "first_article" if prototype else "production"
         directory = self._directory(name, job_id)
         try:
             job = json.loads((directory / "job.json").read_text())
@@ -386,6 +453,7 @@ class Jobs:
         gate = job["gate"]
         revision = job.get("revision")
         if (not isinstance(revision, str) or not JOB_ID.fullmatch(revision)
+                or job.get("release", "production") != release or gate.get("release", "production") != release
                 or job.get("id") != job_id or filename not in job.get("files", [])
                 or job.get("kind") != "manufacturing" or job.get("status") != "ready"
                 or gate.get("job_id") != job_id or gate.get("status") != "eligible"
@@ -409,20 +477,32 @@ class Jobs:
             os.close(fd)
             raise
         try:
-            if gate.get("submission_sha256") != _hash_handle(handle):
+            archive_digest = _hash_handle(handle)
+            if gate.get("submission_sha256") != archive_digest:
                 raise FileNotFoundError(filename)
             design = self.store.inspect(name, revision).get("design", {})
-            if design.get("simulation_spec") is not None:
+            if prototype and design.get("simulation_spec") is not None:
+                from .sim.qualification import recheck_first_article
+                if recheck_first_article(design):
+                    raise FileNotFoundError(filename)
+            elif design.get("simulation_spec") is not None:
                 self._verify_general_gate(name, job_id, job, design, gate, filename)
             ledger = ledger_for(self.store, name)
             with (_lock(directory.parent / ".queue.lock"),
                   self.store.release_read(name, revision) as design,
                   ledger.frozen(revision) as snapshot):
-                self._verify_model_gate(directory, design, revision, gate)
+                if not prototype:
+                    self._verify_model_gate(directory, design, revision, gate)
                 newer = any(other.get("kind") == "manufacturing" and other.get("revision") == revision
                             and other["id"] != job_id and other["created_at"] >= job["created_at"]
                             for other in self._jobs(directory.parent))
                 current = _firmware_binding(design, revision, snapshot)
+                if prototype:
+                    self._verify_approval(directory, job, design, current)
+                    try:
+                        verify_first_article(directory / "files", design, revision, gate, archive_digest=archive_digest)
+                    except ValueError:
+                        raise FileNotFoundError(filename) from None
                 if (newer or gate.get("firmware_binding") != current
                         or gate.get("firmware") != current["evaluation"]
                         or _firmware_reasons(design, revision, current)):
@@ -445,6 +525,14 @@ class Jobs:
         except BaseException:
             handle.close()
             raise
+
+    def _verify_approval(self, directory: Path, job: dict, design: dict, firmware: dict) -> None:
+        revision, gate = job["revision"], job["gate"]
+        proposed = first_article.proposal(design, revision, firmware)
+        approval = first_article.approved(directory.parent, proposed)
+        if (not approval or job.get("first_article") != approval or gate.get("first_article") != approval
+                or gate.get("release") != "first_article" or gate.get("exploratory") != proposed["exploratory"]):
+            raise FileNotFoundError(FIRST_ARTICLE_SUBMISSION)
 
     def _verify_model_gate(self, directory: Path, design: dict, revision: str, gate: dict) -> None:
         from . import lab
@@ -537,8 +625,19 @@ class Jobs:
                 if job["kind"] == "manufacturing":
                     findings = self.store.inspect(name, job["revision"]).get("findings", [])
                     firmware = self._firmware(name, job["revision"])
+                    options = {}
+                    if job.get("release") == "first_article":
+                        project = self.store.inspect(name)
+                        proposed = first_article.proposal(project["design"], job["revision"], firmware)
+                        approval = first_article.approved(directory.parent, proposed)
+                        if (project["revision"] != job["revision"] or not approval
+                                or approval != job.get("first_article")):
+                            raise ValueError("First-article approval is missing or stale")
+                        options["first_article"] = approval
+                    elif job.get("release", "production") != "production" or "first_article" in job:
+                        raise ValueError("Invalid manufacturing release")
                     result = run_job(source_copy, output, job["kind"], generation_findings=findings,
-                                     revision=job["revision"], firmware=firmware)
+                                     revision=job["revision"], firmware=firmware, **options)
                 else:
                     kind = "checks" if job["kind"] == "route_candidate" else job["kind"]
                     result = run_job(source_copy, output, kind)

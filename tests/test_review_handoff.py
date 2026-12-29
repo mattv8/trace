@@ -56,6 +56,37 @@ def test_handoff_escapes_html_in_all_untrusted_text():
     assert "VIN < 3 V, <3 V" in text
 
 
+def test_handoff_lists_built_board_limit():
+    review = {"revision": "rev", "kicad": {"state": "unknown", "job_id": None, "problems": []},
+              "package": {"state": "not_run", "output": None, "firmware": None, "blockers": []},
+              "items": [{"id": "bench", "state": "open", "why": "not_resolved", "history_complete": True,
+                         "resolution": None, "findings": [], "record": None,
+                         "disposition": {"needs": "built-board", "responsible": "Lee",
+                                         "action": "Measure ripple", "limit": "under 50 mV"}}]}
+    text = handoff("board", review)
+    assert "Needs the built board" in text
+    assert "under 50 mV" in text
+    assert "sourced physical measurement" in text
+    assert "explicit pass/fail" in text
+    assert "passing result" in text
+
+
+def test_handoff_failed_measurement_requires_new_source_and_retains_limits():
+    review = {"revision": "rev", "kicad": {"state": "unknown", "job_id": None, "problems": []},
+              "package": {"state": "not_run", "output": None, "firmware": None, "blockers": []},
+              "items": [{"id": "bench", "state": "open", "why": "refused", "history_complete": True,
+                         "resolution": None, "findings": [], "disposition": None,
+                         "limits": {"max_voltage_v": 5, "max_current_a": 0.5},
+                         "record": {"category": "measurement", "text": "Failed", "source": "scope",
+                                    "result": "fail"}}]}
+    text = handoff("board", review)
+    assert "sourced physical measurement" in text
+    assert "explicit pass/fail" in text
+    assert "passing result" in text
+    assert "new source" in text
+    assert "5 V and 0.5 A" in text
+
+
 def test_prompt_matches_the_published_text():
     from pathlib import Path
 
