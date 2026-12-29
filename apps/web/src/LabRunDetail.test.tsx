@@ -33,13 +33,16 @@ test('shows experiment provenance without exposing UART payloads', () => {
 
 test('shows the first closed-loop feedback from the report when present', () => {
   const scenario = { ...run.scenario, coupled: { coupling: 'supply', corner: 'hot' } }
-  const checks = [{ kind: 'coupled', status: 'pass', detail: 'Finished', report: { feedback: { input: { at_ns: 2000000000, observed: true }, result: { at_ns: 3000000000, observed: true } } } }]
+  const checks = [{ kind: 'coupled', status: 'pass', detail: 'Finished', report: { feedback: { kind: 'isolated', input: { at_ns: 2000000000, observed: true }, output: { at_ns: 3000000000, observed: true } } } }]
   const html = renderToStaticMarkup(<LabRunDetail {...props} run={{ ...run, kind: 'experiment', scenario, checks }} />)
   expect(html).toContain('First feedback')
   expect(html).toContain('2 s')
   expect(html).toContain('3 s')
   const withoutResponse = renderToStaticMarkup(<LabRunDetail {...props} run={{ ...run, kind: 'experiment', scenario, checks: [{ ...checks[0], report: { feedback: { input: { at_ns: 2000000000 }, result: null } } }] }} />)
   expect(withoutResponse).toContain('No observed response')
+  const comparison = renderToStaticMarkup(<LabRunDetail {...props} run={{ ...run, kind: 'experiment', scenario, checks: [{ ...checks[0], report: { feedback: { kind: 'comparison', input: null, reset: null, output: { at_ns: 4000000000 } } } }] }} />)
+  expect(comparison).toContain('4 s')
+  expect(comparison).not.toContain('First feedback input')
 })
 
 test.each(['coupled', 'network'] as const)('custom %s experiments do not offer generic actions', kind => {

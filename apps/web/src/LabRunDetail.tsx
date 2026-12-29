@@ -52,7 +52,10 @@ export function LabRunDetail({ run, times, now, revision, history, problem, onRe
   const feedback = run.checks.find(check => check.kind === 'coupled')?.report?.feedback
   const feedbackInput = feedback && typeof feedback === 'object' && 'input' in feedback ? feedback.input : null
   const feedbackTime = feedbackInput && typeof feedbackInput === 'object' && 'at_ns' in feedbackInput ? feedbackInput.at_ns : null
-  const feedbackResult = feedback && typeof feedback === 'object' && 'result' in feedback ? feedback.result : undefined
+  const feedbackReset = feedback && typeof feedback === 'object' && 'reset' in feedback ? feedback.reset : null
+  const resetTime = feedbackReset && typeof feedbackReset === 'object' && 'at_ns' in feedbackReset ? feedbackReset.at_ns : null
+  const feedbackResult = feedback && typeof feedback === 'object' && 'output' in feedback ? feedback.output
+    : feedback && typeof feedback === 'object' && 'result' in feedback ? feedback.result : feedback
   const responseTime = feedbackResult && typeof feedbackResult === 'object' && 'at_ns' in feedbackResult ? feedbackResult.at_ns : null
   const responseObserved = feedbackResult && typeof feedbackResult === 'object' && 'observed' in feedbackResult ? feedbackResult.observed : undefined
   const networkReport = run.checks.find(check => check.kind === 'network')?.report
@@ -83,6 +86,9 @@ export function LabRunDetail({ run, times, now, revision, history, problem, onRe
         <strong>Closed loop</strong>
         <p>Coupling {run.scenario.coupled.coupling}, corner {run.scenario.coupled.corner}</p>
         {typeof feedbackTime === 'number' && <p>First feedback input change at {chipSecondsText(feedbackTime)} chip time.</p>}
+        {typeof resetTime === 'number' && <p>Reset difference at {chipSecondsText(resetTime)} chip time.</p>}
+        {feedback && typeof feedback === 'object' && 'kind' in feedback && feedback.kind === 'comparison'
+          ? <p>The histories differ, but the comparison doesn’t isolate a single trigger.</p> : null}
         {typeof responseTime === 'number' && <p>First output difference at {chipSecondsText(responseTime)} chip time{responseObserved === false ? ' (no newer event at that time)' : ''}.</p>}
         {feedbackResult === null && <p>No observed response difference was reported.</p>}
       </div>}

@@ -103,7 +103,9 @@ def test_execute_stages_each_guest_on_the_existing_marker(tmp_path, monkeypatch)
         assert first.serial == b""
         assert first.evidence["uart_sha256"] == hashlib.sha256(b"private serial").hexdigest()
         guest.run(())
-        return {"qualifying": False, "corners": []}
+        return {"qualifying": False, "status": "closed",
+                "corners": [{"corner": corner, "status": "closed", "checks": [],
+                             "history": "x" * 5000}]}
 
     marker = object()
     monkeypatch.setattr(coupled, "couple", fake_couple)
@@ -115,6 +117,13 @@ def test_execute_stages_each_guest_on_the_existing_marker(tmp_path, monkeypatch)
     assert len(ticks) >= 8
     assert report["qualifying"] is False
     assert "private serial" not in str(report)
+    from tracecad.firmware import experiments
+
+    monkeypatch.setattr(experiments, "MAX_JSON_BYTES", 2048)
+    retained = experiments.closed_loop(report)["report"]
+    assert retained["histories_omitted"] is True
+    assert retained["solver_build"] == scenario["coupled"]["solver_build"]
+    assert retained["bindings"] == scenario["coupled"]["bindings"]
 
 
 def test_prepare_pins_solver_and_model_identity(monkeypatch):
@@ -176,16 +185,17 @@ def test_feedback_witness_waits_for_later_output_after_nonresponse():
     class Guest:
         def run(self, inputs):
             output = "1" if len(inputs) == 2 else "0"
-            return GuestRun((PadChange(20, 18, output, "N"), PadChange(21, 34, output, "N")))
+            return GuestRun((PadChange(30, 18, output, "N"), PadChange(31, 34, output, "N")))
 
     guest = coupled._ObservedGuest(Guest(), {18})
     guest.run(())
     guest.run((InputEvent(10, "gpio34", 1),))
     assert guest.feedback is None
-    guest.run((InputEvent(10, "gpio34", 1), InputEvent(15, "gpio34", 0)))
-    assert guest.feedback["input"] == {"at_ns": 10, "channel": "gpio34", "value": 1, "observed": True}
+    guest.run((InputEvent(10, "gpio34", 1), InputEvent(20, "gpio34", 0)))
+    assert guest.feedback["input"] == {"at_ns": 20, "channel": "gpio34", "value": 0, "observed": True}
+    assert guest.feedback["kind"] == "isolated"
     assert guest.feedback["output"]["gpio"] == 18
-    assert guest.feedback["output"]["at_ns"] == 20
+    assert guest.feedback["output"]["at_ns"] == 30
 
 
 def test_feedback_can_find_later_response_to_unchanged_input():
@@ -203,7 +213,8 @@ def test_feedback_can_find_later_response_to_unchanged_input():
     guest.run(changed)
     assert guest.feedback is None
     guest.run(changed)
-    assert guest.feedback["input"]["channel"] == "gpio34"
+    assert guest.feedback["kind"] == "comparison"
+    assert guest.feedback["input"] is None
     assert guest.feedback["output"]["at_ns"] == 20
 
 
@@ -235,6 +246,34 @@ def test_feedback_can_record_reset_followed_by_output():
     guest.run(())
     assert guest.feedback["reset"]["at_ns"] == 15
     assert guest.feedback["output"]["gpio"] == 18
+
+
+def test_multiple_changed_inputs_are_comparison_evidence_not_a_single_trigger():
+    class Guest:
+        def run(self, inputs):
+            return GuestRun((PadChange(30, 18, "1" if inputs else "0", "N"),))
+
+    guest = coupled._ObservedGuest(Guest(), {18})
+    guest.run(())
+    guest.run((InputEvent(10, "gpio34", 1), InputEvent(20, "enable", 1)))
+    assert guest.feedback["kind"] == "comparison"
+    assert guest.feedback["input"] is None
+    assert guest.feedback["reset"] is None
+    assert guest.feedback["output"]["at_ns"] == 30
+
+
+def test_input_and_reset_changes_are_not_attributed_to_one_trigger():
+    class Guest:
+        def run(self, inputs):
+            return GuestRun((PadChange(30, 18, "1" if inputs else "0", "N"),),
+                            (Reset(15, "chip", "reset", "system"),) if inputs else ())
+
+    guest = coupled._ObservedGuest(Guest(), {18})
+    guest.run(())
+    guest.run((InputEvent(10, "gpio34", 1),))
+    assert guest.feedback["kind"] == "comparison"
+    assert guest.feedback["input"] is None
+    assert guest.feedback["reset"] is None
 
 
 @pytest.mark.parametrize("limit", ["events", "bytes"])

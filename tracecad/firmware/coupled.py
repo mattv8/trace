@@ -57,12 +57,23 @@ def _difference_event(old, new):
     return None
 
 
+def _difference_count(old, new):
+    changes = 0
+    for track in {event.track for event in (*old, *new)}:
+        before = [event for event in old if event.track == track]
+        after = [event for event in new if event.track == track]
+        changes += abs(len(before) - len(after))
+        changes += sum(one != other for one, other in zip(before, after, strict=False))
+        if changes > 1:
+            break
+    return changes
+
+
 class _ObservedGuest:
     def __init__(self, guest, outputs):
         self.guest = guest
         self.outputs = frozenset(outputs)
         self.previous = None
-        self.pending = None
         self.feedback = None
         self._events = self._bytes = 0
         self._lock = Lock()
@@ -81,19 +92,19 @@ class _ObservedGuest:
             self._events += events
             self._bytes += size
             if self.previous is not None and self.feedback is None:
-                old_inputs, old_result = self.pending or self.previous
+                old_inputs, old_result = self.previous
                 change = _difference_event(old_inputs, inputs)
                 reset = _difference_event(old_result.resets, result.resets)
                 triggers = [event["at_ns"] for event in (change, reset) if event is not None]
-                if triggers:
-                    if self.pending is None:
-                        self.pending = self.previous
-                    earliest = min(triggers)
-                    before = tuple(pad for pad in old_result.pads if pad.gpio in self.outputs and pad.at_ns >= earliest)
-                    after = tuple(pad for pad in result.pads if pad.gpio in self.outputs and pad.at_ns >= earliest)
-                    output = _difference_event(before, after)
-                    if output is not None:
-                        self.feedback = {"input": change, "reset": reset, "output": output}
+                earliest = min(triggers, default=0)
+                before = tuple(pad for pad in old_result.pads if pad.gpio in self.outputs and pad.at_ns >= earliest)
+                after = tuple(pad for pad in result.pads if pad.gpio in self.outputs and pad.at_ns >= earliest)
+                output = _difference_event(before, after)
+                if output is not None:
+                    isolated = (_difference_count(old_inputs, inputs) + _difference_count(old_result.resets, result.resets)) == 1
+                    self.feedback = {"kind": "isolated" if isolated else "comparison",
+                                     "input": change if isolated else None, "reset": reset if isolated else None,
+                                     "output": output}
             self.previous = (inputs, result)
             return result
 
@@ -149,4 +160,6 @@ def execute(design: dict, run: dict, flash: bytes, backend, marker, look: Callab
     report["guest"] = firmware.evidence
     report["mode"] = "closed-loop"
     report["feedback"] = guest.feedback
+    report["solver_build"] = identity["solver_build"]
+    report["bindings"] = identity["bindings"]
     return firmware.engine, report
