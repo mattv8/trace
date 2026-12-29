@@ -78,18 +78,26 @@ def closed_loop(report: dict) -> dict:
     return {"status": status, "kind": "coupled", "detail": f"Closed loop: {report['status']}", "report": report}
 
 
-def _reply_time(folder, offset, gpio, level):
-    if type(offset) is not int or offset < 1:
-        return None
+def _reply_time(folder, observations, gpio, level):
+    before, after = observations["message_tap_bytes"], observations["handoff_end_bytes"]
+    if before is None or after is None:
+        return None, False
+    position, previous, ambiguous = 0, None, False
     with folder.open("tap.txt") as tap:
-        tap.seek(offset - 1)
-        if tap.read(1) != b"\n":
-            tap.readline()
         for line in tap:
+            start = position
+            position += len(line)
             fields = line.split()
-            if fields[:1] == [b"P"] and int(fields[2]) == gpio and fields[3] == (b"L", b"H")[level]:
-                return int(fields[1])
-    return None
+            if fields[:1] != [b"P"] or int(fields[2]) != gpio:
+                continue
+            changed = previous is not None and previous != fields[3]
+            previous = fields[3]
+            if not changed or previous != (b"L", b"H")[level] or position <= before:
+                continue
+            if start >= after:
+                return int(fields[1]), False
+            ambiguous = True
+    return None, ambiguous
 
 
 def network(run, backend, folder, pins, look):
@@ -110,9 +118,7 @@ def network(run, backend, folder, pins, look):
     engine = backend.execute(run["id"], folder, bench.end_ns, pump, peer=peer)
     events = stream.finish()
     observations = peer["observations"]
-    before, after = observations["message_tap_bytes"], observations["handoff_end_bytes"]
-    at = _reply_time(folder, after, gpio, request["level"])
-    ambiguous = at is None and before != after and _reply_time(folder, before, gpio, request["level"]) is not None
+    at, ambiguous = _reply_time(folder, observations, gpio, request["level"])
     observed = (observations["dns_answer_count"] > 0 and observations["upgrade_count"] >= 2
                 and observations["reconnect_count"] > 0 and at is not None and at > 0)
     status = "unknown" if observed or ambiguous else "fail"

@@ -66,7 +66,8 @@ def test_experiment_discovery_agrees_between_firmware_and_simulation(guest, monk
         assert firmware["uart_input"]["qualifying"] is False
 
 
-@pytest.mark.parametrize("timing,verdict", [("after", "unknown"), ("before", "fail"), ("during", "unknown")])
+@pytest.mark.parametrize("timing,verdict", [("after", "unknown"), ("before", "fail"), ("during", "unknown"),
+                                            ("unchanged", "fail")])
 def test_network_observations_follow_the_message(guest, timing, verdict):
     store, server, args, _ = guest
     run = call(server, "firmware_network", **args, hostname="device.test", path="/client",
@@ -75,14 +76,15 @@ def test_network_observations_follow_the_message(guest, timing, verdict):
     class Backend(FakeBackend):
         def execute(self, run_id, stage, end_ns, pump, *, peer):
             assert peer == {"hostname": "device.test", "path": "/client", "message": "on"}
-            prefix = "trace-tap 1\n" + initial_pads(g18="L N") + "R 0 f 1 1\n"
+            initial = "H D" if timing == "unchanged" else "L N"
+            prefix = "trace-tap 1\n" + initial_pads(g18=initial) + "R 0 f 1 1\n"
             tap = prefix + "P 1000 18 H N gpio p\n"
             (stage.path / "tap.txt").write_text(tap)
             (stage.path / "lab.events").write_text("trace-lab 1\n")
             (stage.path / "uart.log").write_bytes(b"")
             peer["observations"] = {"observed_host": "device.test", "dns_answer_count": 1, "upgrade_count": 2,
                                     "reconnect_count": 1, "message_tap_bytes": len(tap if timing == "before" else prefix),
-                                    "handoff_end_bytes": len(prefix if timing == "after" else tap)}
+                                    "handoff_end_bytes": len(prefix if timing in {"after", "unchanged"} else tap)}
             return "emulator:test"
 
     assert run_one(store, args["name"], "hosted", Backend())
