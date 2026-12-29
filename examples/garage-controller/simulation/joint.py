@@ -18,6 +18,7 @@ MODELS = {"lmr36510a": "5", "tps2116": "3", "fuse0466": "2", "smaj33a": "2", "tp
 LOSS_S, STOP_S = 0.1, 0.13
 ACCESSORY_V, MCU_A = 12.0, 0.5
 RATED_OUTPUT_A = 1.0
+USB_TAKEOVER_MIN_A = 0.05
 RECOVERING_LIMIT = {"slope_recovery": 200.0, "slope_after_period": 0.225}  # TI's simulation model SNVMBX9 Rev. A, see docs/buck-model.md.
 COPPER = Path(__file__).with_name("copper.json")
 SMALL_CERAMICS = ("C14", "C15", "C19", "C20", "C21", "C22", "C23", "C26")
@@ -311,7 +312,8 @@ def transfer_bench() -> dict:
         "assertions": [
             {"id": "rail-lowest", "metric": "min", "minimum": limits.min, **window},
             {"id": "rail-highest", "metric": "max", "maximum": limits.max, **window},
-            {**window, "id": "usb-carries-load", "probe": "from-usb", "metric": "last", "minimum": 0.05}]}
+            {**window, "id": "usb-carries-load", "requirement": "usb-takeover", "probe": "from-usb",
+             "metric": "last", "minimum": USB_TAKEOVER_MIN_A}]}
 
 
 def transfer_studies(networks: list[dict]) -> list[dict]:
@@ -344,9 +346,17 @@ def load_design() -> dict:
     networks = json.loads(COPPER.read_text())
     design = core_design(MODELS)
     design["name"] = "garage-simulation-joint"
+    supply_limits = PARTS["ESP32-MINI-1"]["supply_voltage"]
     spec = design["simulation_spec"] | {
         "testbenches": [transfer_bench()], "interconnect": networks, "studies": transfer_studies(networks),
-        "requirements": {"supply": "ESP32 supply of 3.0 to 3.6 V at the module's own pad while the board changes to USB."}}
+        "requirements": {
+            "supply": (f"ESP32 supply of {supply_limits.min:.1f} to {supply_limits.max:.1f} V at the module's own pad "
+                       f"while the board changes to USB. Source: {supply_limits.source}."),
+            "usb-takeover": (f"Assumed minimum of {USB_TAKEOVER_MIN_A * 1000:g} mA from USB at the end of the run "
+                             "to confirm takeover; not a USB specification."),
+        },
+        "assumed_requirements": ["usb-takeover"],
+    }
     design["simulation_spec"] = SimulationSpec.model_validate(spec).model_dump(exclude_none=True)
     return design
 
