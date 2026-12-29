@@ -53,6 +53,65 @@ PROJECT_PROFILE = {"pio_env": "board", "version_marker": "version:", "target_mar
 PROJECT_IMAGE = b"version:1.2.3\0target:board-one\0"
 
 
+@pytest.mark.parametrize("changes", [
+    {"production_pins_sha256": None},
+    {"production_profile_sha256": None},
+    {"firmware_version": "2.0.0"},
+    {"manifest_target": "other"},
+    {"firmware_version_from": "unknown"},
+    {"manifest_target_from": "source-literal"},
+    {"source_commit_verified": False},
+    {"subject": "test-key-image"},
+    {"pio_env": "other"},
+    {"production_profile": None},
+    {"production_profile": {**PROJECT_PROFILE, "pio_env": "other"}},
+    {"production_pins_sha256": "not-a-digest"},
+])
+def test_project_production_reader_refuses_inconsistent_receipt(tmp_path, monkeypatch, changes):
+    code, out = project_record(tmp_path, monkeypatch, PROJECT_IMAGE, PROJECT_PROFILE)
+    assert code == 0
+    data = json.loads(out.read_text())
+    data.update(changes)
+    out.write_text(json.dumps(data))
+    with pytest.raises(ValueError):
+        records.read_build_record(out.parent, COMMIT)
+
+
+@pytest.mark.parametrize("image", [
+    b"version:1.2.3\0version:1.2.3\0target:board-one\0",
+    b"version:1.2.3\0target:board-one\0target:board-one\0",
+    b"version:1.2.3\0target:BAD\0",
+    b"version:1.2.3\0target:board-one",
+])
+def test_project_production_reader_checks_markers_in_hashed_image(tmp_path, monkeypatch, image):
+    code, out = project_record(tmp_path, monkeypatch, PROJECT_IMAGE, PROJECT_PROFILE)
+    assert code == 0
+    data = json.loads(out.read_text())
+    (out.parent / "firmware.bin").write_bytes(image)
+    data["outputs"]["firmware.bin"]["sha256"] = hashlib.sha256(image).hexdigest()
+    out.write_text(json.dumps(data))
+    with pytest.raises(ValueError):
+        records.read_build_record(out.parent, COMMIT)
+
+
+@pytest.mark.parametrize("field", ["production_profile", "production_profile_sha256", "production_pins_sha256"])
+@pytest.mark.parametrize("null_value", [False, True])
+def test_production_fields_are_refused_on_other_profiles(tmp_path, monkeypatch, field, null_value):
+    code, out = project_record(tmp_path, monkeypatch, PROJECT_IMAGE, PROJECT_PROFILE)
+    assert code == 0
+    data = json.loads(out.read_text())
+    for name in ("production_profile", "production_profile_sha256", "production_pins_sha256"):
+        if name != field:
+            del data[name]
+    if null_value:
+        data[field] = None
+    data["profile"] = "tinypico"
+    data["firmware_version"] = "2.0.0"
+    out.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="production"):
+        records.read_build_record(out.parent, COMMIT)
+
+
 def test_project_production_record_uses_image_values_and_profile_identity(tmp_path, monkeypatch):
     code, out = project_record(tmp_path, monkeypatch, PROJECT_IMAGE, PROJECT_PROFILE)
     assert code == 0
@@ -63,7 +122,8 @@ def test_project_production_record_uses_image_values_and_profile_identity(tmp_pa
                          for path in sorted((tmp_path / "pins").iterdir()))
     assert data["production_pins_sha256"] == hashlib.sha256(pin_bytes).hexdigest()
     assert data["production_profile_sha256"] == hashlib.sha256(
-        json.dumps(PROJECT_PROFILE).encode()).hexdigest()
+        (json.dumps(PROJECT_PROFILE, sort_keys=True) + "\n").encode()).hexdigest()
+    assert data["production_profile"] == PROJECT_PROFILE
     found = records.read_build_record(out.parent, COMMIT)
     assert (found.firmware_version, found.manifest_target) == ("1.2.3", "board-one")
 

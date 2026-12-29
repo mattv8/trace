@@ -580,7 +580,7 @@ Build the production image with the build tool:
 uv run --project . python tools/esp32/firmware/build.py build <firmware-source-dir> <profile> <out-dir>
 ```
 
-- `<firmware-source-dir>` is the firmware repository's work tree. The tool copies it, and refuses a tree with uncommitted changes unless you pass `--allow-uncommitted`. A build from such a tree is not verified.
+- `<firmware-source-dir>` is the firmware repository's work tree. A project `.json` profile requires a clean, committed tree. Only built-in production profiles accept `--allow-uncommitted`, which marks the build unverified.
 - `<profile>` is a relative `.json` path in the firmware repository or a built-in profile (`tinypico` or `mini` for the controller example). Build fixtures with `build-fixture`.
 - `<out-dir>` must be empty, and it must lie outside every git repository.
 
@@ -598,6 +598,12 @@ uv run tracecad esp32 accept-network --project trace-demo \
 Use the actual project name in place of `trace-demo`. Check `stored`, `gate.passed` and each launch outcome. The example checks a startup greeting and association with a simulated access point. It does not test application traffic.
 
 The build writes `build.json` into `<out-dir>`. Its `source_commit` is the value for `--source-commit`. The command refuses the build when the record names another commit.
+
+For a project profile, the receipt includes the normalized `production_profile`,
+its `production_profile_sha256` and the digest of Trace’s staged pins,
+`production_pins_sha256`. Before launch, Trace checks the profile and reads
+both markers from `firmware.bin` again. Rebuild an earlier project-profile
+directory if its receipt lacks these fields. Existing stored runs remain readable.
 
 A scenario can require the firmware version or manifest target in [`needs`](#suitejson). A missing value stops the command before launch and names the scenario. Trace passes the recorded values to all scenarios that run.
 

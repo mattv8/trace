@@ -66,6 +66,7 @@ class RecordFacts:
     firmware_version_from: str = "unknown"
     production_profile_sha256: str | None = None
     production_pins_sha256: str | None = None
+    production_profile: dict | None = None
 
 
 def marker_names(image: bytes) -> list[bytes]:
@@ -126,7 +127,8 @@ def production_profile(work: Path, env: str) -> tuple[dict, str]:
             raise ValueError("overlapping marker prefixes")
     except (OSError, ValueError, UnicodeError, RecursionError) as error:
         raise RecordError(f"invalid production profile: {error}") from None
-    return profile, hashlib.sha256(raw).hexdigest()
+    normalized = (json.dumps(profile, sort_keys=True) + "\n").encode("utf-8")
+    return profile, hashlib.sha256(normalized).hexdigest()
 
 
 def image_marker(image: bytes, prefix: str, pattern: re.Pattern, limit: int) -> str:
@@ -244,6 +246,8 @@ def build_record(facts: RecordFacts) -> dict:
         record["profile_verification"] = facts.profile_verification
     if facts.production_profile_sha256 is not None:
         record["production_profile_sha256"] = facts.production_profile_sha256
+    if facts.production_profile is not None:
+        record["production_profile"] = facts.production_profile
     if facts.production_pins_sha256 is not None:
         record["production_pins_sha256"] = facts.production_pins_sha256
     if facts.test_key_sha256:
@@ -346,6 +350,7 @@ def main() -> int:
     export.mkdir(parents=True, exist_ok=True)
     fixture = None
     profile_sha256 = None
+    production = None
     pins_sha256 = None
     version, version_origin = None, "not-applicable"
     if args.profile == "project-production":
@@ -353,6 +358,7 @@ def main() -> int:
             if args.subject != "firmware-image" or args.verified != "true":
                 raise RecordError("project production profile requires a verified production build")
             profile, profile_sha256 = production_profile(args.work, args.env)
+            production = profile
             version = image_marker(image, profile["version_marker"], VERSION_TEXT, 14)
             target = image_marker(image, profile["target_marker"], TARGET_NAME, 31)
             version_origin = origin = "image-marker"
@@ -407,6 +413,7 @@ def main() -> int:
         firmware_version_from=version_origin,
         production_profile_sha256=profile_sha256,
         production_pins_sha256=pins_sha256,
+        production_profile=production,
     )
     if not facts.verified and facts.source_tree_sha256 is None:
         print("error: an unverified build must record the hash of the source tree it built", file=sys.stderr)

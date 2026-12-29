@@ -138,6 +138,46 @@ def _word(flag: bool) -> str:
     return "true" if flag else "false"
 
 
+def _check_production_record(data: dict, image: bytes) -> None:
+    profile = data.get("production_profile")
+    if type(profile) is not dict or set(profile) != {"pio_env", "version_marker", "target_marker"}:
+        raise ValueError("build record production profile is malformed")
+    env = profile["pio_env"]
+    markers = [profile["version_marker"], profile["target_marker"]]
+    if type(env) is not str or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", env):
+        raise ValueError("build record production environment is malformed")
+    if any(type(marker) is not str or not re.fullmatch(r"[\x20-\x7e]{1,64}", marker) for marker in markers):
+        raise ValueError("build record production markers are malformed")
+    if (markers[0] in markers[1] or markers[1] in markers[0]
+            or any(markers[0].endswith(markers[1][:size]) or markers[1].endswith(markers[0][:size])
+                   for size in range(1, min(map(len, markers))))):
+        raise ValueError("build record production markers overlap")
+    digest = hashlib.sha256((json.dumps(profile, sort_keys=True) + "\n").encode()).hexdigest()
+    pins = data.get("production_pins_sha256")
+    commit = data.get("source_commit")
+    if (digest != data.get("production_profile_sha256") or env != data.get("pio_env")
+            or type(pins) is not str or not re.fullmatch(r"[0-9a-f]{64}", pins)
+            or type(commit) is not str or not re.fullmatch(r"[0-9a-f]{40}", commit)
+            or data.get("source_commit_verified") is not True or data.get("subject") != "firmware-image"
+            or data.get("source_dirty") is not False
+            or data.get("firmware_version_from") != "image-marker"
+            or data.get("manifest_target_from") != "image-marker"):
+        raise ValueError("build record production metadata is inconsistent")
+    for prefix, field, pattern, limit in (
+        (markers[0], "firmware_version", VERSION_PATTERN, 14),
+        (markers[1], "manifest_target", r"[a-z0-9](?:[a-z0-9_-]{0,29}[a-z0-9])?", 31),
+    ):
+        marker = prefix.encode("ascii")
+        found = image.find(marker)
+        if found < 0 or image.find(marker, found + 1) != -1:
+            raise ValueError("build record production image marker is not unique")
+        start = found + len(marker)
+        end = image.find(b"\0", start, start + limit + 1)
+        value = image[start:end].decode("ascii", "replace") if end >= 0 else ""
+        if not re.fullmatch(pattern, value) or value != data.get(field):
+            raise ValueError("build record production image marker does not match")
+
+
 def read_build_record(build: Path, source_commit: str | None) -> BuildRecord | None:
     """The build directory's record, checked against its outputs and the source commit; None when there is none.
 
@@ -210,6 +250,9 @@ def read_build_record(build: Path, source_commit: str | None) -> BuildRecord | N
     test_key = data.get("test_key_public_sha256")
     if type(profile) is not str or not re.fullmatch(evidence.TARGET_PATTERN, profile):
         raise ValueError("build record has a missing or malformed profile")
+    if profile != "project-production" and any(
+            name in data for name in ("production_profile", "production_profile_sha256", "production_pins_sha256")):
+        raise ValueError("build record production metadata has an incorrect build profile")
     acceptance = None
     if profile == "fixture-profile-rmt":
         if kind != "fixture":
@@ -246,8 +289,13 @@ def read_build_record(build: Path, source_commit: str | None) -> BuildRecord | N
             type(name) is str and type(value) is str for name, value in toolchain.items())):
         raise ValueError("build record names a malformed toolchain")
     for name in BUILD_OUTPUTS:
-        if outputs[name]["sha256"] != _hash_file(
-                build / name, limit=ELF_LIMIT if name == "firmware.elf" else FLASH_PART_LIMIT):
+        if profile == "project-production" and name == "firmware.bin":
+            image = _read_file(build / name, limit=FLASH_PART_LIMIT)
+            digest = hashlib.sha256(image).hexdigest()
+            _check_production_record(data, image)
+        else:
+            digest = _hash_file(build / name, limit=ELF_LIMIT if name == "firmware.elf" else FLASH_PART_LIMIT)
+        if outputs[name]["sha256"] != digest:
             raise ValueError("build output does not match its build record")
     result = BuildRecord(sha256=hashlib.sha256(raw).hexdigest(), tool_content_sha256=tool,
                        source_commit_verified=verified, fixture_commit_verified=fixture_verified,

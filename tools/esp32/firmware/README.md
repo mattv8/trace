@@ -29,7 +29,14 @@ Run with the project's Python (3.12), from the repository root:
 - `<profile>`: `tinypico` or `mini` (`profiles/`), or for `build` only, a relative `.json`
   file in a clean firmware repository. It declares `pio_env`, `version_marker` and `target_marker`.
   This path uses Trace's `native-rmt` package pins. The receipt records the normalized
-  profile digest in `production_profile_sha256` and reads both values from the built image.
+  profile and its normalized digest in `production_profile_sha256`, plus the staged pins digest
+  in `production_pins_sha256`. The reader requires both image markers to occur exactly once
+  and checks their values against the recorded version and target in the hashed firmware image.
+  A project-production build receipt without this embedded profile cannot pass the new reader;
+  existing stored evidence records remain readable. Built-in legacy profiles retain their
+  existing marker and source-literal fallback behavior.
+  The receipt is unsigned: these checks show internal consistency, not authenticated provenance
+  or independent verification of the pins.
 - `<out-dir>`: empty, and outside every git repository. It receives `firmware.bin`,
   `firmware.elf`, `bootloader.bin`, `partitions.bin` and `build.json`.
 - `--allow-uncommitted`: builds a source with uncommitted changes and records it as
