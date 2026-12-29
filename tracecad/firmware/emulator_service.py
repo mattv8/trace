@@ -106,6 +106,7 @@ class Request:
     part: Part
     realtime: bool = False
     allowance: bool = False
+    peer: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -176,14 +177,24 @@ def _request(message: dict) -> Request:
         raise Refused("unsupported")
     part = PARTS[(emulator, chip)]
     if (type(params) is not dict or not set(part.params) <= set(params)
-            or set(params) - set(part.params) - _FLAGS
+            or set(params) - set(part.params) - _FLAGS - {"peer"}
             or any(type(params.get(flag, False)) is not bool for flag in _FLAGS)):
         raise ProtocolError("invalid parameters")
     end_ns = params["end_ns"]
     allowance = params.get("allowance", False)
+    peer = params.get("peer")
+    if "peer" in params:
+        from tracecad.firmware.network_link import make_peer
+
+        try:
+            make_peer(peer)
+        except ValueError:
+            raise ProtocolError("invalid peer") from None
+        if allowance or params.get("realtime", False):
+            raise ProtocolError("invalid peer mode")
     if type(end_ns) is not int or not 1 <= end_ns <= (LONGEST_NS if allowance else END_NS_LIMIT):
         raise ProtocolError("invalid end_ns")
-    return Request(run=run, end_ns=end_ns, part=part, realtime=params.get("realtime", False), allowance=allowance)
+    return Request(run=run, end_ns=end_ns, part=part, realtime=params.get("realtime", False), allowance=allowance, peer=peer)
 
 
 def _kisi_request(message: dict) -> KisiRequest:
@@ -655,6 +666,8 @@ class Service:
             drive = self._drive_user if request.allowance else self._drive
             drive(connection, request, folder, process, stderr)
         finally:
+            if request.peer is not None:
+                process.peer_socket.close()
             folder.close()
             stderr.close()
         return True
@@ -730,17 +743,35 @@ class Service:
         if request.allowance:
             qemu = execution.user_arguments(root, request.end_ns, realtime=request.realtime, clock=f"{root}/{execution.CLOCK}")
         else:
-            qemu = execution.qemu_arguments(root, request.end_ns, realtime=request.realtime)
+            qemu = execution.qemu_arguments(root, request.end_ns, realtime=request.realtime or request.peer is not None)
+        parent, child = (None, None)
         stderr = tempfile.TemporaryFile()  # noqa: SIM115 - closed by the caller
         try:
+            if request.peer is not None:
+                parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+                index = qemu.index("-nic")
+                qemu[index:index + 2] = [
+                    "-nic", f"socket,model=esp32_wifi,fd={child.fileno()}",
+                    "-global", "esp32_wifi.ssid=trace-netsim", "-global", "esp32_wifi.channel=1",
+                ]
             process = subprocess.Popen(
                 [str(self.binary), *qemu], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr,
                 env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
                 preexec_fn=self._prepare_child(request.allowance),  # noqa: PLW1509 - the service runs one thread
+                **({"pass_fds": (child.fileno(),)} if child is not None else {}),
             )
-        except (OSError, subprocess.SubprocessError):
+        except BaseException as error:
             stderr.close()
-            raise Refused("unavailable") from None
+            if parent is not None:
+                parent.close()
+            if isinstance(error, (OSError, subprocess.SubprocessError)):
+                raise Refused("unavailable") from None
+            raise
+        finally:
+            if child is not None:
+                child.close()
+        if parent is not None:
+            process.peer_socket = parent
         return process, stderr
 
     def _drive(self, connection, request, folder, process, stderr) -> None:
@@ -750,6 +781,11 @@ class Service:
         looked at only after that too.
         """
         execution = _execution()
+        link = None
+        if request.peer is not None:
+            from tracecad.firmware.network_link import Link, make_peer
+
+            link = Link(process.peer_socket, make_peer(request.peer))
         selector = selectors.DefaultSelector()
         pending: dict[socket.socket, tuple[bytearray, float]] = {}
         buffer, outgoing = bytearray(), bytearray()
@@ -758,6 +794,8 @@ class Service:
         self.listener.setblocking(False)
         os.set_blocking(process.stdin.fileno(), False)
         selector.register(self.listener, selectors.EVENT_READ, "listener")
+        if link is not None:
+            selector.register(link.connection, selectors.EVENT_READ, "peer")
         ended, status = None, "ok"
         try:
             while process.poll() is None:
@@ -767,9 +805,12 @@ class Service:
                 if _oversized(folder, stderr):
                     ended = "output-limit"
                     break
-                for key, _ in selector.select(timeout=0.05):
+                peer_ready = link is not None and not link.closed and link.has_frame
+                for key, _ in selector.select(timeout=0 if peer_ready else 0.05):
                     if key.data == "listener":
                         self._accept(selector, pending)
+                    elif key.data == "peer":
+                        peer_ready = True
                     else:
                         self._pending(selector, pending, key.fileobj)
                 status = self._commands(connection, buffer, outgoing, request)
@@ -777,6 +818,17 @@ class Service:
                     break
                 self._expire(selector, pending)
                 self._flush(process, outgoing)
+                if peer_ready:
+                    try:
+                        link.service(folder)
+                        if link.closed:
+                            selector.unregister(link.connection)
+                        else:
+                            events = selectors.EVENT_READ | (selectors.EVENT_WRITE if link.outgoing else 0)
+                            selector.modify(link.connection, events, "peer")
+                    except (OSError, ValueError):
+                        ended = "network-error"
+                        break
             natural = ended is None and status == "ok"
         finally:
             self._end_run(process, selector, pending)
@@ -788,7 +840,10 @@ class Service:
             _send(connection, {"refused": "invalid"})
             return
         code = process.returncode if process.returncode is not None and process.returncode >= 0 else None
-        _send(connection, {"exit": code, "ended": ended})
+        answer = {"exit": code, "ended": ended}
+        if link is not None:
+            answer["observations"] = link.report()
+        _send(connection, answer)
 
     @staticmethod
     def _end_run(process, selector, pending) -> None:
