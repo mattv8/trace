@@ -35,7 +35,7 @@ from .lab_runs import texts
 from .own_code import module_command
 from .sim import host
 from .store import Store
-from .worker import KicadKilled, KicadTooSlow
+from .worker import KICAD_LOCK, KicadKilled, KicadTooSlow
 
 if TYPE_CHECKING:
     from .sim.allowance import Reached
@@ -45,7 +45,8 @@ logger = logging.getLogger(__name__)
 
 
 MIB = 1024 * 1024
-KICAD_BYTES = 648 * MIB  # What a preview needs beside a calculation in the worker's container.
+KICAD_BYTES = 896 * MIB  # What a preview needs beside a calculation in the worker's container.
+SMALL_CONTAINER_BYTES = 2560 * MIB
 LEAST_BYTES = 3 * 1024 * MIB  # Without a container freed memory still counts, so the limit only stops a runaway.
 BYTES_PER_THREAD = 200 * MIB  # What the solver libraries reserve but never touch.
 MOST_THREADS = 8
@@ -80,6 +81,8 @@ OUT_OF_MEMORY = Reason(Code.TOO_LARGE, "This board is too large for the memory a
                                        "detail fine was set, start it again without them: they can need more memory.")
 KICAD_OUT_OF_MEMORY = Reason(Code.TOO_LARGE, "KiCad ran out of memory while it filled the copper areas of the board. Update "
                                              "the renders, then start the calculation again: it uses their filled board.")
+KICAD_STOPPED = Reason(Code.NOT_FILLED, "KiCad was stopped from outside while it filled the copper areas of the board. Update "
+                                       "the renders, then start the calculation again: it uses their filled board.")
 KICAD_TOO_SLOW = Reason(Code.NOT_FILLED, "KiCad took too long to fill the copper areas of the board. Update the renders, then "
                                          "start the calculation again: it uses their filled board.")
 TOO_MUCH_DATA = Reason(Code.TOO_LARGE, "This board has more copper than the 8 MiB of field data can hold.")
@@ -132,6 +135,11 @@ def _exclusive(store: Store, lock_name: str):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with path.open("a") as lock:
         yield lock.fileno() if _locked(lock) else None
+
+
+def _kicad_running(store: Store) -> bool:
+    with _exclusive(store, KICAD_LOCK) as lock:
+        return lock is None
 
 
 def _locked(lock: IO) -> bool:
@@ -277,6 +285,9 @@ class FieldLane:
 
     def run_once(self) -> bool:
         has_turn = self._next() is not None and not Jobs(self.store).is_pending()
+        memory = host.container_memory_bytes()
+        if has_turn and memory is not None and memory <= SMALL_CONTAINER_BYTES and _kicad_running(self.store):
+            return False
         if not has_turn and time.monotonic() < self._tidy_at:
             return False
         with _exclusive(self.store, FIELD_LOCK) as lock:
@@ -290,6 +301,9 @@ class FieldLane:
 
     def run_result(self, name: str, result: str) -> None:
         """Calculate this waiting result now, unless a worker is busy; the command line uses it without a worker."""
+        memory = host.container_memory_bytes()
+        if memory is not None and memory <= SMALL_CONTAINER_BYTES and _kicad_running(self.store):
+            return
         with _exclusive(self.store, FIELD_LOCK) as lock:
             if lock is None:
                 return
@@ -368,7 +382,7 @@ class FieldLane:
 
     def _attempts_if_put_back(self, row: dict, outcome: dict | None, waits_for_kicad: bool) -> int | None:
         """The attempts that count if the request has to wait for another turn. None if it has not."""
-        if outcome is None:
+        if outcome is None or outcome.get("event") == "deferred":
             return row["attempts"] - 1
         # Killed beside a KiCad job, it or its own KiCad did not fit next to it. Alone it may, so it waits for that job.
         if outcome["event"] == "killed" and Jobs(self.store).is_pending():
@@ -835,8 +849,12 @@ def run_request(request: dict, emit: Callable[..., None], engine: Engine) -> Non
     if request["filled"]:
         shutil.copyfile(request["filled"], board)
     else:
-        with _refusing(Code.NOT_FILLED):
-            engine.fill_zones(source, board, clock.seconds_left)
+        with _exclusive(store, KICAD_LOCK) as lock:
+            if lock is None:
+                emit("deferred")
+                return
+            with _refusing(Code.NOT_FILLED):
+                engine.fill_zones(source, board, clock.seconds_left)
     shutil.copyfile(board, work / "filled.kicad_pcb")
     emit("filled")
     _limit_memory(request["memory_bytes"] + request["threads"] * BYTES_PER_THREAD)
@@ -924,8 +942,8 @@ def main(engine: Callable[[], Engine] = _engine) -> None:
         emit(**_event("refused", error.reason))
     except EndedEarly as error:
         emit(**_event("failed", error.reason, ended_by=error.ended_by, needs_seconds=error.needs_seconds))
-    except KicadKilled:
-        emit(**_event("killed", KICAD_OUT_OF_MEMORY))
+    except KicadKilled as error:
+        emit(**_event("killed", KICAD_OUT_OF_MEMORY if error.memory else KICAD_STOPPED))
     except KicadTooSlow:
         emit(**_event("failed", KICAD_TOO_SLOW, ended_by="LIMIT"))
     except MemoryError:

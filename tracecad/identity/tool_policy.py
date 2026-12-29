@@ -108,6 +108,7 @@ HOSTED_TOOLS: dict[str, str | None] = {
     "preview_generate": "run",
     "manufacturing_export": "run",
     "job_status": "read",
+    "job_retry": "write",
     "preview_open": "read",
 }
 

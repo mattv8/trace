@@ -553,9 +553,27 @@ def test_cli_errors_and_duplicate_drc_findings(project, tmp_path, fake_cli):
     output = tmp_path / "out"
     result = run_job(project, output, "manufacturing")
     assert sum(f["message"] == "one violation" for f in result["findings"]) == 2  # ERC and DRC
-    assert any("step failed detail" in f["message"] for f in result["findings"])
+    assert any("KiCad stopped" in f["message"] for f in result["findings"])
+    assert all("step failed detail" not in f["message"] for f in result["findings"])
     with zipfile.ZipFile(output / "pcbway-review.zip") as archive:
-        assert any("step failed detail" in f["message"] for f in json.loads(archive.read("manifest.json"))["findings"])
+        findings = json.loads(archive.read("manifest.json"))["findings"]
+        assert any("KiCad stopped" in f["message"] for f in findings)
+        assert all("step failed detail" not in f["message"] for f in findings)
+
+
+def test_manufacturing_checks_corrupt_assembly_pdf(project, tmp_path, fake_cli, monkeypatch):
+    from tracecad.worker import _Job
+
+    manufacturing = _Job.manufacturing
+
+    def corrupt(job, layers):
+        manufacturing(job, layers)
+        (job.artifacts / "assembly.pdf").write_bytes(b"invalid pdf")
+
+    monkeypatch.setattr(_Job, "manufacturing", corrupt)
+    result = run_job(project, tmp_path / "out", "manufacturing")
+    assert any(f["code"] == "assembly_export_mismatch" and "assembly.pdf" in f["message"]
+               for f in result["findings"])
 
 
 def test_cli_does_not_inherit_secret_environment(project, tmp_path, fake_cli, monkeypatch):

@@ -598,6 +598,12 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
             return await run_in_threadpool(jobs.submit, name, data["revision"], data["kind"], release="first_article")
         return await run_in_threadpool(jobs.submit, name, data["revision"], data["kind"])
 
+    @app.post("/api/projects/{name}/jobs/{job_id}/retry")
+    async def retry_job(name: str, job_id: str):
+        if identity_db is not None:
+            await run_in_threadpool(project_identity.authorize, name, "write")
+        return await run_in_threadpool(jobs.retry_transient, name, job_id)
+
     @app.get("/api/projects/{name}/jobs/{job_id}/files/{filename}")
     def artifact(name: str, job_id: str, filename: str):
         from fastapi.responses import StreamingResponse

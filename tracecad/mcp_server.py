@@ -976,6 +976,11 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         return _job_feedback(jobs.get(name, id))
 
     @expose
+    def job_retry(name: str, job_id: str) -> dict:
+        """Retry a failed transient job as a new job."""
+        return jobs.retry_transient(name, job_id)
+
+    @expose
     def preview_open(name: str) -> str:
         """Return the browser link of a project to give to the user, who can download the project's files there."""
         store.inspect(name)
