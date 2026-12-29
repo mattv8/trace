@@ -176,7 +176,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
     register_tools(expose, store, hosted=hosted)
     register_layout_tools(expose, store, jobs)
     register_board_edits(expose, store, jobs)
-    register_storage(expose, store, hosted=hosted)
+    register_storage(expose, store)
     experiments.register_tools(expose, store, hosted=hosted)
 
     def design_at(name: str, revision: str | None = None) -> dict:

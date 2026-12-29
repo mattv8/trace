@@ -197,7 +197,7 @@ def _firmware_totals(conn, store, owner_id, *, current_name=None, current_ledger
     return used, reserved
 
 
-def _storage_access(conn, principal, name):
+def _storage_access(conn, principal, name, *, archived_owner=False):
     owner_id = principal.user_id
     project_id = None
     if name is not None:
@@ -208,15 +208,21 @@ def _storage_access(conn, principal, name):
     for user_id in sorted({principal.user_id, owner_id}):
         lock_firmware(conn, user_id)
     if name is not None:
-        project_id, _ = project_access(conn, name, principal.user_id, "read", lock=True)
-        if conn.execute("SELECT owner_id FROM projects WHERE id = %s", (project_id,)).fetchone()["owner_id"] != owner_id:
+        row = conn.execute("SELECT id, owner_id, state FROM projects WHERE slug = %s FOR UPDATE", (name,)).fetchone()
+        if not row:
+            raise FileNotFoundError(name)
+        if row["owner_id"] != owner_id:
             raise RuntimeError("project owner changed; retry")
+        if archived_owner and row["state"] == "archived" and owner_id == principal.user_id:
+            project_id = row["id"]
+        else:
+            project_id, _ = project_access(conn, name, principal.user_id, "read")
     return project_id, owner_id
 
 
 def _storage_clear(store, principal, name, ids):
     with connect(principal.db, write=True) as conn:
-        project_id, owner_id = _storage_access(conn, principal, name)
+        project_id, owner_id = _storage_access(conn, principal, name, archived_owner=True)
         if owner_id != principal.user_id:
             raise PermissionError("only the project owner may delete firmware records")
         _reconcile_firmware(conn, store._store, principal.user_id, owner_id)
@@ -229,7 +235,7 @@ def _storage_clear(store, principal, name, ids):
                   target_type="project", target_id=project_id, source=principal.source, metadata={"ids": ids})
 
     with connect(principal.db, write=True) as conn:
-        checked_project, checked_owner = _storage_access(conn, principal, name)
+        checked_project, checked_owner = _storage_access(conn, principal, name, archived_owner=True)
         if checked_project != project_id or checked_owner != principal.user_id:
             raise PermissionError("only the project owner may delete firmware records")
         with store._store._lock(name):
@@ -267,7 +273,7 @@ def firmware_storage(store, name: str | None = None, ids: list[str] | None = Non
     principal = require()
     freed = _storage_clear(store, principal, name, ids) if ids is not None else None
     with connect(principal.db, write=True) as conn:
-        _, owner_id = _storage_access(conn, principal, name)
+        _, owner_id = _storage_access(conn, principal, name, archived_owner=ids is not None)
         is_owner = owner_id == principal.user_id
         _reconcile_firmware(conn, store._store, principal.user_id, owner_id)
         used, reserved = _firmware_totals(conn, store._store, owner_id)

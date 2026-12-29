@@ -32,7 +32,7 @@ def _account_store(store):
         raise ValueError("firmware storage requires an account store")  # noqa: TRY004
 
 
-def register_tools(expose, store, *, hosted: bool) -> None:
+def register_tools(expose, store) -> None:
     @expose
     def firmware_storage(name: str, scenario_id: str | None = None) -> dict:
         """Read storage totals; owners can also see disposable records and scenario estimates."""

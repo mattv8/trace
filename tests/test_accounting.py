@@ -418,6 +418,78 @@ def test_firmware_storage_clears_only_selected_records(firmware_projects, accoun
             assert conn.execute("SELECT count(*) AS n FROM audit_events WHERE action='firmware.storage.clear'").fetchone()["n"] == 1
 
 
+def test_firmware_storage_archived_owner_can_clear_only_disposable_records(firmware_projects, account):
+    from test_ledger_disposal import make_run
+
+    from tracecad.firmware.service import ledger_for
+    from tracecad.identity.accounting import firmware_storage
+    from tracecad.identity.context import Principal, bind
+    from tracecad.identity.db import connect
+    from tracecad.identity.policy import project_access
+
+    with bind(account):
+        ledger = ledger_for(firmware_projects, "second")
+        disposable = make_run(ledger, "experiment", "pass", serial=b"x" * 8192)
+        active = make_run(ledger, "live", "running")
+        protected = make_run(ledger, "qualification", "pass")
+        with connect(account.db, write=True) as conn:
+            conn.execute("UPDATE projects SET state='archived' WHERE id='second-id'")
+        before = firmware_storage(firmware_projects)
+        assert [row["id"] for row in before["records"]] == [disposable]
+        with pytest.raises(FileNotFoundError):
+            firmware_storage(firmware_projects, "second")
+        with connect(account.db) as conn, pytest.raises(FileNotFoundError):
+            project_access(conn, "second", account.user_id, "read")
+        with pytest.raises(ValueError):
+            firmware_storage(firmware_projects, "second", ids=[disposable, active])
+        with pytest.raises(ValueError):
+            firmware_storage(firmware_projects, "second", ids=[disposable, protected])
+    editor = Principal(db=account.db, user_id="editor", site_role="member", source="web")
+    with bind(editor):
+        assert firmware_storage(firmware_projects)["records"] == []
+        with pytest.raises(FileNotFoundError):
+            firmware_storage(firmware_projects, "second")
+        with pytest.raises(FileNotFoundError):
+            firmware_storage(firmware_projects, "second", ids=[disposable])
+    with bind(account):
+        after = firmware_storage(firmware_projects, "second", ids=[disposable])
+        assert after["records"] == []
+        assert after["used_bytes"] == before["used_bytes"] - after["freed_bytes"]
+        assert ledger.get(active)["id"] == active
+        assert ledger.get(protected)["id"] == protected
+        with connect(account.db) as conn:
+            assert conn.execute("SELECT state FROM projects WHERE id='second-id'").fetchone()["state"] == "archived"
+
+
+def test_firmware_storage_rechecks_archived_state_before_clear(firmware_projects, account, monkeypatch):
+    from test_ledger_disposal import make_run
+
+    from tracecad.firmware.service import ledger_for
+    from tracecad.identity import accounting
+    from tracecad.identity.context import bind
+    from tracecad.identity.db import connect
+
+    with bind(account):
+        ledger = ledger_for(firmware_projects, "second")
+        run_id = make_run(ledger, "experiment", "pass")
+        with connect(account.db, write=True) as conn:
+            conn.execute("UPDATE projects SET state='archived' WHERE id='second-id'")
+        original = accounting._storage_access
+        calls = 0
+
+        def access(conn, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                conn.execute("UPDATE projects SET state='provisioning' WHERE id='second-id'")
+            return original(conn, *args, **kwargs)
+
+        monkeypatch.setattr(accounting, "_storage_access", access)
+        with pytest.raises(FileNotFoundError):
+            accounting.firmware_storage(firmware_projects, "second", ids=[run_id])
+        assert ledger.get(run_id)["id"] == run_id
+
+
 def test_firmware_storage_failure_after_deletion_preserves_charges_and_intent(firmware_projects, account, monkeypatch):
     from test_ledger_disposal import make_run
 

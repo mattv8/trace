@@ -18,7 +18,7 @@ def tools(store):
         registered[function.__name__] = function
         return function
 
-    storage.register_tools(expose, store, hosted=True)
+    storage.register_tools(expose, store)
     return registered
 
 
