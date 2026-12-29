@@ -181,3 +181,60 @@ def test_completion_at_work_cutoff_still_returns_progress(tmp_path, monkeypatch)
 
     monkeypatch.setattr(campaigns.answers, "start", complete)
     assert asyncio.run(campaigns.run_batch(None, "p", "c"))["status"] == "pass"
+
+
+def test_large_report_keeps_failure_and_compact_named_check(tmp_path):
+    book = campaigns.CampaignLedger(tmp_path / "campaigns.sqlite3")
+    book.add({"id": "c", "revision": "r", "cases": [{"bench": "b", "corner": "c"}]})
+    book.claim("c", "run")
+    checks = [{"name": f"check-{i}", "status": "pass", "detail": "x" * 2000} for i in range(128)]
+    checks[-1]["status"] = "fail"
+    campaigns._finish(book, "c", "run", {"status": "simulated", "checks": checks}, None)
+    result = book.status("c")["cases"][0]
+    assert result["status"] == "fail"
+    assert result["checks"][0]["name"] == "check-127"
+    assert result["checks"][0]["status"] == "fail"
+
+
+def test_large_all_passing_report_still_passes(tmp_path):
+    book = campaigns.CampaignLedger(tmp_path / "campaigns.sqlite3")
+    book.add({"id": "c", "revision": "r", "cases": [{"bench": "b", "corner": "c"}]})
+    book.claim("c", "run")
+    checks = [{"name": f"check-{i}", "status": "pass", "detail": "x" * 2000} for i in range(128)]
+    campaigns._finish(book, "c", "run", {"status": "simulated", "checks": checks}, None)
+    result = book.status("c")["cases"][0]
+    assert result["status"] == "pass"
+    assert result["checks"][0] == {"name": "check-0", "status": "pass"}
+
+
+def test_invalid_case_does_not_block_later_cases(tmp_path, monkeypatch):
+    book = campaigns.CampaignLedger(tmp_path / "campaigns.sqlite3")
+    cases = [{"bench": "bad", "corner": "nominal"}, {"bench": "good", "corner": "nominal"}]
+    manifest = {"id": "c", "revision": "r", "cases": cases, "extra_benches": [], "identity": {"bindings": {}}}
+    design = {"components": [], "simulation_spec": {"version": 1, "ground": "GND", "bindings": {},
+              "testbenches": [{"id": "bad", "analysis": "op"}, {"id": "good", "analysis": "op"}]}}
+    book.add(manifest)
+    monkeypatch.setattr(campaigns, "_prepare", lambda *_: (book, manifest, design))
+
+    def prepare(_design, settings):
+        if settings["bench"] == "bad":
+            raise ValueError("invalid replay")
+
+    def run(selected, settings, allowance):
+        try:
+            prepare(selected, settings)
+        except ValueError:
+            return {"status": "unavailable", "checks": []}
+        return {"status": "simulated", "checks": [{"name": "ok", "status": "pass"}]}
+
+    monkeypatch.setattr(campaigns.service, "prepare", prepare)
+    monkeypatch.setattr(campaigns.service, "run", run)
+
+    async def start(store, order, until):
+        wanted = order()
+        wanted.on_result(wanted.work(None), None)
+        return SimpleNamespace(state="done"), wanted.id
+
+    monkeypatch.setattr(campaigns.answers, "start", start)
+    result = asyncio.run(campaigns.run_batch(None, "p", "c"))
+    assert [case["status"] for case in result["cases"]] == ["unknown", "pass"]

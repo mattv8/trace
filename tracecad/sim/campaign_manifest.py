@@ -120,5 +120,4 @@ def _case_design(manifest: dict, design: dict, ordinal: int) -> dict:
         single["bindings"][ref]["digest"] = digest
     result = deepcopy(design)
     result["simulation_spec"] = single
-    service.prepare(result, case)
     return result

@@ -38,28 +38,32 @@ def listed(store, name: str, revision: str) -> list[dict]:
 def _finish(book: CampaignLedger, campaign_id: str, run_id: str, report: dict, result_id: str | None) -> None:
     checks = report.get("checks")
     compact = []
-    if isinstance(checks, list) and len(checks) <= MAX_CHECKS:
-        for check in checks:
-            if not isinstance(check, dict):
-                compact = []
-                break
-            compact.append({key: value for key, value in check.items()
-                            if isinstance(key, str) and key.lower() not in {"waveform", "samples", "trace"}
-                            and (value is None or isinstance(value, (str, int, float, bool)))})
-        else:
-            try:
-                if len(json.dumps(compact, allow_nan=False).encode()) > MAX_CHECK_BYTES:
-                    compact = []
-            except (ValueError, TypeError):
-                compact = []
-    if report.get("status") != "simulated" or not compact:
+    valid = isinstance(checks, list) and bool(checks) and all(isinstance(check, dict) for check in checks)
+    if report.get("status") != "simulated" or not valid:
         verdict = "unknown"
-    elif any(check.get("status") == "fail" for check in compact):
+    elif any(check.get("status") == "fail" for check in checks):
         verdict = "fail"
-    elif all(check.get("status") == "pass" for check in compact):
+    elif all(check.get("status") == "pass" for check in checks):
         verdict = "pass"
     else:
         verdict = "unknown"
+    if valid and len(checks) <= MAX_CHECKS:
+        for check in checks:
+            compact.append({key: value for key, value in check.items()
+                            if isinstance(key, str) and key.lower() not in {"waveform", "samples", "trace"}
+                            and (value is None or isinstance(value, (str, int, float, bool)))})
+        try:
+            if len(json.dumps(compact, allow_nan=False).encode()) > MAX_CHECK_BYTES:
+                compact = []
+        except (ValueError, TypeError):
+            compact = []
+    if valid and not compact:
+        ordered = sorted(checks, key=lambda check: check.get("status") != "fail")
+        for check in ordered[:MAX_CHECKS]:
+            item = {key: check[key][:200] for key in ("name", "status") if isinstance(check.get(key), str)}
+            if len(json.dumps([*compact, item]).encode()) > MAX_CHECK_BYTES:
+                break
+            compact.append(item)
     with suppress(ValueError):
         book.finish(campaign_id, run_id, verdict, compact, result_id)
 
