@@ -14,7 +14,9 @@ Items are grouped by what they need, such as a measurement, a vendor answer, the
 - **Why it is open** also lists the parts that changed if the item was resolved before.
 - **What can close it** names the evidence the item needs.
 
-![The pin review selected in the list, with its remaining action, why it is open and what can close it](shot:review)
+![A startup measurement under Needs the built board, with its responsible person and limit](shot:review)
+
+**Needs the built board** is for measurements that require a prototype. A supply measurement at the installation belongs under **Needs a measurement**. A project footprint needs a sourced comparison with the maker’s drawing. Its review reopens when the geometry changes.
 
 ## 3. Assign the open items
 
@@ -32,7 +34,7 @@ If an item says **No record can close this**, change the design and run the chec
 
 **Copy handoff** copies the revision, the checks that ran, the open items and the release blockers as Markdown. To read it first, open **Review handoff** below the list.
 
-Trace places no orders.
+Trace places no orders. To review a prototype deferral, open [Files](/docs/files/).
 
 ## Next
 

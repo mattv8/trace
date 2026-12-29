@@ -18,9 +18,18 @@ Add the board name and revision, and label the power polarity and connector pins
 
 Labels do not move copper. Checks report text over pads or the board edge.
 
-## 3. Review the board
+## 3. Change the board and its parts
+
+Ask your agent to check a new board size, keepouts, plane cutouts and placements together. It can submit replacement copper with the edit. If saved copper no longer fits, inspect the rejection and ask for a new route. Trace saves the revision only after the native checks succeed.
+
+For an unplated hole, bare test pad or fiducial, ask for a **board-only** feature. Check the hole clearance and test-pad nets in **Layout**. These features stay on the PCB but do not appear in the purchasing or placement files. Use an ordinary component for a soldered test point.
+
+If a footprint is missing, give your agent the maker’s drawing and page. It can save a project footprint with pads, an outline and a courtyard. Compare the dimensions and pin numbers with the drawing before recording the decision under **Checks → Review** through your agent.
+
+## 4. Review the board
 
 Look for unrouted connections, clearance problems and footprints that need verification. A rendered layout doesn't prove complete routing or that a board is ready for manufacture.
+After an edit, check reopened reviews and [reuse firmware](/docs/firmware/) for the new revision where appropriate.
 
 ## Next
 

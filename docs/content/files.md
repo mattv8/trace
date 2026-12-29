@@ -10,13 +10,23 @@ Select **Files** and inspect the grouped files and their source status. Download
 
 ## 2. Read what blocks the package
 
-Select **Run checks and build package**. When it is done, expand step 3, **Checks**, in **PCBWay package** and scroll to the rows named `simulation`. Each one names what is missing and what to do about it.
+Leave **Production** selected and select **Run checks and build package**. When it is done, expand step 3, **Checks**, in **PCBWay package**. Read each blocker, including any missing firmware evidence or assembly decisions.
 
-![Simulation blockers of an example project, from missing effects to the operator approval](shot:blockers)
+![Open decisions, firmware qualification and placement blockers in an example project](shot:blockers)
 
-The rows follow the order of the work. Fix the design first. Then have the packaged models compared with the real parts and the engineering review done. The operator’s approval comes last, because every change to the design needs a new one.
+Under **Package files**, check which board-only features were excluded from purchasing and placement.
 
-## 3. Keep the source of truth in mind
+## 3. Review a first article
+
+If a measurement needs a built prototype, ask your agent to record who will measure it, what to measure and the deciding limit. Select **First article** and read the proposed deferrals and exploratory simulations. Installation measurements and other pre-order work still block the package.
+
+Only the signed-in project owner can choose **Review approval…** and **Approve first article**. A shared token cannot approve. Then select **Build first-article package**.
+
+![The owner reviewing the startup measurement, its limit and the first-article confirmation](shot:first-article)
+
+Use `pcbway-first-article.zip` only for the prototype. Its checklist names the measurements that stay open. Record each result and source before requesting production. A failed measurement blocks release. A design change needs new approval.
+
+## 4. Check the archive
 
 Work on a copy in KiCad: Trace regenerates its files from the versioned design and doesn't import manual KiCad edits. A review-only archive isn't a submission package; inspect the package's blockers and checks before ordering anything.
 

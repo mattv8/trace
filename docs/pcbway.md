@@ -47,6 +47,74 @@ findings before choosing any files.
    All three use the top-left board origin in millimetres, positive Y upward.
    Confirm rotation and polarity with the assembler. Trace places no order.
 
+## First article
+
+The default release is **Production**. For a prototype, use **Files → First
+article**. A measurement at the installation is due before ordering. A
+measurement that needs the built board can be proposed with `project_evidence`:
+
+```json
+{"id":"startup-voltage","category":"task","status":"open",
+ "text":"Check startup on the first assembly",
+ "disposition":{"needs":"built-board","responsible":"Bench engineer",
+                "action":"Scope TP1 during power-up","limit":"Peak below 3.6 V"}}
+```
+
+Only a signed-in project owner can approve the displayed deferrals and
+exploratory simulations. There is no approval by shared token or MCP.
+The approval covers the revision, firmware evidence and exploratory model
+list. A new revision, changed evidence or a newer package attempt invalidates
+the previous download. The owner must review a changed proposal again.
+
+ERC, DRC, parity, firmware, sourcing, pin mapping, footprint, stackup,
+assembly, placement, decisions and installation measurements still count.
+For a general simulation the operator must review the exact design, models,
+effects, ports, solver and compiled inputs. A packaged model without a
+physical characterization can run as exploratory for this release only.
+Every required run and assertion still has to pass.
+
+The prototype ZIP is `pcbway-first-article.zip`. Read its checklist and
+`first-article.json` before making a first board. The corresponding tasks
+stay open. Replace each with a sourced, resolved `measurement` of the same
+ID and an explicit `result` of `pass` or `fail`. A failed measurement blocks
+release until a new measurement with new evidence passes. Deleting the
+record or restoring an older snapshot cannot settle it.
+
+## Geometry and assembly
+
+Use `pcb_route_check` with `expected`, component `upsert` and `remove` lists,
+and any new `width`, `height`, `keepouts` or `plane_cutouts`. The two lists
+replace only the constraints supplied. Omitted copper is checked against
+the new geometry. If stale, submit the complete replacement `routing`.
+Wait for `job_status` to say `ready` and call `pcb_route_apply` on the same
+head. Revisit reopened reviews and reuse firmware explicitly.
+
+`pcb_footprints` replaces the revision's `project_footprints` map. A
+component names a definition as `Project:jack`. For example:
+
+```json
+{"jack":{"source":"Maker land pattern, page 5",
+ "courtyard":{"x":-2,"y":-2,"width":4,"height":4},
+ "outline":{"x":-1,"y":-1,"width":2,"height":2},
+ "pads":[{"number":"1","x":0,"y":0,"width":1,"height":1,"shape":"rect"}]}}
+```
+
+Rectangles start at their top left; pad positions are centres. Units are mm.
+Pads are `rect`, `circle` or `oval`; `drill` makes a plated hole. The source
+is a citation, never a file to fetch. Record a sourced `decision` under
+`footprint-jack` after comparing it to the drawing.
+
+For a KiCad mounting hole, bare `TestPoint_Pad_*` or fiducial, set
+`assembly` to `board-only` and map all numbered pads. An unnumbered hole
+has `pins: {}`. These features remain in the native checks, but the checklist
+lists them separately from purchased and placed parts.
+
+`pcb_silkscreen` replaces all labels. Each has an `id`, `text` and centre
+`x`, `y` in mm. Choose `top` or `bottom` for `side`, a clockwise rotation
+in quarter turns (`0`, `90`, `180`, `270`), `height` of at least 0.8 mm
+and `line_width` of at least 0.15 mm. Check both legend layers, assembly
+drawing and Gerbers. Labelling alone does not reroute copper.
+
 ## Chips without firmware
 
 The **Firmware qualification** step blocks the package until each chip has a
@@ -88,7 +156,7 @@ A courtyard overhang warning can be accepted with a resolved `decision` named
 and source. The software checks only those fields; a human reviewer must check
 the source. Errors and findings without a reference still block.
 
-An open record can carry a `disposition` with `needs` (`measurement`,
+An open record can carry a `disposition` with `needs` (`measurement`, `built-board`,
 `vendor`, `owner`, `review`, `design` or `software`), `responsible` (up to 80
 characters) and `action` (up to 240 characters). A resolved record has none.
 `project_evidence` takes one record or a list and saves one revision. An older

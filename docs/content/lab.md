@@ -22,6 +22,8 @@ Open the completed run under **Simulation results**. The line above the board co
 
 ![Circuit Lab showing the door-command run at the nominal corner, with the board beside the scope](shot:lab)
 
+Check the **Requirement** column for **Assumed limit**. The [results guide](/docs/results/) shows a failure against an illustrative target.
+
 To vary all uncertain inputs of a circuit together, use a [study](https://github.com/mattv8/trace/blob/development/docs/variability.md). The [studies of the example board](https://github.com/mattv8/trace/blob/development/examples/garage-controller/simulation/tolerance-studies.md) show whether its 3.3 V rail stays above 3.0 V when USB takes over, and how to repeat them from the command line. In `recovering-limit`, the converter gradually restores its current limit. In `every-range`, recovery is off by default.
 
 On a board with a [TPS389001DSER supervisor](https://github.com/mattv8/trace/blob/development/docs/simulation.md#check-a-tps389001dser-reset), ask your agent to bind the six pins and probe the rail and EN. For a brownout check, add up **all** the time EN exceeds 0.6 V while the rail is below 3.0 V. Two short dips can exceed a 1 ms limit together. If the run says **Timestep too small**, the solver could not finish. The check has no result. The same holds if the board states operating limits for the part and a run leaves them: the result is **Unavailable** and names the limit.
