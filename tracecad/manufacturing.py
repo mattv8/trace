@@ -70,6 +70,96 @@ def _approval_reasons(design: dict, revision: str, approval: object) -> list[str
     return []
 
 
+def _has_native_reports(directory: Path) -> bool:
+    return any((directory / name).exists() or (directory / name).is_symlink()
+               for name in ("erc.json", "drc.json", "parity.json"))
+
+
+def _native_checks(directory: Path, findings: list[dict]) -> dict:
+    from .pcbway import _read_json
+    from .worker import report_findings
+
+    unknown = {"state": "unknown", "erc": None, "drc": None, "parity": None}
+    if any(item.get("severity") == "error" and item.get("code") in
+           {"parity_unavailable", "invalid_report", "kicad_command_failed"} for item in findings):
+        return unknown
+    try:
+        erc, drc, parity = (_read_json(directory / name, reject_duplicates=True)
+                            for name in ("erc.json", "drc.json", "parity.json"))
+        sheets = erc["sheets"]
+        if not isinstance(sheets, list) or not sheets or any(
+            not isinstance(sheet, dict) or not isinstance(sheet.get("violations"), list) for sheet in sheets
+        ):
+            return unknown
+        for report in (drc, parity):
+            if any(not isinstance(report[key], list)
+                   for key in ("violations", "unconnected_items", "schematic_parity")):
+                return unknown
+        if any(drc[key] != parity[key] for key in ("violations", "unconnected_items", "schematic_parity")):
+            return unknown
+        erc_count = len(list(report_findings(erc)))
+        drc_count = len(list(report_findings(drc)))
+        parity_count = len(list(report_findings({"schematic_parity": parity["schematic_parity"]})))
+        list(report_findings(parity))
+        counts = erc_count, drc_count - parity_count, parity_count
+        return {"state": "findings" if any(counts) else "clean",
+                "erc": counts[0], "drc": counts[1], "parity": counts[2]}
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return unknown
+
+
+def _actions(blockers: list[dict], design: dict, required: list[dict]) -> tuple[list[dict], list[dict]]:
+    from . import engineering
+
+    rules = {item["id"]: item for item in engineering.evidence_rules(design)}
+    descriptions = {item["id"]: item["about"] for item in required}
+    actions = {}
+    enriched = []
+    for original in blockers:
+        blocker = dict(original)
+        identifier = blocker.get("evidence") or engineering.settled_by(blocker)
+        if not identifier and blocker["step"] == "simulation" and "approval" in blocker["message"].lower():
+            identifier = "simulation-approval"
+        rule = rules.get(identifier, {})
+        built_in = engineering.built_in_review(identifier) if identifier else None
+        action = rule.get("action") or descriptions.get(identifier) or (
+            built_in.about if built_in else None
+        ) or blocker["message"]
+        responsible = rule.get("responsible")
+        if identifier:
+            blocker["evidence_id"] = identifier
+        if responsible:
+            blocker["responsible"] = responsible
+        blocker["action"] = action
+        if blocker["step"] == "checks":
+            blocker["source_kind"] = (
+                "decision" if identifier or blocker["code"] in engineering.REVIEW_CODES
+                or blocker["code"].startswith("open_") else "kicad"
+            )
+        enriched.append(blocker)
+        key = (identifier or blocker["code"], responsible or "", blocker["step"])
+        if key not in actions:
+            actions[key] = {key: blocker[key] for key in
+                            ("step", "evidence_id", "responsible", "action", "code", "source_kind")
+                            if key in blocker}
+            actions[key]["action"] = re.split(r"(?<=[.!?])\s+", action, maxsplit=1)[0]
+            actions[key]["count"] = 0
+            actions[key]["details"] = []
+            actions[key]["refs"] = []
+        actions[key]["count"] += 1
+        title = actions[key]["action"]
+        for detail in (action, blocker["message"]):
+            if detail.startswith(title):
+                detail = detail[len(title):].strip()
+            if detail and detail not in actions[key]["details"]:
+                actions[key]["details"].append(detail)
+        ref = blocker.get("ref")
+        if isinstance(ref, str) and ref not in actions[key]["refs"]:
+            actions[key]["refs"].append(ref)
+            actions[key]["ref"] = actions[key]["refs"][0]
+    return enriched, list(actions.values())
+
+
 def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
             firmware: dict | None = None, *, first_article: dict | None = None) -> dict:
     """Produce review evidence even when the simulation or a fabrication check fails."""
@@ -111,6 +201,12 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
     else:
         report = simulate(design, revision)
     (directory / "simulation.json").write_text(json.dumps(report, allow_nan=False, indent=2) + "\n")
+    native_checks = _native_checks(directory, selected_findings)
+    if _has_native_reports(directory) and native_checks["state"] == "unknown":
+        selected_findings = [*selected_findings, {
+            "severity": "error", "code": "native_checks_unavailable",
+            "message": "Native KiCad ERC, DRC, and parity reports are incomplete or inconsistent.",
+        }]
     safe_approval = first_article if isinstance(first_article, dict) else {}
     reasons = prepare(directory, design, revision, selected_findings, report=report, firmware=firmware,
                       first_article=safe_approval if prototype else None,
@@ -128,12 +224,12 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
     blockers = [dict(f, step="checks") for f in checks]
     blockers.extend(dict(f, step="simulation") for f in coverage)
     simulation_reasons = [reason for reason in reasons if reason.startswith("simulation:")]
-    if not prototype:
-        simulation_reasons = list(dict.fromkeys([*simulation_reasons, *report["blockers"]]))
+    normalized = [reason if reason.startswith(("simulation: ", "revision: ")) else f"simulation: {reason}"
+                  for reason in report["blockers"]]
+    simulation_reasons = list(dict.fromkeys([*simulation_reasons, *normalized]))
     blockers.extend({"code": "simulation", "message": reason, "step": "simulation"}
                     for reason in simulation_reasons)
-    if prototype:
-        file_reasons = [reason for reason in file_reasons if reason not in simulation_reasons]
+    file_reasons = [reason for reason in file_reasons if reason not in simulation_reasons]
     blockers.extend({"code": "firmware", "message": reason, "step": "firmware"}
                     for reason in firmware_reasons)
     required = required_evidence(design)
@@ -150,29 +246,44 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
         if not blockers:
             blockers.append({"code": "missing_evidence", "message": "Incomplete submission evidence.",
                              "step": "submission_package"})
+    blockers, actions = _actions(blockers, design, required)
     findings.extend({"severity": "warning", "code": item["code"], "message": item["message"]}
                     for item in blockers if item["step"] != "checks" and item["code"] != "release_coverage")
     findings.append({"severity": "warning", "code": "review_required",
                      "message": "Independent fabrication and assembly review required. No order placed."})
     package_review(directory, findings)
     steps = [
-        ("checks", "Engineering checks", not checks),
+        ("checks", "Checks gate", not checks),
         ("simulation", "Simulation", simulation_passed),
         ("firmware", "Firmware qualification", not firmware_reasons),
         ("pcbway_rules", "PCBWay files", not file_reasons),
         ("review_package", "Review package", True),
         ("submission_package", "Submission package", eligible),
     ]
+    step_details = [{"id": key, "label": label, "revision": revision, "status": "pass" if ok else "fail",
+                     "detail": next((b["message"] for b in blockers if b["step"] == key), "")}
+                    for key, label, ok in steps]
+    simulation_step = next(step for step in step_details if step["id"] == "simulation")
+    runs = report.get("runs", [])
+    if report.get("qualification_state") == "not_run" and report.get("skipped") and not runs:
+        simulation_step.update(status="skipped", skipped=report.get("skipped", []))
+    elif report.get("qualification_state") == "ran" and not simulation_passed:
+        failed = [f"{run.get('settings', {}).get('bench')}/{run.get('settings', {}).get('corner', 'nominal')}"
+                  for run in runs if not run.get("passed")]
+        simulation_step["failed_cases"] = {"failed": len(failed), "total": len(runs), "cases": failed}
+    submission_step = next(step for step in step_details if step["id"] == "submission_package")
+    if not eligible and not any(b["step"] == "submission_package" for b in blockers):
+        submission_step.update(status="skipped", detail="Withheld until blocking gates pass.")
     return {
         "revision": revision, "status": "eligible" if eligible else "blocked",
         # Binds this attempt's archived report to the gate; download verifies the file against it.
         "simulation_sha256": _digest(directory / "simulation.json"),
         "firmware": firmware.get("evaluation") if isinstance(firmware, dict) else None,
         "firmware_binding": firmware,
-        "steps": [{"id": key, "label": label, "revision": revision, "status": "pass" if ok else "fail",
-                   "detail": next((b["message"] for b in blockers if b["step"] == key), "")}
-                  for key, label, ok in steps],
+        "steps": step_details,
         "blockers": blockers,
+        "actions": actions,
+        "native_checks": native_checks,
         "excluded": sorted(component["ref"] for component in design.get("components", [])
                            if component.get("assembly") == "board-only"),
         "required_evidence": required,
@@ -216,6 +327,7 @@ def verify_first_article(directory: Path, design: dict, revision: str, gate: dic
                 or report_path.is_symlink() or not report_path.is_file()
                 or gate.get("simulation_sha256") != _digest(report_path)
                 or report is None
+                or (_has_native_reports(directory) and _native_checks(directory, [])["state"] == "unknown")
                 or _simulation_reasons(directory, design, revision, report, first_article=True)
                 or _firmware_reasons(design, revision, gate.get("firmware_binding"))
                 or _evidence_reasons(_resolved_evidence(design))

@@ -95,6 +95,9 @@ PIN_REVIEW_ID = "pin-review"
 RELEASE_COVERAGE_REVIEW_ID = "release-coverage"
 OVERHANG_PREFIX = "overhang-"
 FOOTPRINT_PREFIX = "footprint-"
+ASSEMBLY_MASK_PREFIX = "assembly-mask-"
+ASSEMBLY_HOLES_PREFIX = "assembly-holes-"
+ASSEMBLY_EXPORT_PREFIX = "assembly-export-"
 REVIEW_CODES = frozenset({"wiring_rule", "physical_only_evidence", "unverified_assumptions", "no_validation_profile"})
 
 
@@ -107,6 +110,13 @@ def settled_by(finding: dict) -> str | None:
     if finding.get("code") == "release_coverage":
         return RELEASE_COVERAGE_REVIEW_ID
     ref = finding.get("ref")
+    assembly_prefix = {
+        "mask_web_narrow": ASSEMBLY_MASK_PREFIX,
+        "thermal_holes_under_paste": ASSEMBLY_HOLES_PREFIX,
+        "assembly_export_mismatch": ASSEMBLY_EXPORT_PREFIX,
+    }.get(finding.get("code"))
+    if assembly_prefix:
+        return assembly_prefix + (ref.strip().lower() if isinstance(ref, str) and ref.strip() else "board")
     if finding.get("code") == "courtyard_overhang" and isinstance(ref, str) and ref.strip():
         return OVERHANG_PREFIX + ref.strip().lower()
     return None
@@ -118,7 +128,8 @@ def accepted_records(design: dict) -> set[str]:
         entry.get("id") for entry in design.get("evidence", [])
         if entry.get("status") == "resolved"
         and isinstance(entry.get("source"), str) and entry["source"].strip()
-        and (not (str(entry.get("id", "")).startswith(OVERHANG_PREFIX)
+        and (not (str(entry.get("id", "")).startswith((OVERHANG_PREFIX, ASSEMBLY_MASK_PREFIX,
+                                                        ASSEMBLY_HOLES_PREFIX, ASSEMBLY_EXPORT_PREFIX))
                   or entry.get("id") == RELEASE_COVERAGE_REVIEW_ID)
              or (entry.get("category") == "decision" and isinstance(entry.get("text"), str) and entry["text"].strip()))
     }
@@ -145,6 +156,13 @@ def built_in_review(identifier: str) -> BuiltInReview | None:
         return BuiltInReview("Pin types and package mappings", None)
     if identifier == RELEASE_COVERAGE_REVIEW_ID:
         return BuiltInReview("Release simulation coverage changed", ("decision",))
+    for prefix, label in (
+        (ASSEMBLY_MASK_PREFIX, "Solder mask web confirmation"),
+        (ASSEMBLY_HOLES_PREFIX, "Plated footprint holes beneath solder paste"),
+        (ASSEMBLY_EXPORT_PREFIX, "Assembly export verification"),
+    ):
+        if identifier.startswith(prefix) and identifier[len(prefix):]:
+            return BuiltInReview(label, ("decision",))
     if identifier.startswith(FOOTPRINT_PREFIX) and identifier[len(FOOTPRINT_PREFIX):]:
         return BuiltInReview(f"Project footprint {identifier[len(FOOTPRINT_PREFIX):]} against its maker's drawing",
                              ("decision",))

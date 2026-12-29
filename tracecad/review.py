@@ -36,6 +36,8 @@ def _kicad(jobs, name: str, job: dict | None) -> tuple[dict, list[dict]]:
               "problems": [], "job_id": job.get("id") if job else None, "finished_at": _time(job)}
     if not job:
         return result, []
+    if isinstance(job.get("termination"), dict):
+        result["termination"] = job["termination"]
     findings = job.get("findings", [])
     result["problems"] = [finding["message"] for finding in findings if finding.get("code") in PROBLEMS]
     violations = []
@@ -314,6 +316,8 @@ def _package(store, name: str, revision: str, job: dict | None, items: list[dict
         result.update(state="unknown", blockers=[{"step": "Package", "message": "The finished run has no release gate."}])
         return result
     result["state"] = "eligible" if gate.get("status") == "eligible" else "blocked"
+    if "actions" in gate:
+        result["actions"] = list(gate.get("actions", []))
     files = gate.get("submission_files") or []
     first_article = gate.get("release") == "first_article" or "pcbway-first-article.zip" in files
     result["output"] = ("first article" if first_article else "submission") if files else (
