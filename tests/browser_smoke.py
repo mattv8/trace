@@ -25,11 +25,12 @@ from playwright.sync_api import (
     sync_playwright,
 )
 
-URL = "http://127.0.0.1:18300/#/projects/led-circuit"
+BASE_URL = os.environ.get("TRACE_SMOKE_URL", "http://127.0.0.1:18300").rstrip("/")
+URL = f"{BASE_URL}/#/projects/led-circuit"
 SCREENSHOTS = Path(os.environ.get("TRACE_SMOKE_SCREENSHOTS", Path(__file__).resolve().parents[1] / ".sessions" / "trace"))
 VIEWPORTS = {"desktop": {"width": 1440, "height": 900}, "mobile": {"width": 390, "height": 844}}
 SCHEMES = ("dark", "light")
-LAB_RUNS = {f"http://127.0.0.1:18300/api/projects/{name}/lab" for name in ("garage-controller", "plane-feed")}
+LAB_RUNS = {f"{BASE_URL}/api/projects/{name}/lab" for name in ("garage-controller", "plane-feed")}
 FIELD_TIMEOUT_MS = 180_000
 RUN_TIMEOUT_MS = 60_000
 LAB_RUN_ROUTES = re.compile(r"/api/projects/garage-controller/lab/(runs|limit)")
@@ -84,7 +85,7 @@ def expect_run_ends(page: Page) -> None:
 
 
 def newest_report(page: Page, project: str) -> dict:
-    results = f"http://127.0.0.1:18300/api/projects/{project}/lab/results"
+    results = f"{BASE_URL}/api/projects/{project}/lab/results"
     newest = page.request.get(results).json()["results"][0]["id"]
     return page.request.get(f"{results}/{newest}").json()["report"]
 
@@ -117,7 +118,7 @@ def set_fold(section: Locator, opened: bool) -> None:
 
 def result_ids(page: Page, project: str, count: int) -> list[str]:
     """The ids of the newest results of a project, the newest first."""
-    results = page.request.get(f"http://127.0.0.1:18300/api/projects/{project}/lab/results").json()["results"]
+    results = page.request.get(f"{BASE_URL}/api/projects/{project}/lab/results").json()["results"]
     return [result["id"] for result in results[:count]]
 
 
@@ -135,8 +136,8 @@ def open_layers(page: Page) -> None:
 
 def exercise_home(page: Page, label: str) -> None:
     exercise_home_render_pills(page)
-    projects = page.request.get("http://127.0.0.1:18300/api/projects").json()
-    page.goto("http://127.0.0.1:18300/", wait_until="domcontentloaded")
+    projects = page.request.get(f"{BASE_URL}/api/projects").json()
+    page.goto(f"{BASE_URL}/", wait_until="domcontentloaded")
     home = page.locator("#project-home")
     expect(home).to_be_visible()
     assert not home.evaluate("home => home.contains(document.activeElement)")
@@ -195,7 +196,7 @@ def exercise_home(page: Page, label: str) -> None:
     page.locator("#menu-trigger").click()
     page.get_by_role("button", name="All projects").click()
     expect(home).to_be_visible()
-    page.goto("http://127.0.0.1:18300/#/projects/not-a-project")
+    page.goto(f"{BASE_URL}/#/projects/not-a-project")
     expect(home).to_contain_text("That project doesn't exist or you no longer have access.")
     assert page.url.endswith("#/projects")
 
@@ -250,7 +251,7 @@ def exercise_home_render_pills(page: Page) -> None:
 
     try:
         fresh.route("**/api/projects**", mock_projects)
-        fresh.goto("http://127.0.0.1:18300/#/projects", wait_until="domcontentloaded")
+        fresh.goto(f"{BASE_URL}/#/projects", wait_until="domcontentloaded")
         outdated = fresh.locator(f'[data-project-render-update="{names[0]}"]')
         failed = fresh.locator(f'[data-project-render-update="{names[1]}"]')
         expect(outdated).to_be_visible()
@@ -716,7 +717,56 @@ def exercise_generator(page: Page) -> None:
     expect_fields(page)
 
 
-def exercise_field_layers(page: Page, tab: str, label: str) -> None:
+def exercise_hover_highlights(page: Page) -> None:
+    """Hovering rows in Lab Places and Scope highlights pads/spans on both 2D Traces and 3D model."""
+    board = page.locator("#lab-bench-board")
+    places_button = page.locator("#field-places button").first
+    title = page.locator("#lab-board-title")
+
+    # 2D Traces: Places span hint
+    places_button.scroll_into_view_if_needed()
+    places_button.hover()
+    expect(board.locator('[data-board-hint="span"]')).to_be_visible()
+    expect(board.locator('[data-board-hint-end="from"]')).to_be_visible()
+    expect(board.locator('[data-board-hint-end="to"]')).to_be_visible()
+    title.hover()
+    expect(board.locator("[data-board-hint]")).to_have_count(0)
+
+    # 2D Traces: Scope channel chip hint + active flag
+    channel = page.locator("#lab-legend [data-lab-channel]").first
+    channel.scroll_into_view_if_needed()
+    channel.hover()
+    expect(board.locator("[data-board-hint]")).to_be_visible()
+    expect(board.locator('[data-hint-active="true"]').first).to_be_visible()
+    title.hover()
+    expect(board.locator("[data-board-hint]")).to_have_count(0)
+
+    # 2D Traces: linked cursor readout row hint
+    readout_row = page.locator('#lab-cursor-values .lab-cursor-row[data-board-linked="true"]').first
+    readout_row.scroll_into_view_if_needed()
+    readout_row.hover()
+    expect(board.locator("[data-board-hint]")).to_be_visible()
+    title.hover()
+    expect(board.locator("[data-board-hint]")).to_have_count(0)
+
+    # 3D model: span hint + dark color-scheme on hint SVG overlay
+    if page.evaluate("!!document.createElement('canvas').getContext('webgl2')"):
+        mode_group = page.locator("#lab-board-mode")
+        mode_group.get_by_role("button", name="3D model", exact=True).click()
+        expect(board.locator(".viewer-model canvas")).to_be_visible()
+        places_button.scroll_into_view_if_needed()
+        places_button.hover()
+        hint_svg = board.locator(".board-hint-svg")
+        expect(hint_svg.locator('[data-board-hint="span"]')).to_be_visible()
+        scheme = hint_svg.evaluate("el => getComputedStyle(el).colorScheme")
+        assert scheme == "dark", f"Expected dark color-scheme on .board-hint-svg, got {scheme!r}"
+        title.hover()
+        expect(board.locator("[data-board-hint]")).to_have_count(0)
+        mode_group.get_by_role("button", name="Traces", exact=True).click()
+        expect(board.locator(".field-copper")).to_be_visible()
+
+
+def exercise_field_layers(page: Page, tab: str, label: str, desktop: bool = False) -> None:
     open_view(page, tab)
     page.locator("#field-show").click()
     strip = page.locator("#field-strip")
@@ -733,6 +783,15 @@ def exercise_field_layers(page: Page, tab: str, label: str) -> None:
     for layer, name in (("impedance", "Impedance"), ("magnetic-field", "Magnetic field"), ("voltage-drop", "Voltage drop")):
         visualization.locator(f'[data-field-layer="{layer}"] input').check()
         expect(strip.locator("#field-name")).to_have_text(name)
+    if desktop and (tab == "Layout" or page.evaluate("!!document.createElement('canvas').getContext('webgl2')")):
+        places_section = page.locator("#inspector-places")
+        set_fold(places_section, True)
+        place_row = places_section.locator("[data-field-place]").first
+        place_row.scroll_into_view_if_needed()
+        place_row.hover()
+        expect(page.locator(".trace-viewer [data-board-hint]")).to_be_visible()
+        page.locator("#inspector").locator(".pane-header").hover()
+        expect(page.locator(".trace-viewer [data-board-hint]")).to_have_count(0)
     close_inspector(page)
     page.locator("#field-name").click()
     expect(page.locator("#inspector")).to_be_visible()
@@ -852,7 +911,7 @@ def exercise_diagnostic_lab(page: Page) -> None:
     result_pattern = re.compile(base + r"/results/abcdef$")
     digest = "123456789abcdef"
     settings = {"bench": "diagnostic-smoke", "corner": "nominal"}
-    revision = page.request.get("http://127.0.0.1:18300/api/projects/plane-feed").json()["revision"]
+    revision = page.request.get(f"{BASE_URL}/api/projects/plane-feed").json()["revision"]
     summary = {
         "id": "abcdef", "revision": revision, "created": "2026-01-01T00:00:00Z", "source": "page",
         "status": "simulated", "engine": "smoke", "axis": "ms", "settings": settings,
@@ -927,7 +986,7 @@ def exercise_field_states(page: Page) -> None:
 
 def exercise_open_runs(page: Page) -> None:
     """Simulations that go on or ended without a result, and the time limit, from answers in the form the server gives."""
-    base = "http://127.0.0.1:18300/api/projects/plane-feed"
+    base = f"{BASE_URL}/api/projects/plane-feed"
     revision = page.request.get(base).json()["revision"]
     common = {
         "revision": revision, "settings": {"bench": "load-step", "corner": "nominal"}, "profile": "general", "source": "page", "mine": True, "by": None,
@@ -1070,10 +1129,12 @@ def exercise_fields(context: BrowserContext, label: str, desktop: bool) -> None:
     expect_unique_ids(page)
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-fields-lab.png"))
+    if desktop:
+        exercise_hover_highlights(page)
     exercise_probe_and_trigger(page)
     exercise_generator(page)
     for tab in ("Layout", "3D View"):
-        exercise_field_layers(page, tab, label)
+        exercise_field_layers(page, tab, label, desktop)
     if desktop:
         exercise_pick(page)
     exercise_field_states(page)
@@ -1083,7 +1144,7 @@ def exercise_fields(context: BrowserContext, label: str, desktop: bool) -> None:
 
 def exercise_late_response(page: Page) -> None:
     """Hold an A result until after switching to B and running a new A scenario."""
-    base = "http://127.0.0.1:18300/api/projects/garage-controller"
+    base = f"{BASE_URL}/api/projects/garage-controller"
     project = page.request.get(base).json()
     revision = project["revision"]
     other = "f" * 32
@@ -1189,7 +1250,7 @@ class LongRecord:
 
 class FirmwareFake:
     def __init__(self, page: Page) -> None:
-        self.base = "http://127.0.0.1:18300/api/projects/garage-controller/firmware"
+        self.base = f"{BASE_URL}/api/projects/garage-controller/firmware"
         self.capabilities = page.request.get(f"{self.base}/capabilities").json()
         self.capabilities.update(assignments={}, uploads={}, runs=[], times={}, endings={})
         self.revision = self.capabilities["revision"]
@@ -1216,7 +1277,7 @@ class FirmwareFake:
         self.injections: list[tuple[int, float]] = []
         self.answered: list[float] = []
         self.evidence = page.request.get(
-            f"http://127.0.0.1:18300/api/projects/garage-controller/lab/firmware?revision={self.revision}"
+            f"{BASE_URL}/api/projects/garage-controller/lab/firmware?revision={self.revision}"
         ).json()
         self.evidence["records"] = [{
             "sha256": "c" * 64, "method": "emulated-peripheral",
@@ -2016,13 +2077,13 @@ def exercise_onboarding(page: Page, label: str) -> None:
 
 
 def exercise_empty_onboarding(page: Page, label: str) -> None:
-    projects_url = "http://127.0.0.1:18300/api/projects"
+    projects_url = f"{BASE_URL}/api/projects"
     seeded_projects = [item for item in page.request.get(projects_url).json() if item["name"] == "led-circuit"]
     state = {"empty": True}
     fresh = page.context.new_page()
     try:
         fresh.route(projects_url, lambda route: route.fulfill(json=[] if state["empty"] else seeded_projects))
-        fresh.goto("http://127.0.0.1:18300/", wait_until="domcontentloaded")
+        fresh.goto(f"{BASE_URL}/", wait_until="domcontentloaded")
         expect(fresh.locator("#onboarding-panel")).to_be_visible()
         expect(fresh.locator("#onboarding-listening")).to_be_visible()
         expect(fresh.locator("#onboarding-close")).to_have_count(0)
