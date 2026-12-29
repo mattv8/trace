@@ -208,6 +208,140 @@ def test_build_refuses_unknown_profile():
         assert "unknown profile" in result.stderr
 
 
+PROJECT_INI = "[env:myboard]\nplatform = espressif32@6.12.0\nboard = tinypico\nframework = arduino\n"
+
+
+@pytest.mark.parametrize("ini,source,field", [
+    (None, "src/main.cpp", "platformio.ini"),
+    (PROJECT_INI.replace("board = tinypico\n", ""), "src/main.cpp", "board"),
+    (PROJECT_INI.replace("framework = arduino\n", ""), "src/main.cpp", "framework"),
+    (PROJECT_INI.replace("arduino", "espidf"), "src/main.cpp", "framework"),
+    (PROJECT_INI.replace("espressif32@6.12.0", "espressif32@6.11.0"), "src/main.cpp", "Trace pins 6.12.0"),
+    (PROJECT_INI, "src/readme.txt", "src/"),
+    ("[platformio]\nextra_configs = override.ini\n" + PROJECT_INI, "src/main.cpp", "extra_configs"),
+    (PROJECT_INI + "extends = env:override\n", "src/main.cpp", "extends"),
+    (PROJECT_INI + "platform_packages = other-package\n", "src/main.cpp", "platform_packages"),
+    (PROJECT_INI + "extra_scripts = build.py\n", "src/main.cpp", "extra_scripts"),
+    (PROJECT_INI + "extra_script = build.py\n", "src/main.cpp", "extra_script"),
+    ("[platformio]\nsrc_dir = other\n" + PROJECT_INI, "src/main.cpp", "src_dir"),
+    ("[DEFAULT]\nplatform_packages = other-package\n" + PROJECT_INI, "src/main.cpp", "DEFAULT"),
+    (PROJECT_INI + "build_flags = ${env:override.build_flags}\n", "src/main.cpp", "interpolation"),
+    (PROJECT_INI + "build_flags = -DNAME=$PROJECT_HASH\n", "src/main.cpp", "interpolation"),
+    (PROJECT_INI + "build_flags = !python build.py\n", "src/main.cpp", "build_flags"),
+])
+def test_project_production_rejects_incomplete_or_overridden_config_before_docker(tmp_path, monkeypatch,
+                                                                                ini, source, field):
+    firmware = git_repo(tmp_path / "firmware", dirty=False)
+    files = {"build.json": json.dumps({"pio_env": "myboard", "version_marker": "version:",
+                                         "target_marker": "target:"}), source: "void setup() {}"}
+    if ini is not None:
+        files["platformio.ini"] = ini
+    commit_files(firmware, files)
+    monkeypatch.setattr(build, "docker_arch", lambda: pytest.fail("Docker called before validation"))
+    with pytest.raises(build.BuildError, match=field):
+        build.run_build(firmware, "build.json", tmp_path / "out", build.Options())
+
+
+def test_project_production_profile_uses_committed_export_and_trace_pins(tmp_path, monkeypatch):
+    monkeypatch.setattr(build, "require_outside_git", lambda path, what: None)
+    source = git_repo(tmp_path / "firmware", dirty=False)
+    profile = {"pio_env": "myboard", "version_marker": "myboard:version:", "target_marker": "myboard:target:"}
+    commit_files(source, {"trace/build.json": json.dumps(profile),
+                          "platformio.ini": PROJECT_INI, "src/main.cpp": "void setup() {}"})
+    seen = {}
+    monkeypatch.setattr(build, "docker_arch", lambda: "arm64")
+    monkeypatch.setattr(build, "build_fetch_image", lambda workspace, arch: None)
+
+    def inspect(workspace, spec, result, fixture=None):
+        profile_bytes = (workspace.source_context / "trace-production-profile.json").read_bytes()
+        seen["profile"] = json.loads(profile_bytes)
+        assert build.expected_record(spec, fixture)["production_profile_sha256"] == hashlib.sha256(profile_bytes).hexdigest()
+        pin_dir = workspace.context / "pins"
+        seen["pin"] = (pin_dir / "platformio-ci.lock").read_text()
+        pin_digest = build.tree_sha256(pin_dir, frozenset())
+        assert build.expected_record(spec, fixture)["production_pins_sha256"] == pin_digest
+        tool_digest = build.build_arguments(spec)["TOOL_SHA256"]
+        assert tool_digest == build.expected_record(spec, fixture)["tool_content_sha256"]
+        assert tool_digest != build.tool_content_sha256()
+        result.mkdir()
+        wrong_receipt = build.expected_record(spec, fixture) | {"production_pins_sha256": "0" * 64}
+        (result / "build.json").write_text(json.dumps(wrong_receipt))
+        with pytest.raises(build.BuildError, match="production_pins_sha256"):
+            build.check_result(spec, result, fixture)
+        for path in pin_dir.iterdir():
+            original = path.read_bytes()
+            path.write_bytes(original + b"changed")
+            assert build.tool_content_sha256(production_pins_sha256=build.tree_sha256(pin_dir, frozenset())) != tool_digest
+            path.write_bytes(original)
+        seen["spec"] = spec
+        raise build.BuildError("inspection complete")
+
+    monkeypatch.setattr(build, "build_firmware", inspect)
+    with pytest.raises(build.BuildError, match="inspection complete"):
+        build.run_build(source, "trace/build.json", tmp_path / "out", build.Options())
+    assert seen["profile"] == profile
+    assert "espressif32" in seen["pin"]
+    assert seen["spec"].pio_env == "myboard"
+    assert seen["spec"].verified
+    assert seen["spec"].commit == subprocess.run(
+        ["git", "-C", str(source), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    assert not (source / "trace-production-profile.json").exists()
+
+
+@pytest.mark.parametrize("change", [
+    {"pio_env": "../bad"}, {"pio_env": ""}, {"version_marker": ""},
+    {"version_marker": "a" * 65}, {"target_marker": "bad\n"},
+    {"version_marker": "same", "target_marker": "same"},
+    {"version_marker": "prefix", "target_marker": "prefix-long"},
+    {"version_marker": "abc", "target_marker": "bcd"},
+    {"extra": "no"}, {"version_marker": None},
+])
+def test_project_production_profile_refuses_bad_metadata_before_docker(tmp_path, monkeypatch, change):
+    monkeypatch.setattr(build, "require_outside_git", lambda path, what: None)
+    source = git_repo(tmp_path / "firmware", dirty=False)
+    profile = {"pio_env": "myboard", "version_marker": "version:", "target_marker": "target:"} | change
+    commit_files(source, {"build.json": json.dumps(profile),
+                          "platformio.ini": "[env:myboard]\nplatform = espressif32@6.12.0\n"})
+    monkeypatch.setattr(build, "docker_arch", lambda: pytest.fail("Docker called before validation"))
+    with pytest.raises(build.BuildError):
+        build.run_build(source, "build.json", tmp_path / "out", build.Options())
+
+
+@pytest.mark.parametrize("profile_name,ini,extra", [
+    ("../build.json", "[env:myboard]\nplatform = espressif32@6.12.0\n", {}),
+    ("build.json", "[env:other]\nplatform = espressif32@6.12.0\n", {}),
+    ("build.json", "[env:myboard]\nplatform = espressif32@6.11.0\n", {}),
+    ("build.json", "not an ini", {}),
+    ("build.json", "[env:myboard]\nplatform = espressif32@6.12.0\n",
+     {"trace-production-profile.json": "{}"}),
+])
+def test_project_profile_rejects_invalid_inputs_before_docker(tmp_path, monkeypatch, profile_name, ini, extra):
+    monkeypatch.setattr(build, "require_outside_git", lambda path, what: None)
+    source = git_repo(tmp_path / "firmware", dirty=False)
+    profile = {"pio_env": "myboard", "version_marker": "version:", "target_marker": "target:"}
+    commit_files(source, {"build.json": json.dumps(profile), "platformio.ini": ini} | extra)
+    monkeypatch.setattr(build, "docker_arch", lambda: pytest.fail("Docker called before validation"))
+    with pytest.raises(build.BuildError):
+        build.run_build(source, profile_name, tmp_path / "out", build.Options())
+
+
+def test_legacy_missing_pin_is_reported_before_docker(tmp_path, monkeypatch):
+    monkeypatch.setattr(build, "require_outside_git", lambda path, what: None)
+    source = git_repo(tmp_path / "firmware", dirty=False)
+    monkeypatch.setattr(build, "docker_arch", lambda: pytest.fail("Docker called before validation"))
+    with pytest.raises(build.BuildError, match="platformio-ci.lock"):
+        build.run_build(source, "tinypico", tmp_path / "out", build.Options())
+
+
+def test_project_profile_refuses_uncommitted_source_even_when_allowed(tmp_path, monkeypatch):
+    monkeypatch.setattr(build, "require_outside_git", lambda path, what: None)
+    source = git_repo(tmp_path / "firmware", dirty=True)
+    monkeypatch.setattr(build, "docker_arch", lambda: pytest.fail("Docker called before validation"))
+    with pytest.raises(build.BuildError, match="committed"):
+        build.run_build(source, "build.json", tmp_path / "out", build.Options(allow_uncommitted=True))
+
+
 def test_requirements_drop_hashes_and_the_signing_cryptography_pin():
     ci = (
         "platformio==6.1.18 --hash=sha256:" + "a" * 64 + "\n"

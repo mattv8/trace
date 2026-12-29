@@ -550,7 +550,7 @@ The suite decides what is tested. The command checks only what the suite declare
 
 ### Run a suite
 
-The command needs a project in the store and a network suite. The repository has one complete example suite, [`examples/garage-controller/network`](../examples/garage-controller/network/README.md), for the project `garage-controller` that `uv run tracecad demo` creates. Its README describes each scenario and its files. To test your own firmware, [write a suite](#write-a-suite-for-your-own-board).
+The command needs a project in the store and a network suite. Start with the [small production example](../firmware/esp32_network_example/) or the [controller suite](../examples/garage-controller/network/README.md). To test your own firmware, [write a suite](#write-a-suite-for-your-own-board).
 
 #### Build the images
 
@@ -564,7 +564,9 @@ Get the emulator image's ID. Then build the simulator images with Compose. The `
 
 ```sh
 docker image inspect --format '{{.Id}}' trace-emulator:local
-TRACE_ESP32_IMAGE=<emulator image ID> docker compose -f tools/esp32/netsim/compose.yml --profile firmware build init driver
+export TRACE_ESP32_IMAGE=$(docker image inspect --format '{{.Id}}' trace-emulator:local)
+docker compose -f tools/esp32/netsim/compose.yml --profile firmware build init
+docker compose -f tools/esp32/netsim/compose.yml --profile firmware build driver
 ```
 
 This builds the simulator image `trace-netsim:local`. The command checks for that image before it starts a launch. The simulator's services, and how the simulator runs, are described in [the simulator's README](../tools/esp32/netsim/README.md).
@@ -578,14 +580,25 @@ uv run --project . python tools/esp32/firmware/build.py build <firmware-source-d
 ```
 
 - `<firmware-source-dir>` is the firmware repository's work tree. The tool copies it, and refuses a tree with uncommitted changes unless you pass `--allow-uncommitted`. A build from such a tree is not verified.
-- `<profile>` is the profile of the board whose firmware you test. The tool ships `tinypico` and `mini`, for the firmware of the controller example. The fixture profile, `fixture-native-rmt`, is refused here: the fixture is built with `build-fixture`.
+- `<profile>` is a relative `.json` path in the firmware repository or a built-in profile (`tinypico` or `mini` for the controller example). Build fixtures with `build-fixture`.
 - `<out-dir>` must be empty, and it must lie outside every git repository.
 
-The `build` command was written for that firmware. It takes the [pinned packages](../tools/esp32/firmware/README.md#pinning) from four files in the firmware repository. To build other firmware with it, add these files to its repository and a profile to `tools/esp32/firmware/profiles`.
+For your own project, commit the [profile](../firmware/esp32_network_example/build-profile.json), `platformio.ini` and source together. Use a clean working tree. Trace supplies the pinned packages for this path and builds offline after fetching them. `pio_env` names the Arduino environment. The two other fields are literal ASCII prefixes. Each must occur exactly once in the image, followed by its value and a NUL byte. In the example the complete strings are `trace-demo:version:1.0.0` and `trace-demo:target:demo`.
+
+To repeat the example, copy the contents of `firmware/esp32_network_example` into a standalone Git repository and commit them. From the Trace root, using the project you created in your local store:
+
+```sh
+uv run --project . python tools/esp32/firmware/build.py build ../demo-firmware build-profile.json ../demo-build
+uv run tracecad esp32 accept-network --project trace-demo \
+  --suite ../demo-firmware/network_suite --build ../demo-build \
+  --source-commit "$(git -C ../demo-firmware rev-parse HEAD)" --image trace-emulator:local
+```
+
+Use the actual project name in place of `trace-demo`. Check `stored`, `gate.passed` and each launch outcome. The example checks a startup greeting and association with a simulated access point. It does not test application traffic.
 
 The build writes `build.json` into `<out-dir>`. Its `source_commit` is the value for `--source-commit`. The command refuses the build when the record names another commit.
 
-A scenario can need the build record to name the firmware version or the manifest target. The suite says so in the scenario's [`needs`](#suitejson). The tool reads both from [markers in the image](../tools/esp32/firmware/README.md#buildjson), so other firmware needs the same markers. A build that does not name what a scenario needs is refused before any launch, with a message that names the scenario. Whenever the record names them, the command passes the firmware version and the manifest target to every scenario, whether or not the scenario needs them; a scenario's `needs` only makes one of them required.
+A scenario can require the firmware version or manifest target in [`needs`](#suitejson). A missing value stops the command before launch and names the scenario. Trace passes the recorded values to all scenarios that run.
 
 The build record may state a toolchain, as name and version pairs. The stored subject lists it. A record that states none gives an empty toolchain.
 

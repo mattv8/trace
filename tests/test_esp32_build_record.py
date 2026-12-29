@@ -1,8 +1,10 @@
 """The build's own record (build.json, written by tools/esp32/firmware) read for the subject of a record."""
 
 import hashlib
+import importlib.util
 import json
 import runpy
+import sys
 from pathlib import Path
 
 import pytest
@@ -12,6 +14,96 @@ from tracecad.esp32 import record as records
 COMMIT = "25a914677e80ea7dbf87eb57dd820128aa368d0e"
 OUTPUTS = {"firmware.bin": b"firmware", "firmware.elf": b"elf", "bootloader.bin": b"boot",
            "partitions.bin": b"partitions"}
+
+
+def project_record(tmp_path, monkeypatch, image, profile=None, *, env="board", subject="firmware-image",
+                   profile_name="project-production"):
+    path = Path(__file__).resolve().parents[1] / "tools/esp32/firmware/container/record_build.py"
+    spec = importlib.util.spec_from_file_location("project_recorder", path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    build = build_dir(tmp_path)
+    (build / "firmware.bin").write_bytes(image)
+    work = tmp_path / "work"
+    work.mkdir()
+    if profile is not None:
+        (work / "trace-production-profile.json").write_text(json.dumps(profile))
+    pin_dir = tmp_path / "pins"
+    pin_dir.mkdir()
+    lock = pin_dir / "platformio-ci.lock"
+    for name in ("esptool-ci.txt", "install_toolchain.py", "linux-arm64.json", "platformio-ci.lock",
+                 "requirements-ci.txt", "requirements-pio.txt"):
+        (pin_dir / name).write_text("" if name == lock.name else name + "\n")
+    provenance = tmp_path / "provenance.json"
+    provenance.write_text("[]")
+    out = build / "build.json"
+    argv = ["record_build", "--build-dir", str(build), "--lock", str(lock), "--source-file", str(tmp_path / "src"),
+            "--out", str(out), "--profile", profile_name, "--env", env, "--commit", COMMIT,
+            "--verified", "true", "--arch", "amd64", "--tool-sha256", "1" * 64,
+            "--base-image", "base", "--subject", subject, "--provenance", str(provenance),
+            "--profile-json", str(tmp_path / "none"), "--profile-ini", str(tmp_path / "none"),
+            "--work", str(work)]
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(module.importlib.metadata, "version", lambda _: "1")
+    return module.main(), out
+
+
+PROJECT_PROFILE = {"pio_env": "board", "version_marker": "version:", "target_marker": "target:"}
+PROJECT_IMAGE = b"version:1.2.3\0target:board-one\0"
+
+
+def test_project_production_record_uses_image_values_and_profile_identity(tmp_path, monkeypatch):
+    code, out = project_record(tmp_path, monkeypatch, PROJECT_IMAGE, PROJECT_PROFILE)
+    assert code == 0
+    data = json.loads(out.read_text())
+    assert (data["firmware_version"], data["manifest_target"]) == ("1.2.3", "board-one")
+    assert data["pins_from_tool_lock"] == {"toolchain": "tool-lock", "wheels": []}
+    pin_bytes = b"".join(path.name.encode() + b"\0" + path.stat().st_size.to_bytes(8, "big") + path.read_bytes()
+                         for path in sorted((tmp_path / "pins").iterdir()))
+    assert data["production_pins_sha256"] == hashlib.sha256(pin_bytes).hexdigest()
+    assert data["production_profile_sha256"] == hashlib.sha256(
+        json.dumps(PROJECT_PROFILE).encode()).hexdigest()
+    found = records.read_build_record(out.parent, COMMIT)
+    assert (found.firmware_version, found.manifest_target) == ("1.2.3", "board-one")
+
+
+@pytest.mark.parametrize("image", [
+    b"target:board\0", b"version:1.2.3\0", b"version:01.2.3\0target:board\0",
+    b"version:1.2.3\0version:1.2.3\0target:board\0",
+    b"version:1.2.3\0target:board\0target:board\0",
+    b"version:1.2.3\0target:board", b"version:1.2.3\0target:BAD\0",
+])
+def test_project_production_rejects_missing_malformed_or_repeated_markers(tmp_path, monkeypatch, image):
+    code, out = project_record(tmp_path, monkeypatch, image, PROJECT_PROFILE)
+    assert code == 1 and not out.exists()
+
+
+@pytest.mark.parametrize("profile,env", [(None, "board"), (PROJECT_PROFILE, "different"),
+                                        ({**PROJECT_PROFILE, "version_marker": ""}, "board")])
+def test_project_production_requires_matching_valid_profile(tmp_path, monkeypatch, profile, env):
+    code, out = project_record(tmp_path, monkeypatch, PROJECT_IMAGE, profile, env=env)
+    assert code == 1 and not out.exists()
+
+
+def test_legacy_production_ignores_project_profile_file(tmp_path, monkeypatch):
+    code, out = project_record(tmp_path, monkeypatch, PROJECT_IMAGE, {}, profile_name="tinypico")
+    assert code == 0
+    data = json.loads(out.read_text())
+    assert "production_profile_sha256" not in data
+    assert "production_pins_sha256" not in data
+    assert data["pins_from_tool_lock"] == {"toolchain": "firmware-lock", "wheels": []}
+
+
+def test_project_production_rejects_overlapping_repeated_prefix(tmp_path, monkeypatch):
+    profile = {**PROJECT_PROFILE, "version_marker": "11"}
+    code, out = project_record(tmp_path, monkeypatch, b"111.2.3\0target:board\0", profile)
+    assert code == 1 and not out.exists()
+
+
+def test_project_production_rejects_wrong_subject(tmp_path, monkeypatch):
+    code, out = project_record(tmp_path, monkeypatch, PROJECT_IMAGE, PROJECT_PROFILE, subject="test-key-image")
+    assert code == 1 and not out.exists()
 
 
 @pytest.mark.parametrize(("word", "profile", "kind"), [

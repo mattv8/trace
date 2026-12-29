@@ -1,7 +1,8 @@
 # Firmware build tool
 
-Builds firmware from a source snapshot, in Docker, with the recipe in this directory. For any
-project, `build-fixture --acceptance-profile` builds a test fixture that comes with an
+Builds firmware from a source snapshot, in Docker, with the recipe in this directory.
+`build` accepts a committed [production profile](../../../docs/esp32-lab.md#build-the-production-firmware)
+for a project's networked run. `build-fixture --acceptance-profile` builds a test fixture that comes with an
 [acceptance profile](#a-source-owned-acceptance-profile).
 
 The other commands build the firmware of the [controller
@@ -25,7 +26,10 @@ Run with the project's Python (3.12), from the repository root:
 - `<source-dir>`: the top level of a git work tree of the firmware repository, or of the
   repository that holds the acceptance profile. A
   subdirectory of a work tree is refused. The build uses `HEAD`.
-- `<profile>`: `tinypico` or `mini` (`profiles/`).
+- `<profile>`: `tinypico` or `mini` (`profiles/`), or for `build` only, a relative `.json`
+  file in a clean firmware repository. It declares `pio_env`, `version_marker` and `target_marker`.
+  This path uses Trace's `native-rmt` package pins. The receipt records the normalized
+  profile digest in `production_profile_sha256` and reads both values from the built image.
 - `<out-dir>`: empty, and outside every git repository. It receives `firmware.bin`,
   `firmware.elf`, `bootloader.bin`, `partitions.bin` and `build.json`.
 - `--allow-uncommitted`: builds a source with uncommitted changes and records it as

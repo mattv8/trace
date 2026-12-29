@@ -64,6 +64,8 @@ class RecordFacts:
     fixture: dict | None = None
     firmware_version: str | None = None
     firmware_version_from: str = "unknown"
+    production_profile_sha256: str | None = None
+    production_pins_sha256: str | None = None
 
 
 def marker_names(image: bytes) -> list[bytes]:
@@ -93,6 +95,55 @@ def firmware_version(image: bytes) -> str | None:
     return text if VERSION_TEXT.fullmatch(text) else None
 
 
+def production_profile(work: Path, env: str) -> tuple[dict, str]:
+    try:
+        with (work / "trace-production-profile.json").open("rb") as source:
+            raw = source.read(4097)
+        if len(raw) > 4096:
+            raise ValueError("profile too large")
+
+        def unique(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("duplicate profile key")
+                result[key] = value
+            return result
+
+        profile = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+        if type(profile) is not dict or set(profile) != {"pio_env", "version_marker", "target_marker"}:
+            raise ValueError("invalid profile fields")
+        if (type(profile["pio_env"]) is not str
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", profile["pio_env"])
+                or profile["pio_env"] != env):
+            raise ValueError("profile environment does not match")
+        markers = [profile["version_marker"], profile["target_marker"]]
+        if any(type(marker) is not str or not re.fullmatch(r"[\x20-\x7e]{1,64}", marker) for marker in markers):
+            raise ValueError("invalid marker prefix")
+        if (markers[0] in markers[1] or markers[1] in markers[0]
+                or any(markers[0].endswith(markers[1][:size]) or markers[1].endswith(markers[0][:size])
+                       for size in range(1, min(map(len, markers))))):
+            raise ValueError("overlapping marker prefixes")
+    except (OSError, ValueError, UnicodeError, RecursionError) as error:
+        raise RecordError(f"invalid production profile: {error}") from None
+    return profile, hashlib.sha256(raw).hexdigest()
+
+
+def image_marker(image: bytes, prefix: str, pattern: re.Pattern, limit: int) -> str:
+    marker = prefix.encode("ascii")
+    found = image.find(marker)
+    if found == -1 or image.find(marker, found + 1) != -1:
+        raise RecordError(f"the image must contain marker {prefix!r} exactly once")
+    begin = found + len(marker)
+    end = image.find(b"\0", begin, begin + limit + 1)
+    if end == -1:
+        raise RecordError(f"the image's marker {prefix!r} is malformed")
+    value = image[begin:end].decode("ascii", "replace")
+    if not pattern.fullmatch(value):
+        raise RecordError(f"the image's marker {prefix!r} is malformed")
+    return value
+
+
 def literal_target(source_text: str) -> str | None:
     found = MANIFEST_TARGET.search(source_text)
     return None if found is None else found.group(1)
@@ -118,10 +169,25 @@ def resolve_target(image: bytes, source_text: str) -> tuple[str | None, str]:
     return None, "unknown"
 
 
-def pins_from_tool_lock(arch: str, wheel_sources: dict[str, str]) -> dict:
+PRODUCTION_PIN_FILES = (
+    "esptool-ci.txt", "install_toolchain.py", "linux-arm64.json", "platformio-ci.lock",
+    "requirements-ci.txt", "requirements-pio.txt",
+)
+
+
+def production_pins_digest(directory: Path) -> str:
+    """Hash the staged inputs with the same path and byte framing as the host tree digest."""
+    digest = hashlib.sha256()
+    for name in PRODUCTION_PIN_FILES:
+        data = (directory / name).read_bytes()
+        digest.update(name.encode() + b"\0" + len(data).to_bytes(8, "big") + data)
+    return digest.hexdigest()
+
+
+def pins_from_tool_lock(arch: str, wheel_sources: dict[str, str], *, project_production: bool = False) -> dict:
     """Which pins came from the tool's own lock rather than the firmware's."""
     if arch != "arm64":
-        return {"toolchain": "firmware-lock", "wheels": []}
+        return {"toolchain": "tool-lock" if project_production else "firmware-lock", "wheels": []}
     return {
         "toolchain": "tool-lock",
         "wheels": sorted(name for name, source in wheel_sources.items() if source == "tool"),
@@ -176,6 +242,10 @@ def build_record(facts: RecordFacts) -> dict:
         record["profile_ini_sha256"] = facts.profile_ini_sha256
     if facts.profile_verification is not None:
         record["profile_verification"] = facts.profile_verification
+    if facts.production_profile_sha256 is not None:
+        record["production_profile_sha256"] = facts.production_profile_sha256
+    if facts.production_pins_sha256 is not None:
+        record["production_pins_sha256"] = facts.production_pins_sha256
     if facts.test_key_sha256:
         record["test_key_public_sha256"] = facts.test_key_sha256
     if facts.substituted:
@@ -275,8 +345,22 @@ def main() -> int:
     export = args.work / "export"
     export.mkdir(parents=True, exist_ok=True)
     fixture = None
+    profile_sha256 = None
+    pins_sha256 = None
     version, version_origin = None, "not-applicable"
-    if args.subject == "fixture":
+    if args.profile == "project-production":
+        try:
+            if args.subject != "firmware-image" or args.verified != "true":
+                raise RecordError("project production profile requires a verified production build")
+            profile, profile_sha256 = production_profile(args.work, args.env)
+            version = image_marker(image, profile["version_marker"], VERSION_TEXT, 14)
+            target = image_marker(image, profile["target_marker"], TARGET_NAME, 31)
+            version_origin = origin = "image-marker"
+            pins_sha256 = production_pins_digest(args.lock.parent)
+        except (OSError, RecordError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
+    elif args.subject == "fixture":
         if count_trace_line(image) != 1:
             print("error: a fixture image must contain TRACE_TARGET native-rmt exactly once", file=sys.stderr)
             return 1
@@ -308,7 +392,8 @@ def main() -> int:
         manifest_target=target,
         manifest_target_from=origin,
         tool_sha256=args.tool_sha256,
-        pins_from_tool_lock=pins_from_tool_lock(args.arch, {p["file"]: p["source"] for p in provenance}),
+        pins_from_tool_lock=pins_from_tool_lock(args.arch, {p["file"]: p["source"] for p in provenance},
+                                              project_production=args.profile == "project-production"),
         platformio_core_version=importlib.metadata.version("platformio"),
         packages=locked_packages(args.lock.read_text(encoding="utf-8")),
         outputs=output_records(args.build_dir),
@@ -320,6 +405,8 @@ def main() -> int:
         fixture=fixture,
         firmware_version=version,
         firmware_version_from=version_origin,
+        production_profile_sha256=profile_sha256,
+        production_pins_sha256=pins_sha256,
     )
     if not facts.verified and facts.source_tree_sha256 is None:
         print("error: an unverified build must record the hash of the source tree it built", file=sys.stderr)
