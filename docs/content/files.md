@@ -8,6 +8,10 @@ Select **Files** and inspect the grouped files and their source status. Download
 
 ![Files view with package steps and design files](shot:files)
 
+For an older revision, look below the file groups for **Earlier owner sign-offs**. These records show when someone signed and any note they left. They cannot authorize a new submission. Run the current package checks before ordering.
+
+![Earlier owner sign-off shown below the filtered design files](shot:history)
+
 ## 2. Read what blocks the package
 
 Leave **Production** selected and select **Run checks and build package**. When it is done, expand step 3, **Checks**, in **PCBWay package**. Read each blocker, including any missing firmware evidence or assembly decisions.

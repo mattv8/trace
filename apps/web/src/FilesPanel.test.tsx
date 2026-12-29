@@ -11,12 +11,43 @@ const revision = 'revision123456789'
 const job = (id: string, files: string[], jobRevision = revision): Job => ({
   id, revision: jobRevision, kind: 'render', status: 'ready', findings: [], files,
 })
-const render = (jobs: Job[], withPackage = false, history = [revision]) => {
+const render = (jobs: Job[], withPackage = false, history = [revision], canWrite = true) => {
   const project: Project = { name: 'board', revision, history, design: { name: 'board', width: 40, height: 30, layers: 4, components: [] }, findings: [], jobs }
-  return renderToStaticMarkup(<FilesPanel project={project} api={{} as ReturnType<typeof createApi>} firmware={{ qualification: null, error: '', reload: () => {} } as ReturnType<typeof useFirmwareQualification>} chips={{ state: { load: 'loading', answer: null }, actions: {} } as ReturnType<typeof useChips>} pkg={withPackage ? packageView(project) : null} requestedRevision={revision} busy={false} canWrite onRunPackage={() => {}} onDownload={() => {}} onSelectRef={() => {}} />)
+  return renderToStaticMarkup(<FilesPanel project={project} api={{} as ReturnType<typeof createApi>} firmware={{ qualification: null, error: '', reload: () => {} } as ReturnType<typeof useFirmwareQualification>} chips={{ state: { load: 'loading', answer: null }, actions: {} } as ReturnType<typeof useChips>} pkg={withPackage ? packageView(project) : null} requestedRevision={revision} busy={false} canWrite={canWrite} onRunPackage={() => {}} onDownload={() => {}} onSelectRef={() => {}} />)
 }
 
 describe('FilesPanel', () => {
+  it('shows a historical sign-off with no recorded signer', () => {
+    const signed = {
+      ...job('anonymous', []), kind: 'manufacturing',
+      gate: { sign_off: { name: null, at: '2025-01-02T03:04:05+00:00', note: 'Historical note' } },
+    } as Job
+    const html = render([signed])
+    expect(html).toContain('data-sign-off-job-id="anonymous"')
+    expect(html).toContain('Name not recorded')
+    expect(html).toContain('<time dateTime="2025-01-02T03:04:05+00:00">')
+    expect(html).toContain('Historical note')
+  })
+
+  it('shows earlier sign-offs for the viewed revision even when superseded and without files', () => {
+    const signed = (id: string, jobRevision: string, note: string): Job => ({
+      ...job(id, [], jobRevision), kind: 'manufacturing',
+      gate: { sign_off: { name: 'Owner', at: '2025-01-02T03:04:05+00:00', note } } as Job['gate'],
+    })
+    const html = render([job('new', []), signed('old', revision, 'First\nSecond'), signed('blank', revision, ''), signed('other', 'another', 'excluded')], false, [revision], false)
+    expect(html).toContain('Earlier owner sign-offs')
+    expect(html).toContain('Historical record only. Does not authorize submission.')
+    expect(html).toContain('data-sign-off-job-id="old"')
+    expect(html).toContain('First\nSecond')
+    expect(html).toContain('No note recorded')
+    expect(html).toContain('<time dateTime="2025-01-02T03:04:05+00:00">')
+    expect(html).not.toContain('excluded')
+    expect(html).not.toContain('Download')
+    expect(render([job('ordinary', [])])).not.toContain('Earlier owner sign-offs')
+    const invalid = signed('invalid', revision, '')
+    invalid.gate!.sign_off!.at = 'not a date'
+    expect(render([invalid])).not.toContain('Earlier owner sign-offs')
+  })
   it('merges runs without picker and preserves heading and source hooks', () => {
     const html = render([job('new', ['pcb.svg', 'pcb-F_Cu.svg']), job('old', ['pcb.svg', 'schematic.svg', 'pcbway-submission.zip'])])
     expect(html).toContain('aria-labelledby="files-title"')

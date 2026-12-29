@@ -16,6 +16,7 @@ export interface FirstArticle {
   approved_at: string | null
 }
 export interface Gate {
+  sign_off?: { name: string | null; at: string; note: string } | null
   release?: Release
   first_article?: Omit<FirstArticle, 'can_approve'>
   exploratory?: string[]

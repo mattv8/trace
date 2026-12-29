@@ -81,8 +81,10 @@ the form. Changing a role directly in the member list does not send an email.
   output or switch a device on.
 - **Editor:** also save revisions, restore history and run jobs or simulations.
   Editors add notes and can edit or remove any note.
-- **Owner:** also change access, remove members and archive the project. Owners
-  have the same note permissions as editors.
+- **Owner:** also change access, remove members and archive the project. Only
+  the owner in a signed-in browser session can approve a
+  [first article](pcbway.md). An MCP client cannot approve it. Owners have
+  the same note permissions as editors.
 
 Agents, meaning connected MCP clients, act with their editor's or owner's
 project permissions, but they can change only the notes that agents wrote. They
