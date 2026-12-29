@@ -16,6 +16,8 @@ from collections.abc import Callable
 from pathlib import Path
 
 import sexpdata
+from pypdf import PdfWriter
+from pypdf.errors import PyPdfError
 from shapely.geometry import Polygon, box
 
 from .kicad_libraries import prepare_libraries
@@ -314,6 +316,15 @@ class _Job:
                 if target.is_file() or target.is_symlink():
                     target.unlink()
 
+    def export_optional(self, args: list[str], name: str) -> None:
+        """Export a file that the board house does not need: a failure is a warning and does not fail the job."""
+        failed_before = self.failed
+        findings_before = len(self.findings)
+        self.export(args, name)
+        self.failed = failed_before
+        for finding in self.findings[findings_before:]:
+            finding["severity"] = "warning"
+
     def export_dir(self, args: list[str], name: str, expected_suffix: str) -> list[Path]:
         target = self.work / name
         target.mkdir()
@@ -456,14 +467,52 @@ class _Job:
         self._preview_layers("board.kicad_pcb", [*copper, *other, "Edge.Cuts"], "pcb-svg")
         self._preview_without_fills(copper)
         self.export(["pcb", "render", "--side", "top", "--width", "1024", "--height", "1024", "board.kicad_pcb"], "top.png")
-        failed_before = self.failed
-        findings_before = len(self.findings)
-        self.export(["pcb", "render", "--width", "960", "--height", "640", "--background", "transparent",
-                     "--quality", "high", "--rotate", "-45,0,45", "--zoom", "0.8", "board.kicad_pcb"], "iso.png")
-        self.failed = failed_before
-        for finding in self.findings[findings_before:]:
-            finding["severity"] = "warning"
-        self.export(["pcb", "export", "glb", "board.kicad_pcb"], "board.glb")
+        self.export_optional(["pcb", "render", "--width", "960", "--height", "640", "--background", "transparent",
+                              "--quality", "high", "--rotate", "-45,0,45", "--zoom", "0.8", "board.kicad_pcb"], "iso.png")
+        self.export(["pcb", "export", "glb", "--include-silkscreen", "board.kicad_pcb"], "board.glb")
+
+    def _assembly_drawing(self, labels: list[dict]) -> None:
+        command = ["pcb", "export", "pdf", "--mode-single", "--layers"]
+        if not labels:
+            self.export([*command, "F.Fab,B.Fab,Edge.Cuts", "board.kicad_pcb"], "assembly.pdf")
+            return
+        board = self._board_with_fab_labels()
+        if all(label["side"] == "top" for label in labels):
+            self.export([*command, "F.Fab,B.Fab,Edge.Cuts", board], "assembly.pdf")
+            return
+        self.export([*command, "F.Fab,Edge.Cuts", board], "assembly.pdf")
+        self.export([*command, "B.Fab,Edge.Cuts", "--mirror", board], "assembly-bottom.pdf")
+        self._append_page("assembly.pdf", "assembly-bottom.pdf")
+
+    def _board_with_fab_labels(self) -> str:
+        """Write a copy of the board whose labels are on the assembly drawing's layers, and return its relative path."""
+        root = sexpdata.loads((self.work / "board.kicad_pcb").read_text())
+        for text in root:
+            if isinstance(text, list) and text and str(text[0]) == "gr_text":
+                layer = next(part for part in text if isinstance(part, list) and part and str(part[0]) == "layer")
+                layer[1] = {"F.SilkS": "F.Fab", "B.SilkS": "B.Fab"}[layer[1]]
+        directory = self.work / "assembly-board"
+        directory.mkdir()
+        (directory / "board.kicad_pcb").write_text(sexpdata.dumps(root))
+        return "assembly-board/board.kicad_pcb"
+
+    def _append_page(self, name: str, extra: str) -> None:
+        """Move the page of extra to the end of name. Without both pages there is no drawing."""
+        target, page = self.artifacts / name, self.artifacts / extra
+        try:
+            if target.is_file() and page.is_file():
+                with PdfWriter() as pages:
+                    pages.append(target)
+                    pages.append(page)
+                    pages.write(target)
+            else:
+                target.unlink(missing_ok=True)
+        except PyPdfError as exc:
+            self.findings.append(_finding("error", "invalid_output", f"{name}: {exc}"))
+            self.failed = True
+            target.unlink(missing_ok=True)
+        finally:
+            page.unlink(missing_ok=True)
 
     def manufacturing(self, layers: int) -> None:
         copper = ["F.Cu", *(f"In{i}.Cu" for i in range(1, layers - 1)), "B.Cu"]
@@ -483,8 +532,8 @@ class _Job:
             for component in design.get("components", []):
                 cells = [str(component.get(key, "")) for key in ("ref", "value", "footprint", "mpn")]
                 writer.writerow(["'" + cell if cell.lstrip(" ").startswith(("=", "+", "-", "@", "\t", "\r", "\n")) else cell for cell in cells])
-        self.export(["pcb", "export", "pdf", "--layers", "F.Fab,B.Fab,Edge.Cuts", "--mode-single", "board.kicad_pcb"], "assembly.pdf")
-        self.export(["pcb", "export", "step", "board.kicad_pcb"], "board.step")
+        self._assembly_drawing(design.get("silkscreen", []))
+        self.export_optional(["pcb", "export", "step", "board.kicad_pcb"], "board.step")
 
 
 def fill_zones(source: Path, target: Path, seconds_left: Callable[[], float]) -> None:

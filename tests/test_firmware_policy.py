@@ -300,6 +300,38 @@ def test_passing_row_includes_exact_run_provenance(ledger):
     setup(ledger)
     item = ledger.enqueue(REV, digest(DESIGN), "U1", "functional", "qualification", "hosted")
     ledger.claim("hosted")
+
+
+def test_label_does_not_clear_failure(ledger):
+    setup(ledger)
+    item = ledger.enqueue(REV, digest(DESIGN), "U1", "functional", "qualification", "local",
+                          circuit_sha256=circuit_digest(DESIGN))
+    ledger.claim("local")
+    ledger.finish(item["id"], "fail", [{"status": "fail"}], "engine")
+    labelled = {**DESIGN, "silkscreen": [{"id": "led", "text": "LED", "x": 1, "y": 2}]}
+    assert circuit_digest(labelled) == circuit_digest(DESIGN)
+    revision = "d" * 32
+    ledger.assign(revision, "U1", "esp32-mini-1-n4", IMAGE)
+    outcome = evaluate(labelled, revision, ledger.snapshot(revision))
+    assert outcome["status"] == "blocked"
+    assert outcome["rows"][0]["status"] == "fail"
+
+
+def test_ledger_with_old_exceptions_table_still_evaluates(tmp_path):
+    root = tmp_path / "lab"
+    root.mkdir()
+    with closing(sqlite3.connect(root / "ledger.sqlite3")) as db:
+        db.execute("CREATE TABLE exceptions (seq INTEGER PRIMARY KEY AUTOINCREMENT, "
+                   "revision TEXT NOT NULL, record TEXT NOT NULL)")
+        db.execute("INSERT INTO exceptions (revision, record) VALUES (?, ?)",
+                   (REV, json.dumps({"revision": REV, "ref": "U1", "scenario": "functional", "kind": "risk",
+                                     "reason": "old reviewer", "actor": "owner", "image": IMAGE})))
+        db.commit()
+    ledger = Ledger(root)
+    setup(ledger)
+    outcome = result(ledger)
+    assert outcome["status"] == "blocked"
+    assert outcome["rows"][0]["status"] == "missing"
     ledger.finish(item["id"], "pass", [{"status": "pass"}], "engine-tag")
     row = result(ledger)["rows"][0]
     assert (row["run_id"], row["engine"], row["origin"], row["scenario_digest"]) == (

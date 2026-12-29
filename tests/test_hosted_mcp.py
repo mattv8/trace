@@ -39,6 +39,13 @@ def test_hosted_boundaries_and_readiness(tmp_path, monkeypatch):
         assert client.post("/mcp", headers={"Authorization": "Bearer secret", "Origin": "https://trace.example"}).status_code != 403
 
 
+def test_silkscreen_requires_write_capability():
+    from tracecad.identity.tool_policy import HOSTED_TOOLS
+
+    assert HOSTED_TOOLS["pcb_silkscreen"] == "write"
+    assert not any("sign_off" in name for name in HOSTED_TOOLS)
+
+
 def test_real_hosted_mcp(tmp_path, monkeypatch):
     monkeypatch.setenv("TRACE_PUBLIC_URL", "https://trace.example")
     store = Store(tmp_path)
@@ -592,6 +599,8 @@ def test_viewer_reads_but_cannot_write(identity_db, tmp_path):
     with pytest.raises(Exception, match="insufficient project permissions"):
         _call_as(server, identity_db, viewer, "schematic_apply", name="beta", expected=revision,
                  upsert=[], remove=[])
+    with pytest.raises(Exception, match="insufficient project permissions"):
+        _call_as(server, identity_db, viewer, "pcb_silkscreen", name="beta", expected=revision, texts=[])
 
 
 def test_notes_hosted_permissions_and_attribution(identity_db, tmp_path):
