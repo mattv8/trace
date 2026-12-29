@@ -283,7 +283,9 @@ def _serial_result(check: SerialCheck, serial: bytes) -> dict:
     if encoded in serial:
         status = "pass" if key == "contains" else "fail"
         detail = f'"{text}" found in serial output'
-    elif not serial or any(serial.endswith(encoded[:length]) for length in range(1, len(encoded))):
+    elif check.after_ns is None and (
+        not serial or any(serial.endswith(encoded[:length]) for length in range(1, len(encoded)))
+    ):
         status, detail = "unknown", f'"{text}" may be incomplete in serial output'
     else:
         status = "fail" if key == "contains" else "pass"

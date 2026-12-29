@@ -50,6 +50,38 @@ def test_bounded_timed_state_survives_checker_process(tmp_path):
     assert checking.check(tmp_path, run["id"], scenario, recorder, lambda: None)["status"] == "pass"
 
 
+@pytest.mark.parametrize(("serial", "timed", "untimed"), [
+    (b"", ["fail", "pass"], ["unknown", "unknown"]),
+    (b"po", ["fail", "pass"], ["unknown", "unknown"]),
+    (b"pong", ["pass", "fail"], ["pass", "fail"]),
+    (b"other", ["fail", "pass"], ["fail", "pass"]),
+])
+def test_complete_timed_windows_are_decided_by_membership(tmp_path, serial, timed, untimed):
+    scenario = Scenario.model_validate({
+        "id": "uart", "end_ns": 1_000_000,
+        "uart": [{"at_ns": 0, "uart": 0, "baud": 115200, "hex": "700a"}],
+        "checks": [
+            {"kind": "serial", "contains": "pong", "after_ns": 173612},
+            {"kind": "serial", "excludes": "pong", "after_ns": 173612},
+            {"kind": "serial", "contains": "pong"},
+            {"kind": "serial", "excludes": "pong"},
+        ],
+    })
+    (tmp_path / "tap.txt").write_text("trace-tap 1\n" + initial_pads() + "R 0 f 1 1\n")
+    tx = "".join(f"T {200000 + index} {byte}\n" for index, byte in enumerate(serial))
+    (tmp_path / "lab.events").write_text("trace-lab 1\nU 86806 112\nU 173612 10\n" + tx)
+    (tmp_path / "uart.log").write_bytes(serial)
+    recorder = Recorder(Stage(tmp_path), scenario, set())
+    list(recorder.finish(False))
+    ledger = Ledger(tmp_path)
+    revision = "a" * 32
+    ledger.assign(revision, "U1", "tinypico", "c" * 64)
+    run = ledger.enqueue_session(revision, "b" * 64, "U1", {"id": "s"}, "start", "local")
+    ledger.claim("local", run["id"])
+    result = checking.check(tmp_path, run["id"], scenario, recorder, lambda: None)
+    assert [check["status"] for check in result["checks"]] == timed + untimed
+
+
 def test_split_uart_writes_are_serialized_at_byte_completion():
     scenario = Scenario.model_validate({
         "id": "uart", "end_ns": 1_000_000,
@@ -142,7 +174,8 @@ def test_partial_timed_record_is_never_verified(tmp_path):
     scenario = Scenario.model_validate({
         "id": "uart", "end_ns": 1_000_000,
         "uart": [{"at_ns": 0, "uart": 0, "baud": 115200, "hex": "700a"}],
-        "checks": [{"kind": "serial", "contains": "ok", "after_ns": 173612}],
+        "checks": [{"kind": "serial", "contains": "ok", "after_ns": 173612},
+                   {"kind": "serial", "excludes": "ok", "after_ns": 173612}],
     })
     (tmp_path / "tap.txt").write_text("trace-tap 1\n" + initial_pads() + "R 0 f 1 1\n")
     (tmp_path / "lab.events").write_text("trace-lab 1\nU 86806 112\nU 173612 10\nT 200000 111\nT 200001 107\n")
@@ -151,3 +184,10 @@ def test_partial_timed_record_is_never_verified(tmp_path):
     list(recorder.finish(True))
     restored = SerialMatches.restored(recorder.serial_matches.stored())
     assert evaluate(scenario, [], serial=restored)["status"] == "unknown"
+    ledger = Ledger(tmp_path)
+    revision = "a" * 32
+    ledger.assign(revision, "U1", "tinypico", "c" * 64)
+    run = ledger.enqueue_session(revision, "b" * 64, "U1", {"id": "s"}, "start", "local")
+    ledger.claim("local", run["id"])
+    result = checking.check(tmp_path, run["id"], scenario, recorder, lambda: None)
+    assert [check["status"] for check in result["checks"]] == ["unknown", "unknown"]
