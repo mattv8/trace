@@ -115,10 +115,11 @@ def test_area_uses_power_track_width(board):
     assert "routing" not in repair(board, routing, ["VCC"], [2, 4, 18, 6])
 
 
-def test_area_accepts_copper_touching_boundary_and_contains_proposal(board):
-    area = [2, 4, 18, 6]
-    routing = {"segments": [["SENSOR", 5, 4.1, 6, 4.1, "F.Cu"]],
-               "vias": [["SENSOR", 10, 4.3]]}
+@pytest.mark.parametrize("top,track_y,via_y", [(4, 4.1, 4.3), (1.1, 1.2, 1.4)])
+def test_area_accepts_copper_touching_boundary_and_contains_proposal(board, top, track_y, via_y):
+    area = [2, top, 18, 6]
+    routing = {"segments": [["SENSOR", 5, track_y, 6, track_y, "F.Cu"]],
+               "vias": [["SENSOR", 10, via_y]]}
     result = repair(board, routing, ["SENSOR"], area)
     assert not result["findings"]
     for net, x1, y1, x2, y2, _ in result["routing"]["segments"]:

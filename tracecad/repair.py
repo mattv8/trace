@@ -14,6 +14,7 @@ MAX_RASTER_CELLS = 2_000_000
 MAX_SELECTED_NETS = 64
 MAX_SELECTED_PADS = 128
 MAX_NEARBY_OBSTACLES = 12
+_ROUNDOFF_MM = 2 * math.ulp(ml.MAX_BOARD_MM)
 
 
 def _error(code, message):
@@ -116,9 +117,11 @@ def _restrict_area(router, area):
     if area is None:
         return
     left, top, right, bottom = area
+
     def limited(current, low, high, margin):
-        return (max(current[0], math.ceil((low + margin) / ml.GRID_MM)),
-                min(current[1], math.floor((high - margin) / ml.GRID_MM)))
+        return (max(current[0], math.ceil((low + margin - _ROUNDOFF_MM) / ml.GRID_MM)),
+                min(current[1], math.floor((high - margin + _ROUNDOFF_MM) / ml.GRID_MM)))
+
     router.x_range = limited(router.x_range, left, right, ml.POWER_WIDTH_MM / 2)
     router.y_range = limited(router.y_range, top, bottom, ml.POWER_WIDTH_MM / 2)
     router.via_x_range = limited(router.via_x_range, left, right, ml.VIA_RADIUS_MM)
@@ -127,7 +130,8 @@ def _restrict_area(router, area):
 
 def _inside_area(area, points, radius):
     left, top, right, bottom = area
-    return all(left + radius <= x <= right - radius and top + radius <= y <= bottom - radius
+    return all(left + radius - _ROUNDOFF_MM <= x <= right - radius + _ROUNDOFF_MM
+               and top + radius - _ROUNDOFF_MM <= y <= bottom - radius + _ROUNDOFF_MM
                for x, y in points)
 
 
