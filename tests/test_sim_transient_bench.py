@@ -8,7 +8,6 @@ from pydantic import ValidationError
 
 from tracecad.sim.contracts import Bench, SimulationSpec
 from tracecad.sim.devices import DEVICES
-from tracecad.sim.qualification import _exploratory_reasons
 from tracecad.sim.service import DISPLAY_POINTS, run, solve
 
 
@@ -219,17 +218,6 @@ def test_ground_cannot_store_charge():
         {"id": "b", "analysis": "tran", "duration_s": 1.0, "step_s": 0.1, "initial_v": {"GND": 3.0}}]}
     with pytest.raises(ValidationError, match="ground"):
         SimulationSpec.model_validate(spec)
-
-
-def test_exploratory_bench_inputs_cannot_qualify_a_board():
-    pad = {"id": "p", "net": "A", "supply_net": "B", "high_ohm": 1.0, "low_ohm": 1.0, "edge_s": 1e-9,
-           "states": [{"time_s": 0.0, "level": "1"}]}
-    spec = SimulationSpec.model_validate({"version": 1, "ground": "GND", "testbenches": [
-        {"id": "cropped", "analysis": "tran", "duration_s": 1.0, "step_s": 0.1, "solver": {"record_from_s": 0.5}},
-        {"id": "driven", "analysis": "tran", "duration_s": 1.0, "step_s": 0.1, "pads": [pad]},
-        {"id": "plain", "analysis": "tran", "duration_s": 1.0, "step_s": 0.1}]})
-    assert _exploratory_reasons(spec) == ["bench cropped does not record its whole transient",
-                                          "bench driven drives pins with an exploratory pad model"]
 
 
 def test_a_net_behind_a_lead_inductance_starts_at_its_own_voltage():

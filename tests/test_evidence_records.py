@@ -4,11 +4,11 @@ from pydantic import ValidationError
 from tracecad.engine import Evidence
 
 
-@pytest.mark.parametrize("needs", ["measurement", "vendor", "owner", "review", "design", "software"])
+@pytest.mark.parametrize("needs", ["measurement", "built-board", "vendor", "owner", "review", "design", "software"])
 def test_disposition_accepts_each_kind(needs):
     record = Evidence.model_validate({
         "id": "review", "category": "task", "text": "Review", "status": "open",
-        "disposition": {"needs": needs, "responsible": "Alice", "action": "Check"},
+        "disposition": {"needs": needs, "responsible": "Alice", "action": "Check", "limit": "below 70 °C"},
     })
     assert record.disposition.needs == needs
 
@@ -16,7 +16,8 @@ def test_disposition_accepts_each_kind(needs):
 @pytest.mark.parametrize("changes", [
     {"responsible": ""}, {"action": "   "}, {"responsible": "x" * 81}, {"action": "x" * 241},
     {"action": "two\nlines"}, {"responsible": "two\nlines"}, {"responsible": "a\tb"},
-    {"needs": "other"}, {"extra": "value"},
+    {"needs": "other"}, {"extra": "value"}, {"risk": " "}, {"risk": "x" * 241}, {"risk": "two\nlines"},
+    {"limit": ""}, {"limit": "x" * 241}, {"limit": "a\tb"},
 ])
 def test_disposition_refuses_invalid_values(changes):
     disposition = {"needs": "review", "responsible": "Alice", "action": "Check", **changes}
@@ -24,6 +25,15 @@ def test_disposition_refuses_invalid_values(changes):
         Evidence.model_validate({
             "id": "review", "category": "task", "text": "Review", "status": "open", "disposition": disposition,
         })
+
+
+def test_built_board_needs_the_limit_that_decides():
+    disposition = {"needs": "built-board", "responsible": "Alice", "action": "Measure the regulator", "risk": "It overheats."}
+    entry = {"id": "heat", "category": "measurement", "text": "Heat", "status": "open", "disposition": disposition}
+    with pytest.raises(ValidationError, match="built-board needs a limit"):
+        Evidence.model_validate(entry)
+    record = Evidence.model_validate({**entry, "disposition": {**disposition, "limit": " below 70 °C "}})
+    assert record.disposition.limit == "below 70 °C"
 
 
 def test_disposition_requires_every_field():
@@ -57,7 +67,8 @@ def test_disposition_round_trips_through_store(tmp_path):
     from tracecad.store import Store
 
     design = example("led-circuit")
-    disposition = {"needs": "vendor", "responsible": "Maker", "action": "Confirm dimensions"}
+    disposition = {"needs": "vendor", "responsible": "Maker", "action": "Confirm dimensions",
+                   "risk": "The part does not fit."}
     design["evidence"] = [{"id": "package", "category": "question", "text": "Dimensions?",
                            "status": "open", "disposition": disposition}]
     store = Store(tmp_path)

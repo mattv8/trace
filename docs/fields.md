@@ -87,7 +87,7 @@ The mesh gets finer until two meshes agree within 5 % on every ranked value, or 
 may be wrong by up to that much. A value that only one of the last two meshes has does not count there. A note names it, and refinement goes on.
 
 The time only decides whether a finer mesh begins: its end has to be expected before the limit.
-What has begun finishes, and no picture is simplified to save time, so a dense board can take longer than the limit. `standard` goes down to a pitch of 0.1 mm and `fine` to 0.05 mm. A finer mesh also begins only if it is expected to fit the memory: with the 1,400 MiB of a 2 GiB container the garage board ends at 0.1 mm, by estimate with `fine` too. Voltage patterns, the heights of the electric field,
+What has begun finishes, and no picture is simplified to save time, so a dense board can take longer than the limit. `standard` goes down to a pitch of 0.1 mm and `fine` to 0.05 mm. A finer mesh also begins only if it is expected to fit the memory: with the 1,400 MiB of a 2 GiB container a four-layer controller board of 40 × 30 mm ends at 0.1 mm, by estimate with `fine` too. Voltage patterns, the heights of the electric field,
 and patterns of current run side by side on as many threads as `Room` allows (`crew.py`). With the same mesh the numbers do not depend on how many there are.
 The time decides how fine the mesh gets, so more processors can lead to a finer one.
 
@@ -133,7 +133,7 @@ the header, and a value is the stored number times the scale.
   share a pad number are joined the same way. Coils, leads and part bodies add fields that are not shown.
 - Tracks and small pours keep their resistive current pattern at every frequency. Skin effect inside a track is not calculated.
 - Heat in planes while currents change within nanoseconds is a lower value. In a thin sheet the current at the edge of a hole has no finite
-  highest value, so a finer mesh keeps raising it (12 to 24 % per halving at a 0.5 ps step of the garage board), and skin effect adds to it.
+  highest value, so a finer mesh keeps raising it (12 to 24 % per halving at a 0.5 ps step of a controller board), and skin effect adds to it.
 - If there are more than 128 connections between planes, pours that tracks cut into strips keep their resistive current too. A note names them.
 - `limits.highest_hz` is where the board's diagonal reaches a twentieth of the wavelength in the board. Radiation is not calculated.
 - A net without an [`interconnect` entry](parasitics.md) is ideal in the circuit, however well it is routed: all its pads share one voltage. If it carries current,

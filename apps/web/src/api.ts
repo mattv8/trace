@@ -5,9 +5,8 @@ import { parseFirmwareEvidence, parsePinTrace } from './labFirmwareGuard'
 import { decodeTrace } from './fieldApi'
 import type { FieldAnswer, FieldOptions, FieldSamples, FieldTrace, FieldTraceList, ImpedanceAnswer } from './fieldApi'
 import type { OnboardingInfo } from './onboarding'
-import type { FirmwareAssignment, FirmwareCapabilities, FirmwareExceptionRequest, FirmwareHistory, FirmwareLiveAnswer, FirmwareMarks, FirmwareQualification, FirmwareReuse, FirmwareRun, FirmwareSerial, FirmwareSerialPage, FirmwareTrace, SessionPhase } from './firmwareLive'
+import type { FirmwareAssignment, FirmwareCapabilities, FirmwareHistory, FirmwareLiveAnswer, FirmwareMarks, FirmwareQualification, FirmwareReuse, FirmwareRun, FirmwareSerial, FirmwareSerialPage, FirmwareTrace, SessionPhase } from './firmwareLive'
 import type { ChipsAnswer, DeclareChipsAnswer, DeclareChipsRequest, SupplierAnswer } from './chips'
-import type { ProjectReview } from './engineeringReview'
 
 export function projectFromHash(hash: string): string {
   const match = /^#\/projects\/([^/]+)\/?$/.exec(hash)
@@ -157,9 +156,8 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
     onboarding: async (): Promise<OnboardingInfo> => (await request('/api/onboarding')).json(),
     projects: async (): Promise<ProjectSummary[]> => (await request('/api/projects')).json(),
     project: async (name: string, revision?: string): Promise<Project> => (await request(`${projectPath(name)}${revision ? `/revisions/${encodeURIComponent(revision)}` : ''}`)).json(),
-    projectReview: async (name: string, revision: string, signal?: AbortSignal): Promise<ProjectReview> =>
-      (await request(`${projectPath(name)}/review?revision=${encodeURIComponent(revision)}`, signal ? { signal } : {})).json(),
     startJob: async (name: string, revision: string, kind: string): Promise<Job> => (await request(`${projectPath(name)}/jobs`, { method: 'POST', body: JSON.stringify({ revision, kind }) })).json(),
+    signOff: async (name: string, jobId: string, note: string): Promise<Job> => (await request(`${projectPath(name)}/jobs/${encodeURIComponent(jobId)}/sign-off`, { method: 'POST', body: JSON.stringify({ note }) })).json(),
     file: async (name: string, jobId: string, file: string): Promise<Blob> => (await request(`${projectPath(name)}/jobs/${encodeURIComponent(jobId)}/files/${encodeURIComponent(file)}`)).blob(),
     labInspect: async (name: string, revision: string): Promise<LabInfo> => (await request(`${projectPath(name)}/lab?revision=${encodeURIComponent(revision)}`)).json(),
     labRunStart: async (name: string, body: LabRunRequest, waitS: number, signal?: AbortSignal): Promise<LabRunAnswer> => {
@@ -190,7 +188,6 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
     firmwareChips: async (name: string, revision: string): Promise<ChipsAnswer> => (await request(`${projectPath(name)}/firmware/chips?revision=${encodeURIComponent(revision)}`)).json(),
     firmwareDeclare: async (name: string, body: DeclareChipsRequest): Promise<DeclareChipsAnswer> => (await request(`${projectPath(name)}/firmware/declare`, { method: 'POST', body: JSON.stringify(body) })).json(),
     firmwareChipSuppliers: async (name: string, ref: string, revision: string): Promise<SupplierAnswer> => (await request(`${projectPath(name)}/firmware/chips/${encodeURIComponent(ref)}/suppliers?revision=${encodeURIComponent(revision)}`, { method: 'POST' }, true)).json(),
-    firmwareException: async (name: string, body: FirmwareExceptionRequest): Promise<FirmwareQualification> => (await request(`${projectPath(name)}/firmware/exception`, { method: 'POST', body: JSON.stringify(body) })).json(),
     firmwareCapabilities: async (name: string, revision: string, signal?: AbortSignal): Promise<FirmwareCapabilities> => (await request(`${projectPath(name)}/firmware/capabilities?revision=${encodeURIComponent(revision)}`, { signal })).json(),
     firmwareRegister: async (name: string, body: { expected: string; ref: string; flash: Uint8Array }): Promise<FirmwareAssignment> => (await request(`${projectPath(name)}/firmware/register`, { method: 'POST', body: JSON.stringify({ expected: body.expected, ref: body.ref, flash_b64: toBase64(body.flash) }) })).json(),
     firmwareBuild: async (name: string, body: { expected: string; ref: string; bootloader: Uint8Array; partitions: Uint8Array; firmware: Uint8Array }): Promise<FirmwareAssignment> => (await request(`${projectPath(name)}/firmware/build`, { method: 'POST', body: JSON.stringify({ expected: body.expected, ref: body.ref, bootloader_b64: toBase64(body.bootloader), partitions_b64: toBase64(body.partitions), firmware_b64: toBase64(body.firmware) }) })).json(),

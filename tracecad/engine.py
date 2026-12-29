@@ -1,6 +1,8 @@
 """Boundary between project JSON and native KiCad documents."""
 
 import json
+import re
+import unicodedata
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -40,6 +42,13 @@ Pad = Annotated[str, StringConstraints(pattern=r"^[A-Za-z]{1,8}[0-9]{1,6}\.[A-Za
 Category = Literal["task", "requirement", "decision", "question", "datasheet", "calculation", "measurement"]
 MAX_ROUTING_SEGMENTS = 10000
 MAX_ROUTING_VIAS = 2000
+DispositionLine = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
+MIN_TEXT_HEIGHT_MM = 0.8
+MIN_TEXT_LINE_MM = 0.15
+# Characters that KiCad's font draws. KiCad reads braces as variables or markup.
+SILKSCREEN_CHARACTERS = re.compile(
+    r"[ -z|~\u00a1-\u00ac\u00ae-\u017f\u0384-\u04ff\u2010-\u2027\u2030-\u205e\u2190-\u23e7]+"
+)
 
 
 class Record(BaseModel):
@@ -153,22 +162,32 @@ class Rules(Record):
 
 
 class Disposition(Record):
-    needs: Literal["measurement", "vendor", "owner", "review", "design", "software"] = Field(
-        description="Measurement means a measurement on the built board; vendor means an answer from a board house or "
-        "part maker; owner means a project owner's decision; review means a reviewer's check against datasheets or "
-        "drawings; design means a design change; software means a software or firmware change."
+    needs: Literal["measurement", "built-board", "vendor", "owner", "review", "design", "software"] = Field(
+        description="Measurement means a measurement that is possible before ordering; built-board means only the "
+        "finished board can show it; vendor means an answer from a board house or part maker; owner means a project "
+        "owner's decision; review means a check against datasheets or drawings; design means a design change; "
+        "software means a software or firmware change."
     )
     responsible: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)] = Field(
         description="The person or role responsible for the next action."
     )
-    action: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)] = Field(
-        description="The one action that remains."
+    action: DispositionLine = Field(description="The one action that remains.")
+    risk: DispositionLine | None = Field(
+        default=None, description="What can happen if this is wrong or never done, in one plain line. "
+        "The project owner cannot sign off an open entry without it."
+    )
+    limit: DispositionLine | None = Field(
+        default=None, description="The measured limit that decides, such as 'below 70 °C at 2 A'; "
+        "required when needs is built-board."
     )
 
     @model_validator(mode="after")
-    def printable_lines(self):
-        if not self.responsible.isprintable() or not self.action.isprintable():
-            raise ValueError("responsible and action must each be one line of printable text")
+    def validate_lines(self):
+        lines = (self.responsible, self.action, self.risk, self.limit)
+        if not all(line.isprintable() for line in lines if line is not None):
+            raise ValueError("responsible, action, risk and limit must each be one line of printable text")
+        if self.needs == "built-board" and self.limit is None:
+            raise ValueError("built-board needs a limit: the measured limit that decides")
         return self
 
 
@@ -226,6 +245,45 @@ class Routing(Record):
     vias: list[Via] = Field(max_length=MAX_ROUTING_VIAS)
 
 
+class SilkscreenText(Record):
+    id: str = Field(pattern=r"^[a-z0-9-]{1,64}$", description="A stable name for this label, unique in the design.")
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)] = Field(
+        description="One line of printed text: Latin, Greek or Cyrillic letters, digits, punctuation, arrows and "
+        "technical symbols such as Ω, µ, ± and °. Braces are not allowed."
+    )
+    x: Distance = Field(description="Centre of the text in mm from the left board edge, seen from the top.")
+    y: Distance = Field(description="Centre of the text in mm from the top board edge, downwards.")
+    height: float = Field(default=1.0, ge=MIN_TEXT_HEIGHT_MM, le=20, description="Letter height in mm.")
+    line_width: float | None = Field(
+        default=None, ge=MIN_TEXT_LINE_MM,
+        description="Stroke width in mm, at most a quarter of height. Default: 15 % of height, at least 0.15 mm."
+    )
+    rotation: Literal[0, 90, 180, 270] = Field(default=0, description="Degrees clockwise, as read on the printed side.")
+    side: Literal["top", "bottom"] = Field(default="top", description="Trace mirrors text on the bottom, so it reads normally there.")
+
+    @field_validator("text", mode="before")
+    @classmethod
+    def compose_characters(cls, value):
+        """Pasted text can hold the ohm sign or separate accents; NFC turns them into the letters KiCad draws."""
+        return unicodedata.normalize("NFC", value) if isinstance(value, str) else value
+
+    @field_validator("text")
+    @classmethod
+    def validate_text(cls, value):
+        if not SILKSCREEN_CHARACTERS.fullmatch(value):
+            raise ValueError("text can only have Latin, Greek or Cyrillic letters, digits, punctuation, arrows and "
+                             "common technical symbols on one line, without braces")
+        return value
+
+    @model_validator(mode="after")
+    def fit_line_width(self):
+        if self.line_width is None:
+            self.line_width = round(max(MIN_TEXT_LINE_MM, 0.15 * self.height), 3)
+        if self.line_width > self.height / 4:
+            raise ValueError("line_width can be at most a quarter of height; KiCad thins a wider line")
+        return self
+
+
 class Design(Record):
     name: str = Field(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$", max_length=64)
     width: Dimension
@@ -246,6 +304,12 @@ class Design(Record):
                     "belong in project_note, which does not change the design.",
     )
     evidence: list[Evidence] = Field(default_factory=list, max_length=128)
+    silkscreen: list[SilkscreenText] | None = Field(
+        default=None, max_length=64,
+        description="Text to print on the board, such as connector names, polarity or a version. Trace prints "
+                    "component references itself unless constraints.assembly_references_only is set. A label never "
+                    "moves copper. The checks job reports a label over a pad, a mask opening or the board edge.",
+    )
     rules: Rules | None = Field(default=None, description="Electrical and evidence rules this design states for itself; they only add findings.")
 
     @model_validator(mode="after")
@@ -259,6 +323,9 @@ class Design(Record):
             raise ValueError("schematic groups exceed 256 references")
         if len({item.id for item in self.evidence}) != len(self.evidence):
             raise ValueError("duplicate evidence ID")
+        if len({label.id for label in self.silkscreen or []}) != len(self.silkscreen or []):
+            raise ValueError("duplicate silkscreen ID")
+        self.silkscreen = self.silkscreen or None
         if sum(len(c.pins) for c in self.components) > 2048:
             raise ValueError("design exceeds 2048 connected pins")
         if self.autoroute is None:
@@ -272,7 +339,8 @@ def review_findings(data: dict) -> list[dict]:
     findings = engineering.validate(data)
     findings.extend({"severity": "warning", "code": "open_" + entry["category"],
                      "message": entry["text"], "evidence": entry["id"]}
-                    for entry in data["evidence"] if entry["status"] == "open")
+                    for entry in data["evidence"]
+                    if entry["status"] == "open" and not engineering.is_retired(entry["id"], data))
     return findings
 
 
@@ -295,18 +363,21 @@ def _generate(design: Design, dest: Path, earlier_no_connects, *, strict_routing
         (CLEARANCE_MM, EDGE_CLEARANCE_MM, SIGNAL_WIDTH_MM)
         if data["layers"] == 4 else (CLEARANCE, EDGE_CLEARANCE, TRACE_WIDTH)
     )
+    rules = {
+        "min_clearance": clearance,
+        "min_track_width": track_width,
+        "min_via_diameter": 2 * VIA_RADIUS_MM,
+        "min_through_hole_diameter": VIA_DRILL_MM,
+        "min_via_annular_width": (2 * VIA_RADIUS_MM - VIA_DRILL_MM) / 2,
+        "min_copper_edge_clearance": edge_clearance,
+        "min_hole_clearance": HOLE_CLEARANCE_MM,
+        "min_hole_to_hole": HOLE_CLEARANCE_MM,
+    }
+    if design.silkscreen:
+        rules |= {"min_text_height": MIN_TEXT_HEIGHT_MM, "min_text_thickness": MIN_TEXT_LINE_MM}
     (dest / "board.kicad_pro").write_text(json.dumps({
         "meta": {"filename": "board.kicad_pro", "version": 1},
-        "board": {"design_settings": {"rules": {
-            "min_clearance": clearance,
-            "min_track_width": track_width,
-            "min_via_diameter": 2 * VIA_RADIUS_MM,
-            "min_through_hole_diameter": VIA_DRILL_MM,
-            "min_via_annular_width": (2 * VIA_RADIUS_MM - VIA_DRILL_MM) / 2,
-            "min_copper_edge_clearance": edge_clearance,
-            "min_hole_clearance": HOLE_CLEARANCE_MM,
-            "min_hole_to_hole": HOLE_CLEARANCE_MM,
-        }}},
+        "board": {"design_settings": {"rules": rules}},
         "net_settings": {"meta": {"version": 4}, "classes": [{
             "name": "Default", "clearance": clearance, "track_width": track_width,
             "via_diameter": 2 * VIA_RADIUS_MM, "via_drill": VIA_DRILL_MM,

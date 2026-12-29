@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { Inspector } from './EditorShell'
 import { testView } from './fieldTestView'
-import type { Component, Job, Project } from './types'
+import type { Component, Gate, Job, Project } from './types'
 import type { FieldView } from './useFieldView'
 
 const revision = 'revision123456789'
@@ -46,6 +46,19 @@ describe('Inspector', () => {
     expect(html).toContain('>Partial</span>')
     expect(html).toContain('just now')
     expect(html.match(/data-run-id="old"[\s\S]*?<\/div>/)?.[0]).not.toContain('muted')
+  })
+
+  it('shows the package gate status rather than a partial job status', () => {
+    const gate: Gate = { revision, job_id: 'package', status: 'signed_off', steps: [], blockers: [], review_files: [], submission_files: [], points: [] }
+    const html = render([{ ...job('package', 'manufacturing', 'partial'), gate }, job('preview', 'preview', 'partial')])
+    expect(html.match(/data-run-id="package"[\s\S]*?<\/div>/)?.[0]).toContain('data-status="pass">Signed off</span>')
+    expect(html.match(/data-run-id="preview"[\s\S]*?<\/div>/)?.[0]).toContain('>Partial</span>')
+  })
+
+  it('shows withdrawn package runs as stale', () => {
+    const gate: Gate = { revision, job_id: 'package', status: 'blocked', steps: [], blockers: [{ code: 'stale', message: 'Replaced', step: 'checks' }], review_files: [], submission_files: [] }
+    const html = render([{ ...job('package', 'manufacturing', 'partial'), gate }])
+    expect(html.match(/data-run-id="package"[\s\S]*?<\/div>/)?.[0]).toContain('data-status="warning">Stale</span>')
   })
 
   it('shows the empty state when no run belongs to the viewed revision', () => {

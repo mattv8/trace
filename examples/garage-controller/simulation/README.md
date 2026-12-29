@@ -65,7 +65,7 @@ matrix with ngspice installed, run `uv run --frozen pytest -q tests/test_garage_
   reach 3.258 V with the 6.6 Ω load, and 3.237 V with twice the typical mux
   delay. The packaged mux leaves both paths off for the typical delay; see
   [how far to trust it](../../../docs/power-mux.md#how-far-to-trust-it). Use the
-  [built-in transfer scenarios](../../../docs/simulation.md) for MCU operation
+  [built-in transfer scenarios](built-in-model.md#run-the-supply-transfer) for MCU operation
   and command width.
 - `fuse-margin` asks the thermal fuse model how close its element came to
   melting, at 25 °C. `fuse-i2t` is the older check against the melting I²t, which
@@ -112,8 +112,12 @@ because its I²t limit holds only for pulses up to 1 ms.**
 - **The fuse** comes closest to melting in `input-inrush`, at 7 % of its melting
   rise at 25 °C. The slowest decay here takes 0.6 s; slower ones are not tested.
 - **Insertion peaks** depend on the supply impedance, which nobody has measured.
-  The three corners are examples, not limits.
-- In the [closed loop with firmware](../../../docs/firmware-coupling.md), the chip's
+  The three corners are examples, not limits. With the stiff 30 V supply, the
+  lowest voltage at the connector near 15 µs, when D10 turns off, also depends on
+  the solver: 28.7 V as shipped, 29.1 V with `gear` and 27.8 V at a quarter of
+  the step (ngspice 47, arm64). Don't use it, or the diode's reverse peak, as a
+  rating.
+- In the [closed loop with firmware](firmware-loop.md#losing-power-during-a-door-command), the chip's
   brown-out detector acts 7 to 10 µs before the supervisor resets the chip if all
   three relays are driven as the supply collapses (about 26 µs after it with the
   relays off). The simulation can't order events that close, so nothing may rely
@@ -142,7 +146,7 @@ With the earlier 51 kΩ for R15 instead of 33 kΩ, the lowest rail was
 With a recovering current limit, the lowest simulated rail was 3.06626 V,
 66.26 mV above the limit. The first x86-64 attempt was incomplete. All six
 variants passed on arm64 and in the full x86-64 repeat at lower machine load
-([details](../../../docs/variability.md#what-the-result-does-not-cover)).
+([details](tolerance-studies.md#what-the-result-does-not-cover)).
 
 Until 26 December 2026, also with 51 kΩ but with a wider range of one input, `every-range` **failed**: 343 of 2,715 cases fell below
 3.0 V, the lowest to 2.907651 V. The range was too wide. Slope
@@ -150,7 +154,7 @@ compensation lowers the converter's peak current limit during each pulse, and
 the range let it take away 1.9 A in one clock period. TI's documents support
 0.8 A. We solved 40 failing combinations again, with 51 kΩ and less of it: they fall below
 3.0 V from 1.47 A at the earliest, and at 0.96 A, the top of today's range, all
-stay at or above 3.0258 V. The [study page](../../../docs/variability.md#example-the-garage-transfer)
+stay at or above 3.0258 V. The [study page](tolerance-studies.md)
 has the details.
 
 What this does not show:
@@ -161,7 +165,7 @@ What this does not show:
   yield, and nothing was measured on a board.
 - By default slope compensation lowers the model's current limit for good.
   Optional recovery approximates TI's simulation model; see the
-  [stricter check](../../../docs/variability.md#what-the-result-does-not-cover).
+  [stricter check](tolerance-studies.md#what-the-result-does-not-cover).
 - After the loss of the 12 V supply, the converter's input falls below 4.2 V,
   the lowest that TI recommends. How the part behaves there is not specified.
   With a resistance of its high-side switch of up to 0.70 Ω, 1.5 times TI's
@@ -173,7 +177,7 @@ What this does not show:
 
 In these 53 benches the MCU and USB bridge are boundary ports with assumed
 external sources, not firmware. A separate
-[closed-loop nominal check](../../../docs/firmware-replay.md#compare-the-built-in-and-packaged-garage-inputs)
+[closed-loop nominal check](firmware-loop.md#compare-the-built-in-and-packaged-circuits)
 couples the packaged board to the emulated request-pin controller under a 120 s
 per-solve limit (for coupled runs only; ordinary runs stay at 20 s, and checks,
 16 MiB and 100,000 points are unchanged). On `5f2db63` (ngspice 47) one
@@ -197,5 +201,5 @@ GPIO drive or startup glitches have been measured.
 Before correlating predictions, freeze error limits and reserve independent
 holdouts across units and operating points. Aim for at least three units for
 initial component characterization. See [local correlation](../../../docs/hardware-correlation.md).
-The draft requires independent engineering review and physical validation
-before fabrication or energizing. Simulation cannot resolve those open items.
+The owner reads the open risks before signing off the package. Simulation
+cannot resolve the points that need measurements on the first board.

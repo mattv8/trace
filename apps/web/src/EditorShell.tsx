@@ -7,6 +7,7 @@ import { ResizeHandle } from './ResizeHandle'
 import { viewPanelBounds } from './panelSizes'
 import { useResizablePane } from './useResizablePane'
 import { relativeTime } from './labRuns'
+import { jobBadge } from './package'
 import type { Component, GeneralAccess, Project } from './types'
 
 export const fixedTabs = ['Files', 'Schematic', 'PCB', '3D', 'Lab'] as const
@@ -49,10 +50,6 @@ export function orderedTabs(openTabs: string[]) {
 
 export function capitalizeWord(value: string): string {
   return value ? value[0].toUpperCase() + value.slice(1) : value
-}
-
-export function jobBadgeTone(status: string) {
-  return status === 'succeeded' || status === 'complete' ? 'pass' : status === 'failed' ? 'fail' : status === 'partial' ? 'warning' : 'neutral'
 }
 
 interface ViewTabsProps {
@@ -274,8 +271,9 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
       <h2 className="section-title">Runs</h2>
       {runs.length ? <div role="list">{runs.map(job => {
         const time = relativeTime(job.created_at, new Date())
+        const badge = jobBadge(job)
         return <div className="project-run-row" role="listitem" data-run-id={job.id} key={job.id}>
-          <span>{capitalizeWord(job.kind)}</span><span className="badge" data-status={jobBadgeTone(job.status)}>{capitalizeWord(job.status)}</span>
+          <span>{capitalizeWord(job.kind)}</span><span className="badge" data-status={badge.tone}>{badge.word}</span>
           {time && <span className="muted project-run-time">{time}</span>}
         </div>
       })}</div> : <p className="muted" id="project-runs-empty">No runs for this revision.</p>}

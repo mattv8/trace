@@ -48,7 +48,7 @@ it.each([[10e9, '10 s'], [1200e9, '1200 s'], [1.5e9, '1.5 s'], [1e6, '0.001 s'],
 describe('evidence line', () => {
   it.each([
     ['qualification', 'Qualification run'],
-    ['experiment', 'Experiment. Ineligible for qualification.'],
+    ['experiment', 'Experiment. Not used for package checks.'],
     ['start', 'Not evidence. Does not count toward manufacturing.'],
     ['live', 'Not evidence. Does not count toward manufacturing.'],
   ])('%s', (kind, expected) => {

@@ -27,7 +27,7 @@ on systems with Git's `core.autocrlf` enabled. The manifest uses LF line endings
 Review existing attribute rules for conflicts rather than overwriting the file.
 
 ```sh
-tracecad git init garage-controller --revision REVISION_ID --firmware U1:firmware/U1:esp32
+tracecad git init my-board --revision REVISION_ID --firmware U1:firmware/U1:esp32
 tracecad git check
 git add .gitattributes trace.json hardware firmware/U1/README.md
 ```
@@ -52,16 +52,16 @@ to the KiCad copies do not flow back into the design. Project notes are not
 part of the snapshot. Board notes (`design.notes`) are, inside `design.json`.
 
 Without a firmware mapping the checkout is board-only. To map an existing
-PlatformIO repository at `~/GitRepos/garage-door-opener`, run from its Git
+PlatformIO repository at `~/GitRepos/my-firmware`, run from its Git
 root instead:
 
 ```sh
-tracecad git init garage-controller --revision REVISION_ID --firmware U1:.:tinypico
+tracecad git init my-board --revision REVISION_ID --firmware U1:.:tinypico
 git add .gitattributes trace.json hardware
 ```
 
 The firmware target `tinypico` is an assertion, separate from the Trace board
-part for U1 (ESP32-MINI-1-N4). This mapping does **not** establish that they are
+part for U1 (here an ESP32-MINI-1-N4). This mapping does **not** establish that they are
 compatible. Repeat `--firmware REF:PATH:TARGET` for multiple references. A
 missing `firmware/REF` path is created with a descriptive README; other mapped
 directories must already exist. Stage the README yourself if desired.

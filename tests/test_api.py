@@ -53,29 +53,6 @@ def client(monkeypatch, tmp_path):
     return TestClient(create_app(StubStore(tmp_path), "secret"), base_url="http://localhost")
 
 
-def test_review_route_passes_revision_to_reader(client, monkeypatch):
-    from tracecad import review
-
-    monkeypatch.setattr(review, "read", lambda store, jobs, name, revision: store.inspect(name, revision))
-    headers = {"Authorization": "Bearer secret"}
-    response = client.get("/api/projects/demo/review?revision=rev2", headers=headers)
-    assert response.status_code == 200 and response.json()["revision"] == "rev2"
-    assert client.get("/api/projects/missing/review", headers=headers).status_code == 404
-
-
-def test_review_route_reads_a_real_project(tmp_path):
-    from tracecad.cli import example
-    from tracecad.store import Store
-
-    store = Store(tmp_path)
-    revision = store.save(example("led-circuit"), None)["revision"]
-    client = TestClient(create_app(store, "secret"), base_url="http://localhost")
-    response = client.get("/api/projects/led-circuit/review", headers={"Authorization": "Bearer secret"})
-    assert response.status_code == 200
-    assert response.json()["revision"] == revision
-    assert response.json()["kicad"]["state"] == "unknown"
-
-
 def test_api_requires_token_but_health_is_public(client):
     assert client.get("/api/health/ready").status_code == 200
     assert client.get("/api/projects").status_code == 401
@@ -111,7 +88,7 @@ def test_project_http_refreshes_a_superseded_package(tmp_path):
     folder.mkdir(parents=True)
     job = {"id": identifier, "kind": "manufacturing", "revision": created["revision"],
            "created_at": "2020-01-01", "status": "ready", "files": ["pcbway-submission.zip"],
-           "gate": {"status": "eligible", "submission_files": ["pcbway-submission.zip"]}}
+           "gate": {"status": "signed_off", "submission_files": ["pcbway-submission.zip"]}}
     (folder / "job.json").write_text(json.dumps(job))
     design = created["design"]
     design["notes"].append("A new revision")
@@ -276,3 +253,33 @@ def test_write_errors_keep_api_mapping(monkeypatch, operation, error, status):
     response = client.post(url, json=data, headers={"Authorization": "Bearer secret"})
     assert response.status_code == status
     assert "private detail" not in response.text
+
+
+def test_sign_off_route_unlocks_the_download(tmp_path):
+    from test_jobs import save_package
+
+    from tracecad.cli import example
+    from tracecad.store import Store
+
+    store = Store(tmp_path)
+    store.save(example("led-circuit"), None)
+    job = save_package(store, "led-circuit")
+    client = TestClient(create_app(store, None), base_url="http://localhost")
+    base = "/api/projects/led-circuit/jobs"
+    url, archive = f"{base}/{job['id']}/sign-off", f"{base}/{job['id']}/files/pcbway-submission.zip"
+    for body in (b"", b"[]", b"{", b'{"note": 1}', b'{"note": null}', b'{"by": "me"}', b'{"note": "' + b"x" * 501 + b'"}'):
+        assert client.post(url, content=body).status_code == 400
+    assert client.post(url, content=b"x" * 70000).status_code == 413
+    assert client.post(url, json={}, headers={"Origin": "http://evil.test"}).status_code == 403
+    for unknown in (f"{base}/{'9' * 32}/sign-off", f"{base}/nothing/sign-off", url.replace("led-circuit", "missing")):
+        assert client.post(unknown, json={}).status_code == 404
+    assert client.get(archive).status_code == 404
+    response = client.post(url, json={"note": "x" * 500})
+    assert response.status_code == 200 and response.json()["gate"]["sign_off"]["name"] is None
+    assert client.get(archive).content == b"archive"
+    again = client.post(url, json={})
+    assert (again.status_code, again.json()["code"]) == (409, "nothing-to-sign")
+
+
+def test_sign_off_route_requires_the_token(client):
+    assert client.post(f"/api/projects/demo/jobs/{'a' * 32}/sign-off", json={}).status_code == 401

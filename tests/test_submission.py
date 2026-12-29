@@ -5,7 +5,7 @@ import shutil
 import pytest
 from fastapi.testclient import TestClient
 
-from tracecad import engineering
+from tracecad import engine, engineering
 from tracecad.api import create_app
 from tracecad.jobs import Jobs
 from tracecad.store import Store
@@ -13,7 +13,7 @@ from tracecad.store import Store
 
 def passive_design():
     decisions = [
-        "engineering-review", "pin-review", "pcbway-stackup", "pcbway-assembly",
+        "pin-review", "pcbway-stackup", "pcbway-assembly",
         "pcbway-pinout", "pcbway-footprints", "pcbway-placement-origin",
     ]
     return {
@@ -42,15 +42,9 @@ def passive_design():
     }
 
 
-def test_passive_engineering_review_requires_valid_target_and_sourced_decision():
+def test_only_a_valid_target_simulates_a_passive_network():
     design = passive_design()
     assert not engineering.validate(design)
-    design["evidence"][0]["source"] = " "
-    assert engineering.validate(design)
-    design["evidence"][0]["source"] = "Synthetic test fixture"
-    design["evidence"][0]["category"] = "task"
-    assert engineering.validate(design)
-    design["evidence"][0]["category"] = "decision"
     design["simulation"]["output"] = "MISSING"
     assert engineering.validate(design)
     del design["simulation"]
@@ -133,13 +127,10 @@ def test_changed_library_pad_reopens_reviews_and_refreshes_findings(tmp_path, mo
     assert new_board != old_board
     assert all(entry["status"] == "open" for entry in changed["design"]["evidence"])
     assert any(finding["code"] == "open_decision" for finding in changed["findings"])
-    assert engineering.validate(changed["design"])
-    assert all(finding in changed["findings"] for finding in engineering.validate(changed["design"]))
+    assert all(finding in changed["findings"] for finding in engine.review_findings(changed["design"]))
 
 
 def test_changed_schematic_reopens_reviews(tmp_path, monkeypatch):
-    from tracecad import engine
-
     store = Store(tmp_path)
     design = passive_design()
     design["autoroute"] = False
@@ -265,8 +256,11 @@ def test_real_passive_submission_http_and_staleness(tmp_path):
     job_id = response.json()["id"]
     assert jobs.run_once()
     result = jobs.get(project["name"], job_id)
-    assert result["gate"]["status"] == "eligible", result["gate"]["blockers"][:5]
+    assert result["gate"]["status"] == "needs_sign_off", result["gate"]["points"]
+    assert not [point for point in result["gate"]["points"] if point["kind"] in ("broken", "error", "record")]
     url = f"{base}/{job_id}/files/pcbway-submission.zip"
+    assert client.get(url).status_code == 404
+    assert client.post(f"{base}/{job_id}/sign-off", json={}).status_code == 200
     response = client.get(url)
     assert response.status_code == 200
     archive = store.job_dir(project["name"], job_id) / "files" / "pcbway-submission.zip"
@@ -370,7 +364,6 @@ def test_old_model_rules_are_kept_when_the_board_outgrows_the_model(tmp_path):
 def test_checked_route_applies_while_old_model_rules_are_kept(tmp_path, monkeypatch):
     import hashlib
 
-    from tracecad import engine
     from tracecad.cli import example
     from tracecad.store import SOURCE_FILES
 
@@ -431,7 +424,7 @@ def test_a_malformed_previous_design_does_not_break_reopening(tmp_path, previous
     revision.mkdir()
     (revision / "design.json").write_text(previous, encoding="utf-8")
     design = passive_design()
-    design["evidence"] = [{"id": "engineering-review", "category": "decision", "status": "resolved",
+    design["evidence"] = [{"id": "pin-review", "category": "decision", "status": "resolved",
                            "text": "Confirmed", "source": "Source"}]
     reopened = _reopen_reviews(design, revision)
     assert reopened["evidence"][0]["status"] == "open"
@@ -448,3 +441,50 @@ def test_an_unreadable_rule_of_the_previous_design_does_not_hide_the_others(tmp_
     design["evidence"] = [{"id": "isolation", "category": "decision", "status": "resolved",
                            "text": "Confirmed", "source": "Source"}]
     assert _reopen_reviews(design, revision)["evidence"][0]["status"] == "open"
+
+
+def test_a_general_design_from_the_run_to_the_download(tmp_path, monkeypatch):
+    """The board and the solver are stubs. What the run lists, the sign-off and the archive are real."""
+    from test_pcbway import general_report, write_artifacts
+
+    from tracecad import worker
+
+    design = passive_design()
+    del design["simulation"]
+    design["simulation_spec"] = {"version": 1, "ground": "GND", "bindings": {}, "requirements": {}, "testbenches": []}
+    store = Store(tmp_path / "store")
+    project = store.save(design, None)
+    saved = project["design"]
+    report = general_report(passed=False, open=[{"message": "No bench simulates this design.", "names": [], "failed": False}],
+                            runs=[], inventory=[])
+    monkeypatch.setattr("tracecad.qualification.simulate", lambda design, revision: {**report, "revision": revision})
+    monkeypatch.setattr(worker.shutil, "which", lambda _: "/bin/true")
+    monkeypatch.setattr(worker, "prepare_libraries", lambda _: None)
+    monkeypatch.setattr(worker, "board_parity", lambda *_: [])
+    monkeypatch.setattr(worker, "board_findings", lambda *_: [])
+    monkeypatch.setattr(worker._Job, "checks", lambda job: setattr(job, "board_filled", True))
+
+    def manufacture(job, layers):
+        write_artifacts(job.artifacts, saved)
+        width = f"X{round(saved['width'] * 1_000_000)}"
+        outline = job.artifacts / "board-Edge_Cuts.gm1"
+        outline.write_text(outline.read_text().replace("X40000000", width))
+
+    monkeypatch.setattr(worker._Job, "manufacturing", manufacture)
+    jobs = Jobs(store)
+    job_id = jobs.submit(project["name"], project["revision"], "manufacturing")["id"]
+    assert jobs.run_once()
+    result = jobs.get(project["name"], job_id)
+    gate = result["gate"]
+    assert gate["status"] == "needs_sign_off", gate["points"]
+    assert gate["simulation"] == {"passed": 0, "cases": 0}
+    assert "No bench simulates this design." in {point.get("message") for point in gate["points"]}
+    assert "review_required" not in {finding["code"] for finding in result["findings"]}
+    client = TestClient(create_app(store, None), base_url="http://localhost")
+    base = f"/api/projects/{project['name']}/jobs/{job_id}"
+    assert client.get(f"{base}/files/pcbway-submission.zip").status_code == 404
+    signed = client.post(f"{base}/sign-off", json={"note": "Prototype"}).json()
+    assert signed["gate"]["sign_off"]["note"] == "Prototype" and "pcbway-submission.zip" in signed["files"]
+    assert client.get(f"{base}/files/pcbway-submission.zip").status_code == 200
+    store.save({**saved, "notes": ["Changed"]}, project["revision"])
+    assert client.get(f"{base}/files/pcbway-submission.zip").status_code == 404

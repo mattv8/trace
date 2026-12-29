@@ -1,13 +1,14 @@
-"""A portable, plain-language summary of one engineering review."""
+"""A portable, plain-language summary of open points."""
 
 import re
 from datetime import UTC, datetime
 
 GROUPS = {
     "measurement": "Needs a measurement",
+    "built-board": "Needs the built board",
     "vendor": "Needs a vendor answer",
     "owner": "Needs the project owner",
-    "review": "Needs a reviewer",
+    "review": "Needs a check against a datasheet or drawing",
     "design": "Needs a design change",
     "software": "Needs a software change",
     "unassigned": "Not assigned",
@@ -16,7 +17,7 @@ OTHER = {
     "routing": "routing", "simulation_spec": "simulation", "simulation": "simulation",
     "width": "board size", "height": "board size", "layers": "layers", "constraints": "constraints",
     "rules": "rules", "schematic_groups": "schematic groups", "autoroute": "automatic routing",
-    "non_programmable": "chips without firmware",
+    "non_programmable": "chips without firmware", "silkscreen": "labels",
 }
 HEADLINE_LENGTH = 240
 
@@ -102,7 +103,10 @@ def _item(item: dict) -> str:
     why = item.get("why")
     line = f"- `{identifier.removeprefix('finding:')}`"
     if disposition:
-        line += f" ({_text(disposition['responsible'])}): {_text(disposition['action'])}"
+        line += f" ({_text(disposition['responsible'])}): {_text(disposition['action']).rstrip('.')}"
+        for field in ("risk", "limit"):
+            if disposition.get(field):
+                line += f". {field.capitalize()}: {_text(disposition[field]).rstrip('.')}"
     elif identifier.startswith("finding:"):
         findings = item.get("findings", [])
         line += f": {len(findings)} finding{'s' if len(findings) != 1 else ''}"
@@ -122,7 +126,7 @@ def handoff(name: str, review: dict) -> str:
     """Describe checks, open work and release blockers without treating design text as Markdown."""
     kicad = review["kicad"]
     package = review["package"]
-    lines = [f"# Engineering review: {_text(name)}", "", f"Revision `{_text(review['revision'])}`", "",
+    lines = [f"# Open points: {_text(name)}", "", f"Revision `{_text(review['revision'])}`", "",
              "## Checks on this revision"]
     problems = kicad.get("problems", [])
     if kicad["state"] == "unknown":
@@ -138,8 +142,9 @@ def handoff(name: str, review: dict) -> str:
     lines.append(f"- Package: {_text(package['state']).replace('_', ' ')}{output}{_job(package)}")
     opened = [item for item in review["items"] if item["state"] == "open"]
     resolved = [item for item in review["items"] if item["state"] == "resolved"]
-    unassigned = sum(not item.get("disposition") and not item["id"].startswith("finding:") for item in opened)
-    lines.extend(["", f"## Open: {len(opened)}, {unassigned} without a recorded action"])
+    missing_risk = sum(not (item.get("disposition") or {}).get("risk")
+                       for item in opened if not item["id"].startswith("finding:"))
+    lines.extend(["", f"## Open: {len(opened)}, {missing_risk} without a written risk"])
     lines.extend(_history_groups([item for item in opened if item.get("why") == "reopened"], "Reopened, last resolved in"))
     for group, heading in GROUPS.items():
         members = [item for item in opened if (
@@ -164,5 +169,6 @@ def handoff(name: str, review: dict) -> str:
     blockers = package.get("blockers", [])
     if blockers:
         lines.extend(["", "## Release blockers", *[f"- {_text(row['step'])}: {_text(row['message'])}" for row in blockers]])
-    lines.extend(["", "Simulated and emulated results are not measurements. Trace places no orders."])
+    lines.extend(["", ("Simulated and emulated results are not measurements. The owner signs off in the browser. "
+                       "Trace places no orders.")])
     return "\n".join(lines)

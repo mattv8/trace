@@ -711,11 +711,11 @@ def test_extraction_of_the_same_copper_ignores_file_formatting(tmp_path):
     assert first.inductance_h == second.inductance_h and first.resistance_ohm == second.resistance_ohm
 
 
-def test_an_extracted_network_keeps_a_design_out_of_qualification():
+def test_a_package_run_says_that_extracted_copper_is_calculated():
     design, _, _ = _example("plane-feed")
     report = qualification.qualify(design, "a" * 32)
     assert not report["passed"]
-    assert any("extracted interconnect" in blocker for blocker in report["blockers"])
+    assert any("calculated from the layout, not measured" in blocker for blocker in report["blockers"])
 
 
 class SeriesStep:

@@ -2,9 +2,9 @@
 
 This is an offline comparison of supplied data, not a capture tool, calibration
 procedure, qualification, electrical safety assessment, or engineering
-approval. No prototype or real measurements are provided. A passing comparison
-is not approval; `approved` is always false. Physical work requires independent
-engineering review. Simulated and synthetic data are not measurements.
+sign-off. No prototype or real measurements are provided. A passing comparison
+is not a sign-off; `approved` is always false. Simulated and synthetic data are
+not measurements.
 
 ## Capture format
 

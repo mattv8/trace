@@ -17,7 +17,7 @@ and operator instructions out of public pages.
   without browser chrome (1360 × 830 CSS pixels at 1.25× for the current
   set). Wait for fonts, renders and results to finish. Check both files for
   readable labels, private paths, account details and credentials.
-- For the garage 3D view use the [full fixture](../examples/garage-controller/simulation/README.md),
+- For the 3D results view use the [full example fixture](../examples/garage-controller/simulation/README.md),
   run `door-command` at `nominal`, then wait for copper fields. Keep the
   legend visible. Call these values calculated, never measured.
 - Reuse the Trace mark, fonts and colors. Run the [guide checks](../CONTRIBUTING.md#user-guides)

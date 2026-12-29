@@ -208,6 +208,18 @@ def _pad_net(component, pin):
     return net or ""
 
 
+def _silkscreen_text(label):
+    bottom = label["side"] == "bottom"
+    height = label["height"]
+    effects = [S("effects"), [S("font"), [S("size"), height, height], [S("thickness"), label["line_width"]]]]
+    if bottom:
+        effects.append([S("justify"), S("mirror")])
+    # KiCad turns counterclockwise as seen from the top.
+    angle = (label["rotation"] if bottom else -label["rotation"]) % 360
+    return [S("gr_text"), label["text"], [S("at"), label["x"], label["y"], angle],
+            [S("layer"), "B.SilkS" if bottom else "F.SilkS"], effects, [S("uuid"), _uuid("label:" + label["id"])]]
+
+
 class PlacedPart(NamedTuple):
     """Board coordinates for pads as routers and copper checks see them, keepouts, and courtyard."""
 
@@ -407,6 +419,11 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
         board.append([S("gr_line"), [S("start"), *start], [S("end"), *end],
                       [S("stroke"), [S("width"), 0.05], [S("type"), S("default")]],
                       [S("layer"), "Edge.Cuts"], [S("uuid"), _uuid(f"edge:{index}")]])
+    for label in design.get("silkscreen", []):
+        board.append(_silkscreen_text(label))
+        if label["x"] > width or label["y"] > height:
+            findings.append({"severity": "warning", "code": "silk_off_board",
+                             "message": f"Label {label['id']} ({label['text']}) lies outside the board and will not be printed."})
     for index, area in enumerate(design_keepouts):
         x1, y1, x2, y2 = area.bounds
         board.append([

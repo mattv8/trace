@@ -3,15 +3,14 @@
 Use `simulation_spec` to describe electrical behavior separately from board
 placement. It takes precedence over legacy `simulation` targets, the built-in
 circuit models and the passive R/C profile. A built-in circuit model is written
-for one board; the garage controller and LED example models live in
-`tracecad/circuits/`. A run with `simulation_spec` does not use a built-in
-model. Without it, Lab chooses a built-in circuit model if one matches.
-Otherwise it uses the passive profile if the circuit is eligible, or reports
-the circuit as unsupported.
+for one example board; the models live in `tracecad/circuits/`. A run with
+`simulation_spec` does not use a built-in model. Without it, Lab chooses a
+built-in circuit model if one matches. Otherwise it uses the passive profile if
+the circuit is eligible, or reports the circuit as unsupported.
 `lab_inspect` names the circuit in `label` and lists the settings it accepts in
-`fields`. An incomplete specification is useful while
-building a design: Trace reports missing bindings rather than guessing models
-or falling back to a different circuit.
+`fields`. An incomplete specification is useful while building a design: Trace
+reports missing bindings rather than guessing models or falling back to a
+different circuit.
 
 ## Try the amplifier
 
@@ -58,7 +57,8 @@ uses for a design without `simulation_spec` is not stored.
 The Lab shows the original diagnostics and adds any `KNOWN_FAULT` notices
 for the models that ran. The notices don't change the saved report or its ID.
 New general simulations record each part's model digest, because even the
-same revision can use a different default model later.
+same revision can use a different default model later. A new run can also give
+a different waveform after an update of Trace or of the solver.
 
 For an older result the Lab reads the bindings of the saved revision. For
 unlocked parts it tries up to three compilations (no solver run) and requires
@@ -475,9 +475,7 @@ inductance to capacitors and resistors. `bias` and `temperature` take [curves
 from a datasheet](variability.md#describe-real-capacitors-and-inductors)
 instead of one number. An inductor with `saturation_a` needs a `bias` curve
 that reaches this current, otherwise the bench does not compile. These physical
-variations are excluded from manufacturing qualification even with a matching
-approval. A packaged model needs [a characterization](#characterize-a-packaged-part)
-as well.
+variations and model assumptions are reported with the package simulation.
 
 A run is refused if a part leaves the data of its model, for example the
 [`bias` curve](variability.md) of a capacitor. The curve has to reach at least
@@ -497,8 +495,8 @@ trace exceeds `reference_threshold`. `delay` accepts `direction` and
 reference threshold. `settling_time` uses an absolute band around the
 last sample of the selected window; it cannot establish future stability.
 
-See the [garage example fixture](../examples/garage-controller/simulation/README.md)
-for complete examples and [hardware correlation](hardware-correlation.md)
+See the [controller example](../examples/garage-controller/simulation/README.md)
+for complete benches and [hardware correlation](hardware-correlation.md)
 for local comparison against independently collected captures.
 
 ### Check a TPS389001DSER reset
@@ -574,78 +572,24 @@ timestamped events including each initial level. Transient benches replay
 driven voltages only. Trace does not authenticate the capture or run uploaded
 firmware. The trusted in-process [adapter protocol](../tracecad/sim/firmware/protocol.py)
 accepts stateful firmware and electrical adapters with bounded virtual-time
-steps and up to one step of feedback latency. The local garage adapter can
-[replay stored faults or couple a trusted ESP32 guest](esp32-lab.md#scheduled-faults).
+steps and up to one step of feedback latency. The adapter of the controller example can
+[replay a stored fault](../examples/garage-controller/firmware/README.md#replay-a-recorded-fault) or
+[couple a trusted ESP32 guest](../examples/garage-controller/simulation/firmware-loop.md#run-the-diagnostic-guest-from-python).
 
 To run ESP32 firmware and a transient bench as one system, with exact event times
 and verified errors, declare a coupling. See
 [firmware in closed loop with a circuit](firmware-coupling.md).
 
-## Garage supply transfer
+## Go beyond a single run
 
-Run the built-in garage model with ngspice and the saved example project:
+- To vary uncertain inputs together, declare a [study](variability.md).
+- To solve one question at every combination of its conditions, build a [case matrix](case-matrices.md).
+- To run ESP32 firmware with the circuit, declare a [coupling](firmware-coupling.md).
+- To include the copper of a routed net, [extract it](parasitics.md).
 
-```sh
-uv run tracecad lab garage-controller --settings '{"scenario":"handover"}'
-uv run tracecad lab garage-controller --settings '{"scenario":"handover_command"}'
-```
+The [controller example](../examples/garage-controller/README.md) does all four on one board.
 
-**Source handover** checks that USB takes over and the MCU recovers.
-**Handover continuity** requires 3.0–3.6 V, valid EN and uninterrupted MCU
-operation from accessory loss to the end of the run. The command case also
-checks that the door pulse lasts its specified width. Checks use native
-solver samples at all three corners. The plot displays fewer samples. The
-report records each corner's ngspice version and integration method.
-
-Both scenarios count toward the 27-run suite at 20 V / 100 mA and at
-12, 20 and 30 V / 500 mA. An interrupted pulse or failed continuity check
-blocks PCBWay submission. Older packages without the required runs and
-checks cannot establish eligibility. The original buck-divider circuit
-still fails: its delayed PR1 decision lets the rail fall to about 1.3 V
-and cuts the nominal 250 ms command to about 101 ms of contact closure.
-
-The revised board monitors the protected accessory input with U7. USB
-turns on Q3, changing the nominal falling threshold from 3.45 to 4.68 V.
-This requests transfer before the buck output collapses. Without USB the
-lower threshold allows accessory startup. A low PR1 with VIN2 absent
-[can turn both paths off](https://e2e.ti.com/support/power-management-group/power-management/f/power-management-forum/1437587/tps2116-priority-when-vin2-is-absent).
-On a very slow rise, selection can retry before the MCU boots. Operation
-below the buck's 4.2 V rated input is an extrapolation.
-
-The Lab deck uses a 20 µs typical supervisor response and models the
-6.2 µs typical mux interval as time with both paths off. The fixed 3.3 V
-capacitance estimates come from Murata's typical bias plots:
-[C16, C25 and C28](https://pim.murata.com/en-us/pim/details?partNum=GRM31CR60J227ME11L)
-retain about 88 µF each, and
-[C17](https://pim.murata.com/en-us/pim/details?partNum=GRM31CR61A107MEA8L)
-about 53 µF. The corners vary these estimates by ±20%. The example's
-calculated feed resistance is 90.6 mΩ. The separate C28 branch uses
-28.4 mΩ of copper plus an assumed 1.6 mΩ ESR.
-Changing the layout leaves the electrical model available for exploration,
-but blocks qualification with those extracted resistances.
-
-The [transfer gate](transfer-gate.md) runs the 250 ms door command through
-abrupt loss, a 150 ms ramp down and accessory return with USB already powering
-the board. CI requires all 108 cases: 12, 20 and 30 V, 100 and 500 mA, three
-component corners and two mux delays. The minimum rail is 3.091 V at 6.2 µs and
-3.047 V at 12.4 µs, both on abrupt loss at 500 mA. EN stays valid and the MCU
-keeps running. The command is open-loop replay; turn-on and release delays
-yield 249.18–249.83 ms of contact closure. Doubling a typical delay tests
-sensitivity, not a guaranteed worst case. The gate does not change
-qualification. Its engine runs [case matrices of any design](transfer-gate.md#build-a-gate-for-another-circuit).
-
-With USB absent, the built-in **Power-down** check measures the longest
-interval with 3V3 below 3 V and the modeled running state `v(run) > 0.5`.
-For a 20 V, 150 ms shutdown the longest intervals were 2.94, 0.50 and 0.27 ms
-at 0, 100 and 500 mA of programmed MCU load. The packaged board checks EN
-above 0.6 V directly. At 29.5 mA it gave 1.3 ms, beyond the assumed 1 ms
-allowance. Neither check observes firmware execution. Nobody has measured
-what the board draws while its supply fades. See
-[failing checks in detail](../examples/garage-controller/simulation/README.md#failing-checks-in-detail)
-for this case, the fuse and the unloaded buck. In Lab, open **Run details**, then
-**All limitations**, for run-specific assumptions.
-
-### Explore a characterized input
+## Explore a characterized input
 
 Use `tracecad.sim.characterization.series.Series` for external measurements,
 datasheet points, estimates or calculations. Declare the exact part and
@@ -654,64 +598,18 @@ and absolute uncertainty per point. The resolver interpolates only inside
 the supplied range. It checks nominal operating conditions; a constant
 point cannot track load, bias or temperature throughout a transient.
 
-Supported inputs include capacitor bias derating, buck efficiency, GPIO
-source resistance, PR1 hysteresis and 3V3 feed resistance. The solver uses
-a 4 mV minimum hysteresis for numerical stability and reports substitutions.
-The [garage example stress bench](../examples/garage-controller/simulation/stress.py)
-also accepts the first three through `sensitivity_design`. It takes an
-efficiency only with `{"lmr36510a": "2"}`, because version 3 and later compute
-their losses.
+The [controller example](../examples/garage-controller/simulation/built-in-model.md#try-a-characterized-input) feeds such
+series into its circuit.
 
-For a routed feed estimate, supply `board` as the generated KiCad PCB
-`Path` and `stack` as a [Stackup](../tracecad/sim/route_resistance.py).
-Specify each copper layer's depth and thickness in mm, resistivity in Ω·m
-at the stated temperature, via plating in mm and relative uncertainty.
-
-```python
-from tracecad.circuits.garage.model import GarageSettings
-from tracecad.circuits.garage.rmt import pulses
-from tracecad.circuits.garage.sensitivity import Input, predict
-from tracecad.cli import example
-from tracecad.sim.route_resistance import feed_resistance
-
-design = example("garage-controller")
-settings = GarageSettings(scenario="handover", temperature_c=stack.temperature_c).model_dump()
-feed = feed_resistance(design, board, ("U3", "7"), ("U1", "3"), stack)
-inputs = [Input(feed, {"temperature_c": stack.temperature_c})]
-for run in predict(design, settings, pulses(), inputs).runs:
-    print(run.name, run.deck_sha256, run.solver_version, run.numerical_note)
-```
-
-The calculation uses ideal pads, track centerlines and plated via barrels.
-It rejects unsupported geometry such as a connected 3V3 plane or ambiguous
-intersections. The result depends on the declared stack and uncertainty.
-`predict` changes one input at a time and retains the deck, parameters,
-sources and full-resolution vectors. This does not change qualification.
-
-### Compare against independent captures
+## Compare against independent captures
 
 Before examining holdout measurements, choose channel mappings, limits,
-timing offsets and separate calibration and holdout acquisition IDs.
-Use `solver_prediction(design, settings, pulses(), inputs, channels, board=board)`
-from [garage_predictions](../tracecad/circuits/garage/predictions.py) to bind
-native vectors to the model, operating conditions and exact PCB bytes.
-The board check verifies pad/net parity and the presence of routed copper;
-it does not establish routing completeness or DRC compliance. Calculated
-feed resistance must come from this PCB's U3.7 to U1.3 path.
+timing offsets and separate calibration and holdout acquisition IDs. Then follow
+[local hardware correlation](hardware-correlation.md) to compare predictions of a
+circuit with imported captures. A comparison is not a package sign-off.
 
-Create a [GaragePlan](../tracecad/circuits/garage/correlation.py) with a
-`CaptureDeclaration` for each acquisition and preserve its digest separately.
-Import the instrument CSVs with `tracecad.sim.measurements.import_csv`.
-Call `compare_frozen(plan, captures, predictions_by_id, saved_digest)`.
-Each CSV starts with `time_s` followed by the mapped channel columns.
-Synthetic captures cannot serve as holdouts.
-
-The comparison interpolates within the prediction interval only. Read
-`sample_coverage` before interpreting a pass: it applies only at the sampled
-instants and can miss an entire transfer. `buck_input_branch_current`
-excludes high-side diode current; `buck_inductor_current` is not the load
-current. Digests detect changes but cannot verify acquisition origin,
-independence or physical operation. No comparison grants manufacturing approval.
+The [controller example](../examples/garage-controller/simulation/built-in-model.md#compare-with-captures) binds its
+predictions to one board file.
 
 ## Import a local model
 
@@ -740,124 +638,15 @@ references, not registry files.
 
 ## Qualification
 
-General designs are blocked by default. Independent engineering review is
-required for the **specific mathematical scope** of the circuit, model
-approximations and requirements. Qualification cannot verify omitted physics.
-Private models, digital or mixed benches, firmware replay, closed loops with
-firmware, signal generators and extracted copper are exploratory. So are [studies](variability.md).
-The qualification runs cover the declared corners, which can pass even when a
-study finds a failure between them or beyond them. A declared study blocks
-qualification and the download of a manufacturing submission, even if the
-archived report passed and the operator's approval still matches.
-The built-in garage model's three-corner suite remains separate; the general drive comparison
-in the regression tests covers only a powered LED input.
+The package run simulates every declared case within a five-minute total budget;
+it has no separate case-count limit. A valid `simulation_spec` can declare at
+most 32 cases. The run reports failed checks, cases that gave no result or did
+not run, and gaps and assumptions about the models and coverage. These appear on
+the owner's [sign-off list](pcbway.md). `simulation_inspect` reports the gaps
+and assumptions as `qualification.open` without running a solver.
 
-The worker and service read `TRACE_SIM_APPROVALS`, an absolute operator-owned
-JSON file outside the checkout and store. Protect it from agents and service
-writes. Use a regular file, not a symlink, without group or other write
-permissions, and no key twice in one object. Never store approval records in
-design JSON. The file contains
-an array of independently reviewed records:
-
-- `reviewer`, `source`: reviewer identity and external review reference.
-- `design_sha256`: exact saved design digest including evidence and tests.
-- `models`, `effects`: per-ref locked model digests and reviewed model
-  effects. `boundary_refs` explicitly names all external ports.
-- `compiled_sha256`: ordered list of compiled digests, in testbench order
-  then corner order. Review the values and pin maps from `simulation_compile`.
-- `solver_version`: the exact ngspice version reported by the runner.
-- `characterized`: only for packaged parts, see
-  [below](#characterize-a-packaged-part).
-
-Every binding must pin its model digest. For qualification, take passive
-values from the BOM; a `value` override in a binding or corner blocks the
-gate. Each bench needs assertions, each requirement needs coverage, and each
-assertion needs at least one bound and an explicit `effect` matching the
-analysis. The operator must review the requirements, limits, completeness of the
-matrix, model applicability and port declarations before accepting those
-identifiers. Trace does not infer that a test suite is sufficient from its
-size. `engineering-review` must also be a resolved, sourced decision.
-The manufacturing worker reruns the matrix and checks measured values
-and margins. At download, Trace checks the archived report digest and
-revalidates the runs against the current policy, including solver version.
-A stale, incomplete or failed run blocks submission.
-[PCBWay checks](pcbway.md) remain independent.
-
-For Compose, mount the same operator-managed directory read-only into
-`web` and `worker` so both see revocations. For example, merge this override
-with `docker-compose.yml` in the deployment directory after provisioning
-`/etc/trace/review` on the host:
-
-```yaml
-services:
-  web:
-    environment:
-      TRACE_SIM_APPROVALS: /run/trace-review/approvals.json
-    volumes:
-      - /etc/trace/review:/run/trace-review:ro
-  worker:
-    environment:
-      TRACE_SIM_APPROVALS: /run/trace-review/approvals.json
-    volumes:
-      - /etc/trace/review:/run/trace-review:ro
-```
-
-### See what is missing
-
-`simulation_inspect` returns `qualification`. Its `blockers` name what the design
-itself lacks, whether or not an approval exists. It compiles and runs nothing, so
-run every bench and corner as well. `packaged` lists the parts that need a
-characterization, with the digests that its record repeats. The package under
-**Files** shows the same rows in the order of the work, followed by what the
-approval lacks.
-
-`qualification_eligible` in a model manifest is `false` for every model, because
-no model counts by itself.
-
-### Characterize a packaged part
-
-A packaged model approximates a datasheet. It counts only if somebody has compared
-exactly this model with the real part, for example with
-[captures from the bench](hardware-correlation.md). The datasheet that the model
-was built from is not independent evidence.
-
-1. State `operating_limits` in the binding, no wider than the comparison reached.
-2. Read the part's `limitations` under `models` in `simulation_inspect`. These
-   include later corrections that `model_inspect` omits. The comparison has to
-   cover what the design relies on.
-3. The operator adds `characterized` to the approval of this design. For example
-   (replace the evidence and digest with the actual record):
-
-```json
-{"characterized": {
-  "U7": {
-    "evidence": "Bench report TPS389001-01, 2027-01-14",
-    "operating_limits": {"vdd-gnd": [-0.3, 3.8], "sink": [-1e-6, 0.002], "temperature_c": [20, 30]},
-    "parameters": {"threshold": [1.14, 1.16]},
-    "limitations_sha256": "the digest from simulation_inspect"
-  }
-}}
-```
-
-| Key | Meaning |
-|---|---|
-| `evidence` | Where the comparison is recorded. Reports never repeat it |
-| `operating_limits` | What the comparison covers, always with `temperature_c`. The design has to state each of these limits, at most as wide |
-| `parameters` | Covered parameter ranges. Optional; a parameter without a range must keep its model default in every run |
-| `limitations_sha256` | The digest of that exact `limitations` list, returned under `qualification.packaged` in `simulation_inspect` |
-
-The gate stays closed for a model without a part number, a version with a known
-fault, or a corner that opens or shorts the part. It closes again when a later
-release corrects the warnings. A model digest does not cover the code that writes
-the circuit: if compiled digests change after an upgrade, check that the comparison
-still holds before you approve them.
-
-### When a part cannot be characterized
-
-Declare it as a `port`. Drive the nets of its outputs with sources that repeat a
-capture or the worst case of the datasheet, and load the nets of its inputs. The
-operator names the part in `boundary_refs`. The simulation then covers the circuit
-around the part, not the part itself, so require a
-[measurement on the board](pcbway.md#rules-a-design-states-for-itself) as well.
+`operating_limits` still bounds a model's use: a run outside those limits
+gives no result. Simulation cannot verify omitted physics; a passing case is
+not a physical measurement.
 
 The amplifier example is for schematic simulation. Its board is unrouted.

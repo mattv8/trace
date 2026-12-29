@@ -16,10 +16,16 @@ import psycopg
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import AfterValidator, BaseModel, ConfigDict, StrictBool
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    StrictBool,
+    StringConstraints,
+)
 from starlette.concurrency import run_in_threadpool
 
-from . import lab, lab_evidence, lab_runs, review
+from . import lab, lab_evidence, lab_runs
 from .identity.context import current
 from .lab_runs import answers
 from .lab_runs.rows import TooManyWaiting
@@ -52,6 +58,12 @@ class LabLimit(BaseModel):
     max_seconds: Annotated[Any, AfterValidator(lab_runs.checked_limit)]
     run: str | None = None
     raise_only: StrictBool = False
+
+
+class SignOff(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    note: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] = ""
 
 
 def create_app(store: "Store", token: str | None, *, identity_db: str | None = None) -> FastAPI:
@@ -269,10 +281,6 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
     @app.get("/api/projects/{name}/revisions/{revision}")
     def revision(name: str, revision: str):
         return inspected_project(name, revision)
-
-    @app.get("/api/projects/{name}/review")
-    def project_review(name: str, revision: str | None = None):
-        return review.read(store, jobs, name, revision)
 
     def inspected_project(name: str, revision: str | None = None) -> dict:
         project_data = store.inspect(name, revision)
@@ -495,6 +503,14 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
         ):
             raise HTTPException(status_code=400, detail="Invalid request")
         return await run_in_threadpool(jobs.submit, name, data["revision"], data["kind"])
+
+    @app.post("/api/projects/{name}/jobs/{job_id}/sign-off")
+    async def sign_off(name: str, job_id: str, request: Request):
+        if not JOB_ID.fullmatch(job_id):
+            raise HTTPException(status_code=404, detail="Not found")
+        body = await limited_body(request, MAX_BODY_BYTES)
+        wanted = checked(lambda: SignOff.model_validate_json(body))
+        return await run_in_threadpool(jobs.sign_off, name, job_id, wanted.note)
 
     @app.get("/api/projects/{name}/jobs/{job_id}/files/{filename}")
     def artifact(name: str, job_id: str, filename: str):

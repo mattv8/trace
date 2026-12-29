@@ -8,9 +8,9 @@ Ask your agent to draw a circuit, review the board in your browser and download 
 
 ## See a simulation in 3D
 
-[Open a Lab result](/docs/results/) to see where voltage drops along a trace. The example below shows the garage door controller during a simulated door command.
+[Open a Lab result](/docs/results/) to see where voltage drops along a trace. The example below shows a controller board while it switches a relay.
 
-![Calculated voltage drop across the garage controller in 3D View](shot:results)
+![Calculated voltage drop across a controller board in 3D View](shot:results)
 
 ## Next
 

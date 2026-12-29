@@ -428,7 +428,7 @@ def qualify(
     selected, design = _select(store, name, revision)
     check_private(design, hosted)
     if not isinstance(design.get("simulation_spec"), dict):
-        raise ValueError("simulation_spec is required before qualification")  # noqa: TRY004 - invalid request input
+        raise ValueError("simulation_spec is required for a package run")  # noqa: TRY004 - invalid request input
     job = Jobs(store).submit(name, selected, "manufacturing")
     return {
         "job": {
@@ -437,8 +437,8 @@ def qualify(
             "revision": job["revision"],
             "status": job["status"],
         },
-        "next_step": "Follow job_status for this revision. The manufacturing gate decides "
-        "qualification; this call records no evidence.",
+        "next_step": "Follow job_status for this revision. The package run simulates every declared case "
+        "and lists what failed, what is missing and what is only assumed.",
     }
 
 

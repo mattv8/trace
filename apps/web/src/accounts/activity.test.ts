@@ -13,6 +13,7 @@ test('activity labels distinguish unsuccessful sign-ins and preserve unknown act
   expect(activityLabel('oauth.consent', 'success')).toBe('Answered MCP access request')
   expect(activityLabel('unrecognized', 'success')).toBe('unrecognized')
   expect(activityLabel('project.note.remove', 'success')).toBe('Removed project note')
+  expect(activityLabel('job.sign_off', 'success')).toBe('Signed off a package')
 })
 
 test('GitHub activity has readable labels and distinguishes failures', () => {

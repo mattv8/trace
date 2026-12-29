@@ -50,16 +50,27 @@ def call(server, tool_name, **arguments):
 
 def test_review_tool_and_prompt(server, monkeypatch):
     from tracecad import review
-    from tracecad.review_prompt import REVIEW_PROMPT
+    from tracecad.review_prompt import PREPARE_SIGN_OFF_PROMPT
 
     monkeypatch.setattr(review, "read", lambda store, jobs, name, revision: {"revision": revision, "name": name})
     assert call(server, "project_review", name="board", revision="rev") == {"name": "board", "revision": "rev"}
 
     async def prompt():
-        result = await server.get_prompt("review_engineering_warnings", {"project": "board"})
-        assert result.messages[0].content.text == REVIEW_PROMPT.replace("[project]", "board")
+        result = await server.get_prompt("prepare_sign_off", {"project": "board"})
+        assert result.messages[0].content.text == PREPARE_SIGN_OFF_PROMPT.replace("[project]", "board")
 
     anyio.run(prompt)
+
+
+def test_no_tool_offers_to_sign_for_the_owner(server):
+    async def check():
+        tools = await server.list_tools()
+        assert all("sign_off" not in tool.name and "sign-off" not in tool.name for tool in tools)
+        assert all("sign off for" not in (tool.description or "").lower() for tool in tools)
+        export = next(tool for tool in tools if tool.name == "manufacturing_export")
+        assert "ZIP" in export.description and "only after the owner's sign-off" in export.description
+
+    anyio.run(check)
 
 
 def test_review_tool_reads_a_real_project(tmp_path):
@@ -68,6 +79,46 @@ def test_review_tool_reads_a_real_project(tmp_path):
     result = call(create_server(store), "project_review", name="led-circuit")
     assert result["revision"] == created["revision"]
     assert result["kicad"]["state"] == "unknown"
+
+
+def test_silkscreen_replaces_and_removes_labels(tmp_path):
+    store = Store(tmp_path)
+    created = store.save(example("led-circuit"), None)
+    server = create_server(store)
+    label = {"id": "mark", "text": "+", "x": 5, "y": 5}
+    saved = call(server, "pcb_silkscreen", name="led-circuit", expected=created["revision"], texts=[label])
+    assert saved["design"]["silkscreen"][0]["text"] == "+"
+    replaced = call(server, "pcb_silkscreen", name="led-circuit", expected=saved["revision"],
+                    texts=[{**label, "text": "-"}])
+    assert [row["text"] for row in replaced["design"]["silkscreen"]] == ["-"]
+    removed = call(server, "pcb_silkscreen", name="led-circuit", expected=replaced["revision"], texts=[])
+    assert not removed["design"].get("silkscreen")
+
+
+def test_package_feedback_states():
+    from tracecad.mcp_server import LAYOUT_GUIDANCE, _job_feedback
+
+    job = {"status": "ready", "findings": [{"code": "silk_overlap"}]}
+    stale = {"code": "stale", "message": "The package is stale."}
+    risk = {"kind": "record", "record": "pin-review", "risk": None}
+    broken = {"kind": "broken", "message": "KiCad did not run."}
+    for blockers, points, expected, absent in (
+        ([stale], [], ["The package is stale.", "manufacturing_export"], ["project_evidence", "KiCad"]),
+        ([], [risk], ["pin-review", "settle", "risk", "project_evidence", "manufacturing_export"], ["KiCad", "stale"]),
+        ([], [broken], ["KiCad did not run.", "again", "report"], ["project_evidence", "stale"]),
+        ([stale], [risk, broken], ["stale", "pin-review", "project_evidence", "KiCad did not run."], []),
+    ):
+        text = _job_feedback({**job, "gate": {"status": "blocked", "blockers": blockers, "points": points}})["next_step"]
+        assert all(value.lower() in text.lower() for value in expected)
+        assert all(value.lower() not in text.lower() for value in absent)
+        assert LAYOUT_GUIDANCE in text
+    for count, sentence in ((0, "Nothing is open."), (1, "1 point is open."), (17, "17 points are open.")):
+        pending = _job_feedback({**job, "gate": {"status": "needs_sign_off", "points": [{}] * count}})
+        text = pending["next_step"]
+        assert sentence in text and "preview_open" in text
+        assert "worry" in text and "cannot sign" in text and LAYOUT_GUIDANCE not in text
+    signed = _job_feedback({**job, "gate": {"status": "signed_off", "points": []}})
+    assert "new sign-off" in signed["next_step"] and LAYOUT_GUIDANCE not in signed["next_step"]
 
 
 def test_restore_reports_rules_lost_from_the_current_revision(tmp_path):
