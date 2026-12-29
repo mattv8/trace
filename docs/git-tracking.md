@@ -47,9 +47,23 @@ firmware/
 `trace.json` records the project and revision, SHA-256 digests for the four
 source files, component parts, assigned firmware image digests at export
 time, and your firmware mappings. A new assignment can change the manifest
-even for the same board revision. Make design changes in Trace; manual edits
-to the KiCad copies do not flow back into the design. Project notes are not
+even for the same board revision. A Git edit does not change Trace. To bring
+back supported four-layer placement and routing edits, submit the KiCad
+board to `pcb_edit_check` against the exported revision, inspect `job_status`
+and use `pcb_route_apply` only on a ready candidate. Start with the checked
+board from Files when KiCad rewrites the file format. Project notes are not
 part of the snapshot. Board notes (`design.notes`) are, inside `design.json`.
+
+The board embeds edited silkscreen, but the four source files don't include
+the generated `TraceArtwork` library. To resolve those footprints locally,
+make a fresh working copy of `hardware/` and run the worker's library
+preparation there with the same Trace version and KiCad 10 stock libraries.
+The following command runs from the Trace source checkout. Replace the path
+with your working copy; the command writes local library tables there.
+
+```sh
+uv run python -c 'from pathlib import Path; from tracecad.kicad_libraries import prepare_libraries; prepare_libraries(Path("/path/to/hardware-copy"))'
+```
 
 Without a firmware mapping the checkout is board-only. To map an existing
 PlatformIO repository at `~/GitRepos/my-firmware`, run from its Git

@@ -14,7 +14,11 @@ Select **Run checks and build package**, or **Run again** if a package has alrea
 
 ## 3. Keep the source of truth in mind
 
-Work on a copy in KiCad: Trace regenerates its files from the versioned design and doesn't import manual KiCad edits. Before sign-off, the review files can be available, but the submission ZIP cannot be downloaded. After sign-off, download the ZIP and inspect its contents before ordering anything.
+Trace regenerates each board from the saved design. For a four-layer board, start with the `.kicad_pcb` from a completed check of the current revision. Move parts and edit straight tracks and through vias in KiCad. Keep the original netlist, footprints, track widths and via sizes.
+
+Give your agent the edited file and the base revision. Ask it to use `pcb_edit_check`, show the changes and follow the native checks. Unsupported edits or a newer revision require another check. Only `pcb_route_apply` saves a ready proposal.
+
+Before sign-off, review files can be available, but the submission ZIP cannot be downloaded. After sign-off, inspect the ZIP before ordering anything.
 
 ## Next
 

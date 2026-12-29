@@ -18,6 +18,20 @@ Scroll to **Checks**. In this example, the firmware drove GPIO27 low about 349 m
 
 After a design change, firmware is bound to its previous revision. Ask your agent to inspect whether it can be reused on the new revision.
 
+## 3. Ask for a hosted experiment
+
+Ask your agent to check what the hosted emulator supports. A timed UART test sends bytes to UART0 at 115200 baud and checks the response after the last byte. A closed loop lets the simulated circuit change what the program does. A recorded replay repeats earlier outputs even if the simulated supply dips.
+
+The simulated WebSocket peer can report a DNS lookup, upgrade, GPIO change and reconnect. A later GPIO change alone doesn't prove what caused it. Experiments don't count toward qualification.
+
+## 4. Make room for another run
+
+Open **Account** and find **Firmware storage**. Your projects share the limit. Select finished records from one project, then **Review deletion**. Check the estimated space and project name before you permanently delete them.
+
+![Firmware storage showing the owner’s available space and one recording selected for deletion](shot:firmware-storage)
+
+Running jobs and qualification records stay protected. An interrupted run stays unknown. Raising the time limit won't free space.
+
 ## Next
 
 - [Simulate a circuit](/docs/lab/)
