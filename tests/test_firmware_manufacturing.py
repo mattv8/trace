@@ -296,7 +296,7 @@ def test_job_archives_real_lab_decision_and_invalidates_changed_evidence(tmp_pat
             for name in ("board.kicad_pro", "board.kicad_sch", "board.kicad_pcb"):
                 (self.source_dir / name).write_text("fixture")
 
-        def inspect(self, name, rev=None):
+        def inspect(self, name, rev=None, *, include_revision_created_at: bool = False):
             assert name == "project" and rev in (None, revision)
             root = self.root / "jobs" / name
             saved_jobs = [json.loads(path.read_text()) for path in root.glob("*/job.json")]
