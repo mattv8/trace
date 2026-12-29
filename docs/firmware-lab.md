@@ -481,9 +481,10 @@ firmware did. In that case even a startup pull makes otherwise passing
 checks `unknown`. Rerun a saved scenario to get new results; earlier runs
 keep their original verdicts.
 
-For experimental electrical feedback and recorded fault replay, see
-[the ESP32 lab guide](esp32-lab.md#scheduled-faults). These sampled,
-model-dependent checks do not qualify a board or establish physical behavior.
+For electrical feedback, see [firmware in closed loop with a
+circuit](firmware-coupling.md). For a recorded fault replay, see the
+[controller example](../examples/garage-controller/firmware/README.md#replay-a-recorded-fault).
+These sampled, model-dependent checks do not qualify a board or establish physical behavior.
 
 ## Hosted limits
 

@@ -74,16 +74,16 @@ component. Name another one with `returns={("L1", "2"): ("C4", "2")}`.
 every value and its range as factors, for example `resistance_ohm` and
 `resistance`. The values count each track up to the middle of its pad. A pad is
 wide copper under a component, so the true resistance and inductance are lower,
-by a fixed piece for each pad. In a long loop that is little: on the garage
-controller, the loops to the microcontroller and to the power multiplexer have
+by a fixed piece for each pad. In a long loop that is little: on a controller
+board of 40 × 30 mm, the loops to the microcontroller and to the power multiplexer have
 0.86 and 0.90 of the counted resistance. Between neighbouring pads it is most
 of the value: the copper from `L1` to `C17` has a fifth of the counted
 resistance. The range contains the true value. Judge a bench that depends on
 the copper between two neighbouring capacitors by the range, not by the value.
 
 `extract` refuses copper it cannot represent and says why. This is its answer
-for `3V3` on the garage controller from `U3.7` to `U1.3` and `C28.1`, with the
-stack ordered for that board (copper layers 0.225, 1.065 and 0.225 mm apart):
+for `3V3` on the same controller board from `U3.7` to `U1.3` and `C28.1`, with
+the stack ordered for it (copper layers 0.225, 1.065 and 0.225 mm apart):
 
 ```text
 loop to C28.1: copper beside the route could take 49% of its inductance,
@@ -211,6 +211,11 @@ that two loops share.
 Every limit must be finite and not negative.
 
 ### Refused copper
+
+Expect refusals on a dense board. Of the 40 nets of a four-layer controller board of 40 × 30 mm, 14 can be extracted at
+the default limits, with all pads of each net listed. The other 26 are refused with the reason: 12 for holes and edges
+of the return plane, 7 because the plane ends under the route, 6 for copper beside the route and 1 because two of its
+pads share their copper. Trace refuses:
 
 - a net or return net whose copper comes within 5 µm of another net's
 - curved tracks, teardrops and copper zones on the net itself

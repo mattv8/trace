@@ -1,7 +1,7 @@
 """CI gate: a garage door command survives every change between accessory and USB supply.
 
 Each case solves the built-in garage deck once and judges the solver's own
-samples by the Lab checks plus the checks below. See docs/transfer-gate.md.
+samples by the Lab checks plus the checks below. See examples/garage-controller/simulation/transfer-gate.md.
 """
 
 import hashlib

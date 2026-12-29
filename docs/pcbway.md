@@ -6,8 +6,9 @@ then `job_status(name, id)` using the returned job ID. Read the gate and the
 findings before choosing any files.
 
 1. Check the revision and the results of ERC, DRC and schematic parity.
+   Correct missing connections and mismatched footprints in the source design.
    Record intentional no-connects with an empty net string on the relevant pad.
-2. Inspect `simulation.json` for the settings, checks and limitations.
+2. Inspect `simulation.json` for the design digest, settings, checks and limitations.
    The package run simulates the declared cases and reports failures, gaps
    and assumptions. See [simulation](simulation.md#qualification).
 3. Compare the BOM, manufacturer part numbers, fitted quantities and placement
@@ -129,7 +130,7 @@ A resolved record has no disposition.
 `project_evidence` takes one record or a list and saves one revision. An older
 Trace release can read a project with dispositions, but not save it.
 
-The garage example states its requirements as `rules.evidence`: `contacts` (a
+A design states its requirements as `rules.evidence`. The controller example has `contacts` (a
 measurement of external load voltage/current against PhotoMOS ratings, limited
 to 48 V and 0.5 A), `led-drive` (calculation or datasheet), `component-values`
 (datasheet or decision), and `isolation` (decision). Design or generated-source

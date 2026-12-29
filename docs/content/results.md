@@ -16,9 +16,9 @@ Select **Play** to follow the current on the board in **Lab**, **Layout**, or **
 
 Turn off **Peak over run** to play. An operating point has no playback.
 
-![Garage controller playing voltage-drop results in 3D View, with Inspect open at Simulation and Visualization and Pause beside the time slider](shot:results)
+![The example board playing voltage-drop results in 3D View, with Inspect open at Simulation and Visualization and Pause beside the time slider](shot:results)
 
-In this run, the largest listed drop on the 3.3 V supply was 8.46 mV from U3 to U1. Ask your agent which traces carry that current and how the drop compares with the supply limits. **Don’t fabricate or power the garage controller draft.**
+In this run, the largest listed drop on the 3.3 V supply was 8.46 mV from U3 to U1. Ask your agent which traces carry that current and how the drop compares with the supply limits. **Don’t fabricate or power this example board. It is a draft.**
 
 An **Approximate** tag doesn’t mean that copper is missing. Select a place to read the reason below the list. Most often the simulation has one voltage for the whole net, so Trace calculates the drop from resistance alone. Fast current changes can cause a larger drop. If current has to cross a gap in a net’s copper, the net gets no value instead; Inspect lists it under **Validity and stack → Nets without a value**.
 

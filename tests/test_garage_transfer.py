@@ -32,7 +32,7 @@ requires_ngspice = pytest.mark.skipif(not shutil.which("ngspice"), reason="requi
 ROOT = Path(__file__).resolve().parents[1]
 WEAKEST = {"direction": "loss", "input_v": 12, "load_ma": 500, "corner": "low", "switchover": "typical"}
 USUAL = {"direction": "loss", "input_v": 20, "load_ma": 100, "corner": "nominal", "switchover": "typical"}
-# Finer time steps and a separate solution move the minima by up to 0.13 mV (docs/transfer-gate.md).
+# Finer time steps and a separate solution move the minima by up to 0.13 mV (examples/garage-controller/simulation/transfer-gate.md).
 RAIL_TOLERANCE_V = 5e-4
 
 

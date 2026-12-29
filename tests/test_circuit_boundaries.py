@@ -74,7 +74,7 @@ def test_imports_stay_behind_the_registry():
                 continue
             errors.append(
                 f"{path}:{line} imports {module}. Only the registry may import a built-in circuit; "
-                "see .agents/simulation.md, 'Where the garage lives'."
+                "see .agents/simulation.md, 'Trace is general, the garage controller is one example'."
             )
     for path, modules in MAY_IMPORT.items():
         if path not in seen:

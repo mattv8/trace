@@ -1,7 +1,7 @@
 # Pinned garage controller with a request pin
 
 This standalone PlatformIO project runs the relay controller of the garage-door-opener
-firmware in a [closed loop with the garage circuit](../../../docs/firmware-coupling.md),
+firmware in a [closed loop with the garage circuit](../../../examples/garage-controller/simulation/firmware-loop.md),
 without a network. It is an emulator diagnostic, not product firmware or evidence about
 physical hardware.
 

@@ -137,7 +137,7 @@ fuse holds: let it run longer, or change the surge. For this accuracy Trace caps
 
 Use the metric `i2t` only for pulses up to about 1 ms. Over longer times the element loses heat while the
 integral keeps growing: 0.6 A for one second is 13 times the melting I²t of the 0466.750 and heats its element to
-0.11. The [garage circuit](../examples/garage-controller/simulation/README.md#failing-checks-in-detail) has such a case.
+0.11. The [controller example](../examples/garage-controller/simulation/README.md#failing-checks-in-detail) has such a case.
 
 ## Judge a surge suppressor
 

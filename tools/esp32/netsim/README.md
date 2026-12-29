@@ -4,7 +4,7 @@ This directory holds the offline Compose project for networked runs. The project
 broker, a time server, an emulated Wi-Fi access point and a driver container around the firmware's
 emulator. A network suite supplies the driver's scripts and the judge. The command that uses this
 bench is `tracecad esp32 accept-network`, described in
-[the ESP32 lab guide](../../../docs/esp32-lab.md#networked-runs). The garage example is a complete suite:
+[the ESP32 lab guide](../../../docs/esp32-lab.md#networked-runs). The example suite is a complete one:
 [examples/garage-controller/network](../../../examples/garage-controller/network/README.md).
 
 A suite is code. Its `driver/` files and `acl.conf` run inside the bench's containers, and its
@@ -329,7 +329,7 @@ own standard error.
 ## Self-test
 
 The self-test runs the suite's own `standin` and `selftest` commands against the bench. It needs a suite
-whose `driver/` has `standin.py` and `selftest.py`. The garage example has both. Set `NETSIM_SUITE_DIR` to
+whose `driver/` has `standin.py` and `selftest.py`. The example suite has both. Set `NETSIM_SUITE_DIR` to
 that suite's absolute path, and `NETSIM_DEVICE_HOST` to its device host:
 
 ```sh
@@ -346,7 +346,7 @@ The `selftest` command exits with the code the suite's `run()` returns. The CI j
 ## Tests
 
 The CI `netsim` job runs these commands. The first installs the pinned test requirements. The second runs
-the simulator's tests and the garage example's driver tests, with `PYTHONPATH` set to the simulator's
+the simulator's tests and the example suite's driver tests, with `PYTHONPATH` set to the simulator's
 directory:
 
 ```sh

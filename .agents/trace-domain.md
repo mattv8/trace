@@ -3,6 +3,9 @@
 Update the [user guides](docs-style-guide.md) with new features. Show real
 results from the same revision as the board in each Lab screenshot.
 
+- Trace works with any circuit. The boards in `examples/` are test cases and do
+  not define what it supports; see [how the first one is kept
+  apart](simulation.md#trace-is-general-the-garage-controller-is-one-example).
 - Trace regenerates native KiCad files from its versioned design; it does not
   import manual KiCad edits. Mutations use an expected revision and a restore
   creates a new revision rather than moving history backward.
@@ -11,9 +14,9 @@ results from the same revision as the board in each Lab screenshot.
   evidence of successful ERC, DRC, complete routing or fabrication readiness.
   Inspect the actual job findings and artifacts.
 - Lab models are bounded approximations. Distinguish calculations, SPICE
-  simulations, instruction emulation and physical measurements. The garage
-  controller stays a draft until its owner has signed off a package and
-  measured the first board. Agents write up risks and never sign.
+  simulations, instruction emulation and physical measurements. The project
+  owner reads the package findings and signs off before ordering. Agents
+  write up risks and never sign. Measure first-board points before ordering more.
 - Check exact component datasheets, footprint pin mappings, reset and boot
   states, isolation boundaries, RF keepouts and manufacturing constraints when
   relevant. Missing evidence remains unverified; an exported file is not an
