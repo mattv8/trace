@@ -154,15 +154,18 @@ def _order(book, manifest, design, name, campaign_id, run_id, source, until):
 
 
 async def run_batch(store, name: str, id: str, limit: int = 32, *, source: str = "agent") -> dict:
-    until = answers.deadline(answers.MAX_WAIT_SECONDS)
+    respond_by = answers.deadline(answers.MAX_WAIT_SECONDS)
+    until = respond_by - min(answers.LAST_LOOK_SECONDS, answers.MAX_WAIT_SECONDS / 4)
     if type(limit) is not int or not 1 <= limit <= 32:
         raise ValueError("limit must be between 1 and 32")
     book, manifest, design = await _look(_prepare, store, name, id, until=until)
     for _ in range(limit):
-        if await _active(store, name, book, id, until=until):
+        if time.monotonic() >= until:
+            break
+        if await _active(store, name, book, id, until=respond_by):
             break
         run_id = secrets.token_hex(16)
-        order = await _look(_order, book, manifest, design, name, id, run_id, source, until, until=until)
+        order = await _look(_order, book, manifest, design, name, id, run_id, source, until, until=respond_by)
         if order is None:
             break
         try:
@@ -174,12 +177,14 @@ async def run_batch(store, name: str, id: str, limit: int = 32, *, source: str =
             await _look(book.finish, id, run_id, "missing", [])
             raise
         if run is None or run.state not in OPEN_STATES:
-            if await _active(store, name, book, id, until=until):
+            if await _active(store, name, book, id, until=respond_by):
                 break
-            status = await _look(book.status, id, until=until)
+            status = await _look(book.status, id, until=respond_by)
+            if time.monotonic() >= until:
+                return status
             if not any(case.get("run_id") == run_id and case["status"] in ("pass", "fail", "unknown")
                        for case in status["cases"]):
                 break
         else:
             break
-    return await _look(book.status, id, until=until)
+    return await _look(book.status, id, until=respond_by)

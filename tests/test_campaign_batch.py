@@ -141,3 +141,43 @@ def test_preparation_obeys_deadline_and_does_not_block_event_loop(monkeypatch):
             await task
 
     asyncio.run(run())
+
+
+def test_case_outlasting_request_returns_its_active_run_id(tmp_path, monkeypatch):
+    book = campaigns.CampaignLedger(tmp_path / "campaigns.sqlite3")
+    manifest = {"id": "c", "revision": "r", "cases": [{"bench": "b", "corner": "c"}]}
+    book.add(manifest)
+    monkeypatch.setattr(campaigns.answers, "MAX_WAIT_SECONDS", 0.3)
+    monkeypatch.setattr(campaigns, "_prepare", lambda *_: (book, manifest, {}))
+    monkeypatch.setattr(campaigns.campaign_manifest, "_case_design", lambda *_: {"simulation_spec": {"testbenches": []}})
+    started = []
+
+    async def slow_start(store, order, until):
+        started.append(order().id)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(campaigns.answers, "start", slow_start)
+    status = asyncio.run(campaigns.run_batch(None, "project", "c"))
+    assert status["status"] == "incomplete"
+    case, = status["cases"]
+    assert case["status"] == "running" and [case["run_id"]] == started
+
+
+def test_completion_at_work_cutoff_still_returns_progress(tmp_path, monkeypatch):
+    book = campaigns.CampaignLedger(tmp_path / "campaigns.sqlite3")
+    manifest = {"id": "c", "revision": "r", "cases": [{"bench": "b", "corner": "c"}]}
+    book.add(manifest)
+    monkeypatch.setattr(campaigns, "_prepare", lambda *_: (book, manifest, {}))
+    monkeypatch.setattr(campaigns.campaign_manifest, "_case_design", lambda *_: {"simulation_spec": {"testbenches": []}})
+    clock = SimpleNamespace(monotonic=lambda: 0)
+    monkeypatch.setattr(campaigns, "time", clock)
+    monkeypatch.setattr(campaigns.answers, "deadline", lambda _seconds: 10)
+
+    async def complete(store, order, until):
+        current = order()
+        current.on_result({"status": "simulated", "checks": [{"status": "pass"}]}, None)
+        clock.monotonic = lambda: until
+        return SimpleNamespace(state="done"), current.id
+
+    monkeypatch.setattr(campaigns.answers, "start", complete)
+    assert asyncio.run(campaigns.run_batch(None, "p", "c"))["status"] == "pass"
