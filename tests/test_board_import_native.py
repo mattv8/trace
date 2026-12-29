@@ -153,11 +153,16 @@ def test_geometry_rejects_changed_pad_even_when_artwork_is_edited():
     footprint[1] = "TraceArtwork:adjusted"
     line = next(item for item in footprint if isinstance(item, list) and str(item[0]) == "fp_line")
     next(item for item in line if isinstance(item, list) and str(item[0]) == "end")[1] = 2
-    board_import.verify_geometry(base, candidate, {"J1"})
+    with pytest.raises(ValueError):
+        board_import.verify_geometry(base, candidate, {"J1"})
+    expected = deepcopy(base)
+    expected_line = next(item for item in expected[2] if isinstance(item, list) and str(item[0]) == "fp_line")
+    next(item for item in expected_line if isinstance(item, list) and str(item[0]) == "end")[1] = 2
+    board_import.verify_geometry(expected, candidate, {"J1"})
     pad = next(item for item in footprint if isinstance(item, list) and str(item[0]) == "pad")
     next(item for item in pad if isinstance(item, list) and str(item[0]) == "drill")[1] = 0.8
     with pytest.raises(ValueError):
-        board_import.verify_geometry(base, candidate, {"J1"})
+        board_import.verify_geometry(expected, candidate, {"J1"})
 
 
 @pytest.mark.parametrize("change", [
@@ -222,4 +227,8 @@ def test_saved_native_geometry_with_combined_placement_and_artwork(tmp_path, mon
     assert not [f for f in generate_route_candidate(design, {"segments": [], "vias": []}, generated)
                 if f["severity"] == "error"]
     candidate = board_import.parse((generated / "board.kicad_pcb").read_text())
-    board_import.verify_geometry(base, candidate, {"J1"})
+    expected = deepcopy(base)
+    footprint = next(item for item in expected if isinstance(item, list) and str(item[0]) == "footprint")
+    line = next(item for item in footprint if isinstance(item, list) and str(item[0]) == "fp_line")
+    next(item for item in line if isinstance(item, list) and str(item[0]) == "end")[1:3] = [2, 1]
+    board_import.verify_geometry(expected, candidate, {"J1"})

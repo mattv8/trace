@@ -23,6 +23,7 @@ def board(tmp_path, monkeypatch):
     (lib / "Point.kicad_mod").write_text(
         '(footprint "Point" (layer "F.Cu") (property "Reference" "P") (property "Value" "Pin") '
         '(fp_text user "1" (at 0 -2) (layer "F.SilkS")) '
+        '(fp_text user "2" (at 1 -2) (layer "F.SilkS")) '
         '(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))')
     monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(tmp_path))
     store = Store(tmp_path)
@@ -99,6 +100,45 @@ def test_repair_refuses_changed_pads_even_when_the_track_still_fits(board, tmp_p
     assert proposal["status"] == "rejected"
     assert "geometry" in proposal["findings"][0]["message"]
     assert not Jobs(store).is_pending()
+
+
+def test_artwork_rejects_unrelated_library_mark_drift(board, tmp_path):
+    store, server, args, _ = board
+    path = tmp_path / "Test.pretty/Point.kicad_mod"
+    (path.parent / "Other.kicad_mod").write_text(path.read_text())
+    design = store.inspect("sensor")["design"]
+    design["components"][1]["footprint"] = "Test:Other"
+    args["expected"] = store.save(design, args["expected"])["revision"]
+    path.write_text(path.read_text().replace('(at 1 -2)', '(at 2 -2)'))
+    marks = call(server, "pcb_artwork", name="sensor", ref="J1")
+    edit = {"ref": "J1", "source": marks["source"], "mark": marks["marks"][0]["mark"], "at": [0, -3]}
+    result = call(server, "pcb_edit_check", **args, artwork=[edit])
+    assert result["status"] == "rejected"
+    assert not Jobs(store).is_pending()
+
+
+def test_clear_artwork_rejects_changed_library_and_accepts_original(board, tmp_path, monkeypatch):
+    store, server, args, _ = board
+    path = tmp_path / "Test.pretty/Point.kicad_mod"
+    (path.parent / "Other.kicad_mod").write_text(path.read_text())
+    design = store.inspect("sensor")["design"]
+    design["components"][1]["footprint"] = "Test:Other"
+    args["expected"] = store.save(design, args["expected"])["revision"]
+    marks = call(server, "pcb_artwork", name="sensor", ref="J1")
+    edit = {"ref": "J1", "source": marks["source"], "mark": marks["marks"][0]["mark"], "at": [0, -3]}
+    job = call(server, "pcb_edit_check", **args, artwork=[edit])
+    monkeypatch.setattr("tracecad.jobs.run_job", lambda *_: {"status": "ready", "findings": []})
+    assert Jobs(store).run_once()
+    saved = call(server, "pcb_route_apply", **args, id=job["id"])
+    args["expected"] = saved["revision"]
+    original = path.read_text()
+    path.write_text(original.replace('(at 0 -2)', '(at 0 -4)'))
+    result = call(server, "pcb_edit_check", **args, artwork=[])
+    assert result["status"] == "rejected"
+    assert not Jobs(store).is_pending()
+    path.write_text(original)
+    result = call(server, "pcb_edit_check", **args, artwork=[])
+    assert result["status"] == "queued"
 
 
 def test_supplied_repair_cannot_drop_existing_unselected_net(board):

@@ -151,24 +151,9 @@ def verify(design: dict, regenerated: list, routing: dict) -> None:
         raise ValueError("Copper did not round trip")
 
 
-def _without_artwork_positions(node):
+def _without_footprint_identifier(node):
     node = deepcopy(node)
     node[1] = ""
-    for item in node:
-        if not isinstance(item, list) or not item:
-            continue
-        layer = list(_children(item, "layer"))
-        if len(layer) != 1 or layer[0][1:] not in (["F.SilkS"], ["B.SilkS"]):
-            continue
-        if str(item[0]) == "fp_line":
-            fields = ("start", "end")
-        elif str(item[0]) == "fp_text" and len(item) > 1 and str(item[1]) == "user":
-            fields = ("at",)
-        else:
-            continue
-        for field in fields:
-            for coordinate in _children(item, field):
-                coordinate[1:3] = [0, 0]
     return node
 
 
@@ -184,6 +169,6 @@ def verify_geometry(base: list, regenerated: list, edited_refs: set[str]) -> Non
     for ref in before:
         original, candidate = before[ref], after[ref]
         if ref in edited_refs:
-            original, candidate = _without_artwork_positions(original), _without_artwork_positions(candidate)
+            original, candidate = _without_footprint_identifier(original), _without_footprint_identifier(candidate)
         if _local(original) != _local(candidate):
             raise ValueError(f"{ref}: footprint geometry changed")

@@ -5,10 +5,12 @@ from collections import Counter
 from copy import deepcopy
 from pathlib import Path
 
+from . import artwork as artwork_tools
 from . import board_import
 from .artwork import inspect_artwork
 from .enclosure import report as fit_report
 from .engine import Design, generate, generate_route_candidate
+from .pcb import _footprint
 from .repair import repair
 from .store import RevisionConflict
 
@@ -25,6 +27,28 @@ def _changes(original, proposed, before, after):
     removed, added = old - new, new - old
     return {"moved": moved, "nets": sorted({piece[0] for piece in removed + added}),
             "removed": list(removed.elements()), "added": list(added.elements())}
+
+
+def _expected_artwork(base, design, refs):
+    expected = deepcopy(base)
+    parts = board_import._parts(expected)
+    for component in design["components"]:
+        ref = component["ref"]
+        if ref not in refs:
+            continue
+        edits = [edit for edit in design.get("artwork") or [] if edit["ref"] == ref]
+        desired = artwork_tools.apply_artwork(_footprint(component), edits)
+        source_marks = list(artwork_tools._marks(desired))
+        stored_marks = list(artwork_tools._marks(parts[ref]))
+        if len(source_marks) != len(stored_marks):
+            raise ValueError(f"{ref}: footprint artwork changed")
+        for (source, info), (stored, old_info) in zip(source_marks, stored_marks):
+            if info["kind"] != old_info["kind"] or info["layer"] != old_info["layer"]:
+                raise ValueError(f"{ref}: footprint artwork changed")
+            fields = ("at",) if info["kind"] == "fp_text" else ("start", "end")
+            for field in fields:
+                artwork_tools._item(stored, field)[1:3] = artwork_tools._item(source, field)[1:3]
+    return expected
 
 
 def _propose(store, jobs, project, *, board, routing, nets, area, artwork, housing):
@@ -66,6 +90,12 @@ def _propose(store, jobs, project, *, board, routing, nets, area, artwork, housi
         routing = design["routing"]
     with tempfile.TemporaryDirectory(prefix="trace-edit-") as temporary:
         directory = Path(temporary)
+        if artwork is not None:
+            original_dir = directory / "original"
+            original_dir.mkdir()
+            generate(original, original_dir)
+            reconstructed = board_import.parse((original_dir / "board.kicad_pcb").read_text())
+            board_import.verify_geometry(base, reconstructed, set())
         findings = (generate_route_candidate(design, routing, directory) if routing is not None
                     else generate(design, directory))
         if any(item["severity"] == "error" for item in findings):
@@ -75,7 +105,8 @@ def _propose(store, jobs, project, *, board, routing, nets, area, artwork, housi
         if artwork is not None:
             altered.update(edit["ref"] for edit in original.get("artwork") or [])
             altered.update(edit["ref"] for edit in artwork)
-        board_import.verify_geometry(base, generated, altered)
+        expected = _expected_artwork(base, design, altered) if altered else base
+        board_import.verify_geometry(expected, generated, altered)
         after = board_import.copper(generated) if design["layers"] == 4 else before
         if board is not None or nets is not None:
             board_import.verify(design, generated, routing)
