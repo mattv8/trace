@@ -11,16 +11,15 @@ import sys
 import tempfile
 import time
 from array import array
-from collections.abc import Callable, Container, Iterator, Sequence
+from collections.abc import Container, Iterator, Sequence
 from contextlib import contextmanager, suppress
-from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
 from itertools import pairwise
 from pathlib import Path
 from threading import Lock
 
-from ..allowance import Broken
+from ..allowance import Broken, interrupt_check
 
 MAX_RAW_BYTES = 16 * 1024 * 1024
 MAX_DIAGNOSTIC_BYTES = 1024 * 1024
@@ -214,21 +213,8 @@ def _probe_version(executable: str) -> str:
         raise ValueError("Unable to determine ngspice version") from None
 
 
-_interrupt: ContextVar[Callable[[], None] | None] = ContextVar("native_solver_interrupt", default=None)
-
-
-@contextmanager
-def interruptible(check: Callable[[], None]) -> Iterator[None]:
-    """Stop a hosted loop without changing the bounded solver path used for its reference runs."""
-    token = _interrupt.set(check)
-    try:
-        yield
-    finally:
-        _interrupt.reset(token)
-
-
 def _run_limited(command, *, timeout, **options):
-    check = _interrupt.get()
+    check = interrupt_check.get()
     if check is None:
         return subprocess.run(command, check=False, timeout=timeout, **options).returncode
     deadline = time.monotonic() + timeout

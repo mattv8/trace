@@ -24,6 +24,8 @@ from itertools import islice
 from multiprocessing.connection import Connection, wait
 from typing import Any, Literal, Self
 
+from .allowance import TICK_S, interrupt_check
+
 _START_LIMIT_S = 60.0
 _GUARD_PERIOD_S = 0.05
 _GUARD_GRACE_S = 2.0
@@ -62,15 +64,20 @@ class Crew:
         if self._closed or self._running:
             raise RuntimeError("the crew is closed" if self._closed else "the crew is already running a batch")
         waiting = iter(items)
+        check = interrupt_check.get()
         try:
             self._running = True
             while True:
+                if check is not None:
+                    check()
                 for item in islice(waiting, self._workers - len(self._busy)):
                     self._engage().assign(item)
                 if not self._busy:
                     break
-                wait([worker.link for worker in self._busy],
-                     max(0.0, min(worker.deadline for worker in self._busy) - time.monotonic()))
+                remaining = max(0.0, min(worker.deadline for worker in self._busy) - time.monotonic())
+                wait([worker.link for worker in self._busy], min(remaining, TICK_S) if check else remaining)
+                if check is not None:
+                    check()
                 for worker in tuple(self._busy):
                     ending = worker.advance()
                     if ending is None:

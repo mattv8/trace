@@ -276,6 +276,24 @@ def test_unneeded_process_reply_leaves_report_and_counts_unchanged(monkeypatch, 
     assert unused and all("an unneeded move failed" in error for error in unused)
 
 
+def test_stop_while_a_moved_pad_is_solving_ends_the_crew(monkeypatch, tmp_path):
+    from tracecad.sim.allowance import Ended, interruptible
+
+    monkeypatch.setattr(corner, "_MOVED_LIMIT_S", 4.0)
+    ledger = tmp_path / "solves"
+    started = ledger.with_suffix(".busy")
+
+    def stop_when_busy():
+        if started.exists():
+            raise Ended("STOPPED")
+
+    with interruptible(stop_when_busy), pytest.raises(Ended, match="STOPPED"):
+        _report(_HangingBench, 1, ledger)
+    busy = read_when_written(started)
+    assert ended(busy["worker"]) and ended(busy["solver"])
+    assert gone(Path(busy["scratch"])) and gone(Path(busy["folder"]))
+
+
 def test_started_worker_that_never_replies_times_out_and_leaves_nothing(monkeypatch, tmp_path):
     monkeypatch.setattr(corner, "_MOVED_LIMIT_S", 10.0)
     ledger = tmp_path / "solves"

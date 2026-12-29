@@ -81,7 +81,7 @@ def test_network_observations_follow_the_message(guest, after, verdict):
 
 
 def test_stopping_a_coupling_interrupts_the_active_solver(tmp_path):
-    from tracecad.sim.allowance import Ended
+    from tracecad.sim.allowance import Ended, interruptible
     from tracecad.sim.backends import ngspice
 
     executable = tmp_path / "solver"
@@ -91,5 +91,5 @@ def test_stopping_a_coupling_interrupts_the_active_solver(tmp_path):
     def stop():
         raise Ended("STOPPED")
 
-    with ngspice.interruptible(stop), pytest.raises(Ended, match="STOPPED"):
+    with interruptible(stop), pytest.raises(Ended, match="STOPPED"):
         ngspice._execute(str(executable), "case\n.end\n", timeout_s=2)

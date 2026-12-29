@@ -1,11 +1,25 @@
 """What one simulation may use, and how it ends when that is used up."""
 
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 TICK_S = 0.15
+interrupt_check: ContextVar[Callable[[], None] | None] = ContextVar("simulation_interrupt", default=None)
+
+
+@contextmanager
+def interruptible(check: Callable[[], None]) -> Iterator[None]:
+    """Cancel a hosted verification in the coordinator, including its supervised solvers."""
+    token = interrupt_check.set(check)
+    try:
+        yield
+    finally:
+        interrupt_check.reset(token)
 
 
 @dataclass(frozen=True)

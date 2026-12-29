@@ -25,7 +25,7 @@ from tracecad.firmware.qualification import digest
 from tracecad.firmware.recorder import Recorder
 from tracecad.firmware.service import TARGETS, ledger_for, read_image
 from tracecad.firmware.stream import Stream
-from tracecad.sim.allowance import Ended
+from tracecad.sim.allowance import Ended, interruptible
 
 logger = logging.getLogger(__name__)
 _GPIO = set(range(20)) | {21, 22, 23, 25, 26, 27} | set(range(32, 40))
@@ -341,8 +341,6 @@ class _UsersRun(_Run):
             return None
 
     def _experiment(self, backend, marker, turnstile):
-        from tracecad.sim.backends import ngspice
-
         from . import coupled, experiments
         from .records import MAX_BATCH_EVENTS, MAX_SERIAL_BYTES
 
@@ -356,7 +354,7 @@ class _UsersRun(_Run):
         self._end_inputs()
         try:
             if "coupled" in run["scenario"]:
-                with ngspice.interruptible(self.upkeep.look):
+                with interruptible(self.upkeep.look):
                     self.engine, report = coupled.execute(design, run, flash, backend, marker, self.upkeep.look)
                 check = experiments.closed_loop(report)
             else:
