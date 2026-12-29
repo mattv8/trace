@@ -55,8 +55,8 @@ def test_coupling_preserves_inconclusive_verdict_and_image(guest, monkeypatch):
         call(server, "firmware_couple", **{**request, "corner": "nonexistent"})
 
 
-@pytest.mark.parametrize("after,verdict", [(True, "unknown"), (False, "fail")])
-def test_network_observations_follow_the_message(guest, after, verdict):
+@pytest.mark.parametrize("timing,verdict", [("after", "unknown"), ("before", "fail"), ("during", "unknown")])
+def test_network_observations_follow_the_message(guest, timing, verdict):
     store, server, args, _ = guest
     run = call(server, "firmware_network", **args, hostname="device.test", path="/client",
                message="on", gpio=18, level=1, end_ns=1000000)
@@ -70,14 +70,16 @@ def test_network_observations_follow_the_message(guest, after, verdict):
             (stage.path / "lab.events").write_text("trace-lab 1\n")
             (stage.path / "uart.log").write_bytes(b"")
             peer["observations"] = {"observed_host": "device.test", "dns_answer_count": 1, "upgrade_count": 2,
-                                    "reconnect_count": 1, "message_tap_bytes": len(prefix if after else tap)}
+                                    "reconnect_count": 1, "message_tap_bytes": len(tap if timing == "before" else prefix),
+                                    "handoff_end_bytes": len(prefix if timing == "after" else tap)}
             return "emulator:test"
 
     assert run_one(store, args["name"], "hosted", Backend())
     result = call(server, "firmware_results", name=args["name"], run_id=run["id"])
     assert result["status"] == verdict, result["checks"]
     assert result["checks"][0]["report"]["reconnect_count"] == 1
-    assert result["checks"][0]["report"]["observed_sequence"] == after
+    assert result["checks"][0]["report"]["observed_sequence"] == (timing == "after")
+    assert result["checks"][0]["report"]["ordering_ambiguous"] == (timing == "during")
 
 
 def test_stopping_a_coupling_interrupts_the_active_solver(tmp_path):

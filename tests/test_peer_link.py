@@ -186,6 +186,7 @@ def test_upgrade_handoff_waits_for_final_byte(tmp_path):
         sock.gpio = b"\ngpio 4 1\n"
         link.service(folder)
         assert tap.read_bytes()[link.report()["message_tap_bytes"]:] == sock.gpio
+        assert link.report()["handoff_end_bytes"] == len(tap.read_bytes())
     finally:
         guest.close()
         host.close()
@@ -219,7 +220,7 @@ def test_backend_accepts_undelivered_upgrade_only_on_complete(monkeypatch, ended
     monkeypatch.setattr(backend, "_check_clean", lambda: None)
     monkeypatch.setattr(execution, "_is_regular", lambda *args: True)
     observations = {"observed_host": "peer.test", "upgrade_count": 1, "reconnect_count": 0,
-                    "dns_count": 0, "dns_answer_count": 0, "message_tap_bytes": None}
+                    "dns_count": 0, "dns_answer_count": 0, "message_tap_bytes": None, "handoff_end_bytes": None}
     monkeypatch.setattr(execution, "_service_run", lambda *args: {"exit": 0, "ended": ended, "observations": observations})
     peer = {"hostname": "peer.test", "path": "/", "message": "hello"}
     if ended == "complete":

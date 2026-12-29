@@ -109,15 +109,20 @@ def network(run, backend, folder, pins, look):
     engine = backend.execute(run["id"], folder, bench.end_ns, pump, peer=peer)
     events = stream.finish()
     observations = peer["observations"]
-    at = _reply_time(folder, observations["message_tap_bytes"], gpio, request["level"])
+    before, after = observations["message_tap_bytes"], observations["handoff_end_bytes"]
+    at = _reply_time(folder, after, gpio, request["level"])
+    ambiguous = at is None and before != after and _reply_time(folder, before, gpio, request["level"]) is not None
     observed = (observations["dns_answer_count"] > 0 and observations["upgrade_count"] >= 2
                 and observations["reconnect_count"] > 0 and at is not None and at > 0)
-    status = "unknown" if observed else "fail"
+    status = "unknown" if observed or ambiguous else "fail"
     if stream.restarted or any(event["kind"] == "unknown" for event in events):
         status = "unknown"
     report = {**observations, "fixture": bench.id, "gpio_at_ns": at, "image": run["image"], "observed_sequence": observed,
-              "qualifying": False, "transport": "Emulated ESP32 Wi-Fi; isolated DNS and WebSocket, no radio or TLS"}
+              "ordering_ambiguous": ambiguous, "qualifying": False,
+              "transport": "Emulated ESP32 Wi-Fi; isolated DNS and WebSocket, no radio or TLS"}
     detail = ("Observed DNS, upgrade, a later GPIO change and reconnect. The message may not have caused the change."
               if observed else "Did not observe the complete DNS, WebSocket, GPIO and reconnect sequence.")
+    if ambiguous:
+        detail = "GPIO changed during message handoff. The order is unknown."
     check = {"status": status, "kind": "network", "detail": detail, "report": report}
     return engine, check, events, stream.serial

@@ -1456,12 +1456,15 @@ class ServiceBackend:
             observations = answer["observations"]
             counts = ("upgrade_count", "reconnect_count", "dns_count", "dns_answer_count")
             if (type(observations) is not dict
-                    or set(observations) != {*counts, "observed_host", "message_tap_bytes"}
+                    or set(observations) != {*counts, "observed_host", "message_tap_bytes", "handoff_end_bytes"}
                     or any(type(observations[key]) is not int or observations[key] < 0 for key in counts)
                     or (observations["observed_host"] is not None and type(observations["observed_host"]) is not str)
+                    or (observations["message_tap_bytes"] is None) != (observations["handoff_end_bytes"] is None)
                     or (observations["message_tap_bytes"] is not None
                         and (type(observations["message_tap_bytes"]) is not int
-                             or not 0 <= observations["message_tap_bytes"] <= emulator_service.MAX_OUTPUT))
+                             or type(observations["handoff_end_bytes"]) is not int
+                             or not 0 <= observations["message_tap_bytes"] <= observations["handoff_end_bytes"]
+                             <= emulator_service.MAX_OUTPUT))
                     or (observations["message_tap_bytes"] is not None and observations["upgrade_count"] == 0)
                     or observations["reconnect_count"] != max(0, observations["upgrade_count"] - 1)
                     or observations["dns_answer_count"] > observations["dns_count"]):

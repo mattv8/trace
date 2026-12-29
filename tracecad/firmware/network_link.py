@@ -22,6 +22,13 @@ def make_peer(config: object) -> Peer:
     return Peer(config["hostname"], config["message"], config["path"], 80)
 
 
+def _tap_size(folder) -> int:
+    info = folder.stat("tap.txt")
+    if info is not None and not stat.S_ISREG(info.st_mode):
+        raise ValueError("invalid tap")
+    return info.st_size if info is not None else 0
+
+
 class Link:
     def __init__(self, connection: socket.socket, peer: Peer):
         self.connection = connection
@@ -31,6 +38,7 @@ class Link:
         self.outgoing = bytearray()
         self.frames = 0
         self.message_tap_bytes = None
+        self.handoff_end_bytes = None
         self._handoff_remaining = None
         self.closed = False
 
@@ -77,12 +85,7 @@ class Link:
             if before == 0 and self.lan.peer.report()["upgrade_count"] > 0 and replies:
                 self._handoff_remaining = len(self.outgoing)
         if self.outgoing:
-            tap_bytes = None
-            if self._handoff_remaining is not None:
-                info = folder.stat("tap.txt")
-                if info is not None and not stat.S_ISREG(info.st_mode):
-                    raise ValueError("invalid tap")
-                tap_bytes = info.st_size if info is not None else 0
+            tap_bytes = _tap_size(folder) if self._handoff_remaining is not None else None
             try:
                 sent = self.connection.send(self.outgoing)
             except BlockingIOError:
@@ -92,7 +95,9 @@ class Link:
                 self._handoff_remaining -= sent
                 if self._handoff_remaining <= 0:
                     self.message_tap_bytes = tap_bytes
+                    self.handoff_end_bytes = _tap_size(folder)
                     self._handoff_remaining = None
 
     def report(self) -> dict:
-        return {**self.lan.peer.report(), "message_tap_bytes": self.message_tap_bytes}
+        return {**self.lan.peer.report(), "message_tap_bytes": self.message_tap_bytes,
+                "handoff_end_bytes": self.handoff_end_bytes}
