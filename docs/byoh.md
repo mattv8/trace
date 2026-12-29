@@ -144,6 +144,9 @@ env = { TRACE_HOME = "/ABSOLUTE/PATH/TO/trace/.trace", TRACE_URL = "http://127.0
    Call design_schema, then call project_create to create a 2-layer 20x15 mm board named "first-led" with J1 (Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical at 3,6 on VCC/GND), R1 (330, Resistor_SMD:R_0805_2012Metric at 9,6 on VCC/LED_A), and D1 (LED, LED_SMD:LED_0805_2012Metric at 15,6 on GND/LED_A) with autoroute enabled. Queue preview_generate and pcb_validate, poll job_status until finished, and return the preview_open link. Report the actual check findings. A preview or export is not evidence of passing ERC or DRC, complete routing, or fabrication readiness.
    ```
 
+   Before an agent chooses positions on a board, have it ask `footprint_geometry`
+   for each footprint's size and `pcb_capabilities` for the copper rules.
+
 5. Open the `preview_open` link, which points to `/#/projects/first-led`. If the
    browser tab was already open on an empty workspace, it detects the first
    project automatically.

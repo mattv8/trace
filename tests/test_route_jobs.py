@@ -90,7 +90,7 @@ def test_candidate_respects_queue_limit_and_rejects_changed_queued_input(tmp_pat
     job = jobs.submit_route_candidate("project", store.revision, source)
     for _ in range(7):
         jobs.submit("project", store.revision, "checks")
-    with pytest.raises(RuntimeError, match="pending"):
+    with pytest.raises(RuntimeError, match="too many pending jobs: at most 8 per project; wait until one finishes"):
         jobs.submit_route_candidate("project", store.revision, source)
     private = store.job_dir("project", job["id"]) / "candidate" / "board.kicad_pcb"
     private.write_text("tampered")

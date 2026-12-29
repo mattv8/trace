@@ -87,12 +87,13 @@ record or restoring an older snapshot cannot settle it.
 
 ## Geometry and assembly
 
-Use `pcb_route_check` with `expected`, component `upsert` and `remove` lists,
+For a checked resize use `pcb_route_check` with `expected`, component `upsert` and `remove` lists,
 and any new `width`, `height`, `keepouts` or `plane_cutouts`. The two lists
 replace only the constraints supplied. Omitted copper is checked against
 the new geometry. If stale, submit the complete replacement `routing`.
 Wait for `job_status` to say `ready` and call `pcb_route_apply` on the same
-head. Revisit reopened reviews and reuse firmware explicitly.
+head. Revisit reopened reviews and reuse firmware explicitly. The separate
+`pcb_board` tool saves a draft size or layer change without native checks.
 
 `pcb_footprints` replaces the revision's `project_footprints` map. A
 component names a definition as `Project:jack`. For example:

@@ -1,6 +1,6 @@
 # Inspect the layout
 
-Layout shows the board, its copper layers and component placement for the selected revision.
+Inspect the copper and parts on the selected revision.
 
 ## 1. Open Layout
 
@@ -10,7 +10,7 @@ Select **Layout** to inspect the board. Use **Measure** when you need a distance
 
 ## 2. Label the board
 
-Ask your agent to put text on the silkscreen, such as the board name, revision, polarity or pinouts:
+Ask your agent to label the silkscreen:
 
 ```text
 Add the board name and revision, and label the power polarity and connector pins on the silkscreen.
@@ -20,18 +20,27 @@ Labels do not move copper. Checks report text over pads or the board edge.
 
 ## 3. Change the board and its parts
 
-Ask your agent to check a new board size, keepouts, plane cutouts and placements together. It can submit replacement copper with the edit. If saved copper no longer fits, inspect the rejection and ask for a new route. Trace saves the revision only after the native checks succeed.
+Use `pcb_route_check` to check size, keepouts, plane cutouts, placements and replacement copper together. If saved copper no longer fits, ask for a new route. `pcb_route_apply` saves only after native checks succeed. `pcb_board` saves a draft size or layer count immediately.
 
-For an unplated hole, bare test pad or fiducial, ask for a **board-only** feature. Check the hole clearance and test-pad nets in **Layout**. These features stay on the PCB but do not appear in the purchasing or placement files. Use an ordinary component for a soldered test point.
+Ask for **board-only** mounting holes, bare test pads or fiducials to keep them out of purchasing and placement files. Check the test-pad nets in **Layout**. Use an ordinary component for a soldered test point.
 
-If a track or via passes too close to a drill, the route check names the footprint and shows the actual and required gaps. Move the copper away from the hole or slot and rerun the native checks.
+For a drill clearance error, use the reported pad and gap to move the track or via. Rerun native checks.
 
-If a footprint is missing, give your agent the maker’s drawing and page. It can save a project footprint with pads, an outline and a courtyard. Compare the dimensions and pin numbers with the drawing before recording the decision under **Checks → Review** through your agent.
+For a missing footprint, give your agent the maker’s drawing and page. Compare the project footprint’s dimensions and pin numbers with the drawing before recording a decision under **Checks → Review** through your agent.
 
-## 4. Review the board
+## 4. Improve placement and routing
 
-Look for unrouted connections, clearance problems and footprints that need verification. A rendered layout doesn't prove complete routing or that a board is ready for manufacture.
-After an edit, check reopened reviews and [reuse firmware](/docs/firmware/) for the new revision where appropriate.
+Ask your agent to propose moves before it changes the layout:
+
+```text
+Read pcb_capabilities and pcb_geometry for [project]. Can Trace route this board? Suggest moves and wait for my answer. Then place and route it, fix the findings, run pcb_validate and report the new revision and remaining issues.
+```
+
+If the board exceeds Trace’s routing limits, `pcb_route_export` prepares a four-layer board for an external router such as FreeRouting. Ask your agent to check the returned copper before saving it.
+
+## 5. Review the board
+
+Check for unrouted connections, clearance problems and footprints that need verification. A rendered layout doesn't prove the board is ready for manufacture. After an edit, check reopened reviews and [reuse firmware](/docs/firmware/) for the new revision where appropriate.
 
 ## Next
 

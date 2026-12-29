@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.server.fastmcp.exceptions import ToolError
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -577,6 +578,53 @@ def test_project_inspect_shows_each_account_its_system_notes(identity_db, tmp_pa
     assert _call_as(server, identity_db, alice, "project_inspect", name="epsilon")["system_notes"] == {"version": 1}
     assert _call_as(server, identity_db, bob, "project_inspect", name="zeta")["system_notes"] == {
         "version": 0, "next_step": OFFER}
+
+
+def test_layout_tools_enforce_project_access(identity_db, tmp_path, monkeypatch):
+    from tracecad.identity.accounting import PENDING_JOBS
+    from tracecad.identity.db import connect, now
+
+    library = tmp_path / "X.pretty"
+    library.mkdir()
+    (library / "Y.kicad_mod").write_text(
+        '(footprint "Y" (layer "F.Cu") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))'
+    )
+    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(tmp_path))
+    owner = _user(identity_db, "layout-owner@example.test")
+    viewer = _user(identity_db, "layout-viewer@example.test")
+    outsider = _user(identity_db, "layout-outsider@example.test")
+    server = create_server(ScopedStore(Store(tmp_path)), hosted=True)
+    revision = _call_as(server, identity_db, owner, "project_create",
+                        design={"name": "layout", "width": 20, "height": 20, "layers": 4,
+                                "components": [{"ref": "J1", "value": "Test", "footprint": "X:Y",
+                                                "x": 5, "y": 5, "pins": {"1": "A"}}]})["revision"]
+    with connect(identity_db, write=True) as conn:
+        project = conn.execute("SELECT id FROM projects WHERE slug = %s", ("layout",)).fetchone()
+        conn.execute(
+            """INSERT INTO project_members (project_id, user_id, role, granted_by, created_at, updated_at)
+               VALUES (%s, %s, 'viewer', %s, %s, %s)""",
+            (project["id"], viewer, owner, now(), now()),
+        )
+    with monkeypatch.context() as blocked_store:
+        def fail_store(*args, **kwargs):
+            pytest.fail("Unauthorized request reached the store")
+
+        blocked_store.setattr(ScopedStore, "inspect", fail_store)
+        blocked_store.setattr(ScopedStore, "save", fail_store)
+        for tool, arguments in (("pcb_geometry", {}), ("pcb_route_export", {}),
+                                ("pcb_board", {"expected": revision, "width": 30})):
+            errors = []
+            for name in ("layout", "missing"):
+                with pytest.raises(ToolError) as error:
+                    _call_as(server, identity_db, outsider, tool, name=name, **arguments)
+                errors.append(str(error.value).replace(name, "<name>"))
+            assert errors[0] == errors[1]
+        with pytest.raises(ToolError, match="insufficient project permissions"):
+            _call_as(server, identity_db, viewer, "pcb_board", name="layout", expected=revision, width=30)
+    assert _call_as(server, identity_db, viewer, "pcb_geometry", name="layout")["revision"] == revision
+    assert _call_as(server, identity_db, viewer, "pcb_route_export", name="layout")["revision"] == revision
+    assert _call_as(server, identity_db, viewer, "pcb_capabilities")["pending_jobs"] == {
+        "limit": PENDING_JOBS, "per": "account"}
 
 
 def test_viewer_reads_but_cannot_write(identity_db, tmp_path):

@@ -117,6 +117,17 @@ def test_non_explicit_outline_edit_publishes_exactly_the_checked_sources(board, 
     assert (saved / "board.kicad_pcb").read_bytes() == (checked / "board.kicad_pcb").read_bytes()
 
 
+def test_multiple_invalid_copper_problems_are_returned_without_a_job(board):
+    store, server, request = board
+    request["routing"]["segments"] = [["UNKNOWN", 5, 5, 10, 5, "F.Cu"],
+                                      ["A", 5, 5, 5, 5, "F.Cu"]]
+    rejected = call(server, "pcb_route_check", **request)
+    assert rejected["status"] == "rejected"
+    assert any("Segment 0" in f["message"] for f in rejected["findings"])
+    assert any("Segment 1" in f["message"] for f in rejected["findings"])
+    assert store.inspect("test")["jobs"] == []
+
+
 def test_only_checked_copper_can_replace_the_expected_head(board, monkeypatch):
     store, server, request = board
     job = call(server, "pcb_route_check", **request)

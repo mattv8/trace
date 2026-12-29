@@ -38,7 +38,7 @@ def explicit_via(part, position):
                            pcb.place_part(part).pads, [], 14, 12)[2]
 
 
-@pytest.mark.parametrize(("position", "actual"), [((6.6, 5.625), "0.2414"), ((6.6, 5.65), None)])
+@pytest.mark.parametrize(("position", "actual"), [((6.6, 5.625), 0.2413), ((6.6, 5.65), None)])
 def test_explicit_via_at_alignment_hole_limit(connector, position, actual):
     findings = explicit_via(connector(), position)
     if actual is None:
@@ -47,7 +47,9 @@ def test_explicit_via_at_alignment_hole_limit(connector, position, actual):
         assert len(findings) == 1
         finding = findings[0]
         assert finding["code"] == "invalid_routing"
-        assert all(value in finding["message"] for value in ("J1", "via", "0.2500 mm", actual))
+        assert all(value in finding["message"] for value in ("J1", "via", "hole clearance"))
+        assert finding["gap_mm"] == actual
+        assert finding["clearance_mm"] == 0.25
 
 
 @pytest.mark.parametrize(("x", "blocked"), [(6.848, True), (6.856, False)])
@@ -102,7 +104,9 @@ def test_explicit_segment_checks_drill_clearance_on_an_inner_layer(connector):
     routing = {"segments": [["SIG", 4, 5.67, 8, 5.67, "In2.Cu"]], "vias": []}
     findings = routed.validate(routing, pads, [], 14, 12)[2]
     assert len(findings) == 1
-    assert all(text in findings[0]["message"] for text in ("J1", "segment", "In2.Cu", "0.2450 mm", "0.2500 mm"))
+    assert all(text in findings[0]["message"] for text in ("J1", "track", "In2.Cu"))
+    assert findings[0]["gap_mm"] == 0.245
+    assert findings[0]["clearance_mm"] == 0.25
     routing["segments"] = [["SIG", 4, 5.68, 8, 5.68, "In2.Cu"]]
     assert not routed.validate(routing, pads, [], 14, 12)[2]
 
@@ -186,8 +190,25 @@ def test_same_net_via_clears_plated_land_but_not_its_drill(connector, use_router
     else:
         findings = explicit_via(part, (5.4, 5))
         assert len(findings) == 1
-        assert all(text in findings[0]["message"] for text in ("via", "J1", "pad 2", "0.1600 mm", "0.2500 mm"))
+        assert all(text in findings[0]["message"] for text in ("via", "J1.2", "drill-to-drill clearance"))
+        assert findings[0]["gap_mm"] == 0.16
+        assert findings[0]["clearance_mm"] == 0.25
         assert not explicit_via(part, (5.3, 5))
+
+
+def test_hole_and_copper_clearance_errors_are_collected_together(connector):
+    pads = pcb.place_part(connector()).pads
+    pads.append({"net": "OTHER", "ref": "U1", "number": "1",
+                 "shape": box(9, 4.5, 10, 5.5), "front": True, "through": False})
+    routing = {"segments": [["SIG", 8, 5, 9.5, 5, "F.Cu"]], "vias": [["SIG", 6.6, 5.625]]}
+    traces, vias, findings = routed.validate(routing, pads, [], 14, 12)
+    assert traces == vias == []
+    hole = next(f for f in findings if "hole clearance" in f.get("against", ""))
+    copper = next(f for f in findings if "U1.1" in f.get("against", ""))
+    assert (hole["net"], hole["at"], hole["gap_mm"], hole["clearance_mm"]) == (
+        "SIG", [6.6, 5.625], 0.2413, 0.25)
+    assert (copper["net"], copper["layer"], copper["gap_mm"], copper["clearance_mm"]) == (
+        "SIG", "F.Cu", 0, 0.2)
 
 
 @pytest.mark.parametrize(("diameter", "gap"), [(6.4, 0.258), (27, 0.245)])
