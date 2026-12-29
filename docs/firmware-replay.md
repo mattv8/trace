@@ -229,7 +229,9 @@ uv run --frozen python -m tracecad.sim.firmware.couple examples/coupling/brownou
   --solvers 2 --corner nominal --report brownout-level4-report.json
 ```
 
-GPIO21 selects detector level 0 or 4; the other configuration inputs default low.
+The guest enables GPIO21's internal pull-down, modelled here as 45 kΩ.
+An external 10 kΩ resistor ties the pin to ground for detector level 0 or to
+the supply for level 4. The other configuration inputs default low.
 Both benches use a 1.5 s prior run and a one-second timed run. An ideal source
 fades from 3.3 V to 2.35 V in 100 µs, stays there for 100 µs, and recovers
 in 100 µs. The nominal maximum step is 25 µs and the finer step is approximately
@@ -239,7 +241,8 @@ a hardware specification. These inputs are new reproducible examples, not
 the lost inputs of the historical runs.
 
 The chip's specified range is 3.0–3.6 V and the diagnostic's flash is specified
-down to 2.7 V. During this fade the guest can read flash outside its range;
+down to 2.7 V. On the initial ramp from 0 to 3.3 V the model starts the chip
+at 2.3 V, below both limits. During the later fade it can read flash outside its range;
 the emulator continues but cannot establish physical behavior there. A run can
 therefore remain inconclusive even with sufficiently short steps. Nothing here
 is a hardware measurement or approval to build the example.

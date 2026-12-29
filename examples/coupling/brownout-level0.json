@@ -52,7 +52,7 @@
         "supply": {"pad": "2", "ground_pad": "1", "on_v": 2.3, "off_v": 2.3, "operating_v": [3.0, 3.6], "settle_s": 0.00005, "detector_v": [2.43, 2.48, 2.58, 2.62, 2.67, 2.70, 2.77, 2.80], "current": {"on_a": 0.08, "off_a": 0.00001, "knee_v": 1.0}},
         "pins": [
           {"gpio": 4, "pad": "26", "output": {"high_ohm": 33, "low_ohm": 33}, "pull_ohm": 45000, "unknown": {"longest_s": 0.00001, "reason": "ESP-IDF may enable output before assigning the GPIO matrix."}},
-          {"gpio": 21, "pad": "33", "input": {"low": {"supply_fraction": 0.25}, "high": {"supply_fraction": 0.75}, "rising": {"supply_fraction": 0.5}, "falling": {"supply_fraction": 0.5}}}
+          {"gpio": 21, "pad": "33", "pull_ohm": 45000, "input": {"low": {"supply_fraction": 0.25}, "high": {"supply_fraction": 0.75}, "rising": {"supply_fraction": 0.5}, "falling": {"supply_fraction": 0.5}}}
         ]
       }
     ]
