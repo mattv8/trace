@@ -157,38 +157,40 @@ function ReviewDetail({ item, onOpenRef }: { item: ReviewItem; onOpenRef: (ref: 
   return <div id="checks-review-detail" className="review-detail" role="region" tabIndex={0} aria-labelledby="checks-review-detail-title">
     <h3 id="checks-review-detail-title" className={checkItem ? 'review-detail-title mono' : 'review-detail-title'}>{item.label}</h3>
     <MetaRow items={meta} />
-    {open && !checkItem && <ReviewSection title="Remaining action">
+    {open && !checkItem && <ReviewSection section="remaining-action" title="Remaining action">
       {item.disposition
-        ? <><p className="review-text">{item.disposition.action}</p><p className="muted review-text">{`Responsible: ${item.disposition.responsible}`}</p></>
+        ? <><p className="review-text">{item.disposition.action}</p><p className="muted review-text">{`Responsible: ${item.disposition.responsible}`}</p>{item.disposition.limit && <p className="review-text">{`Limit: ${item.disposition.limit}`}</p>}</>
         : <p className="review-text">None recorded yet. Ask your agent to review the open items.</p>}
     </ReviewSection>}
-    {(why.before || why.revision || why.after || lead || lines.length > 0) && <ReviewSection title={open ? 'Why it is open' : 'Why it is resolved'}>
+    {(why.before || why.revision || why.after || lead || lines.length > 0) && <ReviewSection section="reason" title={open ? 'Why it is open' : 'Why it is resolved'}>
       <p className="review-text"><SentenceText sentence={why} /></p>
       {lead && <p className="review-text">{lead}</p>}
       <ChangeList lines={lines} onOpenRef={onOpenRef} />
     </ReviewSection>}
-    {close && <ReviewSection title="What can close it">
+    {close && <ReviewSection section="closing" title="What can close it">
       <div className="review-closing">
         {close.isUnruled && <TagBadge tag={{ tone: 'warning', word: 'No rule' }} />}
         <p className="review-text">{close.text}</p>
       </div>
     </ReviewSection>}
-    {item.findings.length > 0 && <ReviewSection title="Findings">
+    {item.findings.length > 0 && <ReviewSection section="findings" title="Findings">
       {withUniqueKeys(item.findings, finding => JSON.stringify([finding.code, finding.ref, finding.message])).map(({ key, value }) =>
         <FindingRow key={key} item={item} finding={value} onOpenRef={onOpenRef} />)}
     </ReviewSection>}
-    {item.record && <ReviewSection title="Record">
+    {item.footprint_source && <ReviewSection section="drawing-source" title="Drawing source"><SourceText source={item.footprint_source} /></ReviewSection>}
+    {item.record && <ReviewSection section="record" title="Record">
       <dl className="kv">
         <dt>Category</dt><dd>{item.record.category}</dd>
         <dt>Source</dt><dd><SourceText source={item.record.source} /></dd>
+        {item.record.result && <><dt>Result</dt><dd>{item.record.result}</dd></>}
       </dl>
       <p className="review-record-text">{item.record.text}</p>
     </ReviewSection>}
   </div>
 }
 
-function ReviewSection({ title, children }: { title: string; children: ReactNode }) {
-  return <section className="review-section">
+function ReviewSection({ section, title, children }: { section: string; title: string; children: ReactNode }) {
+  return <section className="review-section" data-review-section={section}>
     <h4 className="review-section-title">{title}</h4>
     {children}
   </section>

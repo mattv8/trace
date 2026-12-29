@@ -1521,6 +1521,29 @@ def exercise_project_notes(admin: Page, member: Page, url: str) -> None:
     admin.locator("#admin-panel").get_by_role("button", name="Close").click()
 
 
+def exercise_prototype_approval(admin: Page) -> None:
+    """A confirmation applies to the viewed revision and never selects production on approval."""
+    admin.get_by_role("tab", name="Files", exact=True).click()
+    release = admin.locator("#package-release")
+    expect(release.get_by_role("button", name="Production")).to_have_attribute("aria-pressed", "true")
+    release.get_by_role("button", name="First article").click()
+    run = admin.locator("#package-run")
+    expect(run).to_have_attribute("aria-disabled", "true")
+    review = admin.get_by_role("button", name="Review approval…")
+    review.click()
+    confirm = admin.locator("#package-first-article-confirm")
+    expect(confirm.get_by_role("button", name="Cancel")).to_be_focused()
+    admin.keyboard.press("Escape")
+    expect(review).to_be_focused()
+    review.click()
+    confirm.get_by_role("button", name="Approve first article").click()
+    expect(run).to_be_focused()
+    expect(run).to_have_attribute("aria-disabled", "false")
+    expect(release.get_by_role("button", name="First article")).to_have_attribute("aria-pressed", "true")
+    release.get_by_role("button", name="Production").click()
+    admin.get_by_role("tab", name="Schematic", exact=True).click()
+
+
 def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] | None) -> None:
     authorize_client(admin, url)
     admin.goto(url)
@@ -1564,6 +1587,7 @@ def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] |
     admin.locator("#admin-panel").get_by_role("button", name="Close").click()
     admin.locator("#project-home").get_by_role("link", name=PROJECT, exact=True).click()
     expect(admin.get_by_role("combobox", name="Project")).to_have_value(PROJECT)
+    exercise_prototype_approval(admin)
     exercise_harness_menu(admin)
     exercise_general_access(admin, member)
     picker = admin.locator("#share-member-picker")

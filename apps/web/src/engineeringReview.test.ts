@@ -18,6 +18,12 @@ const review = (items: ReviewItem[] = []): ProjectReview => ({
 const resolution = { revision: '123456789012345', same_text: true, changes: { added: ['U1'], removed: ['R1'], changed: [], other: ['width', 'height', 'simulation'], generated: false } }
 
 describe('review grouping and item presentation', () => {
+  test('groups built-board work and distinguishes first article archives', () => {
+    const row = item({ disposition: { needs: 'built-board', responsible: 'Lee', action: 'Measure', limit: '50 mV' } })
+    expect(reviewGroups([row])[0].heading).toBe('Needs the built board')
+    expect(packagePart({ state: 'eligible', release: 'first_article', summary: '', jobId: '', steps: [],
+      blockers: [], submissionFiles: ['pcbway-first-article.zip'], reviewFiles: [] }).output).toBe('first article')
+  })
   test.each([
     ['measurement', 'Needs a measurement'], ['vendor', 'Needs a vendor answer'], ['owner', 'Needs the project owner'],
     ['review', 'Needs a reviewer'], ['design', 'Needs a design change'], ['software', 'Needs a software change'],
@@ -59,6 +65,22 @@ describe('review grouping and item presentation', () => {
 })
 
 describe('review explanation', () => {
+  test('requires a sourced passing physical measurement and preserves rule limits', () => {
+    const built = item({ accepts: null, reopens: false,
+      disposition: { needs: 'built-board', responsible: 'Lee', action: 'Measure', limit: '50 mV' } })
+    const failed = item({ accepts: ['measurement'], limits: { max_voltage_v: 5, max_current_a: 0.5 },
+      record: { category: 'measurement', text: 'Failed', source: 'scope', result: 'fail' } })
+    for (const entry of [built, failed]) {
+      const result = closing(entry)!
+      expect(result.isUnruled).toBe(false)
+      expect(result.text).toContain('sourced physical measurement')
+      expect(result.text).toContain('explicit pass/fail')
+      expect(result.text).toContain('passing result')
+    }
+    expect(closing(failed)?.text).toContain('new source')
+    expect(closing(failed)?.text).toContain('5 V and 0.5 A')
+    expect(closing(built)?.text).not.toContain('new source')
+  })
   test.each([
     [item({ why: 'not_resolved' }), 'Recorded, never resolved.'],
     [item({ why: 'not_resolved', history_complete: false }), 'Recorded. Part of the history could not be read, so an earlier resolution may be missing here.'],

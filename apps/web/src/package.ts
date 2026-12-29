@@ -3,6 +3,7 @@ import type { FirmwareQualification } from './firmwareLive'
 import type { ChipsState } from './chips'
 
 const submissionFileName = 'pcbway-submission.zip'
+const firstArticleFileName = 'pcbway-first-article.zip'
 const reviewFileName = 'pcbway-review.zip'
 const packageStepIds: readonly GateStepId[] = ['checks', 'simulation', 'firmware', 'pcbway_rules', 'review_package', 'submission_package']
 
@@ -72,7 +73,8 @@ export function revisionFiles(jobs: Job[], revision: string, view: PackageView |
     })
     const sourceJobs = entries.map(entry => entry.job)
     const manufacturing = sourceJobs.filter(job => job.kind === 'manufacturing')
-    const tag = view && manufacturing.length ? manufacturing.every(job => jobTag(job, view) === 'submission') ? 'submission' : 'review only' : undefined
+    const tags = view ? manufacturing.map(job => jobTag(job, view)) : []
+    const tag = view && tags.length ? tags.every(value => value === tags[0]) ? tags[0] : 'review only' : undefined
     const status = sourceJobs.reduce<Job['status']>((worst, job) => {
       const current = Object.prototype.hasOwnProperty.call(severity, job.status) ? job.status : 'failed'
       return severity[current] < severity[worst] ? current : worst
@@ -108,6 +110,9 @@ export interface DisplayStep { id: GateStepId; label: string; status: DisplaySte
 
 export interface PackageView {
   state: PackageState
+  release?: 'production' | 'first_article'
+  exploratory?: string[]
+  excluded?: string[]
   summary: string
   jobId: string
   evidenceRevision?: string
@@ -139,10 +144,10 @@ export function packagePath(view: PackageView, firmware: { qualification: Firmwa
     running: { state: 'running', word: 'Running…' },
     blocked: { state: 'fail', word: 'Blocked', ...(view.blockers.length > 0 ? { count: view.blockers.length } : {}) },
     stale: { state: 'attention', word: 'Stale' },
-    eligible: { state: 'done', word: 'Pass' },
+    eligible: { state: 'done', word: view.release === 'first_article' ? 'First article' : 'Pass' },
   }
   const fileStatus: Pick<PathStep, 'state' | 'word' | 'count'> = view.submissionFiles.length > 0
-    ? { state: 'done', word: 'Ready', count: view.submissionFiles.length + view.reviewFiles.length }
+    ? { state: 'done', word: view.release === 'first_article' ? 'First article' : 'Ready', count: view.submissionFiles.length + view.reviewFiles.length }
     : view.reviewFiles.length > 0 ? { state: 'attention', word: 'Review only', count: view.reviewFiles.length }
       : { state: 'locked', word: 'Not built' }
   const steps: Omit<PathStep, 'open'>[] = [
@@ -221,7 +226,7 @@ function displaySteps(gate: Gate): DisplayStep[] {
 }
 
 function reviewFilesOf(gate: Gate): string[] {
-  return unique(gate.review_files.filter((file) => file !== submissionFileName && !gate.submission_files.includes(file)))
+  return unique(gate.review_files.filter((file) => file !== submissionFileName && file !== firstArticleFileName && !gate.submission_files.includes(file)))
 }
 
 function hasRevisionMismatch(current: string, gate: Gate): boolean {
@@ -232,6 +237,15 @@ function evidenceIssues(job: Job, gate: Gate): GateBlocker[] {
   const issues: GateBlocker[] = []
   if (job.status !== 'ready') issues.push(blocker('job_not_ready', `The manufacturing job finished as ${job.status}, not ready.`, 'manufacturing'))
   if (gate.job_id !== job.id) issues.push(blocker('job_mismatch', 'The package evidence belongs to another job.', 'manufacturing'))
+  if (job.revision !== gate.revision) issues.push(blocker('job_revision_mismatch', 'The package evidence belongs to another revision.', 'manufacturing'))
+  const release = gate.release ?? 'production'
+  if ((job.release ?? 'production') !== release) issues.push(blocker('release_mismatch', 'The job and package release do not match.', 'manufacturing'))
+  if (release === 'first_article') {
+    const approval = gate.first_article
+    if (!approval || approval.revision !== gate.revision || !approval.approved_by?.trim() || !approval.approved_at?.trim() || !approval.fingerprint?.trim()) {
+      issues.push(blocker('first_article_approval', 'First-article approval is missing or invalid.', 'submission_package'))
+    }
+  }
   for (const id of packageStepIds) {
     const step = stepFor(gate, id)
     if (!step || step.status !== 'pass') {
@@ -241,7 +255,8 @@ function evidenceIssues(job: Job, gate: Gate): GateBlocker[] {
       issues.push(blocker('step_job_mismatch', `${step.label || stepLabels[id]} was run by another job.`, id))
     }
   }
-  if (!gate.submission_files.includes(submissionFileName) || !job.files.includes(submissionFileName)) {
+  const archive = release === 'first_article' ? firstArticleFileName : submissionFileName
+  if (!gate.submission_files.includes(archive) || !job.files.includes(archive)) {
     issues.push(blocker('submission_missing', 'The submission ZIP is missing from the job output.', 'submission_package'))
   }
   if (!gate.review_files.includes(reviewFileName)) issues.push(blocker('review_missing', 'The review ZIP is missing from the gate.', 'review_package'))
@@ -313,11 +328,12 @@ export function packageView(project: Project): PackageView {
   if (older || hasRevisionMismatch(current, gate)) return staleView(gate, current, older)
 
   const issues = evidenceIssues(job, gate)
-  const base = { jobId: gate.job_id, evidenceRevision: gate.revision, steps: displaySteps(gate), reviewFiles: reviewFilesOf(gate) }
+  const release = gate.release ?? 'production'
+  const base = { jobId: gate.job_id, evidenceRevision: gate.revision, steps: displaySteps(gate), reviewFiles: reviewFilesOf(gate), release, exploratory: gate.exploratory, excluded: gate.excluded }
   if (gate.status === 'eligible' && gate.blockers.length === 0 && issues.length === 0) {
     return {
-      ...base, state: 'eligible', summary: `Ready for operator review${gate.firmware?.status === 'exception' ? ' with firmware exceptions' : ''} at revision ${shortRevision(gate.revision)}`,
-      blockers: [], submissionFiles: unique(gate.submission_files),
+      ...base, state: 'eligible', summary: `Ready for ${release === 'first_article' ? 'first article' : 'operator'} review${gate.firmware?.status === 'exception' ? ' with firmware exceptions' : ''} at revision ${shortRevision(gate.revision)}`,
+      blockers: [], submissionFiles: unique(gate.submission_files.filter(file => file !== (release === 'first_article' ? submissionFileName : firstArticleFileName))),
     }
   }
   const blockers = [...gate.blockers, ...issues]
@@ -360,11 +376,11 @@ export function groupBlockers(blockers: GateBlocker[]): BlockerGroup[] {
 }
 
 export function historyFiles(job: Job): string[] {
-  const hidden = new Set([submissionFileName, ...(job.gate?.submission_files ?? [])])
+  const hidden = new Set([submissionFileName, firstArticleFileName, ...(job.gate?.submission_files ?? [])])
   return unique(job.files).filter((file) => !hidden.has(file))
 }
 
 export function jobTag(job: Job, view: PackageView): string | undefined {
   if (job.kind !== 'manufacturing') return undefined
-  return view.state === 'eligible' && view.jobId === job.id ? 'submission' : 'review only'
+  return view.state === 'eligible' && view.jobId === job.id ? view.release === 'first_article' ? 'first article' : 'submission' : 'review only'
 }

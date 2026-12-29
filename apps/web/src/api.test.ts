@@ -4,6 +4,21 @@ import type { Project } from './types'
 import { openRun } from './labOpenRunsTestRuns'
 import { pinTrace } from './labFirmware.fixtures.test-utils'
 
+test('binds approval to the signed-in account, revision and exact first-article proposal', async () => {
+  const fetcher = vi.fn().mockImplementation(() => Promise.resolve(new Response('{}')))
+  vi.stubGlobal('fetch', fetcher)
+  const api = createApi('', () => true, true, 'alice')
+  await api.firstArticle('a/b', 'rev 3')
+  expect(fetcher.mock.lastCall![0]).toBe('/api/projects/a%2Fb/first-article?revision=rev%203')
+  await api.approveFirstArticle('a/b', 'rev 3', 'proposal')
+  const [path, init] = fetcher.mock.lastCall!
+  expect(path).toBe('/api/projects/a%2Fb/first-article')
+  expect(new Headers(init.headers).get('X-Trace-Account')).toBe('alice')
+  expect(JSON.parse(init.body)).toEqual({ expected: 'rev 3', fingerprint: 'proposal' })
+  await api.startJob('a/b', 'rev 3', 'manufacturing', 'first_article')
+  expect(JSON.parse(fetcher.mock.lastCall![1].body).release).toBe('first_article')
+})
+
 test('loads the engineering review for the encoded project and revision', async () => {
   const fetcher = vi.fn().mockResolvedValue(new Response('{"revision":"rev / 1"}'))
   vi.stubGlobal('fetch', fetcher)

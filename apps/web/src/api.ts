@@ -1,4 +1,4 @@
-import type { Component, Finding, Job, Project, ProjectNote, ProjectSummary, SystemNotes, SystemNotesText } from './types'
+import type { Component, Finding, FirstArticle, Job, Project, ProjectNote, ProjectSummary, Release, SystemNotes, SystemNotesText } from './types'
 import type { LabAnyRun, LabInfo, LabResultSummary, LabRun, LabRunAnswer, LabRunDetail, LabRunList, LabRunRequest, LabStoredResult } from './lab'
 import type { FirmwareEvidenceView, PinTraceView } from './labFirmware'
 import { parseFirmwareEvidence, parsePinTrace } from './labFirmwareGuard'
@@ -144,12 +144,12 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
   const projectPath = (name: string) => `/api/projects/${encodeURIComponent(name)}`
   const withData = (dataId?: string | null, sign: '?' | '&' = '?') => dataId ? `${sign}data_id=${encodeURIComponent(dataId)}` : ''
   const resultPath = (name: string, id: string) => `${projectPath(name)}/lab/results/${encodeURIComponent(id)}`
-  // Bind personal notes to the account that opened the page.
-  const notesHeaders = account ? { 'X-Trace-Account': account } : undefined
+  // A tab opened by one account must not approve or write personal notes for another.
+  const accountHeaders = account ? { 'X-Trace-Account': account } : undefined
   return {
-    systemNotes: async (signal?: AbortSignal): Promise<SystemNotes> => (await request('/api/system-notes', { headers: notesHeaders, ...(signal ? { signal } : {}) })).json(),
-    systemNotesVersion: async (version: number): Promise<SystemNotesText> => (await request(`/api/system-notes/versions/${version}`, { headers: notesHeaders })).json(),
-    saveSystemNotes: async (text: string, version: number): Promise<SystemNotes> => (await request('/api/system-notes', { method: 'POST', headers: notesHeaders, body: JSON.stringify({ text, version }) }, true)).json(),
+    systemNotes: async (signal?: AbortSignal): Promise<SystemNotes> => (await request('/api/system-notes', { headers: accountHeaders, ...(signal ? { signal } : {}) })).json(),
+    systemNotesVersion: async (version: number): Promise<SystemNotesText> => (await request(`/api/system-notes/versions/${version}`, { headers: accountHeaders })).json(),
+    saveSystemNotes: async (text: string, version: number): Promise<SystemNotes> => (await request('/api/system-notes', { method: 'POST', headers: accountHeaders, body: JSON.stringify({ text, version }) }, true)).json(),
     notes: async (name: string): Promise<ProjectNote[]> => ((await (await request(`${projectPath(name)}/notes`)).json()) as { notes: ProjectNote[] }).notes,
     addNote: async (name: string, text: string): Promise<ProjectNote> => (await request(`${projectPath(name)}/notes`, { method: 'POST', body: JSON.stringify({ text }) })).json(),
     editNote: async (name: string, id: string, text: string, version: number): Promise<ProjectNote> => (await request(`${projectPath(name)}/notes/${encodeURIComponent(id)}`, { method: 'POST', body: JSON.stringify({ text, version }) })).json(),
@@ -159,7 +159,12 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
     project: async (name: string, revision?: string): Promise<Project> => (await request(`${projectPath(name)}${revision ? `/revisions/${encodeURIComponent(revision)}` : ''}`)).json(),
     projectReview: async (name: string, revision: string, signal?: AbortSignal): Promise<ProjectReview> =>
       (await request(`${projectPath(name)}/review?revision=${encodeURIComponent(revision)}`, signal ? { signal } : {})).json(),
-    startJob: async (name: string, revision: string, kind: string): Promise<Job> => (await request(`${projectPath(name)}/jobs`, { method: 'POST', body: JSON.stringify({ revision, kind }) })).json(),
+    firstArticle: async (name: string, revision: string): Promise<FirstArticle> =>
+      (await request(`${projectPath(name)}/first-article?revision=${encodeURIComponent(revision)}`, { headers: accountHeaders })).json(),
+    approveFirstArticle: async (name: string, expected: string, fingerprint: string): Promise<FirstArticle> =>
+      (await request(`${projectPath(name)}/first-article`, { method: 'POST', headers: accountHeaders, body: JSON.stringify({ expected, fingerprint }) })).json(),
+    startJob: async (name: string, revision: string, kind: string, release?: Release): Promise<Job> =>
+      (await request(`${projectPath(name)}/jobs`, { method: 'POST', body: JSON.stringify({ revision, kind, release }) })).json(),
     file: async (name: string, jobId: string, file: string): Promise<Blob> => (await request(`${projectPath(name)}/jobs/${encodeURIComponent(jobId)}/files/${encodeURIComponent(file)}`)).blob(),
     labInspect: async (name: string, revision: string): Promise<LabInfo> => (await request(`${projectPath(name)}/lab?revision=${encodeURIComponent(revision)}`)).json(),
     labRunStart: async (name: string, body: LabRunRequest, waitS: number, signal?: AbortSignal): Promise<LabRunAnswer> => {

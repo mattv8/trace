@@ -638,15 +638,16 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     projectRestored(projectName)
   }
   const dismissAuth = () => { setAuthRequired(false); document.getElementById('menu-trigger')?.focus() }
-  async function startJob(kind: string) {
-    if (!canWrite || !project || (kind === 'preview' && (!currentRevision || historicalRevision || project.revision !== currentRevision))) return
+  async function startJob(kind: string, release?: 'production' | 'first_article') {
+    if (!canWrite || !project || (kind === 'preview' && (!currentRevision || historicalRevision || project.revision !== currentRevision))) return false
     setStartingKind(kind); setError('')
     try {
-      const job = await api.startJob(project.name, project.revision, kind)
+      const job = await api.startJob(project.name, project.revision, kind, release)
       setProject(current => current && current.name === project.name && current.revision === project.revision && !current.jobs.some(item => item.id === job.id)
         ? { ...current, jobs: [job, ...current.jobs] } : current)
       refreshData()
-    } catch (err) { handleError(err) } finally { setStartingKind('') }
+      return true
+    } catch (err) { handleError(err); return false } finally { setStartingKind('') }
   }
   async function download(jobId: string, file: string) {
     try {
@@ -782,7 +783,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
             onPackage={() => activateTab('Files')}
             onSelect={ref => { selectRef(ref); setTab('PCB') }}
           />}
-          {tab === 'Files' && <FilesPanel project={project} api={api} firmware={firmware} chips={chips} pkg={pkg} requestedRevision={revision || project.revision} busy={busy} canWrite={canWrite} onRunPackage={() => void startJob('manufacturing')} onDownload={(jobId, file) => void download(jobId, file)} onSelectRef={(ref) => { selectRef(ref); setTab('PCB') }} />}
+          {tab === 'Files' && <FilesPanel project={project} api={api} firmware={firmware} chips={chips} pkg={pkg} requestedRevision={revision || project.revision} busy={busy} canWrite={canWrite} onRunPackage={release => startJob('manufacturing', release)} onDownload={(jobId, file) => void download(jobId, file)} onSelectRef={(ref) => { selectRef(ref); setTab('PCB') }} />}
         </>)}
         </>}
         {project && labVisited && <div id="lab-view" hidden={!!accountPanel || tab !== 'Lab' || showOnboarding}><Lab project={project} api={api} onError={handleError} requestedRevision={revision || project.revision} canWrite={canWrite} storageKey={`${name}${suffix}`}

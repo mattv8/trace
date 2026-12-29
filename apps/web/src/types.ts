@@ -5,7 +5,21 @@ export type GateStepId = 'checks' | 'simulation' | 'firmware' | 'pcbway_rules' |
 export type GateStepStatus = 'pass' | 'fail' | 'partial' | 'unsupported' | 'stale' | 'unverified' | 'skipped' | 'queued' | 'running'
 export interface GateStep { id: GateStepId; label: string; status: GateStepStatus; detail: string; revision: string; job_id?: string }
 export interface GateBlocker { code: string; message: string; step: string; ref?: string }
+export type Release = 'production' | 'first_article'
+export interface FirstArticle {
+  revision: string
+  fingerprint: string
+  can_approve: boolean
+  exploratory?: string[]
+  deferred: { id: string; responsible: string; action: string; limit: string }[]
+  approved_by: string | null
+  approved_at: string | null
+}
 export interface Gate {
+  release?: Release
+  first_article?: Omit<FirstArticle, 'can_approve'>
+  exploratory?: string[]
+  excluded?: string[]
   revision: string
   status: 'queued' | 'running' | 'eligible' | 'blocked'
   steps: GateStep[]
@@ -15,7 +29,7 @@ export interface Gate {
   job_id: string
   firmware?: { status: string }
 }
-export interface Job { id: string; revision: string; kind: string; status: 'queued' | 'running' | 'ready' | 'partial' | 'failed'; created_at?: string; findings: Finding[]; files: string[]; gate?: Gate }
+export interface Job { id: string; revision: string; kind: string; release?: Release; status: 'queued' | 'running' | 'ready' | 'partial' | 'failed'; created_at?: string; findings: Finding[]; files: string[]; gate?: Gate }
 export interface NoteWriter { kind: 'agent' | 'person'; client: string | null; name: string | null; mine: boolean }
 export type SystemNotesWriter = Pick<NoteWriter, 'kind' | 'client'>
 export interface SystemNotesVersion { version: number; saved: string; writer: SystemNotesWriter }

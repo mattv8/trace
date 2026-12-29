@@ -71,6 +71,60 @@ function project(jobs: Job[], selected = current): Project {
   }
 }
 
+describe('first-article package', () => {
+  const archive = 'pcbway-first-article.zip'
+  const approval = { revision: current, fingerprint: 'fingerprint', approved_by: 'owner', approved_at: '2026-01-01', deferred: [] }
+  const prototypeGate = () => gate({ release: 'first_article', first_article: approval, exploratory: ['uncorrelated'], excluded: ['H1'], submission_files: [archive] } as Partial<Gate>)
+  const prototypeJob = () => job({ release: 'first_article', gate: prototypeGate(), files: ['pcbway-review.zip', archive, 'board.gbr'] } as Partial<Job>)
+
+  it('permits a validated first-article archive and labels its evidence', () => {
+    const source = prototypeJob()
+    const view = packageView(project([source]))
+    expect(view).toMatchObject({ state: 'eligible', release: 'first_article', submissionFiles: [archive], exploratory: ['uncorrelated'], excluded: ['H1'] })
+    expect(view.summary.toLowerCase()).toContain('first article')
+    expect(jobTag(source, view)).toBe('first article')
+    expect(revisionFiles([source], current, view).groups.find(group => group.id === 'manufacturing')?.tag).toBe('first article')
+  })
+
+  it.each([
+    { release: undefined, first_article: approval },
+    { release: 'production', first_article: approval },
+    { release: 'first_article', first_article: undefined },
+    ...['revision', 'approved_by', 'approved_at', 'fingerprint'].map(field => ({ release: 'first_article', first_article: { ...approval, [field]: field === 'revision' ? older : ' ' } })),
+  ])('withholds the prototype for mismatched release or invalid approval %#', changes => {
+    const source = prototypeJob()
+    source.gate = { ...prototypeGate(), ...changes } as Gate
+    expect(packageView(project([source])).submissionFiles).toEqual([])
+  })
+
+  it('never exposes either archive through review or history', () => {
+    const source = prototypeJob()
+    source.gate = { ...prototypeGate(), review_files: [archive, 'pcbway-submission.zip', 'pcbway-review.zip'] }
+    expect(packageView(project([source])).reviewFiles).toEqual(['pcbway-review.zip'])
+    expect(historyFiles(source)).not.toContain(archive)
+    expect(historyFiles(job({ files: [archive] }))).toEqual([])
+    expect(revisionFiles([source], current, null).groups.flatMap(group => group.files.map(file => file.name))).not.toContain(archive)
+  })
+
+  it('never exposes prototype archives from a production gate', () => {
+    const source = job({ gate: gate({ submission_files: ['pcbway-submission.zip', archive] }), files: ['pcbway-submission.zip', archive] })
+    expect(packageView(project([source])).submissionFiles).not.toContain(archive)
+  })
+
+  it('requires a matching job release and current job revision', () => {
+    const source = prototypeJob()
+    expect(packageView(project([{ ...source, release: undefined } as Job])).state).toBe('blocked')
+    expect(packageView(project([{ ...source, revision: older }])).submissionFiles).toEqual([])
+    expect(packageView(project([{ ...source, status: 'failed' }])).submissionFiles).toEqual([])
+  })
+
+  it('preserves production behavior when release fields are absent', () => {
+    const view = packageView(project([job({ gate: gate() })]))
+    expect(view.state).toBe('eligible')
+    expect(view.submissionFiles).toContain('pcbway-submission.zip')
+  })
+})
+
 describe('revision files', () => {
   it('merges newest files in run order, excludes submission files and computes source status', () => {
     const jobs = [

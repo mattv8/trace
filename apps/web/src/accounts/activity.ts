@@ -57,6 +57,7 @@ const labels: Record<string, string> = {
   'project.owner.transfer': 'Transferred project ownership',
   'project.notification.queue': 'Queued share email', 'project.note.remove': 'Removed project note',
   'job.submit': 'Started job', 'simulation.start': 'Started simulation',
+  'first_article.approve': 'Approved a first article',
   'simulation.finish': 'Finished simulation', 'firmware.run': 'Ran firmware',
 }
 

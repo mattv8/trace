@@ -8,6 +8,8 @@ import { initialChipsState } from './chips'
 import type { useChips } from './useChips'
 import type { createApi } from './api'
 import type { Project } from './types'
+import { createRoot } from 'react-dom/client'
+import { createTestPage } from './reactTestPage'
 
 const row: FirmwareQualification['rows'][number] = {
   ref: 'U1', scenario: 'functional', image: 'image', status: 'missing',
@@ -16,6 +18,81 @@ const row: FirmwareQualification['rows'][number] = {
 const qualification: FirmwareQualification = {
   status: 'blocked', rows: [row], blockers: [], fingerprint: 'fingerprint', can_review: true,
 }
+
+it('labels the actual first-article files and reports excluded references', () => {
+  const project = { name: 'board', revision: 'r', history: ['r'], jobs: [], design: { components: [] } } as unknown as Project
+  const view = { ...packageView(project), state: 'eligible' as const, release: 'first_article' as const, excluded: ['H1'], submissionFiles: ['pcbway-first-article.zip'] }
+  const chips = { state: initialChipsState, actions: {} } as unknown as ReturnType<typeof useChips>
+  const html = renderToStaticMarkup(<Package project={project} api={{} as ReturnType<typeof createApi>} firmware={{ qualification, error: '', reload: () => undefined }} chips={chips} view={view} requestedRevision="r" busy={false} onRun={() => undefined} onDownload={() => undefined} onSelectRef={() => undefined} />)
+  expect(html).toContain('First article')
+  expect(html).toContain('H1')
+  expect(html).toContain('Latest run: First article')
+  expect(html).toContain('Prototype only. Not for production.')
+  expect(html).not.toContain('Submission files</h5>')
+})
+
+it('blocks a first-article run until approval and resets the choice on revision changes', async () => {
+  const page = createTestPage()
+  for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+  const root = createRoot(page.place as unknown as Element)
+  const onRun = vi.fn()
+  const record = { revision: 'r', fingerprint: 'f', can_approve: false, approved_by: null, approved_at: null, deferred: [] }
+  const api = { firstArticle: vi.fn().mockResolvedValue(record) } as unknown as ReturnType<typeof createApi>
+  const chips = { state: initialChipsState, actions: {} } as unknown as ReturnType<typeof useChips>
+  const show = (revision: string) => {
+    const project = { name: 'board', revision, history: [revision], jobs: [], design: { components: [] } } as unknown as Project
+    root.render(<Package project={project} api={api} firmware={{ qualification, error: '', reload: () => undefined }} chips={chips} view={packageView(project)} requestedRevision={revision} busy={false} onRun={onRun} onDownload={() => undefined} onSelectRef={() => undefined} />)
+  }
+  try {
+    show('r')
+    await page.someTasks()
+    page.press('Run checks and build package')
+    expect(onRun).toHaveBeenLastCalledWith('production')
+    page.press('First article')
+    await page.someTasks()
+    page.press('Build first-article package')
+    expect(onRun).toHaveBeenCalledTimes(1)
+    show('r2')
+    await page.someTasks()
+    show('r')
+    await page.someTasks()
+    page.press('Run checks and build package')
+    expect(onRun).toHaveBeenLastCalledWith('production')
+    expect(onRun).toHaveBeenCalledTimes(2)
+  } finally {
+    root.unmount()
+    await page.someTasks()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('refreshes approval when a first-article submission is refused', async () => {
+  const page = createTestPage()
+  for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+  const root = createRoot(page.place as unknown as Element)
+  const record = { revision: 'r', fingerprint: 'f', can_approve: true, approved_by: 'Lee', approved_at: 'now', deferred: [] }
+  const firstArticle = vi.fn().mockResolvedValueOnce(record).mockResolvedValue({ ...record, approved_by: null, approved_at: null })
+  const api = { firstArticle } as unknown as ReturnType<typeof createApi>
+  const project = { name: 'board', revision: 'r', history: ['r'], jobs: [], design: { components: [] } } as unknown as Project
+  const chips = { state: initialChipsState, actions: {} } as unknown as ReturnType<typeof useChips>
+  const onRun = vi.fn().mockResolvedValue(false)
+  try {
+    root.render(<Package project={project} api={api} firmware={{ qualification, error: '', reload: () => undefined }} chips={chips} view={packageView(project)} requestedRevision="r" busy={false} onRun={onRun} onDownload={() => undefined} onSelectRef={() => undefined} />)
+    await page.someTasks()
+    page.press('First article')
+    await page.someTasks()
+    page.press('Build first-article package')
+    await page.someTasks()
+    expect(onRun).toHaveBeenCalledWith('first_article')
+    expect(firstArticle).toHaveBeenCalledTimes(2)
+    page.press('Build first-article package')
+    expect(onRun).toHaveBeenCalledTimes(1)
+  } finally {
+    root.unmount()
+    await page.someTasks()
+    vi.unstubAllGlobals()
+  }
+})
 
 it('renders the ordered path, state, details and package information', () => {
   const project = { name: 'board', revision: 'r', history: ['r'], jobs: [], design: { components: [] } } as unknown as Project

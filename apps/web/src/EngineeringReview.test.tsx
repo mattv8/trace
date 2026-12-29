@@ -34,6 +34,22 @@ const pinReview = item({
   record: { category: 'decision', text: 'The pin table was checked against the datasheet.', source: 'https://example.com/datasheet' },
 })
 
+it('shows built-board limits, drawing sources and failed results in the selected detail', () => {
+  const html = panelHtml(ready(review([item({
+    id: 'footprint-sensor', footprint_source: 'Drawing 123',
+    disposition: { needs: 'built-board', responsible: 'Lee', action: 'Measure ripple', limit: 'under 50 mV' },
+    record: { category: 'measurement', text: 'Measured', source: 'Scope', result: 'fail' },
+  })])))
+  expect(html).toContain('Needs the built board')
+  expect(html).toContain('under 50 mV')
+  expect(html).toContain('Drawing 123')
+  expect(html).toContain('>fail<')
+  expect(html).toContain('data-review-section="closing"')
+  expect(html).toContain('sourced physical measurement')
+  expect(html).toContain('new source')
+  expect(html).not.toContain('>No rule<')
+})
+
 describe('ReviewSummary', () => {
   it('keeps the three results apart with the caveat and the package link', () => {
     const pkg: PackageView = { state: 'blocked', summary: 'Blocked', jobId: '', steps: [{ id: 'checks', label: 'Checks', status: 'fail', detail: '' }], blockers: [], submissionFiles: ['pcbway-submission.zip'], reviewFiles: [] }

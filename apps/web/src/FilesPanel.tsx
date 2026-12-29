@@ -21,7 +21,7 @@ type FilesPanelProps = {
   requestedRevision: string
   busy: boolean
   canWrite: boolean
-  onRunPackage: () => void
+  onRunPackage: (release: 'production' | 'first_article') => void | Promise<boolean>
   onDownload: (jobId: string, file: string) => void
   onSelectRef: (ref: string) => void
 }

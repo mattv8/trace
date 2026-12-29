@@ -2,25 +2,26 @@ import { relativeTime } from './labRuns'
 import { packageStateBadge } from './package'
 import type { PackageView } from './package'
 
-export type ReviewNeeds = 'measurement' | 'vendor' | 'owner' | 'review' | 'design' | 'software'
+export type ReviewNeeds = 'measurement' | 'vendor' | 'owner' | 'review' | 'design' | 'software' | 'built-board'
 export type ReviewWhy = 'reopened' | 'not_resolved' | 'missing' | 'refused' | 'finding' | null
 export interface ReviewChanges { added: string[]; removed: string[]; changed: string[]; other: string[]; generated: boolean }
 export interface ReviewResolution { revision: string; same_text: boolean; changes: ReviewChanges }
-export interface ReviewDisposition { needs: ReviewNeeds; responsible: string; action: string }
-export interface ReviewRecord { category: string; text: string; source: string | null }
+export interface ReviewDisposition { needs: ReviewNeeds; responsible: string; action: string; limit?: string }
+export interface ReviewRecord { category: string; text: string; source: string | null; result?: string }
 export interface ReviewFinding { severity: 'error' | 'warning' | 'info'; code: string; message: string; ref?: string; accepted: boolean }
 export interface ReviewItem {
   id: string; label: string; state: 'open' | 'resolved'; why: ReviewWhy; refusal: string | null
   resolution: ReviewResolution | null; history_complete: boolean; accepts: string[] | null
   limits: { max_voltage_v: number | null; max_current_a: number | null } | null; reopens: boolean; required: boolean
   disposition: ReviewDisposition | null; findings: ReviewFinding[]; record: ReviewRecord | null
+  footprint_source?: string
 }
 export interface KicadSummary {
   state: 'clean' | 'findings' | 'unknown'; erc: number | null; drc: number | null; parity: number | null
   problems: string[]; job_id: string | null; finished_at: string | null
 }
 export interface ReviewPackage {
-  state: 'not_run' | 'running' | 'blocked' | 'eligible' | 'unknown'; output: 'review only' | 'submission' | null
+  state: 'not_run' | 'running' | 'blocked' | 'eligible' | 'unknown'; output: 'review only' | 'submission' | 'first article' | null
   firmware: string | null; steps: { id: string; label: string; status: string; detail: string }[]
   blockers: { step: string; message: string }[]; job_id: string | null; finished_at: string | null
 }
@@ -38,11 +39,12 @@ export const SEPARATE_RESULTS = 'These are three separate results. Clean KiCad c
 export const STILL_REQUIRED = 'Independent engineering review is still required.'
 
 const headings: Record<ReviewGroupId, string> = {
+  'built-board': 'Needs the built board',
   measurement: 'Needs a measurement', vendor: 'Needs a vendor answer', owner: 'Needs the project owner',
   review: 'Needs a reviewer', design: 'Needs a design change', software: 'Needs a software change',
   unassigned: 'Not assigned', resolved: 'Resolved',
 }
-const groupOrder: ReviewGroupId[] = ['measurement', 'vendor', 'owner', 'review', 'design', 'software', 'unassigned', 'resolved']
+const groupOrder: ReviewGroupId[] = ['built-board', 'measurement', 'vendor', 'owner', 'review', 'design', 'software', 'unassigned', 'resolved']
 
 export function isCheckItem(item: ReviewItem): boolean { return item.id.startsWith('finding:') }
 export function itemName(item: ReviewItem): string { return isCheckItem(item) ? item.id.slice('finding:'.length) : item.id }
@@ -125,6 +127,18 @@ function categoryList(categories: string[]): string {
 }
 export function closing(item: ReviewItem): { isUnruled: boolean; text: string } | null {
   if (item.state === 'resolved') return null
+  const physical = item.disposition?.needs === 'built-board' || item.record?.result === 'fail'
+  if (physical) {
+    let text = 'A sourced physical measurement with explicit pass/fail and a passing result is required.'
+    if (item.record?.result === 'fail') text += ' Use a new source after the failure.'
+    if (item.accepts?.length === 0) text += ' No record can close this. Change the design, then run the checks again.'
+    else if (item.accepts && !item.accepts.includes('measurement')) text += ` The rule also requires ${categoryList(item.accepts)}.`
+    const limits = item.limits ? [item.limits.max_voltage_v != null ? `${item.limits.max_voltage_v} V` : '', item.limits.max_current_a != null ? `${item.limits.max_current_a} A` : ''].filter(Boolean) : []
+    if (limits.length) text += ` It must be within ${limits.join(' and ')}.`
+    if (item.required) text += ' The package requires it.'
+    if (item.reopens) text += ' Trace reopens it when the design changes.'
+    return { isUnruled: false, text }
+  }
   if (item.accepts?.length === 0) return { isUnruled: false, text: 'No record can close this. Change the design, then run the checks again.' }
   const isUnruled = item.accepts === null && !item.required && !item.reopens
   if (isUnruled) return { isUnruled, text: 'Any kind of evidence. No rule limits this record, and Trace does not reopen it when the design changes.' }
@@ -171,9 +185,10 @@ export function reviewPart(review: ProjectReview | null, status: ReviewStatus): 
   const unassigned = open.filter(item => !item.disposition && !isCheckItem(item)).length
   return { tone: 'warning', word: `${open.length} open`, details: [`${resolved} resolved`, unassigned ? `${unassigned} not assigned` : 'All assigned'], showsFindings: false }
 }
-export function packagePart(view: PackageView | null): SummaryPart & { output: 'submission' | 'review only' | null } {
+export function packagePart(view: PackageView | null): SummaryPart & { output: 'submission' | 'first article' | 'review only' | null } {
   if (!view) return { ...unloaded('loading'), output: null }
-  const output = view.submissionFiles.length ? 'submission' : view.reviewFiles.length ? 'review only' : null
+  const firstArticle = view.release === 'first_article' || view.submissionFiles.includes('pcbway-first-article.zip')
+  const output = view.submissionFiles.length ? firstArticle ? 'first article' : 'submission' : view.reviewFiles.length ? 'review only' : null
   const failed = view.state === 'running' ? [] : view.steps.filter(step => step.status !== 'pass' && step.status !== 'exception')
   return { ...packageStateBadge(view.state), output, details: failed.length ? [`${failed.length} of ${view.steps.length} gates fail`] : [], showsFindings: false }
 }
