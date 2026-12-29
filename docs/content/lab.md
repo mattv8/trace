@@ -25,6 +25,10 @@ Open the completed run under **Simulation results**. The line above the board co
 In **Run details**, check **Packaged device models** and the **Models** table for provenance.
 Some behavioral models are unverified; a completed run does not verify them.
 
+Open **About this circuit model** to inspect **Ports without device behavior**.
+**Boundary** and **Pin map only** identify connections, not simulated loads or
+switches. **Bench loads and sources** lists the selected bench's declared inputs.
+
 ![Circuit Lab showing the door-command run at the nominal corner, with the board beside the scope](shot:lab)
 
 Check the **Requirement** column for **Assumed limit**. The [results guide](/docs/results/) shows a failure against an illustrative target.

@@ -189,6 +189,33 @@ Component reference prefixes do not select models.
 | `port` | Named boundary pins | No internal device; declare external behavior in the bench |
 | `digital` | Gate roles | Timed logic or continuous bridge as described below |
 
+### Port coverage and bench elements
+
+Port fidelity is connectivity only: a pin map supplies no load current,
+regulation, clamping or switching. `coverage["port_only"]` counts boundary and
+unresolved ports and identifies those on probed rails. Declare boundary refs in
+`SimulationSpec.boundary_refs`; connector refs matching
+`^(?:J|CN|CON|X|TP)[0-9]+[A-Z]?$` are also boundaries. Inspection does not
+read `TRACE_SIM_APPROVALS`. Bench source and load summaries reflect the selected
+corner, but do not replace device behavior.
+
+### Exploratory protected path
+
+`protected_path` version `1` is an exploratory behavioral model, not a
+qualified physical device. Its state codes are 0 Off, 1 Slewing, 2 On,
+3 Limiting, 4 Reverse blocked, 5 Fault latched and 6 Retry wait. A latched
+fault clears only when EN or UVLO drops below its reset threshold; `rearm_v`
+does not clear it. Validate the model and its limits against the actual device.
+
+### Directional charge checks
+
+Transient current checks support `net_charge`, `positive_charge`,
+`reverse_charge`, `excess_charge` and `charge_above`, in coulombs (`C`).
+`positive_direction` is `forward` by default or `reverse`. Trace integrates
+piecewise-linear solver samples over the clipped window, not decimated display
+samples. Threshold metrics use the declared threshold; reports and matrix
+provenance record the charge direction and sign convention.
+
 Each testbench has a unique `id`, an `analysis`, sources, loads, probes,
 assertions and optional named `corners`. No explicit corners means one
 `nominal` run. The saved specification is limited to 32 runs. For additional

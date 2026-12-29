@@ -6,6 +6,9 @@ Firmware Lab runs an uploaded program on a virtual device and shows its recorded
 
 Open a project with a supported microcontroller and choose **Lab → Firmware**. Check the device name before you choose **Upload firmware**. Use only firmware you trust.
 
+Supported u-blox modules include NINA-W106-00B and NINA-W106-10B. Emulation
+doesn't verify their physical boot or radio behavior.
+
 ![The U1 device of an example project with Upload firmware and no runs yet](shot:firmware)
 
 ## 2. Review a run

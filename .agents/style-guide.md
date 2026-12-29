@@ -88,10 +88,13 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#lab-settings`, so that Enter in the input starts no simulation). `Lab` keeps one session for both parts. A part mounts
   the list and the limit only while it is open, so these ids exist once.
 - Files hooks: `#package-overview`, `#package-path`, `[data-path-step]`, `[data-path-state]`,
+  `#package-actions`, `#package-action-list`, `[data-action-*]`, `#package-consequences`, `[data-consequence]`,
+  `[data-blocker-role]`, `[data-gate-part]`, `[data-gate-detail]`, `#package-submission-missing`,
   `#job-history`, `#job-files`, `#job-files-filter`, `#job-files-fallback`, `#job-files-pending`,
   `[data-file-group]`, `[data-files-layout]`, `[data-info-tip]` (each (i) popover). `[data-job-id]` on each file button
   names its source job.
 - Checks hooks: `#checks-summary` (`[data-summary-part]` kicad, review and package; `#checks-package-status`),
+  `#checks-kicad-retry`,
   `#checks-review-caveat`, `#checks-mode` (`[data-checks-mode]`, review or findings; labelled "Checks view"),
   `#checks-findings-panel`,
   `#checks-review-master-detail`, `#checks-review-list` (`[data-review-group]`, `[data-review-item]` with
@@ -133,6 +136,7 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `[data-project-revision-entry]` (each Inspect revision entry), `[data-revision]` (its view button)
   and `[data-compare-revision]` (its Compare button) and others the browser tests name.
 - Lab data hooks: `[data-mcu-ref]`, `[data-power-for]`, `[data-power-button]`, `[data-power-status]`,
+  `#lab-ports`, `#lab-ports-table`, `[data-port-ref]`, `#lab-bench-sources`, `[data-bench-source]`,
   `[data-power-allow]`, `[data-record-for]`, `[data-record-button]`, `[data-run-list-toggle]`, `[data-firmware-gpio]`, `[data-serial-layer]`,
   `[data-firmware-run]`, `[data-firmware-workbench]`, `[data-firmware-devices]`, `[data-lab-result]`,
   `[data-lab-run]` with `[data-run-kind]` (own, other, ended, live) and `[data-run-state]` (each open or ended simulation, each open firmware run),

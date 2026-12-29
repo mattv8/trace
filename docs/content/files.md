@@ -14,7 +14,9 @@ For an older revision, look below the file groups for **Earlier owner sign-offs*
 
 ## 2. Read what blocks the package
 
-Leave **Production** selected and select **Run checks and build package**. When it is done, expand step 3, **Checks**, in **PCBWay package**. Read each blocker, including any missing firmware evidence or assembly decisions.
+Leave **Production** selected and select **Run checks and build package**. When it is done, expand step 3, **Checks**, in **PCBWay package** and find **Checks gate**. Read each blocker, including any missing firmware evidence or assembly decisions.
+
+The **Checks gate** separates **KiCad** from **Engineering decisions**. **Not checked** is not a pass. Read **Actions** and **All gate findings, including actions**; a withheld submission is a consequence of other blockers. **Not run** cases differ from failed assertions.
 
 ![Open decisions, firmware qualification and placement blockers in an example project](shot:blockers)
 
