@@ -343,6 +343,35 @@ def test_the_board_that_kicad_saved_is_checked_too(project, tmp_path, fake_cli, 
     assert [finding["message"] for finding in result["findings"] if finding["severity"] == "error"] == errors
 
 
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("kind", ["checks", "manufacturing"])
+def test_warnings_about_simulated_copper_are_listed_once_and_signed_off(project, tmp_path, fake_cli, monkeypatch, kind, fails):
+    if fails:
+        fake_cli.write_text(fake_cli.read_text().replace(
+            "'violations': []", "'violations': [{'severity': 'error', 'type': 'bad', 'description': 'one violation'}]"))
+    monkeypatch.setattr("tracecad.worker.board_findings", lambda design, board: [])
+    plain = run_job(project, tmp_path / "plain", kind)
+    warning = {"severity": "warning", "code": "interconnect_differs", "message": "Extract the copper again"}
+    boards = []
+
+    def compare(design, board):
+        boards.append(board)
+        return [dict(warning)]
+
+    monkeypatch.setattr("tracecad.worker.board_findings", compare)
+    result = run_job(project, tmp_path / "out", kind)
+    assert len(boards) == 1
+    assert result["status"] == plain["status"] == ("failed" if fails else "ready" if kind == "checks" else "partial")
+    assert result["findings"].count(warning) == 1
+    assert [f for f in result["findings"] if f != warning] == plain["findings"]
+    if kind == "manufacturing":
+        point, = [point for point in result["gate"]["points"] if point.get("code") == warning["code"]]
+        assert (point["kind"], point["message"], point["count"]) == ("warning", warning["message"], 1)
+        assert warning["message"] in (tmp_path / "out/pcbway-checklist.md").read_text()
+        with zipfile.ZipFile(tmp_path / "out/pcbway-review.zip") as archive:
+            assert json.loads(archive.read("manifest.json"))["findings"].count(warning) == 1
+
+
 def test_check_violations_are_reported(project, tmp_path, fake_cli, monkeypatch):
     original = fake_cli.read_text()
     fake_cli.write_text(original.replace("'violations': []", "'violations': [{'severity': 'error', 'type': 'bad', 'description': 'bad connection'}]"))

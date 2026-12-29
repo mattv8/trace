@@ -6,10 +6,12 @@ import time
 from contextlib import contextmanager
 
 import pytest
+from test_accounting import add_session
+from test_jobs import save_package
 
-from tracecad.firmware.qualification import digest, evaluate, record_exception
+from tracecad.firmware.qualification import digest
 from tracecad.firmware.service import ledger_for
-from tracecad.jobs import REQUIRED_STEPS, Jobs
+from tracecad.jobs import Jobs
 from tracecad.manufacturing import SUBMISSION
 from tracecad.store import Store
 
@@ -56,47 +58,17 @@ def release(tmp_path):
     run = ledger.enqueue(rev, digest(design), "U1", "functional", "qualification", "local")
     ledger.claim("local")
     ledger.finish(run["id"], "pass", [{"status": "pass"}], "engine")
-    snapshot = ledger.snapshot(rev)
-    evaluation = evaluate(design, rev, snapshot)
-    binding = {"revision": rev, "design_sha256": digest(design),
-               "evaluation": evaluation, "snapshot": {"runs": snapshot["runs"]}}
     jobs = Jobs(store)
-    job_id = "c" * 32
-    folder = store.job_dir("project", job_id)
-    (folder / "files").mkdir(parents=True)
-    (folder / "files" / SUBMISSION).write_bytes(b"approved")
-    gate = {"job_id": job_id, "status": "eligible", "revision": rev,
-            "steps": [{"id": key, "status": "pass", "revision": rev} for key in REQUIRED_STEPS],
-            "blockers": [], "submission_files": [SUBMISSION],
-            "submission_sha256": hashlib.sha256(b"approved").hexdigest(),
-            "firmware": evaluation, "firmware_binding": binding}
-    job = {"id": job_id, "revision": rev, "kind": "manufacturing", "status": "ready",
-           "created_at": "2026-01-01", "files": [SUBMISSION], "gate": gate}
-    (folder / "job.json").write_text(json.dumps(job))
+    job = jobs.sign_off("project", save_package(store)["id"], "")
     return store, ledger, jobs, job
 
 
-@pytest.mark.parametrize("change", ["assignment", "run", "exception", "head", "attempt"])
+@pytest.mark.parametrize("change", ["assignment", "run", "head", "attempt", "report"])
 def test_change_after_hash_refuses_archive(release, monkeypatch, change):
     import tracecad.jobs as module
 
     store, ledger, jobs, job = release
     rev = job["revision"]
-    if change == "exception":
-        with ledger._db() as db:
-            db.execute("DELETE FROM run_transitions")
-            db.execute("DELETE FROM runs")
-        current = evaluate(store.design, rev, ledger.snapshot(rev))
-        record_exception(ledger, store.design, rev, "U1", "functional", "hardware",
-                         "first review", "owner", current["fingerprint"])
-        snapshot = ledger.snapshot(rev)
-        evaluation = evaluate(store.design, rev, snapshot)
-        job["gate"]["firmware"] = evaluation
-        job["gate"]["firmware_binding"] = {
-            "revision": rev, "design_sha256": digest(store.design),
-            "evaluation": evaluation, "snapshot": {"runs": snapshot["runs"]},
-        }
-        (store.job_dir("project", job["id"]) / "job.json").write_text(json.dumps(job))
 
     def mutate(handle):
         result = hashlib.sha256(handle.read()).hexdigest()
@@ -106,12 +78,10 @@ def test_change_after_hash_refuses_archive(release, monkeypatch, change):
             run = ledger.enqueue(rev, digest(store.design), "U1", "functional", "qualification", "local")
             ledger.claim("local")
             ledger.finish(run["id"], "fail", [{"status": "fail"}], "engine")
-        elif change == "exception":
-            current = evaluate(store.design, rev, ledger.snapshot(rev))
-            record_exception(ledger, store.design, rev, "U1", "functional", "hardware",
-                             "verified", "owner", current["fingerprint"])
         elif change == "head":
             store.revision = "e" * 32
+        elif change == "report":
+            (store.job_dir("project", job["id"]) / "files" / "simulation.json").write_text("changed")
         else:
             other = {**job, "id": "f" * 32, "created_at": "2026-01-02"}
             directory = store.job_dir("project", other["id"])
@@ -131,7 +101,7 @@ def test_open_handle_survives_file_replacement(release):
         replacement = path.with_suffix(".new")
         replacement.write_bytes(b"replacement")
         replacement.replace(path)
-        assert handle.read() == b"approved"
+        assert handle.read() == b"archive"
 
 
 def test_refusal_closes_open_archive(release, monkeypatch):
@@ -221,10 +191,12 @@ def test_database_error_returns_503(release, monkeypatch):
 def test_corrupt_revision_is_refused(release, monkeypatch):
     store, _, jobs, job = release
 
+    @contextmanager
     def corrupt(*args):
         raise ValueError("revision source has changed")
+        yield
 
-    monkeypatch.setattr(store, "inspect", corrupt)
+    monkeypatch.setattr(store, "release_read", corrupt)
     with pytest.raises(FileNotFoundError):
         jobs.open_submission("project", job["id"])
 
@@ -242,7 +214,7 @@ def test_refuses_nonregular_or_oversized_archive(release, monkeypatch, kind):
         path.unlink()
         path.mkdir()
     else:
-        monkeypatch.setattr(module, "MAX_FILE_BYTES", 7)
+        monkeypatch.setattr(module, "MAX_FILE_BYTES", 6)
     with pytest.raises(FileNotFoundError):
         jobs.open_submission("project", job["id"])
 
@@ -270,8 +242,8 @@ def test_route_serves_open_handle_and_closes_it(release, monkeypatch):
     url = f"/api/projects/project/jobs/{job['id']}/files/{SUBMISSION}"
     response = client.get(url)
     assert response.status_code == 200
-    assert response.content == b"approved"
-    assert response.headers["content-length"] == "8"
+    assert response.content == b"archive"
+    assert response.headers["content-length"] == "7"
     assert response.headers["content-type"] == "application/zip"
     assert response.headers["content-disposition"] == f'attachment; filename="{SUBMISSION}"'
     assert response.headers["cache-control"] == "no-store"
@@ -316,7 +288,7 @@ def test_route_reads_chunks_off_event_loop(release, monkeypatch, tmp_path):
 
     store, _, _, job = release
     path = tmp_path / "archive.zip"
-    path.write_bytes(b"approved")
+    path.write_bytes(b"archive")
     handle = path.open("rb")
     threads = []
 
@@ -356,7 +328,7 @@ def test_route_closes_handle_if_response_setup_fails(release, monkeypatch, tmp_p
 
     store, _, _, job = release
     path = tmp_path / "archive.zip"
-    path.write_bytes(b"approved")
+    path.write_bytes(b"archive")
     handle = path.open("rb")
     monkeypatch.setattr(Jobs, "open_submission", lambda *args: handle)
     app = create_app(store, None)
@@ -414,7 +386,7 @@ def test_release_locks_block_firmware_and_ledger_writes(release, monkeypatch):
         reader.join(5)
         for writer in locals().get("writers", []):
             writer.join(5)
-    assert result == [b"approved"]
+    assert result == [b"archive"]
     assert all(event.is_set() for event in finished)
 
 
@@ -433,25 +405,10 @@ def test_hosted_viewer_download_and_outsider_denial(identity_db, tmp_path):
     raw = Store(tmp_path)
     scoped = ScopedStore(raw)
     with bind(Principal(identity_db, "owner", "member", "web")):
-        project = scoped.save(example("led-circuit"), None)
-    rev = project["revision"]
-    design = project["design"]
-    snapshot = ledger_for(raw, "led-circuit").snapshot(rev)
-    evaluation = evaluate(design, rev, snapshot)
-    binding = {"revision": rev, "design_sha256": digest(design),
-               "evaluation": evaluation, "snapshot": {"runs": snapshot["runs"]}}
-    job_id = "c" * 32
-    folder = raw.job_dir("led-circuit", job_id)
-    (folder / "files").mkdir(parents=True)
-    (folder / "files" / SUBMISSION).write_bytes(b"approved")
-    gate = {"job_id": job_id, "status": "eligible", "revision": rev,
-            "steps": [{"id": key, "status": "pass", "revision": rev} for key in REQUIRED_STEPS],
-            "blockers": [], "submission_files": [SUBMISSION],
-            "submission_sha256": hashlib.sha256(b"approved").hexdigest(),
-            "firmware": evaluation, "firmware_binding": binding}
-    job = {"id": job_id, "revision": rev, "kind": "manufacturing", "status": "ready",
-           "created_at": "2026-01-01", "files": [SUBMISSION], "gate": gate}
-    (folder / "job.json").write_text(json.dumps(job))
+        scoped.save(example("led-circuit"), None)
+        job_id = save_package(raw, "led-circuit")["id"]
+    with bind(Principal(identity_db, "owner", "member", "web", add_session(identity_db, "owner"))):
+        assert Jobs(scoped).sign_off("led-circuit", job_id, "")["gate"]["sign_off"]["name"] == "owner"
     with connect(identity_db, write=True) as conn:
         project_id = conn.execute("SELECT id FROM projects WHERE slug = %s", ("led-circuit",)).fetchone()["id"]
         conn.execute(
@@ -462,7 +419,7 @@ def test_hosted_viewer_download_and_outsider_denial(identity_db, tmp_path):
     with bind(Principal(identity_db, "viewer", "member", "web")):
         response = client.get(url)
         assert response.status_code == 200
-        assert response.content == b"approved"
+        assert response.content == b"archive"
     with bind(Principal(identity_db, "outsider", "member", "web")):
         assert client.get(url).status_code == 404
 

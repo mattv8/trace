@@ -617,6 +617,9 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
             if job.board_filled:
                 job.findings.extend(_ground_plane_findings(work / "board.kicad_pcb", design))
                 shutil.copyfile(work / "board.kicad_pcb", artifacts / "board.kicad_pcb")
+            # Before the gate, because the owner signs off these warnings too.
+            copper = board_findings(design, work / "board.kicad_pcb") if job.board_filled else []
+            job.findings.extend(copper)
             gate = None
             if kind == "preview" and job.board_filled:
                 job.preview(layers)
@@ -627,14 +630,12 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
                 if path.is_symlink() or not path.is_file() or not SAFE_NAME.fullmatch(path.name) or path.stat().st_size > MAX_FILE_BYTES:
                     raise ValueError("invalid or oversized job artifact")
                 shutil.copyfile(path, out / path.name)
-            status = "failed" if job.failed else "partial" if job.findings else "ready"
-            # Optional: warnings about simulated copper change neither the status nor any file.
-            copper = board_findings(design, work / "board.kicad_pcb") if job.board_filled and not job.failed else []
-            result = {"status": status, "findings": [*job.findings, *copper]}
+            # Warnings about simulated copper are listed, but do not change the status.
+            has_other_findings = len(job.findings) > len(copper)
+            status = "failed" if job.failed else "partial" if has_other_findings else "ready"
+            result = {"status": status, "findings": job.findings}
             if gate:
                 result["gate"] = gate
-                if gate["status"] == "eligible" and not job.failed:
-                    result["status"] = "ready"
             return result
     except (OSError, ValueError, TypeError) as exc:
         return {"status": "failed", "findings": [_finding("error", "job_failed", str(exc))]}

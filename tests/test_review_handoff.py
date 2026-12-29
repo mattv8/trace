@@ -59,11 +59,24 @@ def test_handoff_escapes_html_in_all_untrusted_text():
 def test_prompt_matches_the_published_text():
     from pathlib import Path
 
-    from tracecad.review_prompt import REVIEW_PROMPT
+    from tracecad.review_prompt import PREPARE_SIGN_OFF_PROMPT
 
     docs = (Path(__file__).resolve().parents[1] / "docs/content/prompts.md").read_text()
-    text = docs.split("Review the engineering warnings", 1)[1].split("```text\n", 1)[1].split("\n```", 1)[0]
-    assert REVIEW_PROMPT == text
+    text = docs.split("Prepare the sign-off", 1)[1].split("```text\n", 1)[1].split("\n```", 1)[0]
+    assert PREPARE_SIGN_OFF_PROMPT == text
+
+
+def test_handoff_shows_built_board_risk_and_limit():
+    review = {"revision": "a", "kicad": {"state": "unknown", "problems": []},
+              "package": {"state": "not_run", "blockers": []}, "items": [
+                  {"id": "thermal", "state": "open", "why": "not_resolved", "findings": [],
+                   "disposition": {"needs": "built-board", "responsible": "owner", "action": "Measure.",
+                                   "risk": "It may overheat.", "limit": "Below 70 C."}}]}
+    text = handoff("board", review)
+    assert "Needs the built board" in text
+    assert "Risk: It may overheat" in text and "Limit: Below 70 C" in text
+    assert "Measure. Risk: It may overheat. Limit: Below 70 C." in text
+    assert "0 without a written risk" in text
 
 
 def test_handoff_describes_changes_and_measurements_without_extra_headings():

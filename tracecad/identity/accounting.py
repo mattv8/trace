@@ -41,7 +41,7 @@ AUDIT_CATEGORIES = {
     "projects": ["project.adopt", "project.save", "project.restore", "project.archive",
                  "project.unarchive", "project.member.grant", "project.member.revoke",
                  "project.access.update", "project.member.leave", "project.owner.transfer", "project.note.remove"],
-    "jobs": ["job.submit", "simulation.start", "simulation.finish", "firmware.run"],
+    "jobs": ["job.submit", "job.sign_off", "simulation.start", "simulation.finish", "firmware.run"],
 }
 _LOG = logging.getLogger(__name__)
 
@@ -370,6 +370,36 @@ def submit_job(store, name, job):
         audit(conn, principal.user_id, "job.submit", project_id=project_id,
               target_type="job", target_id=job["id"], source=principal.source)
         yield
+
+
+@contextmanager
+def admit_sign_off(store, name: str, job_id: str):
+    """Hold the project for its owner, who signs in the browser, and yield their name. None without accounts.
+
+    The row of the project stays locked meanwhile, so nothing inside may ask the database on another connection.
+    Accounts and sessions are read without a lock: other operations lock them before the project."""
+    from .scoped_store import ScopedStore
+
+    principal = current()
+    if principal is None:
+        if isinstance(store, ScopedStore):
+            require()
+        yield None
+        return
+    if principal.source != "web" or not principal.session_id:
+        raise PermissionError("Only the project owner can sign off a package, in the browser")
+    with connect(principal.db, write=True) as conn:
+        project_id, _ = project_access(conn, name, principal.user_id, "share", lock=True)
+        signer = conn.execute(
+            """SELECT u.display_name FROM users u JOIN sessions s ON s.user_id = u.id
+               WHERE u.id = %s AND u.status = 'active' AND s.id = %s AND s.revoked_at IS NULL AND s.expires_at > %s""",
+            (principal.user_id, principal.session_id, now()),
+        ).fetchone()
+        if signer is None:
+            raise PermissionError("The session has ended")
+        audit(conn, principal.user_id, "job.sign_off", project_id=project_id,
+              target_type="job", target_id=job_id, source=principal.source)
+        yield signer["display_name"]
 
 
 @dataclass(frozen=True)
