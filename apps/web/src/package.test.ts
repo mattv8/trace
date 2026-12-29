@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { Package } from './Package.tsx'
-import { copyLabel, engineeringDecisionCount, filterRevisionGroups, groupBlockers, groupJobFiles, historyFiles, jobTag, packagePath, packageRunGuard, packageView, pathStepTone, revalidatePackageView, revisionFiles } from './package'
+import { copyLabel, engineeringDecisionCount, filterRevisionGroups, groupBlockers, groupJobFiles, historyFiles, jobTag, packagePath, packageRunGuard, packageView, pathStepTone, revalidatePackageView, revisionFiles, stepDetail } from './package'
 import type { PackageView } from './package'
 import type { ChipsAnswer, ChipsState } from './chips'
 import type { FirmwareQualification } from './firmwareLive'
@@ -26,6 +26,40 @@ it('counts only explicitly classified checks decisions', () => {
     action,
     { ...action, step: 'simulation', source_kind: 'decision' },
   ])).toBe(1)
+})
+
+describe('stepDetail', () => {
+  const baseStep = { id: 'simulation' as const, label: 'Simulation', status: 'skipped' as const, detail: '' }
+
+  it('suppresses exact and simulation-prefixed skipped causes', () => {
+    const cause = 'Corners that change a BOM value: references/low.'
+    expect(stepDetail({ ...baseStep, detail: cause, skipped: [{ cause, cases: ['a/b'] }] })).toBe('')
+    expect(stepDetail({ ...baseStep, detail: `simulation: ${cause}`, skipped: [{ cause, cases: ['a/b'] }] })).toBe('')
+    expect(stepDetail({ ...baseStep, detail: `  Simulation:   ${cause}  `, skipped: [{ cause: ` ${cause} `, cases: [] }] })).toBe('')
+  })
+
+  it('preserves distinct detail on a skipped step', () => {
+    expect(stepDetail({
+      ...baseStep,
+      detail: 'simulation: Additional coverage finding',
+      skipped: [{ cause: 'Approval missing', cases: ['a/b'] }],
+    })).toBe('simulation: Additional coverage finding')
+  })
+
+  it('preserves detail when skipped has no groups or when step is not skipped', () => {
+    expect(stepDetail({
+      id: 'submission_package',
+      label: 'Submission package',
+      status: 'skipped',
+      detail: 'Withheld until blocking gates pass.',
+    })).toBe('Withheld until blocking gates pass.')
+    expect(stepDetail({
+      ...baseStep,
+      status: 'fail',
+      detail: 'simulation: Approval missing',
+      skipped: [{ cause: 'Approval missing', cases: ['a/b'] }],
+    })).toBe('simulation: Approval missing')
+  })
 })
 
 function step(id: GateStepId, overrides: Partial<GateStep> = {}): GateStep {

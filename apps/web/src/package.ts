@@ -184,6 +184,19 @@ export function statusWord(status: DisplayStepStatus): string {
   return statusWords[status]
 }
 
+export function stepDetail(step: DisplayStep): string {
+  const detail = step.detail.trim()
+  if (!detail) return ''
+  if (step.status === 'skipped' && step.skipped?.length) {
+    const normalized = detail.replace(/^simulation:\s*/i, '')
+    if (step.skipped.some(group => {
+      const cause = group.cause.trim()
+      return cause === detail || cause === normalized
+    })) return ''
+  }
+  return detail
+}
+
 export function copyLabel(state: CopyState): string {
   return { idle: 'Copy', copied: 'Copied', failed: 'Copy failed' }[state]
 }
