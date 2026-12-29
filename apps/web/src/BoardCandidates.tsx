@@ -54,6 +54,7 @@ function describe(changes: unknown[]): string {
 }
 
 const POLL_MS = 3000
+const IDLE_POLL_MS = 15000
 type LoaderProps = { project: string; revision: string; load: (project: string, revision: string) => Promise<BoardCandidate[]> }
 
 export function BoardCandidatesLoader(props: LoaderProps) {
@@ -67,23 +68,32 @@ function CandidateResults({ project, revision, load }: LoaderProps) {
   useEffect(() => {
     let active = true
     let pending = false
+    let generation = 0
     let timer: ReturnType<typeof setTimeout> | undefined
     async function refresh() {
+      if (!active || document.hidden) return
+      const request = ++generation
       try {
         const result = await load(project, revision)
-        if (!active) return
+        if (!active || request !== generation) return
         const current = result.filter(candidate => candidate.revision === revision).slice(0, 8)
         setCandidates(current)
         setError(false)
         pending = current.some(candidate => candidate.status === 'queued' || candidate.status === 'running')
       } catch {
-        if (!active) return
+        if (!active || request !== generation) return
         setError(true)
       }
-      if (pending && active) timer = setTimeout(refresh, POLL_MS)
+      if (active && !document.hidden) timer = setTimeout(refresh, pending ? POLL_MS : IDLE_POLL_MS)
     }
+    function visibilityChanged() {
+      clearTimeout(timer)
+      generation++
+      if (!document.hidden) void refresh()
+    }
+    document.addEventListener('visibilitychange', visibilityChanged)
     void refresh()
-    return () => { active = false; clearTimeout(timer) }
+    return () => { active = false; generation++; clearTimeout(timer); document.removeEventListener('visibilitychange', visibilityChanged) }
   }, [project, revision, load, retry])
   return <>
     <BoardCandidates candidates={candidates} />

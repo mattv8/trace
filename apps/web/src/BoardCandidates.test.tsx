@@ -1,5 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createRoot } from 'react-dom/client'
+import { act } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { BoardCandidates, BoardCandidatesLoader } from './BoardCandidates'
 import { createApi } from './api'
@@ -44,10 +45,11 @@ describe('BoardCandidates', () => {
 
 describe('proposal loading', () => {
   const { globals, place, someTasks } = createTestPage()
-  afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks() })
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
   it('ignores an older project response and refreshes pending proposals', async () => {
     for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+    vi.stubGlobal('document', { ...globals.document, removeEventListener: () => {} })
     const timers: (() => void)[] = []
     const originalSetTimeout = globalThis.setTimeout
     vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, delay?: number) => {
@@ -77,6 +79,7 @@ describe('proposal loading', () => {
 
   it('retains proposals and reports a failed refresh, then retries', async () => {
     for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+    vi.stubGlobal('document', { ...globals.document, removeEventListener: () => {} })
     const timers: (() => void)[] = []
     const originalSetTimeout = globalThis.setTimeout
     vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, delay?: number) => {
@@ -99,5 +102,73 @@ describe('proposal loading', () => {
     expect(place.text).not.toContain('Could not refresh')
     root.unmount()
     await someTasks()
+  })
+
+  it('polls idle and active results and resumes after hiding', async () => {
+    for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+    const listeners = new Set<() => void>()
+    const doc = { ...globals.document, hidden: false,
+      addEventListener: (name: string, listener: () => void) => { if (name === 'visibilitychange') listeners.add(listener) },
+      removeEventListener: (name: string, listener: () => void) => { if (name === 'visibilitychange') listeners.delete(listener) },
+    }
+    vi.stubGlobal('document', doc)
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    vi.useFakeTimers()
+    const proposal = { id: 'arrived', revision: 'rev', status: 'running' as const, findings: [], changes: { moved: [], nets: [], added: [], removed: [] } }
+    const load = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce([proposal]).mockResolvedValue([{ ...proposal, status: 'ready' }])
+    const root = createRoot(place as unknown as Element)
+    await act(async () => { root.render(<BoardCandidatesLoader project="board" revision="rev" load={load} />) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(14999) })
+    expect(load).toHaveBeenCalledTimes(1)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+    expect(place.text).toContain('arrived')
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
+    expect(place.text).toContain('ready')
+    await act(async () => { await vi.advanceTimersByTimeAsync(15000) })
+    expect(load).toHaveBeenCalledTimes(4)
+    doc.hidden = true
+    await act(async () => { listeners.forEach(listener => listener()); await vi.advanceTimersByTimeAsync(30000) })
+    expect(load).toHaveBeenCalledTimes(4)
+    doc.hidden = false
+    await act(async () => { listeners.forEach(listener => listener()) })
+    expect(load).toHaveBeenCalledTimes(5)
+    await act(async () => { root.unmount(); await vi.advanceTimersByTimeAsync(30000) })
+    expect(load).toHaveBeenCalledTimes(5)
+    expect(listeners.size).toBe(0)
+    vi.useRealTimers()
+  })
+
+  it('ignores hidden and unmounted answers after returning or remounting', async () => {
+    for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+    const listeners = new Set<() => void>()
+    const doc = { ...globals.document, hidden: false,
+      addEventListener: (name: string, listener: () => void) => { if (name === 'visibilitychange') listeners.add(listener) },
+      removeEventListener: (name: string, listener: () => void) => { if (name === 'visibilitychange') listeners.delete(listener) },
+    }
+    vi.stubGlobal('document', doc)
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    vi.useFakeTimers()
+    const proposal = { id: 'fresh', revision: 'rev', status: 'ready' as const, findings: [], changes: { moved: [], nets: [], added: [], removed: [] } }
+    let answerOld!: (value: typeof proposal[]) => void
+    let answerHidden!: (value: typeof proposal[]) => void
+    const load = vi.fn()
+      .mockReturnValueOnce(new Promise(resolve => { answerOld = resolve }))
+      .mockReturnValueOnce(new Promise(resolve => { answerHidden = resolve }))
+      .mockResolvedValue([proposal])
+    let root = createRoot(place as unknown as Element)
+    await act(async () => { root.render(<BoardCandidatesLoader project="board" revision="rev" load={load} />) })
+    await act(async () => { root.unmount() })
+    root = createRoot(place as unknown as Element)
+    await act(async () => { root.render(<BoardCandidatesLoader project="board" revision="rev" load={load} />) })
+    doc.hidden = true
+    await act(async () => { listeners.forEach(listener => listener()) })
+    doc.hidden = false
+    await act(async () => { listeners.forEach(listener => listener()) })
+    expect(place.text).toContain('fresh')
+    await act(async () => { answerOld([]); answerHidden([]) })
+    expect(place.text).toContain('fresh')
+    await act(async () => { root.unmount(); await vi.advanceTimersByTimeAsync(30000) })
+    expect(load).toHaveBeenCalledTimes(3)
+    vi.useRealTimers()
   })
 })
