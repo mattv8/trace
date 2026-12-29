@@ -22,6 +22,38 @@ def definition():
     }
 
 
+@pytest.fixture
+def sot666():
+    return {
+        "source": "Package drawing",
+        "courtyard": {"x": -2, "y": -2, "width": 4, "height": 4},
+        "outline": {"x": -0.8, "y": -0.7, "width": 1.6, "height": 1.4},
+        "pads": [{"number": str(i + 1), "x": -0.8 if i < 3 else 0.8,
+                  "y": (i % 3 - 1) * 0.5, "width": 0.99, "height": 0.30,
+                  "shape": "roundrect", "roundrect_rratio": 0.25} for i in range(6)],
+    }
+
+
+def test_sot666_roundrect_native_pad_geometry(sot666):
+    from shapely.geometry import Point
+
+    node = footprint_node("sot666", sot666)
+    pads = [item for item in node if isinstance(item, list) and str(item[0]) == "pad"]
+    assert len(pads) == 6
+    assert all(next(item[1] for item in pad if isinstance(item, list)
+                    and str(item[0]) == "roundrect_rratio") == 0.25 for pad in pads)
+    geometry = pcb._pad_geometry(pads[0], {"footprint": "Project:sot666", "x": 0, "y": 0})[0]
+    assert geometry.bounds == pytest.approx((-1.295, -0.65, -0.305, -0.35))
+    assert not geometry.covers(Point(-1.294, -0.649))
+
+
+@pytest.mark.parametrize("ratio", [0, -0.1, 0.6, None])
+def test_sot666_rejects_invalid_roundrect_ratio(sot666, ratio):
+    sot666["pads"][0]["roundrect_rratio"] = ratio
+    with pytest.raises(ValidationError):
+        ProjectFootprint.model_validate(sot666)
+
+
 def test_native_node_roundtrip_and_geometry(definition):
     node = footprint_node("example", definition)
     assert sexpdata.loads(sexpdata.dumps(node)) == node
@@ -68,6 +100,136 @@ def test_containment_respects_native_precision(definition):
     definition["pads"][0]["x"] = 0.200002
     with pytest.raises(ValidationError, match="pads must fit"):
         ProjectFootprint.model_validate(definition)
+
+
+def test_roundrect_pad_options_and_fab_reference(definition):
+    definition["outline"] = {"x": 0.7, "y": -1, "width": 2, "height": 2}
+    definition["pads"][0].update(shape="roundrect", roundrect_rratio=0.25, angle=45,
+                                 solder_mask_margin=0.05, solder_paste_margin=-0.02,
+                                 solder_paste_margin_ratio=-0.1, paste=False)
+    node = footprint_node("example", definition)
+    pad = next(item for item in node if str(item[0]) == "pad")
+    assert [str(item[0]) for item in pad[4:]] == [
+        "at", "size", "roundrect_rratio", "layers", "solder_mask_margin",
+        "solder_paste_margin", "solder_paste_margin_ratio",
+    ]
+    assert "F.Paste" not in next(item for item in pad if isinstance(item, list) and str(item[0]) == "layers")
+    ref = next(item for item in node if str(item[0]) == "property" and item[1] == "Reference")
+    assert [str(x) for x in ref[3]] == ["at", "1.7", "0.0"]
+    assert not any(isinstance(item, list) and str(item[0]) == "hide" for item in ref)
+    assert any(str(item[0]) == "fp_circle" for item in node)
+
+
+@pytest.mark.parametrize("ratio", [None, 0, -0.1, 0.6])
+def test_roundrect_requires_valid_radius(definition, ratio):
+    definition["pads"][0].update(shape="roundrect", roundrect_rratio=ratio)
+    with pytest.raises(ValidationError):
+        ProjectFootprint.model_validate(definition)
+
+
+def test_radius_forbidden_for_other_shapes(definition):
+    definition["pads"][0]["roundrect_rratio"] = 0.25
+    with pytest.raises(ValidationError, match="roundrect_rratio is only valid for roundrect pads"):
+        ProjectFootprint.model_validate(definition)
+
+
+def test_roundrect_missing_ratio_has_specific_error(definition):
+    definition["pads"][0]["shape"] = "roundrect"
+    with pytest.raises(ValidationError, match="roundrect pads require roundrect_rratio"):
+        ProjectFootprint.model_validate(definition)
+
+
+def test_roundrect_geometry_excludes_sharp_corner(definition):
+    from shapely.geometry import Point
+
+    definition["pads"][0].update(shape="roundrect", roundrect_rratio=0.25)
+    pad = next(item for item in footprint_node("example", definition) if str(item[0]) == "pad")
+    component = {"footprint": "Project:example", "x": 0, "y": 0}
+    shape, _, _ = pcb._pad_geometry(pad, component)
+    assert not shape.covers(Point(-1.49, 0.49))
+
+
+def test_legacy_circle_route_fingerprint_keeps_rectangular_envelope(definition):
+    from shapely.geometry import box
+
+    from tracecad.routed import fingerprint
+
+    pad = next(item for item in footprint_node("example", definition) if str(item[0]) == "pad")
+    component = {"ref": "U1", "footprint": "Project:example", "x": 0, "y": 0, "pins": {"1": "a"}}
+    placed = pcb._placed_pads(component, [pad], [pcb._pad_geometry(pad, component)])
+    old = [{**placed[0], "shape": box(-1.5, -0.5, -0.5, 0.5)}]
+    old[0].pop("fingerprint_shape", None)
+    assert fingerprint(placed, [], 10, 10) == fingerprint(old, [], 10, 10)
+
+
+def test_shifted_drilled_oval_fingerprint_keeps_legacy_copper(definition):
+    from tracecad.routed import fingerprint
+
+    pad = sexpdata.loads('(pad "1" thru_hole oval (at 0 0) (size 2 1) '
+                         '(drill 0.5 (offset 0.1 0)) (layers "*.Cu" "*.Mask"))')
+    component = {"ref": "U1", "footprint": "Project:example", "x": 0, "y": 0, "pins": {"1": "a"}}
+    placed = pcb._placed_pads(component, [pad], [pcb._pad_geometry(pad, component)])
+    rectangular = list(pad)
+    rectangular[3] = sexpdata.Symbol("rect")
+    old_shape, center, _ = pcb._pad_geometry(rectangular, component)
+    old_drill = pcb._drilled_pad(pad, component, old_shape, center)
+    old = [{**placed[0], "shape": old_shape, **old_drill}]
+    old[0].pop("fingerprint_shape", None)
+    old[0].pop("fingerprint_copper_shape", None)
+    assert fingerprint(placed, [], 10, 10) == fingerprint(old, [], 10, 10)
+
+
+def test_project_roundrect_route_fingerprint_follows_radius(definition):
+    from shapely.geometry import Point
+
+    from tracecad.routed import fingerprint
+
+    def placed_for(shape, **options):
+        definition["pads"][0].pop("roundrect_rratio", None)
+        definition["pads"][0].update(shape=shape, **options)
+        node = footprint_node("example", definition)
+        pad = next(item for item in node if str(item[0]) == "pad")
+        component = {"ref": "U1", "footprint": "Project:example", "x": 0, "y": 0, "pins": {"1": "a"}}
+        return pcb._placed_pads(component, [pad], [pcb._pad_geometry(pad, component)])
+
+    coarse = placed_for("roundrect", roundrect_rratio=0.25)
+    assert not coarse[0]["shape"].covers(Point(-1.49, 0.49))
+    assert fingerprint(coarse, [], 10, 10) != fingerprint(placed_for("roundrect", roundrect_rratio=0.10), [], 10, 10)
+    assert fingerprint(coarse, [], 10, 10) != fingerprint(placed_for("rect"), [], 10, 10)
+
+
+def test_library_roundrect_keeps_rectangular_envelope():
+    from shapely.geometry import box
+
+    from tracecad.routed import fingerprint
+
+    component = {"ref": "C1", "footprint": "Capacitor_SMD:C_1206_3216Metric", "x": 0, "y": 0, "pins": {"1": "a"}}
+    rounded = sexpdata.loads('(pad "1" smd roundrect (at 0 0) (size 1.6 1.0) '
+                             '(layers "F.Cu" "F.Paste" "F.Mask") (roundrect_rratio 0.25))')
+    rectangular = sexpdata.loads('(pad "1" smd rect (at 0 0) (size 1.6 1.0) '
+                                 '(layers "F.Cu" "F.Paste" "F.Mask"))')
+    placed = pcb._placed_pads(component, [rounded], [pcb._pad_geometry(rounded, component)])
+    plain = pcb._placed_pads(component, [rectangular], [pcb._pad_geometry(rectangular, component)])
+    assert placed[0]["shape"].equals(box(-0.8, -0.5, 0.8, 0.5))
+    assert fingerprint(placed, [], 10, 10) == fingerprint(plain, [], 10, 10)
+
+
+@pytest.mark.parametrize("shape", ["rect", "circle", "oval"])
+def test_legacy_pad_serialization_and_digest_unchanged(definition, shape):
+    from tracecad.qualification import design_digest
+
+    definition["pads"][0]["shape"] = shape
+    normalized = ProjectFootprint.model_validate(definition).model_dump(exclude_none=True)
+    previous = copy.deepcopy(definition)
+    for rectangle in (previous["outline"], previous["courtyard"]):
+        for key in ("x", "y", "width", "height"):
+            rectangle[key] = float(rectangle[key])
+    for pad in previous["pads"]:
+        for key in ("x", "y", "width", "height", "drill"):
+            if key in pad:
+                pad[key] = float(pad[key])
+    assert normalized == previous
+    assert design_digest(normalized) == design_digest(previous)
 
 
 def test_placed_pad_budget_counts_each_instance_and_other_pins(definition):

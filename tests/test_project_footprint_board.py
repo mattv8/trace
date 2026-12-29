@@ -44,6 +44,95 @@ def test_board_uses_project_geometry(tmp_path):
                and node[1] == "Project:part" for node in board)
 
 
+def test_roundrect_rotated_placement_roundtrip(tmp_path):
+    from tracecad import board_import
+
+    data = design()
+    data["layers"] = 4
+    data["project_footprints"]["part"]["pads"][0].update(
+        shape="roundrect", roundrect_rratio=0.25, angle=30, solder_mask_margin=0.05, paste=False
+    )
+    first = tmp_path / "first.kicad_pcb"
+    second = tmp_path / "second.kicad_pcb"
+    write_board(data, first)
+    changed = deepcopy(data)
+    changed["components"][0]["rotation"] = 90
+    write_board(changed, second)
+    base = sexpdata.loads(first.read_text())
+    edited = sexpdata.loads(second.read_text())
+    board_import.import_board(data, base, edited)
+    assert data["components"][0]["rotation"] == 90
+    board_import.verify_geometry(base, edited, set())
+
+
+def test_sot666_rotated_pad_clearance_and_board_roundtrip(tmp_path):
+    from math import sqrt
+
+    from shapely import affinity
+    from shapely.geometry import LineString, box
+
+    from tracecad import board_import, pcb, routed
+
+    data = design()
+    data["layers"] = 4
+    component = data["components"][0]
+    component["rotation"] = 90
+    component["pins"] = {str(i): f"N{i}" for i in range(1, 7)}
+    definition = data["project_footprints"]["part"]
+    definition["pads"] = [
+        {"number": str(i + 1), "x": -0.8 if i < 3 else 0.8, "y": (i % 3 - 1) * 0.5,
+         "width": 0.99, "height": 0.30, "shape": "roundrect", "roundrect_rratio": 0.25,
+         **({"angle": 45} if i == 0 else {})}
+        for i in range(6)
+    ]
+    before = tmp_path / "before.kicad_pcb"
+    after = tmp_path / "after.kicad_pcb"
+    write_board(data, before)
+    changed = deepcopy(data)
+    changed["components"][0]["rotation"] = 180
+    write_board(changed, after)
+    base = sexpdata.loads(before.read_text())
+    edited = sexpdata.loads(after.read_text())
+    board_import.import_board(data, base, edited)
+    board_import.verify_geometry(base, edited, set())
+    assert data["components"][0]["rotation"] == 180
+
+    component["rotation"] = 90
+    pad = pcb.place_part(component, {"part": definition}).pads[0]
+    offset = 0.28 / sqrt(2)
+    segment = LineString([(0.495 + offset, 0.15 + offset), (0.5 + offset, 0.155 + offset)])
+    segment = affinity.rotate(segment, 45, origin=(0, 0))
+    segment = affinity.translate(segment, *pad["center"])
+    points = list(segment.coords)
+    route = {"segments": [["A", *points[0], *points[1], "F.Cu", 0.2]], "vias": []}
+    other = {"net": "A", "shape": box(15, 15, 16, 16), "front": True, "through": False}
+    assert not routed.validate(route, [pad, other], [], 20, 20)[2]
+    sharp = box(-0.495, -0.15, 0.495, 0.15)
+    sharp = affinity.translate(affinity.rotate(sharp, 45, origin=(0, 0)), *pad["center"])
+    assert routed.validate(route, [{**pad, "shape": sharp}, other], [], 20, 20)[2]
+
+
+@pytest.mark.skipif(not shutil.which("kicad-cli"), reason="KiCad CLI unavailable")
+@pytest.mark.kicad
+def test_sot666_native_kicad_parity(tmp_path):
+    source, output = tmp_path / "source", tmp_path / "output"
+    source.mkdir()
+    data = design()
+    data["components"][0].update(rotation=90, pins={str(i): f"N{i}" for i in range(1, 7)})
+    data["project_footprints"]["part"]["pads"] = [
+        {"number": str(i + 1), "x": -0.8 if i < 3 else 0.8, "y": (i % 3 - 1) * 0.5,
+         "width": 0.99, "height": 0.30, "shape": "roundrect", "roundrect_rratio": 0.25,
+         **({"angle": 45} if i == 0 else {})}
+        for i in range(6)
+    ]
+    findings = generate(data, source)
+    result = run_job(source, output, "checks", findings)
+    assert not any(f["code"] in {"kicad_command_failed", "job_failed", "footprint_unavailable", "parity_unavailable"}
+                   for f in result["findings"]), result
+    report = json.loads((output / "parity.json").read_text())
+    assert report["schematic_parity"] == []
+
+
 def test_project_footprint_artwork_uses_revision_geometry(tmp_path, monkeypatch):
     from tracecad import pcb
     from tracecad.artwork import inspect_artwork

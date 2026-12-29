@@ -18,6 +18,7 @@ from .kicad_libraries import EDGE_ESP, EDGE_USB, PCB_FORMAT_VERSION, edge_footpr
 from .multilayer import TWO_LAYERS, VIA_DRILL_MM, VIA_RADIUS_MM, route_multilayer
 from .project_footprints import footprint_node
 from .routing import TRACE_WIDTH, Hole, pad_copper, route_nets
+from .sim.parasitics.kicad import rounded_box
 from .sim.parasitics.outlines import drawn, hole
 
 S = sexpdata.Symbol
@@ -106,7 +107,18 @@ def _pad_geometry(pad, component):
     if sx <= 0 or sy <= 0 or not all(math.isfinite(v) for v in (x, y, sx, sy)):
         raise ValueError("Invalid pad geometry")
     angle = float(at[3]) if len(at) > 3 else 0
-    shape = box(x - sx / 2, y - sy / 2, x + sx / 2, y + sy / 2)
+    kind = str(pad[3])
+    ratio_node = _item(pad, "roundrect_rratio")
+    ratio = float(ratio_node[1]) if kind == "roundrect" and ratio_node else (
+        0.5 if kind in {"circle", "oval", "roundrect"} else 0
+    )
+    if not math.isfinite(ratio) or not 0 <= ratio <= 0.5:
+        raise ValueError("Invalid pad corner ratio")
+    if str(component.get("footprint", "")).startswith("Project:"):
+        shape = rounded_box((x, y), sx, sy, ratio * min(sx, sy), 0)
+    else:
+        # Library footprints keep their historical rectangular envelope, so their routing stays unchanged.
+        shape = box(x - sx / 2, y - sy / 2, x + sx / 2, y + sy / 2)
     shape = affinity.rotate(shape, -angle, origin=(x, y))
     rotation = float(component.get("rotation", 0))
     shape = affinity.rotate(shape, rotation, origin=(0, 0))
@@ -311,9 +323,17 @@ def _placed_pads(component, pads, geometry):
                         and set(_item(pad, "layers")[1:]) <= {"F.Paste", "B.Paste", "F.Mask", "B.Mask"})
         through = str(pad[2]) != "smd"
         drill = _drilled_pad(pad, component, shape, center) if through else {}
+        stamp = {}
+        if str(component.get("footprint", "")).startswith("Project:") and str(pad[3]) in {"circle", "oval"}:
+            rectangular = list(pad)
+            rectangular[3] = S("rect")
+            stamp["fingerprint_shape"] = _pad_geometry(rectangular, component)[0]
+            if through and "copper_shape" in drill:
+                legacy_drill = _drilled_pad(pad, component, stamp["fingerprint_shape"], center)
+                stamp["fingerprint_copper_shape"] = legacy_drill["copper_shape"]
         result.append({"net": net, "ref": component["ref"], "number": number, "no_connect": no_connect,
                        "shape": shape, "center": center, "front": front,
-                       "through": through, "stencil_only": stencil_only, **drill})
+                       "through": through, "stencil_only": stencil_only, **drill, **stamp})
     return result
 
 

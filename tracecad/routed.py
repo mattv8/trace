@@ -46,7 +46,7 @@ def _drill_stamp(pad):
     stamp = {"hole": {"axis": _geometry_stamp(hole.axis),
                       "radius": round(hole.radius, 6), "plated": hole.plated}}
     if "copper_shape" in pad:
-        copper = pad_copper(pad)
+        copper = pad.get("fingerprint_copper_shape", pad_copper(pad))
         stamp["copper_shape"] = _geometry_stamp(copper) if copper is not None else None
     return stamp
 
@@ -58,7 +58,7 @@ class Fingerprints:
         self._identities = [(pad.get("ref"), pad.get("number")) for pad in pads]
         self._content = {
             "width": float(width), "height": float(height),
-            "pads": [{"shape": _geometry_stamp(pad["shape"]), "center": [round(float(value), 6) for value in pad["center"]],
+            "pads": [{"shape": _geometry_stamp(pad.get("fingerprint_shape", pad["shape"])), "center": [round(float(value), 6) for value in pad["center"]],
                       "net": "" if pad.get("no_connect", False) else pad["net"], "front": pad["front"],
                       "through": pad["through"], "stencil_only": pad.get("stencil_only", False)}
                      for pad in pads],
