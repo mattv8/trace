@@ -400,6 +400,13 @@ def _judged_within(allowance: Allowance, design: dict, settings: dict, record: b
             return bench, corner, compiled, solved.judged()
 
 
+def enrich_checks(spec: dict, checks: list[dict]) -> list[dict]:
+    """Attach declared requirement text and assumption status to report checks."""
+    return [{**check, "requirement_text": spec["requirements"][check["requirement"]],
+             "assumed": check["requirement"] in (spec.get("assumed_requirements") or [])}
+            if check.get("requirement") in spec.get("requirements", {}) else check for check in checks]
+
+
 def run(design: dict, settings: dict, allowance: Allowance | None = None, record: bool = False) -> dict:
     """The report of the selected bench and corner. A circuit that cannot run gives one that says why.
 
@@ -424,10 +431,7 @@ def run(design: dict, settings: dict, allowance: Allowance | None = None, record
     limitations = list(dict.fromkeys(limitations))
     if verdict.samples > DISPLAY_POINTS:
         limitations.append("Display samples reduced; checks use full solver data.")
-    spec = design["simulation_spec"]
-    checks = [{**check, "requirement_text": spec["requirements"][check["requirement"]],
-               "assumed": check["requirement"] in (spec.get("assumed_requirements") or [])}
-              if check.get("requirement") in spec.get("requirements", {}) else check for check in verdict.checks]
+    checks = enrich_checks(design["simulation_spec"], verdict.checks)
     return {**wave, "status": "simulated", "waveform_sha256": verdict.waveform_sha256,
             "compiled_sha256": _hash(compiled),
             "models": {ref: model["digest"] for ref, model in compiled["models"].items()},

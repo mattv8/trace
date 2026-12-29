@@ -24,6 +24,9 @@ oscillator corner: Trace closes about a dozen loops and solves the circuit hundr
 emulator runs or circuit solutions work side by side.
 `tracecad couple <project>` takes a stored project instead of a file.
 
+Each check linked to a declared requirement includes its `requirement_text` and an `assumed` boolean.
+These labels do not change whether the check passes, fails or remains unknown.
+
 | Example | Circuit | Try |
 |---|---|---|
 | `oscillator.json` with `lab-oscillator` | The firmware drives the opposite of what a comparator tells it, once that has lasted for 100 µs. An RC network sets the period. | All corners pass. The period follows R2 and C4. |
