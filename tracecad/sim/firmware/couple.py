@@ -7,6 +7,7 @@ it takes from the declaration without any proof stands beside the verdict, under
 
 from collections.abc import Callable, Sequence
 
+from ..service import enrich_checks
 from .circuit import BenchCircuit, select
 from .corner import (
     BenchSetup,
@@ -168,7 +169,10 @@ def couple(design: dict, guest: Guest, *, coupling_id: str | None = None, corner
     def circuit_for(corner: str) -> Callable[[Variant], BenchCircuit]:
         return lambda variant: BenchCircuit(design, coupling, corner, variant)
 
-    return couple_corners({name: BenchSetup(coupling, guest, circuit_for(name), name) for name in names}, horizons.pop())
+    report = couple_corners({name: BenchSetup(coupling, guest, circuit_for(name), name) for name in names}, horizons.pop())
+    for corner in report["corners"]:
+        corner["checks"] = enrich_checks(design["simulation_spec"], corner["checks"])
+    return report
 
 
 if __name__ == "__main__":

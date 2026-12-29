@@ -9,6 +9,21 @@ import type { FirmwareEvidenceRecordView, FirmwareEvidenceView } from './labFirm
 import { DIGEST_RECORD, DIGEST_TRACE, NOT_EVIDENCE, gate, pinTrace, record, scenario, view } from './labFirmware.fixtures.test-utils'
 
 describe('acceptance profile evidence', () => {
+  it.each([true, false])('marks diagnostic scenarios without hiding failed checks (passed=%s)', (passed) => {
+    const checks = [{ name: 'modelled', status: 'fail' as const, detail: 'unmodelled write' }]
+    const item = record({ gates: [gate({ gate: 'firmware-faults', diagnostic_cases: ['diag'] })],
+      scenarios: [scenario({ id: 'diag', passed, checks }), scenario({ id: 'other', passed: true })] })
+    const root = loaded([item])
+    const diagnostic = all(root, (element) => element.attrs['data-scenario-id'] === 'diag')[0]
+    const other = all(root, (element) => element.attrs['data-scenario-id'] === 'other')[0]
+    expect(textOf(diagnostic)).toContain('Diagnostic only')
+    expect(textOf(diagnostic)).toContain('APP CPU')
+    expect(textOf(diagnostic)).toContain('unmodelled write')
+    expect(textOf(diagnostic)).toContain('Fail')
+    expect(textOf(other)).not.toContain('Diagnostic only')
+    expect(textOf(all(root, (element) => element.attrs['data-gate-id'] === 'firmware-faults')[0])).toContain('Recorded')
+  })
+
   it('describes profile fixture emulation without claiming the real IDF driver', () => {
     const profile = record({ acceptance_profile: { version: 1, sha256: 'a'.repeat(64) } })
     const profileRoot = loaded([profile])

@@ -180,6 +180,18 @@ def test_record_projection_gates_faults_and_steering(project):
                                  "gpio": 25, "closure_ns": None, "window_ns": 10}
 
 
+def test_diagnostic_cases_are_projected_only_when_present(project, monkeypatch):
+    from tracecad.lab_evidence import firmware_view
+
+    store, _ = project
+    save_record(store, record(*GATE_CASES[0][1:]))
+    evaluate = evidence.evaluate
+    monkeypatch.setattr(evidence, "evaluate", lambda *args: evaluate(*args).model_copy(
+        update={"diagnostic_cases": ["A1"]}))
+    item = firmware_view(store, "garage-controller")["records"][0]
+    assert item["gates"][0]["diagnostic_cases"] == ["A1"]
+
+
 def test_network_record_is_shown_on_non_garage_project_with_suite_titles(project, monkeypatch):
     from tracecad import lab, lab_evidence
 

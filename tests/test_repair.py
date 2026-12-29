@@ -82,6 +82,19 @@ def test_search_budget_is_reported_without_partial_routing(board, monkeypatch):
     assert result["findings"][0]["code"] == "route_budget"
 
 
+def test_repair_area_must_cover_the_offset_land(board, tmp_path):
+    (tmp_path / "X.pretty/Y.kicad_mod").write_text(
+        '(footprint "Y" (layer "F.Cu") '
+        '(pad "1" thru_hole rect (at 0 0) (size 1.5 1.5) (drill 0.6 (offset 0.4 0)) (layers "*.Cu" "*.Mask")))'
+    )
+    routing = {"segments": [], "vias": []}
+    clipped = repair(board, routing, ["SENSOR"], [2, 4, 18, 6])
+    assert "routing" not in clipped
+    assert clipped["findings"][0]["code"] == "invalid_repair"
+    inside = repair(board, routing, ["SENSOR"], [2, 4, 18.2, 6])
+    assert not inside["findings"]
+
+
 def test_area_does_not_delete_selected_copper_outside_it(board):
     routing = {"segments": [["SENSOR", 2, 5, 3, 5, "F.Cu"]], "vias": []}
     result = repair(board, routing, ["SENSOR"], [2.5, 4, 18, 6])

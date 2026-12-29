@@ -2,27 +2,22 @@ import copy
 import csv
 import hashlib
 import json
-import re
 import shutil
 import zipfile
-from html import unescape
 from pathlib import Path
 
 import pytest
 from pypdf import PdfWriter
 
-from tracecad import pcbway, qualification
+from tracecad import pcbway
 from tracecad.circuits.garage import policy
 from tracecad.firmware.inventory import inventory
 from tracecad.firmware.qualification import digest as firmware_digest
 from tracecad.firmware.qualification import evaluate
-from tracecad.manufacturing import qualify
-
-REVISION = "a" * 32
 
 
-def package(directory, design, revision=REVISION, findings=()):
-    """The gate of a run with passing firmware, whose simulation gave the report that is stored now."""
+def prepare_qualified(directory, design, revision, findings):
+    """Exercise artifact checks with passing, policy-evaluated firmware evidence."""
     mcus = inventory(design)
     assignments, scenarios, runs = {}, {}, []
     for mcu in mcus:
@@ -41,16 +36,9 @@ def package(directory, design, revision=REVISION, findings=()):
     snapshot = {"assignments": assignments, "scenarios": scenarios, "runs": runs}
     evaluation = evaluate(design, revision, snapshot)
     firmware = {"revision": revision, "design_sha256": firmware_digest(design), "evaluation": evaluation}
-    report = json.loads((directory / pcbway.SIMULATION).read_text())
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(qualification, "simulate", lambda *_: report)
-        return qualify(directory, design, revision, list(findings), firmware)
+    return pcbway.prepare(directory, design, revision, findings, firmware=firmware)
 
-
-def messages(directory, design, revision=REVISION, findings=()):
-    return [blocker["message"] for blocker in package(directory, design, revision, findings)["blockers"]]
-
-
+REVISION = "a" * 32
 EXPECTED_ARCHIVE = {
     "board-F_Cu.gtl",
     "board-B_Cu.gbl",
@@ -312,16 +300,10 @@ def ready(tmp_path):
     return directory, design
 
 
-def test_a_run_without_points_waits_for_a_sign_off_with_an_allowlisted_archive(ready):
+def test_eligible_design_writes_allowlisted_submission(ready):
     directory, design = ready
-    gate = package(directory, design)
-    assert (gate["status"], gate["points"], gate["sign_off"]) == ("needs_sign_off", [], None)
-    assert gate["submission_files"] == []
-    archive_path = directory / pcbway.SUBMISSION
-    assert gate["submission_sha256"] == hashlib.sha256(archive_path.read_bytes()).hexdigest()
-    assert {step["status"] for step in gate["steps"]} == {"pass"}
-    assert gate["simulation"] == {"passed": len(passing_garage_runs()), "cases": len(passing_garage_runs())}
-    with zipfile.ZipFile(archive_path) as archive:
+    assert prepare_qualified(directory, design, REVISION, []) == []
+    with zipfile.ZipFile(directory / "pcbway-submission.zip") as archive:
         assert set(archive.namelist()) == EXPECTED_ARCHIVE
     cpl = archive_text(directory, "pcbway-cpl.csv")
     assert "U1,7.000,-12.600,Top,0" in cpl
@@ -330,6 +312,27 @@ def test_a_run_without_points_waits_for_a_sign_off_with_an_allowlisted_archive(r
         directory, "pcbway-bom.csv"
     )
     assert REVISION in archive_text(directory, "pcbway-checklist.md")
+
+
+def test_board_only_features_are_not_bought_or_placed(ready):
+    directory, design = ready
+    design["components"].append({
+        "ref": "H1", "value": "hole", "footprint": "MountingHole:M3",
+        "x": 5, "y": 5, "rotation": 0, "assembly": "board-only",
+    })
+    assert pcbway._bom_reasons(directory, design) == []
+    assert pcbway._placement_reasons(directory, design) == []
+    assert all("H1" not in row["Designator"] for row in pcbway._bom_rows(design))
+    assert all(row["Designator"] != "H1" for row in pcbway._cpl_rows(design))
+
+
+def test_board_only_feature_outside_board_still_blocks(ready):
+    directory, design = ready
+    design["components"].append({
+        "ref": "H1", "value": "hole", "footprint": "MountingHole:M3",
+        "x": -1, "y": 5, "rotation": 0, "assembly": "board-only",
+    })
+    assert "placement: H1 is outside the board" in pcbway._placement_reasons(directory, design)
 
 
 def test_real_exported_placement_matches_native_frame(tmp_path):
@@ -369,7 +372,7 @@ def test_real_exported_placement_matches_native_frame(tmp_path):
     directory = tmp_path / "real"
     write_artifacts(directory, design)
     (directory / "position.csv").write_text(REAL_POSITION)
-    assert messages(directory, design) == []
+    assert prepare_qualified(directory, design, REVISION, []) == []
     cpl = archive_text(directory, "pcbway-cpl.csv")
     assert "J2,36.540,-6.980,Top,270" in cpl
     assert "J3,2.450,-23.900,Top,0" in cpl
@@ -377,7 +380,7 @@ def test_real_exported_placement_matches_native_frame(tmp_path):
 
 def test_cpl_is_unshifted_native_frame_not_lower_left(ready):
     directory, design = ready
-    messages(directory, design)
+    prepare_qualified(directory, design, REVISION, [])
     cpl = archive_text(directory, "pcbway-cpl.csv")
     assert "17.400" not in cpl
     assert "U1,7.000,-12.600" in cpl
@@ -385,13 +388,13 @@ def test_cpl_is_unshifted_native_frame_not_lower_left(ready):
 
 def test_checklist_documents_origin_units_axis_and_rotation(ready):
     directory, design = ready
-    messages(directory, design)
+    prepare_qualified(directory, design, REVISION, [])
     checklist = (directory / "pcbway-checklist.md").read_text()
     assert "top-left corner" in checklist
     assert "Units: mm" in checklist
     assert "Y increases upward (Y = -design y)" in checklist
     assert "Rotation = -design rotation, modulo 360" in checklist
-    assert "waits for the owner's sign-off" in checklist and "blocked" not in checklist
+    assert "blocked" not in checklist.split("## Blockers")[0]
 
 
 def test_shifted_outline_blocks(ready):
@@ -399,7 +402,7 @@ def test_shifted_outline_blocks(ready):
     # Same rectangle shifted to Y 0..30, as a lower-left origin export would produce.
     shifted = "%FSLAX46Y46*%\n%MOMM*%\nX0Y0D02*\nX40000000Y0D01*\nX40000000Y30000000D01*\nX0Y30000000D01*\nM02*\n"
     (directory / "board-Edge_Cuts.gm1").write_text(shifted)
-    reasons = messages(directory, design)
+    reasons = prepare_qualified(directory, design, REVISION, [])
     assert any(item.startswith("outline: Edge_Cuts does not span") for item in reasons)
 
 
@@ -407,20 +410,18 @@ def test_drill_outside_board_blocks(ready):
     directory, design = ready
     (directory / "board.drl").write_text(REAL_DRILL.replace("X2.45Y-23.9", "X2.45Y5.0"))
     assert (
-        "Some holes are outside the board (board.drl)."
-        in messages(directory, design)
+        "drill: board.drl has holes outside the board origin frame"
+        in prepare_qualified(directory, design, REVISION, [])
     )
 
 
 def test_checklist_written_when_archive_blocked(ready):
     directory, design = ready
     (directory / "pcbway-submission.zip").write_bytes(b"stale")
-    (directory / "board-F_Cu.gtl").unlink()
-    gate = package(directory, design)
-    assert gate["status"] == "blocked" and gate["submission_sha256"] is None
+    assert prepare_qualified(directory, design, "b" * 32, [])
     assert not (directory / "pcbway-submission.zip").exists()
-    checklist = unescape((directory / "pcbway-checklist.md").read_text())
-    assert "**blocked**" in checklist and "file: board-F_Cu.gtl missing or empty" in checklist
+    checklist = (directory / "pcbway-checklist.md").read_text()
+    assert "blocked" in checklist and "simulation: revision does not match" in checklist
 
 
 def test_placement_tolerances_are_separate(ready):
@@ -442,14 +443,16 @@ def test_placement_tolerances_are_separate(ready):
 @pytest.mark.parametrize("revision", ["", "   "])
 def test_empty_revision_blocks(ready, revision):
     directory, design = ready
-    assert messages(directory, design, revision) == ["revision: missing"]
+    assert prepare_qualified(directory, design, revision, []) == ["revision: missing"]
     assert not (directory / "pcbway-submission.zip").exists()
 
 
 def test_empty_simulation_revision_blocks(ready):
     directory, design = ready
     write_simulation(directory, design, revision="")
-    assert "simulation: revision does not match the current revision" in pcbway._simulation_reasons(directory, design, REVISION)
+    assert "simulation: revision does not match the current revision" in prepare_qualified(
+        directory, design, REVISION, []
+    )
 
 
 @pytest.mark.parametrize(
@@ -467,8 +470,9 @@ def test_empty_simulation_revision_blocks(ready):
 def test_mismatched_or_partial_report_blocks(ready, overrides, reason):
     directory, design = ready
     write_simulation(directory, design, **overrides)
-    reasons = pcbway._simulation_reasons(directory, design, REVISION)
+    reasons = prepare_qualified(directory, design, REVISION, [])
     assert any(reason in item for item in reasons)
+    assert not (directory / "pcbway-submission.zip").exists()
 
 
 @pytest.mark.parametrize(
@@ -495,18 +499,20 @@ def test_mismatched_or_partial_report_blocks(ready, overrides, reason):
 def test_malformed_failed_or_stale_run_blocks(ready, run, problem):
     directory, design = ready
     write_simulation(directory, design, runs=[make_run(), run])
-    reasons = pcbway._simulation_reasons(directory, design, REVISION)
+    reasons = prepare_qualified(directory, design, REVISION, [])
     assert any(item.startswith(f"simulation: run 2 {problem}") for item in reasons)
 
 
-def test_missing_stimulus_is_stale(ready):
+def test_missing_stimulus_is_stale_and_in_checklist(ready):
     directory, design = ready
     runs = passing_garage_runs()
     del runs[1]["stimulus"]
     write_simulation(directory, design, runs=runs)
     reason = "simulation: run 2 is stale: no stimulus recorded; rerun qualification"
-    reasons = pcbway._simulation_reasons(directory, design, REVISION)
+    reasons = prepare_qualified(directory, design, REVISION, [])
     assert reasons == [reason]
+    assert reason in (directory / pcbway.CHECKLIST).read_text()
+    assert not (directory / pcbway.SUBMISSION).exists()
 
 
 @pytest.mark.parametrize("stimulus", [
@@ -523,9 +529,10 @@ def test_noncanonical_stimulus_blocks_archive(ready, stimulus):
     runs = passing_garage_runs()
     runs[1]["stimulus"] = stimulus
     write_simulation(directory, design, runs=runs)
-    assert pcbway._simulation_reasons(directory, design, REVISION) == [
+    assert prepare_qualified(directory, design, REVISION, []) == [
         "simulation: run 2 was not driven by the pinned calculation"
     ]
+    assert not (directory / pcbway.SUBMISSION).exists()
 
 
 def test_unreadable_capture_blocks_archive(ready, monkeypatch):
@@ -537,7 +544,8 @@ def test_unreadable_capture_blocks_archive(ready, monkeypatch):
         raise OSError("private detail")
 
     monkeypatch.setattr(garage_model, "capture_identity", fail)
-    assert pcbway._simulation_reasons(directory, design, REVISION) == ["simulation: pinned capture unreadable"]
+    assert prepare_qualified(directory, design, REVISION, []) == ["simulation: pinned capture unreadable"]
+    assert not (directory / pcbway.SUBMISSION).exists()
 
 
 @pytest.mark.parametrize("profile", ["passive", "led"])
@@ -546,7 +554,7 @@ def test_other_profiles_do_not_require_or_examine_stimulus(ready, profile):
     run = make_run()
     del run["stimulus"]
     write_simulation(directory, design, profile=profile, runs=[run, make_run(stimulus=["invalid"])])
-    assert pcbway._simulation_reasons(directory, design, REVISION) == []
+    assert prepare_qualified(directory, design, REVISION, []) == []
 
 
 def test_export_gate_is_enforced_for_canonical_stimulus(ready, monkeypatch):
@@ -556,9 +564,10 @@ def test_export_gate_is_enforced_for_canonical_stimulus(ready, monkeypatch):
 
     directory, design = ready
     monkeypatch.setattr(evidence, "evaluate_stimulus", lambda *args, **kwargs: SimpleNamespace(passed=False))
-    reasons = pcbway._simulation_reasons(directory, design, REVISION)
+    reasons = prepare_qualified(directory, design, REVISION, [])
     assert reasons == [f"simulation: run {index} was not driven by the pinned calculation"
                        for index, _ in enumerate(passing_garage_runs(), 1)]
+    assert not (directory / pcbway.SUBMISSION).exists()
 
 
 @pytest.mark.parametrize(("original", "replacement"), [
@@ -572,24 +581,29 @@ def test_duplicate_simulation_members_block_archive(ready, original, replacement
     assert original in text
     path.write_text(text.replace(original, replacement, 1))
     assert pcbway._read_json(path) is not None
-    assert pcbway._simulation_reasons(directory, design, REVISION) == [
+    assert prepare_qualified(directory, design, REVISION, []) == [
         "simulation: simulation.json missing or unreadable"
     ]
+    assert not (directory / pcbway.SUBMISSION).exists()
 
 
-def test_an_exception_in_the_stimulus_check_is_a_reason(ready, monkeypatch):
+def test_export_gate_exception_removes_archive_and_writes_checklist(ready, monkeypatch):
     from tracecad import evidence
 
     directory, design = ready
+    (directory / pcbway.SUBMISSION).write_bytes(b"stale")
 
     def fail(*args, **kwargs):
         raise RuntimeError("private gate detail")
 
     monkeypatch.setattr(evidence, "evaluate_stimulus", fail)
-    reasons = pcbway._simulation_reasons(directory, design, REVISION)
+    reasons = prepare_qualified(directory, design, REVISION, [])
     assert reasons == [f"simulation: run {index} was not driven by the pinned calculation"
                        for index, _ in enumerate(passing_garage_runs(), 1)]
-    assert "private gate detail" not in str(reasons)
+    checklist = (directory / pcbway.CHECKLIST).read_text()
+    assert all(reason in checklist for reason in reasons)
+    assert "private gate detail" not in checklist and "private gate detail" not in str(reasons)
+    assert not (directory / pcbway.SUBMISSION).exists()
 
 
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
@@ -641,14 +655,15 @@ def test_failed_handover_continuity_check_blocks_archive(ready):
     check = next(check for check in runs[index]["checks"] if check["name"] == "Handover continuity")
     check["status"] = "fail"
     write_simulation(directory, design, runs=runs)
-    reasons = pcbway._simulation_reasons(directory, design, REVISION)
+    reasons = prepare_qualified(directory, design, REVISION, [])
     assert f"simulation: run {index + 1} has failed or unknown checks" in reasons
+    assert not (directory / pcbway.SUBMISSION).exists()
 
 
 def test_missing_simulation_blocks(ready):
     directory, design = ready
     (directory / "simulation.json").unlink()
-    assert pcbway._simulation_reasons(directory, design, REVISION) == [
+    assert prepare_qualified(directory, design, REVISION, []) == [
         "simulation: simulation.json missing or unreadable"
     ]
 
@@ -656,13 +671,17 @@ def test_missing_simulation_blocks(ready):
 def test_missing_gerber_layer_blocks(ready):
     directory, design = ready
     (directory / "board-B_Cu.gbl").unlink()
-    assert "file: board-B_Cu.gbl missing or empty" in messages(directory, design)
+    assert "file: board-B_Cu.gbl missing or empty" in prepare_qualified(
+        directory, design, REVISION, []
+    )
 
 
 def test_gerber_without_m02_blocks(ready):
     directory, design = ready
     (directory / "board-In1_Cu.g1").write_text("X0Y0D02*\n")
-    assert "file: board-In1_Cu.g1 does not end with M02*" in messages(directory, design)
+    assert "file: board-In1_Cu.g1 does not end with M02*" in prepare_qualified(
+        directory, design, REVISION, []
+    )
 
 
 def test_two_layer_board_needs_no_inner_layers(ready):
@@ -671,19 +690,23 @@ def test_two_layer_board_needs_no_inner_layers(ready):
     write_artifacts(directory, design)
     for inner in ("board-In1_Cu.g1", "board-In2_Cu.g2"):
         (directory / inner).unlink()
-    assert messages(directory, design) == []
+    assert prepare_qualified(directory, design, REVISION, []) == []
 
 
 def test_drill_without_plated_section_blocks(ready):
     directory, design = ready
     (directory / "board.drl").write_text("M48\nT1C0.3\nX1Y-1\nM30\n")
-    assert "The board has no plated holes." in messages(directory, design)
+    assert "drill: board.drl has no plated hole section" in prepare_qualified(
+        directory, design, REVISION, []
+    )
 
 
 def test_non_pdf_assembly_blocks(ready):
     directory, design = ready
     (directory / "assembly.pdf").write_text("not a pdf")
-    assert "assembly: assembly.pdf missing or not a PDF" in messages(directory, design)
+    assert "assembly: assembly.pdf missing or not a PDF" in prepare_qualified(
+        directory, design, REVISION, []
+    )
 
 
 @pytest.mark.parametrize("content", [b"%PDF-1.5\n%%EOF\n", b"%PDF-1.4 garbage"])
@@ -692,7 +715,7 @@ def test_fake_pdf_blocks(ready, content):
     (directory / "assembly.pdf").write_bytes(content)
     assert any(
         "assembly:" in reason
-        for reason in messages(directory, design)
+        for reason in prepare_qualified(directory, design, REVISION, [])
     )
 
 
@@ -702,7 +725,7 @@ def test_pdf_without_pages_blocks(ready):
         PdfWriter().write(handle)
     assert any(
         "assembly:" in reason
-        for reason in messages(directory, design)
+        for reason in prepare_qualified(directory, design, REVISION, [])
     )
 
 
@@ -712,6 +735,7 @@ def test_pdf_without_pages_blocks(ready):
         "M02*\n",
         "%TF.FileFunction,Copper,L4,Bot*%\n%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.1*%\nD10*\nX1Y-1D03*\nM02*\n",
         "%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\nX1Y-1D03*\nM02*\n",
+        "%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.1*%\nD10*\nX1Y-1D02*\nM02*\n",
         "%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.1*%\nD11*\nX1Y-1D03*\nM02*\n",
     ],
 )
@@ -720,7 +744,7 @@ def test_invalid_copper_gerber_blocks(ready, replacement):
     (directory / "board-F_Cu.gtl").write_text(replacement)
     assert any(
         "board-F_Cu.gtl" in reason
-        for reason in messages(directory, design)
+        for reason in prepare_qualified(directory, design, REVISION, [])
     )
     assert not (directory / "pcbway-submission.zip").exists()
 
@@ -730,7 +754,7 @@ def test_blank_paste_layer_is_allowed(ready):
     (directory / "board-B_Paste.gbp").write_text(
         "%TF.FileFunction,Paste,Bot*%\n%FSLAX46Y46*%\n%MOMM*%\nM02*\n"
     )
-    assert messages(directory, design) == []
+    assert prepare_qualified(directory, design, REVISION, []) == []
 
 
 def test_placement_origin_requires_sourced_decision(ready):
@@ -743,7 +767,7 @@ def test_placement_origin_requires_sourced_decision(ready):
     write_simulation(directory, design)
     assert any(
         "pcbway-placement-origin" in reason
-        for reason in messages(directory, design)
+        for reason in prepare_qualified(directory, design, REVISION, [])
     )
 
 
@@ -760,13 +784,13 @@ def test_placement_origin_must_be_a_sourced_resolved_decision(ready, field, valu
     write_simulation(directory, design)
     assert any(
         "pcbway-placement-origin" in reason
-        for reason in messages(directory, design)
+        for reason in prepare_qualified(directory, design, REVISION, [])
     )
 
 
 def test_checklist_explains_footprint_anchor_datum(ready):
     directory, design = ready
-    messages(directory, design)
+    prepare_qualified(directory, design, REVISION, [])
     checklist = (directory / "pcbway-checklist.md").read_text()
     assert "Mid X" in checklist and "Mid Y" in checklist
     assert "footprint anchor" in checklist and "off-center" in checklist
@@ -780,7 +804,9 @@ def test_bom_missing_mpn_blocks(ready):
         "R1,220,Resistor_SMD:R_0402_1005Metric,\n"
         "J2,Conn_01x06,Connector_JST:JST_GH,BM06B-GHS-TBT\n"
     )
-    assert "bom: R1 MPN differs from design" in messages(directory, design)
+    assert "bom: R1 MPN differs from design" in prepare_qualified(
+        directory, design, REVISION, []
+    )
 
 
 def test_bom_missing_component_blocks(ready):
@@ -789,7 +815,7 @@ def test_bom_missing_component_blocks(ready):
     (directory / "bom.csv").write_text(
         "\n".join(line for line in lines if not line.startswith("R1,")) + "\n"
     )
-    assert "bom: R1 missing" in messages(directory, design)
+    assert "bom: R1 missing" in prepare_qualified(directory, design, REVISION, [])
 
 
 def test_missing_position_reference_blocks(ready):
@@ -798,14 +824,18 @@ def test_missing_position_reference_blocks(ready):
     (directory / "position.csv").write_text(
         "\n".join(line for line in lines if not line.startswith("R1,")) + "\n"
     )
-    assert "R1 is not in KiCad's placement file, so the assembler will not place it." in messages(directory, design)
+    assert "placement: R1 missing from position.csv" in prepare_qualified(
+        directory, design, REVISION, []
+    )
 
 
 def test_duplicate_position_reference_blocks(ready):
     directory, design = ready
     lines = (directory / "position.csv").read_text().splitlines()
     (directory / "position.csv").write_text("\n".join([*lines, lines[1]]) + "\n")
-    assert "placement: duplicate reference U1" in messages(directory, design)
+    assert "placement: duplicate reference U1" in prepare_qualified(
+        directory, design, REVISION, []
+    )
 
 
 @pytest.mark.parametrize(
@@ -844,7 +874,7 @@ def test_invalid_placement_blocks(ready, row, reason):
     (directory / "position.csv").write_text("\n".join(lines) + "\n")
     assert any(
         item.startswith(reason)
-        for item in messages(directory, design)
+        for item in prepare_qualified(directory, design, REVISION, [])
     )
 
 
@@ -852,7 +882,9 @@ def test_component_outside_board_blocks(ready):
     directory, design = ready
     design["components"][0]["x"] = 41.0
     write_simulation(directory, design)
-    assert "U1 is outside the board." in messages(directory, design)
+    assert "placement: U1 is outside the board" in prepare_qualified(
+        directory, design, REVISION, []
+    )
 
 
 def test_missing_or_unsourced_evidence_blocks(ready):
@@ -860,11 +892,29 @@ def test_missing_or_unsourced_evidence_blocks(ready):
     design["evidence"] = [
         entry for entry in design["evidence"] if entry["id"] != "pcbway-pinout"
     ]
-    assert "Pad numbering and pin 1: still open (pcbway-pinout)." in messages(directory, design)
+    assert "evidence: pcbway-pinout must be resolved with a source" in prepare_qualified(
+        directory, design, REVISION, []
+    )
     design = make_design()
     design["evidence"][0]["source"] = " "
     write_simulation(directory, design)
-    assert "Board stackup: still open (pcbway-stackup)." in messages(directory, design)
+    assert "evidence: pcbway-stackup must be resolved with a source" in prepare_qualified(
+        directory, design, REVISION, []
+    )
+
+
+def test_review_required_warning_does_not_block(ready):
+    directory, design = ready
+    findings = [{"severity": "warning", "code": "review_required", "message": "review"}]
+    assert prepare_qualified(directory, design, REVISION, findings) == []
+
+
+def test_review_required_that_is_not_a_warning_blocks(ready):
+    directory, design = ready
+    findings = [{"severity": "error", "code": "review_required", "message": "review"}]
+    assert prepare_qualified(directory, design, REVISION, findings) == [
+        "finding review_required: review"
+    ]
 
 
 def test_pcbway_blocked_is_never_ignored(ready):
@@ -872,8 +922,8 @@ def test_pcbway_blocked_is_never_ignored(ready):
     findings = [
         {"severity": "warning", "code": "pcbway_blocked", "message": "earlier blocker"}
     ]
-    assert messages(directory, design, findings=findings) == [
-        "earlier blocker"
+    assert prepare_qualified(directory, design, REVISION, findings) == [
+        "finding pcbway_blocked: earlier blocker"
     ]
 
 
@@ -886,8 +936,8 @@ def test_engineering_and_job_findings_block(ready):
             "message": "Net ACC_IN: no route",
         }
     ]
-    assert messages(directory, design, findings=findings) == [
-        "Net ACC_IN: no route"
+    assert prepare_qualified(directory, design, REVISION, findings) == [
+        "finding route_blocked: Net ACC_IN: no route"
     ]
 
 
@@ -897,13 +947,13 @@ def test_findings_about_pins_require_a_resolved_pin_review(ready, code):
     finding = [
         {"severity": "warning", "code": code, "message": "passive pins"}
     ]
-    assert messages(directory, design, findings=finding) == []
+    assert prepare_qualified(directory, design, REVISION, finding) == []
     design = make_design(
         evidence=[entry for entry in RESOLVED_EVIDENCE if entry["id"] != "pin-review"]
     )
     write_simulation(directory, design)
-    assert messages(directory, design, findings=finding) == [
-        "passive pins"
+    assert prepare_qualified(directory, design, REVISION, finding) == [
+        f"finding {code}: passive pins"
     ]
 
 
@@ -911,7 +961,7 @@ def test_findings_about_pins_require_a_resolved_pin_review(ready, code):
 def test_a_pin_review_does_not_accept_an_error(ready, code):
     directory, design = ready
     finding = [{"severity": "error", "code": code, "message": "wrong pin"}]
-    assert messages(directory, design, findings=finding) == ["wrong pin"]
+    assert prepare_qualified(directory, design, REVISION, finding) == [f"finding {code}: wrong pin"]
 
 
 def test_unsourced_pin_review_does_not_acknowledge_generic_symbols(ready):
@@ -924,7 +974,9 @@ def test_unsourced_pin_review_does_not_acknowledge_generic_symbols(ready):
     finding = [
         {"severity": "warning", "code": "generic_symbols", "message": "passive pins"}
     ]
-    assert "passive pins" in messages(directory, design, findings=finding)
+    assert "finding generic_symbols: passive pins" in prepare_qualified(
+        directory, design, REVISION, finding
+    )
 
 
 @pytest.mark.parametrize(
@@ -951,8 +1003,8 @@ def test_overhang_requires_matching_sourced_decision(ready, changes, finding_cha
     finding = {"severity": "warning", "code": "courtyard_overhang", "ref": "U1",
                "message": "Courtyard extends beyond board"}
     finding.update(finding_changes)
-    reasons = messages(directory, design, findings=[finding])
-    assert ("Courtyard extends beyond board" not in reasons) is accepted
+    reasons = prepare_qualified(directory, design, REVISION, [finding])
+    assert ("finding courtyard_overhang: Courtyard extends beyond board" not in reasons) is accepted
 
 
 def test_checklist_written_when_artifacts_missing(tmp_path):
@@ -960,9 +1012,12 @@ def test_checklist_written_when_artifacts_missing(tmp_path):
     directory.mkdir()
     design = make_design()
     write_simulation(directory, design)
-    reasons = messages(directory, design)
+    reasons = prepare_qualified(directory, design, REVISION, [])
     assert "file: board-F_Cu.gtl missing or empty" in reasons
-    assert "file: board-F_Cu.gtl missing or empty" in unescape((directory / "pcbway-checklist.md").read_text())
+    assert (
+        "- file: board-F_Cu.gtl missing or empty"
+        in (directory / "pcbway-checklist.md").read_text()
+    )
     assert not (directory / "pcbway-submission.zip").exists()
 
 
@@ -970,7 +1025,7 @@ def test_archive_excludes_private_sources(ready):
     directory, design = ready
     (directory / "design.json").write_text(json.dumps(design))
     (directory / "board.kicad_pcb").write_text("(kicad_pcb)")
-    assert messages(directory, design) == []
+    assert prepare_qualified(directory, design, REVISION, []) == []
     with zipfile.ZipFile(directory / "pcbway-submission.zip") as archive:
         names = set(archive.namelist())
     assert "design.json" not in names and "board.kicad_pcb" not in names
@@ -993,11 +1048,14 @@ def test_archive_excludes_private_sources(ready):
                                           ("error", {"id": "pin-review"}, False))],
     *[({"code": code, "severity": "warning"}, {"id": "pin-review"}, False)
       for code in ("no_validation_profile", "open_decision", "unverified_assumptions")],
-    ({"code": "review_required", "severity": "warning"}, {}, False),
+    ({"code": "review_required", "severity": "warning"}, {}, True),
+    ({"code": "review_required", "severity": "error"}, {}, False),
+    (None, {}, False),
 ])
 def test_finding_acceptance_baseline(finding, record, accepted):
     record = {"status": "resolved", "source": "source", "category": "decision", "text": "text", **record}
-    assert (not pcbway.unsettled_findings([finding], {"evidence": [record]})) is accepted
+    reasons = pcbway._finding_reasons([finding], pcbway._resolved_evidence({"evidence": [record]}))
+    assert (not reasons) is accepted
 
 
 @pytest.mark.parametrize(("category", "text", "satisfied"), [
@@ -1006,208 +1064,5 @@ def test_finding_acceptance_baseline(finding, record, accepted):
 def test_placement_origin_acceptance_baseline(category, text, satisfied):
     design = {"evidence": [{"id": "pcbway-placement-origin", "status": "resolved", "source": "source",
                             "category": category, "text": text}]}
-    missing = {blocker["evidence"] for blocker in pcbway.evidence_blockers(design)}
-    assert ("pcbway-placement-origin" in missing) is not satisfied
-
-
-def remove_lines(path, reference):
-    path.write_text("".join(line for line in path.read_text().splitlines(keepends=True)
-                            if not line.startswith(f"{reference},")))
-
-
-def without_mpn(directory, design):
-    design["components"][1]["mpn"] = ""
-    write_artifacts(directory, design)
-
-
-def not_placed(directory, design):
-    remove_lines(directory / "position.csv", "J2")
-
-
-def outside_the_board(directory, design):
-    design["components"][1]["x"] = 41.0
-    write_artifacts(directory, design)
-
-
-def holes_outside(directory, design):
-    (directory / "board.drl").write_text(REAL_DRILL.replace("X2.45Y-23.9", "X2.45Y5.0"))
-
-
-def empty_copper(directory, design):
-    path = directory / "board-In1_Cu.g1"
-    path.write_text(path.read_text().replace("X1000000Y-1000000D03*\n", ""))
-
-
-def no_plated_holes(directory, design):
-    (directory / "board.drl").write_text("M48\nT1C0.3\nX1Y-1\nM30\n")
-
-
-@pytest.mark.parametrize(("change", "code", "ref", "message"), [
-    (without_mpn, "missing_mpn", "R1", "R1 has no manufacturer part number."),
-    (not_placed, "not_in_placement_file", "J2",
-     "J2 is not in KiCad's placement file, so the assembler will not place it."),
-    (outside_the_board, "part_off_board", "R1", "R1 is outside the board."),
-    (holes_outside, "holes_off_board", None, "Some holes are outside the board (board.drl)."),
-    (empty_copper, "empty_copper_layer", None, "Copper layer In1.Cu is empty."),
-    (no_plated_holes, "no_plated_holes", None, "The board has no plated holes."),
-])
-def test_the_owner_may_accept_a_fact_of_the_design(ready, change, code, ref, message):
-    directory, design = ready
-    change(directory, design)
-    gate = package(directory, design)
-    assert [(point["kind"], point["code"], point["ref"], point["message"]) for point in gate["points"]] == [
-        ("warning", code, ref, message)]
-    assert gate["status"] == "needs_sign_off" and (directory / pcbway.SUBMISSION).is_file()
-    assert next(step for step in gate["steps"] if step["id"] == "pcbway_rules")["status"] == "open"
-
-
-def broken_gerber(directory, design):
-    path = directory / "board-F_Cu.gtl"
-    path.write_text(path.read_text().removesuffix("M02*\n"))
-
-
-def empty_outline(directory, design):
-    path = directory / "board-Edge_Cuts.gm1"
-    path.write_text(re.sub(r"(?m)^(X\d+Y-?\d+)D01\*$", r"\1D02*", path.read_text()))
-
-
-def broken_pdf(directory, design):
-    (directory / "assembly.pdf").write_text("no PDF")
-
-
-def other_part_list(directory, design):
-    remove_lines(directory / "bom.csv", "R1")
-
-
-def drill_without_a_start(directory, design):
-    (directory / "board.drl").write_text("M30\n")
-
-
-@pytest.mark.parametrize("change", [broken_gerber, empty_outline, broken_pdf, other_part_list, drill_without_a_start])
-def test_nobody_can_accept_a_broken_export(ready, change):
-    directory, design = ready
-    change(directory, design)
-    gate = package(directory, design)
-    assert {point["kind"] for point in gate["points"]} == {"broken"}
-    assert gate["status"] == "blocked" and not (directory / pcbway.SUBMISSION).exists()
-    assert {step["id"]: step["status"] for step in gate["steps"]} == {
-        "checks": "pass", "simulation": "pass", "firmware": "pass", "pcbway_rules": "fail",
-        "review_package": "pass", "submission_package": "fail"}
-
-
-def test_the_placement_file_leaves_out_a_mounting_hole(ready):
-    directory, design = ready
-    design["components"].append({"ref": "H1", "value": "MountingHole", "footprint": "MountingHole:M3", "mpn": "",
-                                 "x": 3, "y": 3, "rotation": 0})
-    write_artifacts(directory, design)
-    remove_lines(directory / "position.csv", "H1")
-    gate = package(directory, design)
-    assert gate["status"] == "needs_sign_off"
-    assert {point["message"] for point in gate["points"]} == {
-        "H1 has no manufacturer part number.",
-        "H1 is not in KiCad's placement file, so the assembler will not place it."}
-    lines = archive_text(directory, "pcbway-cpl.csv").splitlines()
-    assert [line.split(",")[0] for line in lines] == ["Designator", "U1", "R1", "J2"]
-
-
-def test_failures_can_be_signed_but_checks_that_did_not_run_can_not(ready):
-    directory, design = ready
-    error = {"severity": "error", "code": "clearance", "message": "Too close"}
-    gate = package(directory, design, findings=[error])
-    assert gate["status"] == "needs_sign_off" and gate["points"][0]["kind"] == "error"
-    assert gate["steps"][0]["status"] == "fail" and gate["steps"][0]["detail"] == "Too close"
-    gate = package(directory, design, findings=[error, {**error, "code": "parity_unavailable"}])
-    assert gate["status"] == "blocked" and gate["points"][0]["kind"] == "broken"
-
-
-def test_the_findings_of_a_run_repeat_its_other_blockers_once(ready):
-    directory, design = ready
-    not_placed(directory, design)
-    findings = [{"severity": "warning", "code": "silk", "message": "Silkscreen overlap"}]
-    report = json.loads((directory / pcbway.SIMULATION).read_text())
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(qualification, "simulate", lambda *_: report)
-        gate = qualify(directory, design, REVISION, findings)
-    assert findings == [
-        {"severity": "warning", "code": "silk", "message": "Silkscreen overlap"},
-        *({"severity": "warning", **{key: blocker[key] for key in ("code", "message", "ref") if key in blocker}}
-          for blocker in gate["blockers"][1:])]
-
-
-def general_report(**changes):
-    run = {"settings": {"bench": "supply", "corner": "hot"}, "passed": True}
-    return {"profile": "general", "passed": True, "blockers": [], "open": [], "runs": [run],
-            "inventory": [{"bench": "supply", "corner": "hot"}], "limitations": [], **changes}
-
-
-def general_blockers(directory, report, archived=None):
-    (directory / pcbway.SIMULATION).write_text(json.dumps(report if archived is None else archived))
-    blockers = pcbway.simulation_blockers(directory, {"simulation_spec": {}}, REVISION, report)
-    return [(blocker["kind"], blocker["names"]) for blocker in blockers]
-
-
-def test_a_general_simulation_names_everything_that_is_open(tmp_path):
-    failed = {"message": "Check rail fails in 1 case.", "names": ["hot"], "failed": True}
-    gap = {"message": "1 part has no simulation model.", "names": ["J1"], "failed": False}
-    report = general_report(passed=False, open=[failed, gap], runs=[{"passed": False}])
-    assert general_blockers(tmp_path, report) == [("error", ["hot"]), ("simulation", ["J1"])]
-    assert general_blockers(tmp_path, general_report()) == []
-    inventory = [{"bench": "a", "corner": "b"}] * 3
-    assert pcbway.simulation_result({**report, "inventory": inventory}) == {"passed": 0, "cases": 3}
-
-
-@pytest.mark.parametrize("changes", [
-    {"passed": False}, {"open": None}, {"runs": []}, {"runs": [{"passed": False}]}, {"runs": [], "inventory": []},
-])
-def test_a_general_report_that_contradicts_itself_is_broken(tmp_path, changes):
-    assert general_blockers(tmp_path, general_report(**changes)) == [("broken", [])]
-
-
-def test_the_archived_report_is_the_one_of_this_run(tmp_path):
-    gap = {"message": "gap", "names": [], "failed": False}
-    report = general_report(passed=False, open=[gap])
-    assert general_blockers(tmp_path, report, archived=general_report()) == [("simulation", []), ("broken", [])]
-
-
-@pytest.mark.parametrize(("runs", "kind"), [([], "simulation"), ([make_run(passed=False)], "error")])
-def test_an_older_profile_lists_its_own_blockers_only(ready, runs, kind):
-    directory, design = ready
-    write_simulation(directory, design, passed=False, blockers=["ngspice is unavailable."], runs=runs)
-    gate = package(directory, design)
-    assert [(point["kind"], point["message"]) for point in gate["points"]] == [(kind, "ngspice is unavailable.")]
-    assert gate["status"] == "needs_sign_off"
-
-
-def test_a_report_of_an_older_profile_without_a_reason_is_broken(ready):
-    directory, design = ready
-    write_simulation(directory, design, passed=False)
-    gate = package(directory, design)
-    assert {point["kind"] for point in gate["points"]} == {"broken"} and gate["status"] == "blocked"
-
-
-def test_checklist_lists_the_first_article_every_point_and_the_settled_records(ready):
-    directory, design = ready
-    text = "# Hot\n\n## Forged | <b>"
-    design["evidence"].extend([
-        {"id": "heat", "category": "question", "text": "Hot?", "status": "open", "disposition": {
-            "needs": "built-board", "responsible": "Matt", "action": "Measure *it*.", "risk": "It burns.",
-            "limit": "below 70 °C"}},
-        {"id": "source-notes", "category": "datasheet", "text": "Rating", "status": "resolved", "source": text},
-    ])
-    write_artifacts(directory, design)
-    heat = {"severity": "warning", "code": "open_question", "message": "Hot?", "evidence": "heat"}
-    clearance = {"severity": "error", "code": "clearance", "message": "Too *close*"}
-    gate = package(directory, design, findings=[heat, clearance, dict(clearance)])
-    assert [point["kind"] for point in gate["points"]] == ["error", "built_board"]
-    checklist = (directory / pcbway.CHECKLIST).read_text()
-    headings = [line for line in checklist.splitlines() if line.startswith("## ")]
-    assert headings[:4] == ["## First article", "## Open points", "## Simulation", "## Settled records"]
-    assert "Forged" in checklist and not any("Forged" in heading for heading in headings)
-    assert "*close*" not in checklist and "*it*" not in checklist and "<b>" not in checklist
-    first = unescape(checklist.split("## First article")[1].split("## Open points")[0])
-    for part in ("Matt", "Measure *it*.", "It burns.", "below 70 °C"):
-        assert part in first
-    rest = unescape(checklist)
-    assert "Too *close* (2 times)" in rest
-    settled = rest.split("## Settled records")[1]
-    assert "source-notes" in settled and "- pin-review: datasheet" in settled
+    reasons = pcbway._evidence_reasons(pcbway._resolved_evidence(design))
+    assert any("pcbway-placement-origin" in reason for reason in reasons) is not satisfied

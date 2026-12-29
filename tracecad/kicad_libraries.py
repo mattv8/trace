@@ -9,8 +9,11 @@ from pathlib import Path
 
 import sexpdata
 
+from .project_footprints import footprint_node
+
 _NAME = re.compile(r"^[A-Za-z0-9_+-][A-Za-z0-9_.+-]*$")
 _S = sexpdata.Symbol
+PCB_FORMAT_VERSION = 20240108
 EDGE_ESP = "TraceEdge:ESP32-MINI-1-Edge"
 EDGE_USB = "TraceEdge:USB-C-HRO-Edge"
 _EDGE_SOURCES = {
@@ -99,21 +102,36 @@ def prepare_libraries(work: Path) -> None:
     entries = [entry for entry in entries if entry[1][1] != "TraceEdge"]
     entries.append(_library_entry("TraceEdge", "${KIPRJMOD}/TraceEdge.pretty", "KiCad"))
     design_path = work / "design.json"
-    if design_path.is_file():
+    design = json.loads(design_path.read_text()) if design_path.is_file() else {}
+    if design:
         from .artwork import adjusted_footprint, edits_by_ref
 
-        design = json.loads(design_path.read_text())
         edits = edits_by_ref(design)
         if edits:
             derived = work / "TraceArtwork.pretty"
             derived.mkdir()
             for component in design["components"]:
                 if component["ref"] in edits:
-                    identifier, footprint = adjusted_footprint(component, edits[component["ref"]])
+                    identifier, footprint = adjusted_footprint(
+                        component, edits[component["ref"]], design.get("project_footprints"))
+                    if component["footprint"].startswith("Project:"):
+                        footprint.insert(2, [_S("version"), PCB_FORMAT_VERSION])
                     (derived / (identifier.split(":")[1] + ".kicad_mod")).write_text(
                         sexpdata.dumps(footprint) + "\n")
             entries = [entry for entry in entries if entry[1][1] != "TraceArtwork"]
             entries.append(_library_entry("TraceArtwork", "${KIPRJMOD}/TraceArtwork.pretty", "KiCad"))
+    entries = [entry for entry in entries if entry[1][1] != "Project"]
+    definitions = design.get("project_footprints") or {}
+    if definitions:
+        project = work / "Project.pretty"
+        project.mkdir()
+        for identifier, definition in definitions.items():
+            node = footprint_node(identifier, definition)
+            node[1] = identifier
+            # Without a version, KiCad applies legacy through-hole defaults to the library copy.
+            node.insert(2, [_S("version"), PCB_FORMAT_VERSION])
+            (project / f"{identifier}.kicad_mod").write_text(sexpdata.dumps(node) + "\n")
+        entries.append(_library_entry("Project", "${KIPRJMOD}/Project.pretty", "KiCad"))
     (work / "fp-lib-table").write_text(sexpdata.dumps([_S("fp_lib_table"), *entries]) + "\n")
 
     schematic = sexpdata.loads((work / "board.kicad_sch").read_text())

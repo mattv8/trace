@@ -207,6 +207,59 @@ def test_supplied_repair_cannot_drop_existing_unselected_net(board):
     assert not Jobs(store).is_pending()
 
 
+@pytest.mark.parametrize("checked", [False, True])
+@pytest.mark.parametrize("geometry_changed", [False, True])
+def test_only_changed_project_geometry_retires_fit_boxes(tmp_path, monkeypatch, checked, geometry_changed):
+    from test_project_footprint_board import design
+
+    data = design()
+    data["enclosure"] = {"origin": [0, 0, 0], "rotation": 0, "thickness": 1.6, "walls": [],
+                         "parts": [{"id": "body", "ref": "R1", "kind": "component",
+                                    "min": [-1, -1, 0], "max": [1, 1, 2]}]}
+    store = Store(tmp_path)
+    server = create_server(store, hosted=True)
+    revision = store.save(data, None)["revision"]
+    args = {"name": data["name"], "expected": revision}
+    definitions = data["project_footprints"]
+    definitions["part"]["pads"][0]["drill"] = None
+    if geometry_changed:
+        definitions["part"]["outline"]["width"] = 3
+    if checked:
+        job = call(server, "pcb_route_check", **args, upsert=[], remove=[], project_footprints=definitions)
+        assert job["status"] == "queued", job.get("findings")
+        monkeypatch.setattr("tracecad.jobs.run_job", lambda *_: {"status": "ready", "findings": []})
+        assert Jobs(store).run_once()
+        saved = call(server, "pcb_route_apply", **args, id=job["id"])
+    else:
+        saved = call(server, "pcb_footprints", **args, definitions=definitions)
+    assert saved["design"]["enclosure"]["parts"] == ([] if geometry_changed else data["enclosure"]["parts"])
+    if geometry_changed:
+        assert call(server, "pcb_fit", name=data["name"])["status"] == "unknown"
+
+
+def test_repair_uses_project_pad_and_drill_geometry(tmp_path, monkeypatch):
+    from test_project_footprint_board import design
+
+    data = design()
+    data.update(layers=4, autoroute=False)
+    point = data["components"][0]
+    data["components"].extend([dict(point, ref="R2", x=15),
+                               dict(point, ref="J1", x=10, pins={"1": ""})])
+    data["project_footprints"]["part"]["pads"][0]["drill"] = 0.6
+    store = Store(tmp_path)
+    project = store.save(data, None)
+    server = create_server(store, hosted=True)
+    args = {"name": data["name"], "expected": project["revision"]}
+    job = call(server, "pcb_edit_check", **args, nets=["N"])
+    assert job["status"] == "queued", job.get("findings")
+    monkeypatch.setattr("tracecad.jobs.run_job", lambda *_: {"status": "ready", "findings": []})
+    assert Jobs(store).run_once()
+    saved = call(server, "pcb_route_apply", **args, id=job["id"])
+    segments = saved["design"]["routing"]["segments"]
+    assert any(y != 5 for _, _, y, _, _, _ in segments)
+    assert saved["design"]["project_footprints"] == data["project_footprints"]
+
+
 @pytest.mark.kicad("KICAD10_FOOTPRINT_DIR")
 def test_native_repair_above_300_pads_preserves_the_usb_pair(tmp_path):
     store = Store(tmp_path)

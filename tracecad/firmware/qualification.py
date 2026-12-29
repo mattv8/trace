@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from datetime import UTC, datetime
 
 from tracecad.firmware.inventory import (
     SUPPORTED_TARGETS,
@@ -9,6 +10,7 @@ from tracecad.firmware.inventory import (
     inventory,
     non_programmable,
 )
+from tracecad.firmware.ledger import Ledger
 
 
 def digest(data: dict) -> str:
@@ -129,10 +131,24 @@ def evaluate(design: dict, revision: str, snapshot: dict) -> dict:
                     status, detail = "unknown", "Checks are incomplete"
                 else:
                     detail = "Run result: " + status
+            pending = any(run.get("ref") == ref
+                          and run.get("scenario", {}).get("id") == scenario_id
+                          and run.get("status") in ("queued", "running") for run in history)
+            can_except = (status in ("missing", "unsupported", "unknown") and not pending
+                          and bool(image) and assignment.get("target") == mcu["target"]
+                          and not mcu["issues"])
+            exception = next((item for item in reversed(snapshot.get("exceptions", []))
+                              if item.get("fingerprint") == fingerprint
+                              and item.get("revision") == revision and item.get("ref") == ref
+                              and item.get("scenario") == scenario_id), None)
+            if exception and can_except:
+                status, detail = "exception", "Coverage excepted by reviewer"
+            else:
+                exception = None
             if mcu["issues"] and status in ("fail", "unsupported"):
                 detail += "; " + "; ".join(mcu["issues"])
             row = {"ref": ref, "scenario": scenario_id, "image": image, "status": status,
-                   "detail": detail}
+                   "detail": detail, "exception": exception, "can_except": can_except}
             if status == "pass" and latest:
                 row.update({"run_id": latest["id"], "engine": latest["engine"],
                             "origin": latest["origin"], "scenario_digest": latest["digest"]})
@@ -154,16 +170,39 @@ def evaluate(design: dict, revision: str, snapshot: dict) -> dict:
             if issues:
                 detail += "; " + "; ".join(issues)
             rows.append({"ref": ref, "scenario": scenario_id, "image": failure.get("image", ""),
-                         "status": "fail", "detail": detail})
+                         "status": "fail", "detail": detail,
+                         "exception": None, "can_except": False})
             emitted_key = (ref, scenario_id, failure.get("image", ""))
             if malformed_id:
                 unhashable_fail_keys.append(emitted_key)
             else:
                 fail_keys.add(emitted_key)
     blockers = [f'{row["ref"]}: {row["scenario"]}: {row["detail"]}'
-                for row in rows if row["status"] != "pass"]
-    status = "blocked" if blockers else "not-applicable" if not rows else "pass"
+                for row in rows if row["status"] not in ("pass", "exception")]
+    status = ("blocked" if blockers else "not-applicable" if not rows else
+              "exception" if any(row["status"] == "exception" for row in rows) else "pass")
     catalog_rows = [{"ref": part["ref"], "mpn": part["mpn"], "basis": "catalog", "catalog": "KiCad",
                      "category": part["category"], "entry": part["entry"]} for part in accepted]
     return {"status": status, "rows": rows, "blockers": blockers, "fingerprint": fingerprint,
             "non_programmable": sorted(non_programmable(design) + catalog_rows, key=lambda part: part["ref"])}
+
+
+def record_exception(ledger: Ledger, design: dict, revision: str, ref: str, scenario: str,
+                     kind: str, reason: str, actor: str, expected: str) -> dict:
+    """Record a reviewer decision only against the current eligible evaluation."""
+    if kind not in ("hardware", "risk") or not isinstance(reason, str) or not reason.strip() \
+            or not isinstance(actor, str) or not actor.strip():
+        raise ValueError("A valid exception kind, reason and actor are required")
+    def decision(snapshot):
+        current = evaluate(design, revision, snapshot)
+        if expected != current["fingerprint"]:
+            raise ValueError("Qualification fingerprint changed")
+        eligible = [row for row in current["rows"] if row["ref"] == ref
+                    and row["scenario"] == scenario]
+        if not eligible or any(not row["can_except"] for row in eligible):
+            raise ValueError("Coverage cannot be excepted")
+        return {"revision": revision, "ref": ref, "scenario": scenario, "kind": kind,
+                "reason": reason.strip(), "actor": actor.strip(), "fingerprint": expected,
+                "image": eligible[0]["image"], "timestamp": datetime.now(UTC).isoformat()}
+
+    return evaluate(design, revision, ledger.decide_exception(revision, decision))

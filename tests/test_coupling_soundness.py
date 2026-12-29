@@ -702,7 +702,9 @@ def test_circuit_of_an_unknown_pad_does_not_stand_for_a_loop_with_a_firmware_run
     """Such a loop is judged by more, so it only counts as known if one of its kind got the same. The other way round it does."""
     judge = Margins.__new__(Margins)
     judge._histories = set()
-    loop = SimpleNamespace(item=SimpleNamespace(closure=SimpleNamespace(inputs=())), schedule={18: [(0, "Z", "N")]}, kinds={}, corrected_ns={},
+    view = SimpleNamespace(uncertain=frozenset(), _placed_triples={})
+    closure = SimpleNamespace(inputs=(), observation=SimpleNamespace(view=view))
+    loop = SimpleNamespace(item=SimpleNamespace(closure=closure), schedule={18: [(0, "Z", "N")]}, kinds={}, corrected_ns={},
                            around_ns={}, pads=SimpleNamespace(unseen_s=US))
     assert [judge._is_known(loop, replayed) for replayed in (False, False, True, True, False)] == [False, True, False, True, True]
 
@@ -992,13 +994,22 @@ def test_two_pairs_of_close_events_are_tried_together():
 CROWDED = " change at nearly the same time, and more than two changes can come in more orders than anybody tries"
 
 
-@pytest.mark.parametrize("third_us, status", [(101, "inconclusive"), (200, "closed")])
-def test_more_than_two_close_events_have_no_order_that_anybody_tries(third_us, status):
+@pytest.mark.parametrize("third_us, orders", [(101, 13), (200, 2)])
+def test_independent_close_changes_are_ordered_together(third_us, orders):
     lines = {"supply": STEADY, 34: edge(100 * US), 35: edge(100.5 * US), 36: edge(third_us * US)}
     pins = [*chip()["pins"], {"gpio": 36, "pad": "11", "input": LEVELS}]
-    corner = exact_loop(coupling(pins=pins), lambda _: [], 500 * US, lambda _: lines)
-    assert corner["status"] == status, corner["reasons"]
-    assert texts(corner) == [f"gpio34, gpio35 and gpio36{CROWDED}"] * (status != "closed")
+    histories = set()
+
+    def answer(inputs):
+        rises = {event.channel: event.at_ns for event in inputs if event.channel.startswith("gpio") and event.value}
+        if len(rises) == 3:
+            histories.add(tuple(tuple(channel for channel in sorted(rises) if rises[channel] == tick)
+                                for tick in sorted(set(rises.values()))))
+        return []
+
+    corner = exact_loop(coupling(pins=pins), answer, 500 * US, lambda _: lines)
+    assert corner["status"] == "closed", corner["reasons"]
+    assert len(histories) == orders
 
 
 def pulse_inside_a_range(starts_us=160, ends_us=180, matters=True):

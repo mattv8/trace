@@ -150,6 +150,7 @@
         }
       }
     },
+    "assumed_requirements": ["load-voltage", "insertion-stress"],
     "requirements": {
       "load-voltage": "Source: illustrative limit for this example, not a device specification. The load pad keeps 4.75 V (5 V - 5 %) while its current steps by 1 A.",
       "insertion-stress": "Source: illustrative limit for this example, not a device specification. Plugging in a live 5 V supply keeps the load pad below 8 V."

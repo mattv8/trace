@@ -186,6 +186,7 @@ def _record_view(record, sha: str, traces: Path) -> dict:
             required_runs = [item["runs"] for item in data["scenarios"] if item["id"] in required_ids]
             gates.append({"gate": gate_id, "claim": gate.claim, "passed": result.passed,
                           "blockers": result.blockers, "steered": result.steered,
+                          **({"diagnostic_cases": result.diagnostic_cases} if result.diagnostic_cases else {}),
                           "reproducibility": gate.reproducibility,
                           "runs": min(required_runs) if result.passed and required_runs else None})
     result = {

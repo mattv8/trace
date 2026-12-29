@@ -81,7 +81,7 @@ def inspect_artwork(design: dict, ref: str) -> dict:
     if len(matches) != 1:
         raise ValueError("Artwork requires one matching component")
     component = matches[0]
-    node = _footprint(component)
+    node = _footprint(component, design.get("project_footprints"))
     return {"ref": ref, "source": _digest(node), "marks": [info for _, info in _marks(node)],
             "device_documentation": (component.get("non_programmable") or component.get("mcu") or {}).get("source"),
             "package_documentation": package_datasheet(node)}
@@ -132,10 +132,10 @@ def edits_by_ref(design: dict) -> dict[str, list[dict]]:
     return result
 
 
-def adjusted_footprint(component: dict, edits: list[dict]) -> tuple[str, list]:
+def adjusted_footprint(component: dict, edits: list[dict], project_footprints=None) -> tuple[str, list]:
     from .pcb import _footprint
 
-    return adjusted_node(_footprint(component), edits)
+    return adjusted_node(_footprint(component, project_footprints), edits)
 
 
 def adjusted_node(source: list, edits: list[dict]) -> tuple[str, list]:

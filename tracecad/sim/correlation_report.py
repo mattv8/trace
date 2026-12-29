@@ -1,10 +1,76 @@
 """Compare declared captures to predictions without approving hardware."""
 
 import hashlib
+import json
 import math
-from dataclasses import replace
+from dataclasses import asdict, dataclass, replace
 
 from tracecad.sim.measurements import Capture, Plan, Prediction, import_csv
+
+
+def _nonempty(value: str) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _finite(value: float) -> bool:
+    try:
+        return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _sha256(value: str) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+@dataclass(frozen=True)
+class MetricExpectation:
+    name: str
+    unit: str
+    expected: float
+    allowed_error: float
+
+    def __post_init__(self) -> None:
+        if (not _nonempty(self.name) or not _nonempty(self.unit) or not _finite(self.expected)
+                or not _finite(self.allowed_error) or self.allowed_error <= 0):
+            raise ValueError("invalid metric expectation")
+
+
+@dataclass(frozen=True)
+class MetricObservation:
+    value: float
+    unit: str
+    uncertainty: float
+
+    def __post_init__(self) -> None:
+        if (not _finite(self.value) or not _nonempty(self.unit) or not _finite(self.uncertainty)
+                or self.uncertainty < 0):
+            raise ValueError("invalid metric observation")
+
+
+@dataclass(frozen=True)
+class CampaignDeclaration:
+    plan_digest: str
+    predictions: tuple[tuple[str, str], ...]
+    metrics: tuple[MetricExpectation, ...]
+
+    def __post_init__(self) -> None:
+        if not _sha256(self.plan_digest) or not isinstance(self.predictions, tuple) or not isinstance(self.metrics, tuple):
+            raise ValueError("invalid campaign declaration")
+        for item in self.predictions:
+            if not isinstance(item, tuple) or len(item) != 2 or not _nonempty(item[0]) or not _sha256(item[1]):
+                raise ValueError("invalid prediction declaration")
+        if (len({name for name, _ in self.predictions}) != len(self.predictions)
+                or not all(isinstance(metric, MetricExpectation) for metric in self.metrics)
+                or len({metric.name for metric in self.metrics}) != len(self.metrics)):
+            raise ValueError("duplicate or invalid declarations")
+        object.__setattr__(self, "predictions", tuple(sorted(self.predictions)))
+        object.__setattr__(self, "metrics", tuple(sorted(self.metrics, key=lambda metric: metric.name)))
+
+    @property
+    def digest(self) -> str:
+        data = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
 def compare(plan: Plan, captures: tuple[Capture, ...], predictions: dict) -> dict:
@@ -145,3 +211,119 @@ def compare(plan: Plan, captures: tuple[Capture, ...], predictions: dict) -> dic
     report["issues"] = errors + incomplete
     report["status"] = "fail" if errors else "incomplete" if incomplete else "pass"
     return report
+
+
+def campaign(
+    plan: Plan,
+    captures: tuple[Capture, ...],
+    predictions: dict,
+    declaration: CampaignDeclaration | None = None,
+    observations: dict | None = None,
+) -> dict:
+    """Apply the three-unit evidence requirement without changing pointwise comparison."""
+    comparison = compare(plan, captures, predictions)
+    issues = []
+    errors = []
+    if len(plan.holdout_ids) < 3:
+        issues.append("at least three holdout captures are required")
+
+    by_id = {capture.metadata.capture_id: capture for capture in captures}
+    holdouts = [by_id[capture_id] for capture_id in plan.holdout_ids if capture_id in by_id]
+    calibration = [by_id[capture_id] for capture_id in plan.calibration_ids if capture_id in by_id]
+    holdout_units = [capture.metadata.unit_id.strip() for capture in holdouts]
+    calibration_units = {capture.metadata.unit_id.strip() for capture in calibration}
+    if len(set(holdout_units)) != len(holdout_units):
+        issues.append("holdouts must use distinct units")
+    if calibration_units.intersection(holdout_units):
+        issues.append("calibration and holdout units must be separate")
+
+    samples = set()
+    for capture in holdouts:
+        try:
+            unshifted = import_csv(capture.raw, replace(capture.metadata, time_offset_s=0))
+        except (ValueError, TypeError):
+            continue
+        signature = (unshifted.time_s, tuple(sorted(unshifted.values)))
+        if signature in samples:
+            issues.append("holdouts share parsed samples")
+        samples.add(signature)
+    metrics = {}
+    supplied = {}
+    if observations is None:
+        observations = {}
+    if not isinstance(observations, dict):
+        errors.append("invalid metric observations")
+        observations = {}
+    for capture_id, entries in observations.items():
+        if not _nonempty(capture_id) or not isinstance(entries, dict):
+            errors.append("invalid metric observation group")
+            continue
+        supplied[capture_id] = {}
+        for name, observation in entries.items():
+            if not _nonempty(name) or not isinstance(observation, MetricObservation):
+                errors.append(f"invalid metric observation: {capture_id}")
+                continue
+            supplied[capture_id][name] = asdict(observation)
+    if set(observations) - set(plan.holdout_ids):
+        errors.append("metric observations contain undeclared holdouts")
+    if declaration is None:
+        issues.append("missing campaign declaration")
+    elif not isinstance(declaration, CampaignDeclaration):
+        errors.append("invalid campaign declaration")
+    else:
+        if declaration.plan_digest != plan.digest:
+            errors.append("campaign plan digest mismatch")
+        declared_predictions = dict(declaration.predictions)
+        ids = set(plan.calibration_ids + plan.holdout_ids)
+        if set(declared_predictions) - ids:
+            errors.append("undeclared prediction identities in campaign declaration")
+        if ids - set(declared_predictions):
+            issues.append("missing predeclared predictions")
+        for capture_id, predicted_digest in declared_predictions.items():
+            prediction = predictions.get(capture_id)
+            if isinstance(prediction, Prediction) and prediction.digest != predicted_digest:
+                errors.append(f"predeclared prediction mismatch: {capture_id}")
+        if not declaration.metrics:
+            issues.append("missing predeclared metrics")
+        expected = {metric.name: metric for metric in declaration.metrics}
+        for capture_id in plan.holdout_ids:
+            entries = observations.get(capture_id, {})
+            if not isinstance(entries, dict):
+                errors.append(f"invalid metric observations: {capture_id}")
+                continue
+            if set(entries) - expected.keys():
+                errors.append(f"undeclared metrics: {capture_id}")
+            results = metrics.setdefault(capture_id, {})
+            for name, metric in expected.items():
+                observation = entries.get(name)
+                if observation is None:
+                    issues.append(f"missing metric {name}: {capture_id}")
+                    continue
+                if not isinstance(observation, MetricObservation):
+                    errors.append(f"invalid metric {name}: {capture_id}")
+                    continue
+                result = {
+                    "value": observation.value, "unit": observation.unit, "uncertainty": observation.uncertainty,
+                    "expected": metric.expected, "expected_unit": metric.unit, "allowed_error": metric.allowed_error,
+                }
+                results[name] = result
+                if observation.unit != metric.unit:
+                    errors.append(f"metric unit mismatch for {name}: {capture_id}")
+                    result["pass"] = False
+                    continue
+                error = abs(observation.value - metric.expected)
+                passed = math.isfinite(error) and error + observation.uncertainty <= metric.allowed_error
+                result["pass"] = passed
+                if not passed:
+                    errors.append(f"metric limit exceeded for {name}: {capture_id}")
+    status = comparison["status"]
+    if errors:
+        status = "fail"
+    elif issues and status != "fail":
+        status = "incomplete"
+    return {
+        "status": status, "approved": False, "issues": errors + issues, "comparison": comparison,
+        "declaration": asdict(declaration) if isinstance(declaration, CampaignDeclaration) else None,
+        "declaration_digest": declaration.digest if isinstance(declaration, CampaignDeclaration) else None,
+        "metrics": metrics, "observations": supplied,
+    }

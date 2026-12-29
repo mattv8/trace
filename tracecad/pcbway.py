@@ -1,4 +1,4 @@
-"""What stands between a design and its PCBWay package, the checklist and the archive itself."""
+"""PCBWay readiness gate: blocking checks, checklist, and eligible submission archive."""
 
 import csv
 import hashlib
@@ -8,8 +8,6 @@ import math
 import re
 import string
 import zipfile
-from collections.abc import Sequence
-from dataclasses import dataclass
 from pathlib import Path
 
 from pypdf import PdfReader
@@ -21,6 +19,7 @@ from .qualification import design_digest
 SIMULATION = "simulation.json"
 CHECKLIST = "pcbway-checklist.md"
 SUBMISSION = "pcbway-submission.zip"
+FIRST_ARTICLE_SUBMISSION = "pcbway-first-article.zip"
 REQUIRED_EVIDENCE = {
     "pcbway-stackup": "Board stackup",
     "pcbway-assembly": "Assembly process",
@@ -28,11 +27,11 @@ REQUIRED_EVIDENCE = {
     "pcbway-footprints": "Land patterns",
     "pcbway-placement-origin": "Placement origin",
 }
+WARNING_ONLY_CODE = "review_required"
 SIMULATED_STATUS = "simulated"
 NGSPICE_ENGINE = "ngspice"
 UNSUPPORTED_PROFILE = "unsupported"
 GERBER_END = "M02*"
-DRILL_START = "M48"
 DRILL_END = "M30"
 PLACEMENT_TOLERANCE_MM = 0.01
 ROTATION_TOLERANCE_DEG = 0.01
@@ -43,11 +42,6 @@ BOM_FIELDS = ["Designator", "Quantity", "Value", "Footprint", "MPN"]
 CPL_FIELDS = ["Designator", "Mid X", "Mid Y", "Layer", "Rotation"]
 GERBER_FORMAT = re.compile(r"%FSLAX\d(\d)Y\d\d\*%")
 COORDINATE = re.compile(r"([XY])(-?\d+(?:\.\d+)?)")
-WAITS_FOR_OWNER = "waits for the owner's sign-off"
-POINT_LABELS = {
-    "broken": "Did not run or is broken", "error": "Failed", "record": "Open record", "built_board": "Built board",
-    "simulation": "Simulation", "firmware": "Firmware", "warning": "Warning",
-}
 LINKS = (
     (
         "PCBWay: files requested for assembly production",
@@ -75,89 +69,84 @@ FIXED_GERBER_EXTENSIONS = {
 }
 
 
-@dataclass(frozen=True)
-class DesignFact:
-    """A fact of the design that a file shows, so its owner may accept it. Every other reason about a file is broken."""
+def prepare(
+    directory: Path, design: dict, revision: str, findings: list[dict],
+    report: dict | None = None, firmware: dict | None = None,
+    *, first_article: dict | None = None, exploratory: list[str] | None = None,
+    approval_reasons: list[str] | None = None,
+) -> list[str]:
+    """Write the PCBWay checklist; return blocking reasons and archive only when eligible.
 
-    code: str
-    message: str
-    ref: str | None = None
-
-    def blocker(self) -> dict:
-        return {"code": self.code, "message": self.message, "step": "pcbway_rules", "kind": "warning",
-                **({"ref": self.ref} if self.ref else {})}
-
-
-def simulation_blockers(directory: Path, design: dict, revision: str, report: dict) -> list[dict]:
-    """What the fresh simulation of this run left open. A report that contradicts itself is broken."""
-    def blocker(kind: str, message: str, names: Sequence[str] = ()) -> dict:
-        return {"code": "simulation", "message": message, "step": "simulation", "kind": kind, "names": list(names)}
-
-    reasons = _simulation_reasons(directory, design, revision, report)
-    if design.get("simulation_spec") is None:
-        kind = "error" if report["runs"] else "simulation"
-        entries = [blocker(kind, message) for message in report["blockers"]]
-        if entries and _nonempty_text(revision):  # The reasons only repeat that this report has blockers.
-            return entries
-    elif not isinstance(report.get("open"), list):
-        entries, reasons = [], [*reasons, "simulation: the report does not say what is open"]
+    `report` is the fresh qualification run from this manufacturing attempt. It is the
+    trusted linkage: the archived simulation.json must equal it exactly.
+    """
+    if first_article is not None and approval_reasons is None:
+        from .manufacturing import _approval_reasons
+        approval_reasons = _approval_reasons(design, revision, first_article)
+    resolved = _resolved_evidence(design)
+    reasons = [
+        *_simulation_reasons(directory, design, revision, report, first_article=first_article is not None),
+        *_firmware_reasons(design, revision, firmware),
+        *_evidence_reasons(resolved),
+        *_finding_reasons(findings, resolved),
+        *_artifact_reasons(directory, design),
+        *(approval_reasons or []),
+    ]
+    checklist = _checklist(design, revision, reasons)
+    if first_article is not None:
+        checklist = ("# First article only — not for production\n\n"
+                     + checklist.replace(SUBMISSION, FIRST_ARTICLE_SUBMISSION))
+        checklist += "\n## First article approval\n\n"
+        for key in ("approved_by", "approved_at", "fingerprint"):
+            value = first_article.get(key)
+            if isinstance(value, str):
+                checklist += f"- {key}: {_markdown_text(value)}\n"
+        checklist += "\n## First article: deferred measurements\n\n"
+        checklist += "\n".join(
+            f'- {_markdown_text(item["id"])}: {_markdown_text(item["responsible"])}; '
+            f'{_markdown_text(item["action"])}; limit: {_markdown_text(item["limit"])}'
+            + (f'; risk: {_markdown_text(item["risk"])}' if item.get("risk") else "")
+            for item in first_article.get("deferred", []) if isinstance(item, dict)
+            and all(isinstance(item.get(key), str) for key in ("id", "responsible", "action", "limit"))
+        ) or "- None."
+        checklist += "\n\n## Exploratory simulations (not physical validation)\n\n"
+        checklist += "\n".join(f"- {_markdown_text(item)}" for item in (exploratory or [])) or "- None."
+        checklist += "\n"
+    (directory / CHECKLIST).write_text(checklist)
+    if firmware is not None:
+        (directory / "firmware-qualification.json").write_text(json.dumps(firmware, indent=2) + "\n")
     else:
-        entries = [blocker("error" if entry["failed"] else "simulation", entry["message"], entry["names"])
-                   for entry in report["open"]]
-        result = simulation_result(report)
-        if not entries and (report.get("passed") is not True or not 0 < result["cases"] == result["passed"]):
-            reasons = [*reasons, "simulation: not passed, but the report does not say why"]
-    return [*entries, *(blocker("broken", reason) for reason in reasons)]
+        (directory / "firmware-qualification.json").unlink(missing_ok=True)
+    (directory / SUBMISSION).unlink(missing_ok=True)
+    (directory / FIRST_ARTICLE_SUBMISSION).unlink(missing_ok=True)
+    if not reasons:
+        _write_submission(directory, design, first_article, exploratory)
+    return reasons
 
 
-def simulation_result(report: dict) -> dict:
-    """How many of the declared cases passed."""
-    cases = report["inventory"] if "inventory" in report else report["runs"]
-    return {"passed": sum(run.get("passed") is True for run in report["runs"]), "cases": len(cases)}
-
-
-def firmware_blockers(design: dict, revision: str, firmware: dict | None) -> list[dict]:
-    """Every firmware test that did not pass. Results that this run cannot rely on are broken."""
+def _firmware_reasons(design: dict, revision: str, firmware: dict | None) -> list[str]:
     from .firmware.inventory import chips_to_qualify
     from .firmware.qualification import digest
 
-    def blocker(kind: str, message: str, **details) -> dict:
-        return {"code": "firmware", "message": message, "step": "firmware", "kind": kind, **details}
-
-    is_needed = bool(chips_to_qualify(design))
-    if firmware is None and not is_needed:
+    if firmware is None and not chips_to_qualify(design):
         return []
     if (not isinstance(firmware, dict) or firmware.get("revision") != revision
             or firmware.get("design_sha256") != digest(design)
             or not isinstance(firmware.get("evaluation"), dict)):
-        return [blocker("broken", "The firmware results do not belong to this revision. Run the package again.")]
+        return ["firmware: trusted current qualification required"]
     evaluation = firmware["evaluation"]
-    rows = evaluation.get("rows")
-    unusable = [blocker("broken", "The firmware results are incomplete. Run the package again.")]
-    if (not re.fullmatch(r"[0-9a-f]{64}", str(evaluation.get("fingerprint", ""))) or not isinstance(rows, list)
-            or (is_needed and not rows) or any(not isinstance(row, dict) for row in rows)):
-        return unusable
-    entries = [blocker("error" if row.get("status") == "fail" else "firmware",
-                       f'{row.get("ref")}: {row.get("scenario")}: {row.get("detail")}', ref=row.get("ref"))
-               for row in rows if row.get("status") != "pass"]
-    expected = "blocked" if entries else "pass" if is_needed else "not-applicable"
-    if evaluation.get("status") != expected or bool(evaluation.get("blockers")) is not bool(entries):
-        return [*entries, *unusable]
-    return entries
-
-
-def evidence_blockers(design: dict) -> list[dict]:
-    """The records that every package needs and this design does not have."""
-    return [{"code": "pcbway_blocked", "message": f"{item['about']}: still open ({item['id']}).",
-             "step": "pcbway_rules", "kind": "record", "evidence": item["id"]}
-            for item in required_evidence(design) if not item["satisfied"]]
-
-
-def file_blockers(directory: Path, design: dict) -> list[dict]:
-    """What is wrong with the exported files."""
-    return [reason.blocker() if isinstance(reason, DesignFact)
-            else {"code": "pcbway_blocked", "message": reason, "step": "pcbway_rules", "kind": "broken"}
-            for reason in _artifact_reasons(directory, design)]
+    applicable = bool(chips_to_qualify(design))
+    allowed = {"pass", "exception"} if applicable else {"not-applicable"}
+    if (evaluation.get("status") not in allowed
+            or evaluation.get("blockers") != []
+            or not re.fullmatch(r"[0-9a-f]{64}", str(evaluation.get("fingerprint", "")))
+            or not isinstance(evaluation.get("rows"), list)
+            or (applicable and not evaluation["rows"])
+            or any(not isinstance(row, dict) or row.get("status") not in {"pass", "exception"}
+                   or (row["status"] == "exception" and not isinstance(row.get("exception"), dict))
+                   for row in evaluation["rows"])):
+        return ["firmware: qualification blocked or incomplete"]
+    return []
 
 
 def _nonempty_text(value: object) -> bool:
@@ -262,7 +251,7 @@ def _resolved_evidence(design: dict) -> set[str]:
 
 
 def _simulation_reasons(
-    directory: Path, design: dict, revision: str, trusted: dict | None = None
+    directory: Path, design: dict, revision: str, trusted: dict | None = None, *, first_article: bool = False
 ) -> list[str]:
     if not _nonempty_text(revision):
         return ["revision: missing"]
@@ -279,7 +268,15 @@ def _simulation_reasons(
     if result is None:
         return ["simulation: simulation.json missing or unreadable"]
     if general:
-        return []
+        if first_article:
+            try:
+                from .sim.qualification import first_article_reasons
+                return first_article_reasons(result, design, revision)
+            except Exception:  # noqa: BLE001 - policy failures must block release
+                return ["simulation: first-article evaluation unavailable"]
+        from .sim.qualification import reasons as general_reasons
+
+        return general_reasons(result, design, revision)
     reasons = []
     if result.get("revision") != revision:
         reasons.append("simulation: revision does not match the current revision")
@@ -356,6 +353,18 @@ def _run_problems(run: object) -> list[str]:
     return problems
 
 
+def _evidence_reason(identifier: str) -> str:
+    return f"evidence: {identifier} must be resolved with a source"
+
+
+def _evidence_reasons(resolved: set[str]) -> list[str]:
+    return [
+        _evidence_reason(identifier)
+        for identifier in REQUIRED_EVIDENCE
+        if identifier not in resolved
+    ]
+
+
 def required_evidence(design: dict) -> list[dict]:
     """Describe the package's required records and whether each is satisfied."""
     resolved = _resolved_evidence(design)
@@ -364,13 +373,22 @@ def required_evidence(design: dict) -> list[dict]:
              "satisfied": identifier in resolved} for identifier, about in REQUIRED_EVIDENCE.items()]
 
 
-def unsettled_findings(findings: list[dict], design: dict) -> list[dict]:
-    """The findings that no accepted record settles."""
-    resolved = _resolved_evidence(design)
-    return [finding for finding in findings if not engineering.accepts(finding, resolved)]
+def _finding_reasons(findings: list[dict], resolved: set[str]) -> list[str]:
+    reasons = []
+    for finding in findings:
+        if not isinstance(finding, dict):
+            reasons.append("finding: malformed entry")
+            continue
+        code = str(finding.get("code", "unknown"))
+        if code == WARNING_ONLY_CODE and finding.get("severity") == "warning":
+            continue
+        if engineering.accepts(finding, resolved):
+            continue
+        reasons.append(f"finding {code}: {finding.get('message', 'no message')}")
+    return reasons
 
 
-def _artifact_reasons(directory: Path, design: dict) -> list[str | DesignFact]:
+def _artifact_reasons(directory: Path, design: dict) -> list[str]:
     layers = design.get("layers")
     if layers not in (2, 4):
         return ["design: layers must be 2 or 4"]
@@ -404,7 +422,7 @@ def _valid_assembly_pdf(path: Path) -> bool:
         return False
 
 
-def _gerber_reasons(directory: Path, name: str, layers: int) -> list[str | DesignFact]:
+def _gerber_reasons(directory: Path, name: str, layers: int) -> list[str]:
     reasons = _end_marker_reasons(directory, name, GERBER_END)
     text = _read_text(directory / name)
     if text is None:
@@ -454,9 +472,7 @@ def _gerber_reasons(directory: Path, name: str, layers: int) -> list[str | Desig
                 invalid_aperture = True
     if invalid_aperture or (artwork and not apertures):
         reasons.append(f"file: {name} artwork uses an undefined aperture")
-    if not artwork and layer.endswith("_Cu"):
-        reasons.append(DesignFact("empty_copper_layer", f"Copper layer {layer.replace('_', '.')} is empty."))
-    elif not artwork and layer == "Edge_Cuts":
+    if (layer.endswith("_Cu") or layer == "Edge_Cuts") and not artwork:
         reasons.append(f"file: {name} has no artwork")
     return reasons
 
@@ -471,27 +487,24 @@ def _end_marker_reasons(directory: Path, name: str, marker: str) -> list[str]:
     return []
 
 
-def _drill_reasons(directory: Path, design: dict) -> list[str | DesignFact]:
+def _drill_reasons(directory: Path, design: dict) -> list[str]:
     names = _drill_names(directory)
     reasons = []
     for name in names:
         reasons.extend(_end_marker_reasons(directory, name, DRILL_END))
-        lines = (_read_text(directory / name) or "").split()
-        if lines and lines[0] != DRILL_START:
-            reasons.append(f"file: {name} does not start with {DRILL_START}")
     if (
         names == ["board.drl"]
         and not reasons
         and "Plated" not in _read_text(directory / "board.drl")
     ):
-        reasons.append(DesignFact("no_plated_holes", "The board has no plated holes."))
+        reasons.append("drill: board.drl has no plated hole section")
     for name in names:
         text = _read_text(directory / name)
         if text is None:
             continue
         values = _axis_values(text, scale=1.0)
         if not _within_board(values, design):
-            reasons.append(DesignFact("holes_off_board", f"Some holes are outside the board ({name})."))
+            reasons.append(f"drill: {name} has holes outside the board origin frame")
     return reasons
 
 
@@ -529,7 +542,7 @@ def _within_board(values: dict[str, list[float]], design: dict) -> bool:
     )
 
 
-def _bom_reasons(directory: Path, design: dict) -> list[str | DesignFact]:
+def _bom_reasons(directory: Path, design: dict) -> list[str]:
     rows = _read_csv(directory / "bom.csv", BOM_COLUMNS)
     if rows is None:
         return ["bom: bom.csv missing or invalid"]
@@ -540,18 +553,21 @@ def _bom_reasons(directory: Path, design: dict) -> list[str | DesignFact]:
         if reference in by_ref:
             reasons.append(f"bom: duplicate reference {reference}")
         by_ref[reference] = row
-    design_refs = {component["ref"] for component in design["components"]}
+    design_refs = {component["ref"] for component in design["components"]
+                   if component.get("assembly") != "board-only"}
     reasons.extend(
         f"bom: unexpected reference {ref}" for ref in sorted(set(by_ref) - design_refs)
     )
     for component in design["components"]:
+        if component.get("assembly") == "board-only":
+            continue
         ref = component["ref"]
         row = by_ref.get(ref)
         if row is None:
             reasons.append(f"bom: {ref} missing")
             continue
         if not component.get("mpn"):
-            reasons.append(DesignFact("missing_mpn", f"{ref} has no manufacturer part number.", ref))
+            reasons.append(f"bom: {ref} missing MPN")
         for column, key in (
             ("Value", "value"),
             ("Footprint", "footprint"),
@@ -562,7 +578,7 @@ def _bom_reasons(directory: Path, design: dict) -> list[str | DesignFact]:
     return reasons
 
 
-def _placement_reasons(directory: Path, design: dict) -> list[str | DesignFact]:
+def _placement_reasons(directory: Path, design: dict) -> list[str]:
     rows = _read_csv(directory / "position.csv", CPL_COLUMNS)
     if rows is None:
         return ["placement: position.csv missing or invalid"]
@@ -573,10 +589,10 @@ def _placement_reasons(directory: Path, design: dict) -> list[str | DesignFact]:
         if reference in by_ref:
             reasons.append(f"placement: duplicate reference {reference}")
         by_ref[reference] = row
-    design_refs = {component["ref"] for component in design["components"]}
+    design_refs = {component["ref"] for component in design["components"]
+                   if component.get("assembly") != "board-only"}
     reasons.extend(
-        DesignFact("not_in_placement_file",
-                   f"{ref} is not in KiCad's placement file, so the assembler will not place it.", ref)
+        f"placement: {ref} missing from position.csv"
         for ref in sorted(design_refs - set(by_ref))
     )
     reasons.extend(
@@ -594,11 +610,11 @@ def _placement_reasons(directory: Path, design: dict) -> list[str | DesignFact]:
 
 def _component_placement_reasons(
     component: dict, row: dict | None, design: dict
-) -> list[str | DesignFact]:
+) -> list[str]:
     ref, x, y = component["ref"], component["x"], component["y"]
     reasons = []
     if not (0 <= x <= design["width"] and 0 <= y <= design["height"]):
-        reasons.append(DesignFact("part_off_board", f"{ref} is outside the board.", ref))
+        reasons.append(f"placement: {ref} is outside the board")
     if row is None:
         return reasons
     try:
@@ -626,6 +642,8 @@ def _component_placement_reasons(
 def _bom_rows(design: dict) -> list[dict]:
     groups: dict[tuple[str, str, str], list[str]] = {}
     for component in design["components"]:
+        if component.get("assembly") == "board-only":
+            continue
         key = (component["value"], component["footprint"], component.get("mpn") or "")
         groups.setdefault(key, []).append(component["ref"])
     return [
@@ -640,11 +658,8 @@ def _bom_rows(design: dict) -> list[dict]:
     ]
 
 
-def _cpl_rows(directory: Path, design: dict) -> list[dict]:
-    """Native KiCad placement coordinates: X=x, Y=-y, the same frame as the Gerber and drill files.
-
-    KiCad leaves out what nobody places, such as mounting holes."""
-    placed = {_cell(row, "Ref") for row in _read_csv(directory / "position.csv", CPL_COLUMNS) or []}
+def _cpl_rows(design: dict) -> list[dict]:
+    """Native KiCad placement coordinates: X=x, Y=-y, the same frame as the Gerber and drill files."""
     return [
         {
             "Designator": component["ref"],
@@ -653,7 +668,8 @@ def _cpl_rows(directory: Path, design: dict) -> list[dict]:
             "Layer": "Top",
             "Rotation": f"{(-component['rotation']) % 360:g}",
         }
-        for component in design["components"] if component["ref"] in placed
+        for component in design["components"]
+        if component.get("assembly") != "board-only"
     ]
 
 
@@ -665,12 +681,12 @@ def _csv_bytes(fieldnames: list[str], rows: list[dict]) -> bytes:
     return buffer.getvalue().encode()
 
 
-def checklist(design: dict, revision: str, points: list[dict], simulation: dict) -> str:
-    """The text that goes with the files. Whoever reads it later must see what the owner accepted."""
+def _checklist(design: dict, revision: str, reasons: list[str]) -> str:
     from .firmware.inventory import accepted_chips, non_programmable
 
+    eligible = not reasons
     declarations = [
-        f'- {_markdown_text(part["ref"])}: design states {_markdown_text(part["mpn"])} is non-programmable: '
+        f'- {part["ref"]}: design states {part["mpn"]} is non-programmable: '
         f'{_markdown_text(part["reason"])}. Source: {_markdown_text(part["source"])} (not checked by Trace).'
         for part in non_programmable(design)
     ]
@@ -686,35 +702,30 @@ def checklist(design: dict, revision: str, points: list[dict], simulation: dict)
                 f'Accepted without a statement. Source: {_markdown_text(part["source"])} (not checked by Trace).'
             )
         catalog_lines.append("")
-    can_be_signed = all(point["signable"] for point in points)
     lines = [
         "# PCBWay readiness checklist",
         "",
         f"- Revision: `{revision or 'missing'}`",
         f"- Design digest: `{design_digest(design)}`",
-        f"- Status when this list was made: **{WAITS_FOR_OWNER if can_be_signed else 'blocked'}**",
-        f"- Submission archive: `{SUBMISSION}`. It can be downloaded only after the project owner's sign-off."
-        if can_be_signed
+        f"- Status: **{'eligible for operator review' if eligible else 'blocked'}**",
+        f"- Submission archive: `{SUBMISSION}`"
+        if eligible
         else "- Submission archive: not created",
         "",
-        "Trace places no order.",
+        "No order has been placed. Trace never submits. Final independent fabrication and assembly review is required.",
         "",
-        *_first_article_lines(points),
-        "## Open points",
+        "## Blockers",
         "",
-        *([_point_line(point) for point in points] or ["- None."]),
-        "",
-        "## Simulation",
-        "",
-        f"- {simulation['passed']} of {simulation['cases']} declared cases passed.",
-        "",
-        "## Settled records",
-        "",
-        *(_settled_lines(design, points) or ["- None."]),
+        *([f"- {reason}" for reason in reasons] or ["- None."]),
         "",
         "## Non-programmable declarations",
         "",
         *(declarations or ["- None."]),
+        "",
+        "## Board-only features excluded from BOM and placement",
+        "",
+        *([f'- {_markdown_text(component["ref"])}' for component in design["components"]
+           if component.get("assembly") == "board-only"] or ["- None."]),
         "",
         *catalog_lines,
         "## Coordinates",
@@ -726,7 +737,7 @@ def checklist(design: dict, revision: str, points: list[dict], simulation: dict)
         "## Service choices",
         "",
         "- Fabrication only: Gerber and drill files.",
-        "- Fabrication and assembly: adds BOM, placement (CPL) and assembly PDF.",
+        "- Fabrication and assembly: adds BOM, placement (CPL) and assembly PDF. Requires no blockers.",
         "- Choose the service on PCBWay yourself; Trace does not order.",
         "",
         "## Links",
@@ -737,42 +748,12 @@ def checklist(design: dict, revision: str, points: list[dict], simulation: dict)
     return "\n".join(lines)
 
 
-def _first_article_lines(points: list[dict]) -> list[str]:
-    built_board = [point for point in points if point["kind"] == "built_board"]
-    if not built_board:
-        return []
-    return ["## First article", "",
-            "This package is for a small prototype run. Measure these on the first board before you order more.", "",
-            *(_point_line(point) for point in built_board), ""]
-
-
-def _point_line(point: dict) -> str:
-    if "record" not in point:
-        names = f" ({_markdown_text(', '.join(map(str, point['names'])))})" if point["names"] else ""
-        times = f" ({point['count']} times)" if point["count"] > 1 else ""
-        return f"- {POINT_LABELS[point['kind']]}: {_markdown_text(point['message'])}{names}{times}"
-    lines = [f"- {POINT_LABELS[point['kind']]}: {_markdown_text(point['title'])} ({_markdown_text(point['record'])})"]
-    lines.extend(f"  - {label}: {_markdown_text(text)}" for label, text in (
-        ("Who", point["responsible"]), ("What", point["action"]),
-        ("Risk", point["risk"] or "not written down"), ("Limit", point["limit"]),
-        *(("Finding", message) for message in point["findings"]),
-    ) if text)
-    return "\n".join(lines)
-
-
-def _settled_lines(design: dict, points: list[dict]) -> list[str]:
-    still_open = {point.get("record") for point in points}
-    return [f"- {_markdown_text(entry['id'])}: {_markdown_text(entry.get('source') or '')}"
-            for entry in design.get("evidence", [])
-            if entry.get("status") == "resolved" and entry["id"] not in still_open]
-
-
 def _markdown_text(text: str) -> str:
-    """The text as one line without any Markdown of its own."""
-    return "".join(f"&#{ord(char)};" if char in string.punctuation else char for char in " ".join(text.split()))
+    return "".join(f"&#{ord(char)};" if char in string.punctuation else char for char in text)
 
 
-def write_submission(directory: Path, design: dict) -> None:
+def _write_submission(directory: Path, design: dict, first_article: dict | None = None,
+                      exploratory: list[str] | None = None) -> None:
     sources = [
         *_gerber_names(design["layers"]),
         *_drill_names(directory),
@@ -780,14 +761,20 @@ def write_submission(directory: Path, design: dict) -> None:
     ]
     files = {name: (directory / name).read_bytes() for name in sources}
     files["pcbway-bom.csv"] = _csv_bytes(BOM_FIELDS, _bom_rows(design))
-    files["pcbway-cpl.csv"] = _csv_bytes(CPL_FIELDS, _cpl_rows(directory, design))
+    files["pcbway-cpl.csv"] = _csv_bytes(CPL_FIELDS, _cpl_rows(design))
     files[CHECKLIST] = (directory / CHECKLIST).read_bytes()
+    if first_article is not None:
+        files["first-article.json"] = json.dumps({
+            "release": "first_article", "approval": first_article, "exploratory": exploratory or [],
+            "production_blockers": [item["id"] for item in first_article["deferred"]] + (exploratory or []),
+        }, indent=2, sort_keys=True).encode()
     firmware = directory / "firmware-qualification.json"
     if firmware.is_file():
         files[firmware.name] = firmware.read_bytes()
     files["SHA256SUMS.txt"] = "".join(
         f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in files.items()
     ).encode()
-    with zipfile.ZipFile(directory / SUBMISSION, "w", zipfile.ZIP_DEFLATED) as archive:
+    filename = FIRST_ARTICLE_SUBMISSION if first_article is not None else SUBMISSION
+    with zipfile.ZipFile(directory / filename, "w", zipfile.ZIP_DEFLATED) as archive:
         for name, data in files.items():
             archive.writestr(name, data)

@@ -4,9 +4,12 @@
 .lab-checks-scroll { overflow-x: auto; min-width: 0; max-width: 100%; }
 .lab-checks-table[data-reflow='cards'], .lab-checks-table .lab-checks-head { background: transparent; }
 .lab-checks-note { display: block; white-space: normal; }
+.lab-checks-row .lab-checks-requirement { white-space: normal; overflow-wrap: anywhere; }
+.lab-checks-requirement > div { margin-top: var(--space-1); max-width: 68ch; }
 @media (min-width: 720px) {
   .lab-checks-cell { padding: var(--space-1) var(--space-2); white-space: nowrap; }
   .lab-checks-number { text-align: end; }
+  .lab-checks-requirement { min-width: 18ch; }
   .lab-checks-detail { white-space: normal; }
   .lab-checks-row > .lab-checks-cell { border-top: 1px solid var(--color-border); }
   /* As wide as "Not verified", so that the names start in one line. */

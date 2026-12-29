@@ -1,4 +1,4 @@
-# Sign off a PCBWay package
+# Review a PCBWay package
 
 Open **Files → PCBWay package** on the current revision. Select **Run checks
 and build package**. With MCP, call `manufacturing_export(name, revision)`,
@@ -6,11 +6,17 @@ then `job_status(name, id)` using the returned job ID. Read the gate and the
 findings before choosing any files.
 
 1. Check the revision and the results of ERC, DRC and schematic parity.
-   Correct missing connections and mismatched footprints in the source design.
-   Record intentional no-connects with an empty net string on the relevant pad.
-2. Inspect `simulation.json` for the design digest, settings, checks and limitations.
-   The package run simulates the declared cases and reports failures, gaps
-   and assumptions. See [simulation](simulation.md#qualification).
+   Correct missing connections, mismatched footprints and unresolved findings
+   in the source design. Record intentional no-connects with an empty net
+   string on the relevant pad.
+2. Inspect `simulation.json` for the design digest, settings, checks and
+   limitations. The worker runs the models itself. Missing, partial, failed
+   or unsupported simulations block the submission ZIP. A built-in circuit
+   model brings its own qualification. That of the controller example runs
+   ngspice at three corners; see [buck-model.md](buck-model.md) for its limits.
+   The LED example currently has a partial model. For a design with
+   `simulation_spec`, the blockers name what the design still lacks, even
+   before an operator approval exists.
 3. Compare the BOM, manufacturer part numbers, fitted quantities and placement
    against the assembly drawing. Confirm the stackup, copper weights, finish,
    tolerances, slots, assembly sides and sourcing choices with
@@ -19,70 +25,124 @@ findings before choosing any files.
    `pcbway-assembly`, `pcbway-pinout`, `pcbway-footprints` and
    `pcbway-placement-origin`. The gate lists these records in
    `required_evidence`, each marked satisfied or not. A package built by an
-   older Trace release must be built again. The package sign-off list and the MCP
-   tool `project_review` show open items. For `pcbway-placement-origin`, confirm the assembler
+   older Trace release has no such list; build it again. **Checks**,
+   **Review** and the MCP tool `project_review` show every open item with
+   what can close it. For `pcbway-placement-origin`, confirm the assembler
    accepts KiCad footprint origins in `Mid X` and `Mid Y`. An axial resistor's
    origin, for example, can be pad 1 rather than the body center. Generated
    passive schematic pins require a separate `pin-review` against datasheets.
    For a design with `simulation_spec`, the findings also name pads that the
    design does not list, up to 30 per part. This review has to check all of
    them too. Recording an intended no-connect with an empty net removes its
-   finding, not the pin check.
+   finding, not the review.
 4. Run the package job again after editing evidence. Each edit creates a new
-   revision. Changes outside the evidence list reopen the pin and PCBWay
-   records. Changes to the design's `notes` do not reopen them.
+   revision. Changes outside the evidence list reopen the engineering, pin
+   and PCBWay reviews. Changes to the design's `notes` do not reopen them.
    Recheck the edited design before resolving them.
    If a job fails before it can export files, inspect the job error.
    Otherwise, read `pcbway-checklist.md` and inspect `pcbway-review.zip`.
-5. Read the points under **Sign-off**: errors, open records, first-board
-   measurements, simulation, firmware and warnings. A broken or unrun check,
-   a required topic without a record, or an open record without a written risk
-   prevents sign-off. The owner may accept errors and other signable points.
-   Even an empty list needs sign-off. With accounts, only the signed-in owner
-   can sign in the browser; without accounts, anyone with access can sign,
-   because the server cannot tell people and agents apart. MCP has no sign-off tool.
-   Trace records the time, optional note and, with accounts, the owner's name.
-   With accounts, it writes an audit entry before the sign-off takes effect.
-   A design change, a new run or changed firmware results end the sign-off.
-   It stays valid when the project gets another owner; the record names who signed.
-6. After sign-off, download `pcbway-submission.zip`. Verify `SHA256SUMS.txt`, inspect the Gerbers and drill
+5. Only a current, eligible job provides `pcbway-submission.zip` for independent
+   operator review. Verify `SHA256SUMS.txt`, inspect the Gerbers and drill
    data in a separate viewer, and overlay placement on the fabrication outline.
    All three use the top-left board origin in millimetres, positive Y upward.
-   Confirm rotation and polarity with the assembler. The ZIP contains the
-   fabrication and assembly files and checklist. Sign-off is not a
-   certification. Trace places no order.
+   Confirm rotation and polarity with the assembler. Trace places no order.
 
-For a first article, records that need `built-board` describe the `action`,
-`responsible` person, `risk` and deciding `limit`. Measure them on the first
-board before ordering more.
+## First article
 
-Six file facts may be accepted by the owner: `missing_mpn` (a part without an
-MPN), `not_in_placement_file` (a part missing from `position.csv`),
-`part_off_board`, `holes_off_board`, `empty_copper_layer` and
-`no_plated_holes`. A broken export cannot be signed off.
+After upgrading from single sign-off, rebuild old packages with matching
+web and worker versions. Prior sign-offs remain in job history but do not
+authorize a download under either release policy. Existing `risk` notes
+remain part of their records.
 
-The list also shows `interconnect_differs` and `interconnect_unverified` when
-the copper used for a simulation differs from this board or cannot be checked.
-A resolved record that does not count has an explanation in its findings.
+The default release is **Production**. For a prototype, use **Files → First
+article**. A measurement at the installation is due before ordering. A
+measurement that needs the built board can be proposed with `project_evidence`:
 
-## Board labels
+```json
+{"id":"startup-voltage","category":"task","status":"open",
+ "text":"Check startup on the first assembly",
+ "disposition":{"needs":"built-board","responsible":"Bench engineer",
+                "action":"Scope TP1 during power-up","limit":"Peak below 3.6 V"}}
+```
 
-`pcb_silkscreen` replaces the design's silkscreen labels without moving copper.
-Each label has a unique `id` of 1–64 lowercase letters, digits or hyphens,
-and `text` of 1–64 supported characters. `x` and `y` give the text centre in
-millimetres from the board's top-left corner, with y downward. `height` defaults
-to 1 mm and ranges from 0.8 to 20 mm. `line_width` defaults to 15% of height,
-at least 0.15 mm; it cannot exceed a quarter of the height. `rotation` is 0,
-90, 180 or 270 degrees clockwise as read on the printed side; `side` is `top`
-or `bottom`, default `top`. A design can have at most 64 labels.
+Only a signed-in project owner can approve the displayed deferrals and
+exploratory simulations. There is no approval by shared token or MCP.
+The approval covers the revision, firmware evidence and exploratory model
+list. A new revision, changed evidence or a newer package attempt invalidates
+the previous download. The owner must review a changed proposal again.
 
-Checks report text over pads, mask openings or the board edge, and warn when
-its centre is outside the board. Labels appear in the silkscreen Gerbers,
-assembly drawing and 3D model.
+ERC, DRC, parity, firmware, sourcing, pin mapping, footprint, stackup,
+assembly, placement, decisions and installation measurements still count.
+For a general simulation the operator must review the exact design, models,
+effects, ports, solver and compiled inputs. A packaged model without a
+physical characterization can run as exploratory for this release only.
+Every required run and assertion still has to pass.
+
+The prototype ZIP is `pcbway-first-article.zip`. Read its checklist and
+`first-article.json` before making a first board. The corresponding tasks
+stay open. Replace each with a sourced, resolved `measurement` of the same
+ID and an explicit `result` of `pass` or `fail`. A failed measurement blocks
+release until a new measurement with new evidence passes. Deleting the
+record or restoring an older snapshot cannot settle it.
+
+Before approval you can correct a draft or move a test to an installation
+measurement. Once approved, each deferred test stays with the project.
+Changing the hardware reopens a passing first-board measurement. Repeat
+the test and cite a fresh capture for the changed board. An older passing
+capture cannot clear a later failure, even on the same board. Editing
+notes alone does not invalidate the measurement.
+
+## Geometry and assembly
+
+For a checked resize use `pcb_route_check` with `expected`, component `upsert` and `remove` lists,
+and any new `width`, `height`, `keepouts` or `plane_cutouts`. The two lists
+replace only the constraints supplied. Omitted copper is checked against
+the new geometry. If stale, submit the complete replacement `routing`.
+Wait for `job_status` to say `ready` and call `pcb_route_apply` on the same
+head. Revisit reopened reviews and reuse firmware explicitly. The separate
+`pcb_board` tool saves a draft size or layer change without native checks.
+
+`pcb_footprints` replaces the revision's `project_footprints` map. To change
+a pattern with its placement and copper, give `pcb_route_check` the full
+replacement map as `project_footprints` instead. Omit it to keep existing
+definitions or pass `{}` to clear them. A
+component names a definition as `Project:jack`. For example:
+
+```json
+{"jack":{"source":"Maker land pattern, page 5",
+ "courtyard":{"x":-2,"y":-2,"width":4,"height":4},
+ "outline":{"x":-1,"y":-1,"width":2,"height":2},
+ "pads":[{"number":"1","x":0,"y":0,"width":1,"height":1,"shape":"rect"}]}}
+```
+
+Rectangles start at their top left; pad positions are centres. Units are mm.
+Pads are `rect`, `circle` or `oval`; `drill` makes a plated hole. The source
+is a citation, never a file to fetch. Record a sourced `decision` under
+`footprint-jack` after comparing it to the drawing. Removing the last use
+retires that decision into revision history unless an independent rule
+requires it. Using the pattern again needs a fresh review.
+
+For a KiCad mounting hole, bare `TestPoint_Pad_*` or fiducial, set
+`assembly` to `board-only` and map all numbered pads. An unnumbered hole
+has `pins: {}`. These features remain in the native checks, but the checklist
+lists them separately from purchased and placed parts.
+
+Trace checks the distance from copper to the **drilled edge** separately
+from pad copper clearance. This includes round alignment holes and slotted
+holes in footprints. When `pcb_route_check` rejects a segment or via, use
+the reported gap and pad reference to move it. Saved copper retains its
+historical identity but is checked against the current drill geometry.
+Native KiCad DRC still runs on each accepted candidate.
+
+`pcb_silkscreen` replaces all labels. Each has an `id`, `text` and centre
+`x`, `y` in mm. Choose `top` or `bottom` for `side`, a clockwise rotation
+in quarter turns (`0`, `90`, `180`, `270`), `height` of at least 0.8 mm
+and `line_width` of at least 0.15 mm. Check both legend layers, assembly
+drawing and Gerbers. Labelling alone does not reroute copper.
 
 ## Chips without firmware
 
-The package reports firmware findings for chips without a
+The **Firmware qualification** step blocks the package until each chip has a
 statement or firmware evidence. A chip that Trace accepts from KiCad, or that
 has a statement, does not count. Microcontrollers need firmware evidence.
 
@@ -119,14 +179,11 @@ the entry, the category and the link. Trace does not check the link.
 A courtyard overhang warning can be accepted with a resolved `decision` named
 `overhang-<ref>` (lowercase ref, such as `overhang-u1`), with nonblank text
 and source. The software checks only those fields; a human reviewer must check
-the source. Errors and findings without a reference appear on the sign-off list.
+the source. Errors and findings without a reference still block.
 
-An open record can carry a `disposition` with `needs` (`measurement`,
-`built-board`, `vendor`, `owner`, `review`, `design` or `software`),
-`responsible` (up to 80 characters), `action` and `risk` (each up to 240
-characters). `risk` says what can happen if the issue is wrong or never done;
-`limit` gives the deciding measured limit and is required for `built-board`.
-A resolved record has no disposition.
+An open record can carry a `disposition` with `needs` (`measurement`, `built-board`,
+`vendor`, `owner`, `review`, `design` or `software`), `responsible` (up to 80
+characters) and `action` (up to 240 characters). A resolved record has none.
 `project_evidence` takes one record or a list and saves one revision. An older
 Trace release can read a project with dispositions, but not save it.
 
@@ -159,7 +216,8 @@ may use them, whatever its name. They are checked on every save:
 
 A rule can name a part that does not exist; the design then gets a finding,
 unless the rule only asks for no connection.
-Rules add findings to the package sign-off list. A design whose circuit is one of the Lab's circuit models gets the
+Rules only add findings, and each such finding blocks the manufacturing
+package. A design whose circuit is one of the Lab's circuit models gets the
 evidence rules of that model's example too, with or without rules of its own.
 If a change makes the circuit differ from the model, Trace saves the model's
 evidence rules with the design, so that they stay in force. If the design has
@@ -187,7 +245,9 @@ measured:
 
 ## Passive circuit targets
 
-For a design with `simulation_spec`, see the [package simulation](simulation.md#qualification).
+For a design with `simulation_spec`, follow the [general simulation review
+contract](simulation.md#qualification). A general design needs independent
+operator evidence; a successful Lab run cannot enable a submission download.
 The worker also compares the generated board's pad assignments to the design.
 
 For a legacy resistor/capacitor network, set `simulation` in `design.json`.
@@ -198,4 +258,6 @@ This example expects 2.4–2.6 V at `OUT` after 10 ms with a 5 V supply:
 ```
 
 The worker checks ngspice operating point, DC sweep and transient results.
-The target applies to the final transient sample. Verify the sources and conclusions.
+The target applies to the final transient sample. Record a sourced, resolved
+`engineering-review` decision for the network and its limits. The gate checks
+the presence of evidence; the reviewer must verify the sources and conclusions.

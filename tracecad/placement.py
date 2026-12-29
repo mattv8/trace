@@ -9,18 +9,18 @@ from shapely import affinity
 from shapely.geometry import box
 from shapely.ops import unary_union
 
-from .pcb import _courtyard, _prepare
+from .pcb import _pad_envelope, place_part
 
 GRID_MM = 1.0
 MAX_CANDIDATES = 10000
 
 
-def _envelope(component):
-    node, _, pads = _prepare(component)
-    courtyard = _courtyard(node, component)
+def _envelope(component, project_footprints=None):
+    part = place_part(component, project_footprints)
+    courtyard = part.courtyard
     if courtyard is None or courtyard.is_empty or courtyard.area <= 0:
         raise ValueError("Footprint has no usable courtyard")
-    shape = unary_union([courtyard, *(pad[0] for pad in pads)]).convex_hull
+    shape = unary_union([courtyard, _pad_envelope(part.pads)]).convex_hull
     if shape.is_empty or not all(math.isfinite(value) for value in shape.bounds):
         raise ValueError("Invalid footprint envelope")
     return shape
@@ -50,7 +50,7 @@ def propose(design: dict, locked: list[str]) -> dict:
             if not all(math.isfinite(value) for value in (x, y, w, h)) or w <= 0 or h <= 0:
                 raise ValueError("Invalid keepout")
             keepouts.append(box(x, y, x + w, y + h))
-        shapes = {component["ref"]: _envelope(component) for component in components}
+        shapes = {component["ref"]: _envelope(component, result.get("project_footprints")) for component in components}
     except (OSError, ValueError, TypeError, IndexError, KeyError, sexpdata.ExpectClosingBracket):
         return {"design": result, "unplaced": refs, "moved": []}
 

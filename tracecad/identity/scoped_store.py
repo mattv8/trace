@@ -127,6 +127,30 @@ class ScopedStore:
             with self._store.release_read(name, revision) as design:
                 yield design
 
+    @contextmanager
+    def first_article_review(self, name: str, revision: str, fingerprint: str):
+        """Authorize and audit the owner before the caller publishes an approval."""
+        principal = require()
+        if principal.source != "web" or not principal.session_id:
+            raise PermissionError("An interactive owner session is required")
+        with connect(principal.db, write=True) as conn:
+            project_id, _ = project_access(conn, name, principal.user_id, "share", lock=True)
+            signer = conn.execute(
+                """SELECT u.display_name FROM users u JOIN sessions s ON s.user_id = u.id
+                   WHERE u.id = %s AND u.status = 'active' AND s.id = %s AND s.revoked_at IS NULL AND s.expires_at > %s""",
+                (principal.user_id, principal.session_id, now()),
+            ).fetchone()
+            if not signer:
+                raise PermissionError("The session has ended")
+            with self._store.release_read(name, revision) as design:
+                def record_approval():
+                    audit(conn, principal.user_id, "first_article.approve", project_id=project_id,
+                          target_type="revision", target_id=revision, metadata={"fingerprint": fingerprint})
+                    # Keep the filesystem revision locked until the audited decision is published.
+                    conn.commit()
+
+                yield design, signer["display_name"], record_approval
+
     def evidence_dir(self, name: str) -> Path:
         from .policy import authorize
 

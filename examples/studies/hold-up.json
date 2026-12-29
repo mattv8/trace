@@ -77,6 +77,7 @@
       "C4": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
       "J2": {"model": "port", "pin_map": {"bus": "1", "ground": "2"}}
     },
+    "assumed_requirements": ["hold-up"],
     "requirements": {
       "hold-up": "Assumed: the converter regulates down to 6 V and must not notice a 10 ms interruption of its supply. Less than 2 mA from the supply shows that the interruption took place: the converter takes at least 6.3 mA, and at 85 degC the diode leaks 0.6 mA.",
       "recharge": "The recharge pulse stays below the diode's surge rating of 40 A (8.3 ms half sine), Taiwan Semiconductor SS12 - SS115, DS_D1411020 version P15."

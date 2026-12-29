@@ -56,6 +56,7 @@
       "R4": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
       "R5": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}}
     },
+    "assumed_requirements": ["regulation", "transient", "ripple"],
     "requirements": {"regulation": "Source: illustrative target of 2 % around 5.02 V, the value set by the divider and the 1 V reference.", "transient": "Source: illustrative target of 4 % for a step between 0.5 A and 1 A at 1 A/us.", "ripple": "Source: illustrative target of 20 mV peak to peak."},
     "testbenches": [
       {

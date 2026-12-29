@@ -21,7 +21,14 @@ from tracecad.firmware.execution import (
 from tracecad.firmware.inventory import EMULATOR_PARTS, inventory, target_module
 from tracecad.firmware.runner import staging, store_label
 
-from .esp32_lab import DETECTOR_MV, decode_run, flash_doubts, held_pull, lab_script
+from .esp32_lab import (
+    DETECTOR_MV,
+    decode_run,
+    flash_doubts,
+    held_pull,
+    lab_script,
+    reset_tie_doubts,
+)
 from .history import (
     NS,
     Doubt,
@@ -182,7 +189,7 @@ class Esp32Guest:
         return replace(run, serial=records["uart.log"], evidence={**self._firmware.evidence, **digests})
 
     def doubts(self, inputs: Sequence[InputEvent], observation: Observation) -> list[Doubt]:
-        return flash_doubts(inputs, observation)
+        return flash_doubts(inputs, observation) + reset_tie_doubts(observation)
 
 
 @dataclass(frozen=True)

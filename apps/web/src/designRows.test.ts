@@ -9,6 +9,13 @@ const components: Component[] = [
 ]
 
 describe('design table rows', () => {
+  it('keeps test pads in components and nets but not in purchasing quantities', () => {
+    const pad: Component = { ...components[0], ref: 'TP1', assembly: 'board-only' }
+    expect(buildDesignRows('BOM', [...components, pad])).toEqual(buildDesignRows('BOM', components))
+    expect(buildDesignRows('Components', [pad])[0].key).toBe('TP1')
+    expect(buildDesignRows('Nets', [pad])[0].cells).toEqual(['GND', '1', 'TP1.1'])
+  })
+
   it('groups BOM by value, footprint and MPN', () => {
     const rows = buildDesignRows('BOM', components)
     expect(rows).toHaveLength(2)

@@ -1,28 +1,36 @@
 export type { OnboardingInfo, OnboardingTools } from './onboarding'
-export interface Component { ref: string; value: string; footprint: string; mpn?: string; x: number; y: number; rotation: number; pins: Record<string, string> }
-export interface Finding { severity: 'error' | 'warning' | 'info'; code: string; message: string; ref?: string }
+export interface Component { ref: string; value: string; footprint: string; mpn?: string; assembly?: 'board-only'; x: number; y: number; rotation: number; pins: Record<string, string> }
+export interface Finding { severity: 'error' | 'warning' | 'info'; code: string; message: string; ref?: string; evidence?: string }
 export type GateStepId = 'checks' | 'simulation' | 'firmware' | 'pcbway_rules' | 'review_package' | 'submission_package'
-export type GateStepStatus = 'pass' | 'open' | 'fail' | 'partial' | 'unsupported' | 'stale' | 'unverified' | 'skipped' | 'queued' | 'running'
+export type GateStepStatus = 'pass' | 'fail' | 'partial' | 'unsupported' | 'stale' | 'unverified' | 'skipped' | 'queued' | 'running'
 export interface GateStep { id: GateStepId; label: string; status: GateStepStatus; detail: string; revision: string; job_id?: string }
 export interface GateBlocker { code: string; message: string; step: string; ref?: string }
-export interface RecordPoint { kind: 'record' | 'built_board'; record: string; title: string; risk: string | null; action: string | null; responsible: string | null; limit: string | null; findings: string[]; signable: boolean }
-export interface CheckPoint { kind: 'broken' | 'error' | 'simulation' | 'firmware' | 'warning'; code: string; message: string; names: string[]; ref: string | null; count: number; signable: boolean }
-export type SignOffPoint = RecordPoint | CheckPoint
-export interface EvidenceRecord { id: string; text: string; status: string; source?: string | null; disposition?: { needs: string; risk?: string | null; limit?: string | null; action?: string | null; responsible?: string | null } | null }
-export interface Gate {
+export type Release = 'production' | 'first_article'
+export interface FirstArticle {
   revision: string
-  status: 'queued' | 'running' | 'blocked' | 'needs_sign_off' | 'signed_off'
+  fingerprint: string
+  can_approve: boolean
+  exploratory?: string[]
+  deferred: { id: string; responsible: string; action: string; limit: string; risk?: string }[]
+  approved_by: string | null
+  approved_at: string | null
+}
+export interface Gate {
+  sign_off?: { name: string | null; at: string; note: string } | null
+  release?: Release
+  first_article?: Omit<FirstArticle, 'can_approve'>
+  exploratory?: string[]
+  excluded?: string[]
+  revision: string
+  status: 'queued' | 'running' | 'eligible' | 'blocked'
   steps: GateStep[]
   blockers: GateBlocker[]
   review_files: string[]
   submission_files: string[]
   job_id: string
-  firmware?: { status: string; fingerprint?: string }
-  points?: SignOffPoint[]
-  simulation?: { passed: number; cases: number }
-  sign_off?: { name: string | null; at: string; note: string } | null
+  firmware?: { status: string }
 }
-export interface Job { id: string; revision: string; kind: string; status: 'queued' | 'running' | 'ready' | 'partial' | 'failed'; created_at?: string; findings: Finding[]; files: string[]; gate?: Gate }
+export interface Job { id: string; revision: string; kind: string; release?: Release; status: 'queued' | 'running' | 'ready' | 'partial' | 'failed'; created_at?: string; findings: Finding[]; files: string[]; gate?: Gate }
 export interface NoteWriter { kind: 'agent' | 'person'; client: string | null; name: string | null; mine: boolean }
 export type SystemNotesWriter = Pick<NoteWriter, 'kind' | 'client'>
 export interface SystemNotesVersion { version: number; saved: string; writer: SystemNotesWriter }
@@ -32,7 +40,7 @@ export interface SystemNotesGuide { topics: SystemNotesTopic[]; setup_prompt: st
 export interface SystemNotes { version: number; saved: string | null; writer: SystemNotesWriter | null; text: string; versions: SystemNotesVersion[]; guide: SystemNotesGuide }
 export interface ProjectNote { id: string; text: string; revision: string; version: number; created: string; edited: string | null; author: NoteWriter; editor: NoteWriter | null }
 export interface NotesSummary { count: number; change: number }
-export interface Project { name: string; revision: string; design: { name: string; width: number; height: number; layers: number; components: Component[]; evidence?: EvidenceRecord[]; constraints?: Record<string, unknown>; notes?: string[] }; findings: Finding[]; history: string[]; jobs: Job[]; project_notes?: NotesSummary }
+export interface Project { name: string; revision: string; design: { name: string; width: number; height: number; layers: number; components: Component[]; constraints?: Record<string, unknown>; notes?: string[] }; findings: Finding[]; history: string[]; jobs: Job[]; project_notes?: NotesSummary }
 export interface ProjectPreview {
   job_id: string | null
   revision: string | null

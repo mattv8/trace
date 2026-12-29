@@ -126,6 +126,7 @@
       "R4": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
       "C1": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}}
     },
+    "assumed_requirements": ["cut-off", "release"],
     "requirements": {
       "cut-off": "Assumed: the load goes off between 20.5 and 18.0 V of falling battery voltage, 3.5 to 6 ms after 24 V.",
       "release": "Assumed: the load comes back below 23.5 V, 6.5 ms after the battery has turned at 17 V."

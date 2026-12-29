@@ -121,6 +121,20 @@ def lab_script(inputs: Iterable[InputEvent]) -> str:
     return "".join(f"{kind} {at_ns} {' '.join(map(str, arguments))}\n" for kind, at_ns, arguments in _lines(inputs))
 
 
+def reset_tie_doubts(observation: Observation) -> list[Doubt]:
+    """The lab script cannot deliver a pre-reset crossing on the reset's own tick."""
+    doubts = []
+    for triple, placement in observation.view._placed_triples.items():
+        reset = next((i for i, change in enumerate(triple.changes) if change.channel == ENABLE), None)
+        if reset is None:
+            continue
+        tied = [i for i, rank in enumerate(placement.order.ticks) if i != reset and rank == placement.order.ticks[reset]]
+        if any(i not in placement.order.after_reset for i in tied):
+            doubts.append(Doubt(placement.times_s[reset], "the ESP32 script switches off first at a tied tick, "
+                                "so it cannot witness a crossing before reset on that tick"))
+    return doubts
+
+
 def _echoes(text: str, end_ns: int) -> list[tuple[str, int, tuple[int, ...]]]:
     lines = text.split("\n")
     if lines[0] != "trace-lab 1" or lines[-1]:

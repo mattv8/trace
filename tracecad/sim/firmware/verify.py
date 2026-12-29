@@ -30,7 +30,7 @@ from .margins import (
     untold_s,
 )
 from .outcomes import Outcomes
-from .variants import NOMINAL, REFINED, listed
+from .variants import NOMINAL, REFINED, Pair, Triple, listed
 
 _ROUNDING = 1e-9
 _MIN_RATIO = 1.5
@@ -175,7 +175,10 @@ class Verification:
         loops = self.loops
         who = "a finer solver in its own closed loop"
         loops.judge([refined], who)
-        if opened := {*refined.open_facts} - {*loops.nominal.open_facts}:
+        nominal_facts = {*loops.nominal.open_facts}
+        opened = {fact for fact in refined.open_facts if fact not in nominal_facts
+                  and not (isinstance(fact, Pair | Triple) and self._covered_by_triple(fact))}
+        if opened:
             loops.add(refined.from_s, f"{who} leaves {listed(opened)} open")
         if fixed_step_s is not None and refined.finished:
             try:
@@ -199,6 +202,26 @@ class Verification:
                         0.0, "the events of the finer loop could not be matched to the nominal loop: "
                         f"{type(error).__name__}")]
         return refined
+
+    def _covered_by_triple(self, fact: Pair | Triple) -> bool:
+        """A refined group can narrow to fewer joint orders, or to two of the three crossings."""
+        for old in self.loops.nominal.found_facts:
+            if not isinstance(old, Triple):
+                continue
+            if isinstance(fact, Triple):
+                if old.changes == fact.changes and set(fact.outcomes) <= set(old.outcomes):
+                    return True
+            elif fact.one in old.changes and fact.two in old.changes:
+                a, b = old.changes.index(fact.one), old.changes.index(fact.two)
+                strict = {order.ticks[a] < order.ticks[b] for order in old.outcomes if order.ticks[a] != order.ticks[b]}
+                if len(strict) == 2:
+                    return True
+        return False
+
+    def _check_triple_findings(self, observation: Observation, who: str) -> None:
+        for fact in observation.view.uncertain:
+            if isinstance(fact, Triple) and not self._covered_by_triple(fact):
+                self.loops.add(fact.at_s, f"{who} leaves {fact} open")
 
     def _additive_reading(self, refined, finer, margins, ratio, outcomes) -> None:
         loops = self.loops
@@ -252,6 +275,7 @@ class Verification:
             if digest(again) != digest(self.nominal):
                 raise HistoryChanged(f"repeat {number} of the same loop gave other event histories")
             loops.add_doubts(f"repeat {number}", loops.new_doubts(again))
+            self._check_triple_findings(again.observation, f"repeat {number}")
             loops.repeats.append(replace(loops.nominal, variant=replace(NOMINAL, name=f"repeat {number}"), closure=again))
 
     def _fresh(self) -> Observation:
@@ -264,6 +288,7 @@ class Verification:
         if first_difference(nominal.inputs, fresh.observation.events, loops.limits.tolerance_ns):
             raise HistoryChanged("a fresh circuit solve does not reproduce the inputs of the closed loop")
         loops.add_doubts("a fresh run of both sides", loops.new_doubts(fresh))
+        self._check_triple_findings(fresh.observation, "a fresh run of both sides")
         return fresh.observation
 
     # A finer solver
@@ -279,6 +304,7 @@ class Verification:
             return None, None
         loops.add_doubts(who, loops.new_doubts(solved))
         finer = solved.observation
+        self._check_triple_findings(finer, who)
         self._check_steps(finer, circuit.largest_gap_s)
         try:
             step_s = _configured_step(circuit)

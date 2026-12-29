@@ -16,7 +16,7 @@ from .devices import current_limitations, known_fault, versions
 from .evaluation import DISPLAY_POINTS, Verdict, waveform_digest
 from .firmware import replay
 
-LIMIT = "Schematic simulation only. It does not check ratings, layout or physical operation."
+LIMIT = "Schematic simulation only. Ratings, layout and physical operation require independent review."
 
 
 def _hash(data: object) -> str:
@@ -142,6 +142,8 @@ def inspect_design(design: dict) -> dict:
     parts, diagnostics, missing, unverified, resolved = [], [], [], [], {}
     terminals = total = 0
     for component in design["components"]:
+        if component.get("assembly") == "board-only":
+            continue
         ref = component["ref"]
         count = sum(bool(net) for net in component["pins"].values())
         total += count
@@ -165,15 +167,19 @@ def inspect_design(design: dict) -> dict:
         parts.append({"ref": ref, "model": model["id"], "fidelity": fidelity,
                       **{key: model[key] for key in ("digest", "source", "verified", "private", "effects")},
                       "limitations": current_limitations(model)})
+    board_only = {component["ref"] for component in design["components"]
+                  if component.get("assembly") == "board-only"}
     for ref in sorted(bindings.keys() - {p["ref"] for p in parts}):
-        diagnostics.append({"code": "EXTRA_BINDING", "ref": ref, "message": f"{ref}: component removed"})
+        message = ("board-only component; remove its binding with testbench_apply"
+                   if ref in board_only else "component removed")
+        diagnostics.append({"code": "EXTRA_BINDING", "ref": ref, "message": f"{ref}: {message}"})
     benches = [_bench_info(bench) for bench in spec.get("testbenches", [])]
     defaults = {"bench": benches[0]["id"], "corner": benches[0]["corners"][0]} if benches else {}
     if not benches:
         diagnostics.append({"code": "NO_BENCH", "message": "Declare a testbench to run this design."})
     diagnostics += _release_notices(resolved)
     if unverified:
-        diagnostics.append({"code": "UNVERIFIED", "message": "The part models are approximations. Nobody compared them with the real parts."})
+        diagnostics.append({"code": "UNVERIFIED", "message": "Model approximations are exploratory; qualification requires independent evidence."})
     required = set(spec.get("requirements", {}))
     exercised = {a["requirement"] for b in spec.get("testbenches", []) for a in b.get("assertions", [])}
     coverage = {"resolved": len(parts) - len(missing), "total": len(parts), "missing": missing,
@@ -398,6 +404,13 @@ def _judged_within(allowance: Allowance, design: dict, settings: dict, record: b
             return bench, corner, compiled, solved.judged()
 
 
+def enrich_checks(spec: dict, checks: list[dict]) -> list[dict]:
+    """Attach declared requirement text and assumption status to report checks."""
+    return [{**check, "requirement_text": spec["requirements"][check["requirement"]],
+             "assumed": check["requirement"] in (spec.get("assumed_requirements") or [])}
+            if check.get("requirement") in spec.get("requirements", {}) else check for check in checks]
+
+
 def run(design: dict, settings: dict, allowance: Allowance | None = None, record: bool = False) -> dict:
     """The report of the selected bench and corner. A circuit that cannot run gives one that says why.
 
@@ -416,16 +429,17 @@ def run(design: dict, settings: dict, allowance: Allowance | None = None, record
     if design["simulation_spec"].get("firmware"):
         limitations.append("Recorded GPIO replay, not live firmware execution or feedback.")
     if "generator" in compiled:
-        limitations.append("A signal generator drives this run beside or instead of the declared sources. Such a run is not part of the package run.")
+        limitations.append("A signal generator drives this run beside or instead of the declared sources. It never counts for qualification.")
     if info["coverage"]["unverified"]:
         limitations.append("Unverified models: results apply to the declared approximations only.")
     limitations = list(dict.fromkeys(limitations))
     if verdict.samples > DISPLAY_POINTS:
         limitations.append("Display samples reduced; checks use full solver data.")
+    checks = enrich_checks(design["simulation_spec"], verdict.checks)
     return {**wave, "status": "simulated", "waveform_sha256": verdict.waveform_sha256,
             "compiled_sha256": _hash(compiled),
             "models": {ref: model["digest"] for ref, model in compiled["models"].items()},
-            "checks": verdict.checks, "limitations": limitations,
+            "checks": checks, "limitations": limitations,
             "settings": _echo(bench, corner, settings), **_generated(compiled),
             "coverage": info["coverage"],
             "diagnostics": info["diagnostics"] + (_unmodeled(design, settings) if "generator" in compiled else [])}

@@ -130,11 +130,14 @@ def test_checks_come_from_the_final_solution():
     probe = {"id": "sense", "kind": "voltage", "net": "SENSE"}
     bench = {"probes": [probe], "assertions": [
         {"id": "reaches", "requirement": "r", "probe": "sense", "metric": "max", "minimum": 1.9},
-        {"id": "stays", "requirement": "r", "probe": "sense", "metric": "max", "maximum": 1.0}]}
+        {"id": "stays", "requirement": "assumed", "probe": "sense", "metric": "max", "maximum": 1.0}]}
     raw = design(**bench)
-    raw["simulation_spec"]["requirements"] = {"r": "test"}
+    raw["simulation_spec"]["requirements"] = {"r": "ordinary requirement", "assumed": "assumed requirement"}
+    raw["simulation_spec"]["assumed_requirements"] = ["assumed"]
     corner = only(couple(raw, slow()))
     assert [check["status"] for check in corner["checks"]] == ["pass", "fail"]
+    assert [(check["requirement_text"], check["assumed"]) for check in corner["checks"]] == [
+        ("ordinary requirement", False), ("assumed requirement", True)]
 
 
 def wide(**changes):

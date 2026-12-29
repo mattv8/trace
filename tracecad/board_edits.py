@@ -37,7 +37,8 @@ def _expected_artwork(base, design, refs):
         if ref not in refs:
             continue
         edits = [edit for edit in design.get("artwork") or [] if edit["ref"] == ref]
-        desired = artwork_tools.apply_artwork(_footprint(component), edits)
+        node = _footprint(component, design.get("project_footprints"))
+        desired = artwork_tools.apply_artwork(node, edits)
         source_marks = list(artwork_tools._marks(desired))
         stored_marks = list(artwork_tools._marks(parts[ref]))
         if len(source_marks) != len(stored_marks):

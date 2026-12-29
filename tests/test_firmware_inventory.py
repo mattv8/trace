@@ -21,6 +21,15 @@ from tracecad.firmware.qualification import circuit_digest, digest, evaluate
 STATEMENT = {"mpn": "LM358", "reason": "Analog amplifier", "source": "https://example.com/lm358.pdf"}
 
 
+def test_board_only_parts_are_excluded_but_remain_in_circuit_fingerprint():
+    part = {"ref": "U1", "value": "test pad", "footprint": "TestPoint:Pad", "pins": {}}
+    board = {"components": [{**part, "assembly": "board-only"}]}
+    installed = {"components": [part]}
+    assert inventory(board) == []
+    assert inventory(installed)
+    assert circuit_digest(board) != circuit_digest(installed)
+
+
 @pytest.mark.parametrize(("value", "accepted"), [
     ("PIC16F18855-I/SO", False), ("STM32F103C8T6 (main controller)", False),
     ("RP2040", False), ("ESP32", False), ("ATtiny", False), ("Z80", False), ("MCU", False),
@@ -96,7 +105,7 @@ def test_evaluation_preserves_legacy_and_excludes_accepted(clear_chip_library, m
     expected = {
         "status": "blocked",
         "rows": [{"ref": "U1", "scenario": "functional", "image": "", "status": "unsupported",
-                  "detail": detail}],
+                  "detail": detail, "exception": None, "can_except": False}],
         "blockers": [f"U1: functional: {detail}"],
         "fingerprint": "032d40fa6972430b6415af5ecf04727d2945438cb527dfb008f3245d864a3042",
         "non_programmable": [],
@@ -114,7 +123,9 @@ def test_evaluation_preserves_legacy_and_excludes_accepted(clear_chip_library, m
     assert evaluate(design, "revision", {})["fingerprint"] == with_library["fingerprint"]
 
 
-def test_fingerprint_survives_loading_catalog(tmp_path, clear_chip_library, monkeypatch):
+def test_recorded_exception_survives_loading_catalog(tmp_path, clear_chip_library, monkeypatch):
+    from tracecad.firmware.qualification import record_exception
+
     design = {"components": [
         {"ref": "U1", "mpn": "ESP32-MINI-1-N4", "pins": {"11": "SIGNAL"},
          "mcu": {"target": "esp32-mini-1-n4", "pads": {"32": "11"},
@@ -126,9 +137,13 @@ def test_fingerprint_survives_loading_catalog(tmp_path, clear_chip_library, monk
     ledger.assign(revision, "U1", "esp32-mini-1-n4", "b" * 64)
     monkeypatch.delenv("KICAD10_SYMBOL_DIR")
     before = evaluate(design, revision, ledger.snapshot(revision))
+    recorded = record_exception(ledger, design, revision, "U1", "functional", "risk",
+                                "reviewed", "owner", before["fingerprint"])
+    assert next(row for row in recorded["rows"] if row["ref"] == "U1")["status"] == "exception"
     monkeypatch.setenv("KICAD10_SYMBOL_DIR", str(clear_chip_library))
     after = evaluate(design, revision, ledger.snapshot(revision))
     assert after["fingerprint"] == before["fingerprint"]
+    assert next(row for row in after["rows"] if row["ref"] == "U1")["status"] == "exception"
 
 
 def test_unknown_chips_only_search_matching_index_buckets(tmp_path, monkeypatch):
@@ -268,7 +283,7 @@ def test_psram_is_recognised_but_not_modelled(family, suffix):
     assert row["issues"] == []
     result = evaluate({"components": [part]}, "b" * 32,
                       {"assignments": {"X1": {"target": "custom-psram", "image": "a" * 64}}})
-    assert result["rows"][0]["status"] == "unsupported"
+    assert result["rows"][0]["can_except"]
 
 
 def test_unclassified_stm32_requires_catalog_lookup():
@@ -589,7 +604,7 @@ def test_mcu_metadata_round_trips_and_absent_metadata_is_omitted():
     assert "mcu" not in saved["components"][1]
 
 
-def test_declared_unsupported_mcu_row_stays_unsupported():
+def test_declared_unsupported_mcu_can_be_covered_by_human_exception():
     component = {
         "ref": "X1", "mpn": "STM32F103C8T6", "pins": {"P1": "SIGNAL"},
         "mcu": {"target": "stm32f103", "pads": {"5": "P1"}, "required": [], "source": "https://example.com/mcu"},
@@ -601,6 +616,7 @@ def test_declared_unsupported_mcu_row_stays_unsupported():
     snapshot = {"assignments": {"X1": {"target": "stm32f103", "image": "a" * 64}}}
     result = evaluate({"name": "test", "components": [component]}, "b" * 32, snapshot)
     assert result["rows"][0]["status"] == "unsupported"
+    assert result["rows"][0]["can_except"]
 
 
 def test_unsupported_mcu_rejects_missing_mpn_duplicate_pad_and_noncanonical_gpio():

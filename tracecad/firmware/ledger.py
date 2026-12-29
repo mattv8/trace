@@ -29,6 +29,7 @@ MAX_COMMANDS = 1024
 MAX_JSON_BYTES = 262144
 MAX_PENDING = 8
 MAX_SCENARIOS = 64
+MAX_EXCEPTIONS = 1024
 QUEUED_LIMIT_SECONDS = 24 * 60 * 60
 SESSION_KINDS = ("start", "live")
 INTERACTIVE = ("experiment", "live")
@@ -190,6 +191,9 @@ class Ledger:
                 CREATE TABLE IF NOT EXISTS commands (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
                     command TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS exceptions (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT, revision TEXT NOT NULL,
+                    record TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS run_transitions (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
                     transition TEXT NOT NULL);
@@ -926,7 +930,33 @@ class Ledger:
         for run in history:
             run["started_order"] = transitions.get(run["id"], {}).get("start")
             run["finished_order"] = transitions.get(run["id"], {}).get("finish")
-        return {"assignments": assignments, "scenarios": scenarios, "runs": runs, "history": history}
+        exceptions = [json.loads(row["record"]) for row in db.execute(
+            "SELECT record FROM exceptions WHERE revision=? ORDER BY seq", (revision,))]
+        return {"assignments": assignments, "scenarios": scenarios, "runs": runs,
+                "history": history, "exceptions": exceptions}
+
+    def decide_exception(self, revision: str, decision) -> dict:
+        """Evaluate and insert a decision under the same write transaction."""
+        _hex(revision, 32)
+        with self._db() as db:
+            record = decision(self._snapshot(db, revision))
+            self._insert_exception(db, record)
+            return self._snapshot(db, revision)
+
+    def exception(self, record: dict) -> None:
+        with self._db() as db:
+            self._insert_exception(db, record)
+
+    def _insert_exception(self, db, record: dict) -> None:
+        if not isinstance(record, dict):
+            raise TypeError("invalid exception")
+        _hex(record.get("revision"), 32)
+        count = db.execute(
+            "SELECT count(*) FROM exceptions WHERE revision=?", (record["revision"],)
+        ).fetchone()[0]
+        if count >= MAX_EXCEPTIONS:
+            raise ValueError("exception capacity reached")
+        db.execute("INSERT INTO exceptions (revision,record) VALUES (?,?)", (record["revision"], _json(record)))
 
 
 class Reader:

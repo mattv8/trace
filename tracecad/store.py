@@ -74,24 +74,43 @@ def _modified_at(directory):
 
 def reopens(identifier: str, ruled: Collection[str]) -> bool:
     """Say whether a design change reopens this record."""
-    return (identifier == "pin-review" or identifier in ruled
-            or identifier.startswith(("pcbway-", "overhang-")))
+    return (identifier in {"engineering-review", "pin-review"} or identifier in ruled
+            or identifier.startswith(("pcbway-", "overhang-", "footprint-")))
+
+
+def _footprint_reviews(design: dict) -> set[str]:
+    from .engineering import FOOTPRINT_PREFIX
+
+    parts = design.get("components")
+    if not isinstance(parts, list):
+        return set()
+    return {FOOTPRINT_PREFIX + footprint.removeprefix("Project:") for part in parts
+            if isinstance(part, dict) and isinstance(footprint := part.get("footprint"), str)
+            and footprint.startswith("Project:")}
 
 
 def _reopen_reviews(design: dict, previous: Path, *, source_changed=False) -> dict:
     from .engine import Design
-    from .engineering import reopened_ids
+    from .engineering import evidence_rules, reopened_ids
 
     current = Design.model_validate(design).model_dump(mode="json", exclude_none=True)
     prior = _read_json(previous / "design.json")
     if not isinstance(prior, dict):
         prior = {}
+    retired = _footprint_reviews(prior) - _footprint_reviews(current)
+    if retired and isinstance(prior.get("evidence"), list):
+        retired.difference_update(rule["id"] for state in (prior, current) for rule in evidence_rules(state))
+        current["evidence"] = [
+            entry for entry in current["evidence"]
+            if not (entry["id"] in retired and entry["category"] == "decision" and entry in prior["evidence"])
+        ]
     if source_changed or any(current.get(key) != prior.get(key) for key in current.keys() | prior.keys()
                              if key not in UNREVIEWED_KEYS):
         reopened = reopened_ids(current) | reopened_ids(prior)
         for entry in current["evidence"]:
-            if reopens(entry["id"], reopened):
+            if reopens(entry["id"], reopened) and entry.get("result") != "fail":
                 entry["status"] = "open"
+                entry.pop("result", None)
     return current
 
 
@@ -236,7 +255,7 @@ class Store:
     @contextmanager
     def firmware_write(self, name: str, expected: str, capability: str):
         """Serialize a firmware mutation with changes to the project head."""
-        if capability not in {"write", "run"}:
+        if capability not in {"write", "run", "share"}:
             raise ValueError("invalid firmware capability")
         with self._lock(name):
             if self._head(name)["revision"] != expected:
@@ -276,7 +295,7 @@ class Store:
         self._head(name)
         return self._project(name) / "firmware-observations"
 
-    def _publish(self, name, expected, populate, *, validate_current=True, attribution=None):
+    def _publish(self, name, expected, populate, *, validate_current=True, attribution=None, board_tests=None):
         with self._lock(name):
             try:
                 head = self._head(name)
@@ -304,6 +323,7 @@ class Store:
                 }
                 _write_json(temporary / "manifest.json", {
                     "digests": digests, "findings": findings, "created_at": datetime.now(UTC).isoformat(),
+                    **({"board_tests": board_tests} if board_tests else {}),
                 })
                 if attribution is not None:
                     with (temporary / "attribution.json").open("w", encoding="utf-8") as receipt:
@@ -360,6 +380,8 @@ class Store:
         if expected is not None:
             _identifier(expected)
 
+        tests = {}
+
         def generate(destination):
             from tracecad.engine import generate as generate_design
             from tracecad.engineering import keep_model_rules
@@ -380,41 +402,68 @@ class Store:
 
                 findings = generate_route_candidate(candidate, candidate["routing"], destination)
             # Review status can reopen in design.json; KiCad must see exactly the checked native files.
-            if checked_route is not None and (any(item["severity"] == "error" for item in findings) or any(
-                hashlib.sha256((destination / filename).read_bytes()).hexdigest() != checked_route[filename]
-                for filename in SOURCE_FILES if filename != "design.json"
-            )):
-                raise RevisionConflict("candidate sources changed; run pcb_route_check again")
-            if expected is not None and candidate.get("evidence"):
-                previous, manifest = self._revision(name, expected)
-                source_changed = any(
-                    hashlib.sha256((destination / filename).read_bytes()).hexdigest()
-                    != manifest["digests"][filename]
+            if checked_route is not None and (
+                any(item["severity"] == "error" for item in findings) or any(
+                    hashlib.sha256((destination / filename).read_bytes()).hexdigest() != checked_route[filename]
                     for filename in SOURCE_FILES if filename != "design.json"
                 )
-                if source_changed:
-                    current = _read_json(destination / "design.json")
-                    reopened = _reopen_reviews(current, previous, source_changed=True)
-                    if reopened != current:
-                        from tracecad.engine import review_findings
+            ):
+                raise RevisionConflict("candidate sources changed; run pcb_route_check again")
+            if expected is not None and previous_design and (previous_design.get("evidence") or candidate.get("evidence")):
+                from . import first_article
 
-                        for finding in review_findings(current):
-                            findings.remove(finding)
-                        findings.extend(review_findings(reopened))
-                        (destination / "design.json").write_text(json.dumps(reopened, indent=2) + "\n")
+                previous, manifest = self._revision(name, expected)
+                tests.update(first_article.board_tests(self._project(name) / "jobs", expected, manifest))
+                digests = {name: hashlib.sha256((destination / name).read_bytes()).hexdigest()
+                           for name in SOURCE_FILES if name != "design.json"}
+                source_changed = any(value != manifest["digests"][key] for key, value in digests.items())
+                current = _read_json(destination / "design.json")
+                reopened = (_reopen_reviews(current, previous, source_changed=True) if source_changed
+                            else {**current, "evidence": [dict(item) for item in current["evidence"]]})
+                first_article.require_measurement_outcomes(
+                    previous_design, reopened, tests,
+                    previous_board=first_article.hardware_id(previous_design, manifest["digests"]),
+                    current_board=first_article.hardware_id(current, digests),
+                )
+                if reopened != current:
+                    from tracecad.engine import review_findings
+
+                    for finding in review_findings(current):
+                        findings.remove(finding)
+                    findings.extend(review_findings(reopened))
+                    (destination / "design.json").write_text(json.dumps(reopened, indent=2) + "\n")
             return findings
 
-        return self._publish(name, expected, generate, attribution=attribution)
+        return self._publish(name, expected, generate, attribution=attribution, board_tests=tests)
 
     def restore(self, name: str, revision: str, expected: str, *, attribution: dict | None = None) -> dict:
         _slug(name)
         _identifier(revision)
         _identifier(expected)
 
+        tests = {}
+
         def copy_revision(destination):
+            from . import first_article
+
             source, manifest = self._source_revision(name, revision)
+            tests.update(manifest.get("board_tests", {}))
+            try:
+                previous = _read_json(destination.parent / expected / "design.json")
+            except (OSError, ValueError, RecursionError):
+                # Recovery from an unreadable head is itself a supported restore operation.
+                previous = None
+            if isinstance(previous, dict) and previous.get("evidence"):
+                prior = _read_json(destination.parent / expected / "manifest.json")
+                tests.update(first_article.board_tests(self._project(name) / "jobs", expected, prior))
+                restored = _read_json(source / "design.json")
+                first_article.require_measurement_outcomes(
+                    previous, restored, tests, restoring=True,
+                    previous_board=first_article.hardware_id(previous, prior["digests"]),
+                    current_board=first_article.hardware_id(restored, manifest["digests"]),
+                )
             for filename in SOURCE_FILES:
                 shutil.copyfile(source / filename, destination / filename)
             return manifest["findings"]
 
-        return self._publish(name, expected, copy_revision, validate_current=False, attribution=attribution)
+        return self._publish(name, expected, copy_revision, validate_current=False, attribution=attribution, board_tests=tests)

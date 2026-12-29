@@ -85,3 +85,9 @@ def range_checks(part: Element, index: int) -> list[dict]:
 def _refusal(ref: str, what: str, low: float, high: float, unit: str) -> str:
     return (f"OPERATING_LIMITS: {ref}: {what} its operating limits, {low:g} to {high:g} {unit}. "
             "The model is not characterized beyond them.")
+
+
+def beyond(stated: Limits, reviewed: Limits) -> list[str]:
+    """The reviewed limits that a design does not keep to, because it states wider ones or none."""
+    return sorted(name for name, (low, high) in reviewed.items()
+                  if name not in stated or stated[name][0] < low or stated[name][1] > high)

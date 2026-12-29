@@ -92,7 +92,11 @@ function CheckTableRow({ check }: { check: LabCheck }) {
       <td className={CELL} data-label="Allowed">{allowedText(check)}</td>
       <td className={NUMBER_CELL} data-label="Margin">{marginText(check)}</td>
     </> : <td className={`${CELL} lab-checks-detail`} colSpan={3}>{check.detail}</td>}
-    <td className={`${CELL} lab-checks-requirement`} data-label="Requirement">{check.requirement && <span className="muted mono">{check.requirement}</span>}</td>
+    <td className={`${CELL} lab-checks-requirement`} data-label="Requirement">
+      {check.requirement && <span className="muted mono">{check.requirement}</span>}
+      {check.assumed && <> <span className="badge" data-status="warning" data-variant="tag">Assumed limit</span></>}
+      {check.requirement_text && <div>{check.requirement_text}</div>}
+    </td>
   </tr>
 }
 
@@ -110,7 +114,7 @@ function CheckRow({ check }: { check: LabCheck }) {
   const status = STATUS[check.status]
   return <div className="record-row" data-check-name={check.name}>
     <span><span className="badge" data-status={status.tone}>{status.word}</span></span>
-    <div><strong>{check.name}</strong>{check.requirement && <> <span className="muted mono">{check.requirement}</span></>}<p>{check.detail}{check.margin !== undefined && ` Margin ${check.margin}.`}</p></div>
+    <div><strong>{check.name}</strong>{check.requirement && <> <span className="muted mono">{check.requirement}</span></>}{check.assumed && <> <span className="badge" data-status="warning" data-variant="tag">Assumed limit</span></>}{check.requirement_text && <p>{check.requirement_text}</p>}<p>{check.detail}{check.margin !== undefined && ` Margin ${check.margin}.`}</p></div>
   </div>
 }
 

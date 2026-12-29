@@ -1,4 +1,4 @@
-"""Read-only open points of one revision."""
+"""Read-only engineering review of one revision."""
 
 import json
 import sqlite3
@@ -8,11 +8,12 @@ from datetime import UTC, datetime
 
 from . import engine, engineering, evidence_history
 from .firmware.service import recorded_qualification
-from .open_points import PROBLEMS
 from .review_handoff import handoff
 from .store import reopens
 from .worker import report_findings
 
+PROBLEMS = frozenset({"kicad_unavailable", "kicad_command_failed", "missing_output", "invalid_output",
+                      "invalid_report", "parity_unavailable", "job_failed", "unknown_job"})
 FINISHED = frozenset({"ready", "partial", "failed"})
 CHECK = "finding:"
 
@@ -122,6 +123,20 @@ def _job_findings(project: dict, job: dict | None, violations: list[dict]) -> li
     return findings
 
 
+def _owners(finding: dict, rules: list[engineering.RuleState]) -> list[str]:
+    """Associate each finding with the records that can explain it."""
+    if finding.get("evidence"):
+        return [finding["evidence"]]
+    settled = engineering.settled_by(finding)
+    if settled:
+        return [settled]
+    if finding.get("code") == "unverified_assumptions":
+        ids = list(dict.fromkeys(rule.id for rule in rules if rule.is_unverified))
+        if ids:
+            return ids
+    return [CHECK + finding["code"]]
+
+
 def _categories(rules: list[engineering.RuleState], builtin: engineering.BuiltInReview | None,
                 required: list[dict]) -> list[str] | None:
     """Intersect all category constraints without losing their order."""
@@ -167,7 +182,11 @@ class _RecordReview:
         """Prefer the rule's description, retaining finding codes verbatim."""
         if self.is_check:
             return self.identifier.removeprefix(CHECK)
-        return engineering.record_title(self.identifier, self.rules, self.required)
+        builtin = engineering.built_in_review(self.identifier)
+        label = (self.rules[0].about if self.rules else None) or next(
+            (row.get("about") for row in self.required if row.get("about")), None)
+        label = label or (builtin.about if builtin else self.identifier.replace("-", " "))
+        return label[0].upper() + label[1:] if label else self.identifier
 
     def shown_findings(self) -> list[dict]:
         """Keep each finding and whether its warning was accepted."""
@@ -178,6 +197,12 @@ class _RecordReview:
         """Explain why a resolved record does not yet close the item."""
         if not self.record or self.record.get("status") != "resolved":
             return None
+        if self.record.get("result") == "fail":
+            return "the measurement failed"
+        if self.identifier.startswith(engineering.FOOTPRINT_PREFIX) and not (
+            isinstance(self.record.get("source"), str) and self.record["source"].strip()
+        ):
+            return "a source is required"
         rule_refusal = next((rule.refusal for rule in self.rules if rule.refusal), None)
         if rule_refusal:
             return rule_refusal
@@ -222,7 +247,9 @@ class _RecordReview:
                 "reopens": not self.is_check and reopens(self.identifier, self.ruled),
                 "required": bool(self.required), "disposition": record.get("disposition") if record and why else None,
                 "findings": findings,
-                "record": {key: record.get(key) for key in ("category", "text", "source")} if record else None}
+                "record": ({**{key: record.get(key) for key in ("category", "text", "source")},
+                            **({"result": record["result"]} if record.get("result") is not None else {})}
+                           if record else None)}
 
 
 def _items(project: dict, findings: list[dict], gate: dict | None,
@@ -234,22 +261,31 @@ def _items(project: dict, findings: list[dict], gate: dict | None,
     required = gate.get("required_evidence", []) if gate else []
     owners = defaultdict(list)
     for finding in findings:
-        for identifier in engineering.explaining_records(finding, rules) or [CHECK + finding["code"]]:
+        for identifier in _owners(finding, rules):
             owners[identifier].append(finding)
+    footprints = {component["footprint"].removeprefix("Project:")
+                  for component in design.get("components", [])
+                  if isinstance(component.get("footprint"), str) and component["footprint"].startswith("Project:")}
     identifiers = list(records)
     for identifier in [*owners, *(rule.id for rule in rules if rule.is_unverified or rule.refusal),
-                       *(row["id"] for row in required)]:
+                       *(row["id"] for row in required),
+                       *(engineering.FOOTPRINT_PREFIX + name for name in sorted(footprints))]:
         if not identifier.startswith(CHECK) and identifier not in identifiers:
             identifiers.append(identifier)
     identifiers.extend(identifier for identifier in owners if identifier.startswith(CHECK))
-    retired = {identifier for identifier in identifiers if engineering.is_retired(identifier, design)
-               and records.get(identifier, {}).get("status") != "resolved"}
     accepted = engineering.accepted_records(design)
     ruled = engineering.reopened_ids(design)
-    return [_RecordReview(identifier, records.get(identifier), [rule for rule in rules if rule.id == identifier],
-                          [row for row in required if row["id"] == identifier], owners[identifier],
-                          histories.get(identifier), complete, accepted, ruled).item()
-            for identifier in identifiers if identifier not in retired]
+    items = [_RecordReview(identifier, records.get(identifier), [rule for rule in rules if rule.id == identifier],
+                           [row for row in required if row["id"] == identifier], owners[identifier],
+                           histories.get(identifier), complete, accepted, ruled).item()
+             for identifier in identifiers]
+    for item in items:
+        name = item["id"].removeprefix(engineering.FOOTPRINT_PREFIX)
+        if item["id"].startswith(engineering.FOOTPRINT_PREFIX) and name in footprints:
+            source = design.get("project_footprints", {}).get(name, {}).get("source")
+            if source:
+                item["footprint_source"] = source
+    return items
 
 
 def _package(store, name: str, revision: str, job: dict | None, items: list[dict], violations: list[dict]) -> dict:
@@ -270,11 +306,11 @@ def _package(store, name: str, revision: str, job: dict | None, items: list[dict
     if gate is None:
         result.update(state="unknown", blockers=[{"step": "Package", "message": "The finished run has no release gate."}])
         return result
-    state = gate.get("status")
-    result["state"] = "blocked" if state == "eligible" else (
-        state if state in {"blocked", "needs_sign_off", "signed_off"} else "unknown"
-    )
-    result["output"] = "submission" if gate.get("submission_files") else "review only" if gate.get("review_files") else None
+    result["state"] = "eligible" if gate.get("status") == "eligible" else "blocked"
+    files = gate.get("submission_files") or []
+    first_article = gate.get("release") == "first_article" or "pcbway-first-article.zip" in files
+    result["output"] = ("first article" if first_article else "submission") if files else (
+        "review only" if gate.get("review_files") else None)
     result["steps"] = [{key: step.get(key, "") for key in ("id", "label", "status", "detail")}
                        for step in gate.get("steps", [])]
     labels = {step["id"]: step["label"] for step in result["steps"]}

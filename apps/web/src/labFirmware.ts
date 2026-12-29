@@ -48,6 +48,7 @@ export type FirmwareGateView = {
   claim: string
   passed: boolean
   blockers: string[]
+  diagnostic_cases?: string[]
   steered: boolean
   reproducibility: EvidenceReproducibility | null
   // The smallest run count among the record's scenarios the gate requires, when the gate passed; null otherwise.

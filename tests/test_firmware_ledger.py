@@ -2,7 +2,7 @@ import hashlib
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier, Event
 
 import pytest
 
@@ -54,8 +54,10 @@ def test_claim_is_atomic_and_experiments_are_separate(tmp_path):
     assert ledger.snapshot(REVISION)["runs"] == []
 
 
-def test_invalid_states(tmp_path):
+def test_exceptions_and_invalid_states(tmp_path):
     ledger = prepared(tmp_path)
+    ledger.exception({"revision": REVISION, "ref": "U1"})
+    assert ledger.snapshot(REVISION)["exceptions"] == [{"revision": REVISION, "ref": "U1"}]
     run = ledger.enqueue(REVISION, DESIGN, "U1", "é", "qualification", "hosted")
     with pytest.raises(ValueError):
         ledger.inject(run["id"], 2, 1)
@@ -112,7 +114,7 @@ def test_pending_capacity_is_atomic_and_released_on_finish(tmp_path):
     assert ledger.enqueue(REVISION, DESIGN, "U1", "é", "qualification", "local")
 
 
-def test_scenario_capacity(tmp_path):
+def test_scenario_and_exception_capacities(tmp_path):
     ledger = prepared(tmp_path)
     for number in range(63):
         ledger.save_scenario(REVISION, "U1", {"id": str(number)})
@@ -120,6 +122,12 @@ def test_scenario_capacity(tmp_path):
     with pytest.raises(ValueError):
         ledger.save_scenario(REVISION, "U1", {"id": "overflow"})
     ledger.save_scenario(REVISION, "U2", {"id": "separate"})
+    for number in range(1024):
+        ledger.exception({"revision": REVISION, "number": number})
+    with pytest.raises(ValueError):
+        ledger.exception({"revision": REVISION})
+    ledger.exception({"revision": "f" * 32})
+    assert len(ledger.snapshot(REVISION)["exceptions"]) == 1024
 
 
 def test_stale_claim_is_preserved_as_error_and_late_finish_rejected(tmp_path, monkeypatch):
@@ -151,6 +159,33 @@ def test_qualifying_attempts_for_same_test_do_not_run_concurrently(tmp_path):
     assert ledger.claim("hosted") is None
     ledger.finish(first["id"], "fail", [{"status": "fail"}], "engine")
     assert ledger.claim("hosted")["id"] == second["id"]
+
+
+def test_exception_decision_holds_write_lock_through_insertion(tmp_path):
+    ledger = prepared(tmp_path)
+    entered, release, attempted, written = (Event() for _ in range(4))
+
+    def decide(snapshot):
+        assert snapshot["assignments"]["U1"]["image"] == IMAGE
+        entered.set()
+        assert release.wait(5)
+        return {"revision": REVISION, "image": IMAGE}
+
+    def assign():
+        attempted.set()
+        ledger.assign(REVISION, "U1", "esp32-mini-1-n4", "d" * 64)
+        written.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        decision = pool.submit(ledger.decide_exception, REVISION, decide)
+        assert entered.wait(5)
+        mutation = pool.submit(assign)
+        assert attempted.wait(5)
+        assert not written.wait(0.1)
+        release.set()
+        assert decision.result(timeout=5)["exceptions"][0]["image"] == IMAGE
+        mutation.result(timeout=5)
+    assert ledger.snapshot(REVISION)["assignments"]["U1"]["image"] == "d" * 64
 
 
 @pytest.mark.parametrize("dispatched", [False, True])

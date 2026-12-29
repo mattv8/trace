@@ -41,12 +41,18 @@ def resolve_elements(design: dict, corner: dict) -> list[Element]:
     from .models import resolve
 
     connectivity = graph(design)
-    components = {component["ref"]: component for component in design.get("components", [])}
+    components = {component["ref"]: component for component in design.get("components", [])
+                  if component.get("assembly") != "board-only"}
     bindings = (design.get("simulation_spec") or {}).get("bindings", {})
     missing = sorted(components.keys() - bindings.keys())
     extra = sorted(bindings.keys() - components.keys())
     if missing:
         raise ValueError(f"MISSING_BINDING: {missing[0]}: model binding is required")
+    board_only = {component["ref"] for component in design.get("components", [])
+                  if component.get("assembly") == "board-only"}
+    stale = sorted(bindings.keys() & board_only)
+    if stale:
+        raise ValueError(f"EXTRA_BINDING: {stale[0]}: board-only component; remove its binding with testbench_apply")
     if extra:
         raise ValueError(f"EXTRA_BINDING: {extra[0]}: no matching component")
     overrides = corner.get("parameters", {})

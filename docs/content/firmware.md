@@ -18,13 +18,21 @@ Scroll to **Checks**. In this example, the firmware drove GPIO27 low about 349 m
 
 After a design change, firmware is bound to its previous revision. Ask your agent to inspect whether it can be reused on the new revision.
 
-## 3. Ask for a hosted experiment
+## 3. Interpret stored evidence
+
+Expand **Stored firmware records**, then **Scenarios and checks**. An ESP32 fault marked **Diagnostic only** has no defined outcome. Resetting only the PRO CPU leaves the APP CPU running while its program may change. The record must include that case if declared, but it never counts as a pass. Check the observations even when the gate says **Recorded**.
+
+![The PRO-only reset under Scenarios and checks, with the failed modelled check still visible](shot:diagnostic-reset)
+
+For a networked run, a project can provide its own committed production build profile. The [ESP32 guide](https://github.com/mattv8/trace/blob/development/docs/esp32-lab.md#build-the-production-firmware) shows how to build the image and store the result.
+
+## 4. Ask for a hosted experiment
 
 Ask your agent to check what the hosted emulator supports. A timed UART test sends bytes to UART0 at 115200 baud and checks the response after the last byte. A closed loop lets the simulated circuit change what the program does. A recorded replay repeats earlier outputs even if the simulated supply dips.
 
 The simulated WebSocket peer can report a DNS lookup, upgrade, GPIO change and reconnect. A later GPIO change alone doesn't prove what caused it. Experiments don't count toward qualification.
 
-## 4. Make room for another run
+## 5. Make room for another run
 
 Open **Account** and find **Firmware storage**. Your projects share the limit. Select finished records from one project, then **Review deletion**. Check the estimated space and project name before you permanently delete them.
 

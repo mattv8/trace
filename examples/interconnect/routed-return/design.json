@@ -53,6 +53,7 @@
         }
       }
     },
+    "assumed_requirements": ["ringing"],
     "requirements": {
       "ringing": "Source: closed form of a series RLC step with the extracted loop, 1 uF and 50 mohm: 27.6 % overshoot at 615 kHz. Source: illustrative limit for this example, not a device specification. The capacitor stays below 6.5 V."
     },

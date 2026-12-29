@@ -74,9 +74,11 @@ def _library_symbol(symbol: _Symbol) -> str:
     ref = component["ref"]
     pins = symbol.pins
     half_height = symbol.half_height
+    board_only = component.get("assembly") == "board-only"
     lines = [
         f'    (symbol {_text("Trace:" + ref)}',
-        '      (pin_names (offset 1.016)) (exclude_from_sim no) (in_bom yes) (on_board yes)',
+        (f'      (pin_names (offset 1.016)) (exclude_from_sim {"yes" if board_only else "no"}) '
+         f'(in_bom {"no" if board_only else "yes"}) (on_board yes)'),
         f'      (property "Reference" {_text(ref)} (at 0 {-half_height - 2.54:g} 0) (effects (font (size 1.27 1.27))))',
         f'      (property "Value" {_text(component.get("value", ""))} (at 0 {half_height + 2.54:g} 0) (effects (font (size 1.27 1.27))))',
         f'      (property "Footprint" {_text(component.get("footprint", ""))} (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))',
@@ -101,9 +103,11 @@ def _placed_symbol(symbol: _Symbol, x: float, y: float, project: str) -> str:
     component = symbol.component
     ref = component["ref"]
     half_height = symbol.half_height
+    board_only = component.get("assembly") == "board-only"
+    simulation_flag = '(exclude_from_sim yes) ' if board_only else ''
     lines = [
         f'  (symbol (lib_id {_text("Trace:" + ref)}) (at {x:.3f} {y:.3f} 0) (unit 1)',
-        '    (in_bom yes) (on_board yes) (dnp no)',
+        f'    {simulation_flag}(in_bom {"no" if board_only else "yes"}) (on_board yes) (dnp no)',
         f'    (uuid {_text(_id(ref))})',
         f'    (property "Reference" {_text(ref)} (at {x:.3f} {y - half_height - 2.54:.3f} 0) (effects (font (size 1.27 1.27))))',
         f'    (property "Value" {_text(component.get("value", ""))} (at {x:.3f} {y + half_height + 2.54:.3f} 0) (effects (font (size 1.27 1.27))))',
@@ -204,7 +208,7 @@ def generate_schematic(design: dict, dest: Path) -> None:
         try:
             if not component.get("footprint"):
                 raise ValueError("No footprint")
-            node = _footprint(component)
+            node = _footprint(component, design.get("project_footprints"))
         except UNUSABLE_FOOTPRINT:
             if component["ref"] in artwork:
                 raise ValueError("Cannot apply artwork to an unavailable footprint") from None

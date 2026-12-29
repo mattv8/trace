@@ -16,16 +16,22 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import engine, engineering
-from .manufacturing import SUBMISSION, _digest
+from . import first_article
+from .manufacturing import (
+    FIRST_ARTICLE_SUBMISSION,
+    SUBMISSION,
+    _digest,
+    verify_first_article,
+)
 from .worker import MAX_FILE_BYTES, run_job
 
 logger = logging.getLogger(__name__)
 
 KINDS = {"preview", "checks", "manufacturing"}
+SUBMISSIONS = {SUBMISSION, FIRST_ARTICLE_SUBMISSION}
 SOURCE_FILES = ("design.json", "board.kicad_pro", "board.kicad_sch", "board.kicad_pcb")
 OUTPUT_FILES = {
-    "simulation.json", "firmware-qualification.json", "pcbway-checklist.md", SUBMISSION,
+    "simulation.json", "firmware-qualification.json", "pcbway-checklist.md", *SUBMISSIONS,
     "erc.json", "drc.json", "parity.json", "schematic.svg", "pcb.svg", "board.kicad_pcb",
     "top.png", "iso.png", "board.glb", "position.csv", "bom.csv", "assembly.pdf",
     "board.step", "manifest.json", "pcbway-review.zip", "board.drl",
@@ -44,10 +50,15 @@ OUTPUT_FILES = {
 )} | {f"pcb-{layer}-nofill.svg" for layer in ("F_Cu", "B_Cu", *(f"In{i}_Cu" for i in range(1, 31)))}
 JOB_ID = re.compile(r"^[0-9a-f]{32}$")
 PENDING_LIMIT = 8
-OPEN_PACKAGES = ("needs_sign_off", "signed_off")  # Withdrawn as soon as something newer replaces what they were built from.
-OLDER_TRACE = "An older Trace built this package. Run it again."
-EVIDENCE_CHANGED = "The simulation or firmware results changed after this package was built. Run it again."
-SUPERSEDED = "A newer revision or a newer run replaces this package."
+REQUIRED_STEPS = {"checks", "simulation", "firmware", "pcbway_rules", "review_package", "submission_package"}
+
+
+def _complete_steps(gate: dict, revision: str) -> bool:
+    steps = gate.get("steps")
+    return (isinstance(steps, list) and len(steps) == len(REQUIRED_STEPS)
+            and all(isinstance(step, dict) and step.get("revision") == revision
+                    and step.get("status") == "pass" and isinstance(step.get("id"), str) for step in steps)
+            and {step["id"] for step in steps} == REQUIRED_STEPS)
 
 
 @contextmanager
@@ -99,51 +110,35 @@ def _firmware_binding(design: dict, revision: str, snapshot: dict) -> dict:
 
 
 def _judged_today(project: dict) -> list[dict]:
-    """The findings of a revision, judged by the review rules of this Trace instead of the one that saved it."""
-    design = project["design"]
-    return [*(finding for finding in project.get("findings", []) if not engineering.is_review_finding(finding)),
-            *engine.review_findings({**design, "evidence": design.get("evidence") or []})]
+    """Older sign-off revisions may have omitted checks now required for release."""
+    from .engine import review_findings
+
+    findings = project.get("findings", [])
+    design = project.get("design")
+    if not design:
+        return findings
+    review_codes = {"wiring_rule", "physical_only_evidence", "unverified_assumptions",
+                    "no_validation_profile", "footprint_review", "failed_measurement"}
+    native = [row for row in findings if row.get("code") not in review_codes
+              and not str(row.get("code", "")).startswith("open_")]
+    return native + review_findings({**design, "evidence": design.get("evidence") or []})
 
 
 def _withdraw(job: dict, message: str) -> dict:
     return {**job, "gate": {**job["gate"], "status": "blocked", "submission_files": [], "blockers": [{
         "step": "submission_package", "code": "stale", "message": message,
-    }]}, "files": [filename for filename in job.get("files") or [] if filename != SUBMISSION]}
+    }]}, "files": [filename for filename in job.get("files", []) if filename not in SUBMISSIONS]}
 
 
-def _gate_status(job: dict) -> object:
+def _historical_sign_off(job: dict) -> dict:
+    """Retain the owner's record, but never translate a blanket sign-off into a release."""
     gate = job.get("gate")
-    return gate.get("status") if isinstance(gate, dict) else None
-
-
-def _can_be_signed(job: dict) -> bool:
-    """Whether the record of a package is whole and its owner may accept every point of it."""
-    gate = job.get("gate")
-    return (_identified(job) and job.get("kind") == "manufacturing" and isinstance(gate, dict)
-            and gate.get("job_id") == job["id"] and gate.get("revision") == job["revision"]
-            and isinstance(gate.get("submission_sha256"), str) and isinstance(gate.get("points"), list)
-            and all(isinstance(point, dict) and point.get("signable") is True for point in gate["points"]))
-
-
-def _is_released(job: dict) -> bool:
-    """The one decision whether an archive may leave Trace, as far as the record of its package tells."""
-    return (_can_be_signed(job) and _gate_status(job) == "signed_off" and isinstance(job["gate"].get("sign_off"), dict)
-            and job["gate"].get("submission_files") == [SUBMISSION]
-            and isinstance(job.get("files"), list) and SUBMISSION in job["files"])
-
-
-def _report_matches(directory: Path, gate: dict) -> bool:
-    report = directory / "files" / "simulation.json"
-    return _regular_file(report) and gate.get("simulation_sha256") == _digest(report)
-
-
-def _archive_matches(directory: Path, gate: dict) -> bool:
-    archive = directory / "files" / SUBMISSION
-    return _regular_file(archive) and gate.get("submission_sha256") == _digest(archive)
-
-
-def _firmware_matches(gate: dict, current: dict) -> bool:
-    return gate.get("firmware_binding") == current and gate.get("firmware") == current["evaluation"]
+    if not isinstance(gate, dict) or gate.get("status") not in ("needs_sign_off", "signed_off"):
+        return job
+    result = _withdraw(job, "Earlier owner sign-off. Run the package checks again for this release.")
+    result["gate"]["steps"] = [{**step, "status": "unverified"} if step.get("status") == "open" else step
+                               for step in gate.get("steps", [])]
+    return result
 
 
 def _identified(job: dict) -> bool:
@@ -211,10 +206,51 @@ class Jobs:
             raise ValueError("revision mismatch")
         return self.store.source(name, revision)
 
-    def submit(self, name: str, revision: str, kind: str) -> dict:
+    def first_article_review(self, name: str, revision: str | None = None) -> dict:
+        from .identity.context import current
+        from .identity.policy import authorize
+
+        project = self.store.inspect(name, revision)
+        selected = project["revision"]
+        proposed = first_article.proposal(project["design"], selected, self._firmware(name, selected))
+        approval = first_article.approved(self._project_jobs(name), proposed)
+        principal = current()
+        can_approve = False
+        if (principal and principal.source == "web" and principal.session_id
+                and selected == project["history"][0] and hasattr(self.store, "first_article_review")):
+            can_approve = authorize(name, "read") == "owner"
+        return {"approved_by": None, "approved_at": None, **(approval or proposed), "can_approve": can_approve}
+
+    def approve_first_article(self, name: str, expected: str, fingerprint: str) -> dict:
+        from .firmware.service import ledger_for
+        from .identity.scoped_store import ScopedStore
+
+        if not isinstance(self.store, ScopedStore):
+            raise PermissionError("An authenticated owner session is required")
+        root = self._project_jobs(name)
+        ledger = ledger_for(self.store, name)
+        with (
+            _lock(root / ".queue.lock"),
+            self.store.first_article_review(name, expected, fingerprint) as (design, signer, record_approval),
+            ledger.frozen(expected) as snapshot,
+        ):
+            proposed = first_article.proposal(design, expected, _firmware_binding(design, expected, snapshot))
+            if proposed["fingerprint"] != fingerprint:
+                raise RuntimeError("First-article evidence changed")
+            existing = first_article.approved(root, proposed)
+            if existing:
+                return {**existing, "can_approve": True}
+            record = {**proposed, "approved_by": signer, "approved_at": datetime.now(UTC).isoformat()}
+            record_approval()
+            _write_job(root / ".first-article.json", record)
+        return {**record, "can_approve": True}
+
+    def submit(self, name: str, revision: str, kind: str, *, release: str = "production") -> dict:
         if not isinstance(kind, str) or kind not in KINDS:
             raise ValueError("invalid job kind")
-        return self._submit(name, revision, kind)
+        if release not in ("production", "first_article") or (release == "first_article" and kind != "manufacturing"):
+            raise ValueError("invalid release")
+        return self._submit(name, revision, kind, release=release)
 
     def candidates(self, name: str, revision: str) -> list[dict]:
         """Unpublished proposals are never included with the revision's own checks."""
@@ -233,7 +269,8 @@ class Jobs:
         return self._submit(name, revision, "route_candidate", source, changes=changes, generation_findings=generation_findings)
 
     def _submit(self, name: str, revision: str, kind: str, source: Path | None = None, *,
-                changes: dict | None = None, generation_findings: list[dict] | None = None) -> dict:
+                release: str = "production", changes: dict | None = None,
+                generation_findings: list[dict] | None = None) -> dict:
         from .identity.accounting import submit_job
 
         self._revision(name, revision)
@@ -250,6 +287,13 @@ class Jobs:
             if changes is not None:
                 job["changes"] = changes
                 job["generation_findings"] = generation_findings or []
+            if release == "first_article":
+                project = self.store.inspect(name)
+                proposed = first_article.proposal(project["design"], revision, self._firmware(name, revision))
+                approval = first_article.approved(root, proposed)
+                if revision != project["revision"] or not approval:
+                    raise RuntimeError("First-article approval is missing or stale")
+                job.update(release=release, first_article=approval)
             created = False
             try:
                 with submit_job(self.store, name, job):
@@ -316,15 +360,10 @@ class Jobs:
             except (OSError, ValueError, RecursionError):
                 continue
 
-    def _has_newer_attempt(self, root: Path, job: dict) -> bool:
-        return any(other.get("kind") == "manufacturing" and other.get("revision") == job["revision"]
-                   and other["id"] != job["id"] and isinstance(other.get("created_at"), str)
-                   and other["created_at"] >= job["created_at"] for other in self._jobs(root))
-
     def refreshed(self, project: dict) -> dict:
         """Inspect returns stored jobs; get detects packages superseded or invalidated by changed evidence.
 
-        Refresh packages that wait for a sign-off or have one, and leave all other jobs as they are.
+        Refresh eligible packages and leave all other jobs as they are.
         """
         if "jobs" not in project:
             return dict(project)
@@ -339,18 +378,15 @@ class Jobs:
         history = project.get("history") or []
         result = []
         for job in project["jobs"]:
-            if _gate_status(job) == "eligible":
-                result.append(_withdraw(job, OLDER_TRACE))
-                continue
-            if _gate_status(job) not in OPEN_PACKAGES:
-                result.append(job)
+            if not isinstance(job.get("gate"), dict) or job["gate"].get("status") != "eligible":
+                result.append(_historical_sign_off(job))
                 continue
             if not _identified(job):
-                result.append(_withdraw(job, EVIDENCE_CHANGED))
+                result.append(_withdraw(job, "Qualification evidence changed or is unavailable."))
                 continue
             newest = latest.get(job["revision"])
             if (history and job["revision"] != history[0]) or (newest is not None and newest[1] != {job["id"]}):
-                result.append(_withdraw(job, SUPERSEDED))
+                result.append(_withdraw(job, "A newer revision or manufacturing attempt supersedes this package."))
             else:
                 result.append(self.get(project["name"], job["id"]))
         return {**project, "jobs": result}
@@ -360,54 +396,46 @@ class Jobs:
         job = json.loads((directory / "job.json").read_text())
         if not isinstance(job, dict) or job.get("id") != job_id:
             raise ValueError("invalid job metadata")
-        if _gate_status(job) == "eligible":
-            return _withdraw(job, OLDER_TRACE)
-        if _gate_status(job) not in OPEN_PACKAGES:
-            return job
-        try:
-            is_current = (_identified(job) and _report_matches(directory, job["gate"])
-                          and _firmware_matches(job["gate"], self._firmware(name, job["revision"])))
-        except Exception:  # noqa: BLE001 - unavailable evidence must invalidate the package
-            is_current = False
-        if not is_current:
-            return _withdraw(job, EVIDENCE_CHANGED)
-        if self._has_newer_attempt(directory.parent, job) or self.store.inspect(name)["revision"] != job["revision"]:
-            return _withdraw(job, SUPERSEDED)
-        return job
+        gate = job.get("gate")
+        if isinstance(gate, dict) and gate.get("status") == "eligible":
+            newer = any(other.get("kind") == "manufacturing" and other.get("revision") == job["revision"]
+                        and other["id"] != job_id and isinstance(other.get("created_at"), str)
+                        and other["created_at"] >= job["created_at"]
+                        for other in self._jobs(directory.parent))
+            try:
+                from .pcbway import _firmware_reasons
 
-    def sign_off(self, name: str, job_id: str, note: str) -> dict:
-        """Record that the project owner accepts every point of a package, which unlocks its archive.
+                current = self._firmware(name, job["revision"])
+                design = self.store.inspect(name, job["revision"])["design"]
+                evidence_stale = (gate.get("firmware_binding") != current
+                                  or gate.get("firmware") != current.get("evaluation")
+                                  or bool(_firmware_reasons(design, job["revision"], current)))
+                if job.get("release") == "first_article":
+                    self._verify_approval(directory, job, design, current)
+                    if design.get("simulation_spec") is not None:
+                        from .sim.qualification import first_article_reasons
 
-        The admission commits its audit entry before the job is written: an entry without a release does no harm, a
-        release without an entry must not happen. While the admission holds the row of the project, nothing may ask the
-        database on another connection, because that would wait for the row for ever.
-        """
-        from .firmware.refusals import Conflict
-        from .identity.accounting import admit_sign_off
+                        report = self._read_general_report(directory, gate, FIRST_ARTICLE_SUBMISSION)
+                        if first_article_reasons(report, design, job["revision"]):
+                            raise FileNotFoundError(FIRST_ARTICLE_SUBMISSION)
+                    else:
+                        self._verify_model_gate(directory, design, job["revision"], gate)
+                elif gate.get("release", "production") != "production":
+                    raise FileNotFoundError(SUBMISSION)
+                elif design.get("simulation_spec") is not None:
+                    from .sim.qualification import reasons as general_reasons
 
-        refusal = Conflict("nothing-to-sign", "This package does not wait for a sign-off.")
-        directory = self._directory(name, job_id)
-        with _lock(directory.parent / ".queue.lock"):
-            waiting = self.get(name, job_id)
-            if (_gate_status(waiting) != "needs_sign_off" or not _can_be_signed(waiting)
-                    or not _archive_matches(directory, waiting["gate"])):
-                raise refusal
-            with admit_sign_off(self.store, name, job_id) as signer:
-                if not self._is_head(name, waiting["revision"]):
-                    raise refusal
-            sign_off = {"name": signer, "at": datetime.now(UTC).isoformat(timespec="seconds"), "note": note}
-            signed = {**waiting, "files": sorted({*waiting["files"], SUBMISSION}), "gate": {
-                **waiting["gate"], "status": "signed_off", "sign_off": sign_off, "submission_files": [SUBMISSION]}}
-            _write_job(directory / "job.json", signed)
-            return signed
-
-    def _is_head(self, name: str, revision: str) -> bool:
-        """Ask the files only: the store with accounts would open a connection of its own."""
-        try:
-            with getattr(self.store, "_store", self.store).release_read(name, revision):
-                return True
-        except (OSError, ValueError, RuntimeError):
-            return False
+                    report = self._read_general_report(directory, gate, SUBMISSION)
+                    if general_reasons(report, design, job["revision"]):
+                        raise FileNotFoundError(SUBMISSION)
+                else:
+                    self._verify_model_gate(directory, design, job["revision"], gate)
+            except Exception:  # noqa: BLE001 - unavailable evidence must invalidate the package
+                evidence_stale = True
+            if newer or self.store.inspect(name)["revision"] != job["revision"] or evidence_stale:
+                return _withdraw(job, "Qualification evidence changed or is unavailable." if evidence_stale else
+                                 "A newer revision or manufacturing attempt supersedes this package.")
+        return _historical_sign_off(job)
 
     def is_pending(self) -> bool:
         """Whether a preview, check or manufacturing job of any project waits or runs."""
@@ -441,8 +469,8 @@ class Jobs:
 
     def file(self, name: str, job_id: str, filename: str) -> Path:
         """Return an artifact path; serving the submission must use open_submission."""
-        if filename == SUBMISSION:
-            with self.open_submission(name, job_id):
+        if filename in SUBMISSIONS:
+            with self.open_submission(name, job_id, filename):
                 return self._directory(name, job_id) / "files" / filename
         if not isinstance(filename, str) or filename not in OUTPUT_FILES | set(SOURCE_FILES):
             raise ValueError("invalid filename")
@@ -454,19 +482,32 @@ class Jobs:
             raise FileNotFoundError(filename)
         return path
 
-    def open_submission(self, name: str, job_id: str):
-        """Open the archive of a signed package; published job files are never written in place."""
+    def open_submission(self, name: str, job_id: str, filename: str = SUBMISSION):
+        """Open an authorized submission; published job files are never written in place."""
         from .firmware.service import ledger_for
+        from .pcbway import _firmware_reasons
 
-        filename = SUBMISSION
+        if filename not in SUBMISSIONS:
+            raise FileNotFoundError(filename)
+        prototype = filename == FIRST_ARTICLE_SUBMISSION
+        release = "first_article" if prototype else "production"
         directory = self._directory(name, job_id)
         try:
             job = json.loads((directory / "job.json").read_text())
         except (OSError, ValueError):
             raise FileNotFoundError(filename) from None
-        if not isinstance(job, dict) or job.get("id") != job_id or not _is_released(job):
+        if not isinstance(job, dict) or not isinstance(job.get("gate"), dict):
             raise FileNotFoundError(filename)
-        gate, revision = job["gate"], job["revision"]
+        gate = job["gate"]
+        revision = job.get("revision")
+        if (not isinstance(revision, str) or not JOB_ID.fullmatch(revision)
+                or job.get("release", "production") != release or gate.get("release", "production") != release
+                or job.get("id") != job_id or filename not in job.get("files", [])
+                or job.get("kind") != "manufacturing" or job.get("status") != "ready"
+                or gate.get("job_id") != job_id or gate.get("status") != "eligible"
+                or gate.get("revision") != revision or not _complete_steps(gate, revision)
+                or gate.get("blockers") != [] or gate.get("submission_files") != [filename]):
+            raise FileNotFoundError(filename)
         path = directory / "files" / filename
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -484,14 +525,35 @@ class Jobs:
             os.close(fd)
             raise
         try:
-            if gate.get("submission_sha256") != _hash_handle(handle):
+            archive_digest = _hash_handle(handle)
+            if gate.get("submission_sha256") != archive_digest:
                 raise FileNotFoundError(filename)
+            design = self.store.inspect(name, revision).get("design", {})
+            if prototype and design.get("simulation_spec") is not None:
+                from .sim.qualification import recheck_first_article
+                if recheck_first_article(design):
+                    raise FileNotFoundError(filename)
+            elif design.get("simulation_spec") is not None:
+                self._verify_general_gate(name, job_id, job, design, gate, filename)
             ledger = ledger_for(self.store, name)
             with (_lock(directory.parent / ".queue.lock"),
                   self.store.release_read(name, revision) as design,
                   ledger.frozen(revision) as snapshot):
-                if (self._has_newer_attempt(directory.parent, job) or not _report_matches(directory, gate)
-                        or not _firmware_matches(gate, _firmware_binding(design, revision, snapshot))):
+                if not prototype:
+                    self._verify_model_gate(directory, design, revision, gate)
+                newer = any(other.get("kind") == "manufacturing" and other.get("revision") == revision
+                            and other["id"] != job_id and other["created_at"] >= job["created_at"]
+                            for other in self._jobs(directory.parent))
+                current = _firmware_binding(design, revision, snapshot)
+                if prototype:
+                    self._verify_approval(directory, job, design, current)
+                    try:
+                        verify_first_article(directory / "files", design, revision, gate, archive_digest=archive_digest)
+                    except ValueError:
+                        raise FileNotFoundError(filename) from None
+                if (newer or gate.get("firmware_binding") != current
+                        or gate.get("firmware") != current["evaluation"]
+                        or _firmware_reasons(design, revision, current)):
                     raise FileNotFoundError(filename)
             handle.seek(0)
             return handle
@@ -511,6 +573,55 @@ class Jobs:
         except BaseException:
             handle.close()
             raise
+
+    def _verify_approval(self, directory: Path, job: dict, design: dict, firmware: dict) -> None:
+        revision, gate = job["revision"], job["gate"]
+        proposed = first_article.proposal(design, revision, firmware)
+        approval = first_article.approved(directory.parent, proposed)
+        if (not approval or job.get("first_article") != approval or gate.get("first_article") != approval
+                or gate.get("release") != "first_article" or gate.get("exploratory") != proposed["exploratory"]):
+            raise FileNotFoundError(FIRST_ARTICLE_SUBMISSION)
+
+    def _verify_model_gate(self, directory: Path, design: dict, revision: str, gate: dict) -> None:
+        from . import lab
+        from .pcbway import _read_json, _simulation_reasons
+
+        if design.get("simulation_spec") is not None:
+            return
+        report_path = directory / "files" / "simulation.json"
+        report = _read_json(report_path, reject_duplicates=True)
+        try:
+            model = lab.model_for(design)
+        except (KeyError, TypeError, ValueError):
+            model = None
+        profile = (report or {}).get("profile")
+        report_model = lab.model_named(profile) if isinstance(profile, str) else None
+        if ((model is None or model.export is None)
+                and (report_model is None or report_model.export is None)):
+            return
+        if (not _regular_file(report_path) or gate.get("simulation_sha256") != _digest(report_path)
+                or _simulation_reasons(report_path.parent, design, revision)):
+            raise FileNotFoundError(SUBMISSION)
+
+    def _verify_general_gate(self, name: str, job_id: str, job: dict, design: dict, gate: dict,
+                             filename: str) -> None:
+        """Download-time check of a general design against the current policy and archived report."""
+        from .sim.qualification import reasons as general_reasons
+        from .sim.qualification import recheck
+
+        report = self._read_general_report(self._directory(name, job_id), gate, filename)
+        # The full re-derivation first: an approval that is revoked while it compiles must still count.
+        if recheck(design) or general_reasons(report, design, job["revision"]):
+            raise FileNotFoundError(filename)
+
+    def _read_general_report(self, directory: Path, gate: dict, filename: str) -> dict:
+        report_path = directory / "files" / "simulation.json"
+        if not _regular_file(report_path) or gate.get("simulation_sha256") != _digest(report_path):
+            raise FileNotFoundError(filename)
+        try:
+            return json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise FileNotFoundError(filename) from None
 
     def run_once(self) -> bool:
         for project in self.store.list():
@@ -537,7 +648,6 @@ class Jobs:
         job.update(status="running", findings=[], files=[], started_at=int(time.time()))
         job.pop("finished_at", None)
         job.pop("duration_ms", None)
-        job.pop("gate", None)
         _write_job(directory / "job.json", job)
         try:
             if job["kind"] not in KINDS | {"route_candidate"}:
@@ -563,8 +673,19 @@ class Jobs:
                 if job["kind"] == "manufacturing":
                     findings = _judged_today(self.store.inspect(name, job["revision"]))
                     firmware = self._firmware(name, job["revision"])
+                    options = {}
+                    if job.get("release") == "first_article":
+                        project = self.store.inspect(name)
+                        proposed = first_article.proposal(project["design"], job["revision"], firmware)
+                        approval = first_article.approved(directory.parent, proposed)
+                        if (project["revision"] != job["revision"] or not approval
+                                or approval != job.get("first_article")):
+                            raise ValueError("First-article approval is missing or stale")
+                        options["first_article"] = approval
+                    elif job.get("release", "production") != "production" or "first_article" in job:
+                        raise ValueError("Invalid manufacturing release")
                     result = run_job(source_copy, output, job["kind"], generation_findings=findings,
-                                     revision=job["revision"], firmware=firmware)
+                                     revision=job["revision"], firmware=firmware, **options)
                 else:
                     kind = "checks" if job["kind"] == "route_candidate" else job["kind"]
                     result = run_job(source_copy, output, kind)
@@ -587,7 +708,7 @@ class Jobs:
                         # filled export; the immutable revision remains in the store.
                         shutil.copyfile(path, files / path.name)
                 job.update(status=result["status"], findings=result["findings"],
-                           files=sorted(path.name for path in files.iterdir() if path.name != SUBMISSION))
+                           files=sorted(path.name for path in files.iterdir()))
                 if "gate" in result:
                     job["gate"] = {**result["gate"], "job_id": job["id"]}
         except Exception as exc:  # noqa: BLE001 - a failed job must not stop the worker

@@ -50,27 +50,16 @@ def call(server, tool_name, **arguments):
 
 def test_review_tool_and_prompt(server, monkeypatch):
     from tracecad import review
-    from tracecad.review_prompt import PREPARE_SIGN_OFF_PROMPT
+    from tracecad.review_prompt import REVIEW_PROMPT
 
     monkeypatch.setattr(review, "read", lambda store, jobs, name, revision: {"revision": revision, "name": name})
     assert call(server, "project_review", name="board", revision="rev") == {"name": "board", "revision": "rev"}
 
     async def prompt():
-        result = await server.get_prompt("prepare_sign_off", {"project": "board"})
-        assert result.messages[0].content.text == PREPARE_SIGN_OFF_PROMPT.replace("[project]", "board")
+        result = await server.get_prompt("review_engineering_warnings", {"project": "board"})
+        assert result.messages[0].content.text == REVIEW_PROMPT.replace("[project]", "board")
 
     anyio.run(prompt)
-
-
-def test_no_tool_offers_to_sign_for_the_owner(server):
-    async def check():
-        tools = await server.list_tools()
-        assert all("sign_off" not in tool.name and "sign-off" not in tool.name for tool in tools)
-        assert all("sign off for" not in (tool.description or "").lower() for tool in tools)
-        export = next(tool for tool in tools if tool.name == "manufacturing_export")
-        assert "ZIP" in export.description and "only after the owner's sign-off" in export.description
-
-    anyio.run(check)
 
 
 def test_review_tool_reads_a_real_project(tmp_path):
@@ -95,30 +84,24 @@ def test_silkscreen_replaces_and_removes_labels(tmp_path):
     assert not removed["design"].get("silkscreen")
 
 
-def test_package_feedback_states():
-    from tracecad.mcp_server import LAYOUT_GUIDANCE, _job_feedback
-
-    job = {"status": "ready", "findings": [{"code": "silk_overlap"}]}
-    stale = {"code": "stale", "message": "The package is stale."}
-    risk = {"kind": "record", "record": "pin-review", "risk": None}
-    broken = {"kind": "broken", "message": "KiCad did not run."}
-    for blockers, points, expected, absent in (
-        ([stale], [], ["The package is stale.", "manufacturing_export"], ["project_evidence", "KiCad"]),
-        ([], [risk], ["pin-review", "settle", "risk", "project_evidence", "manufacturing_export"], ["KiCad", "stale"]),
-        ([], [broken], ["KiCad did not run.", "again", "report"], ["project_evidence", "stale"]),
-        ([stale], [risk, broken], ["stale", "pin-review", "project_evidence", "KiCad did not run."], []),
-    ):
-        text = _job_feedback({**job, "gate": {"status": "blocked", "blockers": blockers, "points": points}})["next_step"]
-        assert all(value.lower() in text.lower() for value in expected)
-        assert all(value.lower() not in text.lower() for value in absent)
-        assert LAYOUT_GUIDANCE in text
-    for count, sentence in ((0, "Nothing is open."), (1, "1 point is open."), (17, "17 points are open.")):
-        pending = _job_feedback({**job, "gate": {"status": "needs_sign_off", "points": [{}] * count}})
-        text = pending["next_step"]
-        assert sentence in text and "preview_open" in text
-        assert "worry" in text and "cannot sign" in text and LAYOUT_GUIDANCE not in text
-    signed = _job_feedback({**job, "gate": {"status": "signed_off", "points": []}})
-    assert "new sign-off" in signed["next_step"] and LAYOUT_GUIDANCE not in signed["next_step"]
+def test_project_footprint_edits_keep_the_drawing_and_reopen_review(tmp_path):
+    store = Store(tmp_path)
+    server = create_server(store)
+    head = store.save(example("led-circuit"), None)
+    board = head["name"]
+    pattern = {"source": "Supplier drawing, page 2",
+               "courtyard": {"x": -2, "y": -2, "width": 4, "height": 4},
+               "outline": {"x": -1, "y": -1, "width": 2, "height": 2},
+               "pads": [{"number": "1", "x": 0, "y": 0, "width": 1, "height": 1, "shape": "rect"}]}
+    saved = call(server, "pcb_footprints", name=board, expected=head["revision"], definitions={"jack": pattern})
+    reviewed = call(server, "project_evidence", name=board, expected=saved["revision"],
+                    entry={"id": "footprint-jack", "category": "decision", "source": "page 2",
+                           "text": "Compared with drawing", "status": "resolved"})
+    pattern["pads"][0]["width"] = 1.2
+    updated = call(server, "pcb_footprints", name=board, expected=reviewed["revision"], definitions={"jack": pattern})
+    assert next(item for item in updated["design"]["evidence"] if item["id"] == "footprint-jack")["status"] == "open"
+    restored = store.restore(board, saved["revision"], updated["revision"])
+    assert restored["design"]["project_footprints"]["jack"]["pads"][0]["width"] == 1
 
 
 def test_restore_reports_rules_lost_from_the_current_revision(tmp_path):

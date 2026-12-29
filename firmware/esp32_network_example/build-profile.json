@@ -1,0 +1,5 @@
+{
+  "pio_env": "demo",
+  "version_marker": "trace-demo:version:",
+  "target_marker": "trace-demo:target:"
+}

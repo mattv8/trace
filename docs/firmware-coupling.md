@@ -40,6 +40,9 @@ oscillator corner: Trace closes about a dozen loops and solves the circuit hundr
 emulator runs or circuit solutions work side by side.
 `tracecad couple <project>` takes a stored project instead of a file.
 
+Each check linked to a declared requirement includes its `requirement_text` and an `assumed` boolean.
+These labels do not change whether the check passes, fails or remains unknown.
+
 | Example | Circuit | Try |
 |---|---|---|
 | `oscillator.json` with `lab-oscillator` | The firmware drives the opposite of what a comparator tells it, once that has lasted for 100 µs. An RC network sets the period. | All corners pass. The period follows R2 and C4. |
@@ -238,7 +241,7 @@ Trace settles what is uncertain in the ways that this table lists, and requires 
 | Where an input or the enable switches | The earliest and the latest valid point. Every direction of every input varies on its own. |
 | What the chip finds at an input that lies between its two switching points when it starts | Low and high, for every input and every start on its own. Nothing of what the input was before counts, because it was off. |
 | How soon the chip notices a low enable | At once, and after `minimum_low_s`. |
-| Which of two changes comes first, if they are closer than twice the tolerance | Either one, and an order counts as tried only if a loop credited with it places both crossings. At a start, the chip finds the new value or sees it change just after. At a switch-off, it misses the change or has had twice the tolerance to answer it. A settled pair keeps its order while the loop closes, even if a third change comes near. If the closed loop still has all three close together, the result is inconclusive. |
+| Which of two or three close changes comes first | For a pair, either order. For an isolated group of three, joint orders on the guest clock, including ties and a reset between two crossings. Every order needs a loop that actually places those crossings. |
 | A pad the emulator cannot state | Low, released and high, as near as the emulator's record allows, for every time at which this happens on its own. Neither the chip's inputs nor a check may notice the difference. |
 | Every output while the chip runs below its range | All low, and all high, in the nominal loop. This is a sensitivity test and proves nothing about what the chip does then. |
 | Chips between the extremes | A sample of `budget.chips` chips, each with its own switching points, its own time to notice a low enable and its own levels on unknown pads. |
@@ -250,7 +253,15 @@ that, too, with everything else as it is there. At the end Trace compares what t
 and the loops on which the verdict rests with those that were judged. A rest makes the result inconclusive. Which changes count as the same in two loops is set out in [which events are the same](#which-events-are-the-same). Each loop is
 judged like the first one, by its circuit, its checks, its doubts and its resets.
 
-What has no such list of outcomes makes the result inconclusive at once: more than two changes at nearly the same time,
+For three changes Trace also tries the shortest and longest feasible gaps between
+distinct guest ticks for each order. It checks which changes the guest actually
+received and replays that history. These are endpoint probes, not a proof for
+every intermediate time. A missing placement, a different outcome or an exhausted
+budget leaves the result inconclusive. On ESP32, switch-off wins a tie on the
+guest clock; the run cannot claim it processed a detector change before that
+reset if both reached the emulator on the same tick.
+
+What has no such list of outcomes makes the result inconclusive at once: more than three changes at nearly the same time,
 an input that turns around between its guaranteed levels, and a pulse shorter than twice the tolerance. So does a range in
 which an input may switch, or the chip may start, that holds two other changes: a chip in the middle would see an order that no
 extreme shows.
@@ -335,7 +346,7 @@ Its matching uses the following evidence, depending on the kind of event:
 - **Outputs by reaction.** An output is matched by its reaction, how many inputs of each channel the chip was told in its
   boot before it, and by the nearest counterpart in the same state.
 - **Low-voltage periods by start.** A period below the supply range is matched by its starting crossing, in the same boot.
-- **Orders by placement.** An order counts as tried only if a loop credited with it places the two crossings. The placed
+- **Orders by placement.** An order counts as tried only if a loop credited with it places all the crossings together. The placed
   times are the physical switch times. Gating after switch-off is allowed.
 
 If the evidence for an event does not establish a match, Trace adds a reason and the corner ends without a verdict.
@@ -440,9 +451,7 @@ These are limits of the matching above that remain open.
 - The corrected solve keeps the nominal loop's supply current, which follows the told on and off times.
 - ESP32 outputs caused by timers are matched by the input they follow, not by a proven cause.
 - A pulse that really moves with its output is told apart from a replacement only by the corrected solve.
-- The order of three close changes near a reset stays open, because Trace tries the order of two. One corner of the
-  [controller example](../examples/garage-controller/simulation/firmware-loop.md#losing-power-during-a-door-command)
-  has no verdict for that reason.
+- Three close changes can still be inconclusive when a startup or multiple power transitions intervene, when a switching window is too wide, or when the guest cannot enact the required timing. See the [replay examples](firmware-replay.md).
 
 ### What a verdict assumes
 

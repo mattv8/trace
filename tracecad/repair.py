@@ -7,6 +7,7 @@ from shapely.ops import nearest_points
 
 from . import multilayer as ml
 from .pcb import UNUSABLE_FOOTPRINT, place_part
+from .routing import pad_copper
 
 MAX_REPAIR_PADS = 4096
 MAX_REPAIR_COPPER = 12000
@@ -67,7 +68,7 @@ def _inputs(design, routing, nets, area):
 def _collect(design):
     pads, keepouts = [], []
     for component in design["components"]:
-        part = place_part(component)
+        part = place_part(component, design.get("project_footprints"))
         pads.extend(part.pads)
         keepouts.extend(part.keepouts)
         if len(pads) > MAX_REPAIR_PADS:
@@ -101,6 +102,13 @@ def _block_fixed(router, routing, selected):
             for cell in power:
                 router.power_halo[layer].setdefault(cell, set()).add(net)
         router.via_blocked.update(ml._cells_within(shape, router.stackup.margin(ml.VIA_RADIUS_MM)))
+
+
+def _pad_shapes(pad):
+    if (copper := pad_copper(pad)) is not None:
+        yield copper
+    if hole := pad.get("hole"):
+        yield hole.envelope
 
 
 def _check_geometry_budget(shapes):
@@ -191,11 +199,11 @@ def repair(design: dict, routing: dict, nets: list[str], area: list[float] | Non
                 raise ValueError(f"Net {net} needs at least two connected pads.")
         if area is not None:
             region = box(*area)
-            if any(not region.covers(pad["shape"]) for group in terminals.values() for pad in group):
+            if any(not region.covers(shape) for group in terminals.values() for pad in group for shape in _pad_shapes(pad)):
                 raise ValueError("All selected net pads must be inside the repair area.")
             if not _copper_inside_area(area, routing["segments"], routing["vias"], selected):
                 raise ValueError("Selected copper extends outside the repair area.")
-        _check_geometry_budget([pad["shape"] for pad in pads] + keepouts)
+        _check_geometry_budget([shape for pad in pads for shape in _pad_shapes(pad)] + keepouts)
         router = ml._Router(pads, keepouts, width, height)
         _restrict_area(router, area)
         _block_fixed(router, routing, selected)

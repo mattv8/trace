@@ -327,10 +327,15 @@ def exercise_workspace(page: Page, label: str) -> None:
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-3d.png"))
 
     open_view(page, "Checks")
+    summary = page.locator("#checks-summary")
+    for part in ("kicad", "review", "package"):
+        expect(summary.locator(f'[data-summary-part="{part}"]')).to_be_visible()
+    expect(page.locator("#checks-review-caveat")).to_contain_text("three separate results")
+    expect(page.locator("#checks-review-list [data-review-item]").first).to_be_visible()
+    exercise_review_choice(page)
+    page.locator('[data-checks-mode="findings"]').click()
     expect(page.locator("#checks-panel")).to_contain_text("Design and job findings")
     expect(page.locator("#finding-list .finding").first).to_be_visible()
-    expect(page.locator("#checks-mode")).to_have_count(0)
-    expect(page.locator("#checks-review-master-detail")).to_have_count(0)
     page.get_by_role("tab", name="Files", exact=True).click()
     expect(page.locator("#files-panel")).to_contain_text("schematic.svg")
     expect(page.locator("#files-panel")).to_contain_text("pcb.svg")
@@ -338,11 +343,23 @@ def exercise_workspace(page: Page, label: str) -> None:
     exercise_tables(page)
 
 
+def exercise_review_choice(page: Page) -> None:
+    """A chosen item opens its detail and is still chosen after a look at the findings."""
+    row = page.locator("#checks-review-list [data-review-item]").last
+    item = row.get_attribute("data-review-item")
+    row.get_by_role("button").click()
+    expect(page.locator("#checks-review-detail")).to_contain_text(item.removeprefix("finding:"))
+    items = page.locator("[data-review-list-toggle] button")
+    if items.is_visible():
+        expect(items).to_be_focused()
+        expect(page.locator("#checks-review-list")).to_be_hidden()
+    page.locator('[data-checks-mode="findings"]').click()
+    page.locator('[data-checks-mode="review"]').click()
+    expect(page.locator(f'[data-review-item="{item}"] button')).to_have_attribute("aria-current", "true")
+
+
 def exercise_package_chips(page: Page) -> None:
-    expect(page.locator("#package-path [data-path-step]")).to_have_count(5)
-    assert page.locator("#package-path [data-path-step]").evaluate_all(
-        "els => els.map(el => el.dataset.pathStep)"
-    ) == ["chips", "firmware", "run", "sign-off", "files"]
+    expect(page.locator("#package-path [data-path-step]")).to_have_count(4)
     for name in ("schematic.svg", "pcb.svg"):
         expect(page.locator(f'#files-panel [data-file-name="{name}"]')).to_be_visible()
     about_button = page.get_by_role("button", name="About this package")
