@@ -47,6 +47,7 @@ def rules(pending_jobs: dict) -> dict:
         },
         "own_copper": {"tool": "pcb_route_check", "max_segments": engine.MAX_ROUTING_SEGMENTS,
                        "max_vias": engine.MAX_ROUTING_VIAS, "max_reported_problems": MAX_REPORTED,
+                       "widths": "Set net_widths_mm per net or add a seventh width_mm field to a segment; segment width overrides the net default. Widths must be 0.20..10.0 mm.",
                        "note": "Every net with two or more pads needs copper except GND when all its pads are through-hole and connected by the plane; only GND may use In1.Cu, and only four layers are supported."},
         "pending_jobs": pending_jobs,
     }
@@ -146,3 +147,35 @@ def board(design: dict, refs: list[str] | None = None) -> dict:
     return {"width": round(design["width"], 4), "height": round(design["height"], 4), "layers": design["layers"],
             "pad_count": len(pads), "automatic_router": _router(design, pads, unavailable), "nets": _nets(pads),
             "keepouts": keepouts, "components": components}
+
+
+def copper(path) -> dict:
+    """Read effective tracks and vias from the exact saved native board bytes."""
+    import hashlib
+
+    import sexpdata
+
+    from .sim.parasitics import kicad
+    from .sim.parasitics.stack import number
+    from .sim.parity import _children, _net_table
+
+    data = path.read_bytes()
+    root = sexpdata.loads(data.decode("utf-8"))
+    table = _net_table(root)
+    items = {kind: _children(root, kind) for kind in ("segment", "via")}
+    names = table or {net[1]: net[1] for group in items.values() for item in group
+                      for net in _children(item, "net") if isinstance(net[1], str)}
+
+    def identity(item, kind, index):
+        ids = _children(item, "uuid") or _children(item, "tstamp")
+        return str(ids[0][1]) if ids else f"{kind}-{index}"
+
+    tracks = [{"id": identity(item, "track", index), "net": kicad.routed_net(item, names),
+               "from_mm": kicad.coordinate(item, "start"), "to_mm": kicad.coordinate(item, "end"),
+               "layer": kicad.layer(item), "width_mm": number(kicad.only(item, "width")[1])}
+              for index, item in enumerate(items["segment"])]
+    vias = [{"id": identity(item, "via", index), "net": kicad.routed_net(item, names),
+             "at_mm": kicad.coordinate(item, "at"), "diameter_mm": number(kicad.only(item, "size")[1]),
+             "drill_mm": number(kicad.only(item, "drill")[1])}
+            for index, item in enumerate(items["via"])]
+    return {"tracks": tracks, "vias": vias, "board_sha256": hashlib.sha256(data).hexdigest()}

@@ -26,6 +26,24 @@ function review(items: ReviewItem[], handoff = '# Handoff'): ProjectReview {
 const ready = (data: ProjectReview): EngineeringReviewState => ({ status: 'ready', review: data, retry: () => {}, chosen: null, choose: () => {} })
 const panelHtml = (state: EngineeringReviewState) => renderToStaticMarkup(<ReviewPanel review={state} onOpenRef={() => {}} onShowFindings={() => {}} />)
 
+it('shows routed-path and release-coverage finding details', () => {
+  const page = panelHtml(ready(review([item({
+    id: 'finding:routed_path',
+    findings: [
+      { severity: 'error', code: 'routed_path', message: 'Too long', accepted: false, rule_id: 'supply',
+        routed_path: { rule_id: 'supply', from_pad: 'U1.1', to_pad: 'C1.1', net: 'VDD', status: 'fail', reason: null,
+          length_mm: 12, via_count: 0, layer_changes: 0, layers: ['F.Cu'], limits: { max_length_mm: 10, max_vias: 0 },
+          geometry: null, return_path: { status: 'not_requested' }, revision: 'abc' } },
+      { severity: 'warning', code: 'release_coverage', message: 'Missing coverage', accepted: false, benches: ['startup', 'load'] },
+    ],
+  })])))
+  expect(page).toContain('Rule: <span class="mono">supply</span>')
+  expect(page).toContain('U1.1')
+  expect(page).toContain('C1.1')
+  expect(page).toContain(': Fail')
+  expect(page).toContain('Benches: startup, load')
+})
+
 const pinReview = item({
   id: 'pin-review', label: 'Pin types and package mappings', why: 'reopened', reopens: true, accepts: null,
   disposition: { needs: 'review', responsible: 'Agent, then Matt', action: 'Add U7 to the pin table and check J3 pad order.' },

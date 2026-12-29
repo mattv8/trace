@@ -330,6 +330,7 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   const stimulusNote = stimulus ? { view: stimulus, load: firmware, onShowTrace } : undefined
   const line: ResultLine | undefined = report ? {
     title: resultTitle(selectedSummary ?? report),
+    benchPurpose: report.purpose ?? selectedSummary?.purpose,
     status,
     exploratory: !!report.generator,
     checks: report.status === 'unavailable' ? null : reportTally,
@@ -339,6 +340,7 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
     completion: status && result?.isFromRun && reportTally ? `Run complete: ${status.label}, ${checkWords(reportTally).join(', ')}${stimulus ? `, stimulus ${stimulusSummary(stimulus)}` : ''}.` : undefined,
   } : pendingSummary && {
     title: resultTitle(pendingSummary),
+    benchPurpose: pendingSummary.purpose,
     exploratory: false,
     checks: pendingSummary.status === 'unavailable' ? null : tallyRow(pendingSummary),
     unmodeled: 0,

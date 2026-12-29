@@ -4,8 +4,10 @@ import base64
 import binascii
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import stat
 import tempfile
 import threading
 from contextlib import contextmanager, suppress
@@ -31,12 +33,14 @@ from tracecad.firmware.inventory import (
     target_module,
 )
 from tracecad.firmware.ledger import (
+    FIRST_LEDGER_BYTES,
     MAX_JSON_BYTES,
     MAX_SCENARIOS,
     MAX_SERIAL_BYTES,
     Ledger,
     Reader,
     interactive,
+    stage_image_transfer,
 )
 from tracecad.firmware.live import LiveStore
 from tracecad.firmware.live_view import LiveView
@@ -91,6 +95,17 @@ def ledger_for(store, name: str) -> Ledger:
     return Ledger(_ledger_root(store, name))
 
 
+def _transfer_bytes(image_bytes: int, metadata_bytes: int) -> dict:
+    return {"image_bytes": image_bytes, "metadata_bytes": metadata_bytes, "total_bytes": image_bytes + metadata_bytes}
+
+
+def _unwrapped(store):
+    """The store under a ScopedStore. Its reads take project locks, so a caller already holding one must use this."""
+    from tracecad.identity.scoped_store import ScopedStore
+
+    return store._store if isinstance(store, ScopedStore) else store
+
+
 def recorded_qualification(store, name: str, design: dict, revision: str) -> dict:
     """The firmware qualification of a revision; a project that never used firmware gets no ledger."""
     is_recorded = (_ledger_root(store, name) / "ledger.sqlite3").exists()
@@ -138,6 +153,22 @@ def _mcu(design: dict, ref: str) -> dict:
     return rows[0]
 
 
+def _validate_mcu_and_image(design: dict, ref: str, mcu: dict, size: int, *, reuse: bool = False) -> None:
+    if mcu["issues"]:
+        raise Refusal("mcu-issues", "MCU inventory has unresolved issues")
+    if mcu["target"] not in TARGETS:
+        component = next(item for item in design["components"] if item["ref"] == ref)
+        if not isinstance(component.get("mcu"), dict) or component["mcu"].get("target") != mcu["target"]:
+            raise Refusal("mcu-unsupported", "unsupported MCU must be explicitly declared")
+    part = target_module(mcu["target"])
+    if part and size != part["flash_bytes"]:
+        message = ("invalid flash size" if reuse else
+                   f"Flash image must be exactly {part['flash_bytes'] // (1024 * 1024)} MiB for {mcu['target']}")
+        raise Refusal("flash-size", message)
+    if not part and size > MAX_UNSUPPORTED_FLASH_BYTES:
+        raise Refusal("image-invalid", "invalid or oversized image")
+
+
 def _iso(value: float | None) -> str | None:
     return None if value is None else datetime.fromtimestamp(value, UTC).isoformat().replace("+00:00", "Z")
 
@@ -164,6 +195,34 @@ def _validate_scenario(scenario: dict, mcu: dict) -> dict:
     return model.model_dump(mode="json", exclude_none=True)
 
 
+def _signal_mismatch(scenario: dict, source: dict, destination: dict) -> str | None:
+    pins = set(scenario.get("pulls", {}))
+    for group in ("inputs", "analog", "checks"):
+        pins.update(str(item["gpio"]) for item in scenario.get(group) or [] if "gpio" in item)
+    for item in scenario.get("feedback", []):
+        pins.update((str(item["input"]), str(item["output"])))
+    for pin in sorted(pins):
+        old = source["pins"].get(pin, "")
+        new = destination["pins"].get(pin, "")
+        if old != new:
+            return f"GPIO{pin}: source net {old!r}, destination net {new!r}"
+    return None
+
+
+def _visible_upload(upload: dict, readable: dict | None) -> dict:
+    """Hide the source of an upload the reader cannot see. `readable` maps the source IDs it can read to their slugs."""
+    source_id = upload.pop("source_project_id", None)
+    if source_id is None or readable is None:
+        return upload
+    if source_id in readable:
+        upload["source_project"] = readable[source_id]
+        return upload
+    for key in ("source_project", "source_revision", "source_ref", "from_revision"):
+        upload.pop(key, None)
+    upload["source_redacted"] = True
+    return upload
+
+
 class Lab:
     """The firmware runs of a store. `source` says whose hands these are: the page, an agent or the command line."""
 
@@ -179,25 +238,34 @@ class Lab:
     def available(self) -> bool:
         return self.origin == "local" or presence.available(self.store.root, self.origin)
 
-    @contextmanager
-    def _write(self, name: str, expected: str, capability: str):
-        from tracecad.identity.accounting import _FirmwareAccount, firmware_admission
-
-        root = self.store.evidence_dir(name).parent / "firmware-lab"
+    def _open_ledger(self, root: Path) -> Ledger:
         try:
-            ledger = Ledger(root)
+            return Ledger(root)
         except (sqlite3.Error, OSError) as error:
             if self.origin == "hosted" and current() is not None:
                 raise Conflict("storage-unavailable", "firmware storage unavailable") from error
             raise
+
+    @contextmanager
+    def _admit(self, name: str, expected: str, capability: str):
+        """Hold the project head and the owner's budget for one write, without opening its ledger."""
+        from tracecad.identity.accounting import _FirmwareAccount, firmware_admission
+
         if self.origin == "local":
             with self.store.firmware_write(name, expected, capability) as design:
-                yield {"revision": expected, "design": design, "account": _FirmwareAccount()}, ledger
+                yield {"revision": expected, "design": design, "account": _FirmwareAccount()}
             return
         with firmware_admission(self.store, name, expected, capability) as (design, account):
-            yield {"revision": expected, "design": design, "account": account}, ledger
+            yield {"revision": expected, "design": design, "account": account}
+
+    @contextmanager
+    def _write(self, name: str, expected: str, capability: str):
+        with self._admit(name, expected, capability) as project:
+            yield project, self._open_ledger(_ledger_root(self.store, name))
 
     def capabilities(self, name: str, revision: str | None = None) -> dict:
+        from tracecad.identity.scoped_store import ScopedStore
+
         project = self.store.inspect(name, revision)
         ledger = ledger_for(self.store, name)
         snapshot = ledger.snapshot(project["revision"])
@@ -205,6 +273,24 @@ class Lab:
         components = {component["ref"]: component for component in project["design"].get("components", [])}
         runs = ledger.recent(project["revision"])
         uploads = ledger.uploads_of(project["revision"])
+        readable = None
+        principal = current()
+        source_ids = {upload["source_project_id"] for upload in uploads.values() if upload.get("source_project_id")}
+        if source_ids and principal is not None and isinstance(self.store, ScopedStore):
+            from tracecad.identity.db import connect
+            from tracecad.identity.policy import effective_role
+
+            with connect(principal.db) as conn:
+                sources = conn.execute(
+                    """SELECT p.id, p.slug, p.owner_id, p.general_access, owner.status AS owner_status,
+                              m.role AS direct_role FROM projects p JOIN users owner ON owner.id = p.owner_id
+                       LEFT JOIN project_members m ON m.project_id = p.id AND m.user_id = %s
+                       WHERE p.id = ANY(%s) AND p.state = 'active'""",
+                    (principal.user_id, list(source_ids)),
+                ).fetchall()
+            readable = {row["id"]: row["slug"] for row in sources if effective_role(
+                row["owner_id"], principal.user_id, row["direct_role"], row["general_access"],
+                owner_active=row["owner_status"] == "active")}
         times = ledger.run_times([run["id"] for run in runs])
         return {"revision": project["revision"], "origin": self.origin, "available": self.available(),
                 "mcus": rows, "targets": list(TARGETS),
@@ -212,7 +298,7 @@ class Lab:
                 "non_programmable": non_programmable(project["design"]),
                 "runs": runs, "assignments": snapshot["assignments"], "scenarios": snapshot["scenarios"],
                 "devices": [row["ref"] for row in rows if is_microcontroller(components[row["ref"]])],
-                "uploads": {ref: {**upload, "uploaded": _iso(upload["uploaded"])}
+                "uploads": {ref: _visible_upload({**upload, "uploaded": _iso(upload["uploaded"])}, readable)
                             for ref, upload in uploads.items()
                             if snapshot["assignments"].get(ref, {}).get("image") == upload["image"]},
                 "times": {run_id: {key: _iso(value) for key, value in values.items()}
@@ -236,18 +322,7 @@ class Lab:
     def _assign(self, ledger: Ledger, project: dict, ref: str, data: bytes, *,
                 from_revision: str | None = None, scenarios: list[dict] | None = None) -> dict:
         mcu = _mcu(project["design"], ref)
-        if mcu["issues"]:
-            raise Refusal("mcu-issues", "MCU inventory has unresolved issues")
-        if mcu["target"] not in TARGETS:
-            component = next(item for item in project["design"]["components"] if item["ref"] == ref)
-            if not isinstance(component.get("mcu"), dict) or component["mcu"].get("target") != mcu["target"]:
-                raise Refusal("mcu-unsupported", "unsupported MCU must be explicitly declared")
-        part = target_module(mcu["target"])
-        if part and len(data) != part["flash_bytes"]:
-            raise Refusal("flash-size", f"Flash image must be exactly {part['flash_bytes'] // (1024 * 1024)} MiB "
-                          f"for {mcu['target']}")
-        if not part and len(data) > MAX_UNSUPPORTED_FLASH_BYTES:
-            raise Refusal("image-invalid", "invalid or oversized image")
+        _validate_mcu_and_image(project["design"], ref, mcu, len(data))
         image = hashlib.sha256(data).hexdigest()
         directory = ledger.root / "images"
         directory.mkdir(parents=True, exist_ok=True)
@@ -261,6 +336,7 @@ class Lab:
             with tempfile.NamedTemporaryFile(dir=directory) as temp:
                 temp.write(data)
                 temp.flush()
+                Path(temp.name).chmod(0o444)
                 Path(temp.name).replace(destination)
         if scenarios is None:
             ledger.assign(project["revision"], ref, mcu["target"], image, from_revision=from_revision)
@@ -349,25 +425,34 @@ class Lab:
                           for run_id, values in times.items()},
                 "endings": ledger.endings([run["id"] for run in older]), "reusable": reusable}
 
-    def reuse(self, name: str, expected: str, ref: str, from_revision: str) -> dict:
+    def reuse(self, name: str, expected: str, ref: str, from_revision: str, *,
+              from_project: str | None = None, from_ref: str | None = None, image: str | None = None) -> dict:
+        source_ref = from_ref or ref
+        if from_project and from_project != name:
+            with self._admit(name, expected, "write") as project:
+                return self._reuse_project(project, name, ref, from_project, source_ref, from_revision, image)
         with self._write(name, expected, "write") as (project, ledger):
             mcu = _mcu(project["design"], ref)
             current = ledger.snapshot(expected)
             if ref in current["assignments"]:
                 raise Refusal("already-assigned", "firmware is already assigned")
             previous = ledger.snapshot(from_revision)
-            assignment = previous["assignments"].get(ref)
+            assignment = previous["assignments"].get(source_ref)
             if assignment is None:
                 raise Refusal("nothing-to-reuse", "no firmware to reuse")
+            if image is not None and (not re.fullmatch(r"[0-9a-f]{64}", image) or image != assignment["image"]):
+                raise Refusal("image-mismatch", "firmware image does not match")
             if assignment["target"] != mcu["target"]:
                 raise Refusal("target-changed", "module changed")
             try:
-                image = read_image(ledger.root, assignment["image"])
+                image_data = read_image(ledger.root, assignment["image"])
             except ValueError as error:
                 raise Refusal("image-gone", "firmware image is no longer stored") from error
+            _validate_mcu_and_image(project["design"], ref, mcu, len(image_data), reuse=True)
             existing = current["scenarios"].get(ref, {})
+            source_mcu = _mcu(_unwrapped(self.store).inspect(name, from_revision)["design"], source_ref) if source_ref != ref else None
             copied, skipped = [], []
-            for scenario_id, entry in sorted(previous["scenarios"].get(ref, {}).items()):
+            for scenario_id, entry in sorted(previous["scenarios"].get(source_ref, {}).items()):
                 data = entry["scenario"]
                 if scenario_id in existing:
                     skipped.append({"id": scenario_id, "code": "exists"})
@@ -377,6 +462,10 @@ class Lab:
                 except (ValueError, TypeError):
                     skipped.append({"id": scenario_id, "code": "invalid"})
                     continue
+                mismatch = _signal_mismatch(data, source_mcu, mcu) if source_mcu else None
+                if mismatch:
+                    skipped.append({"id": scenario_id, "code": "signal_mismatch", "detail": mismatch})
+                    continue
                 if len(existing) + len(copied) >= MAX_SCENARIOS:
                     skipped.append({"id": scenario_id, "code": "full"})
                     continue
@@ -384,9 +473,130 @@ class Lab:
             if copied:
                 size = sum(len(json.dumps(data, allow_nan=False).encode()) + 16 * 1024 for _, data in copied)
                 project["account"].admit_bytes(ledger, size)
-            result = self._assign(ledger, project, ref, image, from_revision=from_revision,
+            result = self._assign(ledger, project, ref, image_data, from_revision=from_revision,
                                   scenarios=[data for _, data in copied])
             return {**result, "scenarios": [scenario_id for scenario_id, _ in copied], "skipped": skipped}
+
+    def _reuse_project(self, project, name, ref, source_project, source_ref, from_revision, asserted_image):
+        """Copy firmware from another project. The destination is only read until every source check has passed."""
+        from tracecad.identity.policy import project_access
+
+        account = project["account"]
+        mcu = _mcu(project["design"], ref)
+        destination_root = _ledger_root(self.store, name)
+        destination_snapshot = Reader(destination_root).snapshot(project["revision"])
+        if ref in destination_snapshot["assignments"]:
+            raise Refusal("already-assigned", "firmware is already assigned")
+        raw_store = _unwrapped(self.store)
+        source_id = source_project
+        try:
+            if account.conn is not None:
+                row = account.conn.execute(
+                    "SELECT id, archived_at FROM projects WHERE slug = %s AND owner_id = %s FOR UPDATE",
+                    (source_project, account.owner_id),
+                ).fetchone()
+                if not row or row["archived_at"] is not None:
+                    raise FileNotFoundError
+                source_id, _ = project_access(account.conn, source_project, account.principal.user_id, "run")
+                if source_id != row["id"]:
+                    raise FileNotFoundError
+            source_design = raw_store.inspect(source_project, from_revision)["design"]
+            source_root = raw_store.evidence_dir(source_project).parent / "firmware-lab"
+            previous = Reader(source_root).snapshot(from_revision)
+        except (FileNotFoundError, PermissionError) as error:
+            raise Refusal("source-unavailable", "source project not found or inaccessible") from error
+
+        if mcu["issues"] or mcu["target"] not in TARGETS:
+            raise Refusal("mcu-unsupported" if mcu["target"] not in TARGETS else "mcu-issues",
+                          "unsupported or invalid MCU")
+        assignment = previous["assignments"].get(source_ref)
+        if assignment is None:
+            raise Refusal("nothing-to-reuse", "no firmware to reuse")
+        digest = assignment["image"]
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise Refusal("image-gone", "firmware image is no longer stored or invalid")
+        if asserted_image is not None and (
+            not re.fullmatch(r"[0-9a-f]{64}", asserted_image) or asserted_image != digest
+        ):
+            raise Refusal("image-mismatch", "firmware image does not match")
+        if assignment["target"] != mcu["target"]:
+            raise Refusal("target-changed", "module changed")
+        flash_bytes = target_module(mcu["target"])["flash_bytes"]
+        source_path = source_root / "images" / digest
+        try:
+            source_stat = source_path.lstat()
+            if not stat.S_ISREG(source_stat.st_mode) or len(read_image(source_root, digest)) != flash_bytes:
+                raise ValueError("invalid source image")
+        except (OSError, ValueError) as error:
+            raise Refusal("image-gone", "firmware image is no longer stored or invalid") from error
+        images = destination_root / "images"
+        destination = images / digest
+        exists = destination.exists() or destination.is_symlink()
+        if exists:
+            try:
+                if not stat.S_ISREG(destination.lstat().st_mode) or len(read_image(destination_root, digest)) != flash_bytes:
+                    raise ValueError("invalid destination image")
+            except (OSError, ValueError) as error:
+                raise Refusal("image-gone", "firmware image is no longer stored or invalid") from error
+        elif images.exists() and sum(1 for _ in images.iterdir()) >= MAX_IMAGES:
+            raise Refusal("archive-full", "image archive capacity reached")
+        source_mcu = _mcu(source_design, source_ref)
+        existing = destination_snapshot["scenarios"].get(ref, {})
+        copied, skipped = [], []
+        for scenario_id, entry in sorted(previous["scenarios"].get(source_ref, {}).items()):
+            if scenario_id in existing:
+                skipped.append({"id": scenario_id, "code": "exists"})
+                continue
+            try:
+                data = _validate_scenario(entry["scenario"], mcu)
+            except (ValueError, TypeError):
+                skipped.append({"id": scenario_id, "code": "invalid"})
+                continue
+            if len(existing) + len(copied) >= MAX_SCENARIOS:
+                skipped.append({"id": scenario_id, "code": "full"})
+                continue
+            mismatch = _signal_mismatch(data, source_mcu, mcu)
+            if mismatch:
+                skipped.append({"id": scenario_id, "code": "signal_mismatch", "detail": mismatch})
+                continue
+            copied.append(data)
+        metadata_bytes = 16 * 1024 + sum(len(json.dumps(data, allow_nan=False).encode()) + 16 * 1024
+                                          for data in copied)
+        if not (destination_root / "ledger.sqlite3").is_file():
+            metadata_bytes += FIRST_LEDGER_BYTES  # The ledger this transfer creates is not written until it is admitted.
+        # Nothing is written under the destination's firmware-lab until the budget has admitted the copy.
+        with tempfile.TemporaryDirectory(prefix=".firmware-stage-", dir=destination_root.parent) as scratch:
+            created = False
+            staged_root = destination_root if exists else Path(scratch)
+            staged, linked, already_present, source_key = stage_image_transfer(staged_root, source_path, digest, flash_bytes)
+            # Only a hard link shares bytes the owner may already retain; a copy is new storage.
+            image = None if already_present else (source_key if linked else None, flash_bytes, linked)
+            try:
+                image_bytes = account.admit_bytes(None, metadata_bytes, preserve_source=True, image=image)
+            except Conflict as error:
+                if error.code == "storage-full":
+                    error.additional_bytes = _transfer_bytes(error.image_bytes, metadata_bytes)
+                raise
+            additional = _transfer_bytes(image_bytes, metadata_bytes)
+            try:
+                if staged is not None:
+                    images.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    os.replace(staged, destination)
+                    created = True
+                ledger = self._open_ledger(destination_root)
+                provenance = {"source_project_id": source_id, "source_project": source_project,
+                              "source_revision": from_revision, "source_ref": source_ref}
+                ledger.adopt(project["revision"], ref, mcu["target"], digest, copied,
+                             from_revision=from_revision, provenance=provenance)
+                account.mark_committed(f"reuse:{account.project_name}:{project['revision']}:{ref}:{digest[:12]}")
+            except BaseException:
+                if created:
+                    destination.unlink(missing_ok=True)
+                raise
+        return {"revision": project["revision"], "ref": ref, "target": mcu["target"], "image": digest,
+                "from_project": source_project, "from_revision": from_revision, "from_ref": source_ref,
+                "copied": [scenario["id"] for scenario in copied], "skipped": skipped,
+                "additional_bytes": additional}
 
     def _work(self, name: str) -> dict:
         """What the ledger keeps beside a run of a user: whose it is, and how long it may work."""

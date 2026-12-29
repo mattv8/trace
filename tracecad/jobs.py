@@ -124,6 +124,18 @@ def _judged_today(project: dict) -> list[dict]:
     return native + review_findings({**design, "evidence": design.get("evidence") or []})
 
 
+def _stamp_routed(routed: dict, revision: str) -> dict:
+    """Name the revision of the job at each level where a reader may look at a routed-path measurement."""
+    return {**routed, "revision": revision,
+            "rules": [{**rule, "revision": revision} for rule in routed.get("rules", [])]}
+
+
+def _stamp_findings(findings: list[dict], revision: str) -> list[dict]:
+    return [{**finding, "routed_path": {**finding["routed_path"], "revision": revision}}
+            if finding.get("code") == "routed_path" and isinstance(finding.get("routed_path"), dict) else finding
+            for finding in findings]
+
+
 def _withdraw(job: dict, message: str) -> dict:
     return {**job, "gate": {**job["gate"], "status": "blocked", "submission_files": [], "blockers": [{
         "step": "submission_package", "code": "stale", "message": message,
@@ -403,7 +415,7 @@ class Jobs:
                         and other["created_at"] >= job["created_at"]
                         for other in self._jobs(directory.parent))
             try:
-                from .pcbway import _firmware_reasons
+                from .pcbway import _firmware_reasons, _simulation_reasons
 
                 current = self._firmware(name, job["revision"])
                 design = self.store.inspect(name, job["revision"])["design"]
@@ -413,20 +425,17 @@ class Jobs:
                 if job.get("release") == "first_article":
                     self._verify_approval(directory, job, design, current)
                     if design.get("simulation_spec") is not None:
-                        from .sim.qualification import first_article_reasons
-
                         report = self._read_general_report(directory, gate, FIRST_ARTICLE_SUBMISSION)
-                        if first_article_reasons(report, design, job["revision"]):
+                        if _simulation_reasons(directory / "files", design, job["revision"], report,
+                                               first_article=True):
                             raise FileNotFoundError(FIRST_ARTICLE_SUBMISSION)
                     else:
                         self._verify_model_gate(directory, design, job["revision"], gate)
                 elif gate.get("release", "production") != "production":
                     raise FileNotFoundError(SUBMISSION)
                 elif design.get("simulation_spec") is not None:
-                    from .sim.qualification import reasons as general_reasons
-
                     report = self._read_general_report(directory, gate, SUBMISSION)
-                    if general_reasons(report, design, job["revision"]):
+                    if _simulation_reasons(directory / "files", design, job["revision"], report):
                         raise FileNotFoundError(SUBMISSION)
                 else:
                     self._verify_model_gate(directory, design, job["revision"], gate)
@@ -606,12 +615,13 @@ class Jobs:
     def _verify_general_gate(self, name: str, job_id: str, job: dict, design: dict, gate: dict,
                              filename: str) -> None:
         """Download-time check of a general design against the current policy and archived report."""
-        from .sim.qualification import reasons as general_reasons
+        from .pcbway import _simulation_reasons
         from .sim.qualification import recheck
 
-        report = self._read_general_report(self._directory(name, job_id), gate, filename)
+        directory = self._directory(name, job_id)
+        report = self._read_general_report(directory, gate, filename)
         # The full re-derivation first: an approval that is revoked while it compiles must still count.
-        if recheck(design) or general_reasons(report, design, job["revision"]):
+        if recheck(design) or _simulation_reasons(directory / "files", design, job["revision"], report):
             raise FileNotFoundError(filename)
 
     def _read_general_report(self, directory: Path, gate: dict, filename: str) -> dict:
@@ -648,6 +658,8 @@ class Jobs:
         job.update(status="running", findings=[], files=[], started_at=int(time.time()))
         job.pop("finished_at", None)
         job.pop("duration_ms", None)
+        job.pop("gate", None)
+        job.pop("routed_paths", None)
         _write_job(directory / "job.json", job)
         try:
             if job["kind"] not in KINDS | {"route_candidate"}:
@@ -687,8 +699,7 @@ class Jobs:
                     result = run_job(source_copy, output, job["kind"], generation_findings=findings,
                                      revision=job["revision"], firmware=firmware, **options)
                 else:
-                    kind = "checks" if job["kind"] == "route_candidate" else job["kind"]
-                    result = run_job(source_copy, output, kind)
+                    result = run_job(source_copy, output, job["kind"])
                 if job["kind"] == "route_candidate" and any(
                     not _regular_file(source_copy / filename) or _digest(source_copy / filename) != digests[filename]
                     for filename in SOURCE_FILES
@@ -707,10 +718,12 @@ class Jobs:
                         # board.kicad_pcb intentionally replaces the job copy with the
                         # filled export; the immutable revision remains in the store.
                         shutil.copyfile(path, files / path.name)
-                job.update(status=result["status"], findings=result["findings"],
+                job.update(status=result["status"], findings=_stamp_findings(result["findings"], job["revision"]),
                            files=sorted(path.name for path in files.iterdir()))
                 if "gate" in result:
                     job["gate"] = {**result["gate"], "job_id": job["id"]}
+                if "routed_paths" in result:
+                    job["routed_paths"] = _stamp_routed(result["routed_paths"], job["revision"])
         except Exception as exc:  # noqa: BLE001 - a failed job must not stop the worker
             error_type = type(exc).__name__
             job.update(status="failed", findings=[{"severity": "error", "code": "job_failed",

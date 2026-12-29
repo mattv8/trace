@@ -33,15 +33,20 @@ def register_tools(expose, store, jobs) -> None:
         return {"footprints": [layout_geometry.footprint(identifier) for identifier in dict.fromkeys(footprints)]}
 
     @expose
-    def pcb_geometry(name: str, revision: str | None = None, refs: list[str] | None = None) -> dict:
+    def pcb_geometry(name: str, revision: str | None = None, refs: list[str] | None = None,
+                     include_copper: bool = False) -> dict:
         """Where a board's parts and pads are, in mm. Without refs: every part's position and courtyard, the keepouts, the
         nets that need copper, and whether the board is within the automatic router's limits; its findings say what else
         keeps it unrouted. With refs: those parts only, with each pad's centre, size and net, and what it blocks for
-        other nets. Boxes are [left, top, right, bottom]."""
+        other nets. Boxes are [left, top, right, bottom]. With include_copper, read tracks and vias from the saved native
+        board, bound to its revision and board SHA-256."""
         from . import layout_geometry
 
         project = store.inspect(name, revision)
-        return {**layout_geometry.board(project["design"], refs), "revision": project["revision"]}
+        result = {**layout_geometry.board(project["design"], refs), "revision": project["revision"]}
+        if include_copper:
+            result["copper"] = layout_geometry.copper(store.source(name, project["revision"]) / "board.kicad_pcb")
+        return result
 
     @expose
     def pcb_board(name: str, expected: str, width: Annotated[float, Strict()] | None = None,
@@ -67,7 +72,7 @@ def register_tools(expose, store, jobs) -> None:
         router does not take the board or cannot finish it. The file carries Trace's rules: track widths, clearances,
         vias, keepouts, the board edge and the GND plane. Copper the board already has is left out. Fix the design's
         error findings first, because pcb_route_check takes no board that has any. Save dsn to a file and route it on
-        your computer with automatic neckdown switched off, since Trace draws each net at one width. The router may
+        your computer. Supply any neckdown widths in the returned segments. The router may
         leave nets open or place vias of the same net too close together; follow pcb_route_check and the native checks.
         To turn FreeRouting's session file (SES) into segments and vias, divide its coordinates by its stated
         resolution and convert its stated unit to mm (divide by 1000 for micrometres). Negate y and skip zero-length

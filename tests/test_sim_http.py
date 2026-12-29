@@ -117,3 +117,112 @@ def test_http_snapshot_rejects_embedded_model_definition(setup_http):
     response = client.post("/api/snapshots", headers=HEADERS, json={"design": design, "expected": revision})
     assert response.status_code == 400
     assert MODEL not in response.text
+
+
+def test_diagnostic_suite_http_timeline_and_validation(setup_http):
+    client, store, _, revision, _ = setup_http
+    url = f"/api/projects/amplifier/revisions/{revision}/diagnostic-suite"
+    head = store._project("amplifier") / "head.json"
+    design = store.source("amplifier", revision) / "design.json"
+    before = (head.read_bytes(), design.read_bytes())
+    assert client.get(url, headers=HEADERS).json()["digest"] is None
+    saved = client.put(url, headers=HEADERS,
+                       json={"spec": {"testbenches": [{"id": "diagnostic", "analysis": "op"}]}}).json()
+    assert client.get(url + "/history", headers=HEADERS).json()["history"][0]["digest"] == saved["digest"]
+    assert client.put(url, headers=HEADERS, json={"spec": {}}).status_code == 409
+    assert client.put(url, headers=HEADERS, json={"spec": {"unknown": 1},
+                                                   "expected_digest": saved["digest"]}).status_code == 400
+    restored = client.post(url + "/restore", headers=HEADERS,
+                           json={"target_digest": saved["digest"], "expected_digest": saved["digest"]})
+    assert restored.status_code == 200
+    copied = client.post(url + "/copy", headers=HEADERS,
+                         json={"from_revision": revision, "expected_digest": restored.json()["digest"]})
+    assert copied.status_code == 200
+    assert client.post(url + "/copy", headers=HEADERS, json={"from_revision": revision, "extra": 1}).status_code == 400
+    assert (head.read_bytes(), design.read_bytes()) == before
+
+
+def test_diagnostic_suite_http_refuses_private_revision(setup_http):
+    client, store, design, revision, private = setup_http
+    bind_private(design, private)
+    revision = store.save(design, revision)["revision"]
+    url = f"/api/projects/amplifier/revisions/{revision}/diagnostic-suite"
+    assert client.get(url, headers=HEADERS).status_code == 400
+    assert client.put(url, headers=HEADERS, json={"spec": {}}).status_code == 400
+
+
+def test_diagnostic_suite_copy_refuses_private_source(setup_http):
+    from tracecad.sim import diagnostic_suite
+
+    client, store, design, public_revision, private = setup_http
+    bind_private(design, private)
+    private_revision = store.save(design, public_revision)["revision"]
+    saved = diagnostic_suite.apply(store, "amplifier", private_revision,
+                                   {"testbenches": [{"id": "diagnostic", "analysis": "op"}]})
+    url = f"/api/projects/amplifier/revisions/{public_revision}/diagnostic-suite/copy"
+    response = client.post(url, headers=HEADERS, json={"from_revision": private_revision})
+    assert response.status_code == 400
+    assert "private models" in response.json()["detail"].lower()
+    assert saved["digest"] not in response.text
+    assert "copied" not in response.text and "skipped" not in response.text
+
+
+def test_fields_real_result_diagnostics(setup_http, monkeypatch):
+    from tracecad import lab_results
+    from tracecad.sim import tools
+
+    client, store, _, revision, _ = setup_http
+    report = {"status": "simulated", "engine": "test", "x": [0], "traces": [], "checks": []}
+    lab_result = lab_results.remember(store, "amplifier", revision, "agent", json.dumps(report))
+    summary = tools.persist_submission(store, "amplifier", revision, {}, report, lab_result=lab_result)
+    monkeypatch.setattr(lab_results, "MAX_RESULTS", 1)
+    lab_results.remember(store, "amplifier", revision, "agent", json.dumps({**report, "x": [1]}))
+    base = "/api/projects/amplifier/lab/results/"
+    for method in (client.get, client.post):
+        response = method(base + summary["id"] + "/fields", headers=HEADERS)
+        assert response.status_code == 404
+        assert "simulation summary ID" in response.json()["detail"]
+        assert f"Stored lab_result: {lab_result}" in response.json()["detail"]
+        response = method(base + lab_result + "/fields", headers=HEADERS)
+        assert response.status_code == 404 and "evicted" in response.json()["detail"]
+        response = method(base + "f" * 64 + "/fields", headers=HEADERS)
+        assert response.status_code == 404 and response.json() == {"detail": "Not found"}
+
+
+def test_fields_diagnostics_and_capacity_are_exposed_safely(setup_http, monkeypatch):
+    from tracecad import field_store, lab_results
+
+    client, _, _, _, _ = setup_http
+    url = "/api/projects/amplifier/lab/results/" + "a" * 64 + "/fields"
+    for error, detail in [
+        (field_store.ResultDiagnostic("pass lab_result instead"), "pass lab_result instead"),
+        (field_store.ResultDiagnostic("result was evicted"), "result was evicted"),
+        (lab_results.ResultNotFound("secret"), "Not found"),
+        (FileNotFoundError("private project"), "Not found"),
+    ]:
+        def fail(*args, _error=error, **kwargs):
+            raise _error
+
+        monkeypatch.setattr(field_store, "state", fail)
+        response = client.get(url, headers=HEADERS)
+        assert response.status_code == 404
+        assert response.json()["detail"] == detail
+
+    def full(*args, **kwargs):
+        raise field_store.ExplicitWaitingCapacity()
+
+    monkeypatch.setattr(field_store, "start", full)
+    response = client.post(url, headers=HEADERS, json={})
+    assert response.status_code == 409
+
+
+def test_http_project_keeps_job_routed_paths(setup_http):
+    from tracecad.jobs import Jobs
+
+    client, store, _, revision, _ = setup_http
+    job = Jobs(store).submit("amplifier", revision, "checks")
+    routed = {"revision": revision, "rules": [{"rule_id": "path", "status": "pass"}]}
+    job["routed_paths"] = routed
+    (store.job_dir("amplifier", job["id"]) / "job.json").write_text(json.dumps(job))
+    response = client.get("/api/projects/amplifier", headers=HEADERS)
+    assert response.json()["jobs"][0]["routed_paths"] == routed

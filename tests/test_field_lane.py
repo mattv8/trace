@@ -81,6 +81,226 @@ def state_of(store, result) -> dict:
     return field_store.state(store, NAME, result)
 
 
+def test_explicit_requests_survive_later_automatic_requests_and_requeue(project, run):
+    first = run()
+    field_store.start(project, NAME, first, {"mesh_mm": 0.4})
+    second = run()
+    field_store.start(project, NAME, second, {"mesh_mm": 0.5})
+    before = field_store.query(project, NAME, "SELECT * FROM fields WHERE result = ?", (first,))[0]
+    run()
+    assert field_store.put_back(project, NAME, before, 1)
+    after = field_store.query(project, NAME, "SELECT * FROM fields WHERE state = 'waiting'")
+    assert {row["result"] for row in after} >= {first, second}
+    assert next(row for row in after if row["result"] == first)["options"] == before["options"]
+
+
+def test_explicit_waiting_capacity_is_bounded(project, run, monkeypatch):
+    monkeypatch.setattr(field_store, "MAX_EXPLICIT_WAITING", 2)
+    for _ in range(2):
+        result = run()
+        field_store.start(project, NAME, result, {})
+    third = run()
+    with pytest.raises(field_store.ExplicitWaitingCapacity, match="waiting capacity"):
+        field_store.start(project, NAME, third, {})
+
+
+def test_capacity_refusal_does_not_remember(project, run, monkeypatch):
+    monkeypatch.setattr(field_store, "MAX_EXPLICIT_WAITING", 1)
+    field_store.start(project, NAME, run(), {})
+    result = run()
+    with pytest.raises(field_store.ExplicitWaitingCapacity):
+        field_store.start(project, NAME, result, {"stack": FOUR_LAYERS, "remember": True})
+    assert field_store.query(project, NAME, "SELECT * FROM remembered") == []
+
+
+def test_active_explicit_request_reserves_its_requeue_slot(project, run, monkeypatch):
+    monkeypatch.setattr(field_store, "MAX_EXPLICIT_WAITING", 1)
+    first = run()
+    field_store.start(project, NAME, first, {})
+    row = field_store.query(project, NAME, "SELECT * FROM fields WHERE result = ?", (first,))[0]
+    assert field_store.update(project, NAME, row, state="recording")
+    with pytest.raises(field_store.ExplicitWaitingCapacity):
+        field_store.start(project, NAME, run(), {})
+    assert field_store.put_back(project, NAME, row, 1)
+
+
+def test_long_auto_request_does_not_give_way_to_another_revision(project, monkeypatch):
+    entries = {
+        "old": {"revision": "one", "run_seconds": field_store.lab_runs.LONG_SECONDS + 1,
+                "settings": {"bench": "bench", "corner": "nominal"}},
+        "new": {"revision": "two", "settings": {"bench": "bench", "corner": "nominal"}},
+    }
+    monkeypatch.setattr(lab_results, "get_summary", lambda _store, _name, result: entries[result])
+    assert not field_store._gives_way(project, NAME, "old", "new")
+
+
+def test_interrupted_explicit_request_is_not_replaced(project, run):
+    result = run()
+    field_store.start(project, NAME, result, {"mesh_mm": 0.4})
+    row = field_store.query(project, NAME, "SELECT * FROM fields WHERE result = ?", (result,))[0]
+    assert field_store.update(project, NAME, row, state="recording")
+    run()
+    assert field_store.put_back(project, NAME, row, 1)
+    assert state_of(project, result)["state"] == "waiting"
+
+
+def test_interrupted_automatic_request_survives_newer_explicit_placement(project, run):
+    automatic = run()
+    row = field_store.query(project, NAME, "SELECT * FROM fields WHERE result = ?", (automatic,))[0]
+    assert field_store.update(project, NAME, row, state="recording")
+    explicit = run()
+    field_store.start(project, NAME, explicit, MOVED)
+    assert field_store.put_back(project, NAME, row, 1)
+    current = field_store.query(project, NAME, "SELECT token, state FROM fields WHERE result = ?", (automatic,))[0]
+    assert current == {"token": row["token"], "state": "waiting"}
+
+
+def test_ahead_rotates_projects_after_sorting_each_queue(project, monkeypatch):
+    rows = [
+        ("a", {"result": "a2", "token": "a2", "requested": 3, "project_turn": 1, "state": "waiting"}),
+        ("b", {"result": "b2", "token": "b2", "requested": 4, "project_turn": 1, "state": "waiting"}),
+        ("b", {"result": "b1", "token": "b1", "requested": 2, "project_turn": 1, "state": "waiting"}),
+        ("a", {"result": "a1", "token": "a1", "requested": 1, "project_turn": 1, "state": "waiting"}),
+    ]
+    monkeypatch.setattr(field_store, "open_fields", lambda _root: SimpleNamespace(all=lambda: rows))
+    monkeypatch.setattr(field_store, "held", lambda *_: False)
+    assert {row["token"]: field_store._ahead(project, row) for _, row in rows} == {"a1": 0, "b1": 1, "a2": 2, "b2": 3}
+
+
+def test_promoted_active_request_stays_explicit_when_requeued(project, run, monkeypatch):
+    result = run()
+    row = field_store.query(project, NAME, "SELECT * FROM fields WHERE result = ?", (result,))[0]
+    assert field_store.update(project, NAME, row, state="recording")
+    monkeypatch.setattr(field_store, "held", lambda *_: True)
+    field_store.start(project, NAME, result, {})
+    run()
+    assert field_store.put_back(project, NAME, row, 1)
+    assert state_of(project, result)["state"] == "waiting"
+
+
+@pytest.mark.parametrize("lab_result", [None, "a" * 64])
+def test_simulation_summary_id_explains_lab_result(project, lab_result):
+    digest = "b" * 64
+    folder = project.root / "simulation-results" / NAME / project.revision
+    folder.mkdir(parents=True)
+    (folder / f"{digest}.json").write_text(json.dumps({"lab_result": lab_result}))
+    with pytest.raises(field_store.ResultDiagnostic, match="simulation summary ID.*lab_result") as error:
+        state_of(project, digest)
+    if lab_result:
+        assert lab_result in str(error.value)
+    with pytest.raises(FileNotFoundError, match="simulation summary ID.*lab_result"):
+        field_store.start(project, NAME, digest, {})
+    with pytest.raises(FileNotFoundError, match="simulation summary ID.*lab_result"):
+        field_store.describe(project, NAME, digest)
+
+
+def test_evicted_and_unknown_lab_result_errors(project, run, monkeypatch):
+    monkeypatch.setattr(lab_results, "MAX_RESULTS", 1)
+    result = run()
+    run()
+    with pytest.raises(field_store.ResultDiagnostic, match="evicted"):
+        state_of(project, result)
+    with pytest.raises(FileNotFoundError, match="evicted"):
+        field_store.start(project, NAME, result, {})
+    with pytest.raises(FileNotFoundError, match="evicted"):
+        field_store.describe(project, NAME, result)
+    with pytest.raises(FileNotFoundError, match="^Result not found$"):
+        state_of(project, "c" * 64)
+
+
+def test_project_turns_interleave_after_restart(project, run):
+    first = run()
+    field_store.start(project, NAME, first, {})
+    other = project.root / "projects" / "other" / "lab-fields"
+    other.mkdir(parents=True)
+    (other.parent / "head.json").write_bytes((other.parent.parent / NAME / "head.json").read_bytes())
+    with field_store._writing(other) as db:
+        db.execute("INSERT INTO fields (result, token, state, requested) VALUES ('other-result', 'other-token', 'waiting', 2)")
+        db.execute("INSERT INTO fields (result, token, state, requested) VALUES ('other-second', 'other-token-2', 'waiting', 4)")
+    requests = field_store.open_fields(project.root)
+    rows = requests.all()
+    mine = next(row for name, row in rows if name == NAME)
+    with field_store.transaction(project, NAME) as db:
+        db.execute("UPDATE fields SET requested = 1 WHERE result = ?", (first,))
+        db.execute("INSERT INTO fields (result, token, state, requested) VALUES ('my-second', 'my-token-2', 'waiting', 3)")
+    assert requests.next_request()[0] == NAME
+    assert field_store.claim(project, NAME, mine, state="recording")
+    reopened = field_store.OpenRequests(project.root, requests._statement, fair=True)
+    other_name, other_row = reopened.next_request()
+    assert other_name == "other"
+    with field_store.transaction(project, NAME) as db:
+        db.execute("UPDATE fields SET requested = 0 WHERE result = 'my-second'")
+    waiting = field_store.query(project, NAME, "SELECT * FROM fields WHERE result = 'my-second'")[0]
+    assert field_store._ahead(project, waiting) > 0
+    assert field_store.claim(project, other_name, other_row, state="recording")
+    assert reopened.next_request()[0] == NAME
+    assert not field_store.claim(project, NAME, {**mine, "token": "stale"}, state="recording")
+
+
+def test_claim_with_min_turn_avoids_site_scan(project, run, monkeypatch):
+    result = run()
+    field_store.start(project, NAME, result, {})
+    row = field_store.query(project, NAME, "SELECT * FROM fields WHERE result = ?", (result,))[0]
+    monkeypatch.setattr(field_store, "_next_turn", lambda root: pytest.fail("unexpected site-wide scan"))
+    assert field_store.claim(project, NAME, row, min_turn=8 * 10**18, state="recording")
+
+
+def test_v2_field_database_migrates_explicit_flag(tmp_path):
+    directory = tmp_path / "lab-fields"
+    directory.mkdir()
+    with sqlite3.connect(directory / "fields.sqlite3") as db:
+        db.execute("CREATE TABLE fields (result TEXT PRIMARY KEY, state TEXT, token TEXT, options TEXT, summary TEXT)")
+        db.execute("INSERT INTO fields VALUES ('old', 'waiting', 'waiting-token', '{}', NULL)")
+        db.execute("INSERT INTO fields VALUES ('finished', 'ready', 'finished-token', '{}', 'summary')")
+        db.execute("PRAGMA user_version = 2")
+    with field_store._writing(directory) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == field_store.SCHEMA
+        assert db.execute("SELECT explicit FROM fields WHERE result = 'old'").fetchone()[0] == 0
+        assert [tuple(row) for row in db.execute("SELECT result, state, token, options, summary, explicit "
+                                                "FROM fields ORDER BY result")] == [
+            ("finished", "ready", "finished-token", "{}", "summary", 0),
+            ("old", "waiting", "waiting-token", "{}", None, 0)]
+
+
+def test_placement_is_isolated_between_explicit_results(project, run):
+    first = run()
+    field_store.start(project, NAME, first, {})
+    second = run()
+    field_store.start(project, NAME, second, {})
+    before = field_store.query(project, NAME, "SELECT token, options FROM fields WHERE result = ?", (second,))[0]
+    field_store.start(project, NAME, first, {"placement": {"source:supply": ["J1", "2"]}})
+    after = field_store.query(project, NAME, "SELECT token, options FROM fields WHERE result = ?", (second,))[0]
+    assert after == before
+    assert field_store.query(project, NAME, "SELECT * FROM remembered") == []
+
+
+@pytest.mark.parametrize("denial", [FileNotFoundError, PermissionError])
+def test_access_denial_never_searches_simulation_summaries(project, monkeypatch, denial):
+    from tracecad.identity import policy
+    from tracecad.identity.scoped_store import ScopedStore
+
+    def denied(_name, _capability):
+        raise denial("access denied")
+
+    def unexpected(*_args):
+        raise AssertionError("unauthorized fallback access")
+
+    monkeypatch.setattr(policy, "authorize", denied)
+    monkeypatch.setattr(Path, "glob", unexpected)
+    monkeypatch.setattr(lab_results, "was_evicted", unexpected)
+    with pytest.raises(denial, match="access denied"):
+        field_store.state(ScopedStore(project), NAME, "a" * 64)
+
+
+def test_explicit_change_keeps_automatic_neighbor(project, run):
+    first = run()
+    field_store.start(project, NAME, first, {})
+    automatic = run()
+    before = field_store.query(project, NAME, "SELECT token, state FROM fields WHERE result = ?", (automatic,))[0]
+    field_store.start(project, NAME, first, MOVED)
+    assert field_store.query(project, NAME, "SELECT token, state FROM fields WHERE result = ?", (automatic,))[0] == before
+
+
 def leave_record(store, result, folder, **values) -> None:
     field_store.keep_record(store, NAME, result, field_calculation.left_record(folder, **values))
 
@@ -326,6 +546,8 @@ def test_a_record_that_was_just_handed_over_stays_until_its_fields_are_asked_for
     assert left_records(project) == {first, second}
     field_store.prune(project, NAME)
     assert left_records(project) == {first, second}, "the last one handed over, and the one that waits"
+    assert lane.run_once()
+    assert left_records(project) == {first, second}, "the other explicit request still waits"
     assert lane.run_once()
     assert left_records(project) == {first}
 
@@ -670,7 +892,7 @@ def shown(store, result) -> tuple:
 
 
 @pytest.mark.parametrize(("end", "code"), [("stop while waiting", "STOPPED"), ("stop", "STOPPED"), ("crash", "CRASHED"), ("refuse", "NOT_CALCULABLE"),
-                                           ("replaced", "REPLACED"), ("worker killed", "STOPPED")])
+                                           ("replaced", "STOPPED"), ("worker killed", "STOPPED")])
 def test_the_fields_from_before_come_back_when_no_new_ones_come(project, run, lane, monkeypatch, end, code):
     result = run()
     assert lane.run_once()
@@ -707,6 +929,8 @@ def test_the_fields_from_before_come_back_when_no_new_ones_come(project, run, la
         field_store.stop(project, NAME, result, None)
     elif end == "replaced":
         run()
+        assert state_of(project, result)["state"] == "waiting"
+        field_store.stop(project, NAME, result, None)
     else:
         field_store.stop(project, NAME, result, None)
     assert state_of(project, result)["code"] == code
@@ -883,6 +1107,9 @@ def test_the_traces_of_a_calculation_that_was_given_up_go_with_it(project, run, 
             monkeypatch.setattr(field_store, "_tidy", lambda *_: None)  # As if this process had ended just before it.
         field_store.stop(project, NAME, replaced.result, None)
     thread.join(30)
+    if end == "put back behind another":
+        assert replaced.names_the_earlier("waiting")
+        field_store.stop(project, NAME, replaced.result, None)
     if end == "left behind":
         assert len(trace_files(project)) == 2
         assert not field_jobs.FieldLane(project).run_once(), "the look once a minute, which a new worker takes at once"
@@ -911,6 +1138,8 @@ def test_the_earlier_fields_have_the_same_id_all_the_way(project, run, lane, rep
         field_store.stop(project, NAME, replaced.result, None)
     elif end == "another bench":
         run(bench="ripple")
+        assert names_the_earlier("waiting")
+        field_store.stop(project, NAME, replaced.result, None)
     else:
         thread = begin(lane)
         wait_for(lambda: names_the_earlier("recording") and lane.child.poll() is None)
@@ -1307,3 +1536,156 @@ def test_two_processes_that_open_an_old_database_at_once_change_it_once(project,
             row = field_store._row(project, NAME, result)
             db.execute("UPDATE fields SET traces = ? WHERE result = ?", (result, result))
         assert row["state"] == "ready"
+
+
+def test_a_companion_digital_bench_is_refused_for_fields_of_its_pinned_suite(monkeypatch):
+    from tracecad.sim import diagnostic_suite
+
+    facts = field_store.Facts("0" * 64, True, None, frozenset(), True, frozenset(), frozenset(), frozenset(), frozenset())
+    monkeypatch.setattr(field_store, "_facts_of", lambda *_: facts)
+    suites = {"a" * 64: {"spec": {"testbenches": [{"id": "logic", "analysis": "digital"}]}}}
+    monkeypatch.setattr(diagnostic_suite, "get_snapshot", lambda _store, _name, digest: suites[digest])
+    entry = {"revision": "r", "status": "simulated", "waveform_sha256": "1" * 64, "settings": {"bench": "logic"},
+             "diagnostic_suite_digest": "a" * 64}
+    reason = field_store.refusal(None, "project", entry)
+    assert reason is not None and reason.code == field_store.Code.DIGITAL_BENCH
+
+
+def test_a_release_result_is_not_refused_when_its_companion_snapshot_is_missing(monkeypatch):
+    from tracecad.sim import diagnostic_suite
+
+    facts = field_store.Facts("0" * 64, True, None, frozenset(), True, frozenset(), frozenset(), frozenset(), frozenset())
+    monkeypatch.setattr(field_store, "_facts_of", lambda *_: facts)
+
+    def missing(*_):
+        raise FileNotFoundError("snapshot")
+
+    monkeypatch.setattr(diagnostic_suite, "get_snapshot", missing)
+    entry = {"revision": "r", "status": "simulated", "waveform_sha256": "1" * 64, "settings": {"bench": "free"},
+             "diagnostic_suite_digest": "b" * 64}
+    assert field_store.refusal(None, "project", entry) is None
+
+
+def test_a_damaged_companion_index_never_stops_a_release_result_from_its_fields(tmp_path, monkeypatch):
+    """A release result never opens the companion index, so a corrupt one cannot refuse or break its fields."""
+    from tracecad.sim import diagnostic_suite
+
+    facts = field_store.Facts("0" * 64, True, None, frozenset(), True, frozenset(), frozenset(), frozenset(),
+                              frozenset({"free", "dc"}))
+    monkeypatch.setattr(field_store, "_facts_of", lambda *_: facts)
+    root = tmp_path / "diagnostic-suites"
+    root.mkdir()
+    (root / "index.sqlite3").write_bytes(b"not a database" * 100)
+
+    class Companion:
+        def diagnostic_suites_dir(self, _name):
+            return root
+
+    release = {"revision": "r", "status": "simulated", "waveform_sha256": "1" * 64, "settings": {"bench": "free"},
+               "purpose": "release"}
+    unnamed = {"revision": "r", "status": "simulated", "waveform_sha256": "1" * 64, "settings": {"bench": "legacy"}}
+    current = diagnostic_suite.current
+    calls = []
+
+    def checked_current(*args):
+        calls.append(args)
+        return current(*args)
+
+    monkeypatch.setattr(diagnostic_suite, "current", checked_current)
+    assert field_store.refusal(Companion(), "project", release) is None
+    assert calls == []
+    assert field_store.refusal(Companion(), "project", unnamed) is None
+    assert len(calls) == 1
+
+
+def test_reverse_order_submissions_resolve_handles_restart_and_isolate_placement(project, lane, monkeypatch):
+    import anyio
+
+    from tracecad import lab
+    from tracecad.lab_runs import answers, running
+    from tracecad.mcp_server import create_server
+
+    runs = running.Runs(project, places=2)
+    monkeypatch.setitem(lab_runs._runs, lab_runs._root(project), runs)
+    server = create_server(project)
+    entered_a = threading.Event()
+    release_a = threading.Event()
+    completed = []
+    lock = threading.Lock()
+
+    def call(tool, **args):
+        result = anyio.run(server.call_tool, tool, args)
+        return result[1] if isinstance(result, tuple) else json.loads(result[0].text)
+
+    def analyze(_design, settings, *_args, **_kwargs):
+        bench = settings["bench"]
+        if bench == "case-a":
+            entered_a.set()
+            assert release_a.wait(10)
+            payload = {**report(1, bench="case-a"), "settings": {"bench": "case-a", "corner": "corner-a"}}
+        else:
+            payload = {**report(2, bench="case-b"), "settings": {"bench": "case-b", "corner": "corner-b"}}
+        with lock:
+            completed.append(bench)
+        return payload
+
+    monkeypatch.setattr(lab, "_analyze", analyze)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(answers, "MAX_WAIT_SECONDS", 0.25)
+            started_a = call("simulation_submit", name=NAME, revision=project.revision,
+                             settings={"bench": "case-a", "corner": "corner-a"})
+        assert started_a["status"] == "running"
+        run_a_id = started_a["run"]["id"]
+        assert entered_a.wait(5)
+
+        finished_b = call("simulation_submit", name=NAME, revision=project.revision,
+                          settings={"bench": "case-b", "corner": "corner-b"})
+        handle_b = finished_b["lab_result"]
+        sim_b = finished_b["id"]
+        assert handle_b and handle_b != sim_b
+
+        release_a.set()
+        status_a = call("lab_run_status", name=NAME, run_id=run_a_id, wait_s=5)
+        assert status_a["run"]["state"] == "done"
+        finished_a = status_a["answer"]
+        handle_a = finished_a["lab_result"]
+        sim_a = finished_a["id"]
+        assert handle_a and handle_a != sim_a and handle_a != handle_b
+        assert completed == ["case-b", "case-a"]
+
+        assert call("simulation_result", name=NAME, id=sim_a, revision=project.revision)["lab_result"] == handle_a
+        assert call("simulation_result", name=NAME, id=sim_b, revision=project.revision)["lab_result"] == handle_b
+
+        replaced_b = call("lab_fields", name=NAME, result=handle_b)
+        assert (replaced_b["revision"], replaced_b["settings"], replaced_b["code"]) == (
+            project.revision, {"bench": "case-b", "corner": "corner-b"}, "REPLACED")
+        restarted_b = call("lab_fields_run", name=NAME, result=handle_b)
+        assert restarted_b["state"] == "waiting"
+        assert lane.run_once()
+        assert lane.run_once()
+        assert call("lab_fields", name=NAME, result=handle_b)["state"] == "ready"
+        assert call("lab_fields", name=NAME, result=handle_a)["state"] == "ready"
+
+        b_before = field_store.query(project, NAME, "SELECT token, state, options FROM fields WHERE result = ?", (handle_b,))[0]
+        moved_a = call("lab_fields_run", name=NAME, result=handle_a, options=MOVED)
+        assert moved_a["state"] == "waiting"
+        b_after = field_store.query(project, NAME, "SELECT token, state, options FROM fields WHERE result = ?", (handle_b,))[0]
+        assert b_after == b_before
+        assert lane.run_once()
+
+        fields_a = call("lab_fields", name=NAME, result=handle_a)
+        fields_b = call("lab_fields", name=NAME, result=handle_b)
+        assert (fields_a["state"], fields_a["revision"], fields_a["settings"]) == (
+            "ready", project.revision, {"bench": "case-a", "corner": "corner-a"})
+        assert (fields_b["state"], fields_b["revision"], fields_b["settings"]) == (
+            "ready", project.revision, {"bench": "case-b", "corner": "corner-b"})
+        assert fields_a["summary"]["placement"] == MOVED["placement"]
+        assert fields_b["summary"]["placement"] == {"source:supply": ["J1", "1"]}
+        assert field_store.data(project, NAME, handle_a) == f"TRCF {handle_a} {project.revision} with another connection".encode()
+        assert field_store.data(project, NAME, handle_b) == f"TRCF {handle_b} {project.revision}".encode()
+        assert json.loads(field_store.query(project, NAME, "SELECT options FROM fields WHERE result = ?", (handle_a,))[0]["options"]) == MOVED
+        assert json.loads(field_store.query(project, NAME, "SELECT options FROM fields WHERE result = ?", (handle_b,))[0]["options"]) == {}
+    finally:
+        release_a.set()
+        runs.release()

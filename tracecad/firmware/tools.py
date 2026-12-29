@@ -10,6 +10,7 @@ from pydantic import Field
 from . import runs
 from .ledger import MAX_PAGE_EVENTS, MAX_SERIAL_BYTES, MAX_SERIAL_PAGE
 from .models import LONGEST_NS
+from .refusals import Conflict
 from .service import START_NS, UPLOAD_SLOTS, Lab
 
 LONGEST_CHARACTER_BYTES = 4  # In UTF-8. A page of text holds at least one character, so that reading always gets on.
@@ -107,14 +108,31 @@ def register_tools(expose, store, *, hosted: bool) -> None:
             return lab.build(name, expected, ref, bootloader_b64, partitions_b64, firmware_b64)
 
     @expose
-    def firmware_reuse(name: str, expected: str, ref: str, from_revision: str) -> dict:
+    def firmware_reuse(name: str, expected: str, ref: str, from_revision: str,
+                       from_project: str | None = None, from_ref: str | None = None,
+                       image: str | None = None) -> dict:
         """Copy a chip's firmware, and the scenarios that still fit, from an older revision to the current one.
 
         Every saved change to the design starts a revision without firmware, so copy it once, after your last change.
         firmware_capabilities names the older revision under reusable. Scenarios that no longer fit are listed in
-        skipped. Runs are not copied: run the scenarios again.
+        skipped. Runs are not copied: run the scenarios again. To copy from another project with the same
+        owner, set from_project. from_ref defaults to ref; image optionally asserts the source digest.
         """
-        return lab.reuse(name, expected, ref, from_revision)
+        try:
+            return lab.reuse(name, expected, ref, from_revision, from_project=from_project, from_ref=from_ref, image=image)
+        except Conflict as error:
+            if error.code == "storage-full" and hasattr(error, "additional_bytes"):
+                extra = error.additional_bytes
+                shortfall = getattr(error, "shortfall_bytes", None)
+                parts = [
+                    f"additional_bytes total={extra['total_bytes']}",
+                    f"image={extra['image_bytes']}",
+                    f"metadata={extra['metadata_bytes']}",
+                ]
+                if shortfall is not None:
+                    parts.append(f"shortfall_bytes={shortfall}")
+                error.args = (f"{error} ({', '.join(parts)})",)
+            raise
 
     @expose
     def firmware_scenario(name: str, expected: str, ref: str, scenario: dict) -> dict:

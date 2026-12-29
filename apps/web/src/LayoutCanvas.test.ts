@@ -1,10 +1,24 @@
 import { describe, expect, it } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { LayoutCanvas, layerOpacity, layerFile, clipToBoard, snapPoint, labelVisible, netShapes } from './LayoutCanvas'
+import { LayoutCanvas, layerOpacity, layerFile, clipToBoard, snapPoint, labelVisible, netShapes, routeShapes, hiddenRouteLayers } from './LayoutCanvas'
 import type { LayoutView } from './useLayoutView'
 import type { BoardGeometry } from './boardGeometry'
+import type { RoutedPathResult, RoutedPathSegment } from './types'
 import { planAssetEntries } from './useLayerAssets'
+
+const segment = (layer: string, kind?: 'overlap_bridge'): RoutedPathSegment => ({ from_mm: [1, 1], to_mm: [4, 1], layer, width_mm: 0.2, ...(kind ? { kind } : {}) })
+const routeOf = (changes: Partial<RoutedPathResult> = {}): RoutedPathResult => ({
+  rule_id: 'decouple', from_pad: 'U17.3', to_pad: 'C33.1', net: 'VDD', status: 'fail', reason: null,
+  length_mm: 14.2, via_count: 1, layer_changes: 1, layers: ['F.Cu', 'B.Cu'], limits: { max_length_mm: 10, max_vias: 0 },
+  geometry: {
+    segments: [segment('F.Cu'), segment('B.Cu', 'overlap_bridge')],
+    vias: [{ at_mm: [2, 2], diameter_mm: 0.6, drill_mm: 0.3 }],
+    pads: [{ ref: 'U17', pin: '3', at_mm: [1, 1], layer: 'F.Cu' }, { ref: 'C33', pin: '1', at_mm: [4, 1], layer: 'F.Cu' }],
+  },
+  return_path: { status: 'reported', target: { plane: { net: 'GND', layer: 'In2.Cu' } }, access_length_mm: 0.5, via_count: 1, layer_changes: 1, layers: ['In2.Cu'], geometry: { segments: [segment('B.Cu')], vias: [], pads: [{ ref: 'C33', pin: '2', at_mm: [4, 2], layer: 'F.Cu' }] } },
+  revision: 'r2', ...changes,
+})
 
 describe('layout canvas decisions', () => {
   it('keeps existing entries when another file arrives', () => {
@@ -92,6 +106,82 @@ describe('layout canvas rendering', () => {
   })
   it('uses all net tracks when every track layer is hidden', () => {
     expect(netShapes(board, 'GND', makeView()).tracks).toEqual(board.tracks)
+  })
+})
+
+describe('route highlight', () => {
+  const layers = [
+    { name: 'F.Cu', file: 'f.svg', group: 'top' as const },
+    { name: 'B.Cu', file: 'b.svg', group: 'bottom' as const },
+    { name: 'Edge.Cuts', file: 'edge.svg', group: 'board' as const },
+  ]
+  const asset = { url: 'blob:test', empty: false, adapted: false }
+  const makeView = (changes: Partial<LayoutView> = {}) => ({
+    layers, isVisible: (name: string) => name !== 'B.Cu', fillShown: () => false,
+    focus: null, flipped: false, labels: false, measuring: false, points: [],
+    ...changes,
+  } as LayoutView)
+  const renderRoute = (view: LayoutView, route: RoutedPathResult | null, selectedNet: string | null = null, outline = false) => renderToStaticMarkup(createElement(LayoutCanvas, {
+    view, route, selectedNet, selected: '', showSelection: false, highlightedRefs: [], zoom: 1,
+    marksOnly: outline, routeOutline: outline,
+    onSelect: () => {}, onNet: () => {},
+    components: [],
+    assets: { states: {}, assets: { 'F.Cu': asset, 'B.Cu': asset, 'Edge.Cuts': asset }, board: { tracks: [], pads: [], vias: [], zones: [], parts: [] }, viewBox: [0, 0, 20, 10], adapted: false, retry: () => {} },
+  }))
+
+  it('keeps the segments on visible layers and names the hidden ones', () => {
+    const view = makeView()
+    expect(routeShapes(routeOf(), view).supply.segments).toEqual([segment('F.Cu')])
+    expect(hiddenRouteLayers(routeOf(), view)).toEqual([{ layer: 'B.Cu', segments: 2 }])
+  })
+
+  it('draws the whole route when none of it is on a visible layer', () => {
+    const view = makeView({ isVisible: () => false })
+    const shapes = routeShapes(routeOf(), view)
+    expect(shapes.supply.segments).toHaveLength(2)
+    expect(shapes.returned.segments).toHaveLength(1)
+  })
+
+  it('draws the supply solid, the overlap bridge dotted, the return hollow, and the endpoints', () => {
+    const html = renderRoute(makeView({ isVisible: () => true }), routeOf())
+    expect(html).toContain('data-route-highlight="true"')
+    expect(html).toContain('data-route-highlight="supply"')
+    expect(html).toContain('data-route-highlight="return"')
+    expect(html).toContain('data-route-halo="true"')
+    expect(html).toContain('stroke:var(--route-supply)')
+    expect(html).toContain('stroke:var(--route-return)')
+    expect(html).toContain('data-route-endpoint="U17.3"')
+    expect(html).toMatch(/<text class="mono"[^>]*style="font-size:[^;]+;[^"]*"[^>]*>U17\.3<\/text>/)
+    expect(html).toContain('data-route-endpoint="C33.1"')
+    expect(html).toContain('data-route-via="supply"')
+    expect(html).toContain('stroke-dasharray')
+  })
+
+  it('dims the board to 0.18 and draws nothing for a route that is not shown', () => {
+    expect(renderRoute(makeView(), routeOf())).toContain('opacity="0.18"')
+    expect(renderRoute(makeView(), null)).not.toContain('data-route-highlight')
+  })
+  it('draws masked outlines and hollow markers over field colours', () => {
+    const html = renderRoute(makeView({ isVisible: () => true }), routeOf(), null, true)
+    expect(html).toContain('data-route-outline="true"')
+    expect(html).toContain('data-route-highlight="supply"')
+    expect(html).toContain('data-route-highlight="return"')
+    expect(html.match(/<mask /g)).toHaveLength(2)
+    const ids = [...html.matchAll(/<mask id="([^"]+)"/g)].map(match => match[1])
+    expect(ids).toHaveLength(2)
+    expect(ids.every(id => !id.includes(':') && html.includes(`url(#${id})`))).toBe(true)
+    expect(html).toContain('stroke="white"')
+    expect(html).toContain('stroke="black"')
+    expect(html).not.toContain('data-route-halo')
+    expect(html).not.toContain('fill:var(--color-canvas)')
+    expect(html).toContain('data-route-via="supply"')
+    expect(html).toContain('data-route-endpoint="U17.3"')
+    expect(html).toContain('fill="none"')
+  })
+  it('uses two masks for many route segments', () => {
+    const base = routeOf()
+    const route = routeOf({ geometry: { ...base.geometry!, segments: Array.from({ length: 20 }, () => segment('F.Cu')) } })
+    expect(renderRoute(makeView({ isVisible: () => true }), route, null, true).match(/<mask /g)).toHaveLength(2)
   })
 })
 

@@ -10,23 +10,28 @@ Open your project and choose **Lab**, then **Circuit**. To follow along, use `ga
 
 ## 2. Run a testbench
 
-On the latest revision, open **New simulation**. Choose the `door-command` testbench and the `nominal` corner, then select **Run bench**. The testbench defines the inputs and what to check. The corner sets the operating conditions.
+On the latest revision, open **New simulation**. Choose the `door-command` testbench or a companion bench such as `door-diagnostic`, shown below with its **Diagnostic** tag. Choose the `nominal` corner, then select **Run bench**. The testbench defines the inputs and what to check. The corner sets the operating conditions.
 
-![New simulation with door-command and nominal selected above Run bench](shot:bench)
+![New simulation with a diagnostic testbench selected and its Diagnostic tag](shot:bench)
 
 For `garage-controller`, choose the door scenario and select **Run scenario** instead.
+
+The **Testbench** picker groups release and diagnostic benches. Diagnostic runs never gate sign-off or change release coverage.
 
 ## 3. Check the result
 
 Open the completed run under **Simulation results**. The line above the board counts its checks. In this example, all seven passed, but the models are still unverified. **Lab checks**, below the board, shows the value, allowed range and margin of each check. **Run details** holds the engine, the models and their corrections. The copper overlay requires a routed board and a general circuit simulation.
 
+In **Run details**, check **Packaged device models** and the **Models** table for provenance.
+Some behavioral models are unverified; a completed run does not verify them.
+
 ![Circuit Lab showing the door-command run at the nominal corner, with the board beside the scope](shot:lab)
 
 Check the **Requirement** column for **Assumed limit**. The [results guide](/docs/results/) shows a failure against an illustrative target.
 
-To vary all uncertain inputs of a circuit together, use a [study](https://github.com/mattv8/trace/blob/development/docs/variability.md). The [studies of the example board](https://github.com/mattv8/trace/blob/development/examples/garage-controller/simulation/tolerance-studies.md) show whether its 3.3 V rail stays above 3.0 V when USB takes over, and how to repeat them from the command line. In `recovering-limit`, the converter gradually restores its current limit. In `every-range`, recovery is off by default.
+To vary uncertain inputs together, use a [study](https://github.com/mattv8/trace/blob/development/docs/variability.md). The [example studies](https://github.com/mattv8/trace/blob/development/examples/garage-controller/simulation/tolerance-studies.md) examine the 3.3 V rail during USB takeover and explain how to repeat them from the command line. In `recovering-limit`, the converter gradually restores its current limit; in `every-range`, recovery is off by default.
 
-On a board with a [TPS389001DSER supervisor](https://github.com/mattv8/trace/blob/development/docs/simulation.md#check-a-tps389001dser-reset), ask your agent to bind the six pins and probe the rail and EN. For a brownout check, add up **all** the time EN exceeds 0.6 V while the rail is below 3.0 V. Two short dips can exceed a 1 ms limit together. If the run says **Timestep too small**, the solver could not finish. The check has no result. The same holds if the board states operating limits for the part and a run leaves them: the result is **Unavailable** and names the limit.
+For a [TPS389001DSER supervisor](https://github.com/mattv8/trace/blob/development/docs/simulation.md#check-a-tps389001dser-reset), ask your agent to bind the pins and probe the rail and EN. Add up **all** the time EN exceeds 0.6 V while the rail is below 3.0 V. **Timestep too small** means the solver could not finish; the check has no result. A run outside the part's stated operating limits is **Unavailable**.
 
 ## 4. Resume a campaign
 

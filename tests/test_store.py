@@ -178,6 +178,222 @@ def test_save_history_and_restore(store):
                                                         "manifest.json").read_text())["created_at"]}]
 
 
+def test_release_coverage_persists_until_followup_decision(store, monkeypatch):
+    from tracecad import store as module
+    from tracecad.sim import diagnostic_suite
+
+    monkeypatch.setattr(module, "_reopen_reviews", lambda design, previous, **kwargs: design)
+    design = {
+        "name": "board", "components": [{"ref": "R1", "value": "1k", "pins": {"1": "OUT", "2": "GND"}}],
+        "simulation_spec": {"version": 1, "ground": "GND",
+                            "bindings": {"R1": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}}},
+                            "testbenches": [{"id": "power", "analysis": "op"}]},
+    }
+
+    def manifest(result):
+        return json.loads((store.source("board", result["revision"]) / "manifest.json").read_text())
+
+    first = store.save(design, None)
+    assert "release_coverage" not in manifest(first)
+    diagnostic_suite.apply(store, "board", first["revision"], {})
+    assert "release_coverage" not in manifest(first)
+    design["simulation_spec"]["testbenches"] = []
+    design["evidence"] = [{"id": "release-coverage", "status": "resolved", "category": "decision",
+                           "text": "Accepted", "source": "review"}]
+    reduced = store.save(design, first["revision"])
+    assert reduced["design"]["evidence"][0]["status"] == "open"
+    pending = manifest(reduced)["release_coverage"]
+    assert pending["benches"] == ["power"]
+    assert next(f for f in reduced["findings"] if f["code"] == "release_coverage")["severity"] == "warning"
+    diagnostic_suite.apply(store, "board", reduced["revision"], {})
+    assert manifest(reduced)["release_coverage"] == pending
+    followup_design = reduced["design"]
+    followup_design["notes"] = "unrelated"
+    followup = store.save(followup_design, reduced["revision"])
+    assert manifest(followup)["release_coverage"] == pending
+    assert any(f["code"] == "release_coverage" for f in followup["findings"])
+    followup["design"]["evidence"][0]["status"] = "resolved"
+    settled = store.save(followup["design"], followup["revision"])
+    assert "release_coverage" not in manifest(settled)
+    assert not any(f["code"] == "release_coverage" for f in settled["findings"])
+
+
+def test_restore_detects_release_coverage_reduction(store):
+    design = {"name": "board", "simulation_spec": {"testbenches": []}}
+    first = store.save(design, None)
+    design["simulation_spec"]["testbenches"].append({"id": "power"})
+    second = store.save(design, first["revision"])
+    original = store.source("board", first["revision"])
+    before = {path.name: path.read_bytes() for path in original.iterdir()}
+    restored = store.restore("board", first["revision"], second["revision"])
+    manifest = json.loads((store.source("board", restored["revision"]) / "manifest.json").read_text())
+    assert manifest["release_coverage"]["benches"] == ["power"]
+    assert any(f["code"] == "release_coverage" for f in restored["findings"])
+    assert {path.name: path.read_bytes() for path in original.iterdir()} == before
+
+
+def test_release_coverage_merges_successive_weakenings(store):
+    design = {"name": "board", "simulation_spec": {"testbenches": [
+        {"id": "one", "assertions": [{"id": "a", "minimum": 4}]},
+        {"id": "two"},
+    ]}}
+    first = store.save(design, None)
+    design["simulation_spec"]["testbenches"][0]["assertions"][0]["minimum"] = 3
+    weakened = store.save(design, first["revision"])
+    design["simulation_spec"]["testbenches"].pop()
+    reduced = store.save(design, weakened["revision"])
+    manifest = json.loads((store.source("board", reduced["revision"]) / "manifest.json").read_text())
+    assert manifest["release_coverage"]["benches"] == ["one", "two"]
+    assert [f["benches"] for f in reduced["findings"] if f["code"] == "release_coverage"] == [["one", "two"]]
+
+
+def test_restore_reopens_historical_coverage_decision(store, monkeypatch):
+    from tracecad import store as module
+
+    monkeypatch.setattr(module, "_reopen_reviews", lambda design, previous, **kwargs: design)
+    decision = {"id": "release-coverage", "status": "resolved", "category": "decision",
+                "text": "Accepted", "source": "review"}
+    design = {"name": "board", "evidence": [decision], "simulation_spec": {"testbenches": []}}
+    first = store.save(design, None)
+    original = (store.source("board", first["revision"]) / "design.json").read_bytes()
+    design["simulation_spec"]["testbenches"] = [{"id": "power"}]
+    added = store.save(design, first["revision"])
+    design["simulation_spec"]["testbenches"] = []
+    reduced = store.save(design, added["revision"])
+    restored = store.restore("board", first["revision"], reduced["revision"])
+    assert restored["design"]["evidence"][0]["status"] == "open"
+    assert any(f["code"] == "release_coverage" for f in restored["findings"])
+    assert (store.source("board", first["revision"]) / "design.json").read_bytes() == original
+    restored["design"]["notes"] = "unrelated"
+    followup = store.save(restored["design"], restored["revision"])
+    assert any(f["code"] == "release_coverage" for f in followup["findings"])
+
+
+def test_coverage_fingerprint_change_reopens_decision(store, monkeypatch):
+    from tracecad import store as module
+
+    monkeypatch.setattr(module, "_reopen_reviews", lambda design, previous, **kwargs: design)
+    design = {"name": "board", "simulation_spec": {"testbenches": [{"id": "power"}]}}
+    first = store.save(design, None)
+    design["simulation_spec"]["testbenches"] = []
+    reduced = store.save(design, first["revision"])
+    changed = reduced["design"]
+    changed["simulation_spec"]["testbenches"].append({"id": "new"})
+    changed["evidence"] = [{"id": "release-coverage", "status": "resolved", "category": "decision",
+                            "text": "Accepted", "source": "review"}]
+    updated = store.save(changed, reduced["revision"])
+    assert updated["design"]["evidence"][0]["status"] == "open"
+    updated["design"]["notes"] = "unrelated"
+    followup = store.save(updated["design"], updated["revision"])
+    assert any(f["code"] == "release_coverage" for f in followup["findings"])
+
+
+@pytest.mark.parametrize("matching_digest", [False, True])
+def test_restore_carries_pending_coverage_over_damaged_head(store, matching_digest):
+    import hashlib
+
+    design = {"name": "board", "simulation_spec": {"testbenches": [{"id": "power"}]}}
+    first = store.save(design, None)
+    design["simulation_spec"]["testbenches"] = []
+    reduced = store.save(design, first["revision"])
+    head = store.source("board", reduced["revision"])
+    (head / "design.json").write_text('{"simulation_spec": {"testbenches": [null]}}')
+    if matching_digest:
+        manifest_path = head / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["digests"]["design.json"] = hashlib.sha256((head / "design.json").read_bytes()).hexdigest()
+        manifest_path.write_text(json.dumps(manifest))
+    restored = store.restore("board", first["revision"], reduced["revision"])
+    manifest = json.loads((store.source("board", restored["revision"]) / "manifest.json").read_text())
+    assert manifest["release_coverage"]["benches"] == ["power"]
+    assert any(f["code"] == "release_coverage" for f in restored["findings"])
+
+
+@pytest.mark.parametrize("damaged_benches", [None, "power", {"power": True}, ["power", None], [""], []])
+def test_restore_recovers_coverage_from_damaged_manifest(store, damaged_benches):
+    design = {"name": "board", "simulation_spec": {"testbenches": [{"id": "power"}]}}
+    first = store.save(design, None)
+    design["simulation_spec"]["testbenches"] = []
+    reduced = store.save(design, first["revision"])
+    path = store.source("board", reduced["revision"]) / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["release_coverage"]["benches"] = damaged_benches
+    manifest["findings"].append({"severity": "warning", "code": "release_coverage", "benches": [None, "", "backup"]})
+    path.write_text(json.dumps(manifest))
+    restored = store.restore("board", first["revision"], reduced["revision"])
+    restored_manifest = json.loads((store.source("board", restored["revision"]) / "manifest.json").read_text())
+    assert restored_manifest["release_coverage"]["benches"] == ["power", "backup"]
+    assert any(f["code"] == "release_coverage" for f in restored["findings"])
+
+
+def test_restore_ignores_unusable_coverage_findings(store):
+    design = {"name": "board", "simulation_spec": {"testbenches": [{"id": "power"}]}}
+    first = store.save(design, None)
+    design["simulation_spec"]["testbenches"] = []
+    reduced = store.save(design, first["revision"])
+    path = store.source("board", reduced["revision"]) / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["release_coverage"]["benches"] = None
+    manifest["findings"] = None
+    path.write_text(json.dumps(manifest))
+    restored = store.restore("board", first["revision"], reduced["revision"])
+    restored_manifest = json.loads((store.source("board", restored["revision"]) / "manifest.json").read_text())
+    assert "release_coverage" not in restored_manifest
+
+
+def test_real_engine_coverage_survives_native_change_and_checked_route(tmp_path, monkeypatch):
+    import hashlib
+
+    from tracecad.engine import generate_route_candidate
+    from tracecad.store import SOURCE_FILES
+
+    library = tmp_path / "X.pretty"
+    library.mkdir()
+    (library / "Y.kicad_mod").write_text(
+        '(footprint "Y" (layer "F.Cu") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))'
+    )
+    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(tmp_path))
+    store = Store(tmp_path / "store")
+    design = {
+        "name": "board", "width": 20, "height": 20, "layers": 4,
+        "components": [{"ref": "R1", "value": "1k", "footprint": "X:Y", "x": 5, "y": 5, "pins": {"1": ""}}],
+        "simulation_spec": {"version": 1, "ground": "GND", "testbenches": [{"id": "power", "analysis": "op"}]},
+        "evidence": [{"id": "pin-review", "status": "resolved", "category": "decision",
+                      "text": "Reviewed", "source": "datasheet"}],
+    }
+    first = store.save(design, None)
+    changed = first["design"]
+    changed["simulation_spec"]["testbenches"] = []
+    reduced = store.save(changed, first["revision"])
+    reviewed = reduced["design"]
+    reviewed["evidence"][0]["status"] = "resolved"
+    reviewed_result = store.save(reviewed, reduced["revision"])
+    (library / "Y.kicad_mod").write_text(
+        '(footprint "Y" (layer "F.Cu") (pad "1" smd rect (at 0.2 0) (size 1 1) (layers "F.Cu")))'
+    )
+    regenerated = store.save(reviewed_result["design"], reviewed_result["revision"])
+    assert regenerated["design"]["evidence"][0]["status"] == "open"
+    assert any(f["code"] == "release_coverage" for f in regenerated["findings"])
+    moved = regenerated["design"]
+    moved["components"][0]["x"] += 1
+    moved["evidence"][0]["status"] = "resolved"
+    moved_result = store.save(moved, regenerated["revision"])
+    assert ((store.source("board", regenerated["revision"]) / "board.kicad_pcb").read_bytes()
+            != (store.source("board", moved_result["revision"]) / "board.kicad_pcb").read_bytes())
+    assert moved_result["design"]["evidence"][0]["status"] == "open"
+    assert any(f["code"] == "release_coverage" for f in moved_result["findings"])
+    directory = tmp_path / "candidate"
+    directory.mkdir()
+    findings = generate_route_candidate(moved_result["design"], {"segments": [], "vias": []}, directory)
+    assert not [finding for finding in findings if finding["severity"] == "error"]
+    checked = json.loads((directory / "design.json").read_text())
+    digests = {name: hashlib.sha256((directory / name).read_bytes()).hexdigest() for name in SOURCE_FILES}
+    applied = store.save(checked, moved_result["revision"], checked_route=digests)
+    assert any(f["code"] == "release_coverage" for f in applied["findings"])
+    for name in SOURCE_FILES[1:]:
+        assert hashlib.sha256((store.source("board", applied["revision"]) / name).read_bytes()).hexdigest() == digests[name]
+
+
 def test_restore_verifies_selected_source_once(store, monkeypatch):
     engine = sys.modules["tracecad.engine"]
     generate = engine.generate

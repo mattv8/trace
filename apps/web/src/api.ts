@@ -24,10 +24,19 @@ export function matchesComponent(part: Component, search: string): boolean {
     .join(' ').toLowerCase().includes(search.toLowerCase())
 }
 
+const AUTHORITATIVE_KINDS = ['checks', 'manufacturing']
+
+/**
+ * The findings of the viewed revision. The latest completed job of that revision supplies them, and the
+ * routed-path findings of the latest checks or manufacturing job stay even when a preview finished later.
+ */
 export function currentFindings(project: Project | null): Finding[] {
   if (!project) return []
-  const job = project.jobs.find(item => item.revision === project.revision && item.status !== 'queued' && item.status !== 'running')
-  return [...project.findings, ...(job?.findings ?? [])]
+  const completed = project.jobs.filter(item => item.revision === project.revision && item.status !== 'queued' && item.status !== 'running')
+  const job = completed[0]
+  const authoritative = completed.find(item => AUTHORITATIVE_KINDS.includes(item.kind))
+  const routed = authoritative && authoritative !== job ? authoritative.findings.filter(finding => finding.code === 'routed_path') : []
+  return [...project.findings, ...(job?.findings ?? []), ...routed]
 }
 
 export function viewerProject(project: Project): Project {
@@ -37,7 +46,7 @@ export function viewerProject(project: Project): Project {
 export function groupFindings(findings: Finding[]): { finding: Finding; count: number }[] {
   const groups = new Map<string, { finding: Finding; count: number }>()
   for (const finding of findings) {
-    const key = JSON.stringify([finding.severity, finding.code, finding.message, finding.ref ?? null])
+    const key = JSON.stringify([finding.severity, finding.code, finding.message, finding.ref ?? null, finding.rule_id ?? null])
     const group = groups.get(key)
     if (group) group.count++
     else groups.set(key, { finding, count: 1 })

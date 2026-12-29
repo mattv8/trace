@@ -35,6 +35,8 @@ APPROVALS_MAX_ITEMS = 64
 MAX_CHECKS = 256
 MAX_RUNS = 32
 NOMINAL = "nominal"
+RELEASE = "release"  # Every run here belongs to a release bench of the design; diagnostic benches never run in a package.
+NOT_RUN = "did not run, because the package run stops simulating after 5 minutes."
 SOLVER_ENGINE = "ngspice"
 ANALOG_ANALYSES = frozenset({"op", "dc", "tran", "ac"})
 UNSUPPORTED_KINDS = frozenset({"digital", "mixed", "firmware"})
@@ -619,6 +621,7 @@ def _run_summary(settings: dict, result: object, compiled: str | None) -> dict:
     limitations = result.get("limitations")
     return {
         "settings": settings,
+        "purpose": RELEASE,
         "compiled_sha256": compiled,
         "status": str(result.get("status", ""))[:200],
         "engine": str(result.get("engine", ""))[:200],

@@ -15,7 +15,7 @@ import shutil
 import sqlite3
 import time
 import uuid
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -154,6 +154,7 @@ class Facts:
     nets: frozenset[str]
     parts: frozenset[str]
     copper: frozenset[str]
+    benches: frozenset[str]  # Release benches. A result of one of these never looks at a companion suite.
 
 
 _facts: dict[tuple[str, str, str], Facts] = {}
@@ -177,7 +178,8 @@ def _facts_of(store, name: str, revision: str) -> Facts:
             any(copper in board for copper in (b"(segment", b"(arc")),
             frozenset(net for part in design["components"] for net in part["pins"].values() if net),
             frozenset(part["ref"] for part in design["components"]),
-            frozenset({"F.Cu", "B.Cu", *(f"In{index}.Cu" for index in inner)}))
+            frozenset({"F.Cu", "B.Cu", *(f"In{index}.Cu" for index in inner)}),
+            frozenset(bench["id"] for bench in spec.get("testbenches", [])))
     return _facts[place]
 
 
@@ -245,7 +247,18 @@ def record_paths(store, name: str, result: str) -> tuple[Path, Path]:
     return records / f"{result}.raw", records / f"{result}.json"
 
 
-SCHEMA = 2
+SCHEMA = 3
+MAX_EXPLICIT_WAITING = 8
+
+
+class ExplicitWaitingCapacity(ValueError):
+    """The project already has the maximum number of explicit waiting requests."""
+
+
+class ResultDiagnostic(FileNotFoundError):
+    """An authorized missing result has an actionable diagnostic."""
+
+
 _TABLES = (
     """CREATE TABLE IF NOT EXISTS fields (
         result TEXT PRIMARY KEY, revision TEXT, token TEXT, state TEXT, code TEXT, reason TEXT, options TEXT, key TEXT,
@@ -262,7 +275,8 @@ _EARLIER = ("options", "key", "requested", "started", "finished", "summary", "da
 # Columns that came later. `data` and `traces` name files; without them the files have the name of the result. `record` is
 # the digest of the record that the traces come from.
 _ADDED = {
-    "fields": {"limit_s": "REAL", "ended_by": "TEXT", "needs_seconds": "REAL", "data": "TEXT", "traces": "TEXT", "record": "TEXT"},
+    "fields": {"limit_s": "REAL", "ended_by": "TEXT", "needs_seconds": "REAL", "data": "TEXT", "traces": "TEXT", "record": "TEXT",
+               "explicit": "INTEGER NOT NULL DEFAULT 0"},
     "earlier": {"record": "TEXT"},
 }
 
@@ -334,17 +348,25 @@ def _row(store, name: str, result: str) -> dict | None:
     return {**row, "earlier": {**row, **earlier, "state": "ready", "code": None, "reason": None} if rows[0]["earlier_result"] else None}
 
 
+def _request_order(item: tuple[str, dict]) -> tuple:
+    name, row = item
+    return row.get("project_turn", 0), row["requested"], name, row.get("result", "")
+
+
 class OpenRequests:
     """The open requests of all projects of a store. A database that had none is not read again before it changes, so that
     an idle worker costs one look at a file per project."""
 
-    def __init__(self, root: Path, statement: str):
+    def __init__(self, root: Path, statement: str, *, fair: bool = False):
         self._projects = root / "projects"
         self._statement = statement
+        self._fair = fair
         self._empty_since: dict[Path, int] = {}
+        self.max_turn = 0
 
     def all(self) -> list[tuple[str, dict]]:
         found = []
+        self.max_turn = 0
         for path in self._projects.glob("*/lab-fields/fields.sqlite3"):
             name = path.parent.parent.name
             try:
@@ -352,6 +374,12 @@ class OpenRequests:
                 if self._empty_since.get(path) == changed:
                     continue
                 rows = _read(path.parent, self._statement)
+                if rows and self._fair:
+                    exists = _read(path.parent, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'field_turn'")
+                    turns = _read(path.parent, "SELECT last_claimed FROM field_turn") if exists else []
+                    self.max_turn = max([self.max_turn, *(turn["last_claimed"] for turn in turns)])
+                    for row in rows:
+                        row["project_turn"] = turns[0]["last_claimed"] if turns else 0
             except (OSError, ValueError, sqlite3.Error) as error:
                 _LOG.warning("Field requests of %s cannot be read: %s", name, type(error).__name__)
                 continue
@@ -360,20 +388,39 @@ class OpenRequests:
                 self._empty_since[path] = changed
         return found
 
-    def oldest(self) -> tuple[str, dict] | None:
-        return min(self.all(), key=lambda item: item[1]["requested"], default=None)
+    def next_request(self) -> tuple[str, dict] | None:
+        return min(self.all(), key=_request_order, default=None)
 
 
 @lru_cache(maxsize=8)
 def open_fields(root: Path) -> OpenRequests:
-    return OpenRequests(root, "SELECT * FROM fields WHERE state IN ('waiting', 'recording', 'calculating')")
+    return OpenRequests(root, "SELECT * FROM fields WHERE state IN ('waiting', 'recording', 'calculating')", fair=True)
 
 
-def _ahead(store, row: dict) -> int:
+def _ahead(store, row: dict) -> int | None:
     """How many calculations of the whole site go before this one."""
-    is_busy = held(store, FIELD_LOCK)
-    others = [other for _, other in open_fields(Path(store.root)).all() if other["token"] != row["token"]]
-    return sum(other["requested"] < row["requested"] or (is_busy and other["state"] in ACTIVE) for other in others)
+    pending = list(open_fields(Path(store.root)).all())
+    if not any(item["token"] == row["token"] for _, item in pending):
+        return None
+    ahead = 0
+    if held(store, FIELD_LOCK):
+        active = [(name, item) for name, item in pending if item["state"] in ACTIVE]
+        if len(active) != 1:
+            return None
+        pending.remove(active[0])
+        ahead = 1
+    by_project = {}
+    for name, item in sorted(pending, key=_request_order):
+        by_project.setdefault(name, deque()).append(item)
+    projects = deque(by_project.values())
+    while projects:
+        requests = projects.popleft()
+        if requests.popleft()["token"] == row["token"]:
+            return ahead
+        if requests:
+            projects.append(requests)
+        ahead += 1
+    return None
 
 
 def held(store, lock_name: str) -> bool:
@@ -388,6 +435,25 @@ def held(store, lock_name: str) -> bool:
     return False
 
 
+def _diagnostic_digital(store, name: str, entry: dict, facts: Facts) -> frozenset[str]:
+    """The digital benches of the companion suite that the entry ran with, or of the current one when it names none.
+
+    A release result, or one whose bench is a release bench, never reads the companion suite. A damaged or locked companion
+    index leaves a release result's fields alone."""
+    from .sim import diagnostic_suite
+
+    if entry.get("purpose") == "release" or (entry.get("settings") or {}).get("bench") in facts.benches:
+        return frozenset()
+    digest = entry.get("diagnostic_suite_digest")
+    try:
+        suite = (diagnostic_suite.get_snapshot(store, name, digest) if digest
+                 else diagnostic_suite.current(store, name, entry["revision"]))
+    except (sqlite3.Error, OSError, ValueError, KeyError) as error:
+        _LOG.warning("Diagnostic benches of %s: %s", name, type(error).__name__)
+        return frozenset()
+    return frozenset(bench["id"] for bench in suite["spec"].get("testbenches", []) if bench["analysis"] == "digital")
+
+
 def refusal(store, name: str, entry: dict) -> Reason | None:
     """Why no fields can follow this run, as far as its design and summary tell."""
     facts = _facts_of(store, name, entry["revision"])
@@ -400,7 +466,7 @@ def refusal(store, name: str, entry: dict) -> Reason | None:
     if entry.get("status") != "simulated" or not entry.get("waveform_sha256"):
         return Reason(Code.NO_WAVEFORM, "This run did not finish, so there are no currents to show.")
     bench = (entry.get("settings") or {}).get("bench")
-    if bench in facts.digital:
+    if bench in facts.digital or bench in _diagnostic_digital(store, name, entry, facts):
         return Reason(Code.DIGITAL_BENCH, f"Bench {bench} is digital: it has logic levels but no currents.")
     if not facts.routed:
         return Reason(Code.NOT_ROUTED, "The board of this revision is not routed. Route it, then run the Lab again.")
@@ -464,9 +530,19 @@ def _request(store, name: str, entry: dict, options: dict | None) -> None:
         _field_methods()  # The solver can take seconds to say its version. Asked first, nobody waits for it in the transaction.
     with transaction(store, name) as db:
         row = _first(db, "SELECT * FROM fields WHERE result = ?", result)
-        if _settled(store, name, row, options):
+        explicit = options is not None
+        if not explicit and row and row["explicit"]:
+            return
+        settled = _settled(store, name, row, options)
+        needs_waiting_slot = not settled or (row and row["state"] in OPEN and not row["explicit"])
+        if explicit and needs_waiting_slot and not (row and row["explicit"] and row["state"] == "waiting"):
+            waiting = db.execute("SELECT count(*) FROM fields WHERE state IN ('waiting', 'recording', 'calculating') "
+                                 "AND explicit = 1 AND result != ?", (result,)).fetchone()[0]
+            if waiting >= MAX_EXPLICIT_WAITING:
+                raise ExplicitWaitingCapacity("Explicit Copper Fields waiting capacity reached for this project")
+        if settled:
             if options is not None and row["state"] in OPEN:
-                _set(db, result, {"options": _as_text(options)})  # Only its own time limit can be another one.
+                _set(db, result, {"options": _as_text(options), "explicit": 1})  # Only its own time limit can be another one.
             return
         earlier = _first(db, "SELECT * FROM earlier WHERE result = ?", result)
         if options is not None:
@@ -474,23 +550,24 @@ def _request(store, name: str, entry: dict, options: dict | None) -> None:
         if row and earlier and _settled(store, name, {**row, **earlier, "state": "ready"}, chosen):
             _give_up(db, row, "none", None)
         else:
-            _replace_request(store, name, db, entry, row, chosen)
+            _replace_request(store, name, db, entry, row, chosen, explicit)
     _tidy(store, name, remove_unnamed)
 
 
-def _replace_request(store, name: str, db: sqlite3.Connection, entry: dict, row: dict | None, chosen: dict) -> None:
+def _replace_request(store, name: str, db: sqlite3.Connection, entry: dict, row: dict | None, chosen: dict, explicit: bool) -> None:
     """Ask for others in the place of what waits. The fields that the result has stay beside the new request."""
     result = entry["id"]
-    for waiting in db.execute("SELECT * FROM fields WHERE state = 'waiting' AND result != ?", (result,)).fetchall():
-        if _gives_way(store, name, waiting["result"], result):
-            _give_up(db, waiting, "none", REPLACED)
+    if not explicit:
+        for waiting in db.execute("SELECT * FROM fields WHERE state = 'waiting' AND result != ?", (result,)).fetchall():
+            if not waiting["explicit"] and _gives_way(store, name, waiting["result"], result):
+                _give_up(db, waiting, "none", REPLACED)
     if row and _standing(store, name, entry, row)[0] == "ready":
         columns = ", ".join(_EARLIER)
         db.execute(f"""INSERT OR REPLACE INTO earlier (result, {columns}) SELECT result, {columns} FROM fields
                        WHERE result = ? AND state = 'ready'""", (result,))
-    db.execute("""INSERT OR REPLACE INTO fields (result, revision, token, state, options, progress, requested, attempts, traces, record)
-                  VALUES (?, ?, ?, 'waiting', ?, 0, ?, 0, ?, ?)""",
-               (result, entry["revision"], uuid.uuid4().hex, _as_text(chosen), time.time(), row and row["traces"], row and row["record"]))
+    db.execute("""INSERT OR REPLACE INTO fields (result, revision, token, state, options, progress, requested, attempts, traces, record, explicit)
+                  VALUES (?, ?, ?, 'waiting', ?, 0, ?, 0, ?, ?, ?)""",
+               (result, entry["revision"], uuid.uuid4().hex, _as_text(chosen), time.time(), row and row["traces"], row and row["record"], explicit))
 
 
 def _first(db: sqlite3.Connection, statement: str, result: str) -> dict | None:
@@ -514,7 +591,7 @@ def _is_long(entry: dict) -> bool:
 
 def _case_of(entry: dict) -> tuple:
     settings = entry.get("settings") or {}
-    return settings.get("bench"), settings.get("corner")
+    return entry.get("revision"), settings.get("bench"), settings.get("corner")
 
 
 def _give_up(db: sqlite3.Connection, row: dict | sqlite3.Row, state_name: str, reason: Reason | None, *,
@@ -639,16 +716,16 @@ def start(store, name: str, result: str, options: object) -> dict:
     choice. `remember` keeps for the project those that are named, or only the listed ones, and forgets an empty one.
     """
     wanted, kept = _split(options)
-    entry = lab_results.get_summary(store, name, result)
+    entry = _field_summary(store, name, result)
     _check_names(_facts_of(store, name, entry["revision"]), wanted)
     can_have_fields = refusal(store, name, entry) is None
     if can_have_fields:
         _field_methods()  # Asked first: without the solver's version nothing may be remembered either.
-    if kept:
-        _remember(store, name, kept)
     if can_have_fields:
         known = {key: value for key, value in remembered(store, name, entry["revision"]).items() if key not in options}
         _request(store, name, entry, {**known, **wanted})
+    if kept:
+        _remember(store, name, kept)
     return state(store, name, result)
 
 
@@ -713,7 +790,32 @@ def _standing(store, name: str, entry: dict, row: dict | None) -> tuple[str, Rea
 
 
 def state(store, name: str, result: str) -> dict:
-    return _state_of(store, name, lab_results.get_summary(store, name, result), _row(store, name, result))
+    return _state_of(store, name, _field_summary(store, name, result), _row(store, name, result))
+
+
+def _field_summary(store, name: str, result: str) -> dict:
+    try:
+        return lab_results.get_summary(store, name, result)
+    except lab_results.ResultNotFound:
+        if isinstance(result, str) and len(result) == 64 and all(c in "0123456789abcdef" for c in result):
+            directory = Path(store.root) / "simulation-results" / name
+            for path in directory.glob(f"*/{result}.json"):
+                try:
+                    with path.open("rb") as stream:
+                        body = stream.read(256 * 1024 + 1)
+                    if len(body) > 256 * 1024:
+                        continue
+                    summary = json.loads(body)
+                    lab_result = summary.get("lab_result") if isinstance(summary, dict) else None
+                except (OSError, ValueError):
+                    continue
+                message = "This is a simulation summary ID, not a Lab result ID; pass lab_result instead."
+                if isinstance(lab_result, str):
+                    message += f" Stored lab_result: {lab_result}"
+                raise ResultDiagnostic(message) from None
+            if lab_results.was_evicted(store, name, result):
+                raise ResultDiagnostic("Lab result was evicted from retention history.") from None
+        raise
 
 
 def _state_of(store, name: str, entry: dict, row: dict | None) -> dict:
@@ -963,6 +1065,32 @@ def update(store, name: str, row: dict, **values) -> bool:
                                (*values.values(), row["result"], row["token"])).rowcount)
 
 
+def _next_turn(root: Path) -> int:
+    turns = [time.time_ns()]
+    for path in (root / "projects").glob("*/lab-fields/fields.sqlite3"):
+        try:
+            exists = _read(path.parent, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'field_turn'")
+            if exists:
+                turns.extend(row["last_claimed"] + 1 for row in _read(path.parent, "SELECT last_claimed FROM field_turn"))
+        except (OSError, sqlite3.Error) as error:
+            _LOG.warning("Field turn cannot be read: %s", type(error).__name__)
+    return max(turns)
+
+
+def claim(store, name: str, row: dict, *, min_turn: int | None = None, **values) -> bool:
+    """Fence a claim and persist its project turn in the same transaction."""
+    turn = _next_turn(Path(store.root)) if min_turn is None else max(time.time_ns(), min_turn + 1)
+    columns = ", ".join(f"{column} = ?" for column in values)
+    with transaction(store, name) as db:
+        changed = db.execute(f"UPDATE fields SET {columns} WHERE result = ? AND token = ? AND state = 'waiting'",
+                             (*values.values(), row["result"], row["token"])).rowcount
+        if changed:
+            db.execute("CREATE TABLE IF NOT EXISTS field_turn (last_claimed INTEGER NOT NULL)")
+            db.execute("DELETE FROM field_turn")
+            db.execute("INSERT INTO field_turn VALUES (?)", (turn,))
+        return bool(changed)
+
+
 def end(store, name: str, row: dict, state_name: str, reason: Reason, *, ended_by: str | None = None,
         needs_seconds: float | None = None) -> None:
     """End one request without fields, unless a newer one or a deletion did so before."""
@@ -990,9 +1118,10 @@ def put_back(store, name: str, row: dict, attempts: int) -> bool:
     with transaction(store, name) as db:
         if not _is_present(db, row):
             return False
-        newer = db.execute("SELECT result FROM fields WHERE state = 'waiting' AND requested > ? AND result != ?",
+        current = _first(db, "SELECT * FROM fields WHERE result = ?", row["result"])
+        newer = db.execute("SELECT result FROM fields WHERE state = 'waiting' AND explicit = 0 AND requested > ? AND result != ?",
                            (row["requested"], row["result"])).fetchall()
-        if is_replaced := any(_gives_way(store, name, row["result"], other["result"]) for other in newer):
+        if is_replaced := not current["explicit"] and any(_gives_way(store, name, row["result"], other["result"]) for other in newer):
             _give_up(db, row, "none", REPLACED)
         else:
             _set(db, row["result"], {"state": "waiting", "code": None, "reason": None, "progress": 0, "started": None, "limit_s": None,
@@ -1121,7 +1250,7 @@ def _remove_result(db, directory: Path, row: sqlite3.Row, sizes: dict[Path, int]
 
 def describe(store, name: str, result: str, net: str | None = None) -> dict:
     """The state with its ranked places as text, for agents and the command line."""
-    entry, current = lab_results.get_summary(store, name, result), state(store, name, result)
+    entry, current = _field_summary(store, name, result), state(store, name, result)
     summary = current["summary"] or {}
     places = [place for place in summary.get("places", [])
               if net is None or net in (place.get("net"), place.get("other_net"))]
@@ -1152,6 +1281,8 @@ def _course_lines(current: dict) -> list[str]:
         return []
     limit = f"Time limit {texts.minutes_text(current['limit_s'])}"
     if current["state"] == "waiting":
+        if current["ahead"] is None:
+            return [f"Queue position unavailable. {limit}, which has not started."]
         return [f"Calculations that go first: {current['ahead']}. {limit}, which has not started."]
     step = "Simulating again for the currents" if current["state"] == "recording" else "Calculating"
     return [f"{step}: {texts.clock_text(current['elapsed_s'])}, {current['progress']:.0%}. {limit}."]

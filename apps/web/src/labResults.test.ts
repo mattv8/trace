@@ -2,6 +2,15 @@ import { describe, expect, it } from 'vitest'
 import type { LabCheck } from './lab'
 import { changedChecks, checkWords, comparisonLine, faultReplayNotice, groupResults, previousResult, resultBadges, resultTitle, SOURCE_WORDS, tallyChecks } from './labResults'
 
+it('compares diagnostic results only within their pinned suite', () => {
+  const base = { revision: 'r', settings: {}, purpose: 'diagnostic' as const, diagnostic_suite_digest: 'one' }
+  const current = { ...base, id: 'new', created: '2026-01-03' }
+  const same = { ...base, id: 'same', created: '2026-01-01' }
+  const other = { ...base, id: 'other', created: '2026-01-02', diagnostic_suite_digest: 'two' }
+  expect(previousResult([same, other], current)).toEqual(same)
+  expect(resultBadges({ status: 'simulated', checks: { pass: 0, fail: 0, unknown: 0 }, purpose: 'diagnostic' })).toEqual([{ word: 'Diagnostic', tone: 'neutral', variant: 'tag' }])
+})
+
 describe('the tally of checks', () => {
   it('counts each status and names the failed ones', () => {
     const checks: LabCheck[] = [

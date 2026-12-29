@@ -275,6 +275,103 @@ def test_project_and_schematic_cas(server):
     assert restored["design"] == design
 
 
+def test_diagnostic_suite_tools_preserve_revision_sources(tmp_path):
+    store = Store(tmp_path)
+    revision = store.save(example("amplifier"), None)["revision"]
+    server = create_server(store)
+    head = store._project("amplifier") / "head.json"
+    design = store.source("amplifier", revision) / "design.json"
+    before = (head.read_bytes(), design.read_bytes())
+    args = {"name": "amplifier", "revision": revision}
+    assert call(server, "diagnostic_suite_read", **args)["digest"] is None
+    saved = call(server, "diagnostic_suite_apply", **args,
+                 spec={"testbenches": [{"id": "diagnostic", "analysis": "op"}]})
+    assert call(server, "diagnostic_suite_history", **args)[0]["digest"] == saved["digest"]
+    restored = call(server, "diagnostic_suite_restore", **args, target_digest=saved["digest"],
+                    expected_digest=saved["digest"])
+    copied = call(server, "diagnostic_suite_copy", **args, from_revision=revision,
+                  expected_digest=restored["digest"])
+    assert copied["digest"]
+    assert (head.read_bytes(), design.read_bytes()) == before
+
+
+def test_diagnostic_suite_missing_snapshot_does_not_expose_path(tmp_path):
+    store = Store(tmp_path)
+    revision = store.save(example("amplifier"), None)["revision"]
+    with pytest.raises(Exception, match="diagnostic suite snapshot not found") as error:
+        call(create_server(store), "diagnostic_suite_restore", name="amplifier", revision=revision,
+             target_digest="f" * 64)
+    assert str(tmp_path) not in str(error.value)
+
+
+@pytest.mark.parametrize("location", ["project", "snapshot"])
+def test_diagnostic_suite_storage_error_does_not_expose_path(tmp_path, monkeypatch, caplog, location):
+    from tracecad.sim import diagnostic_suite
+
+    store = Store(tmp_path)
+    revision = store.save(example("amplifier"), None)["revision"]
+
+    def denied(*args, **kwargs):
+        raise PermissionError(13, "Permission denied", str(tmp_path / "secret-path"))
+
+    if location == "project":
+        monkeypatch.setattr(store, "inspect", denied)
+    else:
+        monkeypatch.setattr(diagnostic_suite, "current", denied)
+    with pytest.raises(Exception, match="diagnostic suite storage error") as error:
+        call(create_server(store), "diagnostic_suite_read", name="amplifier", revision=revision)
+    assert str(tmp_path) not in str(error.value)
+    assert "Diagnostic suite error: PermissionError" in caplog.text
+    assert str(tmp_path) not in caplog.text
+
+
+@pytest.mark.parametrize(("tool", "inputs"), [
+    ("diagnostic_suite_read", {}),
+    ("diagnostic_suite_history", {}),
+    ("diagnostic_suite_apply", {"spec": {}}),
+    ("diagnostic_suite_copy", {"from_revision": "a" * 32}),
+    ("diagnostic_suite_restore", {"target_digest": "f" * 64}),
+])
+def test_diagnostic_suite_missing_project_does_not_expose_path(tmp_path, tool, inputs):
+    with pytest.raises(Exception, match="project or revision not found") as error:
+        call(create_server(Store(tmp_path)), tool, name="missing", revision="a" * 32, **inputs)
+    assert str(tmp_path) not in str(error.value)
+
+
+@pytest.mark.parametrize(("tool", "inputs"), [
+    ("diagnostic_suite_read", {}),
+    ("diagnostic_suite_history", {}),
+    ("diagnostic_suite_copy", {"from_revision": None}),
+])
+def test_diagnostic_suite_missing_current_blob_does_not_expose_path(tmp_path, tool, inputs):
+    from tracecad.sim import diagnostic_suite
+
+    store = Store(tmp_path)
+    revision = store.save(example("amplifier"), None)["revision"]
+    saved = diagnostic_suite.apply(store, "amplifier", revision,
+                                   {"testbenches": [{"id": "diagnostic", "analysis": "op"}]})
+    (store.diagnostic_suites_dir("amplifier") / "snapshots" / f'{saved["digest"]}.json').unlink()
+    if tool == "diagnostic_suite_copy":
+        inputs = {"from_revision": revision}
+    with pytest.raises(Exception, match="diagnostic suite snapshot not found") as error:
+        call(create_server(store), tool, name="amplifier", revision=revision, **inputs)
+    assert str(tmp_path) not in str(error.value)
+
+
+def test_job_status_keeps_routed_paths(tmp_path):
+    from tracecad.jobs import Jobs
+
+    store = Store(tmp_path)
+    revision = store.save(example("led-circuit"), None)["revision"]
+    job = Jobs(store).submit("led-circuit", revision, "checks")
+    routed = {"revision": revision, "rules": [{"rule_id": "path", "status": "pass"}]}
+    job["routed_paths"] = routed
+    (store.job_dir("led-circuit", job["id"]) / "job.json").write_text(json.dumps(job))
+    server = create_server(store)
+    assert call(server, "job_status", name="led-circuit", id=job["id"])["routed_paths"] == routed
+    assert call(server, "project_inspect", name="led-circuit")["jobs"][0]["routed_paths"] == routed
+
+
 def test_project_evidence_saves_a_batch_and_rejects_invalid_batches(tmp_path):
     store = Store(tmp_path)
     server = create_server(store)

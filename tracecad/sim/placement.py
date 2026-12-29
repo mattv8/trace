@@ -56,9 +56,11 @@ class _Item:
     return_at: Pin | None = None
 
 
-def place(design: dict, settings: dict, overrides: dict[str, Pin]) -> tuple[Placed, ...]:
+def place(design: dict, settings: dict, overrides: dict[str, Pin], *, diagnostic_spec: dict | None = None,
+          diagnostic_suite_digest: str | None = None) -> tuple[Placed, ...]:
     """Every source, load, driver and generator of the selected run at its pads. ValueError names what does not fit."""
-    return place_case(prepare(design, settings), overrides)
+    return place_case(prepare(design, settings, diagnostic_spec=diagnostic_spec,
+                              diagnostic_suite_digest=diagnostic_suite_digest), overrides)
 
 
 def place_case(case: Case, overrides: dict[str, Pin]) -> tuple[Placed, ...]:

@@ -258,7 +258,8 @@ def test_unknown_settings_are_still_refused():
 
 def test_benches_say_what_a_generator_needs_to_know():
     [bench] = service.inspect_design(driven())["benches"]
-    assert bench == {"id": "free", "corners": ["nominal"], "analysis": "tran", "duration_s": 50e-6, "step_s": 1e-6,
+    assert bench == {"id": "free", "purpose": "release", "corners": ["nominal"], "analysis": "tran", "duration_s": 50e-6,
+                     "step_s": 1e-6,
                      "sources": [{"id": "feed", "net": "IN", "value": 5.0, "resistance_ohm": None}]}
 
 

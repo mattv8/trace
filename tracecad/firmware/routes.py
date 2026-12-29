@@ -96,6 +96,9 @@ class Live(Target):
 
 class Reuse(Target):
     from_revision: Revision
+    from_project: Identifier | None = None
+    from_ref: Identifier | None = None
+    image: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
 
 
 class Stop(Payload):
@@ -198,7 +201,12 @@ def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> N
         return JSONResponse({"detail": str(error), "code": error.code}, status_code=400)
 
     def conflict(_request: Request, error: Conflict) -> JSONResponse:
-        return JSONResponse({"detail": str(error), "code": error.code}, status_code=409)
+        detail = {"detail": str(error), "code": error.code}
+        if hasattr(error, "additional_bytes"):
+            detail["additional_bytes"] = error.additional_bytes
+            if hasattr(error, "shortfall_bytes"):
+                detail["shortfall_bytes"] = error.shortfall_bytes
+        return JSONResponse(detail, status_code=409)
 
     app.add_exception_handler(FirmwareUnavailable, unavailable)
     app.add_exception_handler(Refusal, refusal)

@@ -22,6 +22,7 @@ from .interconnect_contracts import Interconnects, InterconnectScale
 from .study_contracts import Study
 
 MAX_SAMPLES = 100_000  # Also shapes the decks of closed loops.
+MAX_DIAGNOSTIC_CASES = 32
 MAX_SOLVER_STEPS = 5_000_000
 FINEST_RELTOL = 1e-7
 LOOSEST_RELTOL, LOOSEST_VNTOL_V = 1e-2, 1e-3
@@ -475,3 +476,75 @@ class SimulationSpec(Contract):
                                 loads=[load.id for load in bench.loads if load.id is not None],
                                 models={ref: binding.model for ref, binding in self.bindings.items()},
                                 networks={entry.id for entry in self.interconnect or []})
+
+
+class DiagnosticSuiteSpec(Contract):
+    testbenches: list[Bench] = Field(default_factory=list)
+    requirements: dict[Identifier, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_budget_and_links(self):
+        ids = [bench.id for bench in self.testbenches]
+        if len(ids) != len(set(ids)):
+            raise ValueError("duplicate bench identifier")
+        if sum(max(1, len(bench.corners)) for bench in self.testbenches) > MAX_DIAGNOSTIC_CASES:
+            raise ValueError("diagnostic run budget exceeded")
+        if any(assertion.requirement not in self.requirements
+               for bench in self.testbenches for assertion in bench.assertions):
+            raise ValueError("unknown requirement")
+        return self
+
+
+def validate_diagnostic_suite(spec: DiagnosticSuiteSpec, design: dict) -> DiagnosticSuiteSpec:
+    release = design.get("simulation_spec")
+    if not release:
+        if spec.testbenches:
+            raise ValueError("simulation_spec is required")
+        return spec
+    if {bench.id for bench in spec.testbenches} & {bench["id"] for bench in release.get("testbenches", [])}:
+        raise ValueError("diagnostic bench collides with release bench")
+    if set(spec.requirements) & set(release.get("requirements", {})):
+        raise ValueError("diagnostic requirement collides with release requirement")
+    SimulationSpec.model_validate({
+        **release, "testbenches": [bench.model_dump(mode="json", exclude_none=True) for bench in spec.testbenches],
+        "requirements": spec.requirements, "assumed_requirements": None, "studies": None, "couplings": None,
+    })
+    if not spec.testbenches:
+        return spec
+    from .compiler import _device
+    from .connectivity import graph, resolve_elements
+    from .devices import DEVICES
+    from .firmware import replay
+    from .service import Case, _compile_case
+
+    nets = graph(design)["nodes"]
+    pads = {component["ref"]: component["pins"] for component in design.get("components", [])}
+    for bench in spec.testbenches:
+        rendered = replay(design, bench.model_dump(mode="json", exclude_none=True))
+        gates = {ref for ref, binding in release.get("bindings", {}).items() if binding["model"] == "digital"}
+        if gates != {gate["ref"] for gate in rendered.get("digital", {}).get("gates", [])}:
+            raise ValueError("DIGITAL_BINDING: every digital part needs exactly one gate")
+        for corner in bench.corners or [Corner(id="nominal")]:
+            corner_data = corner.model_dump(mode="json", exclude_none=True)
+            parts = resolve_elements(design, corner_data)
+            for index, part in enumerate(parts):
+                fault = corner_data.get("faults", {}).get(part.ref)
+                if fault and part.kind in DEVICES:
+                    if fault not in DEVICES[part.kind].FAULTS:
+                        raise ValueError(f"FAULT: {part.ref}: unsupported device fault")
+                elif fault:
+                    _device(part, index, fault)
+            if bench.analysis == "digital" or bench.digital is not None:
+                _compile_case(Case(design, rendered, corner_data, None))
+        if not set(bench.initial_v or {}) <= nets.keys():
+            raise ValueError("unknown initial voltage net")
+        for item in (*bench.sources, *bench.loads, *bench.probes, *(bench.pads or [])):
+            for field in ("net", "return_net", "supply_net"):
+                net = getattr(item, field, None)
+                if net is not None and net not in nets:
+                    raise ValueError("unknown bench net")
+            for field, net_field in (("at", "net"), ("return_at", "return_net"), ("supply_at", "supply_net")):
+                pin = getattr(item, field, None)
+                if pin is not None and pads.get(pin.ref, {}).get(pin.pad) != (getattr(item, net_field, None) or release["ground"]):
+                    raise ValueError("unknown bench pad")
+    return spec

@@ -135,12 +135,16 @@ export function freshRunIds(runs: FirmwareRun[], times: Record<string, FirmwareT
   return new Set(runs.filter(run => isNew(times[run.id]?.finished, seen, started.has(run.id))).map(run => run.id))
 }
 export function reuseNotice(answer: FirmwareReuse, from: string): string {
-  const total = answer.scenarios.length
-  const base = total ? `Firmware and ${total} scenario${total === 1 ? '' : 's'} copied from ${from.slice(0, 12)}. Run them again to get results for this revision.`
-    : `Firmware copied from ${from.slice(0, 12)}.`
+  const total = (answer.copied ?? answer.scenarios ?? []).length
+  const source = answer.from_project ? `${answer.from_project} (${(answer.from_revision ?? from).slice(0, 12)})` : from.slice(0, 12)
+  const base = total ? `Firmware and ${total} scenario${total === 1 ? '' : 's'} copied from ${source}. Run them again to get results for this revision.`
+    : `Firmware copied from ${source}.`
   const count = answer.skipped.filter(item => item.code === 'invalid').length
-  return count === 1 ? `${base} 1 scenario no longer fits this design and was left out.`
-    : count > 1 ? `${base} ${count} scenarios no longer fit this design and were left out.` : base
+  const invalid = count === 1 ? ' 1 scenario no longer fits this design and was left out.'
+    : count > 1 ? ` ${count} scenarios no longer fit this design and were left out.` : ''
+  const mismatches = answer.skipped.filter(item => item.code === 'signal_mismatch')
+  const mismatch = mismatches.length ? ` ${mismatches.length} scenario${mismatches.length === 1 ? '' : 's'} had signal mismatches and were left out: ${mismatches.map(item => item.detail ? `${item.id}: ${item.detail}` : item.id).join('; ')}.` : ''
+  return base + invalid + mismatch
 }
 /** A run that was started here, and when that was known. */
 export type StartedRun = { run: FirmwareRun; at: number }

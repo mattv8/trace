@@ -16,7 +16,8 @@ import { LayerPanel } from './LayerPanel'
 import { withPlanes, type LayoutView } from './useLayoutView'
 import { MetaRow } from './MetaRow'
 import { useTheme } from './theme'
-import type { Project } from './types'
+import type { Project, RoutedPathResult } from './types'
+import { RoutePair, routeTone, routeWord } from './routedPathUi'
 import './viewer.css'
 
 interface Props {
@@ -40,6 +41,12 @@ interface Props {
   onConnectGenerator?: (target: GeneratorTarget) => void
   /** Opens Visualization in the inspector, where the result is chosen. */
   onOpenResults?: () => void
+  /** The route the person chose to show on Layout. */
+  route?: RoutedPathResult | null
+  /** Whether the Inspector is open. On phones the route hint shows regardless. */
+  inspectorOpen?: boolean
+  onRouteDetails?: () => void
+  onClearRoute?: () => void
 }
 
 const cameras = [{ id: 'camera-top', label: 'Top', from: 'top' }, { id: 'camera-bottom', label: 'Bottom', from: 'bottom' }, { id: 'camera-3d', label: '3D', from: 'corner' }] as const
@@ -48,6 +55,12 @@ const zoomLimits = (tab: string) => ({ min: 0.25, max: tab === 'PCB' ? 40 : 8 })
 /** A chosen place keeps this distance from the edges of the free canvas. */
 const PLACE_MARGIN_PX = 32
 const homeViewport: Viewport = { zoom: 1, x: 0, y: 0 }
+
+export function routeAnnouncement(previous: { route: RoutedPathResult | null; name: string; revision: string }, current: { route: RoutedPathResult | null; name: string; revision: string; selectedNet: string }): string | null {
+  if (current.route && current.route !== previous.route) return `Showing route ${current.route.from_pad} to ${current.route.to_pad} on Layout`
+  if (!current.route && previous.route && !current.selectedNet && current.name === previous.name && current.revision === previous.revision) return 'Route cleared'
+  return null
+}
 
 function overlayInsets(canvas: DOMRect): Insets {
   const insets: Insets = { top: 0, right: 0, bottom: 0, left: 0 }
@@ -62,7 +75,15 @@ function overlayInsets(canvas: DOMRect): Insets {
   return insets
 }
 
-export default function Viewer({ tab, project, selected, onSelect, onMark = onSelect, selectedNet, chosenNet, onNet, layout: savedLayout, latest, load, highlightedRefs = [], viewPanel, field, canRun = false, onConnectGenerator, onOpenResults }: Props) {
+export default function Viewer({ tab, project, selected, onSelect, onMark = onSelect, selectedNet, chosenNet, onNet, layout: savedLayout, latest, load, highlightedRefs = [], viewPanel, field, canRun = false, onConnectGenerator, onOpenResults, route = null, inspectorOpen = false, onRouteDetails, onClearRoute }: Props) {
+  const [phone, setPhone] = useState(() => typeof window !== 'undefined' && !!window.matchMedia?.('(max-width: 719px)').matches)
+  useEffect(() => {
+    const media = window.matchMedia('(max-width: 719px)')
+    const update = () => setPhone(media.matches)
+    update()
+    media.addEventListener('change', update)
+    return () => media.removeEventListener('change', update)
+  }, [])
   const { resolved } = useTheme()
   const job = project.jobs.find(item => item.revision === project.revision && item.kind === 'preview' && item.files.length > 0)
   const fieldTab = tab === 'PCB' || tab === '3D' ? tab : null
@@ -148,6 +169,32 @@ export default function Viewer({ tab, project, selected, onSelect, onMark = onSe
     return () => canvas.removeEventListener('wheel', wheel)
   }, [tab, moveViewport])
 
+  // A route is announced once when it is shown, and once when it is cleared. A net choice clears it too, but says nothing.
+  const previousRoute = useRef({ route: null as RoutedPathResult | null, name: project.name, revision: project.revision })
+  useEffect(() => {
+    const was = previousRoute.current
+    previousRoute.current = { route, name: project.name, revision: project.revision }
+    const message = routeAnnouncement(was, { route, name: project.name, revision: project.revision, selectedNet })
+    if (message) setAnnouncement(message)
+  }, [route, selectedNet, project.name, project.revision])
+
+  // A shown route moves the board only when it is out of view.
+  useEffect(() => {
+    const canvas = canvasRef.current
+    const group = canvas?.querySelector<SVGGElement>('[data-route-highlight="true"]')
+    if (!canvas || !group || !route) return
+    const rect = canvas.getBoundingClientRect(), bounds = group.getBoundingClientRect(), insets = overlayInsets(rect)
+    if (bounds.width === 0 && bounds.height === 0) return
+    const left = rect.left + insets.left, right = rect.right - insets.right
+    const top = rect.top + insets.top, bottom = rect.bottom - insets.bottom
+    if (bounds.left >= left && bounds.right <= right && bounds.top >= top && bounds.bottom <= bottom) return
+    moveViewport(value => ({
+      ...value,
+      x: value.x + (left + right - bounds.left - bounds.right) / 2,
+      y: value.y + (top + bottom - bounds.top - bounds.bottom) / 2,
+    }))
+  }, [route, layered, moveViewport])
+
   useEffect(() => {
     const old = previous.current
     const presetApplied = layout.preset && layout.preset !== old.preset
@@ -197,7 +244,9 @@ export default function Viewer({ tab, project, selected, onSelect, onMark = onSe
   const shownStates = layered ? layout.layers.filter(layer => layout.isVisible(layer.name)).map(layer => layers.states[layer.name]?.status) : []
   const layersPending = shownStates.length > 0 && shownStates.every(status => status === 'loading' || status === 'idle')
   const layersFailed = shownStates.length > 0 && shownStates.every(status => status === 'failed')
-  const hintVisible = layered && (layout.measuring || !!layout.focus)
+  // The route hint stands in for the Inspector where it is closed, and always on phones, where Inspect is a sheet.
+  const routeHint = layered && !!route && (!inspectorOpen || phone)
+  const hintVisible = layered && (layout.measuring || !!layout.focus || routeHint)
   // Runs after every render because App owns the panels that can cover the hint.
   useLayoutEffect(() => {
     const canvas = canvasRef.current?.getBoundingClientRect(), hint = hintRef.current
@@ -262,7 +311,7 @@ export default function Viewer({ tab, project, selected, onSelect, onMark = onSe
     </div>, viewPanel)}
     <div className="viewer-stage" data-viewer-stage>
     {isBare && !isOlder && <p className="banner field-board-note" data-tone="info">{missingRenders}</p>}
-    <div ref={canvasRef} className="viewer-canvas" data-viewer-canvas={tab.toLowerCase()} style={{ touchAction: layered || zoom !== 1 ? 'none' : 'pan-y' }}
+    <div ref={canvasRef} className="viewer-canvas" data-viewer-canvas={tab.toLowerCase()} tabIndex={-1} style={{ touchAction: layered || zoom !== 1 ? 'none' : 'pan-y' }}
       onPointerDownCapture={event => {
         if (tab === '3D' && modelControls.current || (event.target as Element).closest('.popover')) return
         pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY })
@@ -294,10 +343,10 @@ export default function Viewer({ tab, project, selected, onSelect, onMark = onSe
       onPointerUpCapture={event => { pointers.current.delete(event.pointerId); pinch.current = null; drag.current = null }}
       onPointerCancelCapture={event => { pointers.current.delete(event.pointerId); pinch.current = null; drag.current = null }}
       onClickCapture={event => { modelNets.clearNote(); if (suppressClick.current) { event.preventDefault(); event.stopPropagation(); suppressClick.current = false } }}>
-      {hasTraces ? <FieldTraces field={field} picture={picture} assets={layers} layout={layout} components={project.design.components} viewport={viewport} selected={selected} onSelect={onSelect} onMark={onMark} selectedNet={selectedNet} chosenNet={chosenNet} onNet={onNet}
+      {hasTraces ? <FieldTraces field={field} picture={picture} assets={layers} layout={layout} components={project.design.components} viewport={viewport} selected={selected} onSelect={onSelect} onMark={onMark} selectedNet={selectedNet} chosenNet={chosenNet} onNet={onNet} route={route}
         highlightedRefs={highlightedRefs} showSelection={showSelection} canRun={canRun} onConnectGenerator={onConnectGenerator!} isOlder={isOlder} revisionNote={revisionNote} />
       : <div className="viewer-content" style={{ transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${zoom})` }}>
-        {layered ? <LayoutCanvas assets={layers} view={layout} components={project.design.components} selected={selected} selectedNet={selectedNet} highlightedRefs={highlightedRefs} showSelection={showSelection} zoom={zoom} onSelect={onSelect} onNet={onNet} /> : showAsset && file === 'board.glb' ? <BoardModel blob={asset.blob} onError={failModel} controlsRef={modelControls} field={field} tab="3D" selected={selected} selectedNet={selectedNet} chosenNet={chosenNet} vias={isOlder ? undefined : board?.vias} onNet={modelNets.chooseNet} onSelect={onSelect} onPad={pad => { if (pad.ref) onMark(pad.ref); setPadTarget(pad) }}
+        {layered ? <LayoutCanvas assets={layers} view={layout} components={project.design.components} selected={selected} selectedNet={selectedNet} route={route} highlightedRefs={highlightedRefs} showSelection={showSelection} zoom={zoom} onSelect={onSelect} onNet={onNet} /> : showAsset && file === 'board.glb' ? <BoardModel blob={asset.blob} onError={failModel} controlsRef={modelControls} field={field} tab="3D" selected={selected} selectedNet={selectedNet} chosenNet={chosenNet} vias={isOlder ? undefined : board?.vias} onNet={modelNets.chooseNet} onSelect={onSelect} onPad={pad => { if (pad.ref) onMark(pad.ref); setPadTarget(pad) }}
           isCopperShown={layout.isVisible} focus={layout.focus} tracks={tracks} isModelHidden={isOlder} /> : showAsset ? <img src={asset.url} alt={`${tab} KiCad render`} draggable={false} onError={() => setError('Unable to display render')} /> : fallback ? <svg viewBox={`${-width * 0.12} ${-height * 0.12} ${width * 1.24} ${height * 1.24}`} role="img" aria-label="Interactive design placement and net diagram">
           <rect x="0" y="0" width={width} height={height} className="viewer-board" />
           {showNets && nets.map(({ net, from, to }, index) => <line key={`${net}:${from.ref}:${to.ref}:${index}`} x1={from.x} y1={from.y} x2={to.x} y2={to.y} className="viewer-net"><title>{net}</title></line>)}
@@ -315,7 +364,9 @@ export default function Viewer({ tab, project, selected, onSelect, onMark = onSe
       </div>}
       {fallback && <p className="viewer-notice">{error || (tab === '3D' && modelFailed ? failedModel.message : '') || missingRenders}</p>}
     </div>
-    {hintVisible && <div id="layout-hint" ref={hintRef}>{layout.measuring ? <><MetaRow items={distance ? [<b>{Math.hypot(distance.x, distance.y).toFixed(2)} mm</b>, `x ${distance.x.toFixed(2)} mm`, `y ${distance.y.toFixed(2)} mm`] : ['Click two points']} /><button className="btn" data-variant="ghost" onClick={() => { layout.stopMeasure(); document.getElementById('measure-distance')?.focus() }}>Finish measuring <kbd aria-hidden="true">Esc</kbd></button></> : <><span>Focus {layout.focus}</span><button className="btn" data-variant="ghost" onClick={() => { const row = document.querySelector<HTMLElement>(`[data-layer="${layout.focus}"] .layer-name`); layout.clearFocus(); (row ?? document.getElementById('measure-distance'))?.focus() }}>Exit focus <kbd aria-hidden="true">Esc</kbd></button></>}</div>}
+    {hintVisible && <div id="layout-hint" ref={hintRef}>{layout.measuring ? <><MetaRow items={distance ? [<b>{Math.hypot(distance.x, distance.y).toFixed(2)} mm</b>, `x ${distance.x.toFixed(2)} mm`, `y ${distance.y.toFixed(2)} mm`] : ['Click two points']} /><button className="btn" data-variant="ghost" onClick={() => { layout.stopMeasure(); document.getElementById('measure-distance')?.focus() }}>Finish measuring <kbd aria-hidden="true">Esc</kbd></button></>
+      : layout.focus ? <><span>Focus {layout.focus}</span><button className="btn" data-variant="ghost" onClick={() => { const row = document.querySelector<HTMLElement>(`[data-layer="${layout.focus}"] .layer-name`); layout.clearFocus(); (row ?? document.getElementById('measure-distance'))?.focus() }}>Exit focus <kbd aria-hidden="true">Esc</kbd></button></>
+      : route && <><MetaRow items={[<>Route <RoutePair from={route.from_pad} to={route.to_pad} /></>]} /><span className="badge" data-status={routeTone(route)}>{routeWord(route)}</span><button className="btn" data-variant="ghost" type="button" onClick={onRouteDetails}>Details</button><button className="btn" data-variant="ghost" type="button" onClick={() => { onClearRoute?.(); (document.getElementById('measure-distance') ?? document.getElementById('flip-board'))?.focus() }}>Clear route <kbd aria-hidden="true">Esc</kbd></button></>}</div>}
     <div id="layout-status" className="sr-only" aria-live="polite">{announcement}</div>
     <div id="zoom-controls" className="viewer-actions scroll-quiet" role="toolbar" aria-label="Zoom controls">
       <button className="icon-btn" type="button" onClick={fit}>Fit</button>

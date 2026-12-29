@@ -17,6 +17,11 @@ _LOG = logging.getLogger(__name__)
 MAX_REPORT = 8 * 1024 * 1024
 MAX_TOTAL = 64 * 1024 * 1024
 MAX_RESULTS = 50
+MAX_EVICTED_RESULTS = 500
+
+
+class ResultNotFound(FileNotFoundError):
+    """The authorized project's Lab result is not stored."""
 
 
 def _path(store, name):
@@ -30,7 +35,9 @@ def summary_of(report):
     fault = {}
     if report.get("fault_case"):
         fault = {"fault_case": report["fault_case"], "stimulus_sha256": (report.get("stimulus") or {}).get("sha256")}
-    return {**fault, **{key: report.get(key) for key in ("status", "engine", "axis", "settings", "waveform_sha256")},
+    # Legacy reports name no purpose or suite, so these keys appear only when the report has them.
+    bench = {key: report[key] for key in ("purpose", "diagnostic_suite_digest") if key in report}
+    return {**fault, **bench, **{key: report.get(key) for key in ("status", "engine", "axis", "settings", "waveform_sha256")},
             "checks": counts, "check_status": {c["name"]: c["status"] for c in checks
                                                if "name" in c and "status" in c},
             "traces": [trace["name"] for trace in report.get("traces", []) if "name" in trace],
@@ -59,8 +66,10 @@ def remember(store, name: str, revision: str, source: str, body: str, report: di
     with closing(sqlite3.connect(path, timeout=5)) as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS results "
                    "(id TEXT PRIMARY KEY, revision TEXT, created REAL, source TEXT, summary TEXT, report BLOB)")
+        db.execute("CREATE TABLE IF NOT EXISTS evicted_results (id TEXT PRIMARY KEY, evicted_at REAL NOT NULL)")
         db.execute("INSERT OR REPLACE INTO results VALUES (?, ?, ?, ?, ?, ?)",
                    (digest, revision, time.time(), source, json.dumps(summary), zlib.compress(body.encode("utf-8"))))
+        db.execute("DELETE FROM evicted_results WHERE id = ?", (digest,))
         evicted = _make_room(db, digest)
     if evicted:
         _prune_fields(store, name)
@@ -86,9 +95,22 @@ def _make_room(db: sqlite3.Connection, newest: str) -> int:
     for index, (old, size) in enumerate(rows):
         total += size
         if index >= MAX_RESULTS or total > MAX_TOTAL:
+            db.execute("INSERT OR REPLACE INTO evicted_results VALUES (?, ?)", (old, time.time()))
             db.execute("DELETE FROM results WHERE id = ?", (old,))
             evicted += 1
+    db.execute("DELETE FROM evicted_results WHERE id IN (SELECT id FROM evicted_results "
+               "ORDER BY evicted_at DESC, rowid DESC LIMIT -1 OFFSET ?)", (MAX_EVICTED_RESULTS,))
     return evicted
+
+
+def was_evicted(store, name: str, digest: str) -> bool:
+    path = _path(store, name)
+    if not path.is_file():
+        return False
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True, timeout=5)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'evicted_results'").fetchone():
+            return False
+        return db.execute("SELECT 1 FROM evicted_results WHERE id = ?", (digest,)).fetchone() is not None
 
 
 def read_rows(path: Path, statement: str, values: tuple = (), timeout: float = 1) -> list[sqlite3.Row]:
@@ -122,7 +144,7 @@ def get_summary(store, name: str, digest: str) -> dict:
     """What is stored about one result beside its report, with the complete settings of the run."""
     rows = read_rows(_path(store, name), "SELECT revision, summary FROM results WHERE id = ?", (digest,))
     if not rows:
-        raise FileNotFoundError("Result not found")
+        raise ResultNotFound("Result not found")
     return {"id": digest, "revision": rows[0]["revision"], **json.loads(rows[0]["summary"])}
 
 

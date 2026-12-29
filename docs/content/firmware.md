@@ -17,6 +17,9 @@ Scroll to **Checks**. In this example, the firmware drove GPIO27 low about 349 m
 ![Five passing checks with GPIO27’s uncertainty ending before observation](shot:firmware-checks)
 
 After a design change, firmware is bound to its previous revision. Ask your agent to inspect whether it can be reused on the new revision.
+Your agent can also reuse firmware from another project with the same owner. The device shows
+**Reused from ...** when the source is readable; otherwise its provenance is redacted.
+Scenarios with mismatched pins or signals are skipped and reported rather than copied.
 
 ## 3. Interpret stored evidence
 

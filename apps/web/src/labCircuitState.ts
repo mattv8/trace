@@ -83,6 +83,7 @@ export function expectedSummary(report: LabReport, created: string): LabResultSu
   const count = (status: LabCheck['status']) => report.checks.filter(check => check.status === status).length
   return {
     id: '', revision: report.revision, created, source: 'page', status: report.status, engine: report.engine, axis: report.axis, settings: report.settings,
+    purpose: report.purpose, diagnostic_suite_digest: report.diagnostic_suite_digest,
     checks: { pass: count('pass'), fail: count('fail'), unknown: count('unknown') },
     check_status: Object.fromEntries(report.checks.map(check => [check.name, check.status])),
     traces: report.traces.map(trace => trace.name), points: report.x.length, waveform_sha256: report.waveform_sha256 ?? null,

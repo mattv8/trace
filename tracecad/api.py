@@ -26,6 +26,8 @@ from .lab_runs.rows import TooManyWaiting
 from .lab_runs.running import IdTaken
 from .lab_runs.texts import invalid_text
 from .onboarding import api_onboarding_payload
+from .sim import diagnostic_suite
+from .store import RevisionConflict
 
 if TYPE_CHECKING:
     from tracecad.store import Store
@@ -52,6 +54,30 @@ class LabLimit(BaseModel):
     max_seconds: Annotated[Any, AfterValidator(lab_runs.checked_limit)]
     run: str | None = None
     raise_only: StrictBool = False
+
+
+class SuiteEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    spec: dict
+    expected_digest: str | None = None
+    note: str | None = None
+
+
+class SuiteCopy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    from_revision: str
+    expected_digest: str | None = None
+    note: str | None = None
+
+
+class SuiteRestore(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_digest: str
+    expected_digest: str | None = None
+    note: str | None = None
 
 
 def create_app(store: "Store", token: str | None, *, identity_db: str | None = None) -> FastAPI:
@@ -184,7 +210,8 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
 
     @app.exception_handler(FileNotFoundError)
     async def not_found(request: Request, exc: FileNotFoundError):
-        return JSONResponse({"detail": "Not found"}, status_code=404)
+        detail = str(exc) if isinstance(exc, field_store.ResultDiagnostic) else "Not found"
+        return JSONResponse({"detail": detail}, status_code=404)
 
     @app.exception_handler(ValueError)
     async def invalid_request(request: Request, exc: ValueError):
@@ -285,15 +312,55 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
 
     @app.get("/api/projects/{name}/lab")
     def lab_profile(name: str, revision: str | None = None):
-        selected = public_lab_revision(name, revision)
+        selected = public_lab_revision(name, revision, readonly=True)
         return lab.inspect_lab(store, name, selected)
 
-    def public_lab_revision(name: str, revision: str | None) -> str:
-        project = store.inspect(name, revision)
+    def public_lab_revision(name: str, revision: str | None, *, readonly: bool = False) -> str:
+        inspect = store.inspect_readonly if readonly and hasattr(store, "inspect_readonly") else store.inspect
+        project = inspect(name, revision)
         spec = project["design"].get("simulation_spec") or {}
         if any(binding["model"].startswith("private-") for binding in spec.get("bindings", {}).values()):
             raise ValueError("Private models are not available through HTTP")
         return project["revision"]
+
+    @app.get("/api/projects/{name}/revisions/{revision}/diagnostic-suite")
+    def suite_read(name: str, revision: str):
+        return diagnostic_suite.current(store, name, public_lab_revision(name, revision))
+
+    @app.get("/api/projects/{name}/revisions/{revision}/diagnostic-suite/history")
+    def suite_history(name: str, revision: str):
+        return {"history": diagnostic_suite.history(store, name, public_lab_revision(name, revision))}
+
+    def suite_write(name: str, revision: str, operation, inputs):
+        try:
+            selected = public_lab_revision(name, revision)
+            if identity_db is not None:
+                project_identity.authorize(name, "write")
+            if isinstance(inputs, SuiteCopy):
+                inputs = inputs.model_copy(update={"from_revision": public_lab_revision(name, inputs.from_revision)})
+            return operation(store, name, selected, **inputs.model_dump())
+        except RevisionConflict:
+            raise HTTPException(status_code=409, detail="Diagnostic suite conflict") from None
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=invalid_text(error)) from None
+
+    @app.put("/api/projects/{name}/revisions/{revision}/diagnostic-suite")
+    async def suite_apply(name: str, revision: str, request: Request):
+        body = await limited_body(request, MAX_LAB_RUN_BYTES)
+        return await run_in_threadpool(suite_write, name, revision, diagnostic_suite.apply,
+                                       checked(lambda: SuiteEdit.model_validate_json(body)))
+
+    @app.post("/api/projects/{name}/revisions/{revision}/diagnostic-suite/copy")
+    async def suite_copy(name: str, revision: str, request: Request):
+        body = await limited_body(request, MAX_BODY_BYTES)
+        return await run_in_threadpool(suite_write, name, revision, diagnostic_suite.copy_from,
+                                       checked(lambda: SuiteCopy.model_validate_json(body)))
+
+    @app.post("/api/projects/{name}/revisions/{revision}/diagnostic-suite/restore")
+    async def suite_restore(name: str, revision: str, request: Request):
+        body = await limited_body(request, MAX_BODY_BYTES)
+        return await run_in_threadpool(suite_write, name, revision, diagnostic_suite.restore,
+                                       checked(lambda: SuiteRestore.model_validate_json(body)))
 
     @app.get("/api/projects/{name}/lab/results")
     def lab_results_list(name: str):
@@ -348,6 +415,8 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
             except field_store.InvalidOptions as error:
                 # A person needs to know which option is wrong, and the options hold nothing secret.
                 raise HTTPException(status_code=400, detail=str(error)) from None
+            except field_store.ExplicitWaitingCapacity as error:
+                raise HTTPException(status_code=409, detail=str(error)) from None
             except RecursionError:
                 raise HTTPException(status_code=400, detail="options: nested too deeply") from None
 
@@ -574,7 +643,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
     from tracecad.firmware.storage import install as install_storage
     from tracecad.git_tracking import install as install_git_tracking
 
-    install_git_tracking(app, store)
+    install_git_tracking(app, store, hosted=(token is not None or identity_db is not None))
     project_notes.install(app, store)
     system_notes.install(app, store)
     install_firmware(app, store, "hosted" if token is not None or identity_db is not None else "local",

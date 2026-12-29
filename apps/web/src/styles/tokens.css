@@ -31,6 +31,8 @@
   --color-error: light-dark(#a8270d, #f48771);
   --color-info: light-dark(#005fb8, #4fc1ff);
   --overlay-mark: light-dark(#1f1f1f, #ffffff);
+  --route-supply: light-dark(#005fb8, #4fc1ff);
+  --route-return: light-dark(#af00db, #c586c0);
   --scope-1: light-dark(#005fb8, #4fc1ff);
   --scope-2: light-dark(#7a5200, #f2cc60);
   --scope-3: light-dark(#af00db, #c586c0);

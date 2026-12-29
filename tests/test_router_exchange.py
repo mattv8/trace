@@ -128,6 +128,17 @@ def test_track_widths_follow_the_net_name(board):
             for item in classes} == {"power": {"GND"}, "signal": {"A"}}
 
 
+def test_per_net_widths_override_default_classes(board):
+    board["components"].append({**board["components"][0], "ref": "U2", "x": 10})
+    board["routing"] = {"segments": [], "vias": [], "net_widths_mm": {"A": 0.8}}
+    root = parsed(board)
+    classes = children(children(root, "network")[0], "class")
+    widths = {str(member): children(children(item, "rule")[0], "width")[0][1]
+              for item in classes for member in item[2:] if not isinstance(member, list)}
+    assert widths == {"GND": 300.0, "A": 800.0}
+    assert not children(children(root, "wiring")[0], "wire")
+
+
 def test_a_stencil_aperture_blocks_only_vias(board, tmp_path):
     footprint = tmp_path / "X.pretty" / "Y.kicad_mod"
     text = footprint.read_text()

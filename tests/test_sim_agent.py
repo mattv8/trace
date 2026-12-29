@@ -1,11 +1,18 @@
 import copy
+import json
 import shutil
 
 import pytest
 from lab_submit import submit
+from test_sim_gate import base_design
+from test_sim_gate import diagnostic_suite as companion_suite
 
+from tracecad import git_tracking, lab
 from tracecad.cli import example
-from tracecad.sim import tools
+from tracecad.identity import db, policy
+from tracecad.identity.scoped_store import ScopedStore
+from tracecad.sim import devices, service, tools
+from tracecad.sim import diagnostic_suite as suites
 from tracecad.store import Store
 
 
@@ -86,6 +93,258 @@ def test_compare_rejects_incompatible_units_and_reports_settings(tmp_path):
     assert result["before"]["settings"]["corner"] == "nominal"
     assert result["after"]["settings"]["corner"] == "saturation"
     assert result["measurement_deltas"] == []
+
+
+def companion_project(tmp_path):
+    """A release bench and a companion diagnostic bench on one revision, with the suite's digest."""
+    store = Store(tmp_path)
+    design = base_design()
+    for part in design["components"]:
+        part.update(footprint="Resistor_SMD:R_0603_1608Metric", mpn="RC0603FR-071KL")
+    revision = store.save(design, None)["revision"]
+    saved = suites.apply(store, "divider", revision, companion_suite())
+    return store, revision, saved
+
+
+def test_inspect_and_compile_tell_the_companion_bench_apart(tmp_path):
+    store, revision, saved = companion_project(tmp_path)
+    inspected = tools.inspect_design(store, "divider", revision)
+    assert [(bench["id"], bench["purpose"]) for bench in inspected["benches"]] == [("dc", "release"), ("wide", "diagnostic")]
+    assert inspected["diagnostic_suite"]["digest"] == saved["digest"]
+    diagnostic = tools.compile_design(store, "divider", revision, {"bench": "wide"})
+    assert diagnostic["status"] == "compiled"
+    assert diagnostic["purpose"] == "diagnostic" and diagnostic["diagnostic_suite_digest"] == saved["digest"]
+    assert diagnostic["settings"] == {"bench": "wide"}
+    release = tools.compile_design(store, "divider", revision, {"bench": "dc"})
+    assert release["purpose"] == "release" and release["diagnostic_suite_digest"] is None
+    assert release["settings"]["bench"] == "dc"
+
+
+def test_compare_judges_a_diagnostic_result_by_its_pinned_snapshot(tmp_path):
+    store, revision, saved = companion_project(tmp_path)
+    settings = {"bench": "wide", "corner": "bom"}
+    check = {"name": "wide-level", "status": "pass", "unit": "V", "value": 2.0, "margin": 0.5}
+    report = {"status": "pass", "settings": settings, "checks": [check], "x": [], "purpose": "diagnostic",
+              "diagnostic_suite_digest": saved["digest"]}
+    before = tools.persist_submission(store, "divider", revision, settings, report)["id"]
+    edited = {"testbenches": [{**companion_suite()["testbenches"][0], "assertions": [
+        {**companion_suite()["testbenches"][0]["assertions"][0], "maximum": 2.5}]}],
+        "requirements": companion_suite()["requirements"]}
+    newer = suites.apply(store, "divider", revision, edited, saved["digest"])
+    assert newer["digest"] != saved["digest"]
+    assert suites.current(store, "divider", revision)["digest"] == newer["digest"]
+    # The old result still names the snapshot it was judged with, so the edit shows only against a result pinned to the new one.
+    moved = {**report, "diagnostic_suite_digest": newer["digest"]}
+    after = tools.persist_submission(store, "divider", revision, settings, moved)["id"]
+    changed = tools.compare(store, "divider", before, after, revision, revision)
+    assert changed["changed_baselines"] == [{"name": "wide-level", "fields": ["maximum"]}]
+    assert changed["before"]["diagnostic_suite_digest"] == saved["digest"]
+    assert changed["after"]["diagnostic_suite_digest"] == newer["digest"]
+
+
+def test_a_packaged_device_summary_is_bounded_and_has_no_limitations(tmp_path):
+    store = Store(tmp_path)
+    design = example("amplifier")
+    design.pop("simulation_spec")
+    revision = store.save(design, None)["revision"]
+    binding = {"model": "tlv803ea29dckr", "version": "1", "digest": "d" * 64, "mpn": "TLV803EA29DCKR",
+               "footprint": "SOT-23-5", "pins": {"VDD": "1", "GND": "2", "RESET": "3"}, "source": "datasheet",
+               "verified": False, "limitations": ["Limitation text. " * 60]}
+    provenance = {f"U{index}": binding for index in range(512)}
+    report = {"status": "pass", "settings": {"bench": "b", "corner": "c"}, "checks": [], "x": [],
+              "device_provenance": provenance}
+    record = tools.persist_submission(store, "amplifier", revision, {"bench": "b", "corner": "c"}, report)
+    stored = tools.read_result(store, "amplifier", record["id"], revision)
+    assert set(stored["device_provenance"]["U0"]) == {"model", "version", "digest", "mpn", "footprint", "pins", "source", "verified"}
+    assert len(json.dumps(stored["device_provenance"])) < tools.MAX_RECORD_BYTES  # 512 bindings fit; limitation text would not.
+    assert stored["lab_result"] is None
+
+
+def test_a_stored_summary_without_lab_result_reads_with_none(tmp_path):
+    store = Store(tmp_path)
+    design = example("amplifier")
+    design.pop("simulation_spec")
+    revision = store.save(design, None)["revision"]
+    legacy = {"status": "pass", "revision": revision, "settings": {"bench": "b", "corner": "c"}, "checks": []}
+    result_id = tools._persist(store, "amplifier", revision, legacy)
+    record = tools.read_result(store, "amplifier", result_id, revision)
+    assert record["lab_result"] is None
+    assert record["id"] == result_id
+    assert "lab_result" not in legacy
+
+
+def test_persisted_summary_names_its_lab_result_and_keeps_request_settings(tmp_path):
+    store = Store(tmp_path)
+    design = example("amplifier")
+    design.pop("simulation_spec")
+    revision = store.save(design, None)["revision"]
+    resolved = {"bench": "b", "corner": "nominal"}
+    report = {"status": "pass", "settings": resolved, "checks": [], "x": []}
+    named = tools.persist_submission(store, "amplifier", revision, {"bench": "b"}, report, lab_result="f" * 64)
+    assert named["settings"] == {"bench": "b"}
+    assert tools.read_result(store, "amplifier", named["id"], revision)["lab_result"] == "f" * 64
+    unnamed = tools.persist_submission(store, "amplifier", revision, {"bench": "b"}, report)
+    assert unnamed["lab_result"] is None and unnamed["id"] != named["id"]
+
+
+def test_empty_device_provenance_is_omitted_from_stored_summary(tmp_path):
+    store, revision, _ = companion_project(tmp_path)
+    record = tools.persist_submission(store, "divider", revision, {"bench": "dc"}, {"device_provenance": {}})
+    assert "device_provenance" not in tools.read_result(store, "divider", record["id"], revision)
+
+
+def test_compare_rejects_missing_diagnostic_snapshot(tmp_path):
+    store, revision, saved = companion_project(tmp_path)
+    report = {"purpose": "diagnostic", "diagnostic_suite_digest": saved["digest"]}
+    record = tools.persist_submission(store, "divider", revision, {"bench": "wide"}, report)
+    (store.diagnostic_suites_dir("divider") / "snapshots" / f'{saved["digest"]}.json').unlink()
+    with pytest.raises(ValueError, match="diagnostic suite snapshot not found"):
+        tools.compare(store, "divider", record["id"], record["id"], revision, revision)
+
+
+def test_compare_rejects_diagnostic_snapshot_of_another_revision(tmp_path):
+    store, revision, saved = companion_project(tmp_path)
+    design = store.inspect("divider", revision)["design"]
+    design["components"][0]["value"] = "2k"
+    other_revision = store.save(design, revision)["revision"]
+    report = {"purpose": "diagnostic", "diagnostic_suite_digest": saved["digest"]}
+    record = tools.persist_submission(store, "divider", other_revision, {"bench": "wide"}, report)
+    with pytest.raises(ValueError, match="diagnostic suite snapshot does not match revision"):
+        tools.compare(store, "divider", record["id"], record["id"], other_revision, other_revision)
+
+
+def test_large_device_report_uses_compact_provenance(tmp_path):
+    store, revision, _ = companion_project(tmp_path)
+    model = devices.describe("lmr36510a_switching", "1")
+    models = {f"U{i}": model for i in range(220)}
+    provenance = {
+        ref: {"model": model["id"], "version": model["version"], "digest": "a" * 64,
+              "mpn": model["mpn"], "footprint": model["footprint"], "pins": model["pin_map"],
+              "source": model["source"], "verified": model["verified"]}
+        for ref in models
+    }
+    report = {"diagnostics": service._release_notices(models), "device_provenance": provenance}
+    record = tools.persist_submission(store, "divider", revision, {"bench": "dc"}, report)
+    assert set(record["device_provenance"]["U0"]) == set(tools.COMPACT_PROVENANCE_KEYS)
+    assert len(tools._canonical_bytes({key: value for key, value in record.items() if key != "id"})) <= tools.MAX_RECORD_BYTES
+
+
+@pytest.mark.parametrize("oversized", [False, True])
+def test_provenance_never_makes_a_storable_base_too_large(tmp_path, oversized):
+    store, revision, _ = companion_project(tmp_path)
+    base = {"revision": revision, "settings": {"bench": "dc"}, "lab_result": None,
+            "traces": [], "points": 0, "checks": []}
+    while len(tools._canonical_bytes(base)) < tools.MAX_RECORD_BYTES - 1000:
+        base["checks"].append({"text": "x" * 900})
+    base["checks"].append({"text": ""})
+    remaining = tools.MAX_RECORD_BYTES - len(tools._canonical_bytes(base)) - 5
+    base["checks"][-1]["text"] = "x" * remaining
+    if oversized:
+        base["checks"].append({"text": "overflow"})
+    report = {"checks": base["checks"], "device_provenance": {"U1": {"model": "device", "digest": "a" * 64}}}
+    if oversized:
+        with pytest.raises(ValueError, match="simulation result is too large to store"):
+            tools.persist_submission(store, "divider", revision, {"bench": "dc"}, report)
+    else:
+        record = tools.persist_submission(store, "divider", revision, {"bench": "dc"}, report)
+        assert "device_provenance" not in record
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_private_device_provenance_is_never_published(tmp_path, mixed):
+    store, revision, _ = companion_project(tmp_path)
+    provenance = {"private-ref": {"model": "private-" + "a" * 64, "source": "operator-secret"},
+                  "flagged-ref": {"model": "other", "private": True, "source": "operator-secret"}}
+    if mixed:
+        provenance["U1"] = {"model": "tlv803ea29dckr", "source": "built-in"}
+    record = tools.persist_submission(store, "divider", revision, {"bench": "dc"}, {"device_provenance": provenance})
+    assert "operator-secret" not in json.dumps(record)
+    assert set(record.get("device_provenance", {})) == ({"U1"} if mixed else set())
+
+
+def test_scoped_simulation_reads_do_not_recover_pending_audits(tmp_path, monkeypatch):
+    store, revision, saved = companion_project(tmp_path)
+    scoped = ScopedStore(store)
+    original_connect = db.connect
+    def readonly_connect(*args, **kwargs):
+        if kwargs.get("write"):
+            pytest.fail("read-only simulation must not open a write transaction")
+        return original_connect(*args, **kwargs)
+    monkeypatch.setattr(db, "connect", readonly_connect)
+    calls = []
+    monkeypatch.setattr(policy, "authorize", lambda name, role: calls.append((name, role)))
+    pending = store.diagnostic_suites_dir("divider") / "audit-pending" / "pending.json"
+    pending.parent.mkdir(exist_ok=True)
+    pending.write_text('{"pending": true}')
+    report = {"purpose": "diagnostic", "diagnostic_suite_digest": saved["digest"]}
+    record = tools.persist_submission(store, "divider", revision, {"bench": "wide"}, report)
+    release = tools.persist_submission(store, "divider", revision, {"bench": "dc"}, {})
+    tools.inspect_design(scoped, "divider", revision)
+    tools.compile_design(scoped, "divider", revision, {"bench": "wide"})
+    tools.read_result(scoped, "divider", record["id"], revision)
+    tools.compare(scoped, "divider", record["id"], record["id"], revision, revision)
+    tools.compare(scoped, "divider", release["id"], release["id"], revision, revision)
+    lab.inspect_lab(scoped, "divider", revision)
+    git_tracking.snapshot_manifest(scoped, "divider", revision)
+    assert calls and all(call == ("divider", "read") for call in calls)
+    assert pending.read_text() == '{"pending": true}'
+    def deny(name, role):
+        raise PermissionError("read denied")
+    monkeypatch.setattr(policy, "authorize", deny)
+    for operation in (
+        lambda: tools.inspect_design(scoped, "divider", revision),
+        lambda: tools.compile_design(scoped, "divider", revision, {"bench": "wide"}),
+        lambda: tools.compare(scoped, "divider", record["id"], record["id"], revision, revision),
+    ):
+        with pytest.raises(PermissionError, match="read denied"):
+            operation()
+
+
+def test_hosted_lab_entrypoints_do_not_settle_pending_audits(tmp_path, monkeypatch):
+    import anyio
+    from fastapi.testclient import TestClient
+
+    from tracecad.api import create_app
+    from tracecad.identity import scoped_store, tool_policy
+    from tracecad.identity.context import Principal, bind
+    from tracecad.mcp_server import create_server
+
+    store, revision, _ = companion_project(tmp_path)
+    scoped = ScopedStore(store)
+    pending = store.diagnostic_suites_dir("divider") / "audit-pending" / "pending.json"
+    pending.parent.mkdir(exist_ok=True)
+    pending.write_text('{"pending": true}')
+    calls = []
+    def authorize(name, role):
+        calls.append((name, role))
+    monkeypatch.setattr(policy, "authorize", authorize)
+    monkeypatch.setattr(tool_policy, "authorize", authorize)
+    original_connect = db.connect
+
+    def readonly_connect(*args, **kwargs):
+        if kwargs.get("write"):
+            pytest.fail("lab read must not open a write transaction")
+        return original_connect(*args, **kwargs)
+
+    monkeypatch.setattr(db, "connect", readonly_connect)
+    monkeypatch.setattr(scoped_store, "connect", readonly_connect)
+    server = create_server(scoped, hosted=True)
+    client = TestClient(create_app(scoped, None), base_url="http://localhost")
+    principal = Principal(db="unused", user_id="viewer", site_role="member", source="mcp")
+
+    async def call():
+        return await server.call_tool("lab_inspect", {"name": "divider", "revision": revision})
+
+    with bind(principal):
+        result = anyio.run(call)
+        payload = result[1] if isinstance(result, tuple) else json.loads(result[0].text)
+        assert payload["revision"] == revision
+        assert pending.read_text() == '{"pending": true}'
+        response = client.get("/api/projects/divider/lab", params={"revision": revision})
+    assert response.status_code == 200
+    assert response.json()["revision"] == revision
+    assert pending.read_text() == '{"pending": true}'
+    assert calls and all(call == ("divider", "read") for call in calls)
 
 
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")

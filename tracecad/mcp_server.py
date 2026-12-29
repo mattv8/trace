@@ -3,6 +3,7 @@
 import difflib
 import inspect
 import json
+import logging
 import os
 import shlex
 import tempfile
@@ -19,6 +20,7 @@ from pydantic import Strict, WithJsonSchema
 from . import field_store, lab, lab_runs, review
 from . import project_notes as notes
 from . import system_notes as own_notes
+from .engine import prune_orphaned_net_widths
 from .identity import snapshot_tickets
 from .identity.accounting import run_simulation
 from .identity.context import current
@@ -32,6 +34,7 @@ from .lab_runs.texts import invalid_text
 from .onboarding import mcp_workspace_status, sanitize_base_url
 from .parts import create_lookup
 from .review_prompt import REVIEW_PROMPT
+from .sim import diagnostic_suite
 from .sim import tools as simulation
 from .store import RevisionConflict, Store
 from .system_notes_guide import ADD_PARTS_PROMPT, SETUP_PROMPT
@@ -240,7 +243,8 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def project_rules(name: str, expected: str, rules: dict | None) -> dict:
-        """Replace the rules the design states for itself; null removes them. See design_schema."""
+        """Replace rules, or remove them with null. See design_schema for routed_paths: from_pad, to_pad,
+        max_length_mm, max_vias and optional return_path."""
         return jobs.refreshed(store.save({**design_at(name, expected), "rules": rules}, expected))
 
     @expose
@@ -360,7 +364,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         """
         from .git_tracking import snapshot_manifest
 
-        manifest = snapshot_manifest(store, name, revision)
+        manifest = snapshot_manifest(store, name, revision, hosted=hosted)
         member = current()
         if member:
             ticket = snapshot_tickets.issue(member.user_id, name, revision)
@@ -430,6 +434,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         """
         design = design_at(name, expected)
         replace_components(design, upsert, remove)
+        prune_orphaned_net_widths(design)
         return jobs.refreshed(store.save(design, expected))
 
     def replace_components(design: dict, upsert: list[dict], remove: list[str]) -> None:
@@ -504,7 +509,9 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
         On four layers you can supply your own routing as
         {segments: [[net,x1,y1,x2,y2,layer], ...], vias: [[net,x,y], ...]} in mm, with every net that has two or more
-        pads, unchanged copper included; Trace sets each track's width from its net name. Omit fingerprint to bind to the
+        pads, unchanged copper included. An optional seventh segment element gives width_mm:
+        [net,x1,y1,x2,y2,layer,width_mm]. Optional net_widths_mm maps net names to widths; both widths are
+        0.20–10.0 mm. Otherwise Trace resolves each track's width from its net name. Omit fingerprint to bind to the
         edited pads; a supplied fingerprint must match. No autoroute fallback.
 
         A rejected answer lists up to 50 problems of the copper at once, distances with the gap that was measured. While a
@@ -637,10 +644,11 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def lab_inspect(name: str, revision: str | None = None) -> dict[str, object]:
-        """Return model coverage, simulator availability, revision and default settings."""
+        """Return model coverage, simulator availability, revision and default settings. Companion diagnostic suites
+        use diagnostic_suite_read/apply/copy/history/restore; diagnostic benches never gate manufacturing sign-off."""
         from .lab import inspect_lab
 
-        project = store.inspect(name, revision)
+        project = (store.inspect_readonly if hasattr(store, "inspect_readonly") else store.inspect)(name, revision)
         simulation.check_private(project["design"], hosted)
         return {**inspect_lab(store, name, project["revision"]), "max_seconds": lab_runs.limit(store, name)}
 
@@ -690,7 +698,8 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         gen_high, gen_amplitude, gen_offset; gen_frequency_hz, gen_duty_pct, gen_delay_s, gen_width_s, gen_period_s,
         gen_rise_s, gen_fall_s; gen_points "time,value;..."; gen_resistance_ohm; gen_replaces, the id of the bench
         source it stands in for. Values are SI. A run with a generator is no qualification evidence. On a routed board
-        the fields follow by themselves: see lab_fields.
+        the fields follow by themselves: see lab_fields. Companion diagnostic suites use
+        diagnostic_suite_read/apply/copy/history/restore; diagnostic benches never gate manufacturing sign-off.
         """
         return await run_in_queue(name, lambda: lab_order(name, revision, settings, max_seconds, "lab"))
 
@@ -738,13 +747,15 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         """Read currents and fields on the copper for a stored Lab result (default: the newest): state, reason, summary
         and the ranked places as text. With net, only that net's places plus its impedance. The calculation starts by
         itself after each lab_run or simulation_submit of a routed general circuit; while state is waiting, recording or
-        calculating, ask again. Several quick runs keep only the newest request. Calculated, never measured."""
+        calculating, ask again. Several quick runs keep only the newest request. Pass simulation_submit's lab_result,
+        not its simulation summary id. Calculated, never measured."""
         return field_store.describe(store, name, result or field_store.newest(store, name), net)
 
     @expose
     def lab_fields_run(name: str, result: str | None = None, options: dict | None = None, stop: bool = False) -> dict[str, object]:
         """Start or restart the field calculation of a stored Lab result (default: the newest), then poll lab_fields.
-        With stop=true, end it instead; fields that were ready before come back.
+        With stop=true, end it instead; fields that were ready before come back. Pass simulation_submit's lab_result,
+        not its simulation summary id. Explicit requests are protected from automatic eviction, up to 8 waiting per project.
 
         All options may be left out: detail standard or fine; mesh_mm; refine, a list of {net or ref or box_mm, mesh_mm};
         max_seconds; stack with layers {name: [depth_mm, thickness_mm]}, resistivity_ohm_m, temperature_c, via_plating_mm,
@@ -815,11 +826,77 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
         return status(store, name, id)
 
+    def suite_result(operation, *args, **kwargs):
+        try:
+            return operation(*args, **kwargs)
+        except FileNotFoundError:
+            raise ValueError("diagnostic suite snapshot not found") from None
+        except OSError as error:
+            logging.getLogger(__name__).warning("Diagnostic suite error: %s", type(error).__name__)
+            raise ValueError("diagnostic suite storage error") from None
+
+    def suite_project(name: str, revision: str | None) -> dict:
+        try:
+            return store.inspect(name, revision)
+        except FileNotFoundError:
+            raise ValueError("project or revision not found") from None
+        except OSError as error:
+            logging.getLogger(__name__).warning("Diagnostic suite error: %s", type(error).__name__)
+            raise ValueError("diagnostic suite storage error") from None
+
+    @expose
+    def diagnostic_suite_read(name: str, revision: str | None = None) -> dict:
+        """Read a revision-keyed companion. Suites never modify design.json, advance head.json, withdraw sign-off,
+        drop firmware, or gate manufacturing export."""
+        project = suite_project(name, revision)
+        simulation.check_private(project["design"], hosted)
+        return suite_result(diagnostic_suite.current, store, name, project["revision"])
+
+    @expose
+    def diagnostic_suite_apply(name: str, revision: str, spec: dict, expected_digest: str | None = None,
+                               note: str | None = None) -> dict:
+        """Apply a revision-keyed companion without modifying design.json, advancing head.json, withdrawing sign-off,
+        dropping firmware, or gating manufacturing export."""
+        project = suite_project(name, revision)
+        simulation.check_private(project["design"], hosted)
+        return suite_result(diagnostic_suite.apply, store, name, project["revision"], spec, expected_digest, note=note)
+
+    @expose
+    def diagnostic_suite_copy(name: str, revision: str, from_revision: str, expected_digest: str | None = None,
+                              note: str | None = None) -> dict:
+        """Copy a revision-keyed companion without modifying design.json, advancing head.json, withdrawing sign-off,
+        dropping firmware, or gating manufacturing export."""
+        target = suite_project(name, revision)
+        source = suite_project(name, from_revision)
+        simulation.check_private(target["design"], hosted)
+        simulation.check_private(source["design"], hosted)
+        return suite_result(diagnostic_suite.copy_from, store, name, target["revision"], source["revision"],
+                            expected_digest, note=note)
+
+    @expose
+    def diagnostic_suite_history(name: str, revision: str | None = None) -> list[dict]:
+        """Read revision-keyed companion history. Suites never modify design.json, advance head.json, withdraw sign-off,
+        drop firmware, or gate manufacturing export."""
+        project = suite_project(name, revision)
+        simulation.check_private(project["design"], hosted)
+        return suite_result(diagnostic_suite.history, store, name, project["revision"])
+
+    @expose
+    def diagnostic_suite_restore(name: str, revision: str, target_digest: str, expected_digest: str | None = None,
+                                 note: str | None = None) -> dict:
+        """Restore a revision-keyed companion without modifying design.json, advancing head.json, withdrawing sign-off,
+        dropping firmware, or gating manufacturing export."""
+        project = suite_project(name, revision)
+        simulation.check_private(project["design"], hosted)
+        return suite_result(diagnostic_suite.restore, store, name, project["revision"], target_digest, expected_digest,
+                            note=note)
+
     @expose
     def simulation_inspect(name: str, revision: str | None = None) -> dict:
         """Show benches, corners and model coverage for a revision's simulation_spec. Parts without a bound model appear
         as missing; bind them with model_bind before trusting a result. qualification lists what the design still lacks
-        for manufacturing, before any approval exists."""
+        for manufacturing, before any approval exists. Companion diagnostic suites use
+        diagnostic_suite_read/apply/copy/history/restore; diagnostic benches never gate manufacturing sign-off."""
         return simulation.inspect_design(store, name, revision, hosted=hosted)
 
     @expose
@@ -845,13 +922,15 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
     def testbench_apply(name: str, expected: str, spec: dict) -> dict:
         """Replace the whole simulation_spec: read the current one with schematic_read and send it back changed, or its
         bindings are lost. A bench's assertions apply to all its corners, so a condition with another expected result,
-        such as a deliberate overload, needs its own bench. Follow with simulation_inspect."""
+        such as a deliberate overload, needs its own bench. Follow with simulation_inspect. Companion diagnostic suites
+        use diagnostic_suite_read/apply/copy/history/restore; diagnostic benches never gate manufacturing sign-off."""
         return simulation.testbench_apply(store, name, expected, spec, hosted=hosted)
 
     @expose
     def simulation_compile(name: str, revision: str | None = None, settings: dict | None = None) -> dict:
         """Compile one bench and corner from settings {bench, corner?}, and a signal generator from the gen_ keys of
-        lab_run. Returns a summary, never the deck."""
+        lab_run. Returns a summary, never the deck. Companion diagnostic suites use
+        diagnostic_suite_read/apply/copy/history/restore; diagnostic benches never gate manufacturing sign-off."""
         return run_simulation(name, "compile", lambda: simulation.compile_design(
             store, name, revision, settings, hosted=hosted))
 
@@ -860,7 +939,8 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
                                 max_seconds: Seconds | None = None) -> dict:
         """Run settings {bench, corner?} and store a bounded result. Returns its id and summary, or after 25 s a run:
         lab_run_status then gives both once it is done. The gen_ keys of lab_run connect a signal generator, which the
-        summary describes in generator."""
+        summary describes in generator. lab_result is non-null when stored; pass lab_result, not the summary id,
+        to lab_fields or lab_fields_run."""
         return await run_in_queue(name, lambda: submission_order(name, revision, settings, max_seconds))
 
     @expose

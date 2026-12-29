@@ -28,7 +28,7 @@ export function LabResultList({ results, revision, selected, fresh, loading, err
   if (unsupported && !results.length && !loading && !error) return null
   const groups = groupResults(results, revision)
   const now = new Date()
-  const row = (result: LabResultSummary, older: boolean) => <button type="button" className="list-row lab-result-row" data-lab-result={result.id} key={result.id} aria-current={selected === result.id} onClick={() => onSelect(result.id)}>
+  const row = (result: LabResultSummary, older: boolean) => <button type="button" className="list-row lab-result-row" data-lab-result={result.id} data-result-purpose={result.purpose ?? 'release'} key={result.id} aria-current={selected === result.id} onClick={() => onSelect(result.id)}>
     <span className="lab-result-title">
       <span>{resultTitle(result)}</span>
       {fresh.has(result.id) && <span className="badge" data-status="info" data-variant="tag">New</span>}

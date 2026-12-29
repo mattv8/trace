@@ -1,5 +1,17 @@
 # Simulate a new circuit
 
+## Companion diagnostic suites
+
+The `diagnostic_suite_read`, `diagnostic_suite_apply`, `diagnostic_suite_copy`,
+`diagnostic_suite_history` and `diagnostic_suite_restore` tools and corresponding HTTP endpoints manage companion
+diagnostic benches in immutable, revision-keyed snapshots. Editing a suite does not
+change the design revision or release coverage. Diagnostic runs are separate from
+the strictly release-only qualification gate; they cannot satisfy or block it.
+
+Packaged device results include bounded `device_provenance`. The
+`tlv803ea29dckr` behavioral model is unverified and is not qualification eligible.
+Read model limitations before interpreting a result.
+
 Use `simulation_spec` to describe electrical behavior separately from board
 placement. It takes precedence over legacy `simulation` targets, the built-in
 circuit models and the passive R/C profile. A built-in circuit model is written

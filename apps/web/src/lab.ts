@@ -6,6 +6,9 @@ export type LabSettings = Record<string, string | number>
 
 // The page reads only `general` and `unsupported`; any other name is a circuit model's, and its rows come from `fields`.
 export type LabProfile = 'general' | 'unsupported' | (string & {})
+export type BenchPurpose = 'release' | 'diagnostic'
+export type LabDiagnosticSuite = { digest: string | null; benches: LabBench[]; requirements: Record<string, string> }
+export type LabDeviceProvenance = { model: string; version: string; digest: string; mpn: string; footprint: string; pins: Record<string, string>; source: string; verified: boolean; limitations?: string[] }
 
 export type LabModel = {
   ref: string
@@ -15,6 +18,10 @@ export type LabModel = {
   private?: boolean
   verified?: boolean
   limitations?: string[]
+  digest?: string
+  mpn?: string | null
+  footprint?: string | null
+  pins?: Record<string, string>
 }
 
 export type LabBackend = {
@@ -27,6 +34,7 @@ export type LabBenchSource = { id: string; net: string; value: number | null; re
 
 export type LabBench = {
   id: string
+  purpose?: BenchPurpose
   corners: string[]
   analysis?: string
   duration_s?: number | null
@@ -75,6 +83,7 @@ export type LabInfo = {
   backends: LabBackend[]
   defaults: LabSettings
   benches?: LabBench[]
+  diagnostic_suite?: LabDiagnosticSuite
   diagnostics?: LabDiagnostic[]
   coverage?: LabCoverage
 }
@@ -113,6 +122,9 @@ export type LabStimulus =
 
 export type LabReport = {
   revision: string
+  purpose?: BenchPurpose
+  diagnostic_suite_digest?: string | null
+  device_provenance?: Record<string, LabDeviceProvenance>
   settings: LabSettings
   status: 'partial' | 'simulated' | 'unavailable'
   engine: string
@@ -132,7 +144,7 @@ export type LabReport = {
   coverage?: LabCoverage
 }
 
-export type LabResultSummary = { id: string; revision: string; created: string; source: 'page' | 'agent' | 'cli'; status: LabReport['status'] | null; engine: string | null; axis: string | null; settings: LabSettings | null; checks: { pass: number; fail: number; unknown: number }; check_status: Record<string, 'pass' | 'fail' | 'unknown'>; traces: string[]; points: number; waveform_sha256: string | null; fault_case?: string; stimulus_sha256?: string | null; fields?: FieldRunState; fields_code?: string | null; run_seconds?: number }
+export type LabResultSummary = { id: string; revision: string; created: string; source: 'page' | 'agent' | 'cli'; status: LabReport['status'] | null; engine: string | null; axis: string | null; settings: LabSettings | null; checks: { pass: number; fail: number; unknown: number }; check_status: Record<string, 'pass' | 'fail' | 'unknown'>; traces: string[]; points: number; waveform_sha256: string | null; fault_case?: string; stimulus_sha256?: string | null; fields?: FieldRunState; fields_code?: string | null; run_seconds?: number; purpose?: BenchPurpose; diagnostic_suite_digest?: string | null }
 export type LabStoredResult = { id: string; revision: string; created: string; source: LabResultSummary['source']; report: LabReport; additional_diagnostics?: LabDiagnostic[] }
 
 export type LabRunState = 'waiting' | 'running' | 'done' | 'stopped' | 'limit' | 'memory' | 'failed' | 'interrupted'

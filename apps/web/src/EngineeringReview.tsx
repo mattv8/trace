@@ -7,6 +7,7 @@ import {
 } from './engineeringReview'
 import type { EngineeringReviewState } from './useEngineeringReview'
 import type { PackageView } from './package'
+import { RoutePair, routeWord } from './routedPathUi'
 import './EngineeringReview.css'
 
 function TagBadge({ tag }: { tag: Tag }) {
@@ -229,6 +230,9 @@ function FindingRow({ item, finding, onOpenRef }: { item: ReviewItem; finding: R
           : <button className="btn mono" data-variant="link" type="button" aria-label={`Show ${ref} on PCB`} onClick={() => onOpenRef(ref)}>{`${ref} ↗`}</button>)}
       </p>
       <p className="review-text">{findingText(item, finding)}</p>
+      {finding.rule_id && <p className="review-text">Rule: <span className="mono">{finding.rule_id}</span></p>}
+      {finding.routed_path && <p className="review-text"><RoutePair from={finding.routed_path.from_pad} to={finding.routed_path.to_pad} />: {routeWord(finding.routed_path)}</p>}
+      {Boolean(finding.benches?.length) && <p className="review-text">Benches: {finding.benches?.join(', ')}</p>}
     </div>
     {finding.accepted && <span className="badge" data-status="neutral" data-variant="tag">Accepted</span>}
   </div>

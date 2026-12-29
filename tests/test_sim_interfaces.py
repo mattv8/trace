@@ -83,7 +83,7 @@ def fake_service(monkeypatch, **functions):
 
 
 def fake_lab(monkeypatch, report):
-    monkeypatch.setattr(lab, "_analyze", lambda design, settings, *_: report(SimpleNamespace(settings=settings)))
+    monkeypatch.setattr(lab, "_analyze", lambda design, settings, *_, **__: report(SimpleNamespace(settings=settings)))
 
 
 def run_report(check_status="pass", digest="c" * 64, extra=None):

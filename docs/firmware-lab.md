@@ -1,5 +1,15 @@
 # Firmware Lab
 
+## Reuse across projects
+
+`firmware_reuse` can copy firmware and compatible scenarios between projects with
+the same owner. The caller needs run access to the source and write access to the
+destination. Scenarios with a `signal_mismatch` are skipped. Source provenance is
+redacted when the reader cannot access the source project.
+
+Verified images can use hardlinks; owner storage accounting deduplicates by
+device and inode. If hardlinking fails, a charged copy is used instead.
+
 Firmware Lab runs bounded instruction emulation for a revision of a design.
 It records modeled digital GPIO observations, not electrical behavior or proof
 that physical hardware works. Run only trusted firmware and trusted QEMU images.

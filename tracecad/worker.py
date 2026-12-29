@@ -20,6 +20,7 @@ from pypdf import PdfWriter
 from pypdf.errors import PyPdfError
 from shapely.geometry import Polygon, box
 
+from . import routed_paths
 from .kicad_libraries import prepare_libraries
 from .manufacturing import qualify
 from .sim.parasitics.board_check import board_findings
@@ -42,6 +43,9 @@ SVG_STROKE_WIDTH = re.compile(rf"\s*({SVG_NUMBER})(?:mm|px)?\s*", re.IGNORECASE)
 SVG_COLOR = re.compile(r"#[0-9a-f]{3}(?:[0-9a-f]|[0-9a-f]{3}(?:[0-9a-f]{2})?)?\Z", re.IGNORECASE)
 # kicad-cli exports schematics using the default colour theme.
 SCHEMATIC_WIRE_COLOR = "#009600"
+# Jobs that measure routed paths on the verified refilled board. Only checks and manufacturing turn them into findings.
+ROUTED_PATH_KINDS = frozenset({"checks", "manufacturing", "preview", "route_candidate"})
+ROUTED_PATH_FINDING_KINDS = frozenset({"checks", "manufacturing"})
 
 
 def _schematic_wire_counts(schematic: Path, svg: Path) -> tuple[int, int]:
@@ -576,7 +580,7 @@ def _copy_source(source: Path, work: Path) -> None:
 def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] | None = None,
             *, revision: str = "", firmware: dict | None = None, first_article: dict | None = None) -> dict:
     """Execute an isolated, finite set of commands and return truthful status."""
-    if kind not in {"checks", "preview", "manufacturing"}:
+    if kind not in {"checks", "preview", "manufacturing", "route_candidate"}:
         return {"status": "failed", "findings": [_finding("error", "unknown_job", f"Unknown job kind: {kind}")]}
     cli = os.environ.get("KICAD_CLI", "kicad-cli")
     executable = shutil.which(cli)
@@ -625,6 +629,13 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
             if job.board_filled:
                 job.findings.extend(_ground_plane_findings(work / "board.kicad_pcb", design))
                 shutil.copyfile(work / "board.kicad_pcb", artifacts / "board.kicad_pcb")
+            routed = None
+            # Only a verified refill is measured: an unverified rewrite of the board is never published.
+            if job.board_filled and kind in ROUTED_PATH_KINDS and (design.get("rules") or {}).get("routed_paths"):
+                routed = routed_paths.evaluate_file(work / "board.kicad_pcb", design, revision=revision or None)
+                # A candidate stays ready while its routed paths are fixed, so pcb_route_apply can still save it.
+                if kind in ROUTED_PATH_FINDING_KINDS:
+                    job.findings.extend(routed_paths.findings_for_evaluation(routed))
             gate = None
             if kind == "preview" and job.board_filled:
                 job.preview(layers)
@@ -644,6 +655,8 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
             # Optional: warnings about simulated copper change neither the status nor any file.
             copper = board_findings(design, work / "board.kicad_pcb") if job.board_filled and not job.failed else []
             result = {"status": status, "findings": [*job.findings, *copper]}
+            if routed is not None:
+                result["routed_paths"] = routed
             if gate:
                 result["gate"] = gate
                 if gate["status"] == "eligible" and not job.failed:

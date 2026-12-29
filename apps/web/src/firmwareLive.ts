@@ -23,7 +23,7 @@ export type FirmwareRunKind = 'qualification' | 'experiment' | 'start' | 'live'
 export type FirmwareRun = { /** Its place in the order in which the project's runs were made. */ seq?: number; id: string; revision: string; ref: string; target: string; image: string; scenario: FirmwareScenario; digest?: string; kind: FirmwareRunKind; origin: 'hosted' | 'local'; status: string; checks: { status: string; detail: string; kind?: string; elapsed_ms?: number; report?: Record<string, unknown> }[]; injectable?: number[]
   /** Only in the answer for one run, null for a run from before the time limit. */
   work?: LabFirmwareRun | null }
-export type FirmwareUpload = { image: string; uploaded: string | null; from_revision: string | null }
+export type FirmwareUpload = { image: string; uploaded: string | null; from_revision?: string | null; source_project?: string; source_revision?: string; source_ref?: string; source_redacted?: boolean }
 export type FirmwareTimes = { submitted: string | null; started: string | null; finished: string | null }
 export type FirmwareAssignment = { image: string; target: string; ref: string; revision: string }
 export type FirmwareSerial = { text: string; bytes: number; truncated: boolean }
@@ -32,7 +32,7 @@ export type FirmwareSerialPage = { data: string; next: number; more: boolean; by
 /** How runs ended, by their id. */
 export type FirmwareEndings = Record<string, LabRunReasonCode>
 export type FirmwareHistory = { revision: string; older: FirmwareRun[]; times: Record<string, FirmwareTimes>; endings?: FirmwareEndings; reusable: Record<string, { revision: string; image: string; uploaded: string | null; scenarios: string[] }> }
-export type FirmwareReuse = { revision: string; ref: string; target: string; image: string; scenarios: string[]; skipped: { id: string; code: string }[] }
+export type FirmwareReuse = { revision: string; ref: string; target: string; image: string; scenarios?: string[]; copied?: string[]; from_project?: string; from_revision?: string; from_ref?: string; skipped: { id: string; code: string; detail?: string }[] }
 export type HumanIoPart = { ref: string; kind: 'led' | 'relay' | 'button' | 'reset'; label: string; mcu: string | null; gpio: number | null; net: string | null; active: 0 | 1 | null; released: 0 | 1 | null; pull: boolean | null; via: string | null; strap: boolean; traced: boolean; reason: string | null }
 export type LiveSessionState = { began: string | null; elapsed_ms: number | null; limit_ms: number; reached_ns?: number | null; stopping: boolean; ended: string | null; reason: string | null }
 export type SessionPhase = 'off' | 'waiting' | 'starting' | 'on' | 'stopping'

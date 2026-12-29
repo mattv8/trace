@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -99,6 +100,12 @@ class ScopedStore:
         authorize(name, "read")
         return self._store.source(name, revision)
 
+    def inspect_readonly(self, name: str, revision: str | None = None) -> dict:
+        from .policy import authorize
+
+        authorize(name, "read")
+        return self._store.inspect(name, revision)
+
     def designs(self, name: str, revision: str, limit: int = HISTORY_LIMIT) -> Iterator[tuple[str, dict | None, dict[str, str]]]:
         """Authorize immediately, then walk the project's revision designs."""
         from .policy import authorize
@@ -165,6 +172,112 @@ class ScopedStore:
 
         authorize(name, "read")
         return self._store.notes_dir(name)
+
+    def diagnostic_suites_dir_readonly(self, name: str) -> Path:
+        from .policy import authorize
+
+        authorize(name, "read")
+        return self._store.diagnostic_suites_dir(name)
+
+    def diagnostic_suites_dir(self, name: str) -> Path:
+        from .policy import authorize
+
+        authorize(name, "read")
+        root = self._store.diagnostic_suites_dir(name)
+        if self._pending_diagnostic(root):
+            principal = require()
+            with connect(principal.db, write=True) as conn:
+                project_id, _ = project_access(conn, name, principal.user_id, "read", lock=True)
+                acknowledged = self._recover_diagnostic(conn, root, project_id)
+            self._remove_diagnostic_receipts(acknowledged)
+        return root
+
+    @staticmethod
+    def _pending_diagnostic(root: Path) -> list[Path]:
+        return sorted((root / "audit-pending").glob("*.json"))
+
+    @staticmethod
+    def _remove_diagnostic_receipts(paths: list[Path]) -> None:
+        if not paths:
+            return
+        from tracecad.sim.diagnostic_suite import _acknowledge_audits
+
+        try:
+            _acknowledge_audits(paths[0].parent.parent, [path.stem for path in paths])
+        except (OSError, sqlite3.Error) as error:
+            _LOG.warning("Could not acknowledge diagnostic suite audit receipts: %s", type(error).__name__)
+            return
+        for path in paths:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                _LOG.warning("Could not remove diagnostic suite audit receipt %s: %s", path.name, type(error).__name__)
+
+    @classmethod
+    def _recover_diagnostic(cls, conn, root: Path, project_id, *, exclude=()) -> list[Path]:
+        from tracecad.sim.diagnostic_suite import _audit_receipts
+
+        paths = [path for path in cls._pending_diagnostic(root) if path not in exclude]
+        for path in paths:
+            _identifier(path.stem)
+            if path.is_symlink():
+                raise ValueError("invalid diagnostic suite attribution")
+        receipts = _audit_receipts(root, [path.stem for path in paths])
+        for path in paths:
+            receipt = receipts.get(path.stem)
+            if receipt is None:
+                continue
+            try:
+                pending = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                continue
+            if (receipt["project_id"] != project_id or not isinstance(receipt["user_id"], str)
+                    or receipt["source"] not in {"web", "mcp", "api", "cli"}
+                    or not isinstance(receipt["created_at"], int) or not isinstance(pending, dict)
+                    or any(pending.get(key) != value for key, value in receipt.items())):
+                raise ValueError("invalid diagnostic suite attribution")
+            _identifier(receipt["id"])
+            _identifier(receipt["revision"])
+            conn.execute(
+                """INSERT INTO audit_events
+                   (id,actor_user_id,project_id,action,target_type,target_id,source,outcome,created_at,metadata_json)
+                   VALUES (%s,%s,%s,'project.diagnostic_suite.save','revision',%s,%s,'success',%s,'{}'::jsonb)
+                   ON CONFLICT (id) DO NOTHING""",
+                (receipt["id"], receipt["user_id"], project_id, receipt["revision"],
+                 receipt["source"], receipt["created_at"]),
+            )
+        return paths
+
+    @contextmanager
+    def diagnostic_suite_write(self, name: str, revision: str):
+        from tracecad.sim.diagnostic_suite import _AUDIT_RECEIPT
+
+        principal = require()
+        finished = False
+        acknowledged = []
+        try:
+            with connect(principal.db, write=True) as conn:
+                project_id, _ = project_access(conn, name, principal.user_id, "write", lock=True)
+                root = self._store.diagnostic_suites_dir(name)
+                if self._pending_diagnostic(root):
+                    acknowledged.extend(self._recover_diagnostic(conn, root, project_id))
+                receipt = {**self._receipt(project_id, principal, "project.diagnostic_suite.save"), "id": uid()}
+                token = _AUDIT_RECEIPT.set(receipt)
+                try:
+                    with self._store.diagnostic_suite_write(name, revision) as location:
+                        yield location
+                        finished = True
+                        acknowledged.extend(self._recover_diagnostic(conn, location[0], project_id, exclude=acknowledged))
+                finally:
+                    _AUDIT_RECEIPT.reset(token)
+            self._remove_diagnostic_receipts(acknowledged)
+        except psycopg.Error as error:
+            if not finished:
+                raise
+            _LOG.warning("Diagnostic suite identity transaction for %s user %s revision %s: %s",
+                         name, principal.user_id, revision, type(error).__name__)
 
     @contextmanager
     def notes_write(self, name: str, *, removing: str | None = None):

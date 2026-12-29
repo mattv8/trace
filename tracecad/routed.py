@@ -16,15 +16,13 @@ from shapely.strtree import STRtree
 from .multilayer import (
     CLEARANCE_MM,
     EDGE_CLEARANCE_MM,
+    HOLE_CLEARANCE_MM,
     LAYERS,
-    POWER_WIDTH_MM,
-    SIGNAL_WIDTH_MM,
     VIA_DRILL_MM,
     VIA_RADIUS_MM,
-    _is_power,
     _pad_layers,
 )
-from .routing import HOLE_CLEARANCE_MM, pad_copper
+from .routing import pad_copper
 
 MAX_CHECKS = 1_000_000
 MAX_REPORTED = 50
@@ -97,12 +95,16 @@ def unlisted_as_no_connects(pads):
     return [pad if pad["net"] else {**pad, "net": f"unconnected-(unlisted-{index})"} for index, pad in enumerate(pads)]
 
 
-def validate(routing, pads, keepouts, width, height):
+def validate(routing, pads, keepouts, width, height, *, strict=False, unplated_holes=None):
     """Check geometry and omitted nets. Native DRC must still prove connectivity."""
     nets = Counter(pad["net"] for pad in pads if pad["net"])
     traces, vias, copper, unreadable = _read(routing, nets)
+    unknown = set(routing.get("net_widths_mm") or {}) - nets.keys() if strict else set()
+    if unknown:
+        unreadable.append(_Unreadable("net_widths_mm names unknown nets: {}.", (", ".join(sorted(unknown)),)))
     findings = _reported(chain(unreadable, _missing(nets, pads, copper),
-                               _too_close(copper, pads, keepouts, width, height)))
+                               _too_close(copper, pads, keepouts, width, height, strict=strict,
+                                          unplated_holes=unplated_holes)))
     return ([], [], findings) if findings else (traces, vias, [])
 
 
@@ -113,9 +115,10 @@ def _finding(text):
 class _Unreadable(NamedTuple):
     template: str
     args: tuple = ()
+    metadata: dict | None = None
 
     def finding(self):
-        return _finding(self.template.format(*self.args))
+        return _finding(self.template.format(*self.args)) | (self.metadata or {})
 
 
 class _Missing(NamedTuple):
@@ -133,6 +136,12 @@ class _Piece(NamedTuple):
     radius: float
     layers: set[int]
     is_via: bool
+    segment_index: int | None = None
+    via_index: int | None = None
+
+    @property
+    def width_mm(self):
+        return self.radius * 2
 
     def name(self, net):
         return _via_name(self) if self.is_via else _track_name(self)
@@ -142,7 +151,7 @@ class _Piece(NamedTuple):
 
     def other_width(self, piece):
         if not self.is_via and self.net != piece.net and self.radius != piece.radius:
-            return f" and {self.net} tracks {_number(self.radius * 2)} mm"
+            return f" and the {self.net} track {_number(self.width_mm)} mm"
         return ""
 
 
@@ -228,11 +237,18 @@ class _TooClose(NamedTuple):
         if piece.is_via and other.own_via_clearance(piece.net):
             text += " Vias keep this distance from every pad and via, also of their own net."
         if not piece.is_via and not isinstance(other, _Edge):
-            text += f" Trace draws {piece.net} tracks {_number(piece.radius * 2)} mm{other.other_width(piece)} wide."
+            text += f" Trace draws this {piece.net} track {_number(piece.width_mm)} mm{other.other_width(piece)} wide."
         finding = _finding(text) | {"net": piece.net, "at": [round(point.x, 4), round(point.y, 4)],
                                     "gap_mm": gap, "clearance_mm": self.required, "against": against}
         if layer:
             finding["layer"] = layer
+        if piece.is_via:
+            finding.update(via_index=piece.via_index, diameter_mm=piece.width_mm)
+        else:
+            finding.update(segment_index=piece.segment_index, width_mm=piece.width_mm)
+        if isinstance(other, _Piece):
+            finding["other_via_index" if other.is_via else "other_segment_index"] = (
+                other.via_index if other.is_via else other.segment_index)
         return finding
 
 
@@ -257,8 +273,12 @@ def _reported(problems):
 
 
 def _read(routing, nets):
+    from .engine import resolve_track_width
+
     traces, vias, copper, unreadable = [], [], [], []
-    for index, (net, x1, y1, x2, y2, layer) in enumerate(routing["segments"]):
+    for index, segment in enumerate(routing["segments"]):
+        net, x1, y1, x2, y2, layer = segment[:6]
+        thickness = resolve_track_width(net, segment, routing)
         if net not in nets:
             error = _Unreadable("Segment {} names the net {}, which no pad is on.", (index, net))
         elif layer not in LAYERS:
@@ -268,18 +288,18 @@ def _read(routing, nets):
         elif (x1, y1) == (x2, y2):
             error = _Unreadable("Segment {} of net {} has no length.", (index, net))
         else:
-            thickness = POWER_WIDTH_MM if _is_power(net) else SIGNAL_WIDTH_MM
             shape = LineString([(x1, y1), (x2, y2)])
             traces.append((net, (x1, y1), (x2, y2), thickness, layer))
-            copper.append(_Piece(net, shape, thickness / 2, {LAYERS.index(layer)}, False))
+            copper.append(_Piece(net, shape, thickness / 2, {LAYERS.index(layer)}, False, index))
             continue
-        unreadable.append(error)
+        unreadable.append(error._replace(metadata={"segment_index": index, "width_mm": thickness}))
     for index, (net, x, y) in enumerate(routing["vias"]):
         if net not in nets:
-            unreadable.append(_Unreadable("Via {} names the net {}, which no pad is on.", (index, net)))
+            unreadable.append(_Unreadable("Via {} names the net {}, which no pad is on.", (index, net),
+                                          {"via_index": index, "diameter_mm": 2 * VIA_RADIUS_MM}))
             continue
         vias.append((net, x, y))
-        copper.append(_Piece(net, Point(x, y), VIA_RADIUS_MM, set(range(4)), True))
+        copper.append(_Piece(net, Point(x, y), VIA_RADIUS_MM, set(range(4)), True, None, index))
     return traces, vias, copper, unreadable
 
 
@@ -293,29 +313,38 @@ def _missing(nets, pads, copper):
         yield _Missing(missing)
 
 
-def _too_close(copper, pads, keepouts, width, height):
+def _too_close(copper, pads, keepouts, width, height, *, strict=False, unplated_holes=None):
     board = box(EDGE_CLEARANCE_MM, EDGE_CLEARANCE_MM,
                 width - EDGE_CLEARANCE_MM, height - EDGE_CLEARANCE_MM)
     if width < 2 * EDGE_CLEARANCE_MM or height < 2 * EDGE_CLEARANCE_MM:
         yield _Unreadable("Board is too small for edge clearance.")
         return
+    legacy_holes = (unplated_holes or {}) if strict else {}
     holes = [(pad, pad["hole"]) for pad in pads if "hole" in pad]
     pads_end = len(copper) + len(pads)
     holes_start = pads_end + len(keepouts)
-    shapes = ([piece.shape for piece in copper] + [pad_copper(pad) for pad in pads]
+    shapes = ([piece.shape for piece in copper]
+              + [legacy_holes.get(index, pad_copper(pad)) if "hole" not in pad else pad_copper(pad)
+                 for index, pad in enumerate(pads)]
               + list(keepouts) + [hole.envelope for _, hole in holes])
-    tree = STRtree(shapes)
+    copper_bounds = []
+    for piece in copper:
+        min_x, min_y, max_x, max_y = piece.shape.bounds
+        margin = piece.radius
+        copper_bounds.append(box(min_x - margin, min_y - margin, max_x + margin, max_y + margin))
+    tree = STRtree(copper_bounds + shapes[len(copper):])
     copper_count = len(copper)
     checks = 0
-    for index, (net, shape, radius, layers, is_via) in enumerate(copper):
+    for index, piece in enumerate(copper):
+        net, shape, radius, layers, is_via = piece.net, piece.shape, piece.radius, piece.layers, piece.is_via
         if not board.buffer(-radius + EPSILON, join_style="mitre").covers(shape):
             endpoints = [Point(point) for point in shape.coords]
             point = min(endpoints, key=lambda p: min(p.x, p.y, width - p.x, height - p.y))
             gap = min(point.x, point.y, width - point.x, height - point.y) - radius
             outside = not (0 <= point.x <= width and 0 <= point.y <= height)
-            yield _TooClose(copper[index], _Edge(outside), point, gap, EDGE_CLEARANCE_MM)
+            yield _TooClose(piece, _Edge(outside), point, gap, EDGE_CLEARANCE_MM)
         min_x, min_y, max_x, max_y = shape.bounds
-        margin = radius + max(VIA_RADIUS_MM + CLEARANCE_MM, HOLE_CLEARANCE_MM)
+        margin = radius + max(CLEARANCE_MM, HOLE_CLEARANCE_MM)
         candidates = tree.query(box(min_x - margin, min_y - margin, max_x + margin, max_y + margin))
         checks += len(candidates)
         if checks > MAX_CHECKS:
@@ -323,18 +352,20 @@ def _too_close(copper, pads, keepouts, width, height):
         for candidate in candidates:
             if candidate >= holes_start:
                 pad, hole = holes[candidate - holes_start]
-                problem = _check_hole(copper[index], pad, hole)
+                problem = _check_hole(piece, pad, hole)
                 if problem:
                     yield problem
         for candidate in candidates:
             other = int(candidate)
+            required = CLEARANCE_MM
             if other >= holes_start:
                 continue
             if other < copper_count:
                 if other <= index:
                     continue
                 obj = copper[other]
-                other_net, other_shape, other_radius, other_layers, other_via = obj
+                other_net, other_shape, other_radius = obj.net, obj.shape, obj.radius
+                other_layers, other_via = obj.layers, obj.is_via
                 if net == other_net and not (is_via and other_via):
                     continue
                 if not layers.intersection(other_layers):
@@ -342,15 +373,17 @@ def _too_close(copper, pads, keepouts, width, height):
                 distance = radius + other_radius + CLEARANCE_MM
             elif other < pads_end:
                 pad = pads[other - copper_count]
-                obj = _Pad(pad)
+                other_shape = shapes[other]
+                obj = _Pad({**pad, "shape": other_shape})
                 other_radius = 0
+                if other - copper_count in legacy_holes and "hole" not in pad:
+                    required = HOLE_CLEARANCE_MM
                 if is_via:
-                    distance = radius + CLEARANCE_MM
+                    distance = radius + required
                 elif net == pad["net"] or not layers.intersection(_pad_layers(pad)):
                     continue
                 else:
-                    distance = radius + CLEARANCE_MM
-                other_shape = shapes[other]
+                    distance = radius + required
             else:
                 other_shape = shapes[other]
                 obj = _Keepout(other_shape)
@@ -358,7 +391,7 @@ def _too_close(copper, pads, keepouts, width, height):
                 distance = radius + CLEARANCE_MM
             measured = shape.distance(other_shape)
             if measured < distance - EPSILON:
-                yield _TooClose(copper[index], obj, None, measured - radius - other_radius, CLEARANCE_MM)
+                yield _TooClose(piece, obj, None, measured - radius - other_radius, required)
 
 
 def _check_hole(piece, pad, hole):

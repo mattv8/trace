@@ -45,7 +45,8 @@ export function LabFields({ info, settings, nets, onChange }: Props) {
   const bench = benches.find(item => item.id === settings.bench)
   const benchFields = () => {
     const errors = generalError(info, settings)
-    const benchOptions = benches.map(item => item.id)
+    const benchDescription = [errors.bench && `${id}-bench-error`, bench?.purpose === 'diagnostic' && 'lab-bench-purpose'].filter(Boolean).join(' ') || undefined
+    const options = (items: typeof benches) => items.map(item => <option key={item.id} value={item.id}>{item.id}</option>)
     const cornerOptions = bench?.corners ?? []
     const changeBench = (value: string) => {
       const next = benches.find(item => item.id === value)
@@ -55,12 +56,16 @@ export function LabFields({ info, settings, nets, onChange }: Props) {
     return <>
       <label data-lab-field="bench">
         <span>Testbench</span>
-        <select value={settings.bench ?? ''} onChange={event => changeBench(event.target.value)} aria-invalid={!!errors.bench} aria-describedby={errors.bench ? `${id}-bench-error` : undefined}>
+        <select value={settings.bench ?? ''} onChange={event => changeBench(event.target.value)} aria-invalid={!!errors.bench} aria-describedby={benchDescription}>
           {errors.bench && <option value="">Choose a testbench</option>}
-          {benchOptions.map(value => <option key={value} value={value}>{value}</option>)}
+          {benches.some(item => item.purpose === 'diagnostic') ? <>
+            <optgroup label="Release">{options(benches.filter(item => (item.purpose ?? 'release') === 'release'))}</optgroup>
+            <optgroup label="Diagnostic">{options(benches.filter(item => item.purpose === 'diagnostic'))}</optgroup>
+          </> : options(benches)}
         </select>
         {errors.bench && <span className="lab-field-error" id={`${id}-bench-error`}>{errors.bench}</span>}
       </label>
+      {bench?.purpose === 'diagnostic' && <p id="lab-bench-purpose" data-bench-purpose="diagnostic" className="lab-bench-purpose muted"><span className="badge" data-status="neutral" data-variant="tag">Diagnostic</span> Companion diagnostic suite. Does not gate manufacturing sign-off.</p>}
       <label data-lab-field="corner">
         <span>Corner</span>
         <select value={settings.corner ?? ''} onChange={event => update('corner', event.target.value)} aria-invalid={!!errors.corner} aria-describedby={errors.corner ? `${id}-corner-error` : undefined}>

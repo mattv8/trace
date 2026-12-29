@@ -180,6 +180,21 @@ test('groups identical findings and orders errors first', () => {
   expect(groupFindings([warning, error, error])).toEqual([{ finding: error, count: 2 }, { finding: warning, count: 1 }])
 })
 
+test('keeps routed path findings of the latest checks job when a newer preview finished', () => {
+  const routed = { severity: 'error', code: 'routed_path', message: 'Routed path too long', ref: 'U17', rule_id: 'decouple' }
+  const project = { revision: 'r2', findings: [], jobs: [
+    { id: 'preview', revision: 'r2', kind: 'preview', status: 'ready', files: ['pcb.svg'], findings: [] },
+    { id: 'checks', revision: 'r2', kind: 'checks', status: 'partial', files: [], findings: [routed] },
+  ] } as unknown as Project
+  expect(currentFindings(project)).toEqual([routed])
+})
+
+test('keeps two routed rules with the same message as two rows', () => {
+  const base = { severity: 'error' as const, code: 'routed_path', message: 'Routed path too long', ref: 'U17' }
+  const groups = groupFindings([{ ...base, rule_id: 'decouple' }, { ...base, rule_id: 'filter' }, { ...base, rule_id: 'filter' }])
+  expect(groups.map(group => [group.finding.rule_id, group.count])).toEqual([['decouple', 1], ['filter', 2]])
+})
+
 afterEach(() => vi.unstubAllGlobals())
 test('loads onboarding details with bearer authentication', async () => {
   const payload = { mode: 'local', project_count: null }

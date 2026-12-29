@@ -147,3 +147,30 @@ def test_full_project_queue_refuses_a_run_before_reclaiming(tmp_path, monkeypatc
     with pytest.raises(ValueError, match="pending run capacity"):
         account.admit_run(ledger)
     assert unused.exists()
+
+
+def test_transfer_refusal_preserves_stale_queued_runs(tmp_path, monkeypatch):
+    from tracecad.firmware.refusals import Conflict
+
+    destination = ready_ledger(tmp_path / "destination" / "firmware-lab")
+    source = ready_ledger(tmp_path / "source" / "firmware-lab")
+    runs = [ledger.enqueue(REV, DESIGN, "U1", "functional", "qualification", "local")
+            for ledger in (destination, source)]
+    for ledger in (destination, source):
+        with ledger._db() as db:
+            db.execute("UPDATE runs SET submitted=0")
+
+    class Connection:
+        def execute(self, query, parameters):
+            projects = [] if "job_usage" in query else [{"slug": "destination"}, {"slug": "source"}]
+            return SimpleNamespace(fetchall=lambda: projects)
+
+    store = SimpleNamespace(_project=lambda name: tmp_path / name)
+    account = accounting._FirmwareAccount(Connection(), store, SimpleNamespace(user_id="user"),
+                                          owner_id="user", revision=REV, name="destination")
+    monkeypatch.setattr(accounting, "FIRMWARE_BUDGET_BYTES", 0)
+    with pytest.raises(Conflict, match="storage"):
+        account.admit_bytes(destination, 1, preserve_source=True)
+    assert [ledger.get(run["id"])["status"] for ledger, run in zip((destination, source), runs)] == [
+        "queued", "queued",
+    ]

@@ -1,6 +1,34 @@
 export type { OnboardingInfo, OnboardingTools } from './onboarding'
 export interface Component { ref: string; value: string; footprint: string; mpn?: string; assembly?: 'board-only'; x: number; y: number; rotation: number; pins: Record<string, string> }
-export interface Finding { severity: 'error' | 'warning' | 'info'; code: string; message: string; ref?: string; evidence?: string }
+export type Point2 = [number, number]
+export interface RoutedPathSegment { from_mm: Point2; to_mm: Point2; layer: string; width_mm: number; kind?: 'overlap_bridge' }
+export interface RoutedPathVia { at_mm: Point2; diameter_mm: number; drill_mm: number }
+export interface RoutedPathPad { ref: string; pin: string; at_mm: Point2; layer: string }
+export interface RoutedPathGeometry { segments: RoutedPathSegment[]; vias: RoutedPathVia[]; pads: RoutedPathPad[] }
+export type RoutedPathTarget = { plane: { net: string; layer: string } } | { pad: string }
+export type RoutedPathReturn =
+  | { status: 'not_requested' }
+  | { status: 'unknown'; target: RoutedPathTarget; reason: string; message: string }
+  | { status: 'reported'; target: { plane: { net: string; layer: string } }; access_length_mm: number; via_count: number; layer_changes: number; layers: string[]; geometry: RoutedPathGeometry }
+  | { status: 'reported'; target: { pad: string }; routed_length_mm: number; via_count: number; layer_changes: number; layers: string[]; geometry: RoutedPathGeometry }
+  | { status: 'reported'; target: { pad: string }; via_plane: { net: string; layer: string }; from_access_length_mm: number; to_access_length_mm: number; plane_span_mm: number; via_count: number; layer_changes: number; layers: string[]; geometry: RoutedPathGeometry }
+export interface RoutedPathResult {
+  rule_id: string
+  from_pad: string
+  to_pad: string
+  net: string | null
+  status: 'pass' | 'fail' | 'unknown'
+  reason: string | null
+  length_mm: number | null
+  via_count: number | null
+  layer_changes: number | null
+  layers: string[]
+  limits: { max_length_mm: number; max_vias: number }
+  geometry: RoutedPathGeometry | null
+  return_path: RoutedPathReturn
+  revision: string | null
+}
+export interface Finding { severity: 'error' | 'warning' | 'info'; code: string; message: string; ref?: string; evidence?: string; rule_id?: string; routed_path?: RoutedPathResult }
 export type GateStepId = 'checks' | 'simulation' | 'firmware' | 'pcbway_rules' | 'review_package' | 'submission_package'
 export type GateStepStatus = 'pass' | 'fail' | 'partial' | 'unsupported' | 'stale' | 'unverified' | 'skipped' | 'queued' | 'running'
 export interface GateStep { id: GateStepId; label: string; status: GateStepStatus; detail: string; revision: string; job_id?: string }
@@ -30,7 +58,7 @@ export interface Gate {
   job_id: string
   firmware?: { status: string }
 }
-export interface Job { id: string; revision: string; kind: string; release?: Release; status: 'queued' | 'running' | 'ready' | 'partial' | 'failed'; created_at?: string; findings: Finding[]; files: string[]; gate?: Gate }
+export interface Job { id: string; revision: string; kind: string; release?: Release; status: 'queued' | 'running' | 'ready' | 'partial' | 'failed'; created_at?: string; findings: Finding[]; files: string[]; gate?: Gate; routed_paths?: { revision: string | null; board_sha256: string; rules: RoutedPathResult[] } }
 export interface NoteWriter { kind: 'agent' | 'person'; client: string | null; name: string | null; mine: boolean }
 export type SystemNotesWriter = Pick<NoteWriter, 'kind' | 'client'>
 export interface SystemNotesVersion { version: number; saved: string; writer: SystemNotesWriter }

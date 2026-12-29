@@ -47,6 +47,58 @@ def test_silkscreen_requires_write_capability():
     assert not any("sign_off" in name for name in HOSTED_TOOLS)
 
 
+def test_diagnostic_suite_hosted_acl(monkeypatch):
+    from tracecad.identity import tool_policy
+
+    role = {"value": "viewer"}
+
+    def authorize(name, capability):
+        assert name == "board"
+        if role["value"] == "viewer" and capability == "write":
+            raise PermissionError("denied")
+
+    monkeypatch.setattr(tool_policy, "authorize", authorize)
+    for tool in ("diagnostic_suite_read", "diagnostic_suite_history"):
+        assert tool_policy.HOSTED_TOOLS[tool] == "read"
+        tool_policy.authorize_call(tool, {"name": "board"})
+    for tool in ("diagnostic_suite_apply", "diagnostic_suite_copy", "diagnostic_suite_restore"):
+        assert tool_policy.HOSTED_TOOLS[tool] == "write"
+        with pytest.raises(PermissionError):
+            tool_policy.authorize_call(tool, {"name": "board"})
+        role["value"] = "editor"
+        tool_policy.authorize_call(tool, {"name": "board"})
+        role["value"] = "viewer"
+
+
+def test_diagnostic_suite_copy_refuses_private_source(tmp_path, monkeypatch):
+    from tracecad.sim import diagnostic_suite, models
+
+    registry = tmp_path / "models"
+    registry.mkdir()
+    monkeypatch.setenv("TRACE_MODEL_DIR", str(registry))
+    private = models.import_model({
+        "mpn": "synthetic", "manufacturer": "Fixture", "footprint": "Resistor_SMD:R_0805_2012Metric",
+        "source": "local fixture", "license": "local-use", "version": "1",
+        "spice": ".model secretfixture D (is=2.345e-14 n=1.37)",
+    })
+    store = Store(tmp_path / "store")
+    design = example("amplifier")
+    public_revision = store.save(design, None)["revision"]
+    next(part for part in design["components"] if part["ref"] == "R1")["mpn"] = "synthetic"
+    design["simulation_spec"]["bindings"]["R1"] = {
+        "model": private["id"], "digest": private["digest"], "pin_map": {"a": "1", "k": "2"},
+    }
+    private_revision = store.save(design, public_revision)["revision"]
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("private source must not reach copy")
+
+    monkeypatch.setattr(diagnostic_suite, "copy_from", unexpected)
+    with pytest.raises(Exception, match="private models are unavailable"):
+        _call_as(create_server(store, hosted=True), "", None, "diagnostic_suite_copy",
+                 name="amplifier", revision=public_revision, from_revision=private_revision)
+
+
 def test_real_hosted_mcp(tmp_path, monkeypatch):
     monkeypatch.setenv("TRACE_PUBLIC_URL", "https://trace.example")
     store = Store(tmp_path)
@@ -654,6 +706,82 @@ def test_viewer_reads_but_cannot_write(identity_db, tmp_path):
                  upsert=[], remove=[])
     with pytest.raises(Exception, match="insufficient project permissions"):
         _call_as(server, identity_db, viewer, "pcb_silkscreen", name="beta", expected=revision, texts=[])
+
+
+def test_diagnostic_suites_real_hosted_permissions(identity_db, tmp_path, monkeypatch):
+    from tracecad.identity.auth import hash_password
+    from tracecad.identity.db import connect, now
+    from tracecad.sim import tools
+
+    monkeypatch.setenv("TRACE_PUBLIC_URL", "http://localhost")
+    users = {role: _user(identity_db, f"{role}@suite.example") for role in ("owner", "viewer", "editor", "outsider")}
+    raw = Store(tmp_path)
+    server = create_server(ScopedStore(raw), hosted=True)
+    revision = _call_as(server, identity_db, users["owner"], "project_create", design=example("amplifier"))["revision"]
+    with connect(identity_db, write=True) as conn:
+        project_id = conn.execute("SELECT id FROM projects WHERE slug = %s", ("amplifier",)).fetchone()["id"]
+        for role in ("viewer", "editor"):
+            conn.execute(
+                """INSERT INTO project_members (project_id, user_id, role, granted_by, created_at, updated_at)
+                   VALUES (%s, %s, %s, %s, %s, %s)""",
+                (project_id, users[role], role, users["owner"], now(), now()),
+            )
+        encoded = hash_password("secure password")
+        for user in users.values():
+            conn.execute("UPDATE users SET password_hash=%s WHERE id=%s", (encoded, user))
+
+    app = create_app(raw, None, identity_db=identity_db)
+    browsers = {}
+    for role in ("viewer", "editor", "outsider"):
+        browser = TestClient(app, base_url="http://localhost", headers={"X-Trace-Request": "1"})
+        assert browser.post("/api/auth/login", json={"email": f"{role}@suite.example",
+                                                     "password": "secure password"}).status_code == 200
+        browsers[role] = browser
+    url = f"/api/projects/amplifier/revisions/{revision}/diagnostic-suite"
+    args = {"name": "amplifier", "revision": revision}
+    spec = {"testbenches": [{"id": "diagnostic", "analysis": "op"}]}
+    viewer, editor, outsider = users["viewer"], users["editor"], users["outsider"]
+    assert _call_as(server, identity_db, viewer, "diagnostic_suite_read", **args)["digest"] is None
+    assert _call_as(server, identity_db, viewer, "diagnostic_suite_history", **args) == []
+    assert browsers["viewer"].get(url).status_code == 200
+    assert browsers["viewer"].get(url + "/history").status_code == 200
+    actions = [
+        ("diagnostic_suite_apply", {"spec": spec}, "put", "", {"spec": spec}),
+        ("diagnostic_suite_copy", {"from_revision": revision}, "post", "/copy", {"from_revision": revision}),
+        ("diagnostic_suite_restore", {"target_digest": "f" * 64}, "post", "/restore", {"target_digest": "f" * 64}),
+    ]
+    for tool, inputs, method, suffix, body in actions:
+        with pytest.raises(Exception, match="insufficient project permissions"):
+            _call_as(server, identity_db, viewer, tool, **args, **inputs)
+        assert getattr(browsers["viewer"], method)(url + suffix, json=body).status_code == 403
+    for tool in ("diagnostic_suite_read", "diagnostic_suite_history"):
+        with pytest.raises(Exception, match="amplifier"):
+            _call_as(server, identity_db, outsider, tool, **args)
+    for tool, inputs, method, suffix, body in actions:
+        with pytest.raises(Exception, match="amplifier"):
+            _call_as(server, identity_db, outsider, tool, **args, **inputs)
+        response = getattr(browsers["outsider"], method)(url + suffix, json=body)
+        assert response.status_code == 404 and response.json() == {"detail": "Not found"}
+    for suffix in ("", "/history"):
+        response = browsers["outsider"].get(url + suffix)
+        assert response.status_code == 404 and response.json() == {"detail": "Not found"}
+    summary = tools.persist_submission(raw, "amplifier", revision, {}, {"traces": [], "x": []})
+    denied = browsers["outsider"].get(f"/api/projects/amplifier/lab/results/{summary['id']}/fields")
+    assert denied.status_code == 404 and denied.json() == {"detail": "Not found"}
+
+    saved = _call_as(server, identity_db, editor, "diagnostic_suite_apply", **args, spec=spec)
+    restored = _call_as(server, identity_db, editor, "diagnostic_suite_restore", **args,
+                        target_digest=saved["digest"], expected_digest=saved["digest"])
+    copied = _call_as(server, identity_db, editor, "diagnostic_suite_copy", **args,
+                      from_revision=revision, expected_digest=restored["digest"])
+    response = browsers["editor"].put(url, json={"spec": spec, "expected_digest": copied["digest"]})
+    assert response.status_code == 200
+    digest = response.json()["digest"]
+    response = browsers["editor"].post(url + "/restore", json={"target_digest": digest, "expected_digest": digest})
+    assert response.status_code == 200
+    response = browsers["editor"].post(url + "/copy", json={
+        "from_revision": revision, "expected_digest": response.json()["digest"]})
+    assert response.status_code == 200
 
 
 def test_notes_hosted_permissions_and_attribution(identity_db, tmp_path):

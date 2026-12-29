@@ -14,10 +14,11 @@ from dataclasses import dataclass, field
 from itertools import chain, repeat
 from pathlib import Path
 
+import psycopg
 from fastapi import HTTPException
 
 from tracecad.firmware import owners
-from tracecad.firmware.ledger import QUEUED_LIMIT_SECONDS
+from tracecad.firmware.ledger import QUEUED_LIMIT_SECONDS, Reader
 from tracecad.firmware.owners import FIRMWARE_BUDGET_BYTES
 from tracecad.firmware.refusals import Conflict
 
@@ -167,7 +168,7 @@ def lock_firmware(conn, user_id: str) -> None:
     conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('firmware:' || %s, 0))", (user_id,))
 
 
-def _firmware_totals(conn, store, owner_id, *, current_name=None, current_ledger=None):
+def _owner_firmware_scan(conn, store, owner_id, *, exclude_project: str | None = None):
     projects = conn.execute("SELECT slug FROM projects WHERE owner_id = %s", (owner_id,)).fetchall()
     unpublished = conn.execute(
         """SELECT p.slug, j.job_id FROM job_usage j JOIN projects p ON p.id = j.project_id
@@ -178,23 +179,37 @@ def _firmware_totals(conn, store, owner_id, *, current_name=None, current_ledger
     for row in unpublished:
         pending_by_project[row["slug"]].append(row["job_id"])
     used = reserved = 0
+    owner_inodes = {}
+    other_project_inodes = set()
     try:
         for project in projects:
             name = project["slug"]
-            ledger = current_ledger if name == current_name else _firmware_ledger(store, name)
+            reader = Reader(store._project(name) / "firmware-lab")
+            known_runs = set()
+            pending = 0
+            if reader.path.exists():
+                with reader._db() as db:
+                    known_runs = {row[0] for row in db.execute("SELECT id FROM runs")}
+                    pending = db.execute(
+                        "SELECT count(*) FROM runs WHERE status IN ('queued', 'running')"
+                    ).fetchone()[0]
             for run_id in pending_by_project[name]:
-                try:
-                    if ledger is None:
-                        raise KeyError("run not found")
-                    ledger.usage(run_id)
-                except KeyError:
+                if run_id not in known_runs:
                     reserved += RUN_RESERVE_BYTES
-            if ledger:
-                used += ledger.retained_bytes()
-                reserved += ledger.pending() * RUN_RESERVE_BYTES
+            db_bytes, inodes = reader.retained_usage()
+            used += db_bytes
+            owner_inodes.update(inodes)
+            reserved += pending * RUN_RESERVE_BYTES
+            if name != exclude_project:
+                other_project_inodes.update(inodes)
     except (sqlite3.Error, OSError) as error:
         raise Conflict("storage-unavailable", "firmware storage unavailable") from error
-    return used, reserved
+    return used, reserved, owner_inodes, other_project_inodes
+
+
+def _firmware_totals(conn, store, owner_id):
+    used, reserved, owner_inodes, _ = _owner_firmware_scan(conn, store, owner_id)
+    return used + sum(owner_inodes.values()), reserved
 
 
 def _storage_access(conn, principal, name, *, archived_owner=False):
@@ -359,21 +374,39 @@ class _FirmwareAccount:
         self.revision = revision
         self.project_name = name
         self.pending_record = None
+        self.committed = False
+        self.commit_detail = ""
 
-    def admit_bytes(self, ledger, incoming, *, preserve_source=False):
+    def mark_committed(self, detail: str = "") -> None:
+        self.committed = True
+        self.commit_detail = detail
+
+    def admit_bytes(self, ledger, incoming, *, preserve_source=False, image=None) -> int:
+        """Admit `incoming` bytes, and the image `image` = (inode, size, linked) if the owner does not already retain it.
+
+        Returns the image bytes charged. One scan of the owner's ledgers decides both the quota and that credit.
+        """
         if self.conn is None:
-            return
-        _reconcile_firmware(self.conn, self.store, self.principal.user_id, self.owner_id)
-        used, reserved = _firmware_totals(self.conn, self.store, self.owner_id,
-                                          current_name=self.project_name, current_ledger=ledger)
+            return 0 if image is None or image[2] else image[1]
+        if not preserve_source:
+            _reconcile_firmware(self.conn, self.store, self.principal.user_id, self.owner_id)
+        db_bytes, reserved, owner_inodes, other_project_inodes = _owner_firmware_scan(
+            self.conn, self.store, self.owner_id, exclude_project=self.project_name
+        )
         try:
-            missing = used + reserved + incoming - FIRMWARE_BUDGET_BYTES
+            total = db_bytes + reserved + sum(owner_inodes.values())
+            image_bytes = 0 if image is None or image[0] in owner_inodes else image[1]
+            missing = total + incoming + image_bytes - FIRMWARE_BUDGET_BYTES
             if missing > 0 and not preserve_source:
-                missing -= ledger.reclaim(self.revision, missing)
+                missing -= ledger.reclaim(self.revision, missing, shared_inodes=other_project_inodes)
         except (sqlite3.Error, OSError) as error:
             raise Conflict("storage-unavailable", "firmware storage unavailable") from error
         if missing > 0:
-            raise Conflict("storage-full", "firmware storage budget reached")
+            error = Conflict("storage-full", "firmware storage budget reached")
+            error.shortfall_bytes = missing
+            error.image_bytes = image_bytes
+            raise error
+        return image_bytes
 
     def admit_run(self, ledger, source_run=None):
         if self.conn is None:
@@ -430,6 +463,7 @@ def firmware_admission(store, name, expected, capability):
     if capability == "share" and (principal.source != "web" or not principal.session_id):
         raise PermissionError("Firmware exceptions require an interactive session")
     account = None
+    finished = False
     try:
         with connect(principal.db, write=True) as conn:
             row = conn.execute("SELECT owner_id FROM projects WHERE slug = %s", (name,)).fetchone()
@@ -446,7 +480,12 @@ def firmware_admission(store, name, expected, capability):
             account = _FirmwareAccount(conn, store._store, principal, project_id, owner_id, expected, name)
             with store._store.firmware_write(name, expected, capability) as design:
                 yield design, account
+            finished = True
     except BaseException as error:
+        if isinstance(error, psycopg.Error) and finished and account and account.committed:
+            _LOG.warning("Firmware identity transaction after commit for %s (%s): %s",
+                         name, account.commit_detail, type(error).__name__)
+            return
         if account and account.pending_record:
             try:
                 with connect(principal.db, write=True) as conn:

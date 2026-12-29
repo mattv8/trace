@@ -156,6 +156,19 @@ def test_the_report_is_the_same_as_without_an_allowance(tmp_path, monkeypatch, c
     assert (tmp_path / "record.raw").exists() == record
 
 
+@pytest.mark.parametrize("record", [False, True], ids=["plain", "recorded"])
+def test_a_diagnostic_case_is_the_same_with_an_allowance(tmp_path, record):
+    design = filter_design()
+    release = design["simulation_spec"]["testbenches"][0]
+    companion = {"testbenches": [{**copy.deepcopy(release), "id": "wide", "assertions": [{**check, "requirement": "d"} for check in release["assertions"]]}],
+                 "requirements": {"d": "Exploratory."}}
+    settings, digest = {"bench": "wide"}, "f" * 64
+    expected = service.run(design, settings, diagnostic_spec=companion, diagnostic_suite_digest=digest)
+    assert (expected["status"], expected["purpose"], expected["diagnostic_suite_digest"]) == ("simulated", "diagnostic", digest)
+    allowed = service.run(design, settings, Allowed(tmp_path), record=record, diagnostic_spec=companion, diagnostic_suite_digest=digest)
+    assert json.dumps(allowed) == json.dumps(expected)
+
+
 def test_the_record_is_a_whole_plot_with_the_proof_of_its_run(tmp_path):
     design, settings = CASES["tran"]()
     report = service.run(design, settings, Allowed(tmp_path), record=True)

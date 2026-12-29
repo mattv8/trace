@@ -193,6 +193,49 @@ def test_hosted_firmware_reuse_respects_project_permissions(identity_db, tmp_pat
         assert reused["image"] == image
 
 
+def test_cross_project_firmware_reuse_reports_additional_bytes_and_shortfall(tmp_path, monkeypatch):
+    from tracecad.firmware.refusals import Conflict
+    from tracecad.firmware.service import ledger_for
+    from tracecad.identity.accounting import _FirmwareAccount
+
+    store = Store(tmp_path)
+    server = create_server(store, hosted=True)
+    design = example("garage-controller")
+    source_rev = call(server, "project_create", design=design)["revision"]
+    flash = base64.b64encode(b"x" * (4 * 1024 * 1024)).decode()
+    image = call(server, "firmware_register", name="garage-controller", expected=source_rev, ref="U1", flash_b64=flash)["image"]
+    dest_rev = call(server, "project_create", design={**design, "name": "destination-project"})["revision"]
+
+    reused = call(server, "firmware_reuse", name="destination-project", expected=dest_rev, ref="U1",
+                  from_revision=source_rev, from_project="garage-controller")
+    assert reused["image"] == image
+    assert reused["from_project"] == "garage-controller"
+    assert reused["additional_bytes"]["total_bytes"] == (
+        reused["additional_bytes"]["image_bytes"] + reused["additional_bytes"]["metadata_bytes"]
+    )
+
+    refused_rev = call(server, "project_create", design={**design, "name": "budget-project"})["revision"]
+
+    def admit(_self, _ledger, _amount, **_kwargs):
+        error = Conflict("storage-full", "firmware storage budget reached")
+        error.shortfall_bytes = 42
+        error.image_bytes = 4 * 1024 * 1024
+        raise error
+
+    monkeypatch.setattr(_FirmwareAccount, "admit_bytes", admit)
+    with pytest.raises(Exception) as exc_info:
+        call(server, "firmware_reuse", name="budget-project", expected=refused_rev, ref="U1",
+             from_revision=source_rev, from_project="garage-controller")
+    message = str(exc_info.value)
+    assert "firmware storage budget reached" in message
+    assert "additional_bytes total=" in message
+    assert f"image={4 * 1024 * 1024}" in message
+    assert "metadata=" in message
+    assert "shortfall_bytes=42" in message
+    assert ledger_for(store, "budget-project").snapshot(refused_rev)["assignments"] == {}
+    assert not (ledger_for(store, "budget-project").root / "images" / image).exists()
+
+
 def test_hosted_firmware_guard_and_service_run_off_event_loop_with_context(tmp_path, monkeypatch):
     from tracecad.firmware.service import Lab
     from tracecad.identity import tool_policy

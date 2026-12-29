@@ -547,3 +547,122 @@ def test_relaxed_rules_compare_the_real_model_and_own_rule_together():
     ]}}
     assert relaxed_rules(strict, design) == ["contacts"]
     assert relaxed_rules(design, strict) == []
+
+
+def test_release_coverage_reductions_and_additions():
+    from copy import deepcopy
+
+    from tracecad.engineering import (
+        reduced_release_coverage,
+        release_coverage_fingerprint,
+    )
+
+    before = {"simulation_spec": {"requirements": {"req": "Voltage"}, "testbenches": [{
+        "id": "power", "analysis": "tran", "sources": [{"id": "s", "value": 5}],
+        "corners": [{"id": "nominal"}, {"id": "hot"}],
+        "assertions": [{"id": "a", "requirement": "req", "minimum": 4, "maximum": 6}],
+    }]}}
+    assert reduced_release_coverage(None, before) == []
+    after = deepcopy(before)
+    after["simulation_spec"]["testbenches"] = []
+    assert reduced_release_coverage(before, after) == ["power"]
+    after = deepcopy(before)
+    after["simulation_spec"]["testbenches"][0]["corners"].pop()
+    assert reduced_release_coverage(before, after) == ["power"]
+    after = deepcopy(before)
+    after["simulation_spec"]["testbenches"][0]["assertions"][0]["minimum"] = 3
+    assert reduced_release_coverage(before, after) == ["power"]
+    after = deepcopy(before)
+    after["simulation_spec"]["testbenches"][0]["assertions"].clear()
+    assert reduced_release_coverage(before, after) == ["power", "req"]
+    after = deepcopy(before)
+    after["simulation_spec"]["requirements"].clear()
+    assert reduced_release_coverage(before, after) == ["req"]
+    after = deepcopy(before)
+    after["simulation_spec"]["testbenches"][0]["sources"][0]["value"] = 3
+    assert reduced_release_coverage(before, after) == ["power"]
+    after = deepcopy(before)
+    bench = after["simulation_spec"]["testbenches"][0]
+    bench["assertions"][0]["minimum"] = 5
+    bench["assertions"].append({"id": "b", "requirement": "req"})
+    bench["corners"].append({"id": "cold"})
+    after["simulation_spec"]["testbenches"].append({"id": "extra"})
+    assert reduced_release_coverage(before, after) == []
+    assert release_coverage_fingerprint(before) != release_coverage_fingerprint(after)
+    reordered = deepcopy(before)
+    reordered["simulation_spec"]["testbenches"][0]["corners"].reverse()
+    assert release_coverage_fingerprint(before) == release_coverage_fingerprint(reordered)
+
+
+def test_release_coverage_requires_a_sourced_decision():
+    from tracecad.engineering import (
+        RELEASE_COVERAGE_REVIEW_ID,
+        accepted_records,
+        accepts,
+        built_in_review,
+        is_review_finding,
+        release_coverage_finding,
+        settled_by,
+    )
+
+    finding = release_coverage_finding(["power"])
+    assert settled_by(finding) == RELEASE_COVERAGE_REVIEW_ID
+    assert not is_review_finding(finding)
+    assert built_in_review(RELEASE_COVERAGE_REVIEW_ID).categories == ("decision",)
+    record = {"id": RELEASE_COVERAGE_REVIEW_ID, "status": "resolved",
+              "category": "decision", "text": "Accepted", "source": "review"}
+    assert accepts(finding, accepted_records({"evidence": [record]}))
+    for change in ({"status": "open"}, {"category": "analysis"}, {"text": ""}, {"source": ""}):
+        assert not accepts(finding, accepted_records({"evidence": [{**record, **change}]}))
+
+
+def test_release_coverage_shared_inputs_and_additive_observations():
+    from copy import deepcopy
+
+    from tracecad.engineering import (
+        reduced_release_coverage,
+        release_coverage_fingerprint,
+    )
+    from tracecad.sim.contracts import Corner
+
+    before = {"simulation_spec": {
+        "ground": "GND", "bindings": {"R1": {"model": "resistor"}},
+        "requirements": {"req": "Voltage"}, "testbenches": [{
+            "id": "power", "analysis": "op", "probes": [{"id": "p", "kind": "voltage", "net": "V"}],
+            "assertions": [{"id": "a", "requirement": "req", "probe": "p", "minimum": 4}],
+        }],
+    }}
+    after = deepcopy(before)
+    after["simulation_spec"]["bindings"]["R1"]["model"] = "other"
+    assert reduced_release_coverage(before, after) == ["power"]
+    assert release_coverage_fingerprint(before) != release_coverage_fingerprint(after)
+    for field, value in (("ground", "EARTH"), ("firmware", {"id": "fw"}),
+                         ("interconnect", [{"id": "copper"}]), ("couplings", [{"id": "loop"}])):
+        after = deepcopy(before)
+        after["simulation_spec"][field] = value
+        assert reduced_release_coverage(before, after) == ["power"]
+        assert release_coverage_fingerprint(before) != release_coverage_fingerprint(after)
+    after = deepcopy(before)
+    after["simulation_spec"]["studies"] = [{"id": "study"}]
+    assert reduced_release_coverage(before, after) == []
+    assert release_coverage_fingerprint(before) == release_coverage_fingerprint(after)
+    after = deepcopy(before)
+    bench = after["simulation_spec"]["testbenches"][0]
+    bench["corners"] = [Corner(id="nominal").model_dump(exclude_none=True)]
+    assert release_coverage_fingerprint(before) == release_coverage_fingerprint(after)
+    bench["corners"].append({"id": "hot"})
+    bench["probes"].append({"id": "q", "kind": "voltage", "net": "OUT"})
+    bench["assertions"].append({"id": "b", "requirement": "req", "probe": "q", "minimum": 1})
+    assert reduced_release_coverage(before, after) == []
+    bench["probes"][0]["net"] = "OTHER"
+    assert reduced_release_coverage(before, after) == ["power"]
+    bench["probes"].pop(0)
+    assert reduced_release_coverage(before, after) == ["power"]
+
+
+def test_release_coverage_removed_requirement_without_benches():
+    from tracecad.engineering import reduced_release_coverage
+
+    before = {"simulation_spec": {"requirements": {"req": "Voltage"}, "testbenches": []}}
+    after = {"simulation_spec": {"requirements": {}, "testbenches": []}}
+    assert reduced_release_coverage(before, after) == ["req"]

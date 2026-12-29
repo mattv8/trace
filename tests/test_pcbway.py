@@ -1066,3 +1066,117 @@ def test_placement_origin_acceptance_baseline(category, text, satisfied):
                             "category": category, "text": text}]}
     reasons = pcbway._evidence_reasons(pcbway._resolved_evidence(design))
     assert any("pcbway-placement-origin" in reason for reason in reasons) is not satisfied
+
+
+def release_fixture():
+    design = {"simulation_spec": {"testbenches": [
+        {"id": "power", "corners": [{"id": "hot"}], "assertions": [{"id": "rail"}]},
+        {"id": "probe", "purpose": "diagnostic", "assertions": [{"id": "rail"}]},
+    ]}}
+    run = {"purpose": "release", "settings": {"bench": "power", "corner": "hot"},
+           "status": "simulated", "passed": True, "checks": [{"name": "rail", "status": "pass"}]}
+    return design, {"runs": [run], "inventory": [{"bench": "power", "corner": "hot"}], "open": []}
+
+
+@pytest.mark.parametrize("first_article", [False, True])
+def test_legacy_release_run_without_purpose_and_explicit_nonrelease_runs(tmp_path, monkeypatch, first_article):
+    from tracecad.sim import qualification
+
+    design, report = release_fixture()
+    report["design_sha256"] = pcbway.design_digest(design)
+    run = report["runs"][0]
+    run.pop("purpose")
+    run.update({"engine": "ngspice", "blockers": []})
+    monkeypatch.setattr(qualification, "reasons", lambda *_: [])
+    monkeypatch.setattr(qualification, "first_article_reasons", lambda *_: [])
+
+    def reasons():
+        (tmp_path / pcbway.SIMULATION).write_text(json.dumps(report))
+        return pcbway._simulation_reasons(tmp_path, design, REVISION, report, first_article=first_article)
+
+    assert not reasons()
+    assert not pcbway._release_run_problems(run, ("power", "hot", frozenset({"rail"})))
+    assert not pcbway._run_problems(run)
+    for change in ({"purpose": "diagnostic"}, {"purpose": None}, {"purpose": "other"},
+                   {"purpose": ""}, {"diagnostic_suite_digest": "a" * 64}):
+        run.update(change)
+        assert reasons()
+        assert pcbway._release_run_problems(run, ("power", "hot", frozenset({"rail"})))
+        assert pcbway._run_problems(run)
+        for key in change:
+            run.pop(key)
+
+
+@pytest.mark.parametrize("first_article", [False, True])
+@pytest.mark.parametrize("change", [
+    {"purpose": "diagnostic"}, {"purpose": None}, {"purpose": "exploratory"},
+    {"diagnostic_suite_digest": "a" * 64}, {"diagnostic_suite_digest": ""},
+])
+def test_diagnostic_runs_never_qualify_a_package(tmp_path, monkeypatch, first_article, change):
+    from tracecad.sim import qualification
+
+    design, report = release_fixture()
+    report["runs"][0].update(change)
+    monkeypatch.setattr(qualification, "reasons", lambda *_: [])
+    monkeypatch.setattr(qualification, "first_article_reasons", lambda *_: [])
+    (tmp_path / pcbway.SIMULATION).write_text(json.dumps(report))
+    reasons = pcbway._simulation_reasons(tmp_path, design, REVISION, report, first_article=first_article)
+    assert any("diagnostic" in reason for reason in reasons)
+
+
+@pytest.mark.parametrize("tamper", [
+    lambda report: report.update(inventory=[{"bench": "probe", "corner": "hot"}]),
+    lambda report: report["runs"][0]["settings"].update(bench="probe"),
+    lambda report: report["runs"][0].update(purpose=None),
+    lambda report: report["runs"][0].pop("status"),
+    lambda report: report["runs"][0]["checks"][0].update(status="fail"),
+    lambda report: report["runs"][0]["checks"].append({"name": "extra", "status": "pass"}),
+    lambda report: report.update(runs=[]),
+])
+def test_tampered_release_inventory_cannot_qualify(tmp_path, monkeypatch, tamper):
+    from tracecad.sim import qualification
+
+    design, report = release_fixture()
+    monkeypatch.setattr(qualification, "reasons", lambda *_: [])
+    (tmp_path / pcbway.SIMULATION).write_text(json.dumps(report))
+    assert not pcbway._simulation_reasons(tmp_path, design, REVISION, report)
+    tamper(report)
+    (tmp_path / pcbway.SIMULATION).write_text(json.dumps(report))
+    assert pcbway._simulation_reasons(tmp_path, design, REVISION, report)
+
+
+def test_release_inventory_accepts_implicit_nominal_corner(tmp_path, monkeypatch):
+    from tracecad.sim import qualification
+
+    design, report = release_fixture()
+    design["simulation_spec"]["testbenches"][0].pop("corners")
+    report["inventory"][0]["corner"] = "nominal"
+    report["runs"][0]["settings"].pop("corner")
+    monkeypatch.setattr(qualification, "reasons", lambda *_: [])
+    (tmp_path / pcbway.SIMULATION).write_text(json.dumps(report))
+    assert not pcbway._simulation_reasons(tmp_path, design, REVISION, report)
+
+
+def test_release_coverage_requires_its_own_record():
+    finding = {"severity": "warning", "code": "release_coverage",
+               "message": "Release coverage changed: power.", "benches": ["power"]}
+    assert pcbway.finding_step(finding) == "simulation"
+    assert pcbway._finding_reasons([finding], set())
+    assert not pcbway._finding_reasons([finding], {"release-coverage"})
+
+
+def test_release_coverage_blocks_the_simulation_step(ready, monkeypatch):
+    from tracecad import qualification
+    from tracecad.manufacturing import qualify
+
+    directory, design = ready
+    report = json.loads((directory / pcbway.SIMULATION).read_text())
+    monkeypatch.setattr(qualification, "simulate", lambda *_: report)
+    finding = {"severity": "warning", "code": "release_coverage",
+               "message": "Release coverage changed: power.", "benches": ["power"]}
+    findings = [finding]
+    gate = qualify(directory, design, REVISION, findings)
+    assert any(item["code"] == "release_coverage" and item["step"] == "simulation"
+               and item["benches"] == ["power"] for item in gate["blockers"])
+    assert next(step for step in gate["steps"] if step["id"] == "simulation")["status"] == "fail"
+    assert findings.count(finding) == 1

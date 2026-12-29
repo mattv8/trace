@@ -6,11 +6,14 @@ Find out which connections or parts need attention on the selected revision.
 
 Select **Checks**, then **Run checks**. To see the rule findings, select **Findings** and choose a rule under **All rules**.
 
-![Checks showing warnings about generic symbols and the missing validation profile](shot:checks)
+![A routed-path finding with supply and return summaries and a Show route link](shot:checks)
 
 ## 2. Follow up
 
 For example, `generic_symbols` means Trace drew the pins as passive. Ask your agent to compare the pin numbers and types with the datasheet, then rerun the checks after any change. **Review** on the same page shows why each engineering item is still open; see [Review engineering warnings](/docs/review/).
+
+For a `routed_path` finding, read the **Supply route** and **Return path** summary.
+When available, select **Show route ↗** to inspect the highlighted path on Layout.
 
 ## 3. Review a proposed edit
 

@@ -18,7 +18,7 @@ from .kicad_libraries import EDGE_ESP, EDGE_USB, PCB_FORMAT_VERSION, edge_footpr
 from .multilayer import TWO_LAYERS, VIA_DRILL_MM, VIA_RADIUS_MM, route_multilayer
 from .project_footprints import footprint_node
 from .routing import TRACE_WIDTH, Hole, pad_copper, route_nets
-from .sim.parasitics.outlines import drawn
+from .sim.parasitics.outlines import drawn, hole
 
 S = sexpdata.Symbol
 UNUSABLE_FOOTPRINT = (OSError, ValueError, TypeError, IndexError, sexpdata.ExpectClosingBracket)
@@ -372,6 +372,7 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
 
     artwork = edits_by_ref(design)
     findings, all_pads, shapes = [], [], []
+    unplated_holes = {}
     restamped = None
     width, height = float(design["width"]), float(design["height"])
     board_area = box(0, 0, width, height)
@@ -391,6 +392,10 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
         try:
             node, pads, geometry = _prepare(component, design.get("project_footprints"))
             placed_pads = _placed_pads(component, pads, geometry)
+            holes = {
+                index: affinity.rotate(hole(pad, item[1]), float(component.get("rotation", 0)), origin=item[1])
+                for index, (pad, item) in enumerate(zip(pads, geometry)) if str(pad[2]) == "np_thru_hole"
+            } if strict_routing else {}
         except UNUSABLE_FOOTPRINT as error:
             if ref in artwork:
                 raise ValueError(f"{ref}: cannot apply artwork to an unavailable footprint") from error
@@ -400,6 +405,7 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
             geometry = [_pad_geometry(pad, component) for pad in pads]
             placed_pads = _placed_pads(component, pads, geometry)
             routing_safe = False
+            holes = {}
         identifier = component["footprint"]
         if ref in artwork:
             identifier, node = adjusted_node(node, artwork[ref])
@@ -436,6 +442,7 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
         node.extend([[S("uuid"), _uuid("footprint:" + ref)],
                      [S("path"), "/" + _uuid(ref)]])
         board_pads = [part for part in node if isinstance(part, list) and part and str(part[0]) == "pad"]
+        unplated_holes.update({len(all_pads) + index: shape for index, shape in holes.items()})
         for pad, placed_pad in zip(board_pads, placed_pads):
             at = _item(pad, "at")
             angle = float(at[3]) if len(at) > 3 else 0
@@ -567,7 +574,9 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
                     stamped_earlier = fingerprints.after_earlier(stored, earlier_no_connects)
                 stale = not (stamped_as_listed or stamped_legacy or stamped_earlier)
                 if not stale:
-                    traces, vias, route_findings = routed.validate(explicit, all_pads, keepouts, width, height)
+                    traces, vias, route_findings = routed.validate(
+                        explicit, all_pads, keepouts, width, height,
+                        strict=strict_routing, unplated_holes=unplated_holes)
                     # A pad the design no longer lists blocks every layer: copper that passed under it is stale, not wrong.
                     stale = not strict_routing and bool(route_findings) and not routed.validate(
                         explicit, routed.unlisted_as_no_connects(all_pads), keepouts, width, height)[2]

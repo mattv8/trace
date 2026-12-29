@@ -73,7 +73,13 @@ def _approval_reasons(design: dict, revision: str, approval: object) -> list[str
 def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
             firmware: dict | None = None, *, first_article: dict | None = None) -> dict:
     """Produce review evidence even when the simulation or a fabrication check fails."""
-    from .pcbway import _evidence_reason, _firmware_reasons, prepare, required_evidence
+    from .pcbway import (
+        _evidence_reason,
+        _firmware_reasons,
+        finding_step,
+        prepare,
+        required_evidence,
+    )
     from .qualification import simulate
 
     (directory / SUBMISSION).unlink(missing_ok=True)
@@ -111,15 +117,19 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
                       exploratory=exploratory, approval_reasons=approval_reasons)
     firmware_reasons = _firmware_reasons(design, revision, firmware)
     finding_reasons = set(reasons)
-    checks = [f for f in selected_findings if f["severity"] == "error"
-              or f"finding {f['code']}: {f['message']}" in finding_reasons]
-    covered = {f"finding {f['code']}: {f['message']}" for f in checks}
+    unresolved = [f for f in selected_findings if f["severity"] == "error"
+                  or f"finding {f['code']}: {f['message']}" in finding_reasons]
+    checks = [f for f in unresolved if finding_step(f) == "checks"]
+    coverage = [f for f in unresolved if finding_step(f) == "simulation"]
+    covered = {f"finding {f['code']}: {f['message']}" for f in unresolved}
     file_reasons = [reason for reason in reasons if reason not in covered
                      and not reason.startswith("firmware:")
-                     and not (not prototype and report["blockers"] and reason.startswith("simulation:"))]
+                     and not reason.startswith("simulation:")]
     blockers = [dict(f, step="checks") for f in checks]
-    simulation_reasons = ([reason for reason in reasons if reason.startswith("simulation:")]
-                          if prototype else report["blockers"])
+    blockers.extend(dict(f, step="simulation") for f in coverage)
+    simulation_reasons = [reason for reason in reasons if reason.startswith("simulation:")]
+    if not prototype:
+        simulation_reasons = list(dict.fromkeys([*simulation_reasons, *report["blockers"]]))
     blockers.extend({"code": "simulation", "message": reason, "step": "simulation"}
                     for reason in simulation_reasons)
     if prototype:
@@ -133,7 +143,7 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
                     for reason in file_reasons)
     submission_name = FIRST_ARTICLE_SUBMISSION if prototype else SUBMISSION
     submission = directory / submission_name
-    simulation_passed = not simulation_reasons if prototype else report["passed"] is True
+    simulation_passed = not simulation_reasons and not coverage and (prototype or report["passed"] is True)
     eligible = bool(revision and not blockers and not reasons and simulation_passed and submission.is_file())
     if not eligible:
         submission.unlink(missing_ok=True)
@@ -141,7 +151,7 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
             blockers.append({"code": "missing_evidence", "message": "Incomplete submission evidence.",
                              "step": "submission_package"})
     findings.extend({"severity": "warning", "code": item["code"], "message": item["message"]}
-                    for item in blockers if item["step"] != "checks")
+                    for item in blockers if item["step"] != "checks" and item["code"] != "release_coverage")
     findings.append({"severity": "warning", "code": "review_required",
                      "message": "Independent fabrication and assembly review required. No order placed."})
     package_review(directory, findings)

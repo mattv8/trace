@@ -60,7 +60,11 @@ SUMMARY_KEYS = (
     "limitations",
     "waveform_sha256",
     "compiled_sha256",
+    "purpose",
+    "diagnostic_suite_digest",
 )
+PROVENANCE_KEYS = ("model", "version", "digest", "mpn", "footprint", "pins", "source", "verified")  # No limitation text.
+COMPACT_PROVENANCE_KEYS = ("model", "version", "digest", "mpn", "verified")
 
 
 class Settings(Contract):
@@ -116,8 +120,13 @@ def _project_name(value) -> str:
     return value
 
 
+def _inspect_readonly(store, name, revision=None):
+    inspect = getattr(store, "inspect_readonly", store.inspect)
+    return inspect(name, revision)
+
+
 def _select(store, name, revision):
-    project = store.inspect(name, revision)
+    project = _inspect_readonly(store, name, revision)
     return project["revision"], project["design"]
 
 
@@ -182,15 +191,45 @@ def _summary(record: dict) -> dict:
     return summary
 
 
+def _bounded_provenance(provenance, keys=PROVENANCE_KEYS) -> dict | None:
+    """Select public packaged device details without limitation text."""
+    if not isinstance(provenance, dict):
+        return None
+    filtered = {
+        ref: {key: item[key] for key in keys if key in item}
+        for ref, item in provenance.items()
+        if isinstance(item, dict)
+        and not item.get("private")
+        and not (isinstance(item.get("model"), str) and item["model"].startswith(PRIVATE_PREFIX))
+    }
+    return filtered or None
+
+
+def _canonical_bytes(record: dict) -> bytes:
+    return (json.dumps(record, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def _with_bounded_provenance(record: dict, raw_provenance) -> dict:
+    full = _bounded_provenance(raw_provenance, PROVENANCE_KEYS)
+    if not full:
+        return record
+    candidate = {**record, "device_provenance": full}
+    if len(_canonical_bytes(candidate)) <= MAX_RECORD_BYTES:
+        return candidate
+    compact = {ref: {key: item[key] for key in COMPACT_PROVENANCE_KEYS if key in item}
+               for ref, item in full.items()}
+    candidate = {**record, "device_provenance": compact}
+    if len(_canonical_bytes(candidate)) <= MAX_RECORD_BYTES:
+        return candidate
+    return record
+
+
 def _results(store) -> Path:
     return Path(store.root) / "simulation-results"
 
 
 def _persist(store, name: str, revision: str, record: dict) -> str:
-    body = (
-        json.dumps(record, allow_nan=False, sort_keys=True, separators=(",", ":"))
-        + "\n"
-    ).encode()
+    body = _canonical_bytes(record)
     if len(body) > MAX_RECORD_BYTES:
         raise ValueError("simulation result is too large to store")
     digest = hashlib.sha256(body).hexdigest()
@@ -247,7 +286,17 @@ def inspect_design(
                 }
             ],
         }
-    return {**_safe(service.inspect_design(design)), "qualification": qualification.preflight(design), "revision": selected}
+    return {**_safe(service.inspect_design(design, **_companion(store, name, selected))), "qualification": qualification.preflight(design), "revision": selected}
+
+
+def _companion(store, name: str, revision: str) -> dict:
+    """The diagnostic suite of a revision, read only. Its digest pins the snapshot that is judged; none means release only."""
+    from . import diagnostic_suite
+
+    suite = diagnostic_suite.current(store, name, revision, recover=False)
+    if suite["digest"] is None:
+        return {}
+    return {"diagnostic_spec": suite["spec"], "diagnostic_suite_digest": suite["digest"]}
 
 
 @_public
@@ -263,7 +312,7 @@ def compile_design(
         raise ValueError(  # noqa: TRY004 - invalid request input
             "simulation_spec is required before compile; apply one with testbench_apply"
         )
-    report = _safe_report(service.compile_report(design, request))
+    report = _safe_report(service.compile_report(design, request, **_companion(store, name, selected)))
     return {**report, "revision": selected, "settings": request}
 
 
@@ -278,10 +327,15 @@ def submission(store, name: str, revision: str | None, settings, *, hosted: bool
 
 
 @_public
-def persist_submission(store, name: str, revision: str, settings: dict, report: dict) -> dict:
-    """Store the bounded record of a submitted run for read_result and compare. Repeating it changes nothing."""
-    record = {**_summary(_safe_report(report)), "revision": revision, "settings": settings}
-    design = store.inspect(name, revision)["design"]
+def persist_submission(store, name: str, revision: str, settings: dict, report: dict, *, lab_result: str | None = None) -> dict:
+    """Store the bounded record of a submitted run for read_result and compare. Repeating it changes nothing.
+
+    Both ways of ending a run pass the same stored report, so the record is byte-identical. `lab_result` is None unless
+    the Lab result is stored."""
+    safe_report = _safe_report(report)
+    summary = _summary(safe_report)
+    record = {**summary, "revision": revision, "settings": settings, "lab_result": lab_result}
+    design = _inspect_readonly(store, name, revision)["design"]
     requirements = (design.get("simulation_spec") or {}).get("requirements", {})
     compact = {**record}
     if isinstance(record.get("checks"), list):
@@ -290,6 +344,9 @@ def persist_submission(store, name: str, revision: str, settings: dict, report: 
             if isinstance(check, dict) and check.get("requirement") in requirements else check
             for check in record["checks"]
         ]
+    compact = _with_bounded_provenance(compact, safe_report.get("device_provenance"))
+    if "device_provenance" in compact:
+        record["device_provenance"] = compact["device_provenance"]
     return {**record, "id": _persist(store, name, revision, compact)}
 
 
@@ -299,7 +356,7 @@ def read_result(
 ) -> dict:
     if not isinstance(result_id, str) or not DIGEST.fullmatch(result_id):
         raise ValueError("invalid result id")
-    project = store.inspect(name, revision)
+    project = _inspect_readonly(store, name, revision)
     check_private(project["design"], hosted)
     selected = project["revision"]
     path = _results(store) / _project_name(name) / selected / f"{result_id}.json"
@@ -320,7 +377,7 @@ def read_result(
             and check.get("requirement") in requirements else check
             for check in record["checks"]
         ]
-    return {**record, "id": result_id}
+    return {**record, "lab_result": record.get("lab_result"), "id": result_id}
 
 
 def _checks(record: dict) -> dict:
@@ -331,9 +388,24 @@ def _checks(record: dict) -> dict:
     }
 
 
+def _spec_of(store, name: str, record: dict) -> dict:
+    """The benches a record was judged with: the pinned diagnostic snapshot, or else the design of its revision."""
+    from . import diagnostic_suite
+
+    if record.get("purpose") == "diagnostic" and record.get("diagnostic_suite_digest"):
+        try:
+            snapshot = diagnostic_suite.get_snapshot(store, name, record["diagnostic_suite_digest"], recover=False)
+        except FileNotFoundError:
+            raise ValueError("diagnostic suite snapshot not found") from None
+        if snapshot.get("revision") != record["revision"]:
+            raise ValueError("diagnostic suite snapshot does not match revision")
+        return snapshot["spec"]
+    design = _inspect_readonly(store, name, record["revision"])["design"]
+    return design.get("simulation_spec") or {}
+
+
 def _baselines(store, name: str, record: dict) -> dict:
-    design = store.inspect(name, record["revision"])["design"]
-    spec = design.get("simulation_spec") or {}
+    spec = _spec_of(store, name, record)
     settings = record.get("settings") or {}
     bench = next(
         (item for item in spec.get("testbenches", []) if item["id"] == settings.get("bench")),
@@ -371,6 +443,18 @@ def _delta(left, right):
         return None
     result = right - left
     return result if math.isfinite(result) else None
+
+
+def _side(result_id: str, record: dict) -> dict:
+    """What compare names of one side. The purpose and suite digest show which benches were judged."""
+    return {
+        "id": result_id,
+        "revision": record["revision"],
+        "status": record.get("status"),
+        "settings": record.get("settings", {}),
+        "purpose": record.get("purpose"),
+        "diagnostic_suite_digest": record.get("diagnostic_suite_digest"),
+    }
 
 
 @_public
@@ -419,18 +503,8 @@ def compare(
         if left_checks.get(check) != right_checks.get(check)
     ]
     return {
-        "before": {
-            "id": before,
-            "revision": left["revision"],
-            "status": left.get("status"),
-            "settings": left.get("settings", {}),
-        },
-        "after": {
-            "id": after,
-            "revision": right["revision"],
-            "status": right.get("status"),
-            "settings": right.get("settings", {}),
-        },
+        "before": _side(before, left),
+        "after": _side(after, right),
         "same_waveform": bool(left.get("waveform_sha256"))
         and left.get("waveform_sha256") == right.get("waveform_sha256"),
         "changed_checks": changed,

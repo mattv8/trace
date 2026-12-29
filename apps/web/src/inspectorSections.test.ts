@@ -1,11 +1,36 @@
 import { createElement } from 'react'
 import { createRoot } from 'react-dom/client'
 import { describe, expect, it, vi } from 'vitest'
-import { canShowFields, defaultInspectorOpen, readInspectorSections, showsSimulation, showsVisualization, takeRequest, useInspectorFolds } from './inspectorSections'
+import { canShowFields, defaultInspectorOpen, escapeAction, inspectorSectionNames, readInspectorSections, showsSimulation, showsVisualization, takeRequest, useInspectorFolds } from './inspectorSections'
 import { testView } from './fieldTestView'
 import type { FieldRun } from './useFieldView'
+import { routeForTab } from './routedPathUi'
+import type { RoutedPathResult } from './types'
 
 const listed = (fields: FieldRun['fields']): FieldRun => ({ id: 'r1', revision: 'v1', created: '2026-01-01T12:00:00Z', settings: { bench: 'same' }, checks: { pass: 0, fail: 0, unknown: 0 }, fields })
+
+it('only lets the Layout route participate in Escape and Inspector', () => {
+  const route = {} as RoutedPathResult
+  const state = { focusedObjects: false, focusedView: false, hasRoute: false, hasSelectedNet: false, hasSelection: false, viewOpen: false, objectsOpen: false, closeInspector: false }
+  expect(escapeAction({ ...state, hasRoute: !!routeForTab('PCB', route) })).toBe('route')
+  expect(escapeAction({ ...state, hasRoute: !!routeForTab('Checks', route) })).toBeNull()
+  expect(routeForTab('PCB', route)).toBe(route)
+})
+
+it('dismisses the focused panel, route, net, selection, then drawers and inspector', () => {
+  const all = { focusedObjects: true, focusedView: true, hasRoute: true, hasSelectedNet: true, hasSelection: true, viewOpen: true, objectsOpen: true, closeInspector: true }
+  expect(escapeAction(all)).toBe('objects')
+  expect(escapeAction({ ...all, focusedObjects: false })).toBe('view')
+  const unfocused = { ...all, focusedObjects: false, focusedView: false }
+  expect(escapeAction(unfocused)).toBe('route')
+  expect(escapeAction({ ...unfocused, hasRoute: false })).toBe('net')
+  expect(escapeAction({ ...unfocused, hasRoute: false, hasSelectedNet: false })).toBe('selection')
+  const noSelection = { ...unfocused, hasRoute: false, hasSelectedNet: false, hasSelection: false }
+  expect(escapeAction(noSelection)).toBe('view')
+  expect(escapeAction({ ...noSelection, viewOpen: false })).toBe('objects')
+  expect(escapeAction({ ...noSelection, viewOpen: false, objectsOpen: false })).toBe('inspector')
+  expect(escapeAction({ ...noSelection, viewOpen: false, objectsOpen: false, closeInspector: false })).toBeNull()
+})
 
 describe('field sections', () => {
   it('shows a picture for a run that has fields or is calculating them', () => {
@@ -52,6 +77,18 @@ describe('inspector folds', () => {
     expect(defaultInspectorOpen('project', { hasSimulation: true, hasSelection: false })).toBe(false)
     expect(defaultInspectorOpen('connections', { hasSimulation: false, hasSelection: false })).toBe(false)
     expect(defaultInspectorOpen('simulation', { hasSimulation: true, hasSelection: true })).toBe(true)
+  })
+  it('lists the route between validity and the component, open by default', () => {
+    const order = [...inspectorSectionNames]
+    expect(order.indexOf('route')).toBe(order.indexOf('validity') + 1)
+    expect(order.indexOf('route')).toBe(order.indexOf('component') - 1)
+    expect(defaultInspectorOpen('route', { hasSimulation: false, hasSelection: false })).toBe(true)
+    expect(defaultInspectorOpen('route', { hasSimulation: true, hasSelection: true })).toBe(true)
+  })
+  it('folds Project and Revisions by default while a route is shown', () => {
+    const shownRoute = { hasSimulation: false, hasSelection: true }
+    expect(defaultInspectorOpen('project', shownRoute)).toBe(false)
+    expect(defaultInspectorOpen('revisions', shownRoute)).toBe(false)
   })
   it('handles unavailable storage', () => {
     expect(readInspectorSections('missing')).toEqual({})

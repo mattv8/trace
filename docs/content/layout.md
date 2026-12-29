@@ -6,7 +6,7 @@ Inspect the copper and parts on the selected revision.
 
 Select **Layout** to inspect the board. Use **Measure** when you need a distance.
 
-![Bottom silkscreen showing the board name, revision and connector labels](shot:layout)
+Look for unrouted connections, clearance problems and footprints that need verification. A rendered layout doesn't prove complete routing or that a board is ready for manufacture.
 
 ## 2. Label the board
 
@@ -18,7 +18,15 @@ Add the board name and revision, and label the power polarity and connector pins
 
 Labels do not move copper. Checks report text over pads or the board edge.
 
-## 3. Change the board and its parts
+## 3. Inspect a routed path
+
+From a routed-path finding in Checks, select **Show route ↗**. The supply route and return
+path have distinct highlights. With Copper Fields displayed, the route is outlined instead.
+Open **Inspector** for route details, then select **Clear route** or press **Esc** to clear it.
+
+![A highlighted supply and return route on Layout with route details in Inspector](shot:layout)
+
+## 4. Change the board and its parts
 
 Use `pcb_route_check` to check size, keepouts, plane cutouts, project footprints, placements and replacement copper together. If saved copper no longer fits, ask for a new route. `pcb_route_apply` saves only after native checks succeed. `pcb_board` saves a draft size or layer count immediately.
 
@@ -28,7 +36,7 @@ For a drill clearance error, use the reported pad and gap to move the track or v
 
 For a missing footprint, give your agent the maker’s drawing and page. Compare the project footprint’s dimensions and pin numbers with the drawing before recording a decision under **Checks → Review** through your agent.
 
-## 4. Improve placement and routing
+## 5. Improve placement and routing
 
 Ask your agent to propose moves before it changes the layout:
 
@@ -38,6 +46,9 @@ Read pcb_capabilities and pcb_geometry for [project]. Can Trace route this board
 
 If the board exceeds Trace’s routing limits, `pcb_route_export` prepares a four-layer board for an external router such as FreeRouting. Ask your agent to check the returned copper before saving it.
 
+Every change creates a new revision, so you can go back to an earlier layout.
+You can also ask for custom track widths per net or per segment.
+
 For a local repair on a four-layer board, name the nets the agent may change. `pcb_edit_check` can work above 300 pads on boards up to 60 × 60 mm. It keeps other tracks and vias fixed. If the search stops, review the obstacles before widening the selection.
 
 ```text
@@ -46,7 +57,7 @@ Repair only TEMP_COLD. Keep the USB pair fixed. Use pcb_artwork to inspect D12's
 
 Ask for `pcb_fit` with your enclosure walls, cutouts, battery, connector and plug envelopes in millimetres. Give the board origin and rotation. Positive Z is above the board. Missing dimensions mean unknown clearance. The agent can save these boxes with the same checked edit. Replacing a footprint clears its old marks and fit boxes, so supply the new dimensions.
 
-## 5. Review the board
+## 6. Review the board
 
 Check for unrouted connections, clearance problems and footprints that need verification. A rendered layout doesn't prove the board is ready for manufacture. After an edit, check reopened reviews and [reuse firmware](/docs/firmware/) for the new revision where appropriate.
 

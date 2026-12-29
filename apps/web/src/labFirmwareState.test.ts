@@ -117,6 +117,13 @@ describe('firmware state', () => {
   ] as [string[], FirmwareReuse['skipped'], string][])('describes reuse', (scenarios, skipped, result) => {
     expect(reuseNotice({ revision: 'r', ref: 'U1', target: 'x', image: 'i', scenarios, skipped }, '123456789abcdef')).toBe(result)
   })
+  it('describes cross-project copies and skipped signal mismatches', () => {
+    const notice = reuseNotice({ revision: 'r', ref: 'U1', target: 'x', image: 'i', copied: ['a'], from_project: 'source', from_revision: '123456789abcdef', skipped: [{ id: 'b', code: 'signal_mismatch', detail: 'pin differs' }, { id: 'c', code: 'invalid' }] }, 'fallback')
+    expect(notice).toContain('source (123456789abc)')
+    expect(notice).toContain('1 scenario no longer fits')
+    expect(notice).toContain('1 scenario had signal mismatches')
+    expect(notice).toContain('b: pin differs')
+  })
   it('adds a started run only to an answer that was asked for before', () => {
     const started = new Map([['early', { run: run('early'), at: 10 }], ['late', { run: run('late'), at: 30 }], ['listed', { run: run('listed'), at: 30 }]])
     expect([...notYetListed(started, { listed: [run('listed')], askedAt: 20 }).keys()]).toEqual(['late'])

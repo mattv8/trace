@@ -60,6 +60,81 @@ def test_snapshot_without_ledger_does_not_create_one(tmp_path):
     assert not (store.evidence_dir("demo").parent / "firmware-lab").exists()
 
 
+def test_snapshot_includes_verified_diagnostic_suite(tmp_path):
+    from test_diagnostic_suite import bench, design
+
+    from tracecad.git_tracking import snapshot
+    from tracecad.sim import diagnostic_suite
+
+    store = Store(tmp_path)
+    revision = make_revision(store, design())
+    before = snapshot(store, "demo", revision)
+    assert "diagnostic_suite" not in before["manifest"]
+    diagnostic_suite.apply(store, "demo", revision, {})
+    assert snapshot(store, "demo", revision) == before
+    first = diagnostic_suite.current(store, "demo", revision)
+    saved = diagnostic_suite.apply(store, "demo", revision, {"testbenches": [bench("diagnostic")]}, first["digest"])
+    after = snapshot(store, "demo", revision)
+    assert after["manifest"]["diagnostic_suite"] == saved["digest"]
+    content = base64.b64decode(after["files"]["diagnostic-suite.json"])
+    assert hashlib.sha256(content).hexdigest() == saved["digest"]
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_snapshot_suite_privacy_http_and_mcp(tmp_path, private, monkeypatch):
+    import anyio
+    from test_diagnostic_suite import bench, design
+
+    from tracecad.api import create_app
+    from tracecad.git_tracking import snapshot
+    from tracecad.mcp_server import create_server
+    from tracecad.sim import diagnostic_suite
+
+    store = Store(tmp_path)
+    board = design()
+    if private:
+        board["simulation_spec"]["bindings"]["R1"]["model"] = "private-" + "a" * 64
+        monkeypatch.setattr(diagnostic_suite, "validate_diagnostic_suite", lambda spec, design: spec)
+    revision = make_revision(store, board)
+    diagnostic_suite.apply(store, "demo", revision, {"testbenches": [bench("diagnostic")]})
+    app = create_app(store, "secret")
+    response = TestClient(app, base_url="http://localhost").get(
+        f"/api/projects/demo/revisions/{revision}/snapshot", headers={"Authorization": "Bearer secret"}
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert ("diagnostic_suite" in body["manifest"]) is not private
+    assert ("diagnostic-suite.json" in body["files"]) is not private
+    assert "diagnostic_suite" in snapshot(store, "demo", revision, hosted=False)["manifest"]
+    server = create_server(store, hosted=True)
+
+    async def call():
+        return await server.call_tool("project_git_snapshot", {"name": "demo", "revision": revision})
+
+    result = anyio.run(call)
+    payload = result[1] if isinstance(result, tuple) else json.loads(result[0].text)
+    assert ("diagnostic_suite" in payload["manifest"]) is not private
+
+
+def test_hosted_private_snapshot_does_not_read_corrupt_suite_index(tmp_path):
+    from test_diagnostic_suite import design
+
+    from tracecad.git_tracking import snapshot, snapshot_manifest
+
+    store = Store(tmp_path)
+    board = design()
+    board["simulation_spec"]["bindings"]["R1"]["model"] = "private-" + "a" * 64
+    revision = make_revision(store, board)
+    directory = store.diagnostic_suites_dir("demo")
+    directory.mkdir(parents=True)
+    (directory / "index.sqlite3").write_bytes(b"not a sqlite database")
+    manifest = snapshot_manifest(store, "demo", revision, hosted=True)
+    result = snapshot(store, "demo", revision, hosted=True)
+    assert result["manifest"] == manifest
+    assert "diagnostic_suite" not in manifest
+    assert "diagnostic-suite.json" not in result["files"]
+
+
 def test_installed_route_returns_snapshot(tmp_path):
     from tracecad.git_tracking import install
 

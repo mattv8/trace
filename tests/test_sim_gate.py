@@ -14,6 +14,7 @@ from tracecad import manufacturing, pcbway
 from tracecad.qualification import design_digest
 from tracecad.sim import models
 from tracecad.sim import qualification as gate
+from tracecad.sim import service as simulation_service
 from tracecad.sim.devices import current_limitations, describe, known_fault, versions
 from tracecad.sim.qualification import APPROVALS_ENV
 
@@ -196,6 +197,133 @@ def packaged_design(model="tps389001dser", **binding):
     design["simulation_spec"]["bindings"]["U7"] = {"model": model, "pin_map": pads, "operating_limits": LIMITS, **binding}
     lock_bindings(design)
     return design
+
+
+def test_device_provenance_excludes_private_models(monkeypatch):
+    model = models.inspect("tlv803ea29dckr")
+    design = {"simulation_spec": {"bindings": {ref: {"pin_map": {}} for ref in ("public", "flagged", "private")}}}
+    compiled = {"models": {
+        "public": model,
+        "flagged": {**model, "private": True},
+        "private": {**model, "id": "private-" + "a" * 64},
+    }}
+    monkeypatch.setattr(simulation_service, "_inspect", lambda *args: {"coverage": {"unverified": []}, "diagnostics": []})
+    monkeypatch.setattr(simulation_service, "current_limitations", lambda model: [])
+    verdict = SimpleNamespace(wave={"limitations": []}, samples=0, waveform_sha256="hash", checks=[])
+    monkeypatch.setattr(simulation_service, "_judged", lambda *args: ({"id": "dc"}, {"id": "nominal"}, compiled, verdict))
+    report = simulation_service.run(design, {})
+    assert set(report["device_provenance"]) == {"public"}
+    assert set(report["models"]) == {"public", "flagged", "private"}
+
+
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+def test_report_identifies_the_packaged_device_without_changing_model_digests():
+    design = packaged_design("tlv803ea29dckr")
+    manifest = models.inspect("tlv803ea29dckr")
+    report = simulation_service.run(design, {})
+    assert report["status"] == "simulated"
+    assert report["models"]["U7"] == manifest["digest"]
+    assert report["device_provenance"] == {
+        "U7": {
+            "model": "tlv803ea29dckr", "version": "1", "digest": manifest["digest"],
+            "mpn": "TLV803EA29DCKR", "footprint": "Package_TO_SOT_SMD:SOT-323_SC-70",
+            "pins": manifest["pin_map"], "source": manifest["source"],
+            "verified": False, "limitations": manifest["limitations"],
+        }
+    }
+    part = next(item for item in simulation_service.inspect_design(design)["models"] if item["ref"] == "U7")
+    assert {key: part[key] for key in ("mpn", "footprint", "pins", "verified", "limitations")} == {
+        key: report["device_provenance"]["U7"][key]
+        for key in ("mpn", "footprint", "pins", "verified", "limitations")
+    }
+
+
+DIGEST = "e" * 64
+
+
+def diagnostic_suite():
+    """A companion bench whose corner changes a part value. The release gate never sees it."""
+    bench = {
+        "id": "wide", "analysis": "op",
+        "sources": [{"id": "VS", "net": "VIN", "kind": "dc", "value": 3.3}],
+        "probes": [{"id": "vout", "kind": "voltage", "net": "OUT"}],
+        "assertions": [{"id": "wide-level", "requirement": "DIAG-1", "probe": "vout", "metric": "last", "minimum": 0.0, "maximum": 3.3}],
+        "corners": [{"id": "bom", "parameters": {"R1": {"value": 2000.0}}}],
+    }
+    return {"testbenches": [bench], "requirements": {"DIAG-1": "Exploratory."}}
+
+
+def test_inspect_tags_each_bench_and_keeps_the_release_gate_clean():
+    design = base_design()
+    report = simulation_service.inspect_design(design, diagnostic_spec=diagnostic_suite(), diagnostic_suite_digest=DIGEST)
+    assert [(bench["id"], bench["purpose"]) for bench in report["benches"]] == [("dc", "release"), ("wide", "diagnostic")]
+    assert report["defaults"] == {"bench": "dc", "corner": "nominal"}
+    assert report["benches"][1]["corners"] == ["bom"]
+    assert report["coverage"]["runs"] == 1
+    assert report["diagnostic_suite"] == {
+        "digest": DIGEST, "benches": [report["benches"][1]], "requirements": {"DIAG-1": "Exploratory."}}
+    assert gate.preflight(design) == {"blockers": [], "packaged": []}
+
+
+def test_without_a_suite_inspection_lists_release_benches_only():
+    report = simulation_service.inspect_design(base_design())
+    assert [bench["purpose"] for bench in report["benches"]] == ["release"]
+    assert "diagnostic_suite" not in report
+
+
+def test_compile_runs_release_by_default_and_names_the_diagnostic_bench():
+    design, suite = base_design(), diagnostic_suite()
+    release = simulation_service.compile_report(design, {}, diagnostic_spec=suite, diagnostic_suite_digest=DIGEST)
+    assert (release["status"], release["purpose"], release["diagnostic_suite_digest"], release["settings"]) == (
+        "compiled", "release", None, {"bench": "dc", "corner": "nominal"})
+    diagnostic = simulation_service.compile_report(design, {"bench": "wide", "corner": "bom"}, diagnostic_spec=suite, diagnostic_suite_digest=DIGEST)
+    assert (diagnostic["status"], diagnostic["purpose"], diagnostic["diagnostic_suite_digest"]) == ("compiled", "diagnostic", DIGEST)
+    unnamed = simulation_service.compile_report(design, {"bench": "wide"})
+    assert (unnamed["status"], unnamed["diagnostics"][-1]["code"]) == ("unavailable", "UNKNOWN_BENCH")
+
+
+def test_a_companion_suite_leaves_the_release_compilation_identical():
+    design, suite = base_design(), diagnostic_suite()
+    alone = simulation_service.compile_report(design, {})
+    with_suite = simulation_service.compile_report(design, {}, diagnostic_spec=suite, diagnostic_suite_digest=DIGEST)
+    assert with_suite["compiled_sha256"] == alone["compiled_sha256"]
+    release = simulation_service.prepare(design, {}, diagnostic_spec=suite, diagnostic_suite_digest=DIGEST)
+    assert release.design["simulation_spec"]["requirements"] == {"REQ-1": "Output sits at mid-rail"}
+    diagnostic = simulation_service.prepare(design, {"bench": "wide", "corner": "bom"}, diagnostic_spec=suite, diagnostic_suite_digest=DIGEST)
+    assert diagnostic.design["simulation_spec"]["requirements"] == {"DIAG-1": "Exploratory."}
+    assert (diagnostic.purpose, diagnostic.diagnostic_suite_digest) == ("diagnostic", DIGEST)
+
+
+def test_diagnostic_suite_does_not_inherit_release_assumed_requirements():
+    design = base_design()
+    design["simulation_spec"]["assumed_requirements"] = ["REQ-1"]
+    diagnostic = simulation_service.prepare(
+        design, {"bench": "wide", "corner": "bom"}, diagnostic_spec=diagnostic_suite(), diagnostic_suite_digest=DIGEST,
+    )
+    assert diagnostic.design["simulation_spec"]["assumed_requirements"] is None
+    assert design["simulation_spec"]["assumed_requirements"] == ["REQ-1"]
+
+
+@pytest.mark.parametrize("invalid", [{"testbenches": [{}]}, {"testbenches": [{"id": "dc", "analysis": "op"}]}])
+def test_an_invalid_diagnostic_suite_is_an_unavailable_report_for_compile_and_run(invalid):
+    design = base_design()
+    compiled = simulation_service.compile_report(design, {}, diagnostic_spec=invalid, diagnostic_suite_digest=DIGEST)
+    assert compiled["status"] == "unavailable"
+    assert compiled["diagnostics"][-1]["code"] == "DIAGNOSTIC_SUITE"
+    assert compiled["coverage"] == simulation_service.inspect_design(design)["coverage"]
+    ran = simulation_service.run(design, {}, diagnostic_spec=invalid, diagnostic_suite_digest=DIGEST)
+    assert ran["status"] == "unavailable"
+    assert ran["diagnostics"][-1]["code"] == "DIAGNOSTIC_SUITE"
+
+
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+def test_run_reports_the_case_it_ran():
+    design, suite = base_design(), diagnostic_suite()
+    release = simulation_service.run(design, {}, diagnostic_spec=suite, diagnostic_suite_digest=DIGEST)
+    assert (release["status"], release["purpose"], release["diagnostic_suite_digest"]) == ("simulated", "release", None)
+    diagnostic = simulation_service.run(design, {"bench": "wide", "corner": "bom"}, diagnostic_spec=suite, diagnostic_suite_digest=DIGEST)
+    assert (diagnostic["status"], diagnostic["purpose"], diagnostic["diagnostic_suite_digest"]) == ("simulated", "diagnostic", DIGEST)
+    assert diagnostic["settings"] == {"bench": "wide", "corner": "bom"}
 
 
 def characterization(design, **changes):
@@ -550,7 +678,7 @@ def test_approved_general_design_qualifies(policy, service, studies_field):
     assert report["passed"] and report["blockers"] == [], report["blockers"]
     assert report["profile"] == "general"
     assert report["runs"] == [{
-        "settings": {"bench": "dc"}, "compiled_sha256": COMPILED, "status": "simulated",
+        "settings": {"bench": "dc"}, "purpose": "release", "compiled_sha256": COMPILED, "status": "simulated",
         "engine": "ngspice", "version": VERSION, "waveform_sha256": WAVE,
         "checks": [{"name": "out-level", "status": "pass", "value": 1.65, "margin": 0.35}],
         "limitations": [], "blockers": [], "passed": True,

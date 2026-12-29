@@ -18,6 +18,8 @@ Items are grouped by what they need, such as a measurement, a vendor answer, the
 
 **Needs the built board** is for measurements that require a prototype. A supply measurement at the installation belongs under **Needs a measurement**. A project footprint needs a sourced comparison with the maker’s drawing. Its review reopens when the geometry changes.
 
+Routed-path errors and warnings appear as `routed_path` findings. A `release_coverage` warning identifies release benches whose coverage changed. Companion diagnostic runs do not gate sign-off.
+
 ## 3. Assign the open items
 
 Ask your agent with the [review prompt](/docs/prompts/). For each open record, the agent saves what it needs, who is responsible and the one action that remains. It asks you before it resolves anything. Then it runs the checks again and leaves the handoff under **Notes**.

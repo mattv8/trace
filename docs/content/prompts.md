@@ -36,6 +36,24 @@ Review the open engineering items of my Trace project [project].
 7. Read project_review again and leave its handoff as a project_note. If it is too long for one note, leave the open items and the release blockers. Don't change the design to remove a warning, and don't place an order.
 ```
 
+## 5. Check a routed path
+
+```text
+Add a routed-path check rule for [source pad] to [destination pad] with [limits and return-path requirements]. Preserve the other rules, run checks, and explain any finding.
+```
+
+## 6. Try a diagnostic bench
+
+```text
+Create and run a companion diagnostic bench for [behavior] on the current revision without changing release coverage. Report its results and limitations.
+```
+
+## 7. Reuse firmware
+
+```text
+Reuse firmware from [source project] in [destination project] for [device]. Report the provenance and any scenarios skipped for pin or signal mismatch.
+```
+
 ## Next
 
 - [Review the schematic](/docs/schematic/)

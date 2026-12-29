@@ -1,13 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react'
 import { FieldDetails, type FieldDetailsProps } from './FieldDetails'
 import { CountMark, InspectorSection } from './InspectorSection'
-import { showsSimulation, takeRequest, useInspectorFolds } from './inspectorSections'
+import { showsSimulation, takeRequest, useInspectorFolds, type InspectorFolds } from './inspectorSections'
 import { MetaRow } from './MetaRow'
 import { ResizeHandle } from './ResizeHandle'
 import { viewPanelBounds } from './panelSizes'
 import { useResizablePane } from './useResizablePane'
 import { relativeTime } from './labRuns'
-import type { Component, GeneralAccess, Project } from './types'
+import type { Component, GeneralAccess, Project, RoutedPathResult } from './types'
+import { formatMmPair, RoutePair, RoutedReturn, routeReasonText, routeTone, routeWord } from './routedPathUi'
 
 export const fixedTabs = ['Files', 'Schematic', 'PCB', '3D', 'Lab'] as const
 export const extraTabs = ['Components', 'Nets', 'BOM', 'Checks', 'Notes'] as const
@@ -211,7 +212,40 @@ function ClearButton({ label, onClick }: { label: string; onClick: () => void })
   return <button className="icon-btn" aria-label={label} onClick={onClick}><Icon name="Close" /></button>
 }
 
-export function Inspector({ project, part, selected, selectedNet, nets, comparisonRevision, onClose, onClear, onNet, onSelect, onCompare, onFiles, onRevision, fieldDetails, visualizationRequest, storageKey = 'trace-inspector-sections' }: {
+/** A route shown on Layout, with the layers it sits on that are hidden in this view. */
+export interface InspectorRoute {
+  route: RoutedPathResult
+  hiddenLayers: { layer: string; segments: number }[]
+  onShowLayer: (layer: string) => void
+  onClear: () => void
+  onBack: () => void
+}
+
+function RouteDetails({ route, hiddenLayers, onShowLayer, onClear, onBack, folds }: InspectorRoute & { folds: InspectorFolds }) {
+  const length = route.length_mm === null ? null : formatMmPair(route.length_mm, route.limits.max_length_mm)
+  return <InspectorSection id="route-details" name="route" folds={folds} title={<>Route <RoutePair from={route.from_pad} to={route.to_pad} /></>}
+    action={<><span className="badge" data-status={routeTone(route)}>{routeWord(route)}</span><ClearButton label="Clear route" onClick={() => { onClear(); document.getElementById('inspector-toggle')?.focus() }} /></>}>
+    <MetaRow items={[<span className="mono">{route.rule_id}</span>, 'From Checks', ...(route.revision ? [<span className="mono">{route.revision.slice(0, 12)}</span>] : [])]} />
+    {hiddenLayers.map(({ layer, segments }) => <p key={layer} className="banner" data-tone="info">
+      {segments} {segments === 1 ? 'segment is' : 'segments are'} on {layer}, which is hidden. <button className="btn" data-variant="link" type="button" onClick={() => onShowLayer(layer)}>Show {layer}</button>
+    </p>)}
+    <h3 className="section-title">Supply route</h3>
+    {route.status === 'unknown' && <p><span className="badge" data-status="warning">Not verified</span> {routeReasonText(route.reason)}</p>}
+    <dl id="route-supply-details" className="kv">
+      {length && <><dt>Routed length</dt><dd>{length[0]} mm, limit {length[1]} mm</dd></>}
+      {route.via_count !== null && <><dt>Vias</dt><dd>{route.via_count}, limit {route.limits.max_vias}</dd></>}
+      <dt>Layers</dt><dd>{route.layers.length ? <MetaRow items={route.layers} /> : 'None'}</dd>
+    </dl>
+    <h3 className="section-title">Return path</h3>
+    <dl id="route-return-details" className="kv">
+      <dt>To</dt><dd><RoutedReturn path={route.return_path} /></dd>
+    </dl>
+    <p className="muted">Lengths of routed copper in this revision. They do not show stability or loop inductance.</p>
+    <p><button className="btn" data-variant="link" type="button" onClick={onBack}>Back to Checks</button></p>
+  </InspectorSection>
+}
+
+export function Inspector({ project, part, selected, selectedNet, nets, comparisonRevision, onClose, onClear, onNet, onSelect, onCompare, onFiles, onRevision, fieldDetails, visualizationRequest, route, storageKey = 'trace-inspector-sections' }: {
   project: Project | null; part?: Component; selected: string; selectedNet: string; nets: NetPins
   comparisonRevision: string; onClose: () => void; onClear: () => void
   onNet: (net: string) => void; onSelect: (ref: string) => void; onCompare: (revision: string) => void; onFiles?: () => void; onRevision?: (revision: string) => void
@@ -219,10 +253,12 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
   fieldDetails?: Omit<FieldDetailsProps, 'revision' | 'selectedNet' | 'folds'>
   /** Asks to open the Visualization section and focus its quantity. Each request is a new object. */
   visualizationRequest?: object | null
+  /** The route shown on Layout, if any. */
+  route?: InspectorRoute | null
   storageKey?: string
 }) {
   const runs = project?.jobs.filter(job => job.revision === project.revision) ?? []
-  const folds = useInspectorFolds(storageKey, { hasSimulation: !!fieldDetails && showsSimulation(fieldDetails.field), hasSelection: !!selected })
+  const folds = useInspectorFolds(storageKey, { hasSimulation: !!fieldDetails && showsSimulation(fieldDetails.field), hasSelection: !!selected || !!route })
   const revisionToFocus = useRef('')
   const viewedRevision = project?.revision ?? ''
   useEffect(() => {
@@ -246,6 +282,7 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
     <div className="pane-header"><h2>Inspect</h2><button className="icon-btn" aria-label="Close inspector" onClick={onClose}><Icon name="Close" /></button></div>
     <div id="inspector-body">
     {fieldDetails && <FieldDetails {...fieldDetails} revision={viewedRevision} selectedNet={selectedNet} folds={folds} />}
+    {route && <RouteDetails {...route} folds={folds} />}
     {part ? <InspectorSection id="component-details" name="component" folds={folds} title={<span className="mono">{part.ref}</span>} value={part.value} action={<ClearButton label="Clear selection" onClick={onClear} />}>
       <p>{part.value}</p>
       <dl className="kv">

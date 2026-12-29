@@ -6,6 +6,8 @@ Lab results describe a model under the selected conditions. They are simulations
 
 In **Lab → Circuit**, select a result under **Simulation results**. The line above the board names its testbench and corner and counts its checks. Read these, and the model limitations under **Run details**, before interpreting the waveforms. A completed run doesn't make failed or unknown checks pass.
 
+Companion bench results carry a **Diagnostic** tag and do not gate manufacturing sign-off.
+
 In **Lab checks**, read **Requirement** beside a failure. **Assumed limit** means the design declares a target rather than a confirmed limit. It still counts as a failure. In this simulated dropout test, the converter gives 4.203 V against a 4.9 V minimum. Older results may only name the requirement.
 
 ![Failed regulation check with its assumed limit, negative margin and requirement text](shot:assumed-limit)
@@ -16,7 +18,9 @@ Open **3D View**. In **Inspect**, choose a run under **Simulation** and **Voltag
 
 **Layout** and **Lab** then show the same run. If a run has no copper results yet, choosing it starts their calculation, which can take several minutes. To make room in **Inspect**, select the name of a section. It stays folded until you open it again.
 
-Select **Play** to follow the current on the board in **Lab**, **Layout**, or **3D View**. With your system’s Reduce Motion setting on, stationary arrows show the current’s direction until you start playback. The dashes then move slowly. **Pause** or moving the slider brings the arrows back.
+Copper Fields can be calculated for diagnostic and release runs. They are calculated, not measured.
+
+Select **Play** to follow current in **Lab**, **Layout**, or **3D View**. With Reduce Motion on, arrows show direction until playback starts; **Pause** or moving the slider restores them.
 
 Turn off **Peak over run** to play. An operating point has no playback.
 

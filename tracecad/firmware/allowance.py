@@ -242,10 +242,11 @@ class RunAllowance(Upkeep):
 class Storage:
     """Watches the firmware storage of the project's owner and the disk of the server while a record grows."""
 
-    def __init__(self, upkeep: Upkeep, projects: Callable[[], tuple[str, ...] | None], retained_bytes: Callable[[str], int]):
-        self._upkeep, self._projects, self._retained_bytes = upkeep, projects, retained_bytes
+    def __init__(self, upkeep: Upkeep, projects: Callable[[], tuple[str, ...] | None],
+                 retained_usage: Callable[[str], tuple[int, dict[tuple[int, int], int]]]):
+        self._upkeep, self._projects, self._retained_usage = upkeep, projects, retained_usage
         self._names: Iterable[str] = ()
-        self._sizes: dict[str, int] = {}
+        self._sizes: dict[str, tuple[int, dict[tuple[int, int], int]]] = {}
         self._written = 0
         self._is_over = threading.Event()
         self._thread = threading.Thread(target=self._watch, name=f"firmware-storage-{upkeep.run_id[:8]}", daemon=True)
@@ -286,7 +287,13 @@ class Storage:
         self._read_names()
         for name in self._names:
             try:
-                self._sizes[name] = self._retained_bytes(name)
+                self._sizes[name] = self._retained_usage(name)
             except (sqlite3.Error, OSError) as error:
                 _LOG.warning("%s: %s", name, type(error).__name__)
-        return sum(self._sizes.get(name, 0) for name in self._names) >= FIRMWARE_BUDGET_BYTES
+        total = 0
+        inodes = {}
+        for name in self._names:
+            size, files = self._sizes.get(name, (0, {}))
+            total += size
+            inodes.update(files)
+        return total + sum(inodes.values()) >= FIRMWARE_BUDGET_BYTES

@@ -24,6 +24,253 @@ def prepared(tmp_path):
     return ledger
 
 
+def test_retained_usage_deduplicates_image_inodes(tmp_path):
+    ledger = prepared(tmp_path)
+    images = tmp_path / "images"
+    images.mkdir()
+    image = images / IMAGE
+    image.write_bytes(b"firmware")
+    (images / ("d" * 64)).hardlink_to(image)
+    (images / ("e" * 64)).symlink_to(image)
+    stat = image.stat()
+
+    database_bytes, inodes = ledger.retained_usage()
+
+    assert inodes == {(stat.st_dev, stat.st_ino): len(b"firmware")}
+    assert ledger.retained_bytes() == database_bytes + len(b"firmware")
+
+
+def test_reader_retained_usage_does_not_create_or_migrate(tmp_path):
+    import sqlite3
+
+    from tracecad.firmware.ledger import Reader
+
+    missing = tmp_path / "missing"
+    assert Reader(missing).retained_usage() == (0, {})
+    assert not missing.exists()
+    ledger = prepared(tmp_path / "existing")
+    with sqlite3.connect(ledger.path) as db:
+        db.execute("ALTER TABLE uploads DROP COLUMN source_ref")
+    assert Reader(ledger.root).retained_usage() == ledger.retained_usage()
+    with sqlite3.connect(ledger.path) as db:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(uploads)")}
+    assert "source_ref" not in columns
+
+
+def test_stage_image_link_and_copy(tmp_path, monkeypatch):
+    import errno
+    import os
+
+    from tracecad.firmware.ledger import stage_image_transfer
+
+    source = tmp_path / "source"
+    source.write_bytes(b"firmware")
+    source.chmod(0o444)
+    digest = hashlib.sha256(b"firmware").hexdigest()
+    (tmp_path / "first").mkdir()
+    staged, linked, present, key = stage_image_transfer(tmp_path / "first", source, digest, 8)
+    assert staged is not None and staged.read_bytes() == b"firmware"
+    assert linked and not present
+    assert key == (source.stat().st_dev, source.stat().st_ino)
+    assert staged.stat().st_ino == key[1]
+    assert source.stat().st_mode & 0o777 == 0o444
+
+    def cross_device(*args):
+        raise OSError(errno.EXDEV, "cross-device link")
+
+    monkeypatch.setattr(os, "link", cross_device)
+    (tmp_path / "second").mkdir()
+    staged_copy, linked_copy, present_copy, copy_key = stage_image_transfer(tmp_path / "second", source, digest, 8)
+    assert staged_copy is not None and not linked_copy and not present_copy
+    assert copy_key == key
+    assert staged_copy.stat().st_ino != source.stat().st_ino
+    source.unlink()
+    assert staged.read_bytes() == b"firmware"
+    assert staged_copy.read_bytes() == b"firmware"
+
+
+def test_stage_present_image_is_reported_not_restaged(tmp_path):
+    from tracecad.firmware.ledger import stage_image_transfer
+
+    digest = hashlib.sha256(b"firmware").hexdigest()
+    images = tmp_path / "dest" / "images"
+    images.mkdir(parents=True)
+    (images / digest).write_bytes(b"firmware")
+    source = tmp_path / "source"
+    source.write_bytes(b"firmware")
+    staged, linked, present, _ = stage_image_transfer(tmp_path / "dest", source, digest, 8)
+    assert staged is None and linked and present
+    assert [path.name for path in (tmp_path / "dest").iterdir()] == ["images"]
+
+
+def test_stage_copies_writable_source_without_changing_its_mode(tmp_path):
+    from tracecad.firmware.ledger import stage_image_transfer
+
+    source = tmp_path / "source"
+    source.write_bytes(b"firmware")
+    source.chmod(0o600)
+    digest = hashlib.sha256(b"firmware").hexdigest()
+    (tmp_path / "dest").mkdir()
+    staged, linked, _, _ = stage_image_transfer(tmp_path / "dest", source, digest, 8)
+    assert staged is not None and not linked
+    assert source.stat().st_mode & 0o777 == 0o600
+    assert staged.stat().st_mode & 0o777 == 0o444
+    assert staged.stat().st_ino != source.stat().st_ino
+
+
+def test_stage_image_rejects_tampered_source(tmp_path):
+    from tracecad.firmware.ledger import stage_image_transfer
+
+    source = tmp_path / "source"
+    source.write_bytes(b"tampered")
+    digest = hashlib.sha256(b"firmware").hexdigest()
+    with pytest.raises(ValueError, match="mismatch"):
+        stage_image_transfer(tmp_path / "dest", source, digest, 8)
+    assert not (tmp_path / "dest").exists()
+
+
+def test_stage_image_falls_back_on_permission_error(tmp_path, monkeypatch):
+    import errno
+    import os
+
+    from tracecad.firmware.ledger import stage_image_transfer
+
+    source = tmp_path / "source"
+    source.write_bytes(b"firmware")
+    source.chmod(0o444)
+    digest = hashlib.sha256(b"firmware").hexdigest()
+
+    def denied(*args):
+        raise OSError(errno.EPERM, "link denied")
+
+    (tmp_path / "dest").mkdir()
+    monkeypatch.setattr(os, "link", denied)
+    staged, linked, present, _ = stage_image_transfer(tmp_path / "dest", source, digest, 8)
+    assert staged is not None and not linked and not present
+    assert staged.read_bytes() == b"firmware"
+    assert staged.stat().st_mode & 0o777 == 0o444
+    assert source.stat().st_mode & 0o777 == 0o444
+
+
+def test_stage_image_propagates_unexpected_link_error(tmp_path, monkeypatch):
+    import errno
+    import os
+
+    from tracecad.firmware.ledger import stage_image_transfer
+
+    source = tmp_path / "source"
+    source.write_bytes(b"firmware")
+    source.chmod(0o444)
+    digest = hashlib.sha256(b"firmware").hexdigest()
+    root = tmp_path / "dest"
+    root.mkdir()
+
+    def failure(*args):
+        raise OSError(errno.EIO, "I/O failure")
+
+    monkeypatch.setattr(os, "link", failure)
+    with pytest.raises(OSError) as error:
+        stage_image_transfer(root, source, digest, 8)
+    assert error.value.errno == errno.EIO
+    assert source.stat().st_mode & 0o777 == 0o444
+    assert list(root.iterdir()) == []
+
+
+def test_retained_usage_reads_pre_work_legacy_ledger(tmp_path):
+    from tracecad.firmware.ledger import Reader
+
+    ledger = prepared(tmp_path)
+    images = tmp_path / "images"
+    images.mkdir()
+    (images / IMAGE).write_bytes(b"firmware")
+    with sqlite3.connect(ledger.path) as db:
+        db.execute("DROP TABLE work")
+        expected_database = Ledger._database_bytes(db)
+    database_bytes, inodes = Reader(tmp_path).retained_usage()
+    assert database_bytes == expected_database
+    assert sum(inodes.values()) == len(b"firmware")
+
+
+@pytest.mark.parametrize("use_shared_inodes", [False, True])
+def test_reclaim_skips_shared_image_before_unshared(tmp_path, use_shared_inodes):
+    import os
+
+    ledger = Ledger(tmp_path / "ledger")
+    images = ledger.root / "images"
+    images.mkdir()
+    shared = images / "shared"
+    shared.write_bytes(b"firmware")
+    outside = tmp_path / "outside"
+    outside.hardlink_to(shared)
+    unshared = images / "unshared"
+    unshared.write_bytes(b"unshared")
+    os.utime(shared, (1, 1))
+    os.utime(unshared, (2, 2))
+    info = shared.stat()
+    keys = {(info.st_dev, info.st_ino)} if use_shared_inodes else None
+
+    assert ledger.reclaim(REVISION, 8, shared_inodes=keys) == 8
+    assert shared.read_bytes() == b"firmware"
+    assert outside.read_bytes() == b"firmware"
+    assert not unshared.exists()
+
+
+def test_reclaim_counts_owned_shared_links_and_independent_owners(tmp_path):
+    first = Ledger(tmp_path / "first")
+    second = Ledger(tmp_path / "second")
+    for ledger in (first, second):
+        (ledger.root / "images").mkdir()
+    image = first.root / "images" / IMAGE
+    image.write_bytes(b"firmware")
+    other = second.root / "images" / IMAGE
+    other.hardlink_to(image)
+    info = image.stat()
+    key = (info.st_dev, info.st_ino)
+    # A shared inode cannot satisfy a request from the same owner.
+    assert first.reclaim(REVISION, 8, shared_inodes={key}) == 0
+    assert image.exists()
+    # After transfer, each owner's accounting is independent despite the hardlink.
+    assert first.reclaim(REVISION, 8, shared_inodes=set()) == 8
+    assert second.reclaim(REVISION, 8, shared_inodes=set()) == 8
+
+
+def test_upload_provenance_migrates_existing_ledger(tmp_path):
+    import sqlite3
+
+    from tracecad.firmware.ledger import Reader
+
+    ledger = Ledger(tmp_path)
+    ledger.assign(REVISION, "U1", "target", IMAGE)
+    with sqlite3.connect(ledger.path) as db:
+        for column in ("source_project_id", "source_project", "source_revision", "source_ref"):
+            db.execute(f"ALTER TABLE uploads DROP COLUMN {column}")
+    assert Ledger.read_assignments(tmp_path, REVISION) == {"U1": IMAGE}
+    assert Reader(tmp_path).open_and_recent() == []
+    assert Reader(tmp_path).snapshot(REVISION) == ledger.snapshot(REVISION)
+    with sqlite3.connect(ledger.path) as db:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(uploads)")}
+    assert columns == {"revision", "ref", "image", "uploaded", "from_revision"}
+    ledger = Ledger(tmp_path)
+    provenance = {"source_project_id": "id", "source_project": "source",
+                  "source_revision": REVISION, "source_ref": "U2"}
+    ledger.adopt(REVISION, "U1", "target", IMAGE, [], from_revision=REVISION, provenance=provenance)
+    assert {key: ledger.uploads_of(REVISION)["U1"][key] for key in provenance} == provenance
+    assert Reader(tmp_path).snapshot(REVISION) == ledger.snapshot(REVISION)
+
+
+def test_reader_snapshot_populated_and_missing(tmp_path):
+    from tracecad.firmware.ledger import Reader
+
+    missing = tmp_path / "missing"
+    assert Reader(missing).snapshot(REVISION) == {
+        "assignments": {}, "scenarios": {}, "runs": [], "history": [],
+    }
+    assert not missing.exists()
+    ledger = prepared(tmp_path / "populated")
+    ledger.enqueue(REVISION, DESIGN, "U1", "é", "qualification", "hosted")
+    assert Reader(ledger.root).snapshot(REVISION) == ledger.snapshot(REVISION)
+
+
 def test_run_captures_immutable_inputs_and_complete_history(tmp_path):
     ledger = prepared(tmp_path)
     run = ledger.enqueue(REVISION, DESIGN, "U1", "é", "qualification", "hosted")
