@@ -136,7 +136,6 @@ def test_evidence_and_existing_schema(ledger):
         "events": "run_id seq event",
         "serial": "run_id content bytes",
         "commands": "seq run_id command dispatched",
-        "exceptions": "seq revision record",
         "run_transitions": "seq run_id transition",
         "command_faults": "run_id",
     }

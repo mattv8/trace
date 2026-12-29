@@ -236,7 +236,7 @@ class Store:
     @contextmanager
     def firmware_write(self, name: str, expected: str, capability: str):
         """Serialize a firmware mutation with changes to the project head."""
-        if capability not in {"write", "run", "share"}:
+        if capability not in {"write", "run"}:
             raise ValueError("invalid firmware capability")
         with self._lock(name):
             if self._head(name)["revision"] != expected:

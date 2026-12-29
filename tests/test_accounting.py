@@ -415,29 +415,6 @@ def test_firmware_record_failure_creates_no_run(firmware_projects, account, monk
         assert not ledger_for(firmware_projects, "project").recent(revision)
 
 
-def test_firmware_exception_ignores_exhausted_budget(firmware_projects, account, monkeypatch):
-    import base64
-    from dataclasses import replace
-
-    from tracecad.firmware.service import Lab
-    from tracecad.identity.context import bind
-
-    lab = Lab(firmware_projects, "hosted")
-    revision = "a" * 32
-    flash = base64.b64encode(b"x" * (4 * 1024 * 1024)).decode()
-    with bind(replace(account, session_id="interactive")):
-        lab.register("project", revision, "U1", flash)
-        lab.scenario("project", revision, "U1", {"id": "functional", "end_ns": 100})
-        # Qualification reads the design through inspect.
-        monkeypatch.setattr(firmware_projects, "inspect", lambda name, revision=None: {
-            "design": firmware_projects._store.design, "revision": revision or "a" * 32,
-        })
-        fingerprint = lab.qualification("project")["fingerprint"]
-        monkeypatch.setattr("tracecad.identity.accounting.FIRMWARE_BUDGET_BYTES", 0)
-        assert lab.exception("project", revision, "U1", "functional", "risk",
-                             "accepted", fingerprint, "owner")["status"] == "exception"
-
-
 def test_firmware_save_and_job_lock_order(tmp_path, account):
     from dataclasses import replace
 

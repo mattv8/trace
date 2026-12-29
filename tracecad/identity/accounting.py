@@ -311,8 +311,6 @@ def firmware_admission(store, name, expected, capability):
         with store.firmware_write(name, expected, capability) as design:
             yield design, _FirmwareAccount()
         return
-    if capability == "share" and (principal.source != "web" or not principal.session_id):
-        raise PermissionError("Firmware exceptions require an interactive session")
     account = None
     try:
         with connect(principal.db, write=True) as conn:

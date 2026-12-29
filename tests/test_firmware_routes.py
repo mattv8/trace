@@ -191,7 +191,7 @@ def firmware_design():
     return design
 
 
-def test_local_firmware_access_and_exception_refusal(tmp_path):
+def test_local_firmware_access_and_retired_exception_route(tmp_path):
     store = Store(tmp_path)
     revision = store.save(example("garage-controller"), None)["revision"]
     client = TestClient(create_app(store, None), base_url="http://localhost")
@@ -200,8 +200,7 @@ def test_local_firmware_access_and_exception_refusal(tmp_path):
     assert response.status_code == 200
     assert response.json()["origin"] == "local"
     assert response.json()["revision"] == revision
-    assert client.get(f"{base}/qualification").json()["can_review"] is False
-    assert client.post(f"{base}/exception", json={}).status_code == 403
+    assert client.post(f"{base}/exception", json={}).status_code == 404
 
 
 def test_missing_run_returns_not_found_for_all_run_operations(tmp_path):
@@ -272,10 +271,9 @@ def test_real_project_firmware_workflow(tmp_path, monkeypatch):
     stale = client.post(f"{base}/scenario", json={**target, "expected": "0" * 32, "scenario": scenario})
     assert stale.status_code == 409
     assert stale.json() == {"detail": "The design changed. Nothing was saved.", "code": "revision-conflict"}
-    assert client.post(f"{base}/exception", json={}).status_code == 403
 
 
-def test_declared_unsupported_mcu_has_exception_eligible_coverage(tmp_path):
+def test_declared_unsupported_mcu_is_reported_unsupported(tmp_path):
     store = Store(tmp_path)
     design = example("garage-controller")
     component = next(item for item in design["components"] if item["ref"] == "U1")
@@ -290,56 +288,6 @@ def test_declared_unsupported_mcu_has_exception_eligible_coverage(tmp_path):
     assert assigned.status_code == 200, assigned.text
     row = next(row for row in client.get(f"{base}/qualification").json()["rows"] if row["ref"] == "U1")
     assert row["status"] == "unsupported"
-    assert row["can_except"] is True
-    assert client.post(f"{base}/exception", json={}).status_code == 403
-
-
-def test_owner_exception_requires_session_and_owner_access(identity_db, tmp_path, monkeypatch):
-    from tracecad.identity.auth import bootstrap
-
-    monkeypatch.setenv("TRACE_PUBLIC_URL", "http://localhost")
-    password = "synthetic test passphrase"
-    owner_id = bootstrap(identity_db, "owner@example.org", password, "Owner")
-    store = Store(tmp_path)
-    app = create_app(store, None, identity_db=identity_db)
-    headers = {"X-Trace-Request": "1"}
-    owner = TestClient(app, base_url="http://localhost", headers=headers)
-    editor = TestClient(app, base_url="http://localhost", headers=headers)
-    assert owner.post("/api/auth/login", json={"email": "owner@example.org", "password": password}).status_code == 200
-    invite = owner.post("/api/admin/invitations", json={"email": "editor@example.org"}).json()
-    assert editor.post("/api/auth/accept", json={
-        "token": invite["token"], "password": password, "display_name": "Editor"
-    }).status_code == 200
-    assert editor.post("/api/auth/login", json={
-        "email": "editor@example.org", "password": password
-    }).status_code == 200
-    design = example("garage-controller")
-    component = next(item for item in design["components"] if item["ref"] == "U1")
-    component["mpn"] = "STM32F103C8T6"
-    component["mcu"] = {"target": "other-mcu", "pads": {"32": "11"}, "required": ["functional"],
-                        "source": "https://example.com/mcu"}
-    saved = owner.post("/api/snapshots", json={"design": design, "expected": None})
-    assert saved.status_code == 200, saved.text
-    revision = saved.json()["revision"]
-    base = "/api/projects/garage-controller/firmware"
-    assert owner.post("/api/projects/garage-controller/members",
-                      json={"email": "editor@example.org", "role": "editor"}).status_code == 200
-    assigned = owner.post(f"{base}/register", json={"expected": revision, "ref": "U1",
-                                                    "flash_b64": base64.b64encode(b"binary").decode()})
-    assert assigned.status_code == 200, assigned.text
-    qualification = owner.get(f"{base}/qualification").json()
-    assert qualification["can_review"] is True
-    row = next(row for row in qualification["rows"] if row["ref"] == "U1")
-    assert row["can_except"]
-    payload = {"expected": revision, "ref": "U1", "scenario": row["scenario"], "kind": "risk",
-               "reason": "verified by owner", "fingerprint": qualification["fingerprint"]}
-    assert editor.get(f"{base}/qualification").json()["can_review"] is False
-    assert editor.post(f"{base}/exception", json=payload).status_code == 403
-    stale = owner.post(f"{base}/exception", json={**payload, "expected": "0" * 32})
-    assert stale.status_code == 409
-    accepted = owner.post(f"{base}/exception", json=payload)
-    assert accepted.status_code == 200, accepted.text
-    assert next(row for row in accepted.json()["rows"] if row["ref"] == "U1")["exception"]["actor"] == owner_id
 
 
 def test_serial_identity_http_and_mcp_permissions(identity_db, tmp_path, monkeypatch):

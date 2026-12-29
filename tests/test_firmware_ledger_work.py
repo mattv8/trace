@@ -660,7 +660,7 @@ def test_a_ledger_of_the_version_before_opens_with_the_same_evidence(tmp_path):
     assert ledger.snapshot(REVISION) == {
         "assignments": {"U1": {"target": "target", "image": IMAGE}},
         "scenarios": {"U1": {"s": {"digest": "digest", "scenario": {"end_ns": 10, "id": "s"}}}},
-        "runs": [run], "history": [{**run, "started_order": 1, "finished_order": 2}], "exceptions": []}
+        "runs": [run], "history": [{**run, "started_order": 1, "finished_order": 2}]}
     assert ledger.usage("passed") == {"status": "pass", "started_at": 100, "finished_at": 102, "duration_ms": 2500}
     assert ledger.serial("passed") == {"text": "READY", "bytes": 70000, "truncated": True}
     assert ledger.serial("passed", 2) == {"data": base64.b64encode(b"ADY").decode(), "next": 5, "more": False, "bytes": 70000}
