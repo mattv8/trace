@@ -20,10 +20,9 @@ import { ResizeHandle } from './ResizeHandle'
 import { drawersBounds, inspectorBounds, readTokenPx } from './panelSizes'
 import { useResizablePane } from './useResizablePane'
 import { Lab } from './Lab.tsx'
-import { FilesPanel } from './FilesPanel'
-import { useFirmwareQualification } from './FirmwareExceptions'
+import { canSignPackage, FilesPanel } from './FilesPanel'
+import { useFirmwareQualification } from './FirmwareCoverage'
 import { useChips } from './useChips'
-import { useEngineeringReview } from './useEngineeringReview'
 import { Onboarding } from './Onboarding.tsx'
 import { ProjectHome } from './ProjectHome.tsx'
 import { sortProjects } from './projectHome'
@@ -31,7 +30,7 @@ import { LogoMark } from './LogoMark'
 import type { OnboardingInfo } from './onboarding'
 import { hasRenderNotice, RenderNotice, UpdateRendersButton } from './RenderStatus.tsx'
 import { renderState } from './renderStatus'
-import { packageView, revalidatePackageView } from './package'
+import { packageStateBadge, packageView, revalidatePackageView } from './package'
 import { ApiError, createApi, currentFindings, groupFindings, isProjectHomeHash, isUnreachable, matchesComponent, projectFromHash, viewerProject } from './api'
 import type { Job, Project, ProjectSummary } from './types'
 import type { User } from './accountApi'
@@ -598,7 +597,6 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   // Drops a chosen revision and follows the head; the package page and the chip drafts stay mounted.
   const showLatest = () => { setRevision(''); refreshData() }
   const chips = useChips(project, api, packageVisited, showLatest)
-  const review = useEngineeringReview(project, api, tab === 'Checks')
   const leftProject = (projectName: string, remainingRole: 'viewer' | 'editor' | null) => {
     if (remainingRole === null && (nameRef.current === projectName || shareClosedByPoll.current === projectName)) {
       shareClosedByPoll.current = ''
@@ -647,6 +645,22 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         ? { ...current, jobs: [job, ...current.jobs] } : current)
       refreshData()
     } catch (err) { handleError(err) } finally { setStartingKind('') }
+  }
+  async function signPackage(jobId: string, note: string) {
+    let conflict: ApiError | undefined
+    try {
+      await api.signOff(name, jobId, note)
+    } catch (err) {
+      if (!(err instanceof ApiError) || err.status !== 409) throw err
+      conflict = err
+    }
+    try {
+      const data = await api.project(name, revision || undefined)
+      if (nameRef.current === name) setProject(data)
+    } catch {
+      refreshData()
+    }
+    if (conflict) throw conflict
   }
   async function download(jobId: string, file: string) {
     try {
@@ -773,8 +787,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
             groups={groupedFindings}
             notes={project.design.notes}
             revision={project.revision}
-            pkg={pkg}
-            review={review}
+            submission={pkg ? packageStateBadge(pkg.state) : undefined}
             busy={busy}
             readOnly={!canWrite}
             running={project.jobs.some(job => job.kind === 'checks' && job.revision === project.revision && (job.status === 'queued' || job.status === 'running'))}
@@ -782,7 +795,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
             onPackage={() => activateTab('Files')}
             onSelect={ref => { selectRef(ref); setTab('PCB') }}
           />}
-          {tab === 'Files' && <FilesPanel project={project} api={api} firmware={firmware} chips={chips} pkg={pkg} requestedRevision={revision || project.revision} busy={busy} canWrite={canWrite} onRunPackage={() => void startJob('manufacturing')} onDownload={(jobId, file) => void download(jobId, file)} onSelectRef={(ref) => { selectRef(ref); setTab('PCB') }} />}
+          {tab === 'Files' && <FilesPanel project={project} api={api} firmware={firmware} chips={chips} pkg={pkg} requestedRevision={revision || project.revision} busy={busy} canWrite={canWrite} canSign={canSignPackage(!!user, role)} ownerName={projects.find(item => item.name === name)?.owner_name} onSign={signPackage} onRunPackage={() => void startJob('manufacturing')} onDownload={(jobId, file) => void download(jobId, file)} onSelectRef={(ref) => { selectRef(ref); setTab('PCB') }} />}
         </>)}
         </>}
         {project && labVisited && <div id="lab-view" hidden={!!accountPanel || tab !== 'Lab' || showOnboarding}><Lab project={project} api={api} onError={handleError} requestedRevision={revision || project.revision} canWrite={canWrite} storageKey={`${name}${suffix}`}

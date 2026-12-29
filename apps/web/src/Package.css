@@ -27,6 +27,8 @@ details[open] > .package-path-summary::after { rotate: 45deg; }
 #package-blocker-list .badge { align-self: start; }
 #package-blocker-list p { margin: var(--space-1) 0 0; }
 #package-review p, #package-submission p { margin: 0 0 var(--space-2); }
+#package-review:not(:first-child) { margin-top: var(--space-3); }
+#package-submission-files { grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); }
 #package-chips { min-width: 0; }
 #package-chips > p, #package-chips > .banner { margin: var(--space-2) 0 0; }
 #package-chips-open { margin-top: var(--space-2); }
