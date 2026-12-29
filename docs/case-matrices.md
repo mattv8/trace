@@ -12,6 +12,24 @@ the [controller example](../examples/garage-controller/simulation/transfer-gate.
 - [Run a gate](#run-a-gate)
 - [Read a failure](#read-a-failure)
 
+## Hosted campaigns
+
+`simulation_campaign_create(name, revision, extra_benches)` adds the supplied
+bench definitions to the saved ones for this experiment only. Use unique IDs
+and the revision's existing requirements and model bindings. An empty list
+runs just the saved cases. The campaign pins the ordered cases, circuit,
+resolved models, evaluator and installed solver. It accepts at most 128 cases
+and 1 MiB of manifest data. A project holds up to 32 distinct campaigns.
+
+Pass its `id` to `simulation_campaign_run(name, id, limit=32)`. The server
+starts one case at a time and may return before the batch finishes. Follow
+any active `run_id` with `lab_run_status`, then repeat the campaign call.
+`simulation_campaign_status(name, id)` names each bench and corner. Its
+compact checks survive eviction of the corresponding waveform. Missing
+cases are incomplete. Empty or unverified checks cannot pass. A change to
+the solver or model identity requires a new campaign. Campaigns don't
+replace the package's separate qualification run.
+
 ## Build a gate
 
 `tracecad.sim.matrix` works with any design. Give it the cases and a function

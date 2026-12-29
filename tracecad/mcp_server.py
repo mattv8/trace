@@ -749,7 +749,35 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
     @expose
     def simulation_capabilities() -> dict:
         """List general simulation analyses, limits and backends. Returns summaries only."""
-        return simulation.capabilities()
+        return {**simulation.capabilities(), "campaigns": {"max_cases": 128, "max_batch": 32, "qualifying": False}}
+
+    @expose
+    def simulation_campaign_create(name: str, revision: str, extra_benches: list[dict]) -> dict:
+        """Keep all saved cases plus extra benches with unique ids, using this revision's bindings.
+
+        Up to 128 cases. Does not edit the design or count towards manufacturing qualification.
+        """
+        from .sim import campaign_manifest, campaigns
+
+        design = design_at(name, revision)
+        manifest = campaign_manifest.create(design, revision, extra_benches)
+        book = campaigns.ledger(store, name)
+        book.add(manifest)
+        return book.status(manifest["id"])
+
+    @expose
+    async def simulation_campaign_run(name: str, id: str, limit: int = 32) -> dict:
+        """Run up to 32 missing cases. Repeat to resume; follow an active run_id with lab_run_status."""
+        from .sim.campaigns import run_batch
+
+        return await run_batch(store, name, id, limit)
+
+    @expose
+    def simulation_campaign_status(name: str, id: str) -> dict:
+        """Show completed and missing bench/corner cases and their saved verdicts."""
+        from .sim.campaigns import status
+
+        return status(store, name, id)
 
     @expose
     def simulation_inspect(name: str, revision: str | None = None) -> dict:

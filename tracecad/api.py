@@ -324,6 +324,19 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
         if identity_db is not None:
             project_identity.authorize(name, "run")
 
+    @app.get("/api/projects/{name}/campaigns")
+    def campaigns(name: str, revision: str):
+        from .sim.campaigns import listed
+
+        return {"campaigns": listed(store, name, revision)}
+
+    @app.post("/api/projects/{name}/campaigns/{id}/run")
+    async def run_campaign(name: str, id: str):
+        from .sim.campaigns import run_batch
+
+        await answers.look(authorize_run, name)
+        return await run_batch(store, name, id, source="page")
+
     def binary(content: bytes) -> Response:
         return Response(content, media_type="application/octet-stream",
                         headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})

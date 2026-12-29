@@ -36,6 +36,7 @@ class Order:
     id: str | None = None
     is_digital: bool = False
     is_private: bool = False
+    on_result: Callable[[dict, str | None], None] | None = None
 
     @property
     def is_built_in(self) -> bool:

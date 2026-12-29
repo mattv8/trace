@@ -1,0 +1,143 @@
+import asyncio
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from tracecad.sim import campaigns
+
+
+def test_batch_records_only_nonempty_passing_checks(tmp_path, monkeypatch):
+    store = SimpleNamespace(evidence_dir=lambda name: tmp_path / "evidence",
+                            inspect=lambda name, revision: {"revision": revision, "design": {}})
+    manifest = {"id": "campaign", "revision": "revision", "cases": [{"bench": "b", "corner": "c"}]}
+    campaigns.ledger(store, "project").add(manifest)
+    monkeypatch.setattr(campaigns.campaign_manifest, "verify", lambda *args: None)
+    monkeypatch.setattr(campaigns.campaign_manifest, "_case_design", lambda *args: {"simulation_spec": {"testbenches": []}})
+    monkeypatch.setattr(campaigns.service, "inspect_design", lambda design: {"coverage": {"missing": []}})
+    monkeypatch.setattr(campaigns, "Order", lambda **kwargs: SimpleNamespace(**kwargs))
+
+    async def start(store, order, until):
+        wanted = order()
+        wanted.on_result({"status": "simulated", "checks": []}, None)
+        return SimpleNamespace(state="done", error=None), wanted.id
+
+    monkeypatch.setattr(campaigns.answers, "start", start)
+    result = asyncio.run(campaigns.run_batch(store, "project", "campaign"))
+    assert result["cases"][0]["status"] == "unknown"
+
+
+@pytest.mark.parametrize(("report", "status"), [
+    ({"status": "simulated", "checks": [{"status": "pass"}]}, "pass"),
+    ({"status": "simulated", "checks": [{"status": "fail"}]}, "fail"),
+    ({"status": "unavailable", "checks": [{"status": "pass"}]}, "unknown"),
+    ({"status": "simulated", "checks": [{"status": "pass"}, None]}, "unknown"),
+])
+def test_result_verdict_and_late_worker(tmp_path, report, status):
+    book = campaigns.CampaignLedger(tmp_path / "campaigns.sqlite3")
+    book.add({"id": "c", "revision": "r", "cases": [{"bench": "b", "corner": "c"}]})
+    assert book.claim("c", "old") == 0
+    book.finish("c", "old", "missing", [])
+    assert book.claim("c", "new") == 0
+    campaigns._finish(book, "c", "old", report, None)
+    assert book.running("c")[0] == "new"
+    campaigns._finish(book, "c", "new", report, "result")
+    assert book.status("c")["cases"][0]["status"] == status
+
+
+def test_missing_run_lease_and_active_run(tmp_path, monkeypatch):
+    book = campaigns.CampaignLedger(tmp_path / "campaigns.sqlite3")
+    book.add({"id": "c", "revision": "r", "cases": [{"bench": "b", "corner": "c"}]})
+    book.claim("c", "run")
+
+    def missing(*args, **kwargs):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(campaigns.answers, "found", missing)
+    assert asyncio.run(campaigns._active(None, "p", book, "c"))
+    monkeypatch.setattr(campaigns.time, "time", lambda: time.monotonic() + 10**10)
+    assert not asyncio.run(campaigns._active(None, "p", book, "c"))
+    assert book.running("c") is None
+
+
+@pytest.mark.parametrize("mismatch", [None, "revision", "ordinal", "case", "run", "private"])
+def test_recover_only_matching_retained_report(tmp_path, monkeypatch, mismatch):
+    book = campaigns.CampaignLedger(tmp_path / "campaigns.sqlite3")
+    manifest = {"id": "c", "revision": "r", "cases": [{"bench": "b", "corner": "c"}]}
+    book.add(manifest)
+    book.claim("c", "run")
+    identity = {"campaign": "c", "ordinal": 0, "run": "run", "case": manifest["cases"][0]}
+    row = {"state": "done", "revision": "r", "result": "result", "private": False}
+    if mismatch == "revision":
+        row["revision"] = "other"
+    elif mismatch == "private":
+        row["private"] = True
+    elif mismatch:
+        identity[mismatch] = "wrong"
+    report = {"campaign_case": identity, "status": "simulated", "checks": [{"status": "pass"}]}
+
+    async def look(fn, *args, **kwargs):
+        return fn(*args)
+
+    monkeypatch.setattr(campaigns.answers, "look", look)
+    monkeypatch.setattr(campaigns.answers, "found", lambda *args: row)
+    monkeypatch.setattr(campaigns.answers, "report_of", lambda *args: report)
+    asyncio.run(campaigns._active(None, "p", book, "c"))
+    assert book.status("c")["cases"][0]["status"] == ("pass" if mismatch is None else "missing")
+
+
+def test_denied_start_releases_claim(tmp_path, monkeypatch):
+    store = SimpleNamespace(evidence_dir=lambda name: tmp_path / "evidence",
+                            inspect=lambda name, revision: {"revision": revision, "design": {}})
+    manifest = {"id": "campaign", "revision": "revision", "cases": [{"bench": "b", "corner": "c"}]}
+    campaigns.ledger(store, "project").add(manifest)
+    monkeypatch.setattr(campaigns.campaign_manifest, "verify", lambda *args: None)
+    monkeypatch.setattr(campaigns.campaign_manifest, "_case_design", lambda *args: {"simulation_spec": {"testbenches": []}}, raising=False)
+    monkeypatch.setattr(campaigns.service, "inspect_design", lambda design: {"coverage": {"missing": []}})
+    monkeypatch.setattr(campaigns, "Order", lambda **kwargs: SimpleNamespace(**kwargs))
+
+    async def denied(*args):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(campaigns.answers, "start", denied)
+    with pytest.raises(PermissionError):
+        asyncio.run(campaigns.run_batch(store, "project", "campaign"))
+    assert campaigns.ledger(store, "project").running("campaign") is None
+
+
+def test_recovery_does_not_discard_claim_when_access_is_denied(tmp_path, monkeypatch):
+    book = campaigns.CampaignLedger(tmp_path / "campaigns.sqlite3")
+    book.add({"id": "c", "revision": "r", "cases": [{"bench": "b", "corner": "c"}]})
+    book.claim("c", "run")
+
+    def denied(*args):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(campaigns.answers, "found", denied)
+    with pytest.raises(PermissionError):
+        asyncio.run(campaigns._active(None, "p", book, "c"))
+    assert book.running("c")[0] == "run"
+
+
+def test_worker_attaches_pinned_case_identity(monkeypatch):
+    monkeypatch.setattr(campaigns.service, "run", lambda *args: {"status": "simulated", "campaign_case": "spoof"})
+    identity = {"campaign": "c", "ordinal": 0, "run": "r", "case": {"bench": "b", "corner": "c"}}
+    assert campaigns._work({}, {}, identity, None)["campaign_case"] == identity
+
+
+def test_preparation_obeys_deadline_and_does_not_block_event_loop(monkeypatch):
+    monkeypatch.setattr(campaigns.answers, "MAX_WAIT_SECONDS", 0.03)
+
+    def slow(*args):
+        time.sleep(0.2)
+
+    monkeypatch.setattr(campaigns, "_prepare", slow)
+
+    async def run():
+        task = asyncio.create_task(campaigns.run_batch(None, "p", "c"))
+        await asyncio.sleep(0.01)
+        assert not task.done()
+        with pytest.raises(campaigns.answers.Unavailable):
+            await task
+
+    asyncio.run(run())
