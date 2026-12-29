@@ -242,10 +242,6 @@ def _export_findings(design, footprints, export_dir):
         identifier = component.get("footprint", "")
         if not identifier.startswith("Project:") or identifier[8:] not in definitions:
             continue
-        outline = definitions[identifier[8:]]["outline"]
-        offset = (outline["x"] + outline["width"] / 2, outline["y"] + outline["height"] / 2)
-        if not component.get("rotation") and offset == (0, 0):
-            continue
         ref = component["ref"]
         footprint = next((item for item in footprints if _reference(item) == ref), None)
         properties = _children(footprint, "property") if footprint else []

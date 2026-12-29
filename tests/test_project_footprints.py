@@ -265,3 +265,37 @@ def test_connected_pin_budget_retains_existing_message(definition):
     }
     with pytest.raises(ValidationError, match="design exceeds 2048 connected pins"):
         Design.model_validate(design)
+
+
+def test_footprint_level_margins_validate_emit_and_preserve_default_digest(definition):
+    from tracecad.qualification import design_digest
+
+    base = ProjectFootprint.model_validate(definition).model_dump(exclude_none=True)
+    previous = copy.deepcopy(definition)
+    for rectangle in (previous["outline"], previous["courtyard"]):
+        for key in ("x", "y", "width", "height"):
+            rectangle[key] = float(rectangle[key])
+    for pad in previous["pads"]:
+        for key in ("x", "y", "width", "height", "drill"):
+            if key in pad:
+                pad[key] = float(pad[key])
+    assert not any(k in base for k in ("solder_mask_margin", "solder_paste_margin", "solder_paste_margin_ratio"))
+    assert base == previous
+    assert design_digest(base) == design_digest(previous)
+
+    with_margins = {
+        **definition,
+        "solder_mask_margin": 0.05,
+        "solder_paste_margin": -0.02,
+        "solder_paste_margin_ratio": -0.1,
+    }
+    node = footprint_node("example", with_margins)
+    assert [sexpdata.Symbol("solder_mask_margin"), 0.05] in node
+    assert [sexpdata.Symbol("solder_paste_margin"), -0.02] in node
+    assert [sexpdata.Symbol("solder_paste_margin_ratio"), -0.1] in node
+    assert design_digest(with_margins) != design_digest(base)
+
+    with pytest.raises(ValidationError):
+        ProjectFootprint.model_validate({**definition, "solder_mask_margin": 0.8})
+    with pytest.raises(ValidationError):
+        ProjectFootprint.model_validate({**definition, "solder_paste_margin_ratio": 0.1})

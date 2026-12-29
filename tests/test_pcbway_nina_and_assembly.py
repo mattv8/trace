@@ -171,3 +171,28 @@ def test_retry_http_project_roles(identity_db, tmp_path, monkeypatch):
     assert json.loads(path.read_text()) == old
     path.write_text(json.dumps({**old, "termination": {"transient": False}}))
     assert clients["editor"].post(url).status_code == 400
+
+
+def test_design_edit_reopens_assembly_decisions(tmp_path):
+    store = Store(tmp_path)
+    ids = ("assembly-mask-u1", "assembly-holes-u1", "assembly-export-u1")
+    design = example("amplifier")
+    design["evidence"] = [
+        {"id": identifier, "category": "decision", "status": "resolved",
+         "text": "Reviewed with vendor", "source": "Vendor email"}
+        for identifier in ids
+    ]
+    saved = store.save(design, None)
+    items = {item["id"]: item for item in _items(saved, [], None, {}, True)}
+    assert all(items[identifier]["reopens"] is True for identifier in ids)
+
+    noted = {**saved["design"], "notes": ["Note only"]}
+    after_note = store.save(noted, saved["revision"])
+    assert {entry["id"]: entry["status"] for entry in after_note["design"]["evidence"]} == dict.fromkeys(ids, "resolved")
+
+    moved = {**after_note["design"], "components": [
+        {**part, "x": part["x"] + 1} if index == 0 else part
+        for index, part in enumerate(after_note["design"]["components"])
+    ]}
+    after_move = store.save(moved, after_note["revision"])
+    assert {entry["id"]: entry["status"] for entry in after_move["design"]["evidence"]} == dict.fromkeys(ids, "open")

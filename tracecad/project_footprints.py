@@ -59,6 +59,9 @@ class ProjectFootprint(BaseModel):
     courtyard: Rectangle
     outline: Rectangle
     pads: Annotated[list[Pad], Field(min_length=1, max_length=256)]
+    solder_mask_margin: Annotated[float, Field(strict=True, ge=-0.5, le=0.5, allow_inf_nan=False)] | None = None
+    solder_paste_margin: Annotated[float, Field(strict=True, ge=-0.5, le=0.5, allow_inf_nan=False)] | None = None
+    solder_paste_margin_ratio: Annotated[float, Field(strict=True, ge=-0.5, le=0, allow_inf_nan=False)] | None = None
 
     @field_validator("source")
     @classmethod
@@ -107,6 +110,10 @@ def footprint_node(identifier: str, definition: dict) -> list:
     footprint = ProjectFootprint.model_validate(definition)
     node = [S("footprint"), f"Project:{identifier}", [S("layer"), "F.Cu"],
             _rectangle(footprint.outline, "F.Fab"), _rectangle(footprint.courtyard, "F.CrtYd")]
+    for name in ("solder_mask_margin", "solder_paste_margin", "solder_paste_margin_ratio"):
+        value = getattr(footprint, name)
+        if value is not None:
+            node.append([S(name), value])
     center = [round(footprint.outline.x + footprint.outline.width / 2, 6),
               round(footprint.outline.y + footprint.outline.height / 2, 6)]
     node.append([S("property"), "Reference", "Reference", [S("at"), *center], [S("layer"), "F.Fab"],

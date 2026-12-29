@@ -189,3 +189,64 @@ quit
     assert abs(measure("net_charge", x, isolated)["value"]) < 2e-12
     reverse = measure("reverse_charge", x, conducting, positive_direction="reverse")
     assert reverse["value"] == pytest.approx(1e-6 * (1 - voltage[-1]), rel=0.01, abs=0)
+
+
+@pytest.mark.skipif(shutil.which("ngspice") is None, reason="ngspice unavailable")
+def test_service_run_distinguishes_isolated_capacitor_from_conducting_reverse_path():
+    from tracecad.sim import service
+
+    design = {
+        "name": "cap-reverse-paths",
+        "components": [
+            {"ref": "C_ISO", "value": "1uF", "footprint": "Capacitor_SMD:C_0603", "pins": {"1": "ISO", "2": "GND"}},
+            {"ref": "S_ISO", "value": "SW", "footprint": "Package_TO_SOT_SMD:SOT-23-5",
+             "pins": {"1": "ISO", "2": "SRC_ISO", "3": "CTRL", "4": "GND"}},
+            {"ref": "C_REV", "value": "1uF", "footprint": "Capacitor_SMD:C_0603", "pins": {"1": "REV", "2": "GND"}},
+            {"ref": "R_REV", "value": "1k", "footprint": "Resistor_SMD:R_0603", "pins": {"1": "REV", "2": "SRC_REV"}},
+        ],
+        "simulation_spec": {
+            "version": 1,
+            "ground": "GND",
+            "bindings": {
+                "C_ISO": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+                "S_ISO": {"model": "switch", "pin_map": {"p": "1", "n": "2", "cp": "3", "cn": "4"},
+                          "parameters": {"ron": 1.0, "roff": 1e9, "vt": 2.5, "vh": 0.0}},
+                "C_REV": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+                "R_REV": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+            },
+            "requirements": {"q": "Distinguish isolated residual voltage from conducting reverse flow"},
+            "testbenches": [{
+                "id": "reverse",
+                "analysis": "tran",
+                "duration_s": 2e-3,
+                "step_s": 1e-5,
+                "initial_v": {"ISO": 1.0, "REV": 1.0},
+                "sources": [
+                    {"id": "ctrl", "net": "CTRL", "kind": "dc", "value": 0.0},
+                    {"id": "sink_iso", "net": "SRC_ISO", "kind": "dc", "value": 0.0},
+                    {"id": "sink_rev", "net": "SRC_REV", "kind": "dc", "value": 0.0},
+                ],
+                "probes": [
+                    {"id": "v_iso", "kind": "voltage", "net": "ISO"},
+                    {"id": "v_rev", "kind": "voltage", "net": "REV"},
+                    {"id": "i_iso", "kind": "current", "source": "sink_iso"},
+                    {"id": "i_rev", "kind": "current", "source": "sink_rev"},
+                ],
+                "assertions": [
+                    {"id": "iso_v_end", "requirement": "q", "probe": "v_iso", "metric": "last", "minimum": 0.9},
+                    {"id": "iso_q", "requirement": "q", "probe": "i_iso", "metric": "net_charge", "maximum": 1e-8},
+                    {"id": "rev_q", "requirement": "q", "probe": "i_rev", "metric": "reverse_charge",
+                     "positive_direction": "reverse", "minimum": 1e-7},
+                ],
+            }],
+        },
+    }
+    report = service.run(design, {"bench": "reverse"})
+    assert report["status"] == "simulated", report
+    checks = {check["name"]: check for check in report["checks"]}
+    assert checks["iso_v_end"]["status"] == "pass"
+    assert checks["iso_q"]["status"] == "pass"
+    assert abs(checks["iso_q"]["value"]) < 1e-11
+    assert checks["rev_q"]["status"] == "pass"
+    v_rev_end = next(trace["values"][-1] for trace in report["traces"] if trace["name"] == "v_rev")
+    assert checks["rev_q"]["value"] == pytest.approx(1e-6 * (1.0 - v_rev_end), rel=0.01, abs=0)
