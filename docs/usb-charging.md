@@ -19,7 +19,11 @@ the IN, SYS and BAT bypass capacitors are 1 µF, 4.7 µF and 4.7 µF. At 10 ms,
 after recovery, the bench ramps an additional 70 mA system load over 0.1 ms.
 Positive battery current means charging; negative means the cell supplies the
 system. Compare the `charge`, `vin`, `pgood`, `switch_input` and
-`charger_input` traces before and after the load step.
+`charger_input` traces before and after the load step. With valid USB, the model
+starts battery supplementation at about 40 mV below BAT. With no usable input,
+for example below UVLO, SYS follows BAT with a load-dependent drop across an
+approximate 50 mΩ path, not a fixed 40 mV drop. Battery-path short-circuit
+protection is not modeled.
 
 In the modeled late window, USB100 keeps VIN near 4.49 V, while external ILIM
 falls near 3.23 V; both show approximately 34 mA from the switch and negative

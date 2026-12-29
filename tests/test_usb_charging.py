@@ -37,6 +37,7 @@ def charging_board(mode, load, switch_ilim_ohm=19200):
                         {"id": "charge", "kind": "device_current", "ref": "U2", "observable": "battery"},
                         {"id": "vin", "kind": "voltage", "net": "IN"},
                         {"id": "system", "kind": "voltage", "net": "SYS"},
+                        {"id": "bat", "kind": "voltage", "net": "BAT"},
                         {"id": "pgood", "kind": "voltage", "net": "PG"}]}
     return {"components": components, "simulation_spec": {"version": 1, "ground": "GND",
             "bindings": bindings, "testbenches": [bench]}}
@@ -73,6 +74,31 @@ def test_usb100_regulates_weak_input_while_cell_current_changes_sign(load, cell_
     assert_band(tail["charge"], cell_current - 0.002, cell_current + 0.002)
     for input_current, battery_current, system_v in zip(tail["charger_input"], tail["charge"], tail["system"], strict=True):
         assert input_current - battery_current == pytest.approx(system_v / load, abs=1e-4)
+    if cell_current < 0:
+        for bat_v, system_v in zip(tail["bat"], tail["system"], strict=True):
+            assert 0.04 < bat_v - system_v < 0.05
+
+
+@REQUIRES_NGSPICE
+@pytest.mark.parametrize("load", [1000, 4])
+@pytest.mark.parametrize("usb_v", [None, 2.9], ids=["disconnected", "below-uvlo"])
+def test_unavailable_input_leaves_resistive_battery_path(load, usb_v):
+    board = charging_board(0, load)
+    bench = board["simulation_spec"]["testbenches"][0]
+    if usb_v is None:
+        bench["sources"] = [source for source in bench["sources"] if source["id"] != "usb"]
+        next(source for source in bench["sources"] if source["id"] == "cell")["value"] = 3.6
+        bench["initial_v"].update(SYS=3.6, BAT=3.6)
+    else:
+        next(source for source in bench["sources"] if source["id"] == "usb")["value"] = usb_v
+    _, tail = recover(board)
+    vin_bounds = (0, 0.001) if usb_v is None else (2.8, 2.91)
+    assert_band(tail["vin"], *vin_bounds)
+    assert_band(tail["charger_input"], 0, 1e-6)
+    for bat_v, system_v, battery_current in zip(tail["bat"], tail["system"], tail["charge"], strict=True):
+        assert system_v > 2.5
+        assert battery_current == pytest.approx(-system_v / load, abs=1e-5)
+        assert bat_v - system_v == pytest.approx(-0.05 * battery_current, abs=1e-3)
 
 
 @REQUIRES_NGSPICE

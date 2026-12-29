@@ -55,6 +55,9 @@ class BQ24074:
         ("For current-limited startup, use a transient with external IN, OUT and BAT bypass capacitors and "
          "declared initial voltages. External ILIM has no USB input-voltage regulation. A weak source can "
          "collapse or cycle in hardware; the smoothed input lockout may settle instead."),
+        ("With no usable input, BAT supplies OUT through a 50 mΩ approximation with no fixed drop. "
+         "With valid input, supplement enters at about 40 mV of BAT-to-OUT drop. No supplement hysteresis "
+         "or battery-path short-circuit protection is modeled."),
     )
 
     @staticmethod
@@ -78,7 +81,10 @@ class BQ24074:
         priority = f"min(1,max(0,(v({out},{gnd})-4.2)/0.1))"
         enabled = f"(1-{_gate(f'v({ce},{gnd})', 1)})"
         charge = f"{enabled}*{valid}*{priority}*min({request},max(0,(4.2-v({bat},{gnd}))/0.1))"
-        supplement = f"max(0,(v({bat},{out})-0.04)/0.2)"
+        # SLUS810N §8.5 separates zero-input BAT-to-OUT dropout from the supplement entry threshold.
+        supplement_margin = f"0.04*{valid}"
+        battery_path_ohm = f"(0.05+0.15*{valid})"
+        discharge = f"max(0,(v({bat},{out})-{supplement_margin})/{battery_path_ohm})"
         return [
             *(f"rbqpad{n}z{index} {a} {b} 1u" for n, (a, b) in enumerate(
                 [(bat, bat2), (out, out2), (ep, gnd)]) if a != b),
@@ -88,7 +94,7 @@ class BQ24074:
             f"vinputz{index} {vin} bqinz{index} 0",
             f"bbqpass{index} bqinz{index} {out} i={valid}*min({limit},{demand})",
             f"vbatteryz{index} bqbatz{index} {bat} 0",
-            f"bbqcharge{index} {out} bqbatz{index} i={charge}-{supplement}",
+            f"bbqcharge{index} {out} bqbatz{index} i={charge}-{discharge}",
             f"bbqiset{index} {gnd} {iset} i=max(0,i(vbatteryz{index}))/400",
             f"bbqpg{index} {pg} {gnd} i=v({pg},{gnd})*{valid}/10",
             f"bbqchg{index} {chg} {gnd} i=v({chg},{gnd})*(i(vbatteryz{index})>1u ? 0.1 : 0)",
