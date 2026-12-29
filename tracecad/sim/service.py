@@ -142,6 +142,8 @@ def inspect_design(design: dict) -> dict:
     parts, diagnostics, missing, unverified, resolved = [], [], [], [], {}
     terminals = total = 0
     for component in design["components"]:
+        if component.get("assembly") == "board-only":
+            continue
         ref = component["ref"]
         count = sum(bool(net) for net in component["pins"].values())
         total += count

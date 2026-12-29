@@ -28,6 +28,7 @@ from .multilayer import (
     VIA_RADIUS_MM,
 )
 from .pcb import write_board
+from .project_footprints import ProjectFootprint
 from .routing import CLEARANCE, EDGE_CLEARANCE, TRACE_WIDTH
 from .schematic import generate_schematic
 from .sim.contracts import SimulationSpec
@@ -92,14 +93,36 @@ class Component(Record):
     x: Distance
     y: Distance
     rotation: Literal[0, 90, 180, 270] = 0
+    assembly: Literal["board-only"] | None = Field(
+        default=None, description="KiCad mounting hole, test point, or fiducial formed on the board, not bought or placed."
+    )
     pins: dict[Pin, Net | Literal[""]] = Field(
-        min_length=1, max_length=256, description="Pad number to net. An empty string marks an intentional no-connect."
+        max_length=256, description="Pad number to net. An empty string marks an intentional no-connect. "
+        "Only board-only footprints without numbered pads can have an empty map."
     )
 
     @model_validator(mode="after")
     def validate_programmability(self):
         if self.mcu is not None and self.non_programmable is not None:
             raise ValueError("mcu and non_programmable cannot both be set")
+        return self
+
+    @model_validator(mode="after")
+    def validate_assembly(self):
+        if self.assembly is None:
+            if not self.pins:
+                raise ValueError("Installed components must specify pins")
+            return self
+        library, _, name = self.footprint.partition(":")
+        bare_test_pad = library == "TestPoint" and name.startswith("TestPoint_Pad_")
+        if library not in {"MountingHole", "Fiducial"} and not bare_test_pad:
+            raise ValueError("A board-only footprint must be a KiCad mounting hole, fiducial, or bare TestPoint_Pad_*")
+        if self.mpn is not None:
+            raise ValueError("Board-only features cannot declare an mpn")
+        if self.mcu is not None or self.non_programmable is not None:
+            raise ValueError("Board-only features cannot declare mcu or non_programmable")
+        if len(set(self.pins.values()) - {""}) > 1:
+            raise ValueError("Board-only features can connect to at most one net")
         return self
 
 
@@ -279,6 +302,7 @@ class Design(Record):
     simulation: SimulationTarget | None = None
     simulation_spec: SimulationSpec | None = None
     components: list[Component] = Field(min_length=1, max_length=256)
+    project_footprints: dict[Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,39}$")], ProjectFootprint] | None = Field(default=None, max_length=32)
     schematic_groups: dict[Label, Annotated[list[Reference], Field(max_length=256)]] = Field(
         default_factory=dict, max_length=256
     )
@@ -315,6 +339,14 @@ class Design(Record):
         self.silkscreen = self.silkscreen or None
         if sum(len(c.pins) for c in self.components) > 2048:
             raise ValueError("design exceeds 2048 connected pins")
+        footprints = self.project_footprints or {}
+        placed_pads = 0
+        for component in self.components:
+            library, _, identifier = component.footprint.partition(":")
+            definition = footprints.get(identifier) if library == "Project" else None
+            placed_pads += max(len(component.pins), len(definition.pads) if definition else 0)
+        if placed_pads > 2048:
+            raise ValueError("design exceeds 2048 placed pads")
         if self.autoroute is None:
             self.autoroute = self.constraints.autoroute
         if self.routing is not None and (self.layers != 4 or not self.autoroute):

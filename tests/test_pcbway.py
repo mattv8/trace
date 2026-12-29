@@ -314,6 +314,27 @@ def test_eligible_design_writes_allowlisted_submission(ready):
     assert REVISION in archive_text(directory, "pcbway-checklist.md")
 
 
+def test_board_only_features_are_not_bought_or_placed(ready):
+    directory, design = ready
+    design["components"].append({
+        "ref": "H1", "value": "hole", "footprint": "MountingHole:M3",
+        "x": 5, "y": 5, "rotation": 0, "assembly": "board-only",
+    })
+    assert pcbway._bom_reasons(directory, design) == []
+    assert pcbway._placement_reasons(directory, design) == []
+    assert all("H1" not in row["Designator"] for row in pcbway._bom_rows(design))
+    assert all(row["Designator"] != "H1" for row in pcbway._cpl_rows(design))
+
+
+def test_board_only_feature_outside_board_still_blocks(ready):
+    directory, design = ready
+    design["components"].append({
+        "ref": "H1", "value": "hole", "footprint": "MountingHole:M3",
+        "x": -1, "y": 5, "rotation": 0, "assembly": "board-only",
+    })
+    assert "placement: H1 is outside the board" in pcbway._placement_reasons(directory, design)
+
+
 def test_real_exported_placement_matches_native_frame(tmp_path):
     design = make_design(
         components=[

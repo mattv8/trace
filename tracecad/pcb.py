@@ -14,8 +14,9 @@ from shapely import affinity
 from shapely.geometry import Polygon, box
 from shapely.ops import unary_union
 
-from .kicad_libraries import EDGE_ESP, EDGE_USB, edge_footprint
+from .kicad_libraries import EDGE_ESP, EDGE_USB, PCB_FORMAT_VERSION, edge_footprint
 from .multilayer import TWO_LAYERS, VIA_DRILL_MM, VIA_RADIUS_MM, route_multilayer
+from .project_footprints import footprint_node
 from .routing import TRACE_WIDTH, route_nets
 from .sim.parasitics.outlines import drawn
 
@@ -51,7 +52,13 @@ def footprint_problem(error: BaseException) -> str:
     return "Trace's KiCad library has no such footprint" if isinstance(error, OSError) else str(error)
 
 
-def _footprint(component):
+def _footprint(component, project_footprints=None):
+    if component["footprint"].startswith("Project:"):
+        identifier = component["footprint"][len("Project:"):]
+        definitions = project_footprints or {}
+        if identifier not in definitions:
+            raise ValueError(f"Project footprint {identifier} is missing")
+        return footprint_node(identifier, definitions[identifier])
     if component["footprint"] in {EDGE_ESP, EDGE_USB}:
         return edge_footprint(component["footprint"])
     identifier = component["footprint"].split(":")
@@ -109,8 +116,8 @@ def _pad_geometry(pad, component):
     return shape, center, "F.Cu" in layers[1:] or "*.Cu" in layers[1:]
 
 
-def _prepare(component):
-    node = copy.deepcopy(_footprint(component))
+def _prepare(component, project_footprints=None):
+    node = copy.deepcopy(_footprint(component, project_footprints))
     layer = _item(node, "layer")
     if not layer or len(layer) < 2 or layer[1] != "F.Cu":
         raise ValueError("Only front-side footprints are supported")
@@ -125,9 +132,12 @@ def _prepare(component):
             if graphic_layer and len(graphic_layer) > 1 and str(graphic_layer[1]).endswith(".Cu"):
                 raise ValueError("Footprint contains unsupported copper graphics")
     pads = [part for part in node if isinstance(part, list) and part and str(part[0]) == "pad"]
-    numbers = [str(pad[1]) for pad in pads if len(pad) > 1]
-    if not pads or not set(component["pins"]).issubset(numbers):
+    numbers = {str(pad[1]) for pad in pads if len(pad) > 1 and pad[1]}
+    pins = component["pins"].keys()
+    if not pads or not pins <= numbers:
         raise ValueError("Footprint does not contain every specified pin")
+    if component.get("assembly") == "board-only" and pins != numbers:
+        raise ValueError("A board-only feature must specify all numbered pads as pins")
     geometry = [_pad_geometry(pad, component) for pad in pads]
     return node, pads, geometry
 
@@ -208,6 +218,16 @@ def _pad_net(component, pin):
     return net or ""
 
 
+def _exclude_from_assembly(node):
+    attributes = _item(node, "attr")
+    if attributes is None:
+        attributes = [S("attr")]
+        node.insert(node.index(_item(node, "layer")) + 1, attributes)
+    for flag in (S("exclude_from_pos_files"), S("exclude_from_bom")):
+        if flag not in attributes:
+            attributes.append(flag)
+
+
 def _silkscreen_text(label):
     bottom = label["side"] == "bottom"
     height = label["height"]
@@ -254,9 +274,9 @@ def _placed_keepout(zone, component):
     return affinity.translate(area, float(component["x"]), float(component["y"]))
 
 
-def place_part(component: dict) -> PlacedPart:
+def place_part(component: dict, project_footprints=None) -> PlacedPart:
     """Read a part's placed geometry, raising one of UNUSABLE_FOOTPRINT for an unusable footprint."""
-    node, pads, geometry = _prepare(component)
+    node, pads, geometry = _prepare(component, project_footprints)
     keepouts = [_placed_keepout(part, component) for part in node
                 if isinstance(part, list) and part and str(part[0]) == "zone"]
     return PlacedPart(_placed_pads(component, pads, geometry), keepouts, _courtyard(node, component))
@@ -306,9 +326,9 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
     for component in design["components"]:
         ref = component["ref"]
         try:
-            node, pads, geometry = _prepare(component)
+            node, pads, geometry = _prepare(component, design.get("project_footprints"))
         except UNUSABLE_FOOTPRINT as error:
-            findings.append(_finding("footprint_unavailable", f"{ref}: {footprint_problem(error)}; approximate pads are schematic-review-only.", ref))
+            findings.append(_finding("footprint_unavailable", f"{ref}: {footprint_problem(error)}; approximate pads are schematic-review-only. Choose an available name or supply project geometry.", ref))
             node = _approximate(component)
             pads = [part for part in node if isinstance(part, list) and part and str(part[0]) == "pad"]
             geometry = [_pad_geometry(pad, component) for pad in pads]
@@ -323,6 +343,8 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
         node = _sanitize(node, ref)
         if not str(node[1]).startswith("SCHEMATIC"):
             node[1] = component["footprint"]
+        if component.get("assembly") == "board-only":
+            _exclude_from_assembly(node)
         fab_reference = any(
             isinstance(text, list) and len(text) >= 3 and str(text[0]) == "fp_text"
             and text[2] == "${REFERENCE}" and _item(text, "layer") == [S("layer"), "F.Fab"]
@@ -402,7 +424,7 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
     copper_layers = [[0, "F.Cu", S("signal")]]
     copper_layers.extend([index, f"In{index}.Cu", S("signal")] for index in range(1, layers - 1))
     copper_layers.append([31, "B.Cu", S("signal")])
-    board = [S("kicad_pcb"), [S("version"), 20240108], [S("generator"), S("trace")],
+    board = [S("kicad_pcb"), [S("version"), PCB_FORMAT_VERSION], [S("generator"), S("trace")],
              [S("general"), [S("thickness"), 1.6]], [S("paper"), "A4"],
              [S("layers"), *copper_layers,
               [44, "Edge.Cuts", S("user")], [36, "B.SilkS", S("user")],

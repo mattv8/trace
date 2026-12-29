@@ -1,5 +1,5 @@
 export type { OnboardingInfo, OnboardingTools } from './onboarding'
-export interface Component { ref: string; value: string; footprint: string; mpn?: string; x: number; y: number; rotation: number; pins: Record<string, string> }
+export interface Component { ref: string; value: string; footprint: string; mpn?: string; assembly?: 'board-only'; x: number; y: number; rotation: number; pins: Record<string, string> }
 export interface Finding { severity: 'error' | 'warning' | 'info'; code: string; message: string; ref?: string; evidence?: string }
 export type GateStepId = 'checks' | 'simulation' | 'firmware' | 'pcbway_rules' | 'review_package' | 'submission_package'
 export type GateStepStatus = 'pass' | 'fail' | 'partial' | 'unsupported' | 'stale' | 'unverified' | 'skipped' | 'queued' | 'running'

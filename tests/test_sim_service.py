@@ -40,6 +40,14 @@ def test_compile_reports_resolved_inputs_without_exposing_solver_text():
     assert result["coverage"]["requirements"]["covered"] == 2
     assert result["coverage"]["runs"] == 3
     assert result["coverage"]["unlocked"]
+    design["components"].extend([
+        {"ref": "H1", "pins": {}, "assembly": "board-only"},
+        {"ref": "TP1", "pins": {"1": "GND"}, "assembly": "board-only"},
+    ])
+    with_features = compile_report(design, {"bench": "operating-point"})
+    assert with_features["status"] == "compiled"
+    assert with_features["compiled_sha256"] == result["compiled_sha256"]
+    assert with_features["coverage"]["total"] == result["coverage"]["total"]
     design["components"][0]["x"] = 6
     moved = compile_report(design, {"bench": "operating-point"})
     assert moved["compiled_sha256"] == result["compiled_sha256"]

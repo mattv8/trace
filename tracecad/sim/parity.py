@@ -1,7 +1,9 @@
-"""Compare simulation connectivity with the generated PCB."""
+"""Compare the design with its native PCB."""
 
+import math
 import re
 from pathlib import Path
+from typing import Literal
 
 import sexpdata
 
@@ -85,8 +87,29 @@ def _unlisted_pads(ref: str, pads: list[str]) -> dict:
                        "give each an empty net if that is intended."}
 
 
-def _compare(expected: dict[str, dict[str, str]], root: list) -> tuple[list[str], list[dict]]:
-    """Where the board connects pads differently, and a finding per part with unconnected pads the design does not list."""
+def _board_only_differences(component: dict, footprint: list) -> list[str]:
+    ref = component["ref"]
+    differences = []
+    if footprint[1] != component["footprint"]:
+        differences.append(f"{ref} has a different footprint")
+    positions = _children(footprint, "at")
+    if len(positions) != 1 or len(positions[0]) not in {3, 4}:
+        return [*differences, f"{ref} has no valid footprint position"]
+    _, x, y, *angles = positions[0]
+    angle = angles[0] if angles else 0
+    if not all(isinstance(value, (int, float)) and math.isfinite(value) for value in (x, y, angle)):
+        return [*differences, f"{ref} has no valid footprint position"]
+    if not (math.isclose(x, component["x"], rel_tol=0, abs_tol=1e-6)
+            and math.isclose(y, component["y"], rel_tol=0, abs_tol=1e-6)):
+        differences.append(f"{ref} is not at the design's XY position")
+    # Trace's counterclockwise rotation is stored with the opposite sign in KiCad.
+    if abs(math.remainder(angle + component.get("rotation", 0), 360)) > 1e-6:
+        differences.append(f"{ref} is not at the design's rotation")
+    return differences
+
+
+def _compare(expected: dict[str, dict[str, str]], root: list, board_only: dict[str, dict]) -> tuple[list[str], list[dict]]:
+    """Compare connections, and compare placement for features that have no position-file row."""
     nets = _net_table(root)
     differences, unlisted, seen, pads_on, no_connects = [], {}, {}, {}, []
     for footprint in _children(root, "footprint"):
@@ -98,6 +121,8 @@ def _compare(expected: dict[str, dict[str, str]], root: list) -> tuple[list[str]
             differences.append(f"{ref} is on the board twice" if ref in seen else f"{ref} is not in the design")
             continue
         seen[ref] = set()
+        if ref in board_only:
+            differences.extend(_board_only_differences(board_only[ref], footprint))
         for pad in _children(footprint, "pad"):
             if len(pad) < 2 or not isinstance(pad[1], str):
                 raise ValueError("invalid pad")
@@ -132,23 +157,37 @@ def _compare(expected: dict[str, dict[str, str]], root: list) -> tuple[list[str]
         differences.extend(f"{ref}.{number} is on {net}, but the design does not list it"
                            for number, found in pads.items() for net in found if net)
         if unconnected := [number for number, found in pads.items() if found == {""}]:
-            findings.append(_unlisted_pads(ref, unconnected))
+            if ref in board_only:
+                differences.append(f"{ref} has unlisted numbered pads: {_pad_names(unconnected)}")
+            else:
+                findings.append(_unlisted_pads(ref, unconnected))
     return sorted(set(differences)), findings
 
 
 def board_parity(design: dict, board: Path) -> list[dict]:
-    """Return an error if the PCB's connectivity is missing or differs, and a warning per part with unlisted pads."""
+    """Verify the board's connectivity against the simulation design."""
+    return _board_parity(design, board, "simulation")
+
+
+def manufacturing_parity(design: dict, board: Path) -> list[dict]:
+    """Verify connectivity and placement of board-only features against the design."""
+    return _board_parity(design, board, "manufacturing")
+
+
+def _board_parity(design: dict, board: Path, purpose: Literal["simulation", "manufacturing"]) -> list[dict]:
     try:
         root = sexpdata.loads(board.read_text())
         if not isinstance(root, list) or not root or str(root[0]) != "kicad_pcb":
             raise ValueError("invalid board")
-        differences, unlisted = _compare(_design_pins(design), root)
+        board_only = {part["ref"]: part for part in design["components"]
+                      if part.get("assembly") == "board-only"} if purpose == "manufacturing" else {}
+        differences, unlisted = _compare(_design_pins(design), root, board_only)
     except (OSError, UnicodeError, ValueError, TypeError, KeyError, IndexError,
             sexpdata.ExpectClosingBracket, sexpdata.ExpectNothing):
-        return [{"severity": "error", "code": "simulation_parity_unavailable",
-                 "message": "PCB connectivity could not be verified against the simulation design."}]
+        return [{"severity": "error", "code": f"{purpose}_parity_unavailable",
+                 "message": f"PCB connectivity could not be verified against the {purpose} design."}]
     if not differences:
         return unlisted
-    return [{"severity": "error", "code": "simulation_parity_mismatch",
-             "message": f"The PCB does not match the simulation design: {'; '.join(_shorten(differences, SHOWN_DIFFERENCES))}."},
+    return [{"severity": "error", "code": f"{purpose}_parity_mismatch",
+             "message": f"The PCB does not match the {purpose} design: {'; '.join(_shorten(differences, SHOWN_DIFFERENCES))}."},
             *unlisted]

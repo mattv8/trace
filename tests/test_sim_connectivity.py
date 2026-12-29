@@ -4,6 +4,7 @@ from dataclasses import FrozenInstanceError
 import pytest
 
 from tracecad.sim.connectivity import graph, resolve_elements
+from tracecad.sim.service import inspect_design
 
 
 def design():
@@ -31,6 +32,20 @@ def test_graph_numbers_nets_deterministically_and_preserves_nc():
     assert graph(data) == expected
     data["components"].reverse()
     assert graph(data) == expected
+
+
+def test_board_only_features_keep_pads_but_need_no_model():
+    data = design()
+    data["components"].extend([
+        {"ref": "H1", "pins": {}, "assembly": "board-only"},
+        {"ref": "TP1", "pins": {"1": "A"}, "assembly": "board-only"},
+    ])
+    assert graph(data)["pads"]["TP1"] == {"1": "A"}
+    assert [element.ref for element in resolve_elements(data, {})] == ["R1", "R2"]
+    info = inspect_design(data)
+    assert info["coverage"]["total"] == 2
+    assert info["coverage"]["missing"] == []
+    assert {part["ref"] for part in info["models"]} == {"R1", "R2"}
 
 
 def test_ir_uses_terminal_order_and_corner_parameters_without_mutation():

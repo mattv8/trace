@@ -152,6 +152,8 @@ def check_private(design: dict, hosted: bool) -> None:
 def _component(design: dict, ref) -> dict:
     for component in design.get("components", []):
         if isinstance(ref, str) and component.get("ref") == ref:
+            if component.get("assembly") == "board-only":
+                raise ValueError(f"{ref}: board-only features cannot have model bindings")
             return component
     raise ValueError("unknown component reference")
 

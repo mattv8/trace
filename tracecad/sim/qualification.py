@@ -427,7 +427,9 @@ def _design_reasons(design: dict, spec: SimulationSpec, parts: list[_Part]) -> I
     yield from _override_reasons(spec, {part.ref for part in parts if part.is_packaged})
     yield from ((reason,) for reason in _exploratory_reasons(spec))
     refs = {c.get("ref") for c in design.get("components", []) if isinstance(c, dict)}
-    yield from ((_NOT_BOUND, ref) for ref in sorted((ref for ref in refs if isinstance(ref, str) and ref not in spec.bindings),
+    required_refs = {c.get("ref") for c in design.get("components", [])
+                     if isinstance(c, dict) and c.get("assembly") != "board-only"}
+    yield from ((_NOT_BOUND, ref) for ref in sorted((ref for ref in required_refs if isinstance(ref, str) and ref not in spec.bindings),
                                                     key=_ref_order))
     for part in parts:
         yield from _model_reasons(part, refs)

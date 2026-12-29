@@ -21,6 +21,15 @@ from tracecad.firmware.qualification import circuit_digest, digest, evaluate
 STATEMENT = {"mpn": "LM358", "reason": "Analog amplifier", "source": "https://example.com/lm358.pdf"}
 
 
+def test_board_only_parts_are_excluded_but_remain_in_circuit_fingerprint():
+    part = {"ref": "U1", "value": "test pad", "footprint": "TestPoint:Pad", "pins": {}}
+    board = {"components": [{**part, "assembly": "board-only"}]}
+    installed = {"components": [part]}
+    assert inventory(board) == []
+    assert inventory(installed)
+    assert circuit_digest(board) != circuit_digest(installed)
+
+
 @pytest.mark.parametrize(("value", "accepted"), [
     ("PIC16F18855-I/SO", False), ("STM32F103C8T6 (main controller)", False),
     ("RP2040", False), ("ESP32", False), ("ATtiny", False), ("Z80", False), ("MCU", False),

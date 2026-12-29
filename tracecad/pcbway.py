@@ -519,11 +519,14 @@ def _bom_reasons(directory: Path, design: dict) -> list[str]:
         if reference in by_ref:
             reasons.append(f"bom: duplicate reference {reference}")
         by_ref[reference] = row
-    design_refs = {component["ref"] for component in design["components"]}
+    design_refs = {component["ref"] for component in design["components"]
+                   if component.get("assembly") != "board-only"}
     reasons.extend(
         f"bom: unexpected reference {ref}" for ref in sorted(set(by_ref) - design_refs)
     )
     for component in design["components"]:
+        if component.get("assembly") == "board-only":
+            continue
         ref = component["ref"]
         row = by_ref.get(ref)
         if row is None:
@@ -552,7 +555,8 @@ def _placement_reasons(directory: Path, design: dict) -> list[str]:
         if reference in by_ref:
             reasons.append(f"placement: duplicate reference {reference}")
         by_ref[reference] = row
-    design_refs = {component["ref"] for component in design["components"]}
+    design_refs = {component["ref"] for component in design["components"]
+                   if component.get("assembly") != "board-only"}
     reasons.extend(
         f"placement: {ref} missing from position.csv"
         for ref in sorted(design_refs - set(by_ref))
@@ -604,6 +608,8 @@ def _component_placement_reasons(
 def _bom_rows(design: dict) -> list[dict]:
     groups: dict[tuple[str, str, str], list[str]] = {}
     for component in design["components"]:
+        if component.get("assembly") == "board-only":
+            continue
         key = (component["value"], component["footprint"], component.get("mpn") or "")
         groups.setdefault(key, []).append(component["ref"])
     return [
@@ -629,6 +635,7 @@ def _cpl_rows(design: dict) -> list[dict]:
             "Rotation": f"{(-component['rotation']) % 360:g}",
         }
         for component in design["components"]
+        if component.get("assembly") != "board-only"
     ]
 
 
@@ -680,6 +687,11 @@ def _checklist(design: dict, revision: str, reasons: list[str]) -> str:
         "## Non-programmable declarations",
         "",
         *(declarations or ["- None."]),
+        "",
+        "## Board-only features excluded from BOM and placement",
+        "",
+        *([f'- {_markdown_text(component["ref"])}' for component in design["components"]
+           if component.get("assembly") == "board-only"] or ["- None."]),
         "",
         *catalog_lines,
         "## Coordinates",

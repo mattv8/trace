@@ -23,7 +23,7 @@ from shapely.geometry import Polygon, box
 from .kicad_libraries import prepare_libraries
 from .manufacturing import qualify
 from .sim.parasitics.board_check import board_findings
-from .sim.parity import board_parity
+from .sim.parity import board_parity, manufacturing_parity
 
 TIMEOUT_SECONDS = 45
 ASK_SECONDS = 1.0  # How often a longer limit is asked for again.
@@ -530,6 +530,8 @@ class _Job:
             writer = csv.writer(handle)
             writer.writerow(["Reference", "Value", "Footprint", "MPN"])
             for component in design.get("components", []):
+                if component.get("assembly") == "board-only":
+                    continue
                 cells = [str(component.get(key, "")) for key in ("ref", "value", "footprint", "mpn")]
                 writer.writerow(["'" + cell if cell.lstrip(" ").startswith(("=", "+", "-", "@", "\t", "\r", "\n")) else cell for cell in cells])
         self._assembly_drawing(design.get("silkscreen", []))
@@ -602,14 +604,20 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
             job.findings.extend(generation_findings or [])
             if any(finding.get("severity") == "error" for finding in job.findings):
                 job.failed = True
-            parity_findings = board_parity(design, work / "board.kicad_pcb") if design.get("simulation_spec") is not None else []
+            has_board_only = kind == "manufacturing" and any(
+                part.get("assembly") == "board-only" for part in design.get("components", [])
+            )
+            parity = manufacturing_parity if has_board_only else board_parity
+            check_parity = has_board_only or design.get("simulation_spec") is not None
+            board_path = work / "board.kicad_pcb"
+            parity_findings = parity(design, board_path) if check_parity else []
             job.findings.extend(parity_findings)
             if any(finding["severity"] == "error" for finding in parity_findings):
                 job.failed = True
-            if not any(finding["code"] == "simulation_parity_unavailable" for finding in parity_findings):
+            if not any(finding["code"].endswith("_parity_unavailable") for finding in parity_findings):
                 job.checks()
-            if design.get("simulation_spec") is not None and job.board_filled:
-                for finding in board_parity(design, work / "board.kicad_pcb"):
+            if check_parity and job.board_filled:
+                for finding in parity(design, board_path):
                     if finding not in job.findings:
                         job.findings.append(finding)
                     if finding["severity"] == "error":

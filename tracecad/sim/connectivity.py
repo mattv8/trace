@@ -41,7 +41,8 @@ def resolve_elements(design: dict, corner: dict) -> list[Element]:
     from .models import resolve
 
     connectivity = graph(design)
-    components = {component["ref"]: component for component in design.get("components", [])}
+    components = {component["ref"]: component for component in design.get("components", [])
+                  if component.get("assembly") != "board-only"}
     bindings = (design.get("simulation_spec") or {}).get("bindings", {})
     missing = sorted(components.keys() - bindings.keys())
     extra = sorted(bindings.keys() - components.keys())

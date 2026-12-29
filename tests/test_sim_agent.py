@@ -132,3 +132,20 @@ def test_older_result_keeps_its_digest_and_stored_requirement_text(tmp_path):
     assert read["id"] == result_id
     assert read["checks"] == record["checks"]
     assert path.read_bytes() == before
+
+
+def test_board_only_bindings_are_rejected_before_saving(tmp_path):
+    store = Store(tmp_path)
+    design = example("amplifier")
+    design["components"].append({"ref": "TP1", "value": "Feature",
+                                 "footprint": "TestPoint:TestPoint_Pad_1.5x1.5mm",
+                                 "pins": {"1": "GND"}, "x": 4, "y": 4, "assembly": "board-only"})
+    revision = store.save(design, None)["revision"]
+    binding = {"model": "port", "pin_map": {"pad": "1"}}
+    with pytest.raises(ValueError, match="board-only"):
+        tools.model_bind(store, "amplifier", revision, "TP1", binding)
+    spec = copy.deepcopy(design["simulation_spec"])
+    spec["bindings"]["TP1"] = binding
+    with pytest.raises(ValueError, match="board-only"):
+        tools.testbench_apply(store, "amplifier", revision, spec)
+    assert store.inspect("amplifier")["revision"] == revision

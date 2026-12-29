@@ -84,6 +84,26 @@ def test_silkscreen_replaces_and_removes_labels(tmp_path):
     assert not removed["design"].get("silkscreen")
 
 
+def test_project_footprint_edits_keep_the_drawing_and_reopen_review(tmp_path):
+    store = Store(tmp_path)
+    server = create_server(store)
+    head = store.save(example("led-circuit"), None)
+    board = head["name"]
+    pattern = {"source": "Supplier drawing, page 2",
+               "courtyard": {"x": -2, "y": -2, "width": 4, "height": 4},
+               "outline": {"x": -1, "y": -1, "width": 2, "height": 2},
+               "pads": [{"number": "1", "x": 0, "y": 0, "width": 1, "height": 1, "shape": "rect"}]}
+    saved = call(server, "pcb_footprints", name=board, expected=head["revision"], definitions={"jack": pattern})
+    reviewed = call(server, "project_evidence", name=board, expected=saved["revision"],
+                    entry={"id": "footprint-jack", "category": "decision", "source": "page 2",
+                           "text": "Compared with drawing", "status": "resolved"})
+    pattern["pads"][0]["width"] = 1.2
+    updated = call(server, "pcb_footprints", name=board, expected=reviewed["revision"], definitions={"jack": pattern})
+    assert next(item for item in updated["design"]["evidence"] if item["id"] == "footprint-jack")["status"] == "open"
+    restored = store.restore(board, saved["revision"], updated["revision"])
+    assert restored["design"]["project_footprints"]["jack"]["pads"][0]["width"] == 1
+
+
 def test_restore_reports_rules_lost_from_the_current_revision(tmp_path):
     from tracecad.engineering import evidence_rules
 

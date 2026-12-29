@@ -91,6 +91,7 @@ def _connections(components: list[dict], net: str) -> list[tuple[str, str]]:
 ENGINEERING_REVIEW_ID = "engineering-review"
 PIN_REVIEW_ID = "pin-review"
 OVERHANG_PREFIX = "overhang-"
+FOOTPRINT_PREFIX = "footprint-"
 
 
 def settled_by(finding: dict) -> str | None:
@@ -135,6 +136,9 @@ def built_in_review(identifier: str) -> BuiltInReview | None:
         return BuiltInReview("Independent engineering review", ("decision",))
     if identifier == PIN_REVIEW_ID:
         return BuiltInReview("Pin types and package mappings", None)
+    if identifier.startswith(FOOTPRINT_PREFIX) and identifier[len(FOOTPRINT_PREFIX):]:
+        return BuiltInReview(f"Project footprint {identifier[len(FOOTPRINT_PREFIX):]} against its maker's drawing",
+                             ("decision",))
     if identifier.startswith(OVERHANG_PREFIX) and identifier[len(OVERHANG_PREFIX):]:
         return BuiltInReview(f"{identifier[len(OVERHANG_PREFIX):].upper()} crosses the board edge", ("decision",))
     return None
@@ -441,6 +445,22 @@ def validate(design: dict) -> list[dict]:
     model_rules = _model_evidence(design)
     rules = [*_evidence_rows(design.get("rules")), *model_rules]
     findings = _wiring_findings(components, design.get("rules"))
+    definitions = design.get("project_footprints") or {}
+    used = {part.get("footprint", "").removeprefix("Project:") for part in components
+            if isinstance(part.get("footprint"), str) and part["footprint"].startswith("Project:")}
+    for name in sorted(used):
+        identifier = FOOTPRINT_PREFIX + name
+        definition = definitions.get(name) or {}
+        sourced = isinstance(definition.get("source"), str) and bool(definition["source"].strip())
+        reviewed = any(entry.get("id") == identifier and entry.get("status") == "resolved"
+                       and entry.get("category") == "decision"
+                       and isinstance(entry.get("source"), str) and entry["source"].strip()
+                       and isinstance(entry.get("text"), str) and entry["text"].strip()
+                       for entry in evidence_items)
+        if not sourced or not reviewed:
+            findings.append({"severity": "warning", "code": "footprint_review", "evidence": identifier,
+                             "message": f"Project footprint {name} requires its source and a sourced review "
+                                        "against the maker's drawing."})
     findings.extend(_physical_findings(evidence_items, _measurement_only(rules)))
     unverified = _assumption_findings(evidence_items, rules)
     if unverified:

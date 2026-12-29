@@ -509,6 +509,15 @@ def test_approved_general_design_qualifies(policy, service, studies_field):
     assert gate.recheck(design) == []
 
 
+def test_board_only_component_needs_no_simulation_binding(policy, service):
+    design = base_design()
+    design["components"].append({"ref": "H1", "assembly": "board-only", "pins": {}})
+    policy([approval(design)])
+    report = gate.qualify(design, REVISION)
+    assert report["passed"], report["blockers"]
+    assert gate.reasons(report, design, REVISION) == []
+
+
 def test_empty_studies_are_invalid(policy, service):
     design = base_design()
     design["simulation_spec"]["studies"] = []

@@ -242,6 +242,18 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         return notes.edit(store, name, id, text, version, agent=True)
 
     @expose
+    def pcb_footprints(name: str, expected: str, definitions: dict) -> dict:
+        """Replace the revision's project footprint definitions ({} clears them).
+
+        Read design_schema first. Each short name maps to source, courtyard, outline and pads in mm.
+        Use Project:<name> on components. Compare each pattern to the maker's drawing and record a
+        sourced decision under footprint-<name>. Check any saved copper again with pcb_route_check.
+        """
+        design = design_at(name, expected)
+        design["project_footprints"] = definitions or None
+        return jobs.refreshed(store.save(design, expected))
+
+    @expose
     def pcb_silkscreen(name: str, expected: str, texts: list[dict]) -> dict:
         """Replace all board labels; [] removes them. Copper stays as it is.
 
