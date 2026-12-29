@@ -167,6 +167,134 @@ def lock_firmware(conn, user_id: str) -> None:
     conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('firmware:' || %s, 0))", (user_id,))
 
 
+def _firmware_totals(conn, store, owner_id, *, current_name=None, current_ledger=None):
+    projects = conn.execute("SELECT slug FROM projects WHERE owner_id = %s", (owner_id,)).fetchall()
+    unpublished = conn.execute(
+        """SELECT p.slug, j.job_id FROM job_usage j JOIN projects p ON p.id = j.project_id
+           WHERE p.owner_id=%s AND j.job_kind LIKE 'firmware:%%'
+             AND j.status IN ('queued', 'running')""", (owner_id,),
+    ).fetchall()
+    pending_by_project = defaultdict(list)
+    for row in unpublished:
+        pending_by_project[row["slug"]].append(row["job_id"])
+    used = reserved = 0
+    try:
+        for project in projects:
+            name = project["slug"]
+            ledger = current_ledger if name == current_name else _firmware_ledger(store, name)
+            for run_id in pending_by_project[name]:
+                try:
+                    if ledger is None:
+                        raise KeyError("run not found")
+                    ledger.usage(run_id)
+                except KeyError:
+                    reserved += RUN_RESERVE_BYTES
+            if ledger:
+                used += ledger.retained_bytes()
+                reserved += ledger.pending() * RUN_RESERVE_BYTES
+    except (sqlite3.Error, OSError) as error:
+        raise Conflict("storage-unavailable", "firmware storage unavailable") from error
+    return used, reserved
+
+
+def _storage_access(conn, principal, name):
+    owner_id = principal.user_id
+    project_id = None
+    if name is not None:
+        row = conn.execute("SELECT owner_id FROM projects WHERE slug = %s", (name,)).fetchone()
+        if not row:
+            raise FileNotFoundError(name)
+        owner_id = row["owner_id"]
+    for user_id in sorted({principal.user_id, owner_id}):
+        lock_firmware(conn, user_id)
+    if name is not None:
+        project_id, _ = project_access(conn, name, principal.user_id, "read", lock=True)
+        if conn.execute("SELECT owner_id FROM projects WHERE id = %s", (project_id,)).fetchone()["owner_id"] != owner_id:
+            raise RuntimeError("project owner changed; retry")
+    return project_id, owner_id
+
+
+def _storage_clear(store, principal, name, ids):
+    with connect(principal.db, write=True) as conn:
+        project_id, owner_id = _storage_access(conn, principal, name)
+        if owner_id != principal.user_id:
+            raise PermissionError("only the project owner may delete firmware records")
+        _reconcile_firmware(conn, store._store, principal.user_id, owner_id)
+        with store._store._lock(name):
+            ledger = _firmware_ledger(store._store, name)
+            if ledger is None or not set(ids).issubset({row["id"] for row in ledger.disposable()}):
+                raise ValueError("run is missing or protected")
+            _ensure_settled(conn, project_id, ids)
+            audit(conn, principal.user_id, "firmware.storage.clear.intent", project_id=project_id,
+                  target_type="project", target_id=project_id, source=principal.source, metadata={"ids": ids})
+
+    with connect(principal.db, write=True) as conn:
+        checked_project, checked_owner = _storage_access(conn, principal, name)
+        if checked_project != project_id or checked_owner != principal.user_id:
+            raise PermissionError("only the project owner may delete firmware records")
+        with store._store._lock(name):
+            _ensure_settled(conn, project_id, ids)
+            ledger = _firmware_ledger(store._store, name)
+            if ledger is None:
+                raise ValueError("run is missing or protected")
+            freed = ledger.clear_selected(ids)
+
+    with connect(principal.db, write=True) as conn:
+        audit(conn, principal.user_id, "firmware.storage.clear", project_id=project_id,
+              target_type="project", target_id=project_id, source=principal.source,
+              metadata={"ids": ids, "freed_bytes": freed})
+    return freed
+
+
+def _ensure_settled(conn, project_id, ids):
+    pending = conn.execute(
+        """SELECT 1 FROM job_usage WHERE project_id=%s AND job_id=ANY(%s)
+           AND job_kind LIKE 'firmware:%%' AND status IN ('queued', 'running') LIMIT 1""",
+        (project_id, ids),
+    ).fetchone()
+    if pending:
+        raise Conflict("storage-unavailable", "firmware usage is not settled")
+
+
+def firmware_storage(store, name: str | None = None, ids: list[str] | None = None,
+                     scenario_id: str | None = None) -> dict:
+    from .scoped_store import ScopedStore
+
+    if not isinstance(store, ScopedStore):
+        raise TypeError("firmware storage requires a scoped store")
+    if ids is not None and name is None:
+        raise ValueError("project required for deletion")
+    principal = require()
+    freed = _storage_clear(store, principal, name, ids) if ids is not None else None
+    with connect(principal.db, write=True) as conn:
+        _, owner_id = _storage_access(conn, principal, name)
+        is_owner = owner_id == principal.user_id
+        _reconcile_firmware(conn, store._store, principal.user_id, owner_id)
+        used, reserved = _firmware_totals(conn, store._store, owner_id)
+        result = {"used_bytes": used, "reserved_bytes": reserved,
+                  "available_bytes": max(0, FIRMWARE_BUDGET_BYTES - used - reserved),
+                  "limit_bytes": FIRMWARE_BUDGET_BYTES}
+        if is_owner:
+            records = []
+            try:
+                for project in conn.execute("SELECT slug FROM projects WHERE owner_id = %s ORDER BY slug", (owner_id,)):
+                    ledger = _firmware_ledger(store._store, project["slug"])
+                    if ledger:
+                        records.extend({"project": project["slug"], **{k: row[k] for k in
+                                       ("id", "kind", "scenario", "estimated_bytes")}}
+                                       for row in ledger.disposable())
+            except (sqlite3.Error, OSError) as error:
+                raise Conflict("storage-unavailable", "firmware storage unavailable") from error
+            result["records"] = records
+            if scenario_id is not None and name is not None:
+                matches = [row for row in records if row["project"] == name and row["scenario"] == scenario_id]
+                if matches:
+                    result["estimate_bytes"] = matches[-1]["estimated_bytes"]
+            if freed is not None:
+                result["freed_bytes"] = freed
+        return result
+
+
 def _write_owner_list(conn, root: Path, owner_id: str) -> None:
     rows = conn.execute("SELECT slug FROM projects WHERE owner_id = %s", (owner_id,)).fetchall()
     owners.write(root, owner_id, (row["slug"] for row in rows))
@@ -230,29 +358,10 @@ class _FirmwareAccount:
         if self.conn is None:
             return
         _reconcile_firmware(self.conn, self.store, self.principal.user_id, self.owner_id)
-        projects = self.conn.execute("SELECT slug FROM projects WHERE owner_id = %s", (self.owner_id,)).fetchall()
-        unpublished = self.conn.execute(
-            """SELECT p.slug, j.job_id FROM job_usage j JOIN projects p ON p.id = j.project_id
-               WHERE p.owner_id=%s AND j.job_kind LIKE 'firmware:%%'
-                 AND j.status IN ('queued', 'running')""", (self.owner_id,),
-        ).fetchall()
-        pending_by_project = defaultdict(list)
-        for row in unpublished:
-            pending_by_project[row["slug"]].append(row["job_id"])
-        total = 0
+        used, reserved = _firmware_totals(self.conn, self.store, self.owner_id,
+                                          current_name=self.project_name, current_ledger=ledger)
         try:
-            for project in projects:
-                other = ledger if project["slug"] == self.project_name else _firmware_ledger(self.store, project["slug"])
-                for run_id in pending_by_project[project["slug"]]:
-                    try:
-                        if other is None:
-                            raise KeyError("run not found")
-                        other.usage(run_id)
-                    except KeyError:
-                        total += RUN_RESERVE_BYTES
-                if other:
-                    total += other.retained_bytes() + other.pending() * RUN_RESERVE_BYTES
-            missing = total + incoming - FIRMWARE_BUDGET_BYTES
+            missing = used + reserved + incoming - FIRMWARE_BUDGET_BYTES
             if missing > 0 and not preserve_source:
                 missing -= ledger.reclaim(self.revision, missing)
         except (sqlite3.Error, OSError) as error:

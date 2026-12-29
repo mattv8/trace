@@ -67,6 +67,8 @@ HOSTED_TOOLS: dict[str, str | None] = {
     "lab_fields": "read",
     "lab_fields_run": "run",
     "firmware_capabilities": "read",
+    "firmware_storage": "read",
+    "firmware_storage_clear": "write",
     "firmware_chips": "read",
     "firmware_declare": "write",
     "firmware_register": "write",

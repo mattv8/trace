@@ -724,6 +724,39 @@ class Ledger:
         with self._read() as db:
             return self._retained_bytes(db)
 
+    def disposable(self) -> list[dict]:
+        """List completed non-evidence runs and their retained content estimate."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT id,kind,scenario,ref,trace_bytes FROM runs "
+                "WHERE kind IN ('experiment','start','live') AND status NOT IN ('queued','running') "
+                "ORDER BY seq"
+            ).fetchall()
+            result = []
+            for row in rows:
+                serial = records.serial_bytes(db, row["id"])
+                if not serial:
+                    old = db.execute("SELECT length(content) FROM serial WHERE run_id=?", (row["id"],)).fetchone()
+                    serial = old[0] if old else 0
+                result.append({"id": row["id"], "kind": row["kind"], "scenario": json.loads(row["scenario"])["id"],
+                               "ref": row["ref"], "estimated_bytes": row["trace_bytes"] + serial})
+            return result
+
+    def clear_selected(self, ids: list[str]) -> int:
+        """Remove the whole selection only if every run remains disposable."""
+        with self._db() as db:
+            for run_id in ids:
+                row = db.execute(
+                    "SELECT 1 FROM runs WHERE id=? AND kind IN ('experiment','start','live') "
+                    "AND status NOT IN ('queued','running')", (run_id,)
+                ).fetchone()
+                if row is None:
+                    raise ValueError("run is missing or protected")
+            before = self._retained_bytes(db)
+            for run_id in set(ids):
+                self._delete_run(db, run_id)
+            return before - self._retained_bytes(db)
+
     @staticmethod
     def _delete_run(db, run_id: str) -> None:
         """Remove a run from all lists. A long record goes in pieces, by `purge`."""
