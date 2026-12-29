@@ -447,6 +447,14 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         if set(remove) - existing:
             raise ValueError("cannot remove unknown reference")
         replacements = {component["ref"]: component for component in upsert}
+        changed = set(remove) | {
+            part["ref"] for part in components
+            if part["ref"] in replacements and replacements[part["ref"]].get("footprint") != part.get("footprint")
+        }
+        if changed and design.get("artwork"):
+            design["artwork"] = [edit for edit in design["artwork"] if edit["ref"] not in changed] or None
+        if changed and (housing := design.get("enclosure")):
+            design["enclosure"] = {**housing, "parts": [p for p in housing.get("parts", []) if p["ref"] not in changed]}
         design["components"] = [
             replacements.pop(component["ref"], component)
             for component in components if component["ref"] not in remove

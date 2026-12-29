@@ -221,14 +221,19 @@ class Jobs:
         self._revision(name, revision)
         proposals = [job for job in self._jobs(self._project_jobs(name))
                      if job.get("kind") == "route_candidate" and job.get("revision") == revision and "changes" in job]
-        keys = ("id", "revision", "status", "findings", "changes")
-        return [{key: job[key] for key in keys} for job in sorted(
-            proposals, key=lambda job: job["created_at"], reverse=True)[:8]]
+        result = []
+        for job in sorted(proposals, key=lambda job: job["created_at"], reverse=True)[:8]:
+            row = {key: job[key] for key in ("id", "revision", "status", "changes")}
+            row["findings"] = [*job.get("generation_findings", []), *job["findings"]]
+            result.append(row)
+        return result
 
-    def submit_route_candidate(self, name: str, revision: str, source: Path, *, changes: dict | None = None) -> dict:
-        return self._submit(name, revision, "route_candidate", source, changes=changes)
+    def submit_route_candidate(self, name: str, revision: str, source: Path, *, changes: dict | None = None,
+                               generation_findings: list[dict] | None = None) -> dict:
+        return self._submit(name, revision, "route_candidate", source, changes=changes, generation_findings=generation_findings)
 
-    def _submit(self, name: str, revision: str, kind: str, source: Path | None = None, *, changes: dict | None = None) -> dict:
+    def _submit(self, name: str, revision: str, kind: str, source: Path | None = None, *,
+                changes: dict | None = None, generation_findings: list[dict] | None = None) -> dict:
         from .identity.accounting import submit_job
 
         self._revision(name, revision)
@@ -244,6 +249,7 @@ class Jobs:
                    "created_at": datetime.now(UTC).isoformat()}
             if changes is not None:
                 job["changes"] = changes
+                job["generation_findings"] = generation_findings or []
             created = False
             try:
                 with submit_job(self.store, name, job):

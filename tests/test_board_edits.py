@@ -92,6 +92,60 @@ def test_artwork_repair_and_fit_share_one_unpublished_candidate(board, monkeypat
     assert circuit_digest(original) == circuit_digest({**original, "artwork": [edit], "enclosure": box})
 
 
+def test_enclosure_collision_survives_native_check_without_changing_native_verdict(board, monkeypatch):
+    store, server, args, _ = board
+    enclosure = {"origin": [0, 0, 0], "rotation": 0, "thickness": 1.6,
+                 "walls": [{"id": "case", "min": [5, 4, 0], "max": [7, 6, 3]}],
+                 "parts": [{"id": "jack", "ref": "J1", "kind": "component", "min": [-1, -1, 0], "max": [1, 1, 2]}]}
+    job = call(server, "pcb_edit_check", **args, enclosure=enclosure)
+    monkeypatch.setattr("tracecad.jobs.run_job", lambda *_: {"status": "ready", "findings": []})
+    assert Jobs(store).run_once()
+    result = call(server, "job_status", name="sensor", id=job["id"])
+    assert result["status"] == "ready"
+    finding = next(f for f in result["generation_findings"] if f["code"] == "enclosure_interference")
+    assert finding["depth_mm"] == 1
+    assert finding in Jobs(store).candidates("sensor", args["expected"])[0]["findings"]
+
+
+def test_artwork_follows_placement_but_not_replacement_or_removal(board, monkeypatch, tmp_path):
+    store, server, args, _ = board
+    edits = []
+    for ref in ("J1", "J2"):
+        marks = call(server, "pcb_artwork", name="sensor", ref=ref)
+        edits.append({"ref": ref, "source": marks["source"], "mark": marks["marks"][0]["mark"], "at": [0, -3]})
+    job = call(server, "pcb_edit_check", **args, artwork=edits)
+    monkeypatch.setattr("tracecad.jobs.run_job", lambda *_: {"status": "ready", "findings": []})
+    assert Jobs(store).run_once()
+    saved = call(server, "pcb_route_apply", **args, id=job["id"])
+    part = saved["design"]["components"][0]
+    moved_part = call(server, "schematic_apply", name="sensor", expected=saved["revision"],
+                      upsert=[dict(part, x=6)], remove=[])
+    assert moved_part["design"]["artwork"] == edits
+    removed = call(server, "schematic_apply", name="sensor", expected=moved_part["revision"], upsert=[], remove=["J2"])
+    assert removed["design"]["artwork"] == edits[:1]
+    (tmp_path / "Test.pretty/Other.kicad_mod").write_text((tmp_path / "Test.pretty/Point.kicad_mod").read_text())
+    replaced = call(server, "schematic_apply", name="sensor", expected=removed["revision"],
+                    upsert=[dict(part, footprint="Test:Other")], remove=[])
+    assert not replaced["design"].get("artwork")
+
+
+def test_checked_fit_after_placement_preserves_the_actual_autoroute(board, monkeypatch):
+    store, server, args, native = board
+    monkeypatch.setattr("tracecad.jobs.run_job", lambda *_: {"status": "ready", "findings": []})
+    first = call(server, "pcb_edit_check", **args, board=moved(native))
+    assert Jobs(store).run_once()
+    saved = call(server, "pcb_route_apply", **args, id=first["id"])
+    moved_part = call(server, "pcb_place", name="sensor", expected=saved["revision"], ref="J2", x=13, y=5, rotation=0)
+    args["expected"] = moved_part["revision"]
+    actual = (store.source("sensor", args["expected"]) / "board.kicad_pcb").read_bytes()
+    assert any(f["code"] == "routing_stale" for f in moved_part["findings"])
+    fit = call(server, "pcb_edit_check", **args, enclosure={"origin": [0, 0, 0], "rotation": 0, "thickness": 1.6})
+    assert fit["status"] == "queued", fit
+    assert Jobs(store).run_once()
+    applied = call(server, "pcb_route_apply", **args, id=fit["id"])
+    assert (store.source("sensor", applied["revision"]) / "board.kicad_pcb").read_bytes() == actual
+
+
 def test_repair_refuses_changed_pads_even_when_the_track_still_fits(board, tmp_path):
     store, server, args, _ = board
     path = tmp_path / "Test.pretty/Point.kicad_mod"

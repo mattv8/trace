@@ -87,7 +87,8 @@ def _propose(store, jobs, project, *, board, routing, nets, area, artwork, housi
             return {"status": "rejected", "findings": proposal["findings"]}
         routing = proposal["routing"]
     if routing is None and design.get("routing"):
-        routing = design["routing"]
+        # A previous ordinary save may have left a stale stamp and emitted automatic copper instead.
+        routing = before if any(f["code"] == "routing_stale" for f in project["findings"]) else design["routing"]
     with tempfile.TemporaryDirectory(prefix="trace-edit-") as temporary:
         directory = Path(temporary)
         if artwork is not None:
@@ -119,7 +120,7 @@ def _propose(store, jobs, project, *, board, routing, nets, area, artwork, housi
                 raise ValueError("Starting copper changes unselected nets: " + ", ".join(sorted(changed)))
         changes["artwork"] = sorted(altered)
         changes["enclosure"] = design.get("enclosure") != original.get("enclosure")
-        return {**jobs.submit_route_candidate(name, revision, directory, changes=changes), "generation_findings": findings}
+        return jobs.submit_route_candidate(name, revision, directory, changes=changes, generation_findings=findings)
 
 
 def register_tools(expose, store, jobs):
