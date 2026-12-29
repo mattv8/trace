@@ -85,15 +85,13 @@ schema separately when accounts are enabled. These read-only checks can narrow
 the cause, but permissions and free space alone do not prove that a write will
 succeed: readiness also writes and flushes a temporary file.
 
-Releases that upgrade the bundled ngspice solver (for example from 42 to 45.2)
-keep existing stored Lab reports readable, while new runs record the new solver
-version. Operator manufacturing approvals in `TRACE_SIM_APPROVALS` match an
-exact `solver_version`, so submissions stay blocked until the operator reviews
-runs from the new solver and updates the approval record. The image's 45.2 carries
-three speed patches of Trace and still reports `45.2`, so the version in an approval
-is `45.2` as well. The version alone does not show which build of 45.2 solved a run.
-Upgrade `web` and `worker` together before you add `characterized` to an approval:
-a release that does not know this key refuses the whole file.
+Upgrade `web` and `worker` together. Build packages from an older release again.
+An older release cannot save a design that uses labels, `risk`, `limit` or
+`built-board`. `TRACE_SIM_APPROVALS` and firmware exceptions are no longer read.
+An open `engineering-review` record from an older release asks for nothing
+unless the design has its own rule requiring it; sign-off replaces the old review.
+Stored Lab reports remain readable when the bundled ngspice solver changes;
+new runs record the solver version.
 
 Identity migration `004_github.sql` adds GitHub identities, sign-in attempts
 and access requests, and allows a linked account to have no password.
@@ -200,7 +198,7 @@ If your old file had no `emulator`, package checks change too: packages made bef
 upgrade must be made again, and an ordinary IC needs a classification before a package is
 accepted.
 See [declaring MCUs](firmware-lab.md#declare-and-inspect-mcus) and
-[exceptions and manufacturing](firmware-lab.md#exceptions-and-manufacturing).
+[firmware and manufacturing](firmware-lab.md#firmware-tests-and-the-sign-off).
 
 ### Verify a release
 
@@ -395,8 +393,7 @@ gateway, so the filter on the proxy's address (`TRACE_EDGE_IP`) goes away. Add a
    `TRACE_RELEASE`, `TRACE_EDGE_IP`, `TRACE_HOST`, `TRACE_DEBUG` and `TRACE_PORT`.
    Set `TRACE_PUBLIC_URL` and preserve the explicit `TRACE_BIND_IP`. If it was
    unset, set `TRACE_BIND_IP=127.0.0.1` to preserve the old default. Keep the
-   other values, and carry over
-   local Compose changes such as [approval mounts](simulation.md).
+   other values and applicable local Compose changes.
 3. The new file doesn't fix the project name. If the deployment directory isn't
    named `trace-production`, add `COMPOSE_PROJECT_NAME=trace-production` to the
    prepared `.env`. Otherwise Compose creates empty volumes.

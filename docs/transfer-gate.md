@@ -7,7 +7,7 @@ controller and one door command intact while it changes between accessory
 power and USB.
 
 The gate is a regression test on a simulated example board. It grants no
-manufacturing approval, and the [qualification runs](simulation.md#garage-supply-transfer)
+manufacturing sign-off, and the [simulation runs](simulation.md#garage-supply-transfer)
 are unchanged. A pass does not cover parts, layouts or loads outside its cases.
 
 - [Run the transfer gate](#run-the-transfer-gate)

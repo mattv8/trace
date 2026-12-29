@@ -475,9 +475,7 @@ inductance to capacitors and resistors. `bias` and `temperature` take [curves
 from a datasheet](variability.md#describe-real-capacitors-and-inductors)
 instead of one number. An inductor with `saturation_a` needs a `bias` curve
 that reaches this current, otherwise the bench does not compile. These physical
-variations are excluded from manufacturing qualification even with a matching
-approval. A packaged model needs [a characterization](#characterize-a-packaged-part)
-as well.
+variations and model assumptions are reported with the package simulation.
 
 A run is refused if a part leaves the data of its model, for example the
 [`bias` curve](variability.md) of a capacitor. The curve has to reach at least
@@ -645,7 +643,7 @@ what the board draws while its supply fades. See
 for this case, the fuse and the unloaded buck. In Lab, open **Run details**, then
 **All limitations**, for run-specific assumptions.
 
-### Explore a characterized input
+### Explore an input from measurements
 
 Use `tracecad.sim.characterization.series.Series` for external measurements,
 datasheet points, estimates or calculations. Declare the exact part and
@@ -711,7 +709,7 @@ The comparison interpolates within the prediction interval only. Read
 instants and can miss an entire transfer. `buck_input_branch_current`
 excludes high-side diode current; `buck_inductor_current` is not the load
 current. Digests detect changes but cannot verify acquisition origin,
-independence or physical operation. No comparison grants manufacturing approval.
+independence or physical operation. A comparison is not a sign-off.
 
 ## Import a local model
 
@@ -740,124 +738,15 @@ references, not registry files.
 
 ## Qualification
 
-General designs are blocked by default. Independent engineering review is
-required for the **specific mathematical scope** of the circuit, model
-approximations and requirements. Qualification cannot verify omitted physics.
-Private models, digital or mixed benches, firmware replay, closed loops with
-firmware, signal generators and extracted copper are exploratory. So are [studies](variability.md).
-The qualification runs cover the declared corners, which can pass even when a
-study finds a failure between them or beyond them. A declared study blocks
-qualification and the download of a manufacturing submission, even if the
-archived report passed and the operator's approval still matches.
-The built-in garage model's three-corner suite remains separate; the general drive comparison
-in the regression tests covers only a powered LED input.
+The package run simulates every declared case within a five-minute total budget;
+it has no separate case-count limit. A valid `simulation_spec` can declare at
+most 32 cases. The run reports failed checks and cases without a result, cases that did
+not run, and gaps and assumptions about models and coverage. These appear on
+the owner's [sign-off list](pcbway.md). `simulation_inspect` reports the gaps
+and assumptions as `qualification.open` without running a solver.
 
-The worker and service read `TRACE_SIM_APPROVALS`, an absolute operator-owned
-JSON file outside the checkout and store. Protect it from agents and service
-writes. Use a regular file, not a symlink, without group or other write
-permissions, and no key twice in one object. Never store approval records in
-design JSON. The file contains
-an array of independently reviewed records:
-
-- `reviewer`, `source`: reviewer identity and external review reference.
-- `design_sha256`: exact saved design digest including evidence and tests.
-- `models`, `effects`: per-ref locked model digests and reviewed model
-  effects. `boundary_refs` explicitly names all external ports.
-- `compiled_sha256`: ordered list of compiled digests, in testbench order
-  then corner order. Review the values and pin maps from `simulation_compile`.
-- `solver_version`: the exact ngspice version reported by the runner.
-- `characterized`: only for packaged parts, see
-  [below](#characterize-a-packaged-part).
-
-Every binding must pin its model digest. For qualification, take passive
-values from the BOM; a `value` override in a binding or corner blocks the
-gate. Each bench needs assertions, each requirement needs coverage, and each
-assertion needs at least one bound and an explicit `effect` matching the
-analysis. The operator must review the requirements, limits, completeness of the
-matrix, model applicability and port declarations before accepting those
-identifiers. Trace does not infer that a test suite is sufficient from its
-size. `engineering-review` must also be a resolved, sourced decision.
-The manufacturing worker reruns the matrix and checks measured values
-and margins. At download, Trace checks the archived report digest and
-revalidates the runs against the current policy, including solver version.
-A stale, incomplete or failed run blocks submission.
-[PCBWay checks](pcbway.md) remain independent.
-
-For Compose, mount the same operator-managed directory read-only into
-`web` and `worker` so both see revocations. For example, merge this override
-with `docker-compose.yml` in the deployment directory after provisioning
-`/etc/trace/review` on the host:
-
-```yaml
-services:
-  web:
-    environment:
-      TRACE_SIM_APPROVALS: /run/trace-review/approvals.json
-    volumes:
-      - /etc/trace/review:/run/trace-review:ro
-  worker:
-    environment:
-      TRACE_SIM_APPROVALS: /run/trace-review/approvals.json
-    volumes:
-      - /etc/trace/review:/run/trace-review:ro
-```
-
-### See what is missing
-
-`simulation_inspect` returns `qualification`. Its `blockers` name what the design
-itself lacks, whether or not an approval exists. It compiles and runs nothing, so
-run every bench and corner as well. `packaged` lists the parts that need a
-characterization, with the digests that its record repeats. The package under
-**Files** shows the same rows in the order of the work, followed by what the
-approval lacks.
-
-`qualification_eligible` in a model manifest is `false` for every model, because
-no model counts by itself.
-
-### Characterize a packaged part
-
-A packaged model approximates a datasheet. It counts only if somebody has compared
-exactly this model with the real part, for example with
-[captures from the bench](hardware-correlation.md). The datasheet that the model
-was built from is not independent evidence.
-
-1. State `operating_limits` in the binding, no wider than the comparison reached.
-2. Read the part's `limitations` under `models` in `simulation_inspect`. These
-   include later corrections that `model_inspect` omits. The comparison has to
-   cover what the design relies on.
-3. The operator adds `characterized` to the approval of this design. For example
-   (replace the evidence and digest with the actual record):
-
-```json
-{"characterized": {
-  "U7": {
-    "evidence": "Bench report TPS389001-01, 2027-01-14",
-    "operating_limits": {"vdd-gnd": [-0.3, 3.8], "sink": [-1e-6, 0.002], "temperature_c": [20, 30]},
-    "parameters": {"threshold": [1.14, 1.16]},
-    "limitations_sha256": "the digest from simulation_inspect"
-  }
-}}
-```
-
-| Key | Meaning |
-|---|---|
-| `evidence` | Where the comparison is recorded. Reports never repeat it |
-| `operating_limits` | What the comparison covers, always with `temperature_c`. The design has to state each of these limits, at most as wide |
-| `parameters` | Covered parameter ranges. Optional; a parameter without a range must keep its model default in every run |
-| `limitations_sha256` | The digest of that exact `limitations` list, returned under `qualification.packaged` in `simulation_inspect` |
-
-The gate stays closed for a model without a part number, a version with a known
-fault, or a corner that opens or shorts the part. It closes again when a later
-release corrects the warnings. A model digest does not cover the code that writes
-the circuit: if compiled digests change after an upgrade, check that the comparison
-still holds before you approve them.
-
-### When a part cannot be characterized
-
-Declare it as a `port`. Drive the nets of its outputs with sources that repeat a
-capture or the worst case of the datasheet, and load the nets of its inputs. The
-operator names the part in `boundary_refs`. The simulation then covers the circuit
-around the part, not the part itself, so require a
-[measurement on the board](pcbway.md#rules-a-design-states-for-itself) as well.
+`operating_limits` still bounds a model's use: a run outside those limits
+gives no result. Simulation cannot verify omitted physics; a passing case is
+not a physical measurement.
 
 The amplifier example is for schematic simulation. Its board is unrouted.

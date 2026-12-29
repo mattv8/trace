@@ -12,8 +12,8 @@ results from the same revision as the board in each Lab screenshot.
   Inspect the actual job findings and artifacts.
 - Lab models are bounded approximations. Distinguish calculations, SPICE
   simulations, instruction emulation and physical measurements. The garage
-  controller draft must not be fabricated or energized without independent
-  engineering review and validation.
+  controller stays a draft until its owner has signed off a package and
+  measured the first board. Agents write up risks and never sign.
 - Check exact component datasheets, footprint pin mappings, reset and boot
   states, isolation boundaries, RF keepouts and manufacturing constraints when
   relevant. Missing evidence remains unverified; an exported file is not an

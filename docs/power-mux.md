@@ -157,8 +157,8 @@ zero to full voltage. The fix applies to both models, including saved designs th
 The declared timing stays the same, but the solver takes different steps. In a replay of 5,849 garage
 study cases, the lowest rail moved by a median of 0.1 µV and at most 0.36 mV among the 5,838 cases with
 a result before the fix ([what that means for a close limit](variability.md#how-far-to-trust-it)).
-The circuit text changes in affected designs, so any [qualification approval](simulation.md#qualification)
-for the old text must be given again.
+The circuit text changes in affected designs. Run the [package](simulation.md#qualification)
+again to see the results for the current models.
 
 ## How far to trust it
 
