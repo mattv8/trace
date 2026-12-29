@@ -68,7 +68,7 @@ export interface SystemNotesGuide { topics: SystemNotesTopic[]; setup_prompt: st
 export interface SystemNotes { version: number; saved: string | null; writer: SystemNotesWriter | null; text: string; versions: SystemNotesVersion[]; guide: SystemNotesGuide }
 export interface ProjectNote { id: string; text: string; revision: string; version: number; created: string; edited: string | null; author: NoteWriter; editor: NoteWriter | null }
 export interface NotesSummary { count: number; change: number }
-export interface Project { name: string; revision: string; design: { name: string; width: number; height: number; layers: number; components: Component[]; constraints?: Record<string, unknown>; notes?: string[] }; findings: Finding[]; history: string[]; jobs: Job[]; project_notes?: NotesSummary }
+export interface Project { name: string; revision: string; design: { name: string; width: number; height: number; layers: number; components: Component[]; constraints?: Record<string, unknown>; notes?: string[] }; findings: Finding[]; history: string[]; revision_created_at?: Record<string, string | null>; jobs: Job[]; project_notes?: NotesSummary }
 export interface ProjectPreview {
   job_id: string | null
   revision: string | null

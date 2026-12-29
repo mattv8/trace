@@ -91,6 +91,22 @@ describe('Inspector', () => {
     expect(html.match(/aria-current="true"/g)).toHaveLength(1)
     expect(html.match(/<details[^>]*id="project-revisions"[^>]*>/)?.[0]).not.toContain('open=')
   })
+
+  it('limits compare choices while retaining an older comparison and full navigation history', () => {
+    const history = Array.from({ length: 15 }, (_, index) => `revision-${String(index).padStart(2, '0')}`)
+    const html = renderToStaticMarkup(<Inspector project={{ ...project([]), revision: history[0], history }} selected="" selectedNet="" nets={new Map()}
+      comparisonRevision={history[14]} onClose={() => {}} onClear={() => {}} onNet={() => {}} onSelect={() => {}}
+      onCompare={() => {}} onRevision={() => {}} />)
+    const compare = html.match(/<select[^>]*>[\s\S]*?<\/select>/)?.[0] ?? ''
+    expect(compare.match(/<option /g)).toHaveLength(12)
+    expect(compare).toContain('value="revision-14"')
+    expect(compare).not.toContain('value="revision-10"')
+    expect(html.match(/data-revision=/g)).toHaveLength(15)
+    expect(html).toContain('data-project-revision-entry="revision-14"')
+    expect(html).toContain('data-compare-revision="revision-14"')
+    expect(html).toContain('aria-label="Compare with revision-14"')
+    expect(html).toContain('aria-pressed="true"')
+  })
 })
 
 describe('Inspector sections', () => {
