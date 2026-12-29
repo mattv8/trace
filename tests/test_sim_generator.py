@@ -260,7 +260,10 @@ def test_benches_say_what_a_generator_needs_to_know():
     [bench] = service.inspect_design(driven())["benches"]
     assert bench == {"id": "free", "purpose": "release", "corners": ["nominal"], "analysis": "tran", "duration_s": 50e-6,
                      "step_s": 1e-6,
-                     "sources": [{"id": "feed", "net": "IN", "value": 5.0, "resistance_ohm": None}]}
+                     "sources": [{"id": "feed", "net": "IN", "value": 5.0, "resistance_ohm": None}],
+                     "elements": [{"id": "feed", "kind": "source", "net": "IN", "summary": "5 V dc"}],
+                     "probes": [{"id": "in", "kind": "voltage", "net": "IN"},
+                                {"id": "out", "kind": "voltage", "net": "OUT"}]}
 
 
 def test_settings_without_generator_compile_to_the_same_digest():
