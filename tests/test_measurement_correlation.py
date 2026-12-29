@@ -179,6 +179,38 @@ def test_campaign_accepts_three_distinct_declared_units_without_approval():
     assert report["approved"] is False
 
 
+@pytest.mark.parametrize(
+    ("units", "expected_issue"),
+    [
+        (("cal", "A12", " A12", "A12 "), "holdouts must use distinct units"),
+        ((" A12 ", "A12", "B", "C"), "calibration and holdout units must be separate"),
+        (("cal", "A12", "a12", "B"), None),
+    ],
+)
+def test_campaign_compares_trimmed_unit_ids_without_changing_records(units, expected_issue):
+    declared = replace(plan(), calibration_ids=("cal",), holdout_ids=("one", "two", "three"))
+    names = ("cal", "one", "two", "three")
+    captures = tuple(
+        import_csv(f"time_s,ch1\n0,{value}\n".encode(), metadata(name, unit_id=unit))
+        for value, (name, unit) in enumerate(zip(names, units), 1)
+    )
+    predictions = {name: prediction((value,)) for value, name in enumerate(names, 1)}
+    declaration = CampaignDeclaration(
+        declared.digest, tuple((name, pred.digest) for name, pred in predictions.items()),
+        (MetricExpectation("duration", "s", 10, 1),),
+    )
+    observations = {name: {"duration": MetricObservation(10, "s", 0.1)} for name in declared.holdout_ids}
+    digests = tuple(capture.digest for capture in captures)
+
+    report = campaign(declared, captures, predictions, declaration, observations)
+
+    assert report["status"] == ("incomplete" if expected_issue else "pass")
+    if expected_issue:
+        assert expected_issue in report["issues"]
+    assert tuple(capture.metadata.unit_id for capture in captures) == units
+    assert tuple(capture.digest for capture in captures) == digests
+
+
 def test_campaign_declares_predictions_and_scores_all_holdout_metrics():
     declared = replace(plan(), calibration_ids=(), holdout_ids=("one", "two", "three"))
     predictions = {name: prediction((value,)) for name, value in (("one", 1), ("two", 2), ("three", 3))}

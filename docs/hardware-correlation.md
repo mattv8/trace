@@ -117,7 +117,9 @@ The pointwise `compare` API below does not calculate these derived metrics or
 enforce the three-unit campaign rule. `campaign(plan, captures, predictions)`
 in `tracecad.sim.correlation_report` wraps that comparison, retains its full
 report, and requires at least three different holdout unit IDs, separate from
-calibration unit IDs. It also flags identical complete holdout sample sets.
+calibration unit IDs. For these checks, surrounding whitespace is ignored and
+labels remain case-sensitive; original IDs and digests are unchanged. It also
+flags identical complete holdout sample sets.
 It requires a `CampaignDeclaration` containing the plan digest, prediction
 digests indexed by capture ID, and expected derived metrics with units and
 positive absolute error limits. Capture IDs and metric names are sorted in the

@@ -230,8 +230,8 @@ def campaign(
     by_id = {capture.metadata.capture_id: capture for capture in captures}
     holdouts = [by_id[capture_id] for capture_id in plan.holdout_ids if capture_id in by_id]
     calibration = [by_id[capture_id] for capture_id in plan.calibration_ids if capture_id in by_id]
-    holdout_units = [capture.metadata.unit_id for capture in holdouts]
-    calibration_units = {capture.metadata.unit_id for capture in calibration}
+    holdout_units = [capture.metadata.unit_id.strip() for capture in holdouts]
+    calibration_units = {capture.metadata.unit_id.strip() for capture in calibration}
     if len(set(holdout_units)) != len(holdout_units):
         issues.append("holdouts must use distinct units")
     if calibration_units.intersection(holdout_units):
