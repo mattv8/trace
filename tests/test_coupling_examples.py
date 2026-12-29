@@ -19,7 +19,7 @@ def board(name):
     return json.loads((EXAMPLES / f"{name}.json").read_text())
 
 
-@pytest.mark.parametrize("name", ["oscillator", "pump"])
+@pytest.mark.parametrize("name", ["oscillator", "pump", "brownout-level0", "brownout-level4"])
 def test_example_board_is_valid_and_its_coupling_fits(name):
     raw = board(name)
     stored = Design.model_validate(raw).model_dump(mode="json", exclude_none=True)

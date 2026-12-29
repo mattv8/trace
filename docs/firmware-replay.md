@@ -207,6 +207,43 @@ uv run --frozen python -m tracecad.sim.firmware.couple examples/coupling/pump.js
 The CLI writes the report before returning a nonzero exit status when a check fails or
 a corner is inconclusive, so do not wrap the loop in `set -e`.
 
+The historical `cold` and `weak` runs had two failing checks and one unknown:
+the chip left its specified supply range. In `cold`, an event order also remained
+open. The historical `weak-early-reset` run additionally had an unresolved
+event order and a 7.83 µs finer-solve input shift, larger than its 2 µs allowance.
+These are results of the earlier campaign, not guarantees about a new run.
+
+## Run the brown-out diagnostic
+
+Build the diagnostic and run each checked-in bench from the checkout root, with
+the emulator image and `replay-work` prepared above:
+
+```sh
+pio run -d firmware/esp32_guest/lab_brownout -e lab-brownout
+brownout_build=firmware/esp32_guest/lab_brownout/.pio/build/lab-brownout
+uv run --frozen python -m tracecad.sim.firmware.couple examples/coupling/brownout-level0.json \
+  --build "$brownout_build" --image trace-emulator:local --work "$PWD/replay-work" \
+  --solvers 2 --corner nominal --report brownout-level0-report.json
+uv run --frozen python -m tracecad.sim.firmware.couple examples/coupling/brownout-level4.json \
+  --build "$brownout_build" --image trace-emulator:local --work "$PWD/replay-work" \
+  --solvers 2 --corner nominal --report brownout-level4-report.json
+```
+
+GPIO21 selects detector level 0 or 4; the other configuration inputs default low.
+Both benches use a 1.5 s prior run and a one-second timed run. An ideal source
+fades from 3.3 V to 2.35 V in 100 µs, stays there for 100 µs, and recovers
+in 100 µs. The nominal maximum step is 25 µs and the finer step is approximately
+16.67 µs, limited by the sample budget; both are below half the declared
+100 µs shortest pulse. The heartbeat check is an assumed design intent, not
+a hardware specification. These inputs are new reproducible examples, not
+the lost inputs of the historical runs.
+
+The chip's specified range is 3.0–3.6 V and the diagnostic's flash is specified
+down to 2.7 V. During this fade the guest can read flash outside its range;
+the emulator continues but cannot establish physical behavior there. A run can
+therefore remain inconclusive even with sufficiently short steps. Nothing here
+is a hardware measurement or approval to build the example.
+
 ## Check the reports
 
 Read each corner's `status`, `reasons`, `checks` and, when present, `coverage`.

@@ -43,6 +43,8 @@ from .levels import (
     settled,
     spans,
 )
+from .triple_order import JointWindow, Plans, Times, Window
+from .triple_order import whole_ns as _whole_ns
 from .variants import (
     NOMINAL,
     Change,
@@ -51,12 +53,12 @@ from .variants import (
     Found,
     Pair,
     Switching,
+    Triple,
+    TripleOrder,
     Variant,
     listed,
 )
 
-# Floating-point slack, so that a crossing at a whole nanosecond is not sent one later.
-_ROUNDING_NS = 1e-3
 _CURRENT_EDGE_S = 1e-6
 _PULL_LEVELS = {"U": "1", "D": "0"}
 SUPPLY = "supply"
@@ -118,6 +120,14 @@ class Placement:
 
 
 @dataclass(frozen=True)
+class TriplePlacement:
+    """The outcome requested and the physical times actually installed in the three tracks."""
+
+    order: TripleOrder
+    times_s: Times
+
+
+@dataclass(frozen=True)
 class ChipView:
     """Everything the chip saw, when it was on, and what about that a valid chip or the solver's error can change.
 
@@ -146,6 +156,10 @@ class ChipView:
     _raw_switches: Mapping[Change, "_Switch"] = field(default_factory=dict, compare=False, repr=False)
     _placed_pairs: Mapping[Pair, Placement] = field(default_factory=dict, compare=False, repr=False)
     _spell_starts: tuple[tuple[int, int | None], ...] = field(default_factory=tuple, compare=False, repr=False)
+
+    _triple_plans: Mapping[Triple, Plans] = field(default_factory=dict, compare=False, repr=False)
+    _placed_triples: Mapping[Triple, TriplePlacement] = field(default_factory=dict, compare=False, repr=False)
+    _triple_slack_s: float = field(default=0.0, compare=False, repr=False)
 
     @property
     def events(self) -> tuple[InputEvent, ...]:
@@ -275,10 +289,6 @@ def _switch(change: Turn, source: str, visits: Sequence[Visit] = (), tried: Coll
     return _Switch(crossing.time_s, change.value, crossing, source, visit.start_s, visit.end_s, visit in tried)
 
 
-def _whole_ns(time_s: float) -> int:
-    return max(0, math.ceil(time_s * NS - _ROUNDING_NS))
-
-
 def placed_time(moved_s: float, anchor_s: float, lead_ns: float, moved_first: bool) -> float:
     """Put a switch before or after its anchor, without moving it further than needed."""
     if moved_first:
@@ -371,6 +381,9 @@ class ChipBoundary:
         self._slack_s = 2 * self._tolerance_s / (coupling["step_ratio"] if variant.refined else 1)
         self._horizon_s, self._until_s, self._end_s = (
             horizon_s, matters_until_s(self._tolerance_s, horizon_s), loop_ends_s(self._tolerance_s, horizon_s))
+        # A wider, still bounded joint window leaves room for residual and refined timing
+        # errors. The distance check will keep a doubt if they exceed this window.
+        self._triple_slack_s = 2 * self._slack_s
         self._variant = variant
         self._corner = corner or {}
 
@@ -396,24 +409,43 @@ class ChipBoundary:
         self._placed_pairs = {}
         seen = self._seen(tracks)
         passed_s = self._passed(seen, uncertain)
-        doubts += self._too_short(tracks, seen) + self._crowded(seen)
+        plans: dict[Triple, Plans] = {}
+        placements: dict[Triple, TriplePlacement] = {}
+        candidates = []
+        doubts += self._too_short(tracks, seen)
         for group in self._close(seen):
             if len(group) == 2:
                 pair = Pair(*sorted(change for change, _ in group), at_s=group[0][1].time_s)
                 uncertain.add(pair)
                 self._put_in_order(pair, tracks)
+            elif len(group) == 3:
+                candidates.append(group)
             else:
                 doubt = self._disordered(group)
                 doubts.append(doubt)
                 if doubt.start_s < self._until_s and not self._variant.margin:
                     self._keep_orders(group, tracks)
+        for group in candidates:
+            if joint := self._triple(group, tracks, seen):
+                triple, ways = joint
+                plans[triple] = ways
+                uncertain.add(triple)
+                if placement := self._place_triple(triple, ways, tracks):
+                    placements[triple] = placement
+            else:
+                doubt = self._disordered(group)
+                doubts.append(doubt)
+                if doubt.start_s < self._until_s and not self._variant.margin:
+                    self._keep_orders(group, tracks)
+        doubts += self._crowded(seen, {frozenset(triple.changes) for triple in plans})
         exchanges = [item for channel, track in tracks.items() for item in self._gated(channel, track, on)]
         return ChipView(tuple(sorted(exchanges, key=lambda item: (item.event.at_ns, item.event.channel))),
                         tuple(sorted(doubts, key=lambda doubt: doubt.start_s)), frozenset(uncertain),
                         tuple(on.intervals(self._until_s)), tuple(self._longest(on)), waves, self._horizon_s, self._until_s, passed_s,
                         tuple(self._seen(tracks, waves.times[-1])), self._passes,
                         {channel: tuple((number, switch.time_s, switch.value) for number, switch in enumerate(track.switches) if not switch.was_set)
-                         for channel, track in tracks.items()}, raw_switches, self._placed_pairs)
+                         for channel, track in tracks.items()}, raw_switches, self._placed_pairs,
+                        _triple_plans=plans, _placed_triples=placements, _triple_slack_s=self._triple_slack_s)
 
     def _levels(self, supply: Sequence[float], thresholds: dict) -> dict[str, list[float]]:
         """The four levels at every sample, kept in order where a low supply would swap them."""
@@ -640,7 +672,7 @@ class ChipBoundary:
             latest_s = max(latest_s, switch.to_s)
         return [group for group in groups if len({switch.source for _, switch in group}) > 1]
 
-    def _crowded(self, seen: Sequence[Seen]) -> list[Doubt]:
+    def _crowded(self, seen: Sequence[Seen], covered: set[frozenset[Change]]) -> list[Doubt]:
         """Ranges in which an input may switch, or the chip may start, that hold more than one other change.
 
         A chip between the extremes then sees an order that neither extreme shows. One that switches off in between only
@@ -651,9 +683,67 @@ class ChipBoundary:
             if switch.tried and (change.channel != ENABLE or switch.value):
                 inside = [(other, its) for other, its in seen if its.source != switch.source
                           and its.earliest_s < switch.latest_s + self._slack_s and switch.earliest_s < its.latest_s + self._slack_s]
-                if len(inside) > 1:
+                if len(inside) > 1 and frozenset([change, *(other for other, _ in inside)]) not in covered:
                     found.append(self._disordered([(change, switch), *inside]))
         return found
+
+    def _triple(self, group: Sequence[Seen], tracks: Mapping[str, _Track], seen: Sequence[Seen]) -> tuple[Triple, Plans] | None:
+        """Find a joint witness for each order, or keep the doubt for a group outside this model."""
+        members = sorted(group)
+        keys = tuple(change for change, _ in members)
+        changes = [switch for _, switch in members]
+        gates = [i for i, key in enumerate(keys) if key.channel == ENABLE]
+        reset = gates[0] if gates else None
+        # A start can set an input's level, which is not a crossing. A wide undecided level or more
+        # than one gate edge also needs more than these three crossing placements can establish.
+        if (len(gates) > 1 or reset is not None and changes[reset].value
+                or any(switch.was_set or switch.latest_s - switch.earliest_s > self._slack_s / 2 for switch in changes)
+                or any(isinstance(fact, Pair) and set(keys).intersection(fact.outcomes) for fact in self._variant.settled)):
+            return None
+        # The enable edge stays on the actual on-track. Use the full relative solver error for
+        # the other crossings around it, and one tolerance per crossing without an anchor.
+        radius_s = self._triple_slack_s if reset is not None else self._triple_slack_s / 2
+        windows = [Window(min(switch.earliest_s, switch.time_s) - radius_s,
+                          max(switch.latest_s, switch.time_s) + radius_s, switch.time_s) for switch in changes]
+        if reset is not None:
+            time_s = changes[reset].time_s
+            windows[reset] = Window(time_s, time_s, time_s)
+        first_s, last_s = min(w.first_s for w in windows), max(w.last_s for w in windows)
+        if first_s <= 0 or last_s >= self._until_s:
+            return None
+        # Do not move through a fourth relevant change, including a change moved by a pair.
+        # Same-track neighbors outside on-time are checked below.
+        for key, switch in seen:
+            if key in keys:
+                continue
+            placed_s = tracks[key.channel].switches[key.number].time_s
+            if first_s <= max(switch.latest_s, placed_s) and min(switch.earliest_s, placed_s) <= last_s:
+                return None
+        same_channel = []
+        for i, key in enumerate(keys):
+            switches = tracks[key.channel].switches
+            for other in (key.number - 1, key.number + 1):
+                if (0 <= other < len(switches) and Change(key.channel, other) not in keys
+                        and windows[i].first_s <= switches[other].time_s <= windows[i].last_s):
+                    return None
+            same_channel += [(i, j, changes[i].time_s < changes[j].time_s)
+                             for j in range(i + 1, len(keys)) if key.channel == keys[j].channel]
+        if reset is None and not any(start < first_s <= last_s < end for start, end in tracks[ENABLE].intervals(self._until_s)):
+            return None
+        if not (plans := JointWindow(tuple(windows), tuple(same_channel), reset).placements()):
+            return None
+        return Triple(keys, tuple(sorted(plans)), min(switch.earliest_s for switch in changes)), plans
+
+    def _place_triple(self, triple: Triple, ways: Plans, tracks: Mapping[str, _Track]) -> TriplePlacement | None:
+        """Apply all three times atomically, sharing the original enable track with gating."""
+        order = self._variant.settled.get(triple)
+        if not isinstance(order, TripleOrder) or order not in ways:
+            return None
+        times = ways[order]
+        for key, time_s in zip(triple.changes, times, strict=True):
+            switches = tracks[key.channel].switches
+            switches[key.number] = replace(switches[key.number], time_s=time_s)
+        return TriplePlacement(order, times)
 
     @staticmethod
     def _disordered(group: Sequence[Seen]) -> Doubt:

@@ -139,7 +139,7 @@ def test_reset_removes_third_edge_and_loop_closes(monkeypatch):
     assert not closure.observation.view.doubts
 
 
-def test_persistent_third_edge_keeps_original_inconclusive_reason(monkeypatch):
+def test_persistent_third_edge_changes_unchecked_event_history(monkeypatch):
     chip, _, lines, _, _, answer = scenario(persistent=True)
     with monkeypatch.context() as old:
         old.setattr(ChipBoundary, "_keep_orders", lambda *_: None)
@@ -147,7 +147,8 @@ def test_persistent_third_edge_keeps_original_inconclusive_reason(monkeypatch):
     after = exact_loop(chip, answer, HORIZON_S, lines)
     assert before["status"] == after["status"] == "inconclusive"
     assert before["reasons"] == after["reasons"]
-    assert any("more than two changes can come in more orders" in reason["text"] for reason in after["reasons"])
+    assert any(item["finished"] and not item["same_events"] and item["problem"] == "leads to another conclusion"
+               for item in after["variants"])
 
 
 def test_other_conclusion_names_the_settled_order():
