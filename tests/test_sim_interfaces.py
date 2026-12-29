@@ -142,6 +142,166 @@ def test_sanitizer_drops_deck_spice_and_absolute_paths():
     assert safe["ratio"] == "1/2 V"
 
 
+def test_port_coverage_distinguishes_boundary_and_explicit_load(monkeypatch):
+    from tracecad.sim import service
+
+    design = {
+        "components": [
+            {"ref": "J1", "pins": {"1": "5V_SYS", "2": "GND"}},
+            {"ref": "U1", "pins": {"1": "5V_SYS", "2": "GND"}},
+            {"ref": "R1", "value": "10k", "pins": {"1": "5V_SYS", "2": "GND"}},
+        ],
+        "simulation_spec": {
+            "version": 1, "ground": "GND",
+            "bindings": {
+                "J1": {"model": "port", "pin_map": {"p": "1", "n": "2"}},
+                "U1": {"model": "port", "pin_map": {"p": "1", "n": "2"}},
+                "R1": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+            },
+            "testbenches": [{
+                "id": "dc", "analysis": "op",
+                "sources": [{"id": "supply", "net": "5V_SYS", "kind": "dc", "value": 5}],
+                "loads": [{"id": "demand", "net": "5V_SYS", "current": {"kind": "dc", "value": 0.000195, "knee_v": 1}}],
+                "probes": [{"id": "rail", "kind": "voltage", "net": "5V_SYS"}],
+            }],
+        },
+    }
+    info = service.inspect_design(design)
+    coverage = info["coverage"]
+    assert coverage["resolved"] == coverage["total"] == 3
+    assert coverage["terminals"]["covered"] == coverage["terminals"]["total"] == 6
+    assert next(part for part in info["models"] if part["ref"] == "U1")["fidelity"] == "port"
+    port = coverage["port_only"]
+    assert port["on_probed_rails"] == 1
+    assert port["items"] == [
+        {"ref": "U1", "nets": ["5V_SYS", "GND"], "role": "unresolved", "probed_rails": ["5V_SYS"]},
+        {"ref": "J1", "nets": ["5V_SYS", "GND"], "role": "boundary", "probed_rails": ["5V_SYS"]},
+    ]
+    overridden_design = {**design, "simulation_spec": {**design["simulation_spec"], "boundary_refs": ["U1"]}}
+    overridden = service.compile_report(overridden_design, {})["coverage"]["port_only"]
+    assert overridden["boundary"] == 2 and overridden["on_probed_rails"] == 0
+    compiled = service.compile_report(design, {})
+    assert compiled["status"] == "compiled"
+    assert compiled["compiled_sha256"] == service._hash(service._compile(design, {})[2])
+    assert any(item["code"] == "PORT_ONLY_PROBED" and "(U1)" in item["message"] for item in compiled["diagnostics"])
+    assert any(item["id"] == "demand" and item["kind"] == "load" for item in compiled["bench_elements"])
+    bench, corner, raw = service._compile(design, {})
+    verdict = SimpleNamespace(wave={"limitations": []}, checks=[{"status": "pass"}], samples=0, waveform_sha256="a" * 64)
+    monkeypatch.setattr(service, "_judged", lambda *args: (bench, corner, raw, verdict))
+    report = service.run(design, {})
+    assert report["compiled_sha256"] == compiled["compiled_sha256"]
+    assert report["checks"] == verdict.checks
+    assert report["bench_elements"] == compiled["bench_elements"]
+    assert any(item["code"] == "PORT_ONLY_PROBED" for item in report["diagnostics"])
+    boundary_only = {**design, "components": [component for component in design["components"] if component["ref"] != "U1"]}
+    boundary_only["simulation_spec"] = {**design["simulation_spec"], "bindings": {
+        ref: binding for ref, binding in design["simulation_spec"]["bindings"].items() if ref != "U1"}}
+    assert not any(item["code"] == "PORT_ONLY_PROBED" for item in service.compile_report(boundary_only, {})["diagnostics"])
+
+
+def test_probed_nets_follow_sources_and_device_refs():
+    from tracecad.sim import service
+
+    benches = [{"sources": [{"id": "s", "net": "VIN", "return_net": "GND"}],
+                "probes": [{"kind": "current", "source": "s"},
+                           {"kind": "voltage", "net": "VOUT", "return_net": "VREF"},
+                           {"kind": "device_state", "ref": "U1"}]}]
+    components = [{"ref": "U1", "pins": {"1": "VCC", "2": "GND"}}]
+    assert service._probed_nets(benches, "GND", components) == {"VIN", "VOUT", "VREF"}
+
+
+def test_port_boundary_classification_is_case_sensitive_and_declared():
+    from tracecad.sim import service
+
+    refs = ["P1", "H1", "j1", "J1", "CN1", "CON1", "X1", "TP1", "U2"]
+    design = {"components": [{"ref": ref, "pins": {"1": "V", "2": "GND"}} for ref in refs],
+              "simulation_spec": {"ground": "GND", "boundary_refs": ["U2"],
+                                  "bindings": {ref: {"model": "port", "pin_map": {"p": "1", "n": "2"}}
+                                               for ref in refs}, "testbenches": []}}
+    items = service.inspect_design(design)["coverage"]["port_only"]["items"]
+    roles = {item["ref"]: item["role"] for item in items}
+    assert {ref for ref, role in roles.items() if role == "unresolved"} == {"P1", "H1", "j1"}
+    assert {ref for ref, role in roles.items() if role == "boundary"} == set(refs) - {"P1", "H1", "j1"}
+
+
+def test_digital_bench_suppresses_port_only_probed():
+    from tracecad.sim import service
+
+    design = {"components": [{"ref": "U1", "pins": {"1": "V", "2": "GND"}}],
+              "simulation_spec": {"version": 1, "ground": "GND",
+                                  "bindings": {"U1": {"model": "port", "pin_map": {"p": "1", "n": "2"}}},
+                                  "testbenches": [{"id": "logic", "analysis": "digital", "duration_s": 1e-6,
+                                                   "digital": {"gates": [], "events": []},
+                                                   "probes": [{"id": "v", "kind": "logic", "net": "V"}]}]}}
+    info = service.inspect_design(design)
+    coverage, diagnostics = service._bench_coverage(
+        design, info, design["simulation_spec"]["testbenches"][0], {"U1": {"kind": "port"}},
+    )
+    assert coverage["port_only"]["on_probed_rails"] == 0
+    assert not any(item["code"] == "PORT_ONLY_PROBED" for item in diagnostics)
+
+
+def test_approvals_environment_is_private_to_qualification(monkeypatch):
+    from tracecad.sim import qualification, service
+
+    design = {
+        "components": [{"ref": "U1", "pins": {"1": "VIN", "2": "GND"}}],
+        "simulation_spec": {"version": 1, "ground": "GND",
+                            "bindings": {"U1": {"model": "port", "pin_map": {"p": "1", "n": "2"}}},
+                            "testbenches": [{"id": "dc", "analysis": "op",
+                                             "sources": [{"id": "s", "net": "VIN", "kind": "dc", "value": 5}],
+                                             "probes": [{"id": "v", "kind": "voltage", "net": "VIN"}]}]},
+    }
+    monkeypatch.delenv("TRACE_SIM_APPROVALS", raising=False)
+    calls = (lambda: service.inspect_design(design), lambda: service.compile_report(design, {}),
+             lambda: service.run(design, {}))
+    before = [call() for call in calls]
+    monkeypatch.setenv("TRACE_SIM_APPROVALS", "/private/approvals.json")
+    monkeypatch.setattr(qualification, "load_approvals", lambda: pytest.fail("private approvals were read"))
+    assert [call() for call in calls] == before
+
+
+def test_inspect_protected_path_exposes_state_codes_and_probes():
+    from test_device_protected_path import _design
+
+    from tracecad.sim import models, service
+
+    design = _design()
+    design["simulation_spec"]["testbenches"] = [{"id": "dc", "analysis": "op",
+        "probes": [{"id": "state", "kind": "device_state", "ref": "U1", "observable": "state"}]}]
+    info = service.inspect_design(design)
+    assert next(part for part in info["models"] if part["ref"] == "U1")["state_codes"] == models.inspect("protected_path")["state_codes"]
+    assert info["benches"][0]["probes"] == design["simulation_spec"]["testbenches"][0]["probes"]
+
+
+def test_bench_elements_describe_corner_and_avoid_id_collisions():
+    from tracecad.sim import service
+    from tracecad.sim.compiler import stimuli
+
+    bench = {
+        "sources": [{"id": "v", "net": "V", "kind": "dc", "value": 1},
+                    {"id": "p", "net": "V", "kind": "pwl", "value": 99, "points": [[0, 2], [1, 4]]}],
+        "loads": [{"net": "V", "resistance_ohm": 10},
+                  {"id": "load-1", "net": "V", "resistance_ohm": 20},
+                  {"id": "off", "net": "V", "resistance_ohm": 10},
+                  {"id": "i", "net": "V", "current": {"kind": "pwl", "value": 99, "points": [[0, 1], [1, 2]]}}],
+    }
+    elements = service._bench_elements(bench, {"sources": {"v": 5, "p": 8}, "load_scale": {"load-1": 2, "off": 0, "i": 2}})
+    assert len({item["id"] for item in elements}) == len(elements)
+    by_id = {item["id"]: item for item in elements}
+    assert by_id["v"]["summary"] == "5 V dc"
+    assert "2..4" in by_id["p"]["summary"]
+    assert "10 Ω" in by_id["load-1"]["summary"]
+    assert "off" not in by_id
+    assert "2..4" in by_id["i"]["summary"]
+    sources = [{**source, "net": f"V{index}"} for index, source in enumerate(bench["sources"])]
+    lines, _, _ = stimuli.emit(
+        {"analysis": "tran", "duration_s": 1, "step_s": 0.1, "sources": sources},
+        {"sources": {"v": 5, "p": 8}}, {"V0": "1", "V1": "2"},
+    )
+    assert lines == ["v1 1 0 DC 5", "v2 2 0 DC 8 PWL(0 2 1 4)"]
+
+
 def test_rejections_are_single_line_and_bounded(store, monkeypatch):
     set_spec(store)
     fake_service(

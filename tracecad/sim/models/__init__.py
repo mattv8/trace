@@ -293,7 +293,11 @@ def inspect(model: str) -> dict:
     if not isinstance(model, str):
         raise ValueError("invalid model")  # noqa: TRY004
     if model in _BUILTINS or model in DEVICES:
-        return _builtin(model)
+        manifest = _builtin(model)
+        if model == "port":
+            manifest["description"] = ("Pin-to-net connectivity only; no electrical behavior is modeled: "
+                                       "no load current, regulation, clamping, or switching.")
+        return manifest
     payload, digest = _load(model)
     return _manifest(payload, digest)
 

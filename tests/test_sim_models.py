@@ -17,6 +17,14 @@ def test_resolve_passive_and_exact_pin_mapping():
         models.resolve(component(pins={"1": "A", "2": ""}), {"model": "resistor", "pin_map": {"p": "1", "n": "2"}})
 
 
+def test_port_inspection_explains_connectivity_without_changing_manifest():
+    manifest = models._builtin("port")
+    description = models.inspect("port")
+    assert description["digest"] == manifest["digest"]
+    assert "no electrical behavior" in description["description"]
+    assert all(word in description["description"] for word in ("load current", "regulation", "clamping", "switching"))
+
+
 def test_active_polarity_and_native_parameters():
     c = component(pins={"1": "C", "2": "B", "3": "E"})
     result = models.resolve(c, {"model": "pnp", "pin_map": {"c": "1", "b": "2", "e": "3"}, "parameters": {"bf": 42}})

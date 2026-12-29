@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import generator, models
-from .contracts import Binding, Contract, Identifier, SimulationSpec
+from .contracts import CHARGE_METRICS, Binding, Contract, Identifier, SimulationSpec
 
 if TYPE_CHECKING:
     from ..lab import Run
@@ -57,6 +57,8 @@ SUMMARY_KEYS = (
     "checks",
     "diagnostics",
     "coverage",
+    "bench_elements",
+    "bench_elements_note",
     "limitations",
     "waveform_sha256",
     "compiled_sha256",
@@ -421,6 +423,8 @@ def _baselines(store, name: str, record: dict) -> dict:
             "reference_threshold": item.get("reference_threshold", item.get("threshold")) if item["metric"] == "delay"
                                    else item.get("reference_threshold"),
             "direction": item.get("direction", "rising"),
+            "positive_direction": item.get("positive_direction") or "forward"
+                                  if item.get("metric") in CHARGE_METRICS else None,
             "reference_direction": item.get("reference_direction", "rising"),
             "requirement_text": requirements.get(item.get("requirement")),
             "assumed": item.get("requirement") in (spec.get("assumed_requirements") or []),

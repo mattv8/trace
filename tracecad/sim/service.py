@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import shutil
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -140,7 +141,107 @@ def archived_diagnostics(report: dict, design: dict | None) -> list[dict]:
 def _bench_info(bench: dict) -> dict:
     return {"id": bench["id"], "corners": [corner["id"] for corner in _corners(bench)],
             **{key: bench.get(key) for key in ("analysis", "duration_s", "step_s")},
-            "sources": [{key: source.get(key) for key in ("id", "net", "value", "resistance_ohm")} for source in bench.get("sources", [])]}
+            "probes": [{"id": probe["id"], "kind": probe["kind"],
+                        **{key: probe[key] for key in ("net", "source", "ref", "observable") if key in probe}}
+                       for probe in bench.get("probes", [])],
+             "sources": [{key: source.get(key) for key in ("id", "net", "value", "resistance_ohm")} for source in bench.get("sources", [])]}
+
+
+def _is_boundary_ref(ref: str, spec: dict) -> bool:
+    return (ref in (spec.get("boundary_refs") or ())
+            or bool(re.fullmatch(r"(?:J|CN|CON|X|TP)[0-9]+[A-Z]?", ref)))
+
+
+def _probed_nets(benches: list[dict], ground: str, components: list[dict] = ()) -> set[str]:
+    nets = set()
+    pins = {component["ref"]: component["pins"] for component in components}
+    for bench in benches:
+        sources = {source["id"]: source for source in bench.get("sources", [])}
+        for probe in bench.get("probes", []):
+            kind = probe["kind"]
+            if kind in {"voltage", "phase", "logic"}:
+                nets.update((probe.get("net"), probe.get("return_net")))
+            elif kind in {"current", "power"}:
+                source = sources.get(probe.get("source"), {})
+                nets.update((source.get("net"), source.get("return_net")))
+            elif kind == "device_current":
+                nets.update(pins.get(probe.get("ref"), {}).values())
+    return {net for net in nets if net and net != ground}
+
+
+def _port_only_coverage(design: dict, resolved: dict, probed_nets: set[str], spec: dict) -> dict:
+    items = []
+    for component in design.get("components") or ():
+        ref = component["ref"]
+        if resolved.get(ref, {}).get("kind") != "port":
+            continue
+        nets = {net for net in component["pins"].values() if net}
+        items.append({"ref": ref, "nets": sorted(nets),
+                      "role": "boundary" if _is_boundary_ref(ref, spec) else "unresolved",
+                      "probed_rails": sorted(nets & probed_nets)})
+    items.sort(key=lambda item: (2 if item["role"] == "boundary" else not bool(item["probed_rails"]), item["ref"]))
+    return {"total": len(items), "boundary": sum(item["role"] == "boundary" for item in items),
+            "unresolved": sum(item["role"] == "unresolved" for item in items),
+            "on_probed_rails": sum(item["role"] == "unresolved" and bool(item["probed_rails"]) for item in items),
+            "items": items}
+
+
+def _bench_elements(bench: dict, corner: dict | None = None) -> list[dict]:
+    corner = corner or {}
+    elements = []
+    used_ids = {item["id"] for kind in ("loads", "sources") for item in bench.get(kind, []) if item.get("id")}
+    for kind in ("load", "source"):
+        for index, element in enumerate(bench.get(f"{kind}s", []), 1):
+            if kind == "source":
+                unit = "A" if element["kind"] == "current" else "V"
+                if element["kind"] == "pwl":
+                    values = [point[1] for point in element["points"]]
+                    value = f"{min(values):g}..{max(values):g}"
+                else:
+                    value = f'{corner.get("sources", {}).get(element["id"], element["value"]):g}'
+                summary = f'{value} {unit} {element["kind"]}'
+            else:
+                parts = []
+                scale = (corner.get("load_scale") or {}).get(element.get("id"), 1)
+                if element.get("current"):
+                    current = element["current"]
+                    if current["kind"] == "pwl":
+                        values = [point[1] * scale for point in current["points"]]
+                        value = f"{min(values):g}..{max(values):g}"
+                    else:
+                        value = f'{current["value"] * scale:g}'
+                    parts.append(f'{value} A {current["kind"]}')
+                if element.get("resistance_ohm") is not None and scale:
+                    parts.append(f'{element["resistance_ohm"] / scale:g} Ω')
+                if element.get("capacitance_f") is not None:
+                    parts.append(f'{element["capacitance_f"]:g} F')
+                summary = ", ".join(parts)
+                if not summary:
+                    continue
+            identifier = element.get("id")
+            if not identifier:
+                identifier = f"load-{index}"
+                while identifier in used_ids:
+                    identifier += "-"
+                used_ids.add(identifier)
+            elements.append({"id": identifier, "kind": kind,
+                             "net": element["net"], "summary": summary})
+    return elements
+
+
+def _bench_coverage(design: dict, info: dict, bench: dict, resolved: dict) -> tuple[dict, list[dict]]:
+    spec = design.get("simulation_spec") or {}
+    probed = set() if bench.get("analysis") == "digital" else _probed_nets([bench], spec.get("ground", ""), design.get("components") or ())
+    port_only = _port_only_coverage(design, resolved, probed, spec)
+    affected = [item for item in port_only["items"] if item["role"] == "unresolved" and item["probed_rails"]]
+    diagnostics = list(info["diagnostics"])
+    if affected:
+        refs = sorted(item["ref"] for item in affected)
+        nets = sorted({net for item in affected for net in item["probed_rails"]})
+        diagnostics.append({"code": "PORT_ONLY_PROBED",
+                            "message": f"Unmodeled port-only bindings ({', '.join(refs)}) attach to probed rails "
+                                       f"({', '.join(nets)}); pin mapping models no load current, regulation, clamping or switching."})
+    return {**info["coverage"], "port_only": port_only}, diagnostics
 
 
 def _suite(design: dict, diagnostic_spec: dict | DiagnosticSuiteSpec | None) -> DiagnosticSuiteSpec | None:
@@ -172,7 +273,7 @@ def _inspect(design: dict, suite: DiagnosticSuiteSpec | None, diagnostic_suite_d
     bindings = spec.get("bindings", {})
     parts, diagnostics, missing, unverified, resolved = [], [], [], [], {}
     terminals = total = 0
-    for component in design["components"]:
+    for component in design.get("components") or ():
         if component.get("assembly") == "board-only":
             continue
         ref = component["ref"]
@@ -193,10 +294,11 @@ def _inspect(design: dict, suite: DiagnosticSuiteSpec | None, diagnostic_suite_d
         resolved[ref] = model
         if not model["verified"]:
             unverified.append(ref)
-        behavioral = model["kind"] in models.DEVICES or model["kind"] in {"port", "digital", "regulator", "opamp", "comparator"}
-        fidelity = "behavioral" if behavioral else "spice"
+        behavioral = model["kind"] in models.DEVICES or model["kind"] in {"digital", "regulator", "opamp", "comparator"}
+        fidelity = "port" if model["kind"] == "port" else "behavioral" if behavioral else "spice"
         parts.append({"ref": ref, "model": model["id"], "fidelity": fidelity,
                       **{key: model[key] for key in ("digest", "source", "verified", "private", "effects")},
+                      **({"state_codes": model["state_codes"]} if "state_codes" in model else {}),
                       "mpn": model.get("mpn"), "footprint": model.get("footprint"), "pins": binding["pin_map"],
                       "limitations": current_limitations(model)})
     board_only = {component["ref"] for component in design["components"]
@@ -205,7 +307,8 @@ def _inspect(design: dict, suite: DiagnosticSuiteSpec | None, diagnostic_suite_d
         message = ("board-only component; remove its binding with testbench_apply"
                    if ref in board_only else "component removed")
         diagnostics.append({"code": "EXTRA_BINDING", "ref": ref, "message": f"{ref}: {message}"})
-    benches = [{**_bench_info(bench), "purpose": purpose} for bench, purpose in _listed(spec.get("testbenches", []), suite)]
+    listed = _listed(spec.get("testbenches", []), suite)
+    benches = [{**_bench_info(bench), "purpose": purpose, "elements": _bench_elements(bench)} for bench, purpose in listed]
     release = [bench for bench in benches if bench["purpose"] == "release"]
     first = next(iter(release or benches), None)
     defaults = {"bench": first["id"], "corner": first["corners"][0]} if first else {}
@@ -220,7 +323,9 @@ def _inspect(design: dict, suite: DiagnosticSuiteSpec | None, diagnostic_suite_d
                 "unlocked": sorted(ref for ref, b in bindings.items() if not b.get("digest")),
                 "requirements": {"covered": len(required & exercised), "total": len(required)},
                 "runs": sum(len(b["corners"]) for b in release),
-                "unverified": unverified, "terminals": {"covered": terminals, "total": total}}
+                "unverified": unverified, "terminals": {"covered": terminals, "total": total},
+                "port_only": _port_only_coverage(
+                    design, resolved, _probed_nets([bench for bench, _ in listed], spec.get("ground", ""), design["components"]), spec)}
     report = {"profile": "general", "defaults": defaults, "benches": benches, "models": parts,
               "coverage": coverage, "diagnostics": diagnostics, "backends": _backends()}
     if suite is not None:
@@ -383,10 +488,13 @@ def compile_report(design: dict, settings: dict, *, diagnostic_spec: dict | Diag
         return _blocked(error, info)
     resolved = {ref: {"parameters": model["parameters"], "pin_map": design["simulation_spec"]["bindings"][ref]["pin_map"],
                       "effects": model["effects"], "kind": model["kind"]} for ref, model in compiled["models"].items()}
+    coverage, diagnostics = _bench_coverage(design, info, bench, compiled["models"])
     return {"status": "compiled", "settings": _echo(bench, corner, settings), **_generated(compiled),
             "purpose": compiled.get("purpose", "release"), "diagnostic_suite_digest": compiled.get("diagnostic_suite_digest"),
             "design_sha256": _hash(design), "resolved": resolved,
-            "analysis": bench["analysis"], "coverage": info["coverage"], "diagnostics": info["diagnostics"],
+            "analysis": bench["analysis"], "coverage": coverage, "diagnostics": diagnostics,
+            "bench_elements": _bench_elements(bench, corner),
+            "bench_elements_note": "Explicit bench loads and sources do not stand in for unmodeled behaviors of port-only parts.",
             "models": {ref: m["digest"] for ref, m in compiled["models"].items()},
             "compiled_sha256": _hash(compiled)}
 
@@ -532,6 +640,7 @@ def run(design: dict, settings: dict, allowance: Allowance | None = None, record
         limitations.append("Display samples reduced; checks use full solver data.")
     check_spec = suite.model_dump() if compiled.get("purpose") == "diagnostic" and suite else design["simulation_spec"]
     checks = enrich_checks(check_spec, verdict.checks)
+    coverage, diagnostics = _bench_coverage(design, info, bench, compiled["models"])
     return {**wave, "status": "simulated", "waveform_sha256": verdict.waveform_sha256,
             "compiled_sha256": _hash(compiled),
             "models": {ref: model["digest"] for ref, model in compiled["models"].items()},
@@ -539,6 +648,7 @@ def run(design: dict, settings: dict, allowance: Allowance | None = None, record
             "checks": checks, "limitations": limitations,
             "settings": _echo(bench, corner, settings), **_generated(compiled),
             "purpose": compiled.get("purpose", "release"), "diagnostic_suite_digest": compiled.get("diagnostic_suite_digest"),
-            "coverage": info["coverage"],
-            "diagnostics": info["diagnostics"] + (
+            "coverage": coverage, "bench_elements": _bench_elements(bench, corner),
+            "bench_elements_note": "Explicit bench loads and sources do not stand in for unmodeled behaviors of port-only parts.",
+            "diagnostics": diagnostics + (
                 _unmodeled(design, settings, suite, diagnostic_suite_digest) if "generator" in compiled else [])}

@@ -26,6 +26,8 @@ MAX_DIAGNOSTIC_CASES = 32
 MAX_SOLVER_STEPS = 5_000_000
 FINEST_RELTOL = 1e-7
 LOOSEST_RELTOL, LOOSEST_VNTOL_V = 1e-2, 1e-3
+CHARGE_METRICS = ("net_charge", "positive_charge", "reverse_charge", "excess_charge", "charge_above")
+THRESHOLD_CHARGE_METRICS = ("excess_charge", "charge_above")
 
 
 class Binding(Contract):
@@ -276,7 +278,8 @@ class Assertion(Contract):
     metric: Literal["min", "max", "last", "mean", "rms", "at", "peak_to_peak", "rise_time",
                     "fall_time", "frequency", "energy", "duration_above", "gain", "delay",
                     "i2t", "peak_abs", "duration_below", "longest_above", "longest_below",
-                    "settling_time", "pulse_count", "below_while_enabled"]
+                    "settling_time", "pulse_count", "below_while_enabled",
+                    "net_charge", "positive_charge", "reverse_charge", "excess_charge", "charge_above"]
     minimum: Number | None = None
     maximum: Number | None = None
     start: Number | None = None
@@ -287,10 +290,19 @@ class Assertion(Contract):
     reference_threshold: Number | None = None
     direction: Literal["rising", "falling"] | None = None
     reference_direction: Literal["rising", "falling"] | None = None
+    positive_direction: Literal["forward", "reverse"] | None = None
     effect: Identifier | None = None
 
     @model_validator(mode="after")
     def validate_bounds(self):
+        if self.positive_direction is not None and self.metric not in CHARGE_METRICS:
+            raise ValueError("positive direction applies only to charge metrics")
+        if self.metric in THRESHOLD_CHARGE_METRICS and self.threshold is None:
+            raise ValueError("metric requires threshold")
+        if self.metric in THRESHOLD_CHARGE_METRICS and self.threshold < 0:
+            raise ValueError("charge threshold must be nonnegative")
+        if self.metric in CHARGE_METRICS and self.metric not in THRESHOLD_CHARGE_METRICS and self.threshold is not None:
+            raise ValueError("metric does not use threshold")
         if self.minimum is not None and self.maximum is not None and self.minimum > self.maximum:
             raise ValueError("assertion bounds reversed")
         if self.start is not None and self.stop is not None and self.start >= self.stop:
@@ -418,6 +430,7 @@ class SimulationSpec(Contract):
     version: Literal[1]
     ground: Name
     bindings: dict[Name, Binding] = Field(default_factory=dict, max_length=512)
+    boundary_refs: list[Name] | None = Field(default=None, min_length=1, max_length=256)
     testbenches: list[Bench] = Field(default_factory=list, max_length=32)
     requirements: dict[Identifier, Annotated[str, Field(max_length=4096)]] = Field(default_factory=dict, max_length=256)
     assumed_requirements: list[Identifier] | None = Field(default=None, min_length=1, max_length=256)
@@ -435,6 +448,11 @@ class SimulationSpec(Contract):
 
     @model_validator(mode="after")
     def validate_budget_and_links(self):
+        boundaries = self.boundary_refs or []
+        if len(set(boundaries)) != len(boundaries) or any(
+            ref not in self.bindings or self.bindings[ref].model != "port" for ref in boundaries
+        ):
+            raise ValueError("boundary refs must be unique port bindings")
         assumed = self.assumed_requirements or []
         if len(set(assumed)) != len(assumed) or not set(assumed) <= set(self.requirements):
             raise ValueError("assumed requirements must be unique declared requirements")

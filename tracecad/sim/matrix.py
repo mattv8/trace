@@ -29,6 +29,7 @@ from pydantic import BaseModel, TypeAdapter
 
 from . import service
 from .backends.ngspice import _solver_identity
+from .contracts import CHARGE_METRICS
 from .host import MAX_WORKERS, pool_capacity, worker_request
 from .supervision import Crew, Ending, supervise
 
@@ -371,9 +372,14 @@ def solve_case(design: dict, settings: dict) -> Outcome:
         solution = service.solve(design, settings)
     except ValueError as error:
         raise Unavailable(str(error)) from error
-    metrics, findings = {}, []
+    metrics, findings, conventions = {}, [], []
     for check in solution.checks():
         name = check["name"]
+        if check["metric"] in CHARGE_METRICS:
+            threshold = f":{check['threshold']}" if "threshold" in check else ""
+            window = check.get("window_s")
+            interval = f"@{window[0]}..{window[1]}" if window else ""
+            conventions.append(f"{name}:{check.get('positive_direction', 'forward')}{threshold}{interval}")
         if "value" in check:
             metrics[name] = check["value"]
         if "margin" in check:
@@ -392,6 +398,7 @@ def solve_case(design: dict, settings: dict) -> Outcome:
     return metrics, findings, {
         "solver": solver, "compiled_sha256": solution.compiled_sha256,
         "waveform_sha256": solution.waveform_sha256, "samples": str(len(wave["x"])),
+        **({"charge_conventions": ";".join(sorted(conventions))} if conventions else {}),
     }
 
 

@@ -6,6 +6,8 @@ from bisect import bisect_left, bisect_right
 from itertools import chain, pairwise
 from statistics import fmean
 
+from tracecad.sim.contracts import CHARGE_METRICS, THRESHOLD_CHARGE_METRICS
+
 
 def _interpolate(x, y, position):
     if position < x[0] or position > x[-1]:
@@ -61,6 +63,23 @@ def _crossings(x, y, threshold, rising):
 
 def _integral(x, y):
     return sum((x[i] - x[i - 1]) * (y[i] + y[i - 1]) / 2 for i in range(1, len(x)))
+
+
+def _charge_integral(x, y, sign, threshold, *, excess):
+    total = 0.0
+    for i in range(1, len(x)):
+        a, b = sign * y[i - 1], sign * y[i]
+        width = x[i] - x[i - 1]
+        if a <= threshold and b <= threshold:
+            continue
+        if a < threshold:
+            width *= (b - threshold) / (b - a)
+            a = threshold
+        elif b < threshold:
+            width *= (a - threshold) / (a - b)
+            b = threshold
+        total += ((a - threshold) + (b - threshold) if excess else a + b) * width / 2
+    return total
 
 
 def _squared_integral(x, y):
@@ -121,6 +140,19 @@ def _time_in_both(intervals, others):
 
 def _measure(assertion, x, y, reference, axis):
     metric = assertion["metric"]
+    if metric in CHARGE_METRICS:
+        if len(x) < 2:
+            raise ValueError("charge requires a time interval")
+        direction = assertion.get("positive_direction") or "forward"
+        if direction not in ("forward", "reverse"):
+            raise ValueError("invalid positive direction")
+        sign = -1.0 if direction == "reverse" else 1.0
+        if metric == "net_charge":
+            return sign * _integral(x, y)
+        if metric == "reverse_charge":
+            sign = -sign
+        threshold = assertion["threshold"] if metric in THRESHOLD_CHARGE_METRICS else 0.0
+        return _charge_integral(x, y, sign, threshold, excess=metric != "charge_above")
     if metric == "at":
         return _interpolate(x, y, assertion["at"])
     if metric == "min":
@@ -229,7 +261,24 @@ def _evaluated(assertion: dict, bench: dict, wave: dict, effects: list[str]) -> 
               "probe": assertion["probe"], "metric": metric, "unit": None,
               "minimum": assertion.get("minimum"), "maximum": assertion.get("maximum"),
               "status": "unknown", "detail": "measurement unavailable"}
+    if metric in CHARGE_METRICS:
+        direction = assertion.get("positive_direction") or "forward"
+        convention = (
+            "positive into reference reversal (negated probe current)" if direction == "reverse"
+            else "positive in probe reference direction")
+        probe = next((item for item in bench.get("probes", []) if item["id"] == assertion["probe"]), {})
+        if probe.get("kind") == "device_current" and probe.get("ref") and probe.get("observable"):
+            phrase = "out of" if direction == "reverse" else "into"
+            convention = f"+I {phrase} {probe['ref']}.{probe['observable']}"
+        elif probe.get("kind") == "current" and probe.get("source"):
+            convention = (f"+I delivered out of source {probe['source']} (+ terminal)" if direction == "reverse"
+                          else f"+I into source {probe['source']} (+ to - branch)")
+        result.update(unit="C", positive_direction=direction, sign_convention=convention)
     try:
+        if metric in THRESHOLD_CHARGE_METRICS:
+            result["threshold"] = float(assertion["threshold"])
+            if not math.isfinite(result["threshold"]):
+                raise ValueError("invalid threshold")
         x = wave["x"]
         traces = {trace["name"]: trace for trace in wave["traces"]}
         trace = traces[assertion["probe"]]
@@ -238,11 +287,12 @@ def _evaluated(assertion: dict, bench: dict, wave: dict, effects: list[str]) -> 
         digital = wave.get("engine") == "digital"
         time_metrics = {"rise_time", "fall_time", "frequency", "energy", "duration_above", "delay",
                         "i2t", "duration_below", "longest_above", "longest_below",
-                        "settling_time", "pulse_count", "below_while_enabled"}
+                        "settling_time", "pulse_count", "below_while_enabled", *CHARGE_METRICS}
         result["unit"] = ({"rise_time": "s", "fall_time": "s", "frequency": "Hz", "energy": "J",
                            "duration_above": "s", "duration_below": "s", "delay": "s", "gain": "",
                            "i2t": "A²s", "longest_above": "s", "longest_below": "s",
-                           "settling_time": "s", "pulse_count": "", "below_while_enabled": "s"
+                           "settling_time": "s", "pulse_count": "", "below_while_enabled": "s",
+                           **dict.fromkeys(CHARGE_METRICS, "C")
                            }.get(metric, trace.get("unit", "")))
         if assertion.get("effect") and assertion["effect"] not in effects:
             result["detail"] = "required effect unavailable"
@@ -250,14 +300,14 @@ def _evaluated(assertion: dict, bench: dict, wave: dict, effects: list[str]) -> 
         if digital and metric not in {"at", "min", "max", "last"}:
             raise ValueError("unsupported digital metric")
         analog_timing_metrics = {"i2t", "duration_below", "longest_above", "longest_below",
-                                 "settling_time", "pulse_count", "below_while_enabled", "delay"}
+                                 "settling_time", "pulse_count", "below_while_enabled", "delay", *CHARGE_METRICS}
         if metric in analog_timing_metrics and bench.get("analysis") not in (None, "tran"):
             raise ValueError("metric requires transient analysis")
         if metric in time_metrics and axis != "s":
             raise ValueError("metric requires time axis")
         if metric == "energy" and trace.get("unit") != "W":
             raise ValueError("energy requires power")
-        if metric == "i2t" and trace.get("unit") != "A":
+        if (metric == "i2t" or metric in CHARGE_METRICS) and trace.get("unit") != "A":
             raise ValueError("i2t requires current")
         if not x or len(x) != len(y) or any(not math.isfinite(v) for v in chain(x, y)):
             raise ValueError("invalid waveform")
@@ -275,6 +325,8 @@ def _evaluated(assertion: dict, bench: dict, wave: dict, effects: list[str]) -> 
             if digital and any(value not in (0, 1) for value in reference):
                 raise ValueError("unknown digital reference")
         xx, yy = _window(x, y, assertion, digital=digital)
+        if metric in CHARGE_METRICS:
+            result["window_s"] = [float(xx[0]), float(xx[-1])]
         if digital and any(value not in (0, 1) for value in yy):
             raise ValueError("unknown digital signal")
         if metric == "gain" and bench.get("analysis") == "ac":
