@@ -44,6 +44,37 @@ def test_board_uses_project_geometry(tmp_path):
                and node[1] == "Project:part" for node in board)
 
 
+def test_project_footprint_artwork_uses_revision_geometry(tmp_path, monkeypatch):
+    from tracecad import pcb
+    from tracecad.artwork import inspect_artwork
+    from tracecad.schematic import generate_schematic
+
+    build_node = pcb.footprint_node
+
+    def with_silkscreen(identifier, definition):
+        node = build_node(identifier, definition)
+        node.append(sexpdata.loads('(fp_text user "mark" (at 0 1) (layer "F.SilkS"))'))
+        return node
+
+    monkeypatch.setattr(pcb, "footprint_node", with_silkscreen)
+    data = design()
+    inspected = inspect_artwork(data, "R1")
+    data["artwork"] = [{"ref": "R1", "source": inspected["source"],
+                        "mark": inspected["marks"][0]["mark"], "at": [1, 1]}]
+    generate_schematic(data, tmp_path / "board.kicad_sch")
+    write_board(data, tmp_path / "board.kicad_pcb")
+    (tmp_path / "design.json").write_text(json.dumps(data))
+    prepare_libraries(tmp_path)
+    board = sexpdata.loads((tmp_path / "board.kicad_pcb").read_text())
+    footprint = next(node for node in board if isinstance(node, list) and str(node[0]) == "footprint")
+    identifier = footprint[1]
+    assert identifier.startswith("TraceArtwork:")
+    assert identifier in (tmp_path / "board.kicad_sch").read_text()
+    derived = tmp_path / "TraceArtwork.pretty" / f'{identifier.split(":")[1]}.kicad_mod'
+    assert "(version 20240108)" in derived.read_text()
+    assert (tmp_path / "Project.pretty" / "part.kicad_mod").is_file()
+
+
 def test_missing_project_never_loads_library(tmp_path, monkeypatch):
     library = tmp_path / "Project.pretty"
     library.mkdir()

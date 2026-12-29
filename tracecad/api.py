@@ -279,6 +279,10 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
         project_data["project_notes"] = project_notes.summary(store, name)
         return jobs.refreshed(project_data)
 
+    @app.get("/api/projects/{name}/board-candidates")
+    def board_candidates(name: str, revision: str):
+        return {"candidates": jobs.candidates(name, revision)}
+
     @app.get("/api/projects/{name}/lab")
     def lab_profile(name: str, revision: str | None = None):
         selected = public_lab_revision(name, revision)
@@ -311,6 +315,19 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
     def authorize_run(name: str) -> None:
         if identity_db is not None:
             project_identity.authorize(name, "run")
+
+    @app.get("/api/projects/{name}/campaigns")
+    def campaigns(name: str, revision: str):
+        from .sim.campaigns import listed
+
+        return {"campaigns": listed(store, name, revision)}
+
+    @app.post("/api/projects/{name}/campaigns/{id}/run")
+    async def run_campaign(name: str, id: str):
+        from .sim.campaigns import run_batch
+
+        await answers.look(authorize_run, name)
+        return await run_batch(store, name, id, source="page")
 
     def binary(content: bytes) -> Response:
         return Response(content, media_type="application/octet-stream",
@@ -554,6 +571,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
 
     routes.install(app, identity_db)
     from tracecad.firmware.routes import install as install_firmware
+    from tracecad.firmware.storage import install as install_storage
     from tracecad.git_tracking import install as install_git_tracking
 
     install_git_tracking(app, store)
@@ -562,6 +580,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
     install_firmware(app, store, "hosted" if token is not None or identity_db is not None else "local",
                      identity_db is not None, lookup=lookup)
     if identity_db is not None:
+        install_storage(app, store)
         project_identity.install(app, raw_store)
         accounting.install(app, raw_store)
         oauth.install(app, identity_db)

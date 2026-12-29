@@ -8,6 +8,7 @@ import { useResizablePane } from './useResizablePane'
 import type { PackageView } from './package'
 import type { EngineeringReviewState } from './useEngineeringReview'
 import type { Finding } from './types'
+import { BoardCandidatesLoader, type BoardCandidate } from './BoardCandidates'
 import './Checks.css'
 
 type Severity = 'all' | Finding['severity']
@@ -21,6 +22,7 @@ interface ChecksProps {
   groups: { finding: Finding; count: number }[]
   notes?: string[]
   revision?: string
+  candidateSource?: { project: string; load: (project: string, revision: string) => Promise<BoardCandidate[]> }
   pkg: PackageView | null
   review: EngineeringReviewState
   busy: boolean
@@ -48,7 +50,7 @@ export function summarizeRules(items: { finding: Finding; count: number }[]): { 
   return [...summaries.values()].sort((a, b) => severityOrder[a.severity] - severityOrder[b.severity] || b.uniqueCount - a.uniqueCount || a.code.localeCompare(b.code))
 }
 
-export function Checks({ groups, notes, revision, pkg, review, busy, running, readOnly = false, initialMode = 'review', onRun, onPackage, onSelect }: ChecksProps) {
+export function Checks({ groups, notes, revision, candidateSource, pkg, review, busy, running, readOnly = false, initialMode = 'review', onRun, onPackage, onSelect }: ChecksProps) {
   const [mode, setMode] = useState<ChecksMode>(initialMode)
   const [query, setQuery] = useState('')
   const [severity, setSeverity] = useState<Severity>('all')
@@ -61,8 +63,8 @@ export function Checks({ groups, notes, revision, pkg, review, busy, running, re
   const notesSummaryRef = useRef<HTMLElement>(null)
   const handoffRef = useRef<HTMLPreElement>(null)
   const findingsSwitch = useRef<HTMLButtonElement>(null)
-  /** Heights of the panels above the notes that keep their height: summary, toolbar and handoff when shown. */
-  const keptHeights = () => [panelRef.current?.querySelector<HTMLElement>('#checks-summary'), toolbarRef.current, panelRef.current?.querySelector<HTMLElement>('#checks-handoff')]
+  /** Heights of the panels above the notes that keep their height. */
+  const keptHeights = () => [panelRef.current?.querySelector<HTMLElement>('#checks-summary'), toolbarRef.current, panelRef.current?.querySelector<HTMLElement>('#board-candidates'), panelRef.current?.querySelector<HTMLElement>('#board-candidates-error'), panelRef.current?.querySelector<HTMLElement>('#checks-handoff')]
     .map(element => element?.offsetHeight ?? 0).filter(height => height > 0)
   const measureKey = JSON.stringify([notesOpen, mode, review.status, review.review !== null, handoffOpen, running])
   const notesSplit = useResizablePane({ id: 'design-notes-resize', unit: 'pixels', invert: true, enabled: Boolean(notes?.length) && notesOpen, containerRef: panelRef, observeRef: toolbarRef, measureKey, measureCurrent: () => panelRef.current?.querySelector('#design-notes .details-panel-body')?.getBoundingClientRect().height ?? 0, measureBounds: () => designNotesBounds({ panelHeight: panelRef.current?.clientHeight ?? 0, keptHeights: keptHeights(), notesSummaryHeight: notesSummaryRef.current?.offsetHeight ?? 35, viewportWidth: window.innerWidth }) })
@@ -123,6 +125,7 @@ export function Checks({ groups, notes, revision, pkg, review, busy, running, re
       </div>
       {readOnly && <p id="checks-read-only" className="muted checks-readonly-note">Viewers cannot run checks.</p>}
     </div>
+    {candidateSource && revision && <BoardCandidatesLoader project={candidateSource.project} revision={revision} load={candidateSource.load} />}
     <div id="checks-findings-panel" className="panel checks-findings-panel">
       {mode === 'review' ? <ReviewPanel review={review} onOpenRef={onSelect} onShowFindings={showFindings} />
         : visible.length > 0 ? <>

@@ -101,9 +101,27 @@ def prepare_libraries(work: Path) -> None:
         (edge / (identifier.split(":")[1] + ".kicad_mod")).write_text(sexpdata.dumps(footprint) + "\n")
     entries = [entry for entry in entries if entry[1][1] != "TraceEdge"]
     entries.append(_library_entry("TraceEdge", "${KIPRJMOD}/TraceEdge.pretty", "KiCad"))
-    entries = [entry for entry in entries if entry[1][1] != "Project"]
     design_path = work / "design.json"
-    definitions = json.loads(design_path.read_text()).get("project_footprints") or {} if design_path.is_file() else {}
+    design = json.loads(design_path.read_text()) if design_path.is_file() else {}
+    if design:
+        from .artwork import adjusted_footprint, edits_by_ref
+
+        edits = edits_by_ref(design)
+        if edits:
+            derived = work / "TraceArtwork.pretty"
+            derived.mkdir()
+            for component in design["components"]:
+                if component["ref"] in edits:
+                    identifier, footprint = adjusted_footprint(
+                        component, edits[component["ref"]], design.get("project_footprints"))
+                    if component["footprint"].startswith("Project:"):
+                        footprint.insert(2, [_S("version"), PCB_FORMAT_VERSION])
+                    (derived / (identifier.split(":")[1] + ".kicad_mod")).write_text(
+                        sexpdata.dumps(footprint) + "\n")
+            entries = [entry for entry in entries if entry[1][1] != "TraceArtwork"]
+            entries.append(_library_entry("TraceArtwork", "${KIPRJMOD}/TraceArtwork.pretty", "KiCad"))
+    entries = [entry for entry in entries if entry[1][1] != "Project"]
+    definitions = design.get("project_footprints") or {}
     if definitions:
         project = work / "Project.pretty"
         project.mkdir()

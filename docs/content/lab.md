@@ -28,6 +28,14 @@ To vary all uncertain inputs of a circuit together, use a [study](https://github
 
 On a board with a [TPS389001DSER supervisor](https://github.com/mattv8/trace/blob/development/docs/simulation.md#check-a-tps389001dser-reset), ask your agent to bind the six pins and probe the rail and EN. For a brownout check, add up **all** the time EN exceeds 0.6 V while the rail is below 3.0 V. Two short dips can exceed a 1 ms limit together. If the run says **Timestep too small**, the solver could not finish. The check has no result. The same holds if the board states operating limits for the part and a run leaves them: the result is **Unavailable** and names the limit.
 
+## 4. Resume a campaign
+
+Ask your agent to use `simulation_campaign_create` with your saved benches and any extra ones. A campaign keeps up to 128 cases on one revision. In **Circuit**, expand the campaign under **Simulation results**. **Run remaining batch** starts up to 32 missing cases. Choose **Refresh progress** to see which corners finished.
+
+![The USB recovery campaign has one completed case and one missing corner](shot:campaign)
+
+The [USB charging example](https://github.com/mattv8/trace/blob/development/docs/usb-charging.md) compares two charger modes under a weak source. Near input lockout, the simulated ILIM pin voltage falls even with the same setting resistor. Check the input current before and after the load step. A case with no assertions is unknown even when the solver finishes. Campaigns do not qualify the board.
+
 ## Next
 
 - [Read Lab results](/docs/results/)

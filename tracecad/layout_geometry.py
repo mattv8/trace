@@ -21,7 +21,7 @@ def _stackup(stack, edge, ground, own):
 
 def rules(pending_jobs: dict) -> dict:
     """Describe the routing rules and current job limits."""
-    from . import engine
+    from . import board_import, engine, repair
 
     return {
         "coordinates": "mm from the board's top-left corner, y down; rotation turns a part clockwise, seen from the front",
@@ -37,6 +37,14 @@ def rules(pending_jobs: dict) -> dict:
         "pads": "For copper you submit, a pad blocks its side, a paste opening only vias, and a through-hole or unlisted pad every layer; list an unused pad with an empty net to free the other layers.",
         "automatic_router": {"max_board_mm": multilayer.MAX_BOARD_MM, "max_pads": multilayer.MAX_PADS,
                              "note": "On a two-layer board beyond these limits a simple router still tries the nets with exactly two front pads."},
+        "checked_edits": {
+            "tool": "pcb_edit_check", "apply": "pcb_route_apply", "artwork": "pcb_artwork", "fit": "pcb_fit",
+            "repair": {"layers": 4, "max_board_mm": multilayer.MAX_BOARD_MM, "max_pads": repair.MAX_REPAIR_PADS,
+                       "max_nets": repair.MAX_SELECTED_NETS, "max_selected_pads": repair.MAX_SELECTED_PADS,
+                       "note": "Select complete nets. An optional area must contain their pads and existing copper."},
+            "import": {"layers": 4, "max_board_bytes": board_import.MAX_BOARD_BYTES,
+                       "note": "Start from the checked board of the same revision. Keep track widths, via sizes and nets."},
+        },
         "own_copper": {"tool": "pcb_route_check", "max_segments": engine.MAX_ROUTING_SEGMENTS,
                        "max_vias": engine.MAX_ROUTING_VIAS, "max_reported_problems": MAX_REPORTED,
                        "note": "Every net with two or more pads needs copper except GND when all its pads are through-hole and connected by the plane; only GND may use In1.Cu, and only four layers are supported."},

@@ -18,6 +18,8 @@ from pydantic import (
 )
 
 from . import engineering
+from .artwork import ArtworkEdit
+from .enclosure import Enclosure
 from .links import source_url
 from .multilayer import (
     CLEARANCE_MM,
@@ -323,6 +325,8 @@ class Design(Record):
     constraints: Constraints = Field(default_factory=Constraints)
     autoroute: bool | None = None
     routing: Routing | None = None
+    artwork: list[ArtworkEdit] | None = Field(default=None, max_length=256)
+    enclosure: Enclosure | None = None
     notes: list[Annotated[str, Field(max_length=4096)]] = Field(
         default_factory=list, max_length=256,
         description="Facts about the board itself, saved with each revision. Hand-offs, failed attempts and reasons "
@@ -339,6 +343,8 @@ class Design(Record):
 
     @model_validator(mode="after")
     def check_components(self):
+        if self.enclosure and self.enclosure.thickness != 1.6:
+            raise ValueError("The generated board is 1.6 mm thick")
         if len({c.ref.upper() for c in self.components}) != len(self.components):
             raise ValueError("duplicate component reference")
         grouped_refs = [ref.upper() for refs in self.schematic_groups.values() for ref in refs]
@@ -423,6 +429,10 @@ def _generate(design: Design, dest: Path, earlier_no_connects, *, strict_routing
         data["routing"]["fingerprint"] = board.restamped
     (dest / "design.json").write_text(json.dumps(data, indent=2) + "\n")
     findings = board.findings
+    if design.enclosure:
+        from .enclosure import report
+
+        findings.extend(report(data)["findings"])
     findings.extend(review_findings(data))
     findings.append({"severity": "warning", "code": "generic_symbols",
                      "message": "Generated pins are passive. Verify pin types and package mappings against datasheets."})

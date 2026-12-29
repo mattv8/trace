@@ -300,6 +300,11 @@ def test_hosted_firmware_upload_limits(tmp_path):
         assert not response.json()["result"].get("isError", False)
         request["params"]["name"] = "project_inspect"
         assert client.post("/mcp", json=request, headers=headers).status_code == 413
+        board = {**request, "params": {"name": "pcb_edit_check", "arguments": {
+            "name": "demo", "expected": "b" * 32, "board": "(kicad_pcb)" + " " * (4 * 1024 * 1024)}}}
+        response = client.post("/mcp", json=board, headers=headers)
+        assert response.status_code == 200
+        assert "revision conflict" in response.text
         request["params"]["name"] = "firmware_build"
         assert client.post("/mcp", json=request, headers=headers).status_code == 200
         duplicate = json.dumps(request).replace(

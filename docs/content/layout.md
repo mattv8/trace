@@ -38,6 +38,14 @@ Read pcb_capabilities and pcb_geometry for [project]. Can Trace route this board
 
 If the board exceeds Trace’s routing limits, `pcb_route_export` prepares a four-layer board for an external router such as FreeRouting. Ask your agent to check the returned copper before saving it.
 
+For a local repair on a four-layer board, name the nets the agent may change. `pcb_edit_check` can work above 300 pads on boards up to 60 × 60 mm. It keeps other tracks and vias fixed. If the search stops, review the obstacles before widening the selection.
+
+```text
+Repair only TEMP_COLD. Keep the USB pair fixed. Use pcb_artwork to inspect D12's pin 1 marking and move the text in footprint coordinates. Check both changes together and show me the proposed copper and native findings.
+```
+
+Ask for `pcb_fit` with your enclosure walls, cutouts, battery, connector and plug envelopes in millimetres. Give the board origin and rotation. Positive Z is above the board. Missing dimensions mean unknown clearance. The agent can save these boxes with the same checked edit. Replacing a footprint clears its old marks and fit boxes, so supply the new dimensions.
+
 ## 5. Review the board
 
 Check for unrouted connections, clearance problems and footprints that need verification. A rendered layout doesn't prove the board is ready for manufacture. After an edit, check reopened reviews and [reuse firmware](/docs/firmware/) for the new revision where appropriate.

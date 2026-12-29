@@ -7,6 +7,22 @@ both agree on every event, and then checks how far the result can be trusted.
 
 This is a simulation of both sides. It is not a measurement and qualifies nothing. Run only firmware you trust.
 
+## Run the assigned image on a hosted project
+
+Check `simulation_capabilities.experiments.firmware_couple`. With the oscillator
+design and its firmware assigned to U1, call `firmware_couple` with the project
+`name`, current revision as `expected`, `ref: "U1"`, `coupling: "oscillator"`
+and `corner: "nominal"`. Follow its `fw-` run with `lab_run_status`. The
+experiment check carries the loop report, including limitations, the solver
+build and model digests. A feedback comparison names a trigger only when
+the two histories differ by one input or reset. A closed loop still needs
+passing checks.
+
+The hosted adapter uses one solver and one corner at a time. It rejects
+private models, unsupported budgets, fault scripts, mismatched images and
+unmapped pins. The assigned image and the flash after any warm-up are
+identified separately. Very long reports can omit event histories.
+
 ## Run an example
 
 You need ngspice, Docker, the [emulator image](esp32-lab.md#the-emulator-image) and PlatformIO.

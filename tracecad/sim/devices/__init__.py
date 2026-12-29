@@ -6,6 +6,7 @@ from itertools import permutations
 
 from . import buck, buck_average, photomos, supervisor, switching, tps3808, tps3890
 from .buck_lmr36510 import SwitchingLMR36510A
+from .charging import BQ24074, TPS22950
 from .fuse import FUSE0466, ThermalFuse
 from .power_path import AP2112, TPS2116, PowerMux
 from .protection import SMAJ33A, SS110, TVS
@@ -14,6 +15,9 @@ _LMR36510A = ("LMR36510ADDAR", "123456789", "Texas Instruments",
               "Package_SO:Texas_HTSOP-8-1EP_3.9x4.9mm_P1.27mm_EP2.95x4.9mm_Mask2.4x3.1mm_ThermalVias")
 # Pads follow the emitter's terminal order, not numeric package order. An empty MPN is a generic device.
 _PACKAGES = {
+    "tps22950": (TPS22950, "TPS22950CDDCR", "123456", "Texas Instruments", "Package_TO_SOT_SMD:SOT-23-6"),
+    "bq24074": (BQ24074, "BQ24074RGTR", tuple(map(str, range(1, 18))), "Texas Instruments",
+                "Package_DFN_QFN:VQFN-16-1EP_3x3mm_P0.5mm_EP1.68x1.68mm"),
     "aqy212sx": (photomos, "AQY212SX", "1234", "Panasonic", "Package_SO:SO-4_4.4x4.3mm_P2.54mm"),
     "ss110": (SS110, "SS110", "21", "Taiwan Semiconductor", "Diode_SMD:D_SMA"),
     "smaj33a": (SMAJ33A, "SMAJ33A", "21", "Bourns", "Diode_SMD:D_SMA"),
@@ -62,6 +66,10 @@ _CONVERTER_START = StartFacts(rests=("sw",))
 _SUPERVISOR_START = StartFacts(feeds=((("gnd",), "reset"),), settled_delays=True)
 _AMPLIFIER_START = StartFacts(feeds=((("vp", "vn"), "out"),))
 _START_FACTS = {
+    "tps22950": StartFacts(feeds=((("vin",), "vout"), (("vin", "gnd"), "ilim"))),
+    "bq24074": StartFacts(feeds=((("in",), "out"), (("bat",), "out"),
+                                 *((("in", "vss"), pin) for pin in ("bat", "ilim", "iset", "pgood", "chg")),
+                                 *_among("out", "out2"), *_among("bat", "bat2"))),
     "aqy212sx": StartFacts(feeds=(*_among("anode", "cathode"), *_among("a", "b")), sides=(("anode", "cathode"), ("a", "b")),
                            opened={"led_open": 0, "contact_open": 1}, shorted={"contact_short": 1}, settled_delays=True),
     "lmr36510a": _CONVERTER_START, "lmr36510a_switching": _CONVERTER_START,

@@ -353,6 +353,49 @@ levels. The trace still includes startup. Omit `observe_from_ns` to check
 from power-on. Changing the window creates a different test and cannot clear
 a previous failure.
 
+### Timed UART and simulated peers
+
+For a UART0 experiment at 115200 baud, 8N1, put these fields in a
+`firmware_scenario` and call `firmware_run` with `kind: "experiment"`:
+
+```json
+{
+  "id": "ping",
+  "end_ns": 2000000000,
+  "uart": [
+    {"at_ns": 1500000000, "uart": 0, "baud": 115200, "hex": "7069"},
+    {"at_ns": 1501000000, "uart": 0, "baud": 115200, "hex": "6e670a"}
+  ],
+  "checks": [{"kind": "serial", "contains": "ready", "after_ns": 1501260425}]
+}
+```
+
+The two writes send `pi` and `ng` followed by LF. Each byte completes
+86,806 ns after the preceding one. The check allows for up to 7 ns of chip
+clock rounding after the newline. It sees only later UART writes, not a
+boot message. The emulator timestamps writes to its transmit FIFO, not a
+physical serial wire. Use at most 64 non-overlapping writes, 1,024 bytes
+in total. An incomplete capture cannot verify a timed response. Once Trace
+has verified the entire capture, an empty reply window fails `contains`
+and passes `excludes`. A boot message does not count.
+
+`firmware_network` takes `name`, `expected`, `ref`, `hostname`, `path`,
+`message`, `gpio`, `level` and `end_ns`. Connect the assigned program to
+the open `trace-netsim` access point and use the chosen hostname on
+WebSocket port 80. The local peer offers DHCP, DNS and a single WebSocket
+message, closes the connection and observes a new upgrade. Use ASCII:
+100 bytes each for name and path, 256 for the message. The horizon is at
+most 60 seconds. There is no external server, TLS, real radio or general
+network transport. A GPIO event after handoff is a timing observation,
+not proof of causation. Inspect `observed_sequence` in the network report.
+
+On account-backed servers `firmware_storage(name, scenario_id)` reports
+owner-wide used, reserved and available bytes. Owners also get disposable
+records and, when available, an estimate from a previous scenario.
+`firmware_storage_clear(name, ids)` removes only selected finished records
+of that project. Use unprefixed run IDs. Quota can return before SQLite
+finishes purging the record.
+
 ### Serial checks
 
 Add either form to a scenario's `checks`:
@@ -370,7 +413,7 @@ Add either form to a scenario's `checks`:
 ```
 
 Each check has exactly one of `contains` or `excludes`, with 1 to 256
-printable ASCII characters. The latter is a useful crash check. Both search
+printable ASCII characters. The latter is a useful crash check. By default both search
 all UART0 output since power-on, including ROM and boot loader messages;
 `observe_from_ns` does not limit serial output. A missing `contains` or a
 found `excludes` fails. With no output, or output ending in the beginning of
@@ -382,9 +425,11 @@ check unknown. Set `observe_from_ns` after that startup for a scenario to pass,
 as in the example. A serial check shows what firmware printed, not what the
 board did.
 
-Trace stores all the UART0 output of recordings, experiments and powered-on
+Trace stores all the UART0 output of recordings, ordinary experiments and powered-on
 devices, and the first 64 KiB of a qualification run, with its total byte count.
-Its serial checks use the whole output. Runs of older versions kept the first 64
+Qualification checks use the whole output. A closed loop records hashes of
+its guest outputs. A network experiment is limited to 64 KiB of serial output
+and 10,000 events. Runs of older versions kept the first 64
 KiB only. Read the text with
 `firmware_serial(name, run_id)` or
 `GET /api/projects/{name}/firmware/runs/{run_id}/serial`. Both need permission to

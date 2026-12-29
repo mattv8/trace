@@ -144,6 +144,8 @@ def _iso(value: float | None) -> str | None:
 
 def _injectable(root: Path, run: dict, pins: dict) -> list[int]:
     scenario = run["scenario"]
+    if "network" in scenario or "coupled" in scenario:
+        return []
     owned = {pins[str(item["gpio"])] for item in scenario.get("inputs", [])}
     owned.update(pins[str(item["gpio"])] for item in scenario.get("analog") or [])
     owned.update(pins[str(item["gpio"])] for item in scenario.get("checks", []) if "gpio" in item)
@@ -424,7 +426,8 @@ class Lab:
                 raise Refusal("flash-size", "invalid ESP32 flash")
             if kind == "live" and ledger.active("live"):
                 raise Conflict("already-on", "a device is already on")
-            scenario = scenario_for(design, mcu)
+            scenario = (scenario_for(design, mcu, assignment["image"]) if kind == "experiment"
+                        else scenario_for(design, mcu))
             account = project["account"]
             account.admit_run(ledger)
             with account.publishing(ledger):

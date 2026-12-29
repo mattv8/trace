@@ -368,6 +368,9 @@ def generate_pcb(design: dict, dest: Path) -> list[dict]:
 
 def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_routing=False, fingerprint_supplied=False) -> Board:
     """Write a board. Routing stamped while the pads of one of earlier_no_connects were the no-connects still binds."""
+    from .artwork import adjusted_node, edits_by_ref
+
+    artwork = edits_by_ref(design)
     findings, all_pads, shapes = [], [], []
     restamped = None
     width, height = float(design["width"]), float(design["height"])
@@ -389,12 +392,17 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
             node, pads, geometry = _prepare(component, design.get("project_footprints"))
             placed_pads = _placed_pads(component, pads, geometry)
         except UNUSABLE_FOOTPRINT as error:
+            if ref in artwork:
+                raise ValueError(f"{ref}: cannot apply artwork to an unavailable footprint") from error
             findings.append(_finding("footprint_unavailable", f"{ref}: {footprint_problem(error)}; approximate pads are schematic-review-only. Choose an available name or supply project geometry.", ref))
             node = _approximate(component)
             pads = [part for part in node if isinstance(part, list) and part and str(part[0]) == "pad"]
             geometry = [_pad_geometry(pad, component) for pad in pads]
             placed_pads = _placed_pads(component, pads, geometry)
             routing_safe = False
+        identifier = component["footprint"]
+        if ref in artwork:
+            identifier, node = adjusted_node(node, artwork[ref])
         for zone in (part for part in node if isinstance(part, list) and part and str(part[0]) == "zone"):
             pts = _item(_item(zone, "polygon"), "pts")
             area = _placed_keepout(zone, component)
@@ -404,7 +412,7 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
             embedded_keepouts.append((ref, area))
         node = _sanitize(node, ref)
         if not str(node[1]).startswith("SCHEMATIC"):
-            node[1] = component["footprint"]
+            node[1] = identifier
         if component.get("assembly") == "board-only":
             _exclude_from_assembly(node)
         fab_reference = any(

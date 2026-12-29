@@ -14,6 +14,7 @@ GPIO = Annotated[int, Field(strict=True, ge=0, le=39)]
 Level = Annotated[int, Field(strict=True, ge=0, le=1)]
 Time = Annotated[int, Field(strict=True, ge=0, le=LONGEST_NS)]
 SerialText = Annotated[str, Field(min_length=1, max_length=256, pattern=r"^[\x20-\x7e]+$")]
+UART_BYTE_NS = 86_806
 
 
 class StrictModel(BaseModel):
@@ -24,6 +25,13 @@ class Input(StrictModel):
     at_ns: Time
     gpio: GPIO
     level: Level
+
+
+class UartWrite(StrictModel):
+    at_ns: Time
+    uart: Annotated[int, Field(strict=True, ge=0, le=0)]
+    baud: Annotated[int, Field(strict=True, ge=115200, le=115200)]
+    hex: Annotated[str, Field(min_length=2, max_length=2048, pattern=r"^(?:[0-9a-f]{2})+$")]
 
 
 class Analog(StrictModel):
@@ -61,6 +69,7 @@ class SerialCheck(StrictModel):
     kind: Literal["serial"]
     contains: SerialText | None = Field(default=None, exclude_if=lambda value: value is None)
     excludes: SerialText | None = Field(default=None, exclude_if=lambda value: value is None)
+    after_ns: Time | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def validate_text(self):
@@ -82,6 +91,9 @@ class Scenario(StrictModel):
     analog: Annotated[list[Analog], Field(min_length=1, max_length=128)] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    uart: Annotated[list[UartWrite], Field(min_length=1, max_length=64)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def validate_times(self):
@@ -93,6 +105,18 @@ class Scenario(StrictModel):
             raise ValueError("analog input occurs at or after scenario end")
         if any(item.delay_ns > self.end_ns for item in self.feedback):
             raise ValueError("feedback delay exceeds scenario duration")
+        writes = self.uart or []
+        if sum(len(item.hex) // 2 for item in writes) > 1024:
+            raise ValueError("too many UART bytes")
+        previous_end = 0
+        for item in writes:
+            end = item.at_ns + len(item.hex) // 2 * UART_BYTE_NS
+            if item.at_ns < previous_end or end >= self.end_ns:
+                raise ValueError("overlapping or out-of-range UART write")
+            previous_end = end
+        if any(isinstance(check, SerialCheck) and check.after_ns is not None
+               and (not writes or check.after_ns >= self.end_ns) for check in self.checks):
+            raise ValueError("timed serial checks require UART input and a valid window")
         if any(not key.isascii() or not key.isdecimal() or str(int(key)) != key for key in self.pulls):
             raise ValueError("pull keys must be canonical GPIO numbers")
         return self
@@ -114,6 +138,8 @@ def _times(value: object):
 def check_evidence(scenario: "Scenario | dict") -> None:
     """Refuse a scenario, or its stored text, that is too long to qualify anything."""
     stored = scenario.model_dump() if isinstance(scenario, Scenario) else scenario
+    if stored.get("uart") or any(check.get("after_ns") is not None for check in stored.get("checks", [])):
+        raise Refusal("timed-uart-experiment-only", "Timed UART scenarios can only run as experiments.")
     if any(time > QUALIFICATION_NS for time in _times(stored)):
         raise Refusal("too-long-to-qualify",
                       "Qualification runs last at most 60 s of chip time. Run this scenario as an experiment.")
@@ -248,16 +274,24 @@ def _check_result(check: Check, events: list[dict], start_ns: int, end_ns: int) 
 def _serial_result(check: SerialCheck, serial: bytes) -> dict:
     key = "contains" if check.contains is not None else "excludes"
     text = check.contains if check.contains is not None else check.excludes
+    if check.after_ns is not None:
+        serial = serial.timed(check.after_ns) if hasattr(serial, "timed") else None
+        if serial is None:
+            return {"kind": "serial", key: text, "after_ns": check.after_ns,
+                    "status": "unknown", "detail": "timed serial trace is not verified"}
     encoded = text.encode("ascii")
     if encoded in serial:
         status = "pass" if key == "contains" else "fail"
         detail = f'"{text}" found in serial output'
-    elif not serial or any(serial.endswith(encoded[:length]) for length in range(1, len(encoded))):
+    elif check.after_ns is None and (
+        not serial or any(serial.endswith(encoded[:length]) for length in range(1, len(encoded)))
+    ):
         status, detail = "unknown", f'"{text}" may be incomplete in serial output'
     else:
         status = "fail" if key == "contains" else "pass"
         detail = f'"{text}" not found in serial output'
-    return {"kind": "serial", key: text, "status": status, "detail": detail}
+    return {"kind": "serial", key: text, **({"after_ns": check.after_ns} if check.after_ns is not None else {}),
+            "status": status, "detail": detail}
 
 
 def _pull_intervals(events: list[dict], pins: set[int], start_ns: int) -> dict[int, tuple[int, int | None]]:

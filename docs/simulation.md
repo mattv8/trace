@@ -179,7 +179,8 @@ Component reference prefixes do not select models.
 
 Each testbench has a unique `id`, an `analysis`, sources, loads, probes,
 assertions and optional named `corners`. No explicit corners means one
-`nominal` run. The complete matrix is limited to 32 runs. Corner `sources`
+`nominal` run. The saved specification is limited to 32 runs. For additional
+cases, use a [hosted campaign](case-matrices.md#hosted-campaigns). Corner `sources`
 override source values, `parameters` override model parameters by ref,
 `temperature_c` sets solver temperature and `faults` opens or shorts
 two-terminal parts. A short uses 1 µΩ. A temperature setting is not evidence

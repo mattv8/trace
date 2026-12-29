@@ -1393,9 +1393,15 @@ class ServiceBackend:
         """Between the request and its answer. Nothing to do here: the files lie on the volume that both share."""
 
     def execute(self, run_id: str, stage: RunFiles, end_ns: int, pump: Callable[[], list[bytes]],
-                *, realtime: bool = False, allowance: EmulatorAllowance | None = None) -> str:
+                *, realtime: bool = False, allowance: EmulatorAllowance | None = None, peer: dict | None = None) -> str:
         """Run one QEMU process in the service; return its binary's identity when the run is complete."""
         _check_parameters(run_id, end_ns, pump, _longest(allowance))
+        if peer is not None:
+            from tracecad.firmware.network_link import make_peer
+
+            make_peer(peer)
+            if realtime or allowance is not None:
+                raise ValueError("invalid peer mode")
         if not isinstance(stage, self._stage_type):
             raise ValueError("invalid stage")  # noqa: TRY004 - public error contract
         try:
@@ -1404,6 +1410,8 @@ class ServiceBackend:
         except OSError as error:
             raise ValueError("QEMU execution failed") from error
         params = {"end_ns": end_ns, **({"realtime": True} if realtime else {})}
+        if peer is not None:
+            params["peer"] = dict(peer)
         state = _Exchange(stage)
         try:
             stage.publish()
@@ -1431,16 +1439,38 @@ class ServiceBackend:
         self._settle(state, _DRAIN_SECONDS)
         if answer is STOP:
             self._check_clean()
+            if peer is not None:
+                raise ValueError("peer run did not complete")
             _check_outputs(stage)
             if not all(_is_regular(stage, name) for name in OUTPUTS):
                 raise ValueError("missing QEMU output")
             return "emulator:" + digest
-        if set(answer) != {"exit", "ended"} or type(answer["exit"]) is not int or answer["exit"] != 0:
+        keys = {"exit", "ended"} | ({"observations"} if peer is not None else set())
+        if set(answer) != keys or type(answer["exit"]) is not int or answer["exit"] != 0:
             raise ValueError("QEMU exited unsuccessfully")
         if answer["ended"] != "complete":
             raise ValueError("QEMU did not complete")
         if not all(_is_regular(stage, name) for name in OUTPUTS):
             raise ValueError("missing QEMU output")
+        if peer is not None:
+            observations = answer["observations"]
+            counts = ("upgrade_count", "reconnect_count", "dns_count", "dns_answer_count")
+            if (type(observations) is not dict
+                    or set(observations) != {*counts, "observed_host", "message_tap_bytes", "handoff_end_bytes"}
+                    or any(type(observations[key]) is not int or observations[key] < 0 for key in counts)
+                    or (observations["observed_host"] is not None and type(observations["observed_host"]) is not str)
+                    or (observations["message_tap_bytes"] is None) != (observations["handoff_end_bytes"] is None)
+                    or (observations["message_tap_bytes"] is not None
+                        and (type(observations["message_tap_bytes"]) is not int
+                             or type(observations["handoff_end_bytes"]) is not int
+                             or not 0 <= observations["message_tap_bytes"] <= observations["handoff_end_bytes"]
+                             <= emulator_service.MAX_OUTPUT))
+                    or (observations["message_tap_bytes"] is not None and observations["upgrade_count"] == 0)
+                    or observations["reconnect_count"] != max(0, observations["upgrade_count"] - 1)
+                    or observations["dns_answer_count"] > observations["dns_count"]):
+                raise ValueError("invalid peer observations")
+            self._check_clean()
+            peer["observations"] = observations
         return "emulator:" + digest
 
     def _check_clean(self) -> None:
@@ -1490,9 +1520,9 @@ class SeatBackend(ServiceBackend):
         return state.stage.hand_over(state.connection, emulator_service.run_files(INPUTS, OUTPUTS), look)
 
     def execute(self, run_id: str, stage: RunFiles, end_ns: int, pump: Callable[[], list[bytes]],
-                *, realtime: bool = False, allowance: EmulatorAllowance | None = None) -> str:
+                *, realtime: bool = False, allowance: EmulatorAllowance | None = None, peer: dict | None = None) -> str:
         """As with a volume, but a run is complete only when its container has confirmed the end."""
-        engine = super().execute(run_id, stage, end_ns, pump, realtime=realtime, allowance=allowance)
+        engine = super().execute(run_id, stage, end_ns, pump, realtime=realtime, allowance=allowance, peer=peer)
         self._check_clean()
         return engine
 

@@ -32,7 +32,11 @@ Use `pcbway-first-article.zip` only for the prototype. Its checklist names the m
 
 ## 4. Check the archive
 
-Work on a copy in KiCad: Trace regenerates its files from the versioned design and doesn't import manual KiCad edits. A review-only archive isn't a submission package; inspect the package's blockers and checks before ordering anything.
+Trace regenerates its files from the versioned design. For a checked edit on a four-layer board, start with the `.kicad_pcb` from a completed check of the current revision. Move parts and edit straight tracks and through vias in KiCad, keeping the original netlist, footprints, track widths and via sizes.
+
+Give your agent the edited file and base revision. Ask it to use `pcb_edit_check`, show the changes and follow the native checks. Unsupported edits or a newer revision require another check; only `pcb_route_apply` saves a ready proposal.
+
+A review-only archive isn't a submission package; inspect the package's blockers and checks before ordering anything.
 
 ## Next
 

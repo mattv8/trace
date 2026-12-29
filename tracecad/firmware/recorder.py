@@ -4,6 +4,7 @@
 reads every byte once and frees it. Both give the same events, and tests hold them equal.
 """
 
+import hashlib
 import os
 from array import array
 from collections import deque
@@ -27,7 +28,13 @@ from tracecad.esp32.tap import (
     _valid_register,
 )
 from tracecad.firmware.adapter import lab_events
-from tracecad.firmware.models import LONGEST_NS, Check, Scenario, SerialCheck
+from tracecad.firmware.models import (
+    LONGEST_NS,
+    UART_BYTE_NS,
+    Check,
+    Scenario,
+    SerialCheck,
+)
 from tracecad.firmware.records import MAX_BATCH_EVENTS
 from tracecad.firmware.stream import _ICOUNT_ROUNDING_NS, _pin_events
 
@@ -44,23 +51,42 @@ class SerialMatches:
     """Finds the texts of serial checks while the output passes. models.evaluate asks it as it asks the bytes."""
 
     def __init__(self, checks: list):
-        texts = [check.contains or check.excludes for check in checks if isinstance(check, SerialCheck)]
+        texts = [check.contains or check.excludes for check in checks
+                 if isinstance(check, SerialCheck) and check.after_ns is None]
         self._found = {text.encode("ascii"): False for text in texts}
         self._kept = max((len(text) for text in self._found), default=1) - 1
         self._tail = b""
         self._is_empty = True
+        boundaries = {check.after_ns for check in checks if isinstance(check, SerialCheck) and check.after_ns is not None}
+        self._timed = {boundary: SerialMatches([
+            SerialCheck(kind="serial", contains=check.contains or check.excludes)
+            for check in checks if isinstance(check, SerialCheck) and check.after_ns == boundary
+        ]) for boundary in boundaries}
+        self._verified = False
 
     def stored(self) -> dict:
         """What another process needs to go on asking."""
         return {"found": {text.decode("ascii"): is_found for text, is_found in self._found.items()},
-                "tail": self._tail.hex(), "is_empty": self._is_empty}
+                "tail": self._tail.hex(), "is_empty": self._is_empty,
+                "timed": {str(key): value.stored() for key, value in self._timed.items()}, "verified": self._verified}
 
     @classmethod
     def restored(cls, stored: dict) -> "SerialMatches":
         matches = cls([])
         matches._found = {text.encode("ascii"): is_found for text, is_found in stored["found"].items()}
         matches._tail, matches._is_empty = bytes.fromhex(stored["tail"]), stored["is_empty"]
+        matches._kept = max((len(text) for text in matches._found), default=1) - 1
+        matches._timed = {int(key): cls.restored(value) for key, value in stored.get("timed", {}).items()}
+        matches._verified = stored.get("verified", False)
         return matches
+
+    def feed_timed(self, at_ns: int, byte: int) -> None:
+        for boundary, matches in self._timed.items():
+            if at_ns > boundary:
+                matches.feed(bytes([byte]))
+
+    def timed(self, after_ns: int):
+        return self._timed.get(after_ns) if self._verified else None
 
     def feed(self, data: bytes) -> None:
         if not data:
@@ -405,6 +431,10 @@ class Recorder:
         self._last_ns = 0
         self.reached_ns = 0  # Every event before this moment has been handed out.
         self.serial_matches = SerialMatches(scenario.checks)
+        self._rx = deque((item.at_ns + (index + 1) * UART_BYTE_NS, byte)
+                         for item in scenario.uart or [] for index, byte in enumerate(bytes.fromhex(item.hex)))
+        self._timed_uart = bool(scenario.uart)
+        self._tx_hash, self._raw_hash = hashlib.sha256(), hashlib.sha256()
 
     @property
     def restarted(self) -> bool:
@@ -432,6 +462,10 @@ class Recorder:
         self._tap.check_complete()
         self._lab.check_complete()
         self._expected.finish()
+        if self._timed_uart:
+            if self._rx or self._tx_hash.digest() != self._raw_hash.digest():
+                raise ValueError("incomplete or inconsistent UART trace")
+            self.serial_matches._verified = True
 
     def _batch(self, clock_ns: int) -> Batch:
         events = self._events(clock_ns)
@@ -462,6 +496,19 @@ class Recorder:
                 self._expected.drive(event)
             else:
                 event, output = lab.waiting.popleft()[1]
+                if event["kind"] in ("uart-rx", "uart-tx"):
+                    if not self._timed_uart:
+                        raise ValueError("unexpected UART trace")
+                    if event["kind"] == "uart-rx":
+                        if not self._rx:
+                            raise ValueError("unexpected UART input echo")
+                        expected_ns, expected_byte = self._rx.popleft()
+                        if not expected_ns <= event["at_ns"] <= expected_ns + _ICOUNT_ROUNDING_NS or event["byte"] != expected_byte:
+                            raise ValueError("invalid UART input echo")
+                    else:
+                        self._tx_hash.update(bytes([event["byte"]]))
+                        self.serial_matches.feed_timed(event["at_ns"], event["byte"])
+                    continue
                 self._expected.apply(event, output)
                 if event.get("gpio", event.get("pin")) not in self.pins:
                     continue
@@ -473,5 +520,7 @@ class Recorder:
             pieces.append(data)
             size += len(data)
         serial = b"".join(pieces)
+        if self._timed_uart:
+            self._raw_hash.update(serial)
         self.serial_matches.feed(serial)
         return serial

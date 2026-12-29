@@ -2,8 +2,10 @@
 
 import hashlib
 import tempfile
+import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -105,7 +107,7 @@ class Esp32Firmware:
     """
 
     def __init__(self, flash: bytes, target: str, *, image: str, work: Path, fault: str | None = None,
-                 prior_run_s: float | None = None):
+                 prior_run_s: float | None = None, backend=None, marker=None, look: Callable[[], None] | None = None):
         module = target_module(target)
         if not module or type(flash) is not bytes or len(flash) != module["flash_bytes"]:
             raise ValueError("FLASH: the image does not fit the flash of a supported target")
@@ -114,8 +116,9 @@ class Esp32Firmware:
         self.target, self.image_sha256 = target, hashlib.sha256(flash).hexdigest()
         self.engine: str | None = None
         self._files = {_FLASH: flash, "efuse.bin": efuse(_SYNTHETIC_MAC, module["package"])}
-        self._work, self._backend = work, DockerBackend(image, store_label(work))
-        if not self._backend.ready():
+        self._work, self._marker, self._look = work, marker, look
+        self._backend = backend if backend is not None else DockerBackend(image, store_label(work))
+        if backend is None and not self._backend.ready():
             raise ValueError(f"EMULATOR: there is no local image {image}")
         if prior_run_s:
             self._files[_FLASH] = self._launch("", round(prior_run_s * NS), (_FLASH,), {})[_FLASH]
@@ -134,10 +137,27 @@ class Esp32Firmware:
 
     def _launch(self, script: str, horizon_ns: int, wanted: Sequence[str], options: dict) -> dict[str, bytes]:
         run_id = uuid.uuid4().hex
-        with staging(self._work, run_id) as marker, self._backend.stage(run_id, marker) as folder:
+        if self._look:
+            self._look()
+            if self.engine is not None:
+                # A hosted seat runs one guest and restarts before it accepts the next history.
+                deadline = time.monotonic() + 30
+                while not self._backend.ready():
+                    self._look()
+                    if time.monotonic() >= deadline:
+                        raise ValueError("EMULATOR: the coupling's emulator did not return")
+                    time.sleep(0.1)
+        marker_context = nullcontext(self._marker) if self._marker is not None else staging(self._work, run_id)
+        with marker_context as marker, self._backend.stage(run_id, marker) as folder:
             for name, data in {**self._files, "lab.script": script.encode("ascii")}.items():
                 folder.create(name, data)
-            engine = self._backend.execute(run_id, folder, horizon_ns, list, **options)
+
+            def pump():
+                if self._look:
+                    self._look()
+                return []
+
+            engine = self._backend.execute(run_id, folder, horizon_ns, pump, **options)
             if self.engine not in (None, engine):
                 raise ValueError("the emulator changed during the coupling")
             self.engine = engine

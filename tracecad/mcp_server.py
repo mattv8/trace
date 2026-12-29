@@ -40,6 +40,7 @@ LAYOUT_GUIDANCE = (
     "Before you place or route, read pcb_capabilities for the copper rules; footprint_geometry and pcb_geometry give "
     "footprint sizes and pad positions, so never fetch footprint libraries or probe for rules with failing boards. "
     "For authorized PCB design work, inspect project_inspect and job_status for the same revision. "
+    "Use pcb_edit_check for selected-net repairs, imported placements, local pcb_artwork corrections and pcb_fit boxes. "
     "A saved route or rendered preview is not completion. Diagnose affected nets and pads, "
     "fix placement, routing or silkscreen artwork within the approved constraints, then run pcb_validate on the "
     "new revision and inspect job_status through completion. Compare native DRC, ERC and parity "
@@ -103,6 +104,27 @@ def _job_feedback(job: dict) -> dict:
     return job
 
 
+def _drop_footprint_edits(design: dict, changed: set[str]) -> None:
+    if changed and design.get("artwork"):
+        design["artwork"] = [edit for edit in design["artwork"] if edit["ref"] not in changed] or None
+    if changed and (housing := design.get("enclosure")):
+        design["enclosure"] = {**housing, "parts": [p for p in housing.get("parts", []) if p["ref"] not in changed]}
+
+
+def _replace_project_footprints(design: dict, definitions: dict) -> None:
+    from .project_footprints import ProjectFootprint
+
+    def geometry(definition):
+        return ProjectFootprint.model_validate(definition).model_dump(exclude={"source"})
+
+    changed = {
+        f"Project:{name}" for name, previous in (design.get("project_footprints") or {}).items()
+        if name not in definitions or geometry(previous) != geometry(definitions[name])
+    }
+    _drop_footprint_edits(design, {part["ref"] for part in design["components"] if part["footprint"] in changed})
+    design["project_footprints"] = definitions or None
+
+
 def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP:
     from .jobs import Jobs
 
@@ -131,11 +153,17 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         server.tool()(run_in_thread)
         return function
 
+    from .board_edits import register_tools as register_board_edits
+    from .firmware import experiments
+    from .firmware.storage import register_tools as register_storage
     from .firmware.tools import register_tools
     from .layout_tools import register_tools as register_layout_tools
 
     register_tools(expose, store, hosted=hosted)
     register_layout_tools(expose, store, jobs)
+    register_board_edits(expose, store, jobs)
+    register_storage(expose, store)
+    experiments.register_tools(expose, store, hosted=hosted)
 
     def design_at(name: str, revision: str | None = None) -> dict:
         return store.inspect(name, revision)["design"]
@@ -260,7 +288,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         sourced decision under footprint-<name>. Check any saved copper again with pcb_route_check.
         """
         design = design_at(name, expected)
-        design["project_footprints"] = definitions or None
+        _replace_project_footprints(design, definitions)
         return jobs.refreshed(store.save(design, expected))
 
     @expose
@@ -415,6 +443,11 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         if set(remove) - existing:
             raise ValueError("cannot remove unknown reference")
         replacements = {component["ref"]: component for component in upsert}
+        changed = set(remove) | {
+            part["ref"] for part in components
+            if part["ref"] in replacements and replacements[part["ref"]].get("footprint") != part.get("footprint")
+        }
+        _drop_footprint_edits(design, changed)
         design["components"] = [
             replacements.pop(component["ref"], component)
             for component in components if component["ref"] not in remove
@@ -487,9 +520,9 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         if project["revision"] != expected:
             raise RevisionConflict("revision conflict")
         design = dict(project["design"])
-        replace_components(design, upsert, remove)
         if project_footprints is not None:
-            design["project_footprints"] = project_footprints or None
+            _replace_project_footprints(design, project_footprints)
+        replace_components(design, upsert, remove)
         for key, value in (("width", width), ("height", height)):
             if value is not None:
                 design[key] = value
@@ -516,7 +549,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def pcb_route_apply(name: str, expected: str, id: str) -> dict:
-        """Save the ready pcb_route_check job's board, components and copper as one revision. If the head or native
+        """Save a ready pcb_route_check or pcb_edit_check proposal as one revision. If the head or native
         sources changed, inspect the current design and check a new candidate. Firmware must be reused separately."""
         design, digests = jobs.checked_route(name, expected, id)
         if design["name"] != name:
@@ -529,7 +562,8 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
         The router takes two or four layers up to 60 x 60 mm with 300 pads, holes and paste openings included; pcb_geometry
         says whether this board is within these limits. Beyond them a four-layer board stays unrouted with a route_limit
-        error, and on a two-layer board a simple router still tries the nets with exactly two front pads. Then use an
+        error, and on a two-layer board a simple router still tries the nets with exactly two front pads.
+        For selected four-layer nets use pcb_edit_check, including above 300 pads. For a full reroute use an
         external router: switch a two-layer board to four layers with pcb_board, export it with pcb_route_export and
         submit the copper with pcb_route_check. That copper stays until pads, keepouts or the board's size change; then a
         routing_stale warning says that it was left out, and this router takes over.
@@ -748,7 +782,38 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
     @expose
     def simulation_capabilities() -> dict:
         """List general simulation analyses, limits and backends. Returns summaries only."""
-        return simulation.capabilities()
+        from .sim.campaign_manifest import MAX_CASES
+
+        return {**simulation.capabilities(), "campaigns": {"max_cases": MAX_CASES, "max_batch": 32, "qualifying": False},
+                "experiments": experiments.capabilities(store, hosted)}
+
+    @expose
+    def simulation_campaign_create(name: str, revision: str, extra_benches: list[dict]) -> dict:
+        """Keep all saved cases plus extra benches with unique ids, using this revision's bindings.
+
+        Up to 128 cases. Does not edit the design or count towards manufacturing qualification.
+        """
+        from .sim import campaign_manifest, campaigns
+
+        design = design_at(name, revision)
+        manifest = campaign_manifest.create(design, revision, extra_benches)
+        book = campaigns.ledger(store, name)
+        book.add(manifest)
+        return book.status(manifest["id"])
+
+    @expose
+    async def simulation_campaign_run(name: str, id: str, limit: int = 32) -> dict:
+        """Run up to 32 missing cases. Repeat to resume; follow an active run_id with lab_run_status."""
+        from .sim.campaigns import run_batch
+
+        return await run_batch(store, name, id, limit)
+
+    @expose
+    def simulation_campaign_status(name: str, id: str) -> dict:
+        """Show completed and missing bench/corner cases and their saved verdicts."""
+        from .sim.campaigns import status
+
+        return status(store, name, id)
 
     @expose
     def simulation_inspect(name: str, revision: str | None = None) -> dict:

@@ -19,7 +19,7 @@ from itertools import pairwise
 from pathlib import Path
 from threading import Lock
 
-from ..allowance import Broken
+from ..allowance import Broken, interrupt_check
 
 MAX_RAW_BYTES = 16 * 1024 * 1024
 MAX_DIAGNOSTIC_BYTES = 1024 * 1024
@@ -213,6 +213,25 @@ def _probe_version(executable: str) -> str:
         raise ValueError("Unable to determine ngspice version") from None
 
 
+def _run_limited(command, *, timeout, **options):
+    check = interrupt_check.get()
+    if check is None:
+        return subprocess.run(command, check=False, timeout=timeout, **options).returncode
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(command, **options) as process:
+        try:
+            while True:
+                check()
+                try:
+                    return process.wait(timeout=min(0.1, max(0, deadline - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
 def _execute(executable: str, deck: str, timeout_s: float | None = None) -> bytes:
     wall_s, cpu_s = _timeout_bounds(timeout_s)
     try:
@@ -221,16 +240,15 @@ def _execute(executable: str, deck: str, timeout_s: float | None = None) -> byte
             (path / "circuit.cir").write_text(deck, encoding="ascii")
             try:
                 with (path / "diagnostic").open("wb") as diagnostic:
-                    stopped = subprocess.run(
+                    stopped = _run_limited(
                         [sys.executable, "-I", "-S", "-c", LIMITED_EXEC, str(cpu_s), executable, "-n", "-b", "-r", "result.raw", "circuit.cir"],
                         cwd=directory,
                         stdin=subprocess.DEVNULL,
                         stdout=diagnostic,
                         stderr=subprocess.STDOUT,
-                        check=False,
                         timeout=wall_s,
                         env={"PATH": os.defpath, "HOME": directory, "LC_ALL": "C"},
-                    ).returncode != 0
+                    ) != 0
             except subprocess.TimeoutExpired:
                 stopped = True
             if (path / "diagnostic").stat().st_size > MAX_DIAGNOSTIC_BYTES:

@@ -26,6 +26,20 @@ Expand **Stored firmware records**, then **Scenarios and checks**. An ESP32 faul
 
 For a networked run, a project can provide its own committed production build profile. The [ESP32 guide](https://github.com/mattv8/trace/blob/development/docs/esp32-lab.md#build-the-production-firmware) shows how to build the image and store the result.
 
+## 4. Ask for a hosted experiment
+
+Ask your agent to check what the hosted emulator supports. A timed UART test sends bytes to UART0 at 115200 baud and checks the response after the last byte. A closed loop lets the simulated circuit change what the program does. A recorded replay repeats earlier outputs even if the simulated supply dips.
+
+The simulated WebSocket peer can report a DNS lookup, upgrade, GPIO change and reconnect. A later GPIO change alone doesn't prove what caused it. Experiments don't count toward qualification.
+
+## 5. Make room for another run
+
+Open **Account** and find **Firmware storage**. Your projects share the limit. Select finished records from one project, then **Review deletion**. Check the estimated space and project name before you permanently delete them.
+
+![Firmware storage showing the owner’s available space and one recording selected for deletion](shot:firmware-storage)
+
+Running jobs and qualification records stay protected. An interrupted run stays unknown. Raising the time limit won't free space.
+
 ## Next
 
 - [Simulate a circuit](/docs/lab/)

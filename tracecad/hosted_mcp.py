@@ -23,7 +23,7 @@ def _unique_object(pairs):
     return result
 
 
-def _is_firmware_upload(body: bytes) -> bool:
+def _is_upload(body: bytes) -> bool:
     try:
         message = json.loads(body, object_pairs_hook=_unique_object)
     except (ValueError, UnicodeDecodeError, RecursionError):
@@ -31,11 +31,16 @@ def _is_firmware_upload(body: bytes) -> bool:
     if not isinstance(message, dict) or message.get("method") != "tools/call":
         return False
     params = message.get("params")
-    return isinstance(params, dict) and isinstance(params.get("name"), str) and params["name"] in UPLOAD_TOOLS
+    if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+        return False
+    if params["name"] == "pcb_edit_check":
+        args = params.get("arguments")
+        return isinstance(args, dict) and isinstance(args.get("board"), str)
+    return params["name"] in UPLOAD_TOOLS
 
 
 class FirmwareUploadLimit:
-    """Retain the SDK's normal limit except for identified firmware uploads."""
+    """Retain the SDK's normal limit except for identified firmware and board uploads."""
 
     def __init__(self, app):
         self.app = app
@@ -65,7 +70,7 @@ class FirmwareUploadLimit:
             if not message.get("more_body", False):
                 messages.append({"type": "http.request", "body": bytes(body), "more_body": False})
                 break
-        if max(declared, len(body)) > DEFAULT_MAX_REQUEST_BODY_SIZE and not _is_firmware_upload(body):
+        if max(declared, len(body)) > DEFAULT_MAX_REQUEST_BODY_SIZE and not _is_upload(body):
             return await Response("Request body too large", status_code=413)(scope, receive, send)
 
         async def replay():
