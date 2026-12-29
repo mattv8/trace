@@ -499,6 +499,26 @@ def exercise_package_chips(page: Page) -> None:
     if gate.count():
         expect(gate.locator('[data-gate-part="kicad"]')).to_be_visible()
         expect(gate.locator('[data-gate-part="decisions"]')).to_be_visible()
+        assert gate.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+        kicad_dd = gate.locator('[data-gate-part="kicad"] + dd')
+        badge = kicad_dd.locator(".badge")
+        meta = kicad_dd.locator(".meta-row")
+        if badge.count() and meta.count():
+            badge_box = badge.bounding_box()
+            meta_box = meta.bounding_box()
+            assert badge_box and meta_box
+            if abs(meta_box["y"] - badge_box["y"]) < badge_box["height"]:
+                assert meta_box["x"] >= badge_box["x"] + badge_box["width"] + 4
+            else:
+                assert meta_box["y"] >= badge_box["y"] + badge_box["height"] - 1
+    steps = page.locator("#package-steps")
+    if steps.count():
+        assert steps.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+        assert page.locator("#package-panel").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+    skipped = page.locator('[data-gate-detail="skipped"]')
+    if skipped.count():
+        expect(skipped).to_be_visible()
+        assert skipped.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
     for name in ("schematic.svg", "pcb.svg"):
         expect(page.locator(f'#files-panel [data-file-name="{name}"]')).to_be_visible()
