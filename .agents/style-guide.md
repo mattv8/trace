@@ -152,7 +152,9 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   quantity and mark in Visualization), `[data-model-layer]` (`board`, `components`), `[data-field-copper]` (the coloured canvas,
   with the drawn copper layers), `[data-field-pad]` (pad ring), `[data-field-place]` (row and gap mark),
   `[data-field-connection]` (row and triangle), `[data-probe-id]` (channel flag),
-  `[data-field-limited]` (tag in the legend instead of Approximate), `[data-field-action]` (calculate, load, stop, raise). `[data-layer]` stays
+  `[data-field-limited]` (tag in the legend instead of Approximate), `[data-field-action]` (calculate, load, stop, raise). `[data-board-hint]` (`pads`, `point`, `span`, `segment`, `net`) names the
+  hinted target kind, and `[data-board-hint-end]` (`from`, `to`) marks the two ends of a span. `[data-hint-active]` marks the
+  active channel flag or connection triangle, kept at full strength while a hint is shown. `[data-layer]` stays
   reserved for KiCad layers.
 - DOM order matters to focus code: the first button in `#app-menu` is an action, and the theme
   switch is last. The first button in `#zoom-controls` is Fit.
@@ -499,7 +501,8 @@ button for its form.
   failed checks first; on phones it reflows into cards (`data-reflow='cards'`). Built-in circuits keep `.record-row`
   checks. Backends, package steps and blockers are `.record-row`, with a badge close to the name.
   The Lab models table is `.data-table`; "Not modeled" is a neutral badge.
-- Key and value pairs: `.kv` on a `dl`, with `overflow-wrap: anywhere`.
+- Key and value pairs: `.kv` on a `dl`, with `overflow-wrap: anywhere`. `.lab-cursor-row` is a local subgrid row
+  inside `#lab-cursor-values`; `.lab-cursor-row[data-board-linked='true']` gates hover fill to linked rows. It does not alter `.kv`.
 - System notes render headings as `h4` (levels 1 and 2) and `h5` (deeper levels); Notes shows the same headings as
   bold paragraphs.
 - Filters: base fields at 220px (full width at 719px or less), or a `.segmented` group.
@@ -537,6 +540,11 @@ button for its form.
   output differs does the source label read "KiCad render", a divider, then
   "colours adapted for light mode".
 - Overlay marks: a reduced-opacity `--overlay-mark` ring; full opacity and thicker when selected.
+- Hover and focus hints: a row in Places, Connections or Scope that is hovered or focused is the third "considered"
+  state. It draws a full-strength cased `--overlay-mark` ring, a connector or segment outline, or a net outline with a
+  tag pill, and dims unrelated passive marks to 40%. It never moves the board or changes the selection or focus. Hints are
+  drawn even when the Places or Probes checkboxes are off. `.board-mark-gap`, `.board-mark-place`, `.board-mark-label` and
+  `.board-hint-svg` set `color-scheme: dark` over KiCad's dark 3D board in both modes; `.board-mark-flag` matches Lab Scope colours in light mode.
 - Layout stacks one image per visible KiCad layer (`[data-layer-image]`), bottom to top from the
   viewed side. Focus dims every other layer to 0.2 and keeps the focused layer and Edge.Cuts at 1.
   A selected net dims all layers to 0.18 and draws that net's tracks, vias and pads from
@@ -571,7 +579,7 @@ button for its form.
   full, in `#lab-diagnostics`, also with a code nobody knows yet.
 - Gold pad rings: up to 12 pads that can be probed all have one. On a denser board only pads with a channel, both
   ends of the shown place, pads of the part or net the person chose, and the pad under the pointer or
-  considered in Connections. Return pads have none, except under the pointer.
+  considered in Places, Connections or Scope. Return pads have none, except under the pointer.
 - Without KiCad's board, or over an older result, a click on copper selects the net of the result's own copper. A net that
   the design does not have is named in `.field-note` until the next click. "KiCad layers" (opacity) is left out where none
   of KiCad's layers is drawn.

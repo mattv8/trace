@@ -20,7 +20,7 @@ The **Testbench** picker groups release and diagnostic benches. Diagnostic runs 
 
 ## 3. Check the result
 
-Open the completed run under **Simulation results**. The line above the board counts its checks. In this example, all seven passed, but the models are still unverified. **Lab checks**, below the board, shows the value, allowed range and margin of each check. **Run details** holds the engine, the models and their corrections. The copper overlay requires a routed board and a general circuit simulation.
+Open the completed run under **Simulation results**. The line above the board counts its checks. In this example, all seven passed, but the models are still unverified. **Lab checks**, below the board, shows the value, allowed range and margin of each check. **Run details** holds the engine, the models and their corrections. The copper overlay requires a routed board and a general circuit simulation. Hover or focus a channel, readout row, measurement, spectrum row, or place in **Scope** or **Places** to highlight the probed pad, field point, or difference span on the board beside it (**Traces** or **3D model**). The view does not move.
 
 In **Run details**, check **Packaged device models** and the **Models** table for provenance.
 Some behavioral models are unverified; a completed run does not verify them.
