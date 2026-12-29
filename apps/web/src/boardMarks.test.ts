@@ -13,7 +13,7 @@ const connection = (id: string, kind: FieldConnection['kind'], pin: [string, str
   ({ id, kind, net: 'V5', pads: [pin], return_pads: [['J1', '2']], chosen: 'automatic', candidates: [] })
 const connections = [connection('source:supply', 'source', ['J1', '1']), connection('load:device', 'load', ['J2', '1'])]
 const channel = (number: FieldChannel['number'], trace: string, shown = true): FieldChannel => ({ number, trace, label: '', unit: 'V', shown })
-const nothing: RingChoice = { channels: [], place: null, part: '', net: '', pointed: null }
+const nothing: RingChoice = { channels: [], place: null, part: '', net: '', pointed: [] }
 const tips = (path: string) => path.match(/[\d.]+/g)!.map(Number)
 
 describe('marks on the board', () => {
@@ -31,7 +31,8 @@ describe('marks on the board', () => {
     expect(ringed({ channels: [channel(1, 'i:U1.4'), channel(2, 'v:U1.5', false), channel(3, 'b:1,2,0.5')] })).toEqual(['U1.4'])
     expect(ringed({ net: 'CLK' })).toEqual(['U1.1', 'U1.2'])
     expect(ringed({ part: 'J1' })).toEqual(['J1.1'])
-    expect(ringed({ pointed: 'J1.2' })).toEqual(['J1.2'])
+    expect(ringed({ pointed: ['J1.2'] })).toEqual(['J1.2'])
+    expect(ringed({ pointed: ['J1.1', 'J2.1'] })).toEqual(['J1.1', 'J2.1'])
   })
   it('points into the board where current enters and out where it leaves', () => {
     const [enters, leaves] = connectionMarks(connections, pads, view, 500)

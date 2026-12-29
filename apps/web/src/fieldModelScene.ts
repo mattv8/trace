@@ -3,6 +3,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import type { BoardVia } from './boardGeometry'
+import type { BoardHint } from './boardHint'
 import type { PadTarget } from './FieldPadActions'
 import type { FieldClock } from './fieldClock'
 import { spotAt, type Point } from './fieldData'
@@ -76,6 +77,11 @@ export class BoardScene {
   private pressed: { id: number; x: number; y: number } | null = null
   private clickedWith: string | null = null
   private readonly pointers = new Set<number>()
+
+  setHint(hint: BoardHint | null): void {
+    if (!this.marks.setHint(hint)) return
+    if (this.shown) this.marks.place(this.marksLens())
+  }
 
   constructor(private readonly host: HTMLElement, gltf: GLTF, private readonly events: SceneEvents, start: LookFrom) {
     this.scene.add(gltf.scene)

@@ -133,17 +133,26 @@ export function BoardModel({
     }
   }, [blob, onError, controlsRef, tab])
 
-  const { clock, display, channels, place = null, pointed = null, peak: isPeak = false } = field ?? {}
+  const { clock, display, channels, place = null, peak: isPeak = false } = field ?? {}
   useEffect(() => {
     if (!scene) return
     const isDrawn = picture && clock && display && !picture.missing
     scene.show(isDrawn ? {
-      picture, clock, isPeak, pointed, part: selected, selectedNet, chosenNet, isCopperShown, focus, tracks: known, vias,
+      picture, clock, isPeak, part: selected, selectedNet, chosenNet, isCopperShown, focus, tracks: known, vias,
       channels: display.probes ? channels ?? [] : null, arePlacesShown: display.places, place: display.places ? place : null, isFlowShown: display.flow,
       model: { opacity: display.modelOpacity, board: display.board && !isModelHidden, components: display.components && !isModelHidden },
       colours: readColours(container.current!),
     } : null)
-  }, [scene, picture, clock, display, channels, place, pointed, isPeak, selected, selectedNet, chosenNet, isCopperShown, focus, known, vias, isModelHidden, resolved])
+  }, [scene, picture, clock, display, channels, place, isPeak, selected, selectedNet, chosenNet, isCopperShown, focus, known, vias, isModelHidden, resolved])
+
+  useEffect(() => {
+    if (!scene) return
+    const store = field?.hint
+    const update = () => scene.setHint(isOn ? store?.get() ?? null : null)
+    update()
+    const unsubscribe = store?.subscribe(update)
+    return () => { unsubscribe?.(); scene.setHint(null) }
+  }, [scene, field?.hint, isOn])
 
   const chosenPlace = field?.isPlaceChosen ? place : null
   const lastChosen = useRef(chosenPlace)

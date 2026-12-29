@@ -2,7 +2,6 @@ import { ringRadii, toBoard, toScreen, withoutOverlap, type BoardView } from './
 import type { FieldChannel } from './fieldApi'
 import type { FieldConnection, FieldHeader, FieldPad, FieldPlace, Point } from './fieldData'
 import { labelledPieces, type FieldPicture } from './fieldPicture'
-import type { FieldView } from './useFieldView'
 
 export interface RingMark { key: string; at: Point; radius: number }
 export interface FlagMark { number: FieldChannel['number']; trace: string; at: Point }
@@ -32,7 +31,7 @@ export interface RingChoice {
   part: string
   net: string
   /** Under the pointer, or considered in another control. */
-  pointed: string | null
+  pointed: readonly string[]
 }
 
 const isEndOf = (place: FieldPlace | undefined, pad: FieldPad) =>
@@ -46,7 +45,7 @@ export function ringedPads({ pads, connections, places }: Pick<FieldHeader, 'pad
   const place = places.find(item => item.id === choice.place)
   const ringed = free.length <= MOST_FREE_RINGS ? free
     : free.filter(pad => probed.has(padKey(pad)) || isEndOf(place, pad) || pad.ref === choice.part || pad.net === choice.net)
-  return new Set([...ringed.map(padKey), ...(choice.pointed ? [choice.pointed] : [])])
+  return new Set([...ringed.map(padKey), ...choice.pointed])
 }
 
 /** Nets that only take current back. Their pads carry no ring, but can be probed. */
@@ -136,11 +135,3 @@ export function spotAt(pads: FieldPad[], view: BoardView, click: Point, reach: n
 }
 
 export const placeRingRadius = (view: BoardView) => Math.max(15, 1.3 * view.scale)
-
-export function pointedPlaces({ shown, place, pointed }: Pick<FieldView, 'shown' | 'place' | 'pointed'>): { place: Point | null; pointed: Point | null } {
-  const data = shown?.data
-  return {
-    place: data?.header.places.find(item => item.id === place)?.at_mm ?? null,
-    pointed: pointed && (data?.header.pads.find(pad => pad.ref === pointed[0] && pad.pad === pointed[1])?.at_mm ?? null),
-  }
-}
