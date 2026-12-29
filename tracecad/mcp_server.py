@@ -446,16 +446,19 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         return jobs.refreshed(store.save(design, expected))
 
     @expose
-    def pcb_route_check(name: str, expected: str, upsert: list[dict], remove: list[str], routing: dict) -> dict:
-        """Check a four-layer component edit and complete explicit copper without changing the head.
+    def pcb_route_check(name: str, expected: str, upsert: list[dict], remove: list[str],
+                        routing: dict | None = None, width: float | None = None, height: float | None = None,
+                        keepouts: list[dict] | None = None, plane_cutouts: list[dict] | None = None) -> dict:
+        """Check board and component edits without changing the head.
 
-        Use schematic_apply's full component replacements and removed refs (or empty lists). Supply routing as
+        Use schematic_apply's full component replacements and removed refs (or empty lists). Optionally supply routing as
         {segments: [[net,x1,y1,x2,y2,layer], ...], vias: [[net,x,y], ...]} in mm, including unchanged copper.
-        Omit fingerprint to bind to the edited pads; a supplied fingerprint must match. No autoroute fallback.
+        Omit fingerprint to bind to the edited pads; a supplied fingerprint must match. Saved copper is revalidated
+        when routing is omitted. Supplied keepouts and plane cutouts replace their respective lists.
         Fix rejected findings or follow job_status for native ERC, DRC and parity. If ready, call pcb_route_apply
         with the same expected head and job id.
         """
-        from .engine import generate_route_candidate
+        from .engine import generate, generate_route_candidate
         from .engineering import keep_model_rules
 
         project = store.inspect(name)
@@ -463,10 +466,26 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
             raise RevisionConflict("revision conflict")
         design = dict(project["design"])
         replace_components(design, upsert, remove)
+        for key, value in (("width", width), ("height", height)):
+            if value is not None:
+                design[key] = value
+        constraints = dict(design.get("constraints") or {})
+        for key, value in (("keepouts", keepouts), ("plane_cutouts", plane_cutouts)):
+            if value is not None:
+                constraints[key] = value
+        design["constraints"] = constraints
         design = keep_model_rules(design, project["design"])
         with tempfile.TemporaryDirectory(prefix="trace-route-") as temporary:
             source = Path(temporary)
-            findings = generate_route_candidate(design, routing, source)
+            saved_routing = design.get("routing")
+            if routing is not None or saved_routing is not None:
+                findings = generate_route_candidate(design, routing if routing is not None else saved_routing, source)
+                if routing is None:
+                    for item in findings:
+                        if item["code"] == "routing_stale":
+                            item["message"] += " Resubmit the full copper in routing."
+            else:
+                findings = generate(design, source)
             if any(item["severity"] == "error" for item in findings):
                 return {"status": "rejected", "findings": findings}
             return jobs.submit_route_candidate(name, expected, source)

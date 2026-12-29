@@ -43,6 +43,80 @@ def test_invalid_copper_never_queues_an_autoroute(board):
     assert store.inspect("test")["history"] == [request["expected"]]
 
 
+def test_outline_and_constraints_are_checked_with_component_edits(board, monkeypatch):
+    store, server, request = board
+    request["upsert"].append(dict(request["upsert"][0], ref="J3", x=15, pins={"1": "GND"}))
+    request.update(width=30, height=25, keepouts=[{"x": 20, "y": 15, "width": 2, "height": 2}],
+                   plane_cutouts=[{"x": 23, "y": 15, "width": 2, "height": 2}])
+    job = call(server, "pcb_route_check", **request)
+    assert "id" in job, [f for f in job["findings"] if f["severity"] == "error"]
+    assert store.inspect("test")["history"] == [request["expected"]]
+    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args, **kwargs: {"status": "ready", "findings": []})
+    assert Jobs(store).run_once()
+    saved = call(server, "pcb_route_apply", name="test", expected=request["expected"], id=job["id"])
+    assert (saved["design"]["width"], saved["design"]["height"]) == (30, 25)
+    assert saved["design"]["constraints"]["keepouts"] == request["keepouts"]
+    assert saved["design"]["constraints"]["plane_cutouts"] == request["plane_cutouts"]
+    assert saved["design"]["components"][1]["ref"] == "J2"
+    request.update(expected=saved["revision"], upsert=[], keepouts=[])
+    del request["plane_cutouts"]
+    job = call(server, "pcb_route_check", **request)
+    assert Jobs(store).run_once()
+    updated = call(server, "pcb_route_apply", name="test", expected=saved["revision"], id=job["id"])
+    assert updated["design"]["constraints"]["keepouts"] == []
+    assert updated["design"]["constraints"]["plane_cutouts"] == saved["design"]["constraints"]["plane_cutouts"]
+
+
+def test_saved_copper_requires_resubmission_after_resize(board, monkeypatch):
+    store, server, request = board
+    job = call(server, "pcb_route_check", **request)
+    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args, **kwargs: {"status": "ready", "findings": []})
+    assert Jobs(store).run_once()
+    saved = call(server, "pcb_route_apply", name="test", expected=request["expected"], id=job["id"])
+    rejected = call(server, "pcb_route_check", name="test", expected=saved["revision"],
+                    upsert=[], remove=[], width=30)
+    assert rejected["status"] == "rejected"
+    assert any(f["code"] == "routing_stale" and "resubmit" in f["message"].lower()
+               for f in rejected["findings"])
+    assert store.inspect("test")["history"] == saved["history"]
+
+
+@pytest.mark.parametrize("layers", [2, 4])
+def test_unrouted_outline_candidate_waits_for_native_checks(board, monkeypatch, layers):
+    store, server, _ = board
+    original = store.inspect("test")
+    if layers == 2:
+        design = {**original["design"], "layers": 2}
+        original = store.save(design, original["revision"])
+    job = call(server, "pcb_route_check", name="test", expected=original["revision"],
+               upsert=[], remove=[], width=30, keepouts=[], plane_cutouts=[])
+    with pytest.raises(ToolError):
+        call(server, "pcb_route_apply", name="test", expected=original["revision"], id=job["id"])
+    assert store.inspect("test")["history"] == original["history"]
+    monkeypatch.setattr("tracecad.jobs.run_job",
+                        lambda *args, **kwargs: {"status": "failed", "findings": []})
+    assert Jobs(store).run_once()
+    with pytest.raises(ToolError):
+        call(server, "pcb_route_apply", name="test", expected=original["revision"], id=job["id"])
+    assert store.inspect("test")["history"] == original["history"]
+
+
+@pytest.mark.parametrize("layers", [2, 4])
+def test_non_explicit_outline_edit_publishes_exactly_the_checked_sources(board, monkeypatch, layers):
+    store, server, _ = board
+    prior = store.inspect("test")
+    head = store.save({**prior["design"], "layers": layers}, prior["revision"])["revision"]
+    job = call(server, "pcb_route_check", name="test", expected=head, upsert=[], remove=[], width=32)
+    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args: {"status": "ready", "findings": []})
+    assert Jobs(store).run_once()
+    result = call(server, "pcb_route_apply", name="test", expected=head, id=job["id"])
+    assert result["design"]["width"] == 32
+    assert result["design"]["layers"] == layers
+    saved = store.source("test", result["revision"])
+    checked = store.job_dir("test", job["id"]) / "candidate"
+    assert (saved / "board.kicad_pcb").read_bytes() == (checked / "board.kicad_pcb").read_bytes()
+
+
 def test_only_checked_copper_can_replace_the_expected_head(board, monkeypatch):
     store, server, request = board
     job = call(server, "pcb_route_check", **request)
@@ -63,6 +137,29 @@ def test_only_checked_copper_can_replace_the_expected_head(board, monkeypatch):
     with pytest.raises(ToolError, match="revision conflict"):
         call(server, "pcb_route_check", **request)
     assert store.inspect("test")["history"] == saved["history"]
+
+
+@pytest.mark.parametrize("reviewed", [True, False])
+def test_checked_board_edit_keeps_project_footprint_review_open(tmp_path, monkeypatch, reviewed):
+    from test_project_footprint_board import design
+
+    store = Store(tmp_path)
+    data = design()
+    if reviewed:
+        data["evidence"] = [{"id": "footprint-part", "category": "decision", "text": "Matched",
+                             "source": "Maker drawing, p.1", "status": "resolved"}]
+    prior = store.save(data, None)
+    server = create_server(store)
+    target = {"name": prior["name"], "expected": prior["revision"]}
+    job = call(server, "pcb_route_check", **target, upsert=[], remove=[], width=32)
+    assert job["status"] == "queued", job["findings"]
+    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args: {"status": "ready", "findings": []})
+    assert Jobs(store).run_once()
+    saved = call(server, "pcb_route_apply", **target, id=job["id"])
+    assert saved["design"]["width"] == 32
+    assert any(f["code"] == "footprint_review" for f in saved["findings"])
+    if reviewed:
+        assert saved["design"]["evidence"][0]["status"] == "open"
 
 
 def test_changed_footprint_after_native_check_blocks_publication(board, monkeypatch, tmp_path):
@@ -90,9 +187,9 @@ def test_native_incremental_connection_preserves_existing_vias(tmp_path):
                             ["SIGNAL", 12, 5, 15, 5, "F.Cu"]],
                "vias": [["SIGNAL", 8, 5], ["SIGNAL", 12, 5]]}
 
-    def publish(head, upsert):
+    def publish(head, upsert, **edits):
         project = {"name": "incremental", "expected": head["revision"]}
-        job = call(server, "pcb_route_check", **project, upsert=upsert, remove=[], routing=routing)
+        job = call(server, "pcb_route_check", **project, upsert=upsert, remove=[], routing=routing, **edits)
         assert Jobs(store).run_once(), job
         result = call(server, "job_status", name="incremental", id=job["id"])
         assert result["status"] == "ready", result["findings"][:5]
@@ -100,8 +197,12 @@ def test_native_incremental_connection_preserves_existing_vias(tmp_path):
 
     clean = publish(base, [])
     routing["segments"].append(["SIGNAL", 15, 5, 20, 5, "F.Cu"])
-    saved = publish(clean, [dict(point, ref="J3", x=20)])
+    saved = publish(clean, [dict(point, ref="J3", x=20)], width=35, height=25,
+                    keepouts=[{"x": 27, "y": 18, "width": 2, "height": 2}],
+                    plane_cutouts=[{"x": 23, "y": 18, "width": 2, "height": 2}])
     assert saved["history"][1:] == clean["history"]
+    assert saved["design"]["width"] == 35
+    assert len(saved["design"]["constraints"]["plane_cutouts"]) == 1
     assert saved["design"]["routing"]["vias"] == clean["design"]["routing"]["vias"]
     assert saved["design"]["routing"]["segments"][:-1] == clean["design"]["routing"]["segments"]
     assert saved["design"]["components"][-1]["ref"] == "J3"
