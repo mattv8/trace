@@ -26,7 +26,7 @@ Select **Play** to follow current in **Lab**, **Layout**, or **3D View**. With R
 
 Turn off **Peak over run** to play. An operating point has no playback.
 
-![The example board playing voltage-drop results in 3D View, with Inspect open at Simulation and Visualization and Pause beside the time slider](shot:results)
+![The example board showing voltage-drop results in 3D View, with Inspect open at Simulation, Visualization and Places and the 3V3 drop highlighted from U3.2 to U1.3](shot:results)
 
 In this run, the largest listed drop on the 3.3 V supply was 8.46 mV from U3 to U1. Ask your agent which traces carry that current and how the drop compares with the supply limits. **Don’t fabricate or power this example board. It is a draft.**
 
