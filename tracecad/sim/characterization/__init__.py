@@ -18,6 +18,7 @@ _MODELS = {
     "smaj33a": ("SMAJ33A", ("tvs_dynamic_resistance",)),
     "fuse0466": ("0466.750NR", ()),
     "tlv803ea29": ("TLV803EA29", ()),
+    "tlv803ea29dckr": ("TLV803EA29", ()),
 }
 
 
