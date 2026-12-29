@@ -608,3 +608,117 @@ def test_native_review_contains_actual_gerber(tmp_path):
         gerbers = [name for name in archive.namelist() if name.endswith(".gtl")]
         assert gerbers
         assert b"M02" in archive.read(gerbers[0])
+
+
+ROUTED_HEADER = '(kicad_pcb (layers (0 "F.Cu" signal) (31 "B.Cu" signal)) (net 1 "VCC") (net 2 "GND")'
+ROUTED_U17 = (
+    '(footprint "test" (at 0 0) (property "Reference" "U17")'
+    ' (pad "3" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net 1 "VCC"))'
+    ' (pad "4" smd rect (at -2 -1) (size 0.5 0.5) (layers "F.Cu") (net 2 "GND")))'
+)
+ROUTED_C33 = (
+    '(footprint "test" (at 0 0) (property "Reference" "C33")'
+    ' (pad "1" smd rect (at 2 0) (size 0.5 0.5) (layers "F.Cu") (net 1 "VCC"))'
+    ' (pad "2" smd rect (at 2 -1) (size 0.5 0.5) (layers "F.Cu") (net 2 "GND")))'
+)
+DIRECT_TRACE = '(segment (start 0 0) (end 2 0) (width 0.2) (layer "F.Cu") (net 1))'
+ROUTED_ZONE = '(zone (net 2) (layer "B.Cu") (polygon (pts (xy -10 -10) (xy 10 -10) (xy 10 10) (xy -10 10))))'
+DETOUR_TRACE = (
+    '(segment (start 0 0) (end 0 -2) (width 0.2) (layer "F.Cu") (net 1))',
+    '(via (at 0 -2) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1))',
+    '(segment (start 0 -2) (end 2 -2) (width 0.2) (layer "B.Cu") (net 1))',
+    '(via (at 2 -2) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1))',
+    '(segment (start 2 -2) (end 2 0) (width 0.2) (layer "F.Cu") (net 1))',
+)
+
+
+def routed_rule(rule_id="supply", **changes):
+    return {"id": rule_id, "from_pad": "U17.3", "to_pad": "C33.1", "max_length_mm": 5.0, "max_vias": 0, **changes}
+
+
+def routed_project(project, copper, *rules):
+    board = f"{ROUTED_HEADER} {ROUTED_U17} {ROUTED_C33} {' '.join(copper)})"
+    (project / "board.kicad_pcb").write_text(board)
+    (project / "design.json").write_text(json.dumps(
+        {"layers": 2, "components": [], "rules": {"routed_paths": list(rules)}}))
+    return project
+
+
+def routed_findings(result):
+    return [finding for finding in result["findings"] if finding["code"] == "routed_path"]
+
+
+def test_checks_attach_a_passing_routed_path_without_a_finding(project, tmp_path, fake_cli):
+    routed_project(project, [DIRECT_TRACE], routed_rule())
+    result = run_job(project, tmp_path / "out", "checks", revision="rev-1")
+    [item] = result["routed_paths"]["rules"]
+    assert item["status"] == "pass"
+    assert result["routed_paths"]["revision"] == "rev-1"
+    assert routed_findings(result) == []
+
+
+def test_checks_report_a_failing_detour_as_an_error_with_its_geometry(project, tmp_path, fake_cli):
+    routed_project(project, DETOUR_TRACE, routed_rule())
+    result = run_job(project, tmp_path / "out", "checks", revision="rev-1")
+    [finding] = routed_findings(result)
+    assert finding["severity"] == "error"
+    assert finding["rule_id"] == "supply"
+    assert finding["routed_path"]["status"] == "fail"
+    assert finding["routed_path"]["geometry"]["segments"]
+    assert result["routed_paths"]["rules"][0]["status"] == "fail"
+    assert result["status"] == "partial"
+
+
+def test_an_unknown_routed_path_is_a_warning(project, tmp_path, fake_cli):
+    routed_project(project, [DIRECT_TRACE], routed_rule("ground", to_pad="C99.1"))
+    result = run_job(project, tmp_path / "out", "checks", revision="rev-1")
+    [finding] = routed_findings(result)
+    assert finding["severity"] == "warning"
+    assert finding["rule_id"] == "ground"
+    assert finding["routed_path"]["status"] == "unknown"
+
+
+def test_route_candidate_measures_routed_paths_but_stays_ready(project, tmp_path, fake_cli):
+    routed_project(project, DETOUR_TRACE, routed_rule())
+    result = run_job(project, tmp_path / "out", "route_candidate", revision="rev-1")
+    assert result["status"] == "ready"
+    assert result["routed_paths"]["rules"][0]["status"] == "fail"
+    assert routed_findings(result) == []
+
+
+def test_manufacturing_keeps_a_failing_routed_path_as_a_signable_error_in_engineering_checks(
+        project, tmp_path, fake_cli):
+    routed_project(project, DETOUR_TRACE, routed_rule())
+    result = run_job(project, tmp_path / "out", "manufacturing", revision="rev-1")
+    [point] = [point for point in result["gate"]["points"] if point.get("code") == "routed_path"]
+    assert point["kind"] == "error"
+    assert point["signable"] is True
+    [checks] = [step for step in result["gate"]["steps"] if step["id"] == "checks"]
+    assert checks["status"] == "fail"
+
+
+def test_preview_measures_routed_paths_without_emitting_findings(project, tmp_path, fake_cli):
+    routed_project(project, DETOUR_TRACE, routed_rule())
+    result = run_job(project, tmp_path / "out", "preview", revision="rev-1")
+    assert result["routed_paths"]["rules"][0]["status"] == "fail"
+    assert routed_findings(result) == []
+
+
+def test_routed_paths_are_not_measured_when_the_refill_is_not_verified(project, tmp_path, fake_cli):
+    # KiCad rewrites the work board with filled copper, then exits without a report, so the refill is unverified.
+    routed_project(project, [DIRECT_TRACE, ROUTED_ZONE], routed_rule())
+    fake_cli.write_text(fake_cli.read_text().replace(
+        "elif a[:2] == ['pcb', 'drc']:",
+        "elif a[:2] == ['pcb', 'drc']:\n    rewritten = pathlib.Path('board.kicad_pcb')\n"
+        "    rewritten.write_text(rewritten.read_text().replace('(zone ', '(zone (filled_polygon (layer \"B.Cu\") "
+        "(pts (xy 0 0) (xy 1 0) (xy 0 1))) ', 1))\n    sys.exit(1)",
+    ))
+    for kind in ("checks", "preview", "route_candidate"):
+        result = run_job(project, tmp_path / f"out-{kind}", kind, revision="rev-1")
+        assert "routed_paths" not in result, kind
+        assert routed_findings(result) == []
+
+
+def test_designs_without_routed_paths_have_no_routed_result(project, tmp_path, fake_cli):
+    result = run_job(project, tmp_path / "out", "checks", revision="rev-1")
+    assert "routed_paths" not in result

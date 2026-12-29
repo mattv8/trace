@@ -24,6 +24,204 @@ def test_routing_accepts_json_lists_and_rejects_coercion():
         Design.model_validate(data)
 
 
+def test_mixed_widths_resolve_per_segment():
+    pads = [{"net": "A", "shape": box(15, 15, 16, 16), "front": True, "through": False}]
+    routing = {"segments": [["A", 3, 3, 7, 3, "F.Cu"],
+                            ["A", 7, 3, 8, 3, "F.Cu", 0.2]],
+               "vias": [], "net_widths_mm": {"A": 0.8}}
+    traces, _, findings = routed.validate(routing, pads, [], 20, 20)
+    assert not findings
+    assert [trace[3] for trace in traces] == [0.8, 0.2]
+
+
+@pytest.mark.parametrize("width", [0.19, 10.01, True, float("nan"), float("inf")])
+@pytest.mark.parametrize("in_segment", [False, True])
+def test_invalid_widths_are_rejected(width, in_segment):
+    data = design()
+    segment = ["A", 1, 2, 3, 4, "F.Cu"]
+    routing = {"fingerprint": "a" * 64, "segments": [segment], "vias": []}
+    if in_segment:
+        segment.append(width)
+    else:
+        routing["net_widths_mm"] = {"A": width}
+    data["routing"] = routing
+    with pytest.raises(ValidationError):
+        Design.model_validate(data)
+
+
+def test_orphan_width_net_does_not_block_inherited_design(tmp_path):
+    import json
+
+    import anyio
+
+    from tracecad.engine import generate_route_candidate
+    from tracecad.mcp_server import create_server
+    from tracecad.store import Store
+
+    data = design()
+    data["routing"] = {"fingerprint": "a" * 64, "segments": [], "vias": [], "net_widths_mm": {}}
+    assert Design.model_validate(data).routing.model_dump(mode="json") == {
+        "fingerprint": "a" * 64, "segments": [], "vias": []}
+    data["routing"]["net_widths_mm"] = {"UNKNOWN": 0.8}
+    with pytest.raises(ValidationError, match="net_widths_mm"):
+        Design.model_validate(data)
+    findings = routed.validate(data["routing"], [{"net": "A", "shape": box(15, 15, 16, 16),
+                                "front": True, "through": False}], [], 20, 20, strict=True)[2]
+    assert any("UNKNOWN" in finding["message"] for finding in findings)
+    data["routing"]["net_widths_mm"] = {"A": 0.8}
+    store = Store(tmp_path)
+    saved = store.save(data, None)
+    server = create_server(store, hosted=True)
+    changed_component = {**data["components"][0], "pins": {"1": "RENAMED"}}
+    result = anyio.run(server.call_tool, "schematic_apply",
+                       {"name": "test", "expected": saved["revision"], "upsert": [changed_component], "remove": []})
+    updated = result[1] if isinstance(result, tuple) else json.loads(result[0].text)
+    assert store.inspect("test")["revision"] == updated["revision"]
+    changed = store.inspect("test")["design"]
+    assert "net_widths_mm" not in changed["routing"]
+    changed["routing"]["net_widths_mm"] = {"A": 0.8}
+    assert any("A" in item["message"] for item in
+               generate_route_candidate(changed, changed["routing"], tmp_path))
+    result = anyio.run(server.call_tool, "pcb_route_check",
+                       {"name": "test", "expected": updated["revision"], "upsert": [], "remove": [],
+                        "routing": changed["routing"]})
+    rejected = result[1] if isinstance(result, tuple) else json.loads(result[0].text)
+    assert rejected["status"] == "rejected"
+    assert any("A" in item["message"] for item in rejected["findings"])
+
+
+def test_prune_orphaned_widths_retains_known_net_overrides():
+    from tracecad.engine import prune_orphaned_net_widths
+
+    data = design()
+    data["routing"] = {"fingerprint": "a" * 64, "segments": [], "vias": [],
+                       "net_widths_mm": {"A": 0.8, "REMOVED": 0.4}}
+    prune_orphaned_net_widths(data)
+    assert data["routing"]["net_widths_mm"] == {"A": 0.8}
+    assert Design.model_validate(data).routing.net_widths_mm == {"A": 0.8}
+
+
+@pytest.mark.parametrize("component", [{}, {"pins": None}, {"pins": {"1": []}}, None])
+def test_prune_preserves_widths_when_components_are_malformed(component):
+    from tracecad.engine import prune_orphaned_net_widths
+
+    data = {"components": [component], "routing": {"net_widths_mm": {"A": 0.8}}}
+    assert prune_orphaned_net_widths(data) is None
+    assert data["routing"]["net_widths_mm"] == {"A": 0.8}
+
+
+@pytest.mark.parametrize("pins", [None, {"1": []}, []])
+def test_schematic_apply_invalid_pins_reports_validation_error(tmp_path, pins):
+    import anyio
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    from tracecad.mcp_server import create_server
+    from tracecad.store import Store
+
+    data = design()
+    data["routing"] = {"fingerprint": "a" * 64, "segments": [], "vias": [], "net_widths_mm": {"A": 0.8}}
+    store = Store(tmp_path)
+    saved = store.save(data, None)
+    replacement = dict(data["components"][0])
+    if pins is None:
+        del replacement["pins"]
+    else:
+        replacement["pins"] = pins
+    with pytest.raises(ToolError, match="validation error") as error:
+        anyio.run(create_server(store, hosted=True).call_tool, "schematic_apply",
+                  {"name": "test", "expected": saved["revision"], "upsert": [replacement], "remove": []})
+    assert "pins" in str(error.value)
+    assert isinstance(error.value.__cause__, ValidationError)
+    assert store.inspect("test")["revision"] == saved["revision"]
+
+
+def test_strict_unplated_hole_clearance_and_segment_metadata():
+    pads = [{"net": "A", "shape": box(15, 15, 16, 16), "front": True, "through": False},
+            {"net": "", "shape": box(4, 3.33, 5, 4), "front": True, "through": True}]
+    routing = {"segments": [["A", 3, 3, 7, 3, "F.Cu", 0.2]], "vias": []}
+    assert not routed.validate(routing, pads, [], 20, 20)[2]
+    findings = routed.validate(routing, pads, [], 20, 20, strict=True, unplated_holes={1: pads[1]["shape"]})[2]
+    assert findings[0]["segment_index"] == 0
+    assert findings[0]["width_mm"] == 0.2
+    assert findings[0]["clearance_mm"] == 0.25
+
+
+def test_unreadable_segment_and_via_finding_subject_metadata():
+    pads = [{"net": "A", "shape": box(15, 15, 16, 16), "front": True, "through": False}]
+    route = {"segments": [["A", 3, 3, 3, 3, "F.Cu", 0.8]], "vias": [["A", 0.4, 4]]}
+    findings = routed.validate(route, pads, [], 20, 20)[2]
+    assert findings[0]["segment_index"] == 0 and findings[0]["width_mm"] == 0.8
+    via = next(item for item in findings if item.get("via_index") == 0)
+    assert "segment_index" not in via and "width_mm" not in via
+    assert via["diameter_mm"] > 0
+
+
+def test_dense_saved_copper_stays_under_check_budget(tmp_path, monkeypatch):
+    from tracecad.pcb import place_part, write_board
+
+    root = tmp_path / "library"
+    (root / "X.pretty").mkdir(parents=True)
+    (root / "X.pretty" / "Y.kicad_mod").write_text(
+        '(footprint "Y" (layer "F.Cu") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))')
+    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(root))
+    monkeypatch.setattr(routed, "MAX_CHECKS", 2000)
+    data = design()
+    data["height"] = 700
+    pads = place_part(data["components"][0]).pads
+    data["routing"] = {"fingerprint": routed.fingerprint(pads, [], 20, 700),
+                       "segments": [["A", 10, 2 + i * 0.55, 11, 2 + i * 0.55, "F.Cu"]
+                                    for i in range(1200)], "vias": []}
+    board = write_board(data, tmp_path / "board")
+    assert not [f for f in board.findings if f["code"] == "invalid_routing"]
+    assert (tmp_path / "board").read_text().count("(segment ") == 1200
+
+
+@pytest.mark.parametrize(("pad", "segment", "invalid", "rotation"), [
+    ('(pad "" np_thru_hole circle (at 2 2) (size 1 1) (drill 1) (layers "*.Cu" "*.Mask"))',
+     ["A", 7.7283, 7.7283, 8.5, 8.5, "F.Cu", 0.2], False, 0),
+    ('(pad "" np_thru_hole oval (at 2 2 45) (size 2 1) (drill oval 2 1) (layers "*.Cu" "*.Mask"))',
+     ["A", 3.6, 7.7, 4, 7.7, "F.Cu", 0.2], True, 90),
+])
+def test_strict_unplated_uses_transformed_drill(tmp_path, monkeypatch, pad, segment, invalid, rotation):
+    from tracecad.pcb import place_part, write_board
+
+    root = tmp_path / "library"
+    (root / "X.pretty").mkdir(parents=True)
+    (root / "X.pretty" / "Y.kicad_mod").write_text(
+        '(footprint "Y" (layer "F.Cu") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")) ' + pad + ')')
+    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(root))
+    data = design()
+    data["components"][0]["rotation"] = rotation
+    pads = place_part(data["components"][0]).pads
+    data["routing"] = {"fingerprint": routed.fingerprint(pads, [], 20, 20),
+                       "segments": [segment], "vias": []}
+    board = write_board(data, tmp_path / "board", strict_routing=True, fingerprint_supplied=True)
+    assert any(f.get("clearance_mm") == 0.25 for f in board.findings) is invalid
+
+
+@pytest.mark.parametrize("obstacle", ["pad", "via", "track", "edge"])
+def test_wide_segment_reports_index_width_and_competing_copper(obstacle):
+    pads = [{"net": net, "shape": box(x, 15, x + 1, 16), "front": True, "through": False}
+            for net, x in (("A", 15), ("B", 17))]
+    segments = [["A", 3, 3, 7, 3, "F.Cu", 0.8]]
+    vias = []
+    if obstacle == "pad":
+        pads[1]["shape"] = box(4, 3.5, 5, 4)
+    elif obstacle == "via":
+        vias.append(["B", 5, 3.7])
+    elif obstacle == "track":
+        segments.append(["B", 3, 3.65, 7, 3.65, "F.Cu"])
+    else:
+        segments[0][2] = segments[0][4] = 0.5
+    findings = routed.validate({"segments": segments, "vias": vias}, pads, [], 20, 20)[2]
+    finding = findings[0]
+    assert finding["segment_index"] == 0
+    assert finding["width_mm"] == 0.8
+    if obstacle in {"via", "track"}:
+        assert finding["other_via_index" if obstacle == "via" else "other_segment_index"] == (
+            0 if obstacle == "via" else 1)
+
+
 def test_only_through_hole_ground_can_rely_on_the_inner_plane_without_tracks():
     pads = [{"net": "GND", "shape": box(x, 2, x + 1, 3), "front": True, "through": True}
             for x in (3, 8)]
@@ -58,6 +256,16 @@ def test_rejects_short_between_tracks_and_via_inside_pad():
     assert routed.validate(routing, pads, [], 20, 20)[2]
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_wide_track_clearance_is_checked_in_both_orders(reverse):
+    from shapely.geometry import LineString
+
+    thin = routed._Piece("A", LineString([(3, 3), (7, 3)]), 0.1, {0}, False)
+    wide = routed._Piece("B", LineString([(3, 3.8), (7, 3.8)]), 0.6, {0}, False)
+    copper = [wide, thin] if reverse else [thin, wide]
+    assert len(list(routed._too_close(copper, [], [], 20, 20))) == 1
+
+
 def test_reports_every_violation_not_only_the_first():
     pads = [{"net": net, "shape": box(15, y, 16, y + 1), "front": True, "through": False}
             for net, y in (("A", 10), ("B", 13))]
@@ -83,7 +291,7 @@ def test_clearance_finding_states_gap_width_and_clearance():
     assert finding["clearance_mm"] == 0.2
     assert finding["against"] == "the A track on F.Cu"
     assert "0.16 mm from the A track" in finding["message"]
-    assert "VBAT tracks 0.3 mm and A tracks 0.2 mm wide." in finding["message"]
+    assert "VBAT track 0.3 mm and the A track 0.2 mm wide." in finding["message"]
 
 
 def test_missing_copper_lists_every_net_and_still_checks_geometry():
@@ -187,7 +395,7 @@ def test_tiny_positive_gap_is_described_as_touching():
                             ["B", 10.20005, 10, 10.20005, 20, "F.Cu"]], "vias": []}
     finding = routed.validate(routing, pads, [], 30, 30)[2][0]
     assert finding["message"] == ("A track on F.Cu at (10, 10) touches the B track on F.Cu; "
-                                   "0.2 mm is required. Trace draws A tracks 0.2 mm wide.")
+                                   "0.2 mm is required. Trace draws this A track 0.2 mm wide.")
     assert finding["at"] == [10, 10]
     assert finding["gap_mm"] == 0
 
@@ -316,6 +524,32 @@ def test_stale_routing_falls_back_and_invalid_routing_blocks(tmp_path, monkeypat
     findings = generate_pcb(data, tmp_path / "invalid")
     assert any(finding["code"] == "invalid_routing" for finding in findings)
     assert "(segment " not in (tmp_path / "invalid").read_text()
+
+
+def test_native_mixed_width_and_saved_unplated_clearance(tmp_path, monkeypatch):
+    from tracecad.pcb import place_part, write_board
+
+    root = tmp_path / "library"
+    (root / "X.pretty").mkdir(parents=True)
+    (root / "X.pretty" / "Y.kicad_mod").write_text(
+        '(footprint "Y" (layer "F.Cu") '
+        '(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")) '
+        '(pad "" np_thru_hole circle (at 2 0.83) (size 1 1) (drill 1) (layers "*.Cu" "*.Mask")))'
+    )
+    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(root))
+    data = design()
+    pads = place_part(data["components"][0]).pads
+    data["routing"] = {"fingerprint": routed.fingerprint(pads, [], 20, 20),
+                       "segments": [["A", 5, 5, 9, 5, "F.Cu", 0.2],
+                                    ["A", 9, 5, 10, 5, "F.Cu"]],
+                       "vias": [], "net_widths_mm": {"A": 0.8}}
+    saved = write_board(data, tmp_path / "saved")
+    assert not [f for f in saved.findings if f["code"] == "invalid_routing"]
+    content = (tmp_path / "saved").read_text()
+    assert "(width 0.2)" in content and "(width 0.8)" in content
+    strict = write_board(data, tmp_path / "strict", strict_routing=True, fingerprint_supplied=True)
+    assert any(f.get("clearance_mm") == 0.25 for f in strict.findings)
+    assert "(segment " not in (tmp_path / "strict").read_text()
 
 
 def test_no_connect_fingerprints_preserve_legacy_name():

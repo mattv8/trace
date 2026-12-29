@@ -605,3 +605,26 @@ def test_review_firmware_matches_existing_qualification_without_writing(project)
     before = {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
     assert read(store, jobs, "board")["package"]["firmware"] == expected
     assert {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+
+
+def routed_finding(rule_id):
+    return {"severity": "error", "code": "routed_path", "rule_id": rule_id, "ref": "U17",
+            "message": "Routed path U17.3 to C33.1 measures 6 mm and 0 vias; the rule allows 5 mm and 0 vias.",
+            "routed_path": {"rule_id": rule_id, "status": "fail", "length_mm": 6.0,
+                            "geometry": {"segments": [{"from_mm": [0, 0], "to_mm": [2, 0], "layer": "F.Cu",
+                                                       "width_mm": 0.2}], "vias": [], "pads": []}}}
+
+
+def test_routed_paths_with_one_message_stay_separate_and_keep_their_geometry(project):
+    from tracecad.review import read
+
+    store, jobs, revision = project
+    folder = save_job(store, revision, findings=[routed_finding("supply"), routed_finding("ground")])
+    reports(folder)
+    result = read(store, jobs, "board")
+    shown = [finding for item in result["items"] for finding in item["findings"] if finding["code"] == "routed_path"]
+    assert sorted(finding["rule_id"] for finding in shown) == ["ground", "supply"]
+    assert all(finding["routed_path"]["geometry"]["segments"] for finding in shown)
+    groups = [item["id"] for item in result["items"] if item["id"].startswith("finding:routed_path")]
+    assert len(set(groups)) == 2
+    assert (result["kicad"]["erc"], result["kicad"]["drc"], result["kicad"]["parity"]) == (0, 0, 0)

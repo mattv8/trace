@@ -76,6 +76,49 @@ def test_only_checked_copper_can_replace_the_expected_head(board, monkeypatch):
     assert store.inspect("test")["history"] == saved["history"]
 
 
+def test_mixed_widths_round_trip_through_candidate_and_native_board(board, monkeypatch):
+    store, server, request = board
+    request["routing"] = {"segments": [["A", 5, 5, 9, 5, "F.Cu", 0.8],
+                                       ["A", 9, 5, 10, 5, "F.Cu", 0.2]], "vias": []}
+    candidate = call(server, "pcb_route_check", **request)
+    assert candidate["status"] != "rejected"
+    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args, **kwargs: {"status": "ready", "findings": []})
+    assert Jobs(store).run_once()
+    saved = call(server, "pcb_route_apply", name="test", expected=request["expected"], id=candidate["id"])
+    copper = call(server, "pcb_geometry", name="test", revision=saved["revision"], include_copper=True)["copper"]
+    assert {track["width_mm"] for track in copper["tracks"]} == {0.2, 0.8}
+    assert saved["design"]["routing"]["segments"] == request["routing"]["segments"]
+    updated = {**request["routing"], "segments": [list(segment) for segment in request["routing"]["segments"]]}
+    updated["segments"][0][-1] = 0.6
+    next_job = call(server, "pcb_route_check", name="test", expected=saved["revision"], upsert=[], remove=[],
+                    routing=updated)
+    assert Jobs(store).run_once()
+    changed = call(server, "pcb_route_apply", name="test", expected=saved["revision"], id=next_job["id"])
+    new_copper = call(server, "pcb_geometry", name="test", revision=changed["revision"], include_copper=True)["copper"]
+    assert new_copper["board_sha256"] != copper["board_sha256"]
+    assert {track["width_mm"] for track in new_copper["tracks"]} == {0.2, 0.6}
+    assert call(server, "pcb_geometry", name="test", revision=saved["revision"], include_copper=True)["copper"] == copper
+
+
+def test_wide_track_clearance_reports_index_and_width(board):
+    _, server, request = board
+    request["routing"]["segments"] = [["A", 5, 5, 10, 5, "F.Cu", 10.0]]
+    rejected = call(server, "pcb_route_check", **request)
+    assert rejected["status"] == "rejected"
+    assert any(item.get("segment_index") == 0 and item.get("width_mm") == 10.0
+               for item in rejected["findings"])
+
+
+@pytest.mark.parametrize("width", [0.19, 10.01, float("nan"), True])
+def test_invalid_numeric_width_is_rejected_before_publication(board, width):
+    store, server, request = board
+    request["routing"]["segments"][0].append(width)
+    rejected = call(server, "pcb_route_check", **request)
+    assert rejected["status"] == "rejected"
+    assert store.inspect("test")["revision"] == request["expected"]
+    assert store.inspect("test")["jobs"] == []
+
+
 def test_changed_footprint_after_native_check_blocks_publication(board, monkeypatch, tmp_path):
     store, server, request = board
     job = call(server, "pcb_route_check", **request)

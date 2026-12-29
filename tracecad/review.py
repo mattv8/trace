@@ -15,6 +15,7 @@ from .worker import report_findings
 
 FINISHED = frozenset({"ready", "partial", "failed"})
 CHECK = "finding:"
+SHOWN_KEYS = ("severity", "code", "message", "ref", "rule_id", "routed_path")
 
 
 def _time(job: dict | None) -> str | None:
@@ -63,11 +64,17 @@ def _kicad(jobs, name: str, job: dict | None) -> tuple[dict, list[dict]]:
 
 
 def _key(finding: dict) -> tuple:
-    """Identify one occurrence when removing repeated findings."""
+    """Identify one occurrence when removing repeated findings. Routed-path rules stay apart by their IDs."""
     ref = finding.get("ref")
     if finding.get("code") == "physical_only_evidence":
         ref = finding.get("evidence") or ref
-    return finding.get("severity"), finding.get("code"), finding.get("message"), ref
+    return finding.get("severity"), finding.get("code"), finding.get("message"), ref, finding.get("rule_id")
+
+
+def _check_identifier(finding: dict) -> str:
+    """The group that owns a finding no record explains: one per code, or per routed-path rule."""
+    rule_id = finding.get("rule_id")
+    return f"{CHECK}{finding['code']}:{rule_id}" if isinstance(rule_id, str) and rule_id else CHECK + finding["code"]
 
 
 def _gate(job: dict | None) -> dict | None:
@@ -171,7 +178,7 @@ class _RecordReview:
 
     def shown_findings(self) -> list[dict]:
         """Keep each finding and whether its warning was accepted."""
-        return [{**{key: finding[key] for key in ("severity", "code", "message", "ref") if key in finding},
+        return [{**{key: finding[key] for key in SHOWN_KEYS if key in finding},
                  "accepted": engineering.accepts(finding, self.accepted)} for finding in self.findings]
 
     def refusal(self, categories: list[str] | None, findings: list[dict]) -> str | None:
@@ -234,7 +241,7 @@ def _items(project: dict, findings: list[dict], gate: dict | None,
     required = gate.get("required_evidence", []) if gate else []
     owners = defaultdict(list)
     for finding in findings:
-        for identifier in engineering.explaining_records(finding, rules) or [CHECK + finding["code"]]:
+        for identifier in engineering.explaining_records(finding, rules) or [_check_identifier(finding)]:
             owners[identifier].append(finding)
     identifiers = list(records)
     for identifier in [*owners, *(rule.id for rule in rules if rule.is_unverified or rule.refusal),

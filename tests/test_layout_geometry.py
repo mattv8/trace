@@ -29,6 +29,8 @@ def test_rules_come_from_the_constants():
     assert result["four_layers"]["clearance_mm"] == multilayer.CLEARANCE_MM
     assert result["own_copper"]["max_segments"] == engine.MAX_ROUTING_SEGMENTS
     assert result["own_copper"]["max_reported_problems"] == routed.MAX_REPORTED
+    assert "net_widths_mm" in result["own_copper"]["widths"]
+    assert "0.20..10.0" in result["own_copper"]["widths"]
     assert multilayer.POWER_NET.match("VBAT_SNS")
     assert not multilayer.POWER_NET.match("VLINK")
     assert "exactly two front" in result["two_layers"]["note"]

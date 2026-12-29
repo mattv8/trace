@@ -137,18 +137,21 @@ def _library(board):
     return [*lines, " )"]
 
 
-def _network(board):
+def _network(board, widths):
     lines = [" (network"]
     nets = {name: pins for name, pins in board.nets.items() if len(pins) >= 2}
     layers = "" if "GND" in nets else f' (use_layer {" ".join(ROUTED_LAYERS)})'
     for name, pins in nets.items():
         lines.append(f'  (net {_quote(name)} (pins {" ".join(pins)}))')
     for name, power in (("power", True), ("signal", False)):
-        members = [_quote(net) for net in nets if multilayer._is_power(net) == power]
+        members = [_quote(net) for net in nets if net not in widths and multilayer._is_power(net) == power]
         if members:
             width = multilayer.POWER_WIDTH_MM if power else multilayer.SIGNAL_WIDTH_MM
             lines.append(f'  (class {name} {" ".join(members)} (circuit (use_via Via){layers}) '
                          f'(rule (width {_coordinate(width)})))')
+    for index, (net, width) in enumerate((net, widths[net]) for net in nets if net in widths):
+        lines.append(f'  (class net_width_{index} {_quote(net)} (circuit (use_via Via){layers}) '
+                     f'(rule (width {_coordinate(width)})))')
     return [*lines, " )"]
 
 
@@ -160,5 +163,5 @@ def dsn(design: dict) -> str:
     lines = [f'(pcb {_quote(design["name"])}',
              ' (parser (string_quote ") (space_in_quoted_tokens on) (host_cad "Trace") (host_version "1"))',
              " (resolution um 10)", " (unit um)", *_structure(design, board), *_placement(board),
-             *_library(board), *_network(board), " (wiring)", ")"]
+             *_library(board), *_network(board, (design.get("routing") or {}).get("net_widths_mm") or {}), " (wiring)", ")"]
     return "\n".join(lines) + "\n"

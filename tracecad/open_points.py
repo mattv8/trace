@@ -57,6 +57,13 @@ def _refusal(record: dict, rules: list[engineering.RuleState], topic: dict | Non
     return None if (record.get("text") or "").strip() else "it has no text"
 
 
+def _benches(blockers: list[dict]) -> list[str]:
+    """The release benches that a coverage warning names, in the order they were found."""
+    names = (bench for blocker in blockers for bench in blocker.get("benches") or []
+             if isinstance(bench, str) and bench.strip())
+    return list(dict.fromkeys(names))
+
+
 def _record_point(identifier: str, title: str, record: dict, blockers: list[dict], refusal: str | None) -> dict:
     disposition = record.get("disposition") if record.get("status") == "open" else None
     disposition = disposition or {}
@@ -64,21 +71,31 @@ def _record_point(identifier: str, title: str, record: dict, blockers: list[dict
     findings = [_message(blocker) for blocker in blockers if not _is_about_the_record_itself(blocker)]
     if refusal:
         findings.append(f"The record is resolved, but it does not count: {refusal}.")
-    return {
+    point = {
         "kind": "built_board" if disposition.get("needs") == "built-board" else "record",
         "record": identifier, "title": title, "risk": risk, "action": disposition.get("action"),
         "responsible": disposition.get("responsible"), "limit": disposition.get("limit"),
         "findings": list(dict.fromkeys(findings)),
         "signable": bool(risk and risk.strip()),
     }
+    benches = _benches(blockers)
+    if benches:
+        point["benches"] = benches
+    return point
 
 
 def _check_point(blocker: dict) -> dict:
     kind = blocker.get("kind")
     kind = kind if kind in _CHECK_KINDS else "broken"
-    return {"kind": kind, "code": blocker["code"], "message": _message(blocker),
-            "names": list(blocker.get("names", [])), "ref": blocker.get("ref"), "count": 1,
-            "signable": kind != "broken"}
+    point = {"kind": kind, "code": blocker["code"], "message": _message(blocker),
+             "names": list(blocker.get("names", [])), "ref": blocker.get("ref"), "count": 1,
+             "signable": kind != "broken"}
+    if isinstance(blocker.get("rule_id"), str) and blocker["rule_id"]:
+        point["rule_id"] = blocker["rule_id"]
+    benches = _benches([blocker])
+    if benches:
+        point["benches"] = benches
+    return point
 
 
 def points_by_step(design: dict, blockers: list[dict]) -> list[tuple[dict, set[str]]]:
@@ -94,7 +111,8 @@ def points_by_step(design: dict, blockers: list[dict]) -> list[tuple[dict, set[s
         if identifiers:
             continue
         point = _check_point(blocker)
-        identity = (point["kind"], point["code"], point["message"], tuple(point["names"]), point["ref"])
+        identity = (point["kind"], point["code"], point["message"], tuple(point["names"]), point["ref"],
+                    point.get("rule_id"), tuple(point.get("benches", ())))
         same, steps = checks.setdefault(identity, ({**point, "count": 0}, set()))
         same["count"] += 1
         steps.add(blocker["step"])

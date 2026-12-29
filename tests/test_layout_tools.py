@@ -69,6 +69,45 @@ def test_an_agent_can_route_without_probing(workspace):
     assert result["status"] != "rejected"
 
 
+def test_copper_readback_is_bound_to_the_generated_revision(workspace):
+    import hashlib
+
+    server, store, design = workspace
+    design["autoroute"] = True
+    saved = call(server, "project_create", design=design)
+    revision = saved["revision"]
+    assert "copper" not in call(server, "pcb_geometry", name="test")
+    result = call(server, "pcb_geometry", name="test", revision=revision, include_copper=True)
+    assert result["revision"] == revision
+    data = (store.source("test", revision) / "board.kicad_pcb").read_bytes()
+    assert result["copper"]["board_sha256"] == hashlib.sha256(data).hexdigest()
+    assert result["copper"]["tracks"]
+    assert all(track["width_mm"] > 0 for track in result["copper"]["tracks"])
+
+
+def test_copper_readback_includes_generated_vias(workspace, monkeypatch):
+    from tracecad import layout_geometry
+
+    server, store, design = workspace
+    revision = call(server, "project_create", design=design)["revision"]
+    routing = {"segments": [["A", 5, 5, 6.5, 5, "F.Cu"], ["A", 6.5, 5, 8.5, 5, "B.Cu"],
+                            ["A", 8.5, 5, 10, 5, "F.Cu"]],
+               "vias": [["A", 6.5, 5], ["A", 8.5, 5]]}
+    candidate = call(server, "pcb_route_check", name="test", expected=revision, upsert=[], remove=[], routing=routing)
+    assert candidate["status"] != "rejected"
+    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args, **kwargs: {"status": "ready", "findings": []})
+    assert Jobs(store).run_once()
+    saved = call(server, "pcb_route_apply", name="test", expected=revision, id=candidate["id"])
+    result = call(server, "pcb_geometry", name="test", revision=saved["revision"], include_copper=True)
+    assert result["copper"] == json.loads(json.dumps(
+        layout_geometry.copper(store.source("test", saved["revision"]) / "board.kicad_pcb")
+    ))
+    vias = result["copper"]["vias"]
+    assert len(vias) == 2
+    assert {tuple(via["at_mm"]) for via in vias} == {(6.5, 5.0), (8.5, 5.0)}
+    assert all(via["id"] and via["net"] == "A" and via["diameter_mm"] > via["drill_mm"] > 0 for via in vias)
+
+
 def test_export_includes_revision_and_refuses_two_layers(workspace):
     server, _, design = workspace
     saved = call(server, "project_create", design=design)
@@ -131,6 +170,11 @@ def test_resize_marks_checked_copper_stale_and_keeps_history(workspace, monkeypa
     assert store.inspect("test")["revision"] == routed["revision"]
     resized = call(server, "pcb_board", name="test", expected=routed["revision"], width=30)
     assert any(item["code"] == "routing_stale" for item in resized["findings"])
+    old_copper = call(server, "pcb_geometry", name="test", revision=routed["revision"], include_copper=True)["copper"]
+    new_copper = call(server, "pcb_geometry", name="test", revision=resized["revision"], include_copper=True)["copper"]
+    assert old_copper["tracks"]
+    assert new_copper["board_sha256"] != old_copper["board_sha256"]
+    assert new_copper["tracks"] != old_copper["tracks"]
     assert store.inspect("test", routed["revision"])["design"]["routing"]["segments"] == routing["segments"]
     with pytest.raises(ToolError, match="own copper"):
         call(server, "pcb_board", name="test", expected=resized["revision"], layers=2)

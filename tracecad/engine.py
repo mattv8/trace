@@ -3,6 +3,7 @@
 import json
 import re
 import unicodedata
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -11,9 +12,11 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    Strict,
     StringConstraints,
     ValidationError,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -42,6 +45,8 @@ Pad = Annotated[str, StringConstraints(pattern=r"^[A-Za-z]{1,8}[0-9]{1,6}\.[A-Za
 Category = Literal["task", "requirement", "decision", "question", "datasheet", "calculation", "measurement"]
 MAX_ROUTING_SEGMENTS = 10000
 MAX_ROUTING_VIAS = 2000
+MIN_TRACK_WIDTH_MM = 0.20
+MAX_TRACK_WIDTH_MM = 10.0
 DispositionLine = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
 MIN_TEXT_HEIGHT_MM = 0.8
 MIN_TEXT_LINE_MM = 0.15
@@ -143,6 +148,40 @@ class EvidenceRule(Record):
         return self
 
 
+class PlaneTarget(Record):
+    net: Net
+    layer: "Layer"
+
+
+class ReturnPathSpec(Record):
+    from_pad: Pad
+    to_pad: Pad | None = None
+    to_plane: PlaneTarget | None = None
+
+    @model_validator(mode="after")
+    def validate_endpoints(self):
+        if (self.to_pad is None) == (self.to_plane is None):
+            raise ValueError("return_path must specify exactly one of to_pad or to_plane")
+        if self.to_pad is not None and self.from_pad == self.to_pad:
+            raise ValueError("return_path endpoints must be distinct")
+        return self
+
+
+class RoutedPathRule(Record):
+    id: str = Field(pattern=r"^[a-z0-9-]{1,64}$")
+    from_pad: Pad
+    to_pad: Pad
+    max_length_mm: Annotated[float, Strict(), Field(gt=0, le=10_000.0, allow_inf_nan=False)]
+    max_vias: Annotated[int, Strict(), Field(ge=0, le=1000)]
+    return_path: ReturnPathSpec | None = None
+
+    @model_validator(mode="after")
+    def validate_endpoints(self):
+        if self.from_pad == self.to_pad:
+            raise ValueError("routed path endpoints must be distinct")
+        return self
+
+
 class Rules(Record):
     nets: dict[Net, Annotated[list[Pad], Field(max_length=256)]] = Field(default_factory=dict, max_length=256,
                                               description="Net to the exact pads on it; an empty list means the net must not be used.")
@@ -151,14 +190,26 @@ class Rules(Record):
     values: dict[Reference, Label] = Field(default_factory=dict, max_length=256, description="Component to its required value.")
     # Lost circuit-model rules can be retained alongside the design's own rules.
     evidence: list[EvidenceRule] = Field(default_factory=list, max_length=256, description="Evidence this design requires.")
+    routed_paths: list[RoutedPathRule] = Field(
+        default_factory=list, max_length=128, description="Maximum routed length and via limits between named pin pairs."
+    )
 
     @model_validator(mode="after")
     def validate_rules(self):
-        if not (self.nets or self.pads or self.values or self.evidence):
-            raise ValueError("rules must state at least one net, pad, value or evidence rule")
+        if not (self.nets or self.pads or self.values or self.evidence or self.routed_paths):
+            raise ValueError("rules must state at least one net, pad, value or evidence rule, or a routed path rule")
         if len({rule.id for rule in self.evidence}) != len(self.evidence):
             raise ValueError("duplicate evidence rule ID")
+        if len({rule.id for rule in self.routed_paths}) != len(self.routed_paths):
+            raise ValueError("duplicate routed_path rule ID")
         return self
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        result = handler(self)
+        if not self.routed_paths:
+            result.pop("routed_paths", None)
+        return result
 
 
 class Disposition(Record):
@@ -232,8 +283,11 @@ def _json_tuple(value):
     return tuple(value) if isinstance(value, list) else value
 
 
+TrackWidth = Annotated[float, Field(strict=True, ge=MIN_TRACK_WIDTH_MM, le=MAX_TRACK_WIDTH_MM, allow_inf_nan=False)]
+Layer = Literal["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
 Segment = Annotated[
-    tuple[Net, Distance, Distance, Distance, Distance, Literal["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]],
+    tuple[Net, Distance, Distance, Distance, Distance, Layer]
+    | tuple[Net, Distance, Distance, Distance, Distance, Layer, TrackWidth],
     BeforeValidator(_json_tuple),
 ]
 Via = Annotated[tuple[Net, Distance, Distance], BeforeValidator(_json_tuple)]
@@ -243,6 +297,25 @@ class Routing(Record):
     fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     segments: list[Segment] = Field(max_length=MAX_ROUTING_SEGMENTS)
     vias: list[Via] = Field(max_length=MAX_ROUTING_VIAS)
+    net_widths_mm: dict[Net, TrackWidth] | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        result = handler(self)
+        if not self.net_widths_mm:
+            result.pop("net_widths_mm", None)
+        return result
+
+
+def resolve_track_width(net: str, segment: Sequence, routing: dict | Routing | None) -> float:
+    from .multilayer import POWER_WIDTH_MM, _is_power
+
+    if len(segment) == 7:
+        return float(segment[6])
+    widths = routing.get("net_widths_mm") if isinstance(routing, dict) else routing.net_widths_mm if routing else None
+    if widths and net in widths:
+        return float(widths[net])
+    return POWER_WIDTH_MM if _is_power(net) else SIGNAL_WIDTH_MM
 
 
 class SilkscreenText(Record):
@@ -332,7 +405,31 @@ class Design(Record):
             self.autoroute = self.constraints.autoroute
         if self.routing is not None and (self.layers != 4 or not self.autoroute):
             raise ValueError("explicit routing requires four layers and autoroute")
+        if self.routing and self.routing.net_widths_mm:
+            nets = {net for component in self.components for net in component.pins.values() if net}
+            unknown = set(self.routing.net_widths_mm) - nets
+            if unknown:
+                raise ValueError(f"net_widths_mm names unknown nets: {', '.join(sorted(unknown))}")
         return self
+
+
+def prune_orphaned_net_widths(design: dict) -> None:
+    """Remove width overrides for nets no longer present after a schematic edit."""
+    routing = design.get("routing")
+    if routing and routing.get("net_widths_mm") is not None:
+        components = design.get("components")
+        if not isinstance(components, list) or any(
+            not isinstance(component, dict) or not isinstance(component.get("pins"), dict)
+            or any(not isinstance(net, str) for net in component["pins"].values())
+            for component in components
+        ):
+            return
+        nets = {net for component in components for net in component["pins"].values() if net}
+        widths = {net: width for net, width in routing["net_widths_mm"].items() if net in nets}
+        if widths:
+            routing["net_widths_mm"] = widths
+        else:
+            routing.pop("net_widths_mm")
 
 
 def review_findings(data: dict) -> list[dict]:

@@ -17,7 +17,7 @@ from shapely.ops import unary_union
 from .kicad_libraries import EDGE_ESP, EDGE_USB, edge_footprint
 from .multilayer import TWO_LAYERS, VIA_DRILL_MM, VIA_RADIUS_MM, route_multilayer
 from .routing import TRACE_WIDTH, route_nets
-from .sim.parasitics.outlines import drawn
+from .sim.parasitics.outlines import drawn, hole
 
 S = sexpdata.Symbol
 UNUSABLE_FOOTPRINT = (OSError, ValueError, TypeError, IndexError, sexpdata.ExpectClosingBracket)
@@ -289,6 +289,7 @@ def generate_pcb(design: dict, dest: Path) -> list[dict]:
 def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_routing=False, fingerprint_supplied=False) -> Board:
     """Write a board. Routing stamped while the pads of one of earlier_no_connects were the no-connects still binds."""
     findings, all_pads, shapes = [], [], []
+    unplated_holes = {}
     restamped = None
     width, height = float(design["width"]), float(design["height"])
     board_area = box(0, 0, width, height)
@@ -307,12 +308,17 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
         ref = component["ref"]
         try:
             node, pads, geometry = _prepare(component)
+            holes = {
+                index: affinity.rotate(hole(pad, item[1]), float(component.get("rotation", 0)), origin=item[1])
+                for index, (pad, item) in enumerate(zip(pads, geometry)) if str(pad[2]) == "np_thru_hole"
+            } if strict_routing else {}
         except UNUSABLE_FOOTPRINT as error:
             findings.append(_finding("footprint_unavailable", f"{ref}: {footprint_problem(error)}; approximate pads are schematic-review-only.", ref))
             node = _approximate(component)
             pads = [part for part in node if isinstance(part, list) and part and str(part[0]) == "pad"]
             geometry = [_pad_geometry(pad, component) for pad in pads]
             routing_safe = False
+            holes = {}
         for zone in (part for part in node if isinstance(part, list) and part and str(part[0]) == "zone"):
             pts = _item(_item(zone, "polygon"), "pts")
             area = _placed_keepout(zone, component)
@@ -345,6 +351,7 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
                      [S("path"), "/" + _uuid(ref)]])
         board_pads = [part for part in node if isinstance(part, list) and part and str(part[0]) == "pad"]
         placed_pads = _placed_pads(component, board_pads, geometry)
+        unplated_holes.update({len(all_pads) + index: shape for index, shape in holes.items()})
         for pad, placed_pad in zip(board_pads, placed_pads):
             at = _item(pad, "at")
             angle = float(at[3]) if len(at) > 3 else 0
@@ -471,7 +478,9 @@ def write_board(design: dict, dest: Path, earlier_no_connects=(), *, strict_rout
                     stored == fingerprints.naming(listing) for listing in earlier_no_connects)
                 stale = not (stamped_as_listed or stamped_earlier)
                 if not stale:
-                    traces, vias, route_findings = routed.validate(explicit, all_pads, keepouts, width, height)
+                    traces, vias, route_findings = routed.validate(
+                        explicit, all_pads, keepouts, width, height,
+                        strict=strict_routing, unplated_holes=unplated_holes)
                     # A pad the design no longer lists blocks every layer: copper that passed under it is stale, not wrong.
                     stale = not strict_routing and bool(route_findings) and not routed.validate(
                         explicit, routed.unlisted_as_no_connects(all_pads), keepouts, width, height)[2]

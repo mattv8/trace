@@ -221,3 +221,37 @@ def test_many_findings_take_no_time():
     # Comparing each with every other takes minutes, one pass takes a fraction of a second.
     assert time.monotonic() - began < 5
     assert len(points) == 20_000 and {point["count"] for point in points} == {2}
+
+
+def test_a_failing_routed_path_is_an_error_point_and_an_unknown_one_a_warning():
+    failing = check("error", code="routed_path", message="Routed path U17.3 to C33.1 is too long.",
+                    rule_id="supply", ref="U17", step="checks")
+    unknown = check("warning", code="routed_path", message="Routed path U17.3 to C33.1 cannot be measured.",
+                    rule_id="ground", ref="U17", step="checks")
+    points = open_points({"evidence": []}, [unknown, failing])
+    assert [(point["kind"], point["rule_id"]) for point in points] == [("error", "supply"), ("warning", "ground")]
+    assert all(point["signable"] for point in points)
+
+
+def test_routed_paths_with_one_message_are_two_points():
+    blockers = [check("error", code="routed_path", message="Too long.", rule_id=rule, step="checks")
+                for rule in ("supply", "ground")]
+    points = open_points({"evidence": []}, blockers)
+    assert sorted(point["rule_id"] for point in points) == ["ground", "supply"]
+
+
+def test_release_coverage_names_its_benches_and_its_step():
+    blocker = check("warning", code="release_coverage", message="Release coverage changed: power, sense.",
+                    benches=["power", "sense"], step="simulation")
+    [(point, steps)] = points_by_step({"evidence": []}, [blocker])
+    assert point["benches"] == ["power", "sense"]
+    assert steps == {"simulation"}
+
+
+def test_release_coverage_under_its_record_keeps_the_benches():
+    design = {"evidence": [{**record("release-coverage", category="decision"), "disposition": disposition()}]}
+    blocker = check("warning", code="release_coverage", message="Release coverage changed: power.",
+                    benches=["power"], step="simulation")
+    [point] = open_points(design, [blocker])
+    assert point["record"] == "release-coverage"
+    assert point["benches"] == ["power"]

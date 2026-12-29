@@ -105,6 +105,18 @@ def _judged_today(project: dict) -> list[dict]:
             *engine.review_findings({**design, "evidence": design.get("evidence") or []})]
 
 
+def _stamp_routed(routed: dict, revision: str) -> dict:
+    """Name the revision of the job at each level where a reader may look at a routed-path measurement."""
+    return {**routed, "revision": revision,
+            "rules": [{**rule, "revision": revision} for rule in routed.get("rules", [])]}
+
+
+def _stamp_findings(findings: list[dict], revision: str) -> list[dict]:
+    return [{**finding, "routed_path": {**finding["routed_path"], "revision": revision}}
+            if finding.get("code") == "routed_path" and isinstance(finding.get("routed_path"), dict) else finding
+            for finding in findings]
+
+
 def _withdraw(job: dict, message: str) -> dict:
     return {**job, "gate": {**job["gate"], "status": "blocked", "submission_files": [], "blockers": [{
         "step": "submission_package", "code": "stale", "message": message,
@@ -521,6 +533,7 @@ class Jobs:
         job.pop("finished_at", None)
         job.pop("duration_ms", None)
         job.pop("gate", None)
+        job.pop("routed_paths", None)
         _write_job(directory / "job.json", job)
         try:
             if job["kind"] not in KINDS | {"route_candidate"}:
@@ -549,8 +562,7 @@ class Jobs:
                     result = run_job(source_copy, output, job["kind"], generation_findings=findings,
                                      revision=job["revision"], firmware=firmware)
                 else:
-                    kind = "checks" if job["kind"] == "route_candidate" else job["kind"]
-                    result = run_job(source_copy, output, kind)
+                    result = run_job(source_copy, output, job["kind"])
                 if job["kind"] == "route_candidate" and any(
                     not _regular_file(source_copy / filename) or _digest(source_copy / filename) != digests[filename]
                     for filename in SOURCE_FILES
@@ -569,10 +581,12 @@ class Jobs:
                         # board.kicad_pcb intentionally replaces the job copy with the
                         # filled export; the immutable revision remains in the store.
                         shutil.copyfile(path, files / path.name)
-                job.update(status=result["status"], findings=result["findings"],
+                job.update(status=result["status"], findings=_stamp_findings(result["findings"], job["revision"]),
                            files=sorted(path.name for path in files.iterdir() if path.name != SUBMISSION))
                 if "gate" in result:
                     job["gate"] = {**result["gate"], "job_id": job["id"]}
+                if "routed_paths" in result:
+                    job["routed_paths"] = _stamp_routed(result["routed_paths"], job["revision"])
         except Exception as exc:  # noqa: BLE001 - a failed job must not stop the worker
             error_type = type(exc).__name__
             job.update(status="failed", findings=[{"severity": "error", "code": "job_failed",
