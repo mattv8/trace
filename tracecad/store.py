@@ -373,18 +373,18 @@ class Store:
                 candidate = keep_model_rules(candidate, previous_design)
                 if candidate.get("evidence"):
                     candidate = _reopen_reviews(candidate, destination.parent / expected)
-            if checked_route is None:
+            if checked_route is None or candidate.get("routing") is None:
                 findings = generate_design(candidate, destination, self._earlier_no_connects(name, expected))
             else:
                 from tracecad.engine import generate_route_candidate
 
                 findings = generate_route_candidate(candidate, candidate["routing"], destination)
-                # Review status can reopen in design.json; KiCad must see exactly the checked native files.
-                if any(item["severity"] == "error" for item in findings) or any(
-                    hashlib.sha256((destination / filename).read_bytes()).hexdigest() != checked_route[filename]
-                    for filename in SOURCE_FILES if filename != "design.json"
-                ):
-                    raise RevisionConflict("candidate sources changed; run pcb_route_check again")
+            # Review status can reopen in design.json; KiCad must see exactly the checked native files.
+            if checked_route is not None and (any(item["severity"] == "error" for item in findings) or any(
+                hashlib.sha256((destination / filename).read_bytes()).hexdigest() != checked_route[filename]
+                for filename in SOURCE_FILES if filename != "design.json"
+            )):
+                raise RevisionConflict("candidate sources changed; run pcb_route_check again")
             if expected is not None and candidate.get("evidence"):
                 previous, manifest = self._revision(name, expected)
                 source_changed = any(

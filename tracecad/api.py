@@ -287,6 +287,10 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
         project_data["project_notes"] = project_notes.summary(store, name)
         return jobs.refreshed(project_data)
 
+    @app.get("/api/projects/{name}/board-candidates")
+    def board_candidates(name: str, revision: str):
+        return {"candidates": jobs.candidates(name, revision)}
+
     @app.get("/api/projects/{name}/lab")
     def lab_profile(name: str, revision: str | None = None):
         selected = public_lab_revision(name, revision)

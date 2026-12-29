@@ -216,10 +216,19 @@ class Jobs:
             raise ValueError("invalid job kind")
         return self._submit(name, revision, kind)
 
-    def submit_route_candidate(self, name: str, revision: str, source: Path) -> dict:
-        return self._submit(name, revision, "route_candidate", source)
+    def candidates(self, name: str, revision: str) -> list[dict]:
+        """Unpublished proposals are never included with the revision's own checks."""
+        self._revision(name, revision)
+        proposals = [job for job in self._jobs(self._project_jobs(name))
+                     if job.get("kind") == "route_candidate" and job.get("revision") == revision and "changes" in job]
+        keys = ("id", "revision", "status", "findings", "changes")
+        return [{key: job[key] for key in keys} for job in sorted(
+            proposals, key=lambda job: job["created_at"], reverse=True)[:8]]
 
-    def _submit(self, name: str, revision: str, kind: str, source: Path | None = None) -> dict:
+    def submit_route_candidate(self, name: str, revision: str, source: Path, *, changes: dict | None = None) -> dict:
+        return self._submit(name, revision, "route_candidate", source, changes=changes)
+
+    def _submit(self, name: str, revision: str, kind: str, source: Path | None = None, *, changes: dict | None = None) -> dict:
         from .identity.accounting import submit_job
 
         self._revision(name, revision)
@@ -233,6 +242,8 @@ class Jobs:
             job = {"id": job_id, "revision": revision, "kind": kind,
                    "status": "queued", "findings": [], "files": [],
                    "created_at": datetime.now(UTC).isoformat()}
+            if changes is not None:
+                job["changes"] = changes
             created = False
             try:
                 with submit_job(self.store, name, job):

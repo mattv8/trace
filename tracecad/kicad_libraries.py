@@ -1,6 +1,7 @@
 """Prepare isolated project libraries from trusted footprints and schematic symbols."""
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -97,6 +98,22 @@ def prepare_libraries(work: Path) -> None:
         (edge / (identifier.split(":")[1] + ".kicad_mod")).write_text(sexpdata.dumps(footprint) + "\n")
     entries = [entry for entry in entries if entry[1][1] != "TraceEdge"]
     entries.append(_library_entry("TraceEdge", "${KIPRJMOD}/TraceEdge.pretty", "KiCad"))
+    design_path = work / "design.json"
+    if design_path.is_file():
+        from .artwork import adjusted_footprint, edits_by_ref
+
+        design = json.loads(design_path.read_text())
+        edits = edits_by_ref(design)
+        if edits:
+            derived = work / "TraceArtwork.pretty"
+            derived.mkdir()
+            for component in design["components"]:
+                if component["ref"] in edits:
+                    identifier, footprint = adjusted_footprint(component, edits[component["ref"]])
+                    (derived / (identifier.split(":")[1] + ".kicad_mod")).write_text(
+                        sexpdata.dumps(footprint) + "\n")
+            entries = [entry for entry in entries if entry[1][1] != "TraceArtwork"]
+            entries.append(_library_entry("TraceArtwork", "${KIPRJMOD}/TraceArtwork.pretty", "KiCad"))
     (work / "fp-lib-table").write_text(sexpdata.dumps([_S("fp_lib_table"), *entries]) + "\n")
 
     schematic = sexpdata.loads((work / "board.kicad_sch").read_text())
