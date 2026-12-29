@@ -58,6 +58,7 @@ def test_project_roles_and_revision_attribution(identity_db, tmp_path):
             )
     with bind(Principal(identity_db, "viewer", "member", "web")):
         assert store.inspect("led-circuit")["revision"] == created["revision"]
+        assert store.inspect("led-circuit", include_revision_created_at=True)["revision_created_at"][created["revision"]]
         assert next(store.designs("led-circuit", created["revision"]))[1] == created["design"]
         assert store.list()[0]["role"] == "viewer"
         with pytest.raises(PermissionError):
@@ -68,6 +69,8 @@ def test_project_roles_and_revision_attribution(identity_db, tmp_path):
         assert store.list() == []
         with pytest.raises(FileNotFoundError):
             store.inspect("led-circuit")
+        with pytest.raises(FileNotFoundError):
+            store.inspect("led-circuit", include_revision_created_at=True)
         with pytest.raises(FileNotFoundError):
             store.job_dir("led-circuit", "0" * 32)
         with pytest.raises(FileNotFoundError):

@@ -20,10 +20,13 @@ class StubStore:
     def list(self):
         return [{"name": "demo", "revision": "rev1", "modified_at": None}]
 
-    def inspect(self, name, revision=None):
+    def inspect(self, name, revision=None, *, include_revision_created_at=False):
         if name != "demo":
             raise FileNotFoundError("private path")
-        return {"name": name, "revision": revision or "rev1", "jobs": []}
+        result = {"name": name, "revision": revision or "rev1", "jobs": []}
+        if include_revision_created_at:
+            result["revision_created_at"] = {result["revision"]: None}
+        return result
 
 
 @pytest.fixture
@@ -88,7 +91,9 @@ def test_api_requires_token_but_health_is_public(client):
 
 def test_project_and_jobs_contract(client):
     headers = {"Authorization": "Bearer secret"}
+    assert client.get("/api/projects/demo", headers=headers).json()["revision_created_at"] == {"rev1": None}
     assert client.get("/api/projects/demo/revisions/rev1", headers=headers).json()["revision"] == "rev1"
+    assert client.get("/api/projects/demo/revisions/rev2", headers=headers).json()["revision_created_at"] == {"rev2": None}
     response = client.post(
         "/api/projects/demo/jobs", headers=headers, json={"revision": "rev1", "kind": "preview"}
     )
@@ -96,6 +101,34 @@ def test_project_and_jobs_contract(client):
     assert response.json()["kind"] == "preview"
     assert client.get("/api/projects/missing", headers=headers).status_code == 404
     assert "private path" not in client.get("/api/projects/missing", headers=headers).text
+
+
+def test_project_routes_include_actual_revision_creation_times(tmp_path):
+    import json
+
+    from tracecad.cli import example
+    from tracecad.store import Store
+
+    store = Store(tmp_path)
+    first = store.save(example("led-circuit"), None)
+    design = first["design"]
+    design["notes"].append("Second revision")
+    second = store.save(design, first["revision"])
+    head_path = tmp_path / "projects" / "led-circuit" / "head.json"
+    head = json.loads(head_path.read_text())
+    head["history"].append("../bad")
+    head_path.write_text(json.dumps(head))
+    client = TestClient(create_app(store, "secret"), base_url="http://localhost")
+    headers = {"Authorization": "Bearer secret"}
+    current = client.get("/api/projects/led-circuit", headers=headers)
+    historical = client.get(f"/api/projects/led-circuit/revisions/{first['revision']}", headers=headers)
+    assert current.status_code == historical.status_code == 200
+    for response in (current, historical):
+        times = response.json()["revision_created_at"]
+        assert set(times) == {first["revision"], second["revision"]}
+        assert all(times.values())
+        assert response.json()["history"] == head["history"]
+    assert historical.json()["revision"] == first["revision"]
 
 
 def test_project_http_refreshes_a_superseded_package(tmp_path):

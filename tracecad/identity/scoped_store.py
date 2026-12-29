@@ -85,12 +85,15 @@ class ScopedStore:
             })
         return result
 
-    def inspect(self, name: str, revision: str | None = None) -> dict:
+    def inspect(self, name: str, revision: str | None = None, *, include_revision_created_at: bool = False) -> dict:
         principal = require()
         with connect(principal.db, write=True) as conn:
             self._activate_published(conn, name, principal)
             project_id, _ = project_access(conn, name, principal.user_id, "read", lock=True)
-            result = self._store.inspect(name, revision)
+            if include_revision_created_at:
+                result = self._store.inspect(name, revision, include_revision_created_at=True)
+            else:
+                result = self._store.inspect(name, revision)
             self._recover(conn, name, project_id, result["history"])
             return result
 
