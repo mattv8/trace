@@ -70,6 +70,20 @@ def test_review_tool_reads_a_real_project(tmp_path):
     assert result["kicad"]["state"] == "unknown"
 
 
+def test_silkscreen_replaces_and_removes_labels(tmp_path):
+    store = Store(tmp_path)
+    created = store.save(example("led-circuit"), None)
+    server = create_server(store)
+    label = {"id": "mark", "text": "+", "x": 5, "y": 5}
+    saved = call(server, "pcb_silkscreen", name="led-circuit", expected=created["revision"], texts=[label])
+    assert saved["design"]["silkscreen"][0]["text"] == "+"
+    replaced = call(server, "pcb_silkscreen", name="led-circuit", expected=saved["revision"],
+                    texts=[{**label, "text": "-"}])
+    assert [row["text"] for row in replaced["design"]["silkscreen"]] == ["-"]
+    removed = call(server, "pcb_silkscreen", name="led-circuit", expected=replaced["revision"], texts=[])
+    assert not removed["design"].get("silkscreen")
+
+
 def test_restore_reports_rules_lost_from_the_current_revision(tmp_path):
     from tracecad.engineering import evidence_rules
 

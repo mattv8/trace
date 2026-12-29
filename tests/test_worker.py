@@ -224,14 +224,28 @@ def test_checks_and_preview_produce_flat_outputs(project, tmp_path, fake_cli):
     assert {"erc.json", "drc.json", "parity.json", "schematic.svg", "pcb.svg", "top.png", "iso.png", "board.glb"} <= {p.name for p in output.iterdir()}
 
 
-def test_failed_isometric_render_is_only_a_warning(project, tmp_path, fake_cli):
+@pytest.mark.parametrize(("kind", "name"), [("preview", "iso.png"), ("manufacturing", "board.step")])
+def test_a_failed_optional_export_is_only_a_warning(project, tmp_path, fake_cli, kind, name):
     fake_cli.write_text(fake_cli.read_text().replace(
         "if a[:2] == ['sch', 'erc']:",
-        "if out.name == 'iso.png':\n    sys.exit(1)\nelif a[:2] == ['sch', 'erc']:",
+        f"if out.name == {name!r}:\n    sys.exit(1)\nelif a[:2] == ['sch', 'erc']:",
     ))
-    result = run_job(project, tmp_path / "out", "preview")
+    result = run_job(project, tmp_path / "out", kind)
     assert result["status"] == "partial"
-    assert any(f["severity"] == "warning" and "iso.png" in f["message"] for f in result["findings"])
+    assert [f["severity"] for f in result["findings"] if name in f["message"]] == ["warning"]
+
+
+def test_the_assembly_drawing_is_missing_when_its_bottom_page_fails(project, tmp_path, fake_cli):
+    (project / "board.kicad_pcb").write_text('(kicad_pcb (gr_text "GND" (at 1 1) (layer "B.SilkS")))')
+    (project / "design.json").write_text(json.dumps(
+        {"layers": 2, "components": [], "silkscreen": [{"id": "ground", "side": "bottom"}]}))
+    fake_cli.write_text(fake_cli.read_text().replace(
+        "if a[:2] == ['sch', 'erc']:",
+        "if '--mirror' in a:\n    sys.exit(1)\nelif a[:2] == ['sch', 'erc']:",
+    ))
+    result = run_job(project, tmp_path / "out", "manufacturing")
+    assert result["status"] == "failed"
+    assert not list((tmp_path / "out").glob("assembly*"))
 
 
 @pytest.mark.parametrize("kind", ["preview", "manufacturing"])
@@ -246,6 +260,7 @@ def test_board_exports_follow_refill(project, tmp_path, fake_cli, kind):
     drc_index = next(i for i, args in enumerate(commands) if args[:2] == ["pcb", "drc"])
     assert {"--refill-zones", "--save-board"} <= set(commands[drc_index])
     assert any(args[:2] in (["pcb", "export"], ["pcb", "render"]) for args in commands)
+    assert all("--include-silkscreen" in args for args in commands if args[:3] == ["pcb", "export", "glb"])
     assert all(i > drc_index for i, args in enumerate(commands)
                if args[:2] in (["pcb", "export"], ["pcb", "render"]))
 

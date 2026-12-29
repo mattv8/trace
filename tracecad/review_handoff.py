@@ -16,7 +16,7 @@ OTHER = {
     "routing": "routing", "simulation_spec": "simulation", "simulation": "simulation",
     "width": "board size", "height": "board size", "layers": "layers", "constraints": "constraints",
     "rules": "rules", "schematic_groups": "schematic groups", "autoroute": "automatic routing",
-    "non_programmable": "chips without firmware",
+    "non_programmable": "chips without firmware", "silkscreen": "labels",
 }
 HEADLINE_LENGTH = 240
 

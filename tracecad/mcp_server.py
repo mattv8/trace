@@ -242,6 +242,21 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         return notes.edit(store, name, id, text, version, agent=True)
 
     @expose
+    @expose
+    def pcb_silkscreen(name: str, expected: str, texts: list[dict]) -> dict:
+        """Replace all board labels; [] removes them. Copper stays as it is.
+
+        At most 64 unique ids matching [a-z0-9-]{1,64}; text is 1..64 characters on one line, using Latin, Greek
+        or Cyrillic letters, digits, punctuation, arrows and common technical symbols, without braces. x and y are the text centre
+        in mm from the board's top-left, y down. height defaults to 1.0 mm (0.8..20); line_width defaults to
+        15% of height, at least 0.15 mm (maximum a quarter of height). rotation is 0, 90, 180 or 270 degrees
+        clockwise as read on the printed side, default 0; side is top or bottom, default top.
+        pin-review, every pcbway-* and overhang-* record, and every record with a rule except measurement-only rules
+        reopen and must be settled or written up again. Run pcb_validate to
+        report text over pads, mask openings or the board edge.
+        """
+        return jobs.refreshed(store.save({**design_at(name, expected), "silkscreen": texts}, expected))
+
     def project_note_remove(name: str, id: str, version: int) -> dict:
         """Permanently remove an agent's note; pass the version you read."""
         return notes.remove(store, name, id, version, agent=True)
