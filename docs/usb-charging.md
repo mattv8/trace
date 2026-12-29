@@ -10,7 +10,10 @@ Run the `recover` transient in Lab for both the `usb100` and `external-ilim`
 corners. The former drives EN2 low; the latter drives it to 3.3 V, with EN1
 low in both. R1 is 19.2 kΩ and the switch's `current_scale` is 0.68: the
 modeled low corner of its nominal 50 mA setting is about 34 mA. R2 is 3 kΩ,
-and R3 is 1 kΩ. Pull-ups on PGOOD, CHG and FLT are 100 kΩ; PGOOD and VIN are
+and R3 is 1 kΩ. Both models taper their ILIM sensing current as their input
+voltage falls, so an unpowered input doesn't drive the setting resistor.
+They account for that taper when calculating the programmed limit.
+Pull-ups on PGOOD, CHG and FLT are 100 kΩ; PGOOD and VIN are
 observed, not driven. The 1 kΩ system resistor is always present.
 
 The cell is a fixed 2.7 V source in series with 0.1 Ω, not a battery chemistry

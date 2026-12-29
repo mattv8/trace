@@ -5,6 +5,12 @@ from typing import ClassVar
 from .power_path import _gate, _validate
 
 
+def _setting_voltage(ilim, gnd, powered):
+    # Undo the bias taper before inferring resistance. Near lockout the lower pin
+    # voltage must not raise the programmed limit. Bound division when the bias is off.
+    return f"max(0.001,v({ilim},{gnd})/max(1e-9,{powered}))"
+
+
 class TPS22950:
     TERMINALS = ("on", "vin", "gnd", "ilim", "vout", "flt")
     CURRENTS = ("input",)
@@ -14,7 +20,7 @@ class TPS22950:
     LIMITATIONS = (
         ("TPS22950C steady-state approximation. Connect ILIM to ground through 19.2 kΩ for 50 mA; "
         "current_scale 0.68 and 1.32 give the low and high corners at that setting."),
-        ("Ideal reverse blocking, assumed 0.1 Ω path and 10 µA ILIM sensing current. No timing, thermal "
+        ("Ideal reverse blocking, assumed 0.1 Ω path and 10 µA ILIM sensing current with VIN powered. No timing, thermal "
         "shutdown, retry, discharge or FLT response. Not a model of the latch-off variant."),
     )
 
@@ -26,11 +32,12 @@ class TPS22950:
     def emit(part, index, fault):
         on, vin, gnd, ilim, out, flt = part.nodes
         scale = part.parameters["current_scale"]
-        # 10 µA through R gives R(kΩ) = 100 V. Normalize the fit to the tabulated 19.2 kΩ point.
-        limit = f"min(2,0.05*{scale:.17g}*(0.192/max(0.001,v({ilim},{gnd})))^1.072)"
-        enabled = _gate(f"v({on},{gnd})", 1) + "*" + _gate(f"v({vin},{gnd})", 1.8)
+        powered = _gate(f"v({vin},{gnd})", 1.8)
+        # At full bias 10 µA through 19.2 kΩ gives 0.192 V.
+        limit = f"min(2,0.05*{scale:.17g}*(0.192/{_setting_voltage(ilim, gnd, powered)})^1.072)"
+        enabled = _gate(f"v({on},{gnd})", 1) + "*" + powered
         return [
-            f"isetlimit{index} {gnd} {ilim} 10u",
+            f"bsetlimit{index} {gnd} {ilim} i=10u*{powered}",
             f"rsetlimit{index} {ilim} {gnd} 1g",
             f"rflag{index} {flt} {gnd} 1g",
             f"vinputz{index} {vin} swinz{index} 0",
@@ -50,7 +57,7 @@ class BQ24074:
         "Positive battery current charges the cell. Use a separate cell model or stated terminal voltage."),
         ("PGOOD and CHG are open drain, without deglitch. No timers, termination, temperature, faults or "
         "battery chemistry. TS is assumed valid. TMR, ITERM and TS have only numerical bleeds."),
-        ("Typical limits. Smoothed transitions, 0.2 Ω pass and supplement paths, 100 µA ILIM sensing and "
+        ("Typical limits. Smoothed transitions, 0.2 Ω pass and supplement paths, 100 µA ILIM sensing with IN powered and "
         "a 0.1 V load-priority band are approximations. Check the example land pattern against the package."),
         ("For current-limited startup, use a transient with external IN, OUT and BAT bypass capacitors and "
          "declared initial voltages. External ILIM has no USB input-voltage regulation. A weak source can "
@@ -69,9 +76,10 @@ class BQ24074:
         ts, bat, bat2, ce, en2, en1, pg, gnd, chg, out, out2, ilim, vin, tmr, term, iset, ep = part.nodes
         usb = f"(1-{_gate(f'v({en2},{gnd})', 1)})"
         high = _gate(f"v({en1},{gnd})", 1)
-        valid = f"({_gate(f'v({vin},{gnd})', 3.3)}*{_gate(f'v({vin},{bat})', 0.08)})"
+        powered = _gate(f"v({vin},{gnd})", 3.3)
+        valid = f"({powered}*{_gate(f'v({vin},{bat})', 0.08)})"
         usb_limit = f"((0.095+0.38*{high})*min(1,max(0,(v({vin},{gnd})-4.45)/0.1)))"
-        external = f"((1-{high})*min(1.5,0.155/max(0.001,v({ilim},{gnd}))))"
+        external = f"((1-{high})*min(1.5,0.155/{_setting_voltage(ilim, gnd, powered)}))"
         limit = f"({usb}*{usb_limit}+(1-{usb})*{external})"
         demand = f"max(0,min(v({vin},{out})/0.2,(4.4-v({out},{gnd}))/0.02))"
         # ISET mirrors 1/400 of charge current. Its two setpoints correspond to 88 and 890 AΩ.
@@ -90,7 +98,7 @@ class BQ24074:
                 [(bat, bat2), (out, out2), (ep, gnd)]) if a != b),
             *(f"rbq{n}z{index} {pin} {gnd} 1g" for n, pin in enumerate(
                 [ts, tmr, term, ilim, iset, out, bat, chg, pg, vin]) if pin != gnd),
-            f"ibqlimit{index} {gnd} {ilim} 100u",
+            f"bbqlimit{index} {gnd} {ilim} i=100u*{powered}",
             f"vinputz{index} {vin} bqinz{index} 0",
             f"bbqpass{index} bqinz{index} {out} i={valid}*min({limit},{demand})",
             f"vbatteryz{index} bqbatz{index} {bat} 0",

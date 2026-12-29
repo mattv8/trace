@@ -66,8 +66,9 @@ _CONVERTER_START = StartFacts(rests=("sw",))
 _SUPERVISOR_START = StartFacts(feeds=((("gnd",), "reset"),), settled_delays=True)
 _AMPLIFIER_START = StartFacts(feeds=((("vp", "vn"), "out"),))
 _START_FACTS = {
-    "tps22950": StartFacts(feeds=((("vin",), "vout"),)),
-    "bq24074": StartFacts(feeds=((("in",), "out"), (("bat",), "out"), (("out",), "bat"),
+    "tps22950": StartFacts(feeds=((("vin",), "vout"), (("vin", "gnd"), "ilim"))),
+    "bq24074": StartFacts(feeds=((("in",), "out"), (("bat",), "out"),
+                                 *((("in", "vss"), pin) for pin in ("bat", "ilim", "iset", "pgood", "chg")),
                                  *_among("out", "out2"), *_among("bat", "bat2"))),
     "aqy212sx": StartFacts(feeds=(*_among("anode", "cathode"), *_among("a", "b")), sides=(("anode", "cathode"), ("a", "b")),
                            opened={"led_open": 0, "contact_open": 1}, shorted={"contact_short": 1}, settled_delays=True),

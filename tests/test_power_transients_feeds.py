@@ -214,6 +214,23 @@ def test_a_part_holds_what_it_states_to_rest(kind, terminal):
     assert starts == pytest.approx([0.0, 0.1], abs=0.02)
 
 
+@pytest.mark.parametrize("pin", ["chg", "pgood"])
+def test_charger_status_needs_a_standing_input(pin):
+    rails = {name: "GND" for name in models.inspect("bq24074")["terminals"] if name not in TIED and name != pin}
+    rails.update({"vss": "N5", "in": "BEHIND"})
+    parts, declared = _cell("bq24074", pin, rails, "FLAG")
+    parts["L1"] = part("inductor", "10uH", p="BEHIND", n="P5")
+    assert "CFLAG (FLAG to GND)" in _refusal("FLAG", (parts, declared))
+
+
+def test_charger_output_alone_cannot_charge_the_cell():
+    around = {pin: "GND" for pin in models.inspect("bq24074")["terminals"] if pin not in TIED and pin != "bat"}
+    around.update(out="P5", out2="P5")
+    cell = _cell("bq24074", "bat", around, "CELL")
+    assert abs(_voltages({"CELL": cell}, coil=False)["CELL"]) < FED_V
+    assert "CCELL (CELL to GND)" in _refusal("CELL", cell)
+
+
 def test_a_chip_does_not_feed_its_own_ground_pin():
     """An analog ground behind a ferrite. The regulator would pull it to -3.3 V, because its output is held at 0 V."""
     parts = {"U1": part("regulator", **{"in": "P5", "gnd": "AGND", "out": "OUT"}), "L1": part("inductor", "10uH", p="AGND", n="GND"),

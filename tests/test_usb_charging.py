@@ -1,6 +1,7 @@
 import shutil
 
 import pytest
+from power_transients_reference import circuit, part, run
 
 from tracecad.sim import models, service
 
@@ -60,6 +61,47 @@ def test_charger_maps_multi_digit_pads():
     assert charger["pin_map"]["in"] == "13"
     assert charger["pin_map"]["iset"] == "16"
     assert not charger["qualification_eligible"]
+
+
+@REQUIRES_NGSPICE
+@pytest.mark.parametrize("usb_v,expected", [(0, (0, 0)), (5, (0.192, 0.3))])
+def test_current_limit_pins_only_source_sense_current_with_input_power(usb_v, expected):
+    board = charging_board(0, 1000)
+    bench = board["simulation_spec"]["testbenches"][0]
+    next(source for source in bench["sources"] if source["id"] == "usb")["value"] = usb_v
+    bench["probes"] = [{"id": name, "kind": "voltage", "net": name} for name in ("SET", "LIM")]
+    _, tail = recover(board)
+    for name, volts in zip(("SET", "LIM"), expected, strict=True):
+        assert_band(tail[name], volts - 1e-4, volts + 1e-4)
+
+
+@REQUIRES_NGSPICE
+@pytest.mark.parametrize("vin,expected_ma", [(1.726, 2.46), (1.8, 25)])
+def test_switch_lockout_reduces_the_programmed_50_ma_limit(vin, expected_ma):
+    parts = {
+        "U1": part("tps22950", on="USB", vin="USB", gnd="GND", ilim="SET", vout="OUT", flt="FLT"),
+        "R1": part("resistor", "19200", p="SET", n="GND"),
+        "R2": part("resistor", "10", p="OUT", n="GND"),
+    }
+    bench = {"duration_s": 1e-6, "step_s": 1e-8,
+             "sources": [{"id": "usb", "net": "USB", "kind": "dc", "value": vin}],
+             "probes": [{"id": "i", "kind": "device_current", "ref": "U1", "observable": "input"}]}
+    current = run(circuit(parts, bench)).traces["i"]
+    assert_band(current, (expected_ma - 0.05) / 1000, (expected_ma + 0.05) / 1000)
+
+
+@REQUIRES_NGSPICE
+def test_charger_half_on_at_lockout_supplies_half_the_external_current_limit():
+    pins = dict.fromkeys(models.inspect("bq24074")["terminals"], "GND")
+    pins.update({"in": "USB", "out": "SYS", "out2": "SYS", "bat": "BAT", "bat2": "BAT", "en2": "USB", "ilim": "LIM"})
+    parts = {"U1": part("bq24074", **pins), "R1": part("resistor", "3k", p="LIM", n="GND"),
+             "R2": part("resistor", "4", p="SYS", n="GND")}
+    bench = {"duration_s": 1e-6, "step_s": 1e-8,
+             "sources": [{"id": "usb", "net": "USB", "kind": "dc", "value": 3.3},
+                         {"id": "cell", "net": "BAT", "kind": "dc", "value": 2.7}],
+             "probes": [{"id": "i", "kind": "device_current", "ref": "U1", "observable": "input"}]}
+    current = run(circuit(parts, bench)).traces["i"]
+    assert_band(current, 0.257, 0.259)
 
 
 @REQUIRES_NGSPICE

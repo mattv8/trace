@@ -34,7 +34,7 @@ Ask your agent to use `simulation_campaign_create` with your saved benches and a
 
 ![The USB recovery campaign has one completed case and one missing corner](shot:campaign)
 
-The [USB charging example](https://github.com/mattv8/trace/blob/development/docs/usb-charging.md) compares two charger modes under a weak source. A case with no assertions is unknown even when the solver finishes. Campaigns do not qualify the board.
+The [USB charging example](https://github.com/mattv8/trace/blob/development/docs/usb-charging.md) compares two charger modes under a weak source. Near input lockout, the simulated ILIM pin voltage falls even with the same setting resistor. Check the input current before and after the load step. A case with no assertions is unknown even when the solver finishes. Campaigns do not qualify the board.
 
 ## Next
 
