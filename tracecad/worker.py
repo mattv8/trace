@@ -2,6 +2,7 @@
 
 import csv
 import json
+import logging
 import math
 import os
 import re
@@ -21,10 +22,15 @@ from pypdf.errors import PyPdfError
 from shapely.geometry import Polygon, box
 
 from . import routed_paths
+from .assembly_checks import assembly_findings
 from .kicad_libraries import prepare_libraries
 from .manufacturing import qualify
+from .sim import host
 from .sim.parasitics.board_check import board_findings
 from .sim.parity import board_parity, manufacturing_parity
+
+logger = logging.getLogger(__name__)
+KICAD_LOCK = "kicad.lock"
 
 TIMEOUT_SECONDS = 45
 ASK_SECONDS = 1.0  # How often a longer limit is asked for again.
@@ -160,6 +166,27 @@ def _finding(severity: str, code: str, message: str) -> dict:
     return {"severity": severity, "code": code, "message": message}
 
 
+def _cgroup_oom_kills() -> tuple[Path, int] | None:
+    try:
+        chains = [chain for chain in host._cgroup_chains("memory") if chain.kind == "v2" and chain.resolved]
+        if len(chains) != 1:
+            return None
+        directory = chains[0].directories[-1]
+        try:
+            path = directory / "memory.events.local"
+            text = path.read_text()
+        except OSError:
+            path = directory / "memory.events"
+            text = path.read_text()
+        for line in text.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] == "oom_kill" and parts[1].isascii() and parts[1].isdecimal():
+                return path, int(parts[1])
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def _violation_message(violation: dict) -> str:
     message = str(violation.get("description", violation.get("message", "KiCad violation")))
     items = violation.get("items", [])
@@ -237,6 +264,10 @@ def _ground_plane_findings(board: Path, design: dict) -> list[dict]:
 class KicadKilled(RuntimeError):
     """KiCad was ended from outside, usually by the kernel for lack of memory, which says nothing about the board."""
 
+    def __init__(self, *args, memory: bool = False):
+        super().__init__(*args)
+        self.memory = memory
+
 
 class KicadTooSlow(RuntimeError):
     """KiCad did not end within its time, which says nothing about the board either."""
@@ -254,6 +285,7 @@ class _Job:
         self.board_filled = False
         self.kicad_killed = False
         self.kicad_too_slow = False
+        self.termination: dict | None = None
 
     def _wait(self, process: subprocess.Popen) -> int:
         deadline = time.monotonic() + TIMEOUT_SECONDS
@@ -266,6 +298,7 @@ class _Job:
 
     def command(self, args: list[str], label: str) -> bool:
         output = bytearray()
+        oom_before = _cgroup_oom_kills()
 
         def drain(stream) -> None:
             while chunk := stream.read(4096):
@@ -281,28 +314,64 @@ class _Job:
                     **{key: os.environ[key] for key in ("KICAD10_FOOTPRINT_DIR", "KICAD10_3DMODEL_DIR") if key in os.environ},
                 },
             )
-            reader = threading.Thread(target=drain, args=(process.stdout,), daemon=True)
-            reader.start()
             try:
-                returncode = self._wait(process)
-            except subprocess.TimeoutExpired:
-                self.kicad_too_slow = True
+                reader = threading.Thread(target=drain, args=(process.stdout,), daemon=True)
+                reader.start()
+                try:
+                    returncode = self._wait(process)
+                except subprocess.TimeoutExpired:
+                    self.kicad_too_slow = True
+                    process.kill()
+                    process.wait()
+                    raise
+                finally:
+                    reader.join(timeout=1)
+            except (KeyboardInterrupt, SystemExit) as exc:
                 process.kill()
                 process.wait()
+                self.termination = {"kind": "cancelled", "step": label, "transient": True}
+                self.findings.append(_finding("error", "kicad_command_failed", f"{label}: KiCad stopped (cancelled)"))
+                self.failed = True
+                exc.kicad_cancellation = {"findings": self.findings, "termination": self.termination}
                 raise
-            finally:
-                reader.join(timeout=1)
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except subprocess.TimeoutExpired:
+            if self.termination is None or self.termination.get("transient"):
+                self.termination = {"kind": "timeout", "step": label, "transient": False}
+            self.findings.append(_finding("error", "kicad_command_failed", f"{label}: KiCad stopped (time limit)"))
+            self.failed = True
+            return False
+        except OSError as exc:
+            if self.termination is None or self.termination.get("transient"):
+                self.termination = {"kind": "unknown", "step": label, "transient": False}
             self.findings.append(_finding("error", "kicad_command_failed", f"{label}: {type(exc).__name__}"))
             self.failed = True
             return False
         if returncode != 0:
-            self.kicad_killed |= returncode == -signal.SIGKILL
-            detail = bytes(output).decode("utf-8", errors="replace").strip()
-            self.findings.append(_finding("error", "kicad_command_failed", f"{label}: KiCad exited {returncode}" + (f": {detail}" if detail else "")))
+            oom_after = _cgroup_oom_kills()
+            if returncode == -signal.SIGKILL:
+                self.kicad_killed = True
+                memory = (oom_before is not None and oom_after is not None
+                          and oom_before[0] == oom_after[0] and oom_after[1] > oom_before[1])
+                kind = "memory" if memory else "signal"
+                message = f"{label}: KiCad stopped (memory limit)" if memory else f"{label}: KiCad stopped (signal {int(signal.SIGKILL)})"
+                term = {"kind": kind, "step": label, "signal": int(signal.SIGKILL), "transient": True}
+            elif returncode < 0:
+                sig = -returncode
+                message = f"{label}: KiCad stopped (signal {sig})"
+                term = {"kind": "signal", "step": label, "signal": sig,
+                        "transient": sig in (int(signal.SIGKILL), int(signal.SIGTERM))}
+            else:
+                message = f"{label}: KiCad stopped (exited {returncode})"
+                term = {"kind": "exit", "step": label, "exit_code": returncode, "transient": False}
+            logger.debug("KiCad %s stopped: kind=%s returncode=%d", label, term["kind"], returncode)
+            if self.termination is None or (self.termination.get("transient") and not term["transient"]):
+                self.termination = term
+            self.findings.append(_finding("error", "kicad_command_failed", message))
             self.failed = True
             return False
         if label == "parity.json" and b"failed to fetch schematic netlist" in bytes(output).lower():
+            if self.termination is None or self.termination.get("transient"):
+                self.termination = {"kind": "unknown", "step": label, "transient": False}
             self.findings.append(_finding("error", "parity_unavailable", "KiCad could not run schematic parity checks"))
             self.failed = True
         return True
@@ -323,9 +392,11 @@ class _Job:
     def export_optional(self, args: list[str], name: str) -> None:
         """Export a file that the board house does not need: a failure is a warning and does not fail the job."""
         failed_before = self.failed
+        termination_before = self.termination
         findings_before = len(self.findings)
         self.export(args, name)
         self.failed = failed_before
+        self.termination = termination_before
         for finding in self.findings[findings_before:]:
             finding["severity"] = "warning"
 
@@ -561,7 +632,7 @@ def fill_zones(source: Path, target: Path, seconds_left: Callable[[], float]) ->
         job = _Job(str(Path(executable).resolve()), work, artifacts, seconds_left)
         job.fill_zones()
         if job.kicad_killed:
-            raise KicadKilled
+            raise KicadKilled(memory=bool(job.termination and job.termination.get("kind") == "memory"))
         if job.kicad_too_slow:
             raise KicadTooSlow
         if not job.board_filled:
@@ -641,6 +712,7 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
                 job.preview(layers)
             elif kind == "manufacturing" and job.board_filled:
                 job.manufacturing(layers)
+                job.findings.extend(assembly_findings(design, board_path, artifacts))
                 if job.failed and not any(item.get("severity") == "error" for item in job.findings):
                     job.findings.append(_finding("error", "job_failed", "Native manufacturing job failed"))
                 kwargs = {"firmware": firmware}
@@ -652,9 +724,12 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
                     raise ValueError("invalid or oversized job artifact")
                 shutil.copyfile(path, out / path.name)
             status = "failed" if job.failed else "partial" if job.findings else "ready"
-            # Optional: warnings about simulated copper change neither the status nor any file.
+            # Optional: advisory warnings about assembly and simulated copper change neither the status nor any file.
+            advisory = assembly_findings(design, board_path, None) if kind == "checks" and job.board_filled and not job.failed else []
             copper = board_findings(design, work / "board.kicad_pcb") if job.board_filled and not job.failed else []
-            result = {"status": status, "findings": [*job.findings, *copper]}
+            result = {"status": status, "findings": [*job.findings, *advisory, *copper]}
+            if job.termination is not None:
+                result["termination"] = job.termination
             if routed is not None:
                 result["routed_paths"] = routed
             if gate:

@@ -23,7 +23,7 @@ from .manufacturing import (
     _digest,
     verify_first_article,
 )
-from .worker import MAX_FILE_BYTES, run_job
+from .worker import KICAD_LOCK, MAX_FILE_BYTES, run_job
 
 logger = logging.getLogger(__name__)
 
@@ -264,6 +264,24 @@ class Jobs:
             raise ValueError("invalid release")
         return self._submit(name, revision, kind, release=release)
 
+    def retry_transient(self, name: str, job_id: str) -> dict:
+        try:
+            try:
+                job = self.get(name, job_id)
+            except FileNotFoundError:
+                raise ValueError("job does not exist") from None
+            termination = job.get("termination")
+            if job.get("status") != "failed" or not isinstance(termination, dict) or termination.get("transient") is not True:
+                raise ValueError("job is not a transient failure")
+            if job["kind"] == "route_candidate":
+                return self._submit(name, job["revision"], "route_candidate", self._directory(name, job_id) / "candidate",
+                                    changes=job.get("changes"), generation_findings=job.get("generation_findings"),
+                                    expected_digests=job.get("source_digests") or {})
+            return self.submit(name, job["revision"], job["kind"], release=job.get("release", "production"))
+        except OSError as exc:
+            logger.debug("retry_transient %s %s", job_id, type(exc).__name__)
+            raise ValueError("Retry failed due to a storage error") from None
+
     def candidates(self, name: str, revision: str) -> list[dict]:
         """Unpublished proposals are never included with the revision's own checks."""
         self._revision(name, revision)
@@ -272,6 +290,8 @@ class Jobs:
         result = []
         for job in sorted(proposals, key=lambda job: job["created_at"], reverse=True)[:8]:
             row = {key: job[key] for key in ("id", "revision", "status", "changes")}
+            if "termination" in job:
+                row["termination"] = job["termination"]
             row["findings"] = [*job.get("generation_findings", []), *job["findings"]]
             result.append(row)
         return result
@@ -282,7 +302,7 @@ class Jobs:
 
     def _submit(self, name: str, revision: str, kind: str, source: Path | None = None, *,
                 release: str = "production", changes: dict | None = None,
-                generation_findings: list[dict] | None = None) -> dict:
+                generation_findings: list[dict] | None = None, expected_digests: dict | None = None) -> dict:
         from .identity.accounting import submit_job
 
         self._revision(name, revision)
@@ -322,6 +342,8 @@ class Jobs:
                         job["source_digests"] = {
                             filename: _digest(candidate / filename) for filename in SOURCE_FILES
                         }
+                        if expected_digests is not None and job["source_digests"] != expected_digests:
+                            raise ValueError("route candidate inputs changed")
                     _write_job(directory / "job.json", job)
             except BaseException:
                 if created:
@@ -415,6 +437,7 @@ class Jobs:
                         and other["created_at"] >= job["created_at"]
                         for other in self._jobs(directory.parent))
             try:
+                from .manufacturing import _has_native_reports, _native_checks
                 from .pcbway import _firmware_reasons, _simulation_reasons
 
                 current = self._firmware(name, job["revision"])
@@ -422,6 +445,9 @@ class Jobs:
                 evidence_stale = (gate.get("firmware_binding") != current
                                   or gate.get("firmware") != current.get("evaluation")
                                   or bool(_firmware_reasons(design, job["revision"], current)))
+                files_dir = directory / "files"
+                if _has_native_reports(files_dir) and _native_checks(files_dir, [])["state"] == "unknown":
+                    raise FileNotFoundError(FIRST_ARTICLE_SUBMISSION if job.get("release") == "first_article" else SUBMISSION)
                 if job.get("release") == "first_article":
                     self._verify_approval(directory, job, design, current)
                     if design.get("simulation_spec") is not None:
@@ -548,6 +574,11 @@ class Jobs:
             with (_lock(directory.parent / ".queue.lock"),
                   self.store.release_read(name, revision) as design,
                   ledger.frozen(revision) as snapshot):
+                from .manufacturing import _has_native_reports, _native_checks
+
+                files_dir = directory / "files"
+                if _has_native_reports(files_dir) and _native_checks(files_dir, [])["state"] == "unknown":
+                    raise FileNotFoundError(filename)
                 if not prototype:
                     self._verify_model_gate(directory, design, revision, gate)
                 newer = any(other.get("kind") == "manufacturing" and other.get("revision") == revision
@@ -660,6 +691,7 @@ class Jobs:
         job.pop("duration_ms", None)
         job.pop("gate", None)
         job.pop("routed_paths", None)
+        job.pop("termination", None)
         _write_job(directory / "job.json", job)
         try:
             if job["kind"] not in KINDS | {"route_candidate"}:
@@ -682,10 +714,10 @@ class Jobs:
                     if digests != job.get("source_digests"):
                         raise ValueError("route candidate inputs changed")
                 self._revision(name, job["revision"])
+                options = {}
                 if job["kind"] == "manufacturing":
                     findings = _judged_today(self.store.inspect(name, job["revision"]))
                     firmware = self._firmware(name, job["revision"])
-                    options = {}
                     if job.get("release") == "first_article":
                         project = self.store.inspect(name)
                         proposed = first_article.proposal(project["design"], job["revision"], firmware)
@@ -696,10 +728,10 @@ class Jobs:
                         options["first_article"] = approval
                     elif job.get("release", "production") != "production" or "first_article" in job:
                         raise ValueError("Invalid manufacturing release")
-                    result = run_job(source_copy, output, job["kind"], generation_findings=findings,
-                                     revision=job["revision"], firmware=firmware, **options)
-                else:
-                    result = run_job(source_copy, output, job["kind"])
+                    options.update(generation_findings=findings, revision=job["revision"], firmware=firmware)
+
+                with _lock(Path(self.store.root) / "locks" / KICAD_LOCK):
+                    result = run_job(source_copy, output, job["kind"], **options)
                 if job["kind"] == "route_candidate" and any(
                     not _regular_file(source_copy / filename) or _digest(source_copy / filename) != digests[filename]
                     for filename in SOURCE_FILES
@@ -720,6 +752,8 @@ class Jobs:
                         shutil.copyfile(path, files / path.name)
                 job.update(status=result["status"], findings=_stamp_findings(result["findings"], job["revision"]),
                            files=sorted(path.name for path in files.iterdir()))
+                if isinstance(result.get("termination"), dict):
+                    job["termination"] = result["termination"]
                 if "gate" in result:
                     job["gate"] = {**result["gate"], "job_id": job["id"]}
                 if "routed_paths" in result:
@@ -728,6 +762,15 @@ class Jobs:
             error_type = type(exc).__name__
             job.update(status="failed", findings=[{"severity": "error", "code": "job_failed",
                                                     "message": str(exc)}], files=[])
+        except (KeyboardInterrupt, SystemExit) as exc:
+            cancellation = getattr(exc, "kicad_cancellation", None)
+            cancellation = cancellation or {"findings": [], "termination": {
+                "kind": "cancelled", "step": "queue", "transient": True}}
+            job.update(status="failed", findings=_stamp_findings(cancellation["findings"], job["revision"]),
+                       termination=cancellation["termination"], files=[])
+            job.update(finished_at=int(time.time()), duration_ms=int((time.monotonic() - started) * 1000))
+            _write_job(directory / "job.json", job)
+            raise
         job.update(finished_at=int(time.time()), duration_ms=int((time.monotonic() - started) * 1000))
         _write_job(directory / "job.json", job)
         level = {"ready": logging.INFO, "partial": logging.WARNING, "failed": logging.ERROR}[job["status"]]

@@ -533,6 +533,78 @@ def _call_as(server, dsn: str, user_id: str | None, tool: str, **arguments):
     return json.loads(result[0].text)
 
 
+def test_job_retry_redacts_storage_errors(tmp_path, monkeypatch, caplog):
+    import logging
+
+    from tracecad.jobs import Jobs
+
+    def fail(*args):
+        raise OSError("/secret/host/path/job.json")
+
+    monkeypatch.setattr(Jobs, "get", fail)
+    caplog.set_level(logging.DEBUG)
+    server = create_server(Store(tmp_path), hosted=True)
+    with pytest.raises(Exception, match="Retry failed due to a storage error") as error:
+        _call_as(server, "", None, "job_retry", name="project", job_id="a" * 32)
+    assert "/secret/host/path" not in str(error.value)
+    assert "/secret/host/path" not in caplog.text
+
+
+def test_job_retry_guard_uses_write_capability(tmp_path, monkeypatch):
+    from tracecad.identity import tool_policy
+
+    role = {"value": "viewer"}
+
+    def authorize(name, capability):
+        assert name == "amplifier" and capability == "write"
+        if role["value"] == "viewer":
+            raise PermissionError("denied")
+
+    monkeypatch.setattr(tool_policy, "authorize", authorize)
+    assert "job_retry" in _tool_names(create_server(Store(tmp_path), hosted=True))
+    assert tool_policy.HOSTED_TOOLS["job_retry"] == "write"
+    with pytest.raises(PermissionError):
+        tool_policy.authorize_call("job_retry", {"name": "amplifier"})
+    for role["value"] in ("editor", "owner"):
+        tool_policy.authorize_call("job_retry", {"name": "amplifier"})
+
+
+def test_job_retry_hosted_permissions(identity_db, tmp_path):
+    from tracecad.identity import tool_policy
+    from tracecad.identity.db import connect, now
+
+    users = {role: _user(identity_db, f"{role}@retry.example") for role in ("owner", "editor", "viewer")}
+    raw = Store(tmp_path)
+    server = create_server(ScopedStore(raw), hosted=True)
+    assert "job_retry" in _tool_names(server)
+    assert tool_policy.HOSTED_TOOLS["job_retry"] == "write"
+    revision = _call_as(server, identity_db, users["owner"], "project_create", design=example("amplifier"))["revision"]
+    with connect(identity_db, write=True) as conn:
+        project_id = conn.execute("SELECT id FROM projects WHERE slug = %s", ("amplifier",)).fetchone()["id"]
+        for role in ("viewer", "editor"):
+            conn.execute(
+                """INSERT INTO project_members (project_id, user_id, role, granted_by, created_at, updated_at)
+                   VALUES (%s, %s, %s, %s, %s, %s)""",
+                (project_id, users[role], role, users["owner"], now(), now()),
+            )
+    identifier = "a" * 32
+    directory = raw.job_dir("amplifier", identifier)
+    directory.mkdir(parents=True)
+    old = {"id": identifier, "revision": revision, "kind": "preview", "status": "failed",
+           "termination": {"kind": "memory", "transient": True}}
+    (directory / "job.json").write_text(json.dumps(old))
+    args = {"name": "amplifier", "job_id": identifier}
+    with pytest.raises(Exception, match="insufficient project permissions"):
+        _call_as(server, identity_db, users["viewer"], "job_retry", **args)
+    for role in ("editor", "owner"):
+        retry = _call_as(server, identity_db, users[role], "job_retry", **args)
+        assert retry["status"] == "queued" and retry["id"] != identifier
+    assert json.loads((directory / "job.json").read_text()) == old
+    (directory / "job.json").write_text(json.dumps({**old, "termination": {"transient": False}}))
+    with pytest.raises(Exception, match="transient"):
+        _call_as(server, identity_db, users["editor"], "job_retry", **args)
+
+
 def test_hosted_calls_are_isolated_by_request_principal(identity_db, tmp_path):
     alice = _user(identity_db, "alice@example.test")
     bob = _user(identity_db, "bob@example.test")

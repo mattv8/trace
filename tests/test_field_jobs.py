@@ -304,7 +304,7 @@ def test_a_preview_does_not_end_the_filling_of_the_command_line(project, run, ki
 
 
 @pytest.mark.parametrize(("ending", "state", "code", "words"), [
-    ("kill -9 $$", "failed", "TOO_LARGE", "ran out of memory"),
+    ("kill -9 $$", "failed", "NOT_FILLED", "stopped from outside"),
     ("kill -SEGV $$", "refused", "NOT_FILLED", "could not fill"),
     ("exit 1", "refused", "NOT_FILLED", "could not fill"),
     ("exec sleep 30", "failed", "NOT_FILLED", "KiCad took too long to fill"),
@@ -323,6 +323,34 @@ def test_a_kicad_that_fails_alone_ends_the_calculation(project, run, kicad, monk
     assert field_store.start(project, NAME, result, {})["state"] == "waiting"
     assert lane.run_once()
     assert field_store.state(project, NAME, result)["state"] == "ready"
+
+
+def test_refill_lock_contention_defers_without_attempt(project, run, kicad):
+    result = run()
+    with field_jobs._exclusive(project, field_jobs.KICAD_LOCK) as lock:
+        assert lock is not None
+        assert field_jobs.FieldLane(project).run_once()
+    assert field_store.state(project, NAME, result)["state"] == "waiting"
+    assert field_store._row(project, NAME, result)["attempts"] == 0
+
+
+def test_memory_of_a_calculation_kicad_stop_reports_memory(monkeypatch):
+    import io
+
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"worker": 1}'))
+    monkeypatch.setattr(field_jobs, "_end_with", lambda *_: None)
+    monkeypatch.setattr(field_jobs, "_yield_to_others", lambda: None)
+    monkeypatch.setattr(field_jobs.os, "dup", lambda *_: 1)
+    monkeypatch.setattr(field_jobs.os, "dup2", lambda *_: None)
+    monkeypatch.setattr(field_jobs.os, "fdopen", lambda *_: output)
+
+    def killed(*_args):
+        raise field_jobs.KicadKilled(memory=True)
+
+    monkeypatch.setattr(field_jobs, "run_request", killed)
+    field_jobs.main(lambda: None)
+    assert "ran out of memory" in json.loads(output.getvalue())["reason"]
 
 
 def test_the_command_line_gives_up_while_a_kicad_job_stays_queued(project, run, kicad, tmp_path, monkeypatch, capsys):
@@ -344,10 +372,10 @@ def test_the_command_line_gives_up_while_a_kicad_job_stays_queued(project, run, 
     monkeypatch.setattr(sys, "argv", ["tracecad", "fields", NAME, "--options", "{}"])
     with pytest.raises(SystemExit) as ended:
         cli.main()
-    assert ended.value.code == 1 and "KiCad ran out of memory" in capsys.readouterr().out
+    assert ended.value.code == 1 and "KiCad was stopped from outside" in capsys.readouterr().out
     assert len(tries.read_text().split()) == field_jobs.MAX_ATTEMPTS
     state = field_store.state(project, NAME, result)
-    assert (state["state"], state["code"]) == ("failed", "TOO_LARGE")
+    assert (state["state"], state["code"]) == ("failed", "NOT_FILLED")
 
 
 WORKER = """
@@ -1206,7 +1234,7 @@ def test_traces_left_out_for_their_size_do_not_restart_the_calculation(project, 
 
 
 @pytest.mark.parametrize(("container", "machine", "mib"), [
-    (2048, 2048, 1400), (8192, 8192, 7544), (1024, 1024, 512), (None, 8192, 3072), (None, 131072, 32768)])
+    (2048, 2048, 1152), (8192, 8192, 7296), (1024, 1024, 512), (None, 8192, 3072), (None, 131072, 32768)])
 def test_the_memory_of_a_calculation_follows_that_of_its_container_or_machine(monkeypatch, container, machine, mib):
     monkeypatch.setattr(host, "container_memory_bytes", lambda: container and container * field_jobs.MIB)
     monkeypatch.setattr(host, "memory_bytes", lambda: machine * field_jobs.MIB)
