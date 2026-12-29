@@ -109,6 +109,21 @@ def _firmware_binding(design: dict, revision: str, snapshot: dict) -> dict:
             "evaluation": evaluate(design, revision, snapshot), "snapshot": {"runs": snapshot["runs"]}}
 
 
+def _judged_today(project: dict) -> list[dict]:
+    """Older sign-off revisions may have omitted checks now required for release."""
+    from .engine import review_findings
+
+    findings = project.get("findings", [])
+    design = project.get("design")
+    if not design:
+        return findings
+    review_codes = {"wiring_rule", "physical_only_evidence", "unverified_assumptions",
+                    "no_validation_profile", "footprint_review", "failed_measurement"}
+    native = [row for row in findings if row.get("code") not in review_codes
+              and not str(row.get("code", "")).startswith("open_")]
+    return native + review_findings({**design, "evidence": design.get("evidence") or []})
+
+
 def _withdraw(job: dict, message: str) -> dict:
     return {**job, "gate": {**job["gate"], "status": "blocked", "submission_files": [], "blockers": [{
         "step": "submission_package", "code": "stale", "message": message,
@@ -634,7 +649,7 @@ class Jobs:
                         raise ValueError("route candidate inputs changed")
                 self._revision(name, job["revision"])
                 if job["kind"] == "manufacturing":
-                    findings = self.store.inspect(name, job["revision"]).get("findings", [])
+                    findings = _judged_today(self.store.inspect(name, job["revision"]))
                     firmware = self._firmware(name, job["revision"])
                     options = {}
                     if job.get("release") == "first_article":

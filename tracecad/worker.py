@@ -535,7 +535,7 @@ class _Job:
                 cells = [str(component.get(key, "")) for key in ("ref", "value", "footprint", "mpn")]
                 writer.writerow(["'" + cell if cell.lstrip(" ").startswith(("=", "+", "-", "@", "\t", "\r", "\n")) else cell for cell in cells])
         self._assembly_drawing(design.get("silkscreen", []))
-        self.export_optional(["pcb", "export", "step", "board.kicad_pcb"], "board.step")
+        self.export(["pcb", "export", "step", "board.kicad_pcb"], "board.step")
 
 
 def fill_zones(source: Path, target: Path, seconds_left: Callable[[], float]) -> None:

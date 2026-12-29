@@ -41,6 +41,8 @@ Net = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_+./~-]{1,64}$")]
 Reference = Annotated[str, StringConstraints(pattern=r"^[A-Za-z]{1,8}[0-9]{1,6}$")]
 Pad = Annotated[str, StringConstraints(pattern=r"^[A-Za-z]{1,8}[0-9]{1,6}\.[A-Za-z0-9_.-]{1,12}$")]
 Category = Literal["task", "requirement", "decision", "question", "datasheet", "calculation", "measurement"]
+DispositionLine = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
+FootprintId = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,39}$")]
 MIN_TEXT_HEIGHT_MM = 0.8
 MIN_TEXT_LINE_MM = 0.15
 # Characters that KiCad's font draws. KiCad reads braces as variables or markup.
@@ -191,13 +193,11 @@ class Disposition(Record):
     responsible: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)] = Field(
         description="The person or role responsible for the next action."
     )
-    action: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)] = Field(
-        description="The one action that remains."
-    )
-    risk: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)] | None = Field(
+    action: DispositionLine = Field(description="The one action that remains.")
+    risk: DispositionLine | None = Field(
         default=None, description="What could happen if the measurement or decision is left open."
     )
-    limit: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)] | None = Field(
+    limit: DispositionLine | None = Field(
         default=None, description="The measurement limit that decides, required for built-board work."
     )
 
@@ -314,7 +314,7 @@ class Design(Record):
     simulation: SimulationTarget | None = None
     simulation_spec: SimulationSpec | None = None
     components: list[Component] = Field(min_length=1, max_length=256)
-    project_footprints: dict[Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,39}$")], ProjectFootprint] | None = Field(default=None, max_length=32)
+    project_footprints: dict[FootprintId, ProjectFootprint] | None = Field(default=None, max_length=32)
     schematic_groups: dict[Label, Annotated[list[Reference], Field(max_length=256)]] = Field(
         default_factory=dict, max_length=256
     )

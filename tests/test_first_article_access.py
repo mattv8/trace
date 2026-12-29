@@ -105,12 +105,27 @@ def test_changed_characterizations_require_a_new_owner_decision(monkeypatch):
     from tracecad.first_article import proposal
 
     design = {"simulation_spec": {"bindings": {}}, "components": []}
-    monkeypatch.setattr("tracecad.sim.qualification.exploratory_models", lambda _: [])
+    monkeypatch.setattr("tracecad.sim.qualification.prototype_review", lambda _: ([], "operator"))
     initial = proposal(design, "r", {})
-    monkeypatch.setattr("tracecad.sim.qualification.exploratory_models", lambda _: ["U1 missing characterization"])
+    monkeypatch.setattr("tracecad.sim.qualification.prototype_review", lambda _: (["U1 missing characterization"], "operator"))
     updated = proposal(design, "r", {})
     assert updated["fingerprint"] != initial["fingerprint"]
     assert updated["exploratory"] == ["U1 missing characterization"]
+
+
+def test_operator_policy_change_invalidates_approval_even_with_identical_model_labels(monkeypatch):
+    from tracecad.first_article import proposal
+
+    design = {"simulation_spec": {"bindings": {}}, "components": []}
+    policy = {"solver_version": "ngspice-45", "compiled_sha256": ["a" * 64]}
+    monkeypatch.setattr("tracecad.sim.qualification._approval_for", lambda _: (policy, ""))
+    first = proposal(design, "r", {})
+    policy["solver_version"] = "ngspice-47"
+    newer = proposal(design, "r", {})
+    assert newer["exploratory"] == first["exploratory"]
+    assert newer["fingerprint"] != first["fingerprint"]
+    policy["compiled_sha256"] = ["b" * 64]
+    assert proposal(design, "r", {})["fingerprint"] != newer["fingerprint"]
 
 
 @pytest.mark.parametrize("status", ["signed_off", "needs_sign_off"])
@@ -147,3 +162,27 @@ def test_first_board_risk_survives_a_revision_and_proposal(tmp_path):
     head = store.save({**example("led-circuit"), "evidence": [record]}, None)
     saved = store.save({**head["design"], "notes": ["Updated notes"]}, head["revision"])
     assert deferrals(saved["design"])[0]["risk"] == record["disposition"]["risk"]
+
+
+def test_manufacturing_rechecks_a_revision_saved_under_the_old_review_policy(tmp_path, monkeypatch):
+    from test_submission import passive_design
+
+    store = Store(tmp_path)
+    design = passive_design()
+    design["evidence"] = [record for record in design["evidence"] if record["id"] != "engineering-review"]
+    head = store.save(design, None)
+    jobs = Jobs(store)
+    original = store.inspect
+    prior_warning = {"severity": "warning", "code": "routing_stale", "message": "stale copper"}
+    monkeypatch.setattr(store, "inspect", lambda *args: {**original(*args), "findings": [prior_warning]})
+    seen = []
+
+    def worker(source, output, kind, *, generation_findings, revision, firmware):
+        seen.extend(generation_findings)
+        return {"status": "partial", "findings": generation_findings}
+
+    monkeypatch.setattr("tracecad.jobs.run_job", worker)
+    jobs.submit(head["name"], head["revision"], "manufacturing")
+    assert jobs.run_once()
+    assert prior_warning in seen
+    assert any(finding.get("evidence") == "engineering-review" for finding in seen)

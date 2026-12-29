@@ -57,6 +57,15 @@ def test_catalog_metadata_does_not_stale_evaluation(tmp_path, clear_chip_library
     assert evaluate(design, "revision", {}) != before
 
 
+@pytest.fixture
+def simulated_board_review(monkeypatch):
+    """Give the synthetic solver used by the firmware tests its matching evidence rule."""
+    monkeypatch.setattr("tracecad.engineering._model_evidence", lambda _: [
+        {"id": "pin-review", "about": "Fixture pin mapping", "categories": ["decision"]},
+    ])
+
+
+@pytest.mark.usefixtures("simulated_board_review")
 @pytest.mark.parametrize("statement", [False, True])
 def test_catalog_gate_download_stability(tmp_path, clear_chip_library, monkeypatch, statement):
     from test_pcbway import make_design, passing_garage_runs, write_artifacts
@@ -268,6 +277,7 @@ def test_current_qualified_firmware_allows_gate(tmp_path, decision):
     assert _firmware_reasons({**design, "name": "changed"}, revision, trusted)
 
 
+@pytest.mark.usefixtures("simulated_board_review")
 @pytest.mark.parametrize("decision", ["pass", "exception"])
 def test_job_archives_real_lab_decision_and_invalidates_changed_evidence(tmp_path, monkeypatch, decision):
     from test_pcbway import make_design, passing_garage_runs, write_artifacts

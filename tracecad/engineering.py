@@ -445,7 +445,7 @@ def validate(design: dict) -> list[dict]:
     model_rules = _model_evidence(design)
     rules = [*_evidence_rows(design.get("rules")), *model_rules]
     findings = _wiring_findings(components, design.get("rules"))
-    findings.extend({"severity": "error", "code": "failed_measurement", "evidence": entry["id"],
+    findings.extend({"severity": "warning", "code": "failed_measurement", "evidence": entry["id"],
                      "message": f"{entry['id']}: the recorded measurement failed."}
                     for entry in evidence_items if entry.get("category") == "measurement"
                     and entry.get("status") == "resolved" and entry.get("result") == "fail")

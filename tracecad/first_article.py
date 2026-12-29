@@ -11,12 +11,12 @@ from .pcbway import REQUIRED_EVIDENCE
 def proposal(design: dict, revision: str, firmware: dict) -> dict:
     """Bind the review to server-derived inputs, never to client-supplied evidence."""
     from .firmware.qualification import digest
-    from .sim.qualification import exploratory_models
+    from .sim.qualification import prototype_review
 
     deferred = deferrals(design)
-    exploratory = exploratory_models(design) if design.get("simulation_spec") is not None else []
+    exploratory, operator = prototype_review(design) if design.get("simulation_spec") is not None else ([], None)
     fingerprint = digest({"release": "first_article", "revision": revision, "design": design,
-                          "deferred": deferred, "firmware": firmware, "exploratory": exploratory})
+                          "deferred": deferred, "firmware": firmware, "exploratory": exploratory, "operator": operator})
     return {"revision": revision, "fingerprint": fingerprint, "deferred": deferred, "exploratory": exploratory}
 
 

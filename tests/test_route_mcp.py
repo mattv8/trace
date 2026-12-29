@@ -162,6 +162,24 @@ def test_checked_board_edit_keeps_project_footprint_review_open(tmp_path, monkey
         assert saved["design"]["evidence"][0]["status"] == "open"
 
 
+def test_failed_measurement_blocks_manufacturing_but_allows_a_checked_repair(board, monkeypatch):
+    from tracecad.pcbway import _finding_reasons
+
+    store, server, request = board
+    failure = {"id": "startup", "category": "measurement", "status": "resolved",
+               "text": "Too high", "source": "Scope 1", "result": "fail"}
+    before = store.inspect("test")
+    failed = store.save({**before["design"], "evidence": [failure]}, before["revision"])
+    request.update(expected=failed["revision"], width=30)
+    job = call(server, "pcb_route_check", **request)
+    assert job["status"] == "queued"
+    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args: {"status": "ready", "findings": []})
+    assert Jobs(store).run_once()
+    saved = call(server, "pcb_route_apply", name="test", expected=failed["revision"], id=job["id"])
+    assert saved["design"]["evidence"] == [failure]
+    assert any("failed_measurement" in reason for reason in _finding_reasons(saved["findings"], set()))
+
+
 def test_changed_footprint_after_native_check_blocks_publication(board, monkeypatch, tmp_path):
     store, server, request = board
     job = call(server, "pcb_route_check", **request)

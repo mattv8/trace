@@ -224,15 +224,18 @@ def test_checks_and_preview_produce_flat_outputs(project, tmp_path, fake_cli):
     assert {"erc.json", "drc.json", "parity.json", "schematic.svg", "pcb.svg", "top.png", "iso.png", "board.glb"} <= {p.name for p in output.iterdir()}
 
 
-@pytest.mark.parametrize(("kind", "name"), [("preview", "iso.png"), ("manufacturing", "board.step")])
-def test_a_failed_optional_export_is_only_a_warning(project, tmp_path, fake_cli, kind, name):
+@pytest.mark.parametrize(("kind", "name", "status", "severity"), [
+    ("preview", "iso.png", "partial", "warning"),
+    ("manufacturing", "board.step", "failed", "error"),
+])
+def test_only_preview_export_can_fail_without_failing_the_job(project, tmp_path, fake_cli, kind, name, status, severity):
     fake_cli.write_text(fake_cli.read_text().replace(
         "if a[:2] == ['sch', 'erc']:",
         f"if out.name == {name!r}:\n    sys.exit(1)\nelif a[:2] == ['sch', 'erc']:",
     ))
     result = run_job(project, tmp_path / "out", kind)
-    assert result["status"] == "partial"
-    assert [f["severity"] for f in result["findings"] if name in f["message"]] == ["warning"]
+    assert result["status"] == status
+    assert [f["severity"] for f in result["findings"] if name in f["message"]] == [severity]
 
 
 def test_the_assembly_drawing_is_missing_when_its_bottom_page_fails(project, tmp_path, fake_cli):

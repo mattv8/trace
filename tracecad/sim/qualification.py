@@ -514,12 +514,22 @@ def _static_with_records(design: dict, record_reasons) -> tuple[list[str], dict 
     return _lines(reasons), approval, spec
 
 
+def prototype_review(design: dict) -> tuple[list[str], str]:
+    """Return the public caveats and the identity of the same private operator decision."""
+    approval, _ = _approval_for(design)
+    identity = hashlib.sha256(json.dumps(approval, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return _exploratory_models(design, approval), identity
+
+
 def exploratory_models(design: dict) -> list[str]:
     """Name uncharacterized packaged models and boundary ports for prototype review."""
+    return prototype_review(design)[0]
+
+
+def _exploratory_models(design: dict, approval: dict | None) -> list[str]:
     spec, _ = _spec(design)
     if spec is None:
         return []
-    approval, _ = _approval_for(design)
     records = approval[CHARACTERIZED] if approval else {}
     return [f"{part.ref} {part.binding.model}: " +
             ("boundary port" if part.binding.model == PORT_MODEL else "missing characterization")
