@@ -134,6 +134,7 @@ def open_layers(page: Page) -> None:
 
 
 def exercise_home(page: Page, label: str) -> None:
+    exercise_home_render_pills(page)
     projects = page.request.get("http://127.0.0.1:18300/api/projects").json()
     page.goto("http://127.0.0.1:18300/", wait_until="domcontentloaded")
     home = page.locator("#project-home")
@@ -197,6 +198,122 @@ def exercise_home(page: Page, label: str) -> None:
     page.goto("http://127.0.0.1:18300/#/projects/not-a-project")
     expect(home).to_contain_text("That project doesn't exist or you no longer have access.")
     assert page.url.endswith("#/projects")
+
+
+def exercise_home_render_pills(page: Page) -> None:
+    fresh = page.context.new_page()
+    names = ("led-circuit", "garage-controller")
+    head = "head-revision"
+    summaries = [
+        {"name": names[0], "revision": head, "preview": {
+            "job_id": "0" * 32, "revision": "oldrev", "file": None, "state": "outdated",
+        }},
+        {"name": names[1], "revision": head, "preview": {
+            "job_id": None, "revision": None, "file": None, "state": "failed",
+        }},
+    ]
+    calls: list[tuple[str, str, object]] = []
+    state = {"started": False, "complete": False, "error": False, "viewer": False, "stale_polls": 1}
+
+    def mock_projects(route) -> None:
+        request = route.request
+        path = request.url.split("?", 1)[0].split("/api/projects", 1)[1]
+        if not path and request.method == "GET":
+            projects = [{**project, "preview": dict(project["preview"])} for project in summaries]
+            if state["started"]:
+                if state["stale_polls"] > 0:
+                    # Serve one stale poll so React replaces `projects` and runs the prune effect.
+                    state["stale_polls"] -= 1
+                    projects[0]["modified_at"] = "2026-01-01T00:00:00Z"
+                else:
+                    projects[0]["preview"]["state"] = "rendering"
+            if state["complete"]:
+                projects[1]["preview"]["state"] = "current"
+            if state["viewer"]:
+                projects[0]["role"] = "viewer"
+            route.fulfill(json=projects)
+        elif request.method == "GET" and path in (f"/{name}" for name in names):
+            calls.append(("GET", path, None))
+            route.fulfill(json={"revision": head, "jobs": [], "history": []})
+        elif request.method == "POST" and path in (f"/{name}/jobs" for name in names):
+            calls.append(("POST", path, request.post_data_json))
+            if state["error"]:
+                route.fulfill(status=500, json={"detail": "failed"})
+            else:
+                if path == f"/{names[1]}/jobs":
+                    state["complete"] = True
+                else:
+                    state["started"] = True
+                route.fulfill(json={"id": "1" * 32})
+        else:
+            route.abort()
+
+    try:
+        fresh.route("**/api/projects**", mock_projects)
+        fresh.goto("http://127.0.0.1:18300/#/projects", wait_until="domcontentloaded")
+        outdated = fresh.locator(f'[data-project-render-update="{names[0]}"]')
+        failed = fresh.locator(f'[data-project-render-update="{names[1]}"]')
+        expect(outdated).to_be_visible()
+        expect(failed).to_be_visible()
+        expect(outdated).to_have_accessible_name(re.compile(r"^Render out of date"))
+        expect(failed).to_have_accessible_name(re.compile(r"^Render failed"))
+        assert fresh.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        card = fresh.locator(f'[data-project-card="{names[0]}"]')
+        with (
+            fresh.expect_response(
+                lambda res: res.request.method == "GET" and res.url.split("?", 1)[0].endswith("/api/projects")
+            ),
+            fresh.expect_response(f"**/api/projects/{names[0]}/jobs"),
+        ):
+            if fresh.evaluate("matchMedia('(pointer: coarse)').matches"):
+                box = outdated.bounding_box()
+                card_box = card.bounding_box()
+                assert box and card_box and box["height"] >= 44 and box["y"] >= card_box["y"]
+                outdated.tap()
+            else:
+                background = card.evaluate("el => getComputedStyle(el).backgroundColor")
+                outdated.hover()
+                assert card.evaluate("el => getComputedStyle(el).backgroundColor") == background
+                outdated.click()
+        # The stale GET /api/projects has landed; the render must still show as in progress.
+        expect(outdated).to_have_attribute("aria-disabled", "true")
+        expect(outdated).to_have_attribute("data-rendering", "true")
+        expect(outdated.locator(".spinner")).to_be_visible()
+        expect(outdated).to_contain_text("Rendering")
+        expect(fresh.locator("#project-home-status")).to_have_text(f"Rendering {names[0]}")
+        assert outdated.evaluate("el => getComputedStyle(el).cursor") == "progress"
+        expect(fresh.locator("#project-home")).to_be_visible()
+        assert fresh.url.endswith("#/projects")
+        assert calls == [
+            ("GET", f"/{names[0]}", None),
+            ("POST", f"/{names[0]}/jobs", {"revision": head, "kind": "preview"}),
+        ]
+        failed.focus()
+        failed.press("Enter")
+        expect(fresh.locator(f'[data-project-card="{names[1]}"] h3 a')).to_be_focused(timeout=10000)
+        expect(failed).to_have_count(0)
+        expect(fresh.locator("#project-home-status")).to_have_text("")
+        assert calls[2:] == [
+            ("GET", f"/{names[1]}", None),
+            ("POST", f"/{names[1]}/jobs", {"revision": head, "kind": "preview"}),
+        ]
+
+        state["error"] = True
+        state["started"] = False
+        fresh.reload(wait_until="domcontentloaded")
+        outdated.click()
+        error = fresh.locator(f'[data-project-card="{names[0]}"] [data-project-render-error="{names[0]}"]')
+        expect(error).to_be_visible()
+        expect(error).to_have_attribute("role", "alert")
+        expect(fresh.locator("#error-banner")).to_have_count(0)
+
+        state["viewer"] = True
+        fresh.reload(wait_until="domcontentloaded")
+        card = fresh.locator(f'[data-project-card="{names[0]}"]')
+        expect(card.get_by_text("Render out of date", exact=True)).to_have_count(1)
+        expect(card.locator("[data-project-render-update]")).to_have_count(0)
+    finally:
+        fresh.close()
 
 
 def exercise_layers(page: Page) -> None:

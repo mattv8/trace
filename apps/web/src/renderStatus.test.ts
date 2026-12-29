@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, test, vi } from 'vitest'
 import { hasRenderNotice, RenderNotice, UpdateRendersButton } from './RenderStatus.tsx'
 import type { RenderNoticeProps } from './RenderStatus.tsx'
-import { needsRender, renderState } from './renderStatus'
+import { needsRender, renderState, updateRendersTitle } from './renderStatus'
 import type { RenderState } from './renderStatus'
 import type { Job, Project } from './types'
 
@@ -22,6 +22,15 @@ const notice = (props: Partial<RenderNoticeProps> = {}): RenderNoticeProps => ({
 const noticeHtml = (props: RenderNoticeProps) => renderToStaticMarkup(createElement(RenderNotice, props))
 const buttonHtml = (state: RenderState, overrides: { starting?: boolean; enabled?: boolean } = {}) =>
   renderToStaticMarkup(createElement(UpdateRendersButton, { state, starting: false, enabled: true, onRun: () => {}, ...overrides }))
+
+test('describes update render availability', () => {
+  const base = { name: 'board', canWrite: true, historicalRevision: false, unreachable: false }
+  expect(updateRendersTitle({ ...base, canWrite: false })).toBe('Viewers cannot update renders')
+  expect(updateRendersTitle({ ...base, historicalRevision: true })).toBe('Return to the latest revision to update renders')
+  expect(updateRendersTitle({ ...base, unreachable: true })).toBe('Can’t reach server')
+  expect(updateRendersTitle(base)).toBe('Render the latest revision of board')
+  expect(updateRendersTitle({ ...base, name: '' })).toBeUndefined()
+})
 
 describe('render state', () => {
   test('handles missing projects, current previews, and revision history', () => {
@@ -92,6 +101,15 @@ describe('render notice', () => {
 })
 
 describe('update renders button', () => {
+  test('shows the enabled tooltip without changing the label', () => {
+    const html = renderToStaticMarkup(createElement(UpdateRendersButton, {
+      state: 'outdated', starting: false, enabled: true,
+      title: 'Render the latest revision of led-circuit', onRun: () => {},
+    }))
+    expect(html).toContain('title="Render the latest revision of led-circuit"')
+    expect(html).toContain('>Update renders</button>')
+  })
+
   test('uses primary only for actionable states and stays focusable when inactive', () => {
     for (const state of ['missing', 'outdated', 'failed'] as const) {
       expect(buttonHtml(state)).toContain('data-variant="primary"')

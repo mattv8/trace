@@ -1,6 +1,8 @@
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ProjectHome } from './ProjectHome.tsx'
+import { createTestPage, fakePage, FakeNode } from './reactTestPage'
 import type { ProjectSummary } from './types'
 
 const load = async () => new Blob()
@@ -52,6 +54,96 @@ describe('ProjectHome', () => {
     expect(html).toContain('Editor')
     expect(html).toContain('Render out of date')
     expect(html).toContain('Schematic preview')
-    expect(html).toContain('role="status"')
+    expect(html.match(/role="status"/g)).toHaveLength(1)
+  })
+  it('renders actionable writer statuses and static viewer statuses', () => {
+    for (const state of ['outdated', 'failed'] as const) {
+      const text = state === 'outdated' ? 'Render out of date' : 'Render failed'
+      const preview = { job_id: null, revision: null, file: null, state }
+      const writer = renderToStaticMarkup(<ProjectHome projects={[{ ...project, preview }]} load={load} focusName="" onUpdateRender={() => {}} />)
+      expect(writer).toContain(`aria-label="${text}, update renders for board / one"`)
+      expect(writer).toContain('title="Update renders for board / one"')
+      expect(writer).toContain('data-project-render-update="board / one"')
+      expect(writer).toContain('<svg width="12"')
+      expect(writer.match(/<a /g)).toHaveLength(1)
+      const viewer = renderToStaticMarkup(<ProjectHome projects={[{ ...project, preview, role: 'viewer' }]} load={load} focusName="" onUpdateRender={() => {}} />)
+      expect(viewer).not.toContain('<button')
+      expect(viewer).not.toContain('<svg width="12"')
+      expect(viewer).toContain(`>${text}</span>`)
+    }
+  })
+  it('renders inactive and pending states, errors, and announcements', () => {
+    const preview = { job_id: null, revision: null, file: null, state: 'outdated' } as const
+    const props = { projects: [{ ...project, preview }], load, focusName: '', onUpdateRender: () => {} }
+    const offline = renderToStaticMarkup(<ProjectHome {...props} unreachable renderErrors={{ [project.name]: 'Try again' }} renderAnnouncement="Queued" />)
+    expect(offline).toContain('aria-disabled="true"')
+    expect(offline).toContain('aria-label="Render out of date, can’t reach server"')
+    expect(offline).toContain('title="Can’t reach server"')
+    expect(offline).toContain('data-project-render-error="board / one">Try again</p>')
+    expect(offline).toContain('id="project-home-status" class="sr-only" aria-live="polite">Queued</div>')
+    expect(offline).not.toContain('role="status"')
+    for (const extra of [{ startingRenders: { [project.name]: true } }, { queuedRenders: { [project.name]: { since: 1, previousJobId: null } } }, { projects: [{ ...project, preview: { ...preview, state: 'rendering' as const } }] }]) {
+      const html = renderToStaticMarkup(<ProjectHome {...props} {...extra} />)
+      expect(html).toContain('data-rendering="true"')
+      expect(html).toContain('aria-disabled="true"')
+      expect(html).toContain('aria-label="Rendering board / one"')
+      expect(html).toContain('class="spinner"')
+      expect(html).toContain('Rendering preview…')
+    }
+  })
+})
+
+describe('ProjectHome interactions', () => {
+  const { globals, place, someTasks } = createTestPage()
+  let root: Root
+  beforeEach(() => {
+    for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+    fakePage.activeElement = null
+    root = createRoot(place as unknown as Element)
+  })
+  afterEach(async () => { root.unmount(); await someTasks(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
+  it('guards inactive clicks and keeps the button mounted during rendering', async () => {
+    const item: ProjectSummary = { ...project, preview: { job_id: null, revision: null, file: null, state: 'outdated' } }
+    const update = vi.fn()
+    const show = async (extra = {}) => { root.render(<ProjectHome projects={[item]} load={load} focusName="" focusOnMount={false} onUpdateRender={update} {...extra} />); await someTasks() }
+    await show()
+    const button = place.all().find(node => node.nodeName === 'BUTTON')!
+    button.handlers.onClick()
+    expect(update).toHaveBeenCalledExactlyOnceWith(item)
+    await show({ unreachable: true })
+    button.handlers.onClick()
+    await show({ startingRenders: { [item.name]: true } })
+    expect(place.all().find(node => node.nodeName === 'BUTTON')).toBe(button)
+    button.handlers.onClick()
+    expect(update).toHaveBeenCalledTimes(1)
+  })
+  it('restores focus to the project link when a focused render button disappears', async () => {
+    const preview = { job_id: null, revision: null, file: null, state: 'outdated' } as const
+    const update = vi.fn()
+    root.render(<ProjectHome projects={[{ ...project, preview }]} load={load} focusName="" focusOnMount={false} onUpdateRender={update} />)
+    await someTasks()
+    const button = place.all().find(node => node.nodeName === 'BUTTON')!
+    const link = place.all().find(node => node.nodeName === 'A')!
+    const focus = vi.spyOn(FakeNode.prototype, 'focus')
+    button.handlers.onFocus()
+    fakePage.activeElement = null
+    root.render(<ProjectHome projects={[{ ...project, preview: { ...preview, state: 'current' } }]} load={load} focusName="" focusOnMount={false} onUpdateRender={update} />)
+    await someTasks()
+    expect(focus.mock.instances).toContain(link)
+  })
+  it('does not steal focus after the render button blurs to another element', async () => {
+    const preview = { job_id: null, revision: null, file: null, state: 'outdated' } as const
+    const show = (state: 'outdated' | 'current') => root.render(<ProjectHome projects={[{ ...project, preview: { ...preview, state } }]} load={load} focusName="" focusOnMount={false} onUpdateRender={() => {}} />)
+    show('outdated')
+    await someTasks()
+    const button = place.all().find(node => node.nodeName === 'BUTTON')!
+    const link = place.all().find(node => node.nodeName === 'A')!
+    const focus = vi.spyOn(FakeNode.prototype, 'focus')
+    button.handlers.onFocus()
+    button.handlers.onBlur({ relatedTarget: link })
+    fakePage.activeElement = null
+    show('current')
+    await someTasks()
+    expect(focus.mock.instances).not.toContain(link)
   })
 })

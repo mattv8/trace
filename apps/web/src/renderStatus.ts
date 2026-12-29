@@ -2,6 +2,13 @@ import type { Project } from './types'
 
 export type RenderState = 'idle' | 'ready' | 'missing' | 'outdated' | 'queued' | 'running' | 'failed'
 
+export function updateRendersTitle({ name, canWrite, historicalRevision, unreachable }: { name: string; canWrite: boolean; historicalRevision: boolean; unreachable: boolean }): string | undefined {
+  if (!canWrite) return 'Viewers cannot update renders'
+  if (historicalRevision) return 'Return to the latest revision to update renders'
+  if (unreachable) return 'Can’t reach server'
+  return name ? `Render the latest revision of ${name}` : undefined
+}
+
 const renderFiles = ['schematic.svg', 'pcb.svg', 'board.glb', 'top.png']
 
 export function renderState(project: Project | null): RenderState {
