@@ -258,13 +258,13 @@
 +    int status = 0;
 +
 +    for (unsigned i = 0; i < 128; i++) {
-+        g_string_append(script, "U 100000 65\n");
++        g_string_append(script, "U 0 65\n");
 +    }
-+    g_string_append(script, "U 100000 255\n");
++    g_string_append(script, "U 0 255\n");
 +    esp32_tap_open(&tap);
 +    arguments = lab_arguments(script->str, "");
-+    command = g_strdup_printf("timeout 30 %s -machine esp32,trace-end-ns=1000000 "
-+                              "-icount shift=0 -display none -monitor none -serial null -nic none %s",
++    command = g_strdup_printf("timeout 30 %s -machine esp32 -accel qtest -display none "
++                              "-monitor none -serial null -nic none %s",
 +                              g_getenv("QTEST_QEMU_BINARY"), arguments);
 +    g_assert_true(g_spawn_command_line_sync(command, NULL, &errors, &status, NULL));
 +    g_assert_true(WIFEXITED(status));
