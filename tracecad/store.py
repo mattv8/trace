@@ -74,7 +74,7 @@ def _modified_at(directory):
 
 def reopens(identifier: str, ruled: Collection[str]) -> bool:
     """Say whether a design change reopens this record."""
-    return (identifier in {"engineering-review", "pin-review"} or identifier in ruled
+    return (identifier == "pin-review" or identifier in ruled
             or identifier.startswith(("pcbway-", "overhang-")))
 
 

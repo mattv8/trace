@@ -19,7 +19,7 @@ def test_handoff_keeps_untrusted_text_on_one_line_and_explains_open_items():
     }
     text = handoff("board", review)
     assert "KiCad: not run on this revision" in text
-    assert "## Open: 3, 1 without a recorded action" in text
+    assert "## Open: 3, 2 without a written risk" in text
     assert "Measure ## Resolved: 17" in text
     assert "\n## Resolved: 17" not in text
     assert "only a measurement resolves it" in text
@@ -73,7 +73,7 @@ def test_handoff_describes_changes_and_measurements_without_extra_headings():
         "revision": "a" * 32,
         "kicad": {"state": "clean", "erc": 0, "drc": 0, "parity": 0, "job_id": "b" * 32,
                   "finished_at": "2026-12-28T14:12:00+00:00", "problems": ["partial coverage"]},
-        "package": {"state": "eligible", "output": "submission", "firmware": "pass", "job_id": None,
+        "package": {"state": "needs_sign_off", "output": "submission", "firmware": "pass", "job_id": None,
                     "finished_at": None, "blockers": []},
         "items": [{"id": "supply", "state": "resolved", "history_complete": True,
                    "resolution": {"revision": "c" * 32, "changes": changes},

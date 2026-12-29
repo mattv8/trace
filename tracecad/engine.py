@@ -40,6 +40,7 @@ Net = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_+./~-]{1,64}$")]
 Reference = Annotated[str, StringConstraints(pattern=r"^[A-Za-z]{1,8}[0-9]{1,6}$")]
 Pad = Annotated[str, StringConstraints(pattern=r"^[A-Za-z]{1,8}[0-9]{1,6}\.[A-Za-z0-9_.-]{1,12}$")]
 Category = Literal["task", "requirement", "decision", "question", "datasheet", "calculation", "measurement"]
+DispositionLine = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
 MIN_TEXT_HEIGHT_MM = 0.8
 MIN_TEXT_LINE_MM = 0.15
 # Characters that KiCad's font draws. KiCad reads braces as variables or markup.
@@ -159,22 +160,32 @@ class Rules(Record):
 
 
 class Disposition(Record):
-    needs: Literal["measurement", "vendor", "owner", "review", "design", "software"] = Field(
-        description="Measurement means a measurement on the built board; vendor means an answer from a board house or "
-        "part maker; owner means a project owner's decision; review means a reviewer's check against datasheets or "
-        "drawings; design means a design change; software means a software or firmware change."
+    needs: Literal["measurement", "built-board", "vendor", "owner", "review", "design", "software"] = Field(
+        description="Measurement means a measurement that is possible before ordering; built-board means only the "
+        "finished board can show it; vendor means an answer from a board house or part maker; owner means a project "
+        "owner's decision; review means a check against datasheets or drawings; design means a design change; "
+        "software means a software or firmware change."
     )
     responsible: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)] = Field(
         description="The person or role responsible for the next action."
     )
-    action: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)] = Field(
-        description="The one action that remains."
+    action: DispositionLine = Field(description="The one action that remains.")
+    risk: DispositionLine | None = Field(
+        default=None, description="What can happen if this is wrong or never done, in one plain line. "
+        "The project owner cannot sign off an open entry without it."
+    )
+    limit: DispositionLine | None = Field(
+        default=None, description="The measured limit that decides, such as 'below 70 °C at 2 A'; "
+        "required when needs is built-board."
     )
 
     @model_validator(mode="after")
-    def printable_lines(self):
-        if not self.responsible.isprintable() or not self.action.isprintable():
-            raise ValueError("responsible and action must each be one line of printable text")
+    def validate_lines(self):
+        lines = (self.responsible, self.action, self.risk, self.limit)
+        if not all(line.isprintable() for line in lines if line is not None):
+            raise ValueError("responsible, action, risk and limit must each be one line of printable text")
+        if self.needs == "built-board" and self.limit is None:
+            raise ValueError("built-board needs a limit: the measured limit that decides")
         return self
 
 
@@ -326,7 +337,8 @@ def review_findings(data: dict) -> list[dict]:
     findings = engineering.validate(data)
     findings.extend({"severity": "warning", "code": "open_" + entry["category"],
                      "message": entry["text"], "evidence": entry["id"]}
-                    for entry in data["evidence"] if entry["status"] == "open")
+                    for entry in data["evidence"]
+                    if entry["status"] == "open" and not engineering.is_retired(entry["id"], data))
     return findings
 
 
