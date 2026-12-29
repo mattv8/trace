@@ -19,6 +19,86 @@ const qualification: FirmwareQualification = {
   status: 'blocked', rows: [row], blockers: [], fingerprint: 'fingerprint', can_review: true,
 }
 
+describe('package steps display', () => {
+  const renderView = (overrides: Partial<ReturnType<typeof packageView>>) => {
+    const project = { name: 'board', revision: 'r', history: ['r'], jobs: [], design: { components: [] } } as unknown as Project
+    const view = { ...packageView(project), state: 'blocked' as const, ...overrides }
+    const chips = { state: initialChipsState, actions: {} } as unknown as ReturnType<typeof useChips>
+    return renderToStaticMarkup(<Package project={project} api={{} as ReturnType<typeof createApi>} firmware={{ qualification, error: '', reload: () => undefined }} chips={chips} view={view} requestedRevision="r" busy={false} onRun={() => undefined} onDownload={() => undefined} onSelectRef={() => undefined} />)
+  }
+
+  it('renders skipped simulation causes as a wrapped list without duplicate keys or redundant detail', () => {
+    const longCause = 'Corners that change a BOM value: references/low, references/high. They cannot count for manufacturing; keep such cases in another project.'
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const html = renderView({
+        steps: [
+          {
+            id: 'simulation',
+            label: 'Simulation',
+            status: 'skipped',
+            detail: `simulation: ${longCause}`,
+            skipped: [
+              { cause: longCause, cases: ['bench/single'] },
+              { cause: longCause, cases: [] },
+              { cause: 'No operator approval file is configured.', cases: ['a/1', 'a/2', 'a/3'] },
+            ],
+          },
+          { id: 'submission_package', label: 'Submission package', status: 'skipped', detail: 'Withheld until blocking gates pass.' },
+        ],
+      })
+      expect(html).toContain('<ul class="package-step-skipped" data-gate-detail="skipped" role="list">')
+      expect(html).not.toMatch(/<dl[^>]*data-gate-detail="skipped"/)
+      expect(html).toContain('1 release case not run: <span class="mono">bench/single</span>')
+      expect(html).toContain('3 release cases not run: <span class="mono">a/1</span>, <span class="mono">a/2</span> and 1 more')
+      expect(html).not.toContain('0 release cases not run')
+      expect(html).not.toContain(`simulation: ${longCause}`)
+      expect(html).toContain('Withheld until blocking gates pass.')
+      expect(spy.mock.calls.filter(args => String(args[0]).includes('same key'))).toHaveLength(0)
+
+      const distinct = renderView({
+        steps: [{
+          id: 'simulation',
+          label: 'Simulation',
+          status: 'skipped',
+          detail: 'simulation: Additional coverage finding',
+          skipped: [{ cause: 'Approval missing', cases: [] }],
+        }],
+      })
+      expect(distinct).toContain('simulation: Additional coverage finding')
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it.each([
+    { state: 'clean' as const, erc: 0, drc: 0, parity: 0, tone: 'pass', word: 'Clean', decisionsTone: 'pass', decisionsWord: 'None' },
+    { state: 'findings' as const, erc: 1, drc: 2, parity: 0, tone: 'warning', word: 'Findings', decisionsTone: 'pass', decisionsWord: 'None' },
+    { state: 'unknown' as const, erc: null, drc: null, parity: null, tone: 'warning', word: 'Unknown', decisionsTone: 'neutral', decisionsWord: 'Not checked' },
+  ])('separates KiCad badge and MetaRow counts for $state native checks', ({ state, erc, drc, parity, tone, word, decisionsTone, decisionsWord }) => {
+    const html = renderView({
+      steps: [{ id: 'checks', label: 'Checks gate', status: 'fail', detail: 'Check blocked' }],
+      nativeChecks: { state, erc, drc, parity },
+    })
+    expect(html).toContain('<dl class="kv package-gate-checks" data-gate-detail="checks">')
+    expect(html).toContain(`<dd class="package-gate-value"><span class="badge" data-status="${tone}">${word}</span><span class="package-gate-counts"><span class="meta-row"><span>ERC ${erc ?? 'unknown'}</span>`)
+    expect(html).toContain(`DRC ${drc ?? 'unknown'}`)
+    expect(html).toContain(`Parity ${parity ?? 'unknown'}`)
+    expect(html).toContain(`<dt data-gate-part="decisions">Engineering decisions</dt><dd class="package-gate-value"><span class="badge" data-status="${decisionsTone}">${decisionsWord}</span></dd>`)
+  })
+
+  it('handles singular, plural, empty-case and zero failedCases rows', () => {
+    const one = renderView({ steps: [{ id: 'simulation', label: 'Simulation', status: 'fail', detail: '', failedCases: { failed: 1, total: 1, cases: ['power/hot'] } }] })
+    expect(one).toContain('data-gate-detail="failed">1 of 1 release case failed an assertion: <span class="mono">power/hot</span>')
+    const many = renderView({ steps: [{ id: 'simulation', label: 'Simulation', status: 'fail', detail: '', failedCases: { failed: 2, total: 3, cases: ['a/1', 'a/2'] } }] })
+    expect(many).toContain('data-gate-detail="failed">2 of 3 release cases failed an assertion: <span class="mono">a/1</span>, <span class="mono">a/2</span>')
+    const noNames = renderView({ steps: [{ id: 'simulation', label: 'Simulation', status: 'fail', detail: '', failedCases: { failed: 1, total: 2, cases: [] } }] })
+    expect(noNames).toContain('data-gate-detail="failed">1 of 2 release cases failed an assertion.</p>')
+    const zero = renderView({ steps: [{ id: 'simulation', label: 'Simulation', status: 'fail', detail: '', failedCases: { failed: 0, total: 2, cases: [] } }] })
+    expect(zero).not.toContain('data-gate-detail="failed"')
+  })
+})
+
 it('renders an action title once when stored details repeat it', () => {
   const project = { name: 'board', revision: 'r', history: ['r'], jobs: [], design: { components: [] } } as unknown as Project
   const view = { ...packageView(project), state: 'blocked' as const,

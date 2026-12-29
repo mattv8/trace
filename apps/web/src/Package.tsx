@@ -1,11 +1,11 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { copyLabel, currentRevision, engineeringDecisionCount, groupBlockers, packagePath, packageRunGuard, packageStateBadge, pathStepTone, statusWord } from './package'
+import { copyLabel, currentRevision, engineeringDecisionCount, groupBlockers, packagePath, packageRunGuard, packageStateBadge, pathStepTone, statusWord, stepDetail } from './package'
 import { Icon } from './EditorShell'
 import { MetaRow } from './MetaRow'
 import { InfoTip, InfoTipButton, InfoTipNote } from './InfoTip'
-import type { CopyState, PackageView, PathStep as PathStepModel } from './package'
-import type { Project } from './types'
+import type { CopyState, DisplayStep, PackageView, PathStep as PathStepModel } from './package'
+import type { GateNativeChecks, Project } from './types'
 import type { createApi } from './api'
 import { FirmwareExceptions, FirmwarePolicyNote, isLatestRevision, useFirmwareQualification } from './FirmwareExceptions'
 import { ChipStatements, chipTipContent } from './ChipStatements'
@@ -49,6 +49,50 @@ function stepBadge(status: PackageView['steps'][number]['status']) {
 
 function caseNames(cases: string[]): ReactNode {
   return <>{cases.slice(0, 2).map((name, index) => <Fragment key={name}>{index > 0 && ', '}<span className="mono">{name}</span></Fragment>)}{cases.length > 2 && ` and ${cases.length - 2} more`}</>
+}
+
+function PackageStep({ step, nativeChecks, decisions }: { step: DisplayStep; nativeChecks?: GateNativeChecks; decisions: number }) {
+  const detail = stepDetail(step)
+  const seenCauses = new Map<string, number>()
+  return <li className="package-step" data-gate-step={step.id}>
+    <div className="package-step-heading">
+      <span className="package-step-label">{step.label}</span>
+      <span className="badge" data-status={stepBadge(step.status)}>{statusWord(step.status)}</span>
+    </div>
+    {step.id === 'checks' && nativeChecks && <dl className="kv package-gate-checks" data-gate-detail="checks">
+      <dt data-gate-part="kicad">KiCad</dt>
+      <dd className="package-gate-value">
+        <span className="badge" data-status={nativeChecks.state === 'clean' ? 'pass' : 'warning'}>
+          {nativeChecks.state === 'clean' ? 'Clean' : nativeChecks.state === 'findings' ? 'Findings' : 'Unknown'}
+        </span>
+        <span className="package-gate-counts">
+          <MetaRow items={[`ERC ${nativeChecks.erc ?? 'unknown'}`, `DRC ${nativeChecks.drc ?? 'unknown'}`, `Parity ${nativeChecks.parity ?? 'unknown'}`]} />
+        </span>
+      </dd>
+      <dt data-gate-part="decisions">Engineering decisions</dt>
+      <dd className="package-gate-value">
+        <span className="badge" data-status={decisions ? 'warning' : nativeChecks.state === 'unknown' ? 'neutral' : 'pass'}>
+          {decisions ? `${decisions} open` : nativeChecks.state === 'unknown' ? 'Not checked' : 'None'}
+        </span>
+      </dd>
+    </dl>}
+    {step.status === 'skipped' && !!step.skipped?.length && <ul className="package-step-skipped" data-gate-detail="skipped" role="list">
+      {step.skipped.map(group => {
+        const occurrence = seenCauses.get(group.cause) ?? 0
+        seenCauses.set(group.cause, occurrence + 1)
+        return <li className="package-step-skipped-item" key={`${group.cause}#${occurrence}`}>
+          <p className="package-step-cause">{group.cause}</p>
+          {group.cases.length > 0 && <p className="package-step-cases muted">
+            {group.cases.length} release {group.cases.length === 1 ? 'case' : 'cases'} not run: {caseNames(group.cases)}
+          </p>}
+        </li>
+      })}
+    </ul>}
+    {step.status === 'fail' && step.failedCases && step.failedCases.failed > 0 && <p className="package-step-detail" data-gate-detail="failed">
+      {step.failedCases.failed} of {step.failedCases.total} release {step.failedCases.total === 1 ? 'case' : 'cases'} failed an assertion{step.failedCases.cases.length > 0 ? <>: {caseNames(step.failedCases.cases)}</> : '.'}
+    </p>}
+    {detail && <p className="package-step-detail muted">{detail}</p>}
+  </li>
 }
 
 function PathStep({ step, number, titleId, tip, forceOpen, children }: { step: PathStepModel; number: number; titleId?: string; tip?: { id: string; label: string; content: ReactNode }; forceOpen?: boolean; children: ReactNode }) {
@@ -154,17 +198,7 @@ export function Package({ project, api, firmware, chips, view, requestedRevision
     {release === 'first_article' && <FirstArticle key={`${key}:${refresh}`} api={api} project={project.name} revision={project.revision} current={isLatestRevision(project, requestedRevision)} readOnly={readOnly} onApproval={setApproved} onApproved={() => runButton.current?.focus()} latestExploratory={view.exploratory} />}
     {release !== 'first_article' && !!view.exploratory?.length && <section id="package-exploratory"><h5 className="package-panel-title">Exploratory simulations</h5><ul role="list">{view.exploratory.map(item => <li key={item}>{item}</li>)}</ul></section>}
     {view.steps.length ? <ol id="package-steps" role="list">
-      {view.steps.map((step) => <li className="package-step" data-gate-step={step.id} key={step.id}>
-        <div className="package-step-heading"><span>{step.label}</span><span className="badge" data-status={stepBadge(step.status)}>{statusWord(step.status)}</span></div>
-        {step.id === 'checks' && view.nativeChecks && <dl className="kv" data-gate-detail="checks">
-          <dt data-gate-part="kicad">KiCad</dt><dd><span className="badge" data-status={view.nativeChecks?.state === 'clean' ? 'pass' : 'warning'}>{view.nativeChecks?.state === 'clean' ? 'Clean' : view.nativeChecks?.state === 'findings' ? 'Findings' : 'Unknown'}</span>
-            <MetaRow items={[`ERC ${view.nativeChecks?.erc ?? 'unknown'}`, `DRC ${view.nativeChecks?.drc ?? 'unknown'}`, `Parity ${view.nativeChecks?.parity ?? 'unknown'}`]} /></dd>
-          <dt data-gate-part="decisions">Engineering decisions</dt><dd><span className="badge" data-status={decisions ? 'warning' : view.nativeChecks.state === 'unknown' ? 'neutral' : 'pass'}>{decisions ? `${decisions} open` : view.nativeChecks.state === 'unknown' ? 'Not checked' : 'None'}</span></dd>
-        </dl>}
-        {step.status === 'skipped' && !!step.skipped?.length && <dl className="kv" data-gate-detail="skipped">{step.skipped.map(group => <Fragment key={group.cause}><dt>{group.cause}</dt><dd>{group.cases.length} release cases not run: {caseNames(group.cases)}</dd></Fragment>)}</dl>}
-        {step.status === 'fail' && step.failedCases && <p>{step.failedCases.failed} of {step.failedCases.total} release cases failed an assertion: {caseNames(step.failedCases.cases)}</p>}
-        {step.detail && <span className="muted">{step.detail}</span>}
-      </li>)}
+      {view.steps.map(step => <PackageStep key={step.id} step={step} nativeChecks={view.nativeChecks} decisions={decisions} />)}
     </ol> : <p id="package-path-run-empty" className="muted">Blockers from a run are listed here.</p>}
     {!!view.actions?.length && <section id="package-actions"><h5 className="package-panel-title">Actions <span className="badge" data-status="neutral" data-variant="count">{view.actions.length}</span></h5>
       <div id="package-action-list" role="list">{view.actions.map(action => <div className="record-row" role="listitem" key={JSON.stringify([action.evidence_id || action.code, action.responsible, action.step])} data-action-evidence={action.evidence_id || action.code} data-action-responsible={action.responsible || ''} data-action-step={action.step}>
