@@ -125,6 +125,21 @@ def _restrict_area(router, area):
     router.via_y_range = limited(router.via_y_range, top, bottom, ml.VIA_RADIUS_MM)
 
 
+def _inside_area(area, points, radius):
+    left, top, right, bottom = area
+    return all(left + radius <= x <= right - radius and top + radius <= y <= bottom - radius
+               for x, y in points)
+
+
+def _copper_inside_area(area, segments, vias, selected):
+    for net, x1, y1, x2, y2, _ in segments:
+        if net in selected and not _inside_area(area, ((x1, y1), (x2, y2)),
+                                                ml.FOUR_LAYERS.track_width(net) / 2):
+            return False
+    return all(net not in selected or _inside_area(area, ((x, y),), ml.VIA_RADIUS_MM)
+               for net, x, y in vias)
+
+
 def _blockers(routing, selected, net, terminals, pads, keepouts):
     span = MultiPoint([pad["center"] for pad in terminals]).convex_hull
     candidates = []
@@ -174,12 +189,8 @@ def repair(design: dict, routing: dict, nets: list[str], area: list[float] | Non
             region = box(*area)
             if any(not region.covers(pad["shape"]) for group in terminals.values() for pad in group):
                 raise ValueError("All selected net pads must be inside the repair area.")
-            for segment in routing["segments"]:
-                if segment[0] in selected and not region.covers(LineString([(segment[1], segment[2]), (segment[3], segment[4])])):
-                    raise ValueError("Selected copper extends outside the repair area.")
-            for via in routing["vias"]:
-                if via[0] in selected and not region.covers(Point(via[1], via[2])):
-                    raise ValueError("Selected copper extends outside the repair area.")
+            if not _copper_inside_area(area, routing["segments"], routing["vias"], selected):
+                raise ValueError("Selected copper extends outside the repair area.")
         _check_geometry_budget([pad["shape"] for pad in pads] + keepouts)
         router = ml._Router(pads, keepouts, width, height)
         _restrict_area(router, area)
@@ -201,6 +212,8 @@ def repair(design: dict, routing: dict, nets: list[str], area: list[float] | Non
             segments.extend([name, start[0], start[1], end[0], end[1], layer]
                             for name, start, end, _, layer in new_segments)
             vias.extend([name, x, y] for name, x, y in new_vias)
+        if area is not None and not _copper_inside_area(area, segments, vias, selected):
+            raise ValueError("Proposed copper extends outside the repair area.")
         return {"routing": {"segments": segments, "vias": vias}, "findings": []}
     except ml._BudgetExceeded:
         return _error("route_budget", f"Routing stopped after {ml.MAX_EXPANSIONS} search expansions.")

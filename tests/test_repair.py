@@ -86,3 +86,56 @@ def test_area_does_not_delete_selected_copper_outside_it(board):
     routing = {"segments": [["SENSOR", 2, 5, 3, 5, "F.Cu"]], "vias": []}
     result = repair(board, routing, ["SENSOR"], [2.5, 4, 18, 6])
     assert "routing" not in result
+
+
+@pytest.mark.parametrize("segment", [
+    ["SENSOR", 2.05, 4.5, 4, 4.5, "F.Cu"],
+    ["SENSOR", 16, 5.5, 17.95, 5.5, "F.Cu"],
+    ["SENSOR", 4, 4.05, 5, 4.05, "F.Cu"],
+    ["SENSOR", 4, 5.95, 5, 5.95, "F.Cu"],
+    ["SENSOR", 2.05, 4.05, 4, 5, "F.Cu"],
+])
+def test_area_rejects_track_copper_over_boundary(board, segment):
+    result = repair(board, {"segments": [segment], "vias": []}, ["SENSOR"], [2, 4, 18, 6])
+    assert "routing" not in result
+    assert result["findings"][0]["code"] == "invalid_repair"
+
+
+@pytest.mark.parametrize("x,y", [(2.2, 5), (17.8, 5), (10, 4.2), (10, 5.8)])
+def test_area_rejects_via_annulus_over_boundary(board, x, y):
+    result = repair(board, {"segments": [], "vias": [["SENSOR", x, y]]}, ["SENSOR"], [2, 4, 18, 6])
+    assert "routing" not in result
+    assert result["findings"][0]["code"] == "invalid_repair"
+
+
+def test_area_uses_power_track_width(board):
+    for component in board["components"][:2]:
+        component["pins"]["1"] = "VCC"
+    routing = {"segments": [["VCC", 5, 4.12, 6, 4.12, "F.Cu"]], "vias": []}
+    assert "routing" not in repair(board, routing, ["VCC"], [2, 4, 18, 6])
+
+
+def test_area_accepts_copper_touching_boundary_and_contains_proposal(board):
+    area = [2, 4, 18, 6]
+    routing = {"segments": [["SENSOR", 5, 4.1, 6, 4.1, "F.Cu"]],
+               "vias": [["SENSOR", 10, 4.3]]}
+    result = repair(board, routing, ["SENSOR"], area)
+    assert not result["findings"]
+    for net, x1, y1, x2, y2, _ in result["routing"]["segments"]:
+        radius = multilayer.FOUR_LAYERS.track_width(net) / 2
+        assert area[0] <= min(x1, x2) - radius and max(x1, x2) + radius <= area[2]
+        assert area[1] <= min(y1, y2) - radius and max(y1, y2) + radius <= area[3]
+    for _, x, y in result["routing"]["vias"]:
+        assert area[0] <= x - multilayer.VIA_RADIUS_MM and x + multilayer.VIA_RADIUS_MM <= area[2]
+        assert area[1] <= y - multilayer.VIA_RADIUS_MM and y + multilayer.VIA_RADIUS_MM <= area[3]
+
+
+def test_area_contains_new_vias_when_route_changes_layer(board):
+    area = [2, 2, 18, 8]
+    routing = {"segments": [["USB_D+", 10, 2, 10, 8, "F.Cu"]], "vias": []}
+    result = repair(board, routing, ["SENSOR"], area)
+    assert not result["findings"]
+    assert result["routing"]["vias"]
+    for _, x, y in result["routing"]["vias"]:
+        assert area[0] <= x - multilayer.VIA_RADIUS_MM and x + multilayer.VIA_RADIUS_MM <= area[2]
+        assert area[1] <= y - multilayer.VIA_RADIUS_MM and y + multilayer.VIA_RADIUS_MM <= area[3]
