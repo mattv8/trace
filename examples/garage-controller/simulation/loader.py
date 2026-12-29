@@ -333,7 +333,7 @@ def load_design(releases: dict[str, str] | None = None) -> dict:
         by_name[name]["assertions"].extend([
             {"id": "rail-before-cutoff", "requirement": "supply", "probe": "rail", "metric": "at",
              "at": 0.24, "minimum": 3.0, "maximum": 3.6},
-            {"id": "rail-off", "requirement": "supply", "probe": "rail", "metric": "last", "maximum": 0.6},
+            {"id": "rail-off", "requirement": "discharge", "probe": "rail", "metric": "last", "maximum": 0.6},
             {"id": "reset-asserted", "requirement": "reset-levels", "probe": "en", "metric": "last", "maximum": 0.6},
         ])
     by_name["usb-handover"]["assertions"].extend([
@@ -347,7 +347,7 @@ def load_design(releases: dict[str, str] | None = None) -> dict:
          "minimum": 4.5, "maximum": 5.1},
         {"id": "buck-before", "requirement": "supply", "probe": "buck", "metric": "at",
          "at": 0.24, "minimum": 3.0, "maximum": 3.6},
-        {"id": "buck-after", "requirement": "supply", "probe": "buck", "metric": "last",
+        {"id": "buck-after", "requirement": "discharge", "probe": "buck", "metric": "last",
          "maximum": 1.0},
     ])
     apply_winding_resistance(benches)
@@ -356,7 +356,8 @@ def load_design(releases: dict[str, str] | None = None) -> dict:
         "relay-contact": "Illustrative 24 V, 2.4 kilohm wall-panel fixture; panel is unmeasured.",
         "relay-idle": "Illustrative 1 microampere off-current threshold; GPIOs are high impedance.",
         "stuck-closure": "Illustrative 250 ms limit to expose sustained closure, not an approved safety requirement.",
-        "supply": "ESP32 rail 3.0–3.6 V when powered. Assumed discharge targets: rail ≤0.6 V, buck ≤1 V.",
+        "supply": "ESP32 rail 3.0–3.6 V when powered.",
+        "discharge": "Assumed discharge targets: rail ≤0.6 V, buck ≤1 V.",
         "reset-latency": "Assumed maximum 1 ms with rail below 3 V and EN above 0.6 V.",
         "fuse": "Compare simulated I²t with typical 0.0276 A²s melting value; not a fuse trip model.",
         "reverse": "Assumed protection check under a steady -30 V accessory input.",
@@ -370,7 +371,9 @@ def load_design(releases: dict[str, str] | None = None) -> dict:
     if releases.get("fuse0466") != "1":
         check_fuse_heating(benches, requirements)
     spec = {"version": 1, "ground": "GND", "bindings": bound,
-            "requirements": requirements, "testbenches": benches}
+            "requirements": requirements,
+            "assumed_requirements": ["relay-contact", "relay-idle", "stuck-closure", "reset-latency", "discharge", "reverse"],
+            "testbenches": benches}
     design["simulation_spec"] = SimulationSpec.model_validate(spec).model_dump(exclude_none=True)
     return design
 

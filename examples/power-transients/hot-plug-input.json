@@ -63,6 +63,7 @@
       "C1": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
       "C2": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}}
     },
+    "assumed_requirements": ["converter-input", "converter-fault", "clamp-within-rating"],
     "requirements": {
       "plugged-in": "A condition of the case, not a limit of the design: the 12 V of the adapter have arrived, less the 0.12 V that 0.5 A drop in the longest lead, contact and fuse, and a margin of 0.38 V.",
       "converter-input": "Assumed 17 V recommended input limit of the converter behind J2.",

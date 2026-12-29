@@ -84,6 +84,16 @@ describe('marginText', () => {
 })
 
 describe('LabChecks', () => {
+  it('shows the stated requirement and its assumption without changing a failed verdict', () => {
+    const check: LabCheck = { ...duration, status: 'fail', requirement_text: 'Provisional limit', assumed: true }
+    for (const html of [render([check]), render([check], false)]) {
+      expect(html).toContain('Provisional limit')
+      expect(html).toContain('Assumed limit')
+      expect(html).toContain('Fail')
+    }
+    expect(render([{ ...check, assumed: false }])).not.toContain('Assumed limit')
+  })
+
   it('renders a table with value, allowed and margin for a general run', () => {
     const html = render([duration])
     expect(html).toContain('id="lab-checks"')

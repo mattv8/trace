@@ -419,6 +419,7 @@ class SimulationSpec(Contract):
     bindings: dict[Name, Binding] = Field(default_factory=dict, max_length=512)
     testbenches: list[Bench] = Field(default_factory=list, max_length=32)
     requirements: dict[Identifier, Annotated[str, Field(max_length=4096)]] = Field(default_factory=dict, max_length=256)
+    assumed_requirements: list[Identifier] | None = Field(default=None, min_length=1, max_length=256)
     firmware: FirmwareSpec | None = None
     interconnect: Interconnects | None = None
     studies: list[Study] | None = Field(default=None, min_length=1, max_length=16)
@@ -433,6 +434,9 @@ class SimulationSpec(Contract):
 
     @model_validator(mode="after")
     def validate_budget_and_links(self):
+        assumed = self.assumed_requirements or []
+        if len(set(assumed)) != len(assumed) or not set(assumed) <= set(self.requirements):
+            raise ValueError("assumed requirements must be unique declared requirements")
         ids = [bench.id for bench in self.testbenches]
         if len(ids) != len(set(ids)):
             raise ValueError("duplicate bench identifier")

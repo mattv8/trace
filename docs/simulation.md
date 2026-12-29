@@ -272,6 +272,10 @@ that a model predicts physical temperature behavior.
   ratio at `at`; a missing frequency or zero reference is unknown. A missing
   bound, unavailable effect or invalid measurement cannot pass. Explicit
   `effect` names the applicable analysis, not unmodeled physics such as EMI.
+- `assumed_requirements` optionally lists requirement IDs whose limits are
+  assumptions. Lab checks show the requirement text and mark those limits;
+  a failed check remains a failure. Comparison reports identify changes to
+  this designation as changes to the check's baseline.
 
 ### Drive a net with a signal generator
 

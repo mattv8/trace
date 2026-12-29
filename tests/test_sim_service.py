@@ -57,6 +57,7 @@ def test_unseen_active_design_tracks_corners_and_rejects_unmodeled_effect(tmp_pa
             "D1": {"model": "diode", "pin_map": {"a": "2", "k": "1"}},
         },
         requirements={"signal": "bias", "heat": "junction temperature"},
+        assumed_requirements=["signal"],
         testbenches=[{
             "id": "bias", "analysis": "op",
             "sources": [{"id": "supply", "net": "VCC", "kind": "dc", "value": 5}],
@@ -75,5 +76,8 @@ def test_unseen_active_design_tracks_corners_and_rejects_unmodeled_effect(tmp_pa
         result = run_report(store, "photometer", revision, {"bench": "bias", "corner": corner})
         assert result["status"] == "simulated", result
         assert [c["status"] for c in result["checks"]] == [expected, "unknown"]
+        assert result["checks"][0]["requirement_text"] == "bias"
+        assert result["checks"][0]["assumed"] is True
+        assert result["checks"][1]["requirement_text"] == "junction temperature"
         assert result["coverage"]["unverified"]
         assert len(result["waveform_sha256"]) == 64

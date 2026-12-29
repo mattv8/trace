@@ -168,6 +168,7 @@ def load_design(releases: dict[str, str] | None = None) -> dict:
     releases = releases or {}
     design = core_design(releases)
     spec = design["simulation_spec"]
+    spec["assumed_requirements"].extend(["stress-handover", "stress-fuse", "stress-reverse"])
     spec["requirements"]["stress-handover"] = (
         "Assumed 3.0 V minimum after startup; checks repeated USB and accessory transitions "
         "with illustrative 0.5 ohm source and cable resistances."

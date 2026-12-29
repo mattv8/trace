@@ -422,10 +422,14 @@ def run(design: dict, settings: dict, allowance: Allowance | None = None, record
     limitations = list(dict.fromkeys(limitations))
     if verdict.samples > DISPLAY_POINTS:
         limitations.append("Display samples reduced; checks use full solver data.")
+    spec = design["simulation_spec"]
+    checks = [{**check, "requirement_text": spec["requirements"][check["requirement"]],
+               "assumed": check["requirement"] in (spec.get("assumed_requirements") or [])}
+              if check.get("requirement") in spec.get("requirements", {}) else check for check in verdict.checks]
     return {**wave, "status": "simulated", "waveform_sha256": verdict.waveform_sha256,
             "compiled_sha256": _hash(compiled),
             "models": {ref: model["digest"] for ref, model in compiled["models"].items()},
-            "checks": verdict.checks, "limitations": limitations,
+            "checks": checks, "limitations": limitations,
             "settings": _echo(bench, corner, settings), **_generated(compiled),
             "coverage": info["coverage"],
             "diagnostics": info["diagnostics"] + (_unmodeled(design, settings) if "generator" in compiled else [])}
