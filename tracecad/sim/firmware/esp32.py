@@ -45,7 +45,10 @@ _SYNTHETIC_MAC = b"\x02\x00\x00\x00\x00\x01"
 _BUILD_FILES = ("bootloader.bin", "partitions.bin", "firmware.bin")
 _FLASH = "flash.bin"
 # Supply and enable pads: ESP32-MINI-1 datasheet v1.8 table 3; ESP32-WROOM-32E and -32UE datasheet v2.1 table 3.
-_POWER_PADS = {"esp32-mini-1": ("3", "8"), "esp32-wroom-32e": ("2", "3"), "esp32-wroom-32ue": ("2", "3")}
+# NINA-W106 supply and reset: u-blox UBX-17065507-R17 Table 4.
+_POWER_PADS = {"esp32-mini-1": ("3", "8"), "esp32-wroom-32e": ("2", "3"),
+               "esp32-wroom-32ue": ("2", "3"), "nina-w106": ("10", "19")}
+_NON_GROUND_PADS = {"nina-w106": ("9", "11", "15", "33")}
 
 
 def check_mapping(design: dict, coupling: dict) -> None:
@@ -67,12 +70,13 @@ def check_mapping(design: dict, coupling: dict) -> None:
             raise ValueError(f"UNDECLARED: GPIO{gpio} of {ref} is connected to {net}. Declare it under pins, or under "
                              "ignored with the reason why the loop can leave it out")
     supply, enable = coupling["supply"], coupling.get("enable")
-    reviewed = next((pads for family, pads in _POWER_PADS.items() if target.startswith(f"{family}-n")), None)
+    family = next((family for family in _POWER_PADS if target.startswith(f"{family}-")), None)
+    reviewed = _POWER_PADS.get(family)
     if reviewed and supply["pad"] != reviewed[0]:
         raise ValueError(f"UNSUPPORTED_MAPPING: pad {supply['pad']} is not the supply of {target}")
     if reviewed and enable and enable["pad"] != reviewed[1]:
         raise ValueError(f"UNSUPPORTED_MAPPING: pad {enable['pad']} is not the enable of {target}")
-    if supply.get("ground_pad") in {*module["pads"].values(), *(reviewed or ())}:
+    if supply.get("ground_pad") in {*module["pads"].values(), *(reviewed or ()), *_NON_GROUND_PADS.get(family, ())}:
         raise ValueError(f"UNSUPPORTED_MAPPING: pad {supply['ground_pad']} is not a ground of {target}")
     if len(supply.get("detector_v", DETECTOR_MV)) != len(DETECTOR_MV):
         raise ValueError("UNSUPPORTED_MAPPING: the ESP32 brown-out detector has eight levels")

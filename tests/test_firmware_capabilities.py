@@ -87,6 +87,13 @@ def test_unclassified_chip_is_not_a_device(store, monkeypatch):
     assert "U9" not in result["devices"]
 
 
+def test_nina_targets_advertised_in_capabilities(setup):
+    lab, _, _, _ = setup
+    result = lab.capabilities(NAME)
+    assert result["flash"]["nina-w106-00b"] == 4 * 1024 * 1024
+    assert result["flash"]["nina-w106-10b"] == 8 * 1024 * 1024
+
+
 def test_upload_and_mismatched_assignment(setup):
     lab, ledger, revision, _ = setup
     image = register(lab, revision)["image"]

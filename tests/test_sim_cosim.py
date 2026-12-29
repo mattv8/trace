@@ -98,3 +98,72 @@ def test_rejects_fractional_step_budget_overflow():
     settings["duration_s"] = 9999.5
     with pytest.raises(ValueError):
         couple(Firmware(), Electrical(), settings)
+
+
+def nina_fixture():
+    pads = {0: "27", 1: "22", 3: "23", 25: "16", 27: "18", 32: "7"}
+    design = {"components": [{"ref": "U1", "mpn": "NINA-W106-00B",
+                              "pins": {pad: f"GPIO{gpio}" for gpio, pad in pads.items()}}]}
+    coupling = {"ref": "U1", "target": "nina-w106-00b", "tolerance_s": 1e-6,
+                "pins": [{"gpio": gpio, "pad": pad} for gpio, pad in pads.items()],
+                "supply": {"pad": "10", "ground_pad": "6"}, "enable": {"pad": "19"}}
+    return design, coupling
+
+
+def test_nina_mapping_power_and_ground():
+    from tracecad.sim.firmware.esp32 import check_mapping
+
+    design, coupling = nina_fixture()
+    check_mapping(design, coupling)
+    check_mapping(design, {**coupling, "supply": {"pad": "10", "ground_pad": "13"}})
+    for ground in ("9", "11", "15", "33", "10", "19", "7"):
+        with pytest.raises(ValueError, match="not a ground"):
+            check_mapping(design, {**coupling, "supply": {"pad": "10", "ground_pad": ground}})
+    with pytest.raises(ValueError, match="not the supply"):
+        check_mapping(design, {**coupling, "supply": {"pad": "9"}})
+    with pytest.raises(ValueError, match="not the enable"):
+        check_mapping(design, {**coupling, "enable": {"pad": "9"}})
+
+
+def test_nina_flash_and_guest(tmp_path):
+    from tests.test_coupling_esp32 import FakeBackend, records
+    from tests.test_esp32_flash import table
+    from tracecad.sim.firmware.esp32 import (
+        Esp32Firmware,
+        Esp32Guest,
+        assemble_flash,
+        check_mapping,
+    )
+    from tracecad.sim.firmware.history import InputEvent, Observation
+    from tracecad.sim.firmware.loop import Limits, close
+
+    for name, content in (("bootloader.bin", b"boot"), ("partitions.bin", table()),
+                          ("firmware.bin", b"\xe9app")):
+        (tmp_path / name).write_bytes(content)
+    flash = assemble_flash(tmp_path, "nina-w106-00b")
+    assert len(flash) == 4 * 1024 * 1024
+    design, coupling = nina_fixture()
+    check_mapping(design, coupling)
+
+    def execute(folder, *_):
+        records(folder, pads="P 800000000 25 L N gpio c", events=("E 0 0", "E 300000000 1"))
+        return "fake-engine"
+
+    firmware = Esp32Firmware(flash, coupling["target"], image="test", work=tmp_path, backend=FakeBackend(execute))
+    guest = Esp32Guest(firmware, coupling, 1.0)
+    run = guest.run((InputEvent(0, "enable", 0), InputEvent(300_000_000, "enable", 1)))
+    assert any(pad.gpio == 25 and pad.at_ns == 800_000_000 for pad in run.pads)
+    assert run.evidence["engine"] == "fake-engine"
+
+    class Circuit:
+        def solve(self, run, inputs):
+            return Observation((InputEvent(0, "enable", 0), InputEvent(300_000_000, "enable", 1)))
+
+        def follow(self, other):
+            pass
+
+    limits = Limits(horizon_ns=1_000_000_000, until_ns=1_000_000_000, ends_ns=1_000_002_000,
+                    tolerance_ns=1000, rounds=10, events=100, emulated_ns=10_000_000_000)
+    closure = close(guest, Circuit(), limits)
+    assert closure.unfinished is None
+    assert any(pad.gpio == 25 and pad.at_ns == 800_000_000 for pad in closure.run.pads)
