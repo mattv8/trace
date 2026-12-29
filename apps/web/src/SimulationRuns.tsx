@@ -72,7 +72,7 @@ function checkProblem(run: FieldRun | null | undefined) {
 
 /** The title with the problem, so that it shows before the run is chosen, and with the time where titles repeat. */
 function optionText({ title, created, run }: Entry, isRepeated: boolean): string {
-  return [title, checkProblem(run)?.word, isRepeated && created && new Date(created).toLocaleString()].filter(Boolean).join(', ')
+  return [title, run?.purpose === 'diagnostic' && 'Diagnostic', checkProblem(run)?.word, isRepeated && created && new Date(created).toLocaleString()].filter(Boolean).join(', ')
 }
 
 /** The shown run and any problem that must remain visible while folded. */
@@ -82,6 +82,7 @@ export function SimulationValue({ field }: { field: FieldView }) {
   const state = field.state ?? field.shownRun?.fields
   const words = fieldWords({ status: null, fields: state, fields_code: field.code })
   return <span className="simulation-value"><span className="simulation-value-title" title={field.result.label}>{field.result.label}</span>
+    {field.shownRun?.purpose === 'diagnostic' && <span className="badge" data-status="neutral" data-variant="tag">Diagnostic</span>}
     {problem && <span className="badge" data-status={problem.tone}>{problem.word}</span>}
     {words && <span className="badge" data-status={state === 'failed' ? 'fail' : 'neutral'}>{words}</span>}
   </span>
@@ -129,7 +130,7 @@ export function SimulationRuns({ field, revision, tab, canRun, onOpenLab }: { fi
       })}
     </select>
     {field.result && <div className="simulation-meta">
-      <MetaRow items={[...(badge ? [<span className="badge" data-status={badge.tone}>{badge.word}</span>] : []), ...(age ? [age] : [])]} />
+      <MetaRow items={[...(current?.purpose === 'diagnostic' ? [<span className="badge" data-status="neutral" data-variant="tag">Diagnostic</span>] : []), ...(badge ? [<span className="badge" data-status={badge.tone}>{badge.word}</span>] : []), ...(age ? [age] : [])]} />
       <button id="field-show-lab" type="button" className="btn" data-variant="link" onClick={onOpenLab}>Show in Lab</button>
     </div>}
     {isStatusShown && <div id="simulation-status"><FieldStatus field={field} canRun={canRun} heir="inspector-run" /></div>}

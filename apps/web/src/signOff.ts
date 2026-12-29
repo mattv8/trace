@@ -16,7 +16,8 @@ export function firstBoardPoints(points: SignOffPoint[]): RecordPoint[] {
   return points.filter((point): point is RecordPoint => point.kind === 'built_board')
 }
 export function pointKey(point: SignOffPoint): string {
-  return 'record' in point ? point.record : JSON.stringify([point.code, point.ref, point.message])
+  if ('record' in point) return point.benches === undefined ? point.record : JSON.stringify([point.record, point.benches])
+  return point.rule_id === undefined && point.benches === undefined ? JSON.stringify([point.code, point.ref, point.message]) : JSON.stringify([point.code, point.ref, point.message, point.rule_id, point.benches])
 }
 export function pointGroups(view: Pick<PackageView, 'points' | 'simulation'>): PointGroup[] {
   const definitions: [PointGroup['id'], string, SignOffPoint['kind']][] = [

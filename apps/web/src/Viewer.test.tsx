@@ -10,7 +10,8 @@ import { testView, type TestView } from './fieldTestView'
 import { testLayout } from './layoutTestView'
 import type { Project } from './types'
 import type { Assets } from './useLayerAssets'
-import Viewer from './Viewer'
+import Viewer, { routeAnnouncement } from './Viewer'
+import type { RoutedPathResult } from './types'
 
 vi.mock('./webGl', () => ({ hasWebGl: () => true }))
 // The drawer is portaled into the page; without a page the portal is drawn in place.
@@ -30,6 +31,25 @@ const viewer = (tab: string, more: TestView = {}, layers = testLayout().layers, 
 const board = (more: TestView = {}) => renderToStaticMarkup(<FieldBoard {...shared} field={testView({ data, ...more })} layout={testLayout({ layers: [] })} visible mode="traces" onMode={() => {}} onPlaceNet={() => {}} onOpen={() => {}} onChangeLimit={() => {}} placesHost={null} />)
 const times = (html: string, text: string) => html.split(text).length - 1
 const drawer = (tab: string, more: TestView = {}) => renderToStaticMarkup(<Viewer {...shared} project={project} tab={tab} latest layout={testLayout({ layers: [] })} field={testView({ data, ...more })} viewPanel={{} as HTMLElement} />)
+
+it('keeps the phone route badge outside the metadata row', () => {
+  vi.stubGlobal('window', { matchMedia: () => ({ matches: true, addEventListener: () => {}, removeEventListener: () => {} }) })
+  try {
+    const route = { from_pad: 'U1.1', to_pad: 'C1.1', status: 'fail', geometry: null, return_path: { status: 'not_requested' } } as RoutedPathResult
+    const html = renderToStaticMarkup(<Viewer {...shared} tab="PCB" latest layout={testLayout()} route={route} inspectorOpen />)
+    expect(html).toMatch(/<\/span><\/span><span class="badge" data-status="fail">Fail<\/span>/)
+  } finally { vi.unstubAllGlobals() }
+})
+
+it('announces a route clear only within the same project and revision without a selected net', () => {
+  const route = { from_pad: 'U1.1', to_pad: 'C1.1' } as RoutedPathResult
+  const previous = { route, name: 'p', revision: 'v1' }
+  const current = { route: null, name: 'p', revision: 'v1', selectedNet: '' }
+  expect(routeAnnouncement(previous, current)).toBe('Route cleared')
+  expect(routeAnnouncement(previous, { ...current, name: 'other' })).toBeNull()
+  expect(routeAnnouncement(previous, { ...current, revision: 'v2' })).toBeNull()
+  expect(routeAnnouncement(previous, { ...current, selectedNet: 'GND' })).toBeNull()
+})
 
 describe('a result of an older revision', () => {
   beforeAll(() => { vi.stubGlobal('window', { matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }) }) })

@@ -1,5 +1,5 @@
 import type { FieldRunState } from './fieldApi'
-import type { LabCheck } from './lab'
+import type { BenchPurpose, LabCheck } from './lab'
 import { signalName } from './labGenerator'
 
 type Tone = 'pass' | 'fail' | 'warning' | 'info' | 'neutral'
@@ -45,8 +45,9 @@ const STATUS_BADGES: Record<string, { word: string; tone: Tone }> = {
 
 type ResultBadge = { word: string; tone: Tone; variant?: 'tag' }
 
-export function resultBadges(summary: { status: string | null; checks: Checks; fault_case?: string }): ResultBadge[] {
+export function resultBadges(summary: { status: string | null; checks: Checks; fault_case?: string; purpose?: BenchPurpose }): ResultBadge[] {
   const badges: ResultBadge[] = []
+  if (summary.purpose === 'diagnostic') badges.push({ word: 'Diagnostic', tone: 'neutral', variant: 'tag' })
   if (summary.status && summary.status !== 'simulated') badges.push(STATUS_BADGES[summary.status] ?? { word: summary.status, tone: 'neutral' })
   if (summary.fault_case) badges.push({ word: 'Experimental', tone: 'warning', variant: 'tag' })
   const count = countBadge(summary.checks)
@@ -88,7 +89,7 @@ export function groupResults<T extends { revision: string }>(results: T[], revis
   }
 }
 
-type Comparable = { id: string; revision: string; created: string; settings: unknown; fault_case?: string; stimulus_sha256?: string | null }
+type Comparable = { id: string; revision: string; created: string; settings: unknown; fault_case?: string; stimulus_sha256?: string | null; purpose?: BenchPurpose; diagnostic_suite_digest?: string | null }
 
 export function previousResult<T extends Comparable>(results: T[], current: T): T | undefined {
   const currentTime = Date.parse(current.created)
@@ -100,7 +101,7 @@ export function previousResult<T extends Comparable>(results: T[], current: T): 
 
 function sameRunIdentity(a: Comparable, b: Comparable): boolean {
   if (b.fault_case && !b.stimulus_sha256) return false
-  return (a.fault_case ?? null) === (b.fault_case ?? null) && (a.stimulus_sha256 ?? null) === (b.stimulus_sha256 ?? null)
+  return (a.purpose ?? 'release') === (b.purpose ?? 'release') && (a.diagnostic_suite_digest ?? null) === (b.diagnostic_suite_digest ?? null) && (a.fault_case ?? null) === (b.fault_case ?? null) && (a.stimulus_sha256 ?? null) === (b.stimulus_sha256 ?? null)
 }
 
 // Key order does not change the key, so settings that differ only in order compare equal.

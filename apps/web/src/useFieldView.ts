@@ -20,7 +20,7 @@ export type { FieldChannel, FieldMoment, FieldOptions, FieldQuantity, FieldRunSt
 export type { FieldClock } from './fieldClock'
 
 /** A listed run and the best known state of its fields. */
-export type FieldRun = Pick<LabResultSummary, 'id' | 'revision' | 'created' | 'settings' | 'checks' | 'fault_case'> & { fields?: FieldRunState }
+export type FieldRun = Pick<LabResultSummary, 'id' | 'revision' | 'created' | 'settings' | 'checks' | 'fault_case' | 'purpose'> & { fields?: FieldRunState }
 
 export interface FieldAxis { unit: string; from: number; to: number }
 export interface FieldResult {

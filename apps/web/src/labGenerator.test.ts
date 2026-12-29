@@ -27,6 +27,11 @@ const generator = ({ numbers, output, ...change }: Change = {}, on: GeneratorBen
 const problems = (change: Change, on = bench) => generatorProblems(generator(change, on), on)
 const settings = (change: Change, on = bench) => generatorSettings(generator(change, on), on)
 
+test('builds a companion bench absent from the release spec', () => {
+  const companion = generatorBench({ ...loadStep, id: 'companion', purpose: 'diagnostic' }, 'nominal', { ground: 'GND', testbenches: [] }, targets)
+  expect(companion).toMatchObject({ id: 'companion', ground: 'GND', analysis: 'tran', sources: [{ id: 'supply', net: 'V5', returnNet: 'GND' }] })
+})
+
 describe('typed numbers', () => {
   test.each<[string, string, number, number | null]>([
     ['10', 'Hz', 6, 1e7], ['2', 's', -9, 2e-9], ['2.3', 's', -9, 2.3e-9], ['-0.5', 'V', 0, -0.5], ['.5', 'V', 0, 0.5], ['1e3', 's', -9, 1e-6],

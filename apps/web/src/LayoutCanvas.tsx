@@ -1,10 +1,10 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { touchesLayer, type BoardGeometry, type BoardPad } from './boardGeometry'
 import { kicadOpacity } from './boardView'
 import { isCopper, stackOrder, type LayoutLayer } from './layoutView'
 import type { Assets } from './useLayerAssets'
 import type { LayoutView, Point } from './useLayoutView'
-import type { Component } from './types'
+import type { Component, RoutedPathGeometry, RoutedPathPad, RoutedPathResult, RoutedPathSegment, RoutedPathVia } from './types'
 import './LayoutCanvas.css'
 
 export { layerFile, useLayerAssets } from './useLayerAssets'
@@ -49,10 +49,124 @@ export function netShapes(board: BoardGeometry, net: string, view: LayoutView) {
   }
 }
 
+/** The return path's geometry, when the rule reports one. */
+export function returnGeometry(route: RoutedPathResult): RoutedPathGeometry | null {
+  return route.return_path.status === 'reported' ? route.return_path.geometry : null
+}
+
+type RouteLayers = Pick<LayoutView, 'isVisible' | 'focus'>
+
+/** The layers of a route that are hidden in this view, each with its number of segments. */
+export function hiddenRouteLayers(route: RoutedPathResult, view: RouteLayers): { layer: string; segments: number }[] {
+  const counts = new Map<string, number>()
+  for (const { layer } of [...(route.geometry?.segments ?? []), ...(returnGeometry(route)?.segments ?? [])]) {
+    if (view.isVisible(layer) || view.focus === layer) continue
+    counts.set(layer, (counts.get(layer) ?? 0) + 1)
+  }
+  return [...counts].map(([layer, segments]) => ({ layer, segments }))
+}
+
+interface RouteSide { segments: RoutedPathSegment[]; vias: RoutedPathVia[] }
+
+/**
+ * The route's own copper, never the net's. Segments on a hidden layer are left out, unless none of the route is
+ * on a visible layer; then all of it is drawn and the Inspector names the hidden layers.
+ */
+export function routeShapes(route: RoutedPathResult, view: RouteLayers): { supply: RouteSide; returned: RouteSide; pads: RoutedPathPad[] } {
+  const shown = (layer: string) => view.isVisible(layer) || view.focus === layer
+  const supply = route.geometry
+  const back = returnGeometry(route)
+  const anyShown = [...(supply?.segments ?? []), ...(back?.segments ?? [])].some(segment => shown(segment.layer))
+  const keep = (segments: RoutedPathSegment[] = []) => anyShown ? segments.filter(segment => shown(segment.layer)) : segments
+  const pads = new Map<string, RoutedPathPad>()
+  for (const pad of [...(supply?.pads ?? []), ...(back?.pads ?? [])]) pads.set(`${pad.ref}.${pad.pin}`, pad)
+  return {
+    supply: { segments: keep(supply?.segments), vias: supply?.vias ?? [] },
+    returned: { segments: keep(back?.segments), vias: back?.vias ?? [] },
+    pads: [...pads.values()],
+  }
+}
+
 interface CanvasProps { assets: Assets; view: LayoutView; components: Component[]; selected: string; selectedNet?: string | null; highlightedRefs?: string[]; showSelection: boolean; zoom: number; onSelect: (ref: string) => void; onNet: (net: string) => void
+  /** The route the person chose to show. Drawn only from its own geometry. */
+  route?: RoutedPathResult | null
+  routeOutline?: boolean
   /** Part marks and click targets only, over a result; LayoutImages draws the rest beneath it. */
   marksOnly?: boolean
   describedBy?: string }
+
+const ROUTE_CASING_PX = 1.5
+const ROUTE_TRACK_PX = 3
+const ROUTE_HALO_PX = 2
+const ROUTE_PAD_PX = 4
+
+/** The route in its own colours: a solid supply path, a hollow casing for the return, and labelled endpoints. */
+function RouteHighlight({ route, view, mmPerPx, outlineOnly }: { route: RoutedPathResult; view: LayoutView; mmPerPx: number; outlineOnly?: boolean }) {
+  const maskPrefix = useId().replace(/:/g, '')
+  const { supply, returned, pads } = routeShapes(route, view)
+  const farSide = view.flipped ? 'F.Cu' : 'B.Cu'
+  const far = (layer: string) => layer === farSide ? { strokeDasharray: `${4 * mmPerPx} ${2 * mmPerPx}`, opacity: 0.6 } : {}
+  const outline = (segment: RoutedPathSegment, index: number, side: string) => {
+    const id = `${maskPrefix}-${side}`
+    const { from_mm: [x1, y1], to_mm: [x2, y2], width_mm } = segment
+    const width = width_mm + 2 * NET_OUTLINE_PX * mmPerPx
+    const line = { x1, y1, x2, y2, strokeLinecap: 'round' as const }
+    return <g key={`${id}-${index}`} {...far(segment.layer)}>
+      <line {...line} stroke={`var(--route-${side})`} strokeWidth={width} mask={`url(#${id})`} />
+    </g>
+  }
+  const mask = (segments: RoutedPathSegment[], side: string) => {
+    const copper = segments.filter(segment => segment.kind !== 'overlap_bridge' || side === 'return')
+    const margin = Math.max(1, ...copper.map(segment => segment.width_mm + 2 * NET_OUTLINE_PX * mmPerPx))
+    const xs = copper.flatMap(segment => [segment.from_mm[0], segment.to_mm[0]])
+    const ys = copper.flatMap(segment => [segment.from_mm[1], segment.to_mm[1]])
+    const x = Math.min(0, ...xs) - margin, y = Math.min(0, ...ys) - margin
+    const lines = (colour: string, extra: number) => copper.map((segment, index) => <line key={index} x1={segment.from_mm[0]} y1={segment.from_mm[1]} x2={segment.to_mm[0]} y2={segment.to_mm[1]} strokeLinecap="round" stroke={colour} strokeWidth={segment.width_mm + extra} />)
+    return <mask id={`${maskPrefix}-${side}`} maskUnits="userSpaceOnUse" x={x} y={y} width={Math.max(0, ...xs) - x + margin} height={Math.max(0, ...ys) - y + margin}>
+      {lines('white', 2 * NET_OUTLINE_PX * mmPerPx)}
+      {lines('black', 0)}
+    </mask>
+  }
+  const casing = (segment: RoutedPathSegment, colour: string) => {
+    const outer = Math.max(segment.width_mm, ROUTE_TRACK_PX * mmPerPx)
+    return <g key={`${colour}:${segment.from_mm}:${segment.to_mm}:${segment.layer}`}>
+      <line x1={segment.from_mm[0]} y1={segment.from_mm[1]} x2={segment.to_mm[0]} y2={segment.to_mm[1]} strokeWidth={outer} strokeLinecap="round" style={{ stroke: colour }} {...far(segment.layer)} />
+      <line x1={segment.from_mm[0]} y1={segment.from_mm[1]} x2={segment.to_mm[0]} y2={segment.to_mm[1]} strokeWidth={Math.max(outer - 2 * ROUTE_CASING_PX * mmPerPx, 0)} strokeLinecap="round" style={{ stroke: 'var(--color-canvas)' }} {...far(segment.layer)} />
+    </g>
+  }
+  const halo = [...supply.segments, ...returned.segments].filter(segment => segment.kind !== 'overlap_bridge')
+  return <>
+    {outlineOnly && <defs>{mask(supply.segments, 'supply')}{mask(returned.segments, 'return')}</defs>}
+    {!outlineOnly && <g data-route-halo="true" style={{ pointerEvents: 'none' }}>
+      {halo.map((segment, index) => <line key={index} x1={segment.from_mm[0]} y1={segment.from_mm[1]} x2={segment.to_mm[0]} y2={segment.to_mm[1]} strokeWidth={segment.width_mm + 2 * ROUTE_HALO_PX * mmPerPx} strokeLinecap="round" style={{ stroke: 'var(--color-canvas)' }} />)}
+    </g>}
+    <g data-route-highlight="supply" style={{ pointerEvents: 'none' }}>
+      {supply.segments.map((segment, index) => segment.kind === 'overlap_bridge'
+        ? <line key={index} x1={segment.from_mm[0]} y1={segment.from_mm[1]} x2={segment.to_mm[0]} y2={segment.to_mm[1]} strokeWidth={ROUTE_CASING_PX * mmPerPx} strokeDasharray={`${mmPerPx} ${2 * mmPerPx}`} style={{ stroke: 'var(--route-supply)' }} />
+        : outlineOnly ? outline(segment, index, 'supply') : <line key={index} x1={segment.from_mm[0]} y1={segment.from_mm[1]} x2={segment.to_mm[0]} y2={segment.to_mm[1]} strokeWidth={Math.max(segment.width_mm, ROUTE_TRACK_PX * mmPerPx)} strokeLinecap="round" style={{ stroke: 'var(--route-supply)' }} {...far(segment.layer)} />)}
+      {supply.vias.map((via, index) => <g key={`v${index}`} data-route-via="supply">
+        <circle cx={via.at_mm[0]} cy={via.at_mm[1]} r={via.diameter_mm / 2} fill="none" strokeWidth={ROUTE_CASING_PX * mmPerPx} style={{ stroke: 'var(--route-supply)' }} />
+        {!outlineOnly && <circle cx={via.at_mm[0]} cy={via.at_mm[1]} r={via.drill_mm / 2} style={{ fill: 'var(--color-canvas)' }} />}
+      </g>)}
+    </g>
+    <g data-route-highlight="return" style={{ pointerEvents: 'none' }}>
+      {returned.segments.map((segment, index) => outlineOnly ? outline(segment, index, 'return') : casing(segment, 'var(--route-return)'))}
+      {returned.vias.map((via, index) => <g key={`v${index}`} data-route-via="return">
+        <circle cx={via.at_mm[0]} cy={via.at_mm[1]} r={via.diameter_mm / 2} fill="none" strokeWidth={ROUTE_CASING_PX * mmPerPx} style={{ stroke: 'var(--route-return)' }} />
+        {!outlineOnly && <circle cx={via.at_mm[0]} cy={via.at_mm[1]} r={via.drill_mm / 2} style={{ fill: 'var(--color-canvas)' }} />}
+      </g>)}
+    </g>
+    {pads.map(pad => {
+      const [x, y] = pad.at_mm
+      const labelX = x + ROUTE_PAD_PX * 2 * mmPerPx
+      const labelY = y - ROUTE_PAD_PX * 2 * mmPerPx
+      return <g key={`${pad.ref}.${pad.pin}`} data-route-endpoint={`${pad.ref}.${pad.pin}`} style={{ pointerEvents: 'none' }}>
+        <circle cx={x} cy={y} r={ROUTE_PAD_PX * mmPerPx} fill={outlineOnly ? 'none' : 'var(--route-supply)'} strokeWidth={ROUTE_CASING_PX * mmPerPx} style={{ stroke: 'var(--overlay-mark)' }} />
+        <text className="mono" x={labelX} y={labelY} paintOrder="stroke" strokeWidth={3 * mmPerPx} transform={view.flipped ? `translate(${2 * labelX} 0) scale(-1 1)` : undefined} style={{ fontSize: 11 * mmPerPx, fill: 'var(--color-text-strong)', stroke: 'var(--color-canvas)' }}>{`${pad.ref}.${pad.pin}`}</text>
+      </g>
+    })}
+  </>
+}
 
 function shownLayers(view: LayoutView): LayoutLayer[] {
   const order = stackOrder(view.layers, view.flipped).filter(layer => view.isVisible(layer.name) || view.focus === layer.name)
@@ -96,7 +210,7 @@ function NetCopper({ shapes: { tracks, pads, vias }, colour, around }: { shapes:
   </g>
 }
 
-const Drawing = memo(function Drawing({ assets, view, components, selected, selectedNet, highlightedRefs = [], showSelection, zoom, onSelect, onNet, marksOnly = false, pixelsPerUnit }: CanvasProps & { pixelsPerUnit: number }) {
+const Drawing = memo(function Drawing({ assets, view, components, selected, selectedNet, route, routeOutline, highlightedRefs = [], showSelection, zoom, onSelect, onNet, marksOnly = false, pixelsPerUnit }: CanvasProps & { pixelsPerUnit: number }) {
   const board = assets.board
   const { partBoxes, partPads } = useMemo(() => {
     const pads = new Map<string, BoardPad[]>()
@@ -108,12 +222,15 @@ const Drawing = memo(function Drawing({ assets, view, components, selected, sele
   const parts = components.map(component => ({ component, box: clipToBoard(partBoxes.get(component.ref) ?? { x: component.x - 1, y: component.y - 1, width: 2, height: 2 }, assets.viewBox) })).sort((a, b) => b.box.width * b.box.height - a.box.width * a.box.height)
   const fontSize = 11 / Math.max(pixelsPerUnit * zoom, 0.0001)
   return <>
-    {!marksOnly && <KicadImages assets={assets} view={view} opacityOf={name => layerOpacity(name, view.focus, !!selectedNet)} />}
+    {!marksOnly && <KicadImages assets={assets} view={view} opacityOf={name => layerOpacity(name, view.focus, !!selectedNet || !!route)} />}
     {shapes && <g data-net-highlight="true" className="layout-net-highlight">
       {shapes.zones.map((zone, i) => <path key={`z${i}`} d={zone.d} fill={colour(zone.layer)} opacity={0.3} />)}
       {shapes.tracks.map((track, i) => <path key={`t${i}`} d={track.d} fill="none" stroke={colour(track.layer)} strokeWidth={track.width} strokeLinecap="round" />)}
       {shapes.pads.map((pad, i) => <path key={`p${i}`} d={pad.d} fill={colour(pad.layer ?? pad.anyLayer ?? '')} />)}
       {shapes.vias.map((via, i) => <g key={`v${i}`}><circle cx={via.x} cy={via.y} r={via.size / 2} fill={colour(via.layers[0])} /><circle cx={via.x} cy={via.y} r={via.drill / 2} fill="var(--color-canvas)" /></g>)}
+    </g>}
+    {route && <g data-route-highlight="true" data-route-outline={routeOutline || undefined} className="layout-route-highlight" style={{ pointerEvents: 'none' }}>
+      <RouteHighlight route={route} view={view} mmPerPx={1 / Math.max(pixelsPerUnit * zoom, 0.0001)} outlineOnly={routeOutline} />
     </g>}
     {board?.tracks.filter(track => track.net && (view.isVisible(track.layer) || view.focus === track.layer)).map((track, i) => <path key={`hit${i}`} d={track.d} fill="none" stroke="transparent" strokeWidth={Math.max(track.width, 8 / (pixelsPerUnit * zoom))} onClick={() => onNet(track.net)} />)}
     {parts.map(({ component, box }) => {

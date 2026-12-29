@@ -19,6 +19,20 @@ const render = (props: Partial<LabResultHeaderProps> = {}) => plain(renderToStat
 const tally = (overrides: Partial<CheckTally> = {}): CheckTally => ({ pass: 0, fail: 0, unknown: 0, failed: [], ...overrides })
 const note = (code: string, message: string, ref?: string): LabDiagnostic => ({ code, message, ref })
 
+it('shows diagnostic purpose and packaged model provenance', () => {
+  const html = render({ line: { ...line, benchPurpose: 'diagnostic' }, detailsOpen: true, report: {
+    ...report, purpose: 'diagnostic', diagnostic_suite_digest: '123456789abcdef',
+    device_provenance: { U1: { model: 'supervisor', version: '1', digest: 'abcdefghijklmnop', mpn: 'part', footprint: 'SOT', source: 'packaged', verified: false, pins: { '1': 'VCC' } } },
+  } })
+  expect(html).toContain('id="lab-run-purpose"')
+  expect(html).toContain('data-lab-purpose-notice="diagnostic"')
+  expect(html).toContain('Companion diagnostic suite. Does not gate manufacturing sign-off.')
+  expect(html).toContain('data-device-provenance="U1"')
+  expect(html).toContain('Unverified')
+  expect(html).toContain('<dd class="mono">1=VCC</dd>')
+  expect(html).toContain('123456789abc')
+})
+
 describe('check counts', () => {
   it('names the failed checks of a result row from its check status', () => {
     const row = { checks: { pass: 1, fail: 2, unknown: 0 }, check_status: { a: 'fail', b: 'pass', c: 'fail' } } as unknown as LabResultSummary

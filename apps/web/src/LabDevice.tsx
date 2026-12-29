@@ -40,7 +40,12 @@ export function LabDevice(props: LabDeviceProps) {
   const metadata: ReactNode[] = []
   if (flashBytes) metadata.push(`${formatBytes(flashBytes)} flash`)
   if (assignment) metadata.push(<>Firmware <span className="mono" title={assignment.image}>{assignment.image.slice(0, 12)}</span></>)
-  if (upload?.from_revision) metadata.push(`Reused from ${upload.from_revision.slice(0, 12)}`)
+  if (upload?.source_redacted) metadata.push('Reused from another project')
+  else if (upload?.source_project) {
+    const details = [(upload.source_revision || upload.from_revision)?.slice(0, 12), upload.source_ref].filter(Boolean).join(', ')
+    metadata.push(`Reused from ${upload.source_project}${details ? ` (${details})` : ''}`)
+  }
+  else if (upload?.from_revision) metadata.push(`Reused from ${upload.from_revision.slice(0, 12)}`)
   else if (upload?.uploaded) metadata.push(`Uploaded ${relativeTime(upload.uploaded, now)}`)
   const uploadDisabled = !canWrite || !current || !!mcu.issues.length || !flashBytes
   const reuseCount = reusable?.scenarios.length ?? 0

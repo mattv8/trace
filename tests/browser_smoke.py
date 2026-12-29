@@ -625,6 +625,143 @@ def answer_with(answer: dict, route) -> None:
     route.fulfill(json=answer)
 
 
+def answer_with_route_finding(route) -> None:
+    if route.request.method != "GET":
+        route.fallback()
+        return
+    response = route.fetch()
+    project = response.json()
+    revision = project["revision"]
+    segment = {"from_mm": [1, 1], "to_mm": [4, 1], "layer": "F.Cu", "width_mm": 0.2}
+    geometry = {
+        "segments": [segment],
+        "vias": [{"at_mm": [2, 1], "diameter_mm": 0.6, "drill_mm": 0.3}],
+        "pads": [
+            {"ref": "U1", "pin": "1", "at_mm": [1, 1], "layer": "F.Cu"},
+            {"ref": "C1", "pin": "1", "at_mm": [4, 1], "layer": "F.Cu"},
+        ],
+    }
+    path = {
+        "rule_id": "smoke-route", "from_pad": "U1.1", "to_pad": "C1.1", "net": "VDD",
+        "status": "fail", "reason": None, "length_mm": 3, "via_count": 1, "layer_changes": 0,
+        "layers": ["F.Cu"], "limits": {"max_length_mm": 2, "max_vias": 0}, "geometry": geometry,
+        "return_path": {"status": "reported", "target": {"pad": "U1.2"}, "routed_length_mm": 3,
+                        "via_count": 1, "layer_changes": 0, "layers": ["F.Cu"], "geometry": geometry},
+        "revision": revision,
+    }
+    finding = {"severity": "error", "code": "routed_path", "message": "Route too long",
+               "rule_id": path["rule_id"], "routed_path": path}
+    job = next((item for item in project["jobs"] if item["kind"] == "checks" and item["revision"] == revision), None)
+    if job is None:
+        job = {"id": "smoke-checks", "kind": "checks", "revision": revision, "status": "ready",
+               "findings": [], "files": []}
+        project["jobs"].insert(0, job)
+    job["findings"].append(finding)
+    job["routed_paths"] = {"revision": revision, "board_sha256": "0" * 64, "rules": [path]}
+    route.fulfill(response=response, json=project)
+
+
+def exercise_routed_path(page: Page, desktop: bool) -> None:
+    pattern = re.compile(r"/api/projects/led-circuit(?:\?.*)?$")
+    page.route(pattern, answer_with_route_finding)
+    try:
+        page.goto(URL)
+        open_view(page, "Checks")
+        row = page.locator('tr[data-finding-code="routed_path"][data-route-rule="smoke-route"]')
+        expect(row).to_be_visible()
+        action = row.locator('[data-route-action="show"]')
+        expect(action).to_be_visible()
+        action.click()
+        expect(page.get_by_role("tab", name="Layout", exact=True)).to_have_attribute("aria-selected", "true")
+        expect(page.locator('[data-route-highlight="true"]')).to_be_visible()
+        expect(page.locator('[data-route-highlight="supply"]')).to_have_count(1)
+        expect(page.locator('[data-route-highlight="return"]')).to_have_count(1)
+        expect(page.locator('[data-route-endpoint]')).to_have_count(2)
+        expect(page.locator('[data-route-endpoint="U1.1"]')).to_be_visible()
+        expect(page.locator('[data-route-endpoint="C1.1"]')).to_be_visible()
+        expect_unique_ids(page)
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        if desktop:
+            details = page.locator("#route-details")
+            expect(details).to_be_visible()
+            expect(details).to_have_attribute("open", "")
+            close_inspector(page)
+            expect(page.locator("#layout-hint")).to_contain_text("U1.1")
+            open_inspector(page)
+            details.locator("summary").focus()
+            page.keyboard.press("Escape")
+            expect(page.locator('[data-route-highlight="true"]')).to_have_count(0)
+            expect(page.locator("#inspector-toggle")).to_be_focused()
+            open_view(page, "Checks")
+            row.locator('[data-route-action="show"]').click()
+            page.locator("#route-details").get_by_role("button", name="Back to Checks").click()
+            expect(row).to_be_focused()
+        else:
+            expect(page.locator("#layout-hint")).to_contain_text("U1.1")
+            page.locator("#layout-hint").get_by_role("button", name="Details").click()
+            page.locator("#route-details").get_by_role("button", name="Back to Checks").click()
+            expect(row).to_be_focused()
+        expect_unique_ids(page)
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    finally:
+        page.unroute(pattern, answer_with_route_finding)
+
+
+def exercise_diagnostic_lab(page: Page) -> None:
+    base = r"/api/projects/plane-feed/lab"
+    info_pattern = re.compile(base + r"(?:\?.*)?$")
+    results_pattern = re.compile(base + r"/results$")
+    result_pattern = re.compile(base + r"/results/abcdef$")
+    digest = "123456789abcdef"
+    settings = {"bench": "diagnostic-smoke", "corner": "nominal"}
+    revision = page.request.get("http://127.0.0.1:18300/api/projects/plane-feed").json()["revision"]
+    summary = {
+        "id": "abcdef", "revision": revision, "created": "2026-01-01T00:00:00Z", "source": "page",
+        "status": "simulated", "engine": "smoke", "axis": "ms", "settings": settings,
+        "checks": {"pass": 0, "fail": 0, "unknown": 0}, "check_status": {}, "traces": [], "points": 0,
+        "waveform_sha256": None, "purpose": "diagnostic", "diagnostic_suite_digest": digest,
+    }
+    report = {
+        "revision": revision, "purpose": "diagnostic", "diagnostic_suite_digest": digest, "settings": settings,
+        "status": "simulated", "engine": "smoke", "axis": "ms", "x": [], "traces": [], "checks": [],
+        "limitations": [], "events": [],
+        "device_provenance": {"U1": {"model": "supervisor", "version": "1", "digest": digest,
+                                      "mpn": "TLV803EA29DCKR", "footprint": "SOT", "pins": {"1": "VCC"},
+                                      "source": "packaged", "verified": False}},
+    }
+
+    def answer_info(route) -> None:
+        response = route.fetch()
+        info = response.json()
+        info["benches"] = [{"id": "release-smoke", "corners": ["nominal"]},
+                           {"id": "diagnostic-smoke", "purpose": "diagnostic", "corners": ["nominal"]}]
+        route.fulfill(response=response, json=info)
+
+    handlers = ((info_pattern, answer_info), (results_pattern, partial(answer_with, {"results": [summary]})),
+                (result_pattern, partial(answer_with, {**summary, "report": report})))
+    for pattern, handler in handlers:
+        page.route(pattern, handler)
+    try:
+        open_bench(page)
+        open_simulation(page)
+        selector = page.locator('[data-lab-field="bench"] select')
+        expect(selector.locator('optgroup[label="Release"]')).to_have_count(1)
+        expect(selector.locator('optgroup[label="Diagnostic"]')).to_have_count(1)
+        selector.select_option("diagnostic-smoke")
+        expect(page.locator('#lab-bench-purpose[data-bench-purpose="diagnostic"]')).to_contain_text("Diagnostic")
+        page.locator('[data-lab-result="abcdef"]').click()
+        expect(page.locator('[data-result-purpose="diagnostic"]')).to_be_visible()
+        expect(page.locator("#lab-run-purpose")).to_be_visible()
+        expect(page.locator('[data-lab-purpose-notice="diagnostic"]')).to_be_visible()
+        page.locator("#lab-run-details-toggle").click()
+        expect(page.locator("#lab-device-provenance [data-device-provenance]")).to_contain_text("TLV803EA29DCKR")
+        expect_unique_ids(page)
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    finally:
+        for pattern, handler in handlers:
+            page.unroute(pattern, handler)
+
+
 def exercise_field_states(page: Page) -> None:
     """Each state of a calculation in the words of the page, from answers in the form the server gives."""
     pattern = re.compile(r"/api/projects/plane-feed/lab/results/[0-9a-f]+/fields$")
@@ -1800,6 +1937,8 @@ def main() -> None:
                             if viewport_name == "desktop":
                                 exercise_saved_layers(page)
                             exercise_model_fallback(page)
+                            exercise_routed_path(page, viewport_name == "desktop")
+                            exercise_diagnostic_lab(page)
                             exercise_lab(page, label)
                             exercise_firmware(page, label)
                             exercise_fields(context, label, viewport_name == "desktop")

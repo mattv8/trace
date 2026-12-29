@@ -10,7 +10,7 @@ import { pictureSummary, type FieldPicture } from './fieldPicture'
 import type { Viewport } from './geometry'
 import { LayoutCanvas, LayoutImages } from './LayoutCanvas'
 import { isCopper } from './layoutView'
-import type { Component, Project } from './types'
+import type { Component, Project, RoutedPathResult } from './types'
 import type { Assets } from './useLayerAssets'
 import type { FieldView } from './useFieldView'
 import { useNetChoice } from './useNetChoice'
@@ -52,6 +52,7 @@ export interface FieldTracesProps {
   isOlder: boolean
   /** What to say about that here, if the parent does not say it itself. */
   revisionNote?: string
+  route?: RoutedPathResult | null
 }
 
 function useSize(element: React.RefObject<HTMLElement | null>): Size {
@@ -168,7 +169,7 @@ export function FieldTraces(props: FieldTracesProps) {
     </div>
     <div className="viewer-content" style={style} onClickCapture={openActions} onPointerMove={markPad} onPointerLeave={() => setHovered(null)}>
       <LayoutCanvas assets={targets} view={layout} components={isOlder ? [] : props.components} selected={props.selected} selectedNet={selectedNet} highlightedRefs={props.highlightedRefs}
-        showSelection={props.showSelection} zoom={viewport.zoom} onSelect={props.onSelect} onNet={props.onNet} marksOnly describedBy={summary ? summaryId : undefined} />
+        showSelection={props.showSelection} zoom={viewport.zoom} onSelect={props.onSelect} onNet={props.onNet} marksOnly route={isOlder ? null : props.route} routeOutline={!!drawn} describedBy={summary ? summaryId : undefined} />
     </div>
     <p id={summaryId} className="sr-only">{summary}</p>
     {(revisionNote || note || netNote) && <div className="field-note">

@@ -1,10 +1,25 @@
 import { useState } from 'react'
 import type { FieldRunState, FieldView } from './useFieldView'
 
+export function escapeAction(state: {
+  focusedObjects: boolean; focusedView: boolean; hasRoute: boolean; hasSelectedNet: boolean
+  hasSelection: boolean; viewOpen: boolean; objectsOpen: boolean; closeInspector: boolean
+}): 'objects' | 'view' | 'route' | 'net' | 'selection' | 'inspector' | null {
+  if (state.focusedObjects) return 'objects'
+  if (state.focusedView) return 'view'
+  if (state.hasRoute) return 'route'
+  if (state.hasSelectedNet) return 'net'
+  if (state.hasSelection) return 'selection'
+  if (state.viewOpen) return 'view'
+  if (state.objectsOpen) return 'objects'
+  if (state.closeInspector) return 'inspector'
+  return null
+}
+
 /** The views that show results on a board: Layout and 3D View. */
 export type ResultTab = 'PCB' | '3D'
 /** The independently remembered folds of the inspector. */
-export const inspectorSectionNames = ['simulation', 'visualization', 'places', 'impedance', 'connections', 'validity', 'component', 'net', 'project', 'revisions'] as const
+export const inspectorSectionNames = ['simulation', 'visualization', 'places', 'impedance', 'connections', 'validity', 'route', 'component', 'net', 'project', 'revisions'] as const
 /** A section whose fold can be remembered. */
 export type InspectorSectionName = typeof inspectorSectionNames[number]
 /** The page facts that determine undecided defaults. */

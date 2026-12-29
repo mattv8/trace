@@ -1,5 +1,5 @@
 import { Fragment } from 'react'
-import type { LabDiagnostic, LabReport, LabResultSummary } from './lab'
+import type { BenchPurpose, LabDiagnostic, LabReport, LabResultSummary } from './lab'
 import type { FirmwareLoad, OpenTrace } from './labFirmware'
 import type { StimulusView } from './labFirmwareGuard'
 import { Icon } from './EditorShell'
@@ -14,6 +14,7 @@ export type Tone = 'pass' | 'fail' | 'warning' | 'info' | 'neutral'
 
 export type ResultLine = {
   title: string
+  benchPurpose?: BenchPurpose
   status?: { label: string; tone: Tone }
   exploratory: boolean
   /** Null when the run has no counts to show, as an unavailable run has none. */
@@ -94,6 +95,7 @@ function DetailsToggle({ corrections, open, onToggle }: { corrections: number; o
 function LineSummary({ line }: { line: ResultLine }) {
   return <>
     <strong>{line.title}</strong>
+    {line.benchPurpose === 'diagnostic' && <span id="lab-run-purpose" className="badge" data-status="neutral" data-variant="tag" data-bench-purpose="diagnostic">Diagnostic</span>}
     {line.status && <span className="badge" data-status={line.status.tone} data-variant="tag">{line.status.label}</span>}
     {line.exploratory && <span className="badge" data-status="neutral" data-variant="tag">Exploratory</span>}
     {line.checks && checkBadges(line.checks).map(badge => <span key={badge.word} className="badge" data-status={badge.tone}>{badge.word}</span>)}
@@ -116,6 +118,7 @@ function RunDetails({ report, models, notes, limitations, comparison, open }: { 
       <dl className="kv">
         <dt>Engine</dt><dd>{[report.engine, report.version].filter(Boolean).join(' ')}</dd>
         <dt>Revision</dt><dd className="mono">{report.revision.slice(0, SHORT_DIGEST)}</dd>
+        {report.purpose === 'diagnostic' && <><dt>Suite</dt><dd>Diagnostic{report.diagnostic_suite_digest && <> <span className="mono" title={report.diagnostic_suite_digest}>{report.diagnostic_suite_digest.slice(0, SHORT_DIGEST)}</span></>}</dd></>}
         {report.waveform_sha256 && <><dt>Waveform</dt><dd className="mono" title={report.waveform_sha256}>{report.waveform_sha256.slice(0, SHORT_DIGEST)}</dd></>}
         {models.length > 0 && <><dt>Models</dt><dd>{models.map((model, index) => <Fragment key={model.label}>
           {index > 0 && ', '}<span className={model.missing ? 'lab-warning' : undefined}>{model.count} {model.label}</span>
@@ -134,6 +137,21 @@ function RunDetails({ report, models, notes, limitations, comparison, open }: { 
         {limitations.length > 0 && <Limitations items={limitations} openly={report.status === 'unavailable'} />}
       </div>
     </div>
+    {!!Object.keys(report.device_provenance ?? {}).length && <section id="lab-device-provenance">
+      <h3 className="section-title">Packaged device models</h3>
+      {Object.entries(report.device_provenance ?? {}).map(([ref, device]) => <div data-device-provenance={ref} key={ref}>
+        <dl className="kv">
+          <dt>Ref</dt><dd className="mono">{ref}</dd>
+          <dt>MPN</dt><dd className="mono">{device.mpn}</dd>
+          <dt>Model</dt><dd>{device.model} v{device.version}</dd>
+          <dt>Footprint</dt><dd>{device.footprint}</dd>
+          <dt>Source</dt><dd>{device.source}</dd>
+          <dt>Verification</dt><dd><span className="badge" data-status={device.verified ? 'pass' : 'warning'} data-variant="tag">{device.verified ? 'Verified' : 'Unverified'}</span></dd>
+          <dt>Digest</dt><dd className="mono" title={device.digest}>{device.digest.slice(0, SHORT_DIGEST)}</dd>
+          <dt>Pins</dt><dd className="mono">{Object.entries(device.pins).map(([pin, signal]) => `${pin}=${signal}`).join(', ')}</dd>
+        </dl>
+      </div>)}
+    </section>}
   </section>
 }
 
@@ -146,6 +164,7 @@ export function LabResultHeader({ line, report, models, notes, limitations, comp
       {line?.source && <span className="muted"><MetaRow items={[line.source, line.age].filter(Boolean)} /></span>}
       {report && <DetailsToggle corrections={notes.corrections.length} open={detailsOpen} onToggle={onToggleDetails} />}
     </div>
+    {line?.benchPurpose === 'diagnostic' && <div className="banner" data-tone="info" data-lab-purpose-notice="diagnostic">Companion diagnostic suite. Does not gate manufacturing sign-off.</div>}
     {faultCase && <div id="lab-fault-replay" className="banner" data-tone="warning">{faultReplayNotice(faultCase)}</div>}
     {differences.length > 0 && <div className="banner" data-tone="info">Server adjusted: {differences.join(', ')}</div>}
     <LabDiagnostics diagnostics={notes.run} />

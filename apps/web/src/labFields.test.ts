@@ -38,6 +38,24 @@ const passive: LabSettings = { mode: 'dc', supply: 'VIN', output: 'OUT', voltage
 const render = (lab: LabInfo, settings: LabSettings, nets: string[] = ['VIN', 'OUT']) => renderToStaticMarkup(createElement(LabFields, { info: lab, settings, nets, onChange: () => {} }))
 const shownKeys = (html: string) => [...html.matchAll(/data-lab-field="([^"]+)"/g)].map(match => match[1])
 
+test('groups diagnostic benches and retains or replaces selections', () => {
+  const lab: LabInfo = { ...info('general'), defaults: { bench: 'release', corner: 'nominal' }, benches: [
+    { id: 'release', corners: ['nominal'] }, { id: 'companion', corners: ['nominal'], purpose: 'diagnostic' },
+  ] }
+  const selected = { bench: 'companion', corner: 'nominal' }
+  expect(retainGeneralSettings(lab, selected).settings).toEqual(selected)
+  expect(retainGeneralSettings(lab, { bench: 'removed', corner: 'nominal' }).settings).toEqual(lab.defaults)
+  const html = render(lab, selected)
+  expect(html).toContain('<optgroup label="Release">')
+  expect(html).toContain('<optgroup label="Diagnostic">')
+  expect(html).toContain('data-bench-purpose="diagnostic"')
+  expect(html).toMatch(/<select[^>]*aria-describedby="lab-bench-purpose"/)
+  expect(html).toContain('Companion diagnostic suite. Does not gate manufacturing sign-off.')
+  expect(render({ ...lab, benches: lab.benches?.slice(0, 1) }, lab.defaults)).not.toContain('<optgroup')
+  expect(render(lab, lab.defaults)).not.toContain('aria-describedby="lab-bench-purpose"')
+  expect(render(lab, { bench: 'missing', corner: 'nominal' })).toMatch(/<select[^>]*aria-describedby="[^"]*-bench-error"/)
+})
+
 describe('lab settings validation', () => {
   test.each([
     ['voltage', 0, 30], ['usb_voltage', 0, 5.25], ['load_ma', 0, 1000],

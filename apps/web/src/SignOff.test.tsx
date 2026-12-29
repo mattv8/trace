@@ -19,6 +19,10 @@ const props: SignOffProps = { project, view, canSign: true, onSign: vi.fn(), onS
 const render = (overrides: Partial<SignOffProps> = {}) => renderToStaticMarkup(<SignOff {...props} {...overrides} />)
 
 describe('SignOff', () => {
+  it('distinguishes the rule identifier from the check code', () => {
+    const html = render({ view: { ...view, points: [{ ...error, code: 'routed_path', rule_id: 'path-a' }] } })
+    expect(html).toContain('<span class="mono">routed_path</span><span class="mono muted">path-a</span>')
+  })
   it('renders risks, grouped points, settled records and the owner form without nested disclosures', () => {
     const html = render()
     expect(html).toContain('id="package-signoff-writeup"')

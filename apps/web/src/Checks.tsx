@@ -3,8 +3,9 @@ import { MetaRow } from './MetaRow'
 import { ResizeHandle } from './ResizeHandle'
 import { designNotesBounds } from './panelSizes'
 import { useResizablePane } from './useResizablePane'
-import type { Finding } from './types'
+import type { Finding, RoutedPathResult } from './types'
 import type { packageStateBadge } from './package'
+import { formatMmPair, RoutePair, RoutedReturn, routeReasonText } from './routedPathUi'
 import './Checks.css'
 
 type Severity = 'all' | Finding['severity']
@@ -23,9 +24,56 @@ interface ChecksProps {
   onRun: () => void
   onPackage: () => void
   onSelect: (ref: string) => void
+  /** Shows a routed path on Layout. Only the finding's own revision can be shown. */
+  onShowRoute: (route: RoutedPathResult) => void
+  onChooseRevision?: (revision: string) => void
 }
 
 const severityOrder: Record<Finding['severity'], number> = { error: 0, warning: 1, info: 2 }
+
+/** Whether a route has copper to draw, on its supply side or its return side. */
+function hasRouteCopper(route: RoutedPathResult): boolean {
+  const back = route.return_path.status === 'reported' ? route.return_path.geometry : null
+  return !!route.geometry?.segments.length || !!back?.segments.length
+}
+
+function RouteBadge({ fail }: { fail: boolean }) {
+  return <span className="badge" data-status={fail ? 'fail' : 'pass'}>{fail ? 'Fail' : 'Pass'}</span>
+}
+
+/** The supply route in words: a limit per measure, or why it could not be measured. */
+function SupplyRoute({ route }: { route: RoutedPathResult }) {
+  if (route.status === 'unknown') return <><span className="badge" data-status="warning">Not verified</span> <span>{routeReasonText(route.reason)}</span></>
+  const lengthFail = route.length_mm !== null && route.length_mm > route.limits.max_length_mm
+  const length = route.length_mm === null ? null : formatMmPair(route.length_mm, route.limits.max_length_mm)
+  const viasFail = route.via_count !== null && route.via_count > route.limits.max_vias
+  const vias = `${route.via_count} ${route.via_count === 1 ? 'via' : 'vias'}, limit ${route.limits.max_vias}`
+  return <MetaRow items={[
+    ...(length ? [<><RouteBadge fail={lengthFail} /> <span>{`${length[0]} mm routed, limit ${length[1]} mm`}</span></>] : []),
+    <><RouteBadge fail={viasFail} /> <span>{vias}</span></>,
+  ]} />
+}
+
+/** One routed-path finding: its pads, the supply and return summaries, and the action to show it on Layout. */
+function RouteSummary({ route, revision, onShow, onChooseRevision }: { route: RoutedPathResult; revision?: string; onShow: (route: RoutedPathResult) => void; onChooseRevision?: (revision: string) => void }) {
+  const stale = revision !== undefined && route.revision !== revision
+  const label = `Show route ${route.from_pad} to ${route.to_pad} on Layout`
+  return <div className="route-summary" data-route-summary={route.rule_id}>
+    <p className="route-pair"><MetaRow items={[
+      <RoutePair from={route.from_pad} to={route.to_pad} />,
+      <span className="mono muted">{route.rule_id}</span>,
+    ]} /></p>
+    <dl className="kv route-kv">
+      <dt>Supply route</dt><dd><SupplyRoute route={route} /></dd>
+      <dt>Return path</dt><dd><RoutedReturn path={route.return_path} /></dd>
+    </dl>
+    <p className="route-action">
+      {!hasRouteCopper(route) ? <span className="muted">No routed copper between these pads.</span>
+        : stale ? route.revision ? <span className="muted">From revision {route.revision.slice(0, 12)}. {onChooseRevision ? <button className="btn" data-variant="link" type="button" onClick={() => onChooseRevision(route.revision!)}>Switch to {route.revision.slice(0, 12)}</button> : 'Switch to it to show the route.'}</span> : <span className="muted">Revision unavailable. Cannot show this route.</span>
+        : <button className="btn" data-variant="link" type="button" data-route-action="show" aria-label={label} onClick={() => onShow(route)}>Show route ↗</button>}
+    </p>
+  </div>
+}
 
 export function summarizeRules(items: { finding: Finding; count: number }[]): { code: string; severity: Finding['severity']; uniqueCount: number }[] {
   const summaries = new Map<string, { code: string; severity: Finding['severity']; uniqueCount: number }>()
@@ -41,7 +89,7 @@ export function summarizeRules(items: { finding: Finding; count: number }[]): { 
   return [...summaries.values()].sort((a, b) => severityOrder[a.severity] - severityOrder[b.severity] || b.uniqueCount - a.uniqueCount || a.code.localeCompare(b.code))
 }
 
-export function Checks({ groups, notes, revision, submission, busy, running, readOnly = false, onRun, onPackage, onSelect }: ChecksProps) {
+export function Checks({ groups, notes, revision, submission, busy, running, readOnly = false, onRun, onPackage, onSelect, onShowRoute, onChooseRevision }: ChecksProps) {
   const [query, setQuery] = useState('')
   const [severity, setSeverity] = useState<Severity>('all')
   const [selectedRule, setSelectedRule] = useState('')
@@ -110,13 +158,16 @@ export function Checks({ groups, notes, revision, submission, busy, running, rea
         <caption className="sr-only">Design and job findings for this revision. Identical findings share a row.</caption>
         <thead><tr>{['Severity', 'Rule', 'Message', ...(showReports ? ['Reports'] : [])].map(title => <th scope="col" key={title}>{title}</th>)}</tr></thead>
         <tbody id="finding-list">
-          {shownFindings.map(({ finding: { code, severity, message, ref }, count }) =>
-            <tr className="finding" data-finding-code={code} data-severity={severity} key={JSON.stringify([severity, code, message, ref])}>
+          {shownFindings.map(({ finding, count }) => {
+            const { code, severity, message, ref, routed_path: route } = finding
+            const rule = route ? finding.rule_id ?? route.rule_id : undefined
+            return <tr className="finding" data-finding-code={code} data-severity={severity} data-route-rule={rule} tabIndex={rule ? -1 : undefined} key={JSON.stringify([severity, code, message, ref, finding.rule_id ?? null])}>
               <td className="finding-severity"><span className="badge" data-status={severity === 'error' ? 'fail' : severity}>{severity[0].toUpperCase() + severity.slice(1)}</span></td>
               <td className="mono finding-rule">{code}</td>
-              <td className="finding-body"><div className="finding-message">{message}{ref && <button className="btn mono finding-ref" data-variant="link" type="button" onClick={() => onSelect(ref)} aria-label={`Show ${ref} on PCB`}>{ref} ↗</button>}</div></td>
+              <td className="finding-body"><div className="finding-message">{message}{ref && <button className="btn mono finding-ref" data-variant="link" type="button" onClick={() => onSelect(ref)} aria-label={`Show ${ref} on PCB`}>{ref} ↗</button>}{route && <RouteSummary route={route} revision={revision} onShow={onShowRoute} onChooseRevision={onChooseRevision} />}</div></td>
               {showReports && <td className="num finding-reports">{count > 1 && `×${count}`}</td>}
-            </tr>)}
+            </tr>
+          })}
         </tbody>
             </table>
           </div>

@@ -40,6 +40,8 @@ describe('sign-off decisions', () => {
     expect(errorPoints(points)).toEqual([error])
     expect(pointKey(record)).toBe('power')
     expect(pointKey(error)).not.toBe(pointKey({ ...error, ref: 'U1' }))
+    expect(pointKey({ ...error, rule_id: 'a' })).not.toBe(pointKey({ ...error, rule_id: 'b' }))
+    expect(pointKey({ ...record, benches: ['a'] })).not.toBe(pointKey({ ...record, benches: ['b'] }))
     expect(settledRecords([{ id: 'a', status: 'resolved', text: 'Done.' }, { id: 'power', status: 'resolved', text: 'Old.' }], points).map(item => item.id)).toEqual(['a'])
     expect(firstSentence('First sentence. Second sentence.')).toBe('First sentence.')
   })

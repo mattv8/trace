@@ -8,6 +8,15 @@ const run = (id: string, fields: FieldRun['fields'], fail = 0): FieldRun => ({
   id, revision: 'v1', created: '2026-01-01T12:00:00Z', settings: { bench: 'same' }, checks: { pass: 0, fail, unknown: 0 }, fields,
 })
 
+it('identifies a diagnostic run in the picker and folded value', () => {
+  const diagnostic = { ...run('r1', 'ready'), purpose: 'diagnostic' as const }
+  const field = testView({ runs: [diagnostic], shownRun: diagnostic })
+  const html = renderToStaticMarkup(<SimulationRuns field={field} revision="v1" tab="PCB" canRun onOpenLab={() => {}} />)
+  expect(html).toContain('same, Diagnostic')
+  expect(html).toContain('data-variant="tag">Diagnostic')
+  expect(renderToStaticMarkup(<SimulationValue field={field} />)).toContain('data-variant="tag">Diagnostic')
+})
+
 it('offers a placeholder without a result', () => {
   const html = renderToStaticMarkup(<SimulationRuns field={testView({ result: null })} revision="v1" tab="PCB" canRun onOpenLab={() => {}} />)
   expect(html).toContain('Choose a simulation')

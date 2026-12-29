@@ -21,13 +21,14 @@ function PointRow({ point, record, stale, onSelectRef }: { point: SignOffPoint; 
   const [open, setOpen] = useState(false)
   const detailsId = useId()
   const isRecord = 'record' in point
-  const hasDetails = isRecord ? !!(point.action || point.responsible || (point.kind !== 'built_board' && point.limit) || point.findings.length || record?.source || record?.text) : point.names.length > 0
+  const hasDetails = !!point.benches?.length || (isRecord ? !!(point.action || point.responsible || (point.kind !== 'built_board' && point.limit) || point.findings.length || record?.source || record?.text) : point.names.length > 0)
   return <li className="record-row signoff-row" data-signoff-point={pointKey(point)} data-signoff-kind={point.kind}>
     <div className="signoff-row-heading">
       <div className="signoff-row-title">
       {isRecord ? <><span className="mono">{point.record}</span><span className="muted">{point.title}</span></> : <>
         {point.kind === 'error' && <span className="badge" data-status="fail">{point.code === 'simulation' || point.code === 'firmware' ? 'Failed' : 'Error'}</span>}
         {point.code !== 'simulation' && point.code !== 'firmware' && <span className="mono">{point.code}</span>}
+        {point.rule_id && <span className="mono muted">{point.rule_id}</span>}
         <span>{point.message}</span>{point.count > 1 && <span>× {point.count}</span>}
       </>}
       {!isRecord && point.ref && !stale && <button type="button" className="btn" data-variant="link" onClick={() => onSelectRef(point.ref!)}>Show {point.ref} on PCB ↗</button>}
@@ -45,6 +46,7 @@ function PointRow({ point, record, stale, onSelectRef }: { point: SignOffPoint; 
           {point.findings.length > 0 && <><dt>Findings</dt><dd>{point.findings.join('; ')}</dd></>}
           {record?.source && <><dt>Source</dt><dd>{record.source}</dd></>}
         </> : point.names.length > 0 && <><dt>Which</dt><dd>{point.names.join(', ')}</dd></>}
+        {!!point.benches?.length && <><dt>Release benches</dt><dd className="mono">{point.benches.join(', ')}</dd></>}
       </dl>
       {record && <p className="signoff-record-text">{record.text}</p>}
     </div>

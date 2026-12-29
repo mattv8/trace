@@ -10,6 +10,8 @@ import { choosePlace, hasResults, placeBeside, useFieldView } from './useFieldVi
 import type { GeneratorTarget } from './FieldPadActions'
 import { fieldQuantities } from './fieldApi'
 import { useLayoutView } from './useLayoutView'
+import { escapeAction } from './inspectorSections'
+import { routeForTab } from './routedPathUi'
 import { Checks } from './Checks'
 import { Notes } from './Notes'
 import { SystemNotesPage } from './SystemNotesPage'
@@ -32,7 +34,8 @@ import { hasRenderNotice, RenderNotice, UpdateRendersButton } from './RenderStat
 import { renderState } from './renderStatus'
 import { packageStateBadge, packageView, revalidatePackageView } from './package'
 import { ApiError, createApi, currentFindings, groupFindings, isProjectHomeHash, isUnreachable, matchesComponent, projectFromHash, viewerProject } from './api'
-import type { Job, Project, ProjectSummary } from './types'
+import type { Job, Project, ProjectSummary, RoutedPathResult } from './types'
+import { hiddenRouteLayers } from './LayoutCanvas'
 import type { User } from './accountApi'
 import { AccountGate, githubAccountReturn } from './accounts/AccountGate'
 import { AccountPanel } from './accounts/AccountPanel'
@@ -114,6 +117,8 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const [packageVisited, setPackageVisited] = useState(false)
   const [selected, setSelected] = useState('')
   const [selectedNet, setSelectedNet] = useState('')
+  /** A route shown on Layout. It is kept only for the revision it came from; never in storage. */
+  const [routeHighlight, setRouteHighlight] = useState<{ revision: string; route: RoutedPathResult } | null>(null)
   // A place selects its net too, but is marked by its own ring and not by all parts of the net.
   const [isNetOfPlace, setNetOfPlace] = useState(false)
   const [generatorTarget, setGeneratorTarget] = useState<GeneratorTarget | null>(null)
@@ -411,6 +416,42 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     if (net && !nets.get(net)?.some(pin => pin.ref === selected)) setSelected('')
     setSelectedNet(net)
     setNetOfPlace(false)
+    setRouteHighlight(null)
+  }
+  // A route belongs to the revision it was found in, so a newer revision drops it.
+  const activeRoute = routeHighlight && project && routeHighlight.revision === project.revision ? routeHighlight.route : null
+  const layoutRoute = routeForTab(tab, activeRoute)
+  const clearRoute = () => setRouteHighlight(null)
+  /** Shows a route on Layout. The Inspector opens on desktop only, and the board moves only when the route is out of view. */
+  const showRoute = (route: RoutedPathResult) => {
+    if (!project) return
+    setRouteHighlight({ revision: project.revision, route })
+    setSelectedNet('')
+    setNetOfPlace(false)
+    activateTab('PCB')
+    const desktop = window.matchMedia('(min-width: 720px)').matches
+    if (desktop) setInspectorOpen(true)
+    requestAnimationFrame(() => {
+      const target = desktop ? document.querySelector<HTMLElement>('#route-details > summary')
+        : document.querySelector<HTMLElement>('#layout-hint button') ?? document.getElementById('measure-distance') ?? document.querySelector<HTMLElement>('.viewer-canvas')
+      target?.focus()
+    })
+  }
+  const showRouteLayer = (layer: string) => layout.setVisible([layer], true)
+  const backToChecks = () => {
+    const rule = activeRoute?.rule_id
+    activateTab('Checks')
+    requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-route-rule="${CSS.escape(rule ?? '')}"]`)?.focus())
+  }
+  /** Opens Inspect at its route section, opened if it was folded. */
+  const openRouteDetails = () => {
+    setInspectorOpen(true)
+    requestAnimationFrame(() => {
+      const details = document.getElementById('route-details') as HTMLDetailsElement | null
+      if (!details) return
+      details.open = true
+      details.querySelector<HTMLElement>('summary')?.focus()
+    })
   }
   const markPlaceNet = (net: string) => {
     if (net === selectedNet) return
@@ -521,13 +562,25 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         else if (onboardingOpen && projects.length > 0) { setOnboardingOpen(false); document.getElementById('menu-trigger')?.focus() }
         else if (tab === 'PCB' && layout.layers.length && layout.measuring) layout.stopMeasure()
         else if (tab === 'PCB' && layout.layers.length && layout.focus) layout.clearFocus()
-        else if (target?.closest('#objects-panel')) { setObjectsOpen(false); document.getElementById('objects-trigger')?.focus() }
-        else if (target?.closest('#view-panel')) { setViewOpen(false); document.getElementById('view-trigger')?.focus() }
-        else if (selectedNet) setSelectedNet('')
-        else if (selected) setSelected('')
-        else if (viewOpen) { setViewOpen(false); document.getElementById('view-trigger')?.focus() }
-        else if (objectsOpen) { setObjectsOpen(false); document.getElementById('objects-trigger')?.focus() }
-        else if (inspectorOpen && window.matchMedia('(max-width: 1023px)').matches) { setInspectorOpen(false); document.getElementById('inspector-toggle')?.focus() }
+        else {
+          const action = escapeAction({
+            focusedObjects: !!target?.closest('#objects-panel'), focusedView: !!target?.closest('#view-panel'),
+            hasRoute: !!layoutRoute, hasSelectedNet: !!selectedNet, hasSelection: !!selected,
+            viewOpen, objectsOpen, closeInspector: inspectorOpen && window.matchMedia('(max-width: 1023px)').matches,
+          })
+          if (action === 'objects') { setObjectsOpen(false); document.getElementById('objects-trigger')?.focus() }
+          else if (action === 'view') { setViewOpen(false); document.getElementById('view-trigger')?.focus() }
+          else if (action === 'route') {
+            const inInspector = !!target?.closest('#inspector')
+            const inHint = !!target?.closest('#layout-hint')
+            clearRoute()
+            if (inInspector) document.getElementById('inspector-toggle')?.focus()
+            else if (inHint) (document.getElementById('measure-distance') ?? document.getElementById('flip-board'))?.focus()
+          }
+          else if (action === 'net') setSelectedNet('')
+          else if (action === 'selection') setSelected('')
+          else if (action === 'inspector') { setInspectorOpen(false); document.getElementById('inspector-toggle')?.focus() }
+        }
         return
       }
       if (target?.closest('input:not([type="checkbox"]), textarea, select, [contenteditable="true"]') || event.ctrlKey || event.metaKey || event.altKey) return
@@ -581,7 +634,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [selected, selectedNet, objectsOpen, viewOpen, addOpen, menuOpen, inspectorOpen, tab, openTabs, name, isCanvas, layout, field, showOnboarding, onboardingOpen, projects.length, accountPanel])
+  }, [selected, selectedNet, layoutRoute, objectsOpen, viewOpen, addOpen, menuOpen, inspectorOpen, tab, openTabs, name, isCanvas, layout, field, showOnboarding, onboardingOpen, projects.length, accountPanel])
   const findings = currentFindings(project)
   const groupedFindings = groupFindings(findings)
   const worst = groupedFindings[0]?.finding.severity
@@ -779,7 +832,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         {!showOnboarding && !(!name && projects.length > 0) && (loading && !project ? <div className="empty-state">{name ? 'Loading project…' : 'Loading projects…'}</div> : !project ? error || unreachable ? <div className="empty-state"><strong className="empty-state-title">Could not load projects</strong><span>Check the connection and try again.</span><button className="btn" data-variant="secondary" onClick={refreshData}>Retry</button></div> : <div className="empty-state">{projects.length ? 'Select a project to begin.' : 'No projects available.'}</div> : <>
           {historicalRevision && <div className="banner" data-tone="warning">Viewing an older revision. <button className="btn" data-variant="link" onClick={() => chooseRevision('')}>Return to latest</button></div>}
           {comparison && <div id="comparison-summary" className="banner" data-tone="info"><span>Compared with {comparison.revision.slice(0, 12)}: {added.length} added, {removed.length} removed, {changed.length} changed</span>{([...added, ...removed, ...changed].length > 0) && <span>{[...added, ...removed, ...changed].map((item) => item.ref).join(', ')}</span>}</div>}
-          {canvasActive && <Viewer tab={tab} project={viewerProject(project)} selected={selected} onSelect={selectRef} onMark={markRef} selectedNet={selectedNet} chosenNet={chosenNet} onNet={selectNet} layout={layout} latest={!historicalRevision} load={load} highlightedRefs={highlightedRefs} viewPanel={viewOpen ? viewPanel : null} field={field} canRun={canWrite} onConnectGenerator={connectGenerator} onOpenResults={openVisualization} />}
+          {canvasActive && <Viewer tab={tab} project={viewerProject(project)} selected={selected} onSelect={selectRef} onMark={markRef} selectedNet={selectedNet} chosenNet={chosenNet} onNet={selectNet} layout={layout} latest={!historicalRevision} load={load} highlightedRefs={highlightedRefs} viewPanel={viewOpen ? viewPanel : null} field={field} canRun={canWrite} onConnectGenerator={connectGenerator} onOpenResults={openVisualization} route={activeRoute} inspectorOpen={inspectorOpen} onRouteDetails={openRouteDetails} onClearRoute={clearRoute} />}
           {(tab === 'Components' || tab === 'Nets' || tab === 'BOM') &&
             <DesignTable key={`${name}:${tab}`} projectName={`${name}${suffix}`} kind={tab} components={components} onSelect={(ref) => { selectRef(ref); setTab('PCB') }} onNet={selectNet} />}
           {tab === 'Checks' && <Checks
@@ -794,6 +847,8 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
             onRun={() => void startJob('checks')}
             onPackage={() => activateTab('Files')}
             onSelect={ref => { selectRef(ref); setTab('PCB') }}
+            onShowRoute={showRoute}
+            onChooseRevision={chooseRevision}
           />}
           {tab === 'Files' && <FilesPanel project={project} api={api} firmware={firmware} chips={chips} pkg={pkg} requestedRevision={revision || project.revision} busy={busy} canWrite={canWrite} canSign={canSignPackage(!!user, role)} ownerName={projects.find(item => item.name === name)?.owner_name} onSign={signPackage} onRunPackage={() => void startJob('manufacturing')} onDownload={(jobId, file) => void download(jobId, file)} onSelectRef={(ref) => { selectRef(ref); setTab('PCB') }} />}
         </>)}
@@ -808,6 +863,13 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         onClose={() => setInspectorOpen(false)} onClear={() => { setSelected(''); setSelectedNet('') }}
         onNet={selectNet} onSelect={selectRef} onCompare={setComparisonRevision} onFiles={tab !== 'Files' ? () => activateTab('Files') : undefined} onRevision={chooseRevision}
         visualizationRequest={visualizationRequest}
+        route={layoutRoute ? {
+          route: layoutRoute,
+          hiddenLayers: hiddenRouteLayers(layoutRoute, layout),
+          onShowLayer: showRouteLayer,
+          onClear: clearRoute,
+          onBack: backToChecks,
+        } : null}
         fieldDetails={tab === 'PCB' || tab === '3D' ? {
           field, tab, canRun: canWrite, onPlaceNet: markPlaceNet, onOpenLab: showInLab, onChangeLimit: changeLimit,
           hasKicad: tab === '3D' || (layout.layers.length > 0 && !!field.result && field.result.revision === project?.revision),
