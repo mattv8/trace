@@ -1,10 +1,14 @@
 """Project access must fail closed outside a bound request."""
 
+import base64
+import json
 from contextlib import contextmanager
 
 import pytest
 
 from tracecad.cli import example
+from tracecad.firmware.refusals import Refusal
+from tracecad.firmware.service import Lab
 from tracecad.identity import scoped_store
 from tracecad.identity.context import Principal, bind
 from tracecad.identity.db import connect, now
@@ -196,6 +200,34 @@ def test_disabling_the_owner_pauses_only_workspace_access(direct, workspace, act
     assert effective_role("owner", "member", direct, workspace, owner_active=False) == paused_role
 
 
+def test_firmware_reuse_guard_checks_source_run(monkeypatch):
+    from tracecad.identity import tool_policy
+
+    calls = []
+    monkeypatch.setattr(tool_policy, "authorize", lambda name, capability: calls.append((name, capability)))
+    tool_policy.authorize_call("firmware_reuse", {"name": "destination", "from_project": "source"})
+    assert calls == [("destination", "write"), ("source", "run")]
+    calls.clear()
+    tool_policy.authorize_call("firmware_reuse", {"name": "destination", "from_project": "destination"})
+    assert calls == [("destination", "write")]
+
+
+@pytest.mark.parametrize("error_type", [PermissionError, FileNotFoundError])
+def test_firmware_reuse_guard_hides_source_authorization_failure(monkeypatch, error_type):
+    from tracecad.firmware.refusals import Refusal
+    from tracecad.identity import tool_policy
+
+    def check(name, _capability):
+        if name == "source":
+            raise error_type("private detail")
+
+    monkeypatch.setattr(tool_policy, "authorize", check)
+    with pytest.raises(Refusal) as refused:
+        tool_policy.authorize_call("firmware_reuse", {"name": "destination", "from_project": "source"})
+    assert refused.value.code == "source-unavailable"
+    assert str(refused.value) == "source project not found or inaccessible"
+
+
 def test_workspace_access_and_direct_precedence(identity_db, tmp_path):
     for user in ("owner", "direct", "workspace"):
         _user(identity_db, user)
@@ -240,3 +272,100 @@ def test_workspace_access_and_direct_precedence(identity_db, tmp_path):
         conn.execute("UPDATE projects SET state = 'archived' WHERE id = %s", (project_id,))
     with bind(Principal(identity_db, "direct", "member", "web")), pytest.raises(FileNotFoundError):
         authorize("led-circuit", "read")
+
+
+SOURCE = "firmware-source"
+DESTINATION = "firmware-destination"
+FLASH_B64 = base64.b64encode(b"x" * (4 * 1024 * 1024)).decode()
+
+
+def _firmware_project(db, store, owner, name):
+    design = {**example("garage-controller"), "name": name}
+    component = next(item for item in design["components"] if item["ref"] == "U1")
+    component["mcu"] = {"target": "esp32-mini-1-n4", "pads": {"32": "11"},
+                        "source": "https://www.espressif.com/sites/default/files/documentation/esp32-mini-1_datasheet_en.pdf"}
+    with bind(Principal(db, owner, "member", "web")):
+        return store.save(design, None)["revision"]
+
+
+def _grant(db, name, user, role):
+    with connect(db, write=True) as conn:
+        project_id = conn.execute("SELECT id FROM projects WHERE slug = %s", (name,)).fetchone()["id"]
+        conn.execute(
+            """INSERT INTO project_members (project_id, user_id, role, granted_by, created_at, updated_at)
+               VALUES (%s, %s, %s, 'owner', %s, %s)""",
+            (project_id, user, role, now(), now()),
+        )
+
+
+def _revoke(db, name, user):
+    with connect(db, write=True) as conn:
+        conn.execute(
+            """DELETE FROM project_members WHERE user_id = %s
+               AND project_id = (SELECT id FROM projects WHERE slug = %s)""",
+            (user, name),
+        )
+
+
+@pytest.mark.parametrize("case", ["missing", "archived", "different-owner", "viewer-only"])
+def test_hosted_reuse_refuses_unusable_sources_uniformly(identity_db, tmp_path, case):
+    for user_id in ("owner", "other", "editor"):
+        _user(identity_db, user_id)
+    store = ScopedStore(Store(tmp_path))
+    destination_revision = _firmware_project(identity_db, store, "owner", DESTINATION)
+    _grant(identity_db, DESTINATION, "editor", "editor")
+    source, revision = SOURCE, "0" * 32
+    if case == "missing":
+        source = "no-such-project"
+    else:
+        revision = _firmware_project(identity_db, store, "other" if case == "different-owner" else "owner", SOURCE)
+        if case == "viewer-only":
+            _grant(identity_db, SOURCE, "editor", "viewer")
+        else:
+            _grant(identity_db, SOURCE, "editor", "editor")
+        if case == "archived":
+            with connect(identity_db, write=True) as conn:
+                conn.execute("UPDATE projects SET archived_at = %s WHERE slug = %s", (now(), SOURCE))
+    with bind(Principal(identity_db, "editor", "member", "web")), pytest.raises(Refusal) as refused:
+        Lab(store, "hosted").reuse(DESTINATION, destination_revision, "U1", revision, from_project=source)
+    assert (refused.value.code, str(refused.value)) == ("source-unavailable", "source project not found or inaccessible")
+
+
+def test_hosted_provenance_follows_source_read_access(identity_db, tmp_path):
+    for user_id in ("owner", "editor", "viewer", "reader"):
+        _user(identity_db, user_id)
+    store = ScopedStore(Store(tmp_path))
+    source_revision = _firmware_project(identity_db, store, "owner", SOURCE)
+    destination_revision = _firmware_project(identity_db, store, "owner", DESTINATION)
+    _grant(identity_db, SOURCE, "editor", "editor")
+    _grant(identity_db, DESTINATION, "editor", "editor")
+    _grant(identity_db, DESTINATION, "viewer", "viewer")
+    _grant(identity_db, DESTINATION, "reader", "viewer")
+    _grant(identity_db, SOURCE, "reader", "viewer")
+    lab = Lab(store, "hosted")
+    with bind(Principal(identity_db, "owner", "member", "web")):
+        image = lab.register(SOURCE, source_revision, "U1", FLASH_B64)["image"]
+
+    with bind(Principal(identity_db, "editor", "member", "web")):
+        result = lab.reuse(DESTINATION, destination_revision, "U1", source_revision,
+                           from_project=SOURCE, image=image)
+    assert result["from_project"] == SOURCE and result["image"] == image
+
+    def upload_as(user):
+        with bind(Principal(identity_db, user, "member", "web")):
+            return lab.capabilities(DESTINATION)["uploads"]["U1"]
+
+    def assert_redacted(upload):
+        assert upload["source_redacted"] is True
+        for key in ("source_project", "source_revision", "source_ref", "from_revision"):
+            assert key not in upload
+        dumped = json.dumps(upload)
+        assert SOURCE not in dumped and source_revision not in dumped
+
+    editor = upload_as("editor")
+    assert editor["source_project"] == SOURCE and editor["source_revision"] == source_revision
+    assert "source_redacted" not in editor
+    assert upload_as("reader")["source_project"] == SOURCE
+    assert_redacted(upload_as("viewer"))
+    _revoke(identity_db, SOURCE, "reader")
+    assert_redacted(upload_as("reader"))

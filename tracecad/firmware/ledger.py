@@ -1,9 +1,13 @@
 """Persistent, transaction-bound firmware evidence."""
 
+import errno
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import stat
+import tempfile
 import time
 import uuid
 from collections.abc import Iterable
@@ -23,6 +27,7 @@ from tracecad.firmware.records import (
 from tracecad.firmware.refusals import Refusal
 
 MAX_RUNS = 10000
+_PROVENANCE_COLUMNS = ("source_project_id", "source_project", "source_revision", "source_ref")
 MAX_EVENTS = 10000
 MAX_TRACE_BYTES = 2 * 1024 * 1024
 MAX_COMMANDS = 1024
@@ -46,6 +51,7 @@ EVIDENCE_STOPPED = "stopped before the run ended"
 NOT_IN_ORDER = 'Read this recording from the start with "after": its events are not stored in the order of time.'
 WORKER_GONE = "worker stopped before the run ended"
 UNTAKEN = "No worker took it for a day."
+FIRST_LEDGER_BYTES = 256 * 1024  # A new ledger is 26 pages of 4 KiB; this leaves room for its schema to grow.
 
 
 def interactive(kind: str) -> bool:
@@ -66,6 +72,50 @@ def _json(value: object) -> str:
 def _hex(value: str, length: int) -> None:
     if not isinstance(value, str) or not re.fullmatch(rf"[0-9a-f]{{{length}}}", value):
         raise ValueError("invalid digest or revision")
+
+
+def stage_image_transfer(root: Path, source_path: Path, digest: str, expected_size: int):
+    _hex(digest, 64)
+    source_path = Path(source_path)
+    source_stat = source_path.lstat()
+    if not stat.S_ISREG(source_stat.st_mode):
+        raise ValueError("image must be a regular file")
+    data = source_path.read_bytes()
+    if source_stat.st_size != expected_size or len(data) != expected_size or hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("image size or digest mismatch")
+    destination = Path(root) / "images" / digest
+    if destination.exists() or destination.is_symlink():
+        existing = destination.lstat()
+        if (not stat.S_ISREG(existing.st_mode) or existing.st_size != expected_size
+                or hashlib.sha256(destination.read_bytes()).hexdigest() != digest):
+            raise ValueError("existing image size or digest mismatch")
+        return None, True, True, (existing.st_dev, existing.st_ino)
+    fd, name = tempfile.mkstemp(dir=root, prefix=".stage-")
+    os.close(fd)
+    staged = Path(name)
+    try:
+        staged.unlink()
+        linked = False
+        if not source_stat.st_mode & 0o222:
+            try:
+                os.link(source_path, staged)
+                linked = True
+            except OSError as error:
+                if error.errno not in (errno.EXDEV, errno.EPERM, errno.EMLINK, errno.EACCES,
+                                       errno.ENOTSUP, errno.EOPNOTSUPP):
+                    raise
+        if not linked:
+            with staged.open("xb") as output:
+                output.write(data)
+            staged.chmod(0o444)
+        current = staged.lstat()
+        if (not stat.S_ISREG(current.st_mode) or current.st_size != expected_size
+                or hashlib.sha256(staged.read_bytes()).hexdigest() != digest):
+            raise ValueError("image changed during staging")
+        return staged, linked, False, (source_stat.st_dev, source_stat.st_ino)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
 
 
 def _is_count(value: object, least: int, most: int = LONGEST_NS) -> bool:
@@ -200,6 +250,10 @@ class Ledger:
             """ + works.TABLE + records.TABLES)
             # executescript commits the transaction, so the column checks need their own write lock.
             db.execute("BEGIN IMMEDIATE")
+            upload_columns = {row["name"] for row in db.execute("PRAGMA table_info(uploads)")}
+            for column in _PROVENANCE_COLUMNS:
+                if column not in upload_columns:
+                    db.execute(f"ALTER TABLE uploads ADD COLUMN {column} TEXT")
             if "circuit_sha256" not in {row["name"] for row in db.execute("PRAGMA table_info(runs)")}:
                 db.execute("ALTER TABLE runs ADD COLUMN circuit_sha256 TEXT")
             if "finished" not in {row["name"] for row in db.execute("PRAGMA table_info(runs)")}:
@@ -253,7 +307,7 @@ class Ledger:
             self._assign(db, revision, ref, target, image, from_revision)
 
     @staticmethod
-    def _assign(db, revision, ref, target, image, from_revision):
+    def _assign(db, revision, ref, target, image, from_revision, provenance=None):
         _hex(revision, 32)
         _hex(image, 64)
         if from_revision is not None:
@@ -261,20 +315,28 @@ class Ledger:
         if not ref or not target:
             raise ValueError("ref and target are required")
         db.execute("INSERT OR REPLACE INTO assignments VALUES (?, ?, ?, ?)", (revision, ref, target, image))
-        db.execute("INSERT OR REPLACE INTO uploads VALUES (?, ?, ?, ?, ?)",
-                   (revision, ref, image, time.time(), from_revision))
+        provenance = provenance or {}
+        db.execute(
+            f"""INSERT OR REPLACE INTO uploads
+               (revision, ref, image, uploaded, from_revision, {", ".join(_PROVENANCE_COLUMNS)})
+               VALUES (?, ?, ?, ?, ?, {", ".join("?" for _ in _PROVENANCE_COLUMNS)})""",
+            (revision, ref, image, time.time(), from_revision, *(provenance.get(key) for key in _PROVENANCE_COLUMNS)),
+        )
 
-    def adopt(self, revision, ref, target, image, scenarios: list[dict], *, from_revision) -> None:
+    def adopt(self, revision, ref, target, image, scenarios: list[dict], *,
+              from_revision, provenance: dict | None = None) -> None:
         with self._db() as db:
-            self._assign(db, revision, ref, target, image, from_revision)
+            self._assign(db, revision, ref, target, image, from_revision, provenance)
             for scenario in scenarios:
                 self._save_scenario(db, revision, ref, scenario)
 
     def uploads_of(self, revision: str) -> dict[str, dict]:
         _hex(revision, 32)
         with self._db() as db:
-            return {row["ref"]: {"image": row["image"], "uploaded": row["uploaded"],
-                                 "from_revision": row["from_revision"]}
+            return {row["ref"]: {
+                        "image": row["image"], "uploaded": row["uploaded"], "from_revision": row["from_revision"],
+                        **{key: row[key] for key in _PROVENANCE_COLUMNS if row[key] is not None},
+                    }
                     for row in db.execute("SELECT * FROM uploads WHERE revision=?", (revision,))}
 
     def assignments(self) -> list[dict]:
@@ -711,14 +773,32 @@ class Ledger:
         pages = db.execute("PRAGMA page_count").fetchone()[0] - db.execute("PRAGMA freelist_count").fetchone()[0]
         return pages * db.execute("PRAGMA page_size").fetchone()[0]
 
-    def _retained_bytes(self, db) -> int:
+    @staticmethod
+    def _retained_usage(db, root: Path) -> tuple[int, dict[tuple[int, int], int]]:
         """What the owner of the project pays for. The rest of a removed record is on its way out and counts no more."""
-        left = db.execute(f"SELECT coalesce(sum(left_bytes),0) FROM work WHERE {IS_RUBBISH}").fetchone()[0]
-        size = self._database_bytes(db) - left
-        images = self.root / "images"
+        has_work = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'work'").fetchone()
+        left = db.execute(f"SELECT coalesce(sum(left_bytes),0) FROM work WHERE {IS_RUBBISH}").fetchone()[0] if has_work else 0
+        return Ledger._database_bytes(db) - left, Ledger._image_usage(root)
+
+    @staticmethod
+    def _image_usage(root: Path) -> dict[tuple[int, int], int]:
+        """The stored images, by inode. An image is charged once however many names it has."""
+        inodes = {}
+        images = root / "images"
         if images.is_dir():
-            size += sum(path.stat().st_size for path in images.iterdir() if path.is_file() and not path.is_symlink())
-        return size
+            for path in images.iterdir():
+                if path.is_file() and not path.is_symlink():
+                    stat = path.stat()
+                    inodes[(stat.st_dev, stat.st_ino)] = stat.st_size
+        return inodes
+
+    def _retained_bytes(self, db) -> int:
+        size, inodes = self._retained_usage(db, self.root)
+        return size + sum(inodes.values())
+
+    def retained_usage(self) -> tuple[int, dict[tuple[int, int], int]]:
+        with self._read() as db:
+            return self._retained_usage(db, self.root)
 
     def retained_bytes(self) -> int:
         with self._read() as db:
@@ -761,7 +841,7 @@ class Ledger:
                        (before - self._database_bytes(db), row["run_id"]))
         return db.execute(RUBBISH).fetchone() is not None
 
-    def reclaim(self, revision: str, needed: int) -> int:
+    def reclaim(self, revision: str, needed: int, shared_inodes: set[tuple[int, int]] | None = None) -> int:
         """Remove only reclaimable data, so image errors leave a safe partial result without evidence loss."""
         _hex(revision, 32)
         with self._db() as db:
@@ -774,7 +854,7 @@ class Ledger:
                 for path in images.iterdir():
                     if path.is_file() and not path.is_symlink():
                         stat = path.stat()
-                        files.append((stat.st_mtime, path.name, stat.st_size, path))
+                        files.append((stat.st_mtime, path.name, path))
             rows = db.execute(
                 "SELECT id FROM runs WHERE kind IN ('experiment','start','live') AND status NOT IN ('queued','running') "
                 "ORDER BY coalesce(finished, claimed, 0), seq"
@@ -794,25 +874,47 @@ class Ledger:
             )}
             selected = []
             expected = freed
-            for _, name, size, path in sorted(files):
+            remaining = {}
+            for _, _, path in files:
+                info = path.stat()
+                key = (info.st_dev, info.st_ino)
+                remaining[key] = remaining.get(key, 0) + 1
+            for _, name, path in sorted(files):
                 if expected < needed and name not in protected:
-                    selected.append((path, size))
-                    expected += size
+                    info = path.stat()
+                    key = (info.st_dev, info.st_ino)
+                    # Another project's image of the same owner, or one with a second name here, frees nothing when removed.
+                    is_shared = key in shared_inodes if shared_inodes is not None else info.st_nlink > 1
+                    if is_shared:
+                        continue
+                    remaining[key] -= 1
+                    selected.append(path)
+                    if remaining[key] == 0:  # The last name of an unshared image: its bytes come back.
+                        expected += info.st_size
             if expected < needed:
                 db.execute("ROLLBACK TO reclaim")
                 freed, selected = 0, []
             db.execute("RELEASE reclaim")
-        for path, size in selected:
+        remaining = {}
+        for _, _, path in files:
             try:
+                info = path.stat()
+            except OSError:
+                continue
+            key = (info.st_dev, info.st_ino)
+            remaining[key] = remaining.get(key, 0) + 1
+        for path in selected:
+            try:
+                info = path.stat()
                 path.unlink()
             except OSError:
                 continue
-            freed += size
+            key = (info.st_dev, info.st_ino)
+            remaining[key] -= 1
+            if (key not in shared_inodes and remaining[key] == 0
+                    if shared_inodes is not None else info.st_nlink <= 1):
+                freed += info.st_size
         return freed
-
-    def pending(self) -> int:
-        with self._read() as db:
-            return db.execute("SELECT count(*) FROM runs WHERE status IN ('queued', 'running')").fetchone()[0]
 
     def inject(self, run_id: str, gpio: int, level: int) -> None:
         if type(gpio) is not int or gpio < 0 or type(level) is not int or level not in (0, 1):
@@ -875,16 +977,17 @@ class Ledger:
         with self._db() as db:
             yield self._snapshot(db, revision)
 
-    def _snapshot(self, db, revision: str) -> dict:
+    @staticmethod
+    def _snapshot(db, revision: str) -> dict:
         assignments = {row["ref"]: {"target": row["target"], "image": row["image"]}
                        for row in db.execute("SELECT * FROM assignments WHERE revision=?", (revision,))}
         scenarios = {}
         for row in db.execute("SELECT * FROM scenarios WHERE revision=?", (revision,)):
             scenarios.setdefault(row["ref"], {})[row["id"]] = {
                 "digest": row["digest"], "scenario": json.loads(row["scenario"])}
-        runs = [self._run(row) for row in db.execute(
+        runs = [Ledger._run(row) for row in db.execute(
             "SELECT * FROM runs WHERE revision=? AND kind='qualification' ORDER BY seq", (revision,))]
-        history = [self._run(row) for row in db.execute(
+        history = [Ledger._run(row) for row in db.execute(
             "SELECT * FROM runs WHERE kind='qualification' ORDER BY seq")]
         transitions = {}
         for row in db.execute("SELECT run_id,transition,seq FROM run_transitions ORDER BY seq"):
@@ -897,7 +1000,15 @@ class Ledger:
 
 class Reader:
     def __init__(self, root: Path):
-        self.path = Path(root) / "ledger.sqlite3"
+        self.root = Path(root)
+        self.path = self.root / "ledger.sqlite3"
+
+    def retained_usage(self) -> tuple[int, dict[tuple[int, int], int]]:
+        """Images count even before the ledger exists: an interrupted transfer can leave one behind."""
+        if not self.path.exists():
+            return 0, Ledger._image_usage(self.root)
+        with self._db() as db:
+            return Ledger._retained_usage(db, self.root)
 
     @contextmanager
     def _db(self):
@@ -905,6 +1016,13 @@ class Reader:
             raise KeyError("run not found")
         with _reading(self.path, timeout=5) as db:
             yield db
+
+    def snapshot(self, revision: str) -> dict:
+        _hex(revision, 32)
+        if not self.path.exists():
+            return {"assignments": {}, "scenarios": {}, "runs": [], "history": []}
+        with self._db() as db:
+            return Ledger._snapshot(db, revision)
 
     def run(self, run_id) -> dict:
         with self._db() as db:

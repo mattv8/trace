@@ -46,6 +46,20 @@ def prepared(tmp_path, kind="live", end_ns=None):
     return store, ledger, run["id"]
 
 
+def test_storage_counts_shared_image_once(monkeypatch):
+    from types import SimpleNamespace
+
+    from tracecad.firmware import allowance
+
+    monkeypatch.setattr(allowance, "FIRMWARE_BUDGET_BYTES", 121)
+    usage = {"one": (10, {(1, 2): 100}), "two": (10, {(1, 2): 100})}
+    storage = allowance.Storage(SimpleNamespace(run_id="run"), lambda: ("one", "two"), usage.__getitem__)
+
+    assert not storage._is_full()
+    monkeypatch.setattr(allowance, "FIRMWARE_BUDGET_BYTES", 120)
+    assert storage._is_full()
+
+
 def trace(root, serial=b"private marker", *, clock_ns=50, lab="I 0 32 1\n"):
     (root.path / "tap.txt").write_text("trace-tap 1\n" + initial_pads(g27="H N") + "R 0 f 1 1\n")
     (root.path / "lab.events").write_text("trace-lab 1\n" + lab)

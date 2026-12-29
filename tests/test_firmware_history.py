@@ -51,6 +51,191 @@ def reuse(client, expected, source):
     return client.post(f"{BASE}/reuse", json={"expected": expected, "ref": "U1", "from_revision": source})
 
 
+def test_cross_project_reuse_links_image_and_copies_scenarios(setup):
+    import shutil
+
+    store, design, source_revision, client = setup
+    image = register(client, source_revision)
+    for number in range(5):
+        scenario(client, source_revision, {"id": f"scenario-{number}", "end_ns": 100})
+    run = client.post(f"{BASE}/run", json={
+        "expected": source_revision, "ref": "U1", "scenario_id": "scenario-0",
+    })
+    assert run.status_code == 200
+    source_snapshot = ledger_for(store, NAME).snapshot(source_revision)
+    destination = store.save({**design, "name": "firmware-destination"}, None)["revision"]
+    response = client.post("/api/projects/firmware-destination/firmware/reuse", json={
+        "expected": destination, "ref": "U1", "from_revision": source_revision,
+        "from_project": NAME, "image": image,
+    })
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["image"] == image
+    assert result["copied"] == [f"scenario-{number}" for number in range(5)]
+    assert result["additional_bytes"]["image_bytes"] == 0
+    assert (ledger_for(store, NAME).root / "images" / image).stat().st_ino == (
+        ledger_for(store, "firmware-destination").root / "images" / image
+    ).stat().st_ino
+    upload = client.get("/api/projects/firmware-destination/firmware/capabilities").json()["uploads"]["U1"]
+    assert (upload["source_project"], upload["source_revision"], upload["source_ref"]) == (
+        NAME, source_revision, "U1",
+    )
+    assert ledger_for(store, NAME).snapshot(source_revision) == source_snapshot
+    shutil.rmtree(store.evidence_dir(NAME).parent)
+    assert (ledger_for(store, "firmware-destination").root / "images" / image).read_bytes() == b"x" * (4 * 1024 * 1024)
+    run = client.post("/api/projects/firmware-destination/firmware/run", json={
+        "expected": destination, "ref": "U1", "scenario_id": "scenario-0",
+    })
+    assert run.status_code == 200, run.text
+
+
+def test_cross_project_copy_fallback_is_charged(setup, monkeypatch):
+    import errno
+
+    store, design, source_revision, client = setup
+    image = register(client, source_revision)
+    destination = store.save({**design, "name": "firmware-destination"}, None)["revision"]
+
+    def cross_device(*_args):
+        raise OSError(errno.EXDEV, "cross-device link")
+
+    monkeypatch.setattr("tracecad.firmware.ledger.os.link", cross_device)
+    response = client.post("/api/projects/firmware-destination/firmware/reuse", json={
+        "expected": destination, "ref": "U1", "from_revision": source_revision, "from_project": NAME,
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["additional_bytes"]["image_bytes"] == 4 * 1024 * 1024
+    assert (ledger_for(store, "firmware-destination").root / "images" / image).read_bytes() == b"x" * (4 * 1024 * 1024)
+
+
+def test_cross_project_image_assertion_does_not_mutate_destination(setup):
+    store, design, source_revision, client = setup
+    register(client, source_revision)
+    destination = store.save({**design, "name": "firmware-destination"}, None)["revision"]
+    response = client.post("/api/projects/firmware-destination/firmware/reuse", json={
+        "expected": destination, "ref": "U1", "from_revision": source_revision,
+        "from_project": NAME, "image": "0" * 64,
+    })
+    assert response.status_code == 400 and response.json()["code"] == "image-mismatch"
+    snapshot = ledger_for(store, "firmware-destination").snapshot(destination)
+    assert snapshot["assignments"] == snapshot["scenarios"] == {}
+
+
+def test_cross_project_fallback_refusal_removes_copy(setup, monkeypatch):
+    import errno
+
+    from tracecad.identity.accounting import _FirmwareAccount
+
+    store, design, source_revision, client = setup
+    image = register(client, source_revision)
+    destination = store.save({**design, "name": "firmware-destination"}, None)["revision"]
+    admissions = []
+
+    def admit(_self, _ledger, amount, **_kwargs):
+        admissions.append(amount)
+        error = Conflict("storage-full", "firmware storage budget reached")
+        error.shortfall_bytes = 42
+        error.image_bytes = 4 * 1024 * 1024
+        raise error
+
+    def cross_device(*_args):
+        raise OSError(errno.EXDEV, "cross-device link")
+
+    monkeypatch.setattr(_FirmwareAccount, "admit_bytes", admit)
+    monkeypatch.setattr("tracecad.firmware.ledger.os.link", cross_device)
+    response = client.post("/api/projects/firmware-destination/firmware/reuse", json={
+        "expected": destination, "ref": "U1", "from_revision": source_revision, "from_project": NAME,
+    })
+    assert response.status_code == 409
+    assert response.json()["shortfall_bytes"] == 42
+    assert response.json()["additional_bytes"]["image_bytes"] == 4 * 1024 * 1024
+    assert len(admissions) == 1
+    ledger = ledger_for(store, "firmware-destination")
+    assert not (ledger.root / "images" / image).exists()
+    assert ledger.snapshot(destination)["assignments"] == {}
+
+
+def test_cross_project_skips_different_signal_mapping(setup, monkeypatch):
+    from tracecad.firmware import service
+
+    store, design, source_revision, client = setup
+    register(client, source_revision)
+    scenario(client, source_revision, {"id": "mapping", "end_ns": 100, "pulls": {"32": 1}})
+    destination = store.save({**design, "name": "firmware-destination"}, None)["revision"]
+    original = service._mcu
+
+    def source_with_changed_net(board, ref):
+        mcu = original(board, ref)
+        if board["name"] == NAME:
+            mcu = {**mcu, "pins": {**mcu["pins"], "32": "different-net"}}
+        return mcu
+
+    monkeypatch.setattr(service, "_mcu", source_with_changed_net)
+    response = client.post("/api/projects/firmware-destination/firmware/reuse", json={
+        "expected": destination, "ref": "U1", "from_revision": source_revision, "from_project": NAME,
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["copied"] == []
+    skipped = response.json()["skipped"]
+    assert skipped[0]["code"] == "signal_mismatch"
+    assert "GPIO32" in skipped[0]["detail"]
+
+
+def test_signal_mismatch_detects_all_referenced_pin_kinds():
+    from tracecad.firmware.service import _signal_mismatch
+
+    scenario_data = {
+        "inputs": [{"gpio": 1}], "analog": [{"gpio": 2}], "checks": [{"gpio": 3}],
+        "feedback": [{"input": 4, "output": 5}], "pulls": {"6": 1},
+    }
+    source = {"pins": {str(pin): f"net-{pin}" for pin in range(1, 7)}}
+    for pin in range(1, 7):
+        destination = {"pins": {**source["pins"], str(pin): "different"}}
+        assert f"GPIO{pin}" in _signal_mismatch(scenario_data, source, destination)
+    assert _signal_mismatch(scenario_data, source, {"pins": {key: value.upper() for key, value in source["pins"].items()}})
+
+
+def test_transfer_staging_fallback_is_outside_images(tmp_path, monkeypatch):
+    import errno
+    import hashlib
+
+    from tracecad.firmware.ledger import stage_image_transfer
+
+    data = b"firmware"
+    source = tmp_path / "source"
+    source.write_bytes(data)
+    source.chmod(0o444)
+    root = tmp_path / "destination"
+    root.mkdir()
+
+    def cross_device(*_args):
+        raise OSError(errno.EXDEV, "cross-device link")
+
+    monkeypatch.setattr("tracecad.firmware.ledger.os.link", cross_device)
+    staged, linked, present, _ = stage_image_transfer(root, source, hashlib.sha256(data).hexdigest(), len(data))
+    assert staged.parent == root
+    assert staged.read_bytes() == data
+    assert staged.stat().st_mode & 0o222 == 0
+    assert not linked and not present
+    assert not (root / "images").exists()
+
+
+def test_cross_project_provenance_uses_the_batched_readable_map():
+    from tracecad.firmware import service
+
+    upload = {"image": "a" * 64, "from_revision": "b" * 32, "source_project_id": "source-id",
+              "source_project": "stale", "source_revision": "b" * 32, "source_ref": "U1"}
+    readable = {"source-id": "readable-source"}
+    visible = service._visible_upload({**upload}, readable)
+    assert visible == {"image": "a" * 64, "from_revision": "b" * 32, "source_project": "readable-source",
+                       "source_revision": "b" * 32, "source_ref": "U1"}
+    redacted = service._visible_upload({**upload}, {})
+    assert redacted == {"image": "a" * 64, "source_redacted": True}
+    assert service._visible_upload({**upload}, None) == {"image": "a" * 64, "from_revision": "b" * 32,
+                                                          "source_revision": "b" * 32, "source_ref": "U1",
+                                                          "source_project": "stale"}
+
+
 def test_start_and_queue_limit(setup, monkeypatch):
     store, _, revision, client = setup
     target = {"expected": revision, "ref": "U1"}
@@ -278,3 +463,315 @@ def test_hosted_history_permissions(identity_db, tmp_path, monkeypatch, setup):
     for operation, payload in operations.items():
         assert clients["stranger"].post(f"{BASE}/{operation}", json=payload).status_code == 404
         assert viewer.post(f"{BASE}/{operation}", json=payload).status_code == 403
+
+
+DESTINATION = "firmware-destination"
+COPY_BYTES = 4 * 1024 * 1024
+BASE_METADATA_BYTES = 16 * 1024
+
+
+class Rows(list):
+    def fetchall(self):
+        return list(self)
+
+    def fetchone(self):
+        return self[0] if self else None
+
+
+class AccountConn:
+    """The few PostgreSQL answers firmware accounting needs for one owner and one source project."""
+
+    def __init__(self, slugs, log=None):
+        self.slugs = slugs
+        self.log = [] if log is None else log
+
+    def execute(self, sql, params=()):
+        if "FOR UPDATE" in sql:
+            self.log.append(("lock", params))
+            return Rows([{"id": "source-id", "archived_at": None}])
+        if sql.startswith("SELECT owner_id FROM projects WHERE"):
+            return Rows([{"owner_id": "owner-id"}])
+        if "FOR KEY SHARE" in sql:
+            return Rows()
+        if "FROM projects WHERE owner_id" in sql:
+            return Rows([{"slug": slug} for slug in self.slugs])
+        if "job_usage" in sql:
+            return Rows()
+        raise AssertionError(sql)
+
+
+def _hosted_lab(store, monkeypatch, conn):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from tracecad.identity import accounting, policy
+
+    account = accounting._FirmwareAccount(conn, store, SimpleNamespace(user_id="owner-user"),
+                                          "destination-id", "owner-id", None, DESTINATION)
+
+    @contextmanager
+    def admission(_store, name, expected, capability):
+        with store.firmware_write(name, expected, capability) as design:
+            yield design, account
+
+    monkeypatch.setattr(accounting, "firmware_admission", admission)
+    monkeypatch.setattr(policy, "project_access", lambda *_args, **_kwargs: ("source-id", "editor"))
+    return Lab(store, "hosted"), account
+
+
+def _used_bytes(account, monkeypatch):
+    """What the owner's firmware already occupies, from the real accounting, without reserving anything."""
+    from tracecad.identity import accounting
+
+    monkeypatch.setattr(accounting, "FIRMWARE_BUDGET_BYTES", 0)
+    with pytest.raises(Conflict) as error:
+        account.admit_bytes(None, 0, preserve_source=True)
+    return error.value.shortfall_bytes
+
+
+def _destination_root(store):
+    return store.evidence_dir(DESTINATION).parent / "firmware-lab"
+
+
+def test_cross_project_budget_charges_each_byte_once(setup, monkeypatch):
+    import errno
+
+    from tracecad.identity import accounting
+
+    def cross_device(*_args):
+        raise OSError(errno.EXDEV, "cross-device link")
+
+    store, design, source_revision, client = setup
+    image = register(client, source_revision)
+    destination = store.save({**design, "name": DESTINATION}, None)["revision"]
+    ledger_for(store, DESTINATION)
+    monkeypatch.setattr("tracecad.firmware.ledger.os.link", cross_device)
+    lab, account = _hosted_lab(store, monkeypatch, AccountConn([NAME, DESTINATION]))
+    total = COPY_BYTES + BASE_METADATA_BYTES
+    source_before = ledger_for(store, NAME).snapshot(source_revision)
+
+    used = _used_bytes(account, monkeypatch)
+    monkeypatch.setattr(accounting, "FIRMWARE_BUDGET_BYTES", used + total - 100)
+    with pytest.raises(Conflict) as refused:
+        lab.reuse(DESTINATION, destination, "U1", source_revision, from_project=NAME, image=image)
+    assert refused.value.shortfall_bytes == 100
+    assert refused.value.additional_bytes == {
+        "image_bytes": COPY_BYTES, "metadata_bytes": BASE_METADATA_BYTES, "total_bytes": total,
+    }
+    destination_snapshot = ledger_for(store, DESTINATION).snapshot(destination)
+    assert destination_snapshot["assignments"] == destination_snapshot["scenarios"] == {}
+    assert not (_destination_root(store) / "images" / image).exists()
+    assert ledger_for(store, NAME).snapshot(source_revision) == source_before
+
+    used = _used_bytes(account, monkeypatch)
+    monkeypatch.setattr(accounting, "FIRMWARE_BUDGET_BYTES", used + total)
+    result = lab.reuse(DESTINATION, destination, "U1", source_revision, from_project=NAME, image=image)
+    assert result["additional_bytes"]["total_bytes"] == total
+    assert ledger_for(store, DESTINATION).snapshot(destination)["assignments"]["U1"]["image"] == image
+
+
+def test_same_project_cross_ref_skips_different_signal_mapping(setup):
+    store, design, source_revision, client = setup
+    register(client, source_revision)
+    scenario(client, source_revision, {"id": "mapping", "end_ns": 100, "pulls": {"32": 1}})
+    u1 = next(item for item in design["components"] if item["ref"] == "U1")
+    u8 = {**u1, "ref": "U8", "x": u1["x"] + 10, "pins": {"11": "other-signal"}}
+    head = store.save({**design, "components": [*design["components"], u8]}, source_revision)["revision"]
+    response = client.post(f"{BASE}/reuse", json={
+        "expected": head, "ref": "U8", "from_revision": source_revision, "from_ref": "U1",
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["scenarios"] == []
+    skipped = response.json()["skipped"]
+    assert [item["code"] for item in skipped] == ["signal_mismatch"]
+    assert "GPIO32" in skipped[0]["detail"]
+
+
+@pytest.mark.parametrize("reason", ["stale-head", "missing-source"])
+def test_refused_transfer_creates_no_destination_ledger(setup, reason):
+    store, design, source_revision, client = setup
+    register(client, source_revision)
+    destination_design = {**design, "name": DESTINATION}
+    stale = store.save(destination_design, None)["revision"]
+    assert not _destination_root(store).exists()
+    from_project = NAME
+    if reason == "stale-head":
+        revise(store, destination_design, stale)
+        status, code = 409, "revision-conflict"
+    else:
+        from_project = "missing-source"
+        status, code = 400, "source-unavailable"
+    response = client.post(f"/api/projects/{DESTINATION}/firmware/reuse", json={
+        "expected": stale, "ref": "U1", "from_revision": source_revision, "from_project": from_project,
+    })
+    assert response.status_code == status and response.json()["code"] == code
+    assert not _destination_root(store).exists()
+
+
+def test_cross_project_source_lock_precedes_reads_and_commit_survives_exit(setup, monkeypatch):
+    from contextlib import contextmanager
+
+    import psycopg
+
+    from tracecad.firmware import service
+    from tracecad.firmware.ledger import Ledger
+    from tracecad.identity import accounting, policy
+    from tracecad.identity.context import Principal, bind
+    from tracecad.identity.scoped_store import ScopedStore
+
+    store, design, source_revision, client = setup
+    image = register(client, source_revision)
+    destination = store.save({**design, "name": DESTINATION}, None)["revision"]
+    ledger_for(store, DESTINATION)
+    events = []
+    conn = AccountConn([NAME, DESTINATION], log=events)
+
+    @contextmanager
+    def connect(_dsn, *, write=False):
+        yield conn
+        if write:
+            raise psycopg.OperationalError("connection dropped after commit")
+
+    class RecordingReader(service.Reader):
+        def snapshot(self, revision):
+            events.append(("snapshot", revision))
+            return super().snapshot(revision)
+
+    original_adopt = Ledger.adopt
+    original_commit = accounting._FirmwareAccount.mark_committed
+
+    def adopt(self, *args, **kwargs):
+        events.append("adopt")
+        return original_adopt(self, *args, **kwargs)
+
+    def mark_committed(self, detail=""):
+        events.append("commit")
+        original_commit(self, detail)
+
+    monkeypatch.setattr(accounting, "connect", connect)
+    monkeypatch.setattr(accounting, "lock_firmware", lambda *_args: None)
+    monkeypatch.setattr(accounting, "_write_owner_list", lambda *_args: None)
+    monkeypatch.setattr(accounting, "project_access", lambda *_args, **_kwargs: ("destination-id", "editor"))
+    monkeypatch.setattr(policy, "project_access", lambda *_args, **_kwargs: ("source-id", "editor"))
+    monkeypatch.setattr(policy, "authorize", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(service, "Reader", RecordingReader)
+    monkeypatch.setattr(Ledger, "adopt", adopt)
+    monkeypatch.setattr(accounting._FirmwareAccount, "mark_committed", mark_committed)
+
+    with bind(Principal("unused", "owner-user", "member", "web")):
+        result = Lab(ScopedStore(store), "hosted").reuse(
+            DESTINATION, destination, "U1", source_revision, from_project=NAME, image=image,
+        )
+    assert result["image"] == image and result["copied"] == []
+    lock = events.index(("lock", (NAME, "owner-id")))
+    source_read = events.index(("snapshot", source_revision))
+    adopted = events.index("adopt")
+    assert lock < source_read < adopted
+    assert events[adopted + 1] == "commit"
+    assert ledger_for(store, DESTINATION).snapshot(destination)["assignments"]["U1"]["image"] == image
+
+
+def test_same_project_reuse_does_not_reenter_scoped_inspect(setup, monkeypatch):
+    from contextlib import contextmanager
+
+    from tracecad.identity import accounting, policy
+    from tracecad.identity.context import Principal, bind
+    from tracecad.identity.scoped_store import ScopedStore
+
+    store, design, source_revision, client = setup
+    register(client, source_revision)
+    scenario(client, source_revision, {"id": "mapping", "end_ns": 100, "pulls": {"32": 1}})
+    u1 = next(item for item in design["components"] if item["ref"] == "U1")
+    u8 = {**u1, "ref": "U8", "x": u1["x"] + 10, "pins": {"11": "other-signal"}}
+    head = store.save({**design, "components": [*design["components"], u8]}, source_revision)["revision"]
+    conn = AccountConn([NAME])
+
+    @contextmanager
+    def connect(_dsn, *, write=False):
+        yield conn
+
+    def reentered(*_args, **_kwargs):
+        raise AssertionError("ScopedStore.inspect re-entered under the admission lock")
+
+    monkeypatch.setattr(accounting, "connect", connect)
+    monkeypatch.setattr(accounting, "lock_firmware", lambda *_args: None)
+    monkeypatch.setattr(accounting, "_write_owner_list", lambda *_args: None)
+    monkeypatch.setattr(accounting, "project_access", lambda *_args, **_kwargs: ("project-id", "editor"))
+    monkeypatch.setattr(policy, "authorize", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(ScopedStore, "inspect", reentered)
+    from tracecad.firmware.service import Lab
+
+    with bind(Principal("unused", "owner-user", "member", "web")):
+        result = Lab(ScopedStore(store), "hosted").reuse(NAME, head, "U8", source_revision, from_ref="U1")
+    assert result["scenarios"] == []
+    assert [item["code"] for item in result["skipped"]] == ["signal_mismatch"]
+
+
+def test_storage_full_on_fresh_destination_leaves_no_firmware_lab(setup, monkeypatch):
+    import errno
+
+    from tracecad.identity import accounting
+
+    def cross_device(*_args):
+        raise OSError(errno.EXDEV, "cross-device link")
+
+    store, design, source_revision, client = setup
+    image = register(client, source_revision)
+    destination = store.save({**design, "name": DESTINATION}, None)["revision"]
+    assert not _destination_root(store).exists()
+    monkeypatch.setattr("tracecad.firmware.ledger.os.link", cross_device)
+    lab, account = _hosted_lab(store, monkeypatch, AccountConn([NAME, DESTINATION]))
+    used = _used_bytes(account, monkeypatch)
+    monkeypatch.setattr(accounting, "FIRMWARE_BUDGET_BYTES", used + 1)
+    with pytest.raises(Conflict) as refused:
+        lab.reuse(DESTINATION, destination, "U1", source_revision, from_project=NAME, image=image)
+    assert refused.value.code == "storage-full"
+    assert refused.value.shortfall_bytes == refused.value.additional_bytes["total_bytes"] - 1
+    assert not _destination_root(store).exists()
+    assert not any(path.name.startswith(".firmware-stage-") for path in _destination_root(store).parent.iterdir())
+    assert _used_bytes(account, monkeypatch) == used
+
+
+def test_interrupted_publish_orphan_image_counts_against_quota(setup, monkeypatch):
+    import shutil
+
+    from tracecad.identity import accounting
+
+    store, design, source_revision, client = setup
+    image = register(client, source_revision)
+    destination = store.save({**design, "name": DESTINATION}, None)["revision"]
+    orphan_root = _destination_root(store)
+    (orphan_root / "images").mkdir(parents=True)
+    shutil.copyfile(ledger_for(store, NAME).root / "images" / image, orphan_root / "images" / image)
+    assert not (orphan_root / "ledger.sqlite3").exists()
+    lab, _ = _hosted_lab(store, monkeypatch, AccountConn([NAME, DESTINATION]))
+    # What the owner really holds: the source ledger plus the orphan, counted without the accounting code under test.
+    used = ledger_for(store, NAME).retained_bytes() + (orphan_root / "images" / image).stat().st_size
+
+    monkeypatch.setattr(accounting, "FIRMWARE_BUDGET_BYTES", used + 1)
+    with pytest.raises(Conflict) as refused:
+        lab.reuse(DESTINATION, destination, "U1", source_revision, from_project=NAME, image=image)
+    assert refused.value.code == "storage-full"
+    assert refused.value.additional_bytes["image_bytes"] == 0
+    total = refused.value.additional_bytes["total_bytes"]
+    assert refused.value.shortfall_bytes == total - 1
+    assert not (orphan_root / "ledger.sqlite3").exists()
+
+    monkeypatch.setattr(accounting, "FIRMWARE_BUDGET_BYTES", used + total)
+    result = lab.reuse(DESTINATION, destination, "U1", source_revision, from_project=NAME, image=image)
+    assert result["additional_bytes"] == {"image_bytes": 0, "metadata_bytes": total, "total_bytes": total}
+    assert ledger_for(store, DESTINATION).snapshot(destination)["assignments"]["U1"]["image"] == image
+
+
+def test_unreadable_sibling_ledger_refuses_storage_unavailable(setup, monkeypatch):
+    store, design, source_revision, client = setup
+    image = register(client, source_revision)
+    destination = store.save({**design, "name": DESTINATION}, None)["revision"]
+    store.save({**design, "name": "sibling"}, None)
+    sibling = ledger_for(store, "sibling")
+    sibling.path.write_bytes(b"not a sqlite database" * 512)
+    lab, _ = _hosted_lab(store, monkeypatch, AccountConn([NAME, DESTINATION, "sibling"]))
+    with pytest.raises(Conflict) as refused:
+        lab.reuse(DESTINATION, destination, "U1", source_revision, from_project=NAME, image=image)
+    assert refused.value.code == "storage-unavailable"
+    assert not (_destination_root(store) / "ledger.sqlite3").exists()

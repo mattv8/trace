@@ -334,6 +334,137 @@ def test_firmware_owner_budget_and_existing_image(firmware_projects, account, mo
         lab.register("second", revision, "U1", other)
 
 
+def test_firmware_owner_inode_dedup_and_shortfall(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from tracecad.firmware.ledger import Ledger
+    from tracecad.firmware.refusals import Conflict
+    from tracecad.identity.accounting import _FirmwareAccount
+
+    class Connection:
+        def execute(self, query, params):
+            if "SELECT slug FROM projects" in query:
+                return SimpleNamespace(fetchall=lambda: [{"slug": "one"}, {"slug": "two"}])
+            return SimpleNamespace(fetchall=list)
+
+    first = Ledger(tmp_path / "one" / "firmware-lab")
+    second = Ledger(tmp_path / "two" / "firmware-lab")
+    for ledger in (first, second):
+        (ledger.root / "images").mkdir()
+    image = first.root / "images" / "image"
+    image.write_bytes(b"x" * (4 * 1024 * 1024))
+    (second.root / "images" / "image").hardlink_to(image)
+    monkeypatch.setattr("tracecad.identity.accounting._reconcile_firmware", lambda *args: None)
+    total = first.retained_usage()[0] + second.retained_usage()[0] + image.stat().st_size
+    monkeypatch.setattr("tracecad.identity.accounting.FIRMWARE_BUDGET_BYTES", total)
+    account = _FirmwareAccount(Connection(), SimpleNamespace(_project=lambda name: tmp_path / name),
+                               SimpleNamespace(user_id="user"),
+                               owner_id="owner", revision="a" * 32, name="one")
+    stat = image.stat()
+    assert account.admit_bytes(first, 0, image=((stat.st_dev, stat.st_ino), stat.st_size, False)) == 0
+    with pytest.raises(Conflict) as error:
+        account.admit_bytes(first, 123)
+    assert error.value.shortfall_bytes == 123
+
+
+def test_image_credit_follows_the_owners_retained_inodes(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from tracecad.firmware.ledger import Ledger
+    from tracecad.firmware.refusals import Conflict
+    from tracecad.identity import accounting
+
+    class Connection:
+        def execute(self, query, params):
+            rows = [{"slug": "one"}] if "SELECT slug FROM projects" in query else []
+            return SimpleNamespace(fetchall=lambda: rows)
+
+    ledger = Ledger(tmp_path / "one" / "firmware-lab")
+    (ledger.root / "images").mkdir()
+    retained = ledger.root / "images" / "retained"
+    retained.write_bytes(b"x" * 4096)
+    stat = retained.stat()
+    monkeypatch.setattr(accounting, "_reconcile_firmware", lambda *args: None)
+    monkeypatch.setattr(accounting, "FIRMWARE_BUDGET_BYTES", ledger.retained_bytes() + 100)
+    account = accounting._FirmwareAccount(Connection(), SimpleNamespace(_project=lambda name: tmp_path / name),
+                                          SimpleNamespace(user_id="user"), owner_id="owner", name="one")
+    assert account.admit_bytes(ledger, 0, preserve_source=True, image=((stat.st_dev, stat.st_ino), 4096, False)) == 0
+    with pytest.raises(Conflict) as error:
+        account.admit_bytes(ledger, 0, preserve_source=True, image=((1, 2), 4096, False))
+    assert error.value.image_bytes == 4096 and error.value.shortfall_bytes == 4096 - 100
+
+
+def test_transfer_accounting_does_not_migrate_other_ledgers(tmp_path, monkeypatch):
+    import sqlite3
+    from types import SimpleNamespace
+
+    from tracecad.firmware.ledger import Ledger
+    from tracecad.firmware.refusals import Conflict
+    from tracecad.identity import accounting
+
+    class Connection:
+        def execute(self, query, params):
+            rows = ([{"slug": "destination"}, {"slug": "source"}, {"slug": "missing"}]
+                    if "SELECT slug FROM projects" in query else [])
+            return SimpleNamespace(fetchall=lambda: rows)
+
+    source = Ledger(tmp_path / "source" / "firmware-lab")
+    with sqlite3.connect(source.path) as db:
+        db.execute("ALTER TABLE uploads DROP COLUMN source_project_id")
+    before = source.path.read_bytes()
+    account = accounting._FirmwareAccount(
+        Connection(), SimpleNamespace(_project=lambda name: tmp_path / name),
+        SimpleNamespace(user_id="user"), owner_id="owner", name="destination",
+    )
+    monkeypatch.setattr(accounting, "FIRMWARE_BUDGET_BYTES", 0)
+    monkeypatch.setattr(accounting, "_reconcile_firmware", lambda *args: pytest.fail("reconciled"))
+    assert not (tmp_path / "destination").exists()
+    assert source.path.read_bytes() == before
+    destination = Ledger(tmp_path / "destination" / "firmware-lab")
+    with pytest.raises(Conflict, match="storage"):
+        account.admit_bytes(destination, 1, preserve_source=True)
+    assert source.path.read_bytes() == before
+    assert not (tmp_path / "missing").exists()
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_firmware_admission_pg_exit_after_commit(monkeypatch, tmp_path, caplog, committed):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    import psycopg
+
+    from tracecad.identity import accounting
+    from tracecad.identity.scoped_store import ScopedStore
+
+    class Connection:
+        def execute(self, query, params):
+            return SimpleNamespace(fetchone=lambda: {"owner_id": "owner"})
+
+    @contextmanager
+    def connect(*args, **kwargs):
+        yield Connection()
+        raise psycopg.Error("commit failed")
+
+    @contextmanager
+    def firmware_write(*args):
+        yield {}
+
+    store = ScopedStore(SimpleNamespace(root=tmp_path, firmware_write=firmware_write))
+    monkeypatch.setattr(accounting, "current", lambda: SimpleNamespace(db="db", user_id="user"))
+    monkeypatch.setattr(accounting, "connect", connect)
+    monkeypatch.setattr(accounting, "lock_firmware", lambda *args: None)
+    monkeypatch.setattr(accounting, "project_access", lambda *args, **kwargs: ("id", None))
+    monkeypatch.setattr(accounting, "_write_owner_list", lambda *args: None)
+    if committed:
+        with accounting.firmware_admission(store, "project", "revision", "write") as (_, admission):
+            admission.mark_committed("transfer")
+        assert "project" in caplog.text and "transfer" in caplog.text
+    else:
+        with pytest.raises(psycopg.Error), accounting.firmware_admission(store, "project", "revision", "write"):
+            pass
+
+
 def test_firmware_budget_reserves_unmetered_pending_run(firmware_projects, account, monkeypatch):
     import base64
 

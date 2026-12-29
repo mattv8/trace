@@ -286,7 +286,7 @@ class _UsersRun(_Run):
         self.upkeep = RunAllowance(self.ledger, self.run, turnstile, partial(lab_runs.limit, self.store, self.name),
                                     self._end_inputs)
         self.storage = Storage(self.upkeep, partial(owners.projects_with, self.store.root, self.name),
-                               partial(_retained_bytes, cache(partial(_ledger_of, self.store))))
+                               partial(_retained_usage, cache(partial(_ledger_of, self.store))))
         result = None
         with self.upkeep, self.storage:
             try:
@@ -453,8 +453,8 @@ def _ledger_of(store, name: str) -> Ledger:
     return Ledger(store.evidence_dir(name).parent / "firmware-lab")
 
 
-def _retained_bytes(ledger_of, name: str) -> int:
-    return ledger_of(name).retained_bytes()
+def _retained_usage(ledger_of, name: str) -> tuple[int, dict[tuple[int, int], int]]:
+    return ledger_of(name).retained_usage()
 
 
 def _claim(ledger: Ledger, origin: str, run_id: str | None) -> dict | None:

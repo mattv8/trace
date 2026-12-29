@@ -43,6 +43,7 @@ def test_registration_and_scenario_enqueue(tmp_path):
     result = lab.register("test", store.revision, "U1", base64.b64encode(flash).decode())
     assert result["image"] == hashlib.sha256(flash).hexdigest()
     assert read_image(tmp_path / "firmware-lab", result["image"]) == flash
+    assert (tmp_path / "firmware-lab" / "images" / result["image"]).stat().st_mode & 0o777 == 0o444
     scenario = {"id": "functional", "end_ns": 100, "checks": [{"kind": "level", "gpio": 32}]}
     lab.scenario("test", store.revision, "U1", scenario)
     run = lab.run("test", store.revision, "U1", "functional")
