@@ -20,6 +20,12 @@ Open the link and select **Schematic**. Trace the path from the supply through t
 
 ![Door indicator schematic with supply and switch connectors, resistor and LED](shot:schematic)
 
+## 3. Refresh renders
+
+On the **Projects** page, select **Render out of date** or **Render failed** on a project card to update that project's renders directly. Inside a project, select **Update renders** to refresh the current project's renders.
+
+![Projects page showing a project with an out-of-date render](shot:projects)
+
 ## Next
 
 - [Inspect the schematic](/docs/schematic/)

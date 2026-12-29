@@ -42,7 +42,7 @@ vendor's assets or branding, except the monochrome agent icons with their notice
 - "Lab" is a fixed tab, after "3D View" and before "Checks…"; it is not offered in "Add view".
 - "Checks…" and "Notes…" carry their counts after the name. Checks and Notes are open by default,
   closable and offered in "Add view".
-- Ids: `#app-bar`, `#brand-home`, `#project-home`, `#project-list`, `#view-tabs`, `#app-menu`, `#theme-switch`, `#inspector`, `#inspector-peek`,
+- Ids: `#app-bar`, `#brand-home`, `#project-home`, `#project-home-status`, `#project-list`, `#view-tabs`, `#app-menu`, `#theme-switch`, `#inspector`, `#inspector-peek`,
   `#objects-panel`, `#net-list`, `#view-panel`, `#zoom-controls`, `#finding-table`,
   `#finding-list`, `#lab-panel`, `#lab-title`, `#files-title`, `#checks-title`, `#checks-master-detail`,
   `#job-history-body`, `#error-banner`, `#render-status`, `#render-status-banner`,
@@ -124,7 +124,7 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   each version) and `#system-notes-all-versions`. Data hooks: `[data-guide-topic]` (each topic), `[data-prompt]` (each
   "Show prompt"), `[data-version]` (each version row), `[data-diff-section]` (each group of changed lines) and
   `[data-diff-line="added"]` or `"removed"` (each line).
-- Data hooks: `[data-project-card]`, `[data-project-meta]`, `[data-project-pills]`, `[data-project-preview]`, `[data-home]`,
+- Data hooks: `[data-project-card]`, `[data-project-meta]`, `[data-project-pills]`, `[data-project-preview]`, `[data-project-render-update]`, `[data-project-render-error]`, `[data-home]`,
   `[data-component-ref]`, `[data-lab-field]`, `[data-check-name]`, `[data-viewer]`,
   `[data-sort-menu]` (each table sort menu), `[data-package-state]`, `[data-severity]`, `[data-layer]`
   (each layer row), `[data-layer-group]` (each group), `[data-admin-view]`,
@@ -223,6 +223,7 @@ Colour tokens use `light-dark(light, dark)`. `tokens.css` is the authority for v
 | `--sash-size`, `--sash-bar`, `--sash-hit-coarse`, `--color-sash-hover` | resize handle gutter, bar, coarse hit area and interaction colour |
 | `--z-sash`, `--sash-dot` | sash stacking level; grip dot size and gap (2px, 3px under `pointer: coarse`) |
 | `--h-tab` | `--h-control`, or `--h-touch` under `pointer: coarse` |
+| `--h-tag` | tag badge height, 18px |
 
 Touch overrides on `:root` under `@media (pointer: coarse)`: `--h-titlebar: var(--h-touch)`,
 `--h-zoombar: calc(var(--h-touch) + 8px)`, `--w-rail: 48px`.
@@ -241,7 +242,7 @@ No fallback values inside `var()`.
 
 ## Dimensions
 
-- Heights: title bar 35px (`--h-titlebar`), toolbar 32px, control 28px, touch 44px (`--h-touch`).
+- Heights: title bar 35px (`--h-titlebar`), toolbar 32px, control 28px, tag 18px (`--h-tag`), touch 44px (`--h-touch`).
 - Radii: 4px (`--radius-control`) for controls, inset tab chips and tag badges; 8px
   (`--radius-pane`) for workspace panes (`#tool-rail`, `#objects-panel`, `#view-panel`,
   `.trace-viewer`, editor `.page` panes and `#inspector`), `.panel`, `.details-panel`, `.record`,
@@ -273,6 +274,9 @@ No fallback values inside `var()`.
 - `.badge[data-status][data-variant='tag']` is an 18px-high, borderless 4px-radius tag with 14%
   tonal fill. Use for categories (KiCad, Stated, submission, review only, Viewer, Editor, Agent, New,
   Private, Unverified) and at most one headline status per panel header.
+- Project home actionable status tags retain their status tone: warning for out-of-date renders and
+  fail for failed renders. Their 20% hover/active tonal fill preserves AA contrast in both modes;
+  20% is the AA ceiling for dark `fail` (4.65:1).
 - Companion diagnostic benches and runs use the neutral **Diagnostic** tag, distinct from
   **Exploratory** and **Experimental**.
 - `.badge[data-variant='count']` is a 16px-high 999px pill with tabular figures and 18% tonal fill,
@@ -289,6 +293,11 @@ No fallback values inside `var()`.
   actions trays. The brand is a link with a mark and text, not a heading.
 - Project home: empty hash is replaced by `#/projects`; `#/projects` and `#/projects/` show home,
   and `#/projects/<name>` opens a project. Cards are flat, with tonal status tags overlaid in the corner.
+  For writers, actionable render status wraps the 18px tag in local `.project-render-update`;
+  viewers see static tags. On desktop that wrapper is a 28px (`--h-control`) box with negative block
+  margins; under `pointer: coarse` it is a 44px (`--h-touch`) box with lopsided padding and negative
+  margins, so tags stay aligned without changing card height. Below 720px `.project-card-pills` uses
+  `position: relative; z-index: 1`, keeping tags above the card's stretched link.
   Schematic previews use an editor-coloured sheet with a strong border and a small flat offset sheet
   edge, not elevation. Account mode adds the `#project-filter` segmented control (All, Mine,
   Shared with me, All members) and owner/access `MetaRow` outside each card link. The project
@@ -621,6 +630,7 @@ hold layout only; delete a leftover control rule rather than out-specify it.
 
 - Focus: `:focus-visible` is a 2px `--color-focus` outline, inset 2px so a scroller never clips it.
   Around link buttons and primary ones it is outside, or it would run through the letters.
+  `.project-render-update:focus-visible .badge` also has an outside focus ring.
 - Contrast: text, status words and focus meet WCAG AA (4.5:1 text, 3:1 non-text). This is why the
   dark focus ring is `#3794ff` and light success and error are darker.
 - Known gaps: the close and add buttons still sit inside `role="tablist"` (deferred, because the
