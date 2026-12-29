@@ -20,6 +20,8 @@ Open **3D View**. In **Inspect**, choose a run under **Simulation** and **Voltag
 
 Copper Fields can be calculated for diagnostic and release runs. They are calculated, not measured.
 
+Hover or focus a row in **Places** or **Connections** to highlight its pads, trace segment, whole net, or start-to-stop span on the board. The view does not move. Targets on the opposite side of the board appear dashed, with their side named. These highlights are calculated overlays, not measurements.
+
 Select **Play** to follow current in **Lab**, **Layout**, or **3D View**. With Reduce Motion on, arrows show direction until playback starts; **Pause** or moving the slider restores them.
 
 Turn off **Peak over run** to play. An operating point has no playback.
