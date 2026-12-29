@@ -15,7 +15,7 @@ from pypdf.errors import PdfReadError
 
 from . import engineering, evidence, lab
 from .qualification import design_digest
-from .sim.qualification import NOMINAL, NOT_RUN
+from .sim.qualification import NOMINAL, NOT_RUN, PREREQUISITE_NOT_RUN
 from .sim.qualification import RELEASE as RELEASE_PURPOSE
 
 SIMULATION = "simulation.json"
@@ -366,6 +366,8 @@ def _release_reasons(design: dict, report: dict) -> list[str]:
     if cases is None:
         return ["simulation: the release benches of this design can't be read"]
     reasons = []
+    if report.get("qualification_state") not in (None, "ran"):
+        reasons.append("simulation: qualification did not run")
     if report.get("inventory") != [{"bench": bench, "corner": corner} for bench, corner, _ in cases]:
         reasons.append("simulation: the declared cases are not the release cases of this design")
     runs = report.get("runs")
@@ -383,7 +385,8 @@ def _unaccounted_cases(missing: list[ReleaseCase], open_entries: object) -> list
     reasons = []
     for bench, corner, _ in missing:
         name = f"{bench}/{corner}"
-        if not any(isinstance(entry.get("message"), str) and NOT_RUN in entry["message"]
+        if not any(isinstance(entry.get("message"), str)
+                   and any(text in entry["message"] for text in (NOT_RUN, PREREQUISITE_NOT_RUN))
                    and isinstance(entry.get("names"), list) and name in entry["names"] for entry in listed):
             reasons.append(f"simulation: case {name} is missing from the runs and is not listed as not run")
     return reasons

@@ -37,6 +37,7 @@ MAX_RUNS = 32
 NOMINAL = "nominal"
 RELEASE = "release"  # Every run here belongs to a release bench of the design; diagnostic benches never run in a package.
 NOT_RUN = "did not run, because the package run stops simulating after 5 minutes."
+PREREQUISITE_NOT_RUN = "did not run, because prerequisites are missing"
 SOLVER_ENGINE = "ngspice"
 ANALOG_ANALYSES = frozenset({"op", "dc", "tran", "ac"})
 UNSUPPORTED_KINDS = frozenset({"digital", "mixed", "firmware"})
@@ -659,10 +660,18 @@ def _qualify(design: dict, revision: str, static_policy) -> dict:
         static, approval, spec = static_policy(design)
         report["blockers"].extend(static)
         report["packaged"] = _packaged(_parts(design, spec)) if spec else []
+        if spec is not None:
+            plan = inventory(spec)
+            report["inventory"] = [{"bench": item["bench"], "corner": item["corner"]} for item in plan]
         if static or approval is None or spec is None:
+            report["qualification_state"] = "not_run"
+            causes = list(dict.fromkeys(static)) if static else ["operator approval is missing"]
+            case_names = [f"{item['bench']}/{item['corner']}" for item in plan] if spec is not None else []
+            report["open"] = [{"message": f"{PREREQUISITE_NOT_RUN}: {cause}", "cause": cause, "names": case_names}
+                              for cause in causes]
+            report["skipped"] = [{"cause": cause, "cases": case_names} for cause in causes]
             return report
-        plan = inventory(spec)
-        report["inventory"] = [{"bench": item["bench"], "corner": item["corner"]} for item in plan]
+        report["qualification_state"] = "ran"
         benches = {bench.id: bench for bench in spec.testbenches}
         for index, item in enumerate(plan):
             settings = _settings(item)
@@ -746,10 +755,16 @@ def _reasons(report: object, design: dict, revision: str, static_policy) -> list
         out.append("simulation: profile is not general")
     if report.get("passed") is not True or report.get("blockers") != []:
         out.append("simulation: not passed or original blockers present")
+    if report.get("qualification_state") not in (None, "ran"):
+        out.append("simulation: qualification did not run")
+    if report.get("open") or report.get("skipped"):
+        out.append("simulation: open or skipped cases present")
     static, approval, spec = static_policy(design)
     if static or approval is None or spec is None:
         return [*out, *(f"simulation: {reason}" for reason in static)]
     expected = inventory(spec)
+    if report.get("inventory") != [{"bench": item["bench"], "corner": item["corner"]} for item in expected]:
+        out.append("simulation: declared inventory does not match the specification")
     runs = report.get("runs")
     if not isinstance(runs, list):
         return [*out, "simulation: runs malformed"]

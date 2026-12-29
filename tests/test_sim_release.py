@@ -81,6 +81,19 @@ def test_real_qualification_fresh_release_linkage_and_revocation(approved_amplif
     )
 
 
+@pytest.mark.parametrize("first_article", [False, True])
+def test_release_rejects_contradictory_state_and_inventory(approved_amplifier, first_article):
+    design, _ = approved_amplifier
+    revision = "synthetic-revision"
+    qualify = qualification.qualify_first_article if first_article else qualification.qualify
+    reasons = qualification.first_article_reasons if first_article else qualification.reasons
+    report = qualify(design, revision)
+    assert not reasons(report, design, revision)
+    for change in ({"qualification_state": "not_run"}, {"inventory": []},
+                   {"open": [{"message": "not run"}]}, {"skipped": [{"cause": "missing"}]}):
+        assert reasons({**report, **change}, design, revision)
+
+
 def test_approved_general_design_has_no_missing_validation_profile(approved_amplifier):
     design, _ = approved_amplifier
     assert qualification.approved(design)

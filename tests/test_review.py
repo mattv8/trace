@@ -100,9 +100,11 @@ def test_first_article_package_is_not_a_production_submission(project):
 
     store, _, revision = project
     gate = {"status": "eligible", "release": "first_article", "steps": [], "blockers": [],
+            "actions": [{"step": "checks", "action": "Review"}],
             "required_evidence": [], "submission_files": ["pcbway-first-article.zip"]}
     package = _package(store, "board", revision, {"status": "ready", "gate": gate}, [], [])
     assert package["output"] == "first article"
+    assert package["actions"] == gate["actions"]
     review = {"revision": revision, "kicad": {"state": "unknown"}, "package": package, "items": []}
     assert "first article" in handoff("board", review)
 
@@ -111,9 +113,12 @@ def test_failed_job_without_reports_is_unknown(project):
     from tracecad.review import read
 
     store, jobs, revision = project
-    save_job(store, revision, status="failed")
+    termination = {"kind": "timeout", "step": "parity.json", "transient": True}
+    save_job(store, revision, status="failed", termination=termination)
     result = read(store, jobs, "board")
     assert result["kicad"]["state"] == "unknown"
+    assert result["kicad"]["termination"] == termination
+    assert all(result["kicad"][key] is None for key in ("erc", "drc", "parity"))
     assert result["kicad"]["problems"]
 
 

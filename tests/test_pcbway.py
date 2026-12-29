@@ -1165,6 +1165,90 @@ def test_release_coverage_requires_its_own_record():
     assert not pcbway._finding_reasons([finding], {"release-coverage"})
 
 
+def test_native_checks_reject_disagreeing_parity_reports(tmp_path):
+    from tracecad.manufacturing import _native_checks
+
+    (tmp_path / "erc.json").write_text(json.dumps({"sheets": [{"violations": []}]}))
+    empty = {"violations": [], "unconnected_items": [], "schematic_parity": []}
+    (tmp_path / "drc.json").write_text(json.dumps(empty))
+    (tmp_path / "parity.json").write_text(json.dumps({**empty, "schematic_parity": [{}]}))
+    assert _native_checks(tmp_path, []) == {"state": "unknown", "erc": None, "drc": None, "parity": None}
+
+
+@pytest.mark.parametrize("first_article", [False, True])
+def test_disagreeing_native_reports_withhold_package(ready, monkeypatch, first_article):
+    from tracecad import manufacturing, qualification
+
+    directory, design = ready
+    report = json.loads((directory / pcbway.SIMULATION).read_text())
+    monkeypatch.setattr(qualification, "simulate", lambda *_: report)
+    monkeypatch.setattr(manufacturing, "_approval_reasons", lambda *_: [])
+    (directory / "erc.json").write_text(json.dumps({"sheets": [{"violations": []}]}))
+    native = {"violations": [], "unconnected_items": [], "schematic_parity": []}
+    (directory / "drc.json").write_text(json.dumps(native))
+    (directory / "parity.json").write_text(json.dumps({**native, "schematic_parity": [{}]}))
+    gate = manufacturing.qualify(directory, design, REVISION, [], first_article={} if first_article else None)
+    assert gate["status"] == "blocked"
+    assert any(b["code"] == "native_checks_unavailable" and b["source_kind"] == "kicad" for b in gate["blockers"])
+    assert next(step for step in gate["steps"] if step["id"] == "checks")["status"] == "fail"
+    assert not (directory / manufacturing.SUBMISSION).exists()
+    assert not (directory / manufacturing.FIRST_ARTICLE_SUBMISSION).exists()
+
+
+def test_actions_preserve_grouped_details_refs_and_inputs():
+    from tracecad.manufacturing import _actions
+
+    blockers = [
+        {"step": "checks", "code": "custom", "severity": "warning", "message": "First instruction.", "ref": "R1"},
+        {"step": "checks", "code": "custom", "severity": "warning", "message": "Second instruction.", "ref": "R2"},
+    ]
+    original = json.loads(json.dumps(blockers))
+    enriched, actions = _actions(blockers, {}, [])
+    assert blockers == original
+    assert all(item["source_kind"] == "kicad" for item in enriched)
+    assert actions[0]["source_kind"] == "kicad"
+    assert actions[0]["count"] == 2
+    assert actions[0]["refs"] == ["R1", "R2"]
+    assert actions[0]["action"] == "First instruction."
+    assert actions[0]["details"] == ["Second instruction."]
+
+
+def test_actions_do_not_repeat_single_sentence_title_as_detail():
+    from tracecad.manufacturing import _actions
+
+    blockers = [
+        {"step": "checks", "code": "custom", "severity": "warning", "message": "Placement origin", "ref": "R1"},
+    ]
+    _, actions = _actions(blockers, {}, [])
+    assert actions[0]["action"] == "Placement origin"
+    assert actions[0]["details"] == []
+
+
+def test_actions_keep_distinct_multi_sentence_action_and_message_details():
+    from tracecad.manufacturing import _actions
+
+    about = "Confirm the solder mask opening. Then regenerate the artwork."
+    blockers = [
+        {"step": "checks", "code": "custom", "severity": "warning",
+         "message": "Mask web is 0.05 mm.", "ref": "R1", "evidence": "mask-web"},
+    ]
+    required = [{"id": "mask-web", "about": about}]
+    _, actions = _actions(blockers, {}, required)
+    assert actions[0]["action"] == "Confirm the solder mask opening."
+    assert actions[0]["details"] == ["Then regenerate the artwork.", "Mask web is 0.05 mm."]
+
+
+def test_release_rejects_contradictory_qualification_state(tmp_path, monkeypatch):
+    from tracecad.sim import qualification
+
+    design, report = release_fixture()
+    monkeypatch.setattr(qualification, "reasons", lambda *_: [])
+    monkeypatch.setattr(qualification, "first_article_reasons", lambda *_: [])
+    report["qualification_state"] = "not_run"
+    (tmp_path / pcbway.SIMULATION).write_text(json.dumps(report))
+    assert pcbway._simulation_reasons(tmp_path, design, REVISION, report)
+
+
 def test_release_coverage_blocks_the_simulation_step(ready, monkeypatch):
     from tracecad import qualification
     from tracecad.manufacturing import qualify
@@ -1180,3 +1264,194 @@ def test_release_coverage_blocks_the_simulation_step(ready, monkeypatch):
                and item["benches"] == ["power"] for item in gate["blockers"])
     assert next(step for step in gate["steps"] if step["id"] == "simulation")["status"] == "fail"
     assert findings.count(finding) == 1
+
+
+def test_not_run_cases_are_accounted_but_tampering_is_not():
+    from tracecad.sim.qualification import NOT_RUN
+
+    design, report = release_fixture()
+    report.update(runs=[], qualification_state="not_run",
+                  open=[{"message": f"{NOT_RUN}: missing approval", "names": ["power/hot"]}])
+    assert pcbway._release_reasons(design, report) == ["simulation: qualification did not run"]
+    report["open"][0]["names"] = []
+    assert any("not listed as not run" in reason for reason in pcbway._release_reasons(design, report))
+    report["inventory"] = []
+    assert any("declared cases" in reason for reason in pcbway._release_reasons(design, report))
+
+
+def test_qualification_groups_missing_prerequisites(monkeypatch):
+    from tracecad.sim import qualification
+
+    spec = object()
+    plan = [{"bench": "power", "corner": "hot"}, {"bench": "power", "corner": "cold"}]
+    monkeypatch.setattr(qualification, "inventory", lambda _: plan)
+    monkeypatch.setattr(qualification, "_parts", lambda *_: [])
+    policy = lambda _: (["missing approval", "missing approval"], None, spec)
+    report = qualification._qualify({}, REVISION, policy)
+    assert report["qualification_state"] == "not_run"
+    assert report["inventory"] == plan
+    assert report["skipped"] == [{"cause": "missing approval", "cases": ["power/hot", "power/cold"]}]
+    assert not report["runs"]
+    assert report["passed"] is False
+
+
+def test_qualification_without_spec_reports_skipped_causes():
+    from tracecad.sim import qualification
+
+    report = qualification._qualify({}, REVISION, lambda _: (["missing specification"], None, None))
+    assert report["open"] == [{"message": f"{qualification.PREREQUISITE_NOT_RUN}: missing specification",
+                               "cause": "missing specification", "names": []}]
+    assert report["skipped"] == [{"cause": "missing specification", "cases": []}]
+
+
+def test_first_article_keeps_specific_simulation_blockers(ready, monkeypatch):
+    from tracecad import manufacturing
+    from tracecad.sim import qualification
+
+    directory, design = ready
+    design["simulation_spec"] = {}
+    report = {"passed": False, "blockers": ["Run 1: does not compile."], "runs": []}
+    monkeypatch.setattr(qualification, "exploratory_models", lambda _: [])
+    monkeypatch.setattr(qualification, "qualify_first_article", lambda *_: report)
+    monkeypatch.setattr(manufacturing, "_approval_reasons", lambda *_: ["missing approval"])
+    monkeypatch.setattr(pcbway, "prepare", lambda *_args, **_kwargs: ["simulation: not passed"])
+    gate = manufacturing.qualify(directory, design, REVISION, [], first_article={})
+    assert any(item["message"] == "simulation: Run 1: does not compile." for item in gate["blockers"])
+
+
+def test_gate_groups_skipped_and_distinguishes_native_checks(ready, monkeypatch):
+    from tracecad import qualification
+    from tracecad.manufacturing import qualify
+
+    directory, design = ready
+    design["evidence"] = [item for item in design["evidence"] if item.get("id") != "pin-review"]
+    report = json.loads((directory / pcbway.SIMULATION).read_text())
+    report.update(passed=False, blockers=["operator approval is missing"], runs=[],
+                  qualification_state="not_run",
+                  skipped=[{"cause": "operator approval is missing", "cases": ["power/hot"]}])
+    monkeypatch.setattr(qualification, "simulate", lambda *_: report)
+    (directory / "erc.json").write_text(json.dumps({"sheets": [{"violations": []}]}))
+    native = {"violations": [], "unconnected_items": [], "schematic_parity": []}
+    for name in ("drc.json", "parity.json"):
+        (directory / name).write_text(json.dumps(native))
+    findings = [{"severity": "warning", "code": "generic_symbols", "message": "one"},
+                {"severity": "warning", "code": "generic_symbols", "message": "two"},
+                {"severity": "warning", "code": "release_coverage", "message": "Coverage changed."},
+                {"severity": "error", "code": "drc_clearance", "message": "Clearance error."}]
+    gate = qualify(directory, design, REVISION, findings)
+    assert gate["native_checks"] == {"state": "clean", "erc": 0, "drc": 0, "parity": 0}
+    steps = {step["id"]: step for step in gate["steps"]}
+    assert steps["simulation"]["status"] == "skipped"
+    assert steps["simulation"]["skipped"] == report["skipped"]
+    assert gate["status"] == "blocked"
+    assert any(item["code"] == "release_coverage" for item in gate["blockers"])
+    assert any(item["code"] == "release_coverage" for item in gate["actions"])
+    assert next(item for item in gate["blockers"] if item["code"] == "drc_clearance")["source_kind"] == "kicad"
+    assert next(item for item in gate["actions"] if item["code"] == "drc_clearance")["source_kind"] == "kicad"
+    assert steps["submission_package"]["status"] == "skipped"
+    assert any(action["count"] == 2 for action in gate["actions"])
+    messages = [blocker["message"] for blocker in gate["blockers"] if blocker["step"] == "simulation"]
+    assert messages.count("simulation: operator approval is missing") == 1
+    native["violations"].append({"type": "clearance"})
+    (directory / "drc.json").write_text(json.dumps(native))
+    (directory / "parity.json").write_text(json.dumps(native))
+    assert qualify(directory, design, REVISION, [])["native_checks"]["state"] == "findings"
+    (directory / "parity.json").unlink()
+    assert qualify(directory, design, REVISION, [])["native_checks"] == {
+        "state": "unknown", "erc": None, "drc": None, "parity": None}
+
+
+def test_failed_run_is_reported_as_a_failure(ready, monkeypatch):
+    from tracecad import qualification
+    from tracecad.manufacturing import qualify
+
+    directory, design = ready
+    report = json.loads((directory / pcbway.SIMULATION).read_text())
+    report.update(passed=False, blockers=["assertion failed"], qualification_state="ran",
+                  runs=[{"passed": False, "settings": {"bench": "power", "corner": "hot"}}])
+    monkeypatch.setattr(qualification, "simulate", lambda *_: report)
+    gate = qualify(directory, design, REVISION, [])
+    step = next(step for step in gate["steps"] if step["id"] == "simulation")
+    assert step["status"] == "fail"
+    assert step["failed_cases"] == {"failed": 1, "total": 1, "cases": ["power/hot"]}
+
+
+@pytest.mark.parametrize("first_article", [False, True])
+def test_post_publication_native_report_disagreement_blocks_download(ready, tmp_path, monkeypatch, first_article):
+    from contextlib import nullcontext
+
+    from tracecad import manufacturing, qualification
+    from tracecad.firmware.service import Lab, ledger_for
+    from tracecad.jobs import Jobs, _firmware_binding
+
+    directory, design = ready
+    report = json.loads((directory / pcbway.SIMULATION).read_text())
+    monkeypatch.setattr(qualification, "simulate", lambda *_: report)
+    monkeypatch.setattr(manufacturing, "_approval_reasons", lambda *_: [])
+    monkeypatch.setattr(pcbway, "_firmware_reasons", lambda *_: [])
+
+    erc = {"sheets": [{"violations": []}]}
+    native = {"violations": [], "unconnected_items": [], "schematic_parity": []}
+    (directory / "erc.json").write_text(json.dumps(erc))
+    (directory / "drc.json").write_text(json.dumps(native))
+    (directory / "parity.json").write_text(json.dumps(native))
+
+    class FakeStore:
+        def __init__(self, root):
+            self.root = root
+
+        def job_dir(self, name, job_id):
+            return self.root / "projects" / name / "jobs" / job_id
+
+        def inspect(self, name, rev=None):
+            return {"name": name, "revision": REVISION, "design": design}
+
+        def source(self, name, rev):
+            path = self.root / "projects" / name / "source" / rev
+            path.mkdir(parents=True, exist_ok=True)
+            return path
+
+        def evidence_dir(self, name):
+            return self.root / "evidence" / name
+
+        def release_read(self, name, rev):
+            return nullcontext(design)
+
+    store = FakeStore(tmp_path / "store")
+    name = design["name"]
+    jobs = Jobs(store)
+    monkeypatch.setattr(jobs, "_revision", lambda *args: store.source(name, REVISION))
+    queued = jobs.submit(name, REVISION, "manufacturing")
+    files_dir = jobs._directory(name, queued["id"]) / "files"
+    files_dir.mkdir(parents=True, exist_ok=True)
+    for item in directory.iterdir():
+        if item.is_file():
+            (files_dir / item.name).write_bytes(item.read_bytes())
+    firmware_eval = Lab(store, "local").qualification(name, REVISION)
+    snapshot = ledger_for(store, name).snapshot(REVISION)
+    binding = _firmware_binding(design, REVISION, snapshot)
+    assert binding["evaluation"] == firmware_eval
+    approval = {"fingerprint": "a" * 64, "approved_by": "owner", "approved_at": "2026-01-01T00:00:00Z", "deferred": []}
+    gate = manufacturing.qualify(files_dir, design, REVISION, [], firmware=binding,
+                                 first_article=approval if first_article else None)
+    assert gate["status"] == "eligible", gate["blockers"]
+    gate["job_id"] = queued["id"]
+    filename = manufacturing.FIRST_ARTICLE_SUBMISSION if first_article else manufacturing.SUBMISSION
+    job_path = jobs._directory(name, queued["id"]) / "job.json"
+    record = json.loads(job_path.read_text())
+    record.update(status="ready", files=[filename, "erc.json", "drc.json", "parity.json", "simulation.json"],
+                  gate=gate, **({"release": "first_article"} if first_article else {}))
+    job_path.write_text(json.dumps(record))
+    if first_article:
+        monkeypatch.setattr(jobs, "_verify_approval", lambda *args: None)
+
+    assert jobs.get(name, queued["id"])["gate"]["status"] == "eligible"
+    with jobs.open_submission(name, queued["id"], filename) as handle:
+        assert handle.read()
+
+    (files_dir / "parity.json").write_text(json.dumps({**native, "schematic_parity": [{}]}))
+    withdrawn = jobs.get(name, queued["id"])
+    assert withdrawn["gate"]["status"] == "blocked"
+    assert withdrawn["gate"]["submission_files"] == []
+    with pytest.raises(FileNotFoundError):
+        jobs.open_submission(name, queued["id"], filename)
