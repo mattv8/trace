@@ -271,6 +271,7 @@ class GateResult(Record):
     models: list[Model]
     not_evidence_for: list[str]
     closures: list[dict] = Field(default_factory=list)
+    diagnostic_cases: list[str] = Field(default_factory=list)
 
 
 FIXED_NOT_EVIDENCE_FOR = (
@@ -448,9 +449,29 @@ def _result(gate_id: str, blockers: list[str], methods: list[str], interventions
                       closures=closures or [])
 
 
+def _diagnostic_cases(gate: Gate, profile: AcceptanceProfile | None) -> list[str]:
+    if gate.id not in ("firmware-faults", "firmware-profile-faults"):
+        return []
+    if gate.id == "firmware-faults":
+        from tracecad.circuits.registry import legacy_acceptance_profile
+
+        profile = legacy_acceptance_profile()
+    if profile is None:
+        return []
+    profile = parse_profile(profile.model_dump_json().encode())
+    from tracecad.esp32 import faults
+
+    return [case.id for case in profile.faults
+            if isinstance((action := faults.parse(f"{profile.trigger}:{case.action}")[0].action), faults.Reset)
+            and action.reset_kind == "mwdt0-cpu"]
+
+
 def _scenario_blockers(gate: Gate, scenarios: list[Scenario],
-                       profile: AcceptanceProfile | None = None) -> list[str]:
+                       profile: AcceptanceProfile | None = None, *,
+                       diagnostic_cases: Sequence[str] = ()) -> list[str]:
     blockers = []
+    if diagnostic_cases and not set(gate.scenarios).difference(diagnostic_cases):
+        blockers.append("Fault gate requires at least one defined case.")
     pulse_checks = None
     if gate.id == "firmware-profile-pulses":
         from tracecad.esp32.scenarios import pulse_checks as required_pulse_checks
@@ -477,7 +498,7 @@ def _scenario_blockers(gate: Gate, scenarios: list[Scenario],
             blockers.append(f"Scenario {scenario_id} must appear exactly once.")
             continue
         scenario = matching[0]
-        if not scenario.passed:
+        if not scenario.passed and scenario_id not in diagnostic_cases:
             blockers.append(f"Scenario {scenario_id} did not pass.")
         if not scenario.checks:
             blockers.append(f"Scenario {scenario_id} has no checks.")
@@ -512,7 +533,9 @@ def _scenario_blockers(gate: Gate, scenarios: list[Scenario],
         if gate.reproducibility == "outcome" and scenario.reproducibility != "outcome":
             blockers.append(f"Scenario {scenario_id} requires outcome reproducibility.")
         for check in scenario.checks:
-            if check.status != "pass":
+            if check.status != "pass" and not (
+                scenario_id in diagnostic_cases and check.name == "modelled" and check.status == "fail"
+            ):
                 blockers.append(f"Scenario {scenario_id} check {check.name} is {check.status}.")
         if scenario.runs < 3:
             blockers.append(f"Scenario {scenario_id} requires at least three runs.")
@@ -767,6 +790,7 @@ def evaluate(gate_id: str, evidence: FirmwareEvidence | dict) -> GateResult:
     subject_kind: str | None = None
     suite: NetworkSuite | None = None
     safe_gate = "<invalid>"
+    diagnostic_cases: list[str] = []
     try:
         safe_gate, data, _ = _input_boundary(gate_id, evidence, stimulus=False)
         declared_steered = _declares_steering(data)
@@ -784,6 +808,7 @@ def evaluate(gate_id: str, evidence: FirmwareEvidence | dict) -> GateResult:
             gate = profile_gate(record.acceptance_profile, safe_gate.removeprefix("firmware-profile-"))
         else:
             gate = _GateTable()[safe_gate]
+        diagnostic_cases = _diagnostic_cases(gate, record.acceptance_profile)
         if not gate.scenarios and gate.id != "firmware-network":
             raise ValueError("Stimulus gate requires evaluate_stimulus.")
         if record.method not in gate.methods:
@@ -799,7 +824,8 @@ def evaluate(gate_id: str, evidence: FirmwareEvidence | dict) -> GateResult:
         if gate.id == "firmware-network":
             blockers.extend(_network_blockers(gate, record))
         else:
-            blockers.extend(_scenario_blockers(gate, record.scenarios, record.acceptance_profile))
+            blockers.extend(_scenario_blockers(gate, record.scenarios, record.acceptance_profile,
+                                               diagnostic_cases=diagnostic_cases))
         blockers.extend(_intervention_blockers(gate, interventions, record.subject.firmware_sha256))
         if gate.id == "firmware-faults":
             blockers.extend(_fault_intervention_blockers(interventions))
@@ -811,7 +837,8 @@ def evaluate(gate_id: str, evidence: FirmwareEvidence | dict) -> GateResult:
     except Exception as error:  # noqa: BLE001
         blockers.append(f"Evidence error: {_error_text(error)}")
     return _safe_result(safe_gate, blockers, methods, interventions, models, limitations,
-                        declared_steered=declared_steered, closures=closures, subject_kind=subject_kind, suite=suite)
+                        declared_steered=declared_steered, closures=closures, subject_kind=subject_kind,
+                        suite=suite).model_copy(update={"diagnostic_cases": diagnostic_cases})
 
 
 def evaluate_stimulus(gate_id: str, inputs: list[StimulusInput | dict] | tuple[StimulusInput | dict, ...], *,

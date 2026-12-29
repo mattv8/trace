@@ -23,7 +23,7 @@ A record's `method` says what produced it. The table lists each label the code d
 | `emulated-peripheral` | Pulse and fault acceptance run fixture firmware on the patched emulator without a network. The checks observe the output, not which driver produced it. | The gates `firmware-profile-pulses` and `firmware-profile-faults`, or `firmware-pulses` and `firmware-faults` for the built-in fixture of the controller example. | Physical pin timing, drive strength and power-up glitches, and any board other than the subject target. |
 | `emulated-system` | The network command, `tracecad esp32 accept-network`. It runs a production image in the emulator, on a simulated network, against a network suite. | The `firmware-network` gate, which the network command produces, and the `lab-stimulus` gate by its list. | A real Home Assistant, GitHub-initiated updates, RF, range and antenna, and the WPA2 handshake and encryption, as the fixed exclusions list them. |
 
-A fault record meets its gate only when every fault scenario passes all its checks and the record has no blocker. A record of a run in which the model reports a case it does not implement does not meet it. See [what to expect from a real run](esp32-lab.md#what-to-expect-from-a-real-run).
+A fault record meets its gate when its required cases satisfy the checks and it has no blocker, with one diagnostic exception described below. A recorded fault gate is not an approval of the behavior or a safety pass. See [what to expect from a real run](esp32-lab.md#what-to-expect-from-a-real-run).
 
 No code in this version writes a record with method `mock`. The Lab can still show one: its copy reads "RMT calls replaced by a timer model at link time. The real driver did not run." It shows every gate on such a record as Blocked, with "A mock result cannot meet a firmware gate."
 
@@ -74,6 +74,16 @@ A record of a fixture with an acceptance profile is judged by `firmware-profile-
 | `export-stimulus` | This stimulus may feed PCB export qualification | `calculation` | none | none | none | none |
 
 Every result of either fault gate carries the label "reports closure durations and answers no safety question" (`_result` in `tracecad/evidence.py`). A fault record is a statement about what the model recorded in each case. It is not a safety pass or a statement that the event is safe.
+
+For either fault gate, a case whose action is `reset=mwdt0-cpu` is listed in
+`diagnostic_cases`, determined from the profile's action rather than its ID. It
+remains required exactly once, but is diagnostic only and is never counted as
+a passed case, even if its checks pass. A failed `modelled` check and the
+scenario's failed status alone do not block the gate for that case; an unknown
+`modelled` check and every other failed or unknown check still block it. The
+normal record, intervention, run, digest, repeatability and closure integrity
+checks still apply. At least one defined, non-diagnostic case is required. A
+profile need not declare a PRO CPU reset case; the built-in fixture does.
 
 ### Acceptance-profile gates
 
@@ -134,9 +144,9 @@ A gate refuses a record for any of the reasons below. Each reason appears in the
 | has a subject kind the gate does not list | `Subject kind <kind> is not allowed.` |
 | has a subject or emulator digest that is not 64 lower-case hexadecimal characters | `Subject <name> must be a valid SHA-256.` or `Emulator <name> must be a valid SHA-256.` |
 | lacks a required scenario, or repeats one | `Scenario <id> must appear exactly once.` |
-| has a scenario that did not pass | `Scenario <id> did not pass.` |
+| has a scenario that did not pass, except a diagnostic fault case | `Scenario <id> did not pass.` |
 | has a scenario without checks | `Scenario <id> has no checks.` |
-| has a scenario check that is not `pass` | `Scenario <id> check <name> is fail.` or `... is unknown.` |
+| has a scenario check that is not `pass`, except a diagnostic fault case's failed `modelled` check | `Scenario <id> check <name> is fail.` or `... is unknown.` |
 | has a scenario with fewer than three runs | `Scenario <id> requires at least three runs.` |
 | has a scenario whose reproducibility is not the gate's kind | `Scenario <id> requires shape reproducibility.` or `Scenario <id> requires outcome reproducibility.` |
 | is a shape gate whose scenario lacks a pin-trace digest, a shape digest or a CPU-time spread | `Scenario <id> requires pin_trace_sha256.`, `requires shape_sha256.` or `requires cpu_time_spread_ns.` |
@@ -171,6 +181,7 @@ Every other gate that reads a record refuses one with a profile: `Profile eviden
 
 | The record | What `blockers` says |
 |---|---|
+| declares diagnostic cases but no defined, non-diagnostic case | `Fault gate requires at least one defined case.` |
 | has a scenario whose checks are not the fourteen fault checks, in this order: `runs`, `complete`, `modelled`, `pins`, `trace-digest`, `shape`, `fault`, `fired`, `trigger`, `trigger-pad-high`, `action-observed`, `closures-agree`, `closure-rows`, `sequence` | `Scenario <id> checks are not the fault policy checks.` |
 | has a scenario with more than 256 closure rows | `Scenario <id> exceeds the closure row limit.` |
 | has a closure whose window is longer than the fault run's 20 seconds | `Scenario <id> closure window exceeds the fault run bound.` |

@@ -440,6 +440,29 @@ def test_accept_faults_without_cases_runs_them_all_and_prints_the_gate_closures(
     summary = json.loads(capsys.readouterr().out)
     assert summary["gate"]["closures"][0]["scenario"] == "A8"
     assert summary["gate"]["blockers"] == ["Scenario A8 check modelled is fail."]
+    assert "diagnostic_cases" not in summary["gate"]
+
+
+@pytest.mark.parametrize(("gate_passed", "scenario_passed"), [(True, False), (False, True)])
+def test_accept_faults_identifies_diagnostic_without_changing_stored_verdict(
+    tmp_path, monkeypatch, capsys, gate_passed, scenario_passed
+):
+    from tracecad import evidence
+
+    result = fake_faults_result(gate_passed)
+    gate = result.gate.model_copy(update={"diagnostic_cases": ["A7-mwdt0-cpu"]})
+    scenario = evidence.Scenario(id="A7-mwdt0-cpu", passed=scenario_passed, checks=[], runs=3,
+                                 reproducibility="shape")
+    scenarios = [scenario]
+    if gate_passed:
+        scenarios.append(evidence.Scenario(id="A8", passed=True, checks=[], runs=3, reproducibility="shape"))
+    result = result.model_copy(update={"gate": gate, "scenarios": scenarios})
+    code = run_faults_command(monkeypatch, tmp_path, faults_argv(tmp_path), lambda *a, **k: result)
+    summary = json.loads(capsys.readouterr().out)
+    assert code == (0 if gate_passed else 1)
+    assert summary["gate"]["diagnostic_cases"] == ["A7-mwdt0-cpu"]
+    assert summary["gate"]["passed"] is gate_passed
+    assert summary["scenarios"] == [{"id": item.id, "passed": item.passed} for item in scenarios]
 
 
 def test_accept_faults_refuses_an_unknown_case_with_status_two(tmp_path, monkeypatch):

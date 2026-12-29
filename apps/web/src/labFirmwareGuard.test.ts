@@ -5,6 +5,15 @@ import { UnexpectedResponse, classifyStimulus, parseFirmwareEvidence, parsePinTr
   NETWORK_SUITE_CHECKS_LIMIT, INTERVENTIONS_LIMIT, INTERVENTION_ID_LIMIT } from './labFirmwareGuard'
 import { DIGEST_RECORD, DIGEST_TRACE, gate, pinTrace, record, scenario, view } from './labFirmware.fixtures.test-utils'
 
+it('accepts optional diagnostic case IDs and rejects malformed values', () => {
+  const parse = (diagnostic_cases: unknown) => parseFirmwareEvidence(view({
+    records: [record({ gates: [{ ...gate(), diagnostic_cases } as never] })],
+  }))
+  expect(parse(['case'])?.records).toHaveLength(1)
+  expect(parse(undefined)?.records).toHaveLength(1)
+  expect(parse([1])?.unrecognized).toHaveLength(1)
+})
+
 describe('acceptance profile identity', () => {
   const profile = { version: 1, sha256: 'a'.repeat(64) }
   const intervention = { id: 'acceptance-profile', kind: 'acceptance-profile', image_sha256: profile.sha256, description: 'Profile', count: null, confirmed_by: null }

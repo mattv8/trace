@@ -81,6 +81,7 @@ function isScenario(value: unknown, method: string): boolean {
 function isGate(value: unknown): boolean {
   return isObject(value) && isOneOf(Object.keys(GATE_NAMES), value.gate) && isString(value.claim)
     && isBoolean(value.passed) && isStringList(value.blockers) && isBoolean(value.steered)
+    && (value.diagnostic_cases === undefined || isStringList(value.diagnostic_cases))
     && isNullable(value.reproducibility, (item): item is string => isOneOf(REPRODUCIBILITY, item))
     && isNullable(value.runs, (item): item is number => isRunCount(item, 1))
 }

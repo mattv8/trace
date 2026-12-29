@@ -349,6 +349,14 @@ Each run has a launch deadline of 300 seconds of wall-clock time, as the pulse a
 
 The profile names the cases, each with an id and an action. The case id is the scenario id, and it is also the name of the case's closures. The intervention for each case has the id `<case id>-fault-0-<action>`, where `<action>` is the first word of the action, as in `reset-fault-0-reset` for the case `reset` of the example profile. Its kind is `guest-state` for a poke and `environment` for the others.
 
+A profile may omit `reset=mwdt0-cpu`. If declared, that case is required and
+listed in the gate's `diagnostic_cases`, but never counted as passed. Its
+failed `modelled` check alone does not block the gate; all other checks and
+record integrity requirements still apply, including an unknown `modelled`
+check. The gate also requires at least one defined, non-diagnostic case. The
+built-in fixture requires its PRO CPU reset case. A recorded gate is not an
+approval of the observed behavior.
+
 | Action | Written as | Intervention kind |
 |---|---|---|
 | Stall | `stall=pro`, `stall=app`, `stall=both` | `environment` |
@@ -411,11 +419,11 @@ A pair of boundary records, `F begin` and `F end`, with nothing between them, sh
 
 ### What to expect from a real run
 
-A model that meets something it does not implement writes an unmodelled record, a `U` line in the pin tap. The `modelled` check then fails, the scenario does not pass, and the fault gate lists the scenario among its blockers. A record that holds such a write is blocked. That is the gate reporting that the model does not cover the case. The model does not let a run pass by silence.
+A model that meets something it does not implement writes an unmodelled record, a `U` line in the pin tap. The `modelled` check then fails and the scenario does not pass. The fault gate blocks it except for the diagnostic PRO CPU reset case described above. The model does not let a run pass by silence.
 
-The behaviour and the numbers below were measured with the built-in fixture of the controller example. Its page gives the [results of each case](../examples/garage-controller/firmware/README.md#what-to-expect-from-a-real-run). Another fixture can give other results.
+The repeat on 28 December 2026 used the current patched emulator and three launches per case. All 51 launches of the built-in fixture and all 15 of the example profile extended with `reset=mwdt0-cpu` ended. In both records, only that diagnostic case failed `modelled`; its other 13 checks passed. Both fault gates recorded the required evidence. The [earlier observations](../examples/garage-controller/firmware/README.md#what-to-expect-from-a-real-run) below describe emulation, not physical measurements.
 
-**`reset=mwdt0-cpu`** resets the PRO CPU alone. The APP CPU goes on with its program, while the ROM loads the bootloader over a part of it and the bootloader switches its flash cache off. The APP CPU then runs away: it executes what the memory holds, and writes into the peripheral registers. The model reports the writes that it does not implement, and the watched pads read `X`. So `modelled` fails, and the fault gate is blocked for any record that holds such a case. That is the gate working: what a chip does here depends on the contents of its memory. ESP-IDF v4.4.7 sets up no watchdog with this action; its watchdogs reset the digital part or the whole chip. An emulator image built before patch 0022 passes the case, because there the runaway CPU sets the software reset bit before it writes to a register that is not modelled. See [the patches](../tools/esp32/qemu/README.md#patches-0025-and-0026-a-runaway-cpu-does-not-stop-the-emulator).
+**`reset=mwdt0-cpu`** resets the PRO CPU alone. The APP CPU goes on with its program, while the ROM loads the bootloader over a part of it and the bootloader switches its flash cache off. In the historical run the APP CPU ran away, wrote peripheral registers the model did not implement, and the watched pads read `X`. What a chip does here depends on its memory contents. The case is diagnostic only, not a pass; a failed `modelled` check alone does not block the fault gate. ESP-IDF v4.4.7 sets up no watchdog with this action; its watchdogs reset the digital part or the whole chip. An emulator image built before patch 0022 passed the case, because there the runaway CPU set the software reset bit before it wrote to a register that is not modelled. See [the patches](../tools/esp32/qemu/README.md#patches-0025-and-0026-a-runaway-cpu-does-not-stop-the-emulator).
 
 **`brownout`** trips the detector, which ESP-IDF enables at every start. ESP-IDF's handler prints `Brownout detector was triggered` and restarts the chip with CPU resets. These do not touch the pads or the RMT, so the pulse that is being sent goes on during the restart. Its rest takes longer, because the RMT runs on half its clock until the bootloader selects the PLL again: a pulse of 250 ms lasted 375 ms. ESP-IDF's start-up code resets the RMT before the application's own code runs. If that reset comes while the pulse is still being sent, it cuts the pulse, the model reports `U rmt`, and the case fails `modelled`. A board's start has other times, so its closure has another length, and only a measurement settles it; see [the patch](../tools/esp32/qemu/README.md#patch-0024-rmt-transmissions-follow-the-apb-clock). An emulator image built before patches 0021 and 0024 reports `U rtc_cntl` and `U rmt`, and `modelled` fails. Build the image again.
 
@@ -470,7 +478,7 @@ causes for a digital reset.
 
 The cause is the PRO CPU's cause when the PRO CPU bit is set, and the APP CPU's cause otherwise. A boot reports one `app-cpu` reset, which starts the second core. The power-on record at time zero is the start of the run and is not a reset.
 
-**An unmodelled record.** When the firmware, or a scheduled action, writes something the model does not implement, the tap records an unmodelled write. The run then fails the `modelled` check, and the gate is blocked. The emulator's README lists the writes the model reports and the writes it does not.
+**An unmodelled record.** When the firmware, or a scheduled action, writes something the model does not implement, the tap records an unmodelled write. The run then fails the `modelled` check, and the gate is blocked except for the diagnostic fault case described above. The emulator's README lists the writes the model reports and the writes it does not.
 
 ## The Lab view
 

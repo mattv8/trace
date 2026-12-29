@@ -183,6 +183,51 @@ def test_profile_faults_pass_and_reject_wrong_trigger_closure():
     assert not evidence.evaluate("firmware-profile-faults", data).passed
 
 
+def test_diagnostic_profile_requires_a_defined_case():
+    from tracecad.esp32.acceptance_profile import FaultCase
+
+    contract = profile().model_copy(update={"faults": (FaultCase(id="anything", action="reset=mwdt0-cpu"),)})
+    gate = evidence.profile_gate(contract, "faults")
+    blockers = evidence._scenario_blockers(gate, [], contract, diagnostic_cases=evidence._diagnostic_cases(gate, contract))
+    assert any("defined" in blocker for blocker in blockers)
+
+
+def test_profile_diagnostic_is_derived_from_action_and_keeps_integrity_checks():
+    data = fault_record()
+    original = profile()
+    data["acceptance_profile"]["faults"].append({"id": "custom-probe", "action": "reset=mwdt0-cpu"})
+    contract = parse_profile(json.dumps(data["acceptance_profile"]).encode())
+    data["acceptance_profile_sha256"] = contract.sha256
+    data["interventions"][0]["description"] = data["interventions"][0]["description"].replace(
+        original.sha256, contract.sha256)
+    data["interventions"][1]["image_sha256"] = contract.sha256
+    scenario = copy.deepcopy(data["scenarios"][0])
+    scenario["id"] = "custom-probe"
+    scenario["passed"] = False
+    scenario["closures"][0]["fault"] = "custom-probe"
+    next(item for item in scenario["checks"] if item["name"] == "modelled")["status"] = "fail"
+    data["scenarios"].append(scenario)
+    data["interventions"].append({"id": "custom-probe-fault-0-reset", "kind": "environment",
+                                  "description": f"schedule={contract.trigger}:reset=mwdt0-cpu"})
+    result = evidence.evaluate("firmware-profile-faults", data)
+    assert result.passed, result.blockers
+    assert result.diagnostic_cases == ["custom-probe"]
+    for check_name in ("complete", "pins", "trace-digest", "fired", "action-observed", "closure-rows"):
+        damaged = copy.deepcopy(data)
+        check = next(item for item in damaged["scenarios"][-1]["checks"] if item["name"] == check_name)
+        check["status"] = "fail"
+        assert not evidence.evaluate("firmware-profile-faults", damaged).passed, check_name
+    for field in ("pin_trace_sha256", "shape_sha256", "cpu_time_spread_ns"):
+        damaged = copy.deepcopy(data)
+        damaged["scenarios"][-1][field] = None
+        assert not evidence.evaluate("firmware-profile-faults", damaged).passed, field
+    damaged = copy.deepcopy(data)
+    damaged["acceptance_profile_sha256"] = "0" * 64
+    assert not evidence.evaluate("firmware-profile-faults", damaged).passed
+    data["scenarios"].pop()
+    assert not evidence.evaluate("firmware-profile-faults", data).passed
+
+
 @pytest.mark.parametrize("field", ["id", "description", "confirmed_by", "image_sha256"])
 def test_profile_faults_reject_altered_intervention(field):
     data = fault_record()
