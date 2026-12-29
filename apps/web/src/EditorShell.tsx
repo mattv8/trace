@@ -3,6 +3,7 @@ import { FieldDetails, type FieldDetailsProps } from './FieldDetails'
 import { CountMark, InspectorSection } from './InspectorSection'
 import { showsSimulation, takeRequest, useInspectorFolds, type InspectorFolds } from './inspectorSections'
 import { MetaRow } from './MetaRow'
+import { RevisionSelect } from './RevisionSelect'
 import { ResizeHandle } from './ResizeHandle'
 import { viewPanelBounds } from './panelSizes'
 import { useResizablePane } from './useResizablePane'
@@ -245,9 +246,9 @@ function RouteDetails({ route, hiddenLayers, onShowLayer, onClear, onBack, folds
   </InspectorSection>
 }
 
-export function Inspector({ project, part, selected, selectedNet, nets, comparisonRevision, onClose, onClear, onNet, onSelect, onCompare, onFiles, onRevision, fieldDetails, visualizationRequest, route, storageKey = 'trace-inspector-sections' }: {
+export function Inspector({ project, part, selected, selectedNet, nets, comparisonRevision, requestedRevision, onClose, onClear, onNet, onSelect, onCompare, onFiles, onRevision, fieldDetails, visualizationRequest, route, storageKey = 'trace-inspector-sections' }: {
   project: Project | null; part?: Component; selected: string; selectedNet: string; nets: NetPins
-  comparisonRevision: string; onClose: () => void; onClear: () => void
+  comparisonRevision: string; requestedRevision?: string; onClose: () => void; onClear: () => void
   onNet: (net: string) => void; onSelect: (ref: string) => void; onCompare: (revision: string) => void; onFiles?: () => void; onRevision?: (revision: string) => void
   /** Only where Lab results are shown: Layout and 3D View. */
   fieldDetails?: Omit<FieldDetailsProps, 'revision' | 'selectedNet' | 'folds'>
@@ -259,14 +260,22 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
 }) {
   const runs = project?.jobs.filter(job => job.revision === project.revision) ?? []
   const folds = useInspectorFolds(storageKey, { hasSimulation: !!fieldDetails && showsSimulation(fieldDetails.field), hasSelection: !!selected || !!route })
-  const revisionToFocus = useRef('')
+  const revisionToFocus = useRef<{ project: string; revision: string; previous: string; source: Element | null } | null>(null)
   const viewedRevision = project?.revision ?? ''
   useEffect(() => {
     // Switching revision reloads the project and remounts the list; put focus back on the chosen row.
-    if (!viewedRevision || viewedRevision !== revisionToFocus.current) return
-    revisionToFocus.current = ''
-    document.querySelector<HTMLElement>(`#project-revision-list [data-revision="${CSS.escape(viewedRevision)}"]`)?.focus()
-  }, [viewedRevision])
+    const pending = revisionToFocus.current
+    if (!pending) return
+    const requested = requestedRevision || project?.history[0]
+    if (requestedRevision !== undefined && requested && requested !== pending.revision) { revisionToFocus.current = null; return }
+    if (!project) return
+    if (project.name === pending.project && viewedRevision === pending.previous) return
+    revisionToFocus.current = null
+    if (project.name !== pending.project || viewedRevision !== pending.revision) return
+    if (document.activeElement === document.body || document.activeElement === pending.source) {
+      document.querySelector<HTMLElement>(`#project-revision-list [data-revision="${CSS.escape(viewedRevision)}"]`)?.focus()
+    }
+  }, [project, viewedRevision, requestedRevision])
   useEffect(() => {
     if (!takeRequest(visualizationRequest ?? null, answeredVisualizationRequests)) return
     folds.setOpen('visualization', true)
@@ -275,7 +284,7 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
   }, [visualizationRequest])
   const switchRevision = (revision: string) => {
     if (!onRevision || revision === viewedRevision) return
-    revisionToFocus.current = revision
+    if (project) revisionToFocus.current = { project: project.name, revision, previous: viewedRevision, source: document.activeElement }
     onRevision(revision)
   }
   return <aside id="inspector">
@@ -302,10 +311,7 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
       <dl className="kv" id="project-facts"><dt>Board</dt><dd>{project.design.width} × {project.design.height} mm</dd><dt>Layers</dt><dd>{project.design.layers}</dd><dt>Components</dt><dd>{project.design.components.length}</dd><dt>Revision</dt><dd className="mono">{project.revision.slice(0, 12)}</dd></dl>
       <section id="project-compare">
       <h2 className="section-title">Compare</h2>
-      <label><span className="sr-only">Compare</span><select value={comparisonRevision} onChange={event => onCompare(event.target.value)}>
-        <option value="">None</option>
-        {project.history.filter(item => item !== project.revision).map(item => <option key={item} value={item}>{item.slice(0, 12)}</option>)}
-      </select></label>
+      <label><span className="sr-only">Compare</span><RevisionSelect className="revision-compare-select" project={project} value={comparisonRevision} onChange={onCompare} compare /></label>
       </section>
       <section id="project-runs">
       <h2 className="section-title">Runs</h2>
@@ -321,10 +327,12 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
     </InspectorSection>}
     {project && onRevision && <InspectorSection id="project-revisions" name="revisions" folds={folds} title="Revisions" mark={<CountMark count={project.history.length} />}>
         <nav id="project-revision-list" className="project-revision-list" aria-label="Revisions">
-          {project.history.map(item => <button type="button" className="list-row project-revision-row" key={item} data-revision={item}
+          {project.history.map(item => <div className="project-revision-entry" data-project-revision-entry={item} key={item}><button type="button" className="list-row project-revision-row" data-revision={item}
             aria-current={item === project.revision ? 'true' : undefined}
             aria-label={`Revision ${item.slice(0, 12)}${item === project.history[0] ? ', latest' : ''}`}
-            onClick={() => switchRevision(item)}><span className="mono">{item.slice(0, 12)}</span>{item === project.history[0] && <span className="muted">Latest</span>}</button>)}
+            onClick={() => switchRevision(item)}><span className="mono">{item.slice(0, 12)}</span>{item === project.history[0] && <span className="muted">Latest</span>}</button>
+            {item !== project.revision && <button type="button" className="btn" data-variant="ghost" data-compare-revision={item} aria-label={`Compare with ${item.slice(0, 12)}`} aria-pressed={comparisonRevision === item} onClick={() => onCompare(comparisonRevision === item ? '' : item)}>Compare</button>}
+          </div>)}
         </nav>
     </InspectorSection>}
     </div>

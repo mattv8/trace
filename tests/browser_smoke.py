@@ -1142,6 +1142,130 @@ def exercise_fields(context: BrowserContext, label: str, desktop: bool) -> None:
     page.close()
 
 
+def exercise_revision_picker(page: Page) -> None:
+    base = "http://127.0.0.1:18300/api/projects/led-circuit"
+    project = page.request.get(base).json()
+    history = [project["revision"], *[f"{index:012x}" + "f" * 20 for index in range(1, 15)]]
+    project["history"] = history
+    project["revision_created_at"] = {item: "2020-01-03T12:34:00Z" for item in history[:11]}
+    project["revision_created_at"][history[1]] = None
+    old, older = history[-2:]
+    parts = {history[0]: "HEAD1", old: "OLD1", older: "OLDER1"}
+    original_viewport = page.viewport_size
+
+    def intercept(route):
+        url = route.request.url
+        selected = url.rsplit("/", 1)[-1] if "/revisions/" in url else history[0]
+        component = {"ref": parts.get(selected, "HEAD1"), "value": "10k", "footprint": "0603",
+                     "x": 1, "y": 2, "rotation": 0, "pins": {}}
+        route.fulfill(json={**project, "revision": selected,
+                            "design": {**project["design"], "components": [component]},
+                            "revision_created_at": {**project["revision_created_at"], selected: "2020-01-03T12:34:00Z"}})
+
+    page.route(re.compile(re.escape(base) + r"(?:/revisions/[^/?]+)?$"), intercept)
+    try:
+        page.goto(URL, wait_until="domcontentloaded")
+        selector = page.locator(".revision-label").get_by_role("combobox", name="Revision")
+        expect(selector.locator("option:not([disabled])")).to_have_count(10)
+        expect(selector.locator("option").nth(1)).to_contain_text("Creation time unavailable")
+        if not page.locator("#inspector").is_visible():
+            page.locator("#inspector-toggle").click()
+        revisions = page.locator("#project-revisions")
+        if not revisions.evaluate("(element) => element.open"):
+            revisions.locator("summary").click()
+        compare = page.locator("#project-compare select")
+        expect(compare.locator('option:not([disabled]):not([value=""])')).to_have_count(10)
+        action = revisions.get_by_role("button", name=f"Compare with {older[:12]}")
+        action.click()
+        expect(compare).to_have_value(older)
+        expect(page.locator("#comparison-summary")).to_contain_text("OLDER1")
+        page.locator("#inspector-toggle").focus()
+        expect(action).to_have_attribute("aria-pressed", "true")
+        assert action.evaluate("(button) => getComputedStyle(button).backgroundColor") != "rgba(0, 0, 0, 0)"
+        action.click()
+        expect(compare).to_have_value("")
+        action.click()
+        expect(compare).to_have_value(older)
+        revisions.locator(f'[data-revision="{old}"]').click()
+        expect(page.locator(f'#project-revision-list [data-revision="{old}"]')).to_be_focused()
+        expect(page.locator("#comparison-summary")).to_contain_text("OLD1")
+        expect(page.locator("#comparison-summary")).to_contain_text("OLDER1")
+        revisions.get_by_role("button", name=f"Compare with {history[0][:12]}").click()
+        expect(page.locator("#comparison-summary")).to_contain_text("HEAD1")
+        revisions.locator(f'[data-revision="{older}"]').click()
+        revisions.get_by_role("button", name=f"Compare with {old[:12]}").click()
+        expect(page.locator("#comparison-summary")).to_contain_text("OLDER1")
+        expect(page.locator("#comparison-summary")).to_contain_text("OLD1")
+        revisions.get_by_role("button", name=f"Compare with {history[0][:12]}").click()
+        expect(compare).to_have_value(history[0])
+        page.get_by_role("button", name="Return to latest").click()
+        expect(compare).to_have_value("")
+        expect(page.locator("#comparison-summary")).to_have_count(0)
+        expect(page.locator("#revision-picker")).to_be_focused()
+
+        page.set_viewport_size({"width": 720, "height": 900})
+        assert page.locator("#revision-picker").bounding_box()["width"] >= 180
+        assert page.locator("#app-bar").evaluate("(bar) => bar.scrollWidth <= bar.clientWidth")
+        page.set_viewport_size(VIEWPORTS["mobile"])
+        page.locator("#menu-trigger").click()
+        mobile = page.locator("#mobile-revision").get_by_role("combobox", name="Revision")
+        expect(mobile.locator("option:not([disabled])")).to_have_count(10)
+        assert mobile.bounding_box()["width"] >= 220
+        mobile.select_option(history[1])
+        expect(page.locator("#menu-trigger")).to_be_focused()
+        expect(page.locator("#app-menu")).to_have_count(0)
+        page.get_by_role("button", name="Return to latest").click()
+        expect(page.locator("#menu-trigger")).to_be_focused()
+    finally:
+        page.unroute(re.compile(re.escape(base) + r"(?:/revisions/[^/?]+)?$"), intercept)
+        if original_viewport:
+            page.set_viewport_size(original_viewport)
+        page.goto(URL, wait_until="domcontentloaded")
+
+
+def exercise_revision_head_advances(page: Page) -> None:
+    base = "http://127.0.0.1:18300/api/projects/led-circuit"
+    project = page.request.get(base).json()
+    old_head = project["revision"]
+    viewed = "f" * 32
+    new_history = [f"{index:012x}" + "a" * 20 for index in range(11)]
+    state = {"advanced": False}
+    timestamp = "2020-01-03T12:34:00Z"
+
+    def intercept(route):
+        selected = route.request.url.rsplit("/", 1)[-1] if "/revisions/" in route.request.url else (
+            new_history[0] if state["advanced"] else old_head
+        )
+        history = [*new_history, old_head, viewed] if state["advanced"] else [old_head, viewed]
+        times = {item: timestamp for item in history[:11]}
+        times[selected] = timestamp
+        route.fulfill(json={**project, "revision": selected, "history": history, "revision_created_at": times})
+
+    pattern = re.compile(re.escape(base) + r"(?:/revisions/[^/?]+)?$")
+    page.route(pattern, intercept)
+    try:
+        page.goto("about:blank")
+        page.goto(URL, wait_until="domcontentloaded")
+        selector = page.locator("#revision-picker")
+        expect(selector).to_have_value(old_head)
+        selector.select_option(viewed)
+        expect(page.get_by_role("button", name="Return to latest")).to_be_visible()
+        if not page.locator("#inspector").is_visible():
+            page.locator("#inspector-toggle").click()
+        compare = page.locator("#project-compare select")
+        compare.select_option(old_head)
+        expect(page.locator("#comparison-summary")).to_be_visible()
+        state["advanced"] = True
+        page.get_by_role("button", name="Return to latest").click()
+        expect(selector).to_have_value(new_history[0])
+        expect(compare).to_have_value(old_head)
+        expect(compare.locator("option:checked")).to_contain_text("2020")
+        expect(selector).to_be_focused()
+    finally:
+        page.unroute(pattern, intercept)
+        page.goto("about:blank")
+
+
 def exercise_late_response(page: Page) -> None:
     """Hold an A result until after switching to B and running a new A scenario."""
     base = f"{BASE_URL}/api/projects/garage-controller"
@@ -2142,6 +2266,13 @@ def main() -> None:
                             exercise_firmware(page, label)
                             exercise_fields(context, label, viewport_name == "desktop")
                             if viewport_name == "desktop":
+                                revision_page = context.new_page()
+                                try:
+                                    exercise_revision_picker(revision_page)
+                                    exercise_revision_head_advances(revision_page)
+                                finally:
+                                    revision_page.close()
+                                expect(page).to_have_url(re.compile(r"#/projects/garage-controller/?$"))
                                 exercise_late_response(page)
                                 exercise_appearance_switch(page)
                             else:

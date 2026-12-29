@@ -17,6 +17,7 @@ import { Notes } from './Notes'
 import { SystemNotesPage } from './SystemNotesPage'
 import { DesignTable } from './DesignTable'
 import { MetaRow } from './MetaRow'
+import { RevisionSelect } from './RevisionSelect'
 import { Drawers, Icon, Inspector, ToolRail, ViewTabs, extraTabs, fixedTabs, orderedTabs, tabLabel } from './EditorShell'
 import { ResizeHandle } from './ResizeHandle'
 import { drawersBounds, inspectorBounds, readTokenPx } from './panelSizes'
@@ -106,6 +107,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const [project, setProject] = useState<Project | null>(null)
   const [comparisonRevision, setComparisonRevision] = useState('')
   const [comparison, setComparison] = useState<Project | null>(null)
+  const desktopRevisionFocus = useRef<{ project: string; revision: string; source: Element | null; target: 'revision' | 'menu' } | null>(null)
   const [views, setViews] = useState(() => storedViews(viewsKey))
   const { tab, openTabs } = views[name] ?? defaultViews
   const [checksRoute, setChecksRoute] = useState<string | null>(null)
@@ -485,6 +487,22 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     return () => { active = false }
   }, [api, name, comparisonRevision, handleError, refresh])
 
+  useEffect(() => {
+    if (project?.name === name && project.revision === comparisonRevision && comparisonRevision) setComparisonRevision('')
+  }, [project, name, comparisonRevision])
+
+  useEffect(() => {
+    const pending = desktopRevisionFocus.current
+    if (!pending) return
+    if (pending.project !== name || revision !== pending.revision) { desktopRevisionFocus.current = null; return }
+    if (!project) return
+    if (project.name !== pending.project || project.revision !== (pending.revision || project.history[0])) return
+    desktopRevisionFocus.current = null
+    if (document.activeElement === document.body || document.activeElement === pending.source) {
+      document.querySelector<HTMLElement>(pending.target === 'menu' ? '#menu-trigger' : '#revision-picker')?.focus()
+    }
+  }, [project, name, revision])
+
   const load = useCallback((jobId: string, file: string) => api.file(name, jobId, file), [api, name])
   const loadPreview = useCallback((projectName: string, jobId: string, file: string) => api.file(projectName, jobId, file), [api])
   const preview = project ? viewerProject(project).jobs.find(item => item.revision === project.revision && item.kind === 'preview' && item.files.length > 0) : undefined
@@ -824,8 +842,16 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     if (value === name) return
     applyProjectName(value, true)
   }
-  function chooseRevision(value: string) { setRevision(value === currentRevision ? '' : value); if (tab !== 'Lab' && tab !== 'Notes') setProject(null) }
-  const compareParts = comparison?.design.components ?? []
+  function chooseRevision(value: string) {
+    setRevision(value === currentRevision ? '' : value)
+    if (tab !== 'Lab' && tab !== 'Notes') setProject(null)
+  }
+  const activeComparison = comparison?.name === name && comparison.revision === comparisonRevision && project?.revision !== comparisonRevision ? comparison : null
+  const compareParts = activeComparison?.design.components ?? []
+  const comparisonTime = activeComparison?.revision_created_at?.[comparisonRevision]
+  const inspectorProject = project && comparisonTime !== undefined && project.name === activeComparison?.name
+    ? { ...project, revision_created_at: { [comparisonRevision]: comparisonTime, ...project.revision_created_at } }
+    : project
   const added = components.filter((item) => !compareParts.some((other) => other.ref === item.ref))
   const removed = compareParts.filter((item) => !components.some((other) => other.ref === item.ref))
   const changed = components.filter((item) => { const other = compareParts.find((p) => p.ref === item.ref); return other && JSON.stringify(item) !== JSON.stringify(other) })
@@ -846,10 +872,8 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
             <div className="menu-separator" />
             <div id="menu-project" role="group" aria-labelledby="menu-project-label">
               <div id="menu-project-label" className="menu-label">Project</div>
-              {project && <label id="mobile-revision">Revision
-                <select value={revision || project.revision} onChange={event => { chooseRevision(event.target.value); setMenuOpen(false) }}>
-                  {project.history.map(item => <option key={item} value={item}>{item.slice(0, 12)}</option>)}
-                </select>
+              {project && <label id="mobile-revision">Rev.
+                <RevisionSelect className="mobile-revision-select" project={project} value={revision || project.revision} onChange={value => { chooseRevision(value); setMenuOpen(false); requestAnimationFrame(() => document.getElementById('menu-trigger')?.focus()) }} />
               </label>}
               <button className="menu-item" disabled={renderInactive} title={renderTitle} onClick={() => { void startJob('preview'); setMenuOpen(false) }}>Update renders</button>
               <button className="menu-item" disabled={!canWrite || !project || busy} onClick={() => { void startJob('checks'); setMenuOpen(false) }}>Run checks</button>
@@ -892,7 +916,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       <a id="brand-home" className="brand" href="#/projects" aria-label="Trace, all projects" aria-current={!name ? 'page' : undefined} onClick={goHome}><LogoMark size={18} /><strong>Trace</strong></a>{name && <><span className="sr-only">{name} {tabLabel(tab)}</span><span className="separator" />
       <label className="compact-label"><span className="sr-only">Project</span><select className="field-quiet" value={name} onChange={(e) => chooseProject(e.target.value)}>{!projects.length && <option value="">No projects</option>}{user ? <>{ownedProjects.length > 0 && <optgroup label="My projects">{ownedProjects.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}</optgroup>}{sharedProjects.length > 0 && <optgroup label="Shared with me">{sharedProjects.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}</optgroup>}{workspaceProjects.length > 0 && <optgroup label="Open to all members">{workspaceProjects.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}</optgroup>}</> : projects.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}</select></label>
       {user && (role === 'viewer' || role === 'editor') && <span className="badge" data-status="neutral" data-variant="tag">{role === 'viewer' ? 'Viewer' : 'Editor'}</span>}
-      {project && <label className="revision-label">Revision <select className="field-quiet" value={revision || project.revision} onChange={(e) => chooseRevision(e.target.value)}>{project.history.map((item) => <option key={item} value={item}>{item.slice(0, 12)}</option>)}</select></label>}</>}
+      {project && <label className="revision-label">Rev. <RevisionSelect id="revision-picker" className="field-quiet" project={project} value={revision || project.revision} onChange={value => { desktopRevisionFocus.current = { project: name, revision: value === currentRevision ? '' : value, source: document.activeElement, target: 'revision' }; chooseRevision(value) }} /></label>}</>}
       <div className="top-actions" data-home={!name}><span id="render-status" role="status">{(name || unreachable) && <RenderNotice {...noticeProps} />}</span>{name && <UpdateRendersButton state={state} starting={startingKind === 'preview'} enabled={renderEnabled} title={renderTitle} onRun={() => void startJob('preview')} />}</div>
     </header>
     {!!name && <ViewTabs tab={tab} openTabs={openTabs} worst={worst} findingCount={groupedFindings.length} noteCount={project?.project_notes?.count} overlayActive={Boolean(accountPanel) || showOnboarding}
@@ -922,8 +946,8 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         {drawersOpen && drawersSplit.active && <ResizeHandle id="drawers-resize" controls="drawers" direction="horizontal" ariaLabel="Resize drawers" value={drawersSplit.value} defaultValue={drawersSplit.defaultValue} min={drawersSplit.min} max={drawersSplit.max} valueUnit="pixels" onResize={drawersSplit.onResize} onResizeTo={drawersSplit.onResizeTo} onResizeEnd={drawersSplit.onResizeEnd} onResizeCancel={drawersSplit.onResizeCancel} onResizeReset={drawersSplit.onResizeReset} />}
         {showOnboarding && <>{!projects.length && homeNotice && <div className="banner" data-tone={homeNoticeTone} role="status">{homeNotice}</div>}<Onboarding info={onboardingInfo} infoStatus={onboardingInfoStatus} signInAvailable={!!user} checkingProjects={checkingProjects} browserOrigin={window.location.origin} onRetryInfo={() => setOnboardingRetry(value => value + 1)} onRefreshProjects={() => void checkProjectsSilently(true)} onClose={onboardingOpen && !autoOnboarding && projects.length > 0 ? () => { setOnboardingOpen(false); requestAnimationFrame(() => document.getElementById('menu-trigger')?.focus()) } : undefined} /></>}
         {!showOnboarding && !(!name && projects.length > 0) && (loading && !project ? <div className="empty-state">{name ? 'Loading project…' : 'Loading projects…'}</div> : !project ? error || unreachable ? <div className="empty-state"><strong className="empty-state-title">Could not load projects</strong><span>Check the connection and try again.</span><button className="btn" data-variant="secondary" onClick={refreshData}>Retry</button></div> : <div className="empty-state">{projects.length ? 'Select a project to begin.' : 'No projects available.'}</div> : <>
-          {historicalRevision && <div className="banner" data-tone="warning">Viewing an older revision. <button className="btn" data-variant="link" onClick={() => chooseRevision('')}>Return to latest</button></div>}
-          {comparison && <div id="comparison-summary" className="banner" data-tone="info"><span>Compared with {comparison.revision.slice(0, 12)}: {added.length} added, {removed.length} removed, {changed.length} changed</span>{([...added, ...removed, ...changed].length > 0) && <span>{[...added, ...removed, ...changed].map((item) => item.ref).join(', ')}</span>}</div>}
+          {historicalRevision && <div className="banner" data-tone="warning">Viewing an older revision. <button className="btn" data-variant="link" onClick={() => { desktopRevisionFocus.current = { project: name, revision: '', source: document.activeElement, target: window.matchMedia('(max-width: 719px)').matches ? 'menu' : 'revision' }; chooseRevision('') }}>Return to latest</button></div>}
+          {activeComparison && <div id="comparison-summary" className="banner" data-tone="info"><span>Compared with {activeComparison.revision.slice(0, 12)}: {added.length} added, {removed.length} removed, {changed.length} changed</span>{([...added, ...removed, ...changed].length > 0) && <span>{[...added, ...removed, ...changed].map((item) => item.ref).join(', ')}</span>}</div>}
           {canvasActive && <Viewer tab={tab} project={viewerProject(project)} selected={selected} onSelect={selectRef} onMark={markRef} selectedNet={selectedNet} chosenNet={chosenNet} onNet={selectNet} layout={layout} latest={!historicalRevision} load={load} highlightedRefs={highlightedRefs} viewPanel={viewOpen ? viewPanel : null} field={field} canRun={canWrite} onConnectGenerator={connectGenerator} onOpenResults={openVisualization} route={activeRoute} inspectorOpen={inspectorOpen} onRouteDetails={openRouteDetails} onClearRoute={clearRoute} />}
           {(tab === 'Components' || tab === 'Nets' || tab === 'BOM') &&
             <DesignTable key={`${name}:${tab}`} projectName={`${name}${suffix}`} kind={tab} components={components} onSelect={(ref) => { selectRef(ref); setTab('PCB') }} onNet={selectNet} />}
@@ -954,7 +978,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         {!!name && notesVisited && <div id="notes-view" hidden={!project || !!accountPanel || tab !== 'Notes' || showOnboarding}><Notes key={name} name={name} change={project?.project_notes?.change} history={project?.history ?? []} viewed={project?.revision} canWrite={canWrite} api={api} onRevision={chooseRevision} onSystemNotes={() => openAccountPanel('systemNotes')} /></div>}
       </section>
       {inspectorVisible && inspectorSplit.active && <ResizeHandle id="inspector-resize" controls="inspector" direction="horizontal" ariaLabel="Resize Inspector" value={inspectorSplit.value} defaultValue={inspectorSplit.defaultValue} min={inspectorSplit.min} max={inspectorSplit.max} valueUnit="pixels" onResize={inspectorSplit.onResize} onResizeTo={inspectorSplit.onResizeTo} onResizeEnd={inspectorSplit.onResizeEnd} onResizeCancel={inspectorSplit.onResizeCancel} onResizeReset={inspectorSplit.onResizeReset} flexGutter />}
-      {inspectorVisible && <Inspector project={project} part={part} selected={selected} storageKey={`trace-inspector-sections${suffix}`}
+      {inspectorVisible && <Inspector project={inspectorProject} part={part} selected={selected} requestedRevision={revision} storageKey={`trace-inspector-sections${suffix}`}
         selectedNet={selectedNet} nets={nets} comparisonRevision={comparisonRevision}
         onClose={() => setInspectorOpen(false)} onClear={() => { setSelected(''); setSelectedNet('') }}
         onNet={selectNet} onSelect={selectRef} onCompare={setComparisonRevision} onFiles={tab !== 'Files' ? () => activateTab('Files') : undefined} onRevision={chooseRevision}
