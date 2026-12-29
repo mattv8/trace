@@ -2,7 +2,7 @@
 
 import re
 
-from tracecad.firmware.models import Check, Scenario, validate_scenario
+from tracecad.firmware.models import UART_BYTE_NS, Check, Scenario, validate_scenario
 
 _GPIO = set(range(20)) | {21, 22, 23, 25, 26, 27} | set(range(32, 40))
 _NUMBER = re.compile(r"0|[1-9][0-9]*", re.ASCII)
@@ -33,6 +33,8 @@ def lab_script(scenario: Scenario, mcu: dict) -> str:
     lines += [f"I {item.at_ns} {item.gpio} {item.level}" for item in inputs]
     lines += [f"A {item.at_ns} {item.gpio} {item.mv}"
               for item in sorted(scenario.analog or [], key=lambda item: (item.at_ns, item.gpio))]
+    lines += [f"U {item.at_ns + (index + 1) * UART_BYTE_NS} {byte}"
+              for item in scenario.uart or [] for index, byte in enumerate(bytes.fromhex(item.hex))]
     return "".join(f"{line}\n" for line in lines)
 
 
@@ -47,6 +49,16 @@ def lab_events(text: str, end_ns: int) -> list[dict]:
     previous = 0
     for line in lines[1:]:
         fields = line.split(" ")
+        if fields[0] in ("U", "T"):
+            if len(fields) != 3 or any(not _NUMBER.fullmatch(value) for value in fields[1:]):
+                raise ValueError("invalid UART event")
+            timestamp, byte = map(int, fields[1:])
+            if timestamp < previous or timestamp >= end_ns or byte > 255:
+                raise ValueError("invalid UART event value")
+            previous = timestamp
+            events.append({"at_ns": timestamp, "kind": "uart-rx" if fields[0] == "U" else "uart-tx",
+                           "byte": byte})
+            continue
         if (not fields or fields[0] not in ("I", "F", "A")
                 or len(fields) != (5 if fields[0] == "F" else 4)):
             raise ValueError("invalid lab event")

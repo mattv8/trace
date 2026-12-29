@@ -115,13 +115,16 @@ def register_tools(expose, store, *, hosted: bool) -> None:
         """Save a scenario: id, end_ns, observe_from_ns, inputs [{at_ns,gpio,level}], feedback
         [{output,input,delay_ns,inverted}], pulls {gpio:level}, and checks
         [{kind: pulse|quiet|level,gpio,level,min_ns?,max_ns?},
-        {kind: serial,contains|excludes: text}]. analog [{at_ns,gpio,mv}] drives
-        ADC1 GPIO 32–39 at 0–3300 mV. Times are virtual ns.
+        {kind: serial,contains|excludes: text,after_ns?}]. analog [{at_ns,gpio,mv}] drives
+        ADC1 GPIO 32–39 at 0–3300 mV. uart [{at_ns,uart:0,baud:115200,hex}] sends up to 1024 bytes
+        in 64 ordered, non-overlapping 8N1 writes; hex is lowercase pairs. Times are virtual ns.
 
         By default the package needs a passing scenario named functional; firmware_capabilities lists what is required.
-        Pins read unknown until the firmware drives them, so set observe_from_ns after start-up; serial checks always
-        cover all output since power-on. quiet only shows that nothing happened: also trigger the output and check
-        its pulse. The emulator has no Wi-Fi, network or UART input here. Firmware that acts on MQTT or HTTP needs
+        Pins read unknown until the firmware drives them, so set observe_from_ns after start-up; serial checks normally
+        cover all output since power-on. With UART input, after_ns checks only bytes strictly after that chip time.
+        UART input scenarios are experiments, not qualification. quiet only shows that nothing happened: also trigger
+        the output and check its pulse. Use firmware_network for an isolated hosted WebSocket experiment.
+        Firmware that acts on MQTT or other HTTP services needs
         the command tracecad esp32 accept-network, which runs outside MCP and needs Docker (docs/esp32-lab.md in the
         Trace repository), or a test build that calls the same output code directly; say which one you used."""
         return lab.scenario(name, expected, ref, scenario)
