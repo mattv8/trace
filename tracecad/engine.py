@@ -194,14 +194,17 @@ class Disposition(Record):
     action: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)] = Field(
         description="The one action that remains."
     )
+    risk: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)] | None = Field(
+        default=None, description="What could happen if the measurement or decision is left open."
+    )
     limit: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)] | None = Field(
         default=None, description="The measurement limit that decides, required for built-board work."
     )
 
     @model_validator(mode="after")
     def printable_lines(self):
-        if not all(line.isprintable() for line in (self.responsible, self.action, self.limit) if line is not None):
-            raise ValueError("responsible, action and limit must each be one line of printable text")
+        if not all(line.isprintable() for line in (self.responsible, self.action, self.risk, self.limit) if line is not None):
+            raise ValueError("responsible, action, risk and limit must each be one line of printable text")
         if self.needs == "built-board" and self.limit is None:
             raise ValueError("built-board needs a measurement limit")
         return self

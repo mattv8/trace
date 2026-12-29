@@ -159,7 +159,12 @@ function ReviewDetail({ item, onOpenRef }: { item: ReviewItem; onOpenRef: (ref: 
     <MetaRow items={meta} />
     {open && !checkItem && <ReviewSection section="remaining-action" title="Remaining action">
       {item.disposition
-        ? <><p className="review-text">{item.disposition.action}</p><p className="muted review-text">{`Responsible: ${item.disposition.responsible}`}</p>{item.disposition.limit && <p className="review-text">{`Limit: ${item.disposition.limit}`}</p>}</>
+        ? <>
+          <p className="review-text">{item.disposition.action}</p>
+          <p className="muted review-text">{`Responsible: ${item.disposition.responsible}`}</p>
+          {item.disposition.limit && <p className="review-text">{`Limit: ${item.disposition.limit}`}</p>}
+          {item.disposition.risk && <p className="review-text">{`Risk: ${item.disposition.risk}`}</p>}
+        </>
         : <p className="review-text">None recorded yet. Ask your agent to review the open items.</p>}
     </ReviewSection>}
     {(why.before || why.revision || why.after || lead || lines.length > 0) && <ReviewSection section="reason" title={open ? 'Why it is open' : 'Why it is resolved'}>

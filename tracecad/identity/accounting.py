@@ -41,7 +41,7 @@ AUDIT_CATEGORIES = {
     "projects": ["project.adopt", "project.save", "project.restore", "project.archive",
                  "project.unarchive", "project.member.grant", "project.member.revoke",
                  "project.access.update", "project.member.leave", "project.owner.transfer", "project.note.remove"],
-    "jobs": ["job.submit", "first_article.approve", "simulation.start", "simulation.finish", "firmware.run"],
+    "jobs": ["job.submit", "job.sign_off", "first_article.approve", "simulation.start", "simulation.finish", "firmware.run"],
 }
 _LOG = logging.getLogger(__name__)
 

@@ -74,7 +74,8 @@ def deferrals(design: dict) -> list[dict]:
                        or not disposition[key].isprintable() for key in ("responsible", "action", "limit"))
                 or any(rule.get("categories") != ["measurement"] for rule in rules if rule["id"] == identifier)):
             continue
-        result.append({"id": identifier, **{key: disposition[key] for key in ("responsible", "action", "limit")}})
+        result.append({"id": identifier, **{key: disposition[key] for key in ("responsible", "action", "limit", "risk")
+                                            if key in disposition}})
     return result
 
 

@@ -105,6 +105,7 @@ def prepare(
         checklist += "\n".join(
             f'- {_markdown_text(item["id"])}: {_markdown_text(item["responsible"])}; '
             f'{_markdown_text(item["action"])}; limit: {_markdown_text(item["limit"])}'
+            + (f'; risk: {_markdown_text(item["risk"])}' if item.get("risk") else "")
             for item in first_article.get("deferred", []) if isinstance(item, dict)
             and all(isinstance(item.get(key), str) for key in ("id", "responsible", "action", "limit"))
         ) or "- None."

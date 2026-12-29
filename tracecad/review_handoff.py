@@ -106,6 +106,8 @@ def _item(item: dict) -> str:
         line += f" ({_text(disposition['responsible'])}): {_text(disposition['action'])}"
         if disposition.get("limit"):
             line += f". Limit: {_text(disposition['limit'])}"
+        if disposition.get("risk"):
+            line += f". Risk: {_text(disposition['risk'])}"
     elif identifier.startswith("finding:"):
         findings = item.get("findings", [])
         line += f": {len(findings)} finding{'s' if len(findings) != 1 else ''}"

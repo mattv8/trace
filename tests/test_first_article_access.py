@@ -111,3 +111,39 @@ def test_changed_characterizations_require_a_new_owner_decision(monkeypatch):
     updated = proposal(design, "r", {})
     assert updated["fingerprint"] != initial["fingerprint"]
     assert updated["exploratory"] == ["U1 missing characterization"]
+
+
+@pytest.mark.parametrize("status", ["signed_off", "needs_sign_off"])
+def test_past_owner_signoff_is_preserved_but_cannot_release_a_zip(tmp_path, status):
+    import json
+
+    store = Store(tmp_path)
+    saved = store.save(example("led-circuit"), None)
+    jobs = Jobs(store)
+    project, revision = saved["name"], saved["revision"]
+    job = jobs.submit(project, revision, "manufacturing")
+    archive = "pcbway-submission.zip"
+    decision = {"name": "Previous owner", "note": "First board only"} if status == "signed_off" else None
+    job.update(status="ready", files=[archive, "pcbway-review.zip"],
+               gate={"revision": revision, "status": status, "submission_files": [archive],
+                     "steps": [{"id": "simulation", "status": "open"}], "sign_off": decision})
+    (store.job_dir(project, job["id"]) / "job.json").write_text(json.dumps(job))
+    for result in (jobs.get(project, job["id"]), jobs.refreshed(store.inspect(project))["jobs"][0]):
+        assert result["gate"]["status"] == "blocked"
+        assert result["gate"]["sign_off"] == decision
+        assert not result["gate"]["submission_files"]
+        assert result["files"] == ["pcbway-review.zip"]
+        assert result["gate"]["steps"][0]["status"] == "unverified"
+    with pytest.raises(FileNotFoundError):
+        jobs.open_submission(project, job["id"])
+
+
+def test_first_board_risk_survives_a_revision_and_proposal(tmp_path):
+    from tracecad.first_article import deferrals
+
+    store = Store(tmp_path)
+    record = entry()
+    record["disposition"]["risk"] = "Relay may energize during reset"
+    head = store.save({**example("led-circuit"), "evidence": [record]}, None)
+    saved = store.save({**head["design"], "notes": ["Updated notes"]}, head["revision"])
+    assert deferrals(saved["design"])[0]["risk"] == record["disposition"]["risk"]

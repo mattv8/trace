@@ -91,12 +91,12 @@ export function FirstArticle({ api, project, revision, current, readOnly, onAppr
       </section>}
       <h5 className="package-panel-title">Deferred built-board measurements</h5>
       {record.deferred.length ? <ul id="package-first-article-deferrals" role="list">{record.deferred.map(item => <li className="record-row" data-deferral-id={item.id} key={item.id}>
-        <strong>{item.id}</strong><dl className="kv"><dt>Responsible</dt><dd>{item.responsible}</dd><dt>Action</dt><dd>{item.action}</dd><dt>Limit</dt><dd>{item.limit}</dd></dl>
+        <strong>{item.id}</strong><dl className="kv"><dt>Responsible</dt><dd>{item.responsible}</dd><dt>Action</dt><dd>{item.action}</dd><dt>Limit</dt><dd>{item.limit}</dd>{item.risk && <><dt>Risk</dt><dd>{item.risk}</dd></>}</dl>
       </li>)}</ul> : <p className="muted">No built-board measurements deferred. Approval is still required.</p>}
       {record.approved_by && record.approved_at ? <p>Approved by {record.approved_by} at {record.approved_at}.</p>
         : current && !readOnly && record.can_approve && record.fingerprint
           ? busy ? <p role="status">Approving first article…</p>
-            : confirming ? <InlineConfirm id="package-first-article-confirm" confirmLabel="Approve first article" consequence="Approve these deferrals and exploratory simulations for this revision. Production checks remain required." disabled={false} onCancel={() => { returnFocus.current = true; setConfirming(false) }} onConfirm={approve} />
+            : confirming ? <InlineConfirm id="package-first-article-confirm" confirmLabel="Approve first article" consequence="Approve these deferrals and exploratory simulations for this revision. Production checks remain required." destructive={false} disabled={false} onCancel={() => { returnFocus.current = true; setConfirming(false) }} onConfirm={approve} />
             : <button ref={reviewButton} type="button" className="btn" data-variant="secondary" onClick={() => setConfirming(true)}>Review approval…</button>
           : <p className="muted">Only a signed-in project owner can approve the current revision.</p>}
     </>}

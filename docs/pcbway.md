@@ -49,6 +49,11 @@ findings before choosing any files.
 
 ## First article
 
+After upgrading from single sign-off, rebuild old packages with matching
+web and worker versions. Prior sign-offs remain in job history but do not
+authorize a download under either release policy. Existing `risk` notes
+remain part of their records.
+
 The default release is **Production**. For a prototype, use **Files → First
 article**. A measurement at the installation is due before ordering. A
 measurement that needs the built board can be proposed with `project_evidence`:

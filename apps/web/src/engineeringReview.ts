@@ -6,7 +6,7 @@ export type ReviewNeeds = 'measurement' | 'vendor' | 'owner' | 'review' | 'desig
 export type ReviewWhy = 'reopened' | 'not_resolved' | 'missing' | 'refused' | 'finding' | null
 export interface ReviewChanges { added: string[]; removed: string[]; changed: string[]; other: string[]; generated: boolean }
 export interface ReviewResolution { revision: string; same_text: boolean; changes: ReviewChanges }
-export interface ReviewDisposition { needs: ReviewNeeds; responsible: string; action: string; limit?: string }
+export interface ReviewDisposition { needs: ReviewNeeds; responsible: string; action: string; limit?: string; risk?: string }
 export interface ReviewRecord { category: string; text: string; source: string | null; result?: string }
 export interface ReviewFinding { severity: 'error' | 'warning' | 'info'; code: string; message: string; ref?: string; accepted: boolean }
 export interface ReviewItem {

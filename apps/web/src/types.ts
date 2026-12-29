@@ -11,7 +11,7 @@ export interface FirstArticle {
   fingerprint: string
   can_approve: boolean
   exploratory?: string[]
-  deferred: { id: string; responsible: string; action: string; limit: string }[]
+  deferred: { id: string; responsible: string; action: string; limit: string; risk?: string }[]
   approved_by: string | null
   approved_at: string | null
 }

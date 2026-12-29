@@ -115,6 +115,17 @@ def _withdraw(job: dict, message: str) -> dict:
     }]}, "files": [filename for filename in job.get("files", []) if filename not in SUBMISSIONS]}
 
 
+def _historical_sign_off(job: dict) -> dict:
+    """Retain the owner's record, but never translate a blanket sign-off into a release."""
+    gate = job.get("gate")
+    if not isinstance(gate, dict) or gate.get("status") not in ("needs_sign_off", "signed_off"):
+        return job
+    result = _withdraw(job, "Earlier owner sign-off. Run the package checks again for this release.")
+    result["gate"]["steps"] = [{**step, "status": "unverified"} if step.get("status") == "open" else step
+                               for step in gate.get("steps", [])]
+    return result
+
+
 def _identified(job: dict) -> bool:
     """Only complete string identities can participate in package ordering."""
     return all(isinstance(job.get(key), str) for key in ("id", "revision", "created_at"))
@@ -331,7 +342,7 @@ class Jobs:
         result = []
         for job in project["jobs"]:
             if not isinstance(job.get("gate"), dict) or job["gate"].get("status") != "eligible":
-                result.append(job)
+                result.append(_historical_sign_off(job))
                 continue
             if not _identified(job):
                 result.append(_withdraw(job, "Qualification evidence changed or is unavailable."))
@@ -387,7 +398,7 @@ class Jobs:
             if newer or self.store.inspect(name)["revision"] != job["revision"] or evidence_stale:
                 return _withdraw(job, "Qualification evidence changed or is unavailable." if evidence_stale else
                                  "A newer revision or manufacturing attempt supersedes this package.")
-        return job
+        return _historical_sign_off(job)
 
     def is_pending(self) -> bool:
         """Whether a preview, check or manufacturing job of any project waits or runs."""
