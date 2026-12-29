@@ -57,7 +57,7 @@ def _difference_event(old, new):
     return None
 
 
-def _difference_count(old, new):
+def _positional_differences_up_to_two(old, new):
     changes = 0
     for track in {event.track for event in (*old, *new)}:
         before = [event for event in old if event.track == track]
@@ -65,7 +65,7 @@ def _difference_count(old, new):
         changes += abs(len(before) - len(after))
         changes += sum(one != other for one, other in zip(before, after, strict=False))
         if changes > 1:
-            break
+            return 2
     return changes
 
 
@@ -101,7 +101,8 @@ class _ObservedGuest:
                 after = tuple(pad for pad in result.pads if pad.gpio in self.outputs and pad.at_ns >= earliest)
                 output = _difference_event(before, after)
                 if output is not None:
-                    isolated = (_difference_count(old_inputs, inputs) + _difference_count(old_result.resets, result.resets)) == 1
+                    isolated = (_positional_differences_up_to_two(old_inputs, inputs)
+                                + _positional_differences_up_to_two(old_result.resets, result.resets)) == 1
                     self.feedback = {"kind": "isolated" if isolated else "comparison",
                                      "input": change if isolated else None, "reset": reset if isolated else None,
                                      "output": output}
