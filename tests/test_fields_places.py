@@ -43,6 +43,17 @@ def test_another_width_explains_the_impedance_on_the_same_layer(tmp_path):
     assert _detail(tmp_path, [((22, 5), (28, 5), "F.Cu", 0.15)]).endswith("Ω on the front. The track is 0.15 mm wide here, not 0.3 mm.")
 
 
+def test_an_impedance_place_carries_the_ends_of_its_piece(tmp_path):
+    text = BoardText().part("J1", p1=("SIG", 2, 5)).part("J2", p1=("SIG", 28, 5)).track("SIG", (2, 5), (22, 5), width=0.3)
+    text.track("SIG", (22, 5), (28, 5), layer="B.Cu", width=0.2).via("SIG", 22, 5)
+    text.plane("GND", (0, 0, 30, 10), layer="In1.Cu")
+    design = {**text.design, "simulation_spec": {"ground": "GND"}}
+    copper = Copper(Board.read(design, text.write(tmp_path), fields_boards.stack("slot")), 0.2)
+    place = next(_impedances(SimpleNamespace(copper=copper), list(impedances(copper))))
+    assert place["from"] == {"ref": None, "pad": None, "at_mm": [22.0, 5.0]}
+    assert place["to"] == {"ref": None, "pad": None, "at_mm": [28.0, 5.0]}
+
+
 def test_without_a_reason_the_text_names_the_usual_piece_only(tmp_path):
     """Same width, and no plane to measure from."""
     detail = _detail(tmp_path, [((22, 5), (28, 5), "B.Cu", 0.3)], plane=False)

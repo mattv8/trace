@@ -191,6 +191,7 @@ def _impedances(solution: Solution, impedance: Sequence[dict]) -> Iterator[dict]
     for _, worst, common in sorted(found, key=lambda item: -item[0]):
         middle = [(a + b) / 2 for a, b in zip(worst["from_mm"], worst["to_mm"])]
         yield {"net": worst["net"], "at_mm": middle, "layer": worst["layer"], "value": worst["ohm"], "unit": "ohm", "sample": None,
+               "from": {"ref": None, "pad": None, "at_mm": list(worst["from_mm"])}, "to": {"ref": None, "pad": None, "at_mm": list(worst["to_mm"])},
                "title": f"{worst['net']} {_layer(solution, worst['layer'])}",
                "detail": f"{quantity(common['ohm'], 'Ω')} {_layer(solution, common['layer'])}{_reason(solution.copper, worst, common)}"}
 
