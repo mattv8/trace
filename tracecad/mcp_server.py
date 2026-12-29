@@ -128,8 +128,10 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         return function
 
     from .firmware.tools import register_tools
+    from .layout_tools import register_tools as register_layout_tools
 
     register_tools(expose, store, hosted=hosted)
+    register_layout_tools(expose, store, jobs)
 
     def design_at(name: str, revision: str | None = None) -> dict:
         return store.inspect(name, revision)["design"]

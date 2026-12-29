@@ -38,6 +38,8 @@ Net = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_+./~-]{1,64}$")]
 Reference = Annotated[str, StringConstraints(pattern=r"^[A-Za-z]{1,8}[0-9]{1,6}$")]
 Pad = Annotated[str, StringConstraints(pattern=r"^[A-Za-z]{1,8}[0-9]{1,6}\.[A-Za-z0-9_.-]{1,12}$")]
 Category = Literal["task", "requirement", "decision", "question", "datasheet", "calculation", "measurement"]
+MAX_ROUTING_SEGMENTS = 10000
+MAX_ROUTING_VIAS = 2000
 
 
 class Record(BaseModel):
@@ -220,8 +222,8 @@ Via = Annotated[tuple[Net, Distance, Distance], BeforeValidator(_json_tuple)]
 
 class Routing(Record):
     fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
-    segments: list[Segment] = Field(max_length=10000)
-    vias: list[Via] = Field(max_length=2000)
+    segments: list[Segment] = Field(max_length=MAX_ROUTING_SEGMENTS)
+    vias: list[Via] = Field(max_length=MAX_ROUTING_VIAS)
 
 
 class Design(Record):
