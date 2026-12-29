@@ -140,6 +140,77 @@ def test_stale_save_raises_revision_conflict(store):
     assert isinstance(error.value, RuntimeError)
 
 
+def test_inspect_revision_creation_times_are_bounded_and_opt_in(store, monkeypatch):
+    from tracecad import store as module
+
+    revisions = []
+    for width in range(13):
+        revisions.append(store.save({"name": "board", "width": width}, revisions[-1] if revisions else None)["revision"])
+    oldest = revisions[0]
+    legacy = store.source("board", revisions[-2])
+    manifest_path = legacy / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest.pop("created_at")
+    manifest_path.write_text(json.dumps(manifest))
+    (legacy / "attribution.json").write_text('{"created_at": 1600000000}')
+    broken = store.source("board", revisions[-3])
+    manifest_path = broken / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["created_at"] = "invalid"
+    manifest_path.write_text(json.dumps(manifest))
+    (broken / "attribution.json").write_text("{")
+    malformed = store.source("board", revisions[-4])
+    (malformed / "manifest.json").write_text("{")
+
+    assert "revision_created_at" not in store.inspect("board")
+    reads = []
+    read_json = module._read_json
+
+    def record_read(path):
+        if path.name == "manifest.json":
+            reads.append(path.parent.name)
+        return read_json(path)
+
+    monkeypatch.setattr(module, "_read_json", record_read)
+    result = store.inspect("board", oldest, include_revision_created_at=True)
+    times = result["revision_created_at"]
+    assert result["history"] == revisions[::-1]
+    assert set(times) == set(revisions[-11:] + [oldest])
+    assert times[revisions[-1]] is not None
+    assert times[revisions[-2]] == "2020-09-13T12:26:40+00:00"
+    assert times[revisions[-3]] is None
+    assert times[revisions[-4]] is None
+    assert times[oldest] is not None
+    assert set(reads) == set(times)
+    assert len(reads) == len(times) + 1
+
+
+def test_inspect_ignores_invalid_sibling_ids_in_creation_times(store):
+    revision = store.save({"name": "board"}, None)["revision"]
+    head_path = store.root / "projects" / "board" / "head.json"
+    history = [revision, "../bad", None, ["not-an-id"]]
+    head_path.write_text(json.dumps({"revision": revision, "history": history}))
+
+    result = store.inspect("board", include_revision_created_at=True)
+    assert result["history"] == history
+    assert set(result["revision_created_at"]) == {revision}
+
+
+def test_list_overflow_does_not_use_attribution_but_picker_does(store):
+    revision = store.save({"name": "board"}, None)["revision"]
+    directory = store.source("board", revision)
+    manifest_path = directory / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["created_at"] = "0001-01-01T00:00:00+01:00"
+    manifest_path.write_text(json.dumps(manifest))
+    (directory / "attribution.json").write_text('{"created_at": 1600000000}')
+
+    assert store.list()[0]["modified_at"] is None
+    assert store.inspect("board", include_revision_created_at=True)["revision_created_at"][revision] == (
+        "2020-09-13T12:26:40+00:00"
+    )
+
+
 def test_firmware_write_rejects_superseded_or_damaged_design(store):
     previous = store.save({"name": "board", "width": 1}, None)["revision"]
     current = store.save({"name": "board", "width": 2}, previous)["revision"]

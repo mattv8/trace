@@ -302,7 +302,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
         return review.read(store, jobs, name, revision)
 
     def inspected_project(name: str, revision: str | None = None) -> dict:
-        project_data = store.inspect(name, revision)
+        project_data = store.inspect(name, revision, include_revision_created_at=True)
         project_data["project_notes"] = project_notes.summary(store, name)
         return jobs.refreshed(project_data)
 

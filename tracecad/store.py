@@ -16,6 +16,7 @@ from pathlib import Path
 SOURCE_FILES = ("design.json", "board.kicad_pro", "board.kicad_sch", "board.kicad_pcb")
 NO_CONNECT_HISTORY_LIMIT = 32
 HISTORY_LIMIT = 200
+REVISION_CREATION_TIMES_LIMIT = 11
 UNREVIEWED_KEYS = frozenset({"evidence", "notes"})
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 IDENTIFIER = re.compile(r"[0-9a-f]{32}\Z")
@@ -41,7 +42,32 @@ def _read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _modified_at(directory):
+def _attribution_created_at(directory):
+    attribution = directory / "attribution.json"
+    if not attribution.is_symlink():
+        try:
+            receipt = _read_json(attribution)
+            seconds = receipt.get("created_at") if isinstance(receipt, dict) else None
+            if isinstance(seconds, int) and not isinstance(seconds, bool):
+                return datetime.fromtimestamp(seconds, UTC).isoformat()
+        except (OSError, ValueError, OverflowError, RecursionError):
+            pass
+    return None
+
+
+def _created_at(directory, manifest):
+    created = manifest.get("created_at")
+    if isinstance(created, str):
+        try:
+            timestamp = datetime.fromisoformat(created)
+            if timestamp.tzinfo is not None:
+                return timestamp.astimezone(UTC).isoformat()
+        except ValueError:
+            pass
+    return _attribution_created_at(directory)
+
+
+def _time_manifest(directory):
     manifest_path = directory / "manifest.json"
     if manifest_path.is_symlink():
         return None
@@ -50,25 +76,30 @@ def _modified_at(directory):
         if (not isinstance(manifest, dict) or not isinstance(manifest.get("digests"), dict)
                 or not isinstance(manifest.get("findings"), list)):
             return None
-        created = manifest.get("created_at")
-        if isinstance(created, str):
-            try:
-                timestamp = datetime.fromisoformat(created)
-                if timestamp.tzinfo is not None:
-                    return timestamp.astimezone(UTC).isoformat()
-            except ValueError:
-                pass
-        attribution = directory / "attribution.json"
-        if not attribution.is_symlink():
-            try:
-                receipt = _read_json(attribution)
-                seconds = receipt.get("created_at") if isinstance(receipt, dict) else None
-                if isinstance(seconds, int) and not isinstance(seconds, bool):
-                    return datetime.fromtimestamp(seconds, UTC).isoformat()
-            except (OSError, ValueError, OverflowError, RecursionError):
-                pass
-        return datetime.fromtimestamp(manifest_path.stat().st_mtime, UTC).isoformat()
+        return manifest
     except (OSError, ValueError, OverflowError, RecursionError):
+        return None
+
+
+def _revision_created_at(directory):
+    manifest = _time_manifest(directory)
+    if manifest is None:
+        return None
+    try:
+        return _created_at(directory, manifest)
+    except OverflowError:
+        return _attribution_created_at(directory)
+
+
+def _modified_at(directory):
+    manifest = _time_manifest(directory)
+    if manifest is None:
+        return None
+    try:
+        return _created_at(directory, manifest) or datetime.fromtimestamp(
+            (directory / "manifest.json").stat().st_mtime, UTC
+        ).isoformat()
+    except (OSError, ValueError, OverflowError):
         return None
 
 
@@ -226,7 +257,7 @@ class Store:
                 result.append({"name": path.name, "revision": revision, "modified_at": modified})
         return result
 
-    def inspect(self, name: str, revision: str | None = None) -> dict:
+    def inspect(self, name: str, revision: str | None = None, *, include_revision_created_at: bool = False) -> dict:
         head = self._head(name)
         selected = head["revision"] if revision is None else _identifier(revision)
         if selected not in head["history"]:
@@ -248,11 +279,19 @@ class Store:
                 if revision is None or job.get("revision") == selected:
                     jobs.append((job, directory.stat().st_mtime_ns))
         jobs.sort(key=lambda item: (item[0].get("created_at", ""), item[1]), reverse=True)
-        return {
+        result = {
             "name": name, "revision": selected, "design": _read_json(path / "design.json"),
             "findings": manifest["findings"], "history": head["history"],
             "jobs": [job for job, _ in jobs],
         }
+        if include_revision_created_at:
+            recent = head["history"][:REVISION_CREATION_TIMES_LIMIT]
+            revisions = recent if selected in recent else [*recent, selected]
+            result["revision_created_at"] = {
+                item: _revision_created_at(self._project(name) / "revisions" / item)
+                for item in revisions if isinstance(item, str) and IDENTIFIER.fullmatch(item)
+            }
+        return result
 
     def source(self, name: str, revision: str) -> Path:
         return self._source_revision(name, revision)[0]
