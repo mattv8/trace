@@ -1,5 +1,6 @@
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
+import { boardHintProps, hintForTrace, type BoardHint, type ChannelNumber } from './boardHint'
 import { createFieldClock } from './fieldClock'
 import type { LabReport } from './lab'
 import type { FieldChannel } from './fieldApi'
@@ -62,6 +63,9 @@ export function LabScope({ report, field, general = false, eventsHost }: LabScop
 
   const perUnit = axis === 'ms' ? 1000 : 1
   const linked = field && isFieldOf(field, report, whole, perUnit) ? field : undefined
+  const hintStore = linked?.hint ?? null
+  const trackRef = useRef<BoardHint | null>(null)
+  useEffect(() => () => hintStore?.clear(trackRef.current), [hintStore])
   const pads = linked?.traces.length ? linked : undefined
   const canSubtract = useCallback(({ trace }: FieldChannel) => axis !== 'Hz' || !!pads?.traces.some(item => item.id === trace && item.complex), [axis, pads?.traces])
   const padChannels = useMemo(() => pads ? withoutBrokenDifferences(pads.channels, canSubtract) : NO_CHANNELS, [pads?.channels, !pads, canSubtract])
@@ -103,6 +107,7 @@ export function LabScope({ report, field, general = false, eventsHost }: LabScop
   }, [])
 
   const reportNames = useMemo(() => new Map(pads?.traces.map(trace => [trace.id, trace.report_name])), [pads?.traces])
+  const hintOf = useCallback((traceId: string, channelNumber?: ChannelNumber) => linked ? hintForTrace(traceId, { pads: linked.shown?.data?.header.pads ?? [], channels: setup.channels, channelNumber, reportNames }) : null, [linked, setup.channels, reportNames])
   const recordOf = useMemo(() => pads && ((id: string) => {
     const state = records.stateOf(id)
     if (state.status === 'ready') return state.record
@@ -216,17 +221,17 @@ export function LabScope({ report, field, general = false, eventsHost }: LabScop
       {omitted.map((item, index) => <p className="muted" key={`${item.name}-${index}`}>Omitted {item.name}: {item.reason}.</p>)}
       {!x.length ? <p className="empty-state" data-inline>{report.x.length ? 'Invalid waveform axis.' : 'No waveform for this run.'}</p> : isTable ? <table id="lab-op-values" className="data-table">
         <thead><tr><th>Trace</th><th>Value</th></tr></thead>
-        <tbody>{traces.map(trace => <tr key={trace.name} data-lab-trace={trace.name}><td>{trace.name}</td><td className="num">{quantity(trace.values[0], trace.unit, units)}</td></tr>)}</tbody>
+        <tbody>{traces.map(trace => <tr key={trace.name} data-lab-trace={trace.name} {...boardHintProps(hintStore, () => hintOf(trace.name), { trackRef })}><td>{trace.name}</td><td className="num">{quantity(trace.values[0], trace.unit, units)}</td></tr>)}</tbody>
       </table> : <>
-        <ScopeChannels setup={setup} onSetup={onSetup} offersFor={offersFor} others={others} traces={traces} signals={signals} clock={clock} whole={whole} units={units}
+        <ScopeChannels setup={setup} onSetup={onSetup} offersFor={offersFor} others={others} traces={traces} signals={signals} clock={clock} whole={whole} units={units} hintStore={hintStore} hintOf={hintOf}
           onOther={trace => onSetup(pads ? toggleUnnumbered(setup, trace.name) : toggleOther(setup, trace))}
           pads={linked ?? null} isBesideBoard={!!field} stateOf={stateOf} onRetry={records.retry} hint={pads && freeNumber(setup.channels) ? 'Click a pad on the board to add a channel' : ''} />
         {!lanes.length ? <p className="empty-state" data-inline>{setup.channels.some(channel => channel.shown) ? 'No samples to show.' : 'All traces hidden.'}</p> : <>
-          {isSpectrum ? <ScopeSpectrum signals={signals} window={measured} width={width} units={units} />
+          {isSpectrum ? <ScopeSpectrum signals={signals} window={measured} width={width} units={units} hintStore={hintStore} hintOf={hintOf} />
             : <ScopeChart x={samples} lanes={lanes} limits={limits} followsMouse={!field} view={view} width={width} units={units} clock={clock} isPinned={isPinned} cursorB={cursorB} events={placed}
               onView={onView} onPin={next => change({ isPinned: next })} onCursorB={at => change({ cursorB: at })} />}
-          {hasTimeControls && isMeasuring && <ScopeMeasurements signals={signals} window={measured} units={units} />}
-          {!isSpectrum && <ScopeReadout signals={signals} clock={clock} cursorB={cursorB} view={view} units={units} waiting={waiting} hint={field ? 'Click or drag to move the cursor' : isPinned ? 'Cursor pinned, click to release' : 'Click to pin the cursor'} />}
+          {hasTimeControls && isMeasuring && <ScopeMeasurements signals={signals} window={measured} units={units} hintStore={hintStore} hintOf={hintOf} />}
+          {!isSpectrum && <ScopeReadout signals={signals} clock={clock} cursorB={cursorB} view={view} units={units} waiting={waiting} hintStore={hintStore} hintOf={hintOf} hint={field ? 'Click or drag to move the cursor' : isPinned ? 'Cursor pinned, click to release' : 'Click to pin the cursor'} />}
         </>}
       </>}
     </section>

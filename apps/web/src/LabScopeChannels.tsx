@@ -1,4 +1,5 @@
-import { useId, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
+import { boardHintProps, type BoardHint, type BoardHintStore } from './boardHint'
 import { flushSync } from 'react-dom'
 import { Icon } from './EditorShell'
 import type { FieldChannel } from './fieldApi'
@@ -16,6 +17,7 @@ import { stepAbove, stepBelow, valueAt, valueRange, type ScopeWindow } from './s
 
 const BANDWIDTHS = [20e6, 100e6, 500e6]
 const SCALE_NAMES: Record<string, string> = { V: 'Volts per division', A: 'Amperes per division' }
+export type TraceHintFn = (traceId: string, channelNumber?: ChannelNumber) => BoardHint | null
 
 /** The value under a cursor. */
 export function signalValue(signal: ScopeSignal, at: number): number | null {
@@ -51,6 +53,8 @@ type Props = {
   clock: FieldClock
   whole: ScopeWindow
   units: ScopeUnits
+  hintStore?: BoardHintStore | null
+  hintOf?: TraceHintFn
 }
 
 const focusAdd = () => document.getElementById('lab-channel-add')?.focus()
@@ -66,7 +70,9 @@ export function signalButtons(others: ScopeTrace[], shown: string[], isOpen: boo
   }
 }
 
-export function ScopeChannels({ setup, onSetup, offersFor, others, onOther, traces, signals, pads, isBesideBoard, stateOf, onRetry, hint, clock, whole, units }: Props) {
+export function ScopeChannels({ setup, onSetup, offersFor, others, onOther, traces, signals, pads, isBesideBoard, stateOf, onRetry, hint, clock, whole, units, hintStore, hintOf }: Props) {
+  const trackRef = useRef<BoardHint | null>(null)
+  useEffect(() => () => hintStore?.clear(trackRef.current), [hintStore])
   const [opened, setOpened] = useState<ChannelNumber | null>(null)
   const [moreSignals, setMoreSignals] = useState(false)
   const buttons = signalButtons(others, setup.others, moreSignals)
@@ -89,8 +95,11 @@ export function ScopeChannels({ setup, onSetup, offersFor, others, onOther, trac
         const { number, label, shown, trace } = channel
         const signal = signals.find(item => item.number === number)
         const bandwidth = setup.settings[trace]?.bandwidthHz
-        return <span key={number} className="lab-channel" data-lab-channel={number}>
-          <button type="button" className="lab-channel-name" data-channel-trace={trace} aria-pressed={shown} title={shown ? `Hide ${label}` : `Show ${label}`} onClick={() => onSetup(toggleChannel(setup, number))}>
+        const focusProps = boardHintProps(hintStore, () => hintOf?.(trace, number) ?? null, { focusable: true, trackRef })
+        const onFocus = 'onFocus' in focusProps ? focusProps.onFocus : undefined
+        const onBlur = 'onBlur' in focusProps ? focusProps.onBlur : undefined
+        return <span key={number} className="lab-channel" data-lab-channel={number} {...boardHintProps(hintStore, () => hintOf?.(trace, number) ?? null, { trackRef })}>
+          <button type="button" className="lab-channel-name" data-channel-trace={trace} aria-pressed={shown} title={shown ? `Hide ${label}` : `Show ${label}`} onFocus={onFocus} onBlur={onBlur} onClick={() => onSetup(toggleChannel(setup, number))}>
             <b style={{ color: channelColor(number) }}>{number}</b><span>{label}</span></button>
           {bandwidth && <span className="badge" data-status="neutral" data-variant="tag">{formatSi(bandwidth, 'Hz')}</span>}
           {shown ? <ChannelState status={stateOf(channel)} label={label} onRetry={() => onRetry(trace)} /> : <span className="muted lab-channel-value">Hidden</span>}
@@ -118,7 +127,7 @@ export function ScopeChannels({ setup, onSetup, offersFor, others, onOther, trac
         {hint && <span className="muted">{hint}</span>}
       </div>
     </div>
-    <AddChannel setup={setup} offersFor={offersFor} pads={pads} onSetup={onSetup} />
+    <AddChannel setup={setup} offersFor={offersFor} pads={pads} onSetup={onSetup} hintStore={hintStore} hintOf={hintOf} />
     <ChannelPopover key={opened} setup={setup} channel={openedChannel} offersFor={offersFor} signal={signals.find(item => item.number === opened)} units={units} onSetup={onSetup} onRemove={remove} />
   </>
 }

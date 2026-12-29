@@ -1,10 +1,11 @@
-import { useRef, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { boardHintProps, type BoardHint, type BoardHintStore } from './boardHint'
 import type { FieldChannel } from './fieldApi'
 import type { FieldData } from './fieldData'
 import { fieldHeights, heightName } from './fieldPicture'
 import { ChannelReplace } from './ChannelReplace'
 import { differenceOf, freeNumber, setChannel, type ChannelNumber, type ScopeSetup } from './labChannels'
-import { NumberField } from './LabScopeChannels.tsx'
+import { NumberField, type TraceHintFn } from './LabScopeChannels.tsx'
 import { channelFor, type FieldView } from './useFieldView'
 
 /** The part of the field view that adds pads and points of the board to the offers. */
@@ -15,9 +16,13 @@ type Props = {
   offersFor: (number: ChannelNumber) => FieldChannel[]
   pads: PadSource | null
   onSetup: (setup: ScopeSetup) => void
+  hintStore?: BoardHintStore | null
+  hintOf?: TraceHintFn
 }
 
-export function AddChannel({ setup, offersFor, pads, onSetup }: Props) {
+export function AddChannel({ setup, offersFor, pads, onSetup, hintStore, hintOf }: Props) {
+  const trackRef = useRef<BoardHint | null>(null)
+  useEffect(() => () => hintStore?.clear(trackRef.current), [hintStore])
   const popover = useRef<HTMLDivElement>(null)
   const searchField = useRef<HTMLInputElement>(null)
   const [search, setSearch] = useState('')
@@ -33,7 +38,7 @@ export function AddChannel({ setup, offersFor, pads, onSetup }: Props) {
   const choose = (channel: FieldChannel) => number ? put({ ...channel, number }) : setWaiting(channel)
   return <div ref={popover} id="lab-channel-list" popover="auto" role="dialog" aria-label="Add channel" className="popover lab-scope-popover"
     onToggle={event => {
-      if (event.newState === 'closed') { setSearch(''); setWaiting(null) }
+      if (event.newState === 'closed') { setSearch(''); setWaiting(null); hintStore?.clear(trackRef.current) }
       // On touch the keyboard would cover the list.
       else if (window.matchMedia('(pointer: fine)').matches) searchField.current?.focus()
     }}>
@@ -43,7 +48,7 @@ export function AddChannel({ setup, offersFor, pads, onSetup }: Props) {
       {pads && <PadState pads={pads} />}
       <label className="field-label">Find a signal<input ref={searchField} className="field-control" type="search" value={search} onChange={event => setSearch(event.target.value)} /></label>
       {offers.length ? <ul className="lab-scope-list">{offers.map(offer => <li key={offer.trace}>
-        <button type="button" className="list-row" onClick={() => choose(offer)}><span>{offer.label}</span><span className="muted">{offer.unit}</span></button>
+        <button type="button" className="list-row" {...boardHintProps(hintStore, () => hintOf?.(offer.trace) ?? null, { focusable: true, trackRef })} onClick={() => choose(offer)}><span>{offer.label}</span><span className="muted">{offer.unit}</span></button>
       </li>)}</ul> : <p className="muted">{search ? 'No signal with this name.' : 'Every signal of this run has a channel.'}</p>}
       {pads?.shown?.data && <PointForm data={pads.shown.data} trace={pads.trace} onAdd={trace => { if (!isUsed(trace)) choose(channelFor(1, trace, [], [])) }} />}
     </>}

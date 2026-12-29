@@ -104,3 +104,5 @@
   .lab-channel-name { min-height: var(--h-touch); }
   .lab-scope-step { min-width: var(--h-touch); }
 }
+.lab-cursor-row { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; border-radius: var(--radius-control); }
+@media (hover: hover) { .lab-cursor-row[data-board-linked='true']:hover { background: var(--color-hover); } }
