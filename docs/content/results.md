@@ -8,6 +8,10 @@ In **Lab → Circuit**, select a result under **Simulation results**. The line a
 
 Companion bench results carry a **Diagnostic** tag and do not gate manufacturing sign-off.
 
+For current and charge checks, read the direction shown with the result before
+interpreting a sign. Charge is calculated from solver samples in coulombs; it is
+not a physical measurement.
+
 In **Lab checks**, read **Requirement** beside a failure. **Assumed limit** means the design declares a target rather than a confirmed limit. It still counts as a failure. In this simulated dropout test, the converter gives 4.203 V against a 4.9 V minimum. Older results may only name the requirement.
 
 ![Failed regulation check with its assumed limit, negative margin and requirement text](shot:assumed-limit)

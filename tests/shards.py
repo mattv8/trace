@@ -12,7 +12,7 @@ MEASURED_S = {
     "test_converter_averaged.py": 120, "test_coupling_campaign.py": 120,
     "test_fields_engine.py": 110, "test_parasitics_plane.py": 110, "test_study_examples.py": 105,
     "test_esp32_accept_network.py": 95, "test_sim_record.py": 95,
-    "test_converter_start.py": 85, "test_field_jobs.py": 85, "test_field_lane.py": 85,
+    "test_converter_start.py": 85, "test_field_jobs.py": 130, "test_field_lane.py": 85,
     "test_converter_robustness.py": 80, "test_qualification.py": 80,
     "test_study_circuits.py": 75, "test_sim_allowance.py": 70,
     "test_converter_limit.py": 190, "test_converter_switching.py": 65, "test_esp32_netrun.py": 65,
@@ -24,13 +24,16 @@ MEASURED_S = {
     "test_garage_sensitivity.py": 40, "test_power_transients_examples.py": 40, "test_converter_campaign.py": 35,
     "test_converter_protection.py": 35, "test_esp32_accept_faults.py": 35,
     "test_mux_lab_parity.py": 35, "test_parasitics_raster.py": 35,
-    "test_pcbway.py": 35, "test_converter_connections.py": 30, "test_converter_timing.py": 30,
+    "test_pcbway.py": 95, "test_converter_connections.py": 30, "test_converter_timing.py": 30,
     "test_coupling_report.py": 30, "test_fields_exceptions.py": 30, "test_firmware_emulator_service.py": 30,
     "test_power_transients_first_instant.py": 30, "test_sim_matrix.py": 30, "test_converter_lmr36510.py": 25,
     "test_converter_operating.py": 25, "test_interconnect.py": 25, "test_mux_campaign.py": 25,
     "test_sim_thinning.py": 25, "test_converter_energy.py": 20, "test_device_buck.py": 20,
-    "test_esp32_accept.py": 20, "test_lab_runs.py": 20, "test_mux_voltage_timing.py": 20,
+    "test_esp32_accept.py": 20, "test_lab_runs.py": 20, "test_mux_voltage_timing.py": 20, "test_worker.py": 20,
     "test_lab_run_processes.py": 15, "test_lab_turns.py": 10,
+    "test_device_protected_path.py": 5, "test_assembly_checks.py": 1, "test_firmware_nina_qualification.py": 1,
+    "test_pcbway_nina_and_assembly.py": 1, "test_sim_charge_integrals.py": 1, "test_worker_termination.py": 1,
+    "test_sim_release.py": 2, "test_project_footprint_board.py": 1,
 }
 _OTHER_S = 2.2  # the mean of all other files
 

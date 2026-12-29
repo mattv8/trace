@@ -83,6 +83,12 @@ Use the full ordering code as the MPN. The supported parts are:
 | ESP32-WROOM-32UE-N4, -H4 | `esp32-wroom-32ue-n4` | 4 MiB |
 | ESP32-WROOM-32UE-N8, -H8 | `esp32-wroom-32ue-n8` | 8 MiB |
 | ESP32-WROOM-32UE-N16 | `esp32-wroom-32ue-n16` | 16 MiB |
+| NINA-W106-00B, NINA-W106-00B-01 | `nina-w106-00b` | 4 MiB |
+| NINA-W106-10B, NINA-W106-10B-00 | `nina-w106-10b` | 8 MiB |
+
+The NINA targets use `d0wd-v3` with `qemu-esp32`. Their pin mapping was
+checked against u-blox UBX-17065507-R17 Figure 3 and Tables 4 and 27. Coupled
+fake-circuit and QEMU checks do not verify physical boot or RF behavior.
 
 Flash commands are compared with the datasheet of the 4 MiB part only. A command
 that the emulator does not carry out like that part leaves a record of an

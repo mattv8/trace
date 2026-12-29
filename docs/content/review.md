@@ -6,6 +6,10 @@ Find out why each engineering warning is open, what closes it and who has to act
 
 Select **Checks**. It opens on **Review**. The summary keeps three results apart: **KiCad checks**, **Engineering review** and **Release package**. Clean KiCad checks do not complete the engineering review, and the review does not release the package.
 
+In Files, the package's **Checks gate** also separates **KiCad** from
+**Engineering decisions**. **Not checked** means the decisions have not been
+established, not that none are open.
+
 ## 2. See why an item is open
 
 Items are grouped by what they need, such as a measurement, a vendor answer, the project owner or a reviewer. Select an item to read its detail:

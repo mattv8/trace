@@ -448,6 +448,10 @@ def exercise_workspace(page: Page, label: str) -> None:
     summary = page.locator("#checks-summary")
     for part in ("kicad", "review", "package"):
         expect(summary.locator(f'[data-summary-part="{part}"]')).to_be_visible()
+    retry = summary.locator("#checks-kicad-retry")
+    if retry.count():
+        expect(retry).to_have_text("Run checks again")
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
     expect(page.locator("#checks-review-caveat")).to_contain_text("three separate results")
     expect(page.locator("#checks-review-list [data-review-item]").first).to_be_visible()
     exercise_review_choice(page)
@@ -478,6 +482,24 @@ def exercise_review_choice(page: Page) -> None:
 
 def exercise_package_chips(page: Page) -> None:
     expect(page.locator("#package-path [data-path-step]")).to_have_count(4)
+    actions = page.locator("#package-actions")
+    if actions.count():
+        expect(actions.locator("[data-action-evidence][data-action-responsible][data-action-step]").first).to_be_visible()
+    consequences = page.locator("#package-consequences")
+    if consequences.count():
+        expect(consequences.locator("[data-consequence]").first).to_be_visible()
+    blockers = page.locator("#package-blockers")
+    if blockers.count():
+        expect(blockers).to_be_visible()
+        expect(blockers.locator("summary")).to_have_count(0)
+    missing = page.locator("#package-submission-missing")
+    if missing.count():
+        expect(missing).to_contain_text("pcbway-submission.zip")
+    gate = page.locator('[data-gate-detail="checks"]')
+    if gate.count():
+        expect(gate.locator('[data-gate-part="kicad"]')).to_be_visible()
+        expect(gate.locator('[data-gate-part="decisions"]')).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
     for name in ("schematic.svg", "pcb.svg"):
         expect(page.locator(f'#files-panel [data-file-name="{name}"]')).to_be_visible()
     about_button = page.get_by_role("button", name="About this package")
@@ -593,6 +615,16 @@ def exercise_lab(page: Page, label: str) -> None:
     circuit = parts.get_by_role("button", name=re.compile(r"^Circuit"))
     circuit.click()
     expect(circuit).to_have_attribute("aria-pressed", "true")
+    model = page.locator("#lab-about-model")
+    if model.count():
+        set_fold(model, True)
+        ports = model.locator("#lab-ports")
+        if ports.count():
+            expect(ports.locator("#lab-ports-table [data-port-ref]").first).to_be_visible()
+        sources = model.locator("#lab-bench-sources")
+        if sources.count():
+            expect(sources.locator("[data-bench-source]").first).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
     page.reload(wait_until="domcontentloaded")
     open_view(page, "Lab")
     expect(circuit).to_have_attribute("aria-pressed", "true")

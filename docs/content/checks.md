@@ -6,6 +6,9 @@ Find out which connections or parts need attention on the selected revision.
 
 Select **Checks**, then **Run checks**. To see the rule findings, select **Findings** and choose a rule under **All rules**.
 
+If a transient KiCad stop shows **Run checks again**, select it to rerun. A timeout or
+an ordinary process exit needs investigation rather than that retry.
+
 ![A routed-path finding with supply and return summaries and a Show route link](shot:checks)
 
 ## 2. Follow up

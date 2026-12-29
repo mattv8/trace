@@ -127,7 +127,11 @@ component names a definition as `Project:jack`. For example:
 ```
 
 Rectangles start at their top left; pad positions are centres. Units are mm.
-Pads are `rect`, `circle` or `oval`; `drill` makes a plated hole. The source
+Pads are `rect`, `circle`, `oval` or `roundrect`; `roundrect_rratio` specifies
+the rounded-corner ratio. Pads can also declare `angle`, `solder_mask_margin`,
+`solder_paste_margin`, `solder_paste_margin_ratio` and `paste`. `drill` makes
+a plated hole. Generated footprints place the `F.Fab` reference at the body
+centre and add a pin-1 dot. The source
 is a citation, never a file to fetch. Record a sourced `decision` under
 `footprint-jack` after comparing it to the drawing. Removing the last use
 retires that decision into revision history unless an independent rule
@@ -137,6 +141,23 @@ For a KiCad mounting hole, bare `TestPoint_Pad_*` or fiducial, set
 `assembly` to `board-only` and map all numbered pads. An unnumbered hole
 has `pins: {}`. These features remain in the native checks, but the checklist
 lists them separately from purchased and placed parts.
+
+Assembly findings include `mask_web_narrow`, `thermal_holes_under_paste` and
+`assembly_export_mismatch`. They skip `board-only` parts. Export checks inspect
+artifact structure and completeness, not manufacturing suitability or geometric
+parity of the plots.
+
+Native `drc.json` and `parity.json` must agree. A disagreement leaves the
+native result unknown, blocks production and first-article release, and removes
+the submission ZIP. Skipped release cases are reported separately from failed
+assertions.
+
+Worker termination diagnostics distinguish memory, signal, timeout,
+cancelled, exit and unknown stops. KiCad reserves 896 MiB and uses the shared
+`kicad.lock`. A transient job can be retried through
+`POST /api/projects/{name}/jobs/{job_id}/retry` or hosted MCP `job_retry`;
+the Checks retry control is limited to transient stops other than timeout or
+exit. Files says "Run it again." when that control is applicable.
 
 Trace checks the distance from copper to the **drilled edge** separately
 from pad copper clearance. This includes round alignment holes and slotted
