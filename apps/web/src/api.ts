@@ -173,6 +173,7 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
   // A tab opened by one account must not approve or write personal notes for another.
   const accountHeaders = account ? { 'X-Trace-Account': account } : undefined
   return {
+    retryJob: async (name: string, jobId: string): Promise<Job> => (await request(`${projectPath(name)}/jobs/${encodeURIComponent(jobId)}/retry`, { method: 'POST' })).json(),
     systemNotes: async (signal?: AbortSignal): Promise<SystemNotes> => (await request('/api/system-notes', { headers: accountHeaders, ...(signal ? { signal } : {}) })).json(),
     systemNotesVersion: async (version: number): Promise<SystemNotesText> => (await request(`/api/system-notes/versions/${version}`, { headers: accountHeaders })).json(),
     saveSystemNotes: async (text: string, version: number): Promise<SystemNotes> => (await request('/api/system-notes', { method: 'POST', headers: accountHeaders, body: JSON.stringify({ text, version }) }, true)).json(),

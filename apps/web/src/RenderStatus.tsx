@@ -17,7 +17,7 @@ export function hasRenderNotice({ state, findingCount, unreachable, onChecks }: 
 export function RenderNotice({ state, findingCount, unreachable, onChecks }: RenderNoticeProps): ReactNode {
   let content: ReactNode
   if (unreachable) content = <><i className="status-dot error" aria-hidden="true" /><span className="render-notice-error">Can’t reach server</span></>
-  else if (state === 'failed') content = <><span className="render-notice-error">Render failed</span>{onChecks && <button className="btn" data-variant="link" onClick={onChecks}>View checks</button>}</>
+  else if (state === 'failed') content = <><span className="render-notice-error">Render stopped</span>{onChecks && <button className="btn" data-variant="link" onClick={onChecks}>View checks</button>}</>
   else if (state === 'ready' && findingCount > 0 && onChecks) content = <button className="btn" data-variant="link" onClick={onChecks}>{findingCount} {findingCount === 1 ? 'finding' : 'findings'}</button>
   else if (state === 'outdated') content = 'Renders out of date'
   else if (state === 'missing') content = 'No renders yet'

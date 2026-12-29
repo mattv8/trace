@@ -19,6 +19,34 @@ const qualification: FirmwareQualification = {
   status: 'blocked', rows: [row], blockers: [], fingerprint: 'fingerprint', can_review: true,
 }
 
+it('renders an action title once when stored details repeat it', () => {
+  const project = { name: 'board', revision: 'r', history: ['r'], jobs: [], design: { components: [] } } as unknown as Project
+  const view = { ...packageView(project), state: 'blocked' as const,
+    actions: [{ code: 'custom', step: 'checks', action: 'Run again.', details: ['Run again.', 'Run again. Follow-up', 'Extra detail', 'Extra detail'], count: 1 }],
+    blockers: [] }
+  const chips = { state: initialChipsState, actions: {} } as unknown as ReturnType<typeof useChips>
+  const html = renderToStaticMarkup(<Package project={project} api={{} as ReturnType<typeof createApi>} firmware={{ qualification, error: '', reload: () => undefined }} chips={chips} view={view} requestedRevision="r" busy={false} onRun={() => undefined} onDownload={() => undefined} onSelectRef={() => undefined} />)
+  const actions = html.slice(html.indexOf('id="package-actions"'))
+  expect(actions.match(/Run again\./g)).toHaveLength(1)
+  expect(actions.match(/Follow-up/g)).toHaveLength(1)
+  expect(actions.match(/Extra detail/g)).toHaveLength(1)
+})
+
+it('distinguishes missing submission and open action rows', () => {
+  const project = { name: 'board', revision: 'r', history: ['r'], jobs: [], design: { components: [] } } as unknown as Project
+  const view = { ...packageView(project), state: 'blocked' as const, missingSubmission: true,
+    blockers: [{ code: 'submission_missing', step: 'submission_package', message: 'Missing' }],
+    actions: [{ code: 'submission_missing', step: 'submission_package', action: 'Run again', count: 1 }],
+    consequences: [{ code: 'submission_withheld', message: 'Review only' }] }
+  const chips = { state: initialChipsState, actions: {} } as unknown as ReturnType<typeof useChips>
+  const html = renderToStaticMarkup(<Package project={project} api={{} as ReturnType<typeof createApi>} firmware={{ qualification, error: '', reload: () => undefined }} chips={chips} view={view} requestedRevision="r" busy={false} onRun={() => undefined} onDownload={() => undefined} onSelectRef={() => undefined} />)
+  expect(html).toContain('id="package-submission-missing"')
+  expect(html.match(/data-blocker-code="submission_missing"/g)).toHaveLength(1)
+  expect(html).toContain('id="package-consequences"')
+  expect(html).toMatch(/data-action-step="submission_package"><span class="badge" data-status="warning">Open<\/span>/)
+  expect(html).not.toContain('data-gate-detail="checks"')
+})
+
 it('labels the actual first-article files and reports excluded references', () => {
   const project = { name: 'board', revision: 'r', history: ['r'], jobs: [], design: { components: [] } } as unknown as Project
   const view = { ...packageView(project), state: 'eligible' as const, release: 'first_article' as const, excluded: ['H1'], submissionFiles: ['pcbway-first-article.zip'] }
@@ -119,7 +147,7 @@ it('renders the ordered path, state, details and package information', () => {
     if (id === 'firmware') expect(markup).toMatch(/<\/details><div id="package-firmware-about"/)
   }
   const blocked = render({ ...view, state: 'blocked', blockers: [{ code: 'x', message: 'Blocked', step: 'checks' }] })
-  expect(blocked).toMatch(/<section id="package-blockers"><h5 class="package-panel-title">Blockers<\/h5>/)
+  expect(blocked).toMatch(/<section id="package-blockers"><h5 class="package-panel-title">All gate findings/)
   expect(blocked.match(/<section id="package-blockers">[\s\S]*?<\/section>/)?.[0]).not.toContain('<summary')
   expect(html).not.toContain('id="package-chips-about"')
   expect(html).toMatch(/id="package-summary" class="sr-only" aria-live="polite"/)

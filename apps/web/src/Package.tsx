@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { copyLabel, currentRevision, groupBlockers, packagePath, packageRunGuard, packageStateBadge, pathStepTone, statusWord } from './package'
+import { copyLabel, currentRevision, engineeringDecisionCount, groupBlockers, packagePath, packageRunGuard, packageStateBadge, pathStepTone, statusWord } from './package'
 import { Icon } from './EditorShell'
+import { MetaRow } from './MetaRow'
 import { InfoTip, InfoTipButton, InfoTipNote } from './InfoTip'
 import type { CopyState, PackageView, PathStep as PathStepModel } from './package'
 import type { Project } from './types'
@@ -44,6 +45,10 @@ function stepBadge(status: PackageView['steps'][number]['status']) {
   if (status === 'fail') return 'fail'
   if (status === 'skipped' || status === 'queued') return 'neutral'
   return 'warning'
+}
+
+function caseNames(cases: string[]): ReactNode {
+  return <>{cases.slice(0, 2).map((name, index) => <Fragment key={name}>{index > 0 && ', '}<span className="mono">{name}</span></Fragment>)}{cases.length > 2 && ` and ${cases.length - 2} more`}</>
 }
 
 function PathStep({ step, number, titleId, tip, forceOpen, children }: { step: PathStepModel; number: number; titleId?: string; tip?: { id: string; label: string; content: ReactNode }; forceOpen?: boolean; children: ReactNode }) {
@@ -102,6 +107,7 @@ export function Package({ project, api, firmware, chips, view, requestedRevision
   const path = packagePath(view, firmware, chips.state)
   const chipsTip = chipTipContent(chips.state)
   const refsLinkable = view.state !== 'stale'
+  const decisions = engineeringDecisionCount(view.actions ?? [])
   const run = () => {
     if (!guard.enabled || readOnly || (release === 'first_article' && !approved)) return
     const generation = context.current.generation
@@ -150,12 +156,27 @@ export function Package({ project, api, firmware, chips, view, requestedRevision
     {view.steps.length ? <ol id="package-steps" role="list">
       {view.steps.map((step) => <li className="package-step" data-gate-step={step.id} key={step.id}>
         <div className="package-step-heading"><span>{step.label}</span><span className="badge" data-status={stepBadge(step.status)}>{statusWord(step.status)}</span></div>
+        {step.id === 'checks' && view.nativeChecks && <dl className="kv" data-gate-detail="checks">
+          <dt data-gate-part="kicad">KiCad</dt><dd><span className="badge" data-status={view.nativeChecks?.state === 'clean' ? 'pass' : 'warning'}>{view.nativeChecks?.state === 'clean' ? 'Clean' : view.nativeChecks?.state === 'findings' ? 'Findings' : 'Unknown'}</span>
+            <MetaRow items={[`ERC ${view.nativeChecks?.erc ?? 'unknown'}`, `DRC ${view.nativeChecks?.drc ?? 'unknown'}`, `Parity ${view.nativeChecks?.parity ?? 'unknown'}`]} /></dd>
+          <dt data-gate-part="decisions">Engineering decisions</dt><dd><span className="badge" data-status={decisions ? 'warning' : view.nativeChecks.state === 'unknown' ? 'neutral' : 'pass'}>{decisions ? `${decisions} open` : view.nativeChecks.state === 'unknown' ? 'Not checked' : 'None'}</span></dd>
+        </dl>}
+        {step.status === 'skipped' && !!step.skipped?.length && <dl className="kv" data-gate-detail="skipped">{step.skipped.map(group => <Fragment key={group.cause}><dt>{group.cause}</dt><dd>{group.cases.length} release cases not run: {caseNames(group.cases)}</dd></Fragment>)}</dl>}
+        {step.status === 'fail' && step.failedCases && <p>{step.failedCases.failed} of {step.failedCases.total} release cases failed an assertion: {caseNames(step.failedCases.cases)}</p>}
         {step.detail && <span className="muted">{step.detail}</span>}
       </li>)}
     </ol> : <p id="package-path-run-empty" className="muted">Blockers from a run are listed here.</p>}
-    {!!view.blockers.length && <section id="package-blockers"><h5 className="package-panel-title">Blockers</h5>
-      <div id="package-blocker-list" role="list">{groupBlockers(view.blockers).map(({ key, blocker, count }) => <div className="record-row" role="listitem" data-blocker-code={blocker.code} data-blocker-key={key} key={key}>
-        <span className="badge" data-status="fail">Blocked</span>
+    {!!view.actions?.length && <section id="package-actions"><h5 className="package-panel-title">Actions <span className="badge" data-status="neutral" data-variant="count">{view.actions.length}</span></h5>
+      <div id="package-action-list" role="list">{view.actions.map(action => <div className="record-row" role="listitem" key={JSON.stringify([action.evidence_id || action.code, action.responsible, action.step])} data-action-evidence={action.evidence_id || action.code} data-action-responsible={action.responsible || ''} data-action-step={action.step}>
+        <span className="badge" data-status="warning">Open</span>
+        <div><p>{action.action}</p>{[...new Set((action.details ?? []).map(detail => detail.startsWith(action.action) ? detail.slice(action.action.length).trim() : detail.trim()).filter(Boolean))].map(detail => <p key={detail}>{detail}</p>)}<MetaRow items={[`Responsible: ${action.responsible || 'Not assigned'}`, view.steps.find(step => step.id === action.step)?.label || action.step, <span className="mono">{action.evidence_id || action.code}</span>]} /></div>
+        <div>{[...new Set([...(action.refs ?? []), ...(action.ref ? [action.ref] : [])])].map(ref => refsLinkable ? <button key={ref} className="btn mono" data-variant="link" type="button" onClick={() => onSelectRef(ref)} aria-label={`Show ${ref} on PCB`}>{ref} ↗</button> : <span key={ref} className="mono">{ref}</span>)}</div>
+      </div>)}</div>
+    </section>}
+    {!!view.consequences?.length && <section id="package-consequences">{view.consequences.map(item => <p data-consequence={item.code} key={item.code}><span className="badge" data-status="neutral">Expected</span> {item.message}</p>)}</section>}
+    {!!view.blockers.length && <section id="package-blockers"><h5 className="package-panel-title">All gate findings, including actions <span className="badge" data-status="neutral" data-variant="count">{view.blockers.length}</span></h5>
+      <div id="package-blocker-list" role="list">{groupBlockers(view.blockers).map(({ key, blocker, count }) => <div className="record-row" role="listitem" data-blocker-code={blocker.code} data-blocker-key={key} data-blocker-role={blocker.code === 'submission_withheld' ? 'consequence' : (view.actions ?? []).some(action => (action.evidence_id || action.code) === (blocker.evidence_id || blocker.code) && action.step === blocker.step && (action.responsible || '') === (blocker.responsible || '')) ? 'action' : 'finding'} key={key}>
+        <span className="badge" data-status={blocker.code === 'submission_withheld' ? 'neutral' : 'fail'}>{blocker.code === 'submission_withheld' ? 'Expected' : 'Blocked'}</span>
         <div><strong className="mono">{blocker.code}</strong>{count > 1 && <span className="muted">{`× ${count}`}</span>}<p>{blocker.message}</p></div>
         {blocker.ref && (refsLinkable
           ? <button className="btn mono" data-variant="link" onClick={() => onSelectRef(blocker.ref!)} aria-label={`Show ${blocker.ref} on PCB`}>{blocker.ref} ↗</button>
@@ -164,6 +185,7 @@ export function Package({ project, api, firmware, chips, view, requestedRevision
     </section>}
     </PathStep>
     <PathStep step={path[3]} number={4}>
+    {view.missingSubmission && <div className="record-row" id="package-submission-missing"><span className="badge" data-status="fail">Missing</span><div><span className="mono">pcbway-submission.zip</span><p>The checks passed, but the run produced no submission ZIP. Run again. If it repeats, report it.</p></div></div>}
     {view.state === 'eligible' && <section id="package-submission"><h5 className="package-panel-title">{view.release === 'first_article' ? 'First article' : 'Submission files'}</h5>
       <p id="package-disclaimer" className="muted">Exports are not a certification. Independent engineering review is still required. No order is placed.</p>
       {view.release === 'first_article' && <p id="package-prototype-warning">Prototype only. Not for production.</p>}
@@ -171,7 +193,7 @@ export function Package({ project, api, firmware, chips, view, requestedRevision
     </section>}
     {!!view.excluded?.length && <p id="package-excluded">Excluded from assembly: <span className="mono">{view.excluded.join(', ')}</span></p>}
     {!!view.reviewFiles.length && <section id="package-review"><h5 className="package-panel-title">Review files</h5>
-      <p className="muted">Review only. Not for ordering.{view.state === 'stale' && view.evidenceRevision && ` Made for ${view.evidenceRevision.slice(0, 12)}.`}</p>
+      <p className="muted">Not for ordering.{view.state === 'stale' && view.evidenceRevision && ` Made for ${view.evidenceRevision.slice(0, 12)}.`}</p>
       <FileList id="package-review-files" files={view.reviewFiles} jobId={view.jobId} onDownload={onDownload} />
     </section>}
     {!view.submissionFiles.length && !view.reviewFiles.length && <p id="package-path-files-empty" className="muted">Available after a run.</p>}

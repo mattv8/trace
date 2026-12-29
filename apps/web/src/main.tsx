@@ -825,6 +825,23 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       setStartingJobs(next)
     }
   }
+  async function retryKicad(jobId: string) {
+    if (!canWrite || !project) return
+    const targetName = project.name
+    if (startingJobsRef.current[targetName] || startingHomeRendersRef.current[targetName]) return
+    startingJobsRef.current = { ...startingJobsRef.current, [targetName]: 'checks' }
+    setStartingJobs(startingJobsRef.current); setError('')
+    try {
+      await api.retryJob(targetName, jobId)
+      refreshData()
+      review.retry()
+    } catch (err) { handleError(err) } finally {
+      const next = { ...startingJobsRef.current }
+      delete next[targetName]
+      startingJobsRef.current = next
+      setStartingJobs(next)
+    }
+  }
   async function download(jobId: string, file: string) {
     try {
       const blob = await load(jobId, file)
@@ -965,6 +982,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
             readOnly={!canWrite}
             running={project.jobs.some(job => job.kind === 'checks' && job.revision === project.revision && (job.status === 'queued' || job.status === 'running'))}
             onRun={() => void startJob('checks')}
+            onRetryKicad={jobId => void retryKicad(jobId)}
             onPackage={() => activateTab('Files')}
             onSelect={ref => { selectRef(ref); setTab('PCB') }}
             onShowRoute={showRoute}

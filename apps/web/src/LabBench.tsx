@@ -2,7 +2,7 @@ import { useCallback, useRef, useState, type CSSProperties } from 'react'
 import { FieldBoard } from './FieldBoard'
 import { FieldStatus } from './FieldStatus'
 import type { FieldBoardProps } from './FieldBoard'
-import type { LabReport } from './lab'
+import type { LabReport, TraceDisplayMeta } from './lab'
 import { areFieldsPending } from './labCircuitState'
 import { readLabState, writeLabState } from './labPart'
 import type { BoardMode } from './labPart'
@@ -22,6 +22,7 @@ export type BenchBoard = Pick<FieldBoardProps, 'field' | 'layout' | 'load' | 'se
 type LabBenchProps = Pick<FieldBoardProps, 'project' | 'canRun' | 'onConnectGenerator'> & {
   board: BenchBoard
   report: LabReport
+  traceMeta?: Record<string, TraceDisplayMeta>
   /** False for a run that is not stored, which never gets fields. */
   canHaveFields: boolean
   /** The first moment after a run of this page. */
@@ -86,7 +87,7 @@ function useBenchDividers(hasEvents: boolean, isVisible: boolean, showsPlaces: b
 const handleProps = ({ value, defaultValue, min, max, onResize, onResizeTo, onResizeEnd, onResizeCancel, onResizeReset }: ResizablePaneState) =>
   ({ value, defaultValue, min, max, onResize, onResizeTo, onResizeEnd, onResizeCancel, onResizeReset })
 
-export function LabBench({ board, report, canHaveFields, isStarting, storageKey, project, canRun, onConnectGenerator }: LabBenchProps) {
+export function LabBench({ board, report, traceMeta, canHaveFields, isStarting, storageKey, project, canRun, onConnectGenerator }: LabBenchProps) {
   const { field } = board
   const [mode, setMode] = useState<BoardMode>(() => readLabState(storageKey).boardMode ?? 'traces')
   const [placesHost, setPlacesHost] = useState<HTMLElement | null>(null)
@@ -132,7 +133,7 @@ export function LabBench({ board, report, canHaveFields, isStarting, storageKey,
         {boardHeight.active && <ResizeHandle id="lab-board-height-resize" controls="lab-bench-board" direction="vertical" ariaLabel={showsPlaces ? 'Resize board and places' : 'Resize board and scope'} valueUnit="pixels" {...handleProps(boardHeight)} heir={STATUS_LINE} />}
         {!isPhone && places}
         {columns.active && <ResizeHandle id="lab-bench-resize" controls="lab-bench-board" direction="horizontal" ariaLabel="Resize board and scope" valueUnit="percent" {...handleProps(columns)} stickyGrip />}
-        <LabScope report={report} field={field} general eventsHost={eventsHost} />
+        <LabScope report={report} traceMeta={traceMeta} field={field} general eventsHost={eventsHost} />
       </div>
       {isPhone && places}
     </div>

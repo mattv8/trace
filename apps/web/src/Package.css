@@ -34,7 +34,7 @@ details[open] > .package-path-summary::after { rotate: 45deg; }
 @media (max-width: 719px) { #package-firmware-rows .package-firmware-row { grid-template-columns: minmax(0, 1fr); } }
 .package-step > .badge, #package-blocker-list .badge { justify-self: start; }
 #package-blocker-list .badge { align-self: start; }
-#package-blocker-list p { margin: var(--space-1) 0 0; }
+#package-blocker-list p, #package-actions p { margin: var(--space-1) 0 0; }
 #package-review p, #package-submission p { margin: 0 0 var(--space-2); }
 #package-chips { min-width: 0; }
 #package-chips > p, #package-chips > .banner { margin: var(--space-2) 0 0; }

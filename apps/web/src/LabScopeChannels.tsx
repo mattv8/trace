@@ -4,6 +4,7 @@ import { flushSync } from 'react-dom'
 import { Icon } from './EditorShell'
 import type { FieldChannel } from './fieldApi'
 import type { FieldClock } from './fieldClock'
+import type { TraceDisplayMeta } from './lab'
 import {
   AUTOMATIC, changeSettings, channelColor, otherStyle, removeChannel, setChannel, toggleChannel,
   type ChannelNumber, type ScopeSetup, type ScopeSignal,
@@ -35,6 +36,7 @@ function CursorValue({ signal, clock, whole, units }: { signal: ScopeSignal; clo
 }
 
 type Props = {
+  traceMeta?: Record<string, TraceDisplayMeta>
   setup: ScopeSetup
   onSetup: (setup: ScopeSetup) => void
   /** What may become a channel, as channels with this number. */
@@ -70,9 +72,10 @@ export function signalButtons(others: ScopeTrace[], shown: string[], isOpen: boo
   }
 }
 
-export function ScopeChannels({ setup, onSetup, offersFor, others, onOther, traces, signals, pads, isBesideBoard, stateOf, onRetry, hint, clock, whole, units, hintStore, hintOf }: Props) {
+export function ScopeChannels({ traceMeta, setup, onSetup, offersFor, others, onOther, traces, signals, pads, isBesideBoard, stateOf, onRetry, hint, clock, whole, units, hintStore, hintOf }: Props) {
   const trackRef = useRef<BoardHint | null>(null)
   useEffect(() => () => hintStore?.clear(trackRef.current), [hintStore])
+  const directionPrefix = useId()
   const [opened, setOpened] = useState<ChannelNumber | null>(null)
   const [moreSignals, setMoreSignals] = useState(false)
   const buttons = signalButtons(others, setup.others, moreSignals)
@@ -98,9 +101,13 @@ export function ScopeChannels({ setup, onSetup, offersFor, others, onOther, trac
         const focusProps = boardHintProps(hintStore, () => hintOf?.(trace, number) ?? null, { focusable: true, trackRef })
         const onFocus = 'onFocus' in focusProps ? focusProps.onFocus : undefined
         const onBlur = 'onBlur' in focusProps ? focusProps.onBlur : undefined
+        const direction = traceMeta?.[signal?.name ?? trace]?.direction
+        const directionId = `${directionPrefix}-channel-${number}`
+        const buttonLabel = `${shown ? 'Hide' : 'Show'} ${label}${direction ? `. ${direction}` : ''}`
         return <span key={number} className="lab-channel" data-lab-channel={number} {...boardHintProps(hintStore, () => hintOf?.(trace, number) ?? null, { trackRef })}>
-          <button type="button" className="lab-channel-name" data-channel-trace={trace} aria-pressed={shown} title={shown ? `Hide ${label}` : `Show ${label}`} onFocus={onFocus} onBlur={onBlur} onClick={() => onSetup(toggleChannel(setup, number))}>
-            <b style={{ color: channelColor(number) }}>{number}</b><span>{label}</span></button>
+          <button type="button" className="lab-channel-name" data-channel-trace={trace} aria-pressed={shown} title={buttonLabel} aria-describedby={direction ? directionId : undefined} onFocus={onFocus} onBlur={onBlur} onClick={() => onSetup(toggleChannel(setup, number))}>
+            <b style={{ color: channelColor(number) }}>{number}</b>{' '}<span>{label}</span></button>
+          {direction && <span id={directionId} className="sr-only">{direction}</span>}
           {bandwidth && <span className="badge" data-status="neutral" data-variant="tag">{formatSi(bandwidth, 'Hz')}</span>}
           {shown ? <ChannelState status={stateOf(channel)} label={label} onRetry={() => onRetry(trace)} /> : <span className="muted lab-channel-value">Hidden</span>}
           {signal && <CursorValue signal={signal} clock={clock} whole={whole} units={units} />}
@@ -115,10 +122,13 @@ export function ScopeChannels({ setup, onSetup, offersFor, others, onOther, trac
         {buttons.traces.map(trace => {
           const isShown = setup.others.includes(trace.name)
           const { color, dash } = otherStyle(traces, trace.name)
-          return <button key={trace.name} className="btn lab-legend-button" data-variant="secondary" type="button" aria-pressed={isShown} onClick={event => press(trace, event.currentTarget)}>
+          const direction = traceMeta?.[trace.name]?.direction
+          const label = direction ? `${trace.name}. ${direction}` : undefined
+          const directionId = `${directionPrefix}-signal-${encodeURIComponent(trace.name)}`
+          return <span key={trace.name}><button className="btn lab-legend-button" data-variant="secondary" type="button" aria-pressed={isShown} title={label} aria-describedby={direction ? directionId : undefined} onClick={event => press(trace, event.currentTarget)}>
             <svg aria-hidden="true" width="22" height="10"><line x1="0" x2="22" y1="5" y2="5" style={{ stroke: color }} strokeWidth="2" strokeDasharray={dash} /></svg>
             {trace.name}
-          </button>
+          </button>{direction && <span id={directionId} className="sr-only">{direction}</span>}</span>
         })}
         </span>
         {buttons.label && <button id="lab-more-signals" type="button" className="btn" data-variant="secondary" aria-expanded={moreSignals} aria-controls="lab-signal-group" onClick={() => setMoreSignals(!moreSignals)}>

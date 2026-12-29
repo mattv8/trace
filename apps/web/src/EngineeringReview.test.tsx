@@ -26,6 +26,19 @@ function review(items: ReviewItem[], handoff = '# Handoff'): ProjectReview {
 const ready = (data: ProjectReview): EngineeringReviewState => ({ status: 'ready', review: data, retry: () => {}, chosen: null, choose: () => {} })
 const panelHtml = (state: EngineeringReviewState) => renderToStaticMarkup(<ReviewPanel review={state} onOpenRef={() => {}} onShowFindings={() => {}} />)
 
+it('offers retry only for transient non-timeout termination to writable users', () => {
+  const data = review([])
+  data.kicad = { ...data.kicad, state: 'unknown', termination: { kind: 'memory', step: 'drc.json', transient: true } }
+  const renderSummary = (readOnly = false) => renderToStaticMarkup(<ReviewSummary review={ready(data)} pkg={null} running={false} readOnly={readOnly} onRetryKicad={() => {}} onShowFindings={() => {}} onPackage={() => {}} />)
+  expect(renderSummary()).toContain('id="checks-kicad-retry"')
+  const running = renderToStaticMarkup(<ReviewSummary review={ready(data)} pkg={null} running readOnly={false} onRetryKicad={() => {}} onShowFindings={() => {}} onPackage={() => {}} />)
+  expect(running).toMatch(/id="checks-kicad-retry"[^>]*disabled=""/)
+  expect(running).toContain('aria-live="polite">Running…')
+  expect(renderSummary(true)).not.toContain('id="checks-kicad-retry"')
+  data.kicad.termination = { kind: 'timeout', step: 'drc.json', transient: true }
+  expect(renderSummary()).not.toContain('id="checks-kicad-retry"')
+})
+
 it('shows routed-path and release-coverage finding details', () => {
   const page = panelHtml(ready(review([item({
     id: 'finding:routed_path',

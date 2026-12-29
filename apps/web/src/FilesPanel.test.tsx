@@ -17,6 +17,12 @@ const render = (jobs: Job[], withPackage = false, history = [revision], canWrite
 }
 
 describe('FilesPanel', () => {
+  it('only suggests retry for transient stops other than timeout and exit', () => {
+    for (const [kind, transient, retry] of [['memory', true, true], ['memory', false, false], ['timeout', true, false], ['exit', true, false]] as const) {
+      const failed: Job = { ...job('failed', []), kind: 'preview', status: 'failed', termination: { kind, transient, step: 'render' } }
+      expect(render([failed]).includes('Run it again.')).toBe(retry)
+    }
+  })
   it('shows a historical sign-off with no recorded signer', () => {
     const signed = {
       ...job('anonymous', []), kind: 'manufacturing',

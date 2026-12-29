@@ -15,6 +15,10 @@ export function coverageRows(coverage: LabCoverage | undefined): CoverageRow[] {
   const total = coverage?.total
   const paired = typeof resolved === 'number' && typeof total === 'number'
   return Object.entries(coverage ?? {}).flatMap(([key, value]): CoverageRow[] => {
+    if (key === 'port_only') {
+      const ports = coverage?.port_only
+      return ports ? [{ key, label: 'Port-only bindings', value: `${ports.total} (${ports.on_probed_rails} on probed rails)`, numeric: false, warning: ports.on_probed_rails > 0 }] : []
+    }
     if (paired && key === 'total') return []
     if (paired && key === 'resolved') return [{ key, label: 'Resolved', value: `${resolved} of ${total}`, numeric: false, warning: resolved < total }]
     const label = coverageLabels[key] ?? humanize(key)
@@ -22,7 +26,7 @@ export function coverageRows(coverage: LabCoverage | undefined): CoverageRow[] {
       const refs = value.map(String)
       return [{ key, label, value: refs.length ? `${refs.length} (${refs.join(', ')})` : '0', numeric: false, warning: refs.length > 0 }]
     }
-    if (typeof value === 'object' && value !== null) {
+    if (typeof value === 'object' && value !== null && 'covered' in value) {
       const { covered, total } = value
       if (!Number.isFinite(covered) || !Number.isFinite(total)) return []
       return [{ key, label, value: `${covered} of ${total}`, numeric: false, warning: covered < total }]

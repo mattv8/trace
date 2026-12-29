@@ -17,6 +17,9 @@ function render(checks: LabCheck[], general = true, overrides: Partial<LabReport
 }
 
 describe('amountText', () => {
+  it('formats signed charge with SI prefixes', () => {
+    expect(plain(amountText(-0.000001, 'C'))).toBe('−1 µC')
+  })
   it('writes SI prefixes with four digits', () => {
     expect(plain(amountText(2.1982037515, 's'))).toBe('2.198 s')
   })
@@ -84,6 +87,14 @@ describe('marginText', () => {
 })
 
 describe('LabChecks', () => {
+  it('shows charge kind, window and sign in both layouts', () => {
+    const check: LabCheck = { ...duration, metric: 'excess_charge', threshold: 0.002, unit: 'C', value: -0.000001, window_s: [0.001, 0.002], sign_convention: 'Positive: probe reference' }
+    for (const html of [render([check]), render([check], false)]) {
+      expect(plain(html)).toContain('Excess above 2 mA')
+      expect(plain(html)).toContain('1 to 2 ms')
+      expect(html).toContain('Positive: probe reference')
+    }
+  })
   it('shows the stated requirement and its assumption without changing a failed verdict', () => {
     const check: LabCheck = { ...duration, status: 'fail', requirement_text: 'Provisional limit', assumed: true }
     for (const html of [render([check]), render([check], false)]) {

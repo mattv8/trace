@@ -113,6 +113,7 @@ function Limitations({ items, openly }: { items: string[]; openly: boolean }) {
 }
 
 function RunDetails({ report, models, notes, limitations, comparison, open }: { report: LabReport; models: ModelLine[]; notes: ResultNotes; limitations: string[]; comparison: string; open: boolean }) {
+  const otherModels = report.coverage?.port_only ? models.filter(model => model.label !== 'pin map only') : models
   return <section id="lab-run-details" className="lab-run-details" aria-label="Run details" hidden={!open}>
     <div className="lab-details-columns">
       <dl className="kv">
@@ -120,9 +121,9 @@ function RunDetails({ report, models, notes, limitations, comparison, open }: { 
         <dt>Revision</dt><dd className="mono">{report.revision.slice(0, SHORT_DIGEST)}</dd>
         {report.purpose === 'diagnostic' && <><dt>Suite</dt><dd>Diagnostic{report.diagnostic_suite_digest && <> <span className="mono" title={report.diagnostic_suite_digest}>{report.diagnostic_suite_digest.slice(0, SHORT_DIGEST)}</span></>}</dd></>}
         {report.waveform_sha256 && <><dt>Waveform</dt><dd className="mono" title={report.waveform_sha256}>{report.waveform_sha256.slice(0, SHORT_DIGEST)}</dd></>}
-        {models.length > 0 && <><dt>Models</dt><dd>{models.map((model, index) => <Fragment key={model.label}>
+        {(otherModels.length > 0 || !!report.coverage?.port_only?.total) && <><dt>Models</dt><dd>{otherModels.map((model, index) => <Fragment key={model.label}>
           {index > 0 && ', '}<span className={model.missing ? 'lab-warning' : undefined}>{model.count} {model.label}</span>
-        </Fragment>)}</dd></>}
+        </Fragment>)}{(report.coverage?.port_only?.total ?? 0) > 0 && <>{otherModels.length > 0 && ', '}{report.coverage?.port_only?.total} port-only</>}</dd></>}
       </dl>
       <div className="lab-details-notes">
         {notes.corrections.length > 0 && <section id="lab-model-corrections">
@@ -157,10 +158,11 @@ function RunDetails({ report, models, notes, limitations, comparison, open }: { 
 
 /** The result of the page: its line, then, in full, what concerns this run, then the run's details when there is a report. */
 export function LabResultHeader({ line, report, models, notes, limitations, comparison, differences, faultCase, stimulus, onReuse, detailsOpen, onToggleDetails }: LabResultHeaderProps) {
+  const probedPorts = report?.coverage?.port_only?.on_probed_rails ?? 0
   return <section id="lab-result-header" className="panel" hidden={!line && !notes.run.length}>
     <div className="lab-result-line">
       {/* It also stands here while it is empty: a live region tells only of what changes after it was added. */}
-      <div id="lab-run-summary" className="lab-run-summary" aria-live="polite">{line && <LineSummary line={line} />}</div>
+      <div id="lab-run-summary" className="lab-run-summary" aria-live="polite">{line && <LineSummary line={line} />}{probedPorts > 0 && <span className="badge" data-status="warning">{probedPorts} {probedPorts === 1 ? 'port' : 'ports'} without behavior</span>}</div>
       {line?.source && <span className="muted"><MetaRow items={[line.source, line.age].filter(Boolean)} /></span>}
       {report && <DetailsToggle corrections={notes.corrections.length} open={detailsOpen} onToggle={onToggleDetails} />}
     </div>

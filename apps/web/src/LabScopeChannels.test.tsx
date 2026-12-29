@@ -5,6 +5,9 @@ import * as boardHint from './boardHint'
 import { createFieldClock } from './fieldClock'
 import { ScopeChannels, signalButtons } from './LabScopeChannels'
 import { AddChannel } from './LabScopeAdd'
+import { ScopeReadout } from './LabScopeReadout'
+import { probeMetadata } from './LabCircuitPart'
+import type { LabInfo } from './lab'
 
 const hooks = vi.hoisted(() => ({ active: false }))
 vi.mock('react', async importOriginal => {
@@ -113,4 +116,61 @@ it('clears the active offer hint when the popover closes', () => {
     popover.props.onToggle({ newState: 'closed' })
     expect(store.get()).toBeNull()
   } finally { hooks.active = false }
+})
+
+describe('probe metadata', () => {
+  it('keeps the visible channel name and describes its direction', () => {
+    const props = {
+      setup: { channels: [{ number: 1, label: 'VOUT', trace: 'i', shown: true, unit: 'A' }], settings: {}, others: [] },
+      onSetup: () => {}, offersFor: () => [], others: [], onOther: () => {}, traces: [], signals: [],
+      pads: null, isBesideBoard: false, stateOf: () => 'ready', onRetry: () => {}, hint: '',
+      clock: {}, whole: [0, 1], units: {}, traceMeta: { i: { direction: 'Positive into U1' } },
+    } as unknown as ComponentProps<typeof ScopeChannels>
+    const html = renderToStaticMarkup(<ScopeChannels {...props} />)
+    expect(html).toMatch(/data-channel-trace="i"[^>]*aria-describedby="([^"]+)"[^>]*><b[^>]*>1<\/b> <span>VOUT<\/span>/)
+    expect(html).not.toContain('aria-label="Hide VOUT')
+    expect(html).toContain('class="sr-only">Positive into U1</span>')
+  })
+
+  it('includes both current reference directions in button titles and accessible names', () => {
+    const traces = ['device', 'branch'].map(name => ({ name, unit: 'A', values: [0, 1] }))
+    const directions = ['Positive: from the board into U1 (input)', 'Positive: reference direction through V1 (+ to − branch)']
+    const info = {
+      benches: [{ id: 'bench', probes: [
+        { id: 'device', kind: 'device_current', ref: 'U1', observable: 'input' },
+        { id: 'branch', kind: 'current', source: 'V1' },
+      ] }], models: [],
+    } as unknown as LabInfo
+    const props = {
+      setup: { channels: [], settings: {}, others: traces.map(trace => trace.name) },
+      onSetup: () => {}, offersFor: () => [], others: traces, onOther: () => {}, traces, signals: [],
+      pads: null, isBesideBoard: false, stateOf: () => 'ready', onRetry: () => {}, hint: '',
+      clock: {}, whole: [0, 1], units: {},
+      traceMeta: probeMetadata(info, 'bench'),
+    } as unknown as ComponentProps<typeof ScopeChannels>
+    const html = renderToStaticMarkup(<ScopeChannels {...props} />)
+    for (const direction of directions) {
+      expect(html).toContain(`title="${traces[directions.indexOf(direction)].name}. ${direction}"`)
+      expect(html).toContain('aria-describedby=')
+      expect(html).toContain(`class="sr-only">${direction}</span>`)
+    }
+  })
+
+  it('shows protected path state labels beside their codes', () => {
+    const labels = ['Off', 'Slewing', 'On', 'Limiting', 'Reverse blocked', 'Fault latched', 'Retry wait']
+    const info = {
+      benches: [{ id: 'bench', probes: [{ id: 'state', kind: 'device_state', ref: 'U1', observable: 'state' }] }],
+      models: [{ ref: 'U1', model: 'protected_path' }],
+    } as unknown as LabInfo
+    const clock = createFieldClock()
+    for (const [code, label] of labels.entries()) {
+      const props = {
+        signals: [{ id: 'state', name: 'state', unit: '', x: [0, 1], values: [code, code], number: null }],
+        clock, cursorB: null, view: { whole: [0, 1], window: [0, 1] },
+        units: { axis: 's', si: false, isTime: true }, hint: '', waiting: [],
+        traceMeta: probeMetadata(info, 'bench'),
+      } as unknown as ComponentProps<typeof ScopeReadout>
+      expect(renderToStaticMarkup(<ScopeReadout {...props} />)).toContain(`${code} (${label})`)
+    }
+  })
 })

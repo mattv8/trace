@@ -4,6 +4,13 @@ import type { Project } from './types'
 import { openRun } from './labOpenRunsTestRuns'
 import { pinTrace } from './labFirmware.fixtures.test-utils'
 
+test('retries a job using encoded project and job identifiers', async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response('{"id":"new"}'))
+  vi.stubGlobal('fetch', fetcher)
+  await expect(createApi('').retryJob('a/b', 'job /1')).resolves.toEqual({ id: 'new' })
+  expect(fetcher).toHaveBeenCalledWith('/api/projects/a%2Fb/jobs/job%20%2F1/retry', expect.objectContaining({ method: 'POST' }))
+})
+
 test('binds approval to the signed-in account, revision and exact first-article proposal', async () => {
   const fetcher = vi.fn().mockImplementation(() => Promise.resolve(new Response('{}')))
   vi.stubGlobal('fetch', fetcher)

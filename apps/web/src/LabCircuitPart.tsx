@@ -30,7 +30,7 @@ import { relativeTime } from './labRuns'
 import { readLabState, writeLabState } from './labPart'
 import { useLabGenerator } from './useLabGenerator'
 import type { GeneratorPad } from './useLabGenerator'
-import type { LabInfo, LabReport, LabSettings } from './lab'
+import type { LabInfo, LabReport, LabSettings, TraceDisplayMeta } from './lab'
 import type { FirmwareLoad, OpenTrace } from './labFirmware'
 import { classifyStimulus } from './labFirmwareGuard'
 import { isCurrentLabRevision } from './firmwareLive'
@@ -74,9 +74,27 @@ function retainedSettings(info: LabInfo, previous: LabSettings): LabSettings {
   }))
 }
 
-const modelFidelities = ['spice', 'analytical', 'behavioral', 'unsupported']
-const modelCountLabels: Record<string, string> = { spice: 'SPICE', analytical: 'analytical', behavioral: 'behavioral', unsupported: 'not modeled' }
+const modelFidelities = ['spice', 'analytical', 'behavioral', 'unsupported', 'port']
+const modelCountLabels: Record<string, string> = { spice: 'SPICE', analytical: 'analytical', behavioral: 'behavioral', unsupported: 'not modeled', port: 'pin map only' }
 const statusLabels: Record<string, string> = { partial: 'Partial', simulated: 'Simulated', unavailable: 'Unavailable' }
+const PROTECTED_PATH_STATES: Record<number, string> = { 0: 'off', 1: 'slewing', 2: 'on', 3: 'limiting', 4: 'reverse_blocked', 5: 'fault_latched', 6: 'retry_wait' }
+
+export function probeMetadata(info: LabInfo | null, benchId: string | number | undefined): Record<string, TraceDisplayMeta> {
+  const probes = info?.benches?.find(bench => bench.id === benchId)?.probes ?? []
+  return Object.fromEntries(probes.flatMap<[string, TraceDisplayMeta]>(probe => {
+    if (probe.kind === 'device_current' && probe.ref && probe.observable) return [[probe.id, { direction: `Positive: from the board into ${probe.ref} (${probe.observable})` }]]
+    if (probe.kind === 'current' && probe.source) return [[probe.id, { direction: `Positive: reference direction through ${probe.source} (+ to − branch)` }]]
+    if (probe.kind !== 'device_state') return []
+    const model = info?.models.find(item => item.ref === probe.ref)
+    const stateLabels = probe.observable === 'state'
+      ? (model?.state_codes ?? (model?.model === 'protected_path' ? PROTECTED_PATH_STATES : undefined))
+      : undefined
+    return stateLabels ? [[probe.id, { stateLabels: Object.fromEntries(Object.entries(stateLabels).map(([code, label]) => {
+      const words = label.replace(/_/g, ' ')
+      return [code, words.charAt(0).toUpperCase() + words.slice(1)]
+    })) }]] : []
+  }))
+}
 
 /** The models a result used, without the kinds it had none of. An unmodeled part is flagged. */
 function modelsInUse(models: LabInfo['models']): ModelLine[] {
@@ -231,6 +249,8 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   }
 
   const report = result?.report
+  const traceBench = report?.settings.bench ?? settings.bench
+  const traceMeta = useMemo(() => probeMetadata(info, traceBench), [info, traceBench])
   const stimulus = report ? classifyStimulus(report.stimulus, report.status) : null
   const differences = result && Object.entries(report!.settings)
     .filter(([key, value]) => result.sent[key] !== value)
@@ -399,15 +419,15 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
             {report ? <>
               {report.status === 'partial' && <div className="banner" data-tone="warning">Partial result. Some parts use simplified or no models; passing checks cover only the modeled behavior. <button type="button" className="btn" data-variant="link" onClick={() => { const details = document.getElementById('lab-about-model') as HTMLDetailsElement | null; if (details) details.open = true; document.getElementById('lab-models')?.scrollIntoView({ block: 'start' }) }}>View models</button></div>}
               {hasBench
-                ? <LabBench board={board} report={report} canHaveFields={canHaveFields} isStarting={runs.isJustShown || !!expected} storageKey={storageKey} project={project} canRun={canWrite} onConnectGenerator={signal.connect} />
-                : report.status !== 'unavailable' && <LabScope report={report} eventsHost={isNarrowScope ? scopeEventsHost : undefined} />}
+                ? <LabBench board={board} report={report} traceMeta={traceMeta} canHaveFields={canHaveFields} isStarting={runs.isJustShown || !!expected} storageKey={storageKey} project={project} canRun={canWrite} onConnectGenerator={signal.connect} />
+                : report.status !== 'unavailable' && <LabScope report={report} traceMeta={traceMeta} eventsHost={isNarrowScope ? scopeEventsHost : undefined} />}
               {scopeHeightSplit.active && <ResizeHandle id="lab-scope-height-resize" controls="lab-scope-grid" direction="vertical" ariaLabel={hasNarrowEvents ? 'Resize scope and events' : 'Resize scope and checks'} value={scopeHeightSplit.value} defaultValue={scopeHeightSplit.defaultValue} min={scopeHeightSplit.min} max={scopeHeightSplit.max} valueUnit="pixels" onResize={scopeHeightSplit.onResize} onResizeTo={scopeHeightSplit.onResizeTo} onResizeEnd={scopeHeightSplit.onResizeEnd} onResizeCancel={scopeHeightSplit.onResizeCancel} onResizeReset={scopeHeightSplit.onResizeReset} flexGutter />}
               {!hasBench && isNarrowScope && <div id="lab-scope-events" ref={showScopeEventsHost} data-resized={scopeEventsSplit.hasCustomSize || undefined}
                 style={scopeEventsSplit.hasCustomSize ? { '--lab-events-stack-height': `${scopeEventsSplit.value}px` } as CSSProperties : undefined} />}
               {hasNarrowEvents && scopeEventsSplit.active && <ResizeHandle id="lab-events-stack-resize" controls="lab-events" direction="vertical" ariaLabel="Resize events and checks" value={scopeEventsSplit.value} defaultValue={scopeEventsSplit.defaultValue} min={scopeEventsSplit.min} max={scopeEventsSplit.max} valueUnit="pixels" onResize={scopeEventsSplit.onResize} onResizeTo={scopeEventsSplit.onResizeTo} onResizeEnd={scopeEventsSplit.onResizeEnd} onResizeCancel={scopeEventsSplit.onResizeCancel} onResizeReset={scopeEventsSplit.onResizeReset} flexGutter />}
               <LabChecks report={report} general={!!general} />
             </> : <div className="panel"><div className="empty-state" data-inline>{info.profile === 'unsupported' ? 'No circuit model for this revision.' : awaited ? awaitedText(awaited) : `Set inputs and run. Results apply to revision ${revision.slice(0, 12)}.`}</div></div>}
-            <LabCircuitModel info={info} coverage={report?.coverage ?? info.coverage} />
+            <LabCircuitModel info={info} coverage={report?.coverage ?? info.coverage} benchElements={report?.bench_elements ?? info.benches?.find(bench => bench.id === (report?.settings.bench ?? settings.bench))?.elements} />
           </div>
         </div>
       </div>

@@ -3,6 +3,8 @@ import { packageStateBadge } from './package'
 import type { PackageView } from './package'
 import type { RoutedPathResult } from './types'
 
+import type { JobTermination } from './types'
+
 export type ReviewNeeds = 'measurement' | 'vendor' | 'owner' | 'review' | 'design' | 'software' | 'built-board'
 export type ReviewWhy = 'reopened' | 'not_resolved' | 'missing' | 'refused' | 'finding' | null
 export interface ReviewChanges { added: string[]; removed: string[]; changed: string[]; other: string[]; generated: boolean }
@@ -20,6 +22,7 @@ export interface ReviewItem {
 export interface KicadSummary {
   state: 'clean' | 'findings' | 'unknown'; erc: number | null; drc: number | null; parity: number | null
   problems: string[]; job_id: string | null; finished_at: string | null
+  termination?: JobTermination
 }
 export interface ReviewPackage {
   state: 'not_run' | 'running' | 'blocked' | 'eligible' | 'unknown'; output: 'review only' | 'submission' | 'first article' | null
@@ -163,11 +166,19 @@ export function httpsSource(source: string | null): string | null {
 function unloaded(status: ReviewStatus): SummaryPart {
   return { tone: 'neutral', word: status === 'error' ? 'Unknown' : 'Loading…', details: [], showsFindings: false }
 }
+export function terminationReason(term: JobTermination): string {
+  if (term.kind === 'memory') return 'memory limit'
+  if (term.kind === 'timeout') return 'time limit'
+  if (term.kind === 'cancelled') return 'cancelled'
+  if (term.kind === 'signal') return `signal ${term.signal ?? ''}`.trim()
+  return `exit code ${term.exit_code ?? ''}`.trim()
+}
 export function kicadPart({ review, status, running, now }: { review: ProjectReview | null; status: ReviewStatus; running: boolean; now: Date }): SummaryPart {
   if (running) return { tone: 'info', word: 'Running…', details: [], showsFindings: false }
   if (!review) return unloaded(status)
   const { kicad } = review
   if (kicad.state === 'unknown') {
+    if (kicad.termination) return { tone: 'warning', word: 'Unknown', details: [`KiCad stopped: ${terminationReason(kicad.termination)}`, 'ERC, DRC and parity not known'], showsFindings: false }
     if (!kicad.job_id && !kicad.problems.length) return { tone: 'neutral', word: 'Not run', details: ['Run checks to get ERC, DRC and schematic parity.'], showsFindings: false }
     return { tone: 'warning', word: 'Unknown', details: kicad.problems.slice(0, 1), showsFindings: true }
   }
@@ -190,6 +201,7 @@ export function packagePart(view: PackageView | null): SummaryPart & { output: '
   if (!view) return { ...unloaded('loading'), output: null }
   const firstArticle = view.release === 'first_article' || view.submissionFiles.includes('pcbway-first-article.zip')
   const output = view.submissionFiles.length ? firstArticle ? 'first article' : 'submission' : view.reviewFiles.length ? 'review only' : null
-  const failed = view.state === 'running' ? [] : view.steps.filter(step => step.status !== 'pass' && step.status !== 'exception')
-  return { ...packageStateBadge(view.state), output, details: failed.length ? [`${failed.length} of ${view.steps.length} gates fail`] : [], showsFindings: false }
+  const notRun = view.state === 'running' ? 0 : view.steps.filter(step => step.status === 'skipped').length
+  const actions = view.actions?.length ?? view.blockers.length
+  return { ...packageStateBadge(view.state), output, details: [...(actions ? [`${actions} ${actions === 1 ? 'action' : 'actions'}`] : []), ...(notRun ? [`${notRun} not run`] : [])], showsFindings: false }
 }
