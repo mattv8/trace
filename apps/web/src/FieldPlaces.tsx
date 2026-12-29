@@ -1,4 +1,5 @@
-import { useId, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
+import { boardHintProps, hintForPlace, type BoardHint } from './boardHint'
 import type { FieldPlace } from './fieldData'
 import { placeQuantity, placeValue } from './fieldTexts'
 import type { FieldView } from './useFieldView'
@@ -17,6 +18,10 @@ const FIRST_ROWS = 5
 export function FieldPlaces({ field, selectedNet, onNet, withHeading = true }: FieldPlacesProps) {
   const heading = useId()
   const [showsAll, setShowsAll] = useState(false)
+  const lastHint = useRef<BoardHint | null>(null)
+  useEffect(() => () => field.hint.clear(lastHint.current), [field.hint])
+  const header = field.shown?.data?.header ?? field.shown?.summary
+  const hintHeader = header && { impedance: header.impedance, pads: 'pads' in header ? header.pads : [] }
   const places = field.shown?.data?.header.places ?? field.shown?.summary?.places
   if (!places) return null
   const nets = field.shown?.data?.header.nets ?? field.shown?.summary?.nets ?? {}
@@ -37,7 +42,8 @@ export function FieldPlaces({ field, selectedNet, onNet, withHeading = true }: F
     {withHeading && <h3 id={heading}>Places</h3>}
     {!places.length && <p className="muted">No places to show.</p>}
     <ol id="field-places">{rows.map(place => <li key={place.id}>
-      <button type="button" className="list-row field-place" data-field-place={place.id} aria-label={place.text} aria-current={field.place === place.id || undefined} onClick={event => choose(place, event.currentTarget)}>
+      <button type="button" className="list-row field-place" data-field-place={place.id} aria-label={place.text} aria-current={field.place === place.id || undefined} onClick={event => choose(place, event.currentTarget)}
+        {...boardHintProps(field.hint, () => hintForPlace(place, hintHeader), { focusable: true, trackRef: lastHint })}>
         <span>
           <span><strong>{place.title}</strong>{isApproximate(place.net) && <span className="badge" data-variant="tag" data-status="neutral">Approximate</span>}</span>
           {place.detail && <span className="muted">{place.detail}</span>}

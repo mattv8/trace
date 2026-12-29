@@ -1,4 +1,5 @@
-import { useId, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
+import { boardHintProps, hintForConnection, hintForPin, type BoardHint, type BoardHintStore } from './boardHint'
 import type { FieldPin } from './fieldApi'
 import type { FieldConnection } from './fieldData'
 import {
@@ -50,11 +51,14 @@ const End = ({ verb, at }: { verb: string; at: FieldConnection }) => <>{verb} at
 function Connection({ row, field, canRun }: { row: ConnectionRow; field: FieldView; canRun: boolean }) {
   const [isChoosing, setIsChoosing] = useState(false)
   const change = useRef<HTMLButtonElement>(null)
+  const lastHint = useRef<BoardHint | null>(null)
+  useEffect(() => () => field.hint.clear(lastHint.current), [field.hint])
   const name = connectionName(row)
   const called = name || `${row.kind} on ${row.net}`
+  const focusHint = boardHintProps(field.hint, () => hintForConnection(row), { focusable: true, disabled: isChoosing, trackRef: lastHint })
 
   function close() {
-    field.setPointed(null)
+    field.hint.clear()
     setIsChoosing(false)
     change.current?.focus()
   }
@@ -62,37 +66,52 @@ function Connection({ row, field, canRun }: { row: ConnectionRow; field: FieldVi
     field.calculate(placementChange(field.options, row.id, pin))
     close()
   }
-  return <li data-field-connection={row.id}>
+  return <li data-field-connection={row.id} {...boardHintProps(field.hint, () => hintForConnection(row), { disabled: isChoosing, trackRef: lastHint })}>
     <div className="field-connection-row">
       <span>
         <span><strong>{padNames(row)}</strong> {name && `${name}, `}{row.kind} on {row.net}</span>
         <span>{chosenText(row)}</span>
       </span>
       {canRun && row.canChange && <button ref={change} type="button" className="btn" data-variant="secondary" aria-expanded={isChoosing}
-        aria-label={`Change ${called}`} onClick={() => isChoosing ? close() : setIsChoosing(true)}>Change</button>}
+        aria-label={`Change ${called}`} onFocus={'onFocus' in focusHint ? focusHint.onFocus : undefined} onBlur={'onBlur' in focusHint ? focusHint.onBlur : undefined}
+        onClick={() => {
+          if (isChoosing) close()
+          else { field.hint.clear(lastHint.current); setIsChoosing(true) }
+        }}>Change</button>}
     </div>
-    {isChoosing && <PadChooser row={row} name={called} onPoint={pin => field.setPointed(pin)} onUse={use} onCancel={close} />}
+    {isChoosing && <PadChooser row={row} name={called} hintStore={field.hint} onUse={use} onCancel={close} />}
   </li>
 }
 
 interface PadChooserProps {
   row: ConnectionRow
   name: string
-  onPoint: (pin: FieldPin | null) => void
+  hintStore: BoardHintStore
   onUse: (pin: FieldPin | null) => void
   onCancel: () => void
 }
 
-function PadChooser({ row, name, onPoint, onUse, onCancel }: PadChooserProps) {
+function PadChooser({ row, name, hintStore, onUse, onCancel }: PadChooserProps) {
   const group = useId()
+  const chooserHint = useRef<BoardHint | null>(null)
+  useEffect(() => () => hintStore.clear(chooserHint.current), [hintStore])
   const isCurrent = (pin: FieldPin) => row.pads.some(pad => pinName(pad) === pinName(pin))
   const [chosen, setChosen] = useState<FieldPin>(() => row.candidates.find(isCurrent) ?? row.candidates[0])
+  const showPin = (pin: FieldPin) => {
+    const hint = hintForPin(pin, placeName(pin, row))
+    chooserHint.current = hint
+    hintStore.set(hint)
+  }
+  useEffect(() => { showPin(chosen) }, [chosen, hintStore])
   return <fieldset className="field-connection-chooser" onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); onCancel() } }}>
     <legend>Pad for {name}</legend>
-    <div className="field-connection-pads">{row.candidates.map(pin => <label key={pinName(pin)} onPointerEnter={() => onPoint(pin)} onPointerLeave={() => onPoint(null)}>
-      <input type="radio" name={group} autoFocus={pin === chosen} checked={pin === chosen} onChange={() => setChosen(pin)} onFocus={() => onPoint(pin)} onBlur={() => onPoint(null)} />
+    <div className="field-connection-pads">{row.candidates.map(pin => {
+      const handlers = boardHintProps(hintStore, () => hintForPin(pin, placeName(pin, row)), { focusable: true, trackRef: chooserHint })
+      return <label key={pinName(pin)} onPointerEnter={handlers.onPointerEnter} onPointerLeave={handlers.onPointerLeave} onPointerCancel={handlers.onPointerCancel}>
+      <input type="radio" name={group} autoFocus={pin === chosen} checked={pin === chosen} onChange={() => { setChosen(pin); showPin(pin) }}
+        onFocus={'onFocus' in handlers ? handlers.onFocus : undefined} onBlur={'onBlur' in handlers ? handlers.onBlur : undefined} />
       {placeName(pin, row)}
-    </label>)}</div>
+    </label>})}</div>
     <p>Recalculates the fields. The circuit result stays.</p>
     <div className="field-buttons">
       <button type="button" className="btn" data-variant="secondary" disabled={isCurrent(chosen)} onClick={() => onUse(chosen)}>Use {placeName(chosen, row)}</button>

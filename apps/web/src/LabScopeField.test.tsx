@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createElement } from 'react'
+import { createElement, type PointerEvent } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import * as boardHint from './boardHint'
 import { createFieldClock } from './fieldClock'
 import { testView } from './fieldTestView'
 import type { LabReport } from './lab'
@@ -8,6 +9,9 @@ import { LabScope } from './LabScope.tsx'
 import { clockInUnit, isFieldOf, scopeRecord } from './LabScopeField'
 import { channelOf, initialSetup, shownSignals } from './labChannels'
 import { signalButtons } from './LabScopeChannels'
+import { ScopeMeasurements, ScopeReadout } from './LabScopeReadout'
+import { ScopeSpectrum } from './LabScopeSpectrum'
+import { scopeUnits } from './labScope'
 
 let scopeChannels: Parameters<typeof import('./LabScopeChannels').ScopeChannels>[0]
 vi.mock('./LabScopeChannels', async importOriginal => {
@@ -18,12 +22,90 @@ vi.mock('./LabScopeChannels', async importOriginal => {
   } }
 })
 
+it('connects readout, measurements and spectrum rows to their signal hints', () => {
+  const actual = boardHint.boardHintProps
+  const handlers: ReturnType<typeof actual>[] = []
+  const spy = vi.spyOn(boardHint, 'boardHintProps').mockImplementation((...args) => {
+    const result = actual(...args)
+    handlers.push(result)
+    return result
+  })
+  const channel = channelOf({ name: 'v:J1.1', unit: 'V', values: [0, 1, 0] }, 1)
+  const signals = shownSignals({ ...initialSetup([], []), channels: [channel] }, {
+    x: [0, 1, 2], traces: [{ name: channel.trace, unit: 'V', values: [0, 1, 0] }], axis: 's',
+  })
+  const store = boardHint.createBoardHintStore()
+  const hint = boardHint.hintForPin(['J1', '1'])
+  const hintOf = vi.fn(() => hint)
+  const units = scopeUnits('s', true)
+  const view = { window: [0, 2] as [number, number], whole: [0, 2] as [number, number], shortest: 1, isZoomed: false }
+  const common = { signals, hintStore: store, hintOf, units }
+  const readout = { ...common, clock: createFieldClock(), view, hint: '', waiting: [] }
+  renderToStaticMarkup(<ScopeReadout {...readout} cursorB={null} />)
+  renderToStaticMarkup(<ScopeReadout {...readout} cursorB={1} />)
+  renderToStaticMarkup(<ScopeMeasurements {...common} window={[0, 2]} />)
+  renderToStaticMarkup(<ScopeSpectrum {...common} window={[0, 2]} width={800} />)
+  expect(handlers).toHaveLength(4)
+  for (const handler of handlers) {
+    const currentTarget = {}
+    handler.onPointerEnter({ pointerType: 'touch', currentTarget } as PointerEvent<HTMLElement>)
+    expect(store.get()).toBeNull()
+    handler.onPointerEnter({ pointerType: 'pen', currentTarget } as PointerEvent<HTMLElement>)
+    expect(store.get()).toBe(hint)
+    expect(hintOf).toHaveBeenLastCalledWith('v:J1.1', 1)
+    handler.onPointerCancel({ currentTarget } as PointerEvent<HTMLElement>)
+    expect(store.get()).toBeNull()
+  }
+  spy.mockRestore()
+})
+
+it('marks only linked readout rows, including waiting rows', () => {
+  const channels = [
+    channelOf({ name: 'v:J1.1', unit: 'V', values: [0, 1] }, 1),
+    channelOf({ name: 'inner', unit: 'V', values: [0, 1] }, 2),
+  ]
+  const signals = shownSignals({ ...initialSetup([], []), channels }, {
+    x: [0, 1], traces: channels.map(channel => ({ name: channel.trace, unit: 'V', values: [0, 1] })), axis: 's',
+  })
+  const props = { signals, clock: createFieldClock(), cursorB: null, view: { window: [0, 1] as [number, number], whole: [0, 1] as [number, number], shortest: 1, isZoomed: false }, units: scopeUnits('s', true), hint: '', waiting: [
+    { ...channels[0], number: 3 as const, trace: 'v:J2.1' },
+    { ...channels[1], number: 4 as const, trace: 'unlinked' },
+  ], hintOf: (id: string) => id.startsWith('v:') ? boardHint.hintForPin(['J1', '1']) : null }
+  const linked = renderToStaticMarkup(<ScopeReadout {...props} hintStore={boardHint.createBoardHintStore()} />)
+  for (const id of ['v:J1.1', 'v:J2.1']) expect(linked).toContain(`data-lab-signal="${id}" data-board-linked="true"`)
+  for (const id of ['inner', 'unlinked']) expect(linked).not.toContain(`data-lab-signal="${id}" data-board-linked=`)
+  expect(renderToStaticMarkup(<ScopeReadout {...props} />)).not.toContain('data-board-linked')
+})
+
 const report: LabReport = {
   revision: 'v1', settings: { bench: 'load-step' }, status: 'simulated', engine: 'ngspice', axis: 's', x: [0, 1e-6, 4e-6],
   traces: [{ name: 'load', unit: 'V', values: [4.99, 4.79, 4.98] }, { name: 'inner', unit: 'V', values: [1, 2, 3] }], checks: [], limitations: [], events: [],
 }
 const trace = (id: string, report_name: string | null) => ({ id, label: `V5 at ${id.slice(2)}`, unit: 'V', net: 'V5', ref: id.slice(2, 4), pad: '1', report_name, default: null, points: 3, complex: false })
 const plain = (html: string) => html.replaceAll('\u00a0', ' ')
+
+it('links operating point rows by unique report name, leaving unlinked traces alone', () => {
+  const actual = boardHint.boardHintProps
+  const rows: ReturnType<typeof actual>[] = []
+  const spy = vi.spyOn(boardHint, 'boardHintProps').mockImplementation((...args) => {
+    const result = actual(...args)
+    rows.push(result)
+    return result
+  })
+  try {
+    const base = testView({ traces: [trace('v:J2.1', 'load')], channels: [] })
+    const field = { ...base, result: { ...base.result!, axis: { unit: 's', from: 0, to: 0 } } }
+    const op = { ...report, x: [0], traces: report.traces.map(item => ({ ...item, values: [item.values[0]] })) }
+    const html = renderToStaticMarkup(<LabScope report={op} field={field} general />)
+    expect(html).toContain('id="lab-op-values"')
+    const event = { pointerType: 'mouse', currentTarget: {} } as PointerEvent<HTMLElement>
+    rows[0].onPointerEnter(event)
+    expect(field.hint.get()).toMatchObject({ kind: 'pads', pins: [['J2', '1']] })
+    field.hint.clear()
+    rows[1].onPointerEnter(event)
+    expect(field.hint.get()).toBeNull()
+  } finally { spy.mockRestore() }
+})
 
 describe('the shared clock', () => {
   it('is the same clock in s, and counts in ms for a report in ms', () => {
@@ -78,12 +160,17 @@ describe('LabScope beside a board', () => {
     expect(html).toContain('Loading V5 at J1.1')
     expect(plain(html)).toContain('limit 4.75 V')
     expect(html).toContain('Click a pad on the board to add a channel')
+    expect(html).toContain('class="lab-cursor-row" data-lab-signal="v:J2.1"')
+    expect(html).toContain('class="lab-cursor-row" data-lab-signal="v:J1.1"')
+    expect(html).toContain('<dt>Position</dt><dd class="num">')
   })
 
   it('keeps traces of the report that no pad shows', () => {
     expect(html).toContain('1 more signal')
     expect(signalButtons(scopeChannels.others, scopeChannels.setup.others, true).traces.map(item => item.name)).toEqual(['inner'])
     expect(html).not.toMatch(/<\/svg>load</)
+    expect(scopeChannels.hintOf?.('load')).toMatchObject({ kind: 'pads', pins: [['J2', '1']] })
+    expect(scopeChannels.hintOf?.('inner')).toBeNull()
   })
 
   it('shows the visible part of the field view', () => {

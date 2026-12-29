@@ -1,4 +1,6 @@
-import { memo, useMemo } from 'react'
+import { memo, useEffect, useMemo, useRef } from 'react'
+import { boardHintProps, type BoardHint, type BoardHintStore } from './boardHint'
+import type { TraceHintFn } from './LabScopeChannels'
 import { AUTOMATIC, groupLanes, type Lane, type ScopeSignal } from './labChannels'
 import { decadesBetween, formatSi, hertz, quantity, tracePoints, type ScopeUnits } from './labScope'
 import { CHART_LEFT, chartHeight, DECADE_LABEL_WIDTH, LANE_HEIGHT, LANE_PITCH, LANE_TOP, plotColumns } from './LabScopeChart.tsx'
@@ -8,9 +10,11 @@ import { outline, spectrum, strongestLines, type ScopeWindow, type Spectrum } fr
 const SHOWN_DECADES = 4
 const LISTED_LINES = 5
 
-type Props = { signals: ScopeSignal[]; window: ScopeWindow; width: number; units: ScopeUnits }
+type Props = { signals: ScopeSignal[]; window: ScopeWindow; width: number; units: ScopeUnits; hintStore?: BoardHintStore | null; hintOf?: TraceHintFn }
 
-export const ScopeSpectrum = memo(function ScopeSpectrum({ signals, window, width, units }: Props) {
+export const ScopeSpectrum = memo(function ScopeSpectrum({ signals, window, width, units, hintStore, hintOf }: Props) {
+  const trackRef = useRef<BoardHint | null>(null)
+  useEffect(() => () => hintStore?.clear(trackRef.current), [hintStore])
   const spectra = useMemo(() => new Map(signals.map(signal => [signal.id, spectrum(signal.x, signal.values, window)])), [signals, window])
   const lines = signals.map(signal => ({ signal, found: strongestLines(spectra.get(signal.id) ?? NOTHING, LISTED_LINES) }))
   const lanes = groupLanes(signals.map(signal => ({ ...signal, settings: AUTOMATIC })))
@@ -33,7 +37,7 @@ export const ScopeSpectrum = memo(function ScopeSpectrum({ signals, window, widt
     <p id="lab-spectrum-note" className="muted">From a {quantity(window[1] - window[0], units.axis, units)} record: lines are {hertz(1 / (window[1] - window[0]), units.axis)} apart.</p>
     <div className="lab-scope-table"><table id="lab-spectrum-lines" className="data-table">
       <thead><tr><th scope="col">Signal</th><th scope="col" colSpan={LISTED_LINES}>Strongest lines, peak value</th></tr></thead>
-      <tbody className="num">{lines.map(({ signal, found }) => <tr key={signal.id}><td><SignalName signal={signal} /></td>
+      <tbody className="num">{lines.map(({ signal, found }) => <tr key={signal.id} {...boardHintProps(hintStore, () => hintOf?.(signal.id, signal.number ?? undefined) ?? null, { trackRef })}><td><SignalName signal={signal} /></td>
         {found.length ? Array.from({ length: LISTED_LINES }, (_, index) => <td key={index}>{found[index] && <>{hertz(found[index].frequency, units.axis)}<br /><span className="muted">{quantity(found[index].amplitude, signal.unit, units)}</span></>}</td>)
           : <td colSpan={LISTED_LINES}>No lines in the visible part.</td>}
       </tr>)}</tbody>
