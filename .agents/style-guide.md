@@ -64,9 +64,15 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#lab-firmware-evidence`, `#lab-firmware-records`, `#lab-header`, `#lab-firmware-bench`,
   `#lab-firmware-instrument`, `#lab-firmware-idle`, `#lab-circuit-sidebar`, `#lab-result-header`,
   `#lab-firmware-devices`, `#firmware-run-columns`.
+- Route hooks: `#route-details`, `[data-route-rule]`, `[data-route-summary]`, `[data-route-action]`,
+  `[data-route-highlight]`, `[data-route-halo]`, `[data-route-via]`,
+  `[data-route-endpoint]` and `[data-route-outline]`.
+- Lab purpose and provenance hooks: `#lab-bench-purpose`, `#lab-run-purpose`,
+  `[data-bench-purpose]`, `[data-result-purpose]`, `[data-lab-purpose-notice]`,
+  `#lab-device-provenance` and `[data-device-provenance]`.
 - Result header: `#lab-result-header` holds the one line `.lab-result-line` (`#lab-run-summary`, a live region;
   `#lab-run-details-toggle`, "Run details", with the count of model corrections). Below it stand in full
-  `#lab-fault-replay`, the server's adjustments, `#lab-diagnostics` (notes that are not about a model in general),
+  `[data-lab-purpose-notice]`, `#lab-fault-replay`, the server's adjustments, `#lab-diagnostics` (notes that are not about a model in general),
   the generator and the stimulus. `#lab-run-details` (closed at first) holds `.kv` facts, `#lab-model-corrections`,
   `#lab-comparison` and `#lab-limitations` ("All limitations (n)", `#lab-limitations-list`). An unavailable run opens it.
 - Checks: `#lab-checks` is the section with its heading; general circuits have the table `#lab-checks-table` (Check,
@@ -137,7 +143,8 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   native `details` with `data-inspector-section`, in this order: `#inspector-simulation` (`#inspector-run`, a select;
   `#field-show-lab`), `#inspector-visualization` (`#visualization-shown`, the quantities, the marks, then `#field-opacity`,
   `#field-slice`, `#field-scale`), `#inspector-places`, `#inspector-impedance`, `#inspector-connections`, `#field-validity`
-  (Validity and stack; `#field-limit`, `#field-limit-change`), `#component-details`, `#net-details`, `#project-details`,
+  (Validity and stack; `#field-limit`, `#field-limit-change`), `#route-details` (open by default when a route is active),
+  `#component-details`, `#net-details`, `#project-details`,
   `#project-revisions`. `#field-places` and `#field-connections` stay inside their sections. Canvas: `#field-pad-actions`, `#camera-top`, `#camera-bottom`,
   `#camera-3d`. Lab's board: `#lab-bench-board`, `#lab-board-mode`, `#lab-open-board`; `#lab-board`
   belongs to Firmware. In Lab, `#field-name` is the select "Visualization". Lab's board and the viewers share
@@ -203,6 +210,7 @@ Colour tokens use `light-dark(light, dark)`. `tokens.css` is the authority for v
 | `--color-link`, `--color-focus` | link buttons and tab icon; focus outline |
 | `--color-success`, `--color-warning`, `--color-error`, `--color-info` | pass, warning, fail, info |
 | `--overlay-mark` | canvas overlay ring |
+| `--route-supply`, `--route-return` | supply route and return path highlights |
 | `--scope-1` to `--scope-4`, `--scope-lane` | Lab traces in order; Lab plot background (`--color-editor`) |
 | `--field-seq-0` to `--field-seq-8` | results from low to high; dark ground runs dark to bright, light ground the other way |
 | `--field-div-neg-3` to `--field-div-pos-3`, `--field-div-mid` | results on both sides of a reference |
@@ -226,6 +234,7 @@ colours in `Viewer.tsx`, the colour arithmetic in `kicadColors.ts`, the two `the
 in `index.html`, favicon and apple-touch-icon assets, the Layout layer swatches, and the `PAGE_TOKENS` block in
 `tracecad/identity/oauth_pages.py`, which mirrors `tokens.css` for the server-rendered OAuth pages
 (their CSP blocks external stylesheets; `tests/test_oauth_pages.py` checks that the values match).
+SVG masks in `LayoutCanvas.tsx` also use `white` and `black` for mask opacity.
 A swatch takes the colour read from the KiCad render, passed as an inline `--layer-color` property,
 with the light-mode swaps applied. Elsewhere use tokens, `color-mix()` of tokens, `transparent` or
 `currentColor`.
@@ -266,6 +275,8 @@ No fallback values inside `var()`.
 - `.badge[data-status][data-variant='tag']` is an 18px-high, borderless 4px-radius tag with 14%
   tonal fill. Use for categories (KiCad, Stated, submission, review only, Viewer, Editor, Agent, New,
   Private, Unverified) and at most one headline status per panel header.
+- Companion diagnostic benches and runs use the neutral **Diagnostic** tag, distinct from
+  **Exploratory** and **Experimental**.
 - `.badge[data-variant='count']` is a 16px-high 999px pill with tabular figures and 18% tonal fill,
   for numbers only. Never wrap revisions or hashes in `.badge`.
 - Desk, panel and record planes use 1px outlines and no elevation. Workspace and panel `.banner`s
@@ -333,10 +344,11 @@ No fallback values inside `var()`.
   has a 1px top border and no shadow, and never floats over the canvas. On Layout and 3D View, the name is the button
   `#field-name`: it opens the inspector with Visualization unfolded. Below 480px of its own width the
   name, tags and place stand above the bar, and the ends are numbers with a sign ("−203 mV", "from J1.1").
-- Layout hint: `#layout-hint` is bottom centre. It exists only while a layer is focused or a
-  measurement is running.
+- Layout hint: `#layout-hint` is bottom centre. It exists while measuring, focusing a layer, or showing
+  a route with Inspector closed or the viewport at most 719px. Priority is measurement, focus, then route.
 - Escape closes an open combobox list first, then the topmost thing only, in this order: open menus, measuring, layer focus, the panel
-  holding focus, net, selection, then drawers.
+  holding focus, route, net, selection, drawers, then inspector. When a route clears from inside
+  Inspector, focus returns to `#inspector-toggle`.
 - An open note form handles Escape itself, before that order: it closes when unchanged and asks when changed.
 - View drawer holds only what the board has. On Layout: presets (All, Copper, Top, Bottom), then the grouped layer
   list `#layer-list`, then `#display-options`. Groups follow the panel order: Board, Top, Inner copper, Bottom,

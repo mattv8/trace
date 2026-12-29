@@ -19,6 +19,7 @@ repository-root `.gitattributes`, preserving any existing attributes:
 /hardware/board.kicad_pro -text
 /hardware/board.kicad_sch -text
 /hardware/board.kicad_pcb -text
+/hardware/diagnostic-suite.json -text
 /trace.json text eol=lf
 ```
 

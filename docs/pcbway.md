@@ -1,5 +1,16 @@
 # Sign off a PCBWay package
 
+## Routed paths and release coverage
+
+Design rules may declare `routed_paths`. Their result block is attached to checks,
+manufacturing, preview and `route_candidate` jobs. Only checks and manufacturing
+emit `routed_path` findings: failure is an error, unknown is a warning, and pass
+emits none.
+
+The sign-off list also reports `release_coverage` warnings identifying release
+benches whose coverage was reduced. Companion diagnostic runs do not gate
+manufacturing; the owner still reviews and signs off the package.
+
 Open **Files → PCBWay package** on the current revision. Select **Run checks
 and build package**. With MCP, call `manufacturing_export(name, revision)`,
 then `job_status(name, id)` using the returned job ID. Read the gate and the

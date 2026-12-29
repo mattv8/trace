@@ -36,6 +36,24 @@ Prepare the sign-off for my Trace project [project].
 7. Leave a project_note, send me the link from preview_open and name the points that worry you most. You can't sign off for me, and don't change the design only to make a warning go away.
 ```
 
+## 5. Check a routed path
+
+```text
+Add a routed-path check rule for [source pad] to [destination pad] with [limits and return-path requirements]. Preserve the other rules, run checks, and explain any finding.
+```
+
+## 6. Try a diagnostic bench
+
+```text
+Create and run a companion diagnostic bench for [behavior] on the current revision without changing release coverage. Report its results and limitations.
+```
+
+## 7. Reuse firmware
+
+```text
+Reuse firmware from [source project] in [destination project] for [device]. Report the provenance and any scenarios skipped for pin or signal mismatch.
+```
+
 ## Next
 
 - [Review the schematic](/docs/schematic/)

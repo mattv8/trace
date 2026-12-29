@@ -17,6 +17,12 @@ A `ValueError` is a refusal, and its text says why.
 
 ## When fields are calculated
 
+Bounded `simulation_submit` and `simulation_result` summaries expose `lab_result`
+for stored runs; use that handle to request fields. Explicit requests are protected
+from automatic replacement, with at most `MAX_EXPLICIT_WAITING = 8` waiting per
+project. Claims rotate round-robin between projects. Missing results raise
+`ResultDiagnostic` with an actionable reason, such as retention eviction.
+
 Fields follow every Lab run of a general circuit on a routed board by themselves. The run leaves the voltage and current of every pad, and the
 calculation starts from these. Another mesh, layer stack or connection uses them again, so it needs no new simulation.
 

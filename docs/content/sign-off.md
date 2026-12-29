@@ -16,6 +16,9 @@ Each record shows its ID, title and risk; first-board points also show their lim
 
 If a check could not run, run the package again. A missing record or an open record without a written risk also prevents sign-off.
 
+Routed-path errors and warnings appear in this list. A `release_coverage` warning identifies
+release benches whose coverage changed. Companion diagnostic runs never gate sign-off.
+
 ## 3. Sign off and download
 
 Read the list, including any errors. You can sign off even with errors. Add a **Note (optional)** if you wish, select **Sign off…**, then **Sign off**. Even an empty list needs your sign-off. Download the ZIP from **Files**.
