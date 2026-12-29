@@ -21,7 +21,7 @@ def assert_never_greener(gate, review, counted=()):
         assert (blocker.get("evidence") in identifiers or blocker["message"] in messages
                 or (blocker.get("step") == "checks" and (blocker["code"], blocker["message"]) in findings))
     if gate["status"] == "blocked":
-        assert review["package"]["state"] != "eligible"
+        assert review["package"]["state"] == "blocked"
 
 
 def assert_nothing_lost(findings, review, counted=()):
@@ -172,13 +172,13 @@ def test_prior_resolution_is_shown_when_a_record_reopens(project):
 
     store, jobs, revision = project
     design = store.inspect("board")["design"]
-    design["evidence"] = [{"id": "engineering-review", "category": "decision", "text": "Reviewed",
+    design["evidence"] = [{"id": "pin-review", "category": "decision", "text": "Reviewed",
                            "status": "resolved", "source": "review"}]
     resolved = store.save(design, revision)["revision"]
     design = store.inspect("board")["design"]
     design["components"][0]["value"] += " changed"
     store.save(design, resolved)
-    item = next(row for row in read(store, jobs, "board")["items"] if row["id"] == "engineering-review")
+    item = next(row for row in read(store, jobs, "board")["items"] if row["id"] == "pin-review")
     assert item["why"] == "reopened"
     assert item["resolution"]["revision"] == resolved
     assert item["resolution"]["changes"]["changed"]
@@ -228,11 +228,11 @@ def test_unreadable_history_is_not_reported_as_complete(project, monkeypatch):
 
     store, jobs, revision = project
     design = store.inspect("board")["design"]
-    design["evidence"] = [{"id": "engineering-review", "category": "decision", "text": "Review needed", "status": "open"}]
+    design["evidence"] = [record("pin-review", "decision", "open")]
     revision = store.save(design, revision)["revision"]
     first = next(store.designs("board", revision))
     monkeypatch.setattr(store, "designs", lambda *_: iter([first, ("unreadable", None, {})]))
-    item = next(row for row in read(store, jobs, "board")["items"] if row["id"] == "engineering-review")
+    item = next(row for row in read(store, jobs, "board")["items"] if row["id"] == "pin-review")
     assert item["why"] == "not_resolved"
     assert not item["history_complete"]
 
@@ -283,10 +283,11 @@ def test_combined_rule_finding_is_shown_on_each_affected_record(project):
 def test_finding_label_keeps_the_code_unchanged(project):
     from tracecad.review import read
 
-    store, jobs, _ = project
+    store, jobs, revision = project
+    save_job(store, revision, findings=[{"severity": "warning", "code": "custom_check", "message": "Check this"}])
     items = read(store, jobs, "board")["items"]
-    item = next(item for item in items if item["id"].startswith("finding:"))
-    assert item["label"] == item["id"].removeprefix("finding:")
+    item = next(item for item in items if item["id"] == "finding:custom_check")
+    assert item["label"] == "custom_check"
 
 
 @pytest.mark.parametrize("problem", ["parity_unavailable", "invalid_report"])
@@ -302,6 +303,33 @@ def test_uncounted_kicad_violation_remains_visible(project, problem):
     assert review["kicad"]["state"] == "unknown"
     assert review["kicad"]["drc"] is None
     assert any(finding["code"] == "overlap" for item in review["items"] for finding in item["findings"])
+
+
+@pytest.mark.parametrize("status", ["open", "resolved"])
+def test_a_retired_record_is_listed_only_once_it_is_resolved(project, status):
+    from tracecad.review import read
+
+    store, jobs, revision = project
+    design = store.inspect("board")["design"]
+    design["evidence"] = [record("engineering-review", "decision", status), record("connector", "decision", "open")]
+    store.save(design, revision)
+    states = {item["id"]: item["state"] for item in read(store, jobs, "board")["items"]}
+    assert states["connector"] == "open"
+    assert states.get("engineering-review") == ("resolved" if status == "resolved" else None)
+
+
+@pytest.mark.parametrize("has_rule", [True, False])
+def test_an_optional_rule_keeps_a_retired_record_in_force(project, has_rule):
+    from tracecad.review import read
+
+    store, jobs, revision = project
+    design = store.inspect("board")["design"]
+    design["evidence"] = [record("engineering-review", "decision", "open")]
+    if has_rule:
+        design["rules"] = {"evidence": [{"id": "engineering-review", "about": "Second look", "categories": ["decision"], "required": False}]}
+    saved = store.save(design, revision)
+    assert ("open_decision" in [finding["code"] for finding in saved["findings"]]) is has_rule
+    assert ("engineering-review" in [item["id"] for item in read(store, jobs, "board")["items"]]) is has_rule
 
 
 @pytest.mark.parametrize("identifier", ["engineering-review", "not-in-design"])

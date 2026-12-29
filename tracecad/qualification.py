@@ -9,7 +9,7 @@ import shutil
 from . import evidence, lab
 
 _SETTINGS = {"supply", "output", "voltage", "duration_s", "min_v", "max_v"}
-_LIMITATION = "Simulation is not physical validation or a manufacturing safety certification."
+LIMITATION = "These results are simulated, not measured. They do not show how the built board behaves."
 
 
 def _finite(value: object) -> bool:
@@ -168,7 +168,7 @@ def simulate(design: dict, revision: str) -> dict:
 
         return qualify(design, revision)
     report = {"revision": revision, "design_sha256": "", "profile": "unsupported",
-              "passed": False, "blockers": [], "runs": [], "limitations": [_LIMITATION]}
+              "passed": False, "blockers": [], "runs": [], "limitations": [LIMITATION]}
     try:
         report["design_sha256"] = design_digest(design)
         profile, _, reason = lab._profile(design)

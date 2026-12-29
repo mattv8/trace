@@ -82,19 +82,17 @@ unmodelled write, and the passing checks of the run become unknown. For 8 and
 
 The WROOM-32E and -32UE variants with PSRAM (-N4R2, -N8R2 and -N16R2)
 are recognised but cannot run. They can be declared with their own unsupported
-target and an HTTPS source for an exception. They cannot be declared
+target and an HTTPS source. They cannot be declared
 non-programmable.
 
 An existing undeclared WROOM-32E with a supported ordering code now needs
-firmware coverage. One declared with its own unsupported target keeps its
-exception; one declared non-programmable now has an inventory issue.
+firmware coverage. One declared non-programmable now has an inventory issue.
 
 Call `firmware_capabilities(name, revision)` to inspect inventory, issues,
 supported targets, the `flash` sizes in bytes, assignments, scenarios and
 recent runs. Omit `revision` for the current head. Its `mcus` list leaves out
 the chips that Trace accepts. Unsupported targets cannot execute, although an
-explicitly declared unsupported MCU can have an image of at most 4 MiB assigned
-for exception identity.
+explicitly declared unsupported MCU can have an image of at most 4 MiB assigned.
 
 Call `firmware_chips(name, revision)` to see the chips of a revision. It returns
 `stated`, `accepted` and `open` lists. An open chip has a `statement` prepared
@@ -495,7 +493,7 @@ which leaves room for a long run, one of an agent, a powered-on device and a sho
 run. A project may have eight.
 New firmware data is refused once the project owner's retained firmware data
 and reserved run space reach the 512 MiB admission threshold across their
-projects, even when an editor makes the request. Exceptions, commands and
+projects, even when an editor makes the request. Commands and
 bookkeeping can take usage slightly over that threshold.
 
 The records of long runs count too. While a recording, an experiment or a device
@@ -506,7 +504,7 @@ counts at once.
 To make room, the project being written may discard old finished experiments,
 finished recorded starts and sessions, and unused images. At most 50 finished
 recorded starts and sessions are kept per project; the oldest go first.
-Qualification runs and their events, current assignments, scenarios, exceptions,
+Qualification runs and their events, current assignments, scenarios,
 and queued or running runs are retained. Data in another project is not removed;
 write to that project to reduce its data. Images used only by older revisions
 may be removed; their run records and traces still identify the image by its
@@ -561,7 +559,6 @@ routes serve the page: on servers with accounts they need its browser session.
 Agents use the MCP tools instead.
 
 - GET `capabilities` and `qualification` accept optional `revision`.
-  Qualification also returns `can_review`.
 - GET `history` accepts optional `revision`. It returns `older` (runs of other
   revisions), `times` (ISO 8601 UTC times keyed by run ID) and `reusable`
   (older firmware that fits the current revision, with its scenario IDs).
@@ -587,7 +584,7 @@ Agents use the MCP tools instead.
   and `injectable`. It returns early when events, serial bytes or the phase
   change, and at the deadline otherwise. Phases are `waiting`, `starting`, `on`,
   `stopping` and `off`.
-- POST `register`, `build`, `scenario`, `run`, `inject` and `exception` take the
+- POST `register`, `build`, `scenario`, `run` and `inject` take the
   corresponding fields above. `inject` also accepts live sessions. It is refused
   once the emulator of the run has ended, also while its checks go on.
 - POST `start` takes `expected`, `ref` and optionally `end_ns`, 10 s of chip
@@ -608,20 +605,10 @@ Open runs are also in `GET /api/projects/{name}/lab/runs`, under `firmware`, wit
 `lab/runs/{id}/stop` and `lab/limit`, a firmware run has its ID with `fw-` before
 it. The routes under `firmware/` take the ID without it.
 
-## Exceptions and manufacturing
+## Firmware tests and the sign-off
 
-A signed-in web owner with review permission can record a `hardware` or `risk`
-exception for eligible missing, unsupported, or unknown coverage, with a
-reason and the current qualification fingerprint. The server records the
-actor. Exceptions are not exposed through MCP; local or token-only access
-cannot record them. A failure, pending run, execution error, missing image, or
-inventory issue cannot be excepted. Changing or removing a scenario or image
-does not erase a known failure. A later passing identical test is needed to
-resolve it.
-
-Firmware qualification is independent of the PCB package's other checks:
-passing or excepting firmware coverage does not waive KiCad, simulation, or
-other manufacturing gates. Inspect the package gate and checklist separately.
-Neither emulation nor an exception is physical hardware proof.
+Missing and failed firmware tests go on the package sign-off list. The owner
+reads them alongside the other checks in **Files**. Emulation is not a
+physical measurement and does not prove the board works.
 Packages made before v0.10.0 must be made again because the stored firmware
 qualification has a new shape.

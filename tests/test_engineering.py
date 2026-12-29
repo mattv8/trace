@@ -8,7 +8,15 @@ from pydantic import ValidationError
 
 from tracecad.cli import example
 from tracecad.engine import Design, review_findings
-from tracecad.engineering import _measurement_issue, evidence_rules, validate
+from tracecad.engineering import (
+    _measurement_issue,
+    evidence_rules,
+    explaining_records,
+    is_review_finding,
+    record_title,
+    rule_states,
+    validate,
+)
 from tracecad.mcp_server import create_server
 from tracecad.store import Store
 
@@ -233,7 +241,6 @@ def test_a_general_simulation_does_not_lift_the_rules_of_the_circuits_model():
     del design["rules"]
     design["simulation_spec"] = {"benches": []}
     design["evidence"] = [
-        {"id": "engineering-review", "category": "decision", "status": "resolved", "source": "review", "text": "Done"},
         {"id": "contacts", "category": "decision", "status": "resolved", "source": "panel", "text": "Looks fine"},
     ]
     assert [finding["evidence"] for finding in physical_findings(design)] == ["contacts"]
@@ -261,7 +268,7 @@ def test_physical_only_evidence(identifier, category, status, error):
                            "source": "test record"}]
     expected = [{
         "severity": "error", "code": "physical_only_evidence", "evidence": identifier,
-        "message": f"{identifier} can be resolved only by a measurement on the built board; "
+        "message": f"{identifier} can be resolved only by a measurement; "
                    "simulation, emulation, calculation and decisions do not resolve it.",
     }] if error else []
     assert physical_findings(design) == expected
@@ -428,14 +435,44 @@ def test_a_design_with_every_kind_of_rule_gets_its_findings():
         ("error", "wiring_rule", "R9 must be 10k; it is 4.7k."),
         ("error", "wiring_rule", "R10 is missing."),
         ("error", "physical_only_evidence", (
-            "bench can be resolved only by a measurement on the built board; "
+            "bench can be resolved only by a measurement; "
             "simulation, emulation, calculation and decisions do not resolve it.")),
         ("warning", "unverified_assumptions", (
             "Unverified assumptions: bench measurement of the timer (bench), timer logic confirmed (logic-check), "
             "rail voltage and current (rail): 5 V voltage limit exceeded; "
             "connectivity alone does not establish safety.")),
-        ("warning", "no_validation_profile", "No engineering validation profile is available for this design."),
+        ("warning", "no_validation_profile", "No simulation checks this design."),
     ]
+
+
+def test_every_finding_of_the_design_alone_is_known_as_one_and_leads_to_its_records():
+    design = Design.model_validate(board()).model_dump(mode="json", exclude_none=True)
+    rules, findings = rule_states(design), review_findings(design)
+    assert all(is_review_finding(finding) for finding in findings)
+    assert not any(is_review_finding({"code": code}) for code in ("clearance", "generic_symbols", "courtyard_overhang"))
+    assert {finding["code"]: explaining_records(finding, rules) for finding in findings} == {
+        "wiring_rule": [], "physical_only_evidence": ["bench"], "unverified_assumptions": ["bench", "rail", "logic-check"],
+        "no_validation_profile": [], "open_question": ["optional"]}
+    assert explaining_records({"severity": "warning", "code": "generic_symbols"}, rules) == ["pin-review"]
+
+
+def test_an_open_record_that_the_sign_off_replaced_gives_no_finding():
+    design = example("led-circuit")
+    design["evidence"] = [{"id": identifier, "category": "decision", "status": "open", "text": "To do"}
+                          for identifier in ("engineering-review", "pin-review", "connector")]
+    assert [finding["evidence"] for finding in review_findings(design)] == ["pin-review", "connector"]
+
+
+def test_a_record_is_called_by_its_rule_then_the_package_then_a_built_in_review_then_its_id():
+    rules = rule_states(board())
+    required = [{"id": "rail", "about": "not this one"}, {"id": "pcbway-stackup", "about": "layer stack at the fab"}]
+    assert [record_title(identifier, rules, required) for identifier in ("rail", "pcbway-stackup", "pin-review", "engineering-review")] == [
+        "Rail voltage and current", "Layer stack at the fab", "Pin types and package mappings", "Engineering review"]
+
+
+@pytest.mark.parametrize("name", ["led-circuit", "garage-controller", "amplifier"])
+def test_a_design_that_something_simulates_is_not_told_otherwise(name):
+    assert messages(example(name), "no_validation_profile") == []
 
 
 @pytest.mark.parametrize(("entry", "accepted"), [

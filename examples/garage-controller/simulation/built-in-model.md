@@ -22,8 +22,7 @@ report records each corner's ngspice version and integration method.
 
 Both scenarios count toward the 27-run suite at 20 V / 100 mA and at
 12, 20 and 30 V / 500 mA. An interrupted pulse or failed continuity check
-blocks PCBWay submission. Older packages without the required runs and
-checks cannot establish eligibility. The original buck-divider circuit
+appears on the package sign-off list. The original buck-divider circuit
 still fails: its delayed PR1 decision lets the rail fall to about 1.3 V
 and cuts the nominal 250 ms command to about 101 ms of contact closure.
 
@@ -44,8 +43,8 @@ retain about 88 µF each, and
 about 53 µF. The corners vary these estimates by ±20%. The example's
 calculated feed resistance is 90.6 mΩ. The separate C28 branch uses
 28.4 mΩ of copper plus an assumed 1.6 mΩ ESR.
-Changing the layout leaves the electrical model available for exploration,
-but blocks qualification with those extracted resistances.
+Changing the layout leaves the electrical model available for exploration.
+The package flags extracted resistances that no longer match the board.
 
 The [transfer gate](transfer-gate.md) runs the 250 ms door command through
 abrupt loss, a 150 ms ramp down and accessory return with USB already powering
@@ -129,4 +128,4 @@ The comparison interpolates within the prediction interval only. Read
 instants and can miss an entire transfer. `buck_input_branch_current`
 excludes high-side diode current; `buck_inductor_current` is not the load
 current. Digests detect changes but cannot verify acquisition origin,
-independence or physical operation. No comparison grants manufacturing approval.
+independence or physical operation. A comparison is not a package sign-off.

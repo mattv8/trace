@@ -1,6 +1,6 @@
-import { createElement } from 'react'
+import { createElement, type ReactElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { ConfirmAction, CopyButton, InlineConfirm, PageShell, Panel, ResourceStatus, SecretBanner, formatDate, formatTime } from './shared'
 
 test('page and panel expose labelled, focusable headings and panel errors', () => {
@@ -70,4 +70,36 @@ test('copy and inline confirmation expose customizable controls', () => {
   }))
   expect(custom).toContain('>Keep writing</button>')
   expect(custom).not.toContain('>Cancel</button>')
+})
+
+test('non-destructive confirmation keeps both actions focusable while saving', () => {
+  const html = renderToStaticMarkup(createElement(InlineConfirm, {
+    confirmLabel: 'Sign off', destructive: false, disabled: true, onConfirm: () => {}, onCancel: () => {},
+  }))
+  expect(html).not.toContain('account-destructive')
+  expect(html.match(/aria-disabled="true"/g)).toHaveLength(2)
+  expect(html).not.toContain(' disabled=""')
+  const destructive = renderToStaticMarkup(createElement(InlineConfirm, {
+    confirmLabel: 'Remove', disabled: true, onConfirm: () => {}, onCancel: () => {},
+  }))
+  expect(destructive.match(/ disabled=""/g)).toHaveLength(1)
+  expect(destructive).not.toContain('aria-disabled')
+})
+
+test('busy non-destructive confirmation ignores clicks and Escape', () => {
+  const confirm = vi.fn()
+  const cancel = vi.fn()
+  const stopPropagation = vi.fn()
+  let tree: ReactElement | undefined
+  function Probe() {
+    tree = InlineConfirm({ confirmLabel: 'Sign off', destructive: false, disabled: true, onConfirm: confirm, onCancel: cancel })
+    return null
+  }
+  renderToStaticMarkup(createElement(Probe))
+  const group = tree as ReactElement<{ onKeyDown: (event: { key: string; stopPropagation: () => void }) => void; children: [unknown, ReactElement<{ children: ReactElement<{ onClick: () => void }>[] }>] }>
+  for (const button of group.props.children[1].props.children) button.props.onClick()
+  group.props.onKeyDown({ key: 'Escape', stopPropagation })
+  expect(stopPropagation).toHaveBeenCalledOnce()
+  expect(confirm).not.toHaveBeenCalled()
+  expect(cancel).not.toHaveBeenCalled()
 })

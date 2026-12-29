@@ -5,7 +5,7 @@ controller keeps its supply, its controller and one door command intact while it
 changes between accessory power and USB.
 
 The gate is a regression test on a simulated example board. It grants no
-manufacturing approval, and the [qualification runs](built-in-model.md#run-the-supply-transfer)
+manufacturing sign-off, and the [simulation runs](built-in-model.md#run-the-supply-transfer)
 are unchanged. A pass does not cover parts, layouts or loads outside its cases.
 
 - [Run the gate](#run-the-gate)

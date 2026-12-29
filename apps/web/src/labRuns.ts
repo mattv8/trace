@@ -98,7 +98,7 @@ export function runBadge(run: BadgedRun): Badge {
 
 export function evidenceLine(kind: string): string {
   if (kind === 'qualification') return 'Qualification run'
-  if (kind === 'experiment') return 'Experiment. Ineligible for qualification.'
+  if (kind === 'experiment') return 'Experiment. Not used for package checks.'
   return 'Not evidence. Does not count toward manufacturing.'
 }
 

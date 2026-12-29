@@ -172,18 +172,13 @@ def test_capabilities_and_inspect_return_revision_and_safe_summary(store, monkey
     assert "/Users" not in json.dumps(result)
 
 
-def test_inspect_names_what_the_design_lacks_without_reading_the_approvals(store, monkeypatch):
-    from tracecad.sim import qualification
-
-    monkeypatch.setattr(qualification, "load_approvals", lambda: pytest.fail("a reader of the design learned about the approvals"))
+def test_inspect_lists_what_a_package_run_would_tell_the_owner(store):
     set_spec(store)
     found = tools.inspect_design(store, "demo", None, hosted=True)["qualification"]
-    assert found["packaged"] == []
-    assert "Bindings that do not pin the digest of their model: R1. Bind these parts again." in found["blockers"]
-    assert not any("operator" in blocker for blocker in found["blockers"])
+    assert found == {"open": ["1 bench checks nothing. Affected: dc."]}
 
 
-def test_inspect_preserves_long_preflight_instruction(store, monkeypatch):
+def test_inspect_keeps_a_long_list_of_names(store, monkeypatch):
     from tracecad.sim import qualification
 
     set_spec(store)
@@ -191,13 +186,13 @@ def test_inspect_preserves_long_preflight_instruction(store, monkeypatch):
     binding = design["simulation_spec"]["bindings"]["R1"]
     design["components"] = [{**design["components"][0], "ref": f"R{i}"} for i in range(1, 221)]
     design["simulation_spec"]["bindings"] = {
-        f"R{i}": {**binding, "parameters": {"value": 1000}} for i in range(1, 221)
+        f"R{i}": {**binding, "parameters": {"value": 2000}} for i in range(1, 221)
     }
     monkeypatch.setattr(tools, "_select", lambda *args: ("revision", design))
     fake_service(monkeypatch, inspect_design=lambda design: {})
     expected = qualification.preflight(design)
-    row = next(line for line in expected["blockers"] if line.startswith("Passive parts whose binding sets the value:"))
-    assert len(row) > 1000 and row.endswith("Remove it there; the value comes from the BOM.")
+    row = next(line for line in expected["open"] if line.startswith("220 parts use another value"))
+    assert len(row) > 1000 and row.endswith("R219, R220.")
     assert tools.inspect_design(store, "demo")["qualification"] == expected
 
 

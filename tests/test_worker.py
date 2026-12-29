@@ -224,14 +224,28 @@ def test_checks_and_preview_produce_flat_outputs(project, tmp_path, fake_cli):
     assert {"erc.json", "drc.json", "parity.json", "schematic.svg", "pcb.svg", "top.png", "iso.png", "board.glb"} <= {p.name for p in output.iterdir()}
 
 
-def test_failed_isometric_render_is_only_a_warning(project, tmp_path, fake_cli):
+@pytest.mark.parametrize(("kind", "name"), [("preview", "iso.png"), ("manufacturing", "board.step")])
+def test_a_failed_optional_export_is_only_a_warning(project, tmp_path, fake_cli, kind, name):
     fake_cli.write_text(fake_cli.read_text().replace(
         "if a[:2] == ['sch', 'erc']:",
-        "if out.name == 'iso.png':\n    sys.exit(1)\nelif a[:2] == ['sch', 'erc']:",
+        f"if out.name == {name!r}:\n    sys.exit(1)\nelif a[:2] == ['sch', 'erc']:",
     ))
-    result = run_job(project, tmp_path / "out", "preview")
+    result = run_job(project, tmp_path / "out", kind)
     assert result["status"] == "partial"
-    assert any(f["severity"] == "warning" and "iso.png" in f["message"] for f in result["findings"])
+    assert [f["severity"] for f in result["findings"] if name in f["message"]] == ["warning"]
+
+
+def test_the_assembly_drawing_is_missing_when_its_bottom_page_fails(project, tmp_path, fake_cli):
+    (project / "board.kicad_pcb").write_text('(kicad_pcb (gr_text "GND" (at 1 1) (layer "B.SilkS")))')
+    (project / "design.json").write_text(json.dumps(
+        {"layers": 2, "components": [], "silkscreen": [{"id": "ground", "side": "bottom"}]}))
+    fake_cli.write_text(fake_cli.read_text().replace(
+        "if a[:2] == ['sch', 'erc']:",
+        "if '--mirror' in a:\n    sys.exit(1)\nelif a[:2] == ['sch', 'erc']:",
+    ))
+    result = run_job(project, tmp_path / "out", "manufacturing")
+    assert result["status"] == "failed"
+    assert not list((tmp_path / "out").glob("assembly*"))
 
 
 @pytest.mark.parametrize("kind", ["preview", "manufacturing"])
@@ -246,6 +260,7 @@ def test_board_exports_follow_refill(project, tmp_path, fake_cli, kind):
     drc_index = next(i for i, args in enumerate(commands) if args[:2] == ["pcb", "drc"])
     assert {"--refill-zones", "--save-board"} <= set(commands[drc_index])
     assert any(args[:2] in (["pcb", "export"], ["pcb", "render"]) for args in commands)
+    assert all("--include-silkscreen" in args for args in commands if args[:3] == ["pcb", "export", "glb"])
     assert all(i > drc_index for i, args in enumerate(commands)
                if args[:2] in (["pcb", "export"], ["pcb", "render"]))
 
@@ -326,6 +341,35 @@ def test_the_board_that_kicad_saved_is_checked_too(project, tmp_path, fake_cli, 
     assert result["status"] == status
     assert [finding["code"] for finding in result["findings"] if finding["severity"] == "warning"] == ["unlisted_pads"]
     assert [finding["message"] for finding in result["findings"] if finding["severity"] == "error"] == errors
+
+
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("kind", ["checks", "manufacturing"])
+def test_warnings_about_simulated_copper_are_listed_once_and_signed_off(project, tmp_path, fake_cli, monkeypatch, kind, fails):
+    if fails:
+        fake_cli.write_text(fake_cli.read_text().replace(
+            "'violations': []", "'violations': [{'severity': 'error', 'type': 'bad', 'description': 'one violation'}]"))
+    monkeypatch.setattr("tracecad.worker.board_findings", lambda design, board: [])
+    plain = run_job(project, tmp_path / "plain", kind)
+    warning = {"severity": "warning", "code": "interconnect_differs", "message": "Extract the copper again"}
+    boards = []
+
+    def compare(design, board):
+        boards.append(board)
+        return [dict(warning)]
+
+    monkeypatch.setattr("tracecad.worker.board_findings", compare)
+    result = run_job(project, tmp_path / "out", kind)
+    assert len(boards) == 1
+    assert result["status"] == plain["status"] == ("failed" if fails else "ready" if kind == "checks" else "partial")
+    assert result["findings"].count(warning) == 1
+    assert [f for f in result["findings"] if f != warning] == plain["findings"]
+    if kind == "manufacturing":
+        point, = [point for point in result["gate"]["points"] if point.get("code") == warning["code"]]
+        assert (point["kind"], point["message"], point["count"]) == ("warning", warning["message"], 1)
+        assert warning["message"] in (tmp_path / "out/pcbway-checklist.md").read_text()
+        with zipfile.ZipFile(tmp_path / "out/pcbway-review.zip") as archive:
+            assert json.loads(archive.read("manifest.json"))["findings"].count(warning) == 1
 
 
 def test_check_violations_are_reported(project, tmp_path, fake_cli, monkeypatch):

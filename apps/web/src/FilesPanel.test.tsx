@@ -1,11 +1,11 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { FilesPanel } from './FilesPanel'
+import { canSignPackage, FilesPanel } from './FilesPanel'
 import { packageView } from './package'
 import type { createApi } from './api'
-import type { useFirmwareQualification } from './FirmwareExceptions'
+import type { useFirmwareQualification } from './FirmwareCoverage'
 import type { useChips } from './useChips'
-import type { Job, Project } from './types'
+import type { Gate, Job, Project } from './types'
 
 const revision = 'revision123456789'
 const job = (id: string, files: string[], jobRevision = revision): Job => ({
@@ -13,10 +13,17 @@ const job = (id: string, files: string[], jobRevision = revision): Job => ({
 })
 const render = (jobs: Job[], withPackage = false, history = [revision]) => {
   const project: Project = { name: 'board', revision, history, design: { name: 'board', width: 40, height: 30, layers: 4, components: [] }, findings: [], jobs }
-  return renderToStaticMarkup(<FilesPanel project={project} api={{} as ReturnType<typeof createApi>} firmware={{ qualification: null, error: '', reload: () => {} } as ReturnType<typeof useFirmwareQualification>} chips={{ state: { load: 'loading', answer: null }, actions: {} } as ReturnType<typeof useChips>} pkg={withPackage ? packageView(project) : null} requestedRevision={revision} busy={false} canWrite onRunPackage={() => {}} onDownload={() => {}} onSelectRef={() => {}} />)
+  return renderToStaticMarkup(<FilesPanel project={project} api={{} as ReturnType<typeof createApi>} firmware={{ qualification: null, error: '', reload: () => {} } as ReturnType<typeof useFirmwareQualification>} chips={{ state: { load: 'loading', answer: null }, actions: {} } as ReturnType<typeof useChips>} pkg={withPackage ? packageView(project) : null} requestedRevision={revision} busy={false} canWrite canSign onSign={async () => {}} onRunPackage={() => {}} onDownload={() => {}} onSelectRef={() => {}} />)
 }
 
 describe('FilesPanel', () => {
+  it('permits only the owner on account servers and everyone locally', () => {
+    expect(canSignPackage(false, undefined)).toBe(true)
+    expect(canSignPackage(true, 'owner')).toBe(true)
+    expect(canSignPackage(true, 'editor')).toBe(false)
+    expect(canSignPackage(true, 'viewer')).toBe(false)
+    expect(canSignPackage(true, undefined)).toBe(false)
+  })
   it('merges runs without picker and preserves heading and source hooks', () => {
     const html = render([job('new', ['pcb.svg', 'pcb-F_Cu.svg']), job('old', ['pcb.svg', 'schematic.svg', 'pcbway-submission.zip'])])
     expect(html).toContain('aria-labelledby="files-title"')
@@ -40,6 +47,23 @@ describe('FilesPanel', () => {
     const group = html.match(/<section class="job-file-group" data-file-group="manufacturing">[\s\S]*?<\/section>/)?.[0] ?? ''
     expect(group).toContain('>Partial</span>')
     expect(group).toContain('data-variant="tag">review only</span>')
+  })
+
+  it('uses the signed-off package status in file groups', () => {
+    const gate: Gate = { revision, job_id: 'manufacture', status: 'signed_off', steps: [], blockers: [], review_files: [], submission_files: [], points: [] }
+    const html = render([{ ...job('manufacture', ['board.gbr']), kind: 'manufacturing', status: 'partial', gate }], true)
+    const group = html.match(/<section class="job-file-group" data-file-group="manufacturing">[\s\S]*?<\/section>/)?.[0] ?? ''
+    expect(group).toContain('data-status="pass">Signed off</span>')
+    expect(group).not.toContain('>Partial</span>')
+    const ready = render([{ ...job('manufacture', ['board.gbr']), kind: 'manufacturing', status: 'ready', gate }], true)
+    expect(ready).toContain('data-status="pass">Signed off</span>')
+  })
+
+  it('shows a withdrawn package file group as stale', () => {
+    const gate: Gate = { revision, job_id: 'manufacture', status: 'blocked', steps: [], blockers: [{ code: 'stale', message: 'Replaced', step: 'checks' }], review_files: [], submission_files: [] }
+    const html = render([{ ...job('manufacture', ['board.gbr']), kind: 'manufacturing', status: 'partial', gate }], true)
+    const group = html.match(/<section class="job-file-group" data-file-group="manufacturing">[\s\S]*?<\/section>/)?.[0] ?? ''
+    expect(group).toContain('data-status="warning">Stale</span>')
   })
 
   it('combines fallback and pending without suggesting another run', () => {

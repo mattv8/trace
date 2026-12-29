@@ -20,7 +20,7 @@ TOOLS = {
     "firmware_record", "firmware_run", "firmware_status", "firmware_trace", "firmware_serial", "firmware_results",
     "firmware_qualification", "firmware_chips", "firmware_declare", "firmware_reuse",
 }
-PAGE_ONLY = {"live", "inject", "exception"}
+PAGE_ONLY = {"live", "inject"}
 TOOLS_OF_OTHER_NAMES = {"start": "firmware_record", "stop": "lab_run_stop"}
 
 

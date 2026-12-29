@@ -56,68 +56,83 @@ def package_review(directory: Path, findings: list[dict]) -> None:
 SUBMISSION = "pcbway-submission.zip"
 
 
+def collect_blockers(directory: Path, design: dict, revision: str, findings: list[dict],
+                     report: dict, firmware: dict | None) -> list[dict]:
+    """Everything that the owner has to know before the package leaves Trace, each with its step and its kind."""
+    from . import pcbway
+    from .open_points import finding_kind
+
+    return [
+        *({**finding, "step": "checks", "kind": finding_kind(finding)}
+          for finding in pcbway.unsettled_findings(findings, design)),
+        *pcbway.simulation_blockers(directory, design, revision, report),
+        *pcbway.firmware_blockers(design, revision, firmware),
+        *pcbway.evidence_blockers(design),
+        *pcbway.file_blockers(directory, design),
+    ]
+
+
+def _step_status(points: list[dict]) -> str:
+    if any(point["kind"] == "error" or not point["signable"] for point in points):
+        return "fail"
+    return "open" if points else "pass"
+
+
+def _steps(revision: str, blockers: list[dict], points: list[tuple[dict, set[str]]], *, has_archive: bool) -> list[dict]:
+    details: dict[str, str] = {}
+    for blocker in blockers:
+        details.setdefault(blocker["step"], blocker["message"])
+    steps = [(key, label, _step_status([point for point, found_by in points if key in found_by]), details.get(key, ""))
+             for key, label in (("checks", "Engineering checks"), ("simulation", "Simulation"),
+                                ("firmware", "Firmware tests"), ("pcbway_rules", "PCBWay files"))]
+    steps.append(("review_package", "Review package", "pass", ""))
+    steps.append(("submission_package", "Submission package", *(
+        ("pass", "") if has_archive else ("fail", "Not built, because some points can't be signed off."))))
+    return [{"id": key, "label": label, "revision": revision, "status": status, "detail": detail}
+            for key, label, status, detail in steps]
+
+
 def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
             firmware: dict | None = None) -> dict:
-    """Produce review evidence even when the simulation or a fabrication check fails."""
-    from .pcbway import _evidence_reason, _firmware_reasons, prepare, required_evidence
-    from .qualification import simulate
+    """List what is open and build the archive if the owner can sign off all of it. The archive stays locked until then."""
+    from . import pcbway, qualification
+    from .open_points import points_by_step
 
     # Only this attempt's fresh report may be archived; a pre-existing report is an orphan.
     (directory / "simulation.json").unlink(missing_ok=True)
-    report = simulate(design, revision)
+    report = qualification.simulate(design, revision)
     (directory / "simulation.json").write_text(json.dumps(report, allow_nan=False, indent=2) + "\n")
-    reasons = prepare(directory, design, revision, findings, report=report, firmware=firmware)
-    firmware_reasons = _firmware_reasons(design, revision, firmware)
-    finding_reasons = set(reasons)
-    checks = [f for f in findings if f["severity"] == "error"
-              or f"finding {f['code']}: {f['message']}" in finding_reasons]
-    covered = {f"finding {f['code']}: {f['message']}" for f in checks}
-    file_reasons = [reason for reason in reasons if reason not in covered
-                     and not reason.startswith("firmware:")
-                     and not (report["blockers"] and reason.startswith("simulation:"))]
-    blockers = [dict(f, step="checks") for f in checks]
-    blockers.extend({"code": "simulation", "message": reason, "step": "simulation"}
-                    for reason in report["blockers"])
-    blockers.extend({"code": "firmware", "message": reason, "step": "firmware"}
-                    for reason in firmware_reasons)
-    required = required_evidence(design)
-    evidence_reasons = {_evidence_reason(item["id"]): item["id"] for item in required}
-    blockers.extend({"code": "pcbway_blocked", "message": reason, "step": "pcbway_rules",
-                     **({"evidence": evidence_reasons[reason]} if reason in evidence_reasons else {})}
-                    for reason in file_reasons)
+    blockers = collect_blockers(directory, design, revision, findings, report, firmware)
+    found = points_by_step(design, blockers)
+    points = [point for point, _ in found]
+    simulation = pcbway.simulation_result(report)
+    (directory / pcbway.CHECKLIST).write_text(pcbway.checklist(design, revision, points, simulation))
+    firmware_file = directory / "firmware-qualification.json"
+    firmware_file.unlink(missing_ok=True)
+    if firmware is not None:
+        firmware_file.write_text(json.dumps(firmware, indent=2) + "\n")
     submission = directory / SUBMISSION
-    eligible = bool(revision and not blockers and not reasons and report["passed"] is True and submission.is_file())
-    if not eligible:
-        submission.unlink(missing_ok=True)
-        if not blockers:
-            blockers.append({"code": "missing_evidence", "message": "Incomplete submission evidence.",
-                             "step": "submission_package"})
-    findings.extend({"severity": "warning", "code": item["code"], "message": item["message"]}
+    submission.unlink(missing_ok=True)
+    can_be_signed = all(point["signable"] for point in points)
+    if can_be_signed:
+        pcbway.write_submission(directory, design)
+    findings.extend({"severity": "warning", **{key: item[key] for key in ("code", "message", "ref") if key in item}}
                     for item in blockers if item["step"] != "checks")
-    findings.append({"severity": "warning", "code": "review_required",
-                     "message": "Independent fabrication and assembly review required. No order placed."})
     package_review(directory, findings)
-    steps = [
-        ("checks", "Engineering checks", not checks),
-        ("simulation", "Simulation", report["passed"]),
-        ("firmware", "Firmware qualification", not firmware_reasons),
-        ("pcbway_rules", "PCBWay files", not file_reasons),
-        ("review_package", "Review package", True),
-        ("submission_package", "Submission package", eligible),
-    ]
     return {
-        "revision": revision, "status": "eligible" if eligible else "blocked",
+        "revision": revision, "status": "needs_sign_off" if can_be_signed else "blocked",
         # Binds this attempt's archived report to the gate; download verifies the file against it.
         "simulation_sha256": _digest(directory / "simulation.json"),
+        "simulation": simulation,
         "firmware": firmware.get("evaluation") if isinstance(firmware, dict) else None,
         "firmware_binding": firmware,
-        "steps": [{"id": key, "label": label, "revision": revision, "status": "pass" if ok else "fail",
-                   "detail": next((b["message"] for b in blockers if b["step"] == key), "")}
-                  for key, label, ok in steps],
+        "steps": _steps(revision, blockers, found, has_archive=can_be_signed),
         "blockers": blockers,
-        "required_evidence": required,
+        "points": points,
+        "sign_off": None,
+        "required_evidence": pcbway.required_evidence(design),
         "review_files": ["pcbway-review.zip", "simulation.json", "pcbway-checklist.md", "manifest.json"]
                         + (["firmware-qualification.json"] if firmware is not None else []),
-        "submission_files": [SUBMISSION] if eligible else [],
-        "submission_sha256": _digest(submission) if eligible else None,
+        "submission_files": [],
+        "submission_sha256": _digest(submission) if can_be_signed else None,
     }

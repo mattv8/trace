@@ -109,12 +109,10 @@ export function packagePanelBounds({ containerWidth }: { containerWidth: number 
   return percentBounds({ available: containerWidth >= 1100, spanPx, minPx: Math.max(400, spanPx * 0.33), maxPx: spanPx - 360 });
 }
 
-/** `keptHeights` are the panels above the notes that keep their height, each followed by its gutter. */
-export function designNotesBounds({ panelHeight, keptHeights, notesSummaryHeight, viewportWidth }: {
-  panelHeight: number; keptHeights: number[]; notesSummaryHeight: number; viewportWidth: number;
+export function designNotesBounds({ panelHeight, toolbarHeight, summaryHeight, viewportWidth }: {
+  panelHeight: number; toolbarHeight: number; summaryHeight: number; viewportWidth: number;
 }): SplitBounds {
-  const keptTotal = keptHeights.reduce((total, height) => total + height + GUTTER_PX, 0);
-  const max = panelHeight - keptTotal - notesSummaryHeight - GUTTER_PX - 260 - 2;
+  const max = panelHeight - toolbarHeight - summaryHeight - GUTTER_PX * 2 - 260 - 2;
   return pixelBounds({ available: viewportWidth >= 720 && panelHeight > 0, min: 120, rawMax: max, defaultValue: clampSize(Math.round(panelHeight * 0.45), 120, max), spanPx: panelHeight });
 }
 

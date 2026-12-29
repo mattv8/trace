@@ -4,7 +4,7 @@ A case matrix solves one circuit question at every combination of its
 conditions. It passes only when each declared case ran once and passed.
 
 A gate runs such a matrix from the command line. It is a regression test of a
-simulated board. It grants no manufacturing approval, and a pass does not cover
+simulated board. It gives no package sign-off, and a pass does not cover
 parts, layouts or loads outside its cases. Trace's CI runs one with 108 cases on
 the [controller example](../examples/garage-controller/simulation/transfer-gate.md).
 

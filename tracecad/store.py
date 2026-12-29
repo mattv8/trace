@@ -74,7 +74,7 @@ def _modified_at(directory):
 
 def reopens(identifier: str, ruled: Collection[str]) -> bool:
     """Say whether a design change reopens this record."""
-    return (identifier in {"engineering-review", "pin-review"} or identifier in ruled
+    return (identifier == "pin-review" or identifier in ruled
             or identifier.startswith(("pcbway-", "overhang-")))
 
 
@@ -236,7 +236,7 @@ class Store:
     @contextmanager
     def firmware_write(self, name: str, expected: str, capability: str):
         """Serialize a firmware mutation with changes to the project head."""
-        if capability not in {"write", "run", "share"}:
+        if capability not in {"write", "run"}:
             raise ValueError("invalid firmware capability")
         with self._lock(name):
             if self._head(name)["revision"] != expected:
