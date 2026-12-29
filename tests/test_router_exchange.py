@@ -93,6 +93,8 @@ def test_the_ground_plane_needs_a_ground_net_and_keeps_its_cutouts(board):
     assert len(children(plane, "window")) == 1
     window = children(children(plane, "window")[0], "polygon")[0]
     assert polygon_of(window).bounds == pytest.approx((8, 8, 9, 10))
+    classes = children(children(parsed(board), "network")[0], "class")
+    assert all(not children(children(item, "circuit")[0], "use_layer") for item in classes)
     board["components"][0]["pins"]["1"] = "A"
     board["components"][1]["pins"] = {"1": "A", "2": "A"}
     assert not children(children(parsed(board), "structure")[0], "plane")
@@ -174,6 +176,23 @@ def test_single_ground_pad_has_no_plane_or_network(board):
     root = parsed(board)
     assert not children(children(root, "structure")[0], "plane")
     assert not children(children(root, "network")[0], "net")
+
+
+@pytest.mark.parametrize("ground_pads", [0, 1])
+def test_plane_less_nets_restrict_tracks_to_routed_layers(board, ground_pads):
+    board["components"].append({**board["components"][0], "ref": "U2", "x": 10,
+                                "pins": {"1": "A", "2": "A"}})
+    board["components"][0]["pins"] = {"1": "GND" if ground_pads else "A", "2": "A"}
+    root = parsed(board)
+    assert not children(children(root, "structure")[0], "plane")
+    classes = children(children(root, "network")[0], "class")
+    assert classes
+    for net_class in classes:
+        circuit = children(net_class, "circuit")[0]
+        assert [str(layer) for layer in children(circuit, "use_layer")[0][1:]] == ["F.Cu", "In2.Cu", "B.Cu"]
+        assert str(children(circuit, "use_via")[0][1]) == "Via"
+    via = next(stack for stack in children(children(root, "library")[0], "padstack") if str(stack[1]) == "Via")
+    assert {str(shape[1][1]) for shape in children(via, "shape")} == {"F.Cu", "In1.Cu", "In2.Cu", "B.Cu"}
 
 
 def test_part_with_no_pins_has_no_placement_or_image(board):

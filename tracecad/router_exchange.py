@@ -140,13 +140,14 @@ def _library(board):
 def _network(board):
     lines = [" (network"]
     nets = {name: pins for name, pins in board.nets.items() if len(pins) >= 2}
+    layers = "" if "GND" in nets else f' (use_layer {" ".join(ROUTED_LAYERS)})'
     for name, pins in nets.items():
         lines.append(f'  (net {_quote(name)} (pins {" ".join(pins)}))')
     for name, power in (("power", True), ("signal", False)):
         members = [_quote(net) for net in nets if multilayer._is_power(net) == power]
         if members:
             width = multilayer.POWER_WIDTH_MM if power else multilayer.SIGNAL_WIDTH_MM
-            lines.append(f'  (class {name} {" ".join(members)} (circuit (use_via Via)) '
+            lines.append(f'  (class {name} {" ".join(members)} (circuit (use_via Via){layers}) '
                          f'(rule (width {_coordinate(width)})))')
     return [*lines, " )"]
 
