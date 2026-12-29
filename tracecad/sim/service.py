@@ -39,7 +39,7 @@ def capabilities() -> dict:
     return {
         "backends": _backends(),
         "max_runs": 32, "display_points": DISPLAY_POINTS,
-        "firmware": "Recorded voltage replay only; no firmware upload or execution",
+        "firmware": "Ordinary benches replay recorded voltages. Check experiments.firmware_couple for hosted closed-loop execution.",
         "schema": _schema(),
     }
 

@@ -167,6 +167,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         return function
 
     from .board_edits import register_tools as register_board_edits
+    from .firmware import experiments
     from .firmware.storage import register_tools as register_storage
     from .firmware.tools import register_tools
     from .layout_tools import register_tools as register_layout_tools
@@ -175,6 +176,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
     register_layout_tools(expose, store, jobs)
     register_board_edits(expose, store, jobs)
     register_storage(expose, store, hosted=hosted)
+    experiments.register_tools(expose, store, hosted=hosted)
 
     def design_at(name: str, revision: str | None = None) -> dict:
         return store.inspect(name, revision)["design"]
@@ -751,7 +753,11 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
     @expose
     def simulation_capabilities() -> dict:
         """List general simulation analyses, limits and backends. Returns summaries only."""
-        return {**simulation.capabilities(), "campaigns": {"max_cases": 128, "max_batch": 32, "qualifying": False}}
+        import shutil
+
+        worker = experiments.available(store, hosted)
+        return {**simulation.capabilities(), "campaigns": {"max_cases": 128, "max_batch": 32, "qualifying": False},
+                "experiments": {"firmware_couple": worker and bool(shutil.which("ngspice")), "firmware_network": worker}}
 
     @expose
     def simulation_campaign_create(name: str, revision: str, extra_benches: list[dict]) -> dict:

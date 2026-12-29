@@ -384,7 +384,7 @@ class Ledger:
             _hex(circuit_sha256, 64)
         if run_id is not None:
             _hex(run_id, 32)
-        if kind not in SESSION_KINDS or origin not in ("hosted", "local"):
+        if kind not in (*SESSION_KINDS, "experiment") or origin not in ("hosted", "local"):
             raise ValueError("invalid run kind or origin")
         if not ref or not isinstance(scenario, dict) or not isinstance(scenario.get("id"), str) or not scenario["id"]:
             raise ValueError("scenario id and ref are required")
@@ -395,12 +395,13 @@ class Ledger:
             assignment = db.execute("SELECT * FROM assignments WHERE revision=? AND ref=?", (revision, ref)).fetchone()
             if assignment is None:
                 raise ValueError("assignment missing")
-            rows = db.execute(
-                "SELECT id FROM runs WHERE kind IN ('start','live') AND status NOT IN ('queued','running') "
-                "ORDER BY seq"
-            ).fetchall()
-            for row in rows[:max(0, len(rows) - MAX_SESSIONS + 1)]:
-                self._delete_run(db, row["id"])
+            if kind in SESSION_KINDS:
+                rows = db.execute(
+                    "SELECT id FROM runs WHERE kind IN ('start','live') AND status NOT IN ('queued','running') "
+                    "ORDER BY seq"
+                ).fetchall()
+                for row in rows[:max(0, len(rows) - MAX_SESSIONS + 1)]:
+                    self._delete_run(db, row["id"])
             run_id = run_id or uuid.uuid4().hex
             db.execute(
                 """INSERT INTO runs (id,revision,design_sha256,ref,target,image,scenario,digest,

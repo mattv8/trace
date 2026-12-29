@@ -491,6 +491,7 @@ def main() -> None:
     store = Store(Path(os.environ.get("TRACE_HOME", ".trace")).resolve())
     backends = _backends(args, store)
     lease = presence.Lease(store.root, args.origin, len(backends))
+    experiments = presence.Lease(store.root, "experiments", len(backends))
     signal.signal(signal.SIGTERM, _terminate)
     lease.remove_stale()
     serving = Serving(store, args.origin, backends, lease, machine_cores(), _reception_for(tuple(backends)))
@@ -498,10 +499,16 @@ def main() -> None:
         while True:
             try:
                 serving.step()
+                if args.backend == "service" and args.origin == "hosted":
+                    if lease.held:
+                        experiments.hold()
+                    else:
+                        experiments.release()
             except OSError as error:  # Of the disk, for a moment. The runs go on.
                 logger.warning("%s", type(error).__name__)
             time.sleep(STEP_SECONDS)
     finally:
+        experiments.release()
         lease.release()
         serving.close()
 

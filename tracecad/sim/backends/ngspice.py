@@ -11,8 +11,9 @@ import sys
 import tempfile
 import time
 from array import array
-from collections.abc import Container, Iterator, Sequence
+from collections.abc import Callable, Container, Iterator, Sequence
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
 from itertools import pairwise
@@ -213,6 +214,38 @@ def _probe_version(executable: str) -> str:
         raise ValueError("Unable to determine ngspice version") from None
 
 
+_interrupt: ContextVar[Callable[[], None] | None] = ContextVar("native_solver_interrupt", default=None)
+
+
+@contextmanager
+def interruptible(check: Callable[[], None]) -> Iterator[None]:
+    """Stop a hosted loop without changing the bounded solver path used for its reference runs."""
+    token = _interrupt.set(check)
+    try:
+        yield
+    finally:
+        _interrupt.reset(token)
+
+
+def _run_limited(command, *, timeout, **options):
+    check = _interrupt.get()
+    if check is None:
+        return subprocess.run(command, check=False, timeout=timeout, **options).returncode
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(command, **options) as process:
+        try:
+            while True:
+                check()
+                try:
+                    return process.wait(timeout=min(0.1, max(0, deadline - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
 def _execute(executable: str, deck: str, timeout_s: float | None = None) -> bytes:
     wall_s, cpu_s = _timeout_bounds(timeout_s)
     try:
@@ -221,16 +254,15 @@ def _execute(executable: str, deck: str, timeout_s: float | None = None) -> byte
             (path / "circuit.cir").write_text(deck, encoding="ascii")
             try:
                 with (path / "diagnostic").open("wb") as diagnostic:
-                    stopped = subprocess.run(
+                    stopped = _run_limited(
                         [sys.executable, "-I", "-S", "-c", LIMITED_EXEC, str(cpu_s), executable, "-n", "-b", "-r", "result.raw", "circuit.cir"],
                         cwd=directory,
                         stdin=subprocess.DEVNULL,
                         stdout=diagnostic,
                         stderr=subprocess.STDOUT,
-                        check=False,
                         timeout=wall_s,
                         env={"PATH": os.defpath, "HOME": directory, "LC_ALL": "C"},
-                    ).returncode != 0
+                    ) != 0
             except subprocess.TimeoutExpired:
                 stopped = True
             if (path / "diagnostic").stat().st_size > MAX_DIAGNOSTIC_BYTES:
