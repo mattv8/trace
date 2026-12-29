@@ -181,7 +181,7 @@ export function ProjectHome({ projects, load, focusName, focusOnMount = true, on
   }, [hidden, focusOnMount, focusName, onFocusConsumed])
 
   return <section id="project-home" className="page" data-ground="desk" data-resolved-theme={resolved} hidden={hidden}>
-    <div id="project-home-status" className="sr-only" role="status" aria-live="polite">{renderAnnouncement ?? ''}</div>
+    <div id="project-home-status" className="sr-only" aria-live="polite">{renderAnnouncement ?? ''}</div>
     <header className="page-header">
       <div>
         <h2 className="page-title sr-only" tabIndex={-1} ref={title}>Projects</h2>

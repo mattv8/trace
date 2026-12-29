@@ -54,7 +54,7 @@ describe('ProjectHome', () => {
     expect(html).toContain('Editor')
     expect(html).toContain('Render out of date')
     expect(html).toContain('Schematic preview')
-    expect(html).toContain('role="status"')
+    expect(html.match(/role="status"/g)).toHaveLength(1)
   })
   it('renders actionable writer statuses and static viewer statuses', () => {
     for (const state of ['outdated', 'failed'] as const) {
@@ -80,7 +80,8 @@ describe('ProjectHome', () => {
     expect(offline).toContain('aria-label="Render out of date, can’t reach server"')
     expect(offline).toContain('title="Can’t reach server"')
     expect(offline).toContain('data-project-render-error="board / one">Try again</p>')
-    expect(offline).toContain('aria-live="polite">Queued</div>')
+    expect(offline).toContain('id="project-home-status" class="sr-only" aria-live="polite">Queued</div>')
+    expect(offline).not.toContain('role="status"')
     for (const extra of [{ startingRenders: { [project.name]: true } }, { queuedRenders: { [project.name]: { since: 1, previousJobId: null } } }, { projects: [{ ...project, preview: { ...preview, state: 'rendering' as const } }] }]) {
       const html = renderToStaticMarkup(<ProjectHome {...props} {...extra} />)
       expect(html).toContain('data-rendering="true"')
