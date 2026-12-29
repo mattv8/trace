@@ -61,10 +61,23 @@ def test_only_an_interactive_owner_can_approve_the_current_proposal(identity_db,
     job = owner.post(BASE + "/jobs", json=request)
     assert job.is_success, job.text
     assert job.json()["release"] == "first_article"
+    approval_file = store.job_dir("led-circuit", "0" * 32).parent / ".first-article.json"
+    original_bytes = approval_file.read_bytes()
+    original_stat = approval_file.stat()
+    retry = owner.post(APPROVAL, json=payload)
+    assert retry.is_success and retry.json() == approved.json()
+    assert job.json()["first_article"] == {key: value for key, value in retry.json().items() if key != "can_approve"}
+    assert approval_file.read_bytes() == original_bytes
+    assert approval_file.stat().st_mtime_ns == original_stat.st_mtime_ns
+    assert editor.post(APPROVAL, json=payload).status_code == 403
+    assert owner.post(APPROVAL, json={**payload, "fingerprint": "0" * 64}).status_code == 409
+    with connect(identity_db) as conn:
+        assert conn.execute("SELECT count(*) AS n FROM audit_events WHERE action='first_article.approve'").fetchone()["n"] == 1
     assert owner.post(BASE + "/jobs", json={**request, "kind": "checks"}).status_code == 400
     current = store.save({**design, "notes": ["new revision"]}, head)
     assert current["revision"] != head
     assert owner.post(APPROVAL, json=payload).status_code == 409
+    assert approval_file.read_bytes() == original_bytes
     assert owner.get(APPROVAL).json()["approved_by"] is None
     assert Jobs(store).run_once()
     stale = Jobs(store).get("led-circuit", job.json()["id"])

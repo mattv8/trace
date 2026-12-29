@@ -143,9 +143,11 @@ class ScopedStore:
             if not signer:
                 raise PermissionError("The session has ended")
             with self._store.release_read(name, revision) as design:
-                yield design, signer["display_name"]
-                audit(conn, principal.user_id, "first_article.approve", project_id=project_id,
-                      target_type="revision", target_id=revision, metadata={"fingerprint": fingerprint})
+                def record_approval():
+                    audit(conn, principal.user_id, "first_article.approve", project_id=project_id,
+                          target_type="revision", target_id=revision, metadata={"fingerprint": fingerprint})
+
+                yield design, signer["display_name"], record_approval
 
     def evidence_dir(self, name: str) -> Path:
         from .policy import authorize
