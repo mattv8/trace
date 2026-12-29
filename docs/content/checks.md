@@ -14,7 +14,7 @@ For example, `generic_symbols` means Trace drew the pins as passive. Ask your ag
 
 ## 3. Review a proposed edit
 
-Open **Proposed changes** to see a checked edit before your agent saves it. Compare the moved references, changed nets and added or removed copper. The findings inside this section apply to the proposal. The table below it still describes the saved revision.
+Open **Proposed changes** to see an edit before your agent saves it. Compare the moved references, changed nets and added or removed copper. The list refreshes while Checks is open. Read the proposal’s warnings even when the native checks say **ready**. An enclosure collision, for example, needs a mechanical change. The table below still describes the saved revision.
 
 ![A ready SENSOR track proposal above the saved board’s findings](shot:proposal)
 

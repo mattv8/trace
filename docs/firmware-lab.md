@@ -373,7 +373,9 @@ The two writes send `pi` and `ng` followed by LF. Each byte completes
 clock rounding after the newline. It sees only later UART writes, not a
 boot message. The emulator timestamps writes to its transmit FIFO, not a
 physical serial wire. Use at most 64 non-overlapping writes, 1,024 bytes
-in total. An incomplete capture cannot verify a timed response.
+in total. An incomplete capture cannot verify a timed response. Once Trace
+has verified the entire capture, an empty reply window fails `contains`
+and passes `excludes`. A boot message does not count.
 
 `firmware_network` takes `name`, `expected`, `ref`, `hostname`, `path`,
 `message`, `gpio`, `level` and `end_ns`. Connect the assigned program to

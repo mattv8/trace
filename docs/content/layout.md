@@ -38,7 +38,7 @@ For a local repair on a four-layer board, name the nets the agent may change. `p
 Repair only TEMP_COLD. Keep the USB pair fixed. Use pcb_artwork to inspect D12's pin 1 marking and move the text in footprint coordinates. Check both changes together and show me the proposed copper and native findings.
 ```
 
-Ask for `pcb_fit` with your enclosure walls, cutouts, battery, connector and plug envelopes in millimetres. Give the board origin and rotation. Positive Z is above the board. Missing dimensions mean unknown clearance. The agent can save these boxes with the same checked edit.
+Ask for `pcb_fit` with your enclosure walls, cutouts, battery, connector and plug envelopes in millimetres. Give the board origin and rotation. Positive Z is above the board. Missing dimensions mean unknown clearance. The agent can save these boxes with the same checked edit. Replacing a footprint clears its old marks and fit boxes, so supply the new dimensions.
 
 ## Next
 
