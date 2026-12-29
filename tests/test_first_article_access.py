@@ -93,13 +93,73 @@ def test_prototype_download_cannot_use_the_generic_file_route(tmp_path: Path):
         jobs.file("led-circuit", job["id"], "pcbway-first-article.zip")
 
 
-def test_first_board_outcome_cannot_be_erased_by_replacement_or_restore(tmp_path):
+def test_approval_is_audited_and_still_holds_the_project_lock_at_publication(identity_db, tmp_path, monkeypatch):
+    import fcntl
+
+    from tracecad import jobs
+
+    monkeypatch.setenv("TRACE_PUBLIC_URL", "http://localhost")
+    password = "a synthetic test password"
+    bootstrap(identity_db, "owner@example.org", password, "Owner")
+    store = Store(tmp_path)
+    owner = TestClient(create_app(store, None, identity_db=identity_db), base_url="http://localhost",
+                       headers={"X-Trace-Request": "1"})
+    assert owner.post("/api/auth/login", json={"email": "owner@example.org", "password": password}).is_success
+    design = {**example("led-circuit"), "evidence": [entry()]}
+    head = owner.post("/api/snapshots", json={"design": design, "expected": None}).json()["revision"]
+    fingerprint = owner.get(APPROVAL).json()["fingerprint"]
+    publish = jobs._write_job
+
+    def check_publication(path, record):
+        with connect(identity_db) as conn:
+            assert conn.execute("SELECT 1 FROM audit_events WHERE action='first_article.approve' AND target_id=%s",
+                                (head,)).fetchone()
+        with (store.root / "locks" / "led-circuit").open("a") as competing_save, pytest.raises(BlockingIOError):
+            fcntl.flock(competing_save, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        publish(path, record)
+
+    monkeypatch.setattr(jobs, "_write_job", check_publication)
+    assert owner.post(APPROVAL, json={"expected": head, "fingerprint": fingerprint}).is_success
+    with pytest.raises(ValueError, match="measurement"):
+        store.save(example("led-circuit"), head)
+
+
+def test_unapproved_board_measurement_can_be_corrected_or_discarded(tmp_path):
     store = Store(tmp_path)
     design = example("led-circuit")
     base = store.save(design, None)["revision"]
     pending = store.save({**design, "evidence": [entry()]}, base)["revision"]
+    installation = entry()
+    installation["disposition"]["needs"] = "measurement"
+    corrected = store.save({**design, "evidence": [installation]}, pending)
+    assert corrected["design"]["evidence"] == [installation]
+    draft = store.save({**design, "evidence": [entry()]}, corrected["revision"])
+    restored = store.restore(design["name"], base, draft["revision"])
+    assert restored["design"]["evidence"] == store.inspect(design["name"], base)["design"]["evidence"]
+
+
+def _approve_measurement(store, project):
+    import json
+
+    from tracecad.first_article import proposal
+
+    record = proposal(project["design"], project["revision"], {})
+    path = store.job_dir(project["name"], "0" * 32).parent / ".first-article.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({**record, "approved_by": "Owner", "approved_at": "2026-12-27T10:00:00Z"}))
+
+
+def test_first_board_outcome_cannot_be_erased_by_replacement_or_restore(tmp_path):
+    store = Store(tmp_path)
+    design = example("led-circuit")
+    base = store.save(design, None)["revision"]
+    draft = store.save({**design, "evidence": [entry()]}, base)
+    _approve_measurement(store, draft)
+    pending = store.save({**draft["design"], "notes": ["Board ordered"]}, draft["revision"])["revision"]
     with pytest.raises(ValueError, match="measurement"):
         store.save(design, pending)
+    with pytest.raises(ValueError, match="measurement"):
+        store.restore(design["name"], base, pending)
     failed = {"id": "scope", "category": "measurement", "status": "resolved",
               "text": "Exceeds limit", "source": "Capture 1", "result": "fail"}
     rev = store.save({**design, "evidence": [failed]}, pending)["revision"]
@@ -112,6 +172,58 @@ def test_first_board_outcome_cannot_be_erased_by_replacement_or_restore(tmp_path
     corrected = dict(failed, result="pass", source="Capture 2", text="Within limit")
     saved = store.save({**design, "evidence": [corrected]}, rev)
     assert not any(f["code"] == "failed_measurement" for f in saved["findings"])
+
+
+def test_board_measurement_reopens_on_hardware_change_and_needs_a_fresh_capture(tmp_path):
+    from test_submission import passive_design
+
+    from tracecad import pcbway
+
+    store = Store(tmp_path)
+    design = passive_design()
+    design["evidence"].append(entry())
+    draft = store.save(design, None)
+    _approve_measurement(store, draft)
+    measured = {"id": "scope", "category": "measurement", "status": "resolved",
+                "source": "Startup capture A", "result": "pass", "text": "4.9 V peak"}
+    design["evidence"][-1] = measured
+    passed = store.save(design, draft["revision"])
+    notes = store.save({**passed["design"], "notes": ["Report filed"]}, passed["revision"])
+    assert notes["design"]["evidence"][-1] == measured
+    design["components"][0]["value"] = "2k"
+    changed = store.save(design, notes["revision"])
+    reopened = changed["design"]["evidence"][-1]
+    assert reopened["status"] == "open" and "result" not in reopened and "source" not in reopened
+    assert reopened["disposition"] == entry()["disposition"]
+    assert any("open_measurement" in reason for reason in pcbway._finding_reasons(changed["findings"], set()))
+    with pytest.raises(ValueError, match="measurement"):
+        store.save(design, changed["revision"])
+    with pytest.raises(ValueError, match="measurement"):
+        store.restore(design["name"], passed["revision"], changed["revision"])
+    design["evidence"][-1] = {**measured, "source": "Startup capture B"}
+    fresh = store.save(design, changed["revision"])
+    assert not any(f.get("evidence") == "scope" for f in fresh["findings"])
+    design["components"][0]["value"] = "3k"
+    third = store.save(design, fresh["revision"])
+    design["evidence"][-1] = measured
+    with pytest.raises(ValueError, match="measurement"):
+        store.save(design, third["revision"])
+
+
+def test_old_pass_cannot_clear_a_later_failure_on_the_same_hardware(tmp_path):
+    store = Store(tmp_path)
+    design = {**example("led-circuit"), "evidence": [entry()]}
+    pending = store.save(design, None)
+    _approve_measurement(store, pending)
+    passed = {"id": "scope", "category": "measurement", "status": "resolved", "text": "Peak in range",
+              "source": "Capture A", "result": "pass"}
+    first = store.save({**design, "evidence": [passed]}, pending["revision"])
+    failed = {**passed, "text": "Peak above limit", "result": "fail", "source": "Capture B"}
+    latest = store.save({**design, "evidence": [failed]}, first["revision"])
+    with pytest.raises(ValueError, match="measurement"):
+        store.save({**design, "evidence": [passed]}, latest["revision"])
+    corrected = store.save({**design, "evidence": [{**passed, "source": "Capture C"}]}, latest["revision"])
+    assert corrected["design"]["evidence"][0]["result"] == "pass"
 
 
 def test_changed_characterizations_require_a_new_owner_decision(monkeypatch):

@@ -146,6 +146,8 @@ class ScopedStore:
                 def record_approval():
                     audit(conn, principal.user_id, "first_article.approve", project_id=project_id,
                           target_type="revision", target_id=revision, metadata={"fingerprint": fingerprint})
+                    # Keep the filesystem revision locked until the audited decision is published.
+                    conn.commit()
 
                 yield design, signer["display_name"], record_approval
 

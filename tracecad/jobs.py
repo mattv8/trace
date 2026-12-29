@@ -229,18 +229,19 @@ class Jobs:
             raise PermissionError("An authenticated owner session is required")
         root = self._project_jobs(name)
         ledger = ledger_for(self.store, name)
-        with _lock(root / ".queue.lock"):
-            with self.store.first_article_review(name, expected, fingerprint) as (design, signer, record_approval), \
-                    ledger.frozen(expected) as snapshot:
-                proposed = first_article.proposal(design, expected, _firmware_binding(design, expected, snapshot))
-                if proposed["fingerprint"] != fingerprint:
-                    raise RuntimeError("First-article evidence changed")
-                existing = first_article.approved(root, proposed)
-                if existing:
-                    return {**existing, "can_approve": True}
-                record = {**proposed, "approved_by": signer, "approved_at": datetime.now(UTC).isoformat()}
-                record_approval()
-            # The audit transaction must commit before a worker can see this approval.
+        with (
+            _lock(root / ".queue.lock"),
+            self.store.first_article_review(name, expected, fingerprint) as (design, signer, record_approval),
+            ledger.frozen(expected) as snapshot,
+        ):
+            proposed = first_article.proposal(design, expected, _firmware_binding(design, expected, snapshot))
+            if proposed["fingerprint"] != fingerprint:
+                raise RuntimeError("First-article evidence changed")
+            existing = first_article.approved(root, proposed)
+            if existing:
+                return {**existing, "can_approve": True}
+            record = {**proposed, "approved_by": signer, "approved_at": datetime.now(UTC).isoformat()}
+            record_approval()
             _write_job(root / ".first-article.json", record)
         return {**record, "can_approve": True}
 

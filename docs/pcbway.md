@@ -85,6 +85,13 @@ ID and an explicit `result` of `pass` or `fail`. A failed measurement blocks
 release until a new measurement with new evidence passes. Deleting the
 record or restoring an older snapshot cannot settle it.
 
+Before approval you can correct a draft or move a test to an installation
+measurement. Once approved, each deferred test stays with the project.
+Changing the hardware reopens a passing first-board measurement. Repeat
+the test and cite a fresh capture for the changed board. An older passing
+capture cannot clear a later failure, even on the same board. Editing
+notes alone does not invalidate the measurement.
+
 ## Geometry and assembly
 
 For a checked resize use `pcb_route_check` with `expected`, component `upsert` and `remove` lists,

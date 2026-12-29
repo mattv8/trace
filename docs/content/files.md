@@ -28,7 +28,7 @@ Only the signed-in project owner can choose **Review approval…** and **Approve
 
 ![The owner reviewing the startup measurement, its limit and the first-article confirmation](shot:first-article)
 
-Use `pcbway-first-article.zip` only for the prototype. Its checklist names the measurements that stay open. Record each result and source before requesting production. A failed measurement blocks release. A design change needs new approval.
+Use `pcbway-first-article.zip` only for the prototype. Its checklist names the measurements that stay open. Record each result and source before requesting production. A failure needs a new passing capture. Changing the hardware reopens passing first-board tests and requires new approval.
 
 ## 4. Check the archive
 

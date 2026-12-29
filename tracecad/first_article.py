@@ -36,24 +36,72 @@ def approved(root: Path, proposed: dict) -> dict | None:
     return stored
 
 
-def require_measurement_outcomes(previous: dict, updated: dict, *, restoring: bool = False) -> None:
-    """A snapshot replacement cannot make an outstanding first-board test disappear."""
+def board_tests(root: Path, revision: str, manifest: dict) -> dict:
+    """Inherit agreed tests even after the live approval expires on a new revision."""
+    tests = dict(manifest.get("board_tests", {}))
+    path = root / ".first-article.json"
+    try:
+        if path.is_symlink():
+            raise ValueError("Invalid first-board measurement record")
+        approval = json.loads(path.read_bytes())
+        if approval["revision"] == revision:
+            for deferred in approval["deferred"]:
+                disposition = {key: value for key, value in deferred.items() if key != "id"}
+                tests.setdefault(deferred["id"], {})["disposition"] = {"needs": "built-board", **disposition}
+    except FileNotFoundError:
+        pass
+    except (KeyError, TypeError, ValueError, RecursionError):
+        raise ValueError("Invalid first-board measurement record") from None
+    return tests
+
+
+def hardware_id(design: dict, digests: dict) -> str:
+    """Identify the board tested, independent of comments and evidence edits."""
+    from .firmware.qualification import digest
+
+    keys = ("components", "width", "height", "layers", "constraints", "routing", "project_footprints")
+    return digest({"board": {key: design.get(key) for key in keys},
+                   "sources": {name: value for name, value in digests.items() if name != "design.json"}})
+
+
+def require_measurement_outcomes(previous: dict, updated: dict, tests: dict, *,
+                                 previous_board: str, current_board: str, restoring: bool = False) -> None:
+    """Reopen passed tests on changed hardware; protect approved and failed work from replacement."""
+    from .firmware.qualification import digest
+
     entries = {item["id"]: item for item in updated.get("evidence", [])}
     for old in previous.get("evidence", []):
-        pending = (old.get("disposition") or {}).get("needs") == "built-board"
+        identifier = old["id"]
+        current = entries.get(identifier, {})
+        if (old.get("disposition") or {}).get("needs") == "built-board" and current.get("result"):
+            tests.setdefault(identifier, {"disposition": old["disposition"]})
+        test = tests.get(identifier)
         failed = old.get("result") == "fail"
-        if not (pending or failed):
+        if not (test or failed):
             continue
-        current = entries.get(old["id"], {})
+        error = f"{identifier}: keep the first-board measurement or record its result with a new source"
+        if test and previous_board != current_board and current.get("result") == "pass":
+            if restoring or failed:
+                raise ValueError(error)
+            current.update(status="open", disposition=test["disposition"], text=test["disposition"]["action"])
+            current.pop("result")
+            current.pop("source", None)
         if current == old:
             continue
-        if pending and current.get("status") == "open" and (current.get("disposition") or {}).get("needs") == "built-board":
+        if not failed and current.get("status") == "open" and (current.get("disposition") or {}).get("needs") == "built-board":
             continue
         if (not restoring and current.get("category") == "measurement" and current.get("status") == "resolved"
-                and current.get("result") in ("pass", "fail") and (current.get("source") or "").strip()
-                and (not failed or current.get("result") == "fail" or current["source"].strip() != old["source"].strip())):
+                and current.get("result") in ("pass", "fail") and (source := (current.get("source") or "").strip())):
+            if failed and current["result"] == "pass" and source == old["source"].strip():
+                raise ValueError(error)
+            if test:
+                captures = test.setdefault("captures", {})
+                identity = digest(source)
+                if current["result"] == "pass" and identity in captures and (failed or captures[identity] != current_board):
+                    raise ValueError(error)
+                captures.setdefault(identity, current_board)
             continue
-        raise ValueError(f"{old['id']}: keep the first-board measurement or record its result with a new source")
+        raise ValueError(error)
 
 
 def deferrals(design: dict) -> list[dict]:

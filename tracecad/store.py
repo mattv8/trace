@@ -295,7 +295,7 @@ class Store:
         self._head(name)
         return self._project(name) / "firmware-observations"
 
-    def _publish(self, name, expected, populate, *, validate_current=True, attribution=None):
+    def _publish(self, name, expected, populate, *, validate_current=True, attribution=None, board_tests=None):
         with self._lock(name):
             try:
                 head = self._head(name)
@@ -323,6 +323,7 @@ class Store:
                 }
                 _write_json(temporary / "manifest.json", {
                     "digests": digests, "findings": findings, "created_at": datetime.now(UTC).isoformat(),
+                    **({"board_tests": board_tests} if board_tests else {}),
                 })
                 if attribution is not None:
                     with (temporary / "attribution.json").open("w", encoding="utf-8") as receipt:
@@ -379,6 +380,8 @@ class Store:
         if expected is not None:
             _identifier(expected)
 
+        tests = {}
+
         def generate(destination):
             from tracecad.engine import generate as generate_design
             from tracecad.engineering import keep_model_rules
@@ -406,49 +409,61 @@ class Store:
                 )
             ):
                 raise RevisionConflict("candidate sources changed; run pcb_route_check again")
-            if expected is not None and previous_design:
-                from .first_article import require_measurement_outcomes
+            if expected is not None and previous_design and (previous_design.get("evidence") or candidate.get("evidence")):
+                from . import first_article
 
-                require_measurement_outcomes(previous_design, candidate)
-            if expected is not None and candidate.get("evidence"):
                 previous, manifest = self._revision(name, expected)
-                source_changed = any(
-                    hashlib.sha256((destination / filename).read_bytes()).hexdigest()
-                    != manifest["digests"][filename]
-                    for filename in SOURCE_FILES if filename != "design.json"
+                tests.update(first_article.board_tests(self._project(name) / "jobs", expected, manifest))
+                digests = {name: hashlib.sha256((destination / name).read_bytes()).hexdigest()
+                           for name in SOURCE_FILES if name != "design.json"}
+                source_changed = any(value != manifest["digests"][key] for key, value in digests.items())
+                current = _read_json(destination / "design.json")
+                reopened = (_reopen_reviews(current, previous, source_changed=True) if source_changed
+                            else {**current, "evidence": [dict(item) for item in current["evidence"]]})
+                first_article.require_measurement_outcomes(
+                    previous_design, reopened, tests,
+                    previous_board=first_article.hardware_id(previous_design, manifest["digests"]),
+                    current_board=first_article.hardware_id(current, digests),
                 )
-                if source_changed:
-                    current = _read_json(destination / "design.json")
-                    reopened = _reopen_reviews(current, previous, source_changed=True)
-                    if reopened != current:
-                        from tracecad.engine import review_findings
+                if reopened != current:
+                    from tracecad.engine import review_findings
 
-                        for finding in review_findings(current):
-                            findings.remove(finding)
-                        findings.extend(review_findings(reopened))
-                        (destination / "design.json").write_text(json.dumps(reopened, indent=2) + "\n")
+                    for finding in review_findings(current):
+                        findings.remove(finding)
+                    findings.extend(review_findings(reopened))
+                    (destination / "design.json").write_text(json.dumps(reopened, indent=2) + "\n")
             return findings
 
-        return self._publish(name, expected, generate, attribution=attribution)
+        return self._publish(name, expected, generate, attribution=attribution, board_tests=tests)
 
     def restore(self, name: str, revision: str, expected: str, *, attribution: dict | None = None) -> dict:
         _slug(name)
         _identifier(revision)
         _identifier(expected)
 
+        tests = {}
+
         def copy_revision(destination):
-            from .first_article import require_measurement_outcomes
+            from . import first_article
 
             source, manifest = self._source_revision(name, revision)
+            tests.update(manifest.get("board_tests", {}))
             try:
                 previous = _read_json(destination.parent / expected / "design.json")
             except (OSError, ValueError, RecursionError):
                 # Recovery from an unreadable head is itself a supported restore operation.
                 previous = None
-            if isinstance(previous, dict):
-                require_measurement_outcomes(previous, _read_json(source / "design.json"), restoring=True)
+            if isinstance(previous, dict) and previous.get("evidence"):
+                prior = _read_json(destination.parent / expected / "manifest.json")
+                tests.update(first_article.board_tests(self._project(name) / "jobs", expected, prior))
+                restored = _read_json(source / "design.json")
+                first_article.require_measurement_outcomes(
+                    previous, restored, tests, restoring=True,
+                    previous_board=first_article.hardware_id(previous, prior["digests"]),
+                    current_board=first_article.hardware_id(restored, manifest["digests"]),
+                )
             for filename in SOURCE_FILES:
                 shutil.copyfile(source / filename, destination / filename)
             return manifest["findings"]
 
-        return self._publish(name, expected, copy_revision, validate_current=False, attribution=attribution)
+        return self._publish(name, expected, copy_revision, validate_current=False, attribution=attribution, board_tests=tests)
