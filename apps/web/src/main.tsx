@@ -28,11 +28,11 @@ import { useChips } from './useChips'
 import { useEngineeringReview } from './useEngineeringReview'
 import { Onboarding } from './Onboarding.tsx'
 import { ProjectHome } from './ProjectHome.tsx'
-import { sortProjects } from './projectHome'
+import { HOME_RENDER_OPTIMISTIC_MS, canWriteProject, homeRenderErrorMessage, pruneHomeRenderErrors, pruneQueuedHomeRenders, sortProjects, type QueuedHomeRender } from './projectHome'
 import { LogoMark } from './LogoMark'
 import type { OnboardingInfo } from './onboarding'
 import { hasRenderNotice, RenderNotice, UpdateRendersButton } from './RenderStatus.tsx'
-import { renderState } from './renderStatus'
+import { needsRender, renderState, updateRendersTitle } from './renderStatus'
 import { packageView, revalidatePackageView } from './package'
 import { ApiError, createApi, currentFindings, groupFindings, isProjectHomeHash, isUnreachable, matchesComponent, projectFromHash, viewerProject } from './api'
 import type { Job, Project, ProjectSummary, RoutedPathResult } from './types'
@@ -83,6 +83,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const [projectsStatus, setProjectsStatus] = useState<'loading' | 'ready' | 'unauthorized' | 'failed'>('loading')
   const projectsReqSeq = useRef(0)
   const projectsInFlight = useRef(false)
+  const projectsRefreshPending = useRef(false)
   const hashLookup = useRef(0)
   const inaccessibleProject = useRef('')
   const shareClosedByPoll = useRef('')
@@ -149,8 +150,17 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const [error, setError] = useState('')
   const [unreachable, setUnreachable] = useState(false)
   const [loading, setLoading] = useState(true)
-  const [startingKind, setStartingKind] = useState('')
+  const [startingJobs, setStartingJobs] = useState<Record<string, string>>({})
+  const startingJobsRef = useRef(startingJobs)
+  const [startingHomeRenders, setStartingHomeRenders] = useState<Record<string, boolean>>({})
+  const startingHomeRendersRef = useRef(startingHomeRenders)
+  const startingKind = name ? (startingJobs[name] ?? (startingHomeRenders[name] ? 'preview' : '')) : ''
   const busy = !!startingKind
+  const [queuedHomeRenders, setQueuedHomeRenders] = useState<Record<string, QueuedHomeRender>>({})
+  const queuedHomeRendersRef = useRef(queuedHomeRenders)
+  const [homeRenderErrors, setHomeRenderErrors] = useState<Record<string, string>>({})
+  const [homeRenderAnnouncement, setHomeRenderAnnouncement] = useState('')
+  const homeRenderTimers = useRef<Record<string, number>>({})
   const [refresh, setRefresh] = useState(0)
   const projectsRef = useRef(projects)
   projectsRef.current = projects
@@ -163,18 +173,45 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   }, !!user, user?.id), [token, user])
   const role = projects.find(item => item.name === name)?.role
   const canWrite = !user || role === 'owner' || role === 'editor'
+  const clearHomeRenderState = useCallback(() => {
+    startingHomeRendersRef.current = {}; setStartingHomeRenders({})
+    Object.values(homeRenderTimers.current).forEach(window.clearTimeout)
+    homeRenderTimers.current = {}; queuedHomeRendersRef.current = {}; setQueuedHomeRenders({})
+    setHomeRenderErrors({}); setHomeRenderAnnouncement('')
+  }, [])
   useEffect(() => {
     const clear = () => {
       projectsReqSeq.current++
       setProjects([]); setProject(null); setComparison(null); setViews({}); setOnboardingInfo(null)
       setSelected(''); setSelectedNet(''); setSearch(''); setRevision(''); setComparisonRevision('')
       setToken(''); setTokenDraft('')
+      startingJobsRef.current = {}; setStartingJobs({})
+      clearHomeRenderState()
       setSystemNotesVisited(false); setAccountPanel(current => current === 'systemNotes' ? null : current)
       if (!user) { setProjectsStatus('unauthorized'); setAuthRequired(true) }
     }
     window.addEventListener('trace:unauthorized', clear)
     return () => window.removeEventListener('trace:unauthorized', clear)
-  }, [user])
+  }, [user, clearHomeRenderState])
+  useEffect(() => () => { Object.values(homeRenderTimers.current).forEach(window.clearTimeout) }, [])
+  useEffect(() => {
+    const { next, removed } = pruneQueuedHomeRenders(queuedHomeRendersRef.current, projects)
+    if (removed.length) {
+      for (const projectName of removed) {
+        window.clearTimeout(homeRenderTimers.current[projectName])
+        delete homeRenderTimers.current[projectName]
+      }
+      queuedHomeRendersRef.current = next
+      setQueuedHomeRenders(next)
+    }
+    setHomeRenderErrors(current => pruneHomeRenderErrors(current, projects))
+    setHomeRenderAnnouncement(current => {
+      if (!current.startsWith('Rendering ')) return current
+      const projectName = current.slice('Rendering '.length)
+      const summary = projects.find(item => item.name === projectName)
+      return summary && (summary.preview?.state === 'rendering' || startingHomeRendersRef.current[projectName] || queuedHomeRendersRef.current[projectName]) ? current : ''
+    })
+  }, [projects])
   const handleError = useCallback((err: unknown) => {
     if (isUnreachable(err)) { setUnreachable(true); return }
     if (!user && err instanceof ApiError && err.status === 401) {
@@ -217,8 +254,10 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   }, [])
   useEffect(() => { document.title = `${name || 'Projects'} – Trace` }, [name])
 
+  const checkProjectsSilentlyRef = useRef<(manual?: boolean) => Promise<void>>(async () => {})
   const checkProjectsSilently = useCallback(async (manual = false) => {
-    if (projectsInFlight.current || hashLookup.current) return
+    if (hashLookup.current) return
+    if (projectsInFlight.current) { projectsRefreshPending.current = true; return }
     projectsInFlight.current = true
     if (manual) setCheckingProjects(true)
     const seq = ++projectsReqSeq.current
@@ -249,8 +288,64 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     } finally {
       projectsInFlight.current = false
       if (manual) setCheckingProjects(false)
+      if (projectsRefreshPending.current) {
+        projectsRefreshPending.current = false
+        void checkProjectsSilentlyRef.current()
+      }
     }
   }, [api, applyProjectName, handleError, autoOnboarding])
+  checkProjectsSilentlyRef.current = checkProjectsSilently
+
+  function markHomeRendering(projectName: string, previousJobId: string | null) {
+    const entry = { since: Date.now(), previousJobId }
+    window.clearTimeout(homeRenderTimers.current[projectName])
+    queuedHomeRendersRef.current = { ...queuedHomeRendersRef.current, [projectName]: entry }
+    setQueuedHomeRenders(queuedHomeRendersRef.current)
+    homeRenderTimers.current[projectName] = window.setTimeout(() => {
+      if (queuedHomeRendersRef.current[projectName] !== entry) return
+      delete homeRenderTimers.current[projectName]
+      const next = { ...queuedHomeRendersRef.current }; delete next[projectName]
+      queuedHomeRendersRef.current = next; setQueuedHomeRenders(next)
+      setHomeRenderAnnouncement(current => current === `Rendering ${projectName}` ? '' : current)
+    }, HOME_RENDER_OPTIMISTIC_MS)
+    setHomeRenderAnnouncement(`Rendering ${projectName}`)
+  }
+
+  async function startProjectRender(summary: ProjectSummary) {
+    const projectName = summary.name
+    if (!canWriteProject(summary) || unreachable || startingHomeRendersRef.current[projectName] || startingJobsRef.current[projectName]) return
+    startingHomeRendersRef.current = { ...startingHomeRendersRef.current, [projectName]: true }
+    setStartingHomeRenders(startingHomeRendersRef.current)
+    setHomeRenderErrors(current => { const next = { ...current }; delete next[projectName]; return next })
+    setHomeRenderAnnouncement('')
+    try {
+      const latest = await api.project(projectName)
+      const latestState = renderState(latest)
+      if (latestState === 'queued' || latestState === 'running') markHomeRendering(projectName, summary.preview?.job_id ?? null)
+      else if (needsRender(latestState)) {
+        await api.startJob(projectName, latest.revision, 'preview')
+        markHomeRendering(projectName, summary.preview?.job_id ?? null)
+      }
+      projectsReqSeq.current++
+      void checkProjectsSilentlyRef.current()
+    } catch (err) {
+      setHomeRenderAnnouncement('')
+      if (err instanceof ApiError && err.status === 401) {
+        if (!user) { setProjects([]); setProject(null); setComparison(null); setAuthRequired(true) }
+        clearHomeRenderState()
+      } else if (isUnreachable(err)) setUnreachable(true)
+      else {
+        if (err instanceof ApiError && (err.status === 404 || err.status === 409)) void checkProjectsSilentlyRef.current()
+        const message = homeRenderErrorMessage(err)
+        setHomeRenderErrors(current => ({ ...current, [projectName]: message }))
+      }
+    } finally {
+      const next = { ...startingHomeRendersRef.current }
+      delete next[projectName]
+      startingHomeRendersRef.current = next
+      setStartingHomeRenders(next)
+    }
+  }
 
   useEffect(() => {
     let active = true
@@ -694,14 +789,23 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const dismissAuth = () => { setAuthRequired(false); document.getElementById('menu-trigger')?.focus() }
   async function startJob(kind: string, release?: 'production' | 'first_article') {
     if (!canWrite || !project || (kind === 'preview' && (!currentRevision || historicalRevision || project.revision !== currentRevision))) return false
-    setStartingKind(kind); setError('')
+    const targetName = project.name
+    const targetRevision = project.revision
+    if (startingJobsRef.current[targetName] || startingHomeRendersRef.current[targetName]) return false
+    startingJobsRef.current = { ...startingJobsRef.current, [targetName]: kind }
+    setStartingJobs(startingJobsRef.current); setError('')
     try {
-      const job = await api.startJob(project.name, project.revision, kind, release)
-      setProject(current => current && current.name === project.name && current.revision === project.revision && !current.jobs.some(item => item.id === job.id)
+      const job = await api.startJob(targetName, targetRevision, kind, release)
+      setProject(current => current && current.name === targetName && current.revision === targetRevision && !current.jobs.some(item => item.id === job.id)
         ? { ...current, jobs: [job, ...current.jobs] } : current)
       refreshData()
       return true
-    } catch (err) { handleError(err); return false } finally { setStartingKind('') }
+    } catch (err) { handleError(err); return false } finally {
+      const next = { ...startingJobsRef.current }
+      delete next[targetName]
+      startingJobsRef.current = next
+      setStartingJobs(next)
+    }
   }
   async function download(jobId: string, file: string) {
     try {
@@ -729,7 +833,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const sharedProjects = projects.filter(item => item.role !== 'owner' && item.access_source !== 'workspace')
   const workspaceProjects = projects.filter(item => item.role !== 'owner' && item.access_source === 'workspace')
   const currentProjectSummary = projects.find(item => item.name === name)
-  const renderTitle = !canWrite ? 'Viewers cannot update renders' : historicalRevision ? 'Return to the latest revision to update renders' : undefined
+  const renderTitle = updateRendersTitle({ name, canWrite, historicalRevision, unreachable })
 
   return <div id="trace-app">
     <header id="app-bar">
@@ -801,7 +905,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     {authRequired && <form id="auth-form" className="banner" data-tone="info" onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); dismissAuth() } }} onSubmit={(event) => { event.preventDefault(); setToken(tokenDraft); setAuthRequired(false); setRefresh((n) => n + 1) }}><label>Bearer token <input type="password" value={tokenDraft} onChange={(e) => setTokenDraft(e.target.value)} autoComplete="off" /></label><button className="btn" data-variant="primary" type="submit">Connect</button><button className="btn" data-variant="ghost" type="button" onClick={dismissAuth}>Cancel</button></form>}
     <main id="workspace" ref={workspaceRef} style={inspectorSplit.hasCustomSize ? { '--inspector-size': `${inspectorSplit.value}px` } as CSSProperties : undefined}>
       <section id="main-view" ref={mainViewRef} style={drawersSplit.hasCustomSize ? { '--drawer-size': `${drawersSplit.value}px` } as CSSProperties : undefined} data-canvas={canvasActive} aria-label={accountPanel ? accountPanelLabels[accountPanel] : showOnboarding ? projects.length ? 'Connect AI harness' : 'Welcome to Trace' : !name ? 'Projects' : `${tab} view`}>
-        {!name && projects.length > 0 && <ProjectHome accountMode={!!user} noticeTone={homeNoticeTone} projects={projects} load={loadPreview} focusName={focusName} focusOnMount={focusHome && !accountPanel && !showOnboarding} onFocusConsumed={() => { setFocusName(''); setFocusHome(true) }} notice={homeNotice} hidden={!!accountPanel || showOnboarding} />}
+        {!name && projects.length > 0 && <ProjectHome accountMode={!!user} noticeTone={homeNoticeTone} projects={projects} load={loadPreview} focusName={focusName} focusOnMount={focusHome && !accountPanel && !showOnboarding} onFocusConsumed={() => { setFocusName(''); setFocusHome(true) }} notice={homeNotice} hidden={!!accountPanel || showOnboarding} onUpdateRender={startProjectRender} startingRenders={startingHomeRenders} queuedRenders={queuedHomeRenders} renderErrors={homeRenderErrors} renderAnnouncement={homeRenderAnnouncement} unreachable={unreachable} />}
         {accountPanel === 'account' && user && <AccountPanel email={user.email} onClose={closeAccountPanel} onProjectRestored={projectRestored} />}
         {accountPanel === 'admin' && user && <AdminPanel currentUserId={user.id} onClose={closeAccountPanel} />}
         {accountPanel === 'share' && name && user && <SharePanel name={name} currentUserId={user.id} listRole={role} listDirectRole={currentProjectSummary?.direct_role} listAccessSource={currentProjectSummary?.access_source} listGeneralAccess={currentProjectSummary?.general_access} onClose={closeAccountPanel} onChanged={refreshData} onArchived={archiveProject} onLeft={leftProject} />}
