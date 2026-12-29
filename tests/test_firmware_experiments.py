@@ -55,6 +55,17 @@ def test_coupling_preserves_inconclusive_verdict_and_image(guest, monkeypatch):
         call(server, "firmware_couple", **{**request, "corner": "nonexistent"})
 
 
+def test_experiment_discovery_agrees_between_firmware_and_simulation(guest, monkeypatch):
+    _, server, args, _ = guest
+    for supported in (False, True):
+        monkeypatch.setattr(presence, "available", lambda *_args, enabled=supported: enabled)
+        firmware = call(server, "firmware_capabilities", name=args["name"])
+        assert firmware["experiments"] == call(server, "simulation_capabilities")["experiments"]
+        assert firmware["experiments"]["firmware_network"] is supported
+        assert firmware["uart_input"]["port"] == 0 and firmware["uart_input"]["baud"] == 115200
+        assert firmware["uart_input"]["qualifying"] is False
+
+
 @pytest.mark.parametrize("timing,verdict", [("after", "unknown"), ("before", "fail"), ("during", "unknown")])
 def test_network_observations_follow_the_message(guest, timing, verdict):
     store, server, args, _ = guest

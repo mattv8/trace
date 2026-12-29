@@ -40,6 +40,7 @@ LAYOUT_GUIDANCE = (
     "Before you place or route, read pcb_capabilities for the copper rules; footprint_geometry and pcb_geometry give "
     "footprint sizes and pad positions, so never fetch footprint libraries or probe for rules with failing boards. "
     "For authorized PCB design work, inspect project_inspect and job_status for the same revision. "
+    "Use pcb_edit_check for selected-net repairs, imported placements, local pcb_artwork corrections and pcb_fit boxes. "
     "A saved route or rendered preview is not completion. Diagnose affected nets and pads, "
     "fix placement, routing or silkscreen artwork within the approved constraints, then run pcb_validate on the "
     "new revision and inspect job_status through completion. Compare native DRC, ERC and parity "
@@ -521,7 +522,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def pcb_route_apply(name: str, expected: str, id: str) -> dict:
-        """Save the ready pcb_route_check job's components and copper as one revision. If the head or native
+        """Save a ready pcb_route_check or pcb_edit_check proposal as one revision. If the head or native
         sources changed, inspect the current design and check a new candidate. Firmware must be reused separately."""
         design, digests = jobs.checked_route(name, expected, id)
         if design["name"] != name:
@@ -534,7 +535,8 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
         The router takes two or four layers up to 60 x 60 mm with 300 pads, holes and paste openings included; pcb_geometry
         says whether this board is within these limits. Beyond them a four-layer board stays unrouted with a route_limit
-        error, and on a two-layer board a simple router still tries the nets with exactly two front pads. Then use an
+        error, and on a two-layer board a simple router still tries the nets with exactly two front pads.
+        For selected four-layer nets use pcb_edit_check, including above 300 pads. For a full reroute use an
         external router: switch a two-layer board to four layers with pcb_board, export it with pcb_route_export and
         submit the copper with pcb_route_check. That copper stays until pads, keepouts or the board's size change; then a
         routing_stale warning says that it was left out, and this router takes over.
@@ -753,11 +755,10 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
     @expose
     def simulation_capabilities() -> dict:
         """List general simulation analyses, limits and backends. Returns summaries only."""
-        import shutil
+        from .sim.campaign_manifest import MAX_CASES
 
-        worker = experiments.available(store, hosted)
-        return {**simulation.capabilities(), "campaigns": {"max_cases": 128, "max_batch": 32, "qualifying": False},
-                "experiments": {"firmware_couple": worker and bool(shutil.which("ngspice")), "firmware_network": worker}}
+        return {**simulation.capabilities(), "campaigns": {"max_cases": MAX_CASES, "max_batch": 32, "qualifying": False},
+                "experiments": experiments.capabilities(store, hosted)}
 
     @expose
     def simulation_campaign_create(name: str, revision: str, extra_benches: list[dict]) -> dict:

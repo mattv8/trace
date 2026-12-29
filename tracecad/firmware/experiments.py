@@ -13,8 +13,9 @@ from .stream import Stream
 from .tools import _followed
 
 
-def available(store, hosted: bool) -> bool:
-    return hosted and presence.available(store.root, "experiments")
+def capabilities(store, hosted: bool) -> dict[str, bool]:
+    ready = hosted and presence.available(store.root, "experiments")
+    return {"firmware_couple": ready and bool(shutil.which("ngspice")), "firmware_network": ready}
 
 
 def register_tools(expose, store, *, hosted: bool):
@@ -29,7 +30,7 @@ def register_tools(expose, store, *, hosted: bool):
         """
         from . import coupled
 
-        if not available(store, hosted) or not shutil.which("ngspice"):
+        if not capabilities(store, hosted)["firmware_couple"]:
             raise ValueError("Hosted closed-loop emulator and ngspice required")
 
         def prepare(design, _mcu, image):
@@ -46,7 +47,7 @@ def register_tools(expose, store, *, hosted: bool):
         closes and checks for reconnect and a subsequent GPIO change. No external network. Up to 60 s.
         Follow lab_run_status; this is an experiment, not qualification.
         """
-        if not available(store, hosted):
+        if not capabilities(store, hosted)["firmware_network"]:
             raise ValueError("Hosted network emulator required")
 
         def prepare(_design, mcu, _image):

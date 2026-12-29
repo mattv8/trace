@@ -56,9 +56,15 @@ def register_tools(expose, store, *, hosted: bool) -> None:
     def firmware_capabilities(name: str, revision: str | None = None) -> dict:
         """Inspect MCU inventory, assignments, scenarios and recent runs for a project revision. For the current
         revision, reusable lists each chip that lost its firmware to a change, with the older revision that has it:
-        copy it with firmware_reuse."""
+        copy it with firmware_reuse. Use firmware_storage on account-backed servers to check reservations
+        and estimate space. Timed UART input requires an experiment; experiments lists the hosted adapters."""
+        from . import experiments
+
         found = lab.capabilities(name, revision)
-        return {**found, "reusable": lab.history(name, found["revision"])["reusable"]}
+        return {**found, "reusable": lab.history(name, found["revision"])["reusable"],
+                "experiments": experiments.capabilities(store, hosted),
+                "uart_input": {"port": 0, "baud": 115200, "format": "8N1", "qualifying": False,
+                               "max_writes": 64, "max_bytes": 1024}}
 
     @expose
     def firmware_chips(name: str, revision: str | None = None) -> dict:
