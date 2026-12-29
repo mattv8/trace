@@ -4,16 +4,16 @@ Find out which connections or parts need attention on the selected revision.
 
 ## 1. Run checks
 
-Select **Checks**, then **Run checks**. Choose a rule under **All rules** to see its findings.
+Select **Checks**, then **Run checks**. To see the rule findings, select **Findings** and choose a rule under **All rules**.
 
-![Checks showing board findings and the Signed off package badge](shot:checks)
+![Checks showing warnings about generic symbols and the missing validation profile](shot:checks)
 
 ## 2. Follow up
 
-For example, `generic_symbols` means Trace drew the pins as passive. Ask your agent to compare the pin numbers and types with the datasheet, then rerun the checks after any change. The package badge shows its status; select **View package** to see what stays open for your [sign-off](/docs/sign-off/).
+For example, `generic_symbols` means Trace drew the pins as passive. Ask your agent to compare the pin numbers and types with the datasheet, then rerun the checks after any change. **Review** on the same page shows why each engineering item is still open; see [Review engineering warnings](/docs/review/).
 
 ## Next
 
-- [Sign off a package](/docs/sign-off/)
+- [Review engineering warnings](/docs/review/)
 - [Inspect the layout](/docs/layout/)
 - [Download project files](/docs/files/)

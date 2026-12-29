@@ -69,7 +69,7 @@ def test_real_statement_only_change_reopens_review_without_changed_part(tmp_path
     store = Store(tmp_path)
     design = example("led-circuit")
     design["components"][0]["mpn"] = "TEST-CHIP"
-    design["evidence"] = [{"id": "pin-review", "category": "decision", "text": "Reviewed",
+    design["evidence"] = [{"id": "engineering-review", "category": "decision", "text": "Reviewed",
                            "status": "resolved", "source": "test"}]
     first = store.save(design, None)
     updated = copy.deepcopy(first["design"])
@@ -80,9 +80,9 @@ def test_real_statement_only_change_reopens_review_without_changed_part(tmp_path
     assert second["design"]["evidence"][0]["status"] == "open"
     found, complete = resolutions(store.designs(second["name"], second["revision"]))
     assert complete
-    assert found["pin-review"].revision == first["revision"]
-    assert found["pin-review"].changes.changed == []
-    assert found["pin-review"].changes.other == ["non_programmable"]
+    assert found["engineering-review"].revision == first["revision"]
+    assert found["engineering-review"].changes.changed == []
+    assert found["engineering-review"].changes.other == ["non_programmable"]
 
 
 def test_statement_on_a_new_part_is_not_a_separate_change():
@@ -173,7 +173,7 @@ def resolved_board(tmp_path):
     design = example("led-circuit")
     design["evidence"] = [
         {"id": identifier, "category": "decision", "text": "Reviewed", "status": "resolved", "source": "test"}
-        for identifier in ("pin-review", "independent")
+        for identifier in ("engineering-review", "independent")
     ]
     return store, store.save(design, None)
 
@@ -191,7 +191,7 @@ def test_real_part_change_reopens_review_and_lists_changed_part(resolved_board):
     design["components"][0]["x"] += 1
     second = store.save(design, first["revision"])
     found = _history(store, second)
-    for identifier in ("pin-review", "independent"):
+    for identifier in ("engineering-review", "independent"):
         assert found[identifier].revision == first["revision"]
         assert found[identifier].changes.changed == [ref]
     assert next(record for record in second["design"]["evidence"] if record["id"] == "independent")["status"] == "resolved"
@@ -202,7 +202,7 @@ def test_real_width_change_is_an_other_change(resolved_board):
     design = copy.deepcopy(first["design"])
     design["width"] += 1
     second = store.save(design, first["revision"])
-    result = _history(store, second)["pin-review"]
+    result = _history(store, second)["engineering-review"]
     assert result.revision == first["revision"]
     assert result.changes.other == ["width"]
     assert not (result.changes.added or result.changes.removed or result.changes.changed)
@@ -217,7 +217,7 @@ def test_real_unreviewed_edits_do_not_change_resolution_or_design_changes(resolv
     else:
         design["notes"] = ["A note"]
     second = store.save(design, first["revision"])
-    result = _history(store, second)["pin-review"]
+    result = _history(store, second)["engineering-review"]
     assert result.revision == first["revision"]
     assert result.same_text
     assert result.changes == Changes([], [], [], [], False)
@@ -229,7 +229,7 @@ def test_real_restore_reports_last_resolution_in_publication_order(resolved_boar
     design["components"][0]["x"] += 1
     second = store.save(design, first["revision"])
     restored = store.restore(first["name"], first["revision"], second["revision"])
-    result = _history(store, restored)["pin-review"]
+    result = _history(store, restored)["engineering-review"]
     assert result.revision == restored["revision"]
     assert result.changes == Changes([], [], [], [], False)
 
@@ -247,7 +247,7 @@ def test_real_generated_only_change_is_reported(resolved_board, monkeypatch):
 
     monkeypatch.setattr(engine, "generate_schematic", altered_schematic)
     second = store.save(first["design"], first["revision"])
-    result = _history(store, second)["pin-review"]
+    result = _history(store, second)["engineering-review"]
     assert result.revision == first["revision"]
     assert result.changes == Changes([], [], [], [], True)
 
@@ -258,14 +258,14 @@ def test_real_reopen_then_resolve_new_text_starts_new_run(resolved_board):
     design["components"][0]["x"] += 1
     second = store.save(design, first["revision"])
     design = copy.deepcopy(second["design"])
-    review = next(record for record in design["evidence"] if record["id"] == "pin-review")
+    review = next(record for record in design["evidence"] if record["id"] == "engineering-review")
     review.update(status="resolved", text="Reviewed again")
     third = store.save(design, second["revision"])
-    result = _history(store, third)["pin-review"]
+    result = _history(store, third)["engineering-review"]
     assert result.revision == third["revision"] and result.same_text
     design = copy.deepcopy(third["design"])
-    next(record for record in design["evidence"] if record["id"] == "pin-review").update(
+    next(record for record in design["evidence"] if record["id"] == "engineering-review").update(
         status="open", text="Edited later")
     fourth = store.save(design, third["revision"])
-    result = _history(store, fourth)["pin-review"]
+    result = _history(store, fourth)["engineering-review"]
     assert result.revision == third["revision"] and not result.same_text

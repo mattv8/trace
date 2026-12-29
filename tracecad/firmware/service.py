@@ -51,6 +51,7 @@ from tracecad.firmware.qualification import (
     circuit_digest,
     digest,
     evaluate,
+    record_exception,
 )
 from tracecad.firmware.refusals import Conflict, Refusal
 from tracecad.identity.context import current
@@ -578,3 +579,12 @@ class Lab:
         project = self.store.inspect(name, revision)
         return evaluate(project["design"], project["revision"],
                         ledger_for(self.store, name).snapshot(project["revision"]))
+
+    def exception(self, name: str, expected: str, ref: str, scenario: str, kind: str,
+                  reason: str, fingerprint: str, actor: str) -> dict:
+        with self._write(name, expected, "share") as (project, ledger):
+            if (not isinstance(reason, str) or len(reason) > 4096
+                    or not isinstance(actor, str) or len(actor) > 256):
+                raise ValueError("invalid exception identity or reason")
+            return record_exception(ledger, project["design"], expected,
+                                    ref, scenario, kind, reason, actor, fingerprint)

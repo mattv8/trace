@@ -5,12 +5,8 @@ import unicodedata
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import TYPE_CHECKING
 
 from .sim.parity import UNLISTED_PADS
-
-if TYPE_CHECKING:
-    from .lab_models import CircuitModel
 
 _UNIT = (
     r"(?P<unit>(?i:[kmgmunpµμ]?[va](?:dc|ac|rms|pk|pp|peak)?|volts?|amps?|amperes?|"
@@ -92,11 +88,10 @@ def _connections(components: list[dict], net: str) -> list[tuple[str, str]]:
     ]
 
 
+ENGINEERING_REVIEW_ID = "engineering-review"
 PIN_REVIEW_ID = "pin-review"
 OVERHANG_PREFIX = "overhang-"
-# The sign-off of the project owner replaced this record.
-RETIRED_RECORDS = frozenset({"engineering-review"})
-REVIEW_CODES = frozenset({"wiring_rule", "physical_only_evidence", "unverified_assumptions", "no_validation_profile"})
+FOOTPRINT_PREFIX = "footprint-"
 
 
 def settled_by(finding: dict) -> str | None:
@@ -137,11 +132,27 @@ class BuiltInReview:
 
 def built_in_review(identifier: str) -> BuiltInReview | None:
     """Describe the built-in review for this record, if any."""
+    if identifier == ENGINEERING_REVIEW_ID:
+        return BuiltInReview("Independent engineering review", ("decision",))
     if identifier == PIN_REVIEW_ID:
         return BuiltInReview("Pin types and package mappings", None)
+    if identifier.startswith(FOOTPRINT_PREFIX) and identifier[len(FOOTPRINT_PREFIX):]:
+        return BuiltInReview(f"Project footprint {identifier[len(FOOTPRINT_PREFIX):]} against its maker's drawing",
+                             ("decision",))
     if identifier.startswith(OVERHANG_PREFIX) and identifier[len(OVERHANG_PREFIX):]:
         return BuiltInReview(f"{identifier[len(OVERHANG_PREFIX):].upper()} crosses the board edge", ("decision",))
     return None
+
+
+def engineering_review_valid(design: dict) -> bool:
+    """A resolved decision with a non-empty source records the engineering review."""
+    return any(
+        entry.get("id") == ENGINEERING_REVIEW_ID
+        and entry.get("category") == "decision"
+        and entry.get("status") == "resolved"
+        and str(entry.get("source") or "").strip()
+        for entry in design.get("evidence", [])
+    )
 
 
 def _listed(value: object) -> list:
@@ -154,36 +165,23 @@ def _evidence_rows(rules: object) -> list[dict]:
     return [row for row in rows if isinstance(row, dict) and isinstance(row.get("id"), str)]
 
 
-def is_retired(identifier: str, design: dict) -> bool:
-    """Whether the owner's sign-off replaced this record. A rule of the design that names it keeps it in force."""
-    return identifier in RETIRED_RECORDS and all(rule["id"] != identifier for rule in _evidence_rows(design.get("rules")))
-
-
 def _section(rules: object, key: str) -> dict:
     value = rules.get(key) if isinstance(rules, dict) else None
     return value if isinstance(value, dict) else {}
 
 
-def _circuit_model(design: dict) -> "CircuitModel | None":
+def _model_evidence(design: dict) -> list[dict]:
+    """The evidence rules of the circuit model the design matches; none for other designs."""
     if not isinstance(design, dict) or "components" not in design:
-        return None
+        return []
+    from .cli import example
     from .lab import circuit_model
 
     try:
-        return circuit_model(design)
+        model = circuit_model(design)
     except (AttributeError, KeyError, TypeError, ValueError):
-        return None
-
-
-def _model_rules(model: "CircuitModel | None") -> list[dict]:
-    from .cli import example
-
+        return []
     return _evidence_rows(example(model.example).get("rules")) if model is not None else []
-
-
-def _model_evidence(design: dict) -> list[dict]:
-    """The evidence rules of the circuit model the design matches; none for other designs."""
-    return _model_rules(_circuit_model(design))
 
 
 def evidence_rules(design: dict) -> list[dict]:
@@ -241,7 +239,7 @@ def _measurement_only(rules: list[dict]) -> list[str]:
 
 
 def measurement_only_ids(design: dict) -> list[str]:
-    """Evidence IDs that only a measurement resolves."""
+    """Evidence IDs that only a measurement on the built board resolves."""
     return _measurement_only(evidence_rules(design))
 
 
@@ -315,7 +313,7 @@ def _physical_findings(evidence_items: list[dict], identifiers: list[str]) -> li
     return [
         {
             "severity": "error", "code": "physical_only_evidence", "evidence": identifier,
-            "message": f"{identifier} can be resolved only by a measurement; "
+            "message": f"{identifier} can be resolved only by a measurement on the built board; "
                        "simulation, emulation, calculation and decisions do not resolve it.",
         }
         for identifier in identifiers
@@ -383,33 +381,6 @@ def rule_states(design: dict) -> list[RuleState]:
     return _rule_states(_listed(design.get("evidence")), evidence_rules(design))
 
 
-def explaining_records(finding: dict, rules: Sequence[RuleState]) -> list[str]:
-    """The records that explain a finding, or none if only the design can settle it."""
-    if finding.get("evidence"):
-        return [finding["evidence"]]
-    settled = settled_by(finding)
-    if settled:
-        return [settled]
-    if finding.get("code") == "unverified_assumptions":
-        return list(dict.fromkeys(rule.id for rule in rules if rule.is_unverified))
-    return []
-
-
-def record_title(identifier: str, rules: Sequence[RuleState], required: Sequence[dict] = ()) -> str:
-    """What a record is about: the words of its rule, of the package, of a built-in review, or its ID."""
-    builtin = built_in_review(identifier)
-    title = (next((rule.about for rule in rules if rule.id == identifier), None)
-             or next((row["about"] for row in required if row.get("id") == identifier and row.get("about")), None)
-             or (builtin.about if builtin else identifier.replace("-", " ")))
-    return title[0].upper() + title[1:] if title else identifier
-
-
-def is_review_finding(finding: dict) -> bool:
-    """Whether engine.review_findings derives this finding from the design alone."""
-    code = str(finding.get("code", ""))
-    return code in REVIEW_CODES or code.startswith("open_")
-
-
 def relaxed_rules(before: dict, after: dict) -> list[str]:
     """Name rules no longer enforced at their previous strength."""
     later: dict[str, list[RuleState]] = {}
@@ -448,8 +419,10 @@ def _assumption_findings(evidence_items: list[dict], rules: list[dict]) -> list[
     return list(dict.fromkeys([*pending, *issues]))
 
 
-def _has_passive_target(design: dict) -> bool:
-    """Whether the design states what the simulation of passive networks has to check, and is such a network."""
+def _applicable_profile(design: dict) -> str | None:
+    if design.get("simulation_spec") is not None:
+        # The general spec is qualified by its gate, which separately requires operator policy.
+        return "general"
     from .engine import SimulationTarget
     from .lab import _profile
     from .lab_spice import validate_network
@@ -458,25 +431,61 @@ def _has_passive_target(design: dict) -> bool:
         target = SimulationTarget.model_validate(design.get("simulation")).model_dump()
         profile, _, _ = _profile(design)
         validate_network(design, {**target, "mode": "tran"})
+        if profile == "passive":
+            return "passive"
     except (ValueError, TypeError, KeyError):
-        return False
-    return profile == "passive"
+        pass
+    return None
 
 
 def validate(design: dict) -> list[dict]:
     """Check the design's own rules and the rules of its circuit model, without asserting load safety."""
     components = _listed(design.get("components"))
     evidence_items = _listed(design.get("evidence"))
-    model = _circuit_model(design)
-    rules = [*_evidence_rows(design.get("rules")), *_model_rules(model)]
+    model_rules = _model_evidence(design)
+    rules = [*_evidence_rows(design.get("rules")), *model_rules]
     findings = _wiring_findings(components, design.get("rules"))
+    findings.extend({"severity": "warning", "code": "failed_measurement", "evidence": entry["id"],
+                     "message": f"{entry['id']}: the recorded measurement failed."}
+                    for entry in evidence_items if entry.get("category") == "measurement"
+                    and entry.get("status") == "resolved" and entry.get("result") == "fail")
+    definitions = design.get("project_footprints") or {}
+    used = {part.get("footprint", "").removeprefix("Project:") for part in components
+            if isinstance(part.get("footprint"), str) and part["footprint"].startswith("Project:")}
+    for name in sorted(used):
+        identifier = FOOTPRINT_PREFIX + name
+        definition = definitions.get(name) or {}
+        sourced = isinstance(definition.get("source"), str) and bool(definition["source"].strip())
+        reviewed = any(entry.get("id") == identifier and entry.get("status") == "resolved"
+                       and entry.get("category") == "decision"
+                       and isinstance(entry.get("source"), str) and entry["source"].strip()
+                       and isinstance(entry.get("text"), str) and entry["text"].strip()
+                       for entry in evidence_items)
+        if not sourced or not reviewed:
+            findings.append({"severity": "warning", "code": "footprint_review", "evidence": identifier,
+                             "message": f"Project footprint {name} requires its source and a sourced review "
+                                        "against the maker's drawing."})
     findings.extend(_physical_findings(evidence_items, _measurement_only(rules)))
     unverified = _assumption_findings(evidence_items, rules)
     if unverified:
-        findings.append({
+        finding = {
             "severity": "warning", "code": "unverified_assumptions",
             "message": f"Unverified assumptions: {', '.join(unverified)}; connectivity alone does not establish safety.",
-        })
-    if design.get("simulation_spec") is None and model is None and not _has_passive_target(design):
-        findings.append({"severity": "warning", "code": "no_validation_profile", "message": "No simulation checks this design."})
+        }
+        if any((entry.get("disposition") or {}).get("needs") == "built-board" for entry in evidence_items):
+            finding["evidence_ids"] = list(dict.fromkeys(
+                state.id for state in _rule_states(evidence_items, rules) if state.is_unverified
+            ))
+        findings.append(finding)
+    profile = _applicable_profile(design)
+    reviewed = engineering_review_valid(design) if profile else False
+    available = reviewed if profile == "general" else (profile == "passive" and reviewed) or bool(model_rules)
+    if not available:
+        finding = {"severity": "warning", "code": "no_validation_profile",
+                   "message": "No engineering validation profile is available for this design."}
+        if profile and not reviewed:
+            finding["message"] = (f"The {profile} simulation profile applies, but no resolved engineering-review "
+                                  "decision with a source exists.")
+            finding["evidence"] = ENGINEERING_REVIEW_ID
+        findings.append(finding)
     return findings

@@ -109,6 +109,13 @@ class Inject(Payload):
     level: Annotated[int, Field(ge=0, le=1)]
 
 
+class ExceptionInput(Target):
+    scenario: Identifier
+    kind: Literal["hardware", "risk"]
+    reason: Annotated[str, Field(min_length=1, max_length=4096)]
+    fingerprint: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
 class Declare(Payload):
     expected: Revision
     statements: dict[str, dict]
@@ -116,7 +123,18 @@ class Declare(Payload):
 
 OPERATIONS = {"register": Register, "build": Build, "scenario": ScenarioInput,
               "run": Run, "start": Start, "live": Live, "stop": Stop, "reuse": Reuse,
-              "inject": Inject, "declare": Declare}
+              "inject": Inject, "exception": ExceptionInput, "declare": Declare}
+
+
+def _reviewer(name: str, hosted_identity: bool):
+    principal = current()
+    if not hosted_identity or not principal or principal.source != "web" or not principal.session_id:
+        return None
+    try:
+        authorize(name, "share")
+    except (PermissionError, FileNotFoundError):
+        return None
+    return principal
 
 
 async def _read_body(request: Request, maximum: int) -> bytearray:
@@ -217,7 +235,7 @@ def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> N
 
     @app.get(base + "/qualification")
     def qualification(name: str, revision: str | None = None):
-        return lab.qualification(name, revision)
+        return {**lab.qualification(name, revision), "can_review": _reviewer(name, hosted_identity) is not None}
 
     @app.get(base + "/runs/{run_id}")
     def status(name: str, run_id: str):
@@ -279,6 +297,9 @@ def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> N
         model = OPERATIONS.get(operation)
         if model is None:
             raise HTTPException(404, "Not found")
+        principal = _reviewer(name, hosted_identity) if operation == "exception" else None
+        if operation == "exception" and principal is None:
+            raise HTTPException(403, "Forbidden")
         maximum = (MAX_IMAGE_BODY if operation in {"register", "build"}
                    else MAX_DECLARE_BODY if operation == "declare" else MAX_JSON_BYTES)
         upload = operation in {"register", "build"}
@@ -298,6 +319,8 @@ def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> N
                 _inflight_uploads -= 1
         body = await _read_body(request, maximum)
         payload = _parse_payload(body, model)
+        if principal is not None:
+            payload["actor"] = principal.user_id
         with _missing_run():
             try:
                 return await run_in_threadpool(getattr(lab, operation), name, **payload)

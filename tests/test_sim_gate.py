@@ -1,24 +1,26 @@
-"""The package run of a general design: which cases it simulates, and what it tells the owner about them."""
-
 import copy
 import json
+import os
 import shutil
+import sys
+from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 from coupling_fixtures import coupling
 
-from tracecad import engineering, manufacturing
+from tracecad import jobs as jobs_module
+from tracecad import manufacturing, pcbway
 from tracecad.qualification import design_digest
-from tracecad.sim import models, service
+from tracecad.sim import models
 from tracecad.sim import qualification as gate
-from tracecad.sim.devices import known_fault, versions
+from tracecad.sim.devices import current_limitations, describe, known_fault, versions
+from tracecad.sim.qualification import APPROVALS_ENV
 
 REVISION = "a" * 32
 COMPILED = "c" * 64
 WAVE = "a" * 64
 VERSION = "ngspice-44"
-LIMITS = {"vdd-gnd": [-0.3, 3.6], "sink": [-1e-6, 1e-3], "temperature_c": [20.0, 30.0]}
-PACKAGED = "1 part model comes from a datasheet. Nobody compared it with the real part."
 
 
 def base_spec():
@@ -36,7 +38,7 @@ def base_spec():
             "probes": [{"id": "vout", "kind": "voltage", "net": "OUT"}],
             "assertions": [{
                 "id": "out-level", "requirement": "REQ-1", "probe": "vout", "metric": "last",
-                "minimum": 1.0, "maximum": 2.0,
+                "minimum": 1.0, "maximum": 2.0, "effect": "op",
             }],
         }],
         "requirements": {"REQ-1": "Output sits at mid-rail"},
@@ -52,7 +54,8 @@ def base_design():
             {"ref": "R2", "value": "1k", "footprint": "R_0402", "mpn": "", "pins": {"1": "OUT", "2": "GND"},
              "x": 2, "y": 1, "rotation": 0},
         ],
-        "evidence": [],
+        "evidence": [{"id": "engineering-review", "category": "decision", "status": "resolved",
+                      "source": "review memo", "text": "reviewed"}],
         "simulation_spec": base_spec(),
     }
     lock_bindings(design)
@@ -60,297 +63,1188 @@ def base_design():
 
 
 def lock_bindings(design):
-    """Each binding locks the digest of the manifest it resolves to."""
+    """Each binding locks the digest of the manifest it resolves to, as a real design must."""
     for ref, binding in design["simulation_spec"]["bindings"].items():
         component = next(c for c in design["components"] if c["ref"] == ref)
         binding["digest"] = models.resolve(component, binding)["digest"]
 
 
+def approval(design, **changes):
+    """The operator's exact approval for a design: digest, locked models, effects and compiled digests."""
+    scoped = {}
+    for ref, binding in design["simulation_spec"]["bindings"].items():
+        component = next(c for c in design["components"] if c["ref"] == ref)
+        scoped[ref] = models.resolve(component, binding)
+    item = {
+        "design_sha256": design_digest(design), "reviewer": "Independent reviewer",
+        "source": "review-memo-2026-12-01",
+        "models": {ref: m["digest"] for ref, m in scoped.items()},
+        "effects": {ref: list(m["effects"]) for ref, m in scoped.items()},
+        "boundary_refs": [], "compiled_sha256": [COMPILED], "solver_version": VERSION,
+    }
+    item.update(changes)
+    return item
+
+
+def solver_result(**changes):
+    result = {
+        "status": "simulated", "engine": "ngspice", "version": VERSION, "waveform_sha256": WAVE,
+        "compiled_sha256": COMPILED,
+        "checks": [{"name": "out-level", "status": "pass", "value": 1.65, "margin": 0.35}],
+        "limitations": [],
+    }
+    result.update(changes)
+    return result
+
+
+@pytest.fixture
+def policy(tmp_path, monkeypatch):
+    project = tmp_path / "project"  # the policy lives beside, never inside, the project directory
+    project.mkdir()
+    monkeypatch.chdir(project)
+
+    def write(items, mode=0o600, name="approvals.json"):
+        path = tmp_path / name
+        path.write_text(json.dumps(items))
+        os.chmod(path, mode)
+        monkeypatch.setenv(APPROVALS_ENV, str(path))
+        return path
+
+    return write
+
+
+@pytest.fixture
+def service(monkeypatch):
+    fake = SimpleNamespace(
+        compile_report=lambda design, settings: {"compiled_sha256": COMPILED},
+        run=lambda design, settings: solver_result(),
+    )
+    monkeypatch.setitem(sys.modules, "tracecad.sim.service", fake)
+    return fake
+
+
+def assert_blocked(design, *, revision=REVISION):
+    report = gate.qualify(design, revision)
+    assert report["passed"] is False
+    assert report["blockers"]
+    return report
+
+
+def test_operator_digest_cannot_qualify_exploratory_device(policy, service):
+    design = base_design()
+    design["components"][0]["mpn"] = "0466.750NR"
+    design["components"][0]["footprint"] = "Fuse:Fuse_1206_3216Metric"
+    design["simulation_spec"]["bindings"]["R1"] = {"model": "fuse0466", "pin_map": {"p": "1", "n": "2"}}
+    lock_bindings(design)
+    policy([approval(design)])
+    assert_blocked(design)
+
+
+def test_digital_model_is_unsupported_in_preflight():
+    design = base_design()
+    design["components"].append({"ref": "U1", "value": "logic", "pins": {"1": "VIN", "2": "OUT"},
+                                 "footprint": "", "mpn": "", "x": 3, "y": 1, "rotation": 0})
+    design["simulation_spec"]["bindings"]["U1"] = {"model": "digital", "pin_map": {"a": "1", "out": "2"}}
+    lock_bindings(design)
+    assert ("Models that are private or unsupported for qualification: U1 digital. Bind a built-in electrical model, "
+            "or declare the part as a port.") in gate.preflight(design)["blockers"]
+
+
+@pytest.mark.parametrize(("change", "row"), [
+    ("missing_part", "Bindings without a part: R1. Remove each binding or add its part."),
+    ("no_source", "Requirements without a source: REQ-1. State where each one comes from."),
+    ("no_benches", "no testbenches to qualify"),
+    ("other_effect", "Assertions whose effect is not the analysis of their bench: dc/out-level. Set each one to that analysis."),
+])
+def test_preflight_names_design_gaps(change, row):
+    design = base_design()
+    spec = design["simulation_spec"]
+    if change == "missing_part":
+        design["components"] = [part for part in design["components"] if part["ref"] != "R1"]
+    elif change == "no_source":
+        spec["requirements"]["REQ-1"] = ""
+    elif change == "no_benches":
+        spec["testbenches"] = []
+    else:
+        spec["testbenches"][0]["assertions"][0]["effect"] = "tran"
+    assert row in gate.preflight(design)["blockers"]
+
+
+def test_qualification_names_unreviewed_assertion_effect(policy, service):
+    design = base_design()
+    policy([approval(design, effects={"R1": [], "R2": []})])
+    assert ("Assertions whose effect the operator's approval does not cover: dc/out-level. "
+            "The operator has to review it.") in gate.qualify(design, REVISION)["blockers"]
+
+
+def test_qualification_names_missing_revision(policy, service):
+    design = base_design()
+    policy([approval(design)])
+    assert "revision: missing" in gate.qualify(design, "")["blockers"]
+
+
+LIMITS = {"vdd-gnd": [-0.3, 3.6], "sink": [-1e-6, 1e-3], "temperature_c": [20.0, 30.0]}
+
+
 def packaged_design(model="tps389001dser", **binding):
-    """The divider with one packaged part beside it."""
+    """The divider with one packaged part beside it, whose binding states its limits."""
     design, manifest = base_design(), models.inspect(model)
     nets = {terminal: "GND" if terminal in {"gnd", "n"} else "VIN" for terminal in manifest["terminals"]}
     pads = manifest["pin_map"] or {terminal: str(pad) for pad, terminal in enumerate(manifest["terminals"], 1)}
     design["components"].append({"ref": "U7", "value": "part", "mpn": manifest["mpn"], "footprint": manifest["footprint"], "x": 3, "y": 1,
                                  "rotation": 0, "pins": {pad: nets[terminal] for terminal, pad in pads.items()}})
-    design["simulation_spec"]["bindings"]["U7"] = {"model": model, "pin_map": pads, **binding}
+    design["simulation_spec"]["bindings"]["U7"] = {"model": model, "pin_map": pads, "operating_limits": LIMITS, **binding}
     lock_bindings(design)
     return design
 
 
-def with_corners(design, *corners):
-    design["simulation_spec"]["testbenches"][0]["corners"] = list(corners)
-    return design
+def characterization(design, **changes):
+    """What an operator writes down after somebody has compared the model with the real part."""
+    [part] = gate.preflight(design)["packaged"]
+    return {"evidence": "Bench report 7", "operating_limits": LIMITS, "limitations_sha256": part["limitations_sha256"], **changes}
 
 
-def check(status="pass", **changes):
-    return {"name": "out-level", "status": status, "value": 1.65, "margin": 0.35, **changes}
-
-
-def solver_result(**changes):
-    return {"status": "simulated", "engine": "ngspice", "version": VERSION, "waveform_sha256": WAVE,
-            "compiled_sha256": COMPILED, "checks": [check()], "limitations": [], **changes}
-
-
-@pytest.fixture
-def solver(monkeypatch):
-    """Answers for the solver by corner; a corner without one passes. `solver.ran` names the cases in order."""
-    class Solver:
-        def __init__(self):
-            self.ran, self.answers = [], {}
-
-        def __call__(self, _design, settings):
-            self.ran.append(f"{settings['bench']}/{settings['corner']}")
-            answer = self.answers.get(settings["corner"], solver_result())
-            if isinstance(answer, Exception):
-                raise answer
-            return answer
-
-    fake = Solver()
-    monkeypatch.setattr(service, "run", fake)
-    return fake
-
-
-def entries(report):
-    return [(entry["message"], entry["names"], entry["failed"]) for entry in report["open"]]
-
-
-def gaps(design):
-    """What a package run lists for a design whose cases all pass."""
-    return [(message, names) for message, names, _ in entries(gate.qualify(design, REVISION))]
-
-
-def test_a_complete_design_passes_with_nothing_open(solver):
-    design = base_design()
-    report = gate.qualify(design, REVISION)
-    assert {key: report[key] for key in ("revision", "design_sha256", "profile", "passed", "blockers", "open", "inventory")} == {
-        "revision": REVISION, "design_sha256": design_digest(design), "profile": "general", "passed": True, "blockers": [], "open": [],
-        "inventory": [{"bench": "dc", "corner": "nominal"}]}
-    assert report["runs"] == [{
-        "settings": {"bench": "dc", "corner": "nominal"}, "compiled_sha256": COMPILED, "status": "simulated", "engine": "ngspice",
-        "version": VERSION, "waveform_sha256": WAVE, "checks": [check()], "limitations": [], "passed": True}]
-    assert gate.preflight(design) == {"open": []}
-
-
-def test_every_declared_case_runs_in_order(solver):
-    design = with_corners(base_design(), {"id": "hot"}, {"id": "cold"})
-    benches = design["simulation_spec"]["testbenches"]
-    benches.append({**copy.deepcopy(benches[0]), "id": "again", "corners": []})
-    report = gate.qualify(design, REVISION)
-    assert solver.ran == ["dc/hot", "dc/cold", "again/nominal"]
-    assert [run["settings"] for run in report["runs"]] == report["inventory"]
-    assert report["passed"]
-
-
-def test_failures_are_grouped_by_their_cause(solver):
-    design = with_corners(base_design(), *({"id": name} for name in ("low", "high", "odd", "hot", "cold", "good")))
-    solver.answers = {
-        "low": solver_result(checks=[check("fail", value=0.5, margin=-0.5)]), "high": solver_result(checks=[check("fail")]),
-        "odd": solver_result(checks=[check("unknown", value=None)]),
-        "hot": solver_result(status="unavailable", checks=[], limitations=["The solver stopped.", "Another note."]),
-        "cold": solver_result(status="unavailable", checks=[], limitations=["The solver stopped."]),
-    }
-    report = gate.qualify(design, REVISION)
-    assert entries(report) == [
-        ("Check out-level of bench dc fails in 2 cases.", ["low", "high"], True),
-        ("Check out-level of bench dc gives no clear result in 1 case.", ["odd"], True),
-        ("2 cases gave no result: The solver stopped.", ["dc/hot", "dc/cold"], True),
-    ]
-    assert report["blockers"][0] == "Check out-level of bench dc fails in 2 cases. Affected: low, high."
-    assert not report["passed"]
-    assert [run["settings"]["corner"] for run in report["runs"] if run["passed"]] == ["good"]
-
-
-@pytest.mark.parametrize("answer", [
-    solver_result(checks=[]), solver_result(checks=[check(name="other")]), solver_result(status="partial"), solver_result(checks=[{"status": "pass"}]),
-    solver_result(checks=[check(None)]), {}, None,
+@pytest.mark.parametrize("record", [
+    {"parameters": {"threshhold /srv/private": [0, 0.5]}}, {"operating_limits": LIMITS | {"vddgnd /srv/private": [0, 1]}},
 ])
-def test_a_result_that_proves_nothing_never_passes(solver, answer):
-    solver.answers = {"nominal": answer}
-    report = gate.qualify(base_design(), REVISION)
-    assert not report["passed"]
-    [entry] = report["open"]
-    assert entry["failed"]
+def test_a_record_with_a_name_that_the_model_does_not_have_is_refused_without_repeating_it(policy, service, record):
+    """A misspelled range would restrict nothing. What the operator wrote stays in the operator's file."""
+    design = packaged_design()
+    policy([approval(design, characterized={"U7": characterization(design, **record)})])
+    assert assert_blocked(design)["blockers"] == [
+        "Characterizations with a limit or parameter that the model does not have: U7 tps389001dser. The operator has to correct the approval."]
 
 
-def test_numbers_that_json_cannot_hold_are_left_out(solver):
-    solver.answers = {"nominal": solver_result(checks=[check("unknown", value=float("nan"), margin=float("inf"))])}
-    [run] = json.loads(json.dumps(gate.qualify(base_design(), REVISION), allow_nan=False))["runs"]
-    assert run["checks"] == [check("unknown", value=None, margin=None)]
+def test_preflight_names_unbound_parts_in_natural_order():
+    design = base_design()
+    design["components"] += [{**design["components"][0], "ref": ref} for ref in ("R10", "R2A", "R3")]
+    assert ("Parts without a model: R2A, R3, R10. Bind each one; declare connectors and parts without a model as a port."
+            in gate.preflight(design)["blockers"])
 
 
-def test_an_exception_in_one_case_leaves_the_others_alone(solver):
-    design = with_corners(base_design(), {"id": "first"}, {"id": "broken"}, {"id": "last"})
-    solver.answers = {"broken": RuntimeError("solver crashed with a deck fragment")}
+def test_preflight_names_packaged_limits_without_temperature():
+    design = packaged_design(operating_limits={"vdd-gnd": [-0.3, 3.6]})
+    assert ("Packaged models whose operating limits name no temperature: U7 tps389001dser. "
+            "Add temperature_c; every characterization states it.") in gate.preflight(design)["blockers"]
+
+
+@pytest.mark.parametrize(("corners", "limits", "names"), [
+    ([{"id": "hot", "temperature_c": 85}], LIMITS, "dc/hot U7"),
+    ([], LIMITS | {"temperature_c": [30, 40]}, "dc U7"),
+    ([{"id": "broken", "temperature_c": 85, "faults": {"U7": "open"}},
+      {"id": "hot", "temperature_c": 85}], LIMITS, "dc/hot U7"),
+])
+def test_preflight_names_temperature_outside_limits_without_compiling(monkeypatch, corners, limits, names):
+    design = packaged_design(operating_limits=limits)
+    design["simulation_spec"]["testbenches"][0]["corners"] = corners
+    monkeypatch.setattr(gate, "_service", lambda: pytest.fail("preflight must not compile or run"))
+    row = ("Corners outside the operating temperature of a part: "
+           f"{names}. Such a run gives no result; keep it in another project.")
+    assert row in gate.preflight(design)["blockers"]
+
+
+def test_oversized_integer_in_characterization_fails_closed(policy, service):
+    design = packaged_design()
+    record = characterization(design, operating_limits=LIMITS | {"sink": [0, 10**400]})
+    policy([approval(design, characterized={"U7": record})])
+    assert not gate.approved(design)
+    assert "approval 1: characterized ranges are invalid" in gate.qualify(design, REVISION)["blockers"]
+    assert "simulation: approval 1: characterized ranges are invalid" in gate.recheck(design)
+
+
+@pytest.mark.parametrize("where", ["characterization", "approval"])
+def test_duplicate_approval_members_fail_closed(policy, service, where):
+    design = packaged_design()
+    path = policy([approval(design, characterized={"U7": characterization(design)})])
+    text = path.read_text()
+    key = '"operating_limits":' if where == "characterization" else '"reviewer":'
+    path.write_text(text.replace(key, f'{key} {{}}, {key}', 1))
+    assert not gate.approved(design)
+    assert "approval policy is not valid JSON or repeats a key" in gate.qualify(design, REVISION)["blockers"]
+    assert "simulation: approval policy is not valid JSON or repeats a key" in gate.recheck(design)
+
+
+def test_preflight_orders_part_rows_and_packaged_naturally():
+    design = packaged_design()
+    spec = design["simulation_spec"]
+    resistor = design["components"][0]
+    packaged = design["components"][-1]
+    design["components"] = [{**part, "ref": ref} for ref, part in [
+        ("U10", packaged), ("R10", resistor), ("U2", packaged), ("R2", resistor), ("R²", resistor),
+    ]]
+    spec["bindings"] = {
+        "U10": copy.deepcopy(spec["bindings"]["U7"]),
+        "R10": {**spec["bindings"]["R1"], "parameters": {"value": 1000}},
+        "U2": copy.deepcopy(spec["bindings"]["U7"]),
+        "R2": {**spec["bindings"]["R1"], "parameters": {"value": 1000}},
+        "R²": {**spec["bindings"]["R1"], "parameters": {"value": 1000}},
+    }
+    found = gate.preflight(design)
+    assert ("Passive parts whose binding sets the value: R2, R10, R². "
+            "Remove it there; the value comes from the BOM.") in found["blockers"]
+    assert [part["ref"] for part in found["packaged"]] == ["U2", "U10"]
+
+
+def test_preflight_groups_unsupported_and_unasserted_benches():
+    design = base_design()
+    bench = design["simulation_spec"]["testbenches"][0]
+    design["simulation_spec"]["testbenches"] = [
+        {**copy.deepcopy(bench), "id": name, "analysis": "digital", "duration_s": 1, "assertions": []}
+        for name in ("first", "second")
+    ]
+    blockers = gate.preflight(design)["blockers"]
+    assert ("Benches with a digital or mixed analysis: first, second. They cannot count for manufacturing; "
+            "keep such benches in another project.") in blockers
+    assert ("Benches without assertions: first, second. Their coverage is unverified; "
+            "state what each one has to prove.") in blockers
+
+
+def test_a_characterized_packaged_part_qualifies_within_its_limits(policy, service):
+    design = packaged_design()
+    policy([approval(design, characterized={"U7": characterization(design)})])
+    assert gate.approved(design)
     report = gate.qualify(design, REVISION)
-    assert [run["passed"] for run in report["runs"]] == [True, False, True]
-    assert entries(report) == [("1 case gave no result: unexpected error RuntimeError.", ["dc/broken"], True)]
-    assert "deck fragment" not in json.dumps(report)
+    assert report["passed"], report["blockers"]
+    [part] = report["packaged"]
+    manifest = models.inspect("tps389001dser")
+    assert (part["ref"], part["model"], part["version"], part["digest"]) == ("U7", "tps389001dser", "1", manifest["digest"])
+    assert part["operating_limits"] == LIMITS and part["limitations"] == manifest["limitations"]
+    assert "Bench report" not in json.dumps(report)  # The review package goes to people who may not read the approvals.
+    assert gate.reasons(json.loads(json.dumps(report)), design, REVISION) == [] and gate.recheck(design) == []
 
 
-def test_the_package_run_stops_simulating_when_its_time_is_up(solver, monkeypatch):
-    now = [1000.0]
+def test_an_approval_without_a_characterization_does_not_carry_a_packaged_part(policy, service):
+    design = packaged_design()
+    policy([approval(design)])
+    assert assert_blocked(design)["blockers"] == [
+        "Packaged models without a characterization in the operator's approval: U7 tps389001dser. The operator has to name the independent evidence for each."]
+    report = gate.qualify_first_article(design, REVISION)
+    assert report["passed"], report["blockers"]
+    assert report["release"] == "first_article"
+    assert gate.first_article_reasons(report, design, REVISION) == []
+    assert gate.recheck_first_article(design) == []
+    assert gate.reasons(report, design, REVISION)
+    assert any("U7" in caveat and "tps389001dser" in caveat for caveat in gate.exploratory_models(design))
+    policy([approval(design, compiled_sha256=["d" * 64])])
+    assert not gate.qualify_first_article(design, REVISION)["passed"]
+    assert gate.recheck_first_article(design)
+    assert gate.first_article_reasons(report, design, REVISION)
 
-    def slow(design, settings):
-        now[0] += gate.BUDGET_S / 2
-        return solver(design, settings)
 
-    monkeypatch.setattr(gate.time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(service, "run", slow)
-    report = gate.qualify(with_corners(base_design(), *({"id": name} for name in "abcd")), REVISION)
-    assert solver.ran == ["dc/a", "dc/b"]
-    assert entries(report) == [
-        ("2 cases did not run, because the package run stops simulating after 5 minutes.", ["dc/c", "dc/d"], False)]
-    assert len(report["inventory"]) == 4 and not report["passed"]
+def test_first_article_rejects_stale_failed_and_relabelled_reports(policy, service):
+    design = packaged_design()
+    policy([approval(design)])
+    report = gate.qualify_first_article(design, REVISION)
+    for mutate in (
+        lambda r: r.update(release="production"),
+        lambda r: r.update(revision="b" * 32),
+        lambda r: r["runs"][0]["checks"][0].update(status="fail"),
+        lambda r: r["runs"][0].update(compiled_sha256="d" * 64),
+        lambda r: r.update(runs=[]),
+    ):
+        changed = copy.deepcopy(report)
+        mutate(changed)
+        assert gate.first_article_reasons(changed, design, REVISION)
 
 
-@pytest.mark.parametrize("spec", [None, [], {}, {"version": 2}, {**base_spec(), "studies": []}])
-def test_a_missing_or_malformed_spec_fails_closed(solver, spec):
-    design = {**base_design(), "simulation_spec": spec}
+def test_first_article_does_not_bypass_invalid_characterization_or_approval(policy, service):
+    design = packaged_design()
+    policy([approval(design, characterized={"U7": characterization(design, limitations_sha256="d" * 64)})])
+    assert not gate.qualify_first_article(design, REVISION)["passed"]
+    bad = approval(design)
+    bad["models"]["U7"] = "d" * 64
+    policy([bad])
+    assert not gate.qualify_first_article(design, REVISION)["passed"]
+    policy([])
+    assert not gate.qualify_first_article(design, REVISION)["passed"]
+
+
+def test_first_article_release_is_not_production_and_rechecks_compiled_digest(policy, service, monkeypatch):
+    design = base_design()
+    policy([approval(design)])
+    report = gate.qualify_first_article(design, REVISION)
+    assert gate.first_article_reasons(report, design, REVISION) == []
+    assert gate.reasons(report, design, REVISION)
+    assert gate.first_article_reasons(gate.qualify(design, REVISION), design, REVISION)
+    monkeypatch.setattr(service, "compile_report", lambda d, s: {"compiled_sha256": "d" * 64})
+    assert gate.recheck_first_article(design)
+
+
+@pytest.mark.parametrize(("record", "line"), [
+    ({"operating_limits": LIMITS | {"vdd-gnd": [-0.3, 3.5]}}, "Operating limits that are missing or wider than the characterized ones: U7 vdd-gnd."),
+    ({"operating_limits": LIMITS | {"ct-gnd": [0, 5]}}, "Operating limits that are missing or wider than the characterized ones: U7 ct-gnd."),
+    ({"operating_limits": LIMITS | {"temperature_c": [22, 30]}}, "Operating limits that are missing or wider than the characterized ones: U7 temperature_c."),
+    ({"parameters": {"threshold": [1.10, 1.14]}}, "Model parameters outside their characterized range: U7 threshold."),
+    ({"parameters": {"threshold": [1.16, 1.20]}}, "Model parameters outside their characterized range: U7 threshold."),
+    ({"limitations_sha256": "0" * 64}, "Packaged models whose warnings differ from the reviewed ones: U7 tps389001dser."),
+])
+def test_the_gate_holds_a_design_to_the_recorded_characterization(policy, service, record, line):
+    design = packaged_design()
+    policy([approval(design, characterized={"U7": characterization(design, **record)})])
+    [reason] = assert_blocked(design)["blockers"]
+    assert reason.startswith(line)
+
+
+def test_an_operator_may_record_more_than_the_design_uses(policy, service):
+    design = packaged_design(parameters={"threshold": 1.14})
+    wider = {name: [low - 1, high + 1] for name, (low, high) in LIMITS.items()}
+    policy([approval(design, characterized={"U7": characterization(design, operating_limits=wider, parameters={"threshold": [1.13, 1.16]})})])
+    assert gate.approved(design)
+
+
+@pytest.mark.parametrize("where", ["binding", "corner"])
+def test_a_changed_parameter_needs_a_characterized_range(policy, service, where):
+    """The digest of a model does not cover its parameters, so an approved digest alone says nothing about them."""
+    design = packaged_design(**({"parameters": {"threshold": 1.14}} if where == "binding" else {}))
+    if where == "corner":
+        design["simulation_spec"]["testbenches"][0]["corners"] = [{"id": "low", "parameters": {"U7": {"threshold": 1.14}}}]
+    policy([approval(design, characterized={"U7": characterization(design)})])
+    [reason] = assert_blocked(design)["blockers"]
+    assert reason.startswith("Model parameters outside their characterized range: U7 threshold.")
+    policy([approval(design, characterized={"U7": characterization(design, parameters={"threshold": [1.14, 1.15]})})])
+    assert gate.approved(design)
+
+
+def test_only_values_that_a_run_uses_need_a_range(policy, service):
+    """Each corner sets the threshold, so the default never runs and the evidence need not cover it."""
+    design = packaged_design()
+    design["simulation_spec"]["testbenches"][0]["corners"] = [{"id": "low", "parameters": {"U7": {"threshold": 1.14}}}]
+    policy([approval(design, characterized={"U7": characterization(design, parameters={"threshold": [1.139, 1.141]})})])
+    assert gate.approved(design)
+    del design["simulation_spec"]["testbenches"][0]["corners"]
+    policy([approval(design, characterized={"U7": characterization(design, parameters={"threshold": [1.139, 1.141]})})])
+    assert not gate.approved(design)
+
+
+def test_a_parameter_that_the_model_does_not_have_is_a_reason_and_no_error(policy, service):
+    design = packaged_design()
+    design["simulation_spec"]["testbenches"][0]["corners"] = [{"id": "odd", "parameters": {"U7": {"unknown": 1.0}}}]
+    policy([approval(design, characterized={"U7": characterization(design)})])
+    [reason] = assert_blocked(design)["blockers"]
+    assert reason.startswith("Model parameters outside their characterized range: U7 unknown.")
+
+
+@pytest.mark.parametrize(("design", "line"), [
+    (lambda: packaged_design("thermal_fuse", operating_limits={"fuse": [0, 1], "temperature_c": [20, 30]}),
+     "Models that stand for no particular product: U7 thermal_fuse."),
+    (lambda: packaged_design("fuse0466", operating_limits={"fuse": [0, 1], "temperature_c": [20, 30]}, digest=next(
+        entry["digest"] for version, entry in versions("fuse0466").items() if known_fault("fuse0466", version))),
+     "Packaged models with a known fault: U7 fuse0466."),
+])
+def test_some_packaged_models_never_qualify(policy, service, design, line):
+    design = design()
+    policy([approval(design, characterized={"U7": characterization(
+        design, operating_limits=design["simulation_spec"]["bindings"]["U7"]["operating_limits"])})])
+    [reason] = assert_blocked(design)["blockers"]
+    assert reason.startswith(line)
+
+
+def test_a_corner_that_breaks_a_packaged_part_never_qualifies(policy, service):
+    design = packaged_design()
+    design["simulation_spec"]["testbenches"][0]["corners"] = [{"id": "stuck", "faults": {"U7": "open"}}]
+    policy([approval(design, characterized={"U7": characterization(design)})])
+    [reason] = assert_blocked(design)["blockers"]
+    assert reason.startswith("Corners that open or short a packaged part: dc/stuck.")
+
+
+def test_a_later_correction_of_a_model_closes_the_gate_again(policy, service, monkeypatch):
+    design = packaged_design()
+    policy([approval(design, characterized={"U7": characterization(design)})])
     report = gate.qualify(design, REVISION)
-    assert not report["passed"] and solver.ran == [] and report["runs"] == []
-    assert report["blockers"] == [entry["message"] for entry in report["open"]] == gate.preflight(design)["open"]
-    assert len(report["blockers"]) == 1
+    assert report["passed"]
+    note = models.inspect("tps389001dser")["limitations"][0]
+    monkeypatch.setitem(versions("tps389001dser"), "1", versions("tps389001dser")["1"] | {
+        "limitation_correction": {"message": "Corrected.", "replacements": {note: "It reacts later than stated."}}})
+    assert not gate.approved(design) and gate.reasons(report, design, REVISION)
+
+
+def test_every_released_correction_changes_the_warnings_that_the_gate_compares():
+    """The gate notices a correction by its warnings alone, so one that only adds a message would leave an old review in force."""
+    corrected = [(kind, version) for kind in models.DEVICES for version, entry in versions(kind).items() if "limitation_correction" in entry]
+    assert corrected
+    for kind, version in corrected:
+        manifest = describe(kind, version)
+        assert current_limitations(manifest) != manifest["limitations"], (kind, version)
+
+
+@pytest.mark.parametrize("record", [
+    None, [], {"U9": {}}, {"U7": {}}, {"U7": {"evidence": ""}}, {"U7": {"limitations_sha256": "x"}}, {"U7": {"operating_limits": {"vdd-gnd": [0, 5]}}},
+    {"U7": {"operating_limits": LIMITS | {"sink": [1, 0]}}}, {"U7": {"operating_limits": LIMITS | {"sink": [0, None]}}},
+    {"U7": {"operating_limits": LIMITS | {"sink": [0, 1, 2]}}},
+    {"U7": {"operating_limits": LIMITS | {"sink": [float("-inf"), float("inf")]}}},
+    {"U7": {"parameters": {"threshold": 1.15}}}, {"U7": {"approved": True}},
+])
+def test_a_malformed_characterization_fails_closed(policy, service, record):
+    design = packaged_design()
+    if isinstance(record, dict) and record.get("U7"):
+        record = {"U7": characterization(design) | record["U7"]}
+    policy([approval(base_design()), approval(design, characterized=record)])
+    assert not gate.approved(design)
+    assert any(reason.startswith("approval 2: ") for reason in gate.qualify(design, REVISION)["blockers"])
 
 
 def board_with_every_gap():
-    """Everything at once that a run can only assume or leave out."""
+    """What a board from Lab usually lacks before anybody thinks of manufacturing."""
     design = packaged_design()
-    spec, parts = design["simulation_spec"], design["components"]
-    old_fuse = next(entry["digest"] for version, entry in versions("fuse0466").items() if known_fault("fuse0466", version))
-    fuse = models.inspect("fuse0466")
-    parts += [
-        {"ref": "R10", "value": "1k", "pins": {"1": "VIN", "2": "GND"}}, {"ref": "R3", "value": "1k", "pins": {"1": "VIN", "2": "GND"}},
-        {"ref": "F1", "value": "fuse", "mpn": fuse["mpn"], "footprint": fuse["footprint"], "pins": {"1": "VIN", "2": "OUT"}},
-        {"ref": "F2", "value": "fuse", "pins": {"1": "VIN", "2": "OUT"}}, {"ref": "U1", "value": "logic", "pins": {"1": "VIN", "2": "OUT"}},
-        {"ref": "U2", "value": "port", "pins": {"1": "GND", "3": "VIN", "30": "OUT", "9": "OUT"}},
-        {"ref": "Q1", "value": "odd", "pins": {"1": "VIN"}},
-    ]
-    spec["bindings"] |= {
-        "R1": {**spec["bindings"]["R1"], "parameters": {"value": 1200.0}},
-        "F1": {"model": "fuse0466", "pin_map": {"p": "1", "n": "2"}, "digest": old_fuse},
-        "F2": {"model": "thermal_fuse", "pin_map": {"p": "1", "n": "2"}},
-        "U1": {"model": "digital", "pin_map": {"a": "1", "out": "2"}},
-        "U2": {"model": "port", "pin_map": {f"p{pad}": pad for pad in ("1", "3", "30", "9")}},
-        "Q1": {"model": "npn", "pin_map": {"b": "1"}}, "X1": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
-    }
-    spec["requirements"] |= {"REQ-2": "", "REQ-3": "Nobody checks this"}
+    design["evidence"] = []
+    spec = design["simulation_spec"]
+    del spec["bindings"]["U7"]["operating_limits"]
+    spec["bindings"]["R1"]["parameters"] = {"value": 1000.0}
     [bench] = spec["testbenches"]
-    bench.update(analysis="tran", duration_s=1e-3, step_s=1e-5, loads=[{"id": "load", "net": "OUT", "resistance_ohm": 1000}])
-    bench["corners"] = [{"id": "low", "parameters": {"R2": {"value": 900.0}}}, {"id": "same", "parameters": {"R2": {"value": 1000.0}}},
-                        {"id": "tolerant", "variations": {"R2": {"tolerance_pct": 1}}}, {"id": "weak", "source_resistance_ohm": {"VS": 5.0}},
-                        {"id": "lead", "source_inductance_h": {"VS": 1e-6}}, {"id": "heavy", "load_scale": {"load": 1.1}},
-                        {"id": "stuck", "faults": {"U7": "open"}}]
-    pad = {"id": "p", "net": "OUT", "supply_net": "VIN", "high_ohm": 1.0, "low_ohm": 1.0, "edge_s": 1e-9, "states": [{"time_s": 0.0, "level": "1"}]}
-    unbounded = {key: value for key, value in bench["assertions"][0].items() if key not in ("minimum", "maximum")}
-    timing = {"analysis": "tran", "duration_s": 1e-3, "step_s": 1e-5}
-    spec["testbenches"] += [
-        {"id": "open-ended", "analysis": "op", "probes": bench["probes"], "assertions": [unbounded]},
-        {"id": "logic", "analysis": "digital", "duration_s": 1e-3},
-        {"id": "cropped", **timing, "solver": {"record_from_s": 5e-4}}, {"id": "driven", **timing, "pads": [pad]},
-    ]
-    spec["firmware"] = {"target": "U2", "image_sha256": "0" * 64, "pins": {"GPIO1": "3"}, "voltage_v": 3.3, "events": []}
-    spec["couplings"] = [coupling(bench="dc", ref="U2")]
-    spec["studies"] = [{
-        "id": "supply-range", "bench": "dc", "one_at_a_time": {},
-        "parameters": [{"id": "supply", "unit": "V", "nominal": 3.3, "low": 1.5, "high": 3.5, "targets": [{"kind": "source", "id": "VS"}],
-                        "provenance": "assumption", "source": "Test input range"}]}]
+    [assertion] = bench["assertions"]
+    del assertion["effect"]
+    bench["assertions"].append({**assertion, "id": "again"})
+    bench["corners"] = [{"id": "low", "parameters": {"R1": {"value": 900.0}, "R2": {"value": 900.0}}}, {"id": "weak", "source_resistance_ohm": {"VS": 5.0}}]
     return design
 
 
-def test_every_gap_and_assumption_is_named_once_and_no_run_is_left_out(solver):
+def test_every_gap_of_the_design_is_named_before_an_approval_exists(service):
     design = board_with_every_gap()
-    solver.answers = {"nominal": solver_result(checks=[check("unknown")])}  # Of the bench whose check has no bound.
-    report = gate.qualify(design, REVISION)
-    assert entries(report) == [(message, names, False) for message, names in [
-        ("1 check has no minimum or maximum.", ["open-ended/out-level"]),
-        ("3 benches check nothing.", ["logic", "cropped", "driven"]),
-        ("2 requirements are not checked by any bench.", ["REQ-2", "REQ-3"]),
-        ("1 requirement does not say where it comes from.", ["REQ-2"]),
-        ("2 parts have no simulation model.", ["R3", "R10"]),
-        ("1 part model has a known fault.", ["F1 fuse0466"]),
-        ("1 part model stands for no particular product.", ["F2 thermal_fuse"]),
-        ("1 part model can't be loaded.", ["Q1 npn"]),
-        ("1 part model describes logic and timing only, no voltages or currents.", ["U1 digital"]),
-        (PACKAGED, ["U7 tps389001dser"]),
-        ("1 model belongs to a part that is not in the design.", ["X1 resistor"]),
-        ("1 part uses another value than the parts list.", ["R1"]),
-        ("2 cases use other part values than the parts list.", ["dc/low", "dc/tolerant"]),
-        ("3 cases change the source or the load.", ["dc/weak", "dc/lead", "dc/heavy"]),
-        ("1 case breaks a part on purpose.", ["dc/stuck"]),
-        ("1 bench checks logic and timing only, no voltages or currents.", ["logic"]),
-        ("1 bench does not record the whole run.", ["cropped"]),
-        ("1 bench drives pins with a simplified pad model.", ["driven"]),
-        ("The firmware is a recording of its outputs. It does not react to the circuit.", ["U2"]),
-        ("1 closed loop of firmware and circuit is not part of the package run.", [design["simulation_spec"]["couplings"][0]["id"]]),
-        ("1 study is not part of the package run.", ["supply-range"]),
-    ]]
-    assert len(solver.ran) == len(report["inventory"]) == 11
-    assert len(report["blockers"]) == len(report["open"])
+    gaps = [
+        "Assertions without an effect: dc (2). Set each one to the analysis of its bench.",
+        "Passive parts whose binding sets the value: R1. Remove it there; the value comes from the BOM.",
+        "Corners that change a BOM value: dc/low. They cannot count for manufacturing; keep such cases in another project.",
+        "Corners with exploratory variations: dc/weak. They cannot count for manufacturing; keep such cases in another project.",
+        ("Packaged models without an independent characterization: U7 tps389001dser. Compare each with the real part and state the "
+         "limits it holds for in its binding."),
+        "The engineering review is missing or names no source. Record it as the evidence engineering-review.",
+    ]
+    assert gate.preflight(design)["blockers"] == gaps
+    blockers = assert_blocked(design)["blockers"]
+    assert blockers[:-1] == gaps and blockers[-1].startswith("No operator approval file is configured")
 
 
-def test_preflight_lists_the_same_gaps_without_starting_a_solver(solver):
-    design = board_with_every_gap()
-    found = gate.preflight(design)
-    assert solver.ran == []
-    assert found["open"] == gate.qualify(design, REVISION)["blockers"]
-    assert len(found["open"]) == 21
-
-
-def test_a_design_without_a_bench_says_so(solver):
-    design = base_design()
-    design["simulation_spec"] |= {"testbenches": [], "requirements": {}}
-    assert gaps(design) == [("No bench simulates this design.", [])]
-    assert gate.preflight(design)["open"] == ["No bench simulates this design."]
-
-
-def test_several_packaged_parts_are_one_entry(solver):
+def test_preflight_never_looks_at_the_approvals(policy, monkeypatch):
     design = packaged_design()
-    design["components"].append({**design["components"][-1], "ref": "U10"})
-    design["simulation_spec"]["bindings"]["U10"] = design["simulation_spec"]["bindings"]["U7"]
-    assert gaps(design) == [("2 part models come from datasheets. Nobody compared them with the real parts.",
-                             ["U7 tps389001dser", "U10 tps389001dser"])]
+    policy([approval(design, characterized={"U7": characterization(design)})])
+    monkeypatch.setattr(gate, "load_approvals", lambda: pytest.fail("a reader of the design learned about the approvals"))
+    result = gate.preflight(design)
+    assert result["blockers"] == []
+    assert [part["ref"] for part in result["packaged"]] == ["U7"] and "limitations" not in result["packaged"][0]
 
 
-def test_a_private_model_is_named(solver, monkeypatch):
-    resolve = models.resolve
-    monkeypatch.setattr(models, "resolve", lambda component, binding: {**resolve(component, binding), "private": True})
-    assert gaps(base_design()) == [("2 part models are private, so nobody else can check them.", ["R1 resistor", "R2 resistor"])]
+@pytest.mark.parametrize("variation", [
+    {"variations": {"R1": {"tolerance_pct": 1}}},
+    {"source_resistance_ohm": {"VS": 1}},
+    {"source_inductance_h": {"VS": 1e-6}},
+    {"load_scale": {"load": 1.1}},
+])
+def test_exploratory_variations_block_even_with_matching_digest(policy, service, variation):
+    design = base_design()
+    if "load_scale" in variation:
+        design["simulation_spec"]["testbenches"][0]["loads"] = [{"id": "load", "net": "OUT", "resistance_ohm": 1000}]
+    design["simulation_spec"]["testbenches"][0]["corners"] = [{"id": "corner", **variation}]
+    policy([approval(design)])
+    assert "Corners with exploratory variations: dc/corner. They cannot count for manufacturing; keep such cases in another project." in (
+        assert_blocked(design)["blockers"]
+    )
 
 
-def test_extracted_copper_is_named(solver):
-    from tracecad.cli import ROOT
+@pytest.mark.parametrize("studies_field", [{}, {"studies": None}], ids=["absent", "null"])
+def test_approved_general_design_qualifies(policy, service, studies_field):
+    design = base_design()
+    design["simulation_spec"].update(studies_field)
+    policy([approval(design)])
+    assert gate.approved(design)
+    report = gate.qualify(design, REVISION)
+    assert report["passed"] and report["blockers"] == [], report["blockers"]
+    assert report["profile"] == "general"
+    assert report["runs"] == [{
+        "settings": {"bench": "dc"}, "compiled_sha256": COMPILED, "status": "simulated",
+        "engine": "ngspice", "version": VERSION, "waveform_sha256": WAVE,
+        "checks": [{"name": "out-level", "status": "pass", "value": 1.65, "margin": 0.35}],
+        "limitations": [], "blockers": [], "passed": True,
+    }]
+    assert gate.reasons(report, design, REVISION) == []
+    assert gate.recheck(design) == []
 
-    design = json.loads((ROOT / "examples/interconnect/plane-feed/design.json").read_text())
-    networks = [network["id"] for network in design["simulation_spec"]["interconnect"]]
-    assert ("The resistance and inductance of the copper are calculated from the layout, not measured.", networks) in gaps(design)
+
+def test_board_only_component_needs_no_simulation_binding(policy, service):
+    design = base_design()
+    design["components"].append({"ref": "H1", "assembly": "board-only", "pins": {}})
+    policy([approval(design)])
+    report = gate.qualify(design, REVISION)
+    assert report["passed"], report["blockers"]
+    assert gate.reasons(report, design, REVISION) == []
 
 
-@pytest.mark.parametrize("formality", [{"digest": None}, {"effect": "transient-only"}, {"operating_limits": None}])
-def test_formalities_of_the_past_are_no_gaps(solver, formality):
-    design = packaged_design(operating_limits=LIMITS)
-    spec = design["simulation_spec"]
-    if "effect" in formality:
-        spec["testbenches"][0]["assertions"][0] |= formality
-    else:
-        spec["bindings"]["U7"] |= formality
-    assert gaps(design) == [(PACKAGED, ["U7 tps389001dser"])]
+def test_empty_studies_are_invalid(policy, service):
+    design = base_design()
+    design["simulation_spec"]["studies"] = []
+    policy([approval(design)])
+    assert assert_blocked(design)["blockers"] == ["simulation_spec is invalid"]
+
+
+def supply_study():
+    return {
+        "id": "supply-range", "bench": "dc",
+        "parameters": [{
+            "id": "supply", "unit": "V", "nominal": 3.3, "low": 1.5, "high": 3.5,
+            "targets": [{"kind": "source", "id": "VS"}],
+            "provenance": "assumption", "source": "Test input range",
+        }],
+        "one_at_a_time": {},
+    }
 
 
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
-def test_a_case_outside_the_operating_limits_gives_no_result():
-    design = packaged_design(operating_limits=LIMITS)
-    report = gate.qualify(with_corners(design, {"id": "hot", "temperature_c": 85}), REVISION)
-    message, names, failed = entries(report)[0]
-    assert message.startswith("1 case gave no result: OPERATING_LIMITS: U7: 85 °C is outside") and names == ["dc/hot"] and failed
+def test_qualification_refuses_a_declared_study_even_with_matching_approval(policy):
+    from tracecad.sim import service as solver
+    from tracecad.sim.study.engine import Execution, run_study
+    from tracecad.sim.study.testbench import bench_problem
+
+    design = base_design()
+    nominal = solver.run(design, {"bench": "dc"})
+    assert nominal["status"] == "simulated", nominal
+    assert nominal["checks"][0]["status"] == "pass"
+    design["simulation_spec"]["studies"] = [supply_study()]
+    study = run_study(bench_problem(design, "supply-range"), Execution(workers=1))
+    assert study.status == "fail"
+    worst = study.finding("out-level.minimum").worst
+    assert study.record(worst.case).vector["supply"] == 1.5
+    assert worst.value == pytest.approx(0.75)
+    policy([approval(design, compiled_sha256=[nominal["compiled_sha256"]], solver_version=nominal["version"])])
+
+    report = assert_blocked(design)
+    assert len(report["blockers"]) == 1
+    assert "supply-range" in report["blockers"][0]
+    assert "unsupported for qualification" in report["blockers"][0]
+    assert report["runs"] == []
+    assert not gate.approved(design)
 
 
-def test_a_declared_simulation_is_enough_to_check_a_design():
+def test_missing_policy_fails_closed(service):
+    design = base_design()
+    assert not gate.approved(design)
+    assert assert_blocked(design)["blockers"] == [
+        "No operator approval file is configured, so no simulation counts for manufacturing yet. The operator installs it once the design is final."]
+
+
+def test_group_writable_policy_fails_closed(policy, service):
+    design = base_design()
+    policy([approval(design)], mode=0o620)
+    assert not gate.approved(design)
+
+
+def test_symlinked_policy_fails_closed(policy, service, tmp_path, monkeypatch):
+    design = base_design()
+    real = policy([approval(design)], name="real.json")
+    link = tmp_path / "link.json"
+    link.symlink_to(real)
+    monkeypatch.setenv(APPROVALS_ENV, str(link))
+    assert not gate.approved(design)
+
+
+@pytest.mark.parametrize("content", ["not json", "{}", "[{\"design_sha256\": \"x\"}]"])
+def test_malformed_policy_fails_closed(policy, service, content, tmp_path):
+    design = base_design()
+    path = policy([approval(design)])
+    path.write_text(content)
+    assert not gate.approved(design)
+
+
+def test_policy_inside_project_directory_fails_closed(policy, service, tmp_path, monkeypatch):
+    design = base_design()
+    path = policy([approval(design)])
+    monkeypatch.chdir(path.parent)
+    assert not gate.approved(design)
+
+
+def test_incomplete_approval_fields_fail_closed(policy, service):
+    design = base_design()
+    item = approval(design)
+    del item["compiled_sha256"]
+    policy([item])
+    assert not gate.approved(design)
+
+
+def test_tampered_design_loses_its_approval(policy, service):
+    design = base_design()
+    policy([approval(design)])
+    design["components"][1]["value"] = "2k"
+    assert not gate.approved(design)
+
+
+def test_missing_simulation_spec_blocks(policy, service):
+    design = base_design()
+    policy([approval(design)])
+    del design["simulation_spec"]
+    assert_blocked(design)
+
+
+def test_firmware_is_unsupported(policy, service):
+    design = base_design()
+    design["simulation_spec"]["firmware"] = {"events": []}
+    policy([approval(design)])
+    assert not gate.approved(design)
+
+
+def test_firmware_in_a_closed_loop_is_unsupported(policy, service):
+    """The same design qualifies without the loop, so nothing else blocks it."""
+    design = base_design()
+    spec = design["simulation_spec"]
+    [bench] = spec["testbenches"]
+    bench.update(analysis="tran", duration_s=1e-3, step_s=1e-5)
+    bench["assertions"][0]["effect"] = "tran"
+    pads = {"1": "GND", "3": "VIN", "30": "OUT", "9": "OUT"}
+    design["components"].append({"ref": "U1", "value": "port", "pins": pads})
+    spec["bindings"]["U1"] = {"model": "port", "pin_map": {f"p{pad}": pad for pad in pads}}
+    lock_bindings(design)
+    policy([approval(design, boundary_refs=["U1"])])
+    assert gate.approved(design)
+    spec["couplings"] = [coupling(bench=bench["id"])]
+    policy([approval(design, boundary_refs=["U1"])])
+    report = assert_blocked(design)
+    assert report["blockers"] == ["firmware coupling is exploratory and unsupported for qualification"]
+    assert not gate.approved(design)
+
+
+def test_digital_analysis_is_unsupported(policy, service):
+    design = base_design()
+    bench = design["simulation_spec"]["testbenches"][0]
+    bench.update(analysis="digital", duration_s=0.001)
+    policy([approval(design)])
+    assert not gate.approved(design)
+
+
+def test_exploratory_run_without_assertions_is_not_qualified(policy, service):
+    design = base_design()
+    design["simulation_spec"]["testbenches"][0]["assertions"] = []
+    design["simulation_spec"]["requirements"] = {}
+    policy([approval(design)])
+    report = assert_blocked(design)
+    assert any("coverage is unverified" in reason for reason in report["blockers"])
+
+
+@pytest.mark.parametrize("effect", [None, "transient-only"])
+def test_assertion_needs_explicit_reviewed_effect(policy, service, effect):
+    design = base_design()
+    assertion = design["simulation_spec"]["testbenches"][0]["assertions"][0]
+    if effect is None:
+        assertion.pop("effect")
+    else:
+        assertion["effect"] = effect
+    policy([approval(design)])
+    assert not gate.approved(design)
+
+
+def test_uncovered_requirement_blocks(policy, service):
+    design = base_design()
+    design["simulation_spec"]["requirements"]["REQ-2"] = "Second requirement"
+    policy([approval(design)])
+    assert not gate.approved(design)
+
+
+def test_engineering_review_is_required(policy, service):
+    design = base_design()
+    design["evidence"] = []
+    policy([approval(design)])
+    assert not gate.approved(design)
+
+
+@pytest.mark.parametrize("changes", [
+    {"models": {"R1": "f" * 64, "R2": "f" * 64}},
+    {"effects": {"R1": ["op"], "R2": ["op", "dc", "tran", "ac"]}},
+    {"effects": {"R1": ["op", "dc", "tran", "ac", "digital"], "R2": ["op", "dc", "tran", "ac"]}},
+])
+def test_locked_model_digest_and_reviewed_effects_must_match(policy, service, changes):
+    design = base_design()
+    policy([approval(design, **changes)])
+    assert not gate.approved(design)
+
+
+def test_generic_model_without_exact_scope_is_not_approved(policy, service):
+    design = base_design()
+    item = approval(design)
+    del item["models"]["R2"], item["effects"]["R2"]
+    policy([item])
+    assert not gate.approved(design)
+
+
+def test_private_model_is_unsupported(policy, service, monkeypatch):
+    design = base_design()
+    policy([approval(design)])
+    real = models.resolve
+
+    def private(component, binding):
+        return {**real(component, binding), "private": True}
+
+    monkeypatch.setattr(models, "resolve", private)
+    assert not gate.approved(design)
+
+
+def test_undeclared_port_is_denied_and_declared_port_is_scoped(policy, service):
+    design = base_design()
+    design["components"].append({"ref": "P1", "value": "", "footprint": "", "mpn": "", "pins": {"1": "VIN"},
+                                 "x": 0, "y": 0, "rotation": 0})
+    design["simulation_spec"]["bindings"]["P1"] = {"model": "port", "pin_map": {"1": "1"}}
+    lock_bindings(design)
+    policy([approval(design)])
+    assert not gate.approved(design)
+    policy([approval(design, boundary_refs=["P1"])])
+    assert gate.approved(design)
+    assert any("P1" in caveat and "port" in caveat for caveat in gate.exploratory_models(design))
+    assert gate.first_article_reasons(gate.qualify_first_article(design, REVISION), design, REVISION) == []
+
+
+def test_declared_port_outside_policy_is_denied(policy, service):
+    design = base_design()
+    design["components"].append({"ref": "P1", "value": "", "footprint": "", "mpn": "", "pins": {"1": "VIN"},
+                                 "x": 0, "y": 0, "rotation": 0})
+    design["simulation_spec"]["bindings"]["P1"] = {"model": "port", "pin_map": {"1": "1"}}
+    lock_bindings(design)
+    policy([approval(design, boundary_refs=["P2"])])
+    assert not gate.approved(design)
+
+
+def test_binding_digest_must_match_manifest(policy, service):
+    design = base_design()
+    unlocked = copy.deepcopy(design)
+    del unlocked["simulation_spec"]["bindings"]["R2"]["digest"]
+    item = approval(unlocked)  # the operator approves the design as it is actually submitted
+    design["simulation_spec"]["bindings"]["R2"]["digest"] = "0" * 64
+    item["design_sha256"] = design_digest(design)
+    policy([item])
+    assert not gate.approved(design)
+    design = base_design()
+    del design["simulation_spec"]["bindings"]["R2"]["digest"]
+    policy([approval(design)])
+    assert not gate.approved(design)
+
+
+def test_approval_has_no_extra_or_missing_model_entries(policy, service):
+    design = base_design()
+    item = approval(design)
+    item["models"]["R9"] = item["models"]["R1"]
+    item["effects"]["R9"] = item["effects"]["R1"]
+    policy([item])
+    assert not gate.approved(design)
+    design = base_design()
+    item = approval(design)
+    del item["models"]["R2"], item["effects"]["R2"]
+    policy([item])
+    assert not gate.approved(design)
+
+
+def test_assertion_effect_must_equal_analysis(policy, service):
+    design = base_design()
+    design["simulation_spec"]["testbenches"][0]["assertions"][0]["effect"] = "dc"
+    policy([approval(design)])
+    assert not gate.approved(design)
+
+
+def test_assertion_needs_a_bound(policy, service):
+    design = base_design()
+    assertion = design["simulation_spec"]["testbenches"][0]["assertions"][0]
+    assertion.pop("minimum"), assertion.pop("maximum")
+    policy([approval(design)])
+    assert not gate.approved(design)
+
+
+def test_solver_compiled_digest_must_match_approval(policy, service, monkeypatch):
+    design = base_design()
+    policy([approval(design)])
+    monkeypatch.setattr(service, "run", lambda d, s: solver_result(compiled_sha256="d" * 64))
+    assert_blocked(design)
+
+
+def test_unexpected_passing_check_is_rejected(policy, service, monkeypatch):
+    design = base_design()
+    policy([approval(design)])
+    checks = [{"name": "out-level", "status": "pass", "value": 1.65, "margin": 0.35},
+              {"name": "smuggled", "status": "pass"}]
+    monkeypatch.setattr(service, "run", lambda d, s: solver_result(checks=checks))
+    report = assert_blocked(design)
+    assert any("unexpected check smuggled" in reason for reason in report["blockers"])
+
+
+def test_policy_inside_trace_home_is_rejected(policy, service, monkeypatch, tmp_path):
+    design = base_design()
+    path = policy([approval(design)])
+    monkeypatch.setenv("TRACE_HOME", str(path.parent))
+    assert not gate.approved(design)
+
+
+def test_general_design_clears_no_validation_profile_with_review():
+    from tracecad import engineering
+
     design = base_design()
     assert engineering.validate(design) == []
-    del design["simulation_spec"]
-    assert engineering.validate(design) == [
-        {"severity": "warning", "code": "no_validation_profile", "message": "No simulation checks this design."}]
+    design["evidence"] = []
+    findings = engineering.validate(design)
+    assert [finding["code"] for finding in findings] == ["no_validation_profile"]
+    assert findings[0]["evidence"] == "engineering-review"
+    assert findings[0]["message"] == (
+        "The general simulation profile applies, but no resolved engineering-review decision with a source exists."
+    )
+
+
+def test_manufacturing_gate_names_required_evidence_and_file_blockers(tmp_path, monkeypatch):
+    from tracecad import manufacturing, pcbway, qualification
+
+    design = base_design()
+    monkeypatch.setattr(qualification, "simulate", lambda *_: {"blockers": [], "passed": True})
+    monkeypatch.setattr(pcbway, "prepare", lambda *_args, **_kwargs: [
+        "evidence: pcbway-stackup must be resolved with a source", "file: missing board",
+    ])
+    monkeypatch.setattr(pcbway, "_firmware_reasons", lambda *_: [])
+    result = manufacturing.qualify(tmp_path, design, "revision", [])
+    assert next(item for item in result["required_evidence"] if item["id"] == "pcbway-stackup")["satisfied"] is False
+    evidence, file = [item for item in result["blockers"] if item["step"] == "pcbway_rules"]
+    assert evidence["evidence"] == "pcbway-stackup"
+    assert "evidence" not in file
+
+
+def test_binding_cannot_override_bom_passive_value(policy, service):
+    design = base_design()
+    design["simulation_spec"]["bindings"]["R1"]["parameters"] = {"value": 2000}
+    policy([approval(design)])
+    assert not gate.approved(design)
+
+
+def test_corner_cannot_override_bom_passive_value(policy, service):
+    design = base_design()
+    bench = design["simulation_spec"]["testbenches"][0]
+    bench["corners"] = [{"id": "hot", "parameters": {"R2": {"value": 1500}}}]
+    policy([approval(design, compiled_sha256=[COMPILED])])
+    assert not gate.approved(design)
+
+
+def test_corner_budget_is_enforced(policy, service):
+    design = base_design()
+    bench = design["simulation_spec"]["testbenches"][0]
+    second = copy.deepcopy(bench)
+    second["id"] = "dc2"
+    bench["corners"] = [{"id": f"c{i}"} for i in range(17)]
+    second["corners"] = [{"id": f"d{i}"} for i in range(17)]
+    design["simulation_spec"]["testbenches"].append(second)
+    policy([approval(design)])
+    assert not gate.approved(design)
+
+
+def test_compiled_digest_mismatch_never_runs_solver(policy, service, monkeypatch):
+    design = base_design()
+    policy([approval(design)])
+    monkeypatch.setattr(service, "compile_report", lambda d, s: {"compiled_sha256": "d" * 64})
+    monkeypatch.setattr(service, "run", lambda d, s: pytest.fail("solver must not run"))
+    report = assert_blocked(design)
+    assert report["runs"][0]["blockers"] == ["compiled digest is not the approved digest"]
+
+
+def test_a_run_that_does_not_compile_says_so(policy, service, monkeypatch):
+    design = base_design()
+    policy([approval(design)])
+    monkeypatch.setattr(service, "compile_report", lambda d, s: {"status": "unavailable"})
+    assert assert_blocked(design)["blockers"] == ["Run 1: does not compile. Run this bench in Lab to see why."]
+
+
+def test_approved_compiled_list_must_cover_every_run(policy, service):
+    design = base_design()
+    design["simulation_spec"]["testbenches"][0]["corners"] = [{"id": "hot"}, {"id": "cold"}]
+    policy([approval(design, compiled_sha256=[COMPILED])])
+    assert not gate.approved(design)
+
+
+@pytest.mark.parametrize("changes", [
+    {"status": "partial"},
+    {"engine": "Python nodal analysis"},
+    {"version": "other-solver"},
+    {"waveform_sha256": None},
+    {"checks": [{"name": "out-level", "status": "unknown"}]},
+    {"checks": [{"name": "out-level", "status": "pass", "value": 2.5, "margin": -0.5}]},
+    {"checks": [{"name": "out-level", "status": "pass", "value": 1.65, "margin": 0.9}]},
+    {"checks": [{"name": "out-level", "status": "pass", "value": None, "margin": 0.35}]},
+    {"checks": [{"name": "other", "status": "pass", "value": 1.65, "margin": 0.35}]},
+    {"checks": []},
+    {"checks": [{"status": "pass"}]},
+    {"checks": [{"name": "out-level", "status": "pass", "value": 1.65, "margin": 0.35},
+                {"name": "out-level", "status": "pass", "value": 1.65, "margin": 0.35}]},
+])
+def test_adversarial_solver_results_fail_closed(policy, service, monkeypatch, changes):
+    design = base_design()
+    policy([approval(design)])
+    monkeypatch.setattr(service, "run", lambda d, s: solver_result(**changes))
+    assert_blocked(design)
+
+
+def test_solver_exception_fails_closed(policy, service, monkeypatch):
+    design = base_design()
+    policy([approval(design)])
+
+    def broken(d, s):
+        raise RuntimeError("solver crashed with a deck fragment")
+
+    monkeypatch.setattr(service, "run", broken)
+    report = assert_blocked(design)
+    assert "deck fragment" not in json.dumps(report)
+
+
+def test_recorded_report_is_rederived_from_the_spec(policy, service):
+    design = base_design()
+    policy([approval(design)])
+    report = gate.qualify(design, REVISION)
+    forged = copy.deepcopy(report)
+    forged["runs"].append(copy.deepcopy(forged["runs"][0]))
+    assert gate.reasons(forged, design, REVISION)
+    orphan_free = copy.deepcopy(report)
+    orphan_free["runs"] = []
+    assert any("inventory" in reason for reason in gate.reasons(orphan_free, design, REVISION))
+    failed = copy.deepcopy(report)
+    failed["runs"][0]["checks"][0]["status"] = "fail"
+    assert gate.reasons(failed, design, REVISION)
+    relabelled = copy.deepcopy(report)
+    relabelled["runs"][0]["settings"] = {"bench": "other"}
+    assert gate.reasons(relabelled, design, REVISION)
+    assert gate.reasons(report, design, "b" * 32)
+    other = copy.deepcopy(design)
+    other["components"][1]["value"] = "2k"
+    assert gate.reasons(report, other, REVISION)
+
+
+def test_report_claims_are_not_trusted(policy, service):
+    design = base_design()
+    policy([approval(design)])
+    report = gate.qualify(design, REVISION)
+    for mutate in (
+        lambda r: r.update(passed=True, blockers=["original blocker"]),
+        lambda r: r["runs"][0].update(passed=False),
+        lambda r: r["runs"][0].update(compiled_sha256="e" * 64),
+        lambda r: r.update(profile="legacy"),
+    ):
+        forged = copy.deepcopy(report)
+        mutate(forged)
+        assert gate.reasons(forged, design, REVISION)
+
+
+def test_recheck_detects_compiled_drift_at_download(policy, service, monkeypatch):
+    design = base_design()
+    policy([approval(design)])
+    monkeypatch.setattr(service, "compile_report", lambda d, s: {"compiled_sha256": "d" * 64})
+    assert gate.recheck(design)
+
+
+def test_general_report_without_fresh_run_is_rejected_by_pcbway(policy, service, tmp_path):
+    design = base_design()
+    policy([approval(design)])
+    fresh = gate.qualify(design, REVISION)
+    directory = tmp_path / "artifacts"
+    directory.mkdir()
+    (directory / "simulation.json").write_text(json.dumps(fresh))
+    reasons = pcbway.prepare(directory, design, REVISION, [])
+    assert "simulation: fresh qualification report required" in reasons
+
+
+def test_archived_report_must_equal_the_fresh_run(policy, service, tmp_path):
+    design = base_design()
+    policy([approval(design)])
+    fresh = gate.qualify(design, REVISION)
+    directory = tmp_path / "artifacts"
+    directory.mkdir()
+    (directory / "simulation.json").write_text(json.dumps({**fresh, "passed": True, "runs": []}))
+    reasons = pcbway.prepare(directory, design, REVISION, [], report=fresh)
+    assert "simulation: archived report does not match the fresh qualification run" in reasons
+
+
+def test_matching_fresh_run_passes_simulation_gate(policy, service, tmp_path):
+    design = base_design()
+    policy([approval(design)])
+    fresh = gate.qualify(design, REVISION)
+    directory = tmp_path / "artifacts"
+    directory.mkdir()
+    (directory / "simulation.json").write_text(json.dumps(fresh, allow_nan=False, indent=2))
+    reasons = pcbway.prepare(directory, design, REVISION, [], report=fresh)
+    assert not [reason for reason in reasons if reason.startswith("simulation:")]
+
+
+class JobStore:
+    """The minimal store surface the job queue uses, carrying a general design."""
+
+    def __init__(self, root, design):
+        self.root = root
+        self.revision = REVISION
+        self.design = design
+        self.source_dir = root / "revision"
+        self.source_dir.mkdir()
+        for name in ("design.json", "board.kicad_pro", "board.kicad_sch", "board.kicad_pcb"):
+            (self.source_dir / name).write_text(name)
+
+    def list(self):
+        return [{"name": "project", "revision": self.revision}]
+
+    def inspect(self, name, revision=None):
+        return {"name": name, "revision": self.revision, "design": self.design}
+
+    def source(self, name, revision):
+        return self.source_dir
+
+    def job_dir(self, name, job_id):
+        return self.root / "jobs" / name / job_id
+
+    def evidence_dir(self, name):
+        return self.root / "evidence" / name
+
+    @contextmanager
+    def release_read(self, name, revision):
+        if revision != self.revision:
+            raise RuntimeError("revision conflict")
+        yield self.design
+
+
+def general_download(tmp_path, design, *, archived_report=None):
+    """A ready manufacturing job whose archived report and gate were produced together."""
+    import hashlib
+
+    store = JobStore(tmp_path, design)
+    jobs = jobs_module.Jobs(store)
+    job = jobs.submit("project", store.revision, "manufacturing")
+    folder = store.job_dir("project", job["id"])
+    (folder / "files").mkdir()
+    archive = folder / "files" / "pcbway-submission.zip"
+    archive.write_bytes(b"fixture")
+    report = folder / "files" / "simulation.json"
+    simulation = gate.qualify(design, REVISION) if archived_report is None else archived_report
+    report.write_text(json.dumps(simulation, allow_nan=False, indent=2))
+    firmware = jobs._firmware("project", store.revision)
+    assert firmware["evaluation"]["status"] == "not-applicable"
+    steps = ["checks", "simulation", "firmware", "pcbway_rules", "review_package", "submission_package"]
+    gate_record = {
+        "job_id": job["id"], "status": "eligible", "revision": store.revision,
+        "steps": [{"id": key, "status": "pass", "revision": store.revision} for key in steps],
+        "blockers": [], "submission_files": [archive.name],
+        "submission_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+        "simulation_sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
+        "firmware": firmware["evaluation"], "firmware_binding": firmware,
+    }
+    job.update(status="ready", files=[archive.name, report.name], gate=gate_record)
+    (folder / "job.json").write_text(json.dumps(job))
+    if archived_report is None:
+        assert jobs.file("project", job["id"], archive.name) == archive
+    return jobs, job, archive, report, gate_record
+
+
+def test_general_download_succeeds_when_archive_is_current(policy, service, tmp_path):
+    design = base_design()
+    policy([approval(design)])
+    jobs, job, archive, _, _ = general_download(tmp_path, design)
+    assert jobs.file("project", job["id"], archive.name) == archive
+
+
+def test_download_rechecks_approval_after_compilation(policy, service, tmp_path, monkeypatch):
+    design = base_design()
+    policy([approval(design)])
+    jobs, job, _, _, _ = general_download(tmp_path, design)
+
+    def revoke_during_recheck(_design):
+        policy([])
+        return []
+
+    monkeypatch.setattr(gate, "recheck", revoke_during_recheck)
+    with pytest.raises(FileNotFoundError), jobs.open_submission("project", job["id"]):
+        pass
+
+
+def test_package_status_withdraws_revoked_general_approval(policy, service, tmp_path, monkeypatch):
+    design = base_design()
+    policy([approval(design)])
+    jobs, job, archive, _, _ = general_download(tmp_path, design)
+    monkeypatch.setattr(gate, "recheck", lambda *_: pytest.fail("status must not compile benches"))
+    assert jobs.get("project", job["id"])["gate"]["status"] == "eligible"
+    policy([])
+    project = {"name": "project", "history": [job["revision"]], "jobs": [job]}
+    for result in (jobs.get("project", job["id"]), jobs.refreshed(project)["jobs"][0]):
+        assert result["gate"]["status"] == "blocked"
+        assert result["gate"]["submission_files"] == []
+        assert archive.name not in result["files"]
+
+
+def test_package_status_withdraws_changed_general_report(policy, service, tmp_path):
+    design = base_design()
+    policy([approval(design)])
+    jobs, job, archive, report, _ = general_download(tmp_path, design)
+    report.write_text("{}")
+    result = jobs.get("project", job["id"])
+    assert result["gate"]["status"] == "blocked"
+    assert archive.name not in result["files"]
+
+
+def test_open_submission_refuses_archive_approved_before_studies_were_blocked(policy, service, tmp_path):
+    design = base_design()
+    policy([approval(design)])
+    archived_report = gate.qualify(design, REVISION)
+    assert archived_report["passed"], archived_report["blockers"]
+
+    design["simulation_spec"]["studies"] = [supply_study()]
+    policy([approval(design)])
+    # The old gate approved the exact design digest but recorded only its nominal bench run.
+    archived_report["design_sha256"] = design_digest(design)
+    jobs, job, _, _, _ = general_download(tmp_path, design, archived_report=archived_report)
+
+    with pytest.raises(FileNotFoundError, match=r"pcbway-submission\.zip"), jobs.open_submission("project", job["id"]):
+        pass
+
+
+def test_download_rejects_a_solver_version_change_alone(policy, service, tmp_path):
+    design = base_design()
+    policy([approval(design)])
+    jobs, job, archive, _, _ = general_download(tmp_path, design)
+    policy([approval(design, solver_version="ngspice-45")])
+    with pytest.raises(FileNotFoundError):
+        jobs.file("project", job["id"], archive.name)
+
+
+def test_download_rejects_a_corrupt_archived_report(policy, service, tmp_path):
+    design = base_design()
+    policy([approval(design)])
+    jobs, job, archive, report, _ = general_download(tmp_path, design)
+    report.write_text("{ not json")
+    with pytest.raises(FileNotFoundError):
+        jobs.file("project", job["id"], archive.name)
+
+
+def test_download_rejects_a_report_edited_and_rehashed(policy, service, tmp_path):
+    import hashlib
+
+    design = base_design()
+    policy([approval(design)])
+    jobs, job, archive, report, gate_record = general_download(tmp_path, design)
+    forged = json.loads(report.read_text())
+    forged["runs"][0]["checks"][0]["status"] = "fail"
+    report.write_text(json.dumps(forged))
+    gate_record["simulation_sha256"] = hashlib.sha256(report.read_bytes()).hexdigest()
+    (report.parent.parent / "job.json").write_text(json.dumps(job))
+    with pytest.raises(FileNotFoundError):
+        jobs.file("project", job["id"], archive.name)
+
+
+def test_download_rejects_compiled_drift(policy, service, tmp_path, monkeypatch):
+    design = base_design()
+    policy([approval(design)])
+    jobs, job, archive, _, _ = general_download(tmp_path, design)
+    monkeypatch.setattr(service, "compile_report", lambda d, s: {"compiled_sha256": "d" * 64})
+    with pytest.raises(FileNotFoundError):
+        jobs.file("project", job["id"], archive.name)
+
+
+@pytest.mark.parametrize("entry", [
+    {"models": {"R1": ["not", "a", "digest"]}, "effects": {"R1": ["op"]}},
+    {"models": {"R1": "a" * 64}, "effects": {"R1": [["op"]]}},
+    {"models": {"R1": "a" * 64}, "effects": {"R1": [{"op": 1}]}},
+    {"models": {"R1": "a" * 64}, "effects": {"R1": "op"}},
+])
+def test_nested_non_string_items_fail_closed_without_exception(policy, service, entry):
+    design = base_design()
+    item = approval(design)
+    item.update(entry)
+    policy([item])
+    assert gate.approved(design) is False
+    assert gate.qualify(design, REVISION)["passed"] is False
+
+
+@pytest.mark.parametrize("refs", [[["P1"]], [{"P1": 1}], [1]])
+def test_nested_non_string_boundary_refs_fail_closed(policy, service, refs):
+    design = base_design()
+    policy([approval(design, boundary_refs=refs)])
+    assert gate.approved(design) is False
 
 
 def test_review_archive_keeps_legacy_design_json_and_excludes_private_files(tmp_path):

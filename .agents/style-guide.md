@@ -82,18 +82,16 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#lab-settings`, so that Enter in the input starts no simulation). `Lab` keeps one session for both parts. A part mounts
   the list and the limit only while it is open, so these ids exist once.
 - Files hooks: `#package-overview`, `#package-path`, `[data-path-step]`, `[data-path-state]`,
-  `#package-signoff`, `#package-signoff-writeup`, `#package-signoff-record`, `#package-signoff-first-board`,
-  `#package-signoff-list`, `#package-signoff-form`, `#package-signoff-who`, `[data-signoff-point]`,
-  `[data-signoff-kind]`, `#package-signoff-title`, `#package-signoff-prompt`, `#package-signoff-settled`,
-  `#package-signoff-settled-list`, `#package-signoff-note`, `#package-signoff-error`,
-  `#package-signoff-confirm`, `#package-signoff-start`, `#package-signoff-status`, `[data-signoff-group]`,
-  `[data-signoff-settled]`, `#package-run-confirm`, `#package-broken`, `#package-broken-list`,
-  `[data-broken-point]`,
   `#job-history`, `#job-files`, `#job-files-filter`, `#job-files-fallback`, `#job-files-pending`,
   `[data-file-group]`, `[data-files-layout]`, `[data-info-tip]` (each (i) popover). `[data-job-id]` on each file button
   names its source job.
-- Checks hooks: `#checks-package-status`, `#checks-findings-panel`, `#checks-rules`,
-  `[data-rule-filter]`, `[data-rule-list-toggle]`.
+- Checks hooks: `#checks-summary` (`[data-summary-part]` kicad, review and package; `#checks-package-status`),
+  `#checks-review-caveat`, `#checks-mode` (`[data-checks-mode]`, review or findings; labelled "Checks view"),
+  `#checks-findings-panel`,
+  `#checks-review-master-detail`, `#checks-review-list` (`[data-review-group]`, `[data-review-item]` with
+  `[data-review-state]` and `[data-review-why]`, `[data-review-list-toggle]`), `#checks-review-detail` (its title
+  `#checks-review-detail-title`), `#checks-review-loading`, `#checks-review-error`, `#checks-review-empty`,
+  `#checks-handoff` (`#checks-handoff-text`), `#checks-rules`, `[data-rule-filter]`, `[data-rule-list-toggle]`.
 - Notes hooks: `#notes-view`, `#notes-panel`, `#notes-title`, `#notes-status`, `#notes-toolbar`,
   `#notes-search`, `#notes-count`, `#notes-add`, `#notes-read-only`, `#notes-composer`, `#notes-new`,
   `#notes-composer-error`, `#notes-list-panel`, `#notes-list`, `#notes-empty`. Each note is
@@ -403,7 +401,7 @@ button for its form.
   page.
 - Rarely used forms stay folded.
 - `InlineConfirm` and `ErrorBanner` from `accounts/shared.tsx` are also used outside the management
-  pages: Notes uses them. `InlineConfirm` defaults to destructive styling; pass `destructive={false}` for sign-off.
+  pages: Notes uses them.
 - Desk pages inherit the workspace's 9px inset. Set `--record-columns` and, where needed,
   `--record-columns-phone` for record layouts.
 
@@ -417,20 +415,20 @@ button for its form.
   list takes two lines: the title, then its badges at the start and its source and age at the end. The list has no
   "Simulated" badge.
 - Findings are rows of `#finding-table` (`.data-table`); on phones CSS reflows them into cards.
-- Files puts the numbered package path (`#package-path`: chips, firmware, checks, sign-off, package files;
+- Files puts the numbered package path (`#package-path`: chips, firmware, checks, package files;
   each a native `details`) beside the design files of the viewed revision, merged from its runs and
   grouped by purpose. A group heading names a non-ready source status and a `submission` or
   `review only` tag. There is no job picker. Each step has one fold and no nested disclosure.
-- A step body never restates its summary. Checks shows the rule-family master-detail, a 78ch finding measure,
-  and the package status with a link to Files. The sibling `#design-notes` panel labelled "Board notes"
+  A step body never restates its summary. Checks opens on the engineering review: a summary of three separate
+  parts (KiCad checks, engineering review, release package), a grouped list beside a detail that scrolls on its own,
+  and a folded handoff. The summary stacks by the width of the Checks page, so a docked Inspect counts. The chosen
+  item is kept per project, and the list scrolls itself to it. Its Findings mode keeps the rule-family master-detail
+  and a 78ch finding measure. The sibling `#design-notes` panel labelled "Board notes" stays in both modes and
   never shrinks. Notes has a
   toolbar panel, a composer panel while adding, and a list panel of `.record` notes with a 78ch
   measure. Notes are a small part of Markdown, rendered as elements and never as HTML; the page
   stays mounted while hidden, so a draft survives. Lab splits Firmware Bench and
   Instrument, and uses a sticky Circuit sidebar alongside a Scope/Events grid.
-- A signed-off package opens its sign-off step after reload. A new run asks for confirmation and withdraws
-  the ZIP until the owner signs again. Run and file-group badges use the package status; after sign-off
-  the firmware step counts accepted points.
 - A simulation that runs, waits or ended without a result is an entry in "Runs", on top of Simulation results. The right
   column belongs to the shown result: a run never covers, dims or moves it. Own runs show everything, those of others are
   one folded row, at most three are in view. Order: own that work, own that wait, own that ended, those of others. A run that

@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 
 import pytest
@@ -7,6 +8,7 @@ from tracecad import pcbway, qualification
 from tracecad.circuits import registry
 from tracecad.circuits.led import LED
 from tracecad.cli import example
+from tracecad.jobs import Jobs
 from tracecad.lab_models import CircuitModel, ExportPolicy
 
 
@@ -65,6 +67,36 @@ def test_model_without_export_has_no_policy_reasons(tmp_path):
     (tmp_path / "simulation.json").write_text(json.dumps(report))
     reasons = pcbway._simulation_reasons(tmp_path, design, "revision")
     assert not any("policy" in reason or "fake" in reason for reason in reasons)
+
+
+def test_model_gate_rechecks_only_policy_models(tmp_path, fake_policy, monkeypatch):
+    jobs = Jobs(None)
+    design = example("led-circuit")
+    with pytest.raises(FileNotFoundError):
+        jobs._verify_model_gate(tmp_path, design, "revision", {})
+    monkeypatch.setattr(registry, "CIRCUIT_MODELS", tuple(
+        model for model in registry.CIRCUIT_MODELS if model.id != "fake"
+    ))
+    jobs._verify_model_gate(tmp_path, design, "revision", {})
+
+
+def test_model_gate_rechecks_policy_named_by_report(tmp_path, fake_policy):
+    files = tmp_path / "files"
+    files.mkdir()
+    (files / "simulation.json").write_text(json.dumps({"profile": "fake"}))
+    with pytest.raises(FileNotFoundError):
+        Jobs(None)._verify_model_gate(tmp_path, {"components": []}, "revision", {})
+
+
+def test_model_gate_consults_policy_named_only_by_report(tmp_path, fake_policy):
+    files = tmp_path / "files"
+    files.mkdir()
+    report = files / "simulation.json"
+    report.write_text(json.dumps({"profile": "fake", "runs": []}))
+    gate = {"simulation_sha256": hashlib.sha256(report.read_bytes()).hexdigest()}
+    with pytest.raises(FileNotFoundError):
+        Jobs(None)._verify_model_gate(tmp_path, {"components": []}, "revision", gate)
+    assert ("runs", []) in fake_policy
 
 
 def test_garage_export_policy_directly():

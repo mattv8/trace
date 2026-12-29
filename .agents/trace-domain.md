@@ -14,9 +14,9 @@ results from the same revision as the board in each Lab screenshot.
   evidence of successful ERC, DRC, complete routing or fabrication readiness.
   Inspect the actual job findings and artifacts.
 - Lab models are bounded approximations. Distinguish calculations, SPICE
-  simulations, instruction emulation and physical measurements. The project
-  owner reads the package findings and signs off before ordering. Agents
-  write up risks and never sign. Measure first-board points before ordering more.
+  simulations, instruction emulation and physical measurements. An example
+  board must not be fabricated or energized without independent engineering
+  review and validation.
 - Check exact component datasheets, footprint pin mappings, reset and boot
   states, isolation boundaries, RF keepouts and manufacturing constraints when
   relevant. Missing evidence remains unverified; an exported file is not an

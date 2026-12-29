@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 import shapely
 
-from .routing import CLEARANCE, TRACE_WIDTH
+from .routing import CLEARANCE, HOLE_CLEARANCE_MM, TRACE_WIDTH, pad_copper
 
 GRID_MM = 0.1
 SIGNAL_WIDTH_MM = 0.20
@@ -36,7 +36,6 @@ STEPS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 
 VIA_RADIUS_MM = 0.30
 VIA_DRILL_MM = 0.30
-HOLE_CLEARANCE_MM = 0.25
 EDGE_MARGIN_MM = EDGE_CLEARANCE_MM + POWER_WIDTH_MM / 2
 VIA_EDGE_MARGIN_MM = EDGE_CLEARANCE_MM + VIA_RADIUS_MM
 POWER_NET = re.compile(r"^(?:GND|VCC|VDD|VBUS|VBAT|VIN|VSYS|V\d|\+|3V3|ACC_|BUCK_(?:SW|3V3)|USB_(?:3V3|5V))", re.IGNORECASE)
@@ -150,24 +149,39 @@ def _edge_range(size_mm, margin_mm):
 
 def _pad_layers(pad):
     # Stencil apertures still exclude drilled vias, but contain no copper.
-    if pad.get("stencil_only"):
+    if pad.get("stencil_only") or pad_copper(pad) is None:
         return ()
     if pad.get("through") or not pad["net"]:
         return ALL_LAYERS
     return (FRONT,) if pad["front"] else (BACK,)
 
 
+def _cells_in_bounds(bounds, margin=0):
+    x1, y1, x2, y2 = bounds
+    return [(i, j)
+            for i in range(max(0, math.floor((x1 - margin) / GRID_MM)),
+                           math.ceil(min(MAX_BOARD_MM, x2 + margin) / GRID_MM) + 1)
+            for j in range(max(0, math.floor((y1 - margin) / GRID_MM)),
+                           math.ceil(min(MAX_BOARD_MM, y2 + margin) / GRID_MM) + 1)]
+
+
 def _cells_within(shape, margin):
     region = shape.buffer(margin) if margin else shape
-    min_x, min_y, max_x, max_y = region.bounds
-    cells = [(i, j)
-             for i in range(max(0, math.floor(min_x / GRID_MM)), math.ceil(min(MAX_BOARD_MM, max_x) / GRID_MM) + 1)
-             for j in range(max(0, math.floor(min_y / GRID_MM)), math.ceil(min(MAX_BOARD_MM, max_y) / GRID_MM) + 1)]
+    cells = _cells_in_bounds(region.bounds)
     if not cells:
         return []
     inside = shapely.intersects_xy(region, [i * GRID_MM for i, _ in cells],
                                    [j * GRID_MM for _, j in cells])
     return [cell for cell, hit in zip(cells, inside) if hit]
+
+
+def _cells_near_drill(axis, margin):
+    cells = _cells_in_bounds(axis.bounds, margin)
+    if not cells:
+        return []
+    points = shapely.points([i * GRID_MM for i, _ in cells], [j * GRID_MM for _, j in cells])
+    distances = shapely.distance(axis, points)
+    return [cell for cell, distance in zip(cells, distances) if distance <= margin]
 
 
 def _distance_to(targets, x, y):
@@ -217,6 +231,8 @@ class _Router:
         self.via_y_range = _edge_range(height, VIA_EDGE_MARGIN_MM)
         self.halo = [{} for _ in ALL_LAYERS]
         self.power_halo = [{} for _ in ALL_LAYERS]
+        self.holes = {}, {}
+        self.via_holes = {}
         self.keepout = set()
         self.via_blocked = set()
         self.expansions = 0
@@ -276,20 +292,36 @@ class _Router:
                     remaining.remove(index)
 
     def _add_pad(self, pad):
-        cells = _cells_within(pad["shape"], self.stackup.margin(self.stackup.signal_width / 2))
-        power_cells = _cells_within(pad["shape"], self.stackup.margin(POWER_WIDTH_MM / 2))
+        if hole := pad.get("hole"):
+            margin = hole.radius + HOLE_CLEARANCE_MM + GUARD_MM
+            owner = pad["net"] if hole.plated and pad["net"] else None
+            copper_margins = self.stackup.signal_width / 2, POWER_WIDTH_MM / 2, VIA_RADIUS_MM
+            for halo, radius in zip((*self.holes, self.via_holes), copper_margins):
+                for cell in _cells_near_drill(hole.axis, margin + radius):
+                    halo.setdefault(cell, set()).add(owner)
+            self.via_blocked.update(_cells_near_drill(hole.axis, margin + VIA_DRILL_MM / 2))
+        copper = pad_copper(pad)
+        if copper is None:
+            return
+        cells = _cells_within(copper, self.stackup.margin(self.stackup.signal_width / 2))
+        power_cells = _cells_within(copper, self.stackup.margin(POWER_WIDTH_MM / 2))
         for layer in _pad_layers(pad):
             self._block(layer, cells, pad["net"])
             for cell in power_cells:
                 self.power_halo[layer].setdefault(cell, set()).add(pad["net"])
-        self.via_blocked.update(_cells_within(pad["shape"], self.stackup.margin(VIA_RADIUS_MM)))
+        self.via_blocked.update(_cells_within(copper, self.stackup.margin(VIA_RADIUS_MM)))
         self.via_blocked.add(_point_cell(pad["center"]))
 
     def _anchors(self, net, pad):
         layers = _pad_layers(pad)
+        if not layers:
+            return []
+        copper = pad_copper(pad)
         center = shapely.Point(pad["center"])
-        radius = min(GRID_MM, center.distance(pad["shape"].boundary))
-        return [(layer, i, j) for i, j in _cells_within(pad["shape"], 0)
+        if not copper.covers(center):
+            center = copper.centroid
+        radius = min(GRID_MM, center.distance(copper.boundary))
+        return [(layer, i, j) for i, j in _cells_within(copper, 0)
                  if center.distance(shapely.Point(_mm(i), _mm(j))) <= radius + 1e-9
                  for layer in layers if self._passable(net, layer, i, j)]
 
@@ -327,10 +359,13 @@ class _Router:
         return self._within(self.x_range, self.y_range, x, y)
 
     def _clear(self, layer, x, y, net):
+        power = _is_power(net)
+        if (owners := self.holes[power].get((x, y))) and owners != {net}:
+            return False
         owners = self.halo[layer].get((x, y))
         if owners and owners != {net}:
             return False
-        return not _is_power(net) or self.power_halo[layer].get((x, y), set()) <= {net}
+        return not power or self.power_halo[layer].get((x, y), set()) <= {net}
 
     def _passable(self, net, layer, x, y):
         return (self._on_board(x, y) and (x, y) not in self.keepout
@@ -338,6 +373,8 @@ class _Router:
 
     def _via_ok(self, net, x, y):
         if not self._within(self.via_x_range, self.via_y_range, x, y) or (x, y) in self.via_blocked:
+            return False
+        if (owners := self.via_holes.get((x, y))) and owners != {net}:
             return False
         return all(self._clear(layer, x, y, net) for layer in ALL_LAYERS)
 

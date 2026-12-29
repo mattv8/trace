@@ -28,6 +28,7 @@ from .history import (
     matters_until_s,
     shifts,
 )
+from .lineage import enacts_triple
 from .locate import MOST_SOLUTIONS, SolverFailure
 from .loop import (
     Circuit,
@@ -40,7 +41,7 @@ from .loop import (
     close,
 )
 from .validity import Assumed, problems
-from .variants import NOMINAL, Fact, Pair, Variant, listed
+from .variants import NOMINAL, Fact, Pair, Triple, Variant, listed
 
 
 @dataclass(frozen=True)
@@ -280,6 +281,7 @@ class CountedGuest:
 
     def __init__(self, guest: Guest):
         self._guest, self._known = guest, {}
+        self._certified: dict[tuple[InputEvent, ...], GuestRun] = {}
         self.idle, self.doubts = guest.idle, guest.doubts
         self.runs = 0
         self.fresh = True
@@ -298,6 +300,13 @@ class CountedGuest:
             with self._books:
                 self._known[inputs] = found
             return found
+
+    def replay(self, inputs: tuple[InputEvent, ...]) -> GuestRun:
+        """Replay exact inputs for a witness, without using speculative close-loop cache entries."""
+        if inputs not in self._certified:
+            self.runs += 1
+            self._certified[inputs] = self._guest.run(inputs)
+        return self._certified[inputs]
 
     def snapshot(self) -> tuple[set[tuple[InputEvent, ...]], int]:
         with self._books:
@@ -518,9 +527,29 @@ class Loops:
                 variant, base, lambda circuit: close(self.guest, circuit, self.limits, start)) for variant in items]
         else:
             attempts = self._compare_concurrent(items, base, start)
-        return [self._held(variant, (circuit, closure if isinstance(closure, ValueError) else self._counted(closure)),
-                           lambda closure, variant=variant: self._contradicts(variant, closure))
-                for variant, (circuit, closure) in zip(items, attempts, strict=True)]
+        compared = []
+        for variant, (circuit, result) in zip(items, attempts, strict=True):
+            if not isinstance(result, ValueError):
+                result = self._counted(result)
+                if result.unfinished is None and any(isinstance(fact, Triple) for fact in variant.settled):
+                    result = self._replay_triple(result)
+            compared.append(self._held(variant, (circuit, result), lambda closure, variant=variant: self._contradicts(variant, closure)))
+        return compared
+
+    def _replay_triple(self, closure: Closure) -> Closure | ValueError:
+        """Do not credit a placement from tolerated shifts or a speculative guest history."""
+        if (closure.guest_runs + 1) * self.limits.ends_ns > self.limits.emulated_ns:
+            return GuestFailure("the emulated time budget is exhausted before replaying the three changes")
+        inputs = closure.observation.events
+        if len(inputs) > self.limits.events:
+            return GuestFailure("the exact three-change replay exceeds the input event budget")
+        try:
+            run = self.guest.replay(inputs)
+        except GuestFailure as error:
+            return error
+        if (run.pads, run.resets) != (closure.run.pads, closure.run.resets):
+            return HistoryChanged("the exact three-change replay changes what the guest does")
+        return replace(closure, inputs=inputs, run=run)
 
     def _compare_concurrent(self, items: Sequence[Variant], base: Comparison | None, start: Closure | None) -> list[Attempt]:
         known_before, runs_before = self.guest.snapshot()
@@ -625,8 +654,12 @@ class Loops:
             parting = first_difference(nominal.inputs, closure.observation.events, self.limits.tolerance_ns)
             times = [doubt.start_s for doubt in new] + ([parting.at_ns / NS] if parting else [])
             why = f"did not finish: {closure.unfinished}" if closure.unfinished else f"raises a new doubt: {new[0].text}" if new else None
+            lost_triples = [fact for fact, order in variant.settled.items() if isinstance(fact, Triple)
+                            and not enacts_triple(closure, fact, order, self.limits.tolerance_ns / NS)]
+            if lost_triples:
+                times += [fact.at_s for fact in lost_triples]
             found = Comparison(
-                variant, why or problem(closure), min(times, default=0.0), closure, circuit,
+                variant, why or ("did not jointly place all three changes" if lost_triples else problem(closure)), min(times, default=0.0), closure, circuit,
                 same_checks=verdicts(closure) == verdicts(nominal), same_resets=self._same_resets(closure),
                 input_shifts=self._moves(closure)[0], pad_shifts=self._moves(closure)[1])
         self.compared.append(found)
@@ -640,7 +673,7 @@ class Loops:
     def _contradicts(self, variant: Variant, closure: Closure) -> str | None:
         """Why a loop does not confirm the conclusion: the checks, or without any checks the events."""
         nominal = self.nominal.closure
-        ordered = any(isinstance(fact, Pair) for fact in variant.settled)
+        ordered = any(isinstance(fact, Pair | Triple) for fact in variant.settled)
         if ordered and first_disorder(closure.inputs, closure.observation.events, math.inf):
             return "did not take this order"
         if verdicts(closure) != verdicts(nominal) or not (verdicts(nominal) or self._same_events(closure)):

@@ -19,10 +19,12 @@ from .multilayer import (
     LAYERS,
     POWER_WIDTH_MM,
     SIGNAL_WIDTH_MM,
+    VIA_DRILL_MM,
     VIA_RADIUS_MM,
     _is_power,
     _pad_layers,
 )
+from .routing import HOLE_CLEARANCE_MM, pad_copper
 
 MAX_CHECKS = 1_000_000
 MAX_REPORTED = 50
@@ -34,38 +36,60 @@ def fingerprint(pads, keepouts, width, height):
     return Fingerprints(pads, keepouts, width, height).current
 
 
+def _geometry_stamp(shape):
+    # Match KiCad's nanometre precision across native geometry libraries.
+    snapped = shapely.set_precision(shape, 1e-6, mode="pointwise")
+    return shapely.to_wkb(shapely.normalize(snapped), hex=True, byte_order=1)
+
+
+def _drill_stamp(pad):
+    if not (hole := pad.get("hole")):
+        return {}
+    stamp = {"hole": {"axis": _geometry_stamp(hole.axis),
+                      "radius": round(hole.radius, 6), "plated": hole.plated}}
+    if "copper_shape" in pad:
+        copper = pad_copper(pad)
+        stamp["copper_shape"] = _geometry_stamp(copper) if copper is not None else None
+    return stamp
+
+
 class Fingerprints:
-    """Fingerprints of one board's pads and keepouts. They differ only in which unused pads carry a no-connect name."""
+    """Bind copper to board geometry, including when reading historical route stamps."""
 
     def __init__(self, pads, keepouts, width, height):
-        def geometry(shape):
-            # Match KiCad's nanometre precision across native geometry libraries.
-            snapped = shapely.set_precision(shape, 1e-6, mode="pointwise")
-            return shapely.to_wkb(shapely.normalize(snapped), hex=True, byte_order=1)
-
         self._identities = [(pad.get("ref"), pad.get("number")) for pad in pads]
         self._content = {
             "width": float(width), "height": float(height),
-            "pads": [{"shape": geometry(pad["shape"]), "center": [round(float(value), 6) for value in pad["center"]],
+            "pads": [{"shape": _geometry_stamp(pad["shape"]), "center": [round(float(value), 6) for value in pad["center"]],
                       "net": "" if pad.get("no_connect", False) else pad["net"], "front": pad["front"],
                       "through": pad["through"], "stencil_only": pad.get("stencil_only", False)}
                      for pad in pads],
-            "keepouts": [geometry(region) for region in keepouts],
+            "keepouts": [_geometry_stamp(region) for region in keepouts],
         }
+        self._drills = [_drill_stamp(pad) for pad in pads]
         self.current = self.naming(())
 
-    def naming(self, no_connects):
-        """The fingerprint as stamped while the unused pads in no_connects, given as (ref, number), carried their KiCad name."""
+    def naming(self, no_connects, *, legacy=False):
+        """Fingerprint with the historical no-connect names, optionally without drill data."""
         listing = set(no_connects)
         pads = []
-        for pad, (ref, number) in zip(self._content["pads"], self._identities):
+        for pad, (ref, number), drill in zip(self._content["pads"], self._identities, self._drills):
             net = pad["net"]
             if not net and ref is not None and (ref, number) in listing:
                 net = f"unconnected-({ref}-Pad{number})"
-            pads.append({**pad, "net": net})
+            pads.append({**pad, "net": net, **({} if legacy else drill)})
         content = {**self._content, "pads": pads}
         return hashlib.sha256(json.dumps(content, sort_keys=True, separators=(",", ":"),
                                          allow_nan=False).encode()).hexdigest()
+
+    def after_earlier(self, stored, earlier_no_connects):
+        """Restamp an earlier no-connect listing without changing its fingerprint format."""
+        for listing in earlier_no_connects:
+            if stored == self.naming(listing):
+                return self.current
+            if stored == self.naming(listing, legacy=True):
+                return self.naming((), legacy=True)
+        return None
 
 
 def unlisted_as_no_connects(pads):
@@ -136,7 +160,7 @@ class _Pad(_Obstacle):
 
     @property
     def shape(self):
-        return self.pad["shape"]
+        return pad_copper(self.pad)
 
     def name(self, net):
         return _pad_name(self.pad, net)
@@ -151,6 +175,23 @@ class _Keepout(_Obstacle):
 
     def name(self, net):
         return _keepout_name(self.shape)
+
+
+@dataclass(frozen=True)
+class _Hole(_Obstacle):
+    pad: dict
+    hole: object
+    drill_only: bool
+    route_shape: object
+
+    @property
+    def shape(self):
+        return self.hole.axis
+
+    def name(self, net):
+        kind = "drill-to-drill clearance" if self.drill_only else "hole clearance"
+        position = nearest_points(self.hole.axis, self.route_shape)[0]
+        return f"{kind} to {_pad_name(self.pad, net)} at {_point(position)}"
 
 
 @dataclass(frozen=True)
@@ -176,7 +217,9 @@ class _TooClose(NamedTuple):
         gap = max(0, math.floor(self.gap * 10000 + 1e-6) / 10000)
         subject = f"{piece.net} {'via' if piece.is_via else f'track on {layer}'} at {_point(point)}"
         target = "the board edge" if isinstance(other, _Edge) else against
-        if isinstance(other, _Edge) and other.outside:
+        if isinstance(other, _Hole):
+            text = f"{subject} has {_number(gap)} mm {against}; {_number(self.required)} mm is required."
+        elif isinstance(other, _Edge) and other.outside:
             verb = "lies" if piece.is_via else "runs"
             text = f"{subject} {verb} outside the board; copper keeps {_number(self.required)} mm from its edge."
         else:
@@ -256,9 +299,13 @@ def _too_close(copper, pads, keepouts, width, height):
     if width < 2 * EDGE_CLEARANCE_MM or height < 2 * EDGE_CLEARANCE_MM:
         yield _Unreadable("Board is too small for edge clearance.")
         return
-    shapes = [piece.shape for piece in copper] + [pad["shape"] for pad in pads] + list(keepouts)
+    holes = [(pad, pad["hole"]) for pad in pads if "hole" in pad]
+    pads_end = len(copper) + len(pads)
+    holes_start = pads_end + len(keepouts)
+    shapes = ([piece.shape for piece in copper] + [pad_copper(pad) for pad in pads]
+              + list(keepouts) + [hole.envelope for _, hole in holes])
     tree = STRtree(shapes)
-    copper_count, pad_count = len(copper), len(pads)
+    copper_count = len(copper)
     checks = 0
     for index, (net, shape, radius, layers, is_via) in enumerate(copper):
         if not board.buffer(-radius + EPSILON, join_style="mitre").covers(shape):
@@ -268,13 +315,21 @@ def _too_close(copper, pads, keepouts, width, height):
             outside = not (0 <= point.x <= width and 0 <= point.y <= height)
             yield _TooClose(copper[index], _Edge(outside), point, gap, EDGE_CLEARANCE_MM)
         min_x, min_y, max_x, max_y = shape.bounds
-        margin = radius + VIA_RADIUS_MM + CLEARANCE_MM
+        margin = radius + max(VIA_RADIUS_MM + CLEARANCE_MM, HOLE_CLEARANCE_MM)
         candidates = tree.query(box(min_x - margin, min_y - margin, max_x + margin, max_y + margin))
         checks += len(candidates)
         if checks > MAX_CHECKS:
             raise _BudgetExhausted
         for candidate in candidates:
+            if candidate >= holes_start:
+                pad, hole = holes[candidate - holes_start]
+                problem = _check_hole(copper[index], pad, hole)
+                if problem:
+                    yield problem
+        for candidate in candidates:
             other = int(candidate)
+            if other >= holes_start:
+                continue
             if other < copper_count:
                 if other <= index:
                     continue
@@ -285,7 +340,7 @@ def _too_close(copper, pads, keepouts, width, height):
                 if not layers.intersection(other_layers):
                     continue
                 distance = radius + other_radius + CLEARANCE_MM
-            elif other < copper_count + pad_count:
+            elif other < pads_end:
                 pad = pads[other - copper_count]
                 obj = _Pad(pad)
                 other_radius = 0
@@ -295,7 +350,7 @@ def _too_close(copper, pads, keepouts, width, height):
                     continue
                 else:
                     distance = radius + CLEARANCE_MM
-                other_shape = pad["shape"]
+                other_shape = shapes[other]
             else:
                 other_shape = shapes[other]
                 obj = _Keepout(other_shape)
@@ -304,6 +359,18 @@ def _too_close(copper, pads, keepouts, width, height):
             measured = shape.distance(other_shape)
             if measured < distance - EPSILON:
                 yield _TooClose(copper[index], obj, None, measured - radius - other_radius, CLEARANCE_MM)
+
+
+def _check_hole(piece, pad, hole):
+    copper_gap = hole.blocks(pad["net"], piece.net)
+    if not copper_gap and not piece.is_via:
+        return None
+    # Same-net plating waives copper clearance, not the separation of two drills.
+    route_radius = piece.radius if copper_gap else VIA_DRILL_MM / 2
+    actual = piece.shape.distance(hole.axis) - route_radius - hole.radius
+    if actual < HOLE_CLEARANCE_MM - EPSILON:
+        return _TooClose(piece, _Hole(pad, hole, not copper_gap, piece.shape), None, actual, HOLE_CLEARANCE_MM)
+    return None
 
 
 def _number(value):

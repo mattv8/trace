@@ -1,33 +1,94 @@
-"""Package runs with the real solver: an example with a case that fails on purpose, and a packaged part at its limits."""
+"""Synthetic operator approval exercises qualification, not fabrication approval."""
 
+import copy
+import json
 import shutil
 
 import pytest
 
-from tracecad import engineering
+from tracecad import engineering, pcbway
 from tracecad.cli import example
 from tracecad.engine import Design
-from tracecad.sim import models, qualification
+from tracecad.qualification import design_digest
+from tracecad.sim import models, qualification, service
 
 pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 
 
-def stored(design):
-    return Design.model_validate(design).model_dump(mode="json", exclude_none=True)
+@pytest.fixture
+def approved_amplifier(tmp_path, monkeypatch):
+    design = example("amplifier")
+    spec = design["simulation_spec"]
+    for bench in spec["testbenches"]:
+        bench["corners"] = [corner for corner in bench.get("corners", []) if corner["id"] != "saturation"]
+        for assertion in bench["assertions"]:
+            assertion["effect"] = bench["analysis"]
+    for binding in spec["bindings"].values():
+        binding["digest"] = models.inspect(binding["model"])["digest"]
+    design["evidence"] = [{
+        "id": "engineering-review", "category": "decision", "status": "resolved",
+        "text": "Synthetic test review, not physical validation.",
+        "source": "Test-only operator approval",
+    }]
+    design = Design.model_validate(design).model_dump(mode="json", exclude_none=True)
+    spec = design["simulation_spec"]
+    compiled = []
+    versions = set()
+    for bench in spec["testbenches"]:
+        for corner in bench["corners"] or [{"id": "nominal"}]:
+            settings = {"bench": bench["id"], "corner": corner["id"]} if bench["corners"] else {"bench": bench["id"]}
+            compile_report = service.compile_report(design, settings)
+            assert compile_report["status"] == "compiled", compile_report
+            compiled.append(compile_report["compiled_sha256"])
+            result = service.run(design, settings)
+            assert result["status"] == "simulated", result
+            versions.add(result["version"])
+    assert len(versions) == 1
+    bindings = spec["bindings"]
+    approval = {
+        "design_sha256": design_digest(design), "reviewer": "Synthetic reviewer",
+        "source": "Test-only local approval; not evidence of engineering review",
+        "models": {ref: binding["digest"] for ref, binding in bindings.items()},
+        "effects": {ref: models.inspect(binding["model"])["effects"] for ref, binding in bindings.items()},
+        "boundary_refs": [ref for ref, binding in bindings.items() if binding["model"] == "port"],
+        "compiled_sha256": compiled, "solver_version": versions.pop(),
+    }
+    policy = tmp_path / "operator-policy.json"
+    policy.write_text(json.dumps([approval]))
+    policy.chmod(0o600)
+    monkeypatch.setenv("TRACE_SIM_APPROVALS", str(policy))
+    return design, policy
 
 
-def test_the_amplifier_reports_its_saturated_case_and_nothing_else():
-    design = stored(example("amplifier"))
-    report = qualification.qualify(design, "revision")
-    assert {f"{run['settings']['bench']}/{run['settings']['corner']}": run["passed"] for run in report["runs"]} == {
-        "operating-point/nominal": True, "operating-point/saturation": False, "frequency-response/nominal": True}
-    assert all(run["engine"] == "ngspice" and run["status"] == "simulated" for run in report["runs"])
-    assert report["open"] and all(entry["failed"] and entry["names"] == ["saturation"] for entry in report["open"])
+def test_real_qualification_fresh_release_linkage_and_revocation(approved_amplifier, tmp_path):
+    design, policy = approved_amplifier
+    revision = "synthetic-revision"
+    report = qualification.qualify(design, revision)
+    assert report["passed"], report["blockers"]
+    assert len(report["runs"]) == 2
+    assert all(run["engine"] == "ngspice" and run["passed"] for run in report["runs"])
+    (tmp_path / pcbway.SIMULATION).write_text(json.dumps(report))
+    assert pcbway._simulation_reasons(tmp_path, design, revision, report) == []
+    assert "fresh qualification report required" in " ".join(
+        pcbway._simulation_reasons(tmp_path, design, revision, None)
+    )
+    changed = copy.deepcopy(design)
+    next(part for part in changed["components"] if part["ref"] == "R2")["value"] = "3k"
+    assert "design digest" in " ".join(pcbway._simulation_reasons(tmp_path, changed, revision, report))
+    policy.write_text("[]")
+    assert "No single operator approval" in " ".join(
+        pcbway._simulation_reasons(tmp_path, design, revision, report)
+    )
+
+
+def test_approved_general_design_has_no_missing_validation_profile(approved_amplifier):
+    design, _ = approved_amplifier
+    assert qualification.approved(design)
     assert not any(finding["code"] == "no_validation_profile" for finding in engineering.validate(design))
 
 
 def supervised_board(limits):
-    """A TPS389001DSER that holds EN low while a 3.3 V rail dips."""
+    """A TPS389001DSER that holds EN low while a 3.3 V rail dips, with everything an approval needs from the design."""
     supervisor = models.inspect("tps389001dser")
     nets = {"sense": "SENSE", "gnd": "GND", "mr": "RAIL", "vdd": "RAIL", "ct": "CT", "reset": "EN"}
     passives = {"R1": ("resistor", "170k", "RAIL", "SENSE"), "R2": ("resistor", "100k", "SENSE", "GND"),
@@ -38,29 +99,55 @@ def supervised_board(limits):
                    for ref, (_, value, first, second) in passives.items()]
     bindings = {"U7": {"model": supervisor["id"], "pin_map": supervisor["pin_map"], "operating_limits": limits}}
     bindings |= {ref: {"model": kind, "pin_map": {"p": "1", "n": "2"}} for ref, (kind, *_) in passives.items()}
+    for binding in bindings.values():
+        binding["digest"] = models.inspect(binding["model"])["digest"]
     dip = [[0, 3.3], [0.002, 3.3], [0.004, 2.6], [0.006, 2.6], [0.007, 3.3], [0.02, 3.3]]
     bench = {"id": "dip", "analysis": "tran", "duration_s": 0.02, "step_s": 2e-5,
              "sources": [{"id": "rail", "net": "RAIL", "kind": "pwl", "value": 3.3, "points": dip}],
              "probes": [{"id": "rail", "kind": "voltage", "net": "RAIL"}, {"id": "en", "kind": "voltage", "net": "EN"}],
              "assertions": [{"id": "overlap", "requirement": "reset", "probe": "rail", "metric": "below_while_enabled", "threshold": 3.0,
-                             "reference": "en", "reference_threshold": 0.6, "maximum": 0.001}]}
+                             "reference": "en", "reference_threshold": 0.6, "maximum": 0.001, "effect": "tran"}]}
     return {"name": "supervised", "layers": 2, "width": 40, "height": 20,
             "components": [{**item, "x": 5 + 5 * index, "y": 5} for index, item in enumerate(components)],
+            "evidence": [{"id": "engineering-review", "category": "decision", "status": "resolved",
+                          "text": "Synthetic test review, not physical validation.", "source": "Test-only operator approval"}],
             "simulation_spec": {"version": 1, "ground": "GND", "bindings": bindings, "testbenches": [bench],
                                 "requirements": {"reset": "EN may be high for 1 ms at most while the rail is below 3 V"}}}
 
 
-def test_a_packaged_part_gives_results_only_while_every_run_keeps_its_operating_limits():
-    def report(limits):
-        return qualification.qualify(stored(supervised_board(limits)), "revision")
+def test_a_packaged_part_qualifies_only_while_every_run_keeps_its_characterized_limits(tmp_path, monkeypatch):
+    """The evidence named here is synthetic. Nobody has characterized this model."""
+    policy = tmp_path / "operator-policy.json"
+    monkeypatch.setenv("TRACE_SIM_APPROVALS", str(policy))
 
-    packaged = {"message": "1 part model comes from a datasheet. Nobody compared it with the real part.",
-                "names": ["U7 tps389001dser"], "failed": False}
+    def judged(limits):
+        design = Design.model_validate(supervised_board(limits)).model_dump(mode="json", exclude_none=True)
+        settings = {"bench": "dip"}
+        run, bindings = service.run(design, settings), design["simulation_spec"]["bindings"]
+        [part] = qualification.preflight(design)["packaged"]
+        policy.write_text(json.dumps([{
+            "design_sha256": design_digest(design), "reviewer": "Synthetic reviewer", "source": "Test-only local approval",
+            "models": {ref: binding["digest"] for ref, binding in bindings.items()},
+            "effects": {ref: models.inspect(binding["model"])["effects"] for ref, binding in bindings.items()}, "boundary_refs": [],
+            "compiled_sha256": [service.compile_report(design, settings)["compiled_sha256"]], "solver_version": run.get("version", "none"),
+            "characterized": {"U7": {"evidence": "Synthetic, for this test only", "operating_limits": limits,
+                                     "limitations_sha256": part["limitations_sha256"]}}}]))
+        policy.chmod(0o600)
+        return design, qualification.qualify(design, "synthetic-revision")
+
     held = {"vdd-gnd": [-0.3, 3.6], "sense-gnd": [-0.3, 1.6], "reset-gnd": [-0.3, 3.6], "sink": [-1e-6, 1e-3], "temperature_c": [20, 30]}
-    kept = report(held)
-    assert [run["passed"] for run in kept["runs"]] == [True] and kept["open"] == [packaged]
+    design, report = judged(held)
+    assert report["passed"], report["blockers"]
+    (tmp_path / pcbway.SIMULATION).write_text(json.dumps(report))
+    assert pcbway._simulation_reasons(tmp_path, design, "synthetic-revision", report) == []
+    assert not any(finding["code"] == "no_validation_profile" for finding in engineering.validate(design))
 
-    left = report(held | {"vdd-gnd": [2.8, 3.6]})  # The rail dips to 2.6 V.
-    assert left["open"] == [
-        {"message": "1 case gave no result: OPERATING_LIMITS: U7: the voltage vdd-gnd leaves its operating limits, 2.8 to 3.6 V. "
-                    "The model is not characterized beyond them.", "names": ["dip/nominal"], "failed": True}, packaged]
+    _, report = judged(held | {"vdd-gnd": [2.8, 3.6]})  # The rail dips to 2.6 V.
+    assert not report["passed"]
+    [blocker] = report["blockers"]
+    assert blocker == ("Run 1: gave no result: OPERATING_LIMITS: U7: the voltage vdd-gnd leaves its operating limits, 2.8 to 3.6 V. "
+                       "The model is not characterized beyond them.")
+
+    _, report = judged(held | {"vdd-gnd": [-1e6, 3.2]})
+    assert not report["passed"]
+    assert any("OPERATING_LIMITS: U7: the voltage vdd-gnd" in blocker for blocker in report["blockers"])

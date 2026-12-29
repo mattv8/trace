@@ -10,7 +10,7 @@ proves nothing about the others.
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
-from itertools import product
+from itertools import combinations, product
 from typing import Literal
 
 from ..study.designs import latin_hypercube
@@ -94,7 +94,49 @@ class Pair:
         return f"the order of {self.one.channel} and {self.two.channel} at {self.at_s:.7g} s"
 
 
-Fact = Switching | Found | Pair
+@dataclass(frozen=True, order=True)
+class TripleOrder:
+    """Relative guest ticks, plus which crossings sharing the reset tick are physically after reset."""
+
+    ticks: tuple[int, int, int]
+    after_reset: tuple[int, ...] = ()
+    timing: str = ""
+
+    def gap_probes(self):
+        for a, b in combinations(range(max(self.ticks) + 1), 2):
+            for label, direction in (("shortest", 1), ("longest", -1)):
+                yield f"{label} gap {a + 1}–{b + 1}", a, b, direction
+
+
+@dataclass(frozen=True)
+class Triple:
+    """One bounded group; its outcomes are joint placements, not independent pair choices."""
+
+    changes: tuple[Change, Change, Change]
+    outcomes: tuple[TripleOrder, ...]
+    at_s: float = field(compare=False)
+
+    def probes_gaps(self) -> bool:
+        """Every proposed rank order includes both timing extremes for each gap."""
+        found = set(self.outcomes)
+        ranks = {TripleOrder(order.ticks, order.after_reset) for order in found}
+        return bool(ranks) and ranks <= found and all(
+            TripleOrder(order.ticks, order.after_reset, name) in found for order in ranks for name, *_ in order.gap_probes())
+
+    def named(self, order: TripleOrder) -> str:
+        groups = [" + ".join(f"{change.channel} #{change.number + 1}"
+                             for change, rank in zip(self.changes, order.ticks, strict=True) if rank == tick)
+                  for tick in range(max(order.ticks) + 1)]
+        gated = ", ".join(f"{self.changes[i].channel} #{self.changes[i].number + 1}" for i in order.after_reset)
+        timing = f", {order.timing}" if order.timing else ""
+        return f"{' before '.join(groups)} at {self.at_s:.7g} s" + (f" ({gated} after reset)" if gated else "") + timing
+
+    def __str__(self) -> str:
+        return f"the order of three changes ({listed(change.channel for change in self.changes)}) at {self.at_s:.7g} s"
+
+
+Fact = Switching | Found | Pair | Triple
+Choice = float | Change | TripleOrder
 
 
 @dataclass(frozen=True, order=True)
@@ -122,7 +164,7 @@ class Variant:
     """
 
     name: str
-    settled: Mapping[Fact, float | Change] = field(default_factory=dict)
+    settled: Mapping[Fact, Choice] = field(default_factory=dict)
     pads: Mapping[Period, PadLevel] = field(default_factory=dict)
     held: PadLevel | None = None
     spells: tuple[tuple[int, int], ...] = ()
@@ -144,7 +186,7 @@ def listed(names: Iterable[object], most: int = 6) -> str:
     return " and ".join([", ".join(shown[:-1]), shown[-1]] if len(shown) > 1 else shown)
 
 
-def _settled(settled: Mapping[Fact, float | Change]) -> Variant:
+def _settled(settled: Mapping[Fact, Choice]) -> Variant:
     return Variant(", ".join(fact.named(outcome) for fact, outcome in settled.items()), settled)
 
 

@@ -57,6 +57,7 @@
       "C21": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
       "C22": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}}
     },
+    "assumed_requirements": ["rail-supply"],
     "requirements": {"rail-supply": "Assumed limit of the 12 V loads: the rail stays at or above 10.2 V.", "isolation": "The adapter side must not feed the pack."},
     "testbenches": [
       {

@@ -13,6 +13,7 @@ Rules 1 and 2 fix an item: the recorded voltages already contain its place, so m
 flowed. An override of a fixed item is refused.
 
 A boundary contact is all pads of one `port` part on one net. A net without one offers the contacts of its other parts.
+Board-only pads stay eligible as physical contacts, but have no model pin names.
 The return goes to the same part's pads on the return net, otherwise to the nearest part that has some.
 """
 
@@ -133,7 +134,7 @@ class _Board:
 
     def boundary(self, net: str) -> list[Contact]:
         """The contacts of parts that only connect the circuit to something outside."""
-        return [contact for contact in self._contacts(net) if self._bindings[contact[0][0]]["model"] == "port"]
+        return [contact for contact in self._contacts(net) if self._bindings.get(contact[0][0], {}).get("model") == "port"]
 
     def _behind_copper(self, net: str) -> set[Pin]:
         """Pads that extracted copper separates from the common node of their net."""
@@ -153,7 +154,8 @@ class _Board:
 
     def _fit(self, contact: Contact, kind: str) -> tuple:
         ref = contact[0][0]
-        named = {pad: name for name, pad in self._bindings[ref]["pin_map"].items()}
+        pin_map = self._bindings.get(ref, {}).get("pin_map", {})
+        named = {pad: name for name, pad in pin_map.items()}
         words = {word for _, pad in contact for word in re.split(r"[^a-z]+", named.get(pad, "").lower())}
         supplies = kind != "load"
         wanted, opposite = (_SUPPLIERS, _CONSUMERS) if supplies else (_CONSUMERS, _SUPPLIERS)

@@ -9,7 +9,9 @@
 #job-history .empty-state[data-inline] { padding: var(--space-4); }
 .job-filter-label { min-width: 0; margin-inline-start: auto; }
 .job-files-filter { width: min(100%, 180px); }
-.job-history-body { min-width: 0; min-height: 0; }
+.job-history-body { min-width: 0; min-height: 0; overflow-y: auto; }
+.job-sign-off-note { white-space: pre-wrap; overflow-wrap: anywhere; }
+#earlier-owner-sign-offs { padding: var(--space-3); }
 #job-files { display: grid; gap: var(--space-3); min-width: 0; padding: var(--space-3); overflow-y: auto; min-height: 0; align-content: start; }
 .job-files-failed { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .job-file-group, .job-file-fold-body { display: grid; gap: var(--space-1); min-width: 0; }

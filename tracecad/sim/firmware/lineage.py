@@ -8,10 +8,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .chip import ChipView
-from .history import ENABLE, NS, InputEvent, PadChange
+from .history import ENABLE, NS, InputEvent, PadChange, first_difference, first_disorder
 from .loop import Closure
+from .triple_order import whole_ns
 from .validity import spells_below_range
-from .variants import Change
+from .variants import Change, Triple, TripleOrder
 
 if TYPE_CHECKING:
     from .corner import Comparison
@@ -572,3 +573,61 @@ def placed_order(pair: "Pair", finding: "Comparison", variant: "Comparison", *, 
             and abs(placement.anchor_s - old_anchor_s) <= (tolerance_s if answered else 1 / NS)
             and abs(physical[placement.fixed] - placement.anchor_s) <= 1 / NS
             and abs(physical[placement.moved] - placement.moved_to_s) <= 1 / NS)
+
+
+def enacts_triple(closure: Closure, triple: Triple, order: TripleOrder, tolerance_s: float) -> bool:
+    """Check the physical witness and what was actually delivered (or gated out) in this loop."""
+    view = closure.observation.view
+    witness = view._placed_triples.get(triple)
+    if witness is None or witness.order != order:
+        return False
+    ticks = tuple(whole_ns(time_s) for time_s in witness.times_s)
+    ranks = {tick: i for i, tick in enumerate(sorted(set(ticks)))}
+    if tuple(ranks[tick] for tick in ticks) != order.ticks:
+        return False
+    reset = next((i for i, key in enumerate(triple.changes) if key.channel == ENABLE), None)
+    physically_after = tuple(i for i, time_s in enumerate(witness.times_s) if reset is not None
+                             and ticks[i] == ticks[reset] and time_s > witness.times_s[reset])
+    if physically_after != order.after_reset:
+        return False
+    for key, time_s in zip(triple.changes, witness.times_s, strict=True):
+        raw = view._raw_switches.get(key)
+        if raw is None or (key.number, time_s, raw.value) not in view.switches.get(key.channel, ()):
+            return False
+        # Off-time crossings are real placements, but must not be reported as events at the cut.
+        delivered = reset is None or time_s <= witness.times_s[reset]
+        observed = any(exchange.event.channel == key.channel and exchange.time_s == time_s
+                       and exchange.crossing is raw.crossing for exchange in view.exchanges)
+        if delivered != observed:
+            return False
+    events = closure.observation.events
+    latest_ns = max(ticks)
+    difference = first_difference(closure.inputs, events, tolerance_s * NS)
+    return ((difference is None or difference.at_ns > latest_ns)
+            and not first_disorder(closure.inputs, events, math.inf))
+
+
+def placed_triple(triple: Triple, finding: "Comparison", variant: "Comparison", *, tolerance_s: float) -> bool:
+    """Check all three raw lineages together, even when a crossing is gated off in one loop."""
+    old, new = finding.closure, variant.closure
+    order = variant.variant.settled.get(triple)
+    if old is None or new is None or not isinstance(order, TripleOrder):
+        return False
+    old_view, new_view = old.observation.view, new.observation.view
+    expected = old_view._triple_plans.get(triple, {}).get(order)
+    if expected is None or new.inputs != new.observation.events or not enacts_triple(new, triple, order, tolerance_s):
+        return False
+    actual = new_view._placed_triples[triple].times_s
+    if any(not _same_raw(old_view, new_view, key, tolerance_s)
+           or old_view._raw_switches[key].source != new_view._raw_switches[key].source
+           or old_view._raw_switches[key].was_set or new_view._raw_switches[key].was_set for key in triple.changes):
+        return False
+    # A loop that reaches the right order but shrinks its tested extremal gap is not evidence.
+    if order.timing:
+        want, got = (tuple(map(whole_ns, times)) for times in (expected, actual))
+        if tuple(tick - min(want) for tick in want) != tuple(tick - min(got) for tick in got):
+            return False
+    # An enacted order alone is not proof that this variant explores the finding's timing.
+    answered_ns = first_difference_ns(old, new)
+    return all(abs(a - b) <= (1 / NS if min(a, b) * NS <= answered_ns else tolerance_s)
+               for a, b in zip(actual, expected, strict=True))

@@ -108,7 +108,8 @@ def non_programmable(design: dict) -> list[dict]:
     return sorted(
         ({"ref": part["ref"], **part["non_programmable"]}
          for part in design.get("components", [])
-         if part.get("non_programmable") is not None and _classification_issue(part) is None),
+         if part.get("assembly") != "board-only" and part.get("non_programmable") is not None
+         and _classification_issue(part) is None),
         key=lambda part: part["ref"],
     )
 
@@ -117,6 +118,8 @@ def inventory(design: dict) -> list[dict]:
     """Return sorted programmable and unclassified ICs, with blocking issues."""
     rows = []
     for component in design.get("components", []):
+        if component.get("assembly") == "board-only":
+            continue
         ref = component.get("ref", "")
         mpn = component.get("mpn") or component.get("value", "")
         identity = mpn.strip().upper()

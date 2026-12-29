@@ -275,3 +275,64 @@ def test_footprint_keepouts_follow_the_placed_part():
         if shape.hausdorff_distance(expected) < 0.0001:
             matching_layers.add(str(polygon[1]))
     assert matching_layers == {"F.Cu", "In2.Cu", "B.Cu"}
+
+
+def test_board_only_hole_is_a_clearance_keepout_not_a_pin(board, tmp_path):
+    footprint = tmp_path / "X.pretty" / "Y.kicad_mod"
+    footprint.write_text(
+        '(footprint "Y" (layer "F.Cu") '
+        '(pad "" np_thru_hole oval (at 0 0) (size 2 1) (drill oval 2 1) (layers "*.Cu" "*.Mask")))'
+    )
+    board["components"][0].update(pins={}, assembly="board-only")
+    root = parsed(board)
+    assert not children(children(root, "library")[0], "image")
+    keepouts = children(children(root, "structure")[0], "keepout")
+    assert len(keepouts) == 3
+    shape = polygon_of(children(keepouts[0], "polygon")[0])
+    assert shape.bounds[2] - shape.bounds[0] > 1.0
+    assert shape.bounds[3] - shape.bounds[1] > 2.0
+
+
+def test_project_footprint_is_exported(board):
+    board["components"][0]["footprint"] = "Project:part"
+    board["components"][0]["pins"] = {"1": "A"}
+    board["project_footprints"] = {"part": {
+        "source": "datasheet", "courtyard": {"x": -2, "y": -2, "width": 4, "height": 4},
+        "outline": {"x": -1, "y": -1, "width": 2, "height": 2},
+        "pads": [{"number": "1", "x": 0, "y": 0, "width": 1, "height": 1, "shape": "rect"}],
+    }}
+    assert "(pin " in router_exchange.dsn(board)
+
+
+def test_shifted_plated_pad_exports_its_copper(board, tmp_path):
+    footprint = tmp_path / "X.pretty" / "Y.kicad_mod"
+    footprint.write_text(
+        '(footprint "Y" (layer "F.Cu") '
+        '(pad "1" thru_hole circle (at 0 0) (size 3 3) (drill 1 (offset 0.3 0)) (layers "*.Cu" "*.Mask")))'
+    )
+    board["components"][0]["pins"] = {"1": "A"}
+    root = parsed(board)
+    library = children(root, "library")[0]
+    stack = next(item for item in children(library, "padstack") if str(item[1]) != "Via")
+    pin = children(children(library, "image")[0], "pin")[0]
+    coords = children(children(stack, "shape")[0], "polygon")[0][3:]
+    shape = Polygon([((coords[i] + pin[3]) / 1000, -(coords[i + 1] + pin[4]) / 1000)
+                     for i in range(0, len(coords), 2)])
+    copper = place_part(board["components"][0]).pads[0]["copper_shape"]
+    assert shape.hausdorff_distance(copper) < 0.0001
+
+
+@pytest.mark.parametrize(("offset", "accepted"), [(0, True), (0.5, False)])
+def test_rotated_plated_pad_checks_real_drill_clearance(board, tmp_path, offset, accepted):
+    footprint = tmp_path / "X.pretty" / "Y.kicad_mod"
+    footprint.write_text(
+        '(footprint "Y" (layer "F.Cu") '
+        f'(pad "1" thru_hole rect (at 0 0 45) (size 1 1) (drill 0.8 (offset {offset} 0)) '
+        '(layers "*.Cu" "*.Mask")))'
+    )
+    board["components"][0]["pins"] = {"1": "A"}
+    if accepted:
+        assert "(pin " in router_exchange.dsn(board)
+    else:
+        with pytest.raises(ValueError, match="Cannot safely export drill geometry"):
+            router_exchange.dsn(board)

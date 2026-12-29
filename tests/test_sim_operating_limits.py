@@ -9,7 +9,7 @@ from power_transients_reference import circuit, part, voltage
 from tracecad.sim import models, service, tools
 from tracecad.sim.contracts import Binding
 from tracecad.sim.devices import DEVICES
-from tracecad.sim.operating_limits import keeps_temperature
+from tracecad.sim.operating_limits import beyond, keeps_temperature
 from tracecad.sim.study.engine import Execution, run_study
 from tracecad.sim.study.testbench import bench_problem
 
@@ -256,6 +256,12 @@ def test_the_contract_refuses_invalid_limits(limits):
 
 def test_no_terminal_has_a_name_that_could_be_read_as_two():
     assert not [(kind, name) for kind in DEVICES for name in models.inspect(kind)["terminals"] if "-" in name]
+
+
+def test_limits_beyond_the_reviewed_ones_are_named():
+    reviewed = {"vdd-gnd": [0, 5], "sink": [0, 1e-3]}
+    assert beyond({"vdd-gnd": [0, 5], "sink": [0, 1e-3], "ct-gnd": [0, 9]}, reviewed) == []
+    assert beyond({"vdd-gnd": [-0.1, 5]}, reviewed) == ["sink", "vdd-gnd"]
 
 
 def test_tools_store_limits_and_refuse_wrong_ones(tmp_path):

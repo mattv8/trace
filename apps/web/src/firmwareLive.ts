@@ -1,10 +1,20 @@
 import type { LabFirmwareRun, LabRunReasonCode } from './lab'
 
+export type FirmwareExceptionRequest = {
+  expected: string
+  ref: string
+  scenario: string
+  kind: 'hardware' | 'risk'
+  reason: string
+  fingerprint: string
+}
+
 export type FirmwareQualification = {
-  status: 'pass' | 'blocked' | 'not-applicable'
-  rows: { ref: string; scenario: string; image: string; status: string; detail: string }[]
+  status: 'pass' | 'blocked' | 'exception' | 'not-applicable'
+  rows: { ref: string; scenario: string; image: string; status: string; detail: string; exception: Record<string, unknown> | null; can_except: boolean }[]
   blockers: string[]
   fingerprint: string
+  can_review: boolean
 }
 
 export type FirmwareEvent = { at_ns: number; kind: string; gpio?: number; pin?: number; mv?: number; level?: number | 'Z' | 'X'; detail?: string }

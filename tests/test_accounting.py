@@ -415,6 +415,29 @@ def test_firmware_record_failure_creates_no_run(firmware_projects, account, monk
         assert not ledger_for(firmware_projects, "project").recent(revision)
 
 
+def test_firmware_exception_ignores_exhausted_budget(firmware_projects, account, monkeypatch):
+    import base64
+    from dataclasses import replace
+
+    from tracecad.firmware.service import Lab
+    from tracecad.identity.context import bind
+
+    lab = Lab(firmware_projects, "hosted")
+    revision = "a" * 32
+    flash = base64.b64encode(b"x" * (4 * 1024 * 1024)).decode()
+    with bind(replace(account, session_id="interactive")):
+        lab.register("project", revision, "U1", flash)
+        lab.scenario("project", revision, "U1", {"id": "functional", "end_ns": 100})
+        # Qualification reads the design through inspect.
+        monkeypatch.setattr(firmware_projects, "inspect", lambda name, revision=None: {
+            "design": firmware_projects._store.design, "revision": revision or "a" * 32,
+        })
+        fingerprint = lab.qualification("project")["fingerprint"]
+        monkeypatch.setattr("tracecad.identity.accounting.FIRMWARE_BUDGET_BYTES", 0)
+        assert lab.exception("project", revision, "U1", "functional", "risk",
+                             "accepted", fingerprint, "owner")["status"] == "exception"
+
+
 def test_firmware_save_and_job_lock_order(tmp_path, account):
     from dataclasses import replace
 
@@ -1098,246 +1121,3 @@ def test_partial_reclaim_refuses_admission(firmware_projects, account, monkeypat
         with pytest.raises(RuntimeError, match="firmware storage budget reached"):
             lab.scenario("project", revision, "U1", scenario)
         assert len(calls) == 2
-
-
-def add_session(dsn, user_id):
-    from tracecad.identity.db import connect, now
-
-    identifier = f"session-{user_id}"
-    with connect(dsn, write=True) as conn:
-        conn.execute(
-            """INSERT INTO sessions (id, user_id, token_hash, created_at, last_seen_at, expires_at)
-               VALUES (%s, %s, %s, %s, %s, %s)""", (identifier, user_id, identifier, now(), now(), now() + 3600))
-    return identifier
-
-
-@pytest.fixture
-def signing(tmp_path, identity_db):
-    """A package that waits for its owner, and a client that acts as whoever is bound."""
-    from fastapi.testclient import TestClient
-    from psycopg.conninfo import conninfo_to_dict, make_conninfo
-    from test_jobs import save_package
-    from test_project_acl import _user
-
-    from tracecad.api import create_app
-    from tracecad.cli import example
-    from tracecad.identity.context import Principal, bind
-    from tracecad.identity.db import connect, now
-    from tracecad.identity.scoped_store import ScopedStore
-    from tracecad.store import Store
-
-    # A second connection that waits for the row of the first one fails here instead of waiting for ever.
-    options = conninfo_to_dict(identity_db).get("options", "")
-    dsn = make_conninfo(identity_db, options=f"{options} -cstatement_timeout=3000")
-    for user_id in ("owner", "editor", "viewer", "outsider"):
-        _user(dsn, user_id)
-        add_session(dsn, user_id)
-    raw = Store(tmp_path)
-    store = ScopedStore(raw)
-
-    def principal(user_id, source="web", has_session=True):
-        return Principal(dsn, user_id, "member", source, f"session-{user_id}" if has_session else None)
-
-    with bind(principal("owner")):
-        store.save(example("led-circuit"), None)
-    with connect(dsn, write=True) as conn:
-        project_id = conn.execute("SELECT id FROM projects").fetchone()["id"]
-        for role in ("editor", "viewer"):
-            conn.execute(
-                """INSERT INTO project_members (project_id,user_id,role,granted_by,created_at,updated_at)
-                   VALUES (%s,%s,%s,'owner',%s,%s)""", (project_id, role, role, now(), now()))
-    job = save_package(raw, "led-circuit")
-    client = TestClient(create_app(store, None), base_url="http://localhost")
-    url = f"/api/projects/led-circuit/jobs/{job['id']}"
-
-    def sign(who, **request):
-        with bind(who):
-            return client.post(f"{url}/sign-off", **(request or {"json": {"note": " Prototype "}}))
-
-    def download(who):
-        with bind(who):
-            return client.get(f"{url}/files/pcbway-submission.zip")
-
-    def events():
-        with connect(dsn) as conn:
-            return conn.execute("SELECT * FROM audit_events WHERE action = 'job.sign_off'").fetchall()
-
-    return principal, sign, download, events, raw, job
-
-
-@pytest.mark.parametrize(("who", "status"), [
-    (("editor",), 403), (("viewer",), 403), (("outsider",), 404), (("owner", "mcp"), 403), (("owner", "api"), 403),
-    (("owner", "mcp", False), 403), (("owner", "web", False), 403),
-])
-def test_nobody_but_the_owner_in_the_browser_signs(signing, who, status):
-    from test_jobs import stored_job
-
-    principal, sign, download, events, raw, job = signing
-    assert sign(principal(*who)).status_code == status
-    assert stored_job(raw, job, "led-circuit") == job and events() == []
-    assert download(principal("owner")).status_code == 404
-
-
-def test_the_owner_signs_and_every_member_can_download(signing):
-    principal, sign, download, events, _, job = signing
-    response = sign(principal("owner"))
-    assert response.status_code == 200, response.text
-    signed = response.json()["gate"]
-    assert (signed["status"], signed["sign_off"]["name"], signed["sign_off"]["note"]) == ("signed_off", "owner", "Prototype")
-    event, = events()
-    assert (event["actor_user_id"], event["target_id"], event["source"]) == ("owner", job["id"], "web")
-    for who in ("owner", "editor", "viewer"):
-        assert download(principal(who)).content == b"archive"
-    assert download(principal("outsider")).status_code == 404
-    again = sign(principal("owner"))
-    assert (again.status_code, again.json()["code"]) == (409, "nothing-to-sign")
-    assert len(events()) == 1
-
-
-def test_a_former_owner_can_not_sign(signing):
-    from tracecad.identity.db import connect
-
-    principal, sign, _, events, _, _ = signing
-    owner = principal("owner")
-    with connect(owner.db, write=True) as conn:
-        conn.execute("UPDATE projects SET owner_id = 'editor'")
-    assert sign(owner).status_code == 404
-    assert events() == []
-    assert sign(principal("editor")).json()["gate"]["sign_off"]["name"] == "editor"
-
-
-@pytest.mark.parametrize("change", [
-    "UPDATE sessions SET revoked_at = 1 WHERE user_id = 'owner'",
-    "UPDATE sessions SET expires_at = 1 WHERE user_id = 'owner'",
-    "UPDATE sessions SET user_id = 'editor' WHERE user_id = 'owner'",
-    "UPDATE users SET status = 'disabled' WHERE id = 'owner'",
-])
-def test_a_session_that_ended_meanwhile_does_not_sign(signing, change):
-    """The request is authenticated already. The transaction has to look again."""
-    from test_jobs import stored_job
-
-    from tracecad.identity.db import connect
-
-    principal, sign, _, events, raw, job = signing
-    with connect(principal("owner").db, write=True) as conn:
-        conn.execute(change)
-    assert sign(principal("owner")).status_code == 403
-    assert stored_job(raw, job, "led-circuit") == job and events() == []
-
-
-def test_a_failed_commit_never_releases_the_archive(signing, monkeypatch):
-    from contextlib import contextmanager
-
-    from test_jobs import stored_job
-
-    from tracecad.identity import accounting
-
-    principal, sign, download, events, raw, job = signing
-    connect = accounting.connect
-
-    @contextmanager
-    def failing_commit(*args, **kwargs):
-        with connect(*args, **kwargs) as conn:
-            yield conn
-            assert stored_job(raw, job, "led-circuit") == job
-            raise RuntimeError("commit failed")
-
-    monkeypatch.setattr(accounting, "connect", failing_commit)
-    assert sign(principal("owner")).status_code == 409
-    assert stored_job(raw, job, "led-circuit") == job and events() == []
-    assert download(principal("owner")).status_code == 404
-
-
-def test_a_failed_write_after_the_commit_leaves_the_package_unsigned(signing, monkeypatch):
-    from test_jobs import stored_job
-
-    principal, sign, download, events, raw, job = signing
-    committed = []
-
-    def fail(path, signed):
-        committed.extend(events())
-        raise OSError("disk full")
-
-    with monkeypatch.context() as patch:
-        patch.setattr("tracecad.jobs._write_job", fail)
-        with pytest.raises(OSError, match="disk full"):
-            sign(principal("owner"))
-    assert len(committed) == 1
-    assert stored_job(raw, job, "led-circuit") == job
-    assert download(principal("owner")).status_code == 404
-    assert sign(principal("owner")).status_code == 200
-
-
-def test_a_revision_saved_while_the_owner_signs_wins(signing, monkeypatch):
-    from test_jobs import stored_job
-
-    principal, sign, download, events, raw, job = signing
-    project = raw.inspect("led-circuit")
-    read = Jobs.get
-
-    def get_then_save(self, name, job_id):
-        result = read(self, name, job_id)
-        self.store.save({**project["design"], "notes": ["Changed"]}, project["revision"])
-        return result
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Jobs, "get", get_then_save)
-        answer = sign(principal("owner"))
-    assert (answer.status_code, answer.json()["code"]) == (409, "nothing-to-sign")
-    assert stored_job(raw, job, "led-circuit") == job and events() == []
-    assert download(principal("owner")).status_code == 404
-
-
-def test_signing_saving_and_downloading_at_once_do_not_wait_for_each_other_for_ever(signing):
-    from tracecad.identity.context import bind
-    from tracecad.identity.scoped_store import ScopedStore
-
-    principal, sign, download, _, raw, _ = signing
-    owner, store = principal("owner"), ScopedStore(raw)
-    project = raw.inspect("led-circuit")
-    barrier, answers = threading.Barrier(4), {}
-
-    def save():
-        with bind(owner):
-            store.save(project["design"], project["revision"])
-            return "saved"
-
-    def submit():
-        with bind(owner):
-            return Jobs(store).submit("led-circuit", project["revision"], "checks")["status"]
-
-    def run(name, operation):
-        barrier.wait()
-        try:
-            answers[name] = operation()
-        except Exception as error:  # noqa: BLE001 - report errors from worker threads
-            answers[name] = error
-
-    operations = {"sign": lambda: sign(owner).status_code, "save": save, "submit": submit,
-                  "download": lambda: download(owner).status_code}
-    threads = [threading.Thread(target=run, args=item) for item in operations.items()]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(10)
-        assert not thread.is_alive()
-    assert answers["save"] == "saved" and answers["submit"] == "queued"
-    assert answers["sign"] in (200, 409) and answers["download"] in (200, 404)
-    assert download(owner).status_code == 404
-
-
-def test_an_anonymous_request_never_signs_with_accounts(signing):
-    _, sign, _, events, _, _ = signing
-    assert sign(None).status_code == 403
-    assert events() == []
-
-
-def test_the_admission_itself_refuses_a_missing_principal(signing):
-    from tracecad.identity.accounting import admit_sign_off
-    from tracecad.identity.scoped_store import ScopedStore
-
-    *_, raw, job = signing
-    with pytest.raises(PermissionError), admit_sign_off(ScopedStore(raw), "led-circuit", job["id"]):
-        pytest.fail("admitted")
-    with admit_sign_off(raw, "led-circuit", job["id"]) as signer:
-        assert signer is None

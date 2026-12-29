@@ -24,6 +24,7 @@
       "J1": {"model": "port", "pin_map": {"supply": "1", "ground": "2"}},
       "J2": {"model": "port", "pin_map": {"load": "1", "ground": "2"}}
     },
+    "assumed_requirements": ["load-voltage"],
     "requirements": {
       "load-voltage": "Source: illustrative limit for this example, not a device specification. The load pad keeps 4.75 V (5 V - 5 %) while its current steps by 1 A."
     },

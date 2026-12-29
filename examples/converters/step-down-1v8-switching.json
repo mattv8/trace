@@ -79,6 +79,7 @@
       "R23": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
       "R24": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}}
     },
+    "assumed_requirements": ["regulation", "transient", "ripple"],
     "requirements": {"regulation": "Source: illustrative target of 2 % around 1.79 V, the value set by the divider and the 0.8 V reference.", "transient": "Source: illustrative target of 5 % for a step between 1.5 A and 3 A at 1.5 A/us.", "ripple": "Source: illustrative target of 15 mV peak to peak."},
     "testbenches": [
       {

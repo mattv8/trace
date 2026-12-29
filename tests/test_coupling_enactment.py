@@ -66,3 +66,23 @@ def test_no_legacy_credit_produces_no_new_reason(monkeypatch):
     monkeypatch.setattr("tracecad.sim.firmware.enactment.placed_order",
                         lambda *args, **kwargs: pytest.fail("an uncredited loop was inspected"))
     assert unmatched_orders([finding], lambda *args: False, 1e-6) == []
+
+
+def test_a_triple_setting_cached_for_one_finding_does_not_settle_another():
+    from tracecad.sim.firmware.enactment import unmatched_triples
+    from tracecad.sim.firmware.variants import Triple, TripleOrder
+
+    order = TripleOrder((0, 1, 2))
+    changes = (Change("detector", 0), Change("enable", 0), Change("detector", 1))
+    first = Triple(changes, (order,), at_s=0.25)
+    later = replace(first, at_s=0.75)
+    base_one = SimpleNamespace(found_facts=[first], variant=Variant("first"))
+    base_two = SimpleNamespace(found_facts=[later], variant=Variant("second"))
+    cached = SimpleNamespace(found_facts=[first], variant=Variant("cached", {first: order}))
+
+    def settles(item, base, fact, choice):
+        assert fact == first and choice == order
+        return item is cached and base is not base_two
+
+    doubts = unmatched_triples([base_one, base_two, cached], settles)
+    assert [doubt.start_s for doubt in doubts] == [0.75]

@@ -56,11 +56,11 @@ from .history import (
     gpio_channel,
     shifts,
 )
-from .lineage import Matching
+from .lineage import Matching, enacts_triple
 from .locate import SolverFailure
 from .loop import Closure, Inconsistent
 from .validity import spells_below_range
-from .variants import Change, Entry, Variant, listed
+from .variants import Change, Entry, Triple, Variant, listed
 
 # Metrics that are the time between two changes, or its inverse.
 _TIMES = frozenset(("delay", "longest_above", "longest_below", "settling_time", "frequency"))
@@ -839,7 +839,10 @@ class Margins:
     def _history_of(loop: _Loop) -> tuple:
         enables = tuple(event for event in loop.item.closure.inputs if event.channel == ENABLE)
         off = tuple((*entry, loop.corrected_ns[entry], loop.around_ns[entry]) for entry in loop.kinds)
-        return tuple((gpio, *steps) for gpio, steps in loop.schedule.items()), enables, off, loop.pads.unseen_s
+        # A retimed solve must keep the joint witness, not just the same pad drives.
+        view = loop.item.closure.observation.view
+        triples = frozenset((fact, view._placed_triples.get(fact)) for fact in view.uncertain if isinstance(fact, Triple))
+        return tuple((gpio, *steps) for gpio, steps in loop.schedule.items()), enables, off, loop.pads.unseen_s, triples
 
     def _is_known(self, loop: _Loop, replayed: bool, histories: set[Hashable] | None = None) -> bool:
         """Whether a circuit that got the same, to the nanosecond and with the same errors, was judged like this."""
@@ -887,6 +890,14 @@ class Margins:
 
         How much later the chip sees its edges does not matter.
         """
+        before = loop.item.closure.observation.view
+        before_triples = {fact for fact in before.uncertain if isinstance(fact, Triple)}
+        after_triples = {fact for fact in after.observation.view.uncertain if isinstance(fact, Triple)}
+        if changed := before_triples ^ after_triples:
+            self._loops.add(min(fact.at_s for fact in changed), f"{self._where(loop)}the three-change group changes if {word}")
+        for fact, placement in before._placed_triples.items():
+            if not enacts_triple(after, fact, placement.order, self._tolerance_s):
+                self._loops.add(fact.at_s, f"{self._where(loop)}the three changes no longer take their order if {word}")
         other = other_edges(loop.item.closure, after, self._loops.limits.until_ns)
         if other and not self._loops.reasons:
             self._loops.add(0.0, f"{self._where(loop)}{listed(other)} may see other edges, because times can be {_us(loop.pads.unseen_s)} off: "

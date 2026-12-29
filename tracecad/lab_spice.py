@@ -37,6 +37,8 @@ def _network(design: dict, settings: dict) -> tuple[list, list, dict]:
     if not isinstance(design, dict) or not isinstance(settings, dict):
         raise ValueError("design and settings must be objects")  # noqa: TRY004 - invalid JSON input
     components = design.get("components")
+    if isinstance(components, list):
+        components = [part for part in components if not isinstance(part, dict) or part.get("assembly") != "board-only"]
     if not isinstance(components, list) or not 1 <= len(components) <= 64:
         raise ValueError("expected 1 to 64 components")
     supply = simulation._net(settings.get("supply"))

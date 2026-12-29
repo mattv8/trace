@@ -201,5 +201,5 @@ GPIO drive or startup glitches have been measured.
 Before correlating predictions, freeze error limits and reserve independent
 holdouts across units and operating points. Aim for at least three units for
 initial component characterization. See [local correlation](../../../docs/hardware-correlation.md).
-The owner reads the open risks before signing off the package. Simulation
-cannot resolve the points that need measurements on the first board.
+The draft requires independent engineering review and physical validation
+before fabrication or energizing. Simulation cannot resolve those open items.

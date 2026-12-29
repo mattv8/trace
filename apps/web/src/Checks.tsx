@@ -1,25 +1,32 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
+import { CopyButton } from './CopyButton'
+import { ReviewHandoff, ReviewPanel, ReviewSummary } from './EngineeringReview.tsx'
 import { MetaRow } from './MetaRow'
 import { ResizeHandle } from './ResizeHandle'
 import { designNotesBounds } from './panelSizes'
 import { useResizablePane } from './useResizablePane'
+import type { PackageView } from './package'
+import type { EngineeringReviewState } from './useEngineeringReview'
 import type { Finding } from './types'
-import type { packageStateBadge } from './package'
 import './Checks.css'
 
 type Severity = 'all' | Finding['severity']
+type ChecksMode = 'review' | 'findings'
 const filters = [
   ['all', 'All'], ['error', 'Errors'], ['warning', 'Warnings'], ['info', 'Info'],
 ] as const
+const modes = [['review', 'Review'], ['findings', 'Findings']] as const
 
 interface ChecksProps {
   groups: { finding: Finding; count: number }[]
   notes?: string[]
   revision?: string
-  submission?: ReturnType<typeof packageStateBadge>
+  pkg: PackageView | null
+  review: EngineeringReviewState
   busy: boolean
   running: boolean
   readOnly?: boolean
+  initialMode?: ChecksMode
   onRun: () => void
   onPackage: () => void
   onSelect: (ref: string) => void
@@ -41,16 +48,24 @@ export function summarizeRules(items: { finding: Finding; count: number }[]): { 
   return [...summaries.values()].sort((a, b) => severityOrder[a.severity] - severityOrder[b.severity] || b.uniqueCount - a.uniqueCount || a.code.localeCompare(b.code))
 }
 
-export function Checks({ groups, notes, revision, submission, busy, running, readOnly = false, onRun, onPackage, onSelect }: ChecksProps) {
+export function Checks({ groups, notes, revision, pkg, review, busy, running, readOnly = false, initialMode = 'review', onRun, onPackage, onSelect }: ChecksProps) {
+  const [mode, setMode] = useState<ChecksMode>(initialMode)
   const [query, setQuery] = useState('')
   const [severity, setSeverity] = useState<Severity>('all')
   const [selectedRule, setSelectedRule] = useState('')
   const [rulesExpanded, setRulesExpanded] = useState(false)
   const [notesOpen, setNotesOpen] = useState(false)
+  const [handoffOpen, setHandoffOpen] = useState(false)
   const panelRef = useRef<HTMLElement>(null)
   const toolbarRef = useRef<HTMLDivElement>(null)
-  const summaryRef = useRef<HTMLElement>(null)
-  const notesSplit = useResizablePane({ id: 'design-notes-resize', unit: 'pixels', invert: true, enabled: Boolean(notes?.length) && notesOpen, containerRef: panelRef, observeRef: toolbarRef, measureKey: notesOpen, measureCurrent: () => panelRef.current?.querySelector('#design-notes .details-panel-body')?.getBoundingClientRect().height ?? 0, measureBounds: () => designNotesBounds({ panelHeight: panelRef.current?.clientHeight ?? 0, toolbarHeight: toolbarRef.current?.offsetHeight ?? 0, summaryHeight: summaryRef.current?.offsetHeight ?? 35, viewportWidth: window.innerWidth }) })
+  const notesSummaryRef = useRef<HTMLElement>(null)
+  const handoffRef = useRef<HTMLPreElement>(null)
+  const findingsSwitch = useRef<HTMLButtonElement>(null)
+  /** Heights of the panels above the notes that keep their height: summary, toolbar and handoff when shown. */
+  const keptHeights = () => [panelRef.current?.querySelector<HTMLElement>('#checks-summary'), toolbarRef.current, panelRef.current?.querySelector<HTMLElement>('#checks-handoff')]
+    .map(element => element?.offsetHeight ?? 0).filter(height => height > 0)
+  const measureKey = JSON.stringify([notesOpen, mode, review.status, review.review !== null, handoffOpen, running])
+  const notesSplit = useResizablePane({ id: 'design-notes-resize', unit: 'pixels', invert: true, enabled: Boolean(notes?.length) && notesOpen, containerRef: panelRef, observeRef: toolbarRef, measureKey, measureCurrent: () => panelRef.current?.querySelector('#design-notes .details-panel-body')?.getBoundingClientRect().height ?? 0, measureBounds: () => designNotesBounds({ panelHeight: panelRef.current?.clientHeight ?? 0, keptHeights: keptHeights(), notesSummaryHeight: notesSummaryRef.current?.offsetHeight ?? 35, viewportWidth: window.innerWidth }) })
   const scroll = useRef<HTMLDivElement>(null)
   const ruleToggleRef = useRef<HTMLButtonElement>(null)
   const chooseRule = (rule: string) => {
@@ -58,6 +73,12 @@ export function Checks({ groups, notes, revision, submission, busy, running, rea
     setRulesExpanded(false)
     if (ruleToggleRef.current?.offsetParent) ruleToggleRef.current.focus()
   }
+  const chooseMode = (next: ChecksMode, switchButton?: HTMLElement) => {
+    setMode(next)
+    panelRef.current?.scrollTo?.({ top: 0 })
+    switchButton?.focus()
+  }
+  const showFindings = () => chooseMode('findings', findingsSwitch.current ?? undefined)
   useEffect(() => { scroll.current?.scrollTo(0, 0) }, [query, severity, selectedRule])
   const search = query.trim().toLowerCase()
   const matches = groups.filter(({ finding }) =>
@@ -71,11 +92,19 @@ export function Checks({ groups, notes, revision, submission, busy, running, rea
   const occurrences = shownFindings.reduce((total, group) => total + group.count, 0)
   const showReports = shownFindings.some(group => group.count > 1)
   const filtered = severity !== 'all' || !!search || !!activeRule
+  const openCount = review.review ? review.review.items.filter(item => item.state === 'open').length : null
+  const modeCounts: Record<ChecksMode, number | null> = { review: openCount, findings: groups.length }
 
   return <section id="checks-panel" ref={panelRef} className="page" data-ground="desk" aria-labelledby="checks-title" data-notes-resized={notesSplit.hasCustomSize || undefined} style={notesSplit.hasCustomSize ? { '--checks-notes-height': `${notesSplit.value}px` } as CSSProperties : undefined}>
     <h2 id="checks-title" className="page-title sr-only" tabIndex={-1}>Checks</h2>
+    <ReviewSummary review={review} pkg={pkg} running={running} onShowFindings={showFindings} onPackage={onPackage} />
     <div id="checks-toolbar" ref={toolbarRef} className="panel checks-toolbar-panel">
-      {groups.length > 0 && <>
+      <div id="checks-mode" className="segmented" role="group" aria-label="Checks view">
+        {modes.map(([value, label]) => <button type="button" key={value} ref={value === 'findings' ? findingsSwitch : undefined} data-checks-mode={value} aria-pressed={mode === value} onClick={event => chooseMode(value, event.currentTarget)}>
+          {`${label} `}{modeCounts[value] !== null && <span>{modeCounts[value]}</span>}
+        </button>)}
+      </div>
+      {mode === 'findings' && groups.length > 0 && <>
       <div id="checks-filters" className="segmented scroll-quiet" role="group" aria-label="Filter by severity">
         {filters.map(([value, label]) => (value === 'all' || severity === value || groups.some(({ finding }) => finding.severity === value)) &&
           <button type="button" key={value} aria-pressed={severity === value} onClick={() => setSeverity(value)}>
@@ -89,13 +118,14 @@ export function Checks({ groups, notes, revision, submission, busy, running, rea
       ]} /></span>
       </>}
       <div className="checks-toolbar-actions">
-        {submission && <p id="checks-package-status" className="muted">Package <span className="badge" data-status={submission.tone}>{submission.word}</span> <button className="btn" data-variant="link" type="button" onClick={onPackage}>View package</button></p>}
+        {mode === 'review' && review.review && <CopyButton target="handoff" name="for this revision" idleLabel="Copy handoff" text={review.review.handoff} source={handoffRef} />}
         <button className="btn" data-variant="secondary" type="button" disabled={busy || running || readOnly} aria-describedby={readOnly ? 'checks-read-only' : undefined} onClick={onRun}>{running ? 'Running…' : 'Run checks'}</button>
       </div>
       {readOnly && <p id="checks-read-only" className="muted checks-readonly-note">Viewers cannot run checks.</p>}
     </div>
     <div id="checks-findings-panel" className="panel checks-findings-panel">
-      {visible.length > 0 ? <>
+      {mode === 'review' ? <ReviewPanel review={review} onOpenRef={onSelect} onShowFindings={showFindings} />
+        : visible.length > 0 ? <>
         <div className="checks-rule-toggle" data-rule-list-toggle>
           <span>{activeRule || 'All rules'}</span>
           <button ref={ruleToggleRef} type="button" className="btn" data-variant="secondary" aria-expanded={rulesExpanded} aria-controls="checks-rules" onClick={() => setRulesExpanded(!rulesExpanded)}>Rules ({rules.length})</button>
@@ -126,9 +156,10 @@ export function Checks({ groups, notes, revision, submission, busy, running, rea
           : <p className="empty-state" data-inline>{running ? 'Checking this revision…' : 'No findings to show. Run checks to validate this revision.'}</p>}
       </div>}
     </div>
+    {mode === 'review' && review.review && <ReviewHandoff handoff={review.review.handoff} textRef={handoffRef} open={handoffOpen} onToggle={setHandoffOpen} />}
     {Boolean(notes?.length) && notesOpen && notesSplit.active && <ResizeHandle id="design-notes-resize" controls="design-notes" direction="vertical" ariaLabel="Resize findings and Board notes" value={notesSplit.value} defaultValue={notesSplit.defaultValue} min={notesSplit.min} max={notesSplit.max} valueUnit="pixels" onResize={notesSplit.onResize} onResizeTo={notesSplit.onResizeTo} onResizeEnd={notesSplit.onResizeEnd} onResizeCancel={notesSplit.onResizeCancel} onResizeReset={notesSplit.onResizeReset} flexGutter />}
     {!!notes?.length && <details id="design-notes" className="details-panel" onToggle={event => setNotesOpen(event.currentTarget.open)}>
-      <summary ref={summaryRef}>Board notes <span className="badge" data-status="neutral" data-variant="count">{notes.length}</span></summary>
+      <summary ref={notesSummaryRef}>Board notes <span className="badge" data-status="neutral" data-variant="count">{notes.length}</span></summary>
       <div className="details-panel-body">
         <p className="muted design-notes-intro">{revision
           ? <>Facts about the board, saved with revision <span className="mono">{revision.slice(0, 12)}</span>. They change only when the design changes.</>

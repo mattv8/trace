@@ -349,6 +349,15 @@ Each run has a launch deadline of 300 seconds of wall-clock time, as the pulse a
 
 The profile names the cases, each with an id and an action. The case id is the scenario id, and it is also the name of the case's closures. The intervention for each case has the id `<case id>-fault-0-<action>`, where `<action>` is the first word of the action, as in `reset-fault-0-reset` for the case `reset` of the example profile. Its kind is `guest-state` for a poke and `environment` for the others.
 
+A profile may omit `reset=mwdt0-cpu`. If declared, that case is required and
+listed in the gate's `diagnostic_cases`, but never counted as passed. Its
+failed `modelled` check alone does not block the gate; all other checks and
+record integrity requirements still apply, including an unknown `modelled`
+check. The gate also requires at least one defined, non-diagnostic case. The
+built-in fixture requires its PRO CPU reset case. The CLI marks that scenario
+with `disposition: "diagnostic"` and `passed: false`, even if all of its
+individual checks pass. The stored evidence retains those check results.
+
 | Action | Written as | Intervention kind |
 |---|---|---|
 | Stall | `stall=pro`, `stall=app`, `stall=both` | `environment` |
@@ -411,11 +420,11 @@ A pair of boundary records, `F begin` and `F end`, with nothing between them, sh
 
 ### What to expect from a real run
 
-A model that meets something it does not implement writes an unmodelled record, a `U` line in the pin tap. The `modelled` check then fails, the scenario does not pass, and the fault gate lists the scenario among its blockers. A record that holds such a write is blocked. That is the gate reporting that the model does not cover the case. The model does not let a run pass by silence.
+A model that meets something it does not implement writes an unmodelled record, a `U` line in the pin tap. The `modelled` check then fails and the scenario does not pass. The fault gate blocks it except for the diagnostic PRO CPU reset case described above. The model does not let a run pass by silence.
 
-The behaviour and the numbers below were measured with the built-in fixture of the controller example. Its page gives the [results of each case](../examples/garage-controller/firmware/README.md#what-to-expect-from-a-real-run). Another fixture can give other results.
+The repeat on 28 December 2026 used the current patched emulator and three launches per case. All 51 launches of the built-in fixture and all 15 of the example profile extended with `reset=mwdt0-cpu` ended. In both records, only that diagnostic case failed `modelled`; its other 13 checks passed. Both fault gates recorded the required evidence. The [earlier observations](../examples/garage-controller/firmware/README.md#what-to-expect-from-a-real-run) below describe emulation, not physical measurements.
 
-**`reset=mwdt0-cpu`** resets the PRO CPU alone. The APP CPU goes on with its program, while the ROM loads the bootloader over a part of it and the bootloader switches its flash cache off. The APP CPU then runs away: it executes what the memory holds, and writes into the peripheral registers. The model reports the writes that it does not implement, and the watched pads read `X`. So `modelled` fails, and the fault gate is blocked for any record that holds such a case. That is the gate working: what a chip does here depends on the contents of its memory. ESP-IDF v4.4.7 sets up no watchdog with this action; its watchdogs reset the digital part or the whole chip. An emulator image built before patch 0022 passes the case, because there the runaway CPU sets the software reset bit before it writes to a register that is not modelled. See [the patches](../tools/esp32/qemu/README.md#patches-0025-and-0026-a-runaway-cpu-does-not-stop-the-emulator).
+**`reset=mwdt0-cpu`** resets the PRO CPU alone. The APP CPU goes on with its program, while the ROM loads the bootloader over a part of it and the bootloader switches its flash cache off. In the historical run the APP CPU ran away, wrote peripheral registers the model did not implement, and the watched pads read `X`. What a chip does here depends on its memory contents. The case is diagnostic only, not a pass; a failed `modelled` check alone does not block the fault gate. ESP-IDF v4.4.7 sets up no watchdog with this action; its watchdogs reset the digital part or the whole chip. An emulator image built before patch 0022 passed the case, because there the runaway CPU set the software reset bit before it wrote to a register that is not modelled. See [the patches](../tools/esp32/qemu/README.md#patches-0025-and-0026-a-runaway-cpu-does-not-stop-the-emulator).
 
 **`brownout`** trips the detector, which ESP-IDF enables at every start. ESP-IDF's handler prints `Brownout detector was triggered` and restarts the chip with CPU resets. These do not touch the pads or the RMT, so the pulse that is being sent goes on during the restart. Its rest takes longer, because the RMT runs on half its clock until the bootloader selects the PLL again: a pulse of 250 ms lasted 375 ms. ESP-IDF's start-up code resets the RMT before the application's own code runs. If that reset comes while the pulse is still being sent, it cuts the pulse, the model reports `U rmt`, and the case fails `modelled`. A board's start has other times, so its closure has another length, and only a measurement settles it; see [the patch](../tools/esp32/qemu/README.md#patch-0024-rmt-transmissions-follow-the-apb-clock). An emulator image built before patches 0021 and 0024 reports `U rtc_cntl` and `U rmt`, and `modelled` fails. Build the image again.
 
@@ -470,7 +479,7 @@ causes for a digital reset.
 
 The cause is the PRO CPU's cause when the PRO CPU bit is set, and the APP CPU's cause otherwise. A boot reports one `app-cpu` reset, which starts the second core. The power-on record at time zero is the start of the run and is not a reset.
 
-**An unmodelled record.** When the firmware, or a scheduled action, writes something the model does not implement, the tap records an unmodelled write. The run then fails the `modelled` check, and the gate is blocked. The emulator's README lists the writes the model reports and the writes it does not.
+**An unmodelled record.** When the firmware, or a scheduled action, writes something the model does not implement, the tap records an unmodelled write. The run then fails the `modelled` check, and the gate is blocked except for the diagnostic fault case described above. The emulator's README lists the writes the model reports and the writes it does not.
 
 ## The Lab view
 
@@ -542,7 +551,7 @@ The suite decides what is tested. The command checks only what the suite declare
 
 ### Run a suite
 
-The command needs a project in the store and a network suite. The repository has one complete example suite, [`examples/garage-controller/network`](../examples/garage-controller/network/README.md), for the project `garage-controller` that `uv run tracecad demo` creates. Its README describes each scenario and its files. To test your own firmware, [write a suite](#write-a-suite-for-your-own-board).
+The command needs a project in the store and a network suite. Start with the [small production example](../firmware/esp32_network_example/) or the [controller suite](../examples/garage-controller/network/README.md). To test your own firmware, [write a suite](#write-a-suite-for-your-own-board).
 
 #### Build the images
 
@@ -556,7 +565,9 @@ Get the emulator image's ID. Then build the simulator images with Compose. The `
 
 ```sh
 docker image inspect --format '{{.Id}}' trace-emulator:local
-TRACE_ESP32_IMAGE=<emulator image ID> docker compose -f tools/esp32/netsim/compose.yml --profile firmware build init driver
+export TRACE_ESP32_IMAGE=$(docker image inspect --format '{{.Id}}' trace-emulator:local)
+docker compose -f tools/esp32/netsim/compose.yml --profile firmware build init
+docker compose -f tools/esp32/netsim/compose.yml --profile firmware build driver
 ```
 
 This builds the simulator image `trace-netsim:local`. The command checks for that image before it starts a launch. The simulator's services, and how the simulator runs, are described in [the simulator's README](../tools/esp32/netsim/README.md).
@@ -569,15 +580,32 @@ Build the production image with the build tool:
 uv run --project . python tools/esp32/firmware/build.py build <firmware-source-dir> <profile> <out-dir>
 ```
 
-- `<firmware-source-dir>` is the firmware repository's work tree. The tool copies it, and refuses a tree with uncommitted changes unless you pass `--allow-uncommitted`. A build from such a tree is not verified.
-- `<profile>` is the profile of the board whose firmware you test. The tool ships `tinypico` and `mini`, for the firmware of the controller example. The fixture profile, `fixture-native-rmt`, is refused here: the fixture is built with `build-fixture`.
+- `<firmware-source-dir>` is the firmware repository's work tree. A project `.json` profile requires a clean, committed tree. Only built-in production profiles accept `--allow-uncommitted`, which marks the build unverified.
+- `<profile>` is a relative `.json` path in the firmware repository or a built-in profile (`tinypico` or `mini` for the controller example). Build fixtures with `build-fixture`.
 - `<out-dir>` must be empty, and it must lie outside every git repository.
 
-The `build` command was written for that firmware. It takes the [pinned packages](../tools/esp32/firmware/README.md#pinning) from four files in the firmware repository. To build other firmware with it, add these files to its repository and a profile to `tools/esp32/firmware/profiles`.
+For your own project, commit the [profile](../firmware/esp32_network_example/build-profile.json), `platformio.ini` and source together. Use a clean working tree. Trace supplies the pinned packages for this path and builds offline after fetching them. `pio_env` names the Arduino environment. The two other fields are literal ASCII prefixes. Each must occur exactly once in the image, followed by its value and a NUL byte. In the example the complete strings are `trace-demo:version:1.0.0` and `trace-demo:target:demo`.
+
+To repeat the example, copy the contents of `firmware/esp32_network_example` into a standalone Git repository and commit them. From the Trace root, using the project you created in your local store:
+
+```sh
+uv run --project . python tools/esp32/firmware/build.py build ../demo-firmware build-profile.json ../demo-build
+uv run tracecad esp32 accept-network --project trace-demo \
+  --suite ../demo-firmware/network_suite --build ../demo-build \
+  --source-commit "$(git -C ../demo-firmware rev-parse HEAD)" --image trace-emulator:local
+```
+
+Use the actual project name in place of `trace-demo`. Check `stored`, `gate.passed` and each launch outcome. The example checks a startup greeting and association with a simulated access point. It does not test application traffic.
 
 The build writes `build.json` into `<out-dir>`. Its `source_commit` is the value for `--source-commit`. The command refuses the build when the record names another commit.
 
-A scenario can need the build record to name the firmware version or the manifest target. The suite says so in the scenario's [`needs`](#suitejson). The tool reads both from [markers in the image](../tools/esp32/firmware/README.md#buildjson), so other firmware needs the same markers. A build that does not name what a scenario needs is refused before any launch, with a message that names the scenario. Whenever the record names them, the command passes the firmware version and the manifest target to every scenario, whether or not the scenario needs them; a scenario's `needs` only makes one of them required.
+For a project profile, the receipt includes the normalized `production_profile`,
+its `production_profile_sha256` and the digest of Trace’s staged pins,
+`production_pins_sha256`. Before launch, Trace checks the profile and reads
+both markers from `firmware.bin` again. Rebuild an earlier project-profile
+directory if its receipt lacks these fields. Existing stored runs remain readable.
+
+A scenario can require the firmware version or manifest target in [`needs`](#suitejson). A missing value stops the command before launch and names the scenario. Trace passes the recorded values to all scenarios that run.
 
 The build record may state a toolchain, as name and version pairs. The stored subject lists it. A record that states none gives an empty toolchain.
 
@@ -933,7 +961,7 @@ These limits are the ones the code and the tool READMEs state. Check them before
 - **Not hardware.** No result says anything about a physical board, its pins, its drive strength, its power-up glitches, its supply or its contacts. The design items for those are listed in [firmware evidence](firmware-evidence.md#what-only-a-measurement-can-close).
 - **One model of one chip.** The emulator runs only the classic `esp32` machine. The base has no RMT or IO_MUX model; the local patches add them. In this series every model rule is `documented` or `assumed`. Read the text of an `assumed` rule in `models.json` before you rely on it.
 - **Unknown levels.** A pad whose state the model cannot state reads `X`. A check does not pass on it. Look at the pin trace where a check fails on an unknown level.
-- **Unmodelled writes.** A write the model does not implement fails the run's `modelled` check. The run does not pass by silence. With the present patches the fault action `reset=mwdt0-cpu` leads to such records in the built-in fixture of the controller example: the case fails `modelled`, and it blocks the fault gate. See [what to expect from a real run](#what-to-expect-from-a-real-run).
+- **Unmodelled writes.** A write the emulator does not implement fails `modelled`. For the required diagnostic `reset=mwdt0-cpu` only, that failure alone does not block the fault gate. The case never counts as passed. See [what to expect from a real run](#what-to-expect-from-a-real-run).
 - **Emulator timing.** The emulator runs for a short time past its virtual-time bound. In the emulator's own measurement, with a different firmware, a 400 ms bound and five runs, the clock read 444824 ns past the bound at exit. The pin tap writes nothing with a time above a run's bound, so the overrun adds no events to a trace.
 - **Shape, not every timing.** Three runs with the same pin-trace shape show that the pulses repeat. CPU-timed edges can differ between runs, and three runs do not cover every timing.
 - **The source.** The acceptances read the fixture build's `build.json` and refuse the run without it. They check each output file and each fixture source against the hashes the record states, and they store those hashes in the subject. The record's claim about the commit comes from the build tool. The acceptances do not rebuild the firmware or check its source themselves. The network command reads the production build's `build.json` in the same way, and it does not rebuild the firmware.

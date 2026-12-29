@@ -47,7 +47,8 @@ def register_tools(expose, store, jobs) -> None:
     def pcb_board(name: str, expected: str, width: Annotated[float, Strict()] | None = None,
                   height: Annotated[float, Strict()] | None = None,
                   layers: Literal[2, 4] | None = None) -> dict:
-        """Change the board's size in mm or its layers (2 or 4) and save a revision. Components keep their positions, so
+        """Save a draft size in mm or layer count (2 or 4) immediately, without native checks. For a checked resize,
+        use pcb_route_check and pcb_route_apply instead. Components keep their positions, so
         check the findings for parts that no longer fit. Copper you submitted yourself fits only the old size: check it
         again with pcb_route_check. A board with such copper cannot go to two layers."""
         changes = {key: value for key, value in (("width", width), ("height", height), ("layers", layers))

@@ -1,4 +1,5 @@
 #checks-panel { --checks-notes-height: 45cqh; display: flex; flex: 1; flex-direction: column; gap: var(--gap-panel); width: 100%; min-width: 0; min-height: 0; container-type: size; }
+#checks-mode { margin-inline-end: var(--space-5); }
 .checks-toolbar-panel { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); padding: var(--space-2) var(--space-3); flex: none; }
 #checks-filters { min-width: 0; max-width: 100%; overflow-x: auto; }
 .checks-search { min-width: 0; width: 220px; max-width: 100%; }
@@ -18,7 +19,8 @@
 #checks-scroll .empty-state { padding: var(--space-3); }
 .finding-severity { width: 90px; }
 .finding-severity, .finding-rule, .finding-body, .finding-reports { vertical-align: baseline; }
-#design-notes[open] { flex: none; }
+.checks-summary, #checks-handoff { flex: none; }
+#design-notes { flex: none; }
 #design-notes[open] .details-panel-body { max-height: var(--checks-notes-height); overflow-y: auto; }
 #checks-panel[data-notes-resized='true'] #design-notes[open] .details-panel-body { height: var(--checks-notes-height); }
 .finding-rule, .finding-reports { white-space: nowrap; }
@@ -35,6 +37,9 @@
   .checks-rules, .checks-rules[data-expanded='true'] { display: block; max-height: none; border-inline-end: 1px solid var(--color-border); }
 }
 @media (max-width: 719px) {
+  #checks-mode { display: flex; flex: 1 1 100%; margin-inline-end: 0; }
+  #checks-mode > button { flex: 1; }
+  .checks-findings-panel { min-height: min(480px, 80cqh); }
   #design-notes-resize { display: none; }
   .checks-search { width: 100%; }
   #finding-table, #finding-list { display: block; }
