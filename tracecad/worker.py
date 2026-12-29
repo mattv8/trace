@@ -629,9 +629,6 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
             if job.board_filled:
                 job.findings.extend(_ground_plane_findings(work / "board.kicad_pcb", design))
                 shutil.copyfile(work / "board.kicad_pcb", artifacts / "board.kicad_pcb")
-            # Before the gate, because the owner signs off these warnings too.
-            copper = board_findings(design, work / "board.kicad_pcb") if job.board_filled else []
-            job.findings.extend(copper)
             routed = None
             # Only a verified refill is measured: an unverified rewrite of the board is never published.
             if job.board_filled and kind in ROUTED_PATH_KINDS and (design.get("rules") or {}).get("routed_paths"):
@@ -654,10 +651,10 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
                 if path.is_symlink() or not path.is_file() or not SAFE_NAME.fullmatch(path.name) or path.stat().st_size > MAX_FILE_BYTES:
                     raise ValueError("invalid or oversized job artifact")
                 shutil.copyfile(path, out / path.name)
-            # Warnings about simulated copper are listed, but do not change the status.
-            has_other_findings = len(job.findings) > len(copper)
-            status = "failed" if job.failed else "partial" if has_other_findings else "ready"
-            result = {"status": status, "findings": job.findings}
+            status = "failed" if job.failed else "partial" if job.findings else "ready"
+            # Optional: warnings about simulated copper change neither the status nor any file.
+            copper = board_findings(design, work / "board.kicad_pcb") if job.board_filled and not job.failed else []
+            result = {"status": status, "findings": [*job.findings, *copper]}
             if routed is not None:
                 result["routed_paths"] = routed
             if gate:

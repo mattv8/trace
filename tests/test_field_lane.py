@@ -1596,3 +1596,96 @@ def test_a_damaged_companion_index_never_stops_a_release_result_from_its_fields(
     assert calls == []
     assert field_store.refusal(Companion(), "project", unnamed) is None
     assert len(calls) == 1
+
+
+def test_reverse_order_submissions_resolve_handles_restart_and_isolate_placement(project, lane, monkeypatch):
+    import anyio
+
+    from tracecad import lab
+    from tracecad.lab_runs import answers, running
+    from tracecad.mcp_server import create_server
+
+    runs = running.Runs(project, places=2)
+    monkeypatch.setitem(lab_runs._runs, lab_runs._root(project), runs)
+    server = create_server(project)
+    entered_a = threading.Event()
+    release_a = threading.Event()
+    completed = []
+    lock = threading.Lock()
+
+    def call(tool, **args):
+        result = anyio.run(server.call_tool, tool, args)
+        return result[1] if isinstance(result, tuple) else json.loads(result[0].text)
+
+    def analyze(_design, settings, *_args, **_kwargs):
+        bench = settings["bench"]
+        if bench == "case-a":
+            entered_a.set()
+            assert release_a.wait(10)
+            payload = {**report(1, bench="case-a"), "settings": {"bench": "case-a", "corner": "corner-a"}}
+        else:
+            payload = {**report(2, bench="case-b"), "settings": {"bench": "case-b", "corner": "corner-b"}}
+        with lock:
+            completed.append(bench)
+        return payload
+
+    monkeypatch.setattr(lab, "_analyze", analyze)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(answers, "MAX_WAIT_SECONDS", 0.25)
+            started_a = call("simulation_submit", name=NAME, revision=project.revision,
+                             settings={"bench": "case-a", "corner": "corner-a"})
+        assert started_a["status"] == "running"
+        run_a_id = started_a["run"]["id"]
+        assert entered_a.wait(5)
+
+        finished_b = call("simulation_submit", name=NAME, revision=project.revision,
+                          settings={"bench": "case-b", "corner": "corner-b"})
+        handle_b = finished_b["lab_result"]
+        sim_b = finished_b["id"]
+        assert handle_b and handle_b != sim_b
+
+        release_a.set()
+        status_a = call("lab_run_status", name=NAME, run_id=run_a_id, wait_s=5)
+        assert status_a["run"]["state"] == "done"
+        finished_a = status_a["answer"]
+        handle_a = finished_a["lab_result"]
+        sim_a = finished_a["id"]
+        assert handle_a and handle_a != sim_a and handle_a != handle_b
+        assert completed == ["case-b", "case-a"]
+
+        assert call("simulation_result", name=NAME, id=sim_a, revision=project.revision)["lab_result"] == handle_a
+        assert call("simulation_result", name=NAME, id=sim_b, revision=project.revision)["lab_result"] == handle_b
+
+        replaced_b = call("lab_fields", name=NAME, result=handle_b)
+        assert (replaced_b["revision"], replaced_b["settings"], replaced_b["code"]) == (
+            project.revision, {"bench": "case-b", "corner": "corner-b"}, "REPLACED")
+        restarted_b = call("lab_fields_run", name=NAME, result=handle_b)
+        assert restarted_b["state"] == "waiting"
+        assert lane.run_once()
+        assert lane.run_once()
+        assert call("lab_fields", name=NAME, result=handle_b)["state"] == "ready"
+        assert call("lab_fields", name=NAME, result=handle_a)["state"] == "ready"
+
+        b_before = field_store.query(project, NAME, "SELECT token, state, options FROM fields WHERE result = ?", (handle_b,))[0]
+        moved_a = call("lab_fields_run", name=NAME, result=handle_a, options=MOVED)
+        assert moved_a["state"] == "waiting"
+        b_after = field_store.query(project, NAME, "SELECT token, state, options FROM fields WHERE result = ?", (handle_b,))[0]
+        assert b_after == b_before
+        assert lane.run_once()
+
+        fields_a = call("lab_fields", name=NAME, result=handle_a)
+        fields_b = call("lab_fields", name=NAME, result=handle_b)
+        assert (fields_a["state"], fields_a["revision"], fields_a["settings"]) == (
+            "ready", project.revision, {"bench": "case-a", "corner": "corner-a"})
+        assert (fields_b["state"], fields_b["revision"], fields_b["settings"]) == (
+            "ready", project.revision, {"bench": "case-b", "corner": "corner-b"})
+        assert fields_a["summary"]["placement"] == MOVED["placement"]
+        assert fields_b["summary"]["placement"] == {"source:supply": ["J1", "1"]}
+        assert field_store.data(project, NAME, handle_a) == f"TRCF {handle_a} {project.revision} with another connection".encode()
+        assert field_store.data(project, NAME, handle_b) == f"TRCF {handle_b} {project.revision}".encode()
+        assert json.loads(field_store.query(project, NAME, "SELECT options FROM fields WHERE result = ?", (handle_a,))[0]["options"]) == MOVED
+        assert json.loads(field_store.query(project, NAME, "SELECT options FROM fields WHERE result = ?", (handle_b,))[0]["options"]) == {}
+    finally:
+        release_a.set()
+        runs.release()

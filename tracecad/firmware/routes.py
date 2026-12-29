@@ -202,9 +202,10 @@ def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> N
 
     def conflict(_request: Request, error: Conflict) -> JSONResponse:
         detail = {"detail": str(error), "code": error.code}
-        for key in ("shortfall_bytes", "additional_bytes"):
-            if hasattr(error, key):
-                detail[key] = getattr(error, key)
+        if hasattr(error, "additional_bytes"):
+            detail["additional_bytes"] = error.additional_bytes
+            if hasattr(error, "shortfall_bytes"):
+                detail["shortfall_bytes"] = error.shortfall_bytes
         return JSONResponse(detail, status_code=409)
 
     app.add_exception_handler(FirmwareUnavailable, unavailable)
