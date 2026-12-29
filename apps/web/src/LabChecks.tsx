@@ -26,9 +26,12 @@ type ValuedCheck = LabCheck & { value: number }
 
 /** A number with its unit: SI prefixes where the unit takes them, and no space before an empty unit. */
 export function amountText(value: number, unit: string | null | undefined, digits = VALUE_DIGITS): string {
-  if (!unit) return format(value, digits)
-  if (SI_UNITS.includes(unit)) return formatSi(value, unit, digits)
-  return `${format(value, digits)} ${unit}`
+  if (!unit) return format(value, digits).replace(/^-/, '−')
+  if (SI_UNITS.includes(unit)) {
+    const text = formatSi(value, unit, digits)
+    return text.startsWith('-') ? `−${text.slice(1)}` : text
+  }
+  return `${format(value, digits).replace(/^-/, '−')} ${unit}`
 }
 
 function splitAmount(text: string): [number: string, unit: string] {
@@ -42,6 +45,17 @@ function rangeText(low: number, high: number, unit: string): string {
   const [lowNumber, lowUnit] = splitAmount(lowText)
   const [, highUnit] = splitAmount(highText)
   return `${lowUnit === highUnit ? lowNumber : lowText} to ${highText}`
+}
+
+function ChargeNote({ check }: { check: LabCheck }) {
+  const labels: Record<string, string> = {
+    net_charge: 'Net charge', positive_charge: 'Forward charge', reverse_charge: 'Reverse magnitude',
+    excess_charge: check.threshold == null ? 'Excess charge' : `Excess above ${amountText(check.threshold, 'A')}`,
+    charge_above: check.threshold == null ? 'Charge above threshold' : `Total while above ${amountText(check.threshold, 'A')}`,
+  }
+  if (!check.metric || !labels[check.metric]) return null
+  const items = [labels[check.metric], ...(check.window_s ? [rangeText(...check.window_s, 's')] : []), ...(check.sign_convention ? [check.sign_convention] : [])]
+  return <span className="muted lab-checks-note"><MetaRow items={items} /></span>
 }
 
 export function allowedText({ minimum, maximum, unit }: LabCheck): string {
@@ -86,6 +100,7 @@ function CheckTableRow({ check }: { check: LabCheck }) {
     <td className={CELL}>
       <span className="badge lab-checks-status" data-status={status.tone}>{status.word}</span> <strong>{check.name}</strong>
       {detail && <span className="muted lab-checks-note">{detail}</span>}
+      <ChargeNote check={check} />
     </td>
     {hasValue(check) ? <>
       <td className={NUMBER_CELL} data-label="Value">{amountText(check.value, check.unit)}</td>
@@ -114,7 +129,7 @@ function CheckRow({ check }: { check: LabCheck }) {
   const status = STATUS[check.status]
   return <div className="record-row" data-check-name={check.name}>
     <span><span className="badge" data-status={status.tone}>{status.word}</span></span>
-    <div><strong>{check.name}</strong>{check.requirement && <> <span className="muted mono">{check.requirement}</span></>}{check.assumed && <> <span className="badge" data-status="warning" data-variant="tag">Assumed limit</span></>}{check.requirement_text && <p>{check.requirement_text}</p>}<p>{check.detail}{check.margin !== undefined && ` Margin ${check.margin}.`}</p></div>
+    <div><strong>{check.name}</strong>{check.requirement && <> <span className="muted mono">{check.requirement}</span></>}{check.assumed && <> <span className="badge" data-status="warning" data-variant="tag">Assumed limit</span></>}{check.requirement_text && <p>{check.requirement_text}</p>}<p>{check.detail}{check.margin !== undefined && ` Margin ${String(check.margin).replace(/^-/, '−')}.`}</p><ChargeNote check={check} /></div>
   </div>
 }
 

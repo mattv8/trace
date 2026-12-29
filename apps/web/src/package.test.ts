@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { Package } from './Package.tsx'
-import { copyLabel, filterRevisionGroups, groupBlockers, groupJobFiles, historyFiles, jobTag, packagePath, packageRunGuard, packageView, pathStepTone, revalidatePackageView, revisionFiles } from './package'
+import { copyLabel, engineeringDecisionCount, filterRevisionGroups, groupBlockers, groupJobFiles, historyFiles, jobTag, packagePath, packageRunGuard, packageView, pathStepTone, revalidatePackageView, revisionFiles } from './package'
 import type { PackageView } from './package'
 import type { ChipsAnswer, ChipsState } from './chips'
 import type { FirmwareQualification } from './firmwareLive'
@@ -16,6 +16,17 @@ const current = 'a'.repeat(40)
 const older = 'b'.repeat(40)
 const stepIds: GateStepId[] = ['checks', 'simulation', 'firmware', 'pcbway_rules', 'review_package', 'submission_package']
 const shortCurrent = current.slice(0, 12)
+
+it('counts only explicitly classified checks decisions', () => {
+  const action = { step: 'checks', action: 'Review', code: 'x', count: 1 }
+  expect(engineeringDecisionCount([
+    { ...action, source_kind: 'decision' },
+    { ...action, source_kind: 'kicad', evidence_id: 'native' },
+    { ...action, evidence_id: 'legacy' },
+    action,
+    { ...action, step: 'simulation', source_kind: 'decision' },
+  ])).toBe(1)
+})
 
 function step(id: GateStepId, overrides: Partial<GateStep> = {}): GateStep {
   return { id, label: `${id} label`, status: 'pass', detail: '', revision: current, job_id: 'job-1', ...overrides }
@@ -271,6 +282,16 @@ function render(data: Project, view: PackageView = packageView(data), requestedR
   }))
 }
 
+it('shows all grouped action references and details', () => {
+  const data = project([])
+  const view = packageView(data)
+  const html = render(data, { ...view, actions: [{ step: 'checks', code: 'decision', action: 'Review', count: 2, refs: ['U1', 'U2'], details: ['First detail', 'Second detail'] }] })
+  expect(html).toContain('Show U1 on PCB')
+  expect(html).toContain('Show U2 on PCB')
+  expect(html).toContain('First detail')
+  expect(html).toContain('Second detail')
+})
+
 function blockedGate(overrides: Partial<Gate> = {}): Gate {
   return gate({
     status: 'blocked',
@@ -364,6 +385,44 @@ describe('latest manufacturing job', () => {
 })
 
 describe('eligibility', () => {
+  it('treats a withheld submission as a consequence of upstream blockers', () => {
+    const steps = stepIds.map(id => step(id, id === 'submission_package' ? { status: 'skipped' } : {}))
+    const view = packageView(project([job({ status: 'partial', files: ['pcbway-review.zip'], gate: blockedGate({ steps, submission_files: [] }) })]))
+    expect(view.blockers.map(item => item.code)).toEqual(['pcbway_gap'])
+    expect(view.consequences?.map(item => item.code)).toEqual(['submission_withheld'])
+  })
+
+  it('flags a missing eligible submission as inconsistent', () => {
+    const view = packageView(project([job({ files: ['pcbway-review.zip'], gate: gate() })]))
+    expect(view.missingSubmission).toBe(true)
+    expect(view.blockers.map(item => item.code)).toEqual(expect.arrayContaining(['submission_missing', 'ui_inconsistent_gate']))
+  })
+
+  it('deduplicates actions by evidence, responsible person and step', () => {
+    const blockers = [
+      { code: 'one', message: 'First', step: 'checks', evidence_id: 'ev', responsible: 'Reviewer', ref: 'U1', details: ['First detail'] },
+      { code: 'two', message: 'Second', step: 'checks', evidence_id: 'ev', responsible: 'Reviewer', refs: ['U2'], details: ['Second detail'] },
+      { code: 'three', message: 'Third', step: 'checks', evidence_id: 'ev', responsible: 'Designer' },
+    ]
+    const view = packageView(project([job({ gate: blockedGate({ blockers, steps: stepIds.map(id => step(id)) }) })]))
+    expect(view.actions).toHaveLength(2)
+    expect(view.actions?.[0]).toMatchObject({ refs: ['U1', 'U2'], details: ['First detail', 'Second detail'] })
+  })
+
+  it('displays native checks and skipped qualification evidence', () => {
+    const steps = stepIds.map(id => step(id, id === 'simulation' ? { status: 'skipped', skipped: [{ cause: 'Approval missing', cases: ['start/nominal', 'start/hot', 'start/cold'] }] } : {}))
+    const data = project([job({ gate: blockedGate({ steps, native_checks: { state: 'unknown', erc: null, drc: null, parity: null } }) })])
+    const html = render(data)
+    expect(html).toContain('data-gate-part="kicad"')
+    expect(html).toContain('>Unknown<')
+    expect(html).toContain('3 release cases not run:')
+    expect(html).toContain('<span class="mono">start/nominal</span>')
+    expect(html).toContain('<span class="mono">start/hot</span> and 1 more')
+    expect(html).toContain('data-gate-detail="checks"')
+    expect(html).toContain('data-gate-detail="skipped"')
+    expect(html).toContain('<span class="badge" data-status="neutral">Not checked</span>')
+    expect(html).toContain('<span class="badge" data-status="warning">Open</span>')
+  })
   it('withholds saved submission until current firmware exactly matches its evidence', () => {
     const evidence = { status: 'pass', rows: [], blockers: [], fingerprint: 'first' } as const
     const data = project([job({ gate: gate({ firmware: evidence }) })])

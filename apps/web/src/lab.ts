@@ -13,7 +13,7 @@ export type LabDeviceProvenance = { model: string; version: string; digest: stri
 export type LabModel = {
   ref: string
   model: string
-  fidelity: 'behavioral' | 'analytical' | 'spice' | 'unsupported'
+  fidelity: 'behavioral' | 'analytical' | 'spice' | 'unsupported' | 'port'
   source: string
   private?: boolean
   verified?: boolean
@@ -22,6 +22,7 @@ export type LabModel = {
   mpn?: string | null
   footprint?: string | null
   pins?: Record<string, string>
+  state_codes?: Record<string, string>
 }
 
 export type LabBackend = {
@@ -32,6 +33,12 @@ export type LabBackend = {
 
 export type LabBenchSource = { id: string; net: string; value: number | null; resistance_ohm: number | null }
 
+export interface PortOnlyItem { ref: string; nets: string[]; role: 'boundary' | 'unresolved'; probed_rails: string[] }
+export interface PortOnlyCoverage { total: number; boundary: number; unresolved: number; on_probed_rails: number; items: PortOnlyItem[] }
+export interface BenchElement { id: string; kind: 'load' | 'source'; net: string; summary: string }
+export type LabBenchProbe = { id: string; kind: string; net?: string; source?: string; ref?: string; observable?: string }
+export type TraceDisplayMeta = { direction?: string; stateLabels?: Record<number, string> }
+
 export type LabBench = {
   id: string
   purpose?: BenchPurpose
@@ -40,6 +47,8 @@ export type LabBench = {
   duration_s?: number | null
   step_s?: number | null
   sources?: LabBenchSource[]
+  elements?: BenchElement[]
+  probes?: LabBenchProbe[]
 }
 
 // The parts of a design's simulation_spec that the page reads.
@@ -63,7 +72,7 @@ export type LabDiagnostic = {
   source?: string
 }
 
-export type LabCoverage = Record<string, number | string | boolean | string[] | { covered: number; total: number }>
+export type LabCoverage = Record<string, number | string | boolean | string[] | { covered: number; total: number } | PortOnlyCoverage | undefined> & { port_only?: PortOnlyCoverage }
 
 // A row is shown only while its condition holds, or while its own value is invalid.
 export type LabCondition = { key: string; in: (string | number)[] } | { key: string; not_in: (string | number)[] }
@@ -86,6 +95,8 @@ export type LabInfo = {
   diagnostic_suite?: LabDiagnosticSuite
   diagnostics?: LabDiagnostic[]
   coverage?: LabCoverage
+  bench_elements?: BenchElement[]
+  bench_elements_note?: string
 }
 
 export type LabTrace = {
@@ -106,6 +117,10 @@ export type LabCheck = {
   unit?: string | null
   minimum?: number | null
   maximum?: number | null
+  window_s?: [number, number]
+  sign_convention?: string
+  threshold?: number
+  metric?: string
 }
 
 export type LabEvent = {
@@ -142,6 +157,8 @@ export type LabReport = {
   generator?: LabGeneratorEcho
   diagnostics?: LabDiagnostic[]
   coverage?: LabCoverage
+  bench_elements?: BenchElement[]
+  bench_elements_note?: string
 }
 
 export type LabResultSummary = { id: string; revision: string; created: string; source: 'page' | 'agent' | 'cli'; status: LabReport['status'] | null; engine: string | null; axis: string | null; settings: LabSettings | null; checks: { pass: number; fail: number; unknown: number }; check_status: Record<string, 'pass' | 'fail' | 'unknown'>; traces: string[]; points: number; waveform_sha256: string | null; fault_case?: string; stimulus_sha256?: string | null; fields?: FieldRunState; fields_code?: string | null; run_seconds?: number; purpose?: BenchPurpose; diagnostic_suite_digest?: string | null }

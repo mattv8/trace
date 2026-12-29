@@ -32,6 +32,7 @@ interface ChecksProps {
   initialMode?: ChecksMode
   initialRouteRule?: string | null
   onRun: () => void
+  onRetryKicad?: (jobId: string) => void
   onPackage: () => void
   onSelect: (ref: string) => void
   /** Shows a routed path on Layout. Only the finding's own revision can be shown. */
@@ -99,7 +100,7 @@ export function summarizeRules(items: { finding: Finding; count: number }[]): { 
   return [...summaries.values()].sort((a, b) => severityOrder[a.severity] - severityOrder[b.severity] || b.uniqueCount - a.uniqueCount || a.code.localeCompare(b.code))
 }
 
-export function Checks({ groups, notes, revision, candidateSource, pkg, review, busy, running, readOnly = false, initialMode = 'review', initialRouteRule, onRun, onPackage, onSelect, onShowRoute, onChooseRevision }: ChecksProps) {
+export function Checks({ groups, notes, revision, candidateSource, pkg, review, busy, running, readOnly = false, initialMode = 'review', initialRouteRule, onRun, onRetryKicad, onPackage, onSelect, onShowRoute, onChooseRevision }: ChecksProps) {
   const [mode, setMode] = useState<ChecksMode>(initialMode)
   const [query, setQuery] = useState('')
   const [severity, setSeverity] = useState<Severity>('all')
@@ -151,7 +152,7 @@ export function Checks({ groups, notes, revision, candidateSource, pkg, review, 
 
   return <section id="checks-panel" ref={panelRef} className="page" data-ground="desk" aria-labelledby="checks-title" data-notes-resized={notesSplit.hasCustomSize || undefined} style={notesSplit.hasCustomSize ? { '--checks-notes-height': `${notesSplit.value}px` } as CSSProperties : undefined}>
     <h2 id="checks-title" className="page-title sr-only" tabIndex={-1}>Checks</h2>
-    <ReviewSummary review={review} pkg={pkg} running={running} onShowFindings={showFindings} onPackage={onPackage} />
+    <ReviewSummary review={review} pkg={pkg} running={running} readOnly={readOnly || busy || running} onRetryKicad={onRetryKicad ?? onRun} onShowFindings={showFindings} onPackage={onPackage} />
     <div id="checks-toolbar" ref={toolbarRef} className="panel checks-toolbar-panel">
       <div id="checks-mode" className="segmented" role="group" aria-label="Checks view">
         {modes.map(([value, label]) => <button type="button" key={value} ref={value === 'findings' ? findingsSwitch : undefined} data-checks-mode={value} aria-pressed={mode === value} onClick={event => chooseMode(value, event.currentTarget)}>

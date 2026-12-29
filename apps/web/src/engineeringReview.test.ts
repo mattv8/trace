@@ -138,6 +138,11 @@ describe('summary parts', () => {
     data.kicad = { ...data.kicad, state: 'clean', finished_at: '2026-01-01T10:00:00Z' }
     expect(kicadPart({ review: data, status: 'ready', running: false, now })).toMatchObject({ word: 'Clean', showsFindings: true, details: expect.arrayContaining(['2 h ago']) })
   })
+  test('reports the actual termination without claiming checks are clean', () => {
+    const data = review()
+    data.kicad = { ...data.kicad, state: 'unknown', termination: { kind: 'signal', signal: 9, step: 'parity.json', transient: true } }
+    expect(kicadPart({ review: data, status: 'ready', running: false, now })).toMatchObject({ word: 'Unknown', showsFindings: false, details: ['KiCad stopped: signal 9', 'ERC, DRC and parity not known'] })
+  })
   test('represents open, resolved, empty and unassigned reviews', () => {
     expect(reviewPart(review([item()]), 'ready')).toMatchObject({ word: '1 open', details: ['0 resolved', '1 not assigned'] })
     expect(reviewPart(review([item({ id: 'finding:x' })]), 'ready').details).toEqual(['0 resolved', 'All assigned'])
@@ -148,10 +153,12 @@ describe('summary parts', () => {
     const view: PackageView = { state: 'blocked', summary: '', jobId: '', blockers: [], reviewFiles: ['x'], submissionFiles: [], steps: [
       { id: 'checks', label: '', status: 'pass', detail: '' }, { id: 'firmware', label: '', status: 'exception', detail: '' }, { id: 'simulation', label: '', status: 'fail', detail: '' },
     ] }
-    expect(packagePart(view)).toMatchObject({ word: 'Blocked', output: 'review only', details: ['1 of 3 gates fail'] })
+    expect(packagePart(view)).toMatchObject({ word: 'Blocked', output: 'review only', details: [] })
     expect(packagePart({ ...view, state: 'eligible', submissionFiles: ['output.zip'], steps: view.steps.slice(0, 2) })).toMatchObject({ word: 'Eligible', output: 'submission', details: [] })
     const queued = view.steps.map(step => ({ ...step, status: 'queued' as const }))
     expect(packagePart({ ...view, state: 'running', steps: queued })).toMatchObject({ word: 'Running', details: [] })
-    expect(packagePart({ ...view, state: 'blocked', steps: queued })).toMatchObject({ details: ['3 of 3 gates fail'] })
+    expect(packagePart({ ...view, state: 'blocked', steps: queued })).toMatchObject({ details: [] })
+    expect(packagePart({ ...view, actions: [{ code: 'x', action: 'Fix', step: 'checks', count: 1 }], steps: [{ ...view.steps[2], status: 'skipped' }] }).details).toEqual(['1 action', '1 not run'])
+    expect(packagePart({ ...view, actions: [{ code: 'x', action: 'Fix', step: 'checks', count: 1 }], steps: queued }).details).toEqual(['1 action'])
   })
 })

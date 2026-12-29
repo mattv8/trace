@@ -33,7 +33,7 @@ function SummarySection({ name, title, part, tag, lineId, action }: SummarySecti
   if (action) items.push(action)
   return <section className="checks-summary-part" data-summary-part={name} aria-labelledby={`checks-summary-${name}`}>
     <h3 id={`checks-summary-${name}`} className="checks-summary-title">{title}</h3>
-    <span className="badge checks-summary-badge" data-status={part.tone}>{part.word}</span>
+    <span className="badge checks-summary-badge" data-status={part.tone} aria-live={name === 'kicad' ? 'polite' : undefined}>{part.word}</span>
     {items.length > 0 && <div id={lineId} className="checks-summary-line"><MetaRow items={items} /></div>}
   </section>
 }
@@ -44,16 +44,22 @@ interface ReviewSummaryProps {
   running: boolean
   onShowFindings: () => void
   onPackage: () => void
+  readOnly?: boolean
+  onRetryKicad?: (jobId: string) => void
 }
 
-export function ReviewSummary({ review, pkg, running, onShowFindings, onPackage }: ReviewSummaryProps) {
+export function ReviewSummary({ review, pkg, running, onShowFindings, onPackage, readOnly = false, onRetryKicad }: ReviewSummaryProps) {
   const kicad = kicadPart({ review: review.review, status: review.status, running, now: new Date() })
   const engineering = reviewPart(review.review, review.status)
   const release = packagePart(pkg)
   const findingsLink = <button className="btn" data-variant="link" type="button" onClick={onShowFindings}>Show findings</button>
+  const failedJob = review.review?.kicad
+  const termination = failedJob?.termination
+  const jobId = failedJob?.job_id
+  const canRetry = termination?.transient === true && termination.kind !== 'timeout' && termination.kind !== 'exit' && jobId && !readOnly && onRetryKicad
   return <section id="checks-summary" className="panel checks-summary" aria-label="Summary of the checks, the review and the package">
     <div className="checks-summary-parts">
-      <SummarySection name="kicad" title="KiCad checks" part={kicad} action={kicad.showsFindings ? findingsLink : null} />
+      <SummarySection name="kicad" title="KiCad checks" part={kicad} action={kicad.showsFindings || canRetry ? <>{kicad.showsFindings && findingsLink}{canRetry && <button id="checks-kicad-retry" className="btn" data-variant="link" type="button" disabled={running} aria-disabled={running} onClick={() => onRetryKicad(jobId)}>Run checks again</button>}</> : null} />
       <SummarySection name="review" title="Engineering review" part={engineering} />
       <SummarySection name="package" title="Release package" part={release} tag={release.output} lineId="checks-package-status"
         action={<button className="btn" data-variant="link" type="button" onClick={onPackage}>View package</button>} />

@@ -3,6 +3,7 @@ import { boardHintProps, type BoardHint, type BoardHintStore } from './boardHint
 import type { FieldChannel } from './fieldApi'
 import type { FieldClock } from './fieldClock'
 import type { ScopeSignal } from './labChannels'
+import type { TraceDisplayMeta } from './lab'
 import { hertz, position, quantity, withoutNoise, type ScopeUnits } from './labScope'
 import { signalValue, type TraceHintFn } from './LabScopeChannels.tsx'
 import { ClockText, cursorAt, type ScopeView } from './LabScopeChart.tsx'
@@ -13,24 +14,29 @@ export function SignalName({ signal }: { signal: ScopeSignal }) {
 }
 
 type HintProps = { hintStore?: BoardHintStore | null; hintOf?: TraceHintFn }
-type Props = { signals: ScopeSignal[]; clock: FieldClock; cursorB: number | null; view: ScopeView; units: ScopeUnits; hint: string; waiting: FieldChannel[] } & HintProps
+type Props = { signals: ScopeSignal[]; clock: FieldClock; cursorB: number | null; view: ScopeView; units: ScopeUnits; hint: string; waiting: FieldChannel[]; traceMeta?: Record<string, TraceDisplayMeta> } & HintProps
 
-export function ScopeReadout({ signals, clock, cursorB, view, units, hint, waiting, hintStore, hintOf }: Props) {
+export function ScopeReadout({ signals, clock, cursorB, view, units, hint, waiting, traceMeta, hintStore, hintOf }: Props) {
   const trackRef = useRef<BoardHint | null>(null)
   useEffect(() => () => hintStore?.clear(trackRef.current), [hintStore])
   const live = (read: (cursor: number) => string) => <ClockText clock={clock} read={() => read(cursorAt(clock, view.whole))} />
   const span = view.window[1] - view.window[0]
   const text = (signal: ScopeSignal, at: number) => {
     const value = signalValue(signal, at)
-    return value === null ? 'No value here' : quantity(value, signal.unit, units)
+    if (value === null) return 'No value here'
+    const code = Math.round(value)
+    const label = traceMeta?.[signal.name]?.stateLabels?.[code]
+    const words = label?.replace(/_/g, ' ')
+    return words === undefined ? quantity(value, signal.unit, units) : `${code} (${words.charAt(0).toUpperCase() + words.slice(1)})`
   }
+  const direction = (signal: ScopeSignal) => traceMeta?.[signal.name]?.direction && <span className="muted"> {traceMeta[signal.name].direction}</span>
   return <div id="lab-readout">
     <div className="toolbar"><h3>Cursor readout</h3><span className="muted">{hint}</span><span className="muted lab-scope-key-hint">← → to step</span></div>
     {cursorB === null ? <dl id="lab-cursor-values" className="kv">
       <dt>Position</dt><dd className="num">{live(cursor => position(cursor, span, units))}</dd>
       {signals.map(signal => {
         const boardHint = hintStore ? hintOf?.(signal.id, signal.number ?? undefined) ?? null : null
-        return <div key={signal.id} className="lab-cursor-row" data-lab-signal={signal.id} data-board-linked={!!boardHint || undefined} {...boardHintProps(hintStore, () => boardHint, { trackRef })}><dt>{signal.name}</dt><dd className="num">{live(cursor => text(signal, cursor))}</dd></div>
+        return <div key={signal.id} className="lab-cursor-row" data-lab-signal={signal.id} data-board-linked={!!boardHint || undefined} {...boardHintProps(hintStore, () => boardHint, { trackRef })}><dt>{signal.name}</dt><dd className="num">{live(cursor => text(signal, cursor))}{direction(signal)}</dd></div>
       })}
       {waiting.map(({ number, label, trace }) => {
         const boardHint = hintStore ? hintOf?.(trace, number) ?? null : null
@@ -40,7 +46,7 @@ export function ScopeReadout({ signals, clock, cursorB, view, units, hint, waiti
       <thead><tr><th scope="col">Signal</th><th scope="col">Cursor A</th><th scope="col">Cursor B</th><th scope="col">Difference</th></tr></thead>
       <tbody className="num">
         <tr><td>Position</td><td>{live(cursor => position(cursor, span, units))}</td><td>{position(cursorB, span, units)}</td><td>{live(cursor => position(cursorB - cursor, span, units))}</td></tr>
-        {signals.map(signal => <tr key={signal.id} {...boardHintProps(hintStore, () => hintOf?.(signal.id, signal.number ?? undefined) ?? null, { trackRef })}><td><SignalName signal={signal} /></td><td>{live(cursor => text(signal, cursor))}</td><td>{text(signal, cursorB)}</td><td>{live(cursor => differenceText(signal, [cursor, cursorB], units))}</td></tr>)}
+        {signals.map(signal => <tr key={signal.id} {...boardHintProps(hintStore, () => hintOf?.(signal.id, signal.number ?? undefined) ?? null, { trackRef })}><td><SignalName signal={signal} />{direction(signal)}</td><td>{live(cursor => text(signal, cursor))}</td><td>{text(signal, cursorB)}</td><td>{live(cursor => differenceText(signal, [cursor, cursorB], units))}</td></tr>)}
         <tr><td>1 / difference</td><td /><td /><td>{live(cursor => cursorB === cursor ? 'Same position' : hertz(1 / Math.abs(cursorB - cursor), units.axis))}</td></tr>
       </tbody>
     </table></div>}

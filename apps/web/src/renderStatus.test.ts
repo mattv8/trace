@@ -76,6 +76,7 @@ describe('render notice', () => {
     expect(noticeHtml(notice())).toBe('')
     expect(noticeHtml(notice({ state: 'missing' }))).toContain('No renders yet')
     expect(noticeHtml(notice({ state: 'outdated' }))).toContain('Renders out of date')
+    expect(noticeHtml(notice({ state: 'failed' }))).toContain('Render stopped')
     expect(noticeHtml(notice({ state: 'queued' }))).toContain('<span class="sr-only">Renders queued</span>')
     expect(noticeHtml(notice({ state: 'running' }))).toContain('<span class="sr-only">Rendering</span>')
   })

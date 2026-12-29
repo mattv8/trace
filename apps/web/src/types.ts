@@ -31,8 +31,14 @@ export interface RoutedPathResult {
 export interface Finding { severity: 'error' | 'warning' | 'info'; code: string; message: string; ref?: string; evidence?: string; rule_id?: string; routed_path?: RoutedPathResult }
 export type GateStepId = 'checks' | 'simulation' | 'firmware' | 'pcbway_rules' | 'review_package' | 'submission_package'
 export type GateStepStatus = 'pass' | 'fail' | 'partial' | 'unsupported' | 'stale' | 'unverified' | 'skipped' | 'queued' | 'running'
-export interface GateStep { id: GateStepId; label: string; status: GateStepStatus; detail: string; revision: string; job_id?: string }
-export interface GateBlocker { code: string; message: string; step: string; ref?: string }
+export interface JobTermination { kind: 'timeout' | 'memory' | 'signal' | 'cancelled' | 'exit'; step: string; transient: boolean; signal?: number; exit_code?: number }
+export interface GateSkippedGroup { cause: string; cases: string[] }
+export interface GateFailedCases { failed: number; total: number; cases: string[] }
+export interface GateNativeChecks { state: 'clean' | 'findings' | 'unknown'; erc: number | null; drc: number | null; parity: number | null }
+export interface GateAction { step: string; evidence_id?: string; responsible?: string; action: string; code: string; ref?: string; refs?: string[]; details?: string[]; source_kind?: 'decision' | 'kicad'; count: number }
+export interface PackageConsequence { code: string; message: string }
+export interface GateStep { id: GateStepId; label: string; status: GateStepStatus; detail: string; revision: string; job_id?: string; skipped?: GateSkippedGroup[]; failed_cases?: GateFailedCases }
+export interface GateBlocker { code: string; message: string; step: string; ref?: string; refs?: string[]; details?: string[]; source_kind?: 'decision' | 'kicad'; evidence_id?: string; responsible?: string; action?: string }
 export type Release = 'production' | 'first_article'
 export interface FirstArticle {
   revision: string
@@ -53,12 +59,14 @@ export interface Gate {
   status: 'queued' | 'running' | 'eligible' | 'blocked'
   steps: GateStep[]
   blockers: GateBlocker[]
+  native_checks?: GateNativeChecks
+  actions?: GateAction[]
   review_files: string[]
   submission_files: string[]
   job_id: string
   firmware?: { status: string }
 }
-export interface Job { id: string; revision: string; kind: string; release?: Release; status: 'queued' | 'running' | 'ready' | 'partial' | 'failed'; created_at?: string; findings: Finding[]; files: string[]; gate?: Gate; routed_paths?: { revision: string | null; board_sha256: string; rules: RoutedPathResult[] } }
+export interface Job { id: string; revision: string; kind: string; release?: Release; status: 'queued' | 'running' | 'ready' | 'partial' | 'failed'; created_at?: string; findings: Finding[]; files: string[]; gate?: Gate; termination?: JobTermination; routed_paths?: { revision: string | null; board_sha256: string; rules: RoutedPathResult[] } }
 export interface NoteWriter { kind: 'agent' | 'person'; client: string | null; name: string | null; mine: boolean }
 export type SystemNotesWriter = Pick<NoteWriter, 'kind' | 'client'>
 export interface SystemNotesVersion { version: number; saved: string; writer: SystemNotesWriter }

@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { coverageRows, LabDiagnostics, splitDiagnostics } from './LabReview.tsx'
-import type { LabCoverage } from './lab'
+import { probeMetadata } from './LabCircuitPart.tsx'
+import type { LabCoverage, LabInfo } from './lab'
 
 describe('lab review rendering', () => {
   it('folds only general model corrections and unverified notes', () => {
@@ -63,5 +64,27 @@ describe('lab review rendering', () => {
 
   it('shows the pair text in the coverage list', () => {
     expect(coverageRows({ pins: { covered: 2, total: 3 } })[0].value).toBe('2 of 3')
+  })
+
+  it('formats port coverage and retains its diagnostic', () => {
+    const port_only = { total: 2, boundary: 1, unresolved: 1, on_probed_rails: 1, items: [] }
+    expect(coverageRows({ port_only })[0]).toMatchObject({ label: 'Port-only bindings', value: '2 (1 on probed rails)', warning: true })
+    expect(splitDiagnostics([{ code: 'PORT_ONLY_PROBED', message: 'Pin map only' }]).run).toHaveLength(1)
+  })
+
+  it('applies state_codes only to the aggregate state observable', () => {
+    const info = {
+      models: [{ ref: 'U1', model: 'protected_path', fidelity: 'behavioral', state_codes: { 0: 'off', 1: 'slewing', 5: 'fault_latched' } }],
+      benches: [{
+        id: 'b1',
+        probes: [
+          { id: 'st', kind: 'device_state', ref: 'U1', observable: 'state' },
+          { id: 'latched', kind: 'device_state', ref: 'U1', observable: 'fault_latched' },
+        ],
+      }],
+    } as unknown as LabInfo
+    const meta = probeMetadata(info, 'b1')
+    expect(meta.st?.stateLabels).toEqual({ 0: 'Off', 1: 'Slewing', 5: 'Fault latched' })
+    expect(meta.latched).toBeUndefined()
   })
 })

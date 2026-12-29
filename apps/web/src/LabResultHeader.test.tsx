@@ -19,6 +19,15 @@ const render = (props: Partial<LabResultHeaderProps> = {}) => plain(renderToStat
 const tally = (overrides: Partial<CheckTally> = {}): CheckTally => ({ pass: 0, fail: 0, unknown: 0, failed: [], ...overrides })
 const note = (code: string, message: string, ref?: string): LabDiagnostic => ({ code, message, ref })
 
+it('separates port-only coverage and warns only about probed unresolved ports', () => {
+  const port_only = { total: 2, boundary: 1, unresolved: 1, on_probed_rails: 1, items: [] }
+  const html = render({ line, report: { ...report, coverage: { port_only } }, models: [{ label: 'pin map only', count: 2, missing: false }] })
+  expect(html).toContain('1 port without behavior')
+  expect(html).toContain('2 port-only')
+  expect(html).not.toContain('2 port,')
+  expect(render({ line, report: { ...report, coverage: { port_only: { ...port_only, on_probed_rails: 0 } } } })).not.toContain('without behavior')
+})
+
 it('shows diagnostic purpose and packaged model provenance', () => {
   const html = render({ line: { ...line, benchPurpose: 'diagnostic' }, detailsOpen: true, report: {
     ...report, purpose: 'diagnostic', diagnostic_suite_digest: '123456789abcdef',

@@ -1,4 +1,4 @@
-import type { Finding, Gate, GateBlocker, GateStep, GateStepId, GateStepStatus, Job, Project } from './types'
+import type { Finding, Gate, GateAction, GateBlocker, GateFailedCases, GateNativeChecks, GateSkippedGroup, GateStep, GateStepId, GateStepStatus, Job, PackageConsequence, Project } from './types'
 import type { FirmwareQualification } from './firmwareLive'
 import type { ChipsState } from './chips'
 
@@ -8,7 +8,7 @@ const reviewFileName = 'pcbway-review.zip'
 const packageStepIds: readonly GateStepId[] = ['checks', 'simulation', 'firmware', 'pcbway_rules', 'review_package', 'submission_package']
 
 const stepLabels: Record<GateStepId, string> = {
-  checks: 'Engineering checks (ERC, DRC, parity)',
+  checks: 'Checks gate',
   simulation: 'Simulation',
   firmware: 'Firmware qualification',
   pcbway_rules: 'PCBWay rules',
@@ -22,7 +22,7 @@ const statusWords: Record<GateStepStatus | 'missing' | 'exception', string> = {
   unsupported: 'Unsupported',
   stale: 'Stale',
   unverified: 'Not verified',
-  skipped: 'Skipped',
+  skipped: 'Not run',
   queued: 'Queued',
   running: 'Running…',
   missing: 'Not reported',
@@ -106,7 +106,7 @@ export function packageStateBadge(state: PackageState): { tone: 'pass' | 'fail' 
 export type DisplayStepStatus = GateStepStatus | 'missing' | 'exception'
 export type CopyState = 'idle' | 'copied' | 'failed'
 
-export interface DisplayStep { id: GateStepId; label: string; status: DisplayStepStatus; detail: string }
+export interface DisplayStep { id: GateStepId; label: string; status: DisplayStepStatus; detail: string; skipped?: GateSkippedGroup[]; failedCases?: GateFailedCases }
 
 export interface PackageView {
   state: PackageState
@@ -118,6 +118,10 @@ export interface PackageView {
   evidenceRevision?: string
   steps: DisplayStep[]
   blockers: GateBlocker[]
+  nativeChecks?: GateNativeChecks
+  actions?: GateAction[]
+  consequences?: PackageConsequence[]
+  missingSubmission?: boolean
   submissionFiles: string[]
   reviewFiles: string[]
 }
@@ -142,11 +146,11 @@ export function packagePath(view: PackageView, firmware: { qualification: Firmwa
   const runStatus: Record<PackageState, Pick<PathStep, 'state' | 'word' | 'count'>> = {
     idle: { state: 'todo', word: 'Not run' },
     running: { state: 'running', word: 'Running…' },
-    blocked: { state: 'fail', word: 'Blocked', ...(view.blockers.length > 0 ? { count: view.blockers.length } : {}) },
+    blocked: { state: 'fail', word: 'Blocked', ...((view.actions?.length ?? view.blockers.length) > 0 ? { count: view.actions?.length ?? view.blockers.length } : {}) },
     stale: { state: 'attention', word: 'Stale' },
     eligible: { state: 'done', word: view.release === 'first_article' ? 'First article' : 'Pass' },
   }
-  const fileStatus: Pick<PathStep, 'state' | 'word' | 'count'> = view.submissionFiles.length > 0
+  const fileStatus: Pick<PathStep, 'state' | 'word' | 'count'> = view.missingSubmission ? { state: 'fail', word: 'Missing' } : view.submissionFiles.length > 0
     ? { state: 'done', word: view.release === 'first_article' ? 'First article' : 'Ready', count: view.submissionFiles.length + view.reviewFiles.length }
     : view.reviewFiles.length > 0 ? { state: 'attention', word: 'Review only', count: view.reviewFiles.length }
       : { state: 'locked', word: 'Not built' }
@@ -169,6 +173,10 @@ export function pathStepTone(state: PathStepState): 'pass' | 'fail' | 'warning' 
 export interface RunGuard { enabled: boolean; reason?: string }
 
 export interface BlockerGroup { key: string; blocker: GateBlocker; count: number }
+
+export function engineeringDecisionCount(actions: GateAction[]): number {
+  return actions.filter(action => action.step === 'checks' && action.source_kind === 'decision').length
+}
 
 const olderRevisionReason = 'Viewing an older revision. Package the current revision, or restore this one (restore creates a new revision).'
 
@@ -221,7 +229,7 @@ function displaySteps(gate: Gate): DisplayStep[] {
   return packageStepIds.map((id) => {
     const step = stepFor(gate, id)
     const status = id === 'firmware' && step?.status === 'pass' && gate.firmware?.status === 'exception' ? 'exception' : step?.status ?? 'missing'
-    return { id, label: step?.label || stepLabels[id], status, detail: step?.detail ?? '' }
+    return { id, label: id === 'checks' ? stepLabels[id] : step?.label || stepLabels[id], status, detail: step?.detail ?? '', skipped: step?.skipped, failedCases: step?.failed_cases }
   })
 }
 
@@ -233,9 +241,14 @@ function hasRevisionMismatch(current: string, gate: Gate): boolean {
   return gate.revision !== current || gate.steps.some((step) => step.revision !== gate.revision)
 }
 
+function isReviewOnlyBlocked(job: Job, gate: Gate): boolean {
+  return gate.status !== 'eligible' && job.status === 'partial' && gate.review_files.includes(reviewFileName) && gate.blockers.some(item => item.step !== 'submission_package')
+}
+
 function evidenceIssues(job: Job, gate: Gate): GateBlocker[] {
   const issues: GateBlocker[] = []
-  if (job.status !== 'ready') issues.push(blocker('job_not_ready', `The manufacturing job finished as ${job.status}, not ready.`, 'manufacturing'))
+  const reviewOnly = isReviewOnlyBlocked(job, gate)
+  if (job.status !== 'ready' && !reviewOnly) issues.push(blocker('job_not_ready', `The manufacturing job finished as ${job.status}, not ready.`, 'manufacturing'))
   if (gate.job_id !== job.id) issues.push(blocker('job_mismatch', 'The package evidence belongs to another job.', 'manufacturing'))
   if (job.revision !== gate.revision) issues.push(blocker('job_revision_mismatch', 'The package evidence belongs to another revision.', 'manufacturing'))
   const release = gate.release ?? 'production'
@@ -250,13 +263,13 @@ function evidenceIssues(job: Job, gate: Gate): GateBlocker[] {
     const step = stepFor(gate, id)
     if (!step || step.status !== 'pass') {
       const reported = gate.blockers.some((item) => item.step === id)
-      if (!reported) issues.push(blocker(`step_${id}`, `${step?.label || stepLabels[id]}: ${statusWord(step?.status ?? 'missing')}.`, id))
+      if (!reported && !(reviewOnly && step?.status === 'skipped')) issues.push(blocker(`step_${id}`, `${step?.label || stepLabels[id]}: ${statusWord(step?.status ?? 'missing')}.`, id))
     } else if (step.job_id !== undefined && step.job_id !== gate.job_id) {
       issues.push(blocker('step_job_mismatch', `${step.label || stepLabels[id]} was run by another job.`, id))
     }
   }
   const archive = release === 'first_article' ? firstArticleFileName : submissionFileName
-  if (!gate.submission_files.includes(archive) || !job.files.includes(archive)) {
+  if ((!gate.submission_files.includes(archive) || !job.files.includes(archive)) && !reviewOnly) {
     issues.push(blocker('submission_missing', 'The submission ZIP is missing from the job output.', 'submission_package'))
   }
   if (!gate.review_files.includes(reviewFileName)) issues.push(blocker('review_missing', 'The review ZIP is missing from the gate.', 'review_package'))
@@ -329,7 +342,10 @@ export function packageView(project: Project): PackageView {
 
   const issues = evidenceIssues(job, gate)
   const release = gate.release ?? 'production'
-  const base = { jobId: gate.job_id, evidenceRevision: gate.revision, steps: displaySteps(gate), reviewFiles: reviewFilesOf(gate), release, exploratory: gate.exploratory, excluded: gate.excluded }
+  const missingSubmission = gate.status === 'eligible' && issues.some(item => item.code === 'submission_missing')
+  const reviewOnly = isReviewOnlyBlocked(job, gate)
+  const consequences: PackageConsequence[] = reviewOnly ? [{ code: 'submission_withheld', message: 'No submission ZIP while the checks are blocked. pcbway-review.zip was built for review.' }] : []
+  const base = { jobId: gate.job_id, evidenceRevision: gate.revision, steps: displaySteps(gate), reviewFiles: reviewFilesOf(gate), release, exploratory: gate.exploratory, excluded: gate.excluded, nativeChecks: gate.native_checks, consequences, missingSubmission }
   if (gate.status === 'eligible' && gate.blockers.length === 0 && issues.length === 0) {
     return {
       ...base, state: 'eligible', summary: `Ready for ${release === 'first_article' ? 'first article' : 'operator'} review${gate.firmware?.status === 'exception' ? ' with firmware exceptions' : ''} at revision ${shortRevision(gate.revision)}`,
@@ -337,7 +353,14 @@ export function packageView(project: Project): PackageView {
     }
   }
   const blockers = [...gate.blockers, ...issues]
-  return { ...base, state: 'blocked', summary: blockedSummary(blockers.length), blockers, submissionFiles: [] }
+  const actions = new Map<string, GateAction>()
+  for (const item of gate.actions ?? blockers.filter(item => item.code !== 'submission_withheld').map(item => ({ ...item, action: item.action ?? item.message, count: 1 }))) {
+    const key = JSON.stringify([item.evidence_id || item.code, item.responsible || '', item.step])
+    const existing = actions.get(key)
+    if (!existing) actions.set(key, item)
+    else actions.set(key, { ...existing, refs: unique([...(existing.refs ?? []), ...(existing.ref ? [existing.ref] : []), ...(item.refs ?? []), ...(item.ref ? [item.ref] : [])]), details: unique([...(existing.details ?? []), ...(item.details ?? [])]) })
+  }
+  return { ...base, state: 'blocked', summary: blockedSummary(blockers.length), blockers, actions: [...actions.values()], submissionFiles: [] }
 }
 
 function canonical(value: unknown): string {
