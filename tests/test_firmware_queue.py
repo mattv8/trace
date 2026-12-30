@@ -136,29 +136,11 @@ def followed(ledger, run_id):
 def quick(monkeypatch):
     monkeypatch.setattr(runner, "Recorder", FakeRecorder)
     monkeypatch.setattr(checking, "check", lambda *_args: {"status": "unknown", "checks": []})
-    monkeypatch.setattr(runner, "Stream", EvidenceStream)
     monkeypatch.setattr(runner, "PUMP_SECONDS", 0.02)
     monkeypatch.setattr(allowance, "EXCHANGE_SECONDS", 0.05)
     monkeypatch.setattr(allowance, "STORAGE_SECONDS", 0.05)
     for name, value in (("STEP_SECONDS", 0.02), ("LOOK_SECONDS", 0.05), ("SEARCH_SECONDS", 0.02), ("CONFIRM_SECONDS", 0.05)):
         monkeypatch.setattr(worker, name, value)
-
-
-class EvidenceStream(FakeRecorder):
-    serial = b""
-
-    def __init__(self, *args):
-        super().__init__(*args)
-        self._all = []
-
-    def poll(self):
-        events, _ = super().poll()
-        self._all += events
-        return events
-
-    def finish(self):
-        self.poll()
-        return list(self._all)
 
 
 @pytest.fixture

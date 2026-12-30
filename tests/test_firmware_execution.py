@@ -80,6 +80,15 @@ def test_qemu_arguments_are_the_same_for_both_back_ends():
     assert execution.qemu_arguments("/run/trace-emulator/" + RUN, 100)[1] == "esp32,trace-end-ns=100"
 
 
+def test_evidence_shows_its_chip_time_unless_the_chip_sleeps_or_has_faults(tmp_path):
+    def clocks(**options):
+        command = execution._command(tmp_path, IMAGE_ID, 100, RUN, STORE, tmp_path / "cid", **options)
+        return [argument for argument in command if "lab-clock" in argument]
+
+    assert clocks() == ["driver=esp32.gpio,property=lab-clock,value=/work/lab.clock"]
+    assert clocks(realtime=True) == clocks(faults="t=50:stall=pro") == []
+
+
 def test_launch_uses_immutable_image_and_sandbox(tmp_path, monkeypatch):
     commands = []
 
@@ -496,6 +505,48 @@ def test_how_a_users_container_ended(tmp_path, monkeypatch, status, said, error,
     assert removed == [CONTAINER]
     assert allowance.told == ["launched", "accepted", "ended"]
     assert allowance.engine == IMAGE_ID
+
+
+def test_evidence_names_an_older_image_too(tmp_path, monkeypatch):
+    class Old(Process):
+        def __init__(self, command, **kwargs):
+            super().__init__(command, **kwargs)
+            kwargs["stderr"].write(b"Property 'esp32.gpio.lab-clock' not found\n")
+
+        def poll(self):
+            return 1
+
+        def wait(self, timeout):
+            return 1
+
+    removed = []
+    monkeypatch.setattr(execution.subprocess, "run", _docker([], removed))
+    monkeypatch.setattr(execution.subprocess, "Popen", Old)
+    with pytest.raises(execution.OldImage, match="Build it again"):
+        backend().execute(RUN, workdir(tmp_path), 100, list)
+    assert removed == [CONTAINER]
+
+
+@pytest.mark.parametrize(("status", "size", "words"), [
+    (-signal.SIGXFSZ, 0, "output limit exceeded"), (128 + signal.SIGXFSZ, 0, "output limit exceeded"),
+    (1, execution.OUTPUT_LIMIT, "output limit exceeded"), (1, execution.OUTPUT_LIMIT - 1, "exited unsuccessfully"),
+])
+def test_evidence_that_fills_an_output_says_so(tmp_path, monkeypatch, status, size, words):
+    class Full(Process):
+        def __init__(self, command, **kwargs):
+            super().__init__(command, **kwargs)
+            os.truncate(tmp_path / "uart.log", size)
+
+        def poll(self):
+            return status
+
+        def wait(self, timeout):
+            return status
+
+    monkeypatch.setattr(execution.subprocess, "run", _docker([], []))
+    monkeypatch.setattr(execution.subprocess, "Popen", Full)
+    with pytest.raises(ValueError, match=words):
+        backend().execute(RUN, workdir(tmp_path), 100, list)
 
 
 def test_a_users_run_hears_of_its_end_before_the_container_is_removed(tmp_path, monkeypatch):

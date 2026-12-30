@@ -8,7 +8,7 @@ import pytest
 from firmware_lab_fakes import NAME, SECOND, local_project
 
 from tracecad import cli
-from tracecad.firmware.ledger import NOT_IN_ORDER
+from tracecad.firmware.ledger import NOT_IN_ORDER, Capacity
 from tracecad.firmware.service import Lab
 from tracecad.mcp_server import create_server
 
@@ -56,6 +56,28 @@ def test_the_command_line_reads_it_from_the_start(project, qualification, monkey
     assert not code and [json.loads(line) for line in shown.out.splitlines()] == EVENTS
     code, shown = trace("--from", "5")
     assert code and shown.out == "" and NOT_IN_ORDER in shown.err
+
+
+def test_a_qualification_in_the_order_of_time_is_read_from_any_time(project):
+    run_id = project.ledger.enqueue(project.revision, "b" * 64, "U1", "functional", "qualification", "local")["id"]
+    project.ledger.claim("local", run_id)
+    in_order = EVENTS[::-1]
+    project.ledger.record(run_id, in_order, b"", capacity=Capacity(10, 1000))
+    project.ledger.finish(run_id, "pass", [], "engine")
+    assert project.ledger.seek(run_id, from_ns=5 * SECOND) == {
+        "state": in_order[:1], "events": in_order[1:], "next": 2, "more": False}
+    assert project.ledger.marks(run_id, 0, 5 * SECOND) == {"marks": [], "events": 1}
+    for path in (f"trace?from_ns={5 * SECOND}", "marks"):
+        assert project.client.get(f"{project.firmware}/runs/{run_id}/{path}").status_code == 200
+
+
+def test_a_recording_without_a_pin_in_it_is_in_order(project):
+    project.post("scenario", scenario={"id": "free", "end_ns": 6 * SECOND, "checks": [{"kind": "serial", "contains": "READY"}]})
+    run_id = project.post("run", kind="experiment", scenario_id="free")["id"]
+    project.ledger.claim("local", run_id)
+    note = {"at_ns": 3, "kind": "uart", "detail": "1 bytes (untimed)"}
+    project.ledger.record(run_id, [note], b"x")
+    assert project.ledger.seek(run_id, from_ns=2)["events"] == [note]
 
 
 def test_an_input_during_the_checks_is_refused_like_one_after_the_end(project):

@@ -12,6 +12,7 @@ import time
 import uuid
 from collections.abc import Iterable
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from tracecad.firmware import records
@@ -23,6 +24,7 @@ from tracecad.firmware.records import (
     MAX_PAGE_EVENTS,
     MAX_SERIAL_BYTES,
     MAX_SERIAL_PAGE,
+    LastSerial,
 )
 from tracecad.firmware.refusals import Refusal
 
@@ -30,6 +32,8 @@ MAX_RUNS = 10000
 _PROVENANCE_COLUMNS = ("source_project_id", "source_project", "source_revision", "source_ref")
 MAX_EVENTS = 10000
 MAX_TRACE_BYTES = 2 * 1024 * 1024
+QUALIFICATION_MAX_EVENTS = 500_000
+QUALIFICATION_MAX_TRACE_BYTES = 32 * 1024 * 1024
 MAX_COMMANDS = 1024
 MAX_JSON_BYTES = 262144
 MAX_PENDING = 8
@@ -45,6 +49,7 @@ LOCKED_SECONDS = 30  # So long everybody waits for a writer.
 PURGE_ROWS = 5000
 LEAST_GAP_SECONDS = 0.15  # SQLite looks every 0.1 s whether it can go on, so everybody who waits gets a look in each gap.
 LONG_SERIAL_BYTES = 4 * 1024 * 1024
+_EVENT_BYTES = "coalesce((SELECT sum(length(CAST(event AS BLOB))) FROM events WHERE run_id=runs.id), 0)"
 IS_RUBBISH = "run_id NOT IN (SELECT id FROM runs)"
 RUBBISH = f"SELECT run_id FROM work WHERE {IS_RUBBISH} LIMIT 1"
 MAX_MARKS = 2000
@@ -61,6 +66,14 @@ def interactive(kind: str) -> bool:
 
 class CapacityReached(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class Capacity:
+    """The fixed size of a record that is evidence. Of its serial output only the beginning is stored."""
+
+    events: int
+    trace_bytes: int
 
 
 def _json(value: object) -> str:
@@ -169,11 +182,15 @@ def _trace(db, run_id: str, after: int, limit: int) -> dict:
 
 
 def _check_order(db, run) -> None:
-    """Refuse a record that nobody can enter at a time. Older versions and evidence store the events of every look by their
-    source, and only `Ledger.record` counts events for a run that is no evidence."""
+    """Refuse a record that nobody can enter at a time. Older versions stored the events of every look by their source.
+
+    `Ledger.record` alone keeps the levels of the pins. Evidence of older versions has a count of its events too, but any
+    other run with one was written by `Ledger.record`, even if no pin was in it."""
     work = works.row_of(db, run["id"]) if works.is_kept(db) else None
-    if work is None or run["kind"] == "qualification" or (
-            not work["last_seq"] and records.page(db, run["id"], 0, 1)["events"]):
+    is_ordered = work is not None and (
+        work["levels"] != "{}" or (run["kind"] != "qualification" and work["last_seq"] > 0)
+        or not records.page(db, run["id"], 0, 1)["events"])
+    if not is_ordered:
         raise Refusal("not-in-order", NOT_IN_ORDER)
 
 
@@ -192,6 +209,36 @@ def _serial_page(db, run_id: str, after: int, limit: int) -> dict:
         raise ValueError("invalid serial cursor or limit")
     _known(db, run_id)
     return records.serial_page(db, run_id, after, limit)
+
+
+def _disposable(db) -> list[dict]:
+    """The completed runs that are no evidence, with the estimated size of their contents. Ledgers of older versions may
+    lack a table or a column, and stay as they are."""
+    has_trace_bytes = "trace_bytes" in {row["name"] for row in db.execute("PRAGMA table_info(runs)")}
+    has_serial = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='serial'").fetchone() is not None
+    rows = db.execute(
+        f"SELECT id,kind,scenario,ref,{'trace_bytes' if has_trace_bytes else _EVENT_BYTES} AS trace_bytes FROM runs "
+        "WHERE kind IN ('experiment','start','live') AND status NOT IN ('queued','running') "
+        "ORDER BY seq"
+    ).fetchall()
+    result = []
+    for row in rows:
+        serial = records.serial_bytes(db, row["id"])
+        if not serial and has_serial:
+            old = db.execute("SELECT length(content) FROM serial WHERE run_id=?", (row["id"],)).fetchone()
+            serial = old[0] if old else 0
+        result.append({"id": row["id"], "kind": row["kind"], "scenario": json.loads(row["scenario"])["id"],
+                       "ref": row["ref"], "estimated_bytes": row["trace_bytes"] + serial})
+    return result
+
+
+def _protected_images(db, revision: str) -> set[str]:
+    """The images that this revision, its evidence or an open run needs."""
+    return {row[0] for row in db.execute(
+        "SELECT image FROM assignments WHERE revision=? UNION "
+        "SELECT image FROM runs WHERE status IN ('queued','running') UNION "
+        "SELECT image FROM runs WHERE kind='qualification' AND revision=?", (revision, revision)
+    )}
 
 
 class Ledger:
@@ -265,8 +312,7 @@ class Ledger:
             if "trace_bytes" not in {row["name"] for row in db.execute("PRAGMA table_info(runs)")}:
                 db.execute("ALTER TABLE runs ADD COLUMN trace_bytes INTEGER NOT NULL DEFAULT 0")
                 db.execute(
-                    """UPDATE runs SET trace_bytes = coalesce(
-                       (SELECT sum(length(CAST(event AS BLOB))) FROM events WHERE run_id=runs.id), 0)"""
+                    f"UPDATE runs SET trace_bytes = {_EVENT_BYTES}"
                 )
             if "dispatched" not in {row["name"] for row in db.execute("PRAGMA table_info(commands)")}:
                 db.execute("ALTER TABLE commands ADD COLUMN dispatched INTEGER NOT NULL DEFAULT 0")
@@ -622,21 +668,46 @@ class Ledger:
             db.execute("UPDATE runs SET trace_bytes=trace_bytes+? WHERE id=?", (size, run_id))
             db.execute("UPDATE work SET last_seq=? WHERE run_id=?", (count + len(texts), run_id))
 
-    def record(self, run_id: str, events: list[dict], serial: bytes) -> None:
-        """Add to the record of a run that is no evidence. Its events come in the order of time, and it has no fixed size."""
+    def record(self, run_id: str, events: list[dict], serial: bytes, *, capacity: Capacity | None = None) -> None:
+        """Add to the record of a run. Its events come in the order of time. Without a capacity it has no fixed size.
+
+        Raises CapacityReached, and adds nothing, if the events do not fit."""
         if len(events) > MAX_BATCH_EVENTS or not isinstance(serial, bytes):
             raise ValueError("invalid batch")
         texts = [_json(event) for event in events]
+        size = sum(len(text.encode()) for text in texts)
         with self._db() as db:
-            if _known(db, run_id)["status"] != "running":
+            run = _known(db, run_id)
+            if run["status"] != "running":
                 raise ValueError("run is not running")
             works.ensure(db, run_id)
+            if capacity is not None and works.row_of(db, run_id)["last_seq"] + len(texts) > capacity.events:
+                raise CapacityReached("event capacity reached")
+            if capacity is not None and run["trace_bytes"] + size > capacity.trace_bytes:
+                raise CapacityReached("trace capacity reached")
             if texts:
                 records.add_events(db, run_id, texts, events)
-                db.execute("UPDATE runs SET trace_bytes=trace_bytes+? WHERE id=?",
-                           (sum(len(text.encode()) for text in texts), run_id))
-            if serial:
+                db.execute("UPDATE runs SET trace_bytes=trace_bytes+? WHERE id=?", (size, run_id))
+            if serial and capacity is None:
                 records.add_serial(db, run_id, serial)
+            elif serial:
+                records.add_beginning(db, run_id, serial, records.printed_bytes(db, run_id) + len(serial))
+
+    def keep_last_serial(self, run_id: str, last: LastSerial) -> None:
+        """Add what a failed run printed last. Of evidence only the beginning of the output is kept.
+
+        If a piece before it was lost, only the size of the whole output is noted."""
+        with self._db() as db:
+            run = _known(db, run_id)
+            if run["status"] != "running":
+                raise ValueError("run is not running")
+            works.ensure(db, run_id)
+            beginning = b""
+            if run["kind"] == "qualification":
+                beginning = last.data if last.start == records.printed_bytes(db, run_id) else b""
+            elif last.data and last.start == records.serial_bytes(db, run_id):
+                records.add_serial(db, run_id, last.data)
+            records.add_beginning(db, run_id, beginning, last.printed)
 
     def trace(self, run_id: str, after: int = 0, limit: int = MAX_PAGE_EVENTS) -> dict:
         with self._read() as db:
@@ -712,7 +783,9 @@ class Ledger:
 
         dropped = db.execute("DELETE FROM commands WHERE run_id=?", (run_id,)).rowcount
         if dropped:
-            db.execute("UPDATE work SET reason=? WHERE run_id=?", (dropped_text(dropped), run_id))
+            work, note = works.row_of(db, run_id), dropped_text(dropped)
+            reason = f"{work['reason']} {note}" if work is not None and work["reason"] else note
+            db.execute("UPDATE work SET reason=? WHERE run_id=?", (reason, run_id))
 
     @staticmethod
     def _end(db, run, status: str, checks: list[dict], engine: str, now: float | None = None) -> None:
@@ -812,20 +885,7 @@ class Ledger:
     def disposable(self) -> list[dict]:
         """List completed non-evidence runs and their retained content estimate."""
         with self._db() as db:
-            rows = db.execute(
-                "SELECT id,kind,scenario,ref,trace_bytes FROM runs "
-                "WHERE kind IN ('experiment','start','live') AND status NOT IN ('queued','running') "
-                "ORDER BY seq"
-            ).fetchall()
-            result = []
-            for row in rows:
-                serial = records.serial_bytes(db, row["id"])
-                if not serial:
-                    old = db.execute("SELECT length(content) FROM serial WHERE run_id=?", (row["id"],)).fetchone()
-                    serial = old[0] if old else 0
-                result.append({"id": row["id"], "kind": row["kind"], "scenario": json.loads(row["scenario"])["id"],
-                               "ref": row["ref"], "estimated_bytes": row["trace_bytes"] + serial})
-            return result
+            return _disposable(db)
 
     def clear_selected(self, ids: list[str]) -> int:
         """Remove the whole selection only if every run remains disposable."""
@@ -905,11 +965,7 @@ class Ledger:
                 freed = before - self._retained_bytes(db)
                 if freed >= needed:
                     break
-            protected = {row[0] for row in db.execute(
-                "SELECT image FROM assignments WHERE revision=? UNION "
-                "SELECT image FROM runs WHERE status IN ('queued','running') UNION "
-                "SELECT image FROM runs WHERE kind='qualification' AND revision=?", (revision, revision)
-            )}
+            protected = _protected_images(db, revision)
             selected = []
             expected = freed
             remaining = {}
@@ -1077,6 +1133,27 @@ class Reader:
             return 0, Ledger._image_usage(self.root)
         with self._db() as db:
             return Ledger._retained_usage(db, self.root)
+
+    def reclaimable_bytes(self, revision: str, shared_inodes: set[tuple[int, int]] | None = None) -> int:
+        """About what `Ledger.reclaim` could free with the same arguments. Changes and migrates nothing."""
+        _hex(revision, 32)
+        freed, protected = 0, set()
+        if self.path.exists():
+            with self._db() as db:
+                freed = sum(row["estimated_bytes"] for row in _disposable(db))
+                protected = _protected_images(db, revision)
+        images = self.root / "images"
+        kept, removable = set(shared_inodes or ()), {}
+        for path in images.iterdir() if images.is_dir() else ():
+            if path.is_symlink() or not path.is_file():
+                continue
+            info = path.stat()
+            inode = (info.st_dev, info.st_ino)
+            if path.name in protected or (shared_inodes is None and info.st_nlink > 1):
+                kept.add(inode)
+            else:
+                removable[inode] = info.st_size
+        return freed + sum(size for inode, size in removable.items() if inode not in kept)
 
     @contextmanager
     def _db(self):

@@ -740,10 +740,12 @@ class Service:
 
     def _start(self, request: Request):
         execution, root = _execution(), str(self.volume / request.run)
+        clock = f"{root}/{execution.CLOCK}"
         if request.allowance:
-            qemu = execution.user_arguments(root, request.end_ns, realtime=request.realtime, clock=f"{root}/{execution.CLOCK}")
+            qemu = execution.user_arguments(root, request.end_ns, realtime=request.realtime, clock=clock)
         else:
-            qemu = execution.qemu_arguments(root, request.end_ns, realtime=request.realtime or request.peer is not None)
+            sleeps = request.realtime or request.peer is not None  # With a clock its idle waits would be cut into short steps.
+            qemu = execution.qemu_arguments(root, request.end_ns, realtime=sleeps, clock=None if sleeps else clock)
         parent, child = (None, None)
         stderr = tempfile.TemporaryFile()  # noqa: SIM115 - closed by the caller
         try:
@@ -913,11 +915,13 @@ class Service:
         if (_oversized(folder, stderr) or code == -signal.SIGXFSZ
                 or (code != 0 and _oversized(folder, stderr, limit=MAX_OUTPUT - 1))):
             return "output-limit"
+        stderr.seek(0)
+        said = stderr.read(MAX_STDERR)
+        if code != 0 and OLD_IMAGE_WORD in said:
+            return OLD_IMAGE
         if code != 0 or not all(folder.regular(name) for name in execution.OUTPUTS):
             return "exited"
-        stderr.seek(0)
-        lines = stderr.read(MAX_STDERR).split(b"\n")
-        return "complete" if execution.end_marker(request.end_ns).encode() in lines else "exited"
+        return "complete" if execution.end_marker(request.end_ns).encode() in said.split(b"\n") else "exited"
 
     def _accept(self, selector, pending) -> None:
         """Accept at most MAX_PENDING connections in one pass, so that a flood cannot keep the run from its deadline."""

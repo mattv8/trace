@@ -90,7 +90,7 @@ class FakeRecorder:
     restarted = inconclusive_feedback = False
     serial_matches = None
 
-    def __init__(self, stage, scenario, pins):
+    def __init__(self, stage, scenario, pins, *, evidence=False):
         self._path = stage.path / "events"
         self._offset = 0
         self.reached_ns = 0

@@ -62,7 +62,13 @@ class Store:
         yield self.design
 
 
-def test_run_publishes_validated_stream_and_evaluates(tmp_path, monkeypatch):
+def write_outputs(root, tap="", lab="", serial=b""):
+    (root.path / "tap.txt").write_text("trace-tap 1\n" + initial_pads(g32="L N") + "R 0 f 1 1\n" + tap)
+    (root.path / "lab.events").write_text("trace-lab 1\n" + lab)
+    (root.path / "uart.log").write_bytes(serial)
+
+
+def test_run_publishes_validated_stream_and_evaluates(tmp_path):
     store = Store(tmp_path)
     lab = Lab(store, "local")
     lab.register("test", store.revision, "U1", base64.b64encode(b"x" * (4 * 1024 * 1024)).decode())
@@ -73,25 +79,11 @@ def test_run_publishes_validated_stream_and_evaluates(tmp_path, monkeypatch):
     first = {"at_ns": 0, "kind": "gpio", "gpio": 32, "level": 0}
     last = {"at_ns": 99, "kind": "gpio", "gpio": 32, "level": 1}
 
-    class Stream:
-        inconclusive_feedback = False
-        restarted = False
-        serial = b""
-
-        def __init__(self, root, scenario, pins):
-            assert (root.path / "flash.bin").stat().st_size == 4 * 1024 * 1024
-            assert (root.path / "efuse.bin").is_file()
-            assert (root.path / "lab.script").is_file()
-            self.batches = iter([[first], [last], []])
-
-        def poll(self):
-            return next(self.batches)
-
-        def finish(self):
-            return [first, last]
-
-    monkeypatch.setattr(runner, "Stream", Stream)
     def execute(root, image, end_ns, pump, *_identity):
+        assert (root.path / "flash.bin").stat().st_size == 4 * 1024 * 1024
+        assert (root.path / "efuse.bin").is_file()
+        assert (root.path / "lab.script").is_file()
+        write_outputs(root, "P 99 32 H N gpio p\n")
         assert pump() == []
         return "sha256:" + "b" * 64
     backend = FakeBackend(execute)
@@ -100,13 +92,12 @@ def test_run_publishes_validated_stream_and_evaluates(tmp_path, monkeypatch):
     assert lab.trace("test", run["id"])["events"] == [first, last]
 
 
-def test_execution_error_does_not_leak_diagnostics(tmp_path, monkeypatch):
+def test_execution_error_does_not_leak_diagnostics(tmp_path):
     store = Store(tmp_path)
     lab = Lab(store, "local")
     lab.register("test", store.revision, "U1", base64.b64encode(b"x" * (4 * 1024 * 1024)).decode())
     lab.scenario("test", store.revision, "U1", {"id": "functional", "end_ns": 100})
     run = lab.run("test", store.revision, "U1", "functional")
-    monkeypatch.setattr(runner, "Stream", lambda *args: object())
     def execute(*args):
         raise ValueError("secret diagnostics")
     backend = FakeBackend(execute)
@@ -117,7 +108,7 @@ def test_execution_error_does_not_leak_diagnostics(tmp_path, monkeypatch):
     assert result["checks"] == [{"status": "error", "detail": "worker execution failed"}]
 
 
-def test_interleaved_stream_and_lost_events(tmp_path, monkeypatch):
+def test_interleaved_streams_are_published_in_the_order_of_time(tmp_path):
     store = Store(tmp_path)
     store.design["components"][0]["pins"]["15"] = "stimulus"
     store.design["components"][0]["mcu"]["pads"]["27"] = "15"
@@ -128,54 +119,21 @@ def test_interleaved_stream_and_lost_events(tmp_path, monkeypatch):
         "inputs": [{"at_ns": 10, "gpio": 27, "level": 1}],
         "checks": [{"kind": "level", "gpio": 32, "level": 1}],
     })
-    tap = {"at_ns": 20, "kind": "gpio", "gpio": 32, "level": 0}
-    inp = {"at_ns": 10, "kind": "input", "gpio": 27, "level": 1}
-    uart = {"at_ns": 20, "kind": "uart", "detail": "1 bytes (untimed)"}
-    final_uart = {"at_ns": 20, "kind": "uart", "detail": "2 bytes (untimed)"}
-    batches = [[tap, uart], [inp, uart], []]
-    complete = [inp, tap, final_uart]
 
-    class Stream:
-        inconclusive_feedback = False
-        restarted = False
-        serial = b""
-
-        def __init__(self, *args):
-            self.batches = iter(batches)
-
-        def poll(self):
-            return next(self.batches)
-
-        def finish(self):
-            return complete
-
-    monkeypatch.setattr(runner, "Stream", Stream)
     def execute(root, image, end_ns, pump, *_identity):
+        write_outputs(root, "P 20 32 L N gpio p\n", "I 10 27 1\n", b"ok")
         pump()
         return "engine"
-    backend = FakeBackend(execute)
+
     run = lab.run("test", store.revision, "U1", "functional")
-    run_one(store, "test", "local", backend)
+    run_one(store, "test", "local", FakeBackend(execute))
     assert lab.status("test", run["id"])["status"] == "fail"
-    assert lab.trace("test", run["id"])["events"] == [tap, uart, inp, uart]
-
-    complete = [tap]
-    lost = lab.run("test", store.revision, "U1", "functional")
-    run_one(store, "test", "local", backend)
-    result = lab.status("test", lost["id"])
-    assert result["status"] == "error"
-    assert result["checks"][0]["status"] == "error"
-
-
-def test_same_stream_tie_order_is_preserved():
-    first = {"at_ns": 10, "kind": "gpio", "gpio": 32, "level": 0}
-    second = {"at_ns": 10, "kind": "gpio", "gpio": 32, "level": 1}
-    assert runner._streams_match([first, second], [first, second])
-    assert not runner._streams_match([first, second], [second, first])
+    events = [event for event in lab.trace("test", run["id"])["events"] if event["kind"] != "uart"]
+    assert [(event["at_ns"], event["kind"]) for event in events] == [(0, "gpio"), (0, "gpio"), (10, "input"), (20, "gpio")]
 
 
 @pytest.mark.parametrize("changed", [False, True])
-def test_run_publishes_analog_events_and_checks_final_stream(tmp_path, monkeypatch, changed):
+def test_run_publishes_analog_events_and_checks_them(tmp_path, changed):
     store = Store(tmp_path)
     lab = Lab(store, "local")
     lab.register("test", store.revision, "U1", base64.b64encode(b"x" * (4 * 1024 * 1024)).decode())
@@ -184,26 +142,15 @@ def test_run_publishes_analog_events_and_checks_final_stream(tmp_path, monkeypat
         "checks": [{"kind": "serial", "contains": "ready"}],
     })
     run = lab.run("test", store.revision, "U1", "functional")
-    event = {"at_ns": 10, "kind": "analog", "pin": 32, "mv": 1200}
 
-    class Stream:
-        inconclusive_feedback = False
-        restarted = False
-        serial = b"ready"
+    def execute(root, *_args):
+        write_outputs(root, lab=f"A 10 32 {1201 if changed else 1200}\n", serial=b"ready")
+        return "engine"
 
-        def __init__(self, *_args):
-            self.batches = iter([[event], []])
-
-        def poll(self):
-            return next(self.batches)
-
-        def finish(self):
-            return [{**event, "mv": 1201}] if changed else [event]
-
-    monkeypatch.setattr(runner, "Stream", Stream)
-    assert run_one(store, "test", "local", FakeBackend(lambda *_args: "engine"))
+    assert run_one(store, "test", "local", FakeBackend(execute))
     assert lab.status("test", run["id"])["status"] == ("error" if changed else "pass")
-    assert lab.trace("test", run["id"])["events"] == [event]
+    analog = [event for event in lab.trace("test", run["id"])["events"] if event["kind"] == "analog"]
+    assert analog == ([] if changed else [{"at_ns": 10, "kind": "analog", "pin": 32, "mv": 1200}])
 
 
 def test_analog_net_rejects_experiment_injection_in_service_and_runner(tmp_path):

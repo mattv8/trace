@@ -6,6 +6,7 @@ New records are in the order of time. Every function works inside the transactio
 import base64
 import json
 import sqlite3
+from typing import NamedTuple
 
 from tracecad.firmware import work
 
@@ -25,6 +26,14 @@ TABLES = """
         run_id TEXT NOT NULL, seq INTEGER NOT NULL, at_ns INTEGER NOT NULL, state TEXT NOT NULL,
         PRIMARY KEY(run_id, seq));
 """
+
+
+class LastSerial(NamedTuple):
+    """What the chip had printed and nobody had read when a run failed."""
+
+    start: int  # Its place in the output.
+    data: bytes  # At most one piece.
+    printed: int  # The bytes of the whole output.
 
 
 def _compact(value: object) -> str:
@@ -148,8 +157,23 @@ def add_serial(db: sqlite3.Connection, run_id: str, data: bytes) -> None:
                     for offset in range(0, len(data), SERIAL_PART_BYTES)])
 
 
+def add_beginning(db: sqlite3.Connection, run_id: str, data: bytes, printed: int) -> None:
+    """As `add_serial`, but only up to MAX_SERIAL_BYTES in all. `printed` is how much output there was so far."""
+    room = MAX_SERIAL_BYTES - serial_bytes(db, run_id)
+    if room > 0 and data:
+        add_serial(db, run_id, data[:room])
+    if printed > printed_bytes(db, run_id):
+        db.execute("INSERT OR REPLACE INTO serial VALUES (?,?,?)", (run_id, b"", printed))
+
+
+def printed_bytes(db: sqlite3.Connection, run_id: str) -> int:
+    """How much output there was, which is more than the parts hold if only its beginning was kept."""
+    row = db.execute("SELECT bytes FROM serial WHERE run_id=?", (run_id,)).fetchone()
+    return max(serial_bytes(db, run_id), row["bytes"] if row is not None else 0)
+
+
 def serial_bytes(db: sqlite3.Connection, run_id: str) -> int:
-    """How much output the parts hold. Runs of older versions and evidence have none."""
+    """How much output the parts hold. Runs of older versions have none."""
     if not work.is_kept(db):
         return 0
     row = db.execute("SELECT start+length(content) AS bytes FROM serial_parts WHERE run_id=? ORDER BY start DESC LIMIT 1",
@@ -174,8 +198,8 @@ def serial_text(db: sqlite3.Connection, run_id: str) -> dict:
 
 
 def _beginning(db: sqlite3.Connection, run_id: str) -> tuple[bytes, int]:
-    if total := serial_bytes(db, run_id):
-        return _serial(db, run_id, 0, MAX_SERIAL_BYTES), total
+    if serial_bytes(db, run_id):
+        return _serial(db, run_id, 0, MAX_SERIAL_BYTES), printed_bytes(db, run_id)
     row = db.execute("SELECT content,bytes FROM serial WHERE run_id=?", (run_id,)).fetchone()
     return (row["content"], row["bytes"]) if row is not None else (b"", 0)
 
@@ -184,7 +208,7 @@ def serial_page(db: sqlite3.Connection, run_id: str, after: int, limit: int) -> 
     """A piece of the output. Of a run whose end was not kept, `more` is false where the kept part ends."""
     kept = serial_bytes(db, run_id)
     if kept:
-        data, total = _serial(db, run_id, after, after + limit), kept
+        data, total = _serial(db, run_id, after, after + limit), printed_bytes(db, run_id)
     else:
         content, total = _beginning(db, run_id)
         kept, data = len(content), content[after:after + limit]
@@ -196,9 +220,8 @@ def serial_page(db: sqlite3.Connection, run_id: str, after: int, limit: int) -> 
 
 def keep_beginning(db: sqlite3.Connection, run_id: str) -> None:
     """Older versions of Trace find the beginning of the output where they look for it."""
-    if total := serial_bytes(db, run_id):
-        db.execute("INSERT OR REPLACE INTO serial VALUES (?,?,?)",
-                   (run_id, _serial(db, run_id, 0, MAX_SERIAL_BYTES), total))
+    if serial_bytes(db, run_id):
+        db.execute("INSERT OR REPLACE INTO serial VALUES (?,?,?)", (run_id, *_beginning(db, run_id)))
 
 
 def remove_some(db: sqlite3.Connection, run_id: str, rows: int) -> bool:

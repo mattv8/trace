@@ -3,6 +3,8 @@
 The rules are those of models.evaluate, which evidence uses too. It gets only the events that can change an answer.
 """
 
+from __future__ import annotations
+
 import json
 import signal
 import subprocess
@@ -10,14 +12,17 @@ import sys
 import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from tracecad.firmware.ledger import Reader
-from tracecad.firmware.models import Check, Scenario, evaluate
-from tracecad.firmware.recorder import Recorder, SerialMatches
+from tracecad.firmware.models import Check, Scenario, SerialMatches, evaluate
 from tracecad.own_code import module_command
 from tracecad.sim.allowance import TICK_S
 
-MEMORY_BYTES = 256 * 1024 * 1024
+if TYPE_CHECKING:  # It loads numpy, which this process does without.
+    from tracecad.firmware.recorder import Recorder
+
+MEMORY_BYTES = 320 * 1024 * 1024  # For the events and the checks, beside what the process has once it has started.
 TOO_MANY = "This run has more pin events than there is memory to check. Its record is complete."
 _NO_MEMORY = 3  # The exit code of the process that ran out of it.
 _one_at_a_time = threading.Lock()
@@ -99,12 +104,20 @@ def relevant(scenario: Scenario, events: Iterator[dict]) -> list[dict]:
     return kept + [*before.values(), *at_start.values()] + ([unknown] if unknown else [])
 
 
+def _vm_data_bytes() -> int:
+    """What this process already has of the memory that RLIMIT_DATA counts. Linux only."""
+    status = Path("/proc/self/status").read_text(encoding="ascii", errors="replace")
+    line = next(line for line in status.splitlines() if line.startswith("VmData:"))
+    return int(line.split()[1]) * 1024
+
+
 def main() -> None:
     request = json.loads(sys.stdin.read())
     if sys.platform == "linux":  # Only there an allocation then fails cleanly.
         import resource
 
-        resource.setrlimit(resource.RLIMIT_DATA, (request["memory_bytes"], request["memory_bytes"]))
+        most = _vm_data_bytes() + request["memory_bytes"]
+        resource.setrlimit(resource.RLIMIT_DATA, (most, most))
     scenario = Scenario.model_validate(request["scenario"])
     try:
         answer = evaluate(scenario, relevant(scenario, _events(request["root"], request["run_id"])),

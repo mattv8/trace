@@ -11,7 +11,7 @@ import time
 import pytest
 
 from tracecad.firmware import checking
-from tracecad.firmware.ledger import Ledger
+from tracecad.firmware.ledger import QUALIFICATION_MAX_EVENTS, Ledger
 from tracecad.firmware.models import Scenario, evaluate
 from tracecad.firmware.recorder import SerialMatches
 
@@ -133,6 +133,24 @@ def test_only_one_process_works_at_a_time_and_those_that_wait_listen(tmp_path, s
 def test_a_process_that_fails_gives_no_answer(tmp_path, stored):
     with pytest.raises(ValueError, match="could not be answered"):
         checking.check(tmp_path, "0" * 32, LEVEL, Recorded(LEVEL), lambda: None)
+
+
+def test_the_process_does_not_load_the_large_libraries():
+    """On Linux they would take more memory than the events of a run."""
+    script = ("import sys, tracecad.firmware.checking\n"
+              "print([name for name in ('numpy', 'shapely', 'tracecad.engine', 'tracecad.esp32.tap') if name in sys.modules])")
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == "[]"
+
+
+def test_the_longest_qualification_fits_into_the_memory(tmp_path, stored):
+    scenario = Scenario.model_validate({"id": "s", "end_ns": QUALIFICATION_MAX_EVENTS, "checks": [
+        {"kind": "pulse", "gpio": 4, "min_ns": 1, "max_ns": 1}]})
+    last_low_ns = QUALIFICATION_MAX_EVENTS - 2  # The last pulse has to end before the run does.
+    run_id = stored([{"at_ns": at_ns, "kind": "gpio", "gpio": 4, "level": min(at_ns, last_low_ns) % 2}
+                     for at_ns in range(QUALIFICATION_MAX_EVENTS)])
+    answer = checking.check(tmp_path, run_id, scenario, Recorded(scenario), lambda: None)
+    assert answer["status"] == "pass", answer
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="only Linux limits the memory of a process")
