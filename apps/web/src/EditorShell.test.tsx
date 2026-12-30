@@ -9,6 +9,14 @@ const tabProps = {
 }
 
 describe('project view tabs', () => {
+  it('places the Lab switch in the actions tray and leaves Inspector enabled', () => {
+    const lab = renderToStaticMarkup(<ViewTabs {...tabProps} tab="Lab" />)
+    expect(lab).toContain('id="view-tabs-actions"><div id="lab-part-switch"')
+    expect(lab.match(/<button id="inspector-toggle"[^>]*>/)?.[0]).not.toContain('disabled')
+    expect(lab).not.toContain('id="share-trigger"')
+    expect(renderToStaticMarkup(<ViewTabs {...tabProps} tab="Lab" overlayActive />)).not.toContain('id="lab-part-switch"')
+    expect(renderToStaticMarkup(<ViewTabs {...tabProps} />)).not.toContain('id="lab-part-switch"')
+  })
   it('offers Notes after Checks, as a closable view', () => {
     expect(extraTabs).toEqual(['Components', 'Nets', 'BOM', 'Checks', 'Notes'])
     expect(orderedTabs(['Checks', 'Notes'])).toEqual(['Files', 'Schematic', 'PCB', '3D', 'Lab', 'Checks', 'Notes'])

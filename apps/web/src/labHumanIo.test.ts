@@ -1,54 +1,23 @@
 import { describe, expect, it } from 'vitest'
-import { readParts } from './labHumanIo'
 import type { HumanIoPart } from './firmwareLive'
-import type { PinEvent } from './labPins'
+import { readParts } from './labHumanIo'
 
-const part: HumanIoPart = { ref: 'D1', kind: 'led', label: 'Lamp', mcu: 'U1', gpio: 2, net: null, active: 0, released: 1, pull: null, via: null, strap: false, traced: true, reason: null }
-const event = (level: 0 | 1 | 'Z' | 'X', kind = 'gpio'): PinEvent => ({ at_ns: 10, kind, gpio: 2, level })
+const pot: HumanIoPart = { ref: 'RV1', kind: 'analog', label: 'Pot', mcu: 'U1', gpio: 32, net: null, active: null, released: null, pull: null, via: null, strap: false, traced: true, reason: null, default_mv: 1000, scale: { unit: '%', factor: 0.03 } }
 
 describe('readParts', () => {
-  it.each([
-    ['led', 0, 'on', 'On'], ['led', 1, 'off', 'Off'], ['led', 'Z', 'unknown', 'Unknown'], ['led', 'X', 'unknown', 'Unknown'],
-    ['relay', 0, 'on', 'Closed'], ['relay', 1, 'off', 'Open'],
-    ['button', 0, 'on', 'Pressed'], ['button', 1, 'off', 'Released'],
-  ] as const)('reads %s at %s', (kind, level, state, word) => {
-    expect(readParts([{ ...part, kind }], 'U1', [event(level, kind === 'button' ? 'input' : 'gpio')], 10)[0]).toMatchObject({ state, word })
+  it('excludes untraced and other-device parts and cycles analog swatches', () => {
+    const parts = [pot, ...[2, 3, 4, 5].map(n => ({ ...pot, ref: `RV${n}`, gpio: 31 + n })), { ...pot, ref: 'X', traced: false }, { ...pot, ref: 'Y', mcu: 'U2' }]
+    expect(readParts(parts, 'U1', [], 0).map(({ part, scopeIndex }) => [part.ref, scopeIndex])).toEqual([['RV1', 1], ['RV2', 2], ['RV3', 3], ['RV4', 4], ['RV5', 1]])
   })
-  it('handles absent events, reset, other MCUs and untraced parts', () => {
-    const readings = readParts([part, { ...part, kind: 'button' }, { ...part, kind: 'reset' }, { ...part, mcu: 'U2' }, { ...part, mcu: null, traced: false, reason: 'No path' }], 'U1', [event(0)], 0)
-    expect(readings.map(({ state, word }) => [state, word])).toEqual([['unknown', 'Unknown'], ['unknown', 'Not used in this run'], ['off', ''], ['untraced', 'Not traced']])
-    expect(readings[3].line).toBe('No path')
+
+  it('uses recorded analog voltage at the place, falling back to its default', () => {
+    const events = [{ kind: 'analog', pin: 32, mv: 2000, at_ns: 10 }, { kind: 'analog', pin: 32, mv: 3000, at_ns: 20 }]
+    expect(readParts([pot], 'U1', null, 0)[0]).toMatchObject({ mv: 1000, scaled: '30%', state: 'set' })
+    expect(readParts([pot], 'U1', events, 15)[0]).toMatchObject({ mv: 2000, scaled: '60%', state: 'set' })
   })
-  it('says nothing about pins whose events are not loaded', () => {
-    const readings = readParts([part, { ...part, kind: 'button' }, { ...part, kind: 'reset' }, { ...part, mcu: null, traced: false }], 'U1', null, 10)
-    expect(readings.map(({ state, word }) => [state, word])).toEqual([['unknown', 'Loading…'], ['unknown', 'Loading…'], ['off', ''], ['untraced', 'Not traced']])
-  })
-  it('does not go on loading, nor say that a button was not used, if the events could not be loaded', () => {
-    const readings = readParts([part, { ...part, kind: 'relay' }, { ...part, kind: 'button' }, { ...part, kind: 'reset' }, { ...part, mcu: null, traced: false }], 'U1', 'failed', 10)
-    expect(readings.map(({ state, word }) => [state, word])).toEqual([['unknown', 'Unknown'], ['unknown', 'Unknown'], ['unknown', 'Unknown'], ['off', ''], ['untraced', 'Not traced']])
-  })
-  it.each(['led', 'relay', 'button'] as const)('handles both active levels for %s', kind => {
-    for (const active of [0, 1] as const) {
-      const p = { ...part, kind, active, released: active === 0 ? 1 as const : 0 as const }
-      const source = kind === 'button' ? 'input' : 'gpio'
-      expect(readParts([p], 'U1', [event(active, source)], 10)[0].state).toBe('on')
-      expect(readParts([p], 'U1', [event(p.released, source)], 10)[0].state).toBe('off')
-    }
-  })
-  it.each(['led', 'relay'] as const)('keeps %s unknown for Z and X', kind => {
-    for (const level of ['Z', 'X'] as const) expect(readParts([{ ...part, kind }], 'U1', [event(level)], 10)[0].state).toBe('unknown')
-  })
-  it('uses the newest event at the time and retains order and line copy', () => {
-    const parts: HumanIoPart[] = [
-      { ...part, ref: 'D1', active: 1 }, { ...part, ref: 'D2' },
-      { ...part, ref: 'K1', kind: 'relay', active: 1 }, { ...part, ref: 'K2', kind: 'relay' },
-      { ...part, ref: 'S1', kind: 'button', active: 1, released: 0 }, { ...part, ref: 'S2', kind: 'button' },
-      { ...part, ref: 'S3', kind: 'reset' },
-    ]
-    const readings = readParts(parts, 'U1', [{ ...event(1), at_ns: 20 }, event(0)], 20)
-    expect(readings.map(r => r.part.ref)).toEqual(parts.map(p => p.ref))
-    expect(readings[0].state).toBe('on')
-    expect(readParts([part], 'U1', [event(0)], 9)[0].state).toBe('unknown')
-    expect(readings.map(r => r.line)).toEqual(['On when GPIO2 is high', 'On when GPIO2 is low', 'Closed when GPIO2 is high', 'Closed when GPIO2 is low', 'Pulls GPIO2 high', 'Pulls GPIO2 low', 'Switches the device off and on'])
+
+  it('does not assign a scope color to an analog part without a GPIO', () => {
+    const readings = readParts([{ ...pot, ref: 'RV0', gpio: null }, pot], 'U1', [], 0)
+    expect(readings.map(reading => reading.scopeIndex)).toEqual([undefined, 1])
   })
 })

@@ -31,14 +31,16 @@ def path(run):
 
 def test_live_phases_and_cursors(running, caplog):
     store, _, client, run, ledger, state = running
+    assert "analog" not in run["scenario"]
     url = path(run)
     answer = client.get(url).json()
-    assert answer["phase"] == "waiting" and answer["injectable"] == []
+    assert answer["phase"] == "waiting" and answer["injectable"] == [] and answer["injectable_analog"] == []
     assert ledger.claim("local")["id"] == run["id"]
     assert client.get(url).json()["phase"] == "starting"
     state.begin(run["id"])
     on = client.get(url).json()
     assert on["phase"] == "on"
+    assert isinstance(on["injectable_analog"], list)
     assert on["injectable"] == Lab(store, "local").status(NAME, run["id"])["injectable"]
     ledger.append(run["id"], [{"at_ns": i, "kind": "gpio", "gpio": 32, "level": "Z"} for i in range(600)])
     ledger.record(run["id"], [], b"private serial")

@@ -244,6 +244,6 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
     firmwareTraceFrom: async (name: string, id: string, fromNs: number, signal?: AbortSignal): Promise<FirmwareTrace> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(id)}/trace?from_ns=${fromNs}&limit=${EVENTS_PER_PAGE}`, { signal })).json(),
     firmwareMarks: async (name: string, id: string, { fromNs, toNs }: { fromNs: number; toNs: number }, signal?: AbortSignal): Promise<FirmwareMarks> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(id)}/marks?from_ns=${fromNs}&to_ns=${toNs}`, { signal })).json(),
     firmwareExperiment: async (name: string, body: { expected: string; ref: string; scenario_id: string; kind: 'experiment'; source_run?: string }, signal?: AbortSignal): Promise<FirmwareRun> => (await request(`${projectPath(name)}/firmware/run`, { method: 'POST', body: JSON.stringify(body), signal })).json(),
-    firmwareInject: async (name: string, body: { expected: string; run_id: string; gpio: number; level: number }): Promise<{ queued: boolean }> => (await request(`${projectPath(name)}/firmware/inject`, { method: 'POST', body: JSON.stringify(body) })).json(),
+    firmwareInject: async (name: string, body: { expected: string; run_id: string; gpio: number; level?: 0 | 1; mv?: number }): Promise<{ queued: boolean }> => (await request(`${projectPath(name)}/firmware/inject`, { method: 'POST', body: JSON.stringify(body) })).json(),
   }
 }

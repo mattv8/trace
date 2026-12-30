@@ -18,6 +18,7 @@ import { MetaRow } from './MetaRow'
 import { useTheme } from './theme'
 import type { Project, RoutedPathResult } from './types'
 import { RoutePair, routeTone, routeWord } from './routedPathUi'
+import { needsRender, type RenderState } from './renderStatus'
 import './viewer.css'
 
 interface Props {
@@ -38,6 +39,10 @@ interface Props {
   onNet: (net: string) => void
   field?: FieldView
   canRun?: boolean
+  renderState?: RenderState
+  renderStarting?: boolean
+  unreachable?: boolean
+  onUpdateRenders?: () => void
   onConnectGenerator?: (target: GeneratorTarget) => void
   /** Opens Visualization in the inspector, where the result is chosen. */
   onOpenResults?: () => void
@@ -55,6 +60,13 @@ const zoomLimits = (tab: string) => ({ min: 0.25, max: tab === 'PCB' ? 40 : 8 })
 /** A chosen place keeps this distance from the edges of the free canvas. */
 const PLACE_MARGIN_PX = 32
 const homeViewport: Viewport = { zoom: 1, x: 0, y: 0 }
+const renderPills = {
+  outdated: { text: 'Render out of date', tone: 'warning', updating: false },
+  missing: { text: 'No render yet', tone: 'warning', updating: false },
+  failed: { text: 'Render failed', tone: 'fail', updating: false },
+  queued: { text: 'Queued', tone: 'info', updating: true },
+  running: { text: 'Rendering', tone: 'info', updating: true },
+} as const
 
 export function routeAnnouncement(previous: { route: RoutedPathResult | null; name: string; revision: string }, current: { route: RoutedPathResult | null; name: string; revision: string; selectedNet: string }): string | null {
   if (current.route && current.route !== previous.route) return `Showing route ${current.route.from_pad} to ${current.route.to_pad} on Layout`
@@ -75,7 +87,7 @@ function overlayInsets(canvas: DOMRect): Insets {
   return insets
 }
 
-export default function Viewer({ tab, project, selected, onSelect, onMark = onSelect, selectedNet, chosenNet, onNet, layout: savedLayout, latest, load, highlightedRefs = [], viewPanel, field, canRun = false, onConnectGenerator, onOpenResults, route = null, inspectorOpen = false, onRouteDetails, onClearRoute }: Props) {
+export default function Viewer({ tab, project, selected, onSelect, onMark = onSelect, selectedNet, chosenNet, onNet, layout: savedLayout, latest, load, highlightedRefs = [], viewPanel, field, canRun = false, renderState, renderStarting = false, unreachable = false, onUpdateRenders, onConnectGenerator, onOpenResults, route = null, inspectorOpen = false, onRouteDetails, onClearRoute }: Props) {
   const [phone, setPhone] = useState(() => typeof window !== 'undefined' && !!window.matchMedia?.('(max-width: 719px)').matches)
   useEffect(() => {
     const media = window.matchMedia('(max-width: 719px)')
@@ -128,6 +140,18 @@ export default function Viewer({ tab, project, selected, onSelect, onMark = onSe
   const pinch = useRef<{ distance: number; x: number; y: number } | null>(null)
   const suppressClick = useRef(false)
   const canvasRef = useRef<HTMLDivElement>(null)
+  const effectiveRenderState = latest && renderState ? renderStarting && needsRender(renderState) ? 'queued' : renderState : null
+  const pill = effectiveRenderState && effectiveRenderState in renderPills ? renderPills[effectiveRenderState as keyof typeof renderPills] : null
+  const renderButtonFocused = useRef(false)
+  const hadRenderButton = useRef(!!pill && canRun && !!onUpdateRenders)
+  const hasRenderButton = !!pill && canRun && !!onUpdateRenders
+  useLayoutEffect(() => {
+    if (hadRenderButton.current && !hasRenderButton && renderButtonFocused.current) {
+      if (document.activeElement === document.body || !document.activeElement) canvasRef.current?.closest('.viewer-stage')?.querySelector<HTMLElement>('#zoom-controls button')?.focus()
+      renderButtonFocused.current = false
+    }
+    hadRenderButton.current = hasRenderButton
+  }, [hasRenderButton])
   const hintRef = useRef<HTMLDivElement>(null)
   const modelControls = useRef<ModelControls | null>(null)
   const key = `${project.name}:${project.revision}:${job?.id ?? ''}:${file ?? ''}`
@@ -272,7 +296,7 @@ export default function Viewer({ tab, project, selected, onSelect, onMark = onSe
   const isBare = hasTraces && !layered
   const fallback = !layered && !hasTraces && !showAsset && (!file || !!error)
   const width = Math.max(project.design.width || 0, 1), height = Math.max(project.design.height || 0, 1)
-  const missingRenders = job ? 'No render available for this view.' : 'No renders for this revision. Update renders is available from the top bar on the latest revision.'
+  const missingRenders = job ? 'No render available for this view.' : latest ? 'No renders for this revision.' : 'No renders for this revision. Return to the latest revision to update renders.'
   const kicadSource = isBare ? [] : layered ? ['KiCad render', ...(layers.adapted ? ['colours adapted for light mode'] : []), ...(layout.flipped ? ['Bottom view, mirrored'] : [])] : showAsset ? [file === 'board.glb' ? 'KiCad 3D render' : file === 'top.png' ? 'KiCad top image' : 'KiCad render'] : fallback ? ['Design diagram', 'not a KiCad render'] : ['Loading render…']
   const drawsResults = hasTraces || showsResults && showAsset && file === 'board.glb'
   const hidesKicad = tab === '3D' ? drawsResults && !!picture && !picture.missing : hasTraces && layered
@@ -313,7 +337,7 @@ export default function Viewer({ tab, project, selected, onSelect, onMark = onSe
     {isBare && !isOlder && <p className="banner field-board-note" data-tone="info">{missingRenders}</p>}
     <div ref={canvasRef} className="viewer-canvas" data-viewer-canvas={tab.toLowerCase()} tabIndex={-1} style={{ touchAction: layered || zoom !== 1 ? 'none' : 'pan-y' }}
       onPointerDownCapture={event => {
-        if (tab === '3D' && modelControls.current || (event.target as Element).closest('.popover')) return
+        if (tab === '3D' && modelControls.current || (event.target as Element).closest('.popover, #viewer-render-update')) return
         pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY })
         if (pointers.current.size === 2) {
           const [a, b] = [...pointers.current.values()]
@@ -356,6 +380,24 @@ export default function Viewer({ tab, project, selected, onSelect, onMark = onSe
       {layersPending && <div className="empty-state viewer-loading" role="status">Loading render…</div>}
       {layersFailed && <p className="viewer-notice" role="status">Could not load the board layers. Retry them in the View panel.</p>}
       {!layered && !hasTraces && !showAsset && !fallback && <div className="empty-state viewer-loading" role="status">Loading render…</div>}
+      {pill && (hasRenderButton ? <button id="viewer-render-update" type="button" className="render-update viewer-render-update"
+        data-viewer-render-update={effectiveRenderState} data-rendering={pill.updating ? 'true' : undefined}
+        aria-disabled={pill.updating || unreachable}
+        aria-label={pill.updating ? `${pill.text} ${project.name}` : unreachable ? `${pill.text}, can’t reach server` : `${pill.text}, update renders for ${project.name}`}
+        title={pill.updating ? `${pill.text} ${project.name}` : unreachable ? 'Can’t reach server' : `Update renders for ${project.name}`}
+        onFocus={() => { renderButtonFocused.current = true }}
+        onBlur={event => {
+          if (event.relatedTarget !== null) renderButtonFocused.current = false
+          else {
+            const button = event.currentTarget
+            queueMicrotask(() => { if (hadRenderButton.current && document.activeElement !== button) renderButtonFocused.current = false })
+          }
+        }}
+        onClick={() => { if (!pill.updating && !unreachable) onUpdateRenders?.() }}>
+        <span className="badge" data-status={pill.tone} data-variant="tag">{pill.updating && <span className="spinner" aria-hidden="true" />}{pill.text}</span>
+      </button> : <span id="viewer-render-update" className="viewer-render-pill" data-viewer-render-update={effectiveRenderState}>
+        <span className="badge" data-status={pill.tone} data-variant="tag">{pill.updating && <span className="spinner" aria-hidden="true" />}{pill.text}</span>
+      </span>)}
       <span className="viewer-canvas-source"><MetaRow items={source} /></span>
       {tab === '3D' && showsResults && modelFailed && !fallback && <p className="viewer-notice" role="status">{failedModel.message}</p>}
       {!hasTraces && (revisionNote || modelNets.note) && <div className="field-note">

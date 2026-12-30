@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 import uuid
 from collections.abc import Collection, Iterator
@@ -16,7 +17,6 @@ from pathlib import Path
 SOURCE_FILES = ("design.json", "board.kicad_pro", "board.kicad_sch", "board.kicad_pcb")
 NO_CONNECT_HISTORY_LIMIT = 32
 HISTORY_LIMIT = 200
-REVISION_CREATION_TIMES_LIMIT = 11
 UNREVIEWED_KEYS = frozenset({"evidence", "notes"})
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 IDENTIFIER = re.compile(r"[0-9a-f]{32}\Z")
@@ -42,9 +42,16 @@ def _read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _is_regular_file(path: Path) -> bool:
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
 def _attribution_created_at(directory):
     attribution = directory / "attribution.json"
-    if not attribution.is_symlink():
+    if _is_regular_file(attribution):
         try:
             receipt = _read_json(attribution)
             seconds = receipt.get("created_at") if isinstance(receipt, dict) else None
@@ -69,7 +76,7 @@ def _created_at(directory, manifest):
 
 def _time_manifest(directory):
     manifest_path = directory / "manifest.json"
-    if manifest_path.is_symlink():
+    if not _is_regular_file(manifest_path):
         return None
     try:
         manifest = _read_json(manifest_path)
@@ -82,6 +89,11 @@ def _time_manifest(directory):
 
 
 def _revision_created_at(directory):
+    try:
+        if not stat.S_ISDIR(os.lstat(directory).st_mode):
+            return None
+    except OSError:
+        return None
     manifest = _time_manifest(directory)
     if manifest is None:
         return None
@@ -223,6 +235,7 @@ class Store:
     def __init__(self, root: Path):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._created_at_cache: dict[str, tuple[tuple[int | None, int | None], str | None]] = {}
 
     def _project(self, name):
         return self.root / "projects" / _slug(name)
@@ -296,12 +309,52 @@ class Store:
             "jobs": [job for job, _ in jobs],
         }
         if include_revision_created_at:
-            recent = head["history"][:REVISION_CREATION_TIMES_LIMIT]
-            revisions = recent if selected in recent else [*recent, selected]
-            result["revision_created_at"] = {
-                item: _revision_created_at(self._project(name) / "revisions" / item)
-                for item in revisions if isinstance(item, str) and IDENTIFIER.fullmatch(item)
-            }
+            indexed = head.get("created_at")
+            indexed = indexed if isinstance(indexed, dict) else {}
+            times = {}
+            legacy_count = 0
+            for item in head["history"]:
+                if not isinstance(item, str) or not IDENTIFIER.fullmatch(item):
+                    continue
+                value = indexed.get(item)
+                if item in indexed and (value is None or isinstance(value, str)):
+                    times[item] = value
+                    continue
+                legacy_count += 1
+                if legacy_count > HISTORY_LIMIT and item != selected:
+                    continue
+                directory = self._project(name) / "revisions" / item
+                try:
+                    is_directory = stat.S_ISDIR(os.lstat(directory).st_mode)
+                except OSError:
+                    is_directory = False
+                if not is_directory:
+                    times[item] = None
+                    self._created_at_cache.pop(str(directory), None)
+                    continue
+                stamps = []
+                for filename in ("manifest.json", "attribution.json"):
+                    try:
+                        info = os.lstat(directory / filename)
+                        stamps.append(info.st_mtime_ns if stat.S_ISREG(info.st_mode) else None)
+                    except OSError:
+                        stamps.append(None)
+                fingerprint = (stamps[0], stamps[1])
+                cached = self._created_at_cache.get(str(directory))
+                if cached is None or cached[0] != fingerprint:
+                    if (item == selected and _is_regular_file(directory / "manifest.json")
+                            and isinstance(manifest, dict) and isinstance(manifest.get("digests"), dict)
+                            and isinstance(manifest.get("findings"), list)):
+                        try:
+                            created = _created_at(directory, manifest)
+                        except OverflowError:
+                            created = _attribution_created_at(directory)
+                    else:
+                        created = _revision_created_at(directory)
+                    cached = (fingerprint, created)
+                    self._created_at_cache[str(directory)] = cached
+                times[item] = cached[1]
+            result["revision_created_at"] = times
         return result
 
     def source(self, name: str, revision: str) -> Path:
@@ -460,10 +513,13 @@ class Store:
                 if attribution is not None:
                     _sync_directory(revisions)
                 history = [revision] + (head["history"] if head else [])
+                created_at = head.get("created_at") if head else None
+                created_at = dict(created_at) if isinstance(created_at, dict) else {}
+                created_at[revision] = manifest["created_at"]
                 fd, head_temp = tempfile.mkstemp(prefix=".head-", dir=self._project(name))
                 try:
                     with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                        json.dump({"revision": revision, "history": history}, stream)
+                        json.dump({"revision": revision, "history": history, "created_at": created_at}, stream)
                         if attribution is not None:
                             stream.flush()
                             os.fsync(stream.fileno())

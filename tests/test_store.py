@@ -140,7 +140,7 @@ def test_stale_save_raises_revision_conflict(store):
     assert isinstance(error.value, RuntimeError)
 
 
-def test_inspect_revision_creation_times_are_bounded_and_opt_in(store, monkeypatch):
+def test_inspect_revision_creation_times_cover_history_and_are_opt_in(store, monkeypatch):
     from tracecad import store as module
 
     revisions = []
@@ -161,6 +161,11 @@ def test_inspect_revision_creation_times_are_bounded_and_opt_in(store, monkeypat
     (broken / "attribution.json").write_text("{")
     malformed = store.source("board", revisions[-4])
     (malformed / "manifest.json").write_text("{")
+    head_path = store._project("board") / "head.json"
+    head = json.loads(head_path.read_text())
+    for revision in revisions[-4:-1]:
+        head["created_at"].pop(revision)
+    head_path.write_text(json.dumps(head))
 
     assert "revision_created_at" not in store.inspect("board")
     reads = []
@@ -175,14 +180,14 @@ def test_inspect_revision_creation_times_are_bounded_and_opt_in(store, monkeypat
     result = store.inspect("board", oldest, include_revision_created_at=True)
     times = result["revision_created_at"]
     assert result["history"] == revisions[::-1]
-    assert set(times) == set(revisions[-11:] + [oldest])
+    assert set(times) == set(revisions)
     assert times[revisions[-1]] is not None
     assert times[revisions[-2]] == "2020-09-13T12:26:40+00:00"
     assert times[revisions[-3]] is None
     assert times[revisions[-4]] is None
     assert times[oldest] is not None
-    assert set(reads) == set(times)
-    assert len(reads) == len(times) + 1
+    assert set(reads) == {oldest, *revisions[-4:-1]}
+    assert len(reads) == 4
 
 
 def test_inspect_ignores_invalid_sibling_ids_in_creation_times(store):
@@ -204,11 +209,92 @@ def test_list_overflow_does_not_use_attribution_but_picker_does(store):
     manifest["created_at"] = "0001-01-01T00:00:00+01:00"
     manifest_path.write_text(json.dumps(manifest))
     (directory / "attribution.json").write_text('{"created_at": 1600000000}')
+    head_path = store._project("board") / "head.json"
+    head = json.loads(head_path.read_text())
+    head["created_at"].pop(revision)
+    head_path.write_text(json.dumps(head))
 
     assert store.list()[0]["modified_at"] is None
     assert store.inspect("board", include_revision_created_at=True)["revision_created_at"][revision] == (
         "2020-09-13T12:26:40+00:00"
     )
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_revision_creation_time_reads_are_bounded(store, monkeypatch, legacy):
+    from tracecad import store as module
+
+    revisions = []
+    for width in range(225):
+        revisions.append(store.save({"name": "board", "width": width}, revisions[-1] if revisions else None)["revision"])
+    if legacy:
+        head_path = store._project("board") / "head.json"
+        head = json.loads(head_path.read_text())
+        head.pop("created_at")
+        head_path.write_text(json.dumps(head))
+    reads = []
+    read_json = module._read_json
+
+    def record_read(path):
+        if path.name == "manifest.json":
+            reads.append(path)
+        return read_json(path)
+
+    monkeypatch.setattr(module, "_read_json", record_read)
+    result = store.inspect("board", revisions[0], include_revision_created_at=True)
+    assert len(reads) == (module.HISTORY_LIMIT + 1 if legacy else 1)
+    assert len(result["revision_created_at"]) == (module.HISTORY_LIMIT + 1 if legacy else 225)
+    reads.clear()
+    store.inspect("board", revisions[0], include_revision_created_at=True)
+    assert len(reads) == 1
+
+
+@pytest.mark.parametrize("entry", ["manifest.json", "attribution.json", "directory"])
+def test_revision_creation_time_rejects_symlinks(tmp_path, entry):
+    from tracecad.store import _revision_created_at
+
+    directory = tmp_path / "revision"
+    directory.mkdir()
+    (directory / "manifest.json").write_text('{"digests": {}, "findings": []}')
+    target = tmp_path / "target"
+    if entry == "directory":
+        directory.rename(target)
+        directory.symlink_to(target, target_is_directory=True)
+    else:
+        target.write_text('{"digests": {}, "findings": [], "created_at": 1600000000}')
+        path = directory / entry
+        path.unlink(missing_ok=True)
+        path.symlink_to(target)
+    assert _revision_created_at(directory) is None
+
+
+@pytest.mark.parametrize("entry", ["manifest.json", "attribution.json"])
+def test_revision_creation_time_rejects_non_regular_files(tmp_path, entry):
+    import os
+
+    from tracecad.store import _revision_created_at
+
+    directory = tmp_path / "revision"
+    directory.mkdir()
+    (directory / "manifest.json").write_text('{"digests": {}, "findings": []}')
+    path = directory / entry
+    path.unlink(missing_ok=True)
+    os.mkfifo(path)
+    assert _revision_created_at(directory) is None
+
+
+def test_legacy_revision_creation_time_cache_invalidates(store):
+    revisions = []
+    for width in range(2):
+        revisions.append(store.save({"name": "board", "width": width}, revisions[-1] if revisions else None)["revision"])
+    head_path = store._project("board") / "head.json"
+    head = json.loads(head_path.read_text())
+    head["created_at"].pop(revisions[0])
+    head_path.write_text(json.dumps(head))
+    assert store.inspect("board", include_revision_created_at=True)["revision_created_at"][revisions[0]]
+    manifest_path = store._project("board") / "revisions" / revisions[0] / "manifest.json"
+    manifest_path.write_text("{")
+    assert store.inspect("board", include_revision_created_at=True)["revision_created_at"][revisions[0]] is None
 
 
 def test_firmware_write_rejects_superseded_or_damaged_design(store):

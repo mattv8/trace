@@ -115,6 +115,25 @@ def test_patch_series_lists_every_patch_once():
     assert all((directory / entry).is_file() for entry in entries)
 
 
+def test_live_analog_patch_is_listed_and_defines_opt_in_property():
+    name = "0032-esp32-live-analog-control.patch"
+    directory = ROOT / "patches"
+    assert name in split_series((directory / "series").read_bytes())
+    raw = (directory / name).read_bytes()
+    assert b"\r" not in raw
+    patch = raw.decode("utf-8")
+    assert 'DEFINE_PROP_BOOL("lab-live-analog", Esp32GpioState, lab_live_analog, false)' in patch
+    paths = (
+        "hw/gpio/esp32_gpio.c",
+        "include/hw/gpio/esp32_gpio.h",
+        "tests/qtest/trace-esp32-sens-test.c",
+    )
+    for path in paths:
+        assert f"diff --git a/{path} b/{path}\n" in patch
+        assert f"--- a/{path}\n+++ b/{path}\n@@ " in patch
+    assert patch.count("diff --git ") == len(paths)
+
+
 def test_series_rejects_crlf_and_padded_entries():
     assert split_series(b"") == []
     assert split_series(b"# note\na.patch\n") == ["# note", "a.patch"]

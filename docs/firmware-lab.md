@@ -152,6 +152,9 @@ runs have to be repeated.
 
 The **Lab** tab has two parts, **Firmware** and **Circuit**. This section covers
 **Firmware**. Each microcontroller on the design has a device record there.
+The idle device panel contains **Power on**, **Record** and **Scenarios**.
+Powering on opens a full-width live bench; powering off restores the idle panel
+and **Runs**. A completed run's **Checks** appear prominently with its details.
 
 - **Upload firmware** takes `bootloader.bin`, `partitions.bin` and `firmware.bin`,
   which PlatformIO writes into `.pio/build/<environment>/`. It also takes one raw
@@ -182,15 +185,22 @@ The **Lab** tab has two parts, **Firmware** and **Circuit**. This section covers
   is not known is drawn dashed. The lanes end where the record ends. In a long
   record, **Show** picks a part of 100, 10, 1 or 0.1 seconds around the slider. A
   filled band means that the level changes too fast to draw at this width: choose
-  a shorter part. While the device is on, you see its last 60 seconds. The whole
-  record opens when it is off.
-- **Lamps, relays and buttons** are found from the design. LEDs and buttons are
-  recognised by their KiCad footprint library (`LED_`, `Button_Switch_`). Relays
-  are recognised by their library (`Relay_`) or by a built-in photo-relay model.
-  Each part is traced to a pin directly or through one resistor. A part that
-  cannot be traced shows the reason. Its state follows the pin level, so a lamp
-  that is on does not show that the part works. While the device is on, buttons
-  can be pressed. Holding BOOT while powering on is not supported.
+  a shorter part. While the device is on, **Show** selects **Last 10 s** or
+  **Last 60 s**, and analog voltages have their own lanes. The whole record opens
+  when it is off.
+- **Board I/O** finds LEDs, relays, buttons, reset switches and supported ADC1
+  analog inputs from the design. LEDs and buttons are recognised by their KiCad
+  footprint library (`LED_`, `Button_Switch_`), relays by their library
+  (`Relay_`) or a built-in photo-relay model, and analog inputs from
+  potentiometers, voltage dividers, thermistors, photoresistors, USB-C CC pins
+  and analog sensor nets on GPIO 32–39. Each part is traced to a pin directly or
+  through one resistor. Untraced parts are omitted from the page while
+  `firmware_capabilities` keeps their `reason`. A part's state follows the pin
+  level, so a lamp that is on does not show that the part works. While the
+  device is on, buttons can be pressed using the whole card; **Restart** is also
+  a whole-card button. Supported analog inputs offer sliders and presets. The
+  live **Serial output** is flat. Holding BOOT while powering on is not
+  supported.
 - **Scenarios** are written by agents (see [Run a scenario](#run-a-scenario)).
   The page runs them with **Run**. It does not write them. A scenario of more than
   60 seconds of chip time cannot qualify anything, so its button is **Run as
@@ -373,6 +383,8 @@ to check, its checks are unknown. Its record is complete.
 
 Every mutation requires the current `expected` revision. Run provenance binds
 the design, revision, MCU, firmware hash, scenario, engine and origin.
+Optional scenario `title` and `summary` are display metadata, stored separately
+from the hashed scenario; changing them does not change the scenario digest.
 Experiments use `kind="experiment"` and do not qualify. They run a saved scenario
 for as long as you like. With a `source_run` they repeat that run's firmware and
 scenario unchanged. Interactive input is available through the

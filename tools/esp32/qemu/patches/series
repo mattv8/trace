@@ -29,3 +29,4 @@
 0029-esp32-hold-clear-audit.patch
 0030-esp32-lab-uart.patch
 0031-icount-no-warp-inside-virtual-timer-callback.patch
+0032-esp32-live-analog-control.patch

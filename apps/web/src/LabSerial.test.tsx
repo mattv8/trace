@@ -21,6 +21,25 @@ it('renders escaped plain text while the terminal loads', () => {
   expect(html).toContain('A note')
 })
 
+it('keeps the terminal mounted and shows one empty note', () => {
+  const props = { allowed: true, live: true, caption: '', resolvedTheme: 'light' as const, text: '', linked: true }
+  const html = renderToStaticMarkup(createElement(LabSerial, { ...props, note: 'Awaiting output.' }))
+  expect(html).toContain('data-linked="true"')
+  expect(html).toContain('data-serial-layer')
+  expect(html.match(/Awaiting output\./g)).toHaveLength(1)
+  expect(renderToStaticMarkup(createElement(LabSerial, props))).toContain('Nothing printed yet.')
+  expect(renderToStaticMarkup(createElement(LabSerial, { ...props, isLoading: true }))).not.toContain('Nothing printed yet.')
+})
+
+it('does not claim paginated output is empty while a part loads or fails', () => {
+  const props = { allowed: true, live: false, caption: '', resolvedTheme: 'light' as const, text: '' }
+  const pages = { part: 1, count: 2, wanted: 1, hasProblem: false, onPart: () => {} }
+  for (const hasProblem of [false, true]) {
+    const html = renderToStaticMarkup(createElement(LabSerial, { ...props, pages: { ...pages, hasProblem } }))
+    expect(html).not.toContain('No serial output stored.')
+  }
+})
+
 it('renders a text that grows, and the parts of a long one', () => {
   const tail = appendSerial(EMPTY_TAIL, 0, new TextEncoder().encode('\x1b[31mready\x1b[0m'))
   expect(renderToStaticMarkup(createElement(LabSerial, { allowed: true, live: true, caption: 'As printed', resolvedTheme: 'light', tail }))).toContain('<pre class="sr-only">ready</pre>')

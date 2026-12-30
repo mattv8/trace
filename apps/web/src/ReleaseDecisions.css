@@ -1,10 +1,18 @@
+#release-decision-items {
+  container: release-decisions / inline-size;
+}
+
 .release-decision-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3) var(--space-5);
   border-top: 1px solid var(--color-border);
   padding-block: var(--space-3);
 }
 
-.release-decision-item > p, .release-decision-details {
+.release-decision-main {
   max-width: 78ch;
+  min-width: 0;
 }
 
 [data-release-decision] {
@@ -16,10 +24,6 @@
 .release-decision-item label {
   display: grid;
   gap: var(--space-2);
-}
-
-.release-decision-item form {
-  max-width: 78ch;
 }
 
 .release-decision-item p,
@@ -61,4 +65,63 @@
   width: 100%;
   min-width: 0;
   max-width: 100%;
+}
+
+.release-decision-visual {
+  margin: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-pane);
+  background: var(--color-editor);
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.release-decision-visual-head,
+.release-decision-visual-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.release-decision-svg {
+  width: 100%;
+  max-width: 480px;
+  overflow: visible;
+  color: var(--color-text-secondary);
+}
+
+.release-decision-svg text { fill: currentColor; font-size: var(--text-xs); }
+.risk-axis, .risk-tick { fill: none; stroke: var(--color-text-secondary); stroke-width: 1.5; }
+.risk-dashed { stroke-dasharray: 4 3; }
+.risk-dotted { stroke-dasharray: 1 3; }
+.risk-band { fill: color-mix(in srgb, var(--color-text-secondary) 18%, transparent); }
+.risk-ref-line { fill: none; stroke: var(--color-text); stroke-width: 1.75; }
+.risk-hatch { stroke: var(--color-text-secondary); stroke-width: 1; }
+.risk-marker { fill: var(--color-editor); stroke: var(--color-text); stroke-width: 1.5; }
+.risk-warning { fill: var(--color-warning); stroke: var(--color-warning); }
+.risk-warning-line { fill: none; stroke: var(--color-warning); stroke-width: 2; }
+.risk-configured { fill: none; stroke: var(--color-text-secondary); stroke-width: 1; }
+.risk-shade { fill: color-mix(in srgb, var(--color-warning) 20%, transparent); }
+.release-decision-caption { color: var(--color-text-secondary); }
+.release-decision-kv { margin: 0; }
+.release-decision-fw-checks { display: grid; gap: var(--space-2); padding: 0; margin: 0; list-style: none; }
+.release-decision-fw-check { display: grid; gap: var(--space-1); min-width: 0; }
+
+@container release-decisions (min-width: 880px) {
+  .release-decision-item[data-has-visual='true'] {
+    grid-template-columns: minmax(0, 78ch) minmax(300px, 1fr);
+    align-items: start;
+  }
+  .release-decision-visual { max-width: 560px; }
+}
+
+@media (forced-colors: active) {
+  .risk-band, .risk-shade { fill: transparent; stroke: currentColor; }
+  .risk-warning { fill: currentColor; stroke: currentColor; }
+  .risk-marker { fill: transparent; stroke: currentColor; }
+  .risk-warning-line, .risk-configured, .risk-tick, .risk-axis, .risk-hatch, .risk-ref-line { stroke: currentColor; }
 }

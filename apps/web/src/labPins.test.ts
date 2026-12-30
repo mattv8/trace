@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { analogPath, buildLanes, levelAt, levelWord, partLengths, seconds, shownRange, ticks, voltageAt, type PinEvent } from './labPins'
+import { analogPath56, analogY56, buildLanes, formatScaledVoltage, levelAt, levelWord, partLengths, seconds, shownRange, ticks, voltageAt, type PinEvent } from './labPins'
 
 const S = 1_000_000_000
 const events: PinEvent[] = [
@@ -31,10 +31,12 @@ describe('pin lanes', () => {
     expect(lanes.analog.map(lane => lane.key)).toEqual(['34-analog'])
   })
   it('draws scaled voltage steps held to the playhead', () => {
-    expect(analogPath([{ at_ns: 0, mv: 0 }, { at_ns: 5, mv: 1000 }, { at_ns: 8, mv: 3300 }], 10, 10))
-      .toBe('M 0 28 H 500 V 20.727272727272727 H 800 V 4 H 1000')
-    expect(analogPath([], 10, 10)).toBe('')
-    expect(analogPath([{ at_ns: 5, mv: 0 }], 4, 10)).toBe('')
+    expect(analogPath56([], 10, 10)).toBe('')
+    expect(analogPath56([{ at_ns: 5, mv: 0 }], 4, 10)).toBe('')
+    expect([analogY56(-1), analogY56(1650), analogY56(4000)]).toEqual([50, 28, 6])
+    expect(analogPath56([{ at_ns: 0, mv: 0 }, { at_ns: 5, mv: 3300 }], 10, 10)).toBe('M 0 50 H 500 V 6 H 1000')
+    expect(formatScaledVoltage(2000, { unit: '%', factor: 0.01 })).toBe('20%')
+    expect(formatScaledVoltage(2000, { unit: 'V', factor: 0.001, source_net: 'NET' })).toBe('2.00 V NET')
   })
   it('finds the latest level by pin and kind, including unknown states', () => {
     expect(levelAt(events, 25, 4)).toBeUndefined()

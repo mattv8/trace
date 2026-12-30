@@ -58,6 +58,9 @@ def test_cross_project_reuse_links_image_and_copies_scenarios(setup):
     image = register(client, source_revision)
     for number in range(5):
         scenario(client, source_revision, {"id": f"scenario-{number}", "end_ns": 100})
+    ledger = ledger_for(store, NAME)
+    saved = ledger.snapshot(source_revision)["scenarios"]["U1"]["scenario-0"]["scenario"]
+    ledger.save_scenario(source_revision, "U1", saved, title="Source")
     run = client.post(f"{BASE}/run", json={
         "expected": source_revision, "ref": "U1", "scenario_id": "scenario-0",
     })
@@ -72,6 +75,9 @@ def test_cross_project_reuse_links_image_and_copies_scenarios(setup):
     result = response.json()
     assert result["image"] == image
     assert result["copied"] == [f"scenario-{number}" for number in range(5)]
+    assert ledger_for(store, "firmware-destination").scenario_notes(destination)["U1"]["scenario-0"] == {
+        "title": "Source",
+    }
     assert result["additional_bytes"]["image_bytes"] == 0
     assert (ledger_for(store, NAME).root / "images" / image).stat().st_ino == (
         ledger_for(store, "firmware-destination").root / "images" / image
@@ -274,6 +280,9 @@ def historical(setup):
 def test_history_and_reuse_preserve_evidence(historical):
     store, _, old, head, client, image, run = historical
     lab = Lab(store, "local")
+    ledger = ledger_for(store, NAME)
+    saved = ledger.snapshot(old)["scenarios"]["U1"]["pulses"]["scenario"]
+    ledger.save_scenario(old, "U1", saved, summary="Reused")
     before = lab.qualification(NAME, old)
     history = client.get(f"{BASE}/history").json()
     assert history["revision"] == head and history["older"] == [run]
@@ -291,6 +300,7 @@ def test_history_and_reuse_preserve_evidence(historical):
     caps = client.get(f"{BASE}/capabilities").json()
     assert caps["assignments"]["U1"]["image"] == image
     assert "pulses" in caps["scenarios"]["U1"]
+    assert caps["scenario_notes"]["U1"]["pulses"] == {"summary": "Reused"}
     assert caps["uploads"]["U1"]["from_revision"] == old
     assert caps["runs"] == []
     assert client.post(f"{BASE}/start", json={"expected": head, "ref": "U1"}).status_code == 200

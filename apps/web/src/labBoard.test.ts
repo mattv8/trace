@@ -48,11 +48,11 @@ describe('lab board helpers', () => {
     expect(result[0].y).toBeLessThan(8)
   })
   it('names states, all kinds and bottom parts', () => {
-    for (const kind of ['led', 'relay', 'button', 'reset'] as const) {
+    for (const kind of ['led', 'relay', 'button', 'reset', 'analog'] as const) {
       expect(markName({ reading: { ...reading, part: { ...part, kind } }, box: board.parts[0], side: 'top' })).toBe('K1 AQY212S: Closed. Closed when GPIO25 is high.')
     }
     expect(markName({ reading, box: board.parts[0], side: 'bottom' })).toBe('K1 AQY212S: Closed. Closed when GPIO25 is high. On the bottom side.')
-    expect(markName({ reading: { ...reading, state: 'untraced', word: 'Not traced', line: 'No path' }, box: board.parts[0], side: 'top' })).toBe('K1 AQY212S: Not traced. No path')
+    expect(markName({ reading: { ...reading, state: 'unknown', word: 'Unknown', line: 'No path' }, box: board.parts[0], side: 'top' })).toBe('K1 AQY212S: Unknown. No path.')
     expect(markName({ reading: { ...reading, part: { ...part, kind: 'reset' }, word: '', line: 'Switches the device off and on' }, box: board.parts[0], side: 'top' })).toBe('K1 AQY212S: Switches the device off and on.')
   })
 })

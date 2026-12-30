@@ -11,7 +11,7 @@ from typing import Annotated, Literal
 from anyio import CapacityLimiter, current_time, sleep, to_thread
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from starlette.concurrency import run_in_threadpool
 
 from tracecad.esp32.flash import (
@@ -96,6 +96,8 @@ class Build(Target):
 
 class ScenarioInput(Target):
     scenario: dict
+    title: Annotated[str, Field(max_length=120)] | None = None
+    summary: Annotated[str, Field(max_length=500)] | None = None
 
 
 class Run(Target):
@@ -127,7 +129,14 @@ class Inject(Payload):
     expected: Revision
     run_id: Revision
     gpio: Annotated[int, Field(ge=0, le=39)]
-    level: Annotated[int, Field(ge=0, le=1)]
+    level: Annotated[int, Field(strict=True, ge=0, le=1)] | None = None
+    mv: Annotated[int, Field(strict=True, ge=0, le=3300)] | None = None
+
+    @model_validator(mode="after")
+    def valid_input(self):
+        if (self.level is None) == (self.mv is None) or (self.mv is not None and not 32 <= self.gpio <= 39):
+            raise ValueError("provide exactly one valid digital or analog input")
+        return self
 
 
 class ExceptionInput(Target):

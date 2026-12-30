@@ -7,6 +7,22 @@ import type { createApi } from './api'
 import type { Project, ReleaseDecisionsView } from './types'
 import { createTestPage, FakeNode } from './reactTestPage'
 
+test('connects active visuals to decision buttons but not history', () => {
+  const state = {
+    data: { revision: 'r1', fingerprint: 'fp', items: [
+      { id: 'sim', kind: 'simulation', title: 'Warning', detail: 'Detail', decision: null },
+      { id: 'other', kind: 'simulation', title: 'Other', detail: 'Detail', decision: null },
+    ], history: [{ id: 'd1', item_id: 'sim', kind: 'risk', reason: 'Known', author: { kind: 'person' }, created: '2026-01-01', revision: 'r1' }],
+    visuals: { sim: { type: 'parameter_range', ref: 'U1', part_label: 'Part', parameter: 'voltage', unit: 'V', basis: 'fact', low: 0, high: 1, typical: null, points: [] } } },
+    error: '', loading: false, saving: false, reload: vi.fn(), record: vi.fn(), withdraw: vi.fn(),
+  } as ReleaseDecisionsState
+  const result = renderToStaticMarkup(<ReleaseDecisions state={state} readOnly={false} onChanged={() => {}} />)
+  expect(result.match(/data-has-visual="true"/g)).toHaveLength(1)
+  expect(result).toMatch(/aria-describedby="[^"]+ [^"]+-visual"/)
+  expect(result.slice(result.indexOf('id="release-decision-history"'))).not.toContain('data-risk-visual')
+  expect(result).not.toContain('·')
+})
+
 test('shows original finding and withdrawn history without edit actions for viewers', () => {
   const state = {
     data: {

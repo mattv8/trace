@@ -2,7 +2,6 @@ import { PROFILE_LABELS, SCOPE_ARIA_LABELS, displayVendor, legacyApprovalCause, 
 import type { GateAction, ReconciliationCaseStatus, ResolvedFabricationTarget, SimulationPrerequisite, SimulationReconciliation } from './types'
 
 const PROJECT_PLACEHOLDER = '[project]'
-const SHORT_REVISION_LENGTH = 12
 
 /** Kept identical to REVIEW_PROMPT in tracecad/review_prompt.py by tests/test_review_prompt.py. */
 export const REVIEW_PROMPT_TEMPLATE = `Review the release checks for my Trace project [project].
@@ -16,13 +15,13 @@ function oneLine(text: string): string {
   return text.replace(/\s+/g, ' ').trim()
 }
 
-function projectLabel(project: string, revision?: string): string {
+function projectLabel(project: string, revisionLabel?: string): string {
   const name = oneLine(project)
-  return revision ? `${name} (revision ${oneLine(revision).slice(0, SHORT_REVISION_LENGTH)})` : name
+  return revisionLabel ? `${name}, ${oneLine(revisionLabel)}` : name
 }
 
-export function buildReviewPrompt(project: string, revision?: string): string {
-  return REVIEW_PROMPT_TEMPLATE.replaceAll(PROJECT_PLACEHOLDER, () => projectLabel(project, revision))
+export function buildReviewPrompt(project: string, revisionLabel?: string): string {
+  return REVIEW_PROMPT_TEMPLATE.replaceAll(PROJECT_PLACEHOLDER, () => projectLabel(project, revisionLabel))
 }
 
 function bullet(label: string, text: string): string[] {
@@ -48,11 +47,11 @@ function reconciliationLines(reconciliation?: SimulationReconciliation | null): 
   ]
 }
 
-export function buildSimulationPrompt(project: string, revision: string | undefined, step: DisplayStep, reconciliation?: SimulationReconciliation | null, actions: GateAction[] = []): string {
+export function buildSimulationPrompt(project: string, revisionLabel: string | undefined, step: DisplayStep, reconciliation?: SimulationReconciliation | null, actions: GateAction[] = []): string {
   const { failedCases, skipped = [] } = step
   const detail = stepDetail(step)
   return [
-    `Resolve the circuit simulation blocker of my Trace project ${projectLabel(project, revision)}.`,
+    `Resolve the circuit simulation blocker of my Trace project ${projectLabel(project, revisionLabel)}.`,
     '',
     ...bullet('Status', statusWord(step.status)),
     ...bullet('Detail', legacyApprovalCause(detail) ? '' : detail),
@@ -83,11 +82,11 @@ function actionLines({ action, code, evidence_id, responsible, ref, refs = [], d
   return [`- ${oneLine(action)} (${oneLine(context)})`, ...details.map(detail => `  - ${oneLine(detail)}`)]
 }
 
-export function buildManufacturingPrompt(project: string, revision: string | undefined, actions: GateAction[], target?: Pick<ResolvedFabricationTarget, 'profile' | 'scope' | 'vendor'>): string {
+export function buildManufacturingPrompt(project: string, revisionLabel: string | undefined, actions: GateAction[], target?: Pick<ResolvedFabricationTarget, 'profile' | 'scope' | 'vendor'>): string {
   const vendor = target ? displayVendor(target) : null
   const context = target ? ` (${PROFILE_LABELS[target.profile]} profile${vendor ? `, vendor ${quoted(vendor)}` : ''}, ${SCOPE_ARIA_LABELS[target.scope]})` : ''
   return [
-    `Resolve the manufacturing rule blockers${context} of my Trace project ${projectLabel(project, revision)}.`,
+    `Resolve the manufacturing rule blockers${context} of my Trace project ${projectLabel(project, revisionLabel)}.`,
     '',
     ...actions.flatMap(actionLines),
     '',

@@ -89,7 +89,8 @@ def register_tools(expose, store, *, hosted: bool, upload_store: FirmwareUploadS
         """Inspect MCU inventory, assignments, scenarios and recent runs for a project revision. For the current
         revision, reusable lists each chip that lost its firmware to a change, with the older revision that has it:
         copy it with firmware_reuse. Use firmware_storage on account-backed servers to check reservations
-        and estimate space. Timed UART input requires an experiment; experiments lists the hosted adapters."""
+        and estimate space. io_guide describes traced parts and post-boot observations. Timed UART input
+        requires an experiment; experiments lists the hosted adapters."""
         from . import experiments
 
         found = lab.capabilities(name, revision)
@@ -174,13 +175,15 @@ def register_tools(expose, store, *, hosted: bool, upload_store: FirmwareUploadS
             return lab.reuse(name, expected, ref, from_revision, from_project=from_project, from_ref=from_ref, image=image)
 
     @expose
-    def firmware_scenario(name: str, expected: str, ref: str, scenario: dict) -> dict:
+    def firmware_scenario(name: str, expected: str, ref: str, scenario: dict, *,
+                          title: str | None = None, summary: str | None = None) -> dict:
         """Save a scenario: id, end_ns, observe_from_ns, inputs [{at_ns,gpio,level}], feedback
         [{output,input,delay_ns,inverted}], pulls {gpio:level}, and checks
         [{kind: pulse|quiet|level,gpio,level,min_ns?,max_ns?},
         {kind: serial,contains|excludes: text,after_ns?}]. analog [{at_ns,gpio,mv}] drives
         ADC1 GPIO 32–39 at 0–3300 mV. uart [{at_ns,uart:0,baud:115200,hex}] sends up to 1024 bytes
         in 64 ordered, non-overlapping 8N1 writes; hex is lowercase pairs. Times are virtual ns.
+        Optional title and summary are stored separately from the scenario digest. Returns warnings when applicable.
 
         By default firmware qualification checks for a passing scenario named functional; firmware_capabilities lists what is required.
         Pins read unknown until the firmware drives them, so set observe_from_ns after start-up; serial checks normally
@@ -190,7 +193,7 @@ def register_tools(expose, store, *, hosted: bool, upload_store: FirmwareUploadS
         Firmware that acts on MQTT or other HTTP services needs
         the command tracecad esp32 accept-network, which runs outside MCP and needs Docker (docs/esp32-lab.md in the
         Trace repository), or a test build that calls the same output code directly; say which one you used."""
-        return lab.scenario(name, expected, ref, scenario)
+        return lab.scenario(name, expected, ref, scenario, title=title, summary=summary)
 
     @expose
     def firmware_record(name: str, expected: str, ref: str, end_ns: ChipTimeNs = START_NS) -> dict:

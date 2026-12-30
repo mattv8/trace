@@ -10,10 +10,6 @@ type PreviewFile = NonNullable<ProjectPreview['file']>
 type LoadPreview = (name: string, jobId: string, file: PreviewFile) => Promise<Blob>
 interface Props { projects: ProjectSummary[]; load: LoadPreview; focusName: string; focusOnMount?: boolean; onFocusConsumed?: () => void; notice?: string; noticeTone?: 'warning' | 'info'; hidden?: boolean; accountMode?: boolean; onUpdateRender?: (project: ProjectSummary) => void; startingRenders?: Readonly<Record<string, boolean>>; queuedRenders?: Readonly<Record<string, QueuedHomeRender>>; renderErrors?: Readonly<Record<string, string>>; renderAnnouncement?: string; unreachable?: boolean }
 
-function RefreshIcon() {
-  return <svg width="12" height="12" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M16.5 8A6.5 6.5 0 0 0 5.4 5.4L3 8m0-4v4h4M3.5 12a6.5 6.5 0 0 0 11.1 2.6L17 12m0 4v-4h-4" /></svg>
-}
-
 const filters: { key: ProjectFilter; label: string }[] = [
   { key: 'all', label: 'All' }, { key: 'mine', label: 'Mine' },
   { key: 'shared', label: 'Shared with me' }, { key: 'workspace', label: 'All members' },
@@ -135,7 +131,7 @@ function ProjectCard({ project, load, queue, accountMode, starting, queued, rend
         const isRendering = pill.renderState === 'rendering'
         const inactive = !pill.actionable || !!unreachable
         if (isRenderButton(pill)) return <button
-          key="render-status" type="button" className="project-render-update"
+          key="render-status" type="button" className="render-update project-render-update"
           data-project-render-update={project.name} data-rendering={isRendering ? 'true' : undefined}
           aria-label={isRendering ? `Rendering ${project.name}` : unreachable ? `${pill.text}, can’t reach server` : `${pill.text}, update renders for ${project.name}`}
           title={isRendering ? `Rendering ${project.name}` : unreachable ? 'Can’t reach server' : `Update renders for ${project.name}`}
@@ -149,7 +145,7 @@ function ProjectCard({ project, load, queue, accountMode, starting, queued, rend
             }
           }}
           onClick={() => { if (!inactive) onUpdateRender?.(project) }}
-        ><span className="badge" data-status={pill.tone} data-variant="tag">{isRendering ? <><span className="spinner" aria-hidden="true" />Rendering</> : <>{pill.text}<RefreshIcon /></>}</span></button>
+        ><span className="badge" data-status={pill.tone} data-variant="tag">{isRendering ? <><span className="spinner" aria-hidden="true" />Rendering</> : pill.text}</span></button>
         return <span key={pill.kind === 'render-status' ? 'render-status' : pill.text} className="badge" data-status={pill.tone} data-variant="tag">{isRendering && <span className="spinner" aria-hidden="true" />}{pill.text}</span>
       })}
     </div>}

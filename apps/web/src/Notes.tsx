@@ -7,6 +7,7 @@ import { notesComposerBounds } from './panelSizes'
 import { accountLabel, canSave, countLabel, createNotesStore, formConflict, latestVersion, lengthHint, statusMessage, visibleNotes, writerLabel } from './projectNotes'
 import type { NoteRemoval, NotesApi, NotesState, NotesStore } from './projectNotes'
 import { ResizeHandle } from './ResizeHandle'
+import { formatRevision, RevisionText, type RevisionMeta } from './RevisionSelect'
 import type { ProjectNote } from './types'
 import { useResizablePane } from './useResizablePane'
 import './Notes.css'
@@ -15,6 +16,7 @@ interface NotesProps {
   name: string
   change: number | undefined
   history: string[]
+  revisionCreatedAt?: Readonly<Record<string, string | null>>
   viewed?: string
   canWrite: boolean
   api: NotesApi
@@ -26,6 +28,7 @@ interface ViewProps {
   state: NotesState
   store: NotesStore
   history: string[]
+  revisionCreatedAt?: Readonly<Record<string, string | null>>
   viewed?: string
   canWrite: boolean
   onRevision: (revision: string) => void
@@ -33,7 +36,7 @@ interface ViewProps {
   now: Date
 }
 
-export function Notes({ name, change, history, viewed, canWrite, api, onRevision, onSystemNotes }: NotesProps): ReactElement {
+export function Notes({ name, change, history, revisionCreatedAt, viewed, canWrite, api, onRevision, onSystemNotes }: NotesProps): ReactElement {
   const revisionHandler = useRef(onRevision)
   revisionHandler.current = onRevision
   const openRevision = useCallback((revision: string) => revisionHandler.current(revision), [])
@@ -62,7 +65,7 @@ export function Notes({ name, change, history, viewed, canWrite, api, onRevision
     if (target && target.offsetParent !== null) target.focus()
     store.focused()
   }, [state.focusId, store])
-  return <NotesView state={state} store={store} history={history} viewed={viewed} canWrite={canWrite} onRevision={openRevision} onSystemNotes={onSystemNotes} now={new Date()} />
+  return <NotesView state={state} store={store} history={history} revisionCreatedAt={revisionCreatedAt} viewed={viewed} canWrite={canWrite} onRevision={openRevision} onSystemNotes={onSystemNotes} now={new Date()} />
 }
 
 function NoteBody({ note }: { note: ProjectNote }) {
@@ -102,7 +105,7 @@ function cancelLabel(conflict: 'changed' | 'removed' | null): string {
   return 'Cancel'
 }
 
-function NoteFormView({ state, store, history, viewed }: Pick<ViewProps, 'state' | 'store' | 'history' | 'viewed'>) {
+function NoteFormView({ state, store, history, revisionCreatedAt, viewed }: Pick<ViewProps, 'state' | 'store' | 'history' | 'revisionCreatedAt' | 'viewed'>) {
   const form = state.form!
   const conflict = formConflict(state)
   const latest = latestVersion(state)
@@ -135,7 +138,7 @@ function NoteFormView({ state, store, history, viewed }: Pick<ViewProps, 'state'
     <label htmlFor={id} className={form.note ? 'sr-only' : undefined}>Note</label>
     <textarea id={id} className="field-control" data-multiline rows={form.note ? Math.min(12, Math.max(4, form.note.text.split(/\r?\n/).length + 2)) : 4} value={form.text} aria-describedby={describedBy} readOnly={form.status === 'saving'} onChange={event => store.type(event.target.value)} />
     {!form.note && <p id={hintId} className="muted">Everyone with access to this project can read this, including agents. It doesn't change the design.</p>}
-    {older && <p id={olderId} className="muted">You're viewing an older revision. This note is saved with the latest one, <span className="mono">{history[0].slice(0, 12)}</span>.</p>}
+    {older && <p id={olderId} className="muted">You're viewing an older revision. This note is saved with the latest one, <RevisionText meta={{ history, revision_created_at: revisionCreatedAt }} revision={history[0]} />.</p>}
     {hint && <p id={lengthId} className="muted">{hint}</p>}
     <ErrorBanner id={errorId} message={form.error} onDismiss={store.dismissError} />
     {form.status === 'discarding' ? <InlineConfirm confirmLabel="Discard" cancelLabel="Keep writing" consequence="Discard this note? Your text will be lost." disabled={false} onConfirm={store.discard} onCancel={store.keepWriting} /> :
@@ -156,15 +159,18 @@ interface RecordProps {
   canWrite: boolean
   onRevision: (revision: string) => void
   minute: number
+  revision: string
+  revisionNumber: number | null
+  revisionCreatedAt?: string | null
 }
 
-const NoteRecord = memo(function NoteRecord({ note, editState, removal, formOpen, store, revisionAvailable, canWrite, onRevision, minute }: RecordProps) {
+const NoteRecord = memo(function NoteRecord({ note, editState, removal, formOpen, store, revisionAvailable, canWrite, onRevision, minute, revision, revisionNumber, revisionCreatedAt }: RecordProps) {
   const now = new Date(minute * 60_000)
   const author = writerLabel(note.author, 'title')
   const elapsed = relativeTime(note.created, now)
   const displayTime = elapsed === 'just now' ? 'Just now' : elapsed
   const editing = editState !== null
-  const revision = note.revision.slice(0, 12)
+  const revisionText = <RevisionText meta={{ revision_created_at: revisionCreatedAt === undefined ? undefined : { [note.revision]: revisionCreatedAt } }} revision={note.revision} number={revisionNumber} />
   const editedTime = relativeTime(note.edited, now)
   const removalState = removal ? (removal.status === 'failed' ? 'failed' : 'asking') : undefined
   return <li className="record notes-record" id={`note-${note.id}`} data-note-id={note.id} data-author-kind={note.author.kind} data-removal={removalState} tabIndex={-1}>
@@ -174,7 +180,7 @@ const NoteRecord = memo(function NoteRecord({ note, editState, removal, formOpen
       {accountLabel(note.author) && <span>{accountLabel(note.author)}</span>}
       <time dateTime={note.created} title={new Date(note.created).toLocaleString()}>{displayTime}</time>
       {note.edited && <span>Edited <time dateTime={note.edited} title={new Date(note.edited).toLocaleString()}>{editedTime === 'Yesterday' ? 'yesterday' : editedTime}</time>{note.editor && ` by ${writerLabel(note.editor, 'middle')}`}</span>}
-      <span>on {!revisionAvailable ? <span className="mono">{revision}</span> : <button type="button" className="btn mono" data-variant="link" aria-label={`View revision ${revision}`} onClick={() => onRevision(note.revision)}>{revision}</button>}</span>
+      <span>on {!revisionAvailable ? revisionText : <button type="button" className="btn" data-variant="link" aria-label={`View ${revision}`} onClick={() => onRevision(note.revision)}>{revisionText}</button>}</span>
     </div>
     <div className="notes-record-content">
       {editState ? <NoteFormView state={editState} store={store} history={[]} /> : <NoteBody note={note} />}
@@ -198,7 +204,11 @@ function NotesList(props: ViewProps & { add: ReactElement }) {
   if (!state.notes.length && !state.form?.note) return <div id="notes-empty" className="empty-state" data-inline><strong className="empty-state-title">No notes yet</strong><p>Agents and people leave notes here: what was tried, why something was chosen, and what comes next. Notes don't change the design.</p>{canWrite && !state.form && add}{!canWrite && <p id="notes-read-only" className="muted">Viewers cannot add or change notes.</p>}<p>Parts and preferences for all projects are in System notes. <button id="notes-open-system-notes" className="btn" data-variant="link" type="button" onClick={props.onSystemNotes}>Open System notes</button></p></div>
   const notes = visibleNotes(state)
   if (!notes.length) return <div id="notes-no-match" className="empty-state" data-inline>No notes match "{state.search}". <button className="btn" data-variant="link" type="button" onClick={() => { store.search(''); document.getElementById('notes-search')?.focus() }}>Clear search</button></div>
-  return <ol id="notes-list" className="record-list notes-list">{notes.map(note => <NoteRecord key={note.id} note={note} editState={state.form?.note?.id === note.id ? state : null} removal={state.removal?.id === note.id ? state.removal : null} formOpen={!!state.form} store={store} revisionAvailable={!props.history.length || props.history.includes(note.revision)} canWrite={canWrite} onRevision={props.onRevision} minute={Math.floor(props.now.getTime() / 60_000)} />)}</ol>
+  const meta: RevisionMeta = { history: props.history, revision_created_at: props.revisionCreatedAt }
+  return <ol id="notes-list" className="record-list notes-list">{notes.map(note => {
+    const index = props.history.indexOf(note.revision)
+    return <NoteRecord key={note.id} note={note} editState={state.form?.note?.id === note.id ? state : null} removal={state.removal?.id === note.id ? state.removal : null} formOpen={!!state.form} store={store} revision={formatRevision(meta, note.revision)} revisionNumber={index < 0 ? null : props.history.length - index} revisionCreatedAt={props.revisionCreatedAt?.[note.revision]} revisionAvailable={!props.history.length || index >= 0} canWrite={canWrite} onRevision={props.onRevision} minute={Math.floor(props.now.getTime() / 60_000)} />
+  })}</ol>
 }
 
 export function NotesView(props: ViewProps): ReactElement {
@@ -233,7 +243,7 @@ export function NotesView(props: ViewProps): ReactElement {
       <span id="notes-count" className="muted num">{countLabel(state)}</span>
       {canWrite ? add : <p id="notes-read-only" className="muted">Viewers cannot add or change notes.</p>}
     </div>}
-    {state.form && !state.form.note && <NoteFormView state={state} store={store} history={props.history} viewed={props.viewed} />}
+    {state.form && !state.form.note && <NoteFormView state={state} store={store} history={props.history} revisionCreatedAt={props.revisionCreatedAt} viewed={props.viewed} />}
     {composerOpen && composerSplit.active && <ResizeHandle id="notes-composer-resize" controls="notes-composer" direction="vertical" ariaLabel="Resize note composer and notes list" value={composerSplit.value} defaultValue={composerSplit.defaultValue} min={composerSplit.min} max={composerSplit.max} valueUnit="pixels" onResize={composerSplit.onResize} onResizeTo={composerSplit.onResizeTo} onResizeEnd={composerSplit.onResizeEnd} onResizeCancel={composerSplit.onResizeCancel} onResizeReset={composerSplit.onResizeReset} flexGutter />}
     <div id="notes-list-panel" className="panel">
       <NotesList {...props} add={add} />

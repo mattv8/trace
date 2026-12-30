@@ -135,6 +135,22 @@ def test_live_without_traced_button(tmp_path):
     assert response.json()["scenario"]["pulls"] == {}
 
 
+def test_analog_injection_refused_for_experiment(setup):
+    store, _, revision, client = setup
+    register(client, revision)
+    target = {"expected": revision, "ref": "U1"}
+    response = client.post(f"{BASE}/scenario", json={**target, "scenario": {"id": "test", "end_ns": 100}})
+    assert response.status_code == 200
+    response = client.post(f"{BASE}/run", json={**target, "scenario_id": "test", "kind": "experiment"})
+    assert response.status_code == 200
+    run_id = response.json()["id"]
+    ledger = ledger_for(store, NAME)
+    assert ledger.claim("local")["id"] == run_id
+    response = client.post(f"{BASE}/inject", json={"expected": revision, "run_id": run_id, "gpio": 32, "mv": 1000})
+    assert response.status_code == 409 and response.json()["code"] == "not-injectable"
+    assert ledger.commands(run_id) == []
+
+
 def test_live_store_failure_does_not_publish_run(setup, monkeypatch):
     store, _, revision, client = setup
     register(client, revision)
@@ -228,7 +244,13 @@ def test_hosted_live_permissions(identity_db, tmp_path, monkeypatch):
             "token": invite["token"], "password": password, "display_name": role,
         }).status_code == 200
         assert clients[role].post("/api/auth/login", json={"email": email, "password": password}).status_code == 200
-    response = owner.post("/api/snapshots", json={"design": example(NAME), "expected": None})
+    design = example(NAME)
+    component = next(item for item in design["components"] if item["ref"] == "U1")
+    component["mcu"] = {
+        "target": "esp32-mini-1-n4", "pads": {"32": "11"},
+        "source": "https://www.espressif.com/sites/default/files/documentation/esp32-mini-1_datasheet_en.pdf",
+    }
+    response = owner.post("/api/snapshots", json={"design": design, "expected": None})
     assert response.status_code == 200
     revision = response.json()["revision"]
     for role in ("viewer", "editor"):
@@ -256,6 +278,15 @@ def test_hosted_live_permissions(identity_db, tmp_path, monkeypatch):
     state = LiveStore.existing(ledger.root)
     ledger.claim("hosted")
     state.begin(run["id"])
+    for value in ({"level": 1}, {"mv": 1000}):
+        payload = {"expected": revision, "run_id": run["id"], "gpio": 32, **value}
+        for role, status in (("viewer", 403), ("stranger", 404), ("editor", 200), ("owner", 200)):
+            response = clients[role].post(f"{BASE}/inject", json=payload)
+            assert response.status_code == status, response.text
+            if status == 200:
+                assert response.json() == {"queued": True}
+                assert ledger.commands(run["id"]) == [{"gpio": 32, **value}]
+                ledger.acknowledge(run["id"], 32, **value)
     before = state.session(run["id"])["last_poll"]
     view_path = f"{BASE}/runs/{run['id']}/live"
     viewer = clients["viewer"].get(view_path)

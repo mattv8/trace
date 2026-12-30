@@ -8,7 +8,15 @@ export const RECORD_WORDS = { loading: 'Loading the record…', failed: 'The rec
 
 export type PinEvent = FirmwareEvent & { pin?: number; mv?: number }
 export type PinLevel = 0 | 1 | 'Z' | 'X'
-export type PinLabel = { name: string; kind?: 'led' | 'relay' | 'button'; active?: 0 | 1 }
+export type PinScale = { unit: string; factor: number; source_net?: string | null }
+export type PinLabel = { name: string; kind?: 'led' | 'relay' | 'button' | 'analog'; active?: 0 | 1; order?: number; scale?: PinScale | null; scopeIndex?: 1 | 2 | 3 | 4; liveSettable?: boolean }
+
+export function formatScaledVoltage(mv: number, scale?: PinScale | null): string | null {
+  if (!scale) return null
+  if (scale.unit === '%') return `${Math.round(mv * scale.factor)}%`
+  if (scale.unit === 'V') return `${(mv * scale.factor).toFixed(2)} V${scale.source_net ? ` ${scale.source_net}` : ''}`
+  return `${(mv * scale.factor).toFixed(2)} ${scale.unit}`
+}
 /** `isDriven`: the lane was seen at a level, or it changed where nobody can say how. */
 export type DigitalLane = { key: string; gpio: number; kind: string; events: PinEvent[]; isDriven: boolean }
 export type AnalogLane = { key: string; pin: number; events: PinEvent[] }
@@ -24,6 +32,8 @@ export type PinPicture = {
 const LANE_WORDS: Record<string, string> = { gpio: 'Set by the chip', input: 'From outside', feedback: 'Simulated feedback' }
 const NS_PER_S = 1_000_000_000
 export const LIVE_WINDOW_NS = 60 * NS_PER_S
+export const LIVE_SHORT_WINDOW_NS = 10 * NS_PER_S
+export const LIVE_WINDOW_LENGTHS_NS = [LIVE_SHORT_WINDOW_NS, LIVE_WINDOW_NS]
 const PART_LENGTHS_NS = [100 * NS_PER_S, 10 * NS_PER_S, NS_PER_S, NS_PER_S / 10]
 const DIGITAL_KINDS = new Set(['gpio', 'input', 'feedback'])
 
@@ -68,12 +78,19 @@ function drivenAtMarks(marks: FirmwareMark[]): Set<string> {
   return driven
 }
 
-export function analogPath(steps: { at_ns: number; mv: number }[], untilNs: number, endNs: number): string {
+const ANALOG_BOTTOM = 50
+const ANALOG_SPAN = 44
+const ANALOG_MAX_MV = 3300
+
+export function analogY56(mv: number): number {
+  return ANALOG_BOTTOM - ANALOG_SPAN * Math.max(0, Math.min(ANALOG_MAX_MV, mv)) / ANALOG_MAX_MV
+}
+
+export function analogPath56(steps: { at_ns: number; mv: number }[], untilNs: number, endNs: number): string {
   const visible = steps.filter(step => step.at_ns <= untilNs).sort((a, b) => a.at_ns - b.at_ns)
   const x = (time: number) => Math.max(0, Math.min(1000, 1000 * time / Math.max(1, endNs)))
-  const y = (mv: number) => 28 - 24 * Math.max(0, Math.min(3300, mv)) / 3300
   if (!visible.length) return ''
-  return visible.map((step, index) => index ? `H ${x(step.at_ns)} V ${y(step.mv)}` : `M ${x(step.at_ns)} ${y(step.mv)}`).join(' ')
+  return visible.map((step, index) => index ? `H ${x(step.at_ns)} V ${analogY56(step.mv)}` : `M ${x(step.at_ns)} ${analogY56(step.mv)}`).join(' ')
     + ` H ${x(untilNs)}`
 }
 
@@ -119,8 +136,8 @@ export function partLengths(axisNs: number): number[] {
 }
 
 /** The stretch of chip time that the lanes show: the part with the place in it, or everything if no length was chosen. */
-export function shownRange({ mode, axisNs, reachedNs }: Extent, partNs: number, placeNs: number): TimeRange {
-  if (mode === 'live') return { fromNs: Math.max(0, reachedNs - LIVE_WINDOW_NS), toNs: axisNs }
+export function shownRange({ mode, axisNs, reachedNs }: Extent, partNs: number, placeNs: number, liveWindowNs?: number): TimeRange {
+  if (mode === 'live') return { fromNs: Math.max(0, (liveWindowNs === undefined ? reachedNs : axisNs) - (liveWindowNs ?? LIVE_WINDOW_NS)), toNs: axisNs }
   if (!partNs || partNs >= axisNs) return { fromNs: 0, toNs: axisNs }
   const fromNs = Math.min(Math.floor(placeNs / partNs) * partNs, axisNs - partNs)
   return { fromNs, toNs: fromNs + partNs }

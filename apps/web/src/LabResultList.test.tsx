@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createRoot } from 'react-dom/client'
 import { LabResultList } from './LabResultList'
+import { formatRevisionDate, type RevisionMeta } from './RevisionSelect'
 import type { LabResultSummary } from './lab'
 import { createTestPage } from './reactTestPage'
 
@@ -9,7 +10,20 @@ const row = (id: string, revision: string, source: LabResultSummary['source']): 
   id, revision, source, created: '2026-01-01T00:00:00Z', status: 'simulated', engine: 'engine', axis: 's',
   settings: { scenario: id }, checks: { pass: 1, fail: 0, unknown: 0 }, check_status: {}, traces: [], points: 0, waveform_sha256: null,
 })
-const props = { results: [] as LabResultSummary[], revision: 'current', selected: '', fresh: new Set<string>(), loading: false, error: '', unsupported: false, hasRuns: false, showsFields: false, onSelect: (_id: string) => {}, onRetry: () => {} }
+const props: {
+  revisionMeta: RevisionMeta
+  results: LabResultSummary[]
+  revision: string
+  selected: string
+  fresh: Set<string>
+  loading: boolean
+  error: string
+  unsupported: boolean
+  hasRuns: boolean
+  showsFields: boolean
+  onSelect: (id: string) => void
+  onRetry: () => void
+} = { revisionMeta: { history: ['current', '1234567890123456'], revision_created_at: { '1234567890123456': null } }, results: [] as LabResultSummary[], revision: 'current', selected: '', fresh: new Set<string>(), loading: false, error: '', unsupported: false, hasRuns: false, showsFields: false, onSelect: (_id: string) => {}, onRetry: () => {} }
 const render = (overrides: Partial<typeof props> = {}) => renderToStaticMarkup(<LabResultList {...props} {...overrides} />)
 
 describe('LabResultList', () => {
@@ -48,9 +62,17 @@ describe('LabResultList', () => {
   it('groups old revisions and opens them for an older selection', () => {
     const results = [row('old', '1234567890123456', 'page')]
     expect(render({ results })).toContain('Older revisions (1)')
-    expect(render({ results })).toContain('<span class="mono muted">123456789012</span>')
+    expect(render({ results })).toContain('<span class="mono">Rev. 1</span> (Creation time unavailable)')
+    expect(render({ results })).not.toContain('123456789012')
     expect(render({ results })).not.toMatch(/id="lab-older-results" open/)
     expect(render({ results, selected: 'old' })).toMatch(/id="lab-older-results" open/)
+  })
+  it('shows the creation date on older revision rows', () => {
+    const revision = '1234567890123456'
+    const created = '2025-06-01T12:34:00Z'
+    const html = render({ results: [row('old', revision, 'page')], revisionMeta: { history: ['current', revision], revision_created_at: { [revision]: created } } })
+    expect(html).toContain(`<span class="mono">Rev. 1</span> (${formatRevisionDate(created)})`)
+    expect(html).not.toContain(revision.slice(0, 12))
   })
   it('gives every row its own hint handlers and leaves the markup as it is', async () => {
     const results = [row('a', 'current', 'page'), row('old', 'old', 'cli')]

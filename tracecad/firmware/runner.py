@@ -218,16 +218,24 @@ class _Inputs:
         self._ledger, self._run_id, self._is_interactive = ledger, run["id"], interactive(run["kind"])
         self._pulls = sorted(map(int, scenario.pulls))
         self._scripted = {item.gpio for item in scenario.inputs}
+        self._is_live = run["kind"] == "live"
+        self._analog_seeds = {item.gpio: item.mv for item in (scenario.analog or []) if item.at_ns == 0} if self._is_live else {}
 
     @property
     def has_begun(self) -> bool:
         """Whether the chip has seen all levels that hold from the start."""
-        return not self._pulls
+        return not self._pulls and not self._analog_seeds
 
     def check(self, events: list[dict]) -> None:
         for event in events:
             if event.get("kind") == "input":
                 self._check(event)
+            elif event.get("kind") == "analog" and self._is_live:
+                pin, mv = event["pin"], event["mv"]
+                if event["at_ns"] == 0 and self._analog_seeds.get(pin) == mv:
+                    del self._analog_seeds[pin]
+                else:
+                    self._ledger.acknowledge(self._run_id, pin, mv=mv)
 
     def _check(self, event: dict) -> None:
         gpio = event["gpio"]
@@ -483,7 +491,7 @@ class _UsersRun(_Run):
         with backend.stage(self.id, marker) as folder:
             self.fill(folder)
             self.folder = folder
-            self.recorder = Recorder(folder, self.scenario, self.pins)
+            self.recorder = Recorder(folder, self.scenario, self.pins, live=self._live is not None)
             with self._keeping_last_serial():
                 try:
                     self._emulate(backend, folder)
@@ -594,11 +602,27 @@ class _UsersRun(_Run):
     def _commands(self) -> list[bytes]:
         lines = []
         for command in self.ledger.commands(self.id):
-            gpio, level = command["gpio"], command["level"]
-            if (type(gpio) is not int or type(level) is not int or level not in (0, 1) or gpio not in _GPIO
-                    or str(gpio) not in self.mcu["pins"] or self.mcu["pins"][str(gpio)] in self._driven_nets()):
+            gpio = command["gpio"]
+            pins = self.mcu["pins"]
+            if type(gpio) is not int or str(gpio) not in pins:
                 raise ValueError("invalid interactive GPIO")
-            lines.append(f"I {gpio} {level}\n".encode("ascii"))
+            if "level" in command and "mv" not in command:
+                level = command["level"]
+                if (type(level) is not int or level not in (0, 1) or gpio not in _GPIO
+                        or pins[str(gpio)] in self._driven_nets()):
+                    raise ValueError("invalid interactive GPIO")
+                lines.append(f"I {gpio} {level}\n".encode("ascii"))
+            elif "mv" in command and "level" not in command:
+                mv = command["mv"]
+                digital = [*map(int, self.scenario.pulls), *(item.gpio for item in self.scenario.inputs),
+                           *(item.input for item in self.scenario.feedback)]
+                nets = {pins[str(pin)] for pin in digital}
+                if (self._live is None or not 32 <= gpio <= 39 or type(mv) is not int or not 0 <= mv <= 3300
+                        or pins[str(gpio)] in nets):
+                    raise ValueError("invalid interactive GPIO")
+                lines.append(f"A {gpio} {mv}\n".encode("ascii"))
+            else:
+                raise ValueError("invalid interactive GPIO")
         return lines
 
     def _driven_nets(self) -> set[str]:

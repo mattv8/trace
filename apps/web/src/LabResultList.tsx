@@ -4,8 +4,10 @@ import type { HintFocusHandlers } from './boardHint'
 import { fieldWords, groupResults, resultBadges, resultTitle } from './labResults'
 import { relativeTime } from './labRuns'
 import { MetaRow } from './MetaRow'
+import { RevisionText, type RevisionMeta } from './RevisionSelect'
 
 type Props = {
+  revisionMeta?: RevisionMeta
   results: LabResultSummary[]
   revision: string
   selected: string
@@ -27,7 +29,7 @@ type Props = {
 
 const SOURCE_SHORT = { page: 'Page', agent: 'Agent', cli: 'Command line' }
 
-export function LabResultList({ results, revision, selected, fresh, loading, error, unsupported, showsFields = false, onSelect, rowHintProps, onRetry, hasRuns = false, children }: Props) {
+export function LabResultList({ results, revision, revisionMeta, selected, fresh, loading, error, unsupported, showsFields = false, onSelect, rowHintProps, onRetry, hasRuns = false, children }: Props) {
   if (unsupported && !results.length && !loading && !error) return null
   const groups = groupResults(results, revision)
   const now = new Date()
@@ -40,7 +42,7 @@ export function LabResultList({ results, revision, selected, fresh, loading, err
       <span className="lab-result-badges">
         {resultBadges(result).map(badge => <span key={badge.word} className="badge" data-status={badge.tone} data-variant={badge.variant}>{badge.word}</span>)}
         {showsFields && <span className="muted">{fieldWords(result)}</span>}
-        {older && <span className="mono muted">{result.revision.slice(0, 12)}</span>}
+        {older && <span className="muted"><RevisionText meta={revisionMeta} revision={result.revision} /></span>}
       </span>
       <span className="muted"><MetaRow items={[SOURCE_SHORT[result.source], relativeTime(result.created, now)]} /></span>
     </span>

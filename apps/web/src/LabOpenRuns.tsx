@@ -9,11 +9,11 @@ import type { PowerView } from './labPower'
 import type { LabRunSession, LabRunSessionState } from './labRunSession'
 import { clockText, endedRunLines, minutesText, openRunLines, originText, placeText, shortPlaceText } from './openRunTexts'
 import type { OpenRunLines } from './openRunTexts'
+import { RevisionText, type RevisionMeta } from './RevisionSelect'
 import './LabOpenRuns.css'
 
 const CLOCK_TICK_MS = 200
 const PHONE = '(max-width: 719px)'
-const HASH_DIGITS = 12
 /** So many entries of ended runs are worth one button for all. */
 const MANY_ENDED = 3
 
@@ -32,6 +32,7 @@ export type FirmwareRunList = {
 }
 
 export type LabOpenRunsProps = {
+  revisionMeta?: RevisionMeta
   session: Pick<LabRunSession, 'stop' | 'raise' | 'again' | 'dismiss' | 'showUnstored' | 'clockNow'>
   state: Pick<LabRunSessionState, 'estimates' | 'stopping' | 'isOffline' | 'limitS' | 'starting' | 'focusRequest' | 'lastStarted' | 'becameResult' | 'successors'>
   entries: RunEntry[]
@@ -97,10 +98,10 @@ const linesOf = ({ run, firmware, state: { estimates, stopping, isOffline, limit
   return openRunLines({ run, projectLimitS: limitS, needsS: estimate?.needsS ?? null, isTooLong: !!estimate?.isTooLong, isOffline, isStopping: stopping.has(run.id), places: firmware?.places })
 }
 
-type NameProps = Pick<EntryProps, 'run' | 'title' | 'revision' | 'firmware'>
+type NameProps = Pick<EntryProps, 'run' | 'title' | 'revision' | 'firmware' | 'revisionMeta'>
 
 const DeviceOf = ({ run, firmware }: NameProps) => firmware?.namesDevice && isFirmwareRun(run) ? <span className="mono muted lab-open-run-ref">{run.firmware.ref}</span> : null
-const RevisionOf = ({ run, revision }: NameProps) => run.revision === revision ? null : <> <span className="mono muted">{run.revision.slice(0, HASH_DIGITS)}</span></>
+const RevisionOf = ({ run, revision, revisionMeta }: NameProps) => run.revision === revision ? null : <> <span className="muted"><RevisionText meta={revisionMeta} revision={run.revision} /></span></>
 
 function RunName(props: NameProps) {
   return <span className="lab-open-run-name">{props.title}<DeviceOf {...props} /><RevisionOf {...props} /></span>

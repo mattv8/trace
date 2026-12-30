@@ -204,10 +204,11 @@ describe('Run details', () => {
   })
 
   it('lists the facts without bench or corner, with unmodeled parts flagged', () => {
-    const html = render({ line, report, models: [{ label: 'SPICE', count: 46, missing: false }, { label: 'not modeled', count: 3, missing: true }] })
+    const html = render({ line, report, revisionMeta: { history: [report.revision], revision_created_at: { [report.revision]: null } }, models: [{ label: 'SPICE', count: 46, missing: false }, { label: 'not modeled', count: 3, missing: true }] })
     expect(html).toContain('Engine')
     expect(html).toContain('ngspice 42')
-    expect(html).toContain('aaaaaaaaaaaa')
+    expect(html).toContain('<span class="mono">Rev. 1</span> (Creation time unavailable)')
+    expect(html).not.toContain('aaaaaaaaaaaa')
     expect(html).toContain('title="' + 'f'.repeat(64) + '"')
     expect(html).toContain('46 SPICE')
     expect(html).toContain('<span class="lab-warning">3 not modeled</span>')

@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { formatRevision, type RevisionMeta } from './RevisionSelect'
 import type { FormEvent, KeyboardEvent } from 'react'
 import type { createApi } from './api'
 import type { Project, ReleaseDecision, ReleaseDecisionAuthor, ReleaseDecisionKind, ReleaseDecisionsView } from './types'
+import { canRenderReleaseDecisionVisual, ReleaseDecisionVisual } from './ReleaseDecisionVisual'
 import './ReleaseDecisions.css'
 
 type Api = ReturnType<typeof createApi>
@@ -138,7 +140,7 @@ function localTime(value: string): string {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
 }
 
-export function ReleaseDecisions({ state, readOnly, onChanged, primary = false, packageSnapshot }: { state: ReleaseDecisionsState; readOnly: boolean; onChanged: () => void; primary?: boolean; packageSnapshot?: ReleaseDecisionsView }) {
+export function ReleaseDecisions({ state, project, readOnly, onChanged, primary = false, packageSnapshot, onOpenFirmwareLab }: { state: ReleaseDecisionsState; project?: RevisionMeta; readOnly: boolean; onChanged: () => void; primary?: boolean; packageSnapshot?: ReleaseDecisionsView; onOpenFirmwareLab?: () => void }) {
   const prefix = useId()
   const actions = useRef(new Map<string, HTMLButtonElement>())
   const heading = useRef<HTMLHeadingElement>(null)
@@ -197,16 +199,20 @@ export function ReleaseDecisions({ state, readOnly, onChanged, primary = false, 
       <div id="release-decision-items">
         {state.data.items.map(item => {
           const context = `${prefix}-item-${encodeURIComponent(item.id)}`
+          const captionId = `${context}-visual`
+          const rawVisual = state.data?.visuals?.[item.id]
+          const hasVisual = canRenderReleaseDecisionVisual(rawVisual)
           const action = `item:${item.id}`
           const packageDecision = packageSnapshot?.revision === state.data?.revision ? packageSnapshot?.items.find(entry => entry.id === item.id)?.decision : null
           const packageBypass = packageDecision?.kind === 'bypass' && !!packageDecision.job_id && state.data?.history.some(entry => entry.id === packageDecision.id && !entry.withdrawn && entry.job_id === packageDecision.job_id)
-          return <article className="release-decision-item" data-release-item={item.id} key={item.id}>
+          return <article className="release-decision-item" data-release-item={item.id} data-has-visual={hasVisual ? 'true' : undefined} key={item.id}>
+          <div className="release-decision-main">
           <h4 id={context}>{item.title}</h4>
           <p>{item.detail}</p>
           <p>Original result: {item.kind === 'firmware' ? 'Failed firmware qualification' : 'Simulation warning'}</p>
           {packageBypass && <p>Bypassed for this package</p>}
           {item.decision ? <DecisionDetails decision={item.decision} /> : <p>{packageBypass ? 'The next build needs a new decision.' : 'Decision: Not recorded'}</p>}
-          {!readOnly && !item.decision && formItem !== item.id && <button ref={node => { if (node) actions.current.set(action, node); else actions.current.delete(action) }} aria-describedby={context} className="btn" data-variant={primary && firstUnanswered === item.id ? 'primary' : 'secondary'} disabled={disabled} onClick={() => { setActionKey(action); setDraftScope(activeScope); setDraftFingerprint(state.data!.fingerprint); setItemId(item.id); setKind(item.kind === 'firmware' ? 'override' : 'risk'); setReason(''); setWithdrawId(null) }}>{item.kind === 'firmware' ? 'Override…' : 'Decide…'}</button>}
+          {!readOnly && !item.decision && formItem !== item.id && <button ref={node => { if (node) actions.current.set(action, node); else actions.current.delete(action) }} aria-describedby={hasVisual ? `${context} ${captionId}` : context} className="btn" data-variant={primary && firstUnanswered === item.id ? 'primary' : 'secondary'} disabled={disabled} onClick={() => { setActionKey(action); setDraftScope(activeScope); setDraftFingerprint(state.data!.fingerprint); setItemId(item.id); setKind(item.kind === 'firmware' ? 'override' : 'risk'); setReason(''); setWithdrawId(null) }}>{item.kind === 'firmware' ? 'Override…' : 'Decide…'}</button>}
           {item.decision && withdrawalControls(item.decision, 'Withdraw decision', context, action)}
           {!readOnly && !item.decision && formItem === item.id && <form data-decision-form={item.id} onSubmit={submit} onKeyDown={keyDown}>
             {item.kind === 'simulation' && <fieldset data-decision-choices={item.id} className="release-decision-choices">
@@ -221,7 +227,9 @@ export function ReleaseDecisions({ state, readOnly, onChanged, primary = false, 
             <div className="release-decision-actions"><button className="btn" data-variant="secondary" disabled={disabled || draftStale || !reason.trim()} type="submit">Save decision</button>
               <button className="btn" data-variant="ghost" type="button" onClick={cancel}>Cancel</button></div>
           </form>}
-        </article>})}
+          </div>
+          {hasVisual && <ReleaseDecisionVisual visual={rawVisual} captionId={captionId} onOpenFirmwareLab={onOpenFirmwareLab} />}
+          </article>})}
       </div>
       {formItem && !state.data.items.some(item => item.id === formItem && !item.decision) && <div className="release-decision-draft"><p>This finding changed or is no longer available. Your unsaved reason:</p><textarea className="field-control" data-multiline aria-label="Unsaved reason" value={reason} onChange={event => setReason(event.target.value)} /><button className="btn" data-variant="ghost" onClick={cancel}>Discard draft</button></div>}
       {state.data.history.length > 0 && <details id="release-decision-history">
@@ -231,7 +239,7 @@ export function ReleaseDecisions({ state, readOnly, onChanged, primary = false, 
           {decision.detail && <p>{decision.detail}</p>}
           <DecisionDetails decision={decision} />
           <p>Item: {decision.item_id}</p>
-          <p>Revision: {decision.revision}</p>
+          <p>Revision: {formatRevision(project, decision.revision)}</p>
           {decision.job_id && <p>Job: {decision.job_id}</p>}
           {decision.withdrawn && <p>Withdrawn {decision.withdrawn_by && <>by <Attribution writer={decision.withdrawn_by} /></>} {decision.withdrawn_at && <time dateTime={decision.withdrawn_at}>{localTime(decision.withdrawn_at)}</time>}</p>}
           {decision.kind === 'bypass' && !!decision.job_id && !decision.withdrawn && !state.data!.items.some(item => item.decision?.id === decision.id) && withdrawalControls(decision, 'Withdraw bypass', `${prefix}-history-${encodeURIComponent(decision.id)}`, `history:${decision.id}`)}

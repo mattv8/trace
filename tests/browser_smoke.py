@@ -12,7 +12,7 @@ import os
 import re
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import partial
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -260,6 +260,8 @@ def exercise_home_render_pills(page: Page) -> None:
         failed = fresh.locator(f'[data-project-render-update="{names[1]}"]')
         expect(outdated).to_be_visible()
         expect(failed).to_be_visible()
+        expect(outdated.locator("svg")).to_have_count(0)
+        expect(failed.locator("svg")).to_have_count(0)
         expect(outdated).to_have_accessible_name(re.compile(r"^Render out of date"))
         expect(failed).to_have_accessible_name(re.compile(r"^Render failed"))
         assert fresh.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
@@ -318,6 +320,106 @@ def exercise_home_render_pills(page: Page) -> None:
         expect(card.get_by_text("Render out of date", exact=True)).to_have_count(1)
         expect(card.locator("[data-project-render-update]")).to_have_count(0)
     finally:
+        fresh.close()
+
+
+def exercise_render_controls(page: Page) -> None:
+    base = f"{BASE_URL}/api/projects/led-circuit"
+    project = page.request.get(base).json()
+    preview = next(job for job in project["jobs"] if job["kind"] == "preview")
+    revision = project["revision"]
+    previous = "e" * 32
+    fresh = page.context.new_page()
+    state = {"render": "missing", "viewer": False}
+    held = []
+
+    def mock_project(route) -> None:
+        if route.request.method == "POST":
+            held.append(route)
+            return
+        kind = state["render"]
+        jobs = {
+            "missing": [],
+            "outdated": [{**preview, "revision": previous}],
+            "failed": [{**preview, "revision": revision, "status": "failed", "files": [], "findings": []}],
+            "queued": [{**preview, "revision": revision, "status": "queued", "files": []}],
+            "ready": [{**preview, "revision": revision, "status": "completed"}],
+        }[kind]
+        route.fulfill(json={**project, "history": [revision, previous], "jobs": jobs})
+
+    def mock_projects(route) -> None:
+        response = route.fetch()
+        projects = response.json()
+        route.fulfill(json=[{**item, "role": "viewer" if state["viewer"] else "owner"} for item in projects])
+
+    try:
+        fresh.route(base, mock_project)
+        fresh.route(f"{base}/jobs", mock_project)
+        fresh.route(f"{BASE_URL}/api/projects", mock_projects)
+        fresh.route("**/api/auth/me", lambda route: route.fulfill(json={
+            "mode": "accounts", "user": {"id": "smoke", "email": "smoke@example.com", "name": "Smoke"},
+        }))
+        for kind in ("outdated", "missing", "failed"):
+            state["render"] = kind
+            fresh.goto(URL, wait_until="domcontentloaded")
+            pill = fresh.locator(".viewer-canvas #viewer-render-update")
+            toolbar = fresh.locator("#update-renders.app-bar-update")
+            expect(pill).to_be_visible()
+            expect(pill).to_have_attribute("data-viewer-render-update", kind)
+            expect(toolbar).to_be_visible()
+            for control in (pill, toolbar):
+                expect(control.locator("svg, .spinner")).to_have_count(0)
+            for status in ("#render-status", "#render-status-banner"):
+                expect(fresh.locator(status)).not_to_contain_text(re.compile(r"Renders out of date|No renders yet"))
+            pill.evaluate("""pill => {
+                const canvas = pill.closest('.viewer-canvas')
+                window.smokeCapture = 0
+                canvas.addEventListener('gotpointercapture', () => window.smokeCapture++)
+            }""")
+            with fresh.expect_request(lambda request: request.url == f"{base}/jobs" and request.method == "POST") as sent:
+                pill.click()
+            assert sent.value.post_data_json == {"revision": revision, "kind": "preview"}
+            expect(pill.locator(".spinner")).to_be_visible()
+            expect(toolbar.locator(".spinner")).to_be_visible()
+            expect(pill.locator("svg")).to_have_count(0)
+            expect(toolbar.locator("svg")).to_have_count(0)
+            assert fresh.evaluate("window.smokeCapture") == 0
+            held.pop().fulfill(json={**preview, "revision": revision, "status": "queued", "files": []})
+        for viewport, control, focus_target in (
+            ("desktop", "#update-renders", "#revision-picker"),
+            ("mobile", "#update-renders", "#menu-trigger"),
+            ("desktop", "#viewer-render-update", "#zoom-controls button"),
+        ):
+            fresh.set_viewport_size(VIEWPORTS[viewport])
+            state["render"] = "missing"
+            fresh.goto(URL, wait_until="domcontentloaded")
+            trigger = fresh.locator(control)
+            trigger.focus()
+            expect(trigger).to_be_focused()
+            with fresh.expect_request(lambda request: request.url == f"{base}/jobs" and request.method == "POST"):
+                trigger.press("Enter")
+            state["render"] = "queued"
+            held.pop().fulfill(json={**preview, "revision": revision, "status": "queued", "files": []})
+            expect(fresh.locator("#render-status")).to_contain_text("Renders queued", timeout=12000)
+            expect(trigger).to_be_focused()
+            state["render"] = "ready"
+            expect(fresh.locator("#viewer-render-update, #update-renders")).to_have_count(0, timeout=12000)
+            expect(fresh.locator("#render-status")).to_contain_text("Renders updated")
+            expect(fresh.locator(focus_target).first).to_be_focused()
+        state["render"] = "ready"
+        fresh.goto(URL, wait_until="domcontentloaded")
+        expect(fresh.locator("#viewer-render-update, #update-renders")).to_have_count(0)
+        state.update(render="missing", viewer=True)
+        with fresh.expect_response(lambda response: response.url == base and response.request.method == "GET"):
+            fresh.goto(URL, wait_until="domcontentloaded")
+        expect(fresh.locator("#update-renders")).to_have_count(0)
+        tag = fresh.locator(".viewer-canvas #viewer-render-update")
+        expect(tag).to_be_visible()
+        assert tag.evaluate("element => element.tagName") == "SPAN"
+        expect(tag.locator("svg")).to_have_count(0)
+    finally:
+        for route in held:
+            route.abort()
         fresh.close()
 
 
@@ -384,7 +486,7 @@ def exercise_workspace(page: Page, label: str) -> None:
     expect(page.locator("#app-bar")).to_contain_text("Trace")
     assert page.url.endswith("#/projects/led-circuit")
     expect_render(page, "Schematic")
-    expect(page.get_by_role("button", name="Update renders")).to_be_in_viewport()
+    expect(page.locator("#update-renders")).to_have_count(0)
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-schematic.png"))
 
@@ -481,6 +583,65 @@ def expect_stage(page: Page, name: str) -> None:
 def choose_stage(page: Page, name: str) -> None:
     page.locator(f"#checks-stage-{name}").click()
     expect_stage(page, name)
+
+
+def exercise_release_decision_visual(page: Page) -> None:
+    open_view(page, "Checks")
+    if page.locator("#inspector").count():
+        close_inspector(page)
+    choose_stage(page, "package")
+    expect(page.locator("#release-decisions")).to_be_visible()
+    item = page.locator('[data-release-item][data-has-visual="true"]').filter(
+        has=page.get_by_role("button", name="Decide…", exact=True)
+    ).first
+    item_id = item.get_attribute("data-release-item")
+    item = page.locator(f'[data-release-item="{item_id}"]')
+    visual = item.locator("[data-risk-visual]")
+    expect(visual).to_be_visible()
+    svg_box = visual.locator("svg").bounding_box()
+    assert svg_box and svg_box["width"] > 0 and svg_box["height"] > 0
+    main_box = item.locator(".release-decision-main").bounding_box()
+    visual_box = visual.bounding_box()
+    assert main_box and visual_box
+    items_box = page.locator("#release-decision-items").bounding_box()
+    assert items_box
+    viewport = page.viewport_size
+    if viewport and viewport["width"] >= 1440:
+        assert items_box["width"] >= 880
+        assert visual_box["x"] >= main_box["x"] + main_box["width"]
+    else:
+        assert items_box["width"] < 880
+        assert visual_box["y"] >= main_box["y"] + main_box["height"] - 2
+    expect_no_sideways_scroll(page, "#package-panel")
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    if viewport and viewport["width"] >= 1440:
+        try:
+            page.set_viewport_size({"width": 1000, "height": 900})
+            closed_box = page.locator("#release-decision-items").bounding_box()
+            assert closed_box and closed_box["width"] >= 880
+            main_box = item.locator(".release-decision-main").bounding_box()
+            visual_box = visual.bounding_box()
+            assert main_box and visual_box
+            assert visual_box["x"] >= main_box["x"] + main_box["width"]
+            open_inspector(page)
+            docked_box = page.locator("#release-decision-items").bounding_box()
+            assert docked_box and docked_box["width"] < 880
+            main_box = item.locator(".release-decision-main").bounding_box()
+            visual_box = visual.bounding_box()
+            assert main_box and visual_box
+            assert visual_box["y"] >= main_box["y"] + main_box["height"] - 2
+            expect_no_sideways_scroll(page, "#package-panel")
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        finally:
+            with suppress(Exception):
+                page.set_viewport_size(viewport)
+                if page.locator("#inspector").count():
+                    close_inspector(page)
+    item.get_by_role("button", name="Decide…", exact=True).click()
+    expect(item.locator("[data-decision-form]")).to_be_visible()
+    expect(visual).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(item.locator("[data-decision-form]")).to_have_count(0)
 
 
 def exercise_stage_tabs(page: Page) -> None:
@@ -693,17 +854,56 @@ def exercise_more_signals(page: Page) -> None:
 def exercise_lab(page: Page, label: str) -> None:
     page.goto(URL.replace("led-circuit", "garage-controller"))
     expect(page.get_by_role("combobox", name="Project", exact=True)).to_have_value("garage-controller")
+    exercise_release_decision_visual(page)
     expect(page.get_by_role("tab", name="Lab", exact=True)).to_be_visible()
     expect(page.get_by_role("button", name="Close Lab view")).to_have_count(0)
     page.get_by_role("button", name="Add view").click()
     expect(page.locator("#add-view-menu").get_by_role("button", name="Lab", exact=True)).to_have_count(0)
     page.keyboard.press("Escape")
     open_view(page, "Lab")
-    expect(page.locator("#inspector")).to_have_count(0)
+    expect(page.locator("#inspector-toggle")).to_be_enabled()
+    open_inspector(page)
+    status = page.locator("#project-status")
+    set_fold(status, True)
+    for name in ("checks", "package", "lab", "notes", "files", "components", "nets", "bom"):
+        expect(status.locator(f'[data-status-row="{name}"]')).to_be_visible()
+    expect(status.locator('[data-status-row="lab"]')).to_have_attribute("aria-current", "true")
+    if page.viewport_size["width"] == 390:
+        status.locator('[data-status-row="notes"]').click()
+        expect(page.locator("#notes-title")).to_be_focused()
+        open_view(page, "Lab")
+        open_inspector(page)
+        status.locator('[data-status-row="bom"]').click()
+        expect(page.locator("#inspector")).to_be_hidden()
+        expect(page.locator("#design-table-title-bom")).to_be_focused()
+        open_view(page, "Lab")
+        open_inspector(page)
+    page.keyboard.press("i")
+    expect(page.locator("#inspector")).to_be_hidden()
+    page.keyboard.press("i")
+    expect(page.locator("#inspector")).to_be_visible()
+    page.evaluate("""() => {
+        const terminal = document.createElement('div')
+        terminal.className = 'lab-serial-terminal'
+        const input = document.createElement('button')
+        terminal.append(input)
+        document.querySelector('#lab-panel').append(terminal)
+        input.focus()
+    }""")
+    page.keyboard.press("i")
+    expect(page.locator("#inspector")).to_be_visible()
+    page.locator("#lab-panel > .lab-serial-terminal").evaluate("(terminal) => terminal.remove()")
+    close_inspector(page)
     parts = page.locator("#lab-part-switch")
+    expect(page.locator("#view-tabs-actions #lab-part-switch")).to_have_count(1)
+    expect(parts.locator(".tray-chip.lab-part-button")).to_have_count(2)
+    expect(page.locator("#lab-panel")).not_to_contain_text(re.compile(r"Revision [a-f0-9]{12}"))
     circuit = parts.get_by_role("button", name=re.compile(r"^Circuit"))
     circuit.click()
     expect(circuit).to_have_attribute("aria-pressed", "true")
+    expect(parts.locator(".lab-part-button .badge[data-variant='count']").first).to_be_visible()
+    expect(parts.get_by_role("button", name=re.compile(r"^Firmware(?: \d+ firmware runs?)?$"))).to_have_count(1)
+    expect(parts.get_by_role("button", name=re.compile(r"^Circuit(?: \d+ circuit results?)?$"))).to_have_count(1)
     model = page.locator("#lab-about-model")
     if model.count():
         set_fold(model, True)
@@ -1478,12 +1678,30 @@ def exercise_fields(context: BrowserContext, label: str, desktop: bool) -> None:
     page.close()
 
 
+def assert_revision_labels_hide_hashes(page: Page, history: list[str]) -> None:
+    selectors = (
+        "#revision-picker option", "#project-compare option", "#project-facts",
+        "#project-revision-list", "#project-revision-list [aria-label]", "#comparison-summary",
+        "#main-view .banner",
+    )
+    labels = page.locator(", ".join(selectors)).evaluate_all(
+        "elements => elements.map(element => `${element.textContent} ${element.getAttribute('aria-label') || ''}`)"
+    )
+    for revision in history:
+        assert all(revision[:12] not in label for label in labels)
+    assert "Rev." not in page.locator(".revision-label").evaluate("""element => {
+        const copy = element.cloneNode(true)
+        copy.querySelector('select').remove()
+        return copy.textContent
+    }""")
+
+
 def exercise_revision_picker(page: Page) -> None:
     base = f"{BASE_URL}/api/projects/led-circuit"
     project = page.request.get(base).json()
     history = [project["revision"], *[f"{index:012x}" + "f" * 20 for index in range(1, 15)]]
     project["history"] = history
-    project["revision_created_at"] = {item: "2020-01-03T12:34:00Z" for item in history[:11]}
+    project["revision_created_at"] = {item: "2020-01-03T12:34:00Z" for item in history}
     project["revision_created_at"][history[1]] = None
     old, older = history[-2:]
     parts = {history[0]: "HEAD1", old: "OLD1", older: "OLDER1"}
@@ -1503,6 +1721,8 @@ def exercise_revision_picker(page: Page) -> None:
         page.goto(URL, wait_until="domcontentloaded")
         selector = page.locator(".revision-label").get_by_role("combobox", name="Revision")
         expect(selector.locator("option:not([disabled])")).to_have_count(10)
+        expect(selector.locator("option").first).to_have_text(re.compile(r"^Rev\. 15 \(.*2020.*\)$"))
+        expect(page.locator("#project-facts")).to_contain_text(re.compile(r"Rev\. 15 \(.*2020.*\)"))
         expect(selector.locator("option").nth(1)).to_contain_text("Creation time unavailable")
         if not page.locator("#inspector").is_visible():
             page.locator("#inspector-toggle").click()
@@ -1511,9 +1731,15 @@ def exercise_revision_picker(page: Page) -> None:
             revisions.locator("summary").click()
         compare = page.locator("#project-compare select")
         expect(compare.locator('option:not([disabled]):not([value=""])')).to_have_count(10)
-        action = revisions.get_by_role("button", name=f"Compare with {older[:12]}")
+        expect(selector.locator(f'option[value="{history[0]}"]')).to_have_count(1)
+        expect(compare.locator(f'option[value="{history[1]}"]')).to_have_count(1)
+        expect(revisions.locator(f'[data-revision="{older}"]')).to_have_count(1)
+        expect(revisions.locator(f'[data-compare-revision="{older}"]')).to_have_count(1)
+        action = revisions.get_by_role("button", name=re.compile(r"^Compare with Rev\. 1\b"))
         action.click()
         expect(compare).to_have_value(older)
+        expect(page.locator("#comparison-summary")).to_contain_text(re.compile(r"Rev\. 1 \(.*2020.*\)"))
+        assert_revision_labels_hide_hashes(page, history)
         expect(page.locator("#comparison-summary")).to_contain_text("OLDER1")
         page.locator("#inspector-toggle").focus()
         expect(action).to_have_attribute("aria-pressed", "true")
@@ -1523,16 +1749,19 @@ def exercise_revision_picker(page: Page) -> None:
         action.click()
         expect(compare).to_have_value(older)
         revisions.locator(f'[data-revision="{old}"]').click()
+        expect(page.get_by_text(re.compile(r"Viewing Rev\. 2 \(.*2020.*\)\."))).to_be_visible()
+        assert_revision_labels_hide_hashes(page, history)
+        expect(page.locator("#update-renders")).to_have_count(0)
         expect(page.locator(f'#project-revision-list [data-revision="{old}"]')).to_be_focused()
         expect(page.locator("#comparison-summary")).to_contain_text("OLD1")
         expect(page.locator("#comparison-summary")).to_contain_text("OLDER1")
-        revisions.get_by_role("button", name=f"Compare with {history[0][:12]}").click()
+        revisions.get_by_role("button", name=re.compile(r"^Compare with Rev\. 15\b")).click()
         expect(page.locator("#comparison-summary")).to_contain_text("HEAD1")
         revisions.locator(f'[data-revision="{older}"]').click()
-        revisions.get_by_role("button", name=f"Compare with {old[:12]}").click()
+        revisions.get_by_role("button", name=re.compile(r"^Compare with Rev\. 2\b")).click()
         expect(page.locator("#comparison-summary")).to_contain_text("OLDER1")
         expect(page.locator("#comparison-summary")).to_contain_text("OLD1")
-        revisions.get_by_role("button", name=f"Compare with {history[0][:12]}").click()
+        revisions.get_by_role("button", name=re.compile(r"^Compare with Rev\. 15\b")).click()
         expect(compare).to_have_value(history[0])
         page.get_by_role("button", name="Return to latest").click()
         expect(compare).to_have_value("")
@@ -1545,6 +1774,11 @@ def exercise_revision_picker(page: Page) -> None:
         page.set_viewport_size(VIEWPORTS["mobile"])
         page.locator("#menu-trigger").click()
         mobile = page.locator("#mobile-revision").get_by_role("combobox", name="Revision")
+        assert "Rev." not in page.locator("#mobile-revision").evaluate("""element => {
+            const copy = element.cloneNode(true)
+            copy.querySelector('select').remove()
+            return copy.textContent
+        }""")
         expect(mobile.locator("option:not([disabled])")).to_have_count(10)
         assert mobile.bounding_box()["width"] >= 220
         mobile.select_option(history[1])
@@ -1639,7 +1873,7 @@ def exercise_late_response(page: Page) -> None:
     selector = page.get_by_role("combobox", name="Revision")
     for selected in (other, revision):
         selector.select_option(selected)
-        expect(page.locator("#lab-panel .lab-header-meta")).to_contain_text(selected[:12])
+        expect(page.locator("#lab-panel")).not_to_contain_text(re.compile(r"Revision [a-f0-9]{12}"))
         open_simulation(page)
         if selected == revision:
             expect(run).to_be_enabled()
@@ -1713,6 +1947,17 @@ class FirmwareFake:
         self.base = f"{BASE_URL}/api/projects/garage-controller/firmware"
         self.capabilities = page.request.get(f"{self.base}/capabilities").json()
         self.capabilities.update(assignments={}, uploads={}, runs=[], times={}, endings={})
+        self.capabilities.setdefault("human_io", []).append({
+            "ref": "RV1", "kind": "analog", "label": "Dial", "mcu": "U1", "gpio": 34,
+            "net": "DIAL", "active": None, "released": None, "pull": None, "via": None,
+            "strap": False, "traced": True, "reason": None, "analog_kind": "pot", "default_mv": 1650,
+        })
+        for number, gpio in enumerate((32, 33, 35, 36, 37, 38, 39), start=2):
+            self.capabilities["human_io"].append({
+                "ref": f"RV{number}", "kind": "analog", "label": f"Dial {number}", "mcu": "U1", "gpio": gpio,
+                "net": f"DIAL{number}", "active": None, "released": None, "pull": None, "via": None,
+                "strap": False, "traced": True, "reason": None, "analog_kind": "pot", "default_mv": 1650,
+            })
         self.revision = self.capabilities["revision"]
         self.target = next(mcu["target"] for mcu in self.capabilities["mcus"] if mcu["ref"] == "U1")
         self.image = "a" * 64
@@ -1722,8 +1967,10 @@ class FirmwareFake:
             "scenario": {"id": "live", "end_ns": 60000000000, "inputs": [], "feedback": [], "pulls": {"0": 1}},
         }
         self.events = [{"at_ns": 100000000, "kind": "gpio", "gpio": 25, "level": 1},
-                       {"at_ns": 200000000, "kind": "input", "gpio": 0, "level": 1}]
-        self.text = 'serial marker <img src=x onerror="alert(1)"> \x1b]8;;https://example.com\x07link\x1b]8;;\x07'
+                       {"at_ns": 200000000, "kind": "input", "gpio": 0, "level": 1},
+                       {"at_ns": 300000000, "kind": "analog", "pin": 34, "mv": 1650}]
+        self.text = ('serial marker <img src=x onerror="alert(1)"> \x1b]8;;https://example.com\x07link\x1b]8;;\x07'
+                     + "\r\nDevice ready\r\nMonitoring inputs\r\n")
         self.long = LongRecord()
         self.polls = 0
         self.session_polls = 0
@@ -1735,6 +1982,7 @@ class FirmwareFake:
         self.bodies: list[tuple[str, dict]] = []
         self.requests: list[str] = []
         self.injections: list[tuple[int, float]] = []
+        self.analog_injections: list[tuple[int, float]] = []
         self.answered: list[float] = []
         self.evidence = page.request.get(
             f"{BASE_URL}/api/projects/garage-controller/lab/firmware?revision={self.revision}"
@@ -1848,10 +2096,14 @@ class FirmwareFake:
             self.capabilities["runs"] = [self.run.copy(), *self.capabilities["runs"][1:]]
             route.fulfill(json={"stopping": True})
         elif path == "/inject" and method == "POST":
-            self.injections.append((request.post_data_json["level"], time.monotonic()))
-            if request.post_data_json["level"] == 0:
-                time.sleep(0.35)
-                self.answered.append(time.monotonic())
+            body = request.post_data_json
+            if "mv" in body:
+                self.analog_injections.append((body["mv"], time.monotonic()))
+            else:
+                self.injections.append((body["level"], time.monotonic()))
+                if body["level"] == 0:
+                    time.sleep(0.35)
+                    self.answered.append(time.monotonic())
             route.fulfill(json={"queued": True})
         elif path.endswith("/live"):
             self.polls += 1
@@ -1873,6 +2125,8 @@ class FirmwareFake:
                 "serial": {"data": base64.b64encode(serial).decode(), "next": serial_after + len(serial),
                            "bytes": len(data) if phase in ("on", "off") else 0, "truncated": False},
                 "serial_allowed": True, "injectable": [0] if phase == "on" else [],
+                "injectable_analog": [part["gpio"] for part in self.capabilities.get("human_io", [])
+                                      if part.get("kind") == "analog" and part.get("gpio") is not None] if phase == "on" else [],
             })
         elif path.startswith("/runs/smoke-long"):
             self.handle_long(route, path.removeprefix("/runs/smoke-long").strip("/"), parse_qs(urlsplit(request.url).query))
@@ -1924,20 +2178,27 @@ def exercise_firmware(page: Page, label: str) -> None:
     expect(power).to_be_focused()
     assert fake.requests.count("/build") == 1
     expect(power).to_have_attribute("aria-disabled", "false")
-    bar.locator("[data-power-status]").evaluate("""el => {
+    page.locator("#lab-panel").evaluate("""el => {
         window.smokePowerStates = [];
-        new MutationObserver(() => window.smokePowerStates.push(el.textContent)).observe(el, {childList: true, subtree: true, characterData: true});
+        new MutationObserver(() => {
+            const status = el.querySelector('[data-power-for="U1"] [data-power-status]');
+            if (status) window.smokePowerStates.push(status.textContent);
+        }).observe(el, {childList: true, subtree: true, characterData: true});
     }""")
+    page.locator("#lab-firmware-evidence > summary").click()
     power.click()
     expect(bar.locator("[data-power-status]")).to_have_text("On")
+    expect(power).to_be_focused()
+    expect(page.locator('[data-firmware-workbench][data-live="true"]')).to_have_count(1)
+    expect(page.locator("#lab-firmware-evidence")).to_have_count(0)
+    expect(page.locator("#firmware-run-list")).to_have_count(0)
     states = page.evaluate("window.smokePowerStates")
-    assert [state for state in states if state in ("Waiting to start…", "Starting…", "On")] == [
+    assert list(dict.fromkeys(state for state in states if state in ("Waiting to start…", "Starting…", "On"))) == [
         "Waiting to start…", "Starting…", "On"
     ], states
     assert fake.requests.count("/live") == 1
     expect(bar).to_contain_text(re.compile(r"0:0[1-9] of 10:00"))
     expect(page.locator('[data-io-ref="K1"]')).to_have_attribute("data-io-state", "on")
-    page.locator("#lab-firmware-evidence > summary").click()
     page.locator("#lab-panel").evaluate("el => { el.scrollTop = 400 }")
     page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
     position = page.evaluate("""() => {
@@ -1945,6 +2206,15 @@ def exercise_firmware(page: Page, label: str) -> None:
         return {scroll: panel.scrollTop, panel: panel.getBoundingClientRect().top, bar: bar.getBoundingClientRect().top};
     }""")
     assert position["scroll"] > 0 and abs(position["panel"] - position["bar"]) < 2, position
+    other = {**fake.run, "id": "smoke-concurrent", "kind": "start"}
+    fake.capabilities["runs"].append(other)
+    fake.open = [fake.listed(other)]
+    other_entry = page.locator('#lab-open-runs [data-run-kind="own"]')
+    expect(other_entry).to_be_visible(timeout=10000)
+    other_entry.scroll_into_view_if_needed()
+    assert other_entry.bounding_box()["y"] >= bar.bounding_box()["y"] + bar.bounding_box()["height"] - 2
+    fake.open = []
+    fake.capabilities["runs"].remove(other)
     serial = page.locator("#firmware-serial")
     expect(serial).to_contain_text("serial marker")
     expect(serial).to_contain_text("<img src=x")
@@ -1953,7 +2223,15 @@ def exercise_firmware(page: Page, label: str) -> None:
     expect(serial.locator("img, a")).to_have_count(0)
     expect(page.locator('[data-firmware-gpio="25-gpio"]')).to_contain_text("K1")
     expect(page.locator('[data-firmware-gpio="25-gpio"]')).to_contain_text("Closed")
-    boot = page.get_by_role("button", name="Press BOOT")
+    analog = page.locator('[data-io-ref="RV1"]')
+    analog.get_by_role("button", name="100%").click()
+    page.wait_for_timeout(250)
+    assert any(mv == 3300 for mv, _ in fake.analog_injections), fake.analog_injections
+    analog.locator("input[type=range]").fill("1000")
+    page.wait_for_timeout(250)
+    assert any(mv == 1000 for mv, _ in fake.analog_injections), fake.analog_injections
+    expect(page.locator('[data-firmware-gpio="34-analog"]')).to_be_visible()
+    boot = page.locator('button[data-io-control="press"][aria-label="Press BOOT"]')
     boot.scroll_into_view_if_needed()
     box = boot.bounding_box()
     assert box
@@ -1969,7 +2247,7 @@ def exercise_firmware(page: Page, label: str) -> None:
     for index in range(2):
         assert fake.injections[index * 2 + 1][1] - fake.injections[index * 2][1] >= 0.25
         assert fake.injections[index * 2 + 1][1] >= fake.answered[index]
-    restart = page.get_by_role("button", name="Restart", exact=True)
+    restart = page.locator('button[data-io-control="restart"]')
     restart.focus()
     expect(restart).to_be_focused()
     with page.expect_response(lambda response: response.url == f"{fake.base}/live" and response.request.method == "POST"):
@@ -1979,6 +2257,10 @@ def exercise_firmware(page: Page, label: str) -> None:
     assert fake.requests.count("/live") == 2
     assert fake.requests.count("/stop") == 1
     power.click()
+    expect(power).to_be_focused()
+    expect(page.locator("#lab-firmware-evidence")).to_have_count(1)
+    expect(page.locator("#firmware-run-list")).to_have_count(1)
+    expect(device.get_by_text("Scenarios", exact=True)).to_be_visible()
     toggle = page.locator("[data-run-list-toggle] button")
     if toggle.is_visible():
         toggle.click()
@@ -2155,8 +2437,7 @@ def exercise_firmware_absent_device(page: Page, fake: FirmwareFake) -> None:
     expect(bar.locator("[data-power-status]")).to_have_text("On")
     fake.open = [fake.listed(fake.run)]
     entry = page.locator('#lab-open-runs [data-run-kind="live"]')
-    expect(entry).to_contain_text("Power-on session")
-    expect(entry.locator("[data-run-action]")).to_have_count(0)
+    expect(entry).to_have_count(0)
 
     present = {name: fake.capabilities[name] for name in ("mcus", "devices", "assignments")}
     fake.capabilities.update(mcus=[{**mcu, "ref": "U9"} if mcu["ref"] == "U1" else mcu for mcu in present["mcus"]], devices=["U9"],
@@ -2164,6 +2445,7 @@ def exercise_firmware_absent_device(page: Page, fake: FirmwareFake) -> None:
     page.reload(wait_until="domcontentloaded")
     open_view(page, "Lab")
     expect(page.locator('[data-power-for="U9"]')).to_contain_text("Another device of this project is on.")
+    expect(entry).to_contain_text("Power-on session")
     expect(entry).to_contain_text("U1")
     off = entry.get_by_role("button", name="Power off Power-on session, U1")
     page.route(f"{fake.base}/stop", lambda route: route.abort())
@@ -2589,6 +2871,7 @@ def main() -> None:
                             context.route("**/*", partial(block_writes, writes=writes))
                             page = context.new_page()
                             exercise_home(page, label)
+                            exercise_render_controls(page)
                             exercise_onboarding(page, label)
                             exercise_system_notes(page, label)
                             exercise_empty_onboarding(page, label)

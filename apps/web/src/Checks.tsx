@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
+import { formatRevision, type RevisionMeta } from './RevisionSelect'
 import type { createApi } from './api'
 import { defaultChecksStage, type ChecksStage } from './checksBadge'
 import { EngineeringNotes, ReviewSummary, RunChecksButton } from './EngineeringReview.tsx'
@@ -46,6 +47,7 @@ interface ChecksProps {
   readOnly?: boolean
   /** Asks for a stage. Each request is a new object. */
   stageRequest?: { stage: ChecksStage } | null
+  onStageChange?: (stage: ChecksStage) => void
   initialRouteRule?: string | null
   onRun: () => void
   onRetryKicad?: (jobId: string) => void
@@ -86,7 +88,7 @@ function SupplyRoute({ route }: { route: RoutedPathResult }) {
 }
 
 /** One routed-path finding: its pads, the supply and return summaries, and the action to show it on Layout. */
-function RouteSummary({ route, revision, onShow, onChooseRevision }: { route: RoutedPathResult; revision?: string; onShow: (route: RoutedPathResult) => void; onChooseRevision?: (revision: string) => void }) {
+function RouteSummary({ route, revision, project, onShow, onChooseRevision }: { route: RoutedPathResult; revision?: string; project?: RevisionMeta; onShow: (route: RoutedPathResult) => void; onChooseRevision?: (revision: string) => void }) {
   const stale = revision !== undefined && route.revision !== revision
   const label = `Show route ${route.from_pad} to ${route.to_pad} on Layout`
   return <div className="route-summary" data-route-summary={route.rule_id}>
@@ -100,7 +102,7 @@ function RouteSummary({ route, revision, onShow, onChooseRevision }: { route: Ro
     </dl>
     <p className="route-action">
       {!hasRouteCopper(route) ? <span className="muted">No routed copper between these pads.</span>
-        : stale ? route.revision ? <span className="muted">From revision {route.revision.slice(0, 12)}. {onChooseRevision ? <button className="btn" data-variant="link" type="button" onClick={() => onChooseRevision(route.revision!)}>Switch to {route.revision.slice(0, 12)}</button> : 'Switch to it to show the route.'}</span> : <span className="muted">Revision unavailable. Cannot show this route.</span>
+        : stale ? route.revision ? <span className="muted">From {formatRevision(project, route.revision)}. {onChooseRevision ? <button className="btn" data-variant="link" type="button" onClick={() => onChooseRevision(route.revision!)}>Switch to {formatRevision(project, route.revision)}</button> : 'Switch to it to show the route.'}</span> : <span className="muted">Revision unavailable. Cannot show this route.</span>
         : <button className="btn" data-variant="link" type="button" data-route-action="show" aria-label={label} onClick={() => onShow(route)}>Show route ↗</button>}
     </p>
   </div>
@@ -120,9 +122,10 @@ export function summarizeRules(items: { finding: Finding; count: number }[]): { 
   return [...summaries.values()].sort((a, b) => severityOrder[a.severity] - severityOrder[b.severity] || b.uniqueCount - a.uniqueCount || a.code.localeCompare(b.code))
 }
 
-export function Checks({ groups, notes, revision, candidateSource, pkg, review, project, api, firmware, decisions, requestedRevision, busy, packageStarting = false, running, readOnly = false, stageRequest, initialRouteRule, onRun, onRetryKicad, onRunPackage, onDownload, onOpenLab, onSelect, onShowRoute, onChooseRevision, targetSession }: ChecksProps) {
+export function Checks({ groups, notes, revision, candidateSource, pkg, review, project, api, firmware, decisions, requestedRevision, busy, packageStarting = false, running, readOnly = false, stageRequest, onStageChange, initialRouteRule, onRun, onRetryKicad, onRunPackage, onDownload, onOpenLab, onSelect, onShowRoute, onChooseRevision, targetSession }: ChecksProps) {
   const [chosenStage, setChosenStage] = useState<ChecksStage | null>(null)
   const stage = chosenStage ?? defaultChecksStage({ review, pkg, groupedFindings: groups, hasRouteRule: Boolean(initialRouteRule) })
+  useEffect(() => { onStageChange?.(stage) }, [stage, onStageChange])
   const [query, setQuery] = useState('')
   const [severity, setSeverity] = useState<Severity>('all')
   const [selectedRule, setSelectedRule] = useState('')
@@ -222,7 +225,7 @@ export function Checks({ groups, notes, revision, candidateSource, pkg, review, 
             return <tr className="finding" data-finding-code={code} data-severity={severity} data-route-rule={rule} tabIndex={rule ? -1 : undefined} key={JSON.stringify([severity, code, message, ref, finding.rule_id ?? null])}>
               <td className="finding-severity"><span className="badge" data-status={severity === 'error' ? 'fail' : severity}>{severity[0].toUpperCase() + severity.slice(1)}</span></td>
               <td className="mono finding-rule">{code}</td>
-              <td className="finding-body"><div className="finding-message">{message}{ref && <button className="btn mono finding-ref" data-variant="link" type="button" onClick={() => onSelect(ref)} aria-label={`Show ${ref} on PCB`}>{ref} ↗</button>}{route && <RouteSummary route={route} revision={revision} onShow={onShowRoute} onChooseRevision={onChooseRevision} />}</div></td>
+              <td className="finding-body"><div className="finding-message">{message}{ref && <button className="btn mono finding-ref" data-variant="link" type="button" onClick={() => onSelect(ref)} aria-label={`Show ${ref} on PCB`}>{ref} ↗</button>}{route && <RouteSummary route={route} revision={revision} project={project} onShow={onShowRoute} onChooseRevision={onChooseRevision} />}</div></td>
               {showReports && <td className="num finding-reports">{count > 1 && `×${count}`}</td>}
             </tr>
           })}
@@ -241,7 +244,7 @@ export function Checks({ groups, notes, revision, candidateSource, pkg, review, 
       <summary ref={notesSummaryRef}>Board notes <span className="badge" data-status="neutral" data-variant="count">{notes.length}</span></summary>
       <div className="details-panel-body">
         <p className="muted design-notes-intro">{revision
-          ? <>Facts about the board, saved with revision <span className="mono">{revision.slice(0, 12)}</span>. They change only when the design changes.</>
+          ? <>Facts about the board, saved with {formatRevision(project, revision)}. They change only when the design changes.</>
           : 'Facts about the board, saved with each revision. They change only when the design changes.'}</p>
         <ul className="design-notes-list">{notes.map((note, index) => <li className="design-note-card" key={`${index}:${note}`}>{note}</li>)}</ul>
       </div>

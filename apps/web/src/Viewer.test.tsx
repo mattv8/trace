@@ -24,7 +24,7 @@ const { data } = parsed
 const component = { ref: 'J9', value: 'New', x: 5, y: 5, pins: {} }
 const project = { name: 'p', revision: 'v2', history: ['v2', 'v1'], jobs: [], design: { components: [component], width: 50, height: 18 } } as unknown as Project
 const withRenders = { ...project, jobs: [{ id: 'j', revision: 'v2', kind: 'preview', status: 'ready', files: ['pcb.svg'] }] } as unknown as Project
-const older = 'Fields from revision v1, before the latest design change.'
+const older = 'Fields from Rev. 1, before the latest design change.'
 const shared = { project, selected: '', onSelect: () => {}, load: () => new Promise<Blob>(() => {}), selectedNet: '', chosenNet: '', onNet: () => {}, onConnectGenerator: () => {}, onOpenResults: () => {}, canRun: true }
 const viewer = (tab: string, more: TestView = {}, layers = testLayout().layers, shown = project) =>
   renderToStaticMarkup(<Viewer {...shared} project={shown} tab={tab} latest layout={testLayout({ layers })} field={testView({ data, ...more })} />)
@@ -103,8 +103,8 @@ describe('a result of an older revision', () => {
   it('is called older only if it is', () => {
     const shown = { revision: 'v2', history: ['v3', 'v2', 'v1'] }
     expect(olderNote('v1', shown, false)).toBe(older)
-    expect(olderNote('v3', shown, false)).toBe('Fields from revision v3. The design shown is revision v2.')
-    expect(olderNote('gone', shown, true)).toBe("Fields from revision gone. The design shown is revision v2. KiCad's model is hidden because it shows another revision.")
+    expect(olderNote('v3', shown, false)).toBe('Fields from Rev. 3. The design shown is Rev. 2.')
+    expect(olderNote('gone', shown, true)).toBe("Fields from Unlisted revision. The design shown is Rev. 2. KiCad's model is hidden because it shows another revision.")
   })
 })
 
@@ -115,13 +115,34 @@ describe('a result of the shown revision without renders', () => {
     expect(html).toContain('class="field-stage"')
     expect(html).not.toContain('Design diagram')
     expect(html).not.toContain('Loading render')
-    expect(times(html, 'No renders for this revision. Update renders')).toBe(1)
+    expect(times(html, 'No renders for this revision.')).toBe(1)
     expect(html).not.toContain('class="viewer-notice"')
   })
   it('has the text beside the canvas in Lab too', () => {
     const html = board(current)
     expect(times(html, 'No renders for this revision')).toBe(1)
     expect(html).not.toContain('class="viewer-notice"')
+  })
+})
+
+describe('canvas render status', () => {
+  const render = (state: 'outdated' | 'missing' | 'failed' | 'queued' | 'running' | 'ready' | 'idle', options: { canRun?: boolean; latest?: boolean; renderStarting?: boolean; unreachable?: boolean } = {}) =>
+    renderToStaticMarkup(<Viewer {...shared} tab="Schematic" latest layout={testLayout()} renderState={state} onUpdateRenders={() => {}} {...options} />)
+  it('shows actionable writer and static viewer pills without reload icons', () => {
+    const writer = render('outdated')
+    expect(writer).toContain('class="render-update viewer-render-update"')
+    expect(writer).toContain('aria-label="Render out of date, update renders for p"')
+    expect(writer.match(/<button id="viewer-render-update".*?<\/button>/)?.[0]).not.toContain('<svg')
+    expect(render('missing', { canRun: false })).toContain('<span id="viewer-render-update" class="viewer-render-pill"')
+    expect(render('failed', { unreachable: true })).toContain('title="Can’t reach server"')
+  })
+  it('shows progress and hides the pill for current, idle, and older revisions', () => {
+    for (const state of ['queued', 'running'] as const) {
+      expect(render(state)).toMatch(/id="viewer-render-update".*?class="spinner"/)
+    }
+    expect(render('outdated', { renderStarting: true })).toContain('data-viewer-render-update="queued"')
+    for (const state of ['ready', 'idle'] as const) expect(render(state)).not.toContain('id="viewer-render-update"')
+    expect(render('outdated', { latest: false })).not.toContain('id="viewer-render-update"')
   })
 })
 

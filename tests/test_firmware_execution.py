@@ -349,7 +349,21 @@ def test_diagnostic_limit_is_enforced_while_qemu_is_still_running(tmp_path, monk
         backend().execute(RUN, workdir(tmp_path), 100, list)
 
 
-def test_realtime_changes_only_icount():
+@pytest.mark.parametrize(("command", "valid"), [
+    (b"I 0 0\n", True), (b"I 39 1\n", True), (b"I 40 1\n", False),
+    (b"A 32 0\n", True), (b"A 39 3300\n", True), (b"A 31 0\n", False),
+    (b"A 40 0\n", False), (b"A 32 3301\n", False), (b"A 32 00\n", False),
+    (b"A 032 1\n", False), (b"A 32 -1\n", False),
+])
+def test_control_command_validation(command, valid):
+    assert execution.valid_command(command) is valid
+
+
+def test_guard_forwards_analog_commands():
+    assert "[IA]*)" in (ROOT / "tracecad/firmware/guard.sh").read_text()
+
+
+def test_realtime_enables_live_analog():
     expected = ['-machine', 'esp32,trace-end-ns=100', '-smp', '2', '-display', 'none', '-monitor', 'none',
                 '-accel', 'tcg,tb-size=128', '-icount', 'shift=3,align=off,sleep=off', '-seed', '1', '-rtc',
                 'base=2026-01-01T00:00:00,clock=vm', '-drive', 'file=/work/flash.bin,if=mtd,format=raw',
@@ -362,6 +376,7 @@ def test_realtime_changes_only_icount():
                 'stdio,id=lab-control,signal=off', '-global', 'driver=esp32.gpio,property=lab-control,value=lab-control']
     assert execution.qemu_arguments('/work', 100) == expected
     expected[expected.index('-icount') + 1] = 'shift=3,align=off,sleep=on'
+    expected += ['-global', 'driver=esp32.gpio,property=lab-live-analog,value=on']
     assert execution.qemu_arguments('/work', 100, realtime=True) == expected
 
 
@@ -477,6 +492,7 @@ class Goes:
     (0, b"", ValueError, "end marker"),
     (137, b"", Ended, "MEMORY"),
     (1, b"Property 'esp32.gpio.lab-clock' not found\n", execution.OldImage, "Build it again"),
+    (1, b"Property 'esp32.gpio.lab-live-analog' not found\n", execution.OldImage, "Build it again"),
     (1, b"other\n", ValueError, "unsuccessfully"),
 ])
 def test_how_a_users_container_ended(tmp_path, monkeypatch, status, said, error, words):

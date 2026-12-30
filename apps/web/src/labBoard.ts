@@ -73,9 +73,9 @@ export function grow(box: Mark['box'], minimum: number): Mark['box'] {
 }
 
 export function markName({ reading, side }: Mark): string {
-  const { part, word, line, state } = reading
+  const { part, word, line } = reading
   const name = [part.ref, part.label].filter(Boolean).join(' ')
   const detail = [word, line].filter(Boolean).join('. ')
-  const punctuation = state === 'untraced' ? '' : detail ? '.' : ''
+  const punctuation = detail ? '.' : ''
   return `${name}: ${detail}${punctuation}${side === 'bottom' ? ' On the bottom side.' : ''}`
 }

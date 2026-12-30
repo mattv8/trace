@@ -13,6 +13,7 @@ type SerialProps = {
   live: boolean
   caption: string
   note?: string
+  linked?: boolean
   allowed: boolean
   resolvedTheme: 'dark' | 'light'
   /** Until the first answer about the run. */
@@ -80,7 +81,7 @@ function SerialPager({ part, count, wanted, hasProblem, onPart, onOpen }: Serial
   </form>
 }
 
-export function LabSerial({ text, tail, live, caption, note, allowed, resolvedTheme, isLoading, pages }: SerialProps) {
+export function LabSerial({ text, tail, live, caption, note, linked, allowed, resolvedTheme, isLoading, pages }: SerialProps) {
   const container = useRef<HTMLDivElement>(null)
   const layer = useRef<HTMLDivElement>(null)
   const plain = useRef<HTMLPreElement>(null)
@@ -94,6 +95,7 @@ export function LabSerial({ text, tail, live, caption, note, allowed, resolvedTh
     ? [{ from: 0, text: plainText(text) }]
     : (tail?.blocks ?? []).map(block => ({ from: block.from, text: blockText(block) })), [text, tail])
   const shown = plainBlocks.map(block => <Fragment key={block.from}>{block.text}</Fragment>)
+  const empty = !isLoading && !pages && !plainBlocks.some(block => block.text.length > 0)
 
   function scrollTerminal(event: KeyboardEvent<HTMLDivElement>) {
     const term = terminal.current
@@ -158,7 +160,7 @@ export function LabSerial({ text, tail, live, caption, note, allowed, resolvedTh
       .then(([xterm, fit]) => {
         if (cancelled) return
         instance = new xterm.Terminal({
-          disableStdin: true, convertEol: true, cursorBlink: false, cursorInactiveStyle: 'none',
+          disableStdin: true, convertEol: true, cursorBlink: false, cursorInactiveStyle: 'none', minimumContrastRatio: 4.5,
           scrollback: SCROLLBACK_LINES, fontSize: 12, fontFamily: getComputedStyle(element).getPropertyValue('--font-mono').trim(),
           linkHandler: { activate() {} }, theme: readTheme(element),
         })
@@ -199,7 +201,7 @@ export function LabSerial({ text, tail, live, caption, note, allowed, resolvedTh
     if (terminal.current && container.current) terminal.current.options.theme = readTheme(container.current)
   }, [resolvedTheme])
 
-  return <section id="firmware-serial" className="panel" aria-labelledby="firmware-serial-title">
+  return <section id="firmware-serial" className="panel" data-linked={linked ? 'true' : undefined} aria-labelledby="firmware-serial-title">
     <div className="lab-serial-head" data-serial-head>
       <h3 id="firmware-serial-title" className="section-title">Serial output</h3>
       <span className="muted">{caption}</span>
@@ -211,9 +213,10 @@ export function LabSerial({ text, tail, live, caption, note, allowed, resolvedTh
         <div ref={layer} className="lab-serial-layer" data-serial-layer aria-hidden="true">
           {!loaded && <pre className="lab-serial-fallback mono">{shown}</pre>}
         </div>
+        {empty && <p className="empty-state" data-inline>{note || (live ? 'Nothing printed yet.' : 'No serial output stored.')}</p>}
       </div>
       {pages && <SerialPager {...pages} onOpen={openPart} />}
-      {note && <p className="muted">{note}</p>}
+      {note && !empty && <p className="muted">{note}</p>}
     </>}
   </section>
 }

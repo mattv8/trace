@@ -27,6 +27,14 @@ describe('LabDevice', () => {
     expect(html).toContain('data-firmware-scenario="one"')
     expect(html).toContain('data-firmware-scenario="two"')
     expect(html).toContain('>Pass</span>')
+    expect(html).toContain('data-agent-prompt="firmware"')
+  })
+  it('places controls above scenarios and shows scenario descriptions', () => {
+    const html = render({ controls: <div>device-controls</div>, scenarios: [{ id: 'one', endNs: 1, isTooLong: false, title: 'Useful title', summary: 'Other summary' }] })
+    expect(html.indexOf('device-controls')).toBeLessThan(html.indexOf('data-scenarios-for'))
+    expect(html).toContain('Useful title')
+    expect(html).not.toContain('Other summary')
+    expect(render({ scenarios: [] })).toContain('data-agent-prompt="firmware"')
   })
   it('offers a scenario that is too long to qualify as an experiment', () => {
     const html = render({ scenarios: [{ id: 'long-soak', endNs: 1200e9, isTooLong: true, run: { ...qualification, kind: 'experiment', status: 'unknown' }, code: 'LIMIT' }] })
@@ -55,12 +63,18 @@ describe('LabDevice', () => {
     expect(html).toMatch(/<button[^>]*disabled[^>]*>Upload firmware/)
     expect(html).toMatch(/<button[^>]*aria-disabled="true"[^>]*aria-label="Run one"/)
   })
-  it('shows the source revision for reused firmware', () => expect(render({ upload: { image: 'x', uploaded: null, from_revision: '0123456789abcdef' } })).toContain('Reused from 0123456789ab'))
+  it('shows the source revision for reused firmware', () => {
+    const html = render({ revisionMeta: { history: ['0123456789abcdef'], revision_created_at: { '0123456789abcdef': null } }, upload: { image: 'x', uploaded: null, from_revision: '0123456789abcdef' } })
+    expect(html).toContain('Reused from Rev. 1 (Creation time unavailable)')
+    expect(html).not.toContain('0123456789ab')
+  })
   it('shows cross-project provenance without empty parentheses', () => {
     const upload = { image: 'x', uploaded: null, source_project: 'other' }
     expect(render({ upload })).toContain('Reused from other</span>')
     expect(render({ upload })).not.toContain('Reused from other ()')
-    expect(render({ upload: { ...upload, from_revision: '0123456789abcdef', source_ref: 'U2' } })).toContain('Reused from other (0123456789ab, U2)')
+    const html = render({ upload: { ...upload, from_revision: '0123456789abcdef', source_ref: 'U2' } })
+    expect(html).toContain('Reused from other (U2)')
+    expect(html).not.toContain('0123456789ab')
     expect(render({ upload: { ...upload, source_ref: 'U2' } })).toContain('Reused from other (U2)')
     expect(render({ upload: { ...upload, source_redacted: true } })).toContain('Reused from another project')
   })

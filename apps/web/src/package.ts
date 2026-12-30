@@ -1,6 +1,7 @@
 import type { FabricationProfile, FabricationScope, FabricationTarget, Finding, Gate, GateAction, GateBlocker, GateFailedCases, GateNativeChecks, GateSkippedGroup, GateStep, GateStepId, GateStepStatus, Job, JobTermination, Project, Release, ReleaseDecisionsView, ResolvedFabricationTarget } from './types'
 import type { ProjectReview } from './engineeringReview'
 import type { FirmwareQualification } from './firmwareLive'
+import { formatRevision } from './RevisionSelect'
 
 export const PROFILE_LABELS: Record<FabricationProfile, string> = { generic: 'Generic', jlcpcb: 'JLCPCB', pcbway: 'PCBWay', oshpark: 'OSH Park' }
 export const SCOPE_LABELS: Record<FabricationScope, string> = { assembly: 'Fabrication & assembly', bare_board: 'Bare board' }
@@ -257,10 +258,6 @@ export function currentRevision(project: Project): string {
   return project.history[0] ?? project.revision
 }
 
-function shortRevision(revision: string): string {
-  return revision.slice(0, 12)
-}
-
 function blocker(code: string, message: string, step: string): GateBlocker {
   return { code, message, step }
 }
@@ -358,21 +355,21 @@ function emptyView(state: PackageState, summary: string): PackageView {
   return { state, summary, jobId: '', steps: [], blockers: [], submissionFiles: [], reviewFiles: [] }
 }
 
-function notRunView(current: string, older: boolean): PackageView {
-  const summary = older ? `Viewing an older revision. Current is ${shortRevision(current)}.` : 'Not run for this revision'
+function notRunView(project: Project, current: string, older: boolean): PackageView {
+  const summary = older ? `Viewing an older revision. Current is ${formatRevision(project, current)}.` : 'Not run for this revision'
   return emptyView('idle', summary)
 }
 
-function jobWithoutGateView(job: Job, current: string, older: boolean): PackageView {
-  if (job.status === 'ready') return notRunView(current, older)
+function jobWithoutGateView(project: Project, job: Job, current: string, older: boolean): PackageView {
+  if (job.status === 'ready') return notRunView(project, current, older)
   const blockers = [blocker('job_not_ready', `The manufacturing job finished as ${job.status}, not ready.`, 'manufacturing'), ...errorBlockers(job.findings)]
   return { ...emptyView('blocked', 'Blocked'), jobId: job.id, blockers }
 }
 
-function staleView(gate: Gate, current: string, older: boolean): PackageView {
+function staleView(project: Project, gate: Gate, current: string, older: boolean): PackageView {
   const summary = older
-    ? `Viewing revision ${shortRevision(gate.revision)}. Current is ${shortRevision(current)}.`
-    : `Results are for ${shortRevision(gate.revision)} — current is ${shortRevision(current)}. Run again.`
+    ? `Viewing ${formatRevision(project, gate.revision)}. Current is ${formatRevision(project, current)}.`
+    : `Results are for ${formatRevision(project, gate.revision)} — current is ${formatRevision(project, current)}. Run again.`
   return {
     state: 'stale',
     summary,
@@ -435,14 +432,14 @@ export function packageView(project: Project): PackageView {
   const current = currentRevision(project)
   const older = project.revision !== current
   const job = attemptFor(project)
-  if (!job) return notRunView(current, older)
+  if (!job) return notRunView(project, current, older)
   const gate = job.gate
   const historical = job.revision !== project.revision
   if (!historical && (isActive(job) || (gate && isInProgress(gate)))) {
     return { ...emptyView('running', 'Running…'), jobId: gate?.job_id ?? '', steps: gate ? displaySteps(gate) : [], evidenceRevision: gate?.revision, fabrication: gate?.fabrication }
   }
-  if (!gate) return historical ? notRunView(current, older) : jobWithoutGateView(job, current, older)
-  if (older || hasRevisionMismatch(current, gate)) return staleView(gate, current, older)
+  if (!gate) return historical ? notRunView(project, current, older) : jobWithoutGateView(project, job, current, older)
+  if (older || hasRevisionMismatch(current, gate)) return staleView(project, gate, current, older)
 
   const issues = evidenceIssues(job, gate)
   const release = gate.release ?? 'production'
@@ -450,7 +447,7 @@ export function packageView(project: Project): PackageView {
   const base = { jobId: gate.job_id, evidenceRevision: gate.revision, steps: displaySteps(gate), reviewFiles: reviewFilesOf(gate), release, exploratory: gate.exploratory, excluded: gate.excluded, nativeChecks: gate.native_checks, missingSubmission, automaticGate: !!gate.release_decisions, gateDecisions: gate.release_decisions, fabrication: gate.fabrication }
   if (gate.status === 'eligible' && gate.blockers.length === 0 && issues.length === 0) {
     return {
-      ...base, state: 'eligible', summary: `${release === 'first_article' ? 'First article package' : 'Package'} ready${gate.firmware?.status === 'exception' ? ' with firmware exceptions' : ''} at revision ${shortRevision(gate.revision)}`,
+      ...base, state: 'eligible', summary: `${release === 'first_article' ? 'First article package' : 'Package'} ready${gate.firmware?.status === 'exception' ? ' with firmware exceptions' : ''} at ${formatRevision(project, gate.revision)}`,
       blockers: [], submissionFiles: unique(gate.submission_files.filter(file => file !== (release === 'first_article' ? submissionFileName : firstArticleFileName))),
     }
   }

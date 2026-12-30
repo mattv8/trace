@@ -26,6 +26,17 @@ def _lock(store) -> Path:
     return Path(store.root) / "locks" / "sim-worker.lock"
 
 
+def _read_version(path: Path) -> str | None:
+    try:
+        with path.open() as handle:
+            version = handle.read(64)
+        if re.fullmatch(r"missing|\d+(?:\.\d+)*", version):
+            return version
+    except (OSError, UnicodeError):
+        pass
+    return None
+
+
 @contextmanager
 def serving(store):
     from ..field_store import _solver
@@ -33,37 +44,34 @@ def serving(store):
     version = _solver()
     path = _lock(store)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with path.open("a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        # Keep the lock inode stable and the previous version readable until publication succeeds.
-        temporary = path.with_suffix(".new")
-        temporary.unlink(missing_ok=True)
+    with path.with_suffix(".writer").open("a") as writer:
+        fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        beacon = path.with_suffix(".new")
+        beacon.unlink(missing_ok=True)
         try:
-            with temporary.open("x") as output:
-                output.write(version)
-            temporary.replace(path.with_suffix(".version"))
+            with beacon.open("x") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                handle.write(version)
+                handle.flush()
+                beacon.replace(path)
+                yield
         finally:
-            temporary.unlink(missing_ok=True)
-        yield
+            beacon.unlink(missing_ok=True)
 
 
 def solver_version(store) -> str:
     """Field keys use the worker's last published version, including while it restarts."""
     from ..field_store import SolverUnknown
 
-    try:
-        with _lock(store).with_suffix(".version").open() as handle:
-            version = handle.read(64)
-        if re.fullmatch(r"missing|\d+(?:\.\d+)*", version):
-            return version
-    except (OSError, UnicodeError):
-        pass
+    path = _lock(store)
+    if (version := _read_version(path) or _read_version(path.with_suffix(".version"))) is not None:
+        return version
     raise SolverUnknown("The simulation worker has not reported its solver version. Try again.")
 
 
 def available(store) -> bool:
     path = _lock(store)
-    return path.with_suffix(".version").is_file() and not rows._is_free(path)
+    return _read_version(path) is not None and not rows._is_free(path)
 
 
 @dataclass(frozen=True)

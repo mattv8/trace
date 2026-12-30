@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { FirmwareMark } from './firmwareLive'
 import type { PinEvent } from './labPins'
-import { digitalPath, drawEvents, drawMarks, eventsAtMarks, laneX, voltagePath } from './pinDrawing'
+import { digitalPath, drawEvents, drawMarks, eventsAtMarks, laneX, voltagePath56 } from './pinDrawing'
 
 const at = (at_ns: number, level: PinEvent['level']): PinEvent => ({ at_ns, kind: 'gpio', gpio: 5, level })
 const mark = (at_ns: number, ...state: PinEvent[]): FirmwareMark => ({ seq: 0, at_ns, state })
@@ -28,7 +28,7 @@ describe('lanes from events', () => {
 
   it('draws a voltage in steps', () => {
     const { lines } = drawEvents([{ at_ns: 0, kind: 'analog', pin: 34, mv: 0 }, { at_ns: 50, kind: 'analog', pin: 34, mv: 3300 }], 80, 3)
-    expect(voltagePath(lines[0], { fromNs: 0, toNs: 100 })).toBe('M 0 28 H 500 V 4 H 800')
+    expect(voltagePath56(lines[0], { fromNs: 0, toNs: 100 })).toBe('M 0 50 H 500 V 6 H 800')
   })
 
   it('draws a part of the time from its own start', () => {

@@ -42,7 +42,7 @@ _IMAGE = re.compile(r"[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9._-]+)?", re.ASCII)
 _IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}", re.ASCII)
 _RUN_ID = re.compile(r"[0-9a-f]{32}", re.ASCII)
 _STORE_LABEL = re.compile(r"[0-9a-f]{64}", re.ASCII)
-_COMMAND = re.compile(rb"I (?:0|[1-9][0-9]?) [01]\n", re.ASCII)
+_COMMAND = re.compile(rb"(?:I (?:0|[1-9][0-9]?) [01]|A 3[2-9] (?:0|[1-9][0-9]{0,3}))\n", re.ASCII)
 OUTPUTS = ("tap.txt", "lab.events", "uart.log")
 STOP = object()
 INPUTS = ("flash.bin", "efuse.bin", "lab.script")
@@ -158,8 +158,10 @@ def local_places() -> tuple[Place, ...]:
 
 def valid_command(command: object) -> bool:
     """A GPIO control line the emulator may receive; the service applies the same rule."""
-    return (isinstance(command, bytes) and _COMMAND.fullmatch(command) is not None
-            and int(command.split()[1]) <= 39)
+    if not isinstance(command, bytes) or _COMMAND.fullmatch(command) is None:
+        return False
+    kind, gpio, value = command.split()
+    return int(gpio) <= 39 and (kind != b"A" or int(value) <= 3300)
 
 
 def qemu_arguments(root: str, end_ns: int, *, realtime: bool = False, faults: str | None = None,
@@ -175,6 +177,7 @@ def qemu_arguments(root: str, end_ns: int, *, realtime: bool = False, faults: st
         "-chardev", "stdio,id=lab-control,signal=off",
         "-global", "driver=esp32.gpio,property=lab-control,value=lab-control",
         *(["-global", f"driver=esp32.gpio,property=lab-clock,value={clock}"] if clock else []),
+        *(["-global", "driver=esp32.gpio,property=lab-live-analog,value=on"] if realtime else []),
     ]
 
 
@@ -656,7 +659,8 @@ def _check_exit(status: int, diagnostics) -> None:
     if not status:
         return
     diagnostics.seek(0)
-    if emulator_service.OLD_IMAGE_WORD in diagnostics.read(_DIAGNOSTIC_LIMIT):
+    said = diagnostics.read(_DIAGNOSTIC_LIMIT)
+    if any(word in said for word in emulator_service.OLD_IMAGE_WORDS):
         raise OldImage
     raise ValueError("QEMU exited unsuccessfully")
 

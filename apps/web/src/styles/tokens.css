@@ -30,6 +30,10 @@
   --color-warning: light-dark(#7a5200, #f2cc60);
   --color-error: light-dark(#a8270d, #f48771);
   --color-info: light-dark(#005fb8, #4fc1ff);
+  --lab-lamp-red: light-dark(#a51d30, #ff8291);
+  --lab-lamp-green: light-dark(#186d35, #80d99e);
+  --lab-lamp-blue: light-dark(#075ea8, #71c1ff);
+  --lab-lamp-amber: light-dark(#805000, #f2ca60);
   --overlay-mark: light-dark(#1f1f1f, #ffffff);
   --route-supply: light-dark(#005fb8, #4fc1ff);
   --route-return: light-dark(#af00db, #c586c0);
@@ -55,7 +59,7 @@
   --field-quiet-model: light-dark(#686868, #3a3a3a);
   --field-none: #8a8a8a;   /* always as a cross-hatch */
   --field-pad: light-dark(#b07a00, #e8b84a);
-  --term-background: var(--color-canvas);
+  --term-background: var(--color-panel);
   --term-foreground: var(--color-text);
   --term-black: light-dark(#1f1f1f, #8a8a8a);
   --term-red: light-dark(#a8270d, #f48771);

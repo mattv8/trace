@@ -88,11 +88,97 @@ export interface ReleaseDecision {
   withdrawn_by?: ReleaseDecisionAuthor | null
   withdrawn_at?: string | null
 }
+export type ReleaseDecisionValueOrigin =
+  | { kind: 'binding' }
+  | { kind: 'corner'; bench: string; corner: string }
+
+export interface ReleaseDecisionRangePoint {
+  value: number
+  position: 'below' | 'inside' | 'above'
+  origins: ReleaseDecisionValueOrigin[]
+}
+
+export interface ParameterRangeVisual {
+  type: 'parameter_range'
+  ref: string
+  part_label: string
+  parameter: string
+  unit: string
+  basis: 'fact' | 'assumption'
+  low: number | null
+  typical: number | null
+  high: number | null
+  points: ReleaseDecisionRangePoint[]
+}
+
+export interface ConverterSlopePoint {
+  slope_a_per_s: number
+  slope_a_per_period: number
+  origins: ({ kind: 'default' } | ReleaseDecisionValueOrigin)[]
+}
+
+export interface ConverterSlopeVisual {
+  type: 'converter_slope'
+  ref: string
+  part_label: string
+  switching_frequency_hz: number
+  period_s: number
+  peak_limit_a: number
+  valley_limit_a: number | null
+  reference_slope_a_per_period: number
+  model_upper_slope_a_per_period: number
+  configured_slopes: ConverterSlopePoint[]
+}
+
+export interface SolverStepBenchPoint {
+  bench: string
+  step_s: number
+  max_step_s: number | null
+}
+
+export interface SolverStepVisual {
+  type: 'solver_step'
+  ref: string
+  part_label: string
+  glitch_immunity_s: number | null
+  assertion_delay_s: number
+  guide_step_s: number
+  benches: SolverStepBenchPoint[]
+}
+
+export interface FirmwareCheckVisualRow {
+  kind: 'pulse' | 'quiet' | 'level' | 'serial'
+  status: 'pass' | 'fail' | 'unknown'
+  detail: string
+  gpio: number | null
+  observe_from_ns: number
+  after_ns: number | null
+  min_ns: number | null
+  max_ns: number | null
+  serial_match: { mode: 'contains' | 'excludes'; text: string } | null
+}
+
+export interface FirmwareChecksVisual {
+  type: 'firmware_checks'
+  ref: string
+  scenario: string
+  end_ns: number
+  observe_from_ns: number
+  checks: FirmwareCheckVisualRow[]
+}
+
+export type ReleaseDecisionVisual =
+  | ParameterRangeVisual
+  | ConverterSlopeVisual
+  | SolverStepVisual
+  | FirmwareChecksVisual
+
 export interface ReleaseDecisionsView {
   revision: string
   fingerprint: string
   items: { id: string; kind: 'firmware' | 'simulation'; title: string; detail: string; ref?: string; scenario?: string; image?: string; decision: ReleaseDecision | null }[]
   history: ReleaseDecision[]
+  visuals?: Record<string, ReleaseDecisionVisual>
 }
 export interface FirstArticle {
   revision: string

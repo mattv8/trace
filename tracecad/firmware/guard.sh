@@ -32,7 +32,7 @@ confirm_pause() {
     case $line in
       P) kill -STOP "$command"; pauses=$((pauses + 1)) ;;
       C) kill -CONT "$command" ;;
-      I*) printf '%s\n' "$line" >&3 ;;
+      [IA]*) printf '%s\n' "$line" >&3 ;;
     esac
     confirm_pause
     show_clock

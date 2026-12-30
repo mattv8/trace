@@ -8,6 +8,11 @@ const power = powerView({ phase: 'off', elapsedMs: null, limitMs: 60000, awaited
 const render = (view = power, problem = '') => renderToStaticMarkup(<LabPower mcuRef="U1" power={view} problem={problem} isOwnPress onPower={() => {}} onAllow={() => {}} />)
 
 describe('LabPower', () => {
+  it('puts the device summary before its controls and status', () => {
+    const html = renderToStaticMarkup(<LabPower mcuRef="U1" power={power} problem="" isOwnPress onPower={() => {}} onAllow={() => {}} deviceSummary={<strong>Device model</strong>} />)
+    expect(html.indexOf('Device model')).toBeLessThan(html.indexOf('data-power-button'))
+    expect(html.indexOf('Device model')).toBeLessThan(html.indexOf('data-power-status'))
+  })
   it('marks stopping as on and keeps clock outside the live region', () => {
     const html = render({ ...power, action: null, label: 'Power off', status: 'On', clock: '0:12 of 1:00' })
     expect(html).toContain('data-on="true"')

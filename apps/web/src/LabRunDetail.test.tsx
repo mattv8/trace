@@ -12,8 +12,32 @@ const props = { open: null, ending, run, now: new Date('2025-01-01T00:01:00Z'), 
 test('renders checks and content in order', () => {
   const html = renderToStaticMarkup(<LabRunDetail {...props} />)
   for (const text of ['Qualification run', 'Pass', 'Failed', 'Not verified', 'good', 'bad', 'unknown', 'abcdef123456']) expect(html).toContain(text)
-  const positions = ['io-node', 'serial-node', 'pins-node', 'firmware-checks', 'experiment-node'].map(text => html.indexOf(text))
+  const positions = ['firmware-checks', 'io-node', 'serial-node', 'pins-node', 'experiment-node'].map(text => html.indexOf(text))
   expect(positions).toEqual([...positions].sort((a, b) => a - b))
+})
+
+test('shows scenario drives and linked checks, with optional summary', () => {
+  const scenario = { ...run.scenario, inputs: [{ gpio: 4, at_ns: 0, level: 1 }], analog: [{ gpio: 32, at_ns: 0, mv: 1000 }] }
+  const checks = [{ status: 'pass', detail: 'Pin check', gpio: 4 }]
+  const html = renderToStaticMarkup(<LabRunDetail {...props} run={{ ...run, scenario, checks }} linkedGpios={new Set([4])} pinLabels={{ '4': { name: 'Switch' } }} namesDevice={false} />)
+  expect(html).toContain('Scenario drives: Switch, GPIO32.')
+  expect(html).toContain('data-linked="true"')
+  expect(html).toContain('<strong>Switch</strong> <span class="mono muted">GPIO4</span>')
+  expect(html).not.toContain('>U1</span>')
+  const hidden = renderToStaticMarkup(<LabRunDetail {...props} hideSummary />)
+  expect(hidden).not.toContain('id="firmware-run-summary"')
+  expect(hidden).toMatch(/id="firmware-run-title"[^>]*tabindex="-1"/)
+  expect(html).toMatch(/data-firmware-check="Pin check"[^>]*tabindex="0"/)
+})
+
+test('falls back to scenario check gpio and detail text for check labels and linking', () => {
+  const scenario = { ...run.scenario, checks: [{ kind: 'quiet' as const, gpio: 25 }, { kind: 'serial' as const, excludes: 'panic' }] }
+  const checks = [{ kind: 'quiet', status: 'pass', detail: 'no observed transition' }, { status: 'pass', detail: 'GPIO 27 idle' }]
+  const html = renderToStaticMarkup(<LabRunDetail {...props} run={{ ...run, scenario, checks }} linkedGpios={new Set([25, 27])} pinLabels={{ '25': { name: 'K1 Relay' } }} />)
+  expect(html).toContain('<strong>K1 Relay</strong> <span class="mono muted">GPIO25</span>')
+  expect(html).toContain('data-firmware-check="no observed transition" data-linked="true"')
+  expect(html).toContain('<span class="mono">GPIO27</span>')
+  expect(html).toContain('data-firmware-check="GPIO 27 idle" data-linked="true"')
 })
 
 test('shows experiment provenance without exposing UART payloads', () => {

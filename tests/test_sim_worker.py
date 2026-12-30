@@ -1,6 +1,7 @@
 """The hosted Lab hands runs to another process, never to a thread in web."""
 
 import asyncio
+import fcntl
 import json
 import os
 import shutil
@@ -190,6 +191,19 @@ def test_only_one_worker_may_schedule_a_store(store):
     assert not available(store)
 
 
+def test_worker_restart_does_not_race_concurrent_availability_probes(store):
+    from tracecad.lab_runs import worker
+
+    with worker.serving(store):
+        assert worker.available(store)
+
+    with worker._lock(store).open() as probe:
+        fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        with worker.serving(store):
+            assert worker.available(store)
+    assert not worker.available(store)
+
+
 def test_web_restart_keeps_solver_and_worker_death_releases_only_unstarted_orders(store):
     # A barrier in the solver makes the crash point independent of CPU speed or ngspice availability.
     program = """
@@ -309,6 +323,7 @@ def test_version_survives_failed_republication_on_restart(store, monkeypatch):
         with pytest.raises(OSError), worker.serving(store):
             pytest.fail("publication did not fail")
     assert worker.solver_version(store) == "45.2"
+    assert not worker.available(store)
     with worker.serving(store):
         assert worker.solver_version(store) == "47"
 

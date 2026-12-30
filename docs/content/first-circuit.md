@@ -22,7 +22,7 @@ Open the link and select **Schematic**. Trace the path from the supply through t
 
 ## 3. Refresh renders
 
-On the **Projects** page, select **Render out of date** or **Render failed** on a project card to update that project's renders directly. Inside a project, select **Update renders** to refresh the current project's renders.
+When renders need updating, select **Render out of date** or **Render failed** on a project card. Inside a project, select **Update renders** in the header or the canvas pill on **Schematic**, **Layout** or **3D View**.
 
 ![Projects page showing a project with an out-of-date render](shot:projects)
 
