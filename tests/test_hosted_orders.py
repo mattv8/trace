@@ -111,3 +111,103 @@ def test_campaign_rehydrates_existing_claim_without_claiming(monkeypatch):
     assert restored.work(None) == {"campaign": campaign_id, "ordinal": 0, "run": run_id, "case": case}
     restored.on_result({"status": "simulated", "checks": [{"status": "pass"}]}, "result")
     assert finished[0][:3] == (campaign_id, run_id, "pass")
+
+
+def test_batch_rehydrates_claim_and_rejects_tampering(tmp_path, monkeypatch):
+    from tracecad.sim import batch_ledger, batch_orders, batch_spec
+
+    revision, run_id = "a" * 32, "b" * 32
+    settings = {"bench": "b", "corner": "nominal"}
+    source = {"campaign_id": None, "manifest": {"id": "c" * 64, "revision": revision, "cases": [settings]},
+              "ordinals": [0], "changes": [], "spec_digest": "d"}
+    store = SimpleNamespace(evidence_dir=lambda name: tmp_path / "evidence")
+    book = batch_ledger.ledger(store, "project")
+    batch_id, _ = book.create("request", {}, [source], "owner")
+    case = book.claim(batch_id, "owner", run_id)
+    design = {"simulation_spec": {"testbenches": []}}
+    monkeypatch.setattr(batch_spec, "verify", lambda *args: design)
+    monkeypatch.setattr(campaigns.campaign_manifest, "_case_design", lambda *args: design)
+    monkeypatch.setattr(campaigns, "_work", lambda design, settings, identity, allowance: identity)
+    original = batch_orders.make(book, "project", batch_id, case, source, design)
+    with pytest.raises(ValueError):
+        batch_orders.make(book, "project", batch_id, dict(case, bench="other"), source, design)
+    payload = orders.encode(original)
+    restored = orders.decode(store, "project", run_id, payload)
+    assert restored.bulk
+    expected = {"batch_id": batch_id, "ordinal": 0, "run_id": run_id, "revision": revision,
+                "bench": "b", "corner": "nominal", "campaign_id": None}
+    assert restored.work(None) == expected
+    data = json.loads(payload)
+    for key, value in [("source", "page"), ("kind", "lab"), ("settings", {}),
+                       ("profile", "passive"), ("revision", "c" * 32)]:
+        changed = dict(data, **{key: value})
+        with pytest.raises(ValueError):
+            orders.decode(store, "project", run_id, json.dumps(changed))
+    for meta in [{"type": "batch", "batch_id": batch_id, "ordinal": True},
+                 {"type": "batch", "batch_id": batch_id, "ordinal": 2**100},
+                 {"type": "batch", "batch_id": batch_id, "ordinal": 1},
+                 {"type": "batch", "batch_id": batch_id, "ordinal": 0, "extra": 1}]:
+        with pytest.raises(ValueError):
+            orders.decode(store, "project", run_id, json.dumps(dict(data, hosted=meta)))
+    with pytest.raises(ValueError):
+        restored.on_result({"campaign_case": {}, "status": "simulated", "checks": []}, "result")
+    restored.on_result({"campaign_case": expected, "status": "simulated",
+                        "checks": [{"status": "pass"}]}, "result")
+    assert book.case(batch_id, 0)["status"] == "pass"
+    with pytest.raises(ValueError):
+        orders.decode(store, "project", run_id, payload)
+
+
+@pytest.mark.parametrize(("report", "reason"), [
+    ({"status": "unavailable", "diagnostics": [{"code": "SIMULATION_ERROR",
+       "message": "secret /private/path"}]}, "SIMULATION_ERROR"),
+    ({"status": "simulated", "checks": []}, "no checks"),
+])
+def test_batch_unknown_result_has_safe_reason(tmp_path, report, reason):
+    from tracecad.sim import batch_ledger, batch_orders
+
+    book = batch_ledger.BatchLedger(tmp_path / "campaigns.sqlite3")
+    settings = {"bench": "b", "corner": "nominal"}
+    source = {"campaign_id": None, "manifest": {"id": "c" * 64, "revision": "a" * 32, "cases": [settings]},
+              "ordinals": [0], "changes": [], "spec_digest": "d"}
+    batch_id, _ = book.create("request", {}, [source], "owner")
+    case = book.claim(batch_id, "owner", "b" * 32)
+    batch_orders.record(book, batch_id, case, {**report, "campaign_case": batch_orders.identity(batch_id, case)}, None)
+    result = book.case(batch_id, 0)
+    assert result["status"] == "unknown"
+    assert reason in result["reason"]
+    assert "secret" not in result["reason"]
+    assert len(result["reason"]) <= 256
+
+
+@pytest.mark.parametrize("private_kind", ["named", "resolved"])
+def test_batch_decode_rejects_private_binding(tmp_path, monkeypatch, private_kind):
+    from tracecad.sim import (
+        batch_ledger,
+        batch_orders,
+        batch_spec,
+        campaign_manifest,
+        service,
+    )
+
+    monkeypatch.setattr(campaign_manifest.matrix, "matrix_identity", lambda *args: {"build": "one"})
+    design = {"components": [{"ref": "R1", "value": "1k", "pins": {"1": "OUT", "2": "GND"}}],
+              "simulation_spec": {"version": 1, "ground": "GND",
+                                  "bindings": {"R1": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}}},
+                                  "testbenches": [{"id": "saved", "analysis": "op"}]}}
+    revision, run_id = "a" * 32, "b" * 32
+    store = SimpleNamespace(evidence_dir=lambda name: tmp_path / "evidence",
+                            inspect=lambda name, rev: {"revision": revision, "design": design})
+    selection = batch_spec.selection(revision, None, None)
+    source = batch_spec.prepare(store, "project", selection)[0]
+    book = batch_ledger.ledger(store, "project")
+    batch_id, _ = book.create("request", selection, [source], "owner")
+    case = book.claim(batch_id, "owner", run_id)
+    payload = orders.encode(batch_orders.make(book, "project", batch_id, case, source, design))
+    if private_kind == "named":
+        design["simulation_spec"]["bindings"]["R1"]["model"] = "private-secret"
+    else:
+        monkeypatch.setattr(campaign_manifest.models, "resolve", lambda *_: {"private": True})
+    monkeypatch.setattr(service, "inspect_design", lambda design: {"coverage": {"missing": []}})
+    with pytest.raises(ValueError, match="private models"):
+        orders.decode(store, "project", run_id, payload)
