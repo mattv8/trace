@@ -1,11 +1,12 @@
 """Offline lookup in KiCad symbol libraries."""
 
+import hashlib
 import json
 import os
 import re
 import threading
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
 from types import MappingProxyType
@@ -59,7 +60,7 @@ class Symbol:
     name: str
     properties: Mapping[str, str]
     marked: bool = False
-    body: str = ""
+    path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -156,6 +157,7 @@ class Library:
     as_of: str | None
     index: Mapping[str, tuple[Symbol, ...]]
     wild: tuple[Symbol, ...]
+    digests: Mapping[Path, bytes] = field(default_factory=lambda: MappingProxyType({}))
 
     def candidates(self, number: str) -> tuple[Symbol, ...]:
         if len(number) < 3:
@@ -200,11 +202,23 @@ class Library:
             return None
         pins = {}
         seen = set()
+        bodies: dict[Path, dict[str, str | None] | None] = {}
         while True:
             if symbol.name in seen:
                 return None
             seen.add(symbol.name)
-            for pin in _pin_expressions(symbol.body):
+            if symbol.path is None:
+                return None
+            expected = self.digests.get(symbol.path)
+            if expected is None:
+                return None
+            if symbol.path not in bodies:
+                bodies[symbol.path] = _read_symbol_bodies(symbol.path, expected)
+            file_bodies = bodies[symbol.path]
+            body = file_bodies.get(symbol.name) if file_bodies is not None else None
+            if body is None:
+                return None
+            for pin in _pin_expressions(body):
                 header = re.match(r'\(pin\s+(\S+)\s+\S+', pin)
                 name = re.search(r'\(name\s+"((?:[^"\\]|\\.)*)"', pin)
                 number = re.search(r'\(number\s+"((?:[^"\\]|\\.)*)"', pin)
@@ -221,7 +235,7 @@ class Library:
                 if num in pins and pins[num] != item:
                     return None
                 pins[num] = item
-            parent = _EXTENDS.search(symbol.body)
+            parent = _EXTENDS.search(body)
             if not parent:
                 break
             name = _unescape(parent.group(1))
@@ -313,15 +327,38 @@ def _unknown_or_interface(entry: _ParsedSymbol, entries: dict[str, _ParsedSymbol
         entry = entries[entry.parent]
 
 
-def _read_file(library: str, path: Path) -> list[_ParsedSymbol]:
-    content = path.read_text(encoding="utf-8")
+def _decode_symbol_text(raw: bytes) -> str:
+    return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _symbol_slices(content: str):
     found = list(_SYMBOL.finditer(content))
+    for index, match in enumerate(found):
+        end = found[index + 1].start() if index + 1 < len(found) else len(content)
+        yield _unescape(match.group(1)), content[match.end():end]
+
+
+def _read_symbol_bodies(path: Path, expected_digest: bytes) -> dict[str, str | None] | None:
+    try:
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).digest() != expected_digest:
+            return None
+        content = _decode_symbol_text(raw)
+    except (OSError, UnicodeError):
+        return None
+    bodies: dict[str, str | None] = {}
+    for name, body in _symbol_slices(content):
+        bodies[name] = None if name in bodies else body
+    return bodies
+
+
+def _read_file(library: str, path: Path) -> tuple[list[_ParsedSymbol], bytes]:
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).digest()
+    content = _decode_symbol_text(raw)
     entries = []
     complete = content.rstrip()[-2:] == "\n)"
-    for index, match in enumerate(found):
-        name = _unescape(match.group(1))
-        end = found[index + 1].start() if index + 1 < len(found) else len(content)
-        body = content[match.end():end]
+    for name, body in _symbol_slices(content):
         properties = _properties(body)
         marked = False
         parent = None
@@ -334,8 +371,8 @@ def _read_file(library: str, path: Path) -> list[_ParsedSymbol]:
             interface = _interface_pins(body)
             marked = bool(_STORED.search(" ".join((name, properties.get("Description", ""),
                                                    properties.get("ki_keywords", "")))))
-        entries.append(_ParsedSymbol(Symbol(library, name, properties, marked, body), parent, pins, interface, complete))
-    return entries
+        entries.append(_ParsedSymbol(Symbol(library, name, properties, marked, path), parent, pins, interface, complete))
+    return entries, digest
 
 
 def _mark_symbols(entries: list[_ParsedSymbol]) -> tuple[Symbol, ...]:
@@ -355,14 +392,19 @@ def _load(directory: Path) -> Library:
         files += [(path.parent.stem, path) for path in directory.glob("*.kicad_symdir/*.kicad_sym")]
         if not directory.is_dir() or not files:
             raise OSError
-        entries = [entry for library, path in sorted(files) for entry in _read_file(library, path)]
+        entries = []
+        digests = {}
+        for library, path in sorted(files):
+            file_entries, digest = _read_file(library, path)
+            entries.extend(file_entries)
+            digests[path] = digest
         symbols = _mark_symbols(entries)
         index = {}
         for entry in symbols:
             index.setdefault(entry.name[:3].casefold(), []).append(entry)
         version, as_of = _stamp(directory)
         return Library(symbols, version, as_of, MappingProxyType({k: tuple(v) for k, v in index.items()}),
-                       tuple(entry for entry in symbols if "x" in entry.name[:3]))
+                       tuple(entry for entry in symbols if "x" in entry.name[:3]), MappingProxyType(digests))
     except (OSError, UnicodeError):
         raise SourceError("unavailable", _UNAVAILABLE) from None
 
