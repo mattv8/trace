@@ -1,5 +1,7 @@
 """Validated, bounded input contract for general simulation."""
 
+import math
+from collections.abc import Sequence
 from itertools import pairwise
 from typing import Annotated, Literal
 
@@ -24,6 +26,8 @@ from .study_contracts import Study
 MAX_SAMPLES = 100_000  # Also shapes the decks of closed loops.
 MAX_DIAGNOSTIC_CASES = 32
 MAX_SOLVER_STEPS = 5_000_000
+QUALIFICATION_DECLARED_PLOT_BYTES = 16 * 1024 * 1024
+_MAX_REPORTED_COUNT = 2**53 - 1
 FINEST_RELTOL = 1e-7
 LOOSEST_RELTOL, LOOSEST_VNTOL_V = 1e-2, 1e-3
 CHARGE_METRICS = ("net_charge", "positive_charge", "reverse_charge", "excess_charge", "charge_above")
@@ -420,17 +424,115 @@ class Bench(Contract):
             raise ValueError("a purely capacitive load has nothing to scale")
 
 
+def _tran_step_info(bench: dict) -> tuple[float, float]:
+    solver = bench.get("solver") or {}
+    return (solver.get("max_step_s") or bench["step_s"],
+            bench["duration_s"] - (solver.get("record_from_s") or 0))
+
+
+def _bounded_floor(value: float) -> int:
+    return _MAX_REPORTED_COUNT if not math.isfinite(value) or value >= _MAX_REPORTED_COUNT else math.floor(value)
+
+
+def _bounded_ceil(value: float) -> int:
+    return _MAX_REPORTED_COUNT if not math.isfinite(value) or value >= _MAX_REPORTED_COUNT else math.ceil(value)
+
+
+def fewest_samples(bench: dict) -> int:
+    """Lower bound on recorded samples, excluding the transient initial point."""
+    analysis = bench["analysis"]
+    if analysis == "tran":
+        largest_step, recorded = _tran_step_info(bench)
+        return _bounded_floor(recorded / largest_step)
+    if analysis in ("op", "dc", "ac"):
+        return 1
+    return 0
+
+
+def unique_declared_columns(bench: dict) -> tuple[int, int]:
+    """Count distinct declared vectors and the axis, without compiling a circuit."""
+    analysis = bench["analysis"]
+    if analysis == "digital":
+        return 0, 0
+    keys = set()
+    for probe in bench.get("probes") or ():
+        kind = probe["kind"]
+        if kind in ("voltage", "phase", "logic"):
+            keys.add(("net", (probe.get("net") or "").lower()))
+        elif kind in ("current", "power"):
+            keys.add(("source", (probe.get("source") or "").lower()))
+        elif kind in ("device_current", "device_state"):
+            keys.add(("device", kind, (probe.get("ref") or "").lower(), (probe.get("observable") or "").lower()))
+    return len(keys) + (analysis != "op"), 16 if analysis == "ac" else 8
+
+
 def excess(bench: dict) -> str | None:
-    """What this bench has too much of for a run without an allowance. Released evidence, studies and closed loops have none."""
+    """Check the legacy budget: qualification has a bounded binary allowance; studies, gates and closed loops have none."""
     if bench["analysis"] != "tran":
         return None
-    solver = bench.get("solver") or {}
-    largest_step = solver.get("max_step_s") or bench["step_s"]
+    largest_step, recorded = _tran_step_info(bench)
     if bench["duration_s"] / largest_step > MAX_SOLVER_STEPS:
         return "solver step budget exceeded"
-    if (bench["duration_s"] - (solver.get("record_from_s") or 0)) / largest_step > MAX_SAMPLES:
+    if recorded / largest_step > MAX_SAMPLES:
         return "transient sample budget exceeded"
     return None
+
+
+def qualification_budget_issue(bench: dict) -> dict | None:
+    """Describe the first qualification budget exceeded by a static lower bound."""
+    if bench["analysis"] != "tran":
+        return None
+    columns, itemsize = unique_declared_columns(bench)
+    min_points = min(_MAX_REPORTED_COUNT, fewest_samples(bench) + 1)
+    estimated_bytes = min(_MAX_REPORTED_COUNT, min_points * columns * itemsize)
+    largest_step, recorded = _tran_step_info(bench)
+    steps = bench["duration_s"] / largest_step
+    if steps > MAX_SOLVER_STEPS:
+        stage, metric, estimated, cap, unit, reason = (
+            "preflight solver step budget", "solver_steps", _bounded_ceil(steps), MAX_SOLVER_STEPS,
+            "steps", "solver step budget exceeded")
+    elif recorded / largest_step > MAX_SAMPLES:
+        stage, metric, estimated, cap, unit, reason = (
+            "preflight transient sample budget", "samples", min_points, MAX_SAMPLES,
+            "samples", "transient sample budget exceeded")
+    elif estimated_bytes > QUALIFICATION_DECLARED_PLOT_BYTES:
+        stage, metric, estimated, cap, unit, reason = (
+            "preflight binary output estimate", "output_bytes", estimated_bytes, QUALIFICATION_DECLARED_PLOT_BYTES, "bytes", None)
+    else:
+        return None
+    return {
+        "stage": stage, "metric": metric, "estimated": estimated, "cap": cap, "unit": unit,
+        "estimated_points": min_points, "columns": columns, "estimated_bytes": estimated_bytes,
+        "cap_bytes": QUALIFICATION_DECLARED_PLOT_BYTES, "legacy_reason": reason,
+    }
+
+
+def _format_mib(num_bytes: int) -> str:
+    return f"{num_bytes / (1024 * 1024):.1f} MiB"
+
+
+def format_qualification_budget_issue(cases: Sequence[str], issue: dict) -> str:
+    """Summarize affected cases and their estimated budget in a bounded message."""
+    if issue["metric"] == "output_bytes":
+        detail = (f'{_format_mib(issue["estimated"])} ({issue["estimated"]} bytes), '
+                  f'{issue["estimated_points"]} points, {issue["columns"]} columns; '
+                  f'cap {_format_mib(issue["cap"])} ({issue["cap"]} bytes)')
+    else:
+        detail = f'{issue["estimated"]} {issue["unit"]}; cap {issue["cap"]} {issue["unit"]}'
+    suffix = f': {issue["stage"]}: estimated {detail}.'
+    available = max(0, 449 - len(suffix))
+    shown = list(cases[:3])
+    remaining = len(cases) - len(shown)
+    while shown:
+        names = ", ".join(shown) + (f" and {remaining} more" if remaining else "")
+        if len(names) <= available:
+            break
+        shown.pop()
+        remaining += 1
+    else:
+        tail = f" and {len(cases) - 1} more" if len(cases) > 1 else ""
+        names = (cases[0][:max(0, available - len(tail) - 3)] + "..." + tail) if cases else ""
+    return (names + suffix)[:449]
 
 
 class CapacitorStressLimit(Contract):
