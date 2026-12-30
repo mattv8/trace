@@ -30,9 +30,11 @@ When the package is **Ready**, select **Download manufacturing-submission.zip**.
 
 ## 4. Record a release decision
 
-For a selected simulation warning, open **Release decisions**, choose **Decide…**, and record a reason with **Bypass once**, **Accept risk**, or **False positive**. Bypass applies once. For a failed firmware qualification, save **Override…** with a reason. Editors and editing agents can record or withdraw decisions on the current revision.
+In **Release decisions**, inspect each available figure before accepting a result. It shows configured values against limits or assumptions, converter ramp droop, solver time steps, or emulated checks.
 
-![Release decisions showing a simulation warning and its decision choices](shot:first-article)
+For a simulation warning, choose **Decide…** and record a reason with **Bypass once**, **Accept risk**, or **False positive**. Bypass applies once. For a failed firmware qualification, choose **Override…** and save a reason. Editors and editing agents can record or withdraw decisions on the current revision.
+
+![Release decisions showing a simulation warning, its decision choices and an inline converter ramp droop figure](shot:first-article)
 
 Decisions keep warnings and failures visible. Changes to the revision or inputs can invalidate them. Rebuild after changes and inspect the checklist and results.
 

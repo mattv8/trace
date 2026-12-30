@@ -376,7 +376,7 @@ export function Package(props: PackageProps) {
       return Card ? <Card key={id} context={context} jumpVariant={phase === 'locked' && index === 0 ? 'primary' : 'secondary'} /> : null
     })}</ul>}
     {phase === 'recheck' && view.missingSubmission && <div className="record-row" id="package-submission-missing"><span className="badge" data-status="fail">Missing</span><div><span className="mono">{view.submissionFiles[0] ?? packageArchive(view.release)}</span><p>The checks passed, but the run produced no submission ZIP. Recheck the package. If it repeats, report it.</p></div></div>}
-    {decisions && <ReleaseDecisions state={decisions} readOnly={readOnly || !isLatest} onChanged={decisions.reload} primary={onlyDecisions && !readOnly} packageSnapshot={phase === 'eligible' ? view.gateDecisions : undefined} />}
+    {decisions && <ReleaseDecisions state={decisions} readOnly={readOnly || !isLatest} onChanged={decisions.reload} primary={onlyDecisions && !readOnly} packageSnapshot={phase === 'eligible' ? view.gateDecisions : undefined} onOpenFirmwareLab={props.onOpenLab ? () => props.onOpenLab!('firmware') : undefined} />}
     {runLabel && <div className="package-blocker-actions"><button id="package-run" className="btn package-run" data-variant={offersBuild || (phase === 'recheck' && !visibleGroups.length) ? 'primary' : 'secondary'} type="button" aria-disabled={!canRun} aria-describedby={disabledBy || undefined} onClick={run}>{runLabel}</button></div>}
     {isEditingTarget && runLabel && <p id="package-target-pending" className="muted">Save or cancel the target change first.</p>}
     {guard.reason && <p id="package-disabled-reason" className="muted">{guard.reason}</p>}

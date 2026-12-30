@@ -142,6 +142,14 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#package-target-scope-assembly`, `#package-target-scope-bare-board`, `#package-target-scope-hint`,
   `#package-target-consequence`, `#package-target-unchanged`, `#package-target-save`, `#package-target-cancel` and `#package-target-discard`).
   `#package-target-status` is an `sr-only` polite live span mounted in the app shell outside `Checks`, so it survives revision remounts.
+  Release decisions use `#release-decisions`, `#release-decisions-title`, `#release-decision-items`,
+  `#release-decision-history` and `#release-decision-error`. Active items are `[data-release-item]`, with
+  `[data-has-visual="true"]` when a figure renders; forms and choices use `[data-decision-form]` and
+  `[data-decision-choices]`. Withdrawal confirmation is `[data-withdraw-decision]`; history entries use
+  `[data-release-decision]`. Figures use `[data-risk-visual]` with `parameter-range`, `converter-slope`,
+  `solver-step` or `firmware-checks`. Range figures have `[data-risk-basis]` (`fact` or `assumption`),
+  `[data-range-value]` with `[data-range-position]` (`below`, `inside` or `above`), and optionally
+  `[data-axis-break]`. Solver and firmware rows use `[data-solver-bench]` and `[data-firmware-check]`.
 - Agent prompt hooks (`AgentPrompt.tsx`): `[data-agent-prompt]` (the wrapper), `[data-prompt-toggle]` ("Show prompt" or
   "Hide prompt") and `[data-prompt]` (the open text), each with the kind of prompt: item, simulation, manufacturing or
   firmware. System notes uses `[data-prompt]` too, for its "Show prompt" buttons, so scope the selector to

@@ -12,7 +12,7 @@ import os
 import re
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import partial
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -483,6 +483,65 @@ def choose_stage(page: Page, name: str) -> None:
     expect_stage(page, name)
 
 
+def exercise_release_decision_visual(page: Page) -> None:
+    open_view(page, "Checks")
+    if page.locator("#inspector").count():
+        close_inspector(page)
+    choose_stage(page, "package")
+    expect(page.locator("#release-decisions")).to_be_visible()
+    item = page.locator('[data-release-item][data-has-visual="true"]').filter(
+        has=page.get_by_role("button", name="Decide…", exact=True)
+    ).first
+    item_id = item.get_attribute("data-release-item")
+    item = page.locator(f'[data-release-item="{item_id}"]')
+    visual = item.locator("[data-risk-visual]")
+    expect(visual).to_be_visible()
+    svg_box = visual.locator("svg").bounding_box()
+    assert svg_box and svg_box["width"] > 0 and svg_box["height"] > 0
+    main_box = item.locator(".release-decision-main").bounding_box()
+    visual_box = visual.bounding_box()
+    assert main_box and visual_box
+    items_box = page.locator("#release-decision-items").bounding_box()
+    assert items_box
+    viewport = page.viewport_size
+    if viewport and viewport["width"] >= 1440:
+        assert items_box["width"] >= 880
+        assert visual_box["x"] >= main_box["x"] + main_box["width"]
+    else:
+        assert items_box["width"] < 880
+        assert visual_box["y"] >= main_box["y"] + main_box["height"] - 2
+    expect_no_sideways_scroll(page, "#package-panel")
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    if viewport and viewport["width"] >= 1440:
+        try:
+            page.set_viewport_size({"width": 1000, "height": 900})
+            closed_box = page.locator("#release-decision-items").bounding_box()
+            assert closed_box and closed_box["width"] >= 880
+            main_box = item.locator(".release-decision-main").bounding_box()
+            visual_box = visual.bounding_box()
+            assert main_box and visual_box
+            assert visual_box["x"] >= main_box["x"] + main_box["width"]
+            open_inspector(page)
+            docked_box = page.locator("#release-decision-items").bounding_box()
+            assert docked_box and docked_box["width"] < 880
+            main_box = item.locator(".release-decision-main").bounding_box()
+            visual_box = visual.bounding_box()
+            assert main_box and visual_box
+            assert visual_box["y"] >= main_box["y"] + main_box["height"] - 2
+            expect_no_sideways_scroll(page, "#package-panel")
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        finally:
+            with suppress(Exception):
+                page.set_viewport_size(viewport)
+                if page.locator("#inspector").count():
+                    close_inspector(page)
+    item.get_by_role("button", name="Decide…", exact=True).click()
+    expect(item.locator("[data-decision-form]")).to_be_visible()
+    expect(visual).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(item.locator("[data-decision-form]")).to_have_count(0)
+
+
 def exercise_stage_tabs(page: Page) -> None:
     summary = page.locator("#checks-summary")
     expect(summary.get_by_role("tablist", name="Checks stages").get_by_role("tab")).to_have_count(len(CHECKS_STAGES))
@@ -693,6 +752,7 @@ def exercise_more_signals(page: Page) -> None:
 def exercise_lab(page: Page, label: str) -> None:
     page.goto(URL.replace("led-circuit", "garage-controller"))
     expect(page.get_by_role("combobox", name="Project", exact=True)).to_have_value("garage-controller")
+    exercise_release_decision_visual(page)
     expect(page.get_by_role("tab", name="Lab", exact=True)).to_be_visible()
     expect(page.get_by_role("button", name="Close Lab view")).to_have_count(0)
     page.get_by_role("button", name="Add view").click()

@@ -70,6 +70,137 @@ def test_api_records_and_withdraws_only_current_waivable_results(board, warning)
     assert jobs.store.inspect(name)["revision"] == rev
 
 
+def test_visual_enrichment_preserves_snapshot_and_scope(board, warning, monkeypatch):
+    from tracecad import release_decisions
+    from tracecad.sim import qualification
+
+    jobs, project = board
+    name, rev = project["name"], project["revision"]
+    visual = {"type": "parameter_range"}
+    monkeypatch.setattr(qualification, "release_warning_visuals", lambda design: {warning["id"]: visual, "inactive": {}})
+
+    def check(state):
+        plain = release_decisions.view(jobs._project_jobs(name), project["design"], rev, jobs._firmware(name, rev))
+        assert "visuals" not in plain
+        assert {key: value for key, value in state.items() if key != "visuals"} == plain
+        assert state["visuals"] == {warning["id"]: visual}
+        return state
+
+    initial = check(release_decisions.read(jobs, name))
+    saved = check(release_decisions.decide(jobs, name, rev, initial["fingerprint"], warning["id"],
+                                           "risk", "Reviewed", agent=False))
+    assert saved["history"][0]["scope"] == initial["items"][0]["scope"]
+    check(release_decisions.withdraw(jobs, name, rev, saved["fingerprint"], saved["history"][0]["id"], agent=False))
+
+
+def test_firmware_visuals_merge_and_sort_checks(board):
+    from tracecad import release_decisions
+
+    item = {"id": "firmware:item", "kind": "firmware", "ref": "U1", "image": "abc", "scenario": "test"}
+    scenario = {"id": "test", "end_ns": 100, "observe_from_ns": 5, "checks": [
+        {"kind": "level", "gpio": 4}, {"kind": "serial", "contains": "READY", "after_ns": 10}]}
+    design = board[1]["design"]
+    run = {"kind": "qualification", "design_sha256": digest(design),
+           "ref": "U1", "image": "abc", "scenario": scenario, "status": "fail", "seq": 1,
+           "checks": [{"status": "pass", "detail": "ok"}, {"status": "fail", "detail": "missing"}]}
+    visuals = release_decisions._firmware_visuals(design, {"snapshot": {"runs": [run]}}, [item], None)
+    rows = visuals[item["id"]]["checks"]
+    assert [row["status"] for row in rows] == ["fail", "pass"]
+    assert rows[0]["serial_match"] == {"mode": "contains", "text": "READY"}
+    assert rows[0]["after_ns"] == 10
+    assert rows[1]["gpio"] == 4
+    run["checks"] = [{"status": "fail"}]
+    assert release_decisions._firmware_visuals(design, {"snapshot": {"runs": [run]}}, [item], None) == {}
+
+
+def test_untimed_serial_observes_from_power_on():
+    from tracecad.release_decisions import _firmware_rows
+
+    run = {"scenario": {"end_ns": 20000000, "observe_from_ns": 10000000, "checks": [
+        {"kind": "level", "gpio": 4}, {"kind": "serial", "contains": "READY"}]},
+        "checks": [{"status": "fail", "detail": "gpio"}, {"status": "pass", "detail": "serial"}]}
+    end, observe, rows = _firmware_rows(run)
+    assert (end, observe) == (20000000, 10000000)
+    assert rows[0]["observe_from_ns"] == 10000000
+    assert rows[1]["observe_from_ns"] == 0
+    assert rows[1]["after_ns"] is None
+
+
+def test_read_uses_one_ledger_snapshot_and_rejects_mismatched_visuals(board, monkeypatch):
+    from tracecad import release_decisions
+    from tracecad.firmware.ledger import Ledger
+    from tracecad.jobs import _firmware_binding
+
+    jobs, project = board
+    name, rev, design = project["name"], project["revision"], project["design"]
+    ledger = ledger_for(jobs.store, name)
+    ledger.assign(rev, "U1", "esp32-mini-1-n4", "a" * 64)
+    ledger.save_scenario(rev, "U1", {"id": "functional", "end_ns": 100,
+                                      "checks": [{"kind": "level", "gpio": 4}]})
+    run = ledger.enqueue(rev, digest(design), "U1", "functional", "qualification", "local",
+                         circuit_sha256=circuit_digest(design))
+    ledger.claim("local")
+    ledger.finish(run["id"], "fail", [{"status": "fail", "detail": "failed"}], "engine")
+    original = Ledger.snapshot
+    calls = []
+
+    def snapshot_once(self, revision):
+        calls.append(revision)
+        return original(self, revision)
+
+    monkeypatch.setattr(Ledger, "snapshot", snapshot_once)
+    state = release_decisions.read(jobs, name, rev)
+    assert calls == [rev]
+    item = next(item for item in state["items"] if item["kind"] == "firmware")
+    assert state["visuals"][item["id"]]["checks"][0]["detail"] == "failed"
+
+    snapshot = original(ledger, rev)
+    firmware = _firmware_binding(design, rev, snapshot)
+    mismatched = {**snapshot, "assignments": {}}
+    assert release_decisions._with_visuals(state, design, firmware, mismatched)["visuals"] == {}
+
+
+def test_firmware_visual_ignores_cleared_newer_failure(board):
+    from tracecad import release_decisions
+    from tracecad.firmware.qualification import evaluate
+
+    design = board[1]["design"]
+    item = {"id": "fw", "kind": "firmware", "ref": "U1", "image": "abc", "scenario": "test"}
+    scenario = {"id": "test", "end_ns": 100, "checks": [{"kind": "level", "gpio": 4}]}
+    common = {"kind": "qualification", "design_sha256": digest(design), "ref": "U1", "target": "target",
+              "image": "abc", "scenario": scenario}
+    old = {**common, "digest": "old", "status": "fail", "finished_order": 1,
+           "checks": [{"status": "fail", "detail": "old failure"}]}
+    new = {**common, "digest": "new", "status": "fail", "finished_order": 2,
+           "checks": [{"status": "fail", "detail": "cleared failure"}]}
+    passed = {**common, "digest": "new", "status": "pass", "started_order": 3,
+              "checks": [{"status": "pass", "detail": "passed"}]}
+    ledger = {"assignments": {}, "history": [old, new, passed]}
+    firmware = {"revision": "rev", "evaluation": evaluate(design, "rev", ledger)}
+    visuals = release_decisions._firmware_visuals(design, firmware, [item], ledger)
+    assert visuals["fw"]["checks"][0]["detail"] == "old failure"
+
+
+def test_firmware_visual_uses_circuit_equivalent_previous_revision(board):
+    from tracecad import release_decisions
+    from tracecad.firmware.qualification import evaluate
+
+    old_design = board[1]["design"]
+    design = {**old_design, "silkscreen": {"notes": "updated"}}
+    assert digest(design) != digest(old_design)
+    assert circuit_digest(design) == circuit_digest(old_design)
+    item = {"id": "fw", "kind": "firmware", "ref": "U1", "image": "abc", "scenario": "test"}
+    run = {"kind": "qualification", "design_sha256": digest(old_design), "circuit_sha256": circuit_digest(old_design),
+           "revision": "rev1", "ref": "U1", "target": "target", "image": "abc", "digest": "old",
+           "status": "fail", "finished_order": 1,
+           "scenario": {"id": "test", "end_ns": 100, "checks": [{"kind": "level", "gpio": 4}]},
+           "checks": [{"status": "fail", "detail": "previous revision"}]}
+    ledger = {"assignments": {}, "history": [run]}
+    firmware = {"revision": "rev2", "evaluation": evaluate(design, "rev2", ledger)}
+    visuals = release_decisions._firmware_visuals(design, firmware, [item], ledger)
+    assert visuals["fw"]["checks"][0]["detail"] == "previous revision"
+
+
 def test_bypass_only_belongs_to_next_build_and_remains_withdrawable(board, warning, monkeypatch):
     from tracecad import release_decisions
 
@@ -165,6 +296,7 @@ def test_firmware_override_cannot_clear_a_later_failure_or_another_image(board):
 
     fail("a" * 64)
     initial = release_decisions.read(jobs, name)
+    assert initial["visuals"] == {}
     approved = release_decisions.decide(jobs, name, rev, initial["fingerprint"], initial["items"][0]["id"],
                                         "override", "Emulated fixture only", agent=True)
     firmware = jobs._firmware(name, rev)

@@ -7,7 +7,14 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, TypeAdapter
 
-from .firmware.qualification import digest, release_firmware_summary
+from .firmware.inventory import inventory
+from .firmware.qualification import (
+    _unresolved_failures,
+    circuit_digest,
+    digest,
+    evaluate,
+    release_firmware_summary,
+)
 from .firmware.service import ledger_for
 from .identity.context import current
 from .identity.db import connect
@@ -126,10 +133,98 @@ def view(root: Path, design: dict, revision: str, firmware: dict, *, job_id: str
     return _snapshot(design, revision, firmware, _load(root, revision), job_id)
 
 
+def _firmware_rows(run):
+    scenario = run.get("scenario") or {}
+    if not isinstance(scenario, dict):
+        return None
+    end, observe = scenario.get("end_ns"), scenario.get("observe_from_ns", 0)
+    expected, actual = scenario.get("checks") or [], run.get("checks") or []
+    if (type(end) is not int or end <= 0 or type(observe) is not int or not 0 <= observe < end
+            or not isinstance(expected, list) or not isinstance(actual, list) or not actual
+            or len(expected) != len(actual)):
+        return None
+    rows = []
+    for wanted, result in zip(expected, actual, strict=True):
+        if not isinstance(wanted, dict) or not isinstance(result, dict):
+            return None
+        kind, status, detail = result.get("kind") or wanted.get("kind"), result.get("status"), result.get("detail")
+        if kind not in ("pulse", "quiet", "level", "serial") or status not in ("pass", "fail", "unknown") \
+                or not isinstance(detail, str):
+            return None
+        row = {"kind": kind, "status": status, "detail": detail, "observe_from_ns": observe,
+               "gpio": None, "after_ns": None, "min_ns": None, "max_ns": None, "serial_match": None}
+        if kind == "serial":
+            row["observe_from_ns"] = 0
+            mode, text = result.get("mode", wanted.get("mode")), result.get("text", wanted.get("text"))
+            if mode is None:
+                mode = next((key for key in ("contains", "excludes") if result.get(key) or wanted.get(key)), None)
+                text = result.get(mode, wanted.get(mode)) if mode else None
+            after = result.get("after_ns", wanted.get("after_ns"))
+            if mode not in ("contains", "excludes") or not isinstance(text, str) or not text \
+                    or (after is not None and (type(after) is not int or after < 0)):
+                return None
+            row.update(after_ns=after, serial_match={"mode": mode, "text": text})
+        else:
+            gpio = result.get("gpio", wanted.get("gpio"))
+            minimum, maximum = wanted.get("min_ns"), wanted.get("max_ns")
+            if type(gpio) is not int or any(value is not None and (type(value) is not int or value < 0)
+                                            for value in (minimum, maximum)):
+                return None
+            row.update(gpio=gpio, min_ns=minimum, max_ns=maximum)
+        rows.append(row)
+    rows.sort(key=lambda row: {"fail": 0, "unknown": 1, "pass": 2}[row["status"]])
+    return end, observe, rows
+
+
+def _firmware_visuals(design: dict, firmware: dict, items: list[dict], ledger_snapshot: dict | None) -> dict[str, dict]:
+    if (ledger_snapshot is not None
+            and evaluate(design, firmware["revision"], ledger_snapshot)["fingerprint"]
+            != (firmware.get("evaluation") or {}).get("fingerprint")):
+        return {}
+    source = ledger_snapshot if ledger_snapshot is not None else (firmware.get("snapshot") or {})
+    assignments = source.get("assignments") or {}
+    raw_history = source.get("history", source.get("runs", []))
+    design_hash, circuit_hash = digest(design), circuit_digest(design)
+    history = [run for run in raw_history if isinstance(run, dict) and run.get("kind") == "qualification"
+               and (run.get("design_sha256") == design_hash or run.get("circuit_sha256") == circuit_hash)]
+    failures = _unresolved_failures(history, assignments)
+    targets = {mcu["ref"]: mcu["target"] for mcu in inventory(design)}
+    visuals = {}
+    for item in items:
+        if item.get("kind") != "firmware":
+            continue
+        ref, image, scenario_id = item.get("ref"), item.get("image"), item.get("scenario")
+        historical = [run for run in failures if run.get("ref") == ref and run.get("image") == image
+                      and isinstance(run.get("scenario"), dict) and run["scenario"].get("id") == scenario_id]
+        matches = historical
+        if ref in targets and assignments.get(ref, {}).get("image", "") == image:
+            matches = [run for run in historical if run.get("target") == targets[ref]] or historical
+        if not matches:
+            continue
+        run = max(matches, key=lambda r: (r.get("finished_order") or r.get("started_order") or 0, r.get("seq", 0)))
+        result = _firmware_rows(run)
+        if result:
+            end, observe, rows = result
+            visuals[item["id"]] = {"type": "firmware_checks", "ref": item["ref"], "scenario": item["scenario"],
+                                   "end_ns": end, "observe_from_ns": observe, "checks": rows}
+    return visuals
+
+
+def _with_visuals(snapshot: dict, design: dict, firmware: dict, ledger_snapshot: dict | None = None) -> dict:
+    sim_visuals = qualification.release_warning_visuals(design)
+    fw_visuals = _firmware_visuals(design, firmware, snapshot["items"], ledger_snapshot)
+    active_ids = {item["id"] for item in snapshot["items"]}
+    visuals = {key: value for key, value in {**sim_visuals, **fw_visuals}.items() if key in active_ids}
+    return {**snapshot, "visuals": visuals}
+
+
 def read(jobs, name: str, revision: str | None = None) -> dict:
     project = jobs.store.inspect(name, revision)
     revision = project["revision"]
-    return view(jobs._project_jobs(name), project["design"], revision, jobs._firmware(name, revision))
+    ledger_snapshot = ledger_for(jobs.store, name).snapshot(revision)
+    firmware = _firmware_binding(project["design"], revision, ledger_snapshot)
+    base = view(jobs._project_jobs(name), project["design"], revision, firmware)
+    return _with_visuals(base, project["design"], firmware, ledger_snapshot)
 
 
 def _change(jobs, name, expected, fingerprint, agent, edit):
@@ -145,7 +240,8 @@ def _change(jobs, name, expected, fingerprint, agent, edit):
         edit(state, author, datetime.now(UTC).isoformat())
         history = state["history"]
         _write_job(_path(root, expected), history)
-        return _snapshot(design, expected, firmware, history)
+        snapshot = _snapshot(design, expected, firmware, history)
+        return _with_visuals(snapshot, design, firmware, ledger_snapshot=frozen)
 
 
 def decide(jobs, name: str, expected: str, fingerprint: str, item_id: str, kind: str, reason: str, *, agent: bool) -> dict:
