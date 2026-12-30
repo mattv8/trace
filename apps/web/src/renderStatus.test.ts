@@ -1,8 +1,10 @@
-import { createElement, type ReactElement } from 'react'
+import { createElement } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { hasRenderNotice, RenderNotice, UpdateRendersButton } from './RenderStatus.tsx'
 import type { RenderNoticeProps } from './RenderStatus.tsx'
+import { createTestPage, fakePage } from './reactTestPage'
 import { needsRender, renderState, updateRendersTitle } from './renderStatus'
 import type { RenderState } from './renderStatus'
 import type { Job, Project } from './types'
@@ -20,8 +22,76 @@ const notice = (props: Partial<RenderNoticeProps> = {}): RenderNoticeProps => ({
   state: 'ready', actionNotice: null, unreachable: false, ...props,
 })
 const noticeHtml = (props: RenderNoticeProps) => renderToStaticMarkup(createElement(RenderNotice, props))
-const buttonHtml = (state: RenderState, overrides: { starting?: boolean; enabled?: boolean } = {}) =>
+const buttonHtml = (state: RenderState, overrides: { starting?: boolean; enabled?: boolean; visible?: boolean } = {}) =>
   renderToStaticMarkup(createElement(UpdateRendersButton, { state, starting: false, enabled: true, onRun: () => {}, ...overrides }))
+
+describe('mounted render status', () => {
+  const { globals, place, someTasks } = createTestPage()
+  let root: Root
+  beforeEach(() => {
+    for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+    fakePage.activeElement = null
+    root = createRoot(place as unknown as Element)
+  })
+  afterEach(async () => { root.unmount(); await someTasks(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
+
+  test.each([null, 'Review checks'])('announces completion with action notice %s and no checks link', async actionNotice => {
+    const show = (state: RenderState) => root.render(createElement(RenderNotice, notice({ state, actionNotice, announceUpdated: true })))
+    show('queued')
+    await someTasks()
+    expect(place.text).toBe('Renders queued')
+    show('ready')
+    await someTasks()
+    expect(place.text).toBe('Renders updated')
+  })
+
+  test('announces completion alongside the checks link and persists across ready re-renders', async () => {
+    const show = (state: RenderState, actionNotice: string | null) =>
+      root.render(createElement(RenderNotice, notice({ state, actionNotice, onChecks: () => {}, announceUpdated: true })))
+    show('running', '1 blocker')
+    await someTasks()
+    expect(place.text).toBe('Rendering')
+    show('ready', '1 blocker')
+    await someTasks()
+    expect(place.text).toBe('1 blockerRenders updated')
+    show('ready', '1 blocker')
+    await someTasks()
+    expect(place.text).toBe('1 blockerRenders updated')
+    show('outdated', '1 blocker')
+    await someTasks()
+    expect(place.text).toBe('')
+  })
+
+  test.each([[false, 'revision-picker'], [true, 'menu-trigger']] as const)('restores focus when hidden (mobile: %s)', async (mobile, targetId) => {
+    const focus = vi.fn()
+    const getElementById = vi.fn((id: string) => id === targetId ? { focus } : null)
+    vi.stubGlobal('document', { ...fakePage, getElementById })
+    vi.stubGlobal('window', { ...globals.window, matchMedia: () => ({ matches: mobile }) })
+    const show = (visible: boolean) => root.render(createElement(UpdateRendersButton, { state: 'outdated', starting: false, enabled: true, visible, onRun: () => {} }))
+    show(true)
+    await someTasks()
+    place.all().find(node => node.nodeName === 'BUTTON')!.handlers.onFocus()
+    show(false)
+    await someTasks()
+    expect(getElementById).toHaveBeenCalledWith(targetId)
+    expect(focus).toHaveBeenCalledOnce()
+  })
+
+  test('ignores clicks while inactive or updating', async () => {
+    const onRun = vi.fn()
+    const show = async (state: RenderState, enabled: boolean, starting = false) => {
+      root.render(createElement(UpdateRendersButton, { state, starting, enabled, onRun }))
+      await someTasks()
+      place.all().find(node => node.nodeName === 'BUTTON')!.handlers.onClick()
+    }
+    await show('outdated', true)
+    await show('outdated', false)
+    await show('outdated', true, true)
+    await show('queued', true)
+    await show('running', true)
+    expect(onRun).toHaveBeenCalledOnce()
+  })
+})
 
 test('describes update render availability', () => {
   const base = { name: 'board', canWrite: true, historicalRevision: false, unreachable: false }
@@ -71,11 +141,11 @@ describe('render state', () => {
 
 describe('render notice', () => {
   test('reports visible notices and omits invisible ones', () => {
-    for (const state of ['missing', 'outdated', 'failed'] as const) expect(hasRenderNotice(notice({ state }))).toBe(true)
-    for (const state of ['idle', 'ready', 'queued', 'running'] as const) expect(hasRenderNotice(notice({ state }))).toBe(false)
+    expect(hasRenderNotice(notice({ state: 'failed' }))).toBe(true)
+    for (const state of ['idle', 'ready', 'queued', 'running', 'missing', 'outdated'] as const) expect(hasRenderNotice(notice({ state }))).toBe(false)
     expect(noticeHtml(notice())).toBe('')
-    expect(noticeHtml(notice({ state: 'missing' }))).toContain('No renders yet')
-    expect(noticeHtml(notice({ state: 'outdated' }))).toContain('Renders out of date')
+    expect(noticeHtml(notice({ state: 'missing' }))).toBe('')
+    expect(noticeHtml(notice({ state: 'outdated' }))).toBe('')
     expect(noticeHtml(notice({ state: 'failed' }))).toContain('Render stopped')
     expect(noticeHtml(notice({ state: 'queued' }))).toContain('<span class="sr-only">Renders queued</span>')
     expect(noticeHtml(notice({ state: 'running' }))).toContain('<span class="sr-only">Rendering</span>')
@@ -114,7 +184,7 @@ describe('render notice', () => {
 
   test('keeps other render states ahead of the action notice', () => {
     const props = notice({ state: 'outdated', actionNotice: '2 items need review', onChecks: () => {} })
-    expect(noticeHtml(props)).toContain('Renders out of date')
+    expect(noticeHtml(props)).not.toContain('Renders out of date')
     expect(noticeHtml(props)).not.toContain('2 items need review')
   })
 })
@@ -129,15 +199,15 @@ describe('update renders button', () => {
     expect(html).toContain('>Update renders</button>')
   })
 
-  test('uses primary only for actionable states and stays focusable when inactive', () => {
+  test('uses the app bar chip and stays focusable when inactive', () => {
     for (const state of ['missing', 'outdated', 'failed'] as const) {
-      expect(buttonHtml(state)).toContain('data-variant="primary"')
+      expect(buttonHtml(state)).toContain('class="app-bar-update"')
       expect(buttonHtml(state)).toContain('aria-disabled="false"')
-      expect(buttonHtml(state, { enabled: false })).toContain('data-variant="secondary"')
       expect(buttonHtml(state, { enabled: false })).toContain('aria-disabled="true"')
     }
-    expect(buttonHtml('ready')).toContain('data-variant="secondary"')
-    expect(buttonHtml('idle')).toContain('data-variant="secondary"')
+    expect(buttonHtml('ready')).not.toContain('data-variant=')
+    expect(buttonHtml('idle')).not.toContain('<svg')
+    expect(buttonHtml('missing', { visible: false })).toBe('')
     expect(buttonHtml('missing', { enabled: false })).not.toMatch(/ disabled[=> ]/)
   })
 
@@ -152,18 +222,4 @@ describe('update renders button', () => {
     expect(buttonHtml('ready')).toContain('Update renders')
   })
 
-  test('guards the click handler while inactive', () => {
-    const onRun = vi.fn()
-    const click = (state: RenderState, starting: boolean, enabled: boolean) => {
-      const element = UpdateRendersButton({ state, starting, enabled, onRun }) as ReactElement<{ onClick: () => void }>
-      element.props.onClick()
-    }
-    click('missing', false, false)
-    click('missing', true, true)
-    click('queued', false, true)
-    click('running', false, true)
-    expect(onRun).not.toHaveBeenCalled()
-    click('missing', false, true)
-    expect(onRun).toHaveBeenCalledOnce()
-  })
 })
