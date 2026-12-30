@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 import time
 import zlib
@@ -60,7 +61,12 @@ def remember(store, name: str, revision: str, source: str, body: str, report: di
     if is_too_large(body):
         return None
     digest = result_id(revision, body)
-    summary = summary_of(json.loads(body) if report is None else report)
+    stored_report = json.loads(body) if bulk or report is None else report
+    summary = summary_of(stored_report if report is None else report)
+    case = stored_report.get("campaign_case") if bulk and isinstance(stored_report, dict) else None
+    run_id = case.get("run_id") if isinstance(case, dict) and case.get("revision") == revision else None
+    if not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        run_id = None
     if run_seconds is not None:
         summary["run_seconds"] = round(run_seconds, 1)
     path = _path(store, name)
@@ -74,6 +80,12 @@ def remember(store, name: str, revision: str, source: str, body: str, report: di
             db.execute("ALTER TABLE results ADD COLUMN bulk INTEGER NOT NULL DEFAULT 0")
         db.execute("CREATE TABLE IF NOT EXISTS evicted_results (id TEXT PRIMARY KEY, evicted_at REAL NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS bulk_evicted_results (id TEXT PRIMARY KEY, evicted_at REAL NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS batch_result_runs (run_id TEXT PRIMARY KEY, result_id TEXT NOT NULL)")
+        if run_id:
+            previous = db.execute("SELECT result_id FROM batch_result_runs WHERE run_id=?", (run_id,)).fetchone()
+            if previous and previous[0] != digest:
+                raise ValueError("batch run already has a different result")
+            db.execute("INSERT OR IGNORE INTO batch_result_runs VALUES (?, ?)", (run_id, digest))
         existing = db.execute("SELECT bulk FROM results WHERE id = ?", (digest,)).fetchone()
         if bulk and existing and not existing[0]:
             return digest
@@ -111,11 +123,28 @@ def _make_room(db: sqlite3.Connection, newest: str, bulk: bool) -> int:
         total += size
         if index >= max_results or total > max_total:
             db.execute(f"INSERT OR REPLACE INTO {history} VALUES (?, ?)", (old, time.time()))
+            db.execute("DELETE FROM batch_result_runs WHERE result_id = ?", (old,))
             db.execute("DELETE FROM results WHERE id = ?", (old,))
             evicted += 1
     db.execute(f"DELETE FROM {history} WHERE id IN (SELECT id FROM {history} "
                "ORDER BY evicted_at DESC, rowid DESC LIMIT -1 OFFSET ?)", (MAX_EVICTED_RESULTS,))
     return evicted
+
+
+def for_batch_run(store, name: str, run_id: str) -> dict | None:
+    """Read the retained result of a batch run, without relying on its expiring Lab row."""
+    path = _path(store, name)
+    if not path.is_file():
+        return None
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True, timeout=5)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='batch_result_runs'").fetchone():
+            return None
+        row = db.execute("SELECT results.id, results.revision, results.report FROM batch_result_runs "
+                         "JOIN results ON results.id=batch_result_runs.result_id WHERE batch_result_runs.run_id=?",
+                         (run_id,)).fetchone()
+    if row is None:
+        return None
+    return {"id": row[0], "revision": row[1], "report": json.loads(zlib.decompress(row[2]))}
 
 
 def was_evicted(store, name: str, digest: str) -> bool:

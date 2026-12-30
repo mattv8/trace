@@ -212,7 +212,7 @@ def test_reconcile_snapshot_cannot_release_adopted_claim(tmp_path, monkeypatch):
 
     monkeypatch.setattr(batch_runner.batch_ledger, "ledger", lambda *_: book)
     monkeypatch.setattr(batch_runner, "runs_of", lambda _: SimpleNamespace(find=find))
-    batch_runner.reconcile(SimpleNamespace(root=tmp_path), "project")
+    batch_runner.reconcile(SimpleNamespace(root=tmp_path, evidence_dir=lambda _: tmp_path / "evidence"), "project")
     assert book.case(batch, 0)["run_id"] == "run"
 
 

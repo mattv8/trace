@@ -40,6 +40,37 @@ def archived(store, name, revision, report):
     return result.get("additional_diagnostics", [])
 
 
+def test_bulk_run_lookup_tracks_eviction_and_leaves_ordinary_results(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    revision = store.save(cli.example("amplifier"), None)["revision"]
+    monkeypatch.setattr(lab_results, "MAX_BULK_RESULTS", 1)
+    ordinary = {"status": "simulated", "checks": []}
+    ordinary_id = lab_results.remember(store, "amplifier", revision, "agent", json.dumps(ordinary))
+    first = {"status": "simulated", "checks": [],
+             "campaign_case": {"run_id": "a" * 32, "revision": revision, "batch_id": "batch-" + "c" * 32}}
+    first_id = lab_results.remember(store, "amplifier", revision, "agent", json.dumps(first), bulk=True)
+    assert lab_results.for_batch_run(store, "amplifier", "a" * 32)["id"] == first_id
+    second = {**first, "campaign_case": {**first["campaign_case"], "run_id": "b" * 32}}
+    second_id = lab_results.remember(store, "amplifier", revision, "agent", json.dumps(second), bulk=True)
+    assert lab_results.for_batch_run(store, "amplifier", "a" * 32) is None
+    assert lab_results.for_batch_run(store, "amplifier", "b" * 32)["id"] == second_id
+    assert ordinary_id in lab_results.ids(store, "amplifier")
+
+
+def test_batch_run_mapping_is_removed_if_result_moves_to_ordinary_and_is_evicted(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    revision = store.save(cli.example("amplifier"), None)["revision"]
+    report = {"status": "simulated", "checks": [],
+              "campaign_case": {"run_id": "a" * 32, "revision": revision}}
+    body = json.dumps(report)
+    result = lab_results.remember(store, "amplifier", revision, "agent", body, bulk=True)
+    lab_results.remember(store, "amplifier", revision, "agent", body)
+    monkeypatch.setattr(lab_results, "MAX_RESULTS", 1)
+    lab_results.remember(store, "amplifier", revision, "agent", json.dumps({"checks": []}))
+    assert result not in lab_results.ids(store, "amplifier")
+    assert lab_results.for_batch_run(store, "amplifier", "a" * 32) is None
+
+
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 def test_stored_run_keeps_the_solved_models_when_the_default_changes(tmp_path, monkeypatch):
     store, design = Store(tmp_path), converter()

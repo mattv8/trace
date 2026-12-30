@@ -22,7 +22,8 @@ def _settle(store, name, book, batch_id, owner, *, releasing_stopped=False):
         run_id = case["run_id"]
         row = runs.find(name, run_id)
         if row is None:
-            book.finish(batch_id, run_id, "pending", owner=owner)
+            if not batch_orders.recover_retained(store, name, book, batch_id, case, owner):
+                book.finish(batch_id, run_id, "pending", owner=owner)
         elif row["state"] not in OPEN_STATES:
             report = None
             if row.get("state") == "done" and row.get("revision") == case["revision"]:

@@ -1,5 +1,6 @@
 """Construct and settle an individual claimed batch case."""
 
+from .. import lab_results
 from ..lab_runs.run import Order
 from . import campaign_manifest, campaigns
 from .batch_ledger import UNSPECIFIED_OWNER
@@ -35,6 +36,16 @@ def record(book, batch_id: str, case: dict, report: dict, result_id: str | None,
             reason = "Simulation checks did not produce a conclusive verdict"
     options = {} if owner is UNSPECIFIED_OWNER else {"owner": owner}
     book.finish(batch_id, case["run_id"], outcome, checks, result_id, reason=reason, **options)
+
+
+def recover_retained(store, name: str, book, batch_id: str, case: dict, owner: str | None) -> bool:
+    retained = lab_results.for_batch_run(store, name, case["run_id"])
+    if retained is None:
+        return False
+    if retained["revision"] != case["revision"]:
+        raise ValueError("batch result revision mismatch")
+    record(book, batch_id, case, retained["report"], retained["id"], owner=owner)
+    return True
 
 
 def make(book, name: str, batch_id: str, case: dict, source: dict, design: dict) -> Order:
