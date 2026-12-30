@@ -26,6 +26,8 @@ Copper Fields can be calculated for diagnostic and release runs. They are calcul
 
 Hover or focus a row in **Places** or **Connections** to highlight its pads, trace segment, whole net, or start-to-stop span on the board. The view does not move. Targets on the opposite side of the board appear dashed, with their side named. These highlights are calculated overlays, not measurements.
 
+Hovering or focusing a same-revision run under **Simulation results** in **Lab** previews its Scope places, connections, and one Place with its value, or its declared probes before fields are calculated, on the board. The copper colours and legend stay on the selected result, and the preview starts no calculation.
+
 Select **Play** to follow current in **Lab**, **Layout**, or **3D View**. With Reduce Motion on, arrows show direction until playback starts; **Pause** or moving the slider restores them.
 
 Turn off **Peak over run** to play. An operating point has no playback.

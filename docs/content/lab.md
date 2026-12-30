@@ -20,7 +20,7 @@ The **Testbench** picker groups release and diagnostic benches. Diagnostic runs 
 
 ## 3. Check the result
 
-Open the completed run under **Simulation results**. The line above the board counts its checks. In this example, all seven passed, but the models are still unverified. **Lab checks**, below the board, shows the value, allowed range and margin of each check. **Run details** holds the engine, the models and their corrections. The copper overlay requires a routed board and a general circuit simulation. Hover or focus a channel, readout row, measurement, spectrum row, or place in **Scope** or **Places** to highlight the probed pad, field point, or difference span on the board beside it (**Traces** or **3D model**). The view does not move.
+Open the completed run under **Simulation results**. The line above the board counts its checks. In this example, all seven passed, but the models are still unverified. **Lab checks**, below the board, shows the value, allowed range and margin of each check. **Run details** holds the engine, the models and their corrections. The copper overlay requires a routed board and a general circuit simulation. Hover or focus a channel, readout row, measurement, spectrum row, or place in **Scope** or **Places** to highlight the probed pad, field point, or difference span on the board beside it (**Traces** or **3D model**). Hovering or focusing a row under **Simulation results** previews that run's Scope places, connections, and one Place with its calculated value, or its declared probes before fields are calculated. The preview switches no result, moves no board and starts no calculation.
 
 In **Run details**, check **Packaged device models** and the **Models** table for provenance.
 Some behavioral models are unverified; a completed run does not verify them.
@@ -29,7 +29,7 @@ Open **About this circuit model** to inspect **Ports without device behavior**.
 **Boundary** and **Pin map only** identify connections, not simulated loads or
 switches. **Bench loads and sources** lists the selected bench's declared inputs.
 
-![Circuit Lab showing the door-command run at the nominal corner, with the board beside the scope](shot:lab)
+![Circuit Lab showing the door-command run at the nominal corner, with hovering its row in Simulation results highlighting Scope places, connections and the 3V3 drop on the board beside the scope](shot:lab)
 
 Check the **Requirement** column for **Assumed limit**. The [results guide](/docs/results/) shows a failure against an illustrative target.
 

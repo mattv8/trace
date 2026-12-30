@@ -157,9 +157,12 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   quantity and mark in Visualization), `[data-model-layer]` (`board`, `components`), `[data-field-copper]` (the coloured canvas,
   with the drawn copper layers), `[data-field-pad]` (pad ring), `[data-field-place]` (row and gap mark),
   `[data-field-connection]` (row and triangle), `[data-probe-id]` (channel flag),
-  `[data-field-limited]` (tag in the legend instead of Approximate), `[data-field-action]` (calculate, load, stop, raise). `[data-board-hint]` (`pads`, `point`, `span`, `segment`, `net`) names the
+  `[data-field-limited]` (tag in the legend instead of Approximate), `[data-field-action]` (calculate, load, stop, raise). `[data-board-hint]` (`pads`, `point`, `span`, `segment`, `net`, `result`) names the
   hinted target kind, and `[data-board-hint-end]` (`from`, `to`) marks the two ends of a span. `[data-hint-active]` marks the
-  active channel flag or connection triangle, kept at full strength while a hint is shown. `[data-layer]` stays
+  active channel flag or connection triangle, kept at full strength while a hint is shown. Inside
+  `[data-board-hint="result"]`, `[data-board-hint-part]` (`connection`, `place`, `scope`, `diff`, `probe`) names each part, with
+  `[data-hint-connection]`, `[data-hint-place]`, `[data-hint-pad]`, `[data-hint-spot]`, `[data-hint-channels]`, `[data-hint-channel]`,
+  `[data-hint-probe]` and `[data-hint-tag]`. `data-field-connection` and `data-field-place` are never reused there. `[data-layer]` stays
   reserved for KiCad layers.
 - DOM order matters to focus code: the first button in `#app-menu` is an action, and the theme
   switch is last. The first button in `#zoom-controls` is Fit.
@@ -509,6 +512,9 @@ button for its form.
   `field.shown`. While others are calculated or loaded, it stays at full strength with the neutral tag "Earlier fields" in
   the legend, and changes in one step. Only the line with Stop and the choices in Detail, Layer stack and Connections belong
   to the calculation that goes on; in Lab, Layout and 3D View that line stands above the legend.
+  One exception: hovering or keyboard-focusing a same-revision row in `#lab-result-list` may preview that result's Scope
+  places, connections and single Place (with its reading), or its declared probes before fields are calculated. It switches
+  no result and starts no calculation. Copper colours, current flow and the legend stay on `field.shown`.
 - Lab checks of a general circuit are the `.data-table` `#lab-checks-table` (Check, Value, Allowed, Margin, Requirement),
   failed checks first; on phones it reflows into cards (`data-reflow='cards'`). Built-in circuits keep `.record-row`
   checks. Backends, package steps and blockers are `.record-row`, with a badge close to the name.
@@ -552,11 +558,16 @@ button for its form.
   output differs does the source label read "KiCad render", a divider, then
   "colours adapted for light mode".
 - Overlay marks: a reduced-opacity `--overlay-mark` ring; full opacity and thicker when selected.
-- Hover and focus hints: a row in Places, Connections or Scope that is hovered or focused is the third "considered"
-  state. It draws a full-strength cased `--overlay-mark` ring, a connector or segment outline, or a net outline with a
-  tag pill, and dims unrelated passive marks to 40%. It never moves the board or changes the selection or focus. Hints are
-  drawn even when the Places or Probes checkboxes are off. `.board-mark-gap`, `.board-mark-place`, `.board-mark-label` and
+- Hover and focus hints: a row in Places, Connections, Scope or `#lab-result-list` that is hovered or focused is the third
+  "considered" state. It draws a full-strength cased `--overlay-mark` ring, a connector or segment outline, or a net outline
+  with a tag pill, and dims unrelated passive marks to 40%. It never moves the board or changes the selection or focus. Hints
+  are drawn even when the Places or Probes checkboxes are off. `.board-mark-gap`, `.board-mark-place`, `.board-mark-label` and
   `.board-hint-svg` set `color-scheme: dark` over KiCad's dark 3D board in both modes; `.board-mark-flag` matches Lab Scope colours in light mode.
+- A `result` hint (a row in `#lab-result-list`) draws the Scope rings and tags, connection triangles (Generator tagged) and one
+  dashed Place ring with its reading, in both 2D Traces (`.field-marks`) and the 3D model (inside `.board-hint-svg`, retaining `color-scheme: dark`). It hides passive channel flags, connection triangles
+  and the passive selected Place ring, and dims passive pad rings, gap rings and labels, and impedance labels to 40%. An
+  uncalculated row, or one whose fetch failed, shows declared probes (net outlines without ground, part rings, the explicit
+  generator pad) with no channel numbers, and never starts a calculation. A row from an older revision shows no hint.
 - Layout stacks one image per visible KiCad layer (`[data-layer-image]`), bottom to top from the
   viewed side. Focus dims every other layer to 0.2 and keeps the focused layer and Edge.Cuts at 1.
   A selected net dims all layers to 0.18 and draws that net's tracks, vias and pads from
