@@ -5,7 +5,7 @@ import { CountMark, InspectorSection } from './InspectorSection'
 import { showsSimulation, takeRequest, useInspectorFolds, type InspectorFolds } from './inspectorSections'
 import { MetaRow } from './MetaRow'
 import { fabricationSummaryItems, resolveFabricationTarget } from './package'
-import { formatRevision, formatRevisionDate, revisionName, RevisionSelect, type RevisionMeta } from './RevisionSelect'
+import { formatRevision, formatRevisionDate, RevisionSelect, RevisionText, type RevisionMeta } from './RevisionSelect'
 import { ResizeHandle } from './ResizeHandle'
 import { viewPanelBounds } from './panelSizes'
 import { useResizablePane } from './useResizablePane'
@@ -142,7 +142,7 @@ export function ViewTabs(props: ViewTabsProps) {
         </span>
       </div>
       <div id="view-tabs-actions">
-      {props.tab === 'Lab' && <div id="lab-part-switch" className="lab-part-tray" role="group" aria-label="Lab part" ref={props.onLabSwitchHost} />}
+      {props.tab === 'Lab' && !props.overlayActive && <div id="lab-part-switch" className="lab-part-tray" role="group" aria-label="Lab part" ref={props.onLabSwitchHost} />}
       <button id="inspector-toggle" className="icon-btn tray-chip" aria-label="Inspector" aria-controls="inspector" aria-expanded={props.inspectorOpen} onClick={props.onInspector}><Icon name="Inspect" /> <span>Inspect</span></button>
       </div>
     </nav>
@@ -201,6 +201,8 @@ export function Drawers({ objectsOpen, viewOpen, components, filtered, selected,
 
 /** Answers each visualization request once, also when the inspector mounts again. */
 const answeredVisualizationRequests = new WeakSet<object>()
+/** Answers each Project details menu request once, also when the inspector mounts again. */
+const answeredProjectRequests = new WeakSet<object>()
 /** Where the focus goes for such a request: the chosen quantity, else one that this run has. A run without fields has no such section, and Simulation says why. */
 const VISUALIZATION_TARGETS = [
   '#inspector-visualization input[name="field-result"]:checked:enabled', '#inspector-visualization input[name="field-result"]:enabled',
@@ -257,7 +259,7 @@ function ShowOnLayoutButton({ onClick }: { onClick: () => void }) {
   return <p className="inspector-jump"><button type="button" className="btn" data-variant="link" data-inspector-jump="layout" onClick={onClick}>Show on Layout</button></p>
 }
 
-export function Inspector({ project, part, selected, selectedNet, nets, comparisonRevision, requestedRevision, onClose, onClear, onNet, onSelect, onCompare, onRevision, fieldDetails, visualizationRequest, route, activeTab, statusItems, statusSummary, onShowLayout, storageKey = 'trace-inspector-sections' }: {
+export function Inspector({ project, part, selected, selectedNet, nets, comparisonRevision, requestedRevision, onClose, onClear, onNet, onSelect, onCompare, onRevision, fieldDetails, visualizationRequest, projectRequest, route, activeTab, statusItems, statusSummary, onShowLayout, storageKey = 'trace-inspector-sections' }: {
   project: Project | null; part?: Component; selected: string; selectedNet: string; nets: NetPins
   comparisonRevision: string; requestedRevision?: string; onClose: () => void; onClear: () => void
   onNet: (net: string) => void; onSelect: (ref: string) => void; onCompare: (revision: string) => void; onRevision?: (revision: string) => void
@@ -266,6 +268,8 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
   fieldDetails?: Omit<FieldDetailsProps, 'revision' | 'selectedNet' | 'folds'>
   /** Asks to open the Visualization section and focus its quantity. Each request is a new object. */
   visualizationRequest?: object | null
+  /** Asks to open the Project section and focus its summary. Each request is a new object. */
+  projectRequest?: object | null
   /** The route shown on Layout, if any. */
   route?: InspectorRoute | null
   storageKey?: string
@@ -274,7 +278,6 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
   const folds = useInspectorFolds(storageKey, { hasSimulation: !!fieldDetails && showsSimulation(fieldDetails.field), hasSelection: !!selected || !!route })
   const revisionToFocus = useRef<{ project: string; revision: string; previous: string; source: Element | null } | null>(null)
   const viewedRevision = project?.revision ?? ''
-  const revisionDate = formatRevisionDate(project?.revision_created_at?.[viewedRevision])
   const showLayout = onShowLayout && activeTab && !['Schematic', 'PCB', '3D', 'Lab'].includes(activeTab)
   useEffect(() => {
     // Switching revision reloads the project and remounts the list; put focus back on the chosen row.
@@ -296,6 +299,11 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
     // The quantity can take the focus only once its fold is open, so the focus waits for the next frame.
     requestAnimationFrame(() => VISUALIZATION_TARGETS.map(target => document.querySelector<HTMLElement>(target)).find(element => element)?.focus())
   }, [visualizationRequest])
+  useEffect(() => {
+    if (!takeRequest(projectRequest ?? null, answeredProjectRequests)) return
+    folds.setOpen('project', true)
+    requestAnimationFrame(() => document.querySelector<HTMLElement>('#project-details > summary')?.focus())
+  }, [projectRequest])
   const switchRevision = (revision: string) => {
     if (!onRevision || revision === viewedRevision) return
     if (project) revisionToFocus.current = { project: project.name, revision, previous: viewedRevision, source: document.activeElement }
@@ -331,7 +339,7 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
       </ul>
     </InspectorSection>}
     {project && <InspectorSection id="project-details" name="project" folds={folds} title="Project" value={`${project.design.width} × ${project.design.height} mm, ${project.design.layers} layers`}>
-      <dl className="kv" id="project-facts"><dt>Board</dt><dd>{project.design.width} × {project.design.height} mm</dd><dt>Layers</dt><dd>{project.design.layers}</dd><dt>Components</dt><dd>{project.design.components.length}</dd><dt>Manufacturing</dt><dd id="project-manufacturing-target"><MetaRow items={fabricationSummaryItems(resolveFabricationTarget(project.design), { includeDefault: true })} /></dd><dt>Revision</dt><dd><span className="mono">{revisionName(project.history, project.revision)}</span>{revisionDate && ` (${revisionDate})`}</dd></dl>
+      <dl className="kv" id="project-facts"><dt>Board</dt><dd>{project.design.width} × {project.design.height} mm</dd><dt>Layers</dt><dd>{project.design.layers}</dd><dt>Components</dt><dd>{project.design.components.length}</dd><dt>Manufacturing</dt><dd id="project-manufacturing-target"><MetaRow items={fabricationSummaryItems(resolveFabricationTarget(project.design), { includeDefault: true })} /></dd><dt>Revision</dt><dd><RevisionText meta={project} revision={project.revision} /></dd></dl>
       <section id="project-compare">
       <h2 className="section-title">Compare</h2>
       <label><span className="sr-only">Compare</span><RevisionSelect className="revision-compare-select" project={project} value={comparisonRevision} onChange={onCompare} compare /></label>

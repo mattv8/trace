@@ -142,6 +142,8 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const [checksStageRequest, setChecksStageRequest] = useState<{ stage: ChecksStage } | null>(null)
   /** Asks the inspector to open Visualization. Each request is a new object. */
   const [visualizationRequest, setVisualizationRequest] = useState<object | null>(null)
+  /** Asks the inspector to open Project details. Each request is a new object. */
+  const [projectRequest, setProjectRequest] = useState<object | null>(null)
   const [objectsOpen, setObjectsOpen] = useState(false)
   const [viewOpen, setViewOpen] = useState(false)
   const [viewPanel, setViewPanel] = useState<HTMLElement | null>(null)
@@ -249,7 +251,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       // Losing access closes Share, which belongs to the project, but not Account or Administration.
       setAccountPanel(current => (nextName || current === 'share') ? null : current)
       nameRef.current = nextName
-      setSearch(''); setRevision(''); setComparisonRevision(''); setSelected(''); setSelectedNet(''); setProject(null); setComparison(null); setGeneratorTarget(null); setLimitRequest(null); setCircuitRequest(null); setFirmwareRequest(null); setChecksStageRequest(null); setVisualizationRequest(null); setLabVisited(false); setNotesVisited(false); setName(nextName)
+      setSearch(''); setRevision(''); setComparisonRevision(''); setSelected(''); setSelectedNet(''); setProject(null); setComparison(null); setGeneratorTarget(null); setLimitRequest(null); setCircuitRequest(null); setFirmwareRequest(null); setChecksStageRequest(null); setVisualizationRequest(null); setProjectRequest(null); setLabVisited(false); setNotesVisited(false); setName(nextName)
     }
     if (updateHash) window.location.hash = nextName ? `/projects/${encodeURIComponent(nextName)}` : '/projects'
   }, [])
@@ -605,8 +607,11 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     if (window.matchMedia('(max-width: 719px)').matches && !['Schematic', 'PCB', '3D'].includes(item)) {
       const focusWasInInspector = !!document.activeElement?.closest('#inspector')
       setInspectorOpen(false)
-      const headingId = item === 'Files' ? 'files-title' : item === 'Checks' ? 'checks-title' : item === 'Notes' ? 'notes-title' : item === 'Lab' ? 'lab-title' : null
-      if (focusWasInInspector) requestAnimationFrame(() => (headingId ? document.getElementById(headingId) : document.querySelector<HTMLElement>('#main-view > .page .page-title'))?.focus())
+      const headingIds: Record<string, string> = {
+        Files: 'files-title', Checks: 'checks-title', Notes: 'notes-title', Lab: 'lab-title',
+        Components: 'design-table-title-components', Nets: 'design-table-title-nets', BOM: 'design-table-title-bom',
+      }
+      if (focusWasInInspector) requestAnimationFrame(() => document.getElementById(headingIds[item])?.focus())
     }
     if ((extraTabs as readonly string[]).includes(item)) setOpenTabs(current => current.includes(item) ? current : [...current, item])
     if (item === 'Lab') setLabVisited(true)
@@ -955,7 +960,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
               <button className="menu-item" disabled={renderInactive} title={renderTitle} onClick={() => { void startJob('preview'); setMenuOpen(false) }}>Update renders</button>
               <button className="menu-item" disabled={!canWrite || !project || busy} onClick={() => { void startJob('checks'); setMenuOpen(false) }}>Run checks</button>
               <button className="menu-item" onClick={() => { activateTab('Files'); setMenuOpen(false); requestAnimationFrame(() => document.querySelector<HTMLElement>('#files-package-card button, #job-files-filter')?.focus()) }}>Manufacturing files</button>
-              <button className="menu-item" onClick={() => { setAccountPanel(null); setSelected(''); setSelectedNet(''); setInspectorOpen(true); setMenuOpen(false) }}>Project details</button>
+              <button className="menu-item" onClick={() => { setAccountPanel(null); setOnboardingOpen(false); setSelected(''); setSelectedNet(''); setInspectorOpen(true); setProjectRequest({}); setMenuOpen(false) }}>Project details</button>
               {user && <button className="menu-item" onClick={() => openAccountPanel('share')}>Share project…</button>}
             </div>
           </>}
@@ -997,10 +1002,14 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       <div className="top-actions" data-home={!name}><span id="render-status" role="status">{(name || unreachable) && <RenderNotice {...noticeProps} announceUpdated />}</span>{name && <UpdateRendersButton state={state} starting={startingKind === 'preview'} enabled={renderEnabled} visible={canWrite && !historicalRevision && state !== 'ready' && state !== 'idle'} title={renderTitle} onRun={() => void startJob('preview')} />}</div>
     </header>
     {!!name && <ViewTabs tab={tab} openTabs={openTabs} checksBadge={badge} noteCount={project?.project_notes?.count} overlayActive={Boolean(accountPanel) || showOnboarding} onLabSwitchHost={setLabSwitchHost}
-      addOpen={addOpen} inspectorOpen={inspectorOpen} onActivate={activateTab}
+      addOpen={addOpen} inspectorOpen={inspectorVisible} onActivate={activateTab}
       onClose={item => { setAccountPanel(null); setOpenTabs(current => current.filter(value => value !== item)); if (tab === item) setTab('Schematic') }}
       onAddOpen={open => { setAddOpen(open); if (open) requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('#add-view-menu button')?.focus()) }}
-      onInspector={() => setInspectorOpen(!inspectorOpen)} />}
+      onInspector={() => {
+        if (accountPanel || showOnboarding) {
+          setAccountPanel(null); setOnboardingOpen(false); setInspectorOpen(true)
+        } else setInspectorOpen(!inspectorOpen)
+      }} />}
     {error && <div id="error-banner" className="banner" data-tone="error" role="alert"><span>{error}</span><button className="btn" data-variant="ghost" onClick={() => setError('')}>Dismiss</button></div>}
     {!!name && <div id="render-status-banner" className={hasRenderNotice(noticeProps) ? 'banner' : 'sr-only'} data-tone={unreachable || state === 'failed' ? 'error' : state === 'ready' ? 'warning' : 'info'} role="status"><RenderNotice {...noticeProps} /></div>}
     {authRequired && <form id="auth-form" className="banner" data-tone="info" onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); dismissAuth() } }} onSubmit={(event) => { event.preventDefault(); setToken(tokenDraft); setAuthRequired(false); setRefresh((n) => n + 1) }}><label>Bearer token <input type="password" value={tokenDraft} onChange={(e) => setTokenDraft(e.target.value)} autoComplete="off" /></label><button className="btn" data-variant="primary" type="submit">Connect</button><button className="btn" data-variant="ghost" type="button" onClick={dismissAuth}>Cancel</button></form>}
@@ -1073,7 +1082,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         onClose={() => setInspectorOpen(false)} onClear={() => { setSelected(''); setSelectedNet('') }}
         onNet={selectNet} onSelect={selectRef} onCompare={setComparisonRevision} onRevision={chooseRevision}
         activeTab={tab} statusItems={statusItems} statusSummary={statusSummary} onShowLayout={() => activateTab('PCB')}
-        visualizationRequest={visualizationRequest}
+        visualizationRequest={visualizationRequest} projectRequest={projectRequest}
         route={layoutRoute ? {
           route: layoutRoute,
           hiddenLayers: hiddenRouteLayers(layoutRoute, layout),

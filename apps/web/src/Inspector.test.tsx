@@ -1,10 +1,18 @@
+import { act } from 'react'
+import { createRoot } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { Inspector } from './EditorShell'
 import { formatRevisionDate } from './RevisionSelect'
 import { testView } from './fieldTestView'
+import { createTestPage } from './reactTestPage'
 import type { Component, Job, Project } from './types'
 import type { FieldView } from './useFieldView'
+
+vi.mock('./RevisionSelect', async importOriginal => {
+  const actual = await importOriginal<typeof import('./RevisionSelect')>()
+  return { ...actual, RevisionSelect: () => null }
+})
 
 const revision = 'revision123456789'
 const part: Component = { ref: 'R1', value: '10k', footprint: '0603', x: 1, y: 2, rotation: 0, pins: { '1': 'GND' } }
@@ -149,15 +157,16 @@ describe('Inspector', () => {
     expect(html.match(/<details[^>]*id="project-revisions"[^>]*>/)?.[0]).not.toContain('open=')
   })
 
-  it('limits compare choices while retaining an older comparison and full navigation history', () => {
+  it('limits compare choices while retaining an older comparison and full navigation history', async () => {
+    const { RevisionSelect } = await vi.importActual<typeof import('./RevisionSelect')>('./RevisionSelect')
     const history = Array.from({ length: 15 }, (_, index) => `revision-${String(index).padStart(2, '0')}`)
-    const html = renderToStaticMarkup(<Inspector project={{ ...project([]), revision: history[0], history }} selected="" selectedNet="" nets={new Map()}
-      comparisonRevision={history[14]} onClose={() => {}} onClear={() => {}} onNet={() => {}} onSelect={() => {}}
-      onCompare={() => {}} onRevision={() => {}} />)
-    const compare = html.match(/<select[^>]*>[\s\S]*?<\/select>/)?.[0] ?? ''
+    const compare = renderToStaticMarkup(<RevisionSelect project={{ ...project([]), revision: history[0], history }} value={history[14]} onChange={() => {}} compare />)
     expect(compare.match(/<option /g)).toHaveLength(12)
     expect(compare).toContain('value="revision-14"')
     expect(compare).not.toContain('value="revision-10"')
+    const html = renderToStaticMarkup(<Inspector project={{ ...project([]), revision: history[0], history }} selected="" selectedNet="" nets={new Map()}
+      comparisonRevision={history[14]} onClose={() => {}} onClear={() => {}} onNet={() => {}} onSelect={() => {}}
+      onCompare={() => {}} onRevision={() => {}} />)
     expect(html.match(/data-revision=/g)).toHaveLength(15)
     expect(html).toContain('data-project-revision-entry="revision-14"')
     expect(html).toContain('data-compare-revision="revision-14"')
@@ -183,5 +192,37 @@ describe('Inspector sections', () => {
     expect(projectFold(render([], { field: testView() }))).not.toContain('open=')
     expect(projectFold(render([], { selected: true }))).not.toContain('open=')
     expect(projectFold(render([], { net: true }))).toContain('open=')
+  })
+
+  it('unfolds Project when requested by the menu even while a component is selected', async () => {
+    const { globals, place, someTasks } = createTestPage()
+    const storageKey = 'test-inspector-project-request'
+    const stored = new Map<string, string>([[storageKey, JSON.stringify({ project: false })]])
+    const frames: FrameRequestCallback[] = []
+    for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => { stored.set(key, value) },
+    })
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => { frames.push(cb); return frames.length })
+    const root = createRoot(place as unknown as Element)
+    const projectDetails = () => place.all().find(node => (node.handlers as { id?: string } | undefined)?.id === 'project-details')
+    const view = (projectRequest: object | null) => (
+      <Inspector project={project([])} part={part} selected="R1" selectedNet="" nets={new Map()}
+        comparisonRevision="" onClose={() => {}} onClear={() => {}} onNet={() => {}} onSelect={() => {}}
+        onCompare={() => {}} storageKey={storageKey} projectRequest={projectRequest} />
+    )
+    try {
+      await act(async () => { root.render(view(null)); await someTasks() })
+      expect((projectDetails()?.handlers as { open?: boolean } | undefined)?.open).toBe(false)
+      await act(async () => { root.render(view({})); await someTasks() })
+      expect((projectDetails()?.handlers as { open?: boolean } | undefined)?.open).toBe(true)
+      expect(JSON.parse(stored.get(storageKey) ?? '{}').project).toBe(true)
+      expect(frames.length).toBeGreaterThan(0)
+    } finally {
+      await act(async () => { root.unmount() })
+      vi.unstubAllGlobals()
+    }
   })
 })

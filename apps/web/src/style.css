@@ -47,7 +47,7 @@
 .tab-item > .icon-btn:hover { background: color-mix(in srgb, currentColor 12%, transparent); }
 .lab-part-tray { display: inline-flex; align-items: center; gap: 1px; min-width: 0; }
 #lab-part-switch:empty { display: none; }
-#lab-part-switch:empty + #inspector-toggle::before { opacity: 0; }
+#lab-part-switch:empty + #inspector-toggle::before { content: none; }
 #view-tabs-actions .tray-chip { position: relative; display: inline-flex; align-items: center; justify-content: center; gap: var(--space-1); height: var(--h-tab); padding: 0 var(--space-2); border: 1px solid transparent; border-radius: var(--radius-control); color: var(--color-text-secondary); white-space: nowrap; }
 #view-tabs-actions .tray-chip:hover:not([aria-pressed='true'], [aria-expanded='true']) { background: var(--color-tray-hover); color: var(--color-text); }
 #view-tabs-actions .tray-chip:is([aria-pressed='true'], [aria-expanded='true']) { background: var(--color-tab-active); border-color: var(--color-border-strong); color: var(--color-text-strong); box-shadow: none; }
@@ -113,8 +113,8 @@
   #drawers > section { box-shadow: var(--shadow-overlay); }
 }
 @media (min-width: 720px) and (max-width: 1023px) {
-  #view-tabs:has(#lab-part-switch) { display: flex; flex-wrap: nowrap; }
-  #view-tabs:has(#lab-part-switch) .tab-group { flex: 1 1 auto; }
+  #view-tabs:has(#lab-part-switch:not(:empty)) { display: flex; flex-wrap: nowrap; }
+  #view-tabs:has(#lab-part-switch:not(:empty)) .tab-group { flex: 1 1 auto; }
   #main-view:not([data-canvas='true']) ~ #inspector { position: static; box-shadow: none; border: 1px solid var(--color-border); }
   #main-view[data-canvas='true'] ~ #inspector-resize { display: none; }
 }
@@ -133,8 +133,8 @@
   #render-status-banner:not(.sr-only) { display: flex; }
   #view-tabs { display: flex; justify-content: flex-start; }
   #view-tabs-actions { margin-left: auto; }
-  #view-tabs:has(#lab-part-switch) { flex-wrap: wrap; }
-  #view-tabs:has(#lab-part-switch) #view-tabs-actions { flex: 1 0 100%; margin-left: 0; }
+  #view-tabs:has(#lab-part-switch:not(:empty)) { flex-wrap: wrap; }
+  #view-tabs:has(#lab-part-switch:not(:empty)) #view-tabs-actions { flex: 1 0 100%; margin-left: 0; }
   .lab-part-tray { flex: 1; }
   .lab-part-tray .lab-part-button { flex: 1; }
   .tab-group { flex: 1 1 auto; scroll-padding-inline: 3px calc(var(--h-tab) + 4px); }
