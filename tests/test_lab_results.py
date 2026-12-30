@@ -40,6 +40,37 @@ def archived(store, name, revision, report):
     return result.get("additional_diagnostics", [])
 
 
+def test_bulk_run_lookup_tracks_eviction_and_leaves_ordinary_results(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    revision = store.save(cli.example("amplifier"), None)["revision"]
+    monkeypatch.setattr(lab_results, "MAX_BULK_RESULTS", 1)
+    ordinary = {"status": "simulated", "checks": []}
+    ordinary_id = lab_results.remember(store, "amplifier", revision, "agent", json.dumps(ordinary))
+    first = {"status": "simulated", "checks": [],
+             "campaign_case": {"run_id": "a" * 32, "revision": revision, "batch_id": "batch-" + "c" * 32}}
+    first_id = lab_results.remember(store, "amplifier", revision, "agent", json.dumps(first), bulk=True)
+    assert lab_results.for_batch_run(store, "amplifier", "a" * 32)["id"] == first_id
+    second = {**first, "campaign_case": {**first["campaign_case"], "run_id": "b" * 32}}
+    second_id = lab_results.remember(store, "amplifier", revision, "agent", json.dumps(second), bulk=True)
+    assert lab_results.for_batch_run(store, "amplifier", "a" * 32) is None
+    assert lab_results.for_batch_run(store, "amplifier", "b" * 32)["id"] == second_id
+    assert ordinary_id in lab_results.ids(store, "amplifier")
+
+
+def test_batch_run_mapping_is_removed_if_result_moves_to_ordinary_and_is_evicted(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    revision = store.save(cli.example("amplifier"), None)["revision"]
+    report = {"status": "simulated", "checks": [],
+              "campaign_case": {"run_id": "a" * 32, "revision": revision}}
+    body = json.dumps(report)
+    result = lab_results.remember(store, "amplifier", revision, "agent", body, bulk=True)
+    lab_results.remember(store, "amplifier", revision, "agent", body)
+    monkeypatch.setattr(lab_results, "MAX_RESULTS", 1)
+    lab_results.remember(store, "amplifier", revision, "agent", json.dumps({"checks": []}))
+    assert result not in lab_results.ids(store, "amplifier")
+    assert lab_results.for_batch_run(store, "amplifier", "a" * 32) is None
+
+
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 def test_stored_run_keeps_the_solved_models_when_the_default_changes(tmp_path, monkeypatch):
     store, design = Store(tmp_path), converter()
@@ -198,17 +229,88 @@ def test_retention_deduplication_and_limit(tmp_path):
     store = Store(tmp_path)
     revision = store.save(example("led-circuit"), None)["revision"]
     name = "led-circuit"
-    for i in range(51):
+    for i in range(129):
         lab_results.remember(store, name, revision, "cli", json.dumps({"x": [i]}))
     rows = lab_results.list_results(store, name)
-    assert len(rows) == 50
-    assert rows[0]["id"] == hashlib.sha256(f"{revision}\n".encode() + b'{"x": [50]}').hexdigest()
+    assert len(rows) == 128
+    assert rows[0]["id"] == hashlib.sha256(f"{revision}\n".encode() + b'{"x": [128]}').hexdigest()
     lab_results.remember(store, name, revision, "page", json.dumps({"x": [1]}))
     rows = lab_results.list_results(store, name)
-    assert len(rows) == 50
+    assert len(rows) == 128
     assert rows[0]["source"] == "page"
     lab_results.remember(store, name, revision, "cli", "x" * (lab_results.MAX_REPORT + 1))
-    assert len(lab_results.list_results(store, name)) == 50
+    assert len(lab_results.list_results(store, name)) == 128
+
+
+def test_bulk_count_and_duplicate_cannot_evict_ordinary(tmp_path):
+    store = Store(tmp_path)
+    name = "led-circuit"
+    revision = store.save(example(name), None)["revision"]
+    ordinary = [json.dumps({"ordinary": i}) for i in range(128)]
+    ordinary_ids = [lab_results.remember(store, name, revision, "agent", body) for body in ordinary]
+    assert lab_results.remember(store, name, revision, "agent", ordinary[0], bulk=True) == ordinary_ids[0]
+    bulk_ids = [lab_results.remember(store, name, revision, "agent", json.dumps({"bulk": i}), bulk=True)
+                for i in range(513)]
+    assert bulk_ids[0] not in lab_results.ids(store, name)
+    assert len(lab_results.ids(store, name)) == 128 + 512
+    for digest, body in zip(ordinary_ids, ordinary, strict=True):
+        assert lab_results.get_result(store, name, digest)["report"] == {**json.loads(body), "revision": revision}
+
+
+def test_bulk_byte_budget_does_not_evict_legacy_results(tmp_path, monkeypatch):
+    import sqlite3
+    import zlib
+
+    store = Store(tmp_path)
+    name = "led-circuit"
+    revision = store.save(example(name), None)["revision"]
+    path = lab_results._path(store, name)
+    path.parent.mkdir()
+    body = json.dumps({"legacy": True})
+    digest = lab_results.result_id(revision, body)
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE results (id TEXT PRIMARY KEY, revision TEXT, created REAL, source TEXT, summary TEXT, report BLOB)")
+        db.execute("INSERT INTO results VALUES (?, ?, ?, ?, ?, ?)",
+                   (digest, revision, 1, "agent", "{}", zlib.compress(body.encode())))
+    bodies = [json.dumps({"bulk": str(i) * 100}) for i in range(3)]
+    sizes = [len(zlib.compress(item.encode())) for item in bodies]
+    monkeypatch.setattr(lab_results, "MAX_BULK_TOTAL", sum(sizes[1:]))
+    assert sum(sizes) > lab_results.MAX_BULK_TOTAL
+    bulk_ids = [lab_results.remember(store, name, revision, "agent", item, bulk=True) for item in bodies]
+    assert lab_results.ids(store, name) == {digest, *bulk_ids[1:]}
+    assert lab_results.get_result(store, name, digest)["report"] == {**json.loads(body), "revision": revision}
+    for result_id, item in zip(bulk_ids[1:], bodies[1:], strict=True):
+        assert lab_results.get_result(store, name, result_id)["report"] == {**json.loads(item), "revision": revision}
+
+
+def test_bulk_eviction_history_cannot_displace_ordinary_history(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    name = "led-circuit"
+    revision = store.save(example(name), None)["revision"]
+    monkeypatch.setattr(lab_results, "MAX_RESULTS", 1)
+    monkeypatch.setattr(lab_results, "MAX_BULK_RESULTS", 1)
+    ordinary = lab_results.remember(store, name, revision, "agent", json.dumps({"ordinary": 0}))
+    lab_results.remember(store, name, revision, "agent", json.dumps({"ordinary": 1}))
+    bulk = [lab_results.remember(store, name, revision, "agent", json.dumps({"bulk": i}), bulk=True)
+            for i in range(502)]
+    assert lab_results.was_evicted(store, name, ordinary)
+    assert not lab_results.was_evicted(store, name, bulk[0])
+    assert all(lab_results.was_evicted(store, name, result_id) for result_id in bulk[1:-1])
+    lab_results.remember(store, name, revision, "agent", json.dumps({"bulk": 1}))
+    assert not lab_results.was_evicted(store, name, bulk[1])
+
+
+def test_ordinary_reuses_and_protects_a_bulk_result(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    name = "led-circuit"
+    revision = store.save(example(name), None)["revision"]
+    body = json.dumps({"x": [0]})
+    digest = lab_results.remember(store, name, revision, "agent", body, bulk=True)
+    lab_results.remember(store, name, revision, "page", body)
+    monkeypatch.setattr(lab_results, "MAX_BULK_RESULTS", 1)
+    for i in range(1, 3):
+        lab_results.remember(store, name, revision, "agent", json.dumps({"x": [i]}), bulk=True)
+    assert lab_results.get_result(store, name, digest)["source"] == "page"
 
 
 def test_eviction_history_is_bounded_and_cleared_when_restored(tmp_path, monkeypatch):

@@ -9,13 +9,13 @@ import shlex
 import tempfile
 from functools import partial, wraps
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import quote
 
 import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import Strict, WithJsonSchema
+from pydantic import Field, Strict, WithJsonSchema
 
 from . import field_store, lab, lab_runs, review
 from . import project_notes as notes
@@ -36,6 +36,7 @@ from .parts import create_lookup
 from .review_prompt import REVIEW_PROMPT
 from .sim import diagnostic_suite
 from .sim import tools as simulation
+from .sim.batch_spec import Case as BatchCase
 from .store import RevisionConflict, Store
 from .system_notes_guide import ADD_PARTS_PROMPT, SETUP_PROMPT
 
@@ -88,6 +89,8 @@ NotesEdit = Annotated[dict[str, str], WithJsonSchema({
 })]
 FOLLOW_RUN = "Ask lab_run_status(name, run_id) until its state is no longer waiting or running."
 SERVER_INSTRUCTIONS = (f"{ONBOARDING_GUIDANCE}\n\n{LAYOUT_GUIDANCE} "
+                       "For bulk simulation use simulation_campaign_batch and follow simulation_campaign_status; "
+                       "batch results do not qualify manufacturing. "
                        "Read project_review before calling a board reviewed; it keeps KiCad results, "
                        "open engineering items and release gates apart.")
 
@@ -798,9 +801,14 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None, upload_sto
     @expose
     def simulation_capabilities() -> dict:
         """List general simulation analyses, limits and backends. Returns summaries only."""
+        from .sim.batch_spec import MAX_CAMPAIGNS
+        from .sim.batch_spec import MAX_CASES as MAX_BULK_CASES
         from .sim.campaign_manifest import MAX_CASES
 
-        return {**simulation.capabilities(), "campaigns": {"max_cases": MAX_CASES, "max_batch": 32, "qualifying": False},
+        return {**simulation.capabilities(), "campaigns": {"max_cases": MAX_CASES, "max_batch": 32, "qualifying": False,
+                                                           "bulk_max_cases": MAX_BULK_CASES,
+                                                           "bulk_max_campaigns": MAX_CAMPAIGNS,
+                                                           "bulk_modes": ["revision", "cases", "campaign_ids"]},
                 "experiments": experiments.capabilities(store, hosted)}
 
     @expose
@@ -825,11 +833,36 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None, upload_sto
         return await run_batch(store, name, id, limit)
 
     @expose
-    def simulation_campaign_status(name: str, id: str) -> dict:
-        """Show completed and missing bench/corner cases and their saved verdicts."""
-        from .sim.campaigns import status
+    def simulation_campaign_status(name: str, id: str | None = None, details: bool = False,
+                                   offset: Annotated[int, Field(strict=True, ge=0)] = 0,
+                                   limit: Annotated[int, Field(strict=True, ge=1, le=32)] = 32,
+                                   filter: Literal["fail", "unknown", "error"] | None = None) -> dict:
+        """List compact campaigns and batches if id is omitted, or inspect one by id.
 
-        return status(store, name, id)
+        Existing campaign IDs retain their original status. For batch IDs, details=true returns a page of
+        cases (offset defaults to 0, limit defaults to 32, maximum 32); filter selects fail, unknown or error.
+        Status never starts work. Interrupted or stopped batches need an explicit resume after a restart.
+        """
+        from .sim.batch_tools import status
+
+        return status(store, name, id, details, offset, limit, filter)
+
+    @expose
+    def simulation_campaign_batch(name: str, action: Literal["start", "stop", "resume"], request_id: str | None = None,
+                                  revision: str | None = None, cases: list[BatchCase] | None = None,
+                                  campaign_ids: list[str] | None = None, batch_id: str | None = None) -> dict:
+        """Start, stop or resume a non-qualifying background batch.
+
+        Start requires request_id (1–128 letters, digits, dot, underscore or hyphen) and either revision
+        with all saved cases, revision plus cases [{bench, corner}] (corner defaults to nominal), or 1–8
+        unique campaign_ids. Each source has at most 128 cases, the batch at most 256. Retrying the same
+        request_id and selection returns the same batch; a changed selection conflicts. A fresh request_id
+        reruns even completed campaigns. Stop and resume require batch_id and no start arguments.
+        Poll simulation_campaign_status; after coordinator restart, resume explicitly. Stdio must remain alive.
+        """
+        from .sim.batch_tools import batch
+
+        return batch(store, name, action, request_id, revision, cases, campaign_ids, batch_id)
 
     def suite_result(operation, *args, **kwargs):
         try:

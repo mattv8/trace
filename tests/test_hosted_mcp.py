@@ -47,6 +47,11 @@ def test_silkscreen_requires_write_capability():
     assert not any("sign_off" in name for name in HOSTED_TOOLS)
 
 
+def test_batch_tool_roles():
+    assert HOSTED_TOOLS["simulation_campaign_batch"] == "run"
+    assert HOSTED_TOOLS["simulation_campaign_status"] == "read"
+
+
 def test_diagnostic_suite_hosted_acl(monkeypatch):
     from tracecad.identity import tool_policy
 

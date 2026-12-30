@@ -45,6 +45,8 @@ Ask your agent to use `simulation_campaign_create` with your saved benches and a
 
 The [USB charging example](https://github.com/mattv8/trace/blob/development/docs/usb-charging.md) compares two charger modes under a weak source. Near input lockout, the simulated ILIM pin voltage falls even with the same setting resistor. Check the input current before and after the load step. A case with no assertions is unknown even when the solver finishes. Campaigns do not qualify the board.
 
+For larger runs, ask your agent to start a [bulk campaign batch](https://github.com/mattv8/trace/blob/development/docs/case-matrices.md#bulk-campaign-batches) from a revision or existing campaigns. It can check, stop, or resume the batch without changing those campaigns.
+
 ## Next
 
 - [Read Lab results](/docs/results/)

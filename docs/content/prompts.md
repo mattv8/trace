@@ -48,7 +48,13 @@ Add a routed-path check rule for [source pad] to [destination pad] with [limits 
 Create and run a companion diagnostic bench for [behavior] on the current revision without changing release coverage. Report its results and limitations.
 ```
 
-## 7. Reuse firmware
+## 7. Run a bulk campaign batch
+
+```text
+Start a bulk simulation campaign batch for [project] at revision [revision] with request ID [unique request ID]. Run the saved cases, check its progress, and report failures, unknowns, errors and missing waveforms. Do not treat the batch as manufacturing qualification.
+```
+
+## 8. Reuse firmware
 
 ```text
 Reuse firmware from [source project] in [destination project] for [device]. Report the provenance and any scenarios skipped for pin or signal mismatch.

@@ -35,18 +35,18 @@ def listed(store, name: str, revision: str) -> list[dict]:
             for item in book.list(revision)]
 
 
-def _finish(book: CampaignLedger, campaign_id: str, run_id: str, report: dict, result_id: str | None) -> None:
+def verdict(report: dict) -> tuple[str, list[dict]]:
     checks = report.get("checks")
     compact = []
     valid = isinstance(checks, list) and bool(checks) and all(isinstance(check, dict) for check in checks)
     if report.get("status") != "simulated" or not valid:
-        verdict = "unknown"
+        outcome = "unknown"
     elif any(check.get("status") == "fail" for check in checks):
-        verdict = "fail"
+        outcome = "fail"
     elif all(check.get("status") == "pass" for check in checks):
-        verdict = "pass"
+        outcome = "pass"
     else:
-        verdict = "unknown"
+        outcome = "unknown"
     if valid and len(checks) <= MAX_CHECKS:
         for check in checks:
             compact.append({key: value for key, value in check.items()
@@ -64,8 +64,13 @@ def _finish(book: CampaignLedger, campaign_id: str, run_id: str, report: dict, r
             if len(json.dumps([*compact, item]).encode()) > MAX_CHECK_BYTES:
                 break
             compact.append(item)
+    return outcome, compact
+
+
+def _finish(book: CampaignLedger, campaign_id: str, run_id: str, report: dict, result_id: str | None) -> None:
+    outcome, compact = verdict(report)
     with suppress(ValueError):
-        book.finish(campaign_id, run_id, verdict, compact, result_id)
+        book.finish(campaign_id, run_id, outcome, compact, result_id)
 
 
 def _recover(store, name: str, book: CampaignLedger, campaign_id: str) -> bool:

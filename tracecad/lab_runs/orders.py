@@ -65,6 +65,8 @@ def decode(store, name: str, run_id: str, payload: str) -> Order:
     request = lab.Run(revision=data["revision"], settings=data["settings"], id=run_id, max_seconds=data["max_seconds"])
     if meta.get("type") == "campaign":
         return _campaign(store, name, run_id, data)
+    if meta.get("type") == "batch":
+        return _batch(store, name, run_id, data)
     if meta == {"type": "passive"}:
         if data["kind"] != "simulation" or data["profile"] != "legacy-passive":
             raise ValueError("invalid passive order")
@@ -123,3 +125,29 @@ def _campaign(store, name: str, run_id: str, data: dict) -> Order:
     book.timeout = campaigns.CampaignLedger.DEFAULT_TIMEOUT  # Finishing runs in its own thread.
     return campaigns._case_order(book, manifest, design, name, meta["campaign"], run_id, data["source"], ordinal,
                                  max_seconds=data["max_seconds"])
+
+
+def _batch(store, name: str, run_id: str, data: dict) -> Order:
+    from ..sim import batch_ledger, batch_orders, batch_spec
+
+    meta = data["hosted"]
+    if (set(meta) != {"type", "batch_id", "ordinal"} or not isinstance(meta["batch_id"], str)
+            or not re.fullmatch(r"batch-[0-9a-f]{32}", meta["batch_id"])
+            or type(meta["ordinal"]) is not int or not 0 <= meta["ordinal"] < batch_ledger.MAX_CASES
+            or data["kind"] != "simulation" or data["source"] != "agent"
+            or data["profile"] != "general" or data["id"] != run_id):
+        raise ValueError("invalid batch order")
+    book = batch_ledger.ledger(store, name, timeout=0.05)
+    case = book.case(meta["batch_id"], meta["ordinal"])
+    if case["status"] != "running" or case["run_id"] != run_id:
+        raise ValueError("batch claim is stale")
+    sources = book.sources(meta["batch_id"])
+    if not 0 <= case["source_index"] < len(sources):
+        raise ValueError("invalid batch source")
+    source = sources[case["source_index"]]
+    design = batch_spec.verify(store, name, source)
+    book.timeout = batch_ledger.DEFAULT_TIMEOUT
+    order = batch_orders.make(book, name, meta["batch_id"], case, source, design)
+    if order.revision != data["revision"] or order.settings != data["settings"]:
+        raise ValueError("batch order mismatch")
+    return replace(order, max_seconds=data["max_seconds"])

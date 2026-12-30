@@ -271,6 +271,13 @@ class Runs:
             if self.offline and not rows.begin(self.store, run.order.name, run.id, self.owner, run.started):
                 self._vanish(run)
                 return
+            if run.order.bulk and not run.has_row:
+                self.keep_row(run)
+            if run.order.bulk:
+                if run.stop_by is not None:
+                    self._end(run, "stopped", self._why_stopped(run))
+                if not run.is_open or not run.has_row:
+                    return
             self._simulate(run, directory)
         except Exception as error:  # noqa: BLE001 - whatever happens, the run has to end
             # The text of an exception can quote a private model.
@@ -539,7 +546,9 @@ class Runs:
         order = run.order
         if not rows.has_project(self.store, order.name):
             return texts.NOT_STORED
-        lab_results.remember(self.store, order.name, order.revision, order.source, body, run.report, run_seconds=run.clock.seconds())
+        options = {"bulk": True} if order.bulk else {}
+        lab_results.remember(self.store, order.name, order.revision, order.source, body, run.report,
+                             run_seconds=run.clock.seconds(), **options)
         return None
 
     @staticmethod

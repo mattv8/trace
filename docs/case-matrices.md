@@ -30,6 +30,68 @@ cases are incomplete. Empty or unverified checks cannot pass. A change to
 the solver or model identity requires a new campaign. Campaigns don't
 replace the package's separate qualification run.
 
+## Bulk campaign batches
+
+Use `simulation_campaign_batch` to run saved cases in the background without
+altering campaign records. Start with `name`, `action="start"` and a
+`request_id` of 1–128 characters from `A–Z`, `a–z`, `0–9`, `.`, `_`, and `-`.
+Choose exactly one source: a pinned
+`revision` with optional `cases` such as `[{"bench": "door-command", "corner": "nominal"}]`,
+or `campaign_ids` containing 1–8 unique campaigns from the same project.
+Omit `cases` to run the revision's whole saved simulation specification,
+which is limited to 32 bench/corner combinations;
+an omitted corner defaults to `nominal`. Selections must be nonempty and
+contain no duplicate cases. Each source has at most 128 cases and the batch
+at most 256. Overlap between different campaigns is intentional: each selected
+case runs for each source. Campaign sources retain their own revisions and
+extra benches, including when already complete. To create a campaign of up to
+128 cases, use `simulation_campaign_create` with `extra_benches`; this does not
+increase the saved simulation specification's limit.
+
+Retry the same request ID with the same selection if you lose the reply.
+Trace returns the original batch ID, even after an upgrade. A different
+selection with that ID is refused. Use a new ID for a fresh run. Only one
+batch per project can be active, with up to four cases in flight, subject
+to Lab capacity.
+On hosted projects, starting, stopping and resuming require run access; reading
+status requires read access.
+
+Choose one of these two ways to start a batch:
+
+```text
+simulation_campaign_batch(name="my-project", action="start", request_id="revision-run-1", revision="REVISION")
+simulation_campaign_batch(name="my-project", action="start", request_id="campaign-run-1", campaign_ids=["ID_1", "ID_2"])
+```
+
+Call `simulation_campaign_status(name)` to list compact campaigns and batches,
+or pass a batch ID to see aggregate progress. With `details=true`, use
+`offset` and `limit` (1–32, default 32) to page through cases; `filter` may be
+`fail`, `unknown`, or `error`. Status reports completed, running, remaining,
+total, passed, failed, unknown and error counts, plus case reasons and IDs.
+Completed includes errors; the batch state is separate from its verdict.
+Case details include the revision, bench, corner, `run_id`, `result_id` and
+waveform availability. Status does not start work. Trace keeps the newest
+32 closed batches. After that, a retry returns the original ID with state
+`expired` and never launches another run.
+
+```text
+simulation_campaign_status(name="my-project", id="BATCH_ID", details=true, filter="fail")
+simulation_campaign_batch(name="my-project", action="stop", batch_id="BATCH_ID")
+simulation_campaign_batch(name="my-project", action="resume", batch_id="BATCH_ID")
+```
+
+To stop or resume, use `batch_id` rather than start inputs. A batch starts
+`running`; a stop moves it through `stopping` to `stopped`. It may also end
+`done`, `interrupted`, or `stale`. Resume only a `stopped` or `interrupted`
+batch. If its pinned identity has drifted, start a fresh batch with a new
+request ID instead. A fresh run can use a newer solver or Trace build. The
+source's `changes` records a change to the execution environment as `matrix`.
+The coordinator continues after the caller disconnects, but a stdio server must remain alive.
+If the coordinator process dies, no new cases start until an explicit resume.
+Hosted cases already published to the simulation worker can survive a web
+restart. A batch is exploratory, has `qualifying: false`, and does not replace
+the separate manufacturing qualification run.
+
 ## Build a gate
 
 `tracecad.sim.matrix` works with any design. Give it the cases and a function

@@ -664,11 +664,16 @@ The live view of a powered-on device asks for updates with requests that wait up
 seconds, so a reverse proxy must allow longer than that. The usual 60-second
 read timeout (nginx's default) is enough.
 
-Simulation results are stored in the project folder, in `lab-results`, up to
-64 MiB per project. If they need more, or are more than 50, the oldest go first, those of
-simulations of more than a minute last. They are not part of the firmware budget. The backups in
+Simulation results are stored in the project folder, in `lab-results`. Per
+project, ordinary reports have a budget of 128 reports and 256 MiB compressed;
+bulk campaign reports have a separate budget of 512 reports and 512 MiB
+compressed. Each report is limited to 8 MiB before compression. Eviction stays within its class,
+with the oldest first and those of simulations of more than a minute last.
+These budgets are separate from firmware and field storage. The backups in
 [Back up both volumes](#back-up-and-restore-both-volumes) archive the whole
 store, so they include the live serial output and the simulation results.
+The first write updates the Lab results database. Restore the pre-upgrade
+backup before running an older writer against that store.
 
 Project notes are stored in the project folder, in `notes`: up to 500 notes per
 project, each of at most 8,000 characters. The backups include them.
@@ -714,6 +719,9 @@ What this means for hosted simulations:
   started survive a worker restart; abandoned queued work expires after 24 hours.
   Up to 20 simulations per project can wait for their first turn. If the worker is unavailable, new submissions fail
   temporarily.
+- **Bulk batches:** restarting `web` ends the batch coordinator, so it admits no
+  new cases until explicit resume. Cases already accepted by `sim-worker` can
+  survive the web restart. The worker restart rules above still apply to those cases.
 - **Reverse proxy:** a request for a simulation waits up to 25 seconds for its end, or a little longer
   while the database is busy, so the usual timeouts are enough.
 - **Going back:** Trace 0.40.0 and older open a project with a testbench of more than

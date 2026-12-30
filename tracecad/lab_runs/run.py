@@ -44,6 +44,7 @@ class Order:
     is_private: bool = False
     on_result: Callable[[dict, str | None], None] | None = None
     hosted: dict | None = None
+    bulk: bool = False
 
     @property
     def is_built_in(self) -> bool:
