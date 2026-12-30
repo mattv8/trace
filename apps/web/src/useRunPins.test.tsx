@@ -1,4 +1,5 @@
 import { createRoot, type Root } from 'react-dom/client'
+import { flushSync } from 'react-dom'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApi } from './api'
@@ -13,6 +14,58 @@ import { useRunPins, type RunPins } from './useRunPins'
 const S = 1_000_000_000
 const events = [{ at_ns: 0, kind: 'gpio', gpio: 5, level: 0 }, { at_ns: 6 * S, kind: 'gpio', gpio: 5, level: 1 }]
 const api = createApi('')
+
+describe('live axis', () => {
+  const page = { nodeType: 9, hidden: false, addEventListener: () => {}, removeEventListener: () => {}, activeElement: null }
+  const place = { nodeType: 1, addEventListener: () => {}, ownerDocument: page, tagName: 'DIV', namespaceURI: 'http://www.w3.org/1999/xhtml' }
+  let root: Root
+  let frame: FrameRequestCallback | undefined
+  let pins: RunPins
+
+  beforeEach(() => {
+    vi.stubGlobal('document', page)
+    vi.stubGlobal('window', { document: page, HTMLIFrameElement: class {}, matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }) })
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { frame = callback; return 1 })
+    vi.stubGlobal('cancelAnimationFrame', () => { frame = undefined })
+    vi.spyOn(Date, 'now').mockReturnValue(1000)
+    root = createRoot(place as unknown as Element)
+  })
+  afterEach(() => { flushSync(() => root.unmount()); vi.restoreAllMocks(); vi.unstubAllGlobals(); frame = undefined })
+
+  function show(liveWindowNs?: number) {
+    const session = { ...newSession({ id: 'r', ref: 'U1', revision: 'v' }), phase: 'on' as const, receivedAt: 1000, record: { ...newSession({ id: 'r', ref: 'U1', revision: 'v' }).record, reachedNs: 70 * S } }
+    const Reader = () => { pins = useRunPins({ api, name: 'p', run: { ...runOf('running', 100 * S), kind: 'live' }, record: null, hasFailed: false, session, position: null, partNs: 0, liveWindowNs }); return null }
+    flushSync(() => root.render(<Reader />))
+  }
+
+  it('uses the chosen live window for the record range', () => {
+    show(10 * S)
+    expect(pins.range).toEqual({ fromNs: 60 * S, toNs: 70 * S })
+  })
+
+  it('keeps the axis at the last poll and forwards live clock metadata', () => {
+    show(10 * S)
+    expect(frame).toBeUndefined()
+    expect(pins.axisNs).toBe(70 * S)
+    expect(pins.reachedNs).toBe(70 * S)
+    expect(pins.liveReceivedAt).toBe(1000)
+    expect(pins.isLiveOn).toBe(true)
+    expect(pins.range).toEqual({ fromNs: 60 * S, toNs: 70 * S })
+  })
+
+  it('does not schedule frames when the page is hidden or reduced motion is preferred', () => {
+    page.hidden = true
+    show()
+    expect(frame).toBeUndefined()
+    flushSync(() => root.unmount())
+    page.hidden = false
+    vi.stubGlobal('window', { document: page, HTMLIFrameElement: class {}, matchMedia: () => ({ matches: true, addEventListener: () => {}, removeEventListener: () => {} }) })
+    root = createRoot(place as unknown as Element)
+    show()
+    expect(frame).toBeUndefined()
+    expect(pins.axisNs).toBe(70 * S)
+  })
+})
 
 function runOf(status: string, end_ns: number): FirmwareRun {
   return { id: 'r', revision: 'v', ref: 'U1', target: 't', image: 'i', scenario: { id: 'power-on', end_ns, inputs: [], feedback: [], pulls: {} }, kind: 'start', origin: 'hosted', status, checks: [] }

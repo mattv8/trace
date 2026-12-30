@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { NetworkError, type createApi } from './api'
 import type { FirmwareCapabilities, FirmwareLiveAnswer, FirmwareRun } from './firmwareLive'
 import { LabRunView } from './LabRunView.tsx'
-import { createTestPage } from './reactTestPage'
+import { createTestPage, FakeNode } from './reactTestPage'
 import { useLiveSession } from './useLiveSession'
 
 vi.mock('@xterm/xterm', () => { throw new Error('No terminal here, so the plain text is shown.') })
@@ -28,18 +28,23 @@ const LOADING = 'Loading the record…'
 const { globals, place, someTasks } = createTestPage()
 let root: Root
 beforeEach(() => {
+  Object.defineProperty(FakeNode.prototype, 'options', { configurable: true, get() { return this.childNodes } })
   for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
-  vi.stubGlobal('document', { ...globals.document, removeEventListener: () => {} })
+  const document = globals.document as { createElement(name: string): FakeNode; createElementNS(namespace: string, name: string): FakeNode }
+  const styled = (node: FakeNode) => { Object.assign(node.style, { setProperty: () => {} }); return node }
+  vi.spyOn(document, 'createElement').mockImplementation(name => styled(new FakeNode(1, name.toUpperCase())))
+  vi.spyOn(document, 'createElementNS').mockImplementation((_namespace, name) => styled(new FakeNode(1, name)))
+  vi.stubGlobal('document', { ...document, removeEventListener: () => {} })
   root = createRoot(place as unknown as Element)
 })
-afterEach(async () => { root.unmount(); await someTasks(); vi.unstubAllGlobals() })
+afterEach(async () => { root.unmount(); await someTasks(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
 const section = (id: string) => place.all().find(node => node.handlers?.id as unknown === id)!
 const textOf = (id: string) => section(id).text
 const isBusy = (id: string) => section(id).all().some(node => node.handlers?.['aria-busy'] as unknown === true)
 
 /** Shows a run, and lets a test answer the first question about it. */
-async function show(api: Partial<ReturnType<typeof createApi>>, start: 'found' | 'switched on' | 'ended') {
+async function show(api: Partial<ReturnType<typeof createApi>>, start: 'found' | 'switched on' | 'ended', options: { caps?: FirmwareCapabilities; namesDevice?: boolean } = {}) {
   const Page = () => {
     const live = useLiveSession({ api: api as ReturnType<typeof createApi>, name: 'p', onUnauthorized: () => {} })
     useEffect(() => {
@@ -47,7 +52,7 @@ async function show(api: Partial<ReturnType<typeof createApi>>, start: 'found' |
       if (start === 'switched on') void live.powerOn('U1', 'v')
     }, [])
     const listed = start === 'ended' ? { ...run, kind: 'start' as const, status: 'unknown' } : run
-    return <LabRunView api={api as ReturnType<typeof createApi>} name="p" revision="v" history={['v']} now={new Date()} current canWrite runId="r" listed={listed} capabilities={capabilities} labels={{}} live={live}
+    return <LabRunView api={api as ReturnType<typeof createApi>} name="p" revision="v" history={['v']} now={new Date()} current canWrite runId="r" listed={listed} capabilities={options.caps ?? capabilities} labels={{}} namesDevice={options.namesDevice} live={live}
       board={null} visible={() => true} onCreated={() => {}} onUnauthorized={() => {}} open={null} onRepeat={async () => {}} repeatProblem=""
       ending={{ limitS: 600, canRun: true, isCurrentRevision: true, isStarting: false, onAgain: () => {} } as never} />
   }
@@ -73,7 +78,7 @@ describe('a live view', () => {
     expect(textOf('firmware-serial')).not.toMatch(/Complete text|As the firmware prints it|Nothing printed/)
     expect(isBusy('firmware-serial')).toBe(true)
     expect(place.text).not.toContain('Unknown')
-    expect(place.text.match(/Loading…/g)).toHaveLength(2)
+    expect(place.text.match(/Loading…/g)).toHaveLength(1)
 
     await answer({ events: [{ at_ns: 1, kind: 'gpio', gpio: 5, level: 1 }], next: 1, serial: { data: btoa('ready'), next: 5, bytes: 5, truncated: false } })
     expect(textOf('firmware-gpio-lanes')).toContain('High')
@@ -98,6 +103,103 @@ describe('a live view', () => {
     expect(textOf('firmware-gpio-lanes')).toContain('Nothing is recorded yet.')
     expect(textOf('firmware-serial')).toContain('Nothing printed yet.')
     expect(place.text).not.toContain('Loading')
+  })
+  it('wires live analog controls and the selected pin window without an initial injection', async () => {
+    const { api, answer } = waitingApi()
+    const inject = vi.fn(async () => ({ queued: true as const }))
+    const analog = { ref: 'R1', label: 'Sensor', kind: 'analog', mcu: 'U1', gpio: 32, active: null, released: null, traced: true, reason: null } as FirmwareCapabilities['human_io'] extends (infer T)[] | undefined ? T : never
+    await show({ ...api, firmwareInject: inject }, 'found', { caps: { ...capabilities, human_io: [analog] }, namesDevice: false })
+    await answer({ injectable_analog: [32], events: [{ at_ns: 1, kind: 'analog', pin: 32, mv: 1200 }], next: 1 })
+    expect(inject).not.toHaveBeenCalled()
+    const windowSelect = section('lab-pin-span')
+    expect(windowSelect.handlers.value).toBe(10 * S)
+    windowSelect.handlers.onChange({ target: { value: String(60 * S) } })
+    await someTasks()
+    expect(section('lab-pin-span').handlers.value).toBe(60 * S)
+    section('lab-io-analog-R1').handlers.onChange({ target: { value: '1500' } })
+    await someTasks()
+    expect(inject).toHaveBeenCalledWith('p', { expected: 'v', run_id: 'r', gpio: 32, mv: 1500 })
+    expect(textOf('firmware-gpio-lanes')).toContain('1500 mV')
+    expect(place.all().some(node => node.handlers?.className as unknown === 'lab-pin-optimistic')).toBe(true)
+    expect(place.all().some(node => node.handlers?.id as unknown === 'firmware-run-summary')).toBe(false)
+  })
+  it('reverts optimistic analog feedback when injection fails', async () => {
+    const { api, answer } = waitingApi()
+    const inject = vi.fn(async () => { throw new NetworkError('offline') })
+    const analog = { ref: 'R1', label: 'Sensor', kind: 'analog', mcu: 'U1', gpio: 32, active: null, released: null, traced: true, reason: null } as FirmwareCapabilities['human_io'] extends (infer T)[] | undefined ? T : never
+    await show({ ...api, firmwareInject: inject }, 'found', { caps: { ...capabilities, human_io: [analog] } })
+    await answer({ injectable_analog: [32], events: [{ at_ns: 1, kind: 'analog', pin: 32, mv: 1200 }], next: 1 })
+    section('lab-io-analog-R1').handlers.onChange({ target: { value: '2200' } })
+    await someTasks()
+    expect(textOf('firmware-gpio-lanes')).toContain('1200 mV')
+    expect(textOf('firmware-gpio-lanes')).not.toContain('2200 mV')
+    expect(place.all().some(node => node.handlers?.className as unknown === 'lab-pin-optimistic')).toBe(false)
+  })
+  it('updates the pin optimistically while a button is held', async () => {
+    const { api, answer } = waitingApi()
+    const inject = vi.fn(async () => ({ queued: true as const }))
+    await show({ ...api, firmwareInject: inject }, 'found')
+    await answer({ injectable: [0], events: [{ at_ns: 1, kind: 'input', gpio: 0, level: 1 }], next: 1 })
+    const button = place.all().find(node => node.handlers?.['aria-label'] as unknown === 'Press S1')!
+    button.handlers.onKeyDown({ key: ' ', repeat: false, preventDefault: () => {} })
+    await someTasks()
+    expect(inject).toHaveBeenCalledWith('p', { expected: 'v', run_id: 'r', gpio: 0, level: 0 })
+    expect(place.all().some(node => node.handlers?.className as unknown === 'lab-pin-optimistic')).toBe(true)
+    button.handlers.onKeyUp({ key: ' ', preventDefault: () => {} })
+  })
+  it('highlights serial from live tail only for a whole GPIO token', async () => {
+    const { api, answer } = waitingApi()
+    await show(api, 'found')
+    await answer({ events: [{ at_ns: 1, kind: 'gpio', gpio: 5, level: 1 }], next: 1, serial: { data: btoa('GPIO5 ready'), next: 11, bytes: 11, truncated: false } })
+    const lane = place.all().find(node => node.handlers?.['data-io-ref'] as unknown === 'D1')!
+    lane.handlers.onMouseEnter()
+    await someTasks()
+    expect(section('firmware-serial').handlers['data-linked']).toBe('true')
+    lane.handlers.onMouseLeave()
+    await someTasks()
+    expect(section('firmware-serial').handlers['data-linked']).toBeUndefined()
+  })
+  it.each(['GPIO 0 low', 'SW2 pressed', 'BOOT active', 'BAT_SNS read'])('highlights serial for %s', async line => {
+    const { api, answer } = waitingApi()
+    const caps: FirmwareCapabilities = {
+      ...capabilities,
+      human_io: [{ ref: 'SW2', label: 'BOOT', kind: 'button', mcu: 'U1', gpio: 0, net: 'BAT_SNS', active: 0, released: 1, pull: true, via: null, strap: true, traced: true, reason: null }],
+    }
+    await show(api, 'found', { caps })
+    await answer({ events: [{ at_ns: 1, kind: 'input', gpio: 0, level: 1 }], next: 1, serial: { data: btoa(line), next: line.length, bytes: line.length, truncated: false } })
+    place.all().find(node => node.handlers?.['data-io-ref'] as unknown === 'SW2')!.handlers.onMouseEnter()
+    await someTasks()
+    expect(section('firmware-serial').handlers['data-linked']).toBe('true')
+  })
+  it('does not highlight serial for a longer GPIO number', async () => {
+    const { api, answer } = waitingApi()
+    await show(api, 'found')
+    await answer({ events: [{ at_ns: 1, kind: 'gpio', gpio: 5, level: 1 }], next: 1, serial: { data: btoa('GPIO51 ready'), next: 12, bytes: 12, truncated: false } })
+    place.all().find(node => node.handlers?.['data-io-ref'] as unknown === 'D1')!.handlers.onMouseEnter()
+    await someTasks()
+    expect(section('firmware-serial').handlers['data-linked']).toBeUndefined()
+  })
+  it('expires optimistic edges when no input arrives', async () => {
+    const { api, answer } = waitingApi()
+    await show({ ...api, firmwareInject: vi.fn(async () => ({ queued: true as const })) }, 'found')
+    await answer({ injectable: [0], events: [{ at_ns: 1, kind: 'input', gpio: 0, level: 1 }], next: 1 })
+    const realTimeout = globalThis.setTimeout
+    let expire: (() => void) | undefined
+    let expirationTimer: ReturnType<typeof setTimeout> | undefined
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, delay?: number) => {
+      const timer = realTimeout(callback, delay)
+      if (delay === 3000) { expire = callback; expirationTimer = timer }
+      return timer
+    }) as typeof setTimeout)
+    const button = place.all().find(node => node.handlers?.['aria-label'] as unknown === 'Press S1')!
+    button.handlers.onKeyDown({ key: ' ', repeat: false, preventDefault: () => {} })
+    await someTasks()
+    expect(place.all().some(node => node.handlers?.className as unknown === 'lab-pin-optimistic')).toBe(true)
+    expect(expire).toBeDefined()
+    clearTimeout(expirationTimer)
+    expire!()
+    await someTasks()
+    expect(place.all().some(node => node.handlers?.className as unknown === 'lab-pin-optimistic')).toBe(false)
   })
 })
 

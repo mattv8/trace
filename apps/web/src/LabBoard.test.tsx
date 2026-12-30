@@ -26,12 +26,13 @@ describe('LabBoard', () => {
       { part, state: 'on' as const, word: 'Pressed', line: 'Pulls GPIO0 low' },
       { part: { ...part, ref: 'SW2' }, state: 'off' as const, word: 'Released', line: 'Pulls GPIO0 low' },
     ]
-    const html = renderToStaticMarkup(<LabBoard {...props} readings={readings} live pressed={new Set(['SW1'])} blocked={p => p.ref === 'SW2' ? 'Busy' : ''} />)
+    const html = renderToStaticMarkup(<LabBoard {...props} readings={readings} live linkedGpios={new Set([0])} pressed={new Set(['SW1'])} blocked={p => p.ref === 'SW2' ? 'Busy' : ''} />)
     expect(html).toContain('aria-label="Press BOOT, SW1"')
     expect(html).toContain('aria-pressed="true"')
     expect(html).toContain('aria-disabled="true"')
     expect(html).toContain('Busy')
     expect(html).toContain('data-layer-image="F.Cu"')
+    expect(html).toMatch(/data-io-mark="SW1"[^>]*data-linked="true"/)
   })
   it('keeps an unavailable reset mark during restart', () => {
     const part: HumanIoPart = { ref: 'SW1', kind: 'reset', label: 'Reset', mcu: 'U1', gpio: null, net: null, active: null, released: null, pull: null, via: null, strap: false, traced: true, reason: null }

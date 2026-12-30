@@ -50,3 +50,13 @@
   .lab-device-scenario .btn { min-width: var(--h-touch); min-height: var(--h-touch); justify-content: flex-end; }
   .lab-device-reuse.btn { min-height: var(--h-touch); }
 }
+.lab-device-scenario-description { display: block; }
+.lab-device .lab-power,
+.lab-device .lab-record {
+  min-height: 0;
+  padding: var(--space-2) 0 0;
+  background: transparent;
+  border: 0;
+  border-top: 1px solid var(--color-border);
+  border-radius: 0;
+}

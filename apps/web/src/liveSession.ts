@@ -16,7 +16,7 @@ export type LiveSession = {
   record: LiveRecord; serial: SerialTail
   eventsNext: number; serialBytes: number
   elapsedMs: number | null; measuredAt: number; limitMs: number
-  injectable: number[]; lost: boolean
+  injectable: number[]; injectableAnalog: number[]; receivedAt: number; lost: boolean
 }
 
 /** A session that was just started here, so nothing is recorded yet. */
@@ -24,7 +24,7 @@ export function newSession(run: { id: string; ref: string; revision: string }): 
   return {
     runId: run.id, ref: run.ref, revision: run.revision, isRecordKnown: true, phase: 'waiting', status: 'queued', checks: [],
     record: EMPTY_LIVE_RECORD, serial: EMPTY_TAIL, eventsNext: 0, serialBytes: 0,
-    elapsedMs: null, measuredAt: 0, limitMs: 0, injectable: [], lost: false,
+    elapsedMs: null, measuredAt: 0, limitMs: 0, injectable: [], injectableAnalog: [], receivedAt: 0, lost: false,
   }
 }
 
@@ -50,7 +50,7 @@ export function applyAnswer(session: LiveSession, answer: FirmwareLiveAnswer, no
     elapsedMs: answer.session ? answer.session.elapsed_ms : session.elapsedMs,
     measuredAt: answer.session ? now : session.measuredAt,
     limitMs: answer.session?.limit_ms ?? session.limitMs,
-    injectable: answer.injectable, lost: false,
+    injectable: answer.injectable, injectableAnalog: answer.injectable_analog ?? [], receivedAt: now, lost: false,
   }
 }
 

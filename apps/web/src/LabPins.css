@@ -44,8 +44,14 @@
   text-align: end;
 }
 
-.lab-pin-graph {
+.lab-pin-graph-wrap {
+  position: relative;
   grid-area: graph;
+  min-width: 0;
+}
+
+.lab-pin-graph {
+  display: block;
   width: 100%;
   height: 32px;
   min-width: 0;
@@ -56,6 +62,25 @@
 .lab-pin-graph .lab-pin-busy {
   fill: currentColor;
   opacity: 0.35;
+}
+
+.lab-pin-graph[data-analog] { height: 56px; }
+.lab-pin-lane[data-linked='true'] { background: var(--color-hover); }
+.lab-pin-pending { fill: var(--color-text-muted); opacity: 0.12; }
+.lab-pin-optimistic, .lab-pin-guide {
+  fill: none;
+  stroke: var(--color-text-secondary);
+  stroke-width: 2;
+  stroke-dasharray: 5 4;
+  vector-effect: non-scaling-stroke;
+}
+.lab-pin-optimistic { stroke: currentColor; stroke-dasharray: none; opacity: 0.6; }
+.lab-pin-scale {
+  display: flex;
+  gap: var(--space-2);
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  pointer-events: none;
 }
 
 .lab-pin-axis-row {

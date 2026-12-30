@@ -1,5 +1,5 @@
 import { waveformPath, type FirmwareMark } from './firmwareLive'
-import { analogPath, type PinEvent } from './labPins'
+import { analogPath56, type PinEvent } from './labPins'
 import { laneKey } from './pinRecord'
 
 type LineStyle = 'solid' | 'unknown' | 'undriven'
@@ -113,9 +113,9 @@ export function digitalPath(line: LaneLine, { fromNs, toNs }: TimeRange): string
   return waveformPath(shifted(line.events, fromNs), toNs - fromNs)
 }
 
-export function voltagePath(line: LaneLine, { fromNs, toNs }: TimeRange): string {
+export function voltagePath56(line: LaneLine, { fromNs, toNs }: TimeRange): string {
   const steps = shifted(line.events.slice(0, -1), fromNs).flatMap(({ at_ns, mv }) => mv === undefined ? [] : [{ at_ns, mv }])
-  return analogPath(steps, line.events[line.events.length - 1].at_ns - fromNs, toNs - fromNs)
+  return analogPath56(steps, line.events[line.events.length - 1].at_ns - fromNs, toNs - fromNs)
 }
 
 export function laneX(ns: number, { fromNs, toNs }: TimeRange): number {

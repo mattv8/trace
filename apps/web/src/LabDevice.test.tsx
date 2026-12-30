@@ -27,6 +27,14 @@ describe('LabDevice', () => {
     expect(html).toContain('data-firmware-scenario="one"')
     expect(html).toContain('data-firmware-scenario="two"')
     expect(html).toContain('>Pass</span>')
+    expect(html).toContain('data-agent-prompt="firmware"')
+  })
+  it('places controls above scenarios and shows scenario descriptions', () => {
+    const html = render({ controls: <div>device-controls</div>, scenarios: [{ id: 'one', endNs: 1, isTooLong: false, title: 'Useful title', summary: 'Other summary' }] })
+    expect(html.indexOf('device-controls')).toBeLessThan(html.indexOf('data-scenarios-for'))
+    expect(html).toContain('Useful title')
+    expect(html).not.toContain('Other summary')
+    expect(render({ scenarios: [] })).toContain('data-agent-prompt="firmware"')
   })
   it('offers a scenario that is too long to qualify as an experiment', () => {
     const html = render({ scenarios: [{ id: 'long-soak', endNs: 1200e9, isTooLong: true, run: { ...qualification, kind: 'experiment', status: 'unknown' }, code: 'LIMIT' }] })

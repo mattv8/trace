@@ -20,11 +20,13 @@ type Options = {
   /** The chosen place, null for the newest, and the length of the part to show, 0 for everything. */
   position: number | null
   partNs: number
+  liveWindowNs?: number
 }
 /** What the page shows of the pins of a run. `around` is null until the piece of the record at the place is loaded, and the next event may come later still. */
 export type RunPins = {
   recordState: RecordState
   mode: PinMode; axisNs: number; reachedNs: number; placeNs: number; range: TimeRange
+  liveReceivedAt?: number; isLiveOn?: boolean
   picture: PinPicture; recordMarks: FirmwareMark[]; isRevealed: boolean
   around: Stretch | null; isNextKnown: boolean; isLoading: boolean; hasProblem: boolean; isPartCut: boolean; onRetry(): void
 }
@@ -57,13 +59,15 @@ function pictureOf(overview: Overview, part: RecordPart | undefined): PinPicture
   return { marks, events: [], knownNs: toNs }
 }
 
-export function useRunPins({ api, name, run, record, hasFailed, session, position, partNs }: Options): RunPins {
+export function useRunPins({ api, name, run, record, hasFailed, session, position, partNs, liveWindowNs }: Options): RunPins {
   const recordState = recordStateOf({ run, record, hasFailed, session })
   const mode: PinMode = session && session.phase !== 'off' ? 'live' : isOpen(run) ? 'open' : 'ended'
   const reached = record?.reachedNs ?? session?.record.reachedNs ?? reachedNs(run, [])
-  const axisNs = run.kind === 'live' ? Math.max(SHORTEST_LIVE_AXIS_NS, reached) : mode === 'open' ? run.scenario.end_ns : reached
+  const axisNs = mode === 'live' || run.kind === 'live' ? Math.max(SHORTEST_LIVE_AXIS_NS, reached) : mode === 'open' ? run.scenario.end_ns : reached
+  const liveReceivedAt = session?.receivedAt
+  const isLiveOn = mode === 'live' && session?.phase === 'on'
   const placeNs = Math.max(0, Math.min(position ?? reached, reached))
-  const range = shownRange({ mode, axisNs, reachedNs: reached }, partNs, placeNs)
+  const range = shownRange({ mode, axisNs, reachedNs: reached }, partNs, placeNs, liveWindowNs)
   const loaded = useMemo(() => loadedAtOnce(record, session), [record, session?.record])
   const overview = record && 'overview' in record ? record.overview : null
   const isWhole = range.fromNs === 0 && range.toNs === axisNs
@@ -81,7 +85,7 @@ export function useRunPins({ api, name, run, record, hasFailed, session, positio
   const part = isWhole ? undefined : reader?.part(range)
   const pictured = useMemo(() => overview && pictureOf(overview, part), [overview, part])
   if (loaded) return {
-    recordState, mode, axisNs, reachedNs: reached, placeNs, range, picture: loaded.picture, recordMarks: loaded.recordMarks,
+    recordState, mode, axisNs, reachedNs: reached, placeNs, range, liveReceivedAt, isLiveOn, picture: loaded.picture, recordMarks: loaded.recordMarks,
     isRevealed: mode === 'ended' && isWhole, around: recordState !== 'loading' && covers(loaded.stretch, placeNs) ? loaded.stretch : null, isNextKnown: true,
     isLoading: recordState === 'loading', hasProblem: false, isPartCut: false, onRetry: showLoaded,
   }
@@ -92,7 +96,7 @@ export function useRunPins({ api, name, run, record, hasFailed, session, positio
   const hasPartProblem = !!reader?.partProblem(range)
   const hasProblem = (isPlaceMissing && !!reader?.placeProblem(placeNs)) || (isPartMissing && hasPartProblem)
   return {
-    recordState, mode, axisNs, reachedNs: reached, placeNs, range, picture: pictured!, recordMarks: overview!.marks, isRevealed: false,
+    recordState, mode, axisNs, reachedNs: reached, placeNs, range, liveReceivedAt, isLiveOn, picture: pictured!, recordMarks: overview!.marks, isRevealed: false,
     around, isNextKnown, isLoading: !hasProblem && (!around || isPartMissing), hasProblem, isPartCut: !!part && hasPartProblem, onRetry: () => reader?.retry(),
   }
 }

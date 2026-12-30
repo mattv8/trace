@@ -47,3 +47,4 @@
 @media (max-width: 719px) {
   #lab-run-columns-resize { display: none; }
 }
+.lab-run-detail .record-row[data-linked='true'] { background: var(--color-hover); }

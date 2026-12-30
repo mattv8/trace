@@ -9,6 +9,15 @@ const run = (id: string, kind: FirmwareRun['kind'], status: string): FirmwareRun
 })
 const base = { limit: null, hasOpenRuns: false, children: null, endings: {}, times: {}, selected: '', fresh: new Set<string>(), now: new Date('2025-01-01T00:05:00Z'), onSelect: () => {} }
 
+test('can hide ended runs and device names', () => {
+  const runs = [run('a', 'start', 'unknown')]
+  const hidden = renderToStaticMarkup(<LabRuns {...base} runs={runs} older={[]} hideEnded limit={<span>limit</span>}><div id="lab-open-runs">open</div></LabRuns>)
+  expect(hidden).toContain('lab-open-runs')
+  expect(hidden).toContain('limit')
+  for (const text of ['data-run-list-toggle', 'firmware-run-list-items', 'data-variant="count"']) expect(hidden).not.toContain(text)
+  expect(renderToStaticMarkup(<LabRuns {...base} runs={runs} older={[]} namesDevice={false} />)).not.toContain('>U1</span>')
+})
+
 test('shows the empty state and all run titles, badges and selection', () => {
   expect(renderToStaticMarkup(<LabRuns {...base} runs={[]} older={[]} />)).toContain('No runs yet.')
   const runs = [run('q', 'qualification', 'pass'), run('e', 'experiment', 'fail'), run('s', 'start', 'unknown'), run('l', 'live', 'unknown'), run('u', 'qualification', 'unknown')]
