@@ -553,8 +553,8 @@ def test_http_and_agent_share_supplier_allowance(tmp_path, monkeypatch):
             return [Part(self.id, query, "exact", Processor("unknown", ""))]
 
     servers = []
-    def create(store, *, lookup):
-        server, app = create_hosted_mcp(store, lookup=lookup)
+    def create(store, *, lookup, upload_store=None):
+        server, app = create_hosted_mcp(store, lookup=lookup, upload_store=upload_store)
         servers.append(server)
         return server, app
 
