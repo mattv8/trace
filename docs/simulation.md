@@ -89,6 +89,23 @@ missing. Selecting a result again checks for new notices. If that check
 fails, the Lab identifies the cached report, shows only its original notes
 and offers **Retry**.
 
+## Campaign case results
+
+A campaign case stores a bounded summary of its run, at most 128 KiB, so the
+result stays readable after its full waveforms age out. The case's
+`result_id` is the stored Lab result's ID when one exists. Otherwise it is the
+SHA-256 of the summary. Read it with `simulation_result`, giving the campaign
+name and the case ID. The lookup checks the revision's stored results, then the
+campaign's summaries. Invalid IDs, revision mismatches, evicted results, live
+Lab IDs and summaries that cannot be retrieved each return their own error.
+
+Each summary's `probe_summaries` lists every probe with `min`, `max`,
+`peak_abs`, `peak_to_peak` and `last`. A probe over a window also reports where
+its extremes occur and the window itself. Analog transients add `mean` and
+`rms`. A probe recorded from a later time includes `recorded_from_s`. Baselines
+for a campaign record compare against the campaign's `extra_benches` as well as
+the testbenches in the spec.
+
 ## Long simulations
 
 A simulation goes on until it is done, reaches its time limit, or is stopped by
@@ -223,6 +240,43 @@ qualified physical device. Its state codes are 0 Off, 1 Slewing, 2 On,
 3 Limiting, 4 Reverse blocked, 5 Fault latched and 6 Retry wait. A latched
 fault clears only when EN or UVLO drops below its reset threshold; `rearm_v`
 does not clear it. Validate the model and its limits against the actual device.
+
+### Exploratory single-FET eFuses
+
+`efuse_qod` and `efuse_flt` model one FET with fixed terminals: `in`, `out`,
+`en`, `dvdt`, `ilim`, `gnd`, and `qod` or `flt`. Like `protected_path`, they are
+exploratory. The FET conducts in reverse through its body diode and has no
+active reverse blocking. `qod_ohm` (default 250 Ω; 0 disables it) sets the
+quick output discharge on `efuse_qod`. The `dvdt` and `ilim` pins each have a
+1 GΩ bleed.
+
+A `shared_pads` entry maps one fixed terminal to several package pads on the
+same net, such as a multi-pin ground. `pin_map` still holds one pad per
+terminal. Trace rejects a part when its MPN or `flt`/`qod` pin belongs to the
+other variant, when an exposed ground pad is missing (a `1EP` footprint or a
+`DSG` MPN), when a pad alias sits on a different net, when pads are duplicated
+or missing, or when an interconnect splits pads that share a terminal.
+
+`control_pins` in the device provenance lists each control pin with its pad,
+net, the external parts that set it and a note. Each eFuse part in a run also gets an
+`OMITTED_BEHAVIOR` diagnostic: external dvdt and ilim transfer laws, the
+overvoltage clamp, thermal shutdown and active reverse blocking are not modeled.
+
+### Transient stress advisories
+
+Declare `stress_limits` in `simulation_spec`, keyed by reference, to compare a
+capacitor or resistor with a cited limit. A capacitor limit sets at least one of
+`max_peak_v`, `max_reverse_v` or `max_peak_to_peak_v`. A resistor limit gives
+`resistance_ohm_range`, its waveform and pulse count, and optionally its power,
+pulse voltage or pulse curves. Every limit names its `source`.
+
+Trace computes each advisory from the nominal simulated waveform across the
+part's two terminals, one per quantity and corner. Status is `exceeded`,
+`within_limit` or `insufficient_data`. The output is calculated from simulated
+waveforms. It is not a measurement, a safety rating or a reliability prediction,
+and it does not change the compiled deck, the waveforms or their digest. A part
+that has only a pin map is listed in `omitted_protection`, because its clamping
+is not simulated. `stress_advisories` appears only when a limit is declared.
 
 ### Directional charge checks
 
@@ -818,6 +872,15 @@ run every bench and corner as well. `packaged` lists the parts that need a
 characterization, with the digests that its record repeats. The package under
 **Files** shows the same rows in the order of the work, followed by what the
 approval lacks.
+
+Unchanged stimulus defaults are not variations. A source resistance, source
+inductance or load scale that equals the design's own value is listed in a
+corner's `unchanged_fields` and is not treated as a variation. Changed values
+still exclude the corner, and so do changed BOM values and packaged faults. The
+qualification output's `excluded_corners` gives each excluded corner's bench,
+corner, `excluded_fields`, `unchanged_fields`, `policy_reason`, any
+`equivalent_fixed_fixture`, its normalized sources and a `remediation`. Blockers
+for supported exploratory cases name the companion diagnostic suite.
 
 `qualification_eligible` in a model manifest is `false` for every model, because
 no model counts by itself.

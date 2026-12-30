@@ -8,7 +8,7 @@ Select **Checks**, then **Engineering review**. Clean **KiCad checks** don’t c
 
 ## 2. See why an item is open
 
-**Open items** are grouped by what they need, such as a measurement, a vendor answer or the project owner. Select one to read its findings, what closes it, the assigned action and its record. A reopened item also lists what changed since it was resolved. An **Assigned action** shows the saved engineering disposition: its action, responsible person and any limit. **Blocks package** marks what the release needs; **Review 1 required item** in **Release package** leads here.
+**Open items** are grouped by what they need, such as a measurement, a vendor answer or the project owner. Select one to read its findings, what closes it, the assigned action and its record. A reopened item also lists what changed since it was resolved. An **Assigned action** shows the saved engineering disposition: its action, responsible person and any limit. **Blocks package** marks what the release needs; **Review 1 required item** in **Release package** leads here. **Requirement** shows whether a project rule, the release package, or both require the item. Until the first export, the package profile is not evaluated, so the section says so.
 
 ![A startup measurement under Needs the built board, with its item prompt, responsible person and limit](shot:review)
 
