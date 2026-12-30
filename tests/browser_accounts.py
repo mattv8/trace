@@ -33,6 +33,8 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from tracecad.cli import example
+from tracecad.firmware.qualification import circuit_digest, digest
+from tracecad.firmware.service import ledger_for
 from tracecad.identity.auth import bootstrap
 from tracecad.identity.db import migrate
 from tracecad.identity.projects import adopt
@@ -1521,50 +1523,50 @@ def exercise_project_notes(admin: Page, member: Page, url: str) -> None:
     admin.locator("#admin-panel").get_by_role("button", name="Close").click()
 
 
-def exercise_prototype_approval(admin: Page) -> None:
-    """Owner prototype sign-off unlocks the first-article package build in Checks and Files."""
-    admin.get_by_role("tab", name="Files", exact=True).click()
-    expect(admin.locator("#package-release")).to_have_count(0)
-    expect(admin.locator("#files-package-card")).to_have_attribute("data-package-card-state", "locked")
-    expect(admin.locator("#files-open-checks")).to_have_text("Resolve in Checks")
-
+def exercise_release_decisions(admin: Page, store: Store) -> None:
+    """A firmware override retains the failure and its attributed withdrawal."""
     admin.get_by_role("combobox", name="Project").select_option(OTHER_PROJECT)
     expect(admin.get_by_role("combobox", name="Project")).to_have_value(OTHER_PROJECT)
     admin.get_by_role("tab", name="Files", exact=True).click()
-    expect(admin.locator("#files-package-card")).to_have_attribute("data-package-card-state", "sign-off")
-    expect(admin.locator("#files-open-checks")).to_have_text("Review in Checks")
-    admin.locator("#files-open-checks").click()
-
-    expect(admin.locator("#package-panel")).to_be_visible()
-    expect(admin.locator("#checks-package-status")).to_have_text("Post-build sign-off")
-    expect(admin.locator("#package-first-article")).to_contain_text("Measure output")
-    run = admin.locator("#package-run")
-    expect(run).to_have_text("Check package")
-    expect(run).to_have_attribute("data-variant", "secondary")
-    review = admin.get_by_role("button", name="Review approval…")
-    review.click()
-    confirm = admin.locator("#package-first-article-confirm")
-    expect(confirm.get_by_role("button", name="Cancel")).to_be_focused()
-    admin.keyboard.press("Escape")
-    expect(review).to_be_focused()
-    review.click()
-    confirm.get_by_role("button", name="Approve prototype build").click()
-    expect(run).to_be_focused()
-    expect(run).to_have_text("Build PCBWay package")
-    expect(run).to_have_attribute("data-variant", "primary")
-    expect(run).to_have_attribute("aria-disabled", "false")
-    expect(admin.locator("#checks-package-status")).to_have_text("Ready to build")
-    expect(admin.locator("#package-first-article")).to_contain_text("Approved by Smoke Admin")
-
-    admin.get_by_role("tab", name="Files", exact=True).click()
     expect(admin.locator("#files-package-card")).to_have_attribute("data-package-card-state", "ready")
     expect(admin.locator("#files-build-package")).to_be_enabled()
+
+    project = store.inspect(OTHER_PROJECT)
+    revision, design = project["revision"], project["design"]
+    ledger = ledger_for(store, OTHER_PROJECT)
+    ledger.assign(revision, "U1", "esp32-mini-1-n4", "a" * 64)
+    ledger.save_scenario(revision, "U1", {"id": "functional", "end_ns": 100, "checks": [{"kind": "level"}]})
+    run = ledger.enqueue(revision, digest(design), "U1", "functional", "qualification", "local",
+                         circuit_sha256=circuit_digest(design))
+    ledger.claim("local")
+    ledger.finish(run["id"], "fail", [{"status": "fail"}], "test engine")
+    admin.reload()
+    expect(admin.locator("#files-package-card")).to_have_attribute("data-package-card-state", "locked")
+    admin.locator("#files-open-checks").click()
+    admin.locator("#checks-stage-package").click()
+    item = admin.locator('[data-release-item^="firmware:"]')
+    expect(item).to_contain_text("Original result: Failed firmware qualification")
+    item.get_by_role("button", name="Override…").click()
+    expect(item.get_by_role("button", name="Save decision")).to_be_disabled()
+    item.get_by_label("Reason").fill("Investigated smoke failure")
+    item.get_by_role("button", name="Save decision").click()
+    expect(item).to_contain_text("Investigated smoke failure")
+    expect(item).to_contain_text("Smoke Admin")
+    expect(item).to_contain_text("Original result: Failed firmware qualification")
+    expect(admin.locator("#package-run")).to_be_visible()
+    item.get_by_role("button", name="Withdraw decision").click()
+    item.get_by_role("button", name="Confirm withdrawal").click()
+    expect(item).to_contain_text("Decision: Not recorded")
+    history = admin.locator("#release-decision-history")
+    history.locator("summary").click()
+    expect(history).to_contain_text("Withdrawn by Smoke Admin")
+    expect(history).to_contain_text("Investigated smoke failure")
     admin.get_by_role("combobox", name="Project").select_option(PROJECT)
     expect(admin.get_by_role("combobox", name="Project")).to_have_value(PROJECT)
     admin.get_by_role("tab", name="Schematic", exact=True).click()
 
 
-def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] | None) -> None:
+def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] | None, store: Store) -> None:
     authorize_client(admin, url)
     admin.goto(url)
     expect_project_home(admin)
@@ -1607,7 +1609,7 @@ def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] |
     admin.locator("#admin-panel").get_by_role("button", name="Close").click()
     admin.locator("#project-home").get_by_role("link", name=PROJECT, exact=True).click()
     expect(admin.get_by_role("combobox", name="Project")).to_have_value(PROJECT)
-    exercise_prototype_approval(admin)
+    exercise_release_decisions(admin, store)
     exercise_harness_menu(admin)
     exercise_general_access(admin, member)
     picker = admin.locator("#share-member-picker")
@@ -1838,7 +1840,7 @@ def main() -> None:
                                 admin = browser.new_context()
                                 member = browser.new_context()
                                 try:
-                                    exercise(admin.new_page(), member.new_page(), url, messages)
+                                    exercise(admin.new_page(), member.new_page(), url, messages, store)
                                 finally:
                                     admin.close()
                                     member.close()

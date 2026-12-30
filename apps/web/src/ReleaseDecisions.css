@@ -1,0 +1,64 @@
+.release-decision-item {
+  border-top: 1px solid var(--color-border);
+  padding-block: var(--space-3);
+}
+
+.release-decision-item > p, .release-decision-details {
+  max-width: 78ch;
+}
+
+[data-release-decision] {
+  border-top: 1px solid var(--color-border);
+  padding-block: var(--space-2);
+}
+
+.release-decision-item form,
+.release-decision-item label {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.release-decision-item form {
+  max-width: 78ch;
+}
+
+.release-decision-item p,
+.release-decision-draft p {
+  margin-block: var(--space-2);
+}
+
+#release-decisions,
+#release-decision-history,
+.release-decision-item,
+.release-decision-details {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.release-decision-choices {
+  min-width: 0;
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.release-decision-choices label {
+  display: block;
+}
+
+.release-decision-actions,
+.release-decision-author {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.release-decision-item .field-control,
+.release-decision-draft .field-control {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}

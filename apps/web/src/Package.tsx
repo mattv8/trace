@@ -1,13 +1,10 @@
-import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, useState } from 'react'
 import type { ReactNode } from 'react'
-import { AgentPrompt } from './AgentPrompt'
-import { buildPcbwayPrompt, buildSimulationPrompt } from './checkPrompts'
-import { FirmwareExceptions, isLatestRevision, useFirmwareQualification } from './FirmwareExceptions'
-import { FirstArticle } from './FirstArticle'
-import type { FirstArticleState } from './FirstArticle'
+import { groupFirmwareRows, isLatestRevision, useFirmwareQualification } from './FirmwareExceptions'
+import { ReleaseDecisions, type ReleaseDecisionsState } from './ReleaseDecisions'
 import { InfoTip } from './InfoTip'
 import { MetaRow } from './MetaRow'
-import { PACKAGE_DISCLAIMER, blockerCountText, canDisclosePackageBuild, copyLabel, errorFindingCount, hasLivePreBuildBlockers, kicadResults, openRequiredReviewItems, packageActions, packageArchive, packageBlockers, packageRunGuard, packageStatus, packageStatusBadges, passedChecks, releaseBlockerCount, statusWord, stepDetail } from './package'
+import { PACKAGE_DISCLAIMER, blockerCountText, canDisclosePackageBuild, copyLabel, errorFindingCount, firmwareItemMatchesRow, hasLivePreBuildBlockers, hasSimulationGateBlocker, kicadResults, packageActions, packageArchive, packageBlockers, packageRunGuard, packageStatus, packageStatusBadges, passedChecks, releaseBlockerCount, statusWord, stepDetail } from './package'
 import type { BlockerGroupId, CopyState, DisplayStep, GroupedFindings, PackageStatus, PackageView } from './package'
 import type { createApi } from './api'
 import type { ProjectReview } from './engineeringReview'
@@ -27,8 +24,8 @@ type PackageProps = {
   readOnly?: boolean
   review?: ProjectReview | null
   groupedFindings?: GroupedFindings
+  decisions?: ReleaseDecisionsState
   onRun: (release: Release) => void | Promise<boolean>
-  onApproved?: () => void
   onDownload: (jobId: string, file: string) => void
   onSelectRef: (ref: string) => void
   onOpenStage?: (stage: 'kicad' | 'review') => void
@@ -144,14 +141,6 @@ function KicadCard({ context: { view, review, groupedFindings, readOnly, onOpenS
   </BlockerCard>
 }
 
-function ReviewCard({ context: { review, readOnly, onOpenStage }, jumpVariant }: GroupCardProps) {
-  const count = openRequiredReviewItems(review).length
-  return <BlockerCard id="review" title="Engineering review" badge={<span className="badge" data-status="warning">{count} required</span>} readOnly={readOnly}
-    actions={onOpenStage && <button type="button" className="btn" data-variant={jumpVariant} data-open-stage="review" onClick={() => onOpenStage('review')}>Review {count} required {count === 1 ? 'item' : 'items'} →</button>}>
-    <p className="muted">The package requires {count === 1 ? 'this item' : 'these items'} to be resolved.</p>
-  </BlockerCard>
-}
-
 function stepOf(view: PackageView, id: GateStepId): DisplayStep | undefined {
   return view.steps.find(step => step.id === id)
 }
@@ -160,41 +149,36 @@ function actionsOf(view: PackageView, id: GateStepId): GateAction[] {
   return packageActions(view).filter(action => action.step === id)
 }
 
-function SimulationCard({ context: { project, view, readOnly, onSelectRef, onOpenLab } }: GroupCardProps) {
+function SimulationCard({ context: { view, readOnly, onSelectRef, onOpenLab } }: GroupCardProps) {
   const step = stepOf(view, 'simulation')
   if (!step) return null
   const actions = actionsOf(view, 'simulation')
   const isExplained = !!step.skipped?.length || !!step.failedCases?.failed || !actions.length
   return <BlockerCard id="simulation" title="Circuit simulation" badge={<StepBadge step={step} />} readOnly={readOnly} actions={<>
     {onOpenLab && <button id="package-open-circuit-lab" type="button" className="btn" data-variant="secondary" onClick={() => onOpenLab('circuit')}>Open Lab →</button>}
-    <AgentPrompt target="simulation" name="simulation" text={buildSimulationPrompt(project.name, project.revision, step)} promptKind="simulation" />
   </>}>
     {isExplained ? <SimulationDetail step={step} /> : <ActionList actions={actions} onSelectRef={onSelectRef} />}
   </BlockerCard>
 }
 
-function PcbwayCard({ context: { project, view, readOnly, onSelectRef } }: GroupCardProps) {
+function PcbwayCard({ context: { view, readOnly, onSelectRef } }: GroupCardProps) {
   const step = stepOf(view, 'pcbway_rules')
   if (!step) return null
   const actions = actionsOf(view, 'pcbway_rules')
-  return <BlockerCard id="pcbway" title="PCBWay rules" badge={<StepBadge step={step} />} readOnly={readOnly}
-    actions={actions.length > 0 && <AgentPrompt target="pcbway" name="PCBWay rules" text={buildPcbwayPrompt(project.name, project.revision, actions)} promptKind="pcbway" />}>
+  return <BlockerCard id="pcbway" title="PCBWay rules" badge={<StepBadge step={step} />} readOnly={readOnly}>
     {actions.length ? <ActionList actions={actions} onSelectRef={onSelectRef} /> : <StepDetail step={step} />}
   </BlockerCard>
 }
 
-function FirmwareCard({ context: { project, firmware, view, readOnly, onOpenLab } }: GroupCardProps) {
-  const { qualification, error } = firmware
-  const openLab = onOpenLab && (() => onOpenLab('firmware'))
-  const failedRows = qualification?.rows.filter(row => row.status === 'fail') ?? []
-  const step = stepOf(view, 'firmware')
-  const badge = <span className="badge" data-status="fail">{failedRows.length ? `${failedRows.length} failed` : 'Fail'}</span>
-  if (!failedRows.length && !error) return <BlockerCard id="firmware" title="Firmware" badge={badge} readOnly={readOnly}
-    actions={openLab && <button id="package-open-firmware-lab" type="button" className="btn" data-variant="secondary" onClick={openLab}>Open Firmware Lab →</button>}>
-    {step && <StepDetail step={step} />}
-  </BlockerCard>
-  return <BlockerCard id="firmware" title="Firmware" badge={badge} readOnly={readOnly}>
-    <FirmwareExceptions project={project} state={firmware} onOpenLab={openLab} />
+function FirmwareCard({ context: { firmware, readOnly, onOpenLab } }: GroupCardProps) {
+  const failed = groupFirmwareRows((firmware.qualification?.rows ?? []).filter(row => row.status === 'fail'))
+  return <BlockerCard id="firmware" title="Firmware qualification" badge={<span className="badge" data-status="fail">Failed</span>} readOnly={readOnly}
+    actions={onOpenLab && <button id="package-open-firmware-lab" type="button" className="btn" data-variant="secondary" onClick={() => onOpenLab('firmware')}>Open Firmware Lab →</button>}>
+    {failed.map(({ key, rows }) => <div className="record-row" data-firmware-row={key} key={key}>
+      <strong className="mono">{rows[0].ref}</strong>
+      <span>{rows[0].scenario}</span>
+      <span>{[...new Set(rows.map(row => row.detail))].join('; ')}</span>
+    </div>)}
   </BlockerCard>
 }
 
@@ -205,8 +189,8 @@ function LastRunCard({ context: { firmware, otherActions, readOnly, onSelectRef 
   </BlockerCard>
 }
 
-const blockerCards: Record<BlockerGroupId, (props: GroupCardProps) => ReactNode> = {
-  kicad: KicadCard, review: ReviewCard, simulation: SimulationCard, pcbway: PcbwayCard, firmware: FirmwareCard, run: LastRunCard,
+const blockerCards: Partial<Record<BlockerGroupId, (props: GroupCardProps) => ReactNode>> = {
+  kicad: KicadCard, simulation: SimulationCard, pcbway: PcbwayCard, firmware: FirmwareCard, run: LastRunCard,
 }
 
 function PassedSummary({ items }: { items: string[] }) {
@@ -222,7 +206,7 @@ function PackageAbout({ project, view }: Pick<PackageProps, 'project' | 'view'>)
   }
   return <>
     <InfoTip id="package-about" label="About this package">
-      <p id="package-idle-note" className="muted">A build runs the engineering checks, simulation and PCBWay rules for this revision, then makes the files for PCBWay. Firmware runs are optional, but a failed run blocks the package.</p>
+      <p id="package-idle-note" className="muted">A build runs the checks, simulation and PCBWay rules for this revision, then makes the files for PCBWay. Firmware runs are optional; recorded failures require a release decision.</p>
       <dl id="package-revision" className="kv">
         <dt>Revision</dt><dd><span className="mono">{project.revision}</span> <button type="button" className="btn" data-variant="link" onClick={copyRevision}>{copyLabel(copy)}</button></dd>
         {view.evidenceRevision && view.evidenceRevision !== project.revision && <><dt>Evidence</dt><dd className="mono">{view.evidenceRevision}</dd></>}
@@ -240,13 +224,14 @@ function SubmissionFiles({ view, onDownload }: Pick<PackageProps, 'view' | 'onDo
   </>
 }
 
-type PackagePhase = Exclude<PackageStatus, 'sign-off'> | 'recheck'
+type PackagePhase = PackageStatus | 'recheck'
 
-function packagePhase({ view, busy, review = null, firmware, groupedFindings = NO_FINDINGS }: PackageProps): PackagePhase {
-  const checks = { review, firmware: firmware.qualification, groupedFindings }
-  // Whether the owner still has to approve is known only later, and changes the button but not the phase.
-  const status = packageStatus({ view, isStarting: busy, isLocked: !canDisclosePackageBuild({ view, ...checks }), awaitsApproval: false })
-  if (status === 'sign-off') return 'ready'
+function packagePhase({ view, busy, review = null, firmware, groupedFindings = NO_FINDINGS, decisions }: PackageProps): PackagePhase {
+  const checks = { review, firmware: firmware.qualification, groupedFindings, decisions: decisions?.data }
+  if (decisions?.error) return 'locked'
+  if (decisions && (decisions.loading || !decisions.data)) return 'checking'
+  const status = packageStatus({ view, isStarting: busy, isLocked: !canDisclosePackageBuild({ view, ...checks }) })
+  if (view.decisionStatus) return status
   return status === 'locked' && !hasLivePreBuildBlockers(checks) ? 'recheck' : status
 }
 
@@ -255,7 +240,7 @@ const phaseTitles: Record<PackagePhase, string> = {
   checking: 'PCBWay package',
   eligible: 'PCBWay package',
   locked: 'Resolve remaining blockers to unlock PCBWay package',
-  recheck: 'Resolve remaining blockers to unlock PCBWay package',
+  recheck: 'PCBWay package',
   ready: 'PCBWay package',
 }
 const repeatLabels: Partial<Record<PackagePhase, string>> = { eligible: 'Rebuild', recheck: 'Recheck package' }
@@ -270,56 +255,36 @@ function PhaseTag({ phase }: { phase: PackagePhase }) {
   return <span className="badge" data-status={tone} data-variant="tag">{word}</span>
 }
 
-/** Which release to build: the server says whether the owner has to accept bench checks first. */
-function useReleaseChoice(key: string) {
-  const [answer, setAnswer] = useState<{ key: string; state: FirstArticleState } | null>(null)
-  const [refresh, setRefresh] = useState(0)
-  const onStateChange = useCallback((state: FirstArticleState) => setAnswer({ key, state }), [key])
-  const reload = useCallback(() => { setAnswer(null); setRefresh(value => value + 1) }, [])
-  return { state: answer?.key === key ? answer.state : null, onStateChange, refresh, reload }
-}
-
 export function Package(props: PackageProps) {
-  const { project, api, firmware, view, requestedRevision, busy, disabled = false, readOnly = false, review = null, groupedFindings = NO_FINDINGS, onRun, onApproved, onDownload } = props
+  const { project, firmware, view, requestedRevision, busy, disabled = false, readOnly = false, review = null, groupedFindings = NO_FINDINGS, decisions, onRun, onDownload } = props
   const key = JSON.stringify([project.name, project.revision])
-  const { state: firstArticle, onStateChange, refresh, reload } = useReleaseChoice(key)
-  const runButton = useRef<HTMLButtonElement>(null)
-  const focusRunButton = useRef(false)
-  const currentKey = useRef<string | null>(key)
-  useEffect(() => { currentKey.current = key; return () => { currentKey.current = null } }, [key])
-  useEffect(() => {
-    if (!focusRunButton.current) return
-    focusRunButton.current = false
-    runButton.current?.focus()
-  }, [firstArticle])
 
   const phase = packagePhase(props)
-  const checks = { view, review, firmware: firmware.qualification, groupedFindings }
+  const checks = { view, review, firmware: firmware.qualification, groupedFindings, decisions: decisions?.data }
   const isLatest = isLatestRevision(project, requestedRevision)
-  const asksForRelease = isLatest && (phase === 'ready' || phase === 'recheck')
-  const isReleaseUnknown = asksForRelease && !firstArticle
-  const awaitsApproval = asksForRelease && !!firstArticle?.requiresApproval && !firstArticle.approved
-  const isPrototype = phase === 'eligible' ? view.release === 'first_article' : !!firstArticle?.requiresApproval && firstArticle.approved
-  const release: Release = isPrototype ? 'first_article' : 'production'
-  // A run before the approval was only a check, so the approved prototype is still to be built.
-  const offersBuild = !awaitsApproval && (phase === 'ready' || (phase === 'recheck' && isPrototype && view.release !== 'first_article'))
-  const runLabel = awaitsApproval ? 'Check package' : offersBuild ? 'Build PCBWay package' : repeatLabels[phase]
+  const offersBuild = phase === 'ready'
   const guard = packageRunGuard(project, requestedRevision, busy, view)
-  const canRun = guard.enabled && !disabled && !readOnly && !isReleaseUnknown
-  const disabledBy = [guard.reason && 'package-disabled-reason', readOnly && 'package-read-only', isReleaseUnknown && 'package-first-article-loading'].filter(Boolean).join(' ')
+  const decisionsUnavailable = Boolean(view.decisionStatus || (decisions && (decisions.error || decisions.loading || !decisions.data)))
+  const canRun = guard.enabled && !disabled && !readOnly && !decisionsUnavailable
+  const disabledBy = [guard.reason && 'package-disabled-reason', readOnly && 'package-read-only'].filter(Boolean).join(' ')
   const run = () => {
     if (!canRun) return
-    const result = onRun(release)
-    if (release === 'first_article' && result) void result.then(isStarted => {
-      if (!isStarted && currentKey.current === key) reload()
-    })
+    void onRun('production')
   }
 
   const { groups, otherActions } = packageBlockers(checks)
+  const showFirmwareCard = (firmware.qualification?.rows ?? []).some(row => row.status === 'fail'
+    && !decisions?.data?.items.some(item => firmwareItemMatchesRow(item, row)))
+  const visibleGroups = groups.filter(id => (id !== 'firmware' || showFirmwareCard) && (id !== 'simulation' || hasSimulationGateBlocker(checks)))
+  const pendingDecisions = decisions?.data?.items.some(item => !item.decision || item.decision.withdrawn) ?? false
+  const onlyDecisions = pendingDecisions && visibleGroups.length === 0 && !view.missingSubmission
+  const runLabel = decisionsUnavailable || (phase === 'locked' && onlyDecisions) ? undefined
+    : offersBuild ? 'Build PCBWay package' : repeatLabels[phase] ?? (phase === 'locked' && view.state === 'blocked' ? 'Recheck package' : undefined)
   const showsBlockers = phase === 'locked' || phase === 'recheck' || (phase === 'running' && hasLivePreBuildBlockers(checks))
   const context: BlockerContext = { ...props, review, groupedFindings, otherActions, readOnly: phase === 'running' }
   const isSummaryQuiet = phase === 'running' || phase === 'eligible' || view.state === 'blocked' || (view.state === 'idle' && isLatest)
-  const summary = phase === 'running' ? 'Building…' : view.state === 'blocked' ? `${blockerCountText(releaseBlockerCount(checks))} remaining` : view.summary
+  const blockerCount = releaseBlockerCount(checks)
+  const summary = phase === 'running' ? 'Building…' : view.state === 'blocked' ? blockerCount ? `${blockerCountText(blockerCount)} remaining` : 'Recheck the package for the current policy.' : view.summary
 
   return <section id="package-panel" className="panel" role="tabpanel" aria-labelledby="checks-stage-package" data-package-state={view.state} data-package-phase={phase}>
     <div id="package-overview" className="panel-header">
@@ -328,13 +293,13 @@ export function Package(props: PackageProps) {
     </div>
     <p id="package-summary" className={isSummaryQuiet ? 'sr-only' : 'muted'} aria-live="polite">{summary}</p>
     {phase === 'eligible' && <SubmissionFiles view={view} onDownload={onDownload} />}
-    {showsBlockers && groups.length > 0 && <ul id="package-blocker-groups" className="record-list" role="list">{groups.map((id, index) => {
+    {showsBlockers && visibleGroups.length > 0 && <ul id="package-blocker-groups" className="record-list" role="list">{visibleGroups.map((id, index) => {
       const Card = blockerCards[id]
-      return <Card key={id} context={context} jumpVariant={phase === 'locked' && index === 0 ? 'primary' : 'secondary'} />
+      return Card ? <Card key={id} context={context} jumpVariant={phase === 'locked' && index === 0 ? 'primary' : 'secondary'} /> : null
     })}</ul>}
     {phase === 'recheck' && view.missingSubmission && <div className="record-row" id="package-submission-missing"><span className="badge" data-status="fail">Missing</span><div><span className="mono">{packageArchive(view.release)}</span><p>The checks passed, but the run produced no submission ZIP. Recheck the package. If it repeats, report it.</p></div></div>}
-    {asksForRelease && <FirstArticle key={`${key}:${refresh}`} api={api} project={project.name} revision={project.revision} current={isLatest} readOnly={readOnly} onStateChange={onStateChange} onApproved={() => { focusRunButton.current = true; onApproved?.() }} latestExploratory={view.exploratory} />}
-    {runLabel && <div className="package-blocker-actions"><button ref={runButton} id="package-run" className="btn package-run" data-variant={offersBuild ? 'primary' : 'secondary'} type="button" aria-disabled={!canRun} aria-describedby={disabledBy || undefined} onClick={run}>{runLabel}</button></div>}
+    {decisions && <ReleaseDecisions state={decisions} readOnly={readOnly || !isLatest} onChanged={decisions.reload} primary={onlyDecisions && !readOnly} packageSnapshot={phase === 'eligible' ? view.gateDecisions : undefined} />}
+    {runLabel && <div className="package-blocker-actions"><button id="package-run" className="btn package-run" data-variant={offersBuild || (phase === 'recheck' && !visibleGroups.length) ? 'primary' : 'secondary'} type="button" aria-disabled={!canRun} aria-describedby={disabledBy || undefined} onClick={run}>{runLabel}</button></div>}
     {guard.reason && <p id="package-disabled-reason" className="muted">{guard.reason}</p>}
     {readOnly && <p id="package-read-only" className="muted">Viewers cannot build packages.</p>}
     {phase !== 'running' && <PassedSummary items={passedChecks(checks)} />}

@@ -8,16 +8,12 @@ export type ReviewApi = Pick<ReturnType<typeof createApi>, 'projectReview'>
 export interface EngineeringReviewState {
   status: ReviewStatus
   review: ProjectReview | null
-  /** The item the person chose in this project; a newer review may no longer have it. */
-  chosen: string | null
-  choose: (id: string) => void
   retry: () => void
 }
 export interface ReviewLoad { name: string; revision: string; status: ReviewStatus; review: ProjectReview | null }
 export type ReviewLoadAction =
   | { type: 'loading' | 'failed'; name: string; revision: string }
   | { type: 'loaded'; name: string; revision: string; review: ProjectReview }
-export interface ReviewChoice { name: string; id: string }
 
 export const initialReviewLoad: ReviewLoad = { name: '', revision: '', status: 'loading', review: null }
 
@@ -39,11 +35,6 @@ export function reviewLoadKey(project: Project | null, retries: number, visits: 
   return JSON.stringify([project?.name ?? '', project?.revision ?? '', jobs, retries, visits])
 }
 
-/** The choice is kept per project: a new revision or a switch of mode or tab keeps it. */
-export function chosenFor(choice: ReviewChoice | null, name: string): string | null {
-  return choice?.name === name ? choice.id : null
-}
-
 export async function loadEngineeringReview(
   api: ReviewApi, name: string, revision: string, signal: AbortSignal, dispatch: Dispatch<ReviewLoadAction>,
 ): Promise<void> {
@@ -59,12 +50,10 @@ export async function loadEngineeringReview(
 export function useEngineeringReview(project: Project | null, api: ReviewApi, enabled: boolean, visits: number): EngineeringReviewState {
   const [store, setStore] = useState(initialReviewLoad)
   const [retries, setRetries] = useState(0)
-  const [choice, setChoice] = useState<ReviewChoice | null>(null)
   const name = project?.name ?? ''
   const revision = project?.revision ?? ''
   const loadKey = reviewLoadKey(project, retries, visits)
   const retry = useCallback(() => setRetries(count => count + 1), [])
-  const choose = useCallback((id: string) => setChoice({ name, id }), [name])
   useEffect(() => {
     if (!enabled || !name || !revision) return
     const controller = new AbortController()
@@ -72,5 +61,5 @@ export function useEngineeringReview(project: Project | null, api: ReviewApi, en
     return () => controller.abort()
   }, [api, enabled, name, revision, loadKey])
   const visible = store.name === name && store.revision === revision ? store : initialReviewLoad
-  return { status: visible.status, review: visible.review, chosen: chosenFor(choice, name), choose, retry }
+  return { status: visible.status, review: visible.review, retry }
 }

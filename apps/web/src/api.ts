@@ -1,4 +1,4 @@
-import type { Component, Finding, FirstArticle, Job, Project, ProjectNote, ProjectSummary, Release, SystemNotes, SystemNotesText } from './types'
+import type { Component, Finding, Job, Project, ProjectNote, ProjectSummary, Release, ReleaseDecisionKind, ReleaseDecisionsView, SystemNotes, SystemNotesText } from './types'
 import type { LabAnyRun, LabInfo, LabResultSummary, LabRun, LabRunAnswer, LabRunDetail, LabRunList, LabRunRequest, LabStoredResult } from './lab'
 import type { FirmwareEvidenceView, PinTraceView } from './labFirmware'
 import { parseFirmwareEvidence, parsePinTrace } from './labFirmwareGuard'
@@ -186,10 +186,12 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
     boardCandidates: async (name: string, revision: string): Promise<import('./BoardCandidates').BoardCandidate[]> => ((await (await request(`${projectPath(name)}/board-candidates?revision=${encodeURIComponent(revision)}`)).json()) as { candidates: import('./BoardCandidates').BoardCandidate[] }).candidates,
     projectReview: async (name: string, revision: string, signal?: AbortSignal): Promise<ProjectReview> =>
       (await request(`${projectPath(name)}/review?revision=${encodeURIComponent(revision)}`, signal ? { signal } : {})).json(),
-    firstArticle: async (name: string, revision: string): Promise<FirstArticle> =>
-      (await request(`${projectPath(name)}/first-article?revision=${encodeURIComponent(revision)}`, { headers: accountHeaders })).json(),
-    approveFirstArticle: async (name: string, expected: string, fingerprint: string): Promise<FirstArticle> =>
-      (await request(`${projectPath(name)}/first-article`, { method: 'POST', headers: accountHeaders, body: JSON.stringify({ expected, fingerprint }) })).json(),
+    releaseDecisions: async (name: string, revision: string, signal?: AbortSignal): Promise<ReleaseDecisionsView> =>
+      (await request(`${projectPath(name)}/release-decisions?revision=${encodeURIComponent(revision)}`, { headers: accountHeaders, signal })).json(),
+    recordReleaseDecision: async (name: string, body: { expected: string; fingerprint: string; item_id: string; kind: ReleaseDecisionKind; reason: string }): Promise<ReleaseDecisionsView> =>
+      (await request(`${projectPath(name)}/release-decisions`, { method: 'POST', headers: accountHeaders, body: JSON.stringify(body) })).json(),
+    withdrawReleaseDecision: async (name: string, body: { expected: string; fingerprint: string; withdraw: string }): Promise<ReleaseDecisionsView> =>
+      (await request(`${projectPath(name)}/release-decisions`, { method: 'POST', headers: accountHeaders, body: JSON.stringify(body) })).json(),
     startJob: async (name: string, revision: string, kind: string, release?: Release): Promise<Job> =>
       (await request(`${projectPath(name)}/jobs`, { method: 'POST', body: JSON.stringify({ revision, kind, release }) })).json(),
     file: async (name: string, jobId: string, file: string): Promise<Blob> => (await request(`${projectPath(name)}/jobs/${encodeURIComponent(jobId)}/files/${encodeURIComponent(file)}`)).blob(),

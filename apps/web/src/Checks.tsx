@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 import type { createApi } from './api'
 import { defaultChecksStage, type ChecksStage } from './checksBadge'
-import { ReviewPanel, ReviewSummary, RunChecksButton } from './EngineeringReview.tsx'
+import { EngineeringNotes, ReviewSummary, RunChecksButton } from './EngineeringReview.tsx'
 import type { useFirmwareQualification } from './FirmwareExceptions'
 import { takeRequest } from './inspectorSections'
 import { MetaRow } from './MetaRow'
@@ -11,8 +11,8 @@ import { designNotesBounds } from './panelSizes'
 import { useResizablePane } from './useResizablePane'
 import type { Finding, Project, Release, RoutedPathResult } from './types'
 import { formatMmPair, RoutePair, RoutedReturn, routeReasonText } from './routedPathUi'
-import { shownItem } from './engineeringReview'
-import { errorFindingCount, openRequiredReviewItems, releaseBlockerCount, type PackageView } from './package'
+import { errorFindingCount, releaseBlockerCount, type PackageView } from './package'
+import type { ReleaseDecisionsState } from './ReleaseDecisions'
 import type { EngineeringReviewState } from './useEngineeringReview'
 import { BoardCandidatesLoader, type BoardCandidate } from './BoardCandidates'
 import './Checks.css'
@@ -34,15 +34,13 @@ interface ChecksProps {
   review: EngineeringReviewState
   /** What the release package needs besides the results. */
   project?: Project
-  projectName?: string
   api?: ReturnType<typeof createApi>
   firmware?: ReturnType<typeof useFirmwareQualification>
+  decisions?: ReleaseDecisionsState
   requestedRevision?: string
   /** A job of any kind is being started, so no other can be. */
   busy: boolean
   packageStarting?: boolean
-  /** The package could be built once the owner has accepted its bench checks. */
-  awaitsApproval?: boolean
   running: boolean
   readOnly?: boolean
   /** Asks for a stage. Each request is a new object. */
@@ -51,7 +49,6 @@ interface ChecksProps {
   onRun: () => void
   onRetryKicad?: (jobId: string) => void
   onRunPackage?: (release: Release) => void | Promise<boolean>
-  onPackageApproved?: () => void
   onDownload?: (jobId: string, file: string) => void
   onOpenLab?: (part: 'circuit' | 'firmware') => void
   onSelect: (ref: string) => void
@@ -120,13 +117,7 @@ export function summarizeRules(items: { finding: Finding; count: number }[]): { 
   return [...summaries.values()].sort((a, b) => severityOrder[a.severity] - severityOrder[b.severity] || b.uniqueCount - a.uniqueCount || a.code.localeCompare(b.code))
 }
 
-/** The open items that keep the package from being built, from the review and from the last package run. */
-function releaseBlockers(review: EngineeringReviewState, pkg: PackageView | null): Set<string> {
-  const evidenceIds = pkg?.actions?.flatMap(action => action.evidence_id ?? []) ?? []
-  return new Set([...openRequiredReviewItems(review.review).map(item => item.id), ...evidenceIds])
-}
-
-export function Checks({ groups, notes, revision, candidateSource, pkg, review, project, projectName, api, firmware, requestedRevision, busy, packageStarting = false, awaitsApproval = false, running, readOnly = false, stageRequest, initialRouteRule, onRun, onRetryKicad, onRunPackage, onPackageApproved, onDownload, onOpenLab, onSelect, onShowRoute, onChooseRevision }: ChecksProps) {
+export function Checks({ groups, notes, revision, candidateSource, pkg, review, project, api, firmware, decisions, requestedRevision, busy, packageStarting = false, running, readOnly = false, stageRequest, initialRouteRule, onRun, onRetryKicad, onRunPackage, onDownload, onOpenLab, onSelect, onShowRoute, onChooseRevision }: ChecksProps) {
   const [chosenStage, setChosenStage] = useState<ChecksStage | null>(null)
   const stage = chosenStage ?? defaultChecksStage({ review, pkg, groupedFindings: groups, hasRouteRule: Boolean(initialRouteRule) })
   const [query, setQuery] = useState('')
@@ -137,7 +128,7 @@ export function Checks({ groups, notes, revision, candidateSource, pkg, review, 
   const panelRef = useRef<HTMLElement>(null)
   const notesSummaryRef = useRef<HTMLElement>(null)
   useLayoutEffect(() => {
-    if (stageRequest && takeRequest(stageRequest, answeredStageRequests)) setChosenStage(stageRequest.stage)
+    if (stageRequest && takeRequest(stageRequest, answeredStageRequests)) setChosenStage(stageRequest.stage === 'review' ? 'package' : stageRequest.stage)
   }, [stageRequest])
   useEffect(() => {
     if (initialRouteRule) panelRef.current?.querySelector<HTMLElement>(`tr[data-route-rule="${CSS.escape(initialRouteRule)}"]`)?.focus()
@@ -163,13 +154,10 @@ export function Checks({ groups, notes, revision, candidateSource, pkg, review, 
     chooseStage(next)
     panelRef.current?.querySelector<HTMLElement>(`#checks-stage-${next}`)?.focus()
   }
-  /** From a blocker card, the review opens at the first item that blocks the package. */
   const openBlockingStage = (next: 'kicad' | 'review') => {
-    const blocking = next === 'review' ? shownItem(openRequiredReviewItems(review.review), null) : null
-    if (blocking) review.choose(blocking.id)
-    openStage(next)
+    openStage(next === 'review' ? 'package' : next)
   }
-  useEffect(() => { scroll.current?.scrollTo(0, 0) }, [query, severity, selectedRule])
+  useEffect(() => { scroll.current?.scrollTo?.(0, 0) }, [query, severity, selectedRule])
   const search = query.trim().toLowerCase()
   const matches = groups.filter(({ finding }) =>
     [finding.code, finding.message, finding.ref].some(text => text?.toLowerCase().includes(search)))
@@ -182,20 +170,17 @@ export function Checks({ groups, notes, revision, candidateSource, pkg, review, 
   const occurrences = shownFindings.reduce((total, group) => total + group.count, 0)
   const showReports = shownFindings.some(group => group.count > 1)
   const filtered = severity !== 'all' || !!search || !!activeRule
-  const blockerCount = pkg ? releaseBlockerCount({ view: pkg, review: review.review, firmware: firmware?.qualification ?? null, groupedFindings: groups }) : 0
+  const blockerCount = pkg ? releaseBlockerCount({ view: pkg, review: review.review, firmware: firmware?.qualification ?? null, groupedFindings: groups, decisions: decisions?.data }) : 0
 
   return <section id="checks-panel" ref={panelRef} className="page" data-ground="desk" aria-labelledby="checks-title" data-notes-resized={notesSplit.hasCustomSize || undefined} style={notesSplit.hasCustomSize ? { '--checks-notes-height': `${notesSplit.value}px` } as CSSProperties : undefined}>
     <h2 id="checks-title" className="page-title sr-only" tabIndex={-1}>Checks</h2>
     <ReviewSummary review={review} pkg={pkg} running={running} readOnly={readOnly || busy || running} onRetryKicad={onRetryKicad ?? onRun} stage={stage} onSelectStage={chooseStage} findingCount={groups.length} errorFindingCount={errorFindingCount(groups)}
-      packageProgress={{ blockerCount, isStarting: packageStarting, awaitsApproval }} />
+      packageProgress={{ blockerCount, isStarting: packageStarting }} />
     {candidateSource && revision && <BoardCandidatesLoader project={candidateSource.project} revision={revision} load={candidateSource.load} />}
     {stage === 'package' ? project && api && firmware && pkg && <Package project={project} api={api} firmware={firmware} view={pkg} requestedRevision={requestedRevision ?? project.revision}
-      busy={packageStarting} disabled={busy} readOnly={readOnly} review={review.review} groupedFindings={groups} onRun={release => onRunPackage?.(release)}
-      onDownload={(jobId, file) => onDownload?.(jobId, file)} onSelectRef={onSelect} onApproved={onPackageApproved} onOpenStage={openBlockingStage} onOpenLab={onOpenLab} />
+      busy={packageStarting} disabled={busy} readOnly={readOnly} review={review.review} groupedFindings={groups} decisions={decisions} onRun={release => onRunPackage?.(release)}
+      onDownload={(jobId, file) => onDownload?.(jobId, file)} onSelectRef={onSelect} onOpenStage={openBlockingStage} onOpenLab={onOpenLab} />
     : <div id="checks-findings-panel" className="panel checks-findings-panel" role="tabpanel" aria-labelledby={`checks-stage-${stage}`}>
-      {stage === 'review' ? <ReviewPanel review={review} projectName={projectName} revision={revision} running={running} busy={busy} readOnly={readOnly} onRun={onRun}
-        releaseBlockingIds={releaseBlockers(review, pkg)} onOpenRef={onSelect} onOpenLab={onOpenLab} onShowFindings={() => openStage('kicad')} />
-      : <>
       <div id="checks-findings-header" className="pane-header checks-findings-header">
         {groups.length > 0 && <>
           <div id="checks-filters" className="segmented scroll-quiet" role="group" aria-label="Filter by severity">
@@ -246,9 +231,9 @@ export function Checks({ groups, notes, revision, candidateSource, pkg, review, 
         {groups.length ? <p className="empty-state" data-inline>No findings match these filters. <button className="btn" data-variant="link" type="button" onClick={() => { setSeverity('all'); setQuery(''); setSelectedRule('') }}>Clear filters</button></p>
           : <p className="empty-state" data-inline>{running ? 'Checking this revision…' : 'No findings to show. Run checks to validate this revision.'}</p>}
       </div>}
-      </>}
     </div>}
     {Boolean(notes?.length) && notesOpen && notesSplit.active && <ResizeHandle id="design-notes-resize" controls="design-notes" direction="vertical" ariaLabel="Resize findings and Board notes" value={notesSplit.value} defaultValue={notesSplit.defaultValue} min={notesSplit.min} max={notesSplit.max} valueUnit="pixels" onResize={notesSplit.onResize} onResizeTo={notesSplit.onResizeTo} onResizeEnd={notesSplit.onResizeEnd} onResizeCancel={notesSplit.onResizeCancel} onResizeReset={notesSplit.onResizeReset} flexGutter />}
+    <EngineeringNotes review={review} />
     {!!notes?.length && <details id="design-notes" className="details-panel" onToggle={event => setNotesOpen(event.currentTarget.open)}>
       <summary ref={notesSummaryRef}>Board notes <span className="badge" data-status="neutral" data-variant="count">{notes.length}</span></summary>
       <div className="details-panel-body">

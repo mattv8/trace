@@ -27,18 +27,18 @@ const findings = (...severities: Finding['severity'][]) => severities.map(severi
 
 describe('checksActionBadge', () => {
   it.each<[string, State, ReturnType<typeof checksActionBadge>]>([
-    ['one open item', { review: review(1), blockerCount: 0, groupedFindings: [] }, { count: 1, tone: 'warning', label: '1 open review item', noticeText: '1 open review item' }],
-    ['open items before blockers, with an error', { review: review(2), blockerCount: 5, groupedFindings: findings('error') }, { count: 2, tone: 'warning', label: '2 open review items', noticeText: '2 open review items' }],
+    ['historical open items are not actionable', { review: review(1), blockerCount: 0, groupedFindings: [] }, null],
+    ['blockers take precedence over historical items', { review: review(2), blockerCount: 5, groupedFindings: findings('error') }, { count: 5, tone: 'fail', label: '5 open release blockers', noticeText: '5 blockers' }],
     ['release blockers before errors', { review: review(0), blockerCount: 1, groupedFindings: findings('error') }, { count: 1, tone: 'fail', label: '1 open release blocker', noticeText: '1 blocker' }],
     ['several release blockers', { review: review(0), blockerCount: 2, groupedFindings: [] }, { count: 2, tone: 'fail', label: '2 open release blockers', noticeText: '2 blockers' }],
     ['unique errors only', { review: review(0), blockerCount: 0, groupedFindings: findings('error', 'error', 'warning') }, { count: 2, tone: 'fail', label: '2 error findings', noticeText: '2 errors' }],
-    ['loading: errors before blockers', { review: unloaded('loading'), blockerCount: 2, groupedFindings: findings('error') }, { count: 1, tone: 'fail', label: '1 error finding', noticeText: '1 error' }],
+    ['loading: blockers', { review: unloaded('loading'), blockerCount: 2, groupedFindings: findings('error') }, { count: 2, tone: 'fail', label: '2 open release blockers', noticeText: '2 blockers' }],
     ['loading: blockers', { review: unloaded('loading'), blockerCount: 2, groupedFindings: [] }, { count: 2, tone: 'fail', label: '2 open release blockers', noticeText: '2 blockers' }],
-    ['loading: warnings keep banner height stable', { review: unloaded('loading'), blockerCount: 0, groupedFindings: findings('warning') }, { count: 1, tone: 'warning', label: '1 unique finding', noticeText: '1 finding' }],
+    ['loading: warnings are advisory', { review: unloaded('loading'), blockerCount: 0, groupedFindings: findings('warning') }, null],
     ['loading: nothing', { review: unloaded('loading'), blockerCount: 0, groupedFindings: [] }, null],
-    ['failed review: warnings', { review: unloaded('error'), blockerCount: 0, groupedFindings: findings('warning') }, { count: 1, tone: 'warning', label: '1 unique finding', noticeText: '1 finding' }],
-    ['failed review: errors', { review: unloaded('error'), blockerCount: 0, groupedFindings: findings('error', 'info') }, { count: 2, tone: 'fail', label: '2 unique findings', noticeText: '2 findings' }],
-    ['failed review: nothing', { review: unloaded('error'), blockerCount: 2, groupedFindings: [] }, null],
+    ['failed review: warnings', { review: unloaded('error'), blockerCount: 0, groupedFindings: findings('warning') }, null],
+    ['failed review: errors', { review: unloaded('error'), blockerCount: 0, groupedFindings: findings('error', 'info') }, { count: 1, tone: 'fail', label: '1 error finding', noticeText: '1 error' }],
+    ['failed review: blockers', { review: unloaded('error'), blockerCount: 2, groupedFindings: [] }, { count: 2, tone: 'fail', label: '2 open release blockers', noticeText: '2 blockers' }],
   ])('%s', (_name, state, expected) => {
     expect(checksActionBadge(state)).toEqual(expected)
   })
@@ -51,9 +51,9 @@ describe('defaultChecksStage', () => {
     ['KiCad findings', { review: review(1, 'findings'), pkg: null, groupedFindings: [] }, 'kicad'],
     ['nothing has run', { review: review(1, 'unknown'), pkg: pkg('idle'), groupedFindings: [] }, 'kicad'],
     ['nothing has run and no package view', { review: review(1, 'unknown'), pkg: null, groupedFindings: [] }, 'kicad'],
-    ['unknown KiCad after a package run', { review: review(1, 'unknown'), pkg: pkg('blocked', 1), groupedFindings: [] }, 'review'],
+    ['unknown KiCad after a package run', { review: review(1, 'unknown'), pkg: pkg('blocked', 1), groupedFindings: [] }, 'package'],
     ['unknown KiCad with warnings', { review: review(0, 'unknown'), pkg: null, groupedFindings: findings('warning') }, 'package'],
-    ['open items', { review: review(1), pkg: null, groupedFindings: [] }, 'review'],
+    ['open historical items', { review: review(1), pkg: null, groupedFindings: [] }, 'package'],
     ['all resolved', { review: review(0), pkg: null, groupedFindings: findings('warning') }, 'package'],
     ['review not loaded', { review: unloaded('loading'), pkg: null, groupedFindings: [] }, 'package'],
   ])('%s', (_name, state, expected) => {

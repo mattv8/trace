@@ -4,22 +4,14 @@
 #package-blocker-groups { list-style: none; margin: 0; padding: 0; }
 .package-blocker-group { --record-columns: minmax(0, 1fr); --record-columns-phone: minmax(0, 1fr); gap: var(--space-2); }
 .package-blocker-heading, .package-blocker-actions, #package-submission-files { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); min-width: 0; }
-.package-blocker-actions > .agent-prompt:has(.prompt-text) { flex-basis: 100%; }
 .package-step-skipped, .package-action-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-2); min-width: 0; }
 .package-step-skipped-item, .package-action { display: grid; gap: var(--space-1); min-width: 0; }
 .package-step-cause { line-height: 1.45; overflow-wrap: anywhere; }
 .package-step-cases, .package-step-detail { font-size: var(--text-sm); overflow-wrap: anywhere; }
 .package-action-refs { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-2); }
 #package-passed { font-size: var(--text-sm); }
-#package-first-article { display: grid; gap: var(--space-2); min-width: 0; overflow-wrap: anywhere; }
-#package-first-article > .btn { justify-self: start; }
-#package-first-article-deferrals { padding: 0; margin: 0; }
-#package-first-article-deferrals .record-row { grid-template-columns: minmax(8ch, 20%) minmax(0, 1fr); }
-#package-first-article-deferrals .kv { margin: 0; }
-#package-firmware-qualification { display: grid; gap: var(--space-2); min-width: 0; }
-#package-firmware-rows .package-firmware-row { display: grid; grid-template-columns: minmax(110px, auto) minmax(0, 1fr); gap: var(--space-1) var(--space-3); align-items: start; }
 @media (max-width: 719px) {
   .package-run { width: 100%; }
-  #package-first-article-deferrals .record-row, #package-firmware-rows .package-firmware-row, #package-revision { grid-template-columns: minmax(0, 1fr); }
+  #package-revision { grid-template-columns: minmax(0, 1fr); }
 }
 @media (pointer: coarse) { .package-blocker-actions .btn, #package-submission-files > .btn, .package-run { min-height: var(--h-touch); } }

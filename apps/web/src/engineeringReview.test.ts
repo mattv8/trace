@@ -1,134 +1,11 @@
 import { describe, expect, test } from 'vitest'
-import {
-  changeLines, changesLead, closeHint, closing, findingText, groupOf, httpsSource, itemHeadline, itemName, itemTag, limitsText,
-  kicadPart, packagePart, reviewGroups, reviewPart, shownItem, stageForKey, whySentence,
-} from './engineeringReview'
-import type { ProjectReview, ReviewItem } from './engineeringReview'
+import { kicadPart, packagePart, stageForKey } from './engineeringReview'
+import type { ProjectReview } from './engineeringReview'
 import type { PackageView } from './package'
 
-const item = (changes: Partial<ReviewItem> = {}): ReviewItem => ({
-  id: 'rule', label: 'Rule', state: 'open', why: 'missing', refusal: null, resolution: null,
-  history_complete: true, accepts: ['measurement'], limits: null, reopens: true, required: false,
-  disposition: null, findings: [], record: null, ...changes,
-})
-const review = (items: ReviewItem[] = []): ProjectReview => ({
-  revision: 'rev', items, handoff: '', kicad: { state: 'clean', erc: 0, drc: 0, parity: 0, problems: [], job_id: 'job', finished_at: null },
+const review = (): ProjectReview => ({
+  revision: 'rev', items: [], handoff: '', kicad: { state: 'clean', erc: 0, drc: 0, parity: 0, problems: [], job_id: 'job', finished_at: null },
   package: { state: 'not_run', output: null, firmware: null, steps: [], blockers: [], job_id: null, finished_at: null },
-})
-const resolution = { revision: '123456789012345', same_text: true, changes: { added: ['U1'], removed: ['R1'], changed: [], other: ['width', 'height', 'simulation'], generated: false } }
-
-describe('review grouping and item presentation', () => {
-  test('groups built-board work and distinguishes first article archives', () => {
-    const row = item({ disposition: { needs: 'built-board', responsible: 'Lee', action: 'Measure', limit: '50 mV' } })
-    expect(reviewGroups([row])[0].heading).toBe('Needs the built board')
-    expect(packagePart({ state: 'eligible', release: 'first_article', summary: '', jobId: '', steps: [],
-      blockers: [], submissionFiles: ['pcbway-first-article.zip'], reviewFiles: [] }, { blockerCount: 0 }).output).toBe('first article')
-  })
-  test.each([
-    ['measurement', 'Needs a measurement'], ['vendor', 'Needs a vendor answer'], ['owner', 'Needs the project owner'],
-    ['review', 'Needs a reviewer'], ['design', 'Needs a design change'], ['software', 'Needs a software change'],
-  ] as const)('groups %s by responsibility', (needs, heading) => {
-    const entry = item({ disposition: { needs, responsible: 'Agent', action: 'Do it' } })
-    expect(reviewGroups([entry])[0].heading).toBe(heading)
-    expect(itemHeadline(entry)).toBe('Do it')
-  })
-  test('groups unresolved, check and resolved items, sorting errors first', () => {
-    const a = item(), b = item({ id: 'error', findings: [{ severity: 'error', code: 'x', message: 'Bad', accepted: false }] })
-    const check = item({ id: 'finding:x', findings: [{ severity: 'warning', code: 'x', message: 'Bad', accepted: false }] })
-    const done = item({ id: 'done', state: 'resolved' })
-    expect([groupOf(a), groupOf(check), groupOf(done)]).toEqual(['unassigned', 'design', 'resolved'])
-    expect(reviewGroups([a, b]).at(0)?.items).toEqual([b, a])
-    expect(shownItem([a, b], null)).toBe(b)
-    expect(shownItem([a, b], 'rule')).toBe(a)
-    expect(itemName(check)).toBe('x')
-    expect(itemHeadline(check)).toBe('Bad')
-    expect(itemHeadline(item({ record: { category: 'task', text: 'First. Second.', source: null } }))).toBe('First.')
-    expect(itemHeadline(done)).toBe('Rule')
-  })
-  test.each([
-    ['reopened', 'Reopened'], ['refused', 'Not accepted'], ['missing', 'No record'],
-  ] as const)('tags %s', (why, word) => expect(itemTag(item({ why }))?.word).toBe(word))
-  test('tags a resolved record changed since and limits reference lists', () => {
-    const entry = item({ state: 'resolved', why: null, resolution: { ...resolution, changes: { ...resolution.changes, added: Array.from({ length: 15 }, (_, i) => `U${i}`) } } })
-    expect(itemTag(entry)?.word).toBe('Changed since')
-    expect(changeLines(entry)).toEqual([
-      { label: 'Added', refs: Array.from({ length: 12 }, (_, i) => `U${i}`), more: 3, isOnBoard: true, text: '' },
-      { label: 'Removed', refs: ['R1'], more: 0, isOnBoard: false, text: '' },
-      { label: 'Also', refs: [], more: 0, isOnBoard: false, text: 'Board size, simulation' },
-    ])
-    expect(changesLead(entry)).toBe('Changed since then:')
-  })
-  test('names changes to chips without firmware', () => {
-    const entry = item({ resolution: { ...resolution, changes: { ...resolution.changes, other: ['routing', 'simulation', 'non_programmable'] } } })
-    expect(changeLines(entry).find(line => line.label === 'Also')?.text).toBe('Routing, simulation, chips without firmware')
-  })
-})
-
-describe('review explanation', () => {
-  test('requires a sourced passing physical measurement and preserves rule limits', () => {
-    const built = item({ accepts: null, reopens: false,
-      disposition: { needs: 'built-board', responsible: 'Lee', action: 'Measure', limit: '50 mV' } })
-    const failed = item({ accepts: ['measurement'], limits: { max_voltage_v: 5, max_current_a: 0.5 },
-      record: { category: 'measurement', text: 'Failed', source: 'scope', result: 'fail' } })
-    for (const entry of [built, failed]) {
-      const result = closing(entry)!
-      expect(result.isUnruled).toBe(false)
-      expect(result.text).toContain('physical measurement with a source')
-      expect(result.text).toContain('explicit pass or fail')
-      expect(result.text).toContain('must be a pass')
-    }
-    expect(closing(failed)?.text).toContain('next one needs a new source')
-    expect(closing(failed)?.text).toContain('5 V and 0.5 A')
-    expect(closing(built)?.text).not.toContain('next one needs a new source')
-  })
-  test.each([
-    [item({ why: 'not_resolved' }), 'This item has a record, but nobody has resolved it yet.'],
-    [item({ why: 'not_resolved', history_complete: false }), 'This item has a record, but part of its history could not be read. An earlier resolution may be missing here.'],
-    [item(), 'A check asks for a record, and there is none yet.'],
-    [item({ why: 'refused', refusal: 'only a measurement resolves it' }), 'The record is marked as resolved, but it does not count: only a measurement resolves it.'],
-    [item({ why: 'finding' }), 'A design check reported this.'],
-  ])('explains an open record', (entry, text) => expect(whySentence(entry).before).toBe(text))
-  test('explains the revision and source of a reopened or resolved item', () => {
-    expect(whySentence(item({ why: 'reopened', resolution }))).toEqual({ before: 'Last resolved in revision ', revision: '123456789012', after: ' with the same text and source.' })
-    expect(whySentence(item({ why: 'reopened', resolution: { ...resolution, same_text: false } })).after).toBe(' with a different text or source.')
-    expect(whySentence(item({ state: 'resolved', why: null, resolution }))).toEqual({ before: 'Resolved in revision ', revision: '123456789012', after: '.' })
-  })
-  test('describes unchanged and generated-only revisions', () => {
-    const changes = { added: [], removed: [], changed: [], other: [], generated: false }
-    const entry = item({ why: 'reopened', resolution: { ...resolution, changes } })
-    expect(changesLead(entry)).toBe('The design has not changed since then.')
-    expect(changeLines(item({ ...entry, resolution: { ...resolution, changes: { ...changes, generated: true } } }))).toMatchObject([{ label: 'Also', text: 'Generated KiCad files' }])
-  })
-  test.each([
-    [item({ accepts: [] }), 'No record can close this. Change the design, then run the checks again.'],
-    [item({ accepts: null, reopens: false }), 'Any kind of evidence can close this. No rule limits the record, and Trace does not reopen it when the design changes.'],
-    [item({ accepts: null, required: true, reopens: false }), 'Any record with a source. The release package requires it.'],
-    [item({ accepts: null, reopens: true }), 'Any record with a source. Trace reopens it when the design changes.'],
-    [item({ reopens: false }), 'Only a measurement.'],
-    [item({ accepts: ['datasheet', 'decision'], reopens: false }), 'Only a datasheet or a decision.'],
-    [item({ limits: { max_voltage_v: 48, max_current_a: 0.5 }, required: true, reopens: false }), 'Only a measurement, within 48 V and 0.5 A. The release package requires it.'],
-  ])('describes what closes a record', (entry, text) => expect(closing(entry)?.text).toBe(text))
-  test.each([
-    ['a check finding', item({ id: 'finding:x', accepts: null }), 'Closes with a design fix'],
-    ['no accepted record', item({ accepts: [] }), 'Closes with a design fix'],
-    ['no rule', item({ accepts: null, reopens: false }), 'Closes with a sourced record'],
-    ['a required record of any kind', item({ accepts: null, required: true }), 'Closes with a sourced record'],
-    ['a measurement rule', item(), 'Closes with a physical measurement'],
-    ['an assigned measurement', item({ accepts: null, reopens: false, disposition: { needs: 'measurement', responsible: 'Lee', action: 'Measure' } }), 'Closes with a physical measurement'],
-    ['the built board', item({ accepts: null, disposition: { needs: 'built-board', responsible: 'Lee', action: 'Measure' } }), 'Closes with a physical measurement'],
-    ['a decision rule', item({ accepts: ['decision'] }), 'Closes with a sourced decision'],
-  ])('hints in one line how %s closes', (_name, entry, hint) => expect(closeHint(entry)).toBe(hint))
-  test.each([
-    [null, ''], [{ max_voltage_v: null, max_current_a: null }, ''], [{ max_voltage_v: 0, max_current_a: null }, '0 V'],
-    [{ max_voltage_v: null, max_current_a: 0.5 }, '0.5 A'], [{ max_voltage_v: 48, max_current_a: 0.5 }, '48 V and 0.5 A'],
-  ])('words the limits %j', (limits, text) => expect(limitsText(item({ limits }))).toBe(text))
-  test('replaces repeated record text and accepts only single HTTPS addresses', () => {
-    const record = { category: 'task', text: 'Repeat', source: null }
-    expect(findingText(item({ record }), { severity: 'warning', code: 'x', message: 'Repeat', accepted: false })).toBe('The record below is open.')
-    expect(httpsSource('https://example.org/a')).toBe('https://example.org/a')
-    expect(httpsSource('https://example.org/a and b')).toBeNull()
-    expect(httpsSource('http://example.org')).toBeNull()
-  })
 })
 
 describe('summary parts', () => {
@@ -138,7 +15,6 @@ describe('summary parts', () => {
     expect(kicadPart({ review: null, status: 'loading', running: false, now, ...noFindings }).word).toBe('Loading…')
     expect(kicadPart({ review: null, status: 'error', running: false, now, ...noFindings }).word).toBe('Unknown')
     expect(kicadPart({ review: null, status: 'loading', running: true, now, ...noFindings }).word).toBe('Running…')
-    expect(reviewPart(null, 'error').word).toBe('Unknown')
     expect(packagePart(null, { blockerCount: 0 }).word).toBe('Loading…')
   })
   test('represents clean, findings, not run and unknown checks', () => {
@@ -165,8 +41,8 @@ describe('summary parts', () => {
   test.each([
     [{ state: 'eligible' }, {}, 'Ready'], [{ state: 'eligible', checkingFirmware: true }, {}, 'Checking…'],
     [{ state: 'running' }, {}, 'Building…'], [{ state: 'eligible' }, { isStarting: true }, 'Building…'],
-    [{ state: 'blocked' }, {}, 'Locked'], [{ state: 'idle' }, { blockerCount: 1, awaitsApproval: true }, 'Locked'],
-    [{ state: 'stale' }, { awaitsApproval: true }, 'Post-build sign-off'], [{ state: 'idle' }, {}, 'Ready to build'], [{ state: 'stale' }, {}, 'Ready to build'],
+    [{ state: 'blocked' }, {}, 'Locked'], [{ state: 'idle' }, { blockerCount: 1 }, 'Locked'],
+    [{ state: 'idle' }, {}, 'Ready to build'], [{ state: 'stale' }, {}, 'Ready to build'],
   ] as const)('names the package status %#', (view, progress, word) => {
     const base: PackageView = { state: 'idle', summary: '', jobId: '', blockers: [], reviewFiles: [], submissionFiles: [], steps: [] }
     expect(packagePart({ ...base, ...view }, { blockerCount: 0, ...progress }).word).toBe(word)
@@ -175,12 +51,6 @@ describe('summary parts', () => {
     const data = review()
     data.kicad = { ...data.kicad, state: 'unknown', termination: { kind: 'signal', signal: 9, step: 'parity.json', transient: true } }
     expect(kicadPart({ review: data, status: 'ready', running: false, now, ...noFindings })).toMatchObject({ word: 'Unknown', details: ['KiCad stopped: signal 9', 'ERC, DRC and parity not known'] })
-  })
-  test('represents open, resolved, empty and unassigned reviews', () => {
-    expect(reviewPart(review([item()]), 'ready')).toMatchObject({ word: '1 open', details: ['0 resolved', '1 not assigned'] })
-    expect(reviewPart(review([item({ id: 'finding:x' })]), 'ready').details).toEqual(['0 resolved', 'All assigned'])
-    expect(reviewPart(review([item({ state: 'resolved' })]), 'ready').word).toBe('All resolved')
-    expect(reviewPart(review(), 'ready').word).toBe('Nothing to review')
   })
   test('represents package state, output and failed gates', () => {
     const view: PackageView = { state: 'blocked', summary: '', jobId: '', blockers: [], reviewFiles: ['x'], submissionFiles: [], steps: [
@@ -194,12 +64,13 @@ describe('summary parts', () => {
     expect(packagePart({ ...view, steps: [{ ...view.steps[2], status: 'skipped' }] }, { blockerCount: 1 }).details).toEqual(['1 blocker', '1 step not run'])
     const actions = [1, 2, 3].map(number => ({ step: 'checks' as const, code: `x${number}`, action: 'Fix', count: 1 }))
     expect(packagePart({ ...view, actions }, { blockerCount: 2 }).details).toEqual(['2 blockers'])
+    expect(packagePart({ ...view, state: 'eligible', release: 'first_article', submissionFiles: ['pcbway-first-article.zip'] }, { blockerCount: 0 }).output).toBe('first article')
   })
 })
 
 test.each([
-  ['kicad', 'ArrowRight', 'review'], ['package', 'ArrowRight', 'kicad'], ['kicad', 'ArrowLeft', 'package'],
-  ['kicad', 'ArrowDown', 'review'], ['kicad', 'ArrowUp', 'package'],
+  ['kicad', 'ArrowRight', 'package'], ['package', 'ArrowRight', 'kicad'], ['kicad', 'ArrowLeft', 'package'],
+  ['kicad', 'ArrowDown', 'package'], ['kicad', 'ArrowUp', 'package'],
   ['review', 'Home', 'kicad'], ['review', 'End', 'package'], ['review', 'Enter', null],
 ] as const)('moves from the %s stage with %s', (stage, key, next) => expect(stageForKey(stage, key)).toBe(next))
 

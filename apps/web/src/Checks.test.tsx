@@ -17,12 +17,12 @@ const group = (code: string, severity: Finding['severity'], count = 1, message =
   count,
 })
 
-const noReview: EngineeringReviewState = { status: 'loading', review: null, retry: () => {}, chosen: null, choose: () => {} }
+const noReview: EngineeringReviewState = { status: 'loading', review: null, retry: () => {} }
 const idlePackage: PackageView = { state: 'idle', summary: 'Not run', jobId: '', steps: [], blockers: [], submissionFiles: [], reviewFiles: [] }
 const handlers = { busy: false, running: false, onRun: () => {}, onSelect: () => {}, onShowRoute: () => {} }
 const project = { name: 'board', revision: 'abc', history: ['abc'], jobs: [], findings: [], design: { components: [] } } as unknown as Project
 const packageProps = {
-  project, projectName: 'board', revision: 'abc', requestedRevision: 'abc', pkg: idlePackage,
+  project, revision: 'abc', requestedRevision: 'abc', pkg: idlePackage,
   api: { firstArticle: () => new Promise(() => {}) } as unknown as ReturnType<typeof createApi>,
   firmware: { qualification: null, error: '', reload: () => {} },
 }
@@ -98,22 +98,16 @@ describe('Checks', () => {
     expect(html).toMatch(/data-variant="secondary" type="button">Run checks</)
   })
 
-  it('opens on the review while items are open and marks those that block the package', () => {
+  it('does not treat historical open review items as package blockers', () => {
     const review = loadedReview([
       reviewItem('power', { required: true }), reviewItem('optional'),
       reviewItem('scope', { required: true, disposition: { needs: 'built-board', responsible: 'Lee', action: 'Measure' } }),
     ])
-    const html = (chosen: string, pkg: PackageView = idlePackage) => renderToStaticMarkup(<Checks {...handlers} {...packageProps} groups={[group('open_decision', 'warning', 2)]} pkg={pkg} review={{ ...review, chosen }} />)
-    const power = html('power')
-    expect(selectedStage(power)).toBe('review')
-    expect(power).toContain('Copy review prompt')
-    expect(power).toContain('>Run checks<')
-    expect(power).toContain('>Blocks package<')
-    expect(power).not.toContain('id="finding-table"')
-    expect(power).not.toContain('id="checks-filters"')
-    for (const id of ['optional', 'scope']) expect(html(id)).not.toContain('>Blocks package<')
-    const actions = [{ code: 'c', step: 'checks' as const, action: 'Resolve it', evidence_id: 'optional', count: 1 }]
-    expect(html('optional', { ...idlePackage, state: 'blocked', actions })).toContain('>Blocks package<')
+    const html = renderToStaticMarkup(<Checks {...handlers} {...packageProps} groups={[group('open_decision', 'warning', 2)]} review={review} />)
+    expect(selectedStage(html)).toBe('package')
+    expect(html).not.toContain('checks-stage-review')
+    expect(html).not.toContain('Blocks package')
+    expect(html).toContain('Build PCBWay package')
   })
 
   it('shows the package beside the summary when nothing else is open', () => {
@@ -134,12 +128,12 @@ describe('Checks', () => {
 
   it('counts one blocker on the package tab for each card', () => {
     const html = renderToStaticMarkup(<Checks {...handlers} {...packageProps} groups={[group('a', 'error'), group('b', 'error')]} review={loadedReview([reviewItem('power', { required: true }), reviewItem('optional')])} />)
-    expect(html).toMatch(/id="checks-stage-package".*?>2 blockers</)
+    expect(html).toMatch(/id="checks-stage-package".*?>1 blocker</)
   })
 
   it.each([
     ['kicad', [group('a', 'error')], loadedReview([])],
-    ['review', [], loadedReview([reviewItem('power')])],
+    ['package', [], loadedReview([reviewItem('power')])],
     ['package', [], loadedReview([])],
   ])('nests no panel and keeps no former control in the %s stage', (stage, groups, review) => {
     const html = renderToStaticMarkup(<Checks {...handlers} {...packageProps} groups={groups} notes={['A note']} review={review} readOnly />)
@@ -214,7 +208,7 @@ describe('Checks stage choice', () => {
     await show()
     expect(stage()).toBe('checks-stage-package')
     await show({ review: loadedReview([reviewItem('power')]) })
-    expect(stage()).toBe('checks-stage-review')
+    expect(stage()).toBe('checks-stage-package')
     await click('kicad')
     await show({ review: loadedReview([]) })
     expect(stage()).toBe('checks-stage-kicad')
@@ -231,17 +225,14 @@ describe('Checks stage choice', () => {
     await show({ review, stageRequest: { stage: 'package' } })
     expect(stage()).toBe('checks-stage-package')
     await show({ review, stageRequest }, 'r2')
-    expect(stage()).toBe('checks-stage-review')
+    expect(stage()).toBe('checks-stage-package')
   })
 
   it('leads from a package blocker to its stage', async () => {
-    const choose = vi.fn()
-    const review = loadedReview([reviewItem('optional'), reviewItem('power', { required: true })])
-    await show({ review: { ...review, choose }, stageRequest: { stage: 'package' } })
-    page.press('Review 1 required item →')
+    await show({ groups: [group('bad', 'error')], review: loadedReview([]), stageRequest: { stage: 'package' } })
+    page.press('View KiCad checks →')
     await page.someTasks()
-    expect(choose).toHaveBeenCalledExactlyOnceWith('power')
-    expect(stage()).toBe('checks-stage-review')
+    expect(stage()).toBe('checks-stage-kicad')
   })
 })
 
