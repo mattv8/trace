@@ -302,10 +302,14 @@ class _Circuit:
         found = dict.fromkeys(self.nets_by_pad, nothing)
         bindings = self.case.design["simulation_spec"]["bindings"]
         for body in self.parts:
+            shared = bindings[body.name].get("shared_pads") or {}
             for position, terminal in enumerate(self._terminals[body.name]):
-                pin = body.name, bindings[body.name]["pin_map"][terminal]
+                pads = (bindings[body.name]["pin_map"][terminal], *shared.get(terminal, ()))
                 if balance.knows(body, position):
-                    found[pin] = found[pin] - piece.settled[balance.end(body, position)]
+                    share = piece.settled[balance.end(body, position)] / len(pads)
+                    for pad in pads:
+                        pin = body.name, pad
+                        found[pin] = found[pin] - share
         for body, (pin, back) in zip(self.shunts, self._shunt_pads(), strict=True):
             current = piece.settled[balance.end(body, 0)]
             found[pin] = found[pin] - current

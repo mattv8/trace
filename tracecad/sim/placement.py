@@ -156,8 +156,11 @@ class _Board:
 
     def _fit(self, contact: Contact, kind: str) -> tuple:
         ref = contact[0][0]
-        pin_map = self._bindings.get(ref, {}).get("pin_map", {})
-        named = {pad: name for name, pad in pin_map.items()}
+        binding = self._bindings.get(ref, {})
+        named = {pad: name for name, pad in binding.get("pin_map", {}).items()}
+        for name, extras in (binding.get("shared_pads") or {}).items():
+            for pad in extras:
+                named[pad] = name
         words = {word for _, pad in contact for word in re.split(r"[^a-z]+", named.get(pad, "").lower())}
         supplies = kind != "load"
         wanted, opposite = (_SUPPLIERS, _CONSUMERS) if supplies else (_CONSUMERS, _SUPPLIERS)

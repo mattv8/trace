@@ -16,6 +16,7 @@ from tracecad.sim import models
 from tracecad.sim import qualification as gate
 from tracecad.sim import service as simulation_service
 from tracecad.sim.devices import current_limitations, describe, known_fault, versions
+from tracecad.sim.devices.efuse import OMITTED_BEHAVIOR_NOTE
 from tracecad.sim.qualification import APPROVALS_ENV
 
 REVISION = "a" * 32
@@ -262,7 +263,7 @@ def test_inspect_tags_each_bench_and_keeps_the_release_gate_clean():
     assert report["coverage"]["runs"] == 1
     assert report["diagnostic_suite"] == {
         "digest": DIGEST, "benches": [report["benches"][1]], "requirements": {"DIAG-1": "Exploratory."}}
-    assert gate.preflight(design) == {"blockers": [], "packaged": []}
+    assert gate.preflight(design) == {"blockers": [], "packaged": [], "excluded_corners": []}
 
 
 def test_without_a_suite_inspection_lists_release_benches_only():
@@ -341,6 +342,28 @@ def test_a_record_with_a_name_that_the_model_does_not_have_is_refused_without_re
     policy([approval(design, characterized={"U7": characterization(design, **record)})])
     assert assert_blocked(design)["blockers"] == [
         "Characterizations with a limit or parameter that the model does not have: U7 tps389001dser. The operator has to correct the approval."]
+
+
+def efuse_design():
+    """The divider with the sourced TPS259535DSGR single-FET eFuse, pinned as its datasheet lists."""
+    design = base_design()
+    design["components"].append({
+        "ref": "U1", "value": "EFUSE", "mpn": "TPS259535DSGR", "x": 3, "y": 1, "rotation": 0,
+        "footprint": "Package_SON:WSON-8-1EP_2x2mm_P0.5mm_EP0.9x1.6mm",
+        "pins": {"1": "DVDT", "2": "EN", "3": "VIN", "4": "VIN", "5": "VOUT", "6": "VOUT", "7": "ILIM", "8": "GND", "9": "GND"},
+    })
+    design["simulation_spec"]["bindings"]["U1"] = {
+        "model": "efuse_qod",
+        "pin_map": {"dvdt": "1", "en": "2", "in": "3", "out": "5", "qod": "6", "ilim": "7", "gnd": "8"},
+        "shared_pads": {"in": ["4"], "gnd": ["9"]},
+    }
+    lock_bindings(design)
+    return design
+
+
+def test_preflight_discloses_omitted_behavior_of_a_packaged_efuse():
+    [part] = gate.preflight(efuse_design())["packaged"]
+    assert (part["ref"], part["omitted_behavior"]) == ("U1", OMITTED_BEHAVIOR_NOTE)
 
 
 def test_preflight_names_unbound_parts_in_natural_order():
@@ -422,7 +445,7 @@ def test_preflight_groups_unsupported_and_unasserted_benches():
     ]
     blockers = gate.preflight(design)["blockers"]
     assert ("Benches with a digital or mixed analysis: first, second. They cannot count for manufacturing; "
-            "keep such benches in another project.") in blockers
+            "move such benches to the companion diagnostic suite.") in blockers
     assert ("Benches without assertions: first, second. Their coverage is unverified; "
             "state what each one has to prove.") in blockers
 
@@ -631,8 +654,9 @@ def test_every_gap_of_the_design_is_named_before_an_approval_exists(service):
     gaps = [
         "Assertions without an effect: dc (2). Set each one to the analysis of its bench.",
         "Passive parts whose binding sets the value: R1. Remove it there; the value comes from the BOM.",
-        "Corners that change a BOM value: dc/low. They cannot count for manufacturing; keep such cases in another project.",
-        "Corners with exploratory variations: dc/weak. They cannot count for manufacturing; keep such cases in another project.",
+        "Corners that change a BOM value: dc/low. They cannot count for manufacturing; move such cases to the companion diagnostic suite.",
+        ("Corners with exploratory variations: dc/weak. They cannot count for manufacturing; move such cases to the companion "
+         "diagnostic suite (or declare external cable impedances as separate fixed benches for release review)."),
         ("Packaged models without an independent characterization: U7 tps389001dser. Compare each with the real part and state the "
          "limits it holds for in its binding."),
         "The engineering review is missing or names no source. Record it as the evidence engineering-review.",
@@ -663,9 +687,118 @@ def test_exploratory_variations_block_even_with_matching_digest(policy, service,
         design["simulation_spec"]["testbenches"][0]["loads"] = [{"id": "load", "net": "OUT", "resistance_ohm": 1000}]
     design["simulation_spec"]["testbenches"][0]["corners"] = [{"id": "corner", **variation}]
     policy([approval(design)])
-    assert "Corners with exploratory variations: dc/corner. They cannot count for manufacturing; keep such cases in another project." in (
+    assert ("Corners with exploratory variations: dc/corner. They cannot count for manufacturing; move such cases to the companion "
+            "diagnostic suite (or declare external cable impedances as separate fixed benches for release review).") in (
         assert_blocked(design)["blockers"]
     )
+
+
+def test_cable_corners_explain_fixed_fixture_equivalence(policy, service):
+    design = base_design()
+    bench = design["simulation_spec"]["testbenches"][0]
+    bench["sources"][0].update(value=5.25, resistance_ohm=0.12, inductance_h=700e-9)
+    bench["corners"] = [
+        {"id": name, "sources": {"VS": voltage}, "source_resistance_ohm": {"VS": resistance},
+         "source_inductance_h": {"VS": inductance}}
+        for name, voltage, resistance, inductance in (
+            ("default", 5.25, 0.12, 700e-9), ("short", 5.5, 0.05, 100e-9), ("long", 5.5, 0.2, 3e-6))
+    ]
+    result = gate.preflight(design)
+    assert len(result["blockers"]) == 1
+    assert all("approval" not in reason for reason in result["blockers"])
+    assert [item["corner"] for item in result["excluded_corners"]] == ["short", "long"]
+    for item, resistance, inductance in zip(result["excluded_corners"], (0.05, 0.2), (100e-9, 3e-6)):
+        assert item["excluded_fields"] == ["source_resistance_ohm.VS", "source_inductance_h.VS"]
+        assert item["equivalent_fixed_fixture"] is True
+        assert item["normalized_sources"] == [{**bench["sources"][0], "value": 5.5,
+                                                "resistance_ohm": resistance, "inductance_h": inductance}]
+        assert item["remediation"] == "fixed_bench_or_diagnostic_suite"
+    policy([approval(design)])
+    assert not gate.approved(design)
+    assert gate.qualify_first_article(design, REVISION)["blockers"]
+
+
+def test_fixed_cable_benches_are_eligible_but_not_automatically_approved(policy, service):
+    design = base_design()
+    spec = design["simulation_spec"]
+    original = spec["testbenches"][0]
+    spec["testbenches"] = []
+    for index in range(6):
+        bench = copy.deepcopy(original)
+        bench["id"] = f"cable{index}"
+        bench["sources"][0].update(value=5.25 + index * 0.05, resistance_ohm=0.05 + index * 0.01,
+                                   inductance_h=(index + 1) * 1e-7)
+        spec["testbenches"].append(bench)
+    result = gate.preflight(design)
+    assert result["blockers"] == []
+    assert result["excluded_corners"] == []
+    policy([])
+    assert not gate.approved(design)
+
+
+@pytest.mark.parametrize(("corner", "excluded", "fixed"), [
+    ({"source_inductance_h": {"VS": 1e-6}}, ["source_inductance_h.VS"], True),
+    ({"parameters": {"R1": {"value": 900}}}, ["parameters.R1.value"], False),
+    ({"load_scale": {"load": 1.1}}, ["load_scale.load"], False),
+    ({"variations": {"R1": {"tolerance_pct": 1}}}, ["variations.R1.tolerance_pct"], False),
+])
+def test_excluded_fields_and_remediation(corner, excluded, fixed):
+    design = base_design()
+    bench = design["simulation_spec"]["testbenches"][0]
+    bench["loads"] = [{"id": "load", "net": "OUT", "resistance_ohm": 1000}]
+    bench["corners"] = [{"id": "case", **corner}]
+    result = gate.preflight(design)
+    [item] = result["excluded_corners"]
+    assert item["excluded_fields"] == excluded
+    assert item["equivalent_fixed_fixture"] is fixed
+    assert item["remediation"] == ("fixed_bench_or_diagnostic_suite" if fixed else "diagnostic_suite")
+    assert bool(item["normalized_sources"]) is fixed
+    assert all("approval" not in reason for reason in result["blockers"])
+
+
+def test_unchanged_load_and_source_defaults_are_not_excluded():
+    design = base_design()
+    bench = design["simulation_spec"]["testbenches"][0]
+    bench["sources"][0].update(resistance_ohm=0.12, inductance_h=700e-9)
+    bench["loads"] = [{"id": "load", "net": "OUT", "resistance_ohm": 1000}]
+    defaults = {"sources": {"VS": 3.3}, "source_resistance_ohm": {"VS": 0.12},
+                "source_inductance_h": {"VS": 700e-9}, "load_scale": {"load": 1.0}}
+    bench["corners"] = [{"id": "default", **defaults}]
+    assert gate.preflight(design)["excluded_corners"] == []
+    assert gate.preflight(design)["blockers"] == []
+    bench["corners"].append({"id": "changed", **defaults, "load_scale": {"load": 1.1}})
+    [item] = gate.preflight(design)["excluded_corners"]
+    assert item["excluded_fields"] == ["load_scale.load"]
+    assert set(item["unchanged_fields"]) == {"sources.VS", "source_resistance_ohm.VS", "source_inductance_h.VS"}
+    assert "not flagged" in item["policy_reason"]
+
+
+def test_packaged_fault_has_structured_diagnostic_remediation():
+    design = packaged_design()
+    design["simulation_spec"]["testbenches"][0]["corners"] = [{"id": "fault", "faults": {"U7": "open"}}]
+    result = gate.preflight(design)
+    [item] = result["excluded_corners"]
+    assert item["excluded_fields"] == ["faults.U7"]
+    assert item["equivalent_fixed_fixture"] is False
+    assert item["normalized_sources"] == []
+
+
+def test_series_lead_on_a_current_source_is_not_a_fixed_fixture(policy, service):
+    design = base_design()
+    bench = design["simulation_spec"]["testbenches"][0]
+    bench["sources"][0].update(kind="current", value=0.01)
+    bench["corners"] = [{"id": "lead", "source_inductance_h": {"VS": 2e-7}}]
+    result = gate.preflight(design)
+    [item] = result["excluded_corners"]
+    assert item["excluded_fields"] == ["source_inductance_h.VS"]
+    assert item["equivalent_fixed_fixture"] is False
+    assert item["normalized_sources"] == []
+    assert item["remediation"] == "diagnostic_suite"
+    assert result["blockers"]
+    assert all("approval" not in reason for reason in result["blockers"])
+    assert not gate.approved(design)
+    assert item["remediation"] == "diagnostic_suite"
+    assert all("approval" not in reason for reason in result["blockers"])
 
 
 @pytest.mark.parametrize("studies_field", [{}, {"studies": None}], ids=["absent", "null"])

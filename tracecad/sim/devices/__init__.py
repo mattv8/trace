@@ -18,6 +18,7 @@ from . import (
 )
 from .buck_lmr36510 import SwitchingLMR36510A
 from .charging import BQ24074, TPS22950
+from .efuse import EfuseFlt, EfuseQod
 from .fuse import FUSE0466, ThermalFuse
 from .power_path import AP2112, TPS2116, PowerMux
 from .protected_path import ProtectedPowerPath
@@ -41,6 +42,8 @@ _PACKAGES = {
     "buck_switching": (switching, "", "", "", ""),
     "power_mux": (PowerMux, "", "", "", ""),
     "protected_path": (ProtectedPowerPath, "", "", "", ""),
+    "efuse_qod": (EfuseQod, "", "", "", ""),
+    "efuse_flt": (EfuseFlt, "", "", "", ""),
     "thermal_fuse": (ThermalFuse, "", "", "", ""),
     "tvs": (TVS, "", "", "", ""),
     "tps2116": (TPS2116, "TPS2116DRLR", "1234567", "Texas Instruments", "Package_TO_SOT_SMD:SOT-583-8"),
@@ -91,6 +94,8 @@ _START_FACTS = {
     "buck_averaged": _CONVERTER_START, "buck_switching": _CONVERTER_START,
     "power_mux": StartFacts(feeds=((("in1",), "out"), (("in2",), "out"))),
     "protected_path": StartFacts(feeds=((("in",), "out"),)),
+    "efuse_qod": StartFacts(feeds=((("in",), "out"), (("gnd",), "qod"))),
+    "efuse_flt": StartFacts(feeds=((("in",), "out"),)),
     "tps2116": StartFacts(feeds=((("in1",), "out1"), (("in2",), "out1"), *_among("out1", "out2"))),
     "ap2112": StartFacts(feeds=((("vin", "gnd"), "out"),)),
     "tlv803ea29": _SUPERVISOR_START, "tlv803ea29dckr": _SUPERVISOR_START, "tps3808g01": _SUPERVISOR_START,

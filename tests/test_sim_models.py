@@ -17,6 +17,144 @@ def test_resolve_passive_and_exact_pin_mapping():
         models.resolve(component(pins={"1": "A", "2": ""}), {"model": "resistor", "pin_map": {"p": "1", "n": "2"}})
 
 
+def _shared_protected_path():
+    part = {"mpn": "GENERIC-DSG", "footprint": "VSON-1EP",
+            "pins": {"1": "OUT", "2": "EN", "3": "IN", "4": "IN",
+                     "5": "FLT", "8": "GND", "9": "GND"}}
+    binding = {"model": "protected_path",
+               "pin_map": {"out": "1", "en": "2", "in": "3", "flt": "5", "gnd": "8"},
+               "shared_pads": {"in": ["4"], "gnd": ["9"]}}
+    return part, binding
+
+
+def test_shared_pads_resolve_and_copy():
+    part, binding = _shared_protected_path()
+    manifest = models.resolve(part, binding)
+    assert manifest["shared_pads"] == binding["shared_pads"]
+    assert manifest["shared_pads"]["gnd"] is not binding["shared_pads"]["gnd"]
+
+
+def test_efuse_qod_and_flt_shared_pad_bindings():
+    # TI TPS259535DSGR / TPS259511DSGR pinout (datasheet p. 4, issue #176).
+    qod_part = {
+        "mpn": "TPS259535DSGR",
+        "footprint": "Package_SON:WSON-8-1EP_2x2mm_P0.5mm_EP0.9x1.6mm",
+        "pins": {
+            "1": "DVDT", "2": "EN", "3": "VIN", "4": "VIN",
+            "5": "VOUT", "6": "VOUT", "7": "ILIM", "8": "GND", "9": "GND",
+        },
+    }
+    qod_binding = {
+        "model": "efuse_qod",
+        "pin_map": {"dvdt": "1", "en": "2", "in": "3", "out": "5", "qod": "6", "ilim": "7", "gnd": "8"},
+        "shared_pads": {"in": ["4"], "gnd": ["9"]},
+    }
+    qod_manifest = models.resolve(qod_part, qod_binding)
+    assert qod_manifest["kind"] == "efuse_qod"
+    assert qod_manifest["shared_pads"] == {"in": ["4"], "gnd": ["9"]}
+
+    with pytest.raises(ValueError, match="FLT device variant cannot bind qod terminal; use efuse_flt"):
+        models.resolve({**qod_part, "mpn": "TPS259511DSGR"}, qod_binding)
+
+    flt_part = {**qod_part, "mpn": "TPS259511DSGR", "pins": {**qod_part["pins"], "6": "FLT"}}
+    flt_binding = {
+        "model": "efuse_flt",
+        "pin_map": {"dvdt": "1", "en": "2", "in": "3", "out": "5", "flt": "6", "ilim": "7", "gnd": "8"},
+        "shared_pads": {"in": ["4"], "gnd": ["9"]},
+    }
+    flt_manifest = models.resolve(flt_part, flt_binding)
+    assert flt_manifest["kind"] == "efuse_flt"
+    assert flt_manifest["shared_pads"] == {"in": ["4"], "gnd": ["9"]}
+
+
+def test_exposed_ground_pad_must_be_the_connected_numbered_pad():
+    # R3 Major 5: pad 9 (the WSON-8-1EP exposed pad) is unconnected while
+    # pad 4 is reassigned to GND, so the package's ground pad is missing.
+    part = {
+        "mpn": "TPS259535DSGR",
+        "footprint": "Package_SON:WSON-8-1EP_2x2mm_P0.5mm_EP0.9x1.6mm",
+        "pins": {
+            "1": "DVDT", "2": "EN", "3": "VIN", "4": "GND",
+            "5": "VOUT", "6": "VOUT", "7": "ILIM", "8": "GND", "9": "",
+        },
+    }
+    binding = {
+        "model": "efuse_qod",
+        "pin_map": {"dvdt": "1", "en": "2", "in": "3", "out": "5", "qod": "6", "ilim": "7", "gnd": "8"},
+        "shared_pads": {"gnd": ["4"]},
+    }
+    with pytest.raises(ValueError, match="missing exposed ground pad"):
+        models.resolve(part, binding)
+
+    # -16-1EP_3x3mm requires pad 17 specifically even when a higher pad number exists.
+    vqfn = {
+        "mpn": "GENERIC-16",
+        "footprint": "Package_DFN_QFN:VQFN-16-1EP_3x3mm_P0.5mm",
+        "pins": {**part["pins"], "17": "", "20": "GND"},
+    }
+    vqfn_binding = {**binding, "shared_pads": {"gnd": ["4", "20"]}}
+    with pytest.raises(ValueError, match="missing exposed ground pad"):
+        models.resolve(vqfn, vqfn_binding)
+
+
+@pytest.mark.parametrize(("change", "message"), [
+    ("different_net", "shared terminal pads must connect to the same net"),
+    ("duplicate", "pin mapping must cover connected pads exactly"),
+    ("missing", "pin mapping must cover connected pads exactly"),
+    ("unknown_terminal", "shared pad terminal is not in pin mapping"),
+    ("missing_ground", "missing exposed ground pad"),
+    ("flt_out", "flt terminal cannot connect to in or out net; QOD is not FLT"),
+    ("qod_mpn", "QOD device variant cannot bind flt terminal; use efuse_qod"),
+])
+def test_shared_protected_path_rejects_unsafe_bindings(change, message):
+    part, binding = _shared_protected_path()
+    if change == "different_net":
+        part["pins"]["4"] = "OTHER"
+    elif change == "duplicate":
+        binding["shared_pads"]["in"].append("3")
+    elif change == "missing":
+        binding["shared_pads"].pop("in")
+    elif change == "unknown_terminal":
+        binding["shared_pads"]["other"] = ["4"]
+    elif change == "missing_ground":
+        binding["shared_pads"].pop("gnd")
+    elif change == "flt_out":
+        part["pins"]["5"] = "OUT"
+    elif change == "qod_mpn":
+        part["mpn"] = "TPS259535DSGR"
+    with pytest.raises(ValueError, match=message):
+        models.resolve(part, binding)
+
+
+@pytest.mark.parametrize(("mpn", "footprint"), [
+    ("GENERIC", "VSON-1EP"), ("GENERIC-DSG", "VSON"),
+])
+def test_exposed_ground_pad_required_for_either_package_marker(mpn, footprint):
+    part, binding = _shared_protected_path()
+    part.update(mpn=mpn, footprint=footprint)
+    binding["shared_pads"].pop("gnd")
+    with pytest.raises(ValueError, match="missing exposed ground pad"):
+        models.resolve(part, binding)
+
+
+@pytest.mark.parametrize("shared", [{}, {"p": []}, {"p": "3"}, {"p": [3]}, {3: ["3"]}])
+def test_invalid_shared_pads(shared):
+    with pytest.raises(ValueError, match="invalid shared pads"):
+        models.resolve(component(), {"model": "resistor", "pin_map": {"p": "1", "n": "2"},
+                                     "shared_pads": shared})
+
+
+@pytest.mark.parametrize("name", ["digital", "lmr36510a"])
+def test_shared_pads_unsupported_on_digital_and_packaged_models(name):
+    manifest = models.inspect(name)
+    mapping = manifest.get("pin_map") or {"a": "1"}
+    part = {"mpn": manifest.get("mpn"), "footprint": manifest.get("footprint"),
+            "pins": {pad: "NET" for pad in mapping.values()}}
+    with pytest.raises(ValueError, match="shared pads are unsupported on this model"):
+        models.resolve(part, {"model": name, "pin_map": mapping,
+                              "shared_pads": {next(iter(mapping)): ["extra"]}})
+
+
 def test_port_inspection_explains_connectivity_without_changing_manifest():
     manifest = models._builtin("port")
     description = models.inspect("port")

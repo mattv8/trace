@@ -122,6 +122,7 @@ def test_device_manifest_exposes_only_the_generic_model():
     assert model["qualification_eligible"] is False
     assert devices.start_facts("protected_path").feeds == ((("in",), "out"),)
     inspected = models.inspect("protected_path")
+    assert inspected["digest"] == "116fd644c2699aaf76be9f729b13fd8f8d31dffd827125a4f6656fa7d36d3caf"
     assert inspected["verified"] is False
     assert inspected["qualification_eligible"] is False
     assert any("exploratory" in note.lower() for note in inspected["limitations"])
