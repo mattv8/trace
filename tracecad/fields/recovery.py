@@ -1,7 +1,7 @@
 """Scope, availability and recovery options of a copper fields calculation."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, is_dataclass, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -94,6 +94,12 @@ def scoped_placed(placed: Sequence, board: "Board") -> tuple:
     return tuple(kept)
 
 
+def _with_record(record, **updates):
+    if is_dataclass(record):
+        return replace(record, **updates)
+    return type(record)(**(vars(record) | updates))
+
+
 def scoped_inputs(board, record, options: Options):
     """Return scoped copies of the board and recording without changing the originals."""
     if options.nets is not None:
@@ -102,14 +108,20 @@ def scoped_inputs(board, record, options: Options):
                 raise ValueError(f"nets names {name}, which has no copper that can be calculated")
         board = replace(board, nets={name: net for name, net in board.nets.items() if name in options.nets})
         pins = {pin for net in board.nets.values() for pin in net.pads}
-        placed = scoped_placed(record.placed, board)
-        ids = {item.id for item in placed}
-        record = replace(record, nets={key: value for key, value in record.nets.items() if key in board.nets},
-                         pads={key: value for key, value in record.pads.items() if key in pins},
-                         pad_volts={key: value for key, value in record.pad_volts.items() if key in pins},
-                         placed=placed, connections={key: value for key, value in record.connections.items() if key in ids},
-                         missing={key: value for key, value in record.missing.items() if key in board.nets},
-                         approximate={key: value for key, value in record.approximate.items() if key in board.nets})
+        updates = {
+            "nets": {key: value for key, value in record.nets.items() if key in board.nets},
+            "pads": {key: value for key, value in record.pads.items() if key in pins},
+            "pad_volts": {key: value for key, value in record.pad_volts.items() if key in pins},
+            "missing": {key: value for key, value in record.missing.items() if key in board.nets},
+            "approximate": {key: value for key, value in record.approximate.items() if key in board.nets},
+        }
+        placed = scoped_placed(getattr(record, "placed", ()), board)
+        if hasattr(record, "placed"):
+            updates["placed"] = placed
+        if hasattr(record, "connections"):
+            ids = {item.id for item in placed}
+            updates["connections"] = {key: value for key, value in record.connections.items() if key in ids}
+        record = _with_record(record, **updates)
     if options.time_window_s is not None:
         if record.analysis != "tran":
             raise ValueError("time_window_s requires a transient result")
@@ -121,9 +133,10 @@ def scoped_inputs(board, record, options: Options):
         if low >= high:
             raise ValueError("time_window_s lies outside the recorded transient")
         x = np.concatenate(([low], axis[(axis > low) & (axis < high)], [high]))
-        record = replace(record, x=x, **{
+        record = _with_record(record, x=x, **{
             name: {key: np.interp(x, axis, values) for key, values in getattr(record, name).items()}
             for name in ("nets", "pads", "pad_volts", "connections")
+            if hasattr(record, name)
         })
     return board, record
 

@@ -286,9 +286,14 @@ class FieldLane:
         self.stopping.set()
 
     def run_once(self) -> bool:
-        if self._next() is None and not Jobs(self.store).is_pending() and time.monotonic() >= self._batch_at:
-            self._discover_batches()  # Batches whose items still wait find their slots, even with no open field rows.
-        has_turn = self._next() is not None and not Jobs(self.store).is_pending()
+        next_item = self._next()
+        pending = None
+        if next_item is None and time.monotonic() >= self._batch_at:
+            pending = Jobs(self.store).is_pending()
+            if not pending:
+                self._discover_batches()  # Batches whose items still wait find their slots, even with no open field rows.
+                next_item = self._next()
+        has_turn = next_item is not None and not (Jobs(self.store).is_pending() if pending is None else pending)
         memory = host.container_memory_bytes()
         if has_turn and memory is not None and memory <= SMALL_CONTAINER_BYTES and _kicad_running(self.store):
             return False
@@ -390,8 +395,8 @@ class FieldLane:
             with tempfile.TemporaryDirectory(prefix=".work-", dir=field_store.folder(self.store, name), ignore_cleanup_errors=True) as folder:
                 work = Path(folder)
                 try:
-                    request = {**self._request(name, row, work), "memory_bytes": most_bytes, "room_bytes": room_bytes,
-                               "spent_s": course.seconds}
+                    request = {**self._request(name, row, work, waits_for_kicad=waits_for_kicad), "memory_bytes": most_bytes,
+                               "room_bytes": room_bytes, "spent_s": course.seconds}
                 except FileNotFoundError:
                     raise Superseded from None
                 outcome = self._try(name, row, request, course, lock, waits_for_kicad)
@@ -425,13 +430,14 @@ class FieldLane:
         self._end(name, row, state, Reason(Code(outcome["code"]), outcome["reason"]),
                   ended_by=outcome.get("ended_by"), needs_seconds=outcome.get("needs_seconds"))
 
-    def _request(self, name: str, row: dict, work: Path) -> dict:
+    def _request(self, name: str, row: dict, work: Path, *, waits_for_kicad: bool = False) -> dict:
         revision, options = row["revision"], json.loads(row["options"])
         summary = lab_results.get_summary(self.store, name, row["result"])
         kept = field_store.board_path(self.store, name, revision)
         filled = kept if kept.is_file() else Jobs(self.store).filled_board(name, revision)
         lanes = min(host.cpu_lanes(), MOST_THREADS)
-        if lanes == 2 and (host.container_memory_bytes() is not None or Jobs(self.store).is_pending()):
+        if lanes == 2 and (host.container_memory_bytes() is not None
+                           or (not waits_for_kicad and Jobs(self.store).is_pending())):
             lanes = 1
         return {"root": str(self.store.root), "name": name, "row": {key: row[key] for key in ("result", "token", "limit_s")},
                 "result": row["result"], "revision": revision, "settings": summary["settings"], "options": options,

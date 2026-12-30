@@ -39,11 +39,11 @@ def _message(ref: str, parameter: str, value: float, unit: str, basis: str, fact
 
 def check_case_overrides(design: dict, bench: dict, corner: dict, resolved_models: dict[str, dict]) -> list[dict]:
     """Return advisories for explicit overrides, including independent_characterization."""
-    bindings = design["simulation_spec"]["bindings"]
+    bindings = (design.get("simulation_spec") or {}).get("bindings") or {}
     diagnostics = []
     for ref in sorted(resolved_models):
         manifest = resolved_models[ref]
-        binding = bindings[ref].get("parameters") or {}
+        binding = (bindings.get(ref) or {}).get("parameters") or {}
         overrides = (corner.get("parameters") or {}).get(ref) or {}
         effective = {**manifest.get("parameters", {}), **binding, **overrides}
         names = set(binding) | set(overrides)

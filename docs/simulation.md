@@ -477,6 +477,7 @@ digest also covers the emitted circuit, including overrides.
 
 A binding may set `manufacturer` (for example `Taiwan Semiconductor` for `smf6_0a_tsc`). Trace
 accepts it only when it matches the model's manufacturer, ignoring case, the same check as `mpn`.
+Reviewed multi-source models such as `smf6_0a_tsc` require `manufacturer` on the component or binding.
 
 `model_inspect` takes `model` alone for the current release, or `model` with `digest` (64
 lowercase hexadecimal characters) for that exact release; a digest that no release has is
