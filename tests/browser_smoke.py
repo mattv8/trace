@@ -901,6 +901,7 @@ def exercise_lab(page: Page, label: str) -> None:
     circuit = parts.get_by_role("button", name=re.compile(r"^Circuit"))
     circuit.click()
     expect(circuit).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("#lab-header")).to_have_count(0)
     expect(parts.locator(".lab-part-button .badge[data-variant='count']").first).to_be_visible()
     expect(parts.get_by_role("button", name=re.compile(r"^Firmware(?: \d+ firmware runs?)?$"))).to_have_count(1)
     expect(parts.get_by_role("button", name=re.compile(r"^Circuit(?: \d+ circuit results?)?$"))).to_have_count(1)
@@ -933,13 +934,17 @@ def exercise_lab(page: Page, label: str) -> None:
     toggle = page.locator("#lab-run-details-toggle")
     expect(details).to_be_hidden()
     toggle.press("Enter")
-    expect(details).to_be_visible()
-    expect(toggle).to_have_attribute("aria-expanded", "true")
+    expect(page.locator("#inspector")).to_be_visible()
+    expect(page.locator("#inspector-lab-run")).to_be_visible()
+    expect(page.locator("#inspector-lab-run #lab-run-details")).to_be_visible()
+    expect(page.locator("#inspector-lab-run > summary")).to_be_focused()
     limitations = page.locator("#lab-limitations")
     limitations.locator("summary").click()
     expect(limitations.get_by_role("listitem")).to_have_text(newest_report(page, "garage-controller")["limitations"])
-    toggle.click()
+    close_inspector(page)
     expect(details).to_be_hidden()
+    expect(toggle).to_be_focused()
+    expect(page.locator("#lab-current-results [data-lab-result].record").first).to_be_visible()
     first_result = page.locator("#lab-result-list [data-lab-result]").first
     expect(first_result).to_have_attribute("aria-current", "true")
     expect(page.locator('[data-check-name="Command pulse width"]')).to_contain_text("2200")
@@ -971,12 +976,19 @@ def exercise_lab(page: Page, label: str) -> None:
     run.click()
     expect_run_ends(page)
     expect(page.locator("#lab-run-summary")).to_contain_text("Unavailable")
-    expect(details).to_be_visible()  # An unavailable run opens its details by itself, with the limitations in the open.
-    expect(page.locator("#lab-limitations-list")).to_be_visible()
+    expect(page.locator("#lab-result-header #lab-limitations-list")).to_be_visible()
     expect(page.locator("details#lab-limitations")).to_have_count(0)
+    expect_unique_ids(page)
+    toggle.click()
+    expect(page.locator("#inspector-lab-run")).to_be_visible()
+    expect(details).to_be_visible()
+    expect(page.locator("#inspector-lab-run #lab-limitations")).to_have_count(0)
+    expect_unique_ids(page)
+    close_inspector(page)
     page.locator(f'[data-lab-result="{previous_id}"]').click()
     expect(page.locator("#lab-run-summary")).to_contain_text("Simulated")
-    expect(details).to_be_hidden()  # The earlier run keeps the details as they were left: closed.
+    expect(page.locator("#lab-result-header #lab-limitations-list")).to_have_count(0)
+    expect(details).to_be_hidden()
 
 
 def exercise_calm_lab(page: Page) -> None:
@@ -1441,12 +1453,15 @@ def exercise_diagnostic_lab(page: Page) -> None:
         expect(stress_rows.nth(1)).to_contain_text("Trace does not extrapolate")
         expect(stress_rows.nth(2)).to_have_attribute("data-stress-status", "within_limit")
         page.locator("#lab-run-details-toggle").click()
-        expect(page.locator('#lab-device-provenance [data-device-provenance="U1"]')).to_contain_text("TLV803EA29DCKR")
-        expect(page.locator('#lab-device-provenance [data-device-pins="U2"] [data-device-pin="in"]')).to_contain_text("pads 3, 4")
-        expect(page.locator('#lab-device-provenance [data-device-controls="U2"] [data-device-control="dvdt"]')).to_contain_text("pad 6")
+        provenance = page.locator("#inspector-lab-run #lab-device-provenance")
+        expect(provenance.locator('[data-device-provenance="U1"]')).to_contain_text("TLV803EA29DCKR")
+        expect(provenance.locator('[data-device-pins="U2"] [data-device-pin="in"]')).to_contain_text("pads 3, 4")
+        expect(provenance.locator('[data-device-controls="U2"] [data-device-control="dvdt"]')).to_contain_text("pad 6")
         expect_unique_ids(page)
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     finally:
+        if page.locator("#inspector").is_visible():
+            close_inspector(page)
         for pattern, handler in handlers:
             page.unroute(pattern, handler)
 
