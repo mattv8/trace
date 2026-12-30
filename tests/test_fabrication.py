@@ -1617,38 +1617,56 @@ def with_open_assembly_records(design):
 
 
 def test_bare_board_open_assembly_records_do_not_block_and_stay_stored(tmp_path):
+    from html import unescape
+
     from tracecad.engine import review_findings
 
     design = with_open_assembly_records(make_design(fabrication={"profile": "generic", "scope": "bare_board"}))
     findings = review_findings(design)
     assert not any(finding.get("evidence") in {"assembly-process", "placement-origin"} for finding in findings)
+    assert not ({item["id"] for item in fabrication.required_evidence(design)} & {"assembly-process", "placement-origin"})
     directory = tmp_path / "artifacts"
     write_artifacts(directory, design)
     reasons = prepare_qualified(directory, design, REVISION, findings)
     assert not [reason for reason in reasons if "not reviewed" in reason]
+    checklist = unescape((directory / fabrication.CHECKLIST).read_text())
+    advisory = checklist.split("## Advisory evidence and findings", 1)[1].split("## Release decisions", 1)[0]
+    assert "assembly-process" not in advisory
+    assert "placement-origin" not in advisory
     assert {entry["id"] for entry in design["evidence"] if entry["status"] == "open"} == {
         "assembly-process", "placement-origin",
     }
 
 
 def test_assembly_scope_still_requires_open_assembly_records(tmp_path):
+    from html import unescape
+
     from tracecad.engine import review_findings
 
     design = with_open_assembly_records(make_design(fabrication={"profile": "generic", "scope": "assembly"}))
     findings = review_findings(design)
     assert {finding.get("evidence") for finding in findings} >= {"assembly-process", "placement-origin"}
+    assert {item["id"] for item in fabrication.required_evidence(design) if not item["satisfied"]} == {
+        "assembly-process", "placement-origin",
+    }
+    evidence_reasons = fabrication._evidence_reasons(design, fabrication._resolved_evidence(design))
+    assert "evidence: assembly-process must be resolved with a source" in evidence_reasons
+    assert "evidence: placement-origin must be resolved with a source" in evidence_reasons
     directory = tmp_path / "artifacts"
     write_artifacts(directory, design)
-    reasons = prepare_qualified(directory, design, REVISION, findings)
-    assert "evidence: assembly-process must be resolved with a source" in reasons
-    assert "evidence: placement-origin must be resolved with a source" in reasons
+    assert prepare_qualified(directory, design, REVISION, findings) == []
+    checklist = unescape((directory / fabrication.CHECKLIST).read_text())
+    advisory = checklist.split("## Advisory evidence and findings", 1)[1].split("## Release decisions", 1)[0]
+    assert "assembly-process: Assembly process has no verified record in this design." in advisory
+    assert "placement-origin: Placement origin has no verified record in this design." in advisory
 
 
 def test_bare_board_checklist_omits_assembly_wording(tmp_path):
     directory, design = make_directory(tmp_path, fabrication={"profile": "generic", "scope": "bare_board"})
     assert prepare_qualified(directory, design, REVISION, []) == []
     checklist = (directory / fabrication.CHECKLIST).read_text()
-    assert "Final independent fabrication review is required." in checklist
+    assert "Unverified fabrication evidence remains advisory." in checklist
+    assert "fabrication and assembly" not in checklist.lower()
     assert "assembly review" not in checklist
     assert "## Board-only features excluded" not in checklist
     assert "CPL" not in checklist

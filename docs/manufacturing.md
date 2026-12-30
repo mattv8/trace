@@ -59,23 +59,29 @@ board stackup, mask and drill Gerber validation, the `board.kicad_pcb` parse
 check, the `F.Fab` reference and pin-1 marks, and placement inside the board
 outline.
 
-## Evidence the package requires
+<a id="evidence-the-package-requires"></a>
+## Manufacturing evidence records
 
-Both scopes require these records, each resolved with a source:
+Both scopes track these records:
 
 - `board-stackup` ("Board stackup")
 - `land-patterns` ("Land patterns")
 - `pinout-polarity` ("Pad numbering and pin 1")
 
-Only **Fabrication & assembly** also requires these:
+**Fabrication & assembly** also tracks these:
 
 - `assembly-process` ("Assembly process")
 - `placement-origin` ("Placement origin"). This record must be a `decision`
   with a non-empty `source` and `text`.
 
-No required record can be deferred. The gate lists every record in
-`required_evidence`, marked satisfied or not. A package built by an older Trace
-release has no such list, so build it again.
+**Bare board** waives `assembly-process` and `placement-origin` from review
+findings and the checklist unless a project evidence rule names them.
+
+On automatic production builds, open or missing records do not block the
+submission ZIP; Trace lists them under **Advisory evidence and findings** in
+`manufacturing-checklist.md`. Legacy first-article builds still require every
+record for the chosen scope to be resolved with a source, cannot defer them,
+and list each entry in `required_evidence`.
 
 Confirm the stackup, copper weights, finish, tolerances, slots and sourcing with
 the manufacturer named by your profile. For `placement-origin`, confirm that the

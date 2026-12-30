@@ -584,7 +584,6 @@ class Jobs:
 
     def open_submission(self, name: str, job_id: str, filename: str = SUBMISSION):
         """Open an authorized submission; published job files are never written in place."""
-        from .fabrication import _firmware_reasons
         from .firmware.service import ledger_for
 
         if filename not in SUBMISSIONS:

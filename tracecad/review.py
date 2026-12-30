@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 
 from . import engine, engineering, evidence_history
-from .fabrication import waived_on_bare_board
+from .fabrication import FIRST_ARTICLE_SUBMISSION, waived_on_bare_board
 from .firmware.qualification import release_firmware_summary
 from .firmware.service import recorded_qualification
 from .lab_reconciliation import reconcile_release_simulation
@@ -372,7 +372,7 @@ def _package(store, name: str, revision: str, job: dict | None, items: list[dict
         result["advisories"] = list(gate.get("advisories", []))
         result["advisory_actions"] = list(gate.get("advisory_actions", []))
     files = gate.get("submission_files") or []
-    first_article = gate.get("release") == "first_article" or "manufacturing-first-article.zip" in files
+    first_article = gate.get("release") == "first_article" or FIRST_ARTICLE_SUBMISSION in files
     result["output"] = ("first article" if first_article else "submission") if files else (
         "review only" if gate.get("review_files") else None)
     result["steps"] = [{key: step.get(key, "") for key in ("id", "label", "status", "detail")}

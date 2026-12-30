@@ -95,9 +95,10 @@ def waived_on_bare_board(design: dict, identifier: str) -> bool:
 def save_target(store, jobs, name: str, expected: str, profile: str, scope: str, vendor: str | None = None) -> dict:
     target = FabricationTarget(profile=profile, scope=scope,
                                vendor=(vendor.strip() or None) if isinstance(vendor, str) else vendor)
-    if store.inspect(name)["revision"] != expected:
+    head = store.inspect(name)
+    if head["revision"] != expected:
         raise RevisionConflict("revision conflict")
-    design = dict(store.inspect(name, expected)["design"])
+    design = dict(head["design"])
     current = target_of(design)
     if (target.profile, target.scope, target.vendor) == (current["profile"], current["scope"], current["vendor"]):
         raise ValueError("Manufacturing target is unchanged")
