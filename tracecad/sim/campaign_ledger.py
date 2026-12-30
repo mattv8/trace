@@ -35,8 +35,11 @@ def _checks_text(checks: list) -> str:
 
 
 class CampaignLedger:
-    def __init__(self, path: Path):
+    DEFAULT_TIMEOUT = 30.0
+
+    def __init__(self, path: Path, *, timeout: float = DEFAULT_TIMEOUT):
         self.path = path
+        self.timeout = timeout
         with self._db() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS campaigns (
@@ -59,7 +62,7 @@ class CampaignLedger:
 
     @contextmanager
     def _db(self):
-        db = sqlite3.connect(self.path, timeout=30)
+        db = sqlite3.connect(self.path, timeout=self.timeout)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         try:

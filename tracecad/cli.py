@@ -156,6 +156,18 @@ def run_worker(store: Store) -> None:
             signal.signal(signum, handler)
 
 
+def run_cad_worker(store: Store) -> None:
+    from .field_jobs import lanes
+
+    previous = {signum: signal.signal(signum, _exit_on_termination) for signum in TERMINATION_SIGNALS}
+    try:
+        with lanes(store, impedance=False):
+            Jobs(store).work()
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
 def _esp32(parser: argparse.ArgumentParser, store: Store, args: argparse.Namespace) -> None:
     """Run a local firmware acceptance command; exit 0 when the gate passed, 1 when blocked, 2 for a refusal."""
     from .esp32 import accept as firmware
@@ -404,11 +416,12 @@ def _unique_settings(pairs: list[tuple[str, object]]) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(prog="tracecad")
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("mcp", "demo", "worker"):
+    for command in ("mcp", "demo", "worker", "cad-worker", "firmware-worker", "sim-worker"):
         commands.add_parser(command)
     serve = commands.add_parser("serve")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8300)
+    serve.add_argument("--sim-worker", action="store_true")
     accounts = commands.add_parser("accounts")
     account_commands = accounts.add_subparsers(dest="account_command", required=True)
     account_commands.add_parser("migrate")
@@ -521,7 +534,7 @@ def main() -> None:
     git_sync.add_argument("--ticket")
     git_commands.add_parser("check")
     args = parser.parse_args()
-    if args.command in {"serve", "worker", "mcp"}:
+    if args.command in {"serve", "worker", "cad-worker", "firmware-worker", "sim-worker", "mcp"}:
         configure_logging(sys.stderr if args.command == "mcp" else None)
     configure_kicad()
     store = None if args.command == "git" and (args.git_command == "check" or args.url) else Store(
@@ -606,6 +619,22 @@ def main() -> None:
             create_server(store).run(transport="stdio")
         case "worker":
             run_worker(store)
+        case "cad-worker":
+            run_cad_worker(store)
+        case "firmware-worker":
+            if not os.environ.get("TRACE_EMULATOR_DIR"):
+                parser.error("firmware-worker requires TRACE_EMULATOR_DIR")
+            _has_emulators()
+            from .field_jobs import lanes
+            from .firmware.health import running
+            from .firmware.worker import work
+
+            with lanes(store, field=False), running():
+                work(store, origin="hosted", backend="service")
+        case "sim-worker":
+            from .lab_runs.worker import work
+
+            work(store)
         case "serve":
             db = identity_database(parser)
             token = os.getenv("TRACE_TOKEN") or None
@@ -625,7 +654,10 @@ def main() -> None:
 
             from .api import create_app
 
-            app = create_app(store, token, identity_db=db) if db else create_app(store, token)
+            options = {"identity_db": db} if db else {}
+            if args.sim_worker:
+                options["sim_worker"] = True
+            app = create_app(store, token, **options)
             # Outside the app's own error handling, so that crashed requests keep their ID.
             uvicorn.run(RequestIdMiddleware(app), host=args.host, port=args.port, proxy_headers=False, log_config=None)
 

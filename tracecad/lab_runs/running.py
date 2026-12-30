@@ -59,6 +59,8 @@ class Runs:
 
         self.store = store
         self.on_server = False
+        self.remote = False
+        self.offline = False
         self.identity_db: str | None = None
         self.places = places or solver_lanes()
         self._turns = Turns(self.places)
@@ -92,17 +94,27 @@ class Runs:
             ending.tidy(self.store, self._settle)
         return owner
 
-    def serve(self, identity_db: str | None) -> None:
+    def serve(self, identity_db: str | None, *, sim_worker: bool = False) -> None:
         """This process is the web server."""
         self.on_server, self.identity_db = True, identity_db
+        self.remote = sim_worker
 
     def settle_at_start(self) -> None:
         """End what killed servers left, in the projects and then in the books. Neither may keep the server from starting."""
+        if self.remote and self.identity_db is not None:
+            from . import receipts
+
+            previous = receipts.open_jobs(self.identity_db)
+            self._in_background(partial(receipts.recover, self.store, self.identity_db, previous))
         self._in_background(self._settle_last_server)
 
     def _settle_last_server(self) -> None:
-        self.owner  # noqa: B018 - its first use settles the runs
-        if self.identity_db is not None:
+        from .. import field_store
+
+        # This thread has no HTTP request context, but recovery can also hand a stored result to fields.
+        with field_store.worker_solver(self.store if self.remote else None):
+            self.owner  # noqa: B018 - its first use settles the runs
+        if self.identity_db is not None and not self.remote:
             self._close_books()
 
     def _close_books(self) -> None:
@@ -145,6 +157,8 @@ class Runs:
         with self._alone(run):
             if order.id and self.is_known(run):
                 return None
+            if self.remote:
+                return self._enqueue(run)
             self.owner  # noqa: B018 - lock the owner's file before a row can name it
             run.usage = open_usage(order.name, "simulation" if order.kind == SUBMISSION else order.kind)
             try:
@@ -152,6 +166,25 @@ class Runs:
             except RuntimeError:
                 self._close_usage(run, succeeded=False)
                 raise
+        return run
+
+    def _enqueue(self, run: Run) -> Run:
+        from . import orders, worker
+        from .answers import WorkerUnavailable
+
+        order = run.order
+        payload = orders.encode(order)
+        if not worker.available(self.store):
+            raise WorkerUnavailable
+        run.usage = open_usage(order.name, "simulation" if order.kind == SUBMISSION else order.kind)
+        try:
+            row = {**self.row(run), "owner": rows.QUEUE, "home": rows.QUEUE, "on_server": rows.OFFLINE}
+            expired = rows.insert(self.store, order.name, row, payload=payload)
+        except Exception:
+            self._close_usage(run, succeeded=False)
+            raise
+        for directory in expired:
+            ending.remove_files(directory)
         return run
 
     @contextmanager
@@ -193,6 +226,8 @@ class Runs:
 
     def _line_up(self, run: Run) -> None:
         """Give a run its row because it has to wait, unless too many wait already."""
+        if run.has_row:
+            return
         try:
             self.keep_row(run)
         except rows.TooManyWaiting:
@@ -233,6 +268,9 @@ class Runs:
     def _work(self, run: Run) -> None:
         directory = self._directory(run)
         try:
+            if self.offline and not rows.begin(self.store, run.order.name, run.id, self.owner, run.started):
+                self._vanish(run)
+                return
             self._simulate(run, directory)
         except Exception as error:  # noqa: BLE001 - whatever happens, the run has to end
             # The text of an exception can quote a private model.
@@ -284,7 +322,24 @@ class Runs:
             run.clock.pause()  # Storing it is no work of the run.
             self._turns.give_back(run.turn)
             self._fill()
-        self._store(run, {**report, "revision": order.revision}, json.dumps(report, allow_nan=False, sort_keys=True, separators=(",", ":")), directory)
+        if order.profile == "legacy-passive":
+            # This MCP operation returns the original points, not a saved Lab waveform.
+            run.report = report
+            if self.offline:
+                with self._lock:
+                    if run.stop_by is None:
+                        run.result = ""
+                failure = self._try(partial(self._claim, run), time.monotonic() + STORE_SECONDS)
+                if run.result is None:
+                    self._end(run, "stopped", self._why_stopped(run))
+                    return
+                if failure is not None:
+                    run.result = None
+                    self._end(run, "failed", reason("NOT_STORED", failure))
+                    return
+            self._end(run, "done")
+        else:
+            self._store(run, {**report, "revision": order.revision}, json.dumps(report, allow_nan=False, sort_keys=True, separators=(",", ":")), directory)
 
     def _make_folder(self, name: str, directory: Path) -> None:
         with self._lock:  # Another run of this process may just remove the empty folders around it.
@@ -359,7 +414,7 @@ class Runs:
                     return False
                 run.clock.pause()
                 run.state, run.reason, run.ended = state, why, time.time()
-                if state == "done" and why is not None:
+                if state == "done" and (why is not None or run.order.profile == "legacy-passive"):
                     run.result, run.report_until = None, run.ended + rows.KEPT_SECONDS
                 self._open.pop(run.key, None)
                 if not run.turn.works:
@@ -389,7 +444,11 @@ class Runs:
         values = {**self._changing(run), "result": run.result, "submitted": run.submitted, "report_until": run.report_until,
                   "reason": run.reason and json.dumps(run.reason), "stop_by": run.stop_by, "ended": run.ended}
         try:
-            rows.write(self.store, run.order.name, run.id, self.owner, values, "1" if run.state == "done" else "result IS NULL")
+            if self.offline:
+                succeeded = run.state == "done" and has_succeeded(run.report or {})
+                rows.finish(self.store, run.order.name, run.id, self.owner, values, succeeded)
+            else:
+                rows.write(self.store, run.order.name, run.id, self.owner, values, "1" if run.state == "done" else "result IS NULL")
         except (sqlite3.Error, OSError) as error:
             _LOG.warning("The end of Lab run %s cannot be written yet: %s", run.id, type(error).__name__)
             return  # The watcher tries again.
@@ -416,12 +475,25 @@ class Runs:
     def _keep_report(self, run: Run) -> None:
         if not run.offers_a_file:
             return
-        try:
-            ending.write_report(self.store, run.order.name, self.owner, run.id, run.report)
-        except OSError as error:
-            _LOG.warning("Lab report of run %s: %s", run.id, type(error).__name__)
-            with self._lock:
-                self._remember(run)
+        deadline = time.monotonic() + STORE_SECONDS
+        while True:
+            try:
+                ending.write_report(self.store, run.order.name, self.owner, run.id, run.report)
+                return
+            except OSError as error:
+                if self.offline and time.monotonic() < deadline:
+                    time.sleep(STORE_AGAIN_SECONDS)
+                    continue
+                _LOG.warning("Lab report of run %s: %s", run.id, type(error).__name__)
+                if self.offline:
+                    run.report_until = None
+                    if run.order.kind != SUBMISSION or run.submitted in (None, ending.TOO_LARGE, ending.NOT_WRITTEN):
+                        run.state = "failed"
+                    run.reason = reason("NOT_STORED", texts.NOT_STORED)
+                else:
+                    with self._lock:
+                        self._remember(run)
+                return
 
     def _store(self, run: Run, report: dict, body: str, directory: Path) -> None:
         order = run.order
@@ -622,7 +694,7 @@ class Runs:
     def listed(self, name: str) -> list[dict]:
         """Open runs, and the newest of those that ended without a result in the last 24 hours. Newest first."""
         since = time.time() - rows.KEPT_SECONDS
-        condition = f"{rows.OPEN} OR (result IS NULL AND ended > ?)"
+        condition = f"{rows.OPEN} OR (result IS NULL AND ended > ? AND NOT (profile='legacy-passive' AND state='done'))"
         found = rows.read(self.store, name, condition, (since,))
         self._guarded(name, partial(self._remove_expired, name))
         if self._settle(name, found):
@@ -647,7 +719,8 @@ class Runs:
                     continue
                 self._settling.add(key)
             try:
-                ending.settle(self.store, name, row, self.owner, self._close_settled, partial(self._tries_later, key))
+                ending.settle(self.store, name, row, self.owner, self._close_settled, partial(self._tries_later, key),
+                              separate_workers=self.remote or self.offline)
                 self._tried_since.pop(key, None)
             except ending.NotYet:
                 pass
@@ -666,10 +739,12 @@ class Runs:
         return False
 
     def _is_abandoned(self, name: str, row: dict) -> bool:
+        if row["owner"] == rows.QUEUE:
+            return time.time() - row["created"] >= rows.KEPT_SECONDS
         if self._owner is None or row["owner"] != self._owner.id:
             return not rows.is_alive(self.store, row["owner"])
         with self._lock:
-            return not any((name, row["id"]) in known for known in (self._open, self._ending, self._settling))
+            return not any((name, row["id"]) in known for known in (self._open, self._ending, self._settling, self._starting))
 
     def report(self, name: str, row: dict) -> dict | None:
         """The report of a run that is done without a stored result, for as long as it is offered."""
@@ -766,8 +841,12 @@ class Runs:
                 for run_id in found.keys() & present.keys():
                     run, values = present[run_id]
                     if values != run.written:
-                        rows.change(db, run_id, self.owner, values)
-                        run.written = values
+                        # Only begin() crosses the durable start boundary, never a stale watcher snapshot.
+                        condition = "1"
+                        if self.offline:
+                            condition = "started IS NULL" if values["started"] is None else "started IS NOT NULL"
+                        if rows.change(db, run_id, self.owner, values, condition):
+                            run.written = values
         if any(run_id not in present for run_id in found):
             self._settle(name, rows.read(self.store, name, f"owner = ? AND {rows.OPEN}", (self.owner,)))
         if project is not None:

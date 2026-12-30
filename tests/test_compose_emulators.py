@@ -57,17 +57,45 @@ def test_there_is_one_emulator_block_and_one_volume_for_it(compose):
 
 def test_env_sets_the_number_for_the_worker_and_the_emulators(compose):
     assert f"      replicas: {NUMBER}" in _block(compose, "services", "emulator")
-    assert f"      TRACE_EMULATORS: {NUMBER}" in _block(compose, "services", "worker")
+    assert f"      TRACE_EMULATORS: {NUMBER}" in _block(compose, "services", "firmware-worker")
     assert re.findall(r"\$\{TRACE_EMULATORS[^}]*\}", compose) == [NUMBER, NUMBER]
 
 
 def test_only_the_worker_may_change_the_shared_folder(compose):
-    assert f"      - emulators:{SOCKETS}" in _block(compose, "services", "worker")
+    assert f"      - emulators:{SOCKETS}" in _block(compose, "services", "firmware-worker")
     assert f"      - emulators:{SOCKETS}:ro" in _block(compose, "services", "emulator")
-    for service in ("worker", "emulator"):
+    for service in ("firmware-worker", "emulator"):
         assert f"      TRACE_EMULATOR_DIR: {SOCKETS}" in _block(compose, "services", service)
     options = next(line for line in _block(compose, "volumes", "emulators") if line.startswith("      o: "))
     assert "mode=0770,uid=0,gid=10001,nosuid,nodev,noexec" in options
+
+
+def test_worker_roles_are_isolated(compose):
+    for role in ("worker", "sim-worker", "firmware-worker"):
+        block = _block(compose, "services", role)
+        command = "cad-worker" if role == "worker" else role
+        assert f'    command: ["tracecad", "{command}"]' in block
+        assert "    network_mode: none" in block
+        assert "      - trace-data:/data" in block
+        assert "    read_only: true" in block
+        assert "    cap_drop: [ALL]" in block
+        assert "      - no-new-privileges:true" in block
+        if role != "firmware-worker":
+            assert not any("TRACE_EMULATOR" in line or "emulators:" in line for line in block)
+        assert not any("SECRET" in line or "/run/secrets" in line for line in block)
+    assert '      test: ["CMD", "python", "-m", "tracecad.firmware.health"]' in _block(compose, "services", "firmware-worker")
+    assert '      test: ["CMD", "python", "-m", "tracecad.lab_runs.worker", "--health"]' in _block(compose, "services", "sim-worker")
+    assert "    stop_grace_period: 15s" in _block(compose, "services", "firmware-worker")
+    web = _block(compose, "services", "web")
+    assert any("tracecad serve --sim-worker --host" in line for line in web)
+    assert not any(re.match(r"      (worker|sim-worker|firmware-worker):", line) for line in web)
+
+
+def test_production_worker_roles_have_separate_resource_limits():
+    compose = _read("docker-compose.yml")
+    for role in ("worker", "sim-worker", "firmware-worker"):
+        block = _block(compose, "services", role)
+        assert {"    mem_limit: 2g", "    cpus: 2", "    pids_limit: 256"} <= set(block)
 
 
 def test_the_files_of_a_run_stay_in_its_container_with_the_limits_of_the_former_volume(compose):

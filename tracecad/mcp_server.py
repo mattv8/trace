@@ -787,6 +787,10 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None, upload_sto
         design = project["design"]
         if settings is None or design.get("simulation_spec") is not None:
             return await run_in_queue(name, lambda: lab_order(name, project["revision"], settings or {}, max_seconds, "simulation"))
+        if hosted and lab_runs.runs_of(store).remote:
+            from .lab_runs.orders import passive
+
+            return await run_in_queue(name, lambda: passive(store, name, project["revision"], settings))
         from .simulation import analyze
 
         return await anyio.to_thread.run_sync(run_simulation, name, "simulation", lambda: analyze(design, settings))

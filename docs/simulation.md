@@ -128,10 +128,13 @@ is done within 25 seconds. If it ended without a result, they answer with its st
 then, `answer` says so. A run goes on when your login expires; only your next
 question needs a valid one.
 
-A run belongs to the program that started it. The page and hosted agents use the server,
-so you can close the page. A run of a local agent (`tracecad mcp`) or of the command line
-ends with that program, and a restart of the server ends the simulations of the server. They are
-then `interrupted` and do not start again by themselves.
+You can close the page while a hosted run continues. In the current Compose stack,
+restarting web does not end a simulation; restarting the simulation worker interrupts
+active runs, which do not start again by themselves. Accepted runs waiting for their first
+turn survive the restart, but abandoned queued work expires after 24 hours.
+Submissions fail temporarily while the worker is unavailable. Local agent
+(`tracecad mcp`) and command-line runs still end with the program that started them.
+Older combined server commands keep their original behavior.
 
 Firmware runs are listed in the **Firmware** part. `lab_run_status` and `--runs` list both
 kinds, and an ID that begins with `fw-` is a firmware run. A stopped one keeps what it

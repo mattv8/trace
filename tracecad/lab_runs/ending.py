@@ -73,11 +73,16 @@ def read_report(store, name: str, row: dict) -> dict:
     return json.loads((rows.folder(store, name) / row["home"] / row["id"] / REPORT).read_text())
 
 
-def settle(store, name: str, row: dict, owner: str, close_usage: Callable[[dict, bool], None], tries_again: Callable[[], bool]) -> None:
+def settle(store, name: str, row: dict, owner: str, close_usage: Callable[[dict, bool], None], tries_again: Callable[[], bool],
+           *, separate_workers: bool = False) -> None:
     """End an open row that nobody looks after: its owner is gone, or is this process and does not know it. Two may try at
     once; the one that takes the row over does the steps.
 
     What can fail comes first: before the take-over a failure changes nothing, and the next reader tries again."""
+    offline = row["on_server"] == rows.OFFLINE
+    if offline and row["started"] is None:
+        rows.return_waiting(store, name, row)
+        return
     if row["result"] in lab_results.ids(store, name):
         design = store.inspect(name, row["revision"])["design"]
         values = {"state": "done", "progress": 1.0 if row["progress"] is not None else None, **_submission(store, name, row)}
@@ -91,9 +96,14 @@ def settle(store, name: str, row: dict, owner: str, close_usage: Callable[[dict,
         return
     if design is not None:
         hand_over(store, name, row["result"], design, rows.folder(store, name) / row["home"] / row["id"], tries_again)
-    rows.write(store, name, row["id"], owner, {**values, "ended": time.time()})
-    if row["usage"]:
-        close_usage(row, succeeded)
+    values["ended"] = time.time()
+    if offline or (separate_workers and row["usage"]):
+        # The first split startup can find an unfinished run from a combined server.
+        rows.finish(store, name, row["id"], owner, values, succeeded)
+    else:
+        rows.write(store, name, row["id"], owner, values)
+        if row["usage"]:
+            close_usage(row, succeeded)
     remove_files(rows.folder(store, name) / row["home"] / row["id"])
     for gone in {row["home"], row["owner"]} - {owner}:
         _remove_home(store, name, gone, _kept(store, name))
@@ -114,6 +124,8 @@ def has_succeeded(store, name: str, row: dict) -> bool:
 def _why_gone(row: dict, owner: str) -> dict:
     if row["home"] == owner:
         return reason("CRASHED", texts.CRASHED)
+    if row["on_server"] == rows.OFFLINE:
+        return reason("INTERRUPTED", "The simulation worker restarted while it ran. There is no result.")
     return reason("INTERRUPTED", texts.SERVER_GONE if row["on_server"] else texts.PROGRAM_GONE)
 
 

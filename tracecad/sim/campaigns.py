@@ -16,8 +16,8 @@ from .campaign_ledger import MAX_CHECK_BYTES, MAX_CHECKS, CampaignLedger
 LEASE_SECONDS = 60
 
 
-def ledger(store, name: str) -> CampaignLedger:
-    return CampaignLedger(store.evidence_dir(name).parent / "campaigns.sqlite3")
+def ledger(store, name: str, *, timeout: float = CampaignLedger.DEFAULT_TIMEOUT) -> CampaignLedger:
+    return CampaignLedger(store.evidence_dir(name).parent / "campaigns.sqlite3", timeout=timeout)
 
 
 def status(store, name: str, campaign_id: str) -> dict:
@@ -114,8 +114,8 @@ async def _look(step, *args, until: float | None = None):
     return await answers.look(step, *args, within=remaining)
 
 
-def _prepare(store, name: str, campaign_id: str):
-    book = ledger(store, name)
+def _prepare(store, name: str, campaign_id: str, *, timeout: float = CampaignLedger.DEFAULT_TIMEOUT):
+    book = ledger(store, name, timeout=timeout)
     manifest = book.manifest(campaign_id)
     project = store.inspect(name, manifest["revision"])
     if project["revision"] != manifest["revision"]:
@@ -131,6 +131,19 @@ def _work(design: dict, case: dict, identity: dict, allowance) -> dict:
     return {**service.run(design, case, allowance), "campaign_case": identity}
 
 
+def _case_order(book, manifest, design, name, campaign_id, run_id, source, ordinal, *, max_seconds=None):
+    case = manifest["cases"][ordinal]
+    selected = campaign_manifest._case_design(manifest, design, ordinal)
+    analysis = selected["simulation_spec"]["testbenches"]
+    identity = {"campaign": campaign_id, "ordinal": ordinal, "run": run_id, "case": case}
+    return Order(name=name, revision=manifest["revision"], settings=case, design=selected,
+                 work=lambda allowance: _work(selected, case, identity, allowance), source=source,
+                 kind="simulation", id=run_id, max_seconds=max_seconds,
+                 is_digital=bool(analysis and analysis[0].get("analysis") == "digital"),
+                 hosted={"type": "campaign", "campaign": campaign_id, "ordinal": ordinal},
+                 on_result=lambda report, result_id: _finish(book, campaign_id, run_id, report, result_id))
+
+
 def _order(book, manifest, design, name, campaign_id, run_id, source, until):
     if time.monotonic() >= until:
         return None
@@ -138,15 +151,7 @@ def _order(book, manifest, design, name, campaign_id, run_id, source, until):
     if ordinal is None:
         return None
     try:
-        case = manifest["cases"][ordinal]
-        selected = campaign_manifest._case_design(manifest, design, ordinal)
-        analysis = selected["simulation_spec"]["testbenches"]
-        identity = {"campaign": campaign_id, "ordinal": ordinal, "run": run_id, "case": case}
-        order = Order(name=name, revision=manifest["revision"], settings=case, design=selected,
-                      work=lambda allowance: _work(selected, case, identity, allowance), source=source,
-                      kind="simulation", id=run_id,
-                      is_digital=bool(analysis and analysis[0].get("analysis") == "digital"),
-                      on_result=lambda report, result_id: _finish(book, campaign_id, run_id, report, result_id))
+        order = _case_order(book, manifest, design, name, campaign_id, run_id, source, ordinal)
         if time.monotonic() >= until:
             book.finish(campaign_id, run_id, "missing", [])
             return None
@@ -177,7 +182,7 @@ async def run_batch(store, name: str, id: str, limit: int = 32, *, source: str =
                 answers.start(store, lambda wanted=order: wanted, until), max(0, until - time.monotonic()))
         except TimeoutError:
             break
-        except (PermissionError, TooManyWaiting, IdTaken):
+        except (PermissionError, TooManyWaiting, IdTaken, answers.WorkerUnavailable):
             await _look(book.finish, id, run_id, "missing", [])
             raise
         if run is None or run.state not in OPEN_STATES:

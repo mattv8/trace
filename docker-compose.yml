@@ -34,7 +34,7 @@ services:
     image: hub.docker.visnovsky.us/library/trace:latest
     restart: unless-stopped
     # Applies pending account migrations, so an update is only pull and up.
-    command: ["sh", "-c", "tracecad accounts migrate && exec tracecad serve --host 0.0.0.0 --port 8300"]
+    command: ["sh", "-c", "tracecad accounts migrate && exec tracecad serve --sim-worker --host 0.0.0.0 --port 8300"]
     environment:
       TRACE_IDENTITY_DB: postgresql://trace:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD to a hex password}@db/trace
       TRACE_PUBLIC_URL: ${TRACE_PUBLIC_URL:-http://localhost:${PORT:-8300}}
@@ -94,12 +94,62 @@ services:
   worker:
     image: hub.docker.visnovsky.us/library/trace:latest
     restart: unless-stopped
-    command: ["tracecad", "worker"]
+    command: ["tracecad", "cad-worker"]
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    # Workers execute project tools without network access.
+    network_mode: none
+    volumes:
+      - trace-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 2g
+    cpus: 2
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, shutil; assert shutil.which('kicad-cli') and shutil.which('ngspice') and os.access('/data', os.W_OK)"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+  sim-worker:
+    image: hub.docker.visnovsky.us/library/trace:latest
+    restart: unless-stopped
+    command: ["tracecad", "sim-worker"]
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    network_mode: none
+    volumes:
+      - trace-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 2g
+    cpus: 2
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD", "python", "-m", "tracecad.lab_runs.worker", "--health"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+  firmware-worker:
+    image: hub.docker.visnovsky.us/library/trace:latest
+    restart: unless-stopped
+    command: ["tracecad", "firmware-worker"]
     environment:
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       TRACE_EMULATOR_DIR: /run/trace-emulator
       TRACE_EMULATORS: ${TRACE_EMULATORS:-7}
-    # Workers execute project tools without network access.
     network_mode: none
     volumes:
       - trace-data:/data
@@ -113,8 +163,9 @@ services:
     mem_limit: 2g
     cpus: 2
     pids_limit: 256
+    stop_grace_period: 15s
     healthcheck:
-      test: ["CMD", "python", "-c", "import os, shutil; assert shutil.which('kicad-cli') and shutil.which('ngspice') and os.access('/data', os.W_OK)"]
+      test: ["CMD", "python", "-m", "tracecad.firmware.health"]
       interval: 5s
       timeout: 5s
       retries: 12
@@ -159,7 +210,7 @@ services:
 volumes:
   trace-data:
   identity-data:
-  # Where the worker and the emulators reach each other. No files of a run.
+  # Where the firmware worker and the emulators reach each other. No files of a run.
   emulators:
     driver: local
     driver_opts:

@@ -18,9 +18,9 @@ source; it is not included in the image.
 
 The `emulator` containers of `docker-compose.yml` run this same image with
 `python -m tracecad.firmware.emulator_service`. `TRACE_EMULATORS` in `.env` says how many
-there are; Compose passes it to `worker` too. Each one has a single run at a time and keeps
+there are; Compose passes it to `firmware-worker` too. Each one has a single run at a time and keeps
 the files of that run in a `tmpfs` of its own container, which `TRACE_EMULATOR_FILES` names.
-`worker` reads and writes them through open file descriptors that the emulator hands over.
+`firmware-worker` reads and writes them through open file descriptors that the emulator hands over.
 `TRACE_EMULATOR_DIR` is the folder with the sockets between them. All emulators share it
 and mount it read-only.
 [Hosting](../docs/hosting.md#what-works-at-the-same-time) says which emulator takes which runs.
@@ -31,7 +31,7 @@ enforce that, the emulator doesn't start. The exception is the amd64 image
 waits and runs nothing.
 
 One of the emulators also runs kisi, which calculates the impedance
-of traces, differential pairs and crosstalk. `worker` hands over two copies of the
+of traces, differential pairs and crosstalk. `firmware-worker` hands over two copies of the
 board, the layer stack and the net names and asks for one
 calculation; `tracecad/firmware/kisi.py` holds its limits: 120 s, 480 MiB and
 6 MiB of output per start. kisi runs under Node's permission model and can read

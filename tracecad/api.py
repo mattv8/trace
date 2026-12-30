@@ -80,7 +80,7 @@ class SuiteRestore(BaseModel):
     note: str | None = None
 
 
-def create_app(store: "Store", token: str | None, *, identity_db: str | None = None) -> FastAPI:
+def create_app(store: "Store", token: str | None, *, identity_db: str | None = None, sim_worker: bool = False) -> FastAPI:
     from tracecad import field_store, project_notes, system_notes
     from tracecad.firmware import owners, runs
     from tracecad.firmware.routes import install as install_firmware
@@ -108,7 +108,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
         store = ScopedStore(raw_store)
     own_runs = lab_runs.runs_of(raw_store) if getattr(raw_store, "root", None) is not None else None
     if own_runs is not None:
-        own_runs.serve(identity_db)
+        own_runs.serve(identity_db, sim_worker=sim_worker)
     jobs = Jobs(store)
     summary_jobs = Jobs(raw_store)
     lookup = create_lookup()
@@ -126,8 +126,11 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
             await run_in_threadpool(owners.write_no_accounts, raw_store.root)
         if own_runs is not None:
             await run_in_threadpool(own_runs.settle_at_start)
+        from .lab_runs import receipts
+
         async with mcp.session_manager.run():
-            yield
+            with receipts.settling(raw_store, identity_db if sim_worker else None):
+                yield
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     allowed_hosts = {"localhost", "127.0.0.1", "::1"}
@@ -141,6 +144,10 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
 
     @app.middleware("http")
     async def protect(request: Request, call_next):
+        with field_store.worker_solver(raw_store if sim_worker else None):
+            return await handle_request(request, call_next)
+
+    async def handle_request(request: Request, call_next):
         host = request.headers.get("host", "")
         try:
             parsed = urlsplit(f"//{host}")
@@ -262,7 +269,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
     @app.exception_handler(sqlite3.OperationalError)
     @app.exception_handler(answers.Unavailable)
     async def busy(request: Request, exc: Exception):
-        return JSONResponse({"detail": str(answers.Unavailable())}, status_code=503)
+        return JSONResponse({"detail": str(exc if isinstance(exc, answers.Unavailable) else answers.Unavailable())}, status_code=503)
 
     @app.exception_handler(RuntimeError)
     async def conflict(request: Request, exc: RuntimeError):
@@ -507,7 +514,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
         def order():
             inputs = checked(lambda: lab.Run.model_validate_json(body))
             selected = public_lab_revision(name, inputs.revision)
-            if inputs.id is not None:  # Also before an answer that starts nothing.
+            if sim_worker or inputs.id is not None:  # Also before an answer that starts nothing.
                 authorize_run(name)
             return lab.order(store, name, inputs.model_copy(update={"revision": selected}), source="page")
 
@@ -527,6 +534,8 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
             yield
         except (TooManyWaiting, IdTaken) as error:
             raise HTTPException(status_code=409, detail=str(error)) from None
+        except answers.InvalidSettings as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
 
     def checked(read):
         try:

@@ -160,9 +160,9 @@ env = { TRACE_HOME = "/ABSOLUTE/PATH/TO/trace/.trace", TRACE_URL = "http://127.0
   permissions and locks each project with `fcntl.flock`. Use a local
   filesystem, not NFS or SMB.
 - Docker keeps the store in the `trace-data` volume, mounted at `/data`. The
-  `web` service and the offline `worker` share that volume, so both must
+  `web` service and the offline workers share that volume, so all must
   point at the same store.
-- Stop `web` and `worker` before you archive or restore `trace-data`. Preserve
+- Stop `web`, `worker`, `sim-worker` and `firmware-worker` before you archive or restore `trace-data`. For older Compose files, stop the writers present in that file. Preserve
   file ownership, and test restores as described in [Hosting Trace](hosting.md).
 
 ## Troubleshooting

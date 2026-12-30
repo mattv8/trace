@@ -472,14 +472,42 @@ def _terminate(_signum, _frame):
     raise SystemExit(0)
 
 
-def _backends(args, store: Store) -> dict[Place, object]:
-    if args.backend == "service":
+def _backends(store: Store, backend: str, image: str | None) -> dict[Place, object]:
+    if backend == "service":
         return {place: execution.service_backend(place, BINARY, store.root) for place in execution.service_places()}
-    return dict.fromkeys(execution.local_places(), execution.DockerBackend(args.image, store_label(store.root)))
+    return dict.fromkeys(execution.local_places(), execution.DockerBackend(image, store_label(store.root)))
 
 
 def _reception_for(places: tuple[Place, ...]) -> Reception | None:
     return Reception(places[0].folder, len(places)) if places[0].seat else None
+
+
+def work(store: Store, *, origin: str, backend: str, image: str | None = None) -> None:
+    signal.signal(signal.SIGTERM, _terminate)
+    backends = _backends(store, backend, image)
+    if not backends:
+        while True:
+            time.sleep(STEP_SECONDS)
+    lease = presence.Lease(store.root, origin, len(backends))
+    experiments = presence.Lease(store.root, "experiments", len(backends))
+    lease.remove_stale()
+    serving = Serving(store, origin, backends, lease, machine_cores(), _reception_for(tuple(backends)))
+    try:
+        while True:
+            try:
+                serving.step()
+                if backend == "service" and origin == "hosted":
+                    if lease.held:
+                        experiments.hold()
+                    else:
+                        experiments.release()
+            except OSError as error:  # Of the disk, for a moment. The runs go on.
+                logger.warning("%s", type(error).__name__)
+            time.sleep(STEP_SECONDS)
+    finally:
+        experiments.release()
+        lease.release()
+        serving.close()
 
 
 def main() -> None:
@@ -492,28 +520,7 @@ def main() -> None:
     if (args.backend == "docker") != (args.image is not None):
         parser.error("--image is used with the docker backend only")
     store = Store(Path(os.environ.get("TRACE_HOME", ".trace")).resolve())
-    backends = _backends(args, store)
-    lease = presence.Lease(store.root, args.origin, len(backends))
-    experiments = presence.Lease(store.root, "experiments", len(backends))
-    signal.signal(signal.SIGTERM, _terminate)
-    lease.remove_stale()
-    serving = Serving(store, args.origin, backends, lease, machine_cores(), _reception_for(tuple(backends)))
-    try:
-        while True:
-            try:
-                serving.step()
-                if args.backend == "service" and args.origin == "hosted":
-                    if lease.held:
-                        experiments.hold()
-                    else:
-                        experiments.release()
-            except OSError as error:  # Of the disk, for a moment. The runs go on.
-                logger.warning("%s", type(error).__name__)
-            time.sleep(STEP_SECONDS)
-    finally:
-        experiments.release()
-        lease.release()
-        serving.close()
+    work(store, origin=args.origin, backend=args.backend, image=args.image)
 
 
 if __name__ == "__main__":

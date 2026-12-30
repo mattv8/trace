@@ -585,9 +585,9 @@ class ImpedanceLane:
 
 
 @contextlib.contextmanager
-def lanes(store: Store):
-    """Run both lanes in threads while the caller does the KiCad jobs."""
-    running = [FieldLane(store), ImpedanceLane(store)]
+def lanes(store: Store, *, field: bool = True, impedance: bool = True):
+    """Run the selected lanes in threads until the caller exits."""
+    running = ([FieldLane(store)] if field else []) + ([ImpedanceLane(store)] if impedance else [])
     threads = [threading.Thread(target=lane.work, daemon=True, name=type(lane).__name__) for lane in running]
     for thread in threads:
         thread.start()
@@ -597,7 +597,8 @@ def lanes(store: Store):
         for lane in running:
             lane.stop()
         # The field lane ends its child and puts the request back. kisi's call cannot be cut short and dies with us.
-        threads[0].join(timeout=5)
+        if field:
+            threads[0].join(timeout=5)
 
 
 @dataclass(frozen=True)

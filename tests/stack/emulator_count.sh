@@ -62,19 +62,20 @@ limits() {
     Privileged, ReadonlyRootfs, RestartPolicy, SecurityOpt, Ulimits})'
 }
 
-# expect_emulators WHAT COUNT VALUE: so many run, `worker` knows the value, and nothing else was touched.
+# expect_emulators WHAT COUNT VALUE: so many run, the firmware worker knows the value, and nothing else was touched.
 expect_emulators() {
   expect "$1: emulators" "$(containers --filter status=running --filter label=com.docker.compose.service=emulator | grep -c .)" "$2"
-  expect "$1: containers" "$(containers | grep -c .)" $(($2 + 3))
-  expect "$1: TRACE_EMULATORS in worker" \
-    "$(docker inspect "$(of_service worker)" | jq -r '.[0].Config.Env[] | select(startswith("TRACE_EMULATORS="))')" "TRACE_EMULATORS=$3"
-  expect "$1: web and db" "$(of_service web) $(of_service db)" "$others"
+  expect "$1: containers" "$(containers | grep -c .)" $(($2 + 5))
+  expect "$1: TRACE_EMULATORS in firmware-worker" \
+    "$(docker inspect "$(of_service firmware-worker)" | jq -r '.[0].Config.Env[] | select(startswith("TRACE_EMULATORS="))')" "TRACE_EMULATORS=$3"
+  expect "$1: web, db, CAD and simulation workers" \
+    "$(of_service web) $(of_service db) $(of_service worker) $(of_service sim-worker)" "$others"
   echo "  $1: $2 emulators"
 }
 
 apply() { run_compose up -d "$@" > "$work/up.log" 2>&1; }
 
-# set_number VALUE COUNT: Compose reads the value as a number, and `worker` gets it as it was written.
+# set_number VALUE COUNT: Compose reads the value as a number, and firmware-worker gets it as written.
 set_number() {
   write_env "$1"
   apply || fail "TRACE_EMULATORS=$1: up failed"
@@ -94,7 +95,7 @@ refuse_number() {
 render_number() {
   write_env "$1"
   expect "TRACE_EMULATORS=$1: rendered" "$(run_compose config --format json |
-    jq -r '"\(.services.emulator.deploy.replicas) \(.services.worker.environment.TRACE_EMULATORS)"')" "$2 $1"
+    jq -r '"\(.services.emulator.deploy.replicas) \(.services["firmware-worker"].environment.TRACE_EMULATORS)"')" "$2 $1"
   echo "  TRACE_EMULATORS=$1: $2 emulators by config"
 }
 
@@ -102,7 +103,7 @@ expect_separate_files() {
   local first second worker
   first=$(of_service emulator | sed -n 1p)
   second=$(of_service emulator | sed -n 2p)
-  worker=$(of_service worker)
+  worker=$(of_service firmware-worker)
   docker exec "$worker" touch /run/trace-emulator/of-worker
   docker exec "$first" test -e /run/trace-emulator/of-worker
   for change in "touch /run/trace-emulator/new" "rm /run/trace-emulator/of-worker" "mv /run/trace-emulator/of-worker /run/trace-emulator/new"; do
@@ -124,10 +125,9 @@ try_version() {
   apply || fail "The file with seven blocks does not start"
   expect "Seven blocks: containers" "$(containers | grep -c .)" 10
   old_limits=$(limits "$(of_service emulator-7)")
-  others="$(of_service web) $(of_service db)"
-
   install_file "$root/docker-compose.yml"
   apply --remove-orphans || fail "The new file does not start over the one with seven blocks"
+  others="$(of_service web) $(of_service db) $(of_service worker) $(of_service sim-worker)"
   expect_emulators "No TRACE_EMULATORS" 7 7
   while read -r emulator; do
     expect "Limits of an emulator" "$(limits "$emulator")" "$old_limits"
