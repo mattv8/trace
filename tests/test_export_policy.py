@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from tracecad import pcbway, qualification
+from tracecad import fabrication, qualification
 from tracecad.circuits import registry
 from tracecad.circuits.led import LED
 from tracecad.cli import example
@@ -54,7 +54,7 @@ def test_export_uses_design_and_run_reasons(tmp_path, fake_policy):
     report = {"revision": "revision", "design_sha256": qualification.design_digest(design),
               "profile": "fake", "passed": True, "blockers": [], "runs": runs}
     (tmp_path / "simulation.json").write_text(json.dumps(report))
-    reasons = pcbway._simulation_reasons(tmp_path, design, "revision")
+    reasons = fabrication._simulation_reasons(tmp_path, design, "revision")
     assert reasons.index("fake design reason") < reasons.index("fake run reason")
     assert ("design", design, "fake") in fake_policy
     assert ("runs", runs) in fake_policy
@@ -65,7 +65,7 @@ def test_model_without_export_has_no_policy_reasons(tmp_path):
     report = {"revision": "revision", "design_sha256": qualification.design_digest(design),
               "profile": "led", "passed": True, "blockers": [], "runs": []}
     (tmp_path / "simulation.json").write_text(json.dumps(report))
-    reasons = pcbway._simulation_reasons(tmp_path, design, "revision")
+    reasons = fabrication._simulation_reasons(tmp_path, design, "revision")
     assert not any("policy" in reason or "fake" in reason for reason in reasons)
 
 

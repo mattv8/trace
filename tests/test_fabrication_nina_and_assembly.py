@@ -2,10 +2,11 @@ import json
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
+from test_fabrication import REVISION, make_design, prepare_qualified, write_artifacts
 from test_hosted_mcp import _user
-from test_pcbway import REVISION, make_design, prepare_qualified, write_artifacts
 
-from tracecad import engine, engineering
+from tracecad import engine, engineering, fabrication
 from tracecad.api import create_app
 from tracecad.assembly_checks import assembly_findings
 from tracecad.cli import example
@@ -13,6 +14,45 @@ from tracecad.firmware.inventory import inventory
 from tracecad.review import _items
 from tracecad.sim import tools
 from tracecad.store import Store
+
+
+def test_fabrication_target_defaults_and_vendor_normalization():
+    assert engine.FabricationTarget().model_dump() == {
+        "profile": "generic", "scope": "assembly", "vendor": None,
+    }
+    assert engine.FabricationTarget(vendor="  Board house  ").vendor == "Board house"
+
+
+@pytest.mark.parametrize("vendor", ["", " ", "x\nx", "x" * 61, "Generic", "JLCPCB", "PCBWay", "OSHPARK", "Osh Park"])
+def test_fabrication_target_rejects_invalid_vendor(vendor):
+    with pytest.raises(ValidationError):
+        engine.FabricationTarget(vendor=vendor)
+
+
+def test_fabrication_target_restricts_vendor_and_oshpark_scope():
+    with pytest.raises(ValidationError):
+        engine.FabricationTarget(profile="pcbway", vendor="Other")
+    with pytest.raises(ValidationError, match="oshpark supports bare_board scope only"):
+        engine.FabricationTarget(profile="oshpark")
+    assert engine.FabricationTarget(profile="oshpark", scope="bare_board").scope == "bare_board"
+
+
+@pytest.mark.parametrize("profile", ["generic", "jlcpcb", "pcbway", "oshpark"])
+def test_fabrication_profile_bare_board_omits_assembly_artifacts(profile):
+    design = {"fabrication": {"profile": profile, "scope": "bare_board"}, "components": [
+        {"ref": "H1", "assembly": "board-only"},
+    ]}
+    assert fabrication.excluded_components(design) == []
+    assert {item["id"] for item in fabrication.required_evidence(design)} == set(fabrication.FABRICATION_EVIDENCE)
+    assert not any("Paste" in name for name in fabrication._gerber_names(2, "bare_board"))
+
+
+def test_vendor_is_escaped_in_checklist():
+    design = {"fabrication": {"profile": "generic", "scope": "bare_board", "vendor": "*shop*"},
+              "components": []}
+    checklist = fabrication._checklist(design, "revision", [])
+    assert "- Profile: Generic" in checklist
+    assert "- Vendor: &#42;shop&#42;" in checklist
 
 
 @pytest.mark.parametrize(
@@ -75,7 +115,7 @@ def test_compare_detects_charge_direction_change(tmp_path):
     assert result["changed_baselines"] == [{"name": "charge", "fields": ["positive_direction"]}]
 
 
-def test_nina_assembly_decision_and_pcbway(tmp_path):
+def test_nina_assembly_decision_and_manufacturing(tmp_path):
     design = make_design()
     design["components"][0].update(
         value="NINA-W106-00B", mpn="NINA-W106-00B", footprint="RF_Module:NINA-W106",

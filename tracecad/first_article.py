@@ -5,7 +5,7 @@ from collections import Counter
 from pathlib import Path
 
 from . import engineering
-from .pcbway import REQUIRED_EVIDENCE
+from .fabrication import ALL_REQUIRED_EVIDENCE
 
 
 def proposal(design: dict, revision: str, firmware: dict) -> dict:
@@ -114,7 +114,7 @@ def deferrals(design: dict) -> list[dict]:
         identifier = record.get("id")
         disposition = record.get("disposition") or {}
         if (not isinstance(identifier, str) or counts[identifier] != 1
-                or identifier in REQUIRED_EVIDENCE or identifier.startswith("footprint-")
+                or identifier in ALL_REQUIRED_EVIDENCE or identifier.startswith("footprint-")
                 or engineering.built_in_review(identifier) is not None
                 or record.get("status") != "open" or record.get("category") not in ("task", "measurement")
                 or disposition.get("needs") != "built-board"

@@ -7,6 +7,7 @@ from contextlib import contextmanager
 
 import pytest
 
+from tracecad.fabrication import target_of
 from tracecad.firmware.qualification import digest, evaluate, record_exception
 from tracecad.firmware.service import ledger_for
 from tracecad.jobs import REQUIRED_STEPS, Jobs
@@ -69,7 +70,7 @@ def release(tmp_path):
             "steps": [{"id": key, "status": "pass", "revision": rev} for key in REQUIRED_STEPS],
             "blockers": [], "submission_files": [SUBMISSION],
             "submission_sha256": hashlib.sha256(b"approved").hexdigest(),
-            "firmware": evaluation, "firmware_binding": binding}
+            "firmware": evaluation, "firmware_binding": binding, "fabrication": target_of(design)}
     job = {"id": job_id, "revision": rev, "kind": "manufacturing", "status": "ready",
            "created_at": "2026-01-01", "files": [SUBMISSION], "gate": gate}
     (folder / "job.json").write_text(json.dumps(job))
@@ -448,7 +449,7 @@ def test_hosted_viewer_download_and_outsider_denial(identity_db, tmp_path):
             "steps": [{"id": key, "status": "pass", "revision": rev} for key in REQUIRED_STEPS],
             "blockers": [], "submission_files": [SUBMISSION],
             "submission_sha256": hashlib.sha256(b"approved").hexdigest(),
-            "firmware": evaluation, "firmware_binding": binding}
+            "firmware": evaluation, "firmware_binding": binding, "fabrication": target_of(design)}
     job = {"id": job_id, "revision": rev, "kind": "manufacturing", "status": "ready",
            "created_at": "2026-01-01", "files": [SUBMISSION], "gate": gate}
     (folder / "job.json").write_text(json.dumps(job))

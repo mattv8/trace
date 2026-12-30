@@ -6,7 +6,7 @@ import shutil
 
 import pytest
 
-from tracecad import engineering, pcbway
+from tracecad import engineering, fabrication
 from tracecad.cli import example
 from tracecad.engine import Design
 from tracecad.qualification import design_digest
@@ -67,16 +67,16 @@ def test_real_qualification_fresh_release_linkage_without_operator_approval(appr
     assert report["passed"], report["blockers"]
     assert len(report["runs"]) == 2
     assert all(run["engine"] == "ngspice" and run["passed"] for run in report["runs"])
-    (tmp_path / pcbway.SIMULATION).write_text(json.dumps(report))
-    assert pcbway._simulation_reasons(tmp_path, design, revision, report) == []
+    (tmp_path / fabrication.SIMULATION).write_text(json.dumps(report))
+    assert fabrication._simulation_reasons(tmp_path, design, revision, report) == []
     assert "fresh qualification report required" in " ".join(
-        pcbway._simulation_reasons(tmp_path, design, revision, None)
+        fabrication._simulation_reasons(tmp_path, design, revision, None)
     )
     changed = copy.deepcopy(design)
     next(part for part in changed["components"] if part["ref"] == "R2")["value"] = "3k"
-    assert "design digest" in " ".join(pcbway._simulation_reasons(tmp_path, changed, revision, report))
+    assert "design digest" in " ".join(fabrication._simulation_reasons(tmp_path, changed, revision, report))
     policy.write_text("[]")
-    assert pcbway._simulation_reasons(tmp_path, design, revision, report) == []
+    assert fabrication._simulation_reasons(tmp_path, design, revision, report) == []
 
 
 @pytest.mark.parametrize("first_article", [False, True])
@@ -149,8 +149,8 @@ def test_a_packaged_part_qualifies_only_while_every_run_keeps_its_characterized_
     held = {"vdd-gnd": [-0.3, 3.6], "sense-gnd": [-0.3, 1.6], "reset-gnd": [-0.3, 3.6], "sink": [-1e-6, 1e-3], "temperature_c": [20, 30]}
     design, report = judged(held)
     assert report["passed"], report["blockers"]
-    (tmp_path / pcbway.SIMULATION).write_text(json.dumps(report))
-    assert pcbway._simulation_reasons(tmp_path, design, "synthetic-revision", report) == []
+    (tmp_path / fabrication.SIMULATION).write_text(json.dumps(report))
+    assert fabrication._simulation_reasons(tmp_path, design, "synthetic-revision", report) == []
     assert not any(finding["code"] == "no_validation_profile" for finding in engineering.validate(design))
 
     _, report = judged(held | {"vdd-gnd": [2.8, 3.6]})  # The rail dips to 2.6 V.

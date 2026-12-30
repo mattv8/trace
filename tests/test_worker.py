@@ -288,9 +288,9 @@ def test_manufacturing_is_review_only_and_packaged(project, tmp_path, fake_cli):
     manifest = json.loads((output / "manifest.json").read_text())
     assert manifest["review_only"] is True
     assert result["gate"]["status"] == "blocked"
-    assert not (output / "pcbway-submission.zip").exists()
+    assert not (output / "manufacturing-submission.zip").exists()
     assert not json.loads((output / "simulation.json").read_text())["passed"]
-    with zipfile.ZipFile(output / "pcbway-review.zip") as archive:
+    with zipfile.ZipFile(output / "manufacturing-review.zip") as archive:
         assert {"manifest.json", "board-F_Cu.gtl", "board.drl", "bom.csv", "position.csv", "assembly.pdf", "board.step", "erc.json", "drc.json", "parity.json"} <= set(archive.namelist())
 
 
@@ -311,11 +311,11 @@ def test_manufacturing_runs_simulation_for_exact_revision(tmp_path, fake_cli):
     assert gate["revision"] == project["revision"]
     assert gate["status"] == "blocked" and not gate["submission_files"]
     assert any(b["step"] == "simulation" for b in gate["blockers"])
-    with zipfile.ZipFile(jobs.file(*key, "pcbway-review.zip")) as archive:
+    with zipfile.ZipFile(jobs.file(*key, "manufacturing-review.zip")) as archive:
         report = json.loads(archive.read("simulation.json"))
         assert not report["passed"] and report["revision"] == project["revision"]
-        assert "pcbway-checklist.md" in archive.namelist()
-        assert "pcbway-submission.zip" not in archive.namelist()
+        assert "manufacturing-checklist.md" in archive.namelist()
+        assert "manufacturing-submission.zip" not in archive.namelist()
 
 
 @pytest.mark.parametrize(("severity", "status"), [("warning", "partial"), ("error", "failed")])
@@ -534,7 +534,7 @@ def test_review_includes_source_findings_and_safe_mpn_bom(project, tmp_path, fak
     output = tmp_path / "out"
     finding = {"severity": "warning", "code": "generation", "message": "assumption"}
     run_job(project, output, "manufacturing", generation_findings=[finding])
-    with zipfile.ZipFile(output / "pcbway-review.zip") as archive:
+    with zipfile.ZipFile(output / "manufacturing-review.zip") as archive:
         assert json.loads(archive.read("design.json")) == design
         manifest = json.loads(archive.read("manifest.json"))
         assert finding in manifest["findings"]
@@ -555,7 +555,7 @@ def test_cli_errors_and_duplicate_drc_findings(project, tmp_path, fake_cli):
     assert sum(f["message"] == "one violation" for f in result["findings"]) == 2  # ERC and DRC
     assert any("KiCad stopped" in f["message"] for f in result["findings"])
     assert all("step failed detail" not in f["message"] for f in result["findings"])
-    with zipfile.ZipFile(output / "pcbway-review.zip") as archive:
+    with zipfile.ZipFile(output / "manufacturing-review.zip") as archive:
         findings = json.loads(archive.read("manifest.json"))["findings"]
         assert any("KiCad stopped" in f["message"] for f in findings)
         assert all("step failed detail" not in f["message"] for f in findings)
@@ -596,7 +596,7 @@ def test_native_review_contains_actual_gerber(tmp_path):
     source = store.source(saved["name"], saved["revision"])
     output = tmp_path / "out"
     run_job(source, output, "manufacturing", generation_findings=saved["findings"])
-    with zipfile.ZipFile(output / "pcbway-review.zip") as archive:
+    with zipfile.ZipFile(output / "manufacturing-review.zip") as archive:
         gerbers = [name for name in archive.namelist() if name.endswith(".gtl")]
         assert gerbers
         assert b"M02" in archive.read(gerbers[0])

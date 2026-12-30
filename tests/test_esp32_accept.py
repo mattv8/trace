@@ -895,7 +895,7 @@ def test_result_names_the_fixture_source_commit_as_unverified(world):
 # cli.py is not in this static list: its `esp32` commands import the firmware modules inside the command function (the
 # local firmware entry point). The runtime import-chain test below pins that nothing loads them at import time.
 @pytest.mark.parametrize("module", ["api.py", "mcp_server.py", "hosted_mcp.py", "lab.py", "worker.py", "jobs.py",
-                                    "pcbway.py", "qualification.py"])
+                                    "fabrication.py", "qualification.py"])
 def test_http_and_mcp_never_import_firmware_acceptance(module):
     source = (Path(accept.__file__).resolve().parents[1] / module).read_text(encoding="utf-8")
     imported = set()
@@ -914,7 +914,7 @@ def test_http_and_mcp_never_import_firmware_acceptance(module):
 def test_http_and_mcp_import_chains_never_load_acceptance():
     # The server modules, and the CLI and the PCB, export and manufacturing paths that the servers share code with.
     code = ("import sys, tracecad.api, tracecad.mcp_server, tracecad.hosted_mcp, tracecad.cli, tracecad.lab, "
-            "tracecad.worker, tracecad.jobs, tracecad.pcbway, tracecad.qualification\n"
+            "tracecad.worker, tracecad.jobs, tracecad.fabrication, tracecad.qualification\n"
             f"print([name for name in {tuple(sorted(FIRMWARE_MODULES))!r} if name in sys.modules])")
     root = Path(accept.__file__).resolve().parents[2]
     result = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True,

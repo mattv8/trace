@@ -131,11 +131,11 @@ def test_withdrawal_during_generation_never_publishes_ready(board, warning, monk
 
     def run(source, output, kind, *, decisions, firmware, **kwargs):
         release_decisions.withdraw(jobs, name, rev, saved["fingerprint"], saved["history"][0]["id"], agent=True)
-        (output / "pcbway-submission.zip").write_bytes(b"stale")
+        (output / "manufacturing-submission.zip").write_bytes(b"stale")
         return {"status": "ready", "findings": [], "gate": {
             "status": "eligible", "revision": rev, "firmware_binding": firmware,
             "firmware": firmware["evaluation"], "release_decisions": decisions,
-            "submission_files": ["pcbway-submission.zip"],
+            "submission_files": ["manufacturing-submission.zip"],
         }}
 
     monkeypatch.setattr("tracecad.jobs.run_job", run)
@@ -145,7 +145,7 @@ def test_withdrawal_during_generation_never_publishes_ready(board, warning, monk
     persisted = json.loads((directory / "job.json").read_text())
     assert persisted["status"] == "partial"
     assert persisted["gate"]["status"] == "blocked"
-    assert not (directory / "files" / "pcbway-submission.zip").exists()
+    assert not (directory / "files" / "manufacturing-submission.zip").exists()
 
 
 def test_firmware_override_cannot_clear_a_later_failure_or_another_image(board):
@@ -255,7 +255,7 @@ def test_real_download_requires_current_decisions_and_keeps_failed_result(tmp_pa
         records = json.loads(archive.read("release-decisions.json"))
         assert {row["decision"]["kind"] for row in records["items"]} == {"bypass", "override"}
         assert "history" not in records
-        checklist = archive.read("pcbway-checklist.md").decode()
+        checklist = archive.read("manufacturing-checklist.md").decode()
         assert "override by agent" in checklist and "bypass by agent" in checklist
         assert "Deliberate test fixture" in checklist
         assert json.loads(archive.read("firmware-qualification.json"))["evaluation"]["rows"][0]["status"] == "fail"

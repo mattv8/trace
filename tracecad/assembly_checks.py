@@ -172,17 +172,18 @@ def _pin_one_mark(footprint):
     return False
 
 
-def _artifact_findings(export_dir, footprints):
+def _artifact_findings(export_dir, footprints, is_assembly):
     problems = []
     pdf = export_dir / "assembly.pdf"
-    if pdf.exists():
+    if is_assembly and pdf.exists():
         try:
             if len(PdfReader(pdf, strict=True).pages) < 1:
                 problems.append(pdf.name)
         except (PyPdfError, OSError, ValueError, EOFError):
             problems.append(pdf.name)
-    layers = {"board-F_Mask.gts": ("F", "Mask"), "board-B_Mask.gbs": ("B", "Mask"),
-              "board-F_Paste.gtp": ("F", "Paste"), "board-B_Paste.gbp": ("B", "Paste")}
+    layers = {"board-F_Mask.gts": ("F", "Mask"), "board-B_Mask.gbs": ("B", "Mask")}
+    if is_assembly:
+        layers.update({"board-F_Paste.gtp": ("F", "Paste"), "board-B_Paste.gbp": ("B", "Paste")})
     for name, (side, kind) in layers.items():
         path = export_dir / name
         if not path.exists():
@@ -209,11 +210,11 @@ def _artifact_findings(export_dir, footprints):
                      f"Assembly export {name} is unreadable, empty or incomplete.") for name in problems]
 
 
-def _export_findings(design, footprints, export_dir):
+def _export_findings(design, footprints, export_dir, is_assembly):
     position = export_dir / "position.csv"
     refs = None
     problems = []
-    if position.exists():
+    if is_assembly and position.exists():
         try:
             with position.open(newline="", encoding="utf-8-sig") as stream:
                 reader = csv.DictReader(stream, strict=True)
@@ -231,7 +232,7 @@ def _export_findings(design, footprints, export_dir):
         except (OSError, ValueError, IndexError, TypeError,
                 sexpdata.ExpectClosingBracket, sexpdata.ExpectNothing, sexpdata.ExpectSExp):
             problems.append(exported_board.name)
-    findings = _artifact_findings(export_dir, footprints)
+    findings = _artifact_findings(export_dir, footprints, is_assembly)
     findings.extend(_finding("assembly_export_mismatch", "board", "export",
                              f"Assembly export {name} is unreadable, empty or incomplete.") for name in problems)
     definitions = design.get("project_footprints") or {}
@@ -256,6 +257,7 @@ def _export_findings(design, footprints, export_dir):
 
 def assembly_findings(design: dict, board_path: Path, export_dir: Path | None = None) -> list[dict]:
     """Report mask, plated-hole and assembly-export review findings."""
+    is_assembly = ((design.get("fabrication") or {}).get("scope") or "assembly") == "assembly"
     board = sexpdata.loads(board_path.read_text())
     footprints = children(board, "footprint")
     setup = next(iter(children(board, "setup")), [])
@@ -269,9 +271,10 @@ def assembly_findings(design: dict, board_path: Path, export_dir: Path | None = 
             ref = _reference(footprint)
             pads = children(footprint, "pad")
             findings.extend(_mask_findings(footprint, pads, ref, default_margin))
-            findings.extend(_hole_findings(footprint, pads, ref, setup))
+            if is_assembly:
+                findings.extend(_hole_findings(footprint, pads, ref, setup))
         except (ValueError, IndexError, TypeError):
             continue
     if export_dir is not None and export_dir.exists():
-        findings.extend(_export_findings(design, footprints, export_dir))
+        findings.extend(_export_findings(design, footprints, export_dir, is_assembly))
     return findings

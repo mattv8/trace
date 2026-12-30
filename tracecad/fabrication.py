@@ -1,4 +1,4 @@
-"""PCBWay readiness gate: blocking checks, checklist, and eligible submission archive."""
+"""Manufacturing readiness gate and submission archive."""
 
 import csv
 import hashlib
@@ -8,30 +8,101 @@ import math
 import re
 import string
 import zipfile
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
 from . import engineering, evidence, lab
+from .engine import FabricationTarget
 from .qualification import design_digest
 from .sim.qualification import NOMINAL, NOT_RUN, PREREQUISITE_NOT_RUN
 from .sim.qualification import RELEASE as RELEASE_PURPOSE
+from .store import RevisionConflict
 
 SIMULATION = "simulation.json"
-CHECKLIST = "pcbway-checklist.md"
-SUBMISSION = "pcbway-submission.zip"
+CHECKLIST = "manufacturing-checklist.md"
+SUBMISSION = "manufacturing-submission.zip"
 # Design findings that the Simulation step shows, rather than the engineering checks.
 SIMULATION_FINDINGS = frozenset({"release_coverage", "excluded_study"})
 ReleaseCase = tuple[str, str, frozenset[str]]
-FIRST_ARTICLE_SUBMISSION = "pcbway-first-article.zip"
-REQUIRED_EVIDENCE = {
-    "pcbway-stackup": "Board stackup",
-    "pcbway-assembly": "Assembly process",
-    "pcbway-pinout": "Pad numbering and pin 1",
-    "pcbway-footprints": "Land patterns",
-    "pcbway-placement-origin": "Placement origin",
+FIRST_ARTICLE_SUBMISSION = "manufacturing-first-article.zip"
+REVIEW_ARCHIVE = "manufacturing-review.zip"
+STEP_ID = "manufacturing_rules"
+REQUIRED_STEPS = ("checks", "simulation", "firmware", STEP_ID, "review_package", "submission_package")
+FABRICATION_EVIDENCE = {
+    "board-stackup": "Board stackup",
+    "land-patterns": "Land patterns",
+    "pinout-polarity": "Pad numbering and pin 1",
 }
+ASSEMBLY_EVIDENCE = {"assembly-process": "Assembly process", "placement-origin": "Placement origin"}
+ALL_REQUIRED_EVIDENCE = {**FABRICATION_EVIDENCE, **ASSEMBLY_EVIDENCE}
+PROJECT_FOOTPRINT = "Project:"
+
+
+@dataclass(frozen=True)
+class ProfileSpec:
+    label: str
+    scopes: tuple[str, ...]
+    min_board_mm: float
+    min_assembly_board_mm: float
+    min_drill_mm: float
+    bom_fields: tuple[str, ...]
+    links: tuple[tuple[str, str], ...]
+
+
+PROFILES = {
+    "generic": ProfileSpec("Generic", ("assembly", "bare_board"), 5.0, 5.0, 0.20,
+                           ("Designator", "Quantity", "Value", "Footprint", "MPN"), ()),
+    "jlcpcb": ProfileSpec("JLCPCB", ("assembly", "bare_board"), 5.0, 10.0, 0.20,
+                          ("Comment", "Designator", "Footprint", "MPN"),
+                          (("JLCPCB: PCB & PCBA capabilities", "https://jlcpcb.com/capabilities/pcb-capabilities"),)),
+    "pcbway": ProfileSpec("PCBWay", ("assembly", "bare_board"), 5.0, 10.0, 0.15,
+                          ("Designator", "Quantity", "Value", "Footprint", "MPN"),
+                          (("PCBWay: PCB capabilities", "https://www.pcbway.com/capabilities.html"),
+                           ("PCBWay: assembly file requirements",
+                            "https://www.pcbway.com/helpcenter/pcb_assembly_ordering/What_files_are_requested_for_assembly_production_.html"))),
+    "oshpark": ProfileSpec("OSH Park", ("bare_board",), 6.35, 6.35, 0.254, (),
+                           (("OSH Park: 2 and 4 layer design rules", "https://docs.oshpark.com/services/"),)),
+}
+
+
+def target_of(design: dict) -> dict:
+    target = design.get("fabrication")
+    return {"profile": (target or {}).get("profile", "generic"),
+            "scope": (target or {}).get("scope", "assembly"),
+            "vendor": (target or {}).get("vendor"), "is_default": target is None}
+
+
+def capabilities_summary() -> dict:
+    return {name: asdict(spec) for name, spec in PROFILES.items()}
+
+
+def excluded_components(design: dict) -> list[str]:
+    if target_of(design)["scope"] == "bare_board":
+        return []
+    return sorted(c["ref"] for c in design.get("components", []) if c.get("assembly") == "board-only")
+
+
+def waived_on_bare_board(design: dict, identifier: str) -> bool:
+    """Assembly records do not gate a bare board unless an evidence rule names them."""
+    if identifier not in ASSEMBLY_EVIDENCE or target_of(design)["scope"] != "bare_board":
+        return False
+    return identifier not in {rule["id"] for rule in engineering.evidence_rules(design)}
+
+
+def save_target(store, jobs, name: str, expected: str, profile: str, scope: str, vendor: str | None = None) -> dict:
+    target = FabricationTarget(profile=profile, scope=scope,
+                               vendor=(vendor.strip() or None) if isinstance(vendor, str) else vendor)
+    if store.inspect(name)["revision"] != expected:
+        raise RevisionConflict("revision conflict")
+    design = dict(store.inspect(name, expected)["design"])
+    current = target_of(design)
+    if (target.profile, target.scope, target.vendor) == (current["profile"], current["scope"], current["vendor"]):
+        raise ValueError("Manufacturing target is unchanged")
+    design["fabrication"] = target.model_dump(exclude_none=True)
+    return jobs.refreshed(store.save(design, expected))
 WARNING_ONLY_CODE = "review_required"
 SIMULATED_STATUS = "simulated"
 NGSPICE_ENGINE = "ngspice"
@@ -43,20 +114,9 @@ ROTATION_TOLERANCE_DEG = 0.01
 BOARD_TOLERANCE_MM = 0.01
 BOM_COLUMNS = ("Reference", "Value", "Footprint", "MPN")
 CPL_COLUMNS = ("Ref", "PosX", "PosY", "Rot", "Side")
-BOM_FIELDS = ["Designator", "Quantity", "Value", "Footprint", "MPN"]
 CPL_FIELDS = ["Designator", "Mid X", "Mid Y", "Layer", "Rotation"]
 GERBER_FORMAT = re.compile(r"%FSLAX\d(\d)Y\d\d\*%")
 COORDINATE = re.compile(r"([XY])(-?\d+(?:\.\d+)?)")
-LINKS = (
-    (
-        "PCBWay: files requested for assembly production",
-        "https://www.pcbway.com/helpcenter/pcb_assembly_ordering/What_files_are_requested_for_assembly_production_.html",
-    ),
-    (
-        "PCBWay: export Gerber, BOM and pick-and-place files in KiCad",
-        "https://www.pcbway.com/helpcenter/generate_gerber/How_to_Export_Gerber__BOM__and_Pick_and_Place_Files_in_KiCad_9_0.html",
-    ),
-)
 FIRMWARE_NOTES = {
     "pass": "Passed in emulation. This is not a measurement on hardware.",
     "exception": "Passed with reviewer exceptions. The excepted coverage was not verified.",
@@ -64,11 +124,16 @@ FIRMWARE_NOTES = {
     "skipped": "Optional: not run or not complete, so the firmware is not verified. No failed firmware runs.",
     "invalid": "Blocked: the firmware qualification is not trusted or not current.",
 }
-COORDINATE_NOTES = (
+UNITS_NOTE = "- Units: mm. X increases to the right; Y increases upward (Y = -design y)."
+ASSEMBLY_COORDINATE_NOTES = (
     "- Origin: the board's top-left corner, shared by the Gerber, drill and placement (CPL) files (design 0,0).",
-    "- Units: mm. X increases to the right; Y increases upward (Y = -design y).",
+    UNITS_NOTE,
     "- Rotation: degrees as KiCad's position export writes it (Rotation = -design rotation, modulo 360).",
-    "- Mid X and Mid Y are KiCad footprint anchor coordinates, not necessarily component centers; off-center anchors can cause misplacement.",
+    "- Mid X and Mid Y are KiCad footprint anchor coordinates, not necessarily component centers; off-center anchors can cause misplacement. Resolving the sourced placement-origin decision affirms the assembler accepts these anchors, including off-center anchors, as its placement datum for every footprint.",
+)
+BARE_BOARD_COORDINATE_NOTES = (
+    "- Origin: the board's top-left corner, shared by the Gerber and drill files (design 0,0).",
+    UNITS_NOTE,
 )
 FIXED_GERBER_EXTENSIONS = {
     "F_Mask": "gts",
@@ -88,7 +153,7 @@ def prepare(
     approval_reasons: list[str] | None = None,
     decisions: dict | None = None,
 ) -> list[str]:
-    """Write the PCBWay checklist; return blocking reasons and archive only when eligible.
+    """Write the checklist; return blocking reasons and archive only when eligible.
 
     `report` is the fresh qualification run from this manufacturing attempt. It is the
     trusted linkage: the archived simulation.json must equal it exactly.
@@ -105,8 +170,9 @@ def prepare(
     reasons = [
         *_simulation_reasons(directory, design, revision, report, first_article=first_article is not None),
         *_firmware_reasons(design, revision, firmware, decisions=decisions),
-        *(_evidence_reasons(resolved) if first_article is not None else []),
-        *_finding_reasons(findings, resolved, automatic=first_article is None),
+        *(_evidence_reasons(design, resolved) if first_article is not None else []),
+        *_finding_reasons([finding for finding in findings if not _waived_finding(design, finding)], resolved,
+                          automatic=first_article is None),
         *_artifact_reasons(directory, design),
         *(approval_reasons or []),
     ]
@@ -120,7 +186,9 @@ def prepare(
                     and "message" in item and "code" in item
                     and f"finding {item['code']}: {item['message']}" not in reasons]
         advisory.extend(f"{identifier}: {label} has no verified record in this design."
-                        for identifier, label in REQUIRED_EVIDENCE.items() if identifier not in resolved)
+                        for identifier, label in (
+                            FABRICATION_EVIDENCE if target_of(design)["scope"] == "bare_board" else ALL_REQUIRED_EVIDENCE
+                        ).items() if identifier not in resolved)
         checklist += "\n## Advisory evidence and findings\n\n"
         checklist += "\n".join(f"- {_markdown_text(item)}" for item in advisory) or "- None."
         checklist += "\n\n## Release decisions\n\n"
@@ -242,7 +310,7 @@ def _cell(row: dict, column: str) -> str:
     return value
 
 
-def _gerber_names(layers: int) -> list[str]:
+def _gerber_names(layers: int, scope: str = "assembly") -> list[str]:
     copper = {
         "F_Cu": "gtl",
         "B_Cu": "gbl",
@@ -251,6 +319,7 @@ def _gerber_names(layers: int) -> list[str]:
     return [
         f"board-{layer}.{extension}"
         for layer, extension in {**copper, **FIXED_GERBER_EXTENSIONS}.items()
+        if scope != "bare_board" or layer not in ("F_Paste", "B_Paste")
     ]
 
 
@@ -277,12 +346,12 @@ def _axis_values(text: str, scale: float) -> dict[str, list[float]]:
 
 def _resolved_evidence(design: dict) -> set[str]:
     resolved = engineering.accepted_records(design)
-    if "pcbway-placement-origin" in resolved and not any(
-        entry.get("id") == "pcbway-placement-origin" and entry.get("status") == "resolved"
+    if "placement-origin" in resolved and not any(
+        entry.get("id") == "placement-origin" and entry.get("status") == "resolved"
         and _nonempty_text(entry.get("source")) and entry.get("category") == "decision"
         and _nonempty_text(entry.get("text")) for entry in design.get("evidence", [])
     ):
-        resolved.discard("pcbway-placement-origin")
+        resolved.discard("placement-origin")
     return resolved
 
 
@@ -491,10 +560,10 @@ def _evidence_reason(identifier: str) -> str:
     return f"evidence: {identifier} must be resolved with a source"
 
 
-def _evidence_reasons(resolved: set[str]) -> list[str]:
+def _evidence_reasons(design: dict, resolved: set[str]) -> list[str]:
     return [
         _evidence_reason(identifier)
-        for identifier in REQUIRED_EVIDENCE
+        for identifier in (FABRICATION_EVIDENCE if target_of(design)["scope"] == "bare_board" else ALL_REQUIRED_EVIDENCE)
         if identifier not in resolved
     ]
 
@@ -503,8 +572,16 @@ def required_evidence(design: dict) -> list[dict]:
     """Describe the package's required records and whether each is satisfied."""
     resolved = _resolved_evidence(design)
     return [{"id": identifier, "about": about,
-             "categories": ["decision"] if identifier == "pcbway-placement-origin" else None,
-             "satisfied": identifier in resolved} for identifier, about in REQUIRED_EVIDENCE.items()]
+             "categories": ["decision"] if identifier == "placement-origin" else None,
+             "satisfied": identifier in resolved} for identifier, about in (
+                 FABRICATION_EVIDENCE if target_of(design)["scope"] == "bare_board" else ALL_REQUIRED_EVIDENCE
+             ).items()]
+
+
+def _waived_finding(design: dict, finding: object) -> bool:
+    """Whether a finding is an open assembly record that a bare board does not need."""
+    return (isinstance(finding, dict) and isinstance(finding.get("evidence"), str)
+            and waived_on_bare_board(design, finding["evidence"]))
 
 
 def _finding_reasons(findings: list[dict], resolved: set[str], *, automatic: bool = False) -> list[str]:
@@ -521,7 +598,7 @@ def _finding_reasons(findings: list[dict], resolved: set[str], *, automatic: boo
                 code.startswith("open_") or code in SIMULATION_FINDINGS or code in {
                     WARNING_ONLY_CODE, "generic_symbols", "unlisted_pads", "footprint_review", "pin_driver_uncertain",
                     "unverified_assumptions", "no_validation_profile", "courtyard_overhang",
-                    "mask_web_narrow", "thermal_holes_under_paste", "pcbway_blocked", "failed_measurement",
+                    "mask_web_narrow", "thermal_holes_under_paste", "manufacturing_blocked", "failed_measurement",
                 }
             ):
                 continue
@@ -535,19 +612,55 @@ def _finding_reasons(findings: list[dict], resolved: set[str], *, automatic: boo
     return reasons
 
 
+def _board_size(design: dict) -> tuple[float, float] | None:
+    width, height = design.get("width"), design.get("height")
+    if (isinstance(width, (int, float)) and not isinstance(width, bool)
+            and isinstance(height, (int, float)) and not isinstance(height, bool)
+            and math.isfinite(width) and math.isfinite(height)):
+        return float(width), float(height)
+    return None
+
+
+def _placed_project_footprints(design: dict) -> list[str]:
+    """Names of the project footprints that placed components use; unused definitions do not count."""
+    return sorted({component["footprint"].removeprefix(PROJECT_FOOTPRINT) for component in design.get("components", [])
+                   if isinstance(component.get("footprint"), str)
+                   and component["footprint"].startswith(PROJECT_FOOTPRINT)})
+
+
 def _artifact_reasons(directory: Path, design: dict) -> list[str]:
     layers = design.get("layers")
     if layers not in (2, 4):
         return ["design: layers must be 2 or 4"]
+    target = target_of(design)
+    spec = PROFILES[target["profile"]]
+    scope = target["scope"]
+    minimum = spec.min_assembly_board_mm if scope == "assembly" else spec.min_board_mm
     reasons = []
-    for name in _gerber_names(layers):
+    size = _board_size(design)
+    if size is None:
+        reasons.append("design: width and height are required")
+    elif min(size) < minimum:
+        reasons.append(f"board: minimum dimension is {minimum:g} mm")
+    for path in directory.glob("*.drl"):
+        text = _read_text(path) or ""
+        if any(float(value) < spec.min_drill_mm for value in re.findall(r"T\d+(?:F\d+|S\d+)*C([0-9.]+)", text)):
+            reasons.append(f"drill: {path.name} has a tool below {spec.min_drill_mm:g} mm")
+    footprints = design.get("project_footprints") or {}
+    for name in _placed_project_footprints(design):
+        for pad in footprints.get(name, {}).get("pads", []):
+            drill = pad.get("drill")
+            if isinstance(drill, (int, float)) and drill > 0 and drill < spec.min_drill_mm:
+                reasons.append(f"drill: {PROJECT_FOOTPRINT}{name} pad {pad.get('number')} below {spec.min_drill_mm:g} mm")
+    for name in _gerber_names(layers, scope):
         reasons.extend(_gerber_reasons(directory, name, layers))
     reasons.extend(_drill_reasons(directory, design))
     reasons.extend(_outline_reasons(directory, design))
-    if not _valid_assembly_pdf(directory / "assembly.pdf"):
-        reasons.append("assembly: assembly.pdf missing or not a PDF")
-    reasons.extend(_bom_reasons(directory, design))
-    reasons.extend(_placement_reasons(directory, design))
+    if scope == "assembly":
+        if not _valid_assembly_pdf(directory / "assembly.pdf"):
+            reasons.append("assembly: assembly.pdf missing or not a PDF")
+        reasons.extend(_bom_reasons(directory, design))
+        reasons.extend(_placement_reasons(directory, design))
     return reasons
 
 
@@ -663,11 +776,15 @@ def _outline_reasons(directory: Path, design: dict) -> list[str]:
     values = _axis_values(text, scale=10 ** int(match.group(1)))
     if not values["X"] or not values["Y"]:
         return ["outline: board-Edge_Cuts.gm1 has no coordinates"]
+    size = _board_size(design)
+    if size is None:
+        return ["design: width and height are required"]
+    width, height = size
     expected = (
         math.isclose(min(values["X"]), 0, abs_tol=BOARD_TOLERANCE_MM)
-        and math.isclose(max(values["X"]), design["width"], abs_tol=BOARD_TOLERANCE_MM)
+        and math.isclose(max(values["X"]), width, abs_tol=BOARD_TOLERANCE_MM)
         and math.isclose(
-            min(values["Y"]), -design["height"], abs_tol=BOARD_TOLERANCE_MM
+            min(values["Y"]), -height, abs_tol=BOARD_TOLERANCE_MM
         )
         and math.isclose(max(values["Y"]), 0, abs_tol=BOARD_TOLERANCE_MM)
     )
@@ -681,10 +798,14 @@ def _outline_reasons(directory: Path, design: dict) -> list[str]:
 def _within_board(values: dict[str, list[float]], design: dict) -> bool:
     if not values["X"] or not values["Y"]:
         return True
+    size = _board_size(design)
+    if size is None:
+        return False
+    width, height = size
     return (
         min(values["X"]) >= -BOARD_TOLERANCE_MM
-        and max(values["X"]) <= design["width"] + BOARD_TOLERANCE_MM
-        and min(values["Y"]) >= -design["height"] - BOARD_TOLERANCE_MM
+        and max(values["X"]) <= width + BOARD_TOLERANCE_MM
+        and min(values["Y"]) >= -height - BOARD_TOLERANCE_MM
         and max(values["Y"]) <= BOARD_TOLERANCE_MM
     )
 
@@ -760,7 +881,10 @@ def _component_placement_reasons(
 ) -> list[str]:
     ref, x, y = component["ref"], component["x"], component["y"]
     reasons = []
-    if not (0 <= x <= design["width"] and 0 <= y <= design["height"]):
+    size = _board_size(design)
+    if size is None:
+        reasons.append("design: width and height are required")
+    elif not (0 <= x <= size[0] and 0 <= y <= size[1]):
         reasons.append(f"placement: {ref} is outside the board")
     if row is None:
         return reasons
@@ -822,7 +946,7 @@ def _cpl_rows(design: dict) -> list[dict]:
 
 def _csv_bytes(fieldnames: list[str], rows: list[dict]) -> bytes:
     buffer = io.StringIO()
-    writer = csv.DictWriter(buffer, fieldnames=fieldnames, lineterminator="\n")
+    writer = csv.DictWriter(buffer, fieldnames=fieldnames, lineterminator="\n", extrasaction="ignore")
     writer.writeheader()
     writer.writerows(rows)
     return buffer.getvalue().encode()
@@ -838,6 +962,16 @@ def _checklist(design: dict, revision: str, reasons: list[str], firmware: dict |
     from .firmware.inventory import accepted_chips, non_programmable
 
     eligible = not reasons
+    target = target_of(design)
+    spec = PROFILES[target["profile"]]
+    assembly = target["scope"] == "assembly"
+    review_scope = "fabrication and assembly" if assembly else "fabrication"
+    excluded_section = [
+        "## Board-only features excluded from BOM and placement",
+        "",
+        *([f'- {_markdown_text(ref)}' for ref in excluded_components(design)] or ["- None."]),
+        "",
+    ] if assembly else []
     declarations = [
         f'- {part["ref"]}: design states {part["mpn"]} is non-programmable: '
         f'{_markdown_text(part["reason"])}. Source: {_markdown_text(part["source"])} (not checked by Trace).'
@@ -856,16 +990,18 @@ def _checklist(design: dict, revision: str, reasons: list[str], firmware: dict |
             )
         catalog_lines.append("")
     lines = [
-        "# PCBWay readiness checklist",
+        "# Manufacturing readiness checklist",
         "",
         f"- Revision: `{revision or 'missing'}`",
+        f"- Profile: {spec.label}",
+        *([f'- Vendor: {_markdown_text(target["vendor"])}'] if target["vendor"] else []),
         f"- Design digest: `{design_digest(design)}`",
         f"- Status: **{'eligible for submission' if eligible else 'blocked'}**",
         f"- Submission archive: `{SUBMISSION}`"
         if eligible
         else "- Submission archive: not created",
         "",
-        "No order has been placed. Trace never submits. Unverified fabrication and assembly evidence remains advisory.",
+        f"No order has been placed. Trace never submits. Unverified {review_scope} evidence remains advisory.",
         "",
         "## Blockers",
         "",
@@ -879,27 +1015,24 @@ def _checklist(design: dict, revision: str, reasons: list[str], firmware: dict |
         "",
         *(declarations or ["- None."]),
         "",
-        "## Board-only features excluded from BOM and placement",
-        "",
-        *([f'- {_markdown_text(component["ref"])}' for component in design["components"]
-           if component.get("assembly") == "board-only"] or ["- None."]),
-        "",
+        *excluded_section,
         *catalog_lines,
         "## Coordinates",
         "",
-        "Gerber, drill and placement (CPL) files share one frame.",
+        "Gerber, drill and placement (CPL) files share one frame." if assembly
+        else "Gerber and drill files share one frame.",
         "",
-        *COORDINATE_NOTES,
+        *(ASSEMBLY_COORDINATE_NOTES if assembly else BARE_BOARD_COORDINATE_NOTES),
         "",
         "## Service choices",
         "",
-        "- Fabrication only: Gerber and drill files.",
-        "- Fabrication and assembly: adds BOM, placement (CPL) and assembly PDF. Requires no blockers.",
-        "- Choose the service on PCBWay yourself; Trace does not order.",
+        *(["- Fabrication and assembly: includes BOM, placement (CPL) and assembly PDF. Requires no blockers."]
+          if assembly else ["Bare-board fabrication only: no BOM, placement file or assembly checks were run."]),
+        "- Choose the service yourself; Trace does not order.",
         "",
         "## Links",
         "",
-        *[f"- [{label}]({url})" for label, url in LINKS],
+        *[f"- [{label}]({url})" for label, url in spec.links],
         "",
     ]
     return "\n".join(lines)
@@ -925,14 +1058,16 @@ def _decision_lines(decisions: dict) -> str:
 
 def _write_submission(directory: Path, design: dict, first_article: dict | None = None,
                       exploratory: list[str] | None = None, decisions: dict | None = None) -> None:
-    sources = [
-        *_gerber_names(design["layers"]),
-        *_drill_names(directory),
-        "assembly.pdf",
-    ]
+    target = target_of(design)
+    spec = PROFILES[target["profile"]]
+    sources = [*_gerber_names(design["layers"], target["scope"]), *_drill_names(directory)]
+    if target["scope"] == "assembly":
+        sources.append("assembly.pdf")
     files = {name: (directory / name).read_bytes() for name in sources}
-    files["pcbway-bom.csv"] = _csv_bytes(BOM_FIELDS, _bom_rows(design))
-    files["pcbway-cpl.csv"] = _csv_bytes(CPL_FIELDS, _cpl_rows(design))
+    if target["scope"] == "assembly":
+        rows = [{**row, "Comment": row["Value"]} for row in _bom_rows(design)]
+        files["bom.csv"] = _csv_bytes(list(spec.bom_fields), rows)
+        files["positions.csv"] = _csv_bytes(CPL_FIELDS, _cpl_rows(design))
     files[CHECKLIST] = (directory / CHECKLIST).read_bytes()
     if first_article is not None:
         files["first-article.json"] = json.dumps({

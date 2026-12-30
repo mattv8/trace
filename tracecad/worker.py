@@ -608,26 +608,29 @@ class _Job:
             page.unlink(missing_ok=True)
 
     def manufacturing(self, layers: int) -> None:
+        design = json.loads((self.work / "design.json").read_text())
+        is_assembly = ((design.get("fabrication") or {}).get("scope") or "assembly") == "assembly"
+        shutil.copyfile(self.work / "design.json", self.artifacts / "design.json")
         copper = ["F.Cu", *(f"In{i}.Cu" for i in range(1, layers - 1)), "B.Cu"]
-        layers_arg = ",".join([*copper, "F.Mask", "B.Mask", "F.Silkscreen", "B.Silkscreen", "F.Paste", "B.Paste", "Edge.Cuts"])
+        paste = ["F.Paste", "B.Paste"] if is_assembly else []
+        layers_arg = ",".join([*copper, "F.Mask", "B.Mask", "F.Silkscreen", "B.Silkscreen", *paste, "Edge.Cuts"])
         for name, args, suffix in [
             ("gerbers", ["pcb", "export", "gerbers", "--layers", layers_arg, "board.kicad_pcb"], ".gtl"),
             ("drills", ["pcb", "export", "drill", "board.kicad_pcb"], ".drl"),
         ]:
             for path in self.export_dir(args, name, suffix):
                 shutil.copyfile(path, self.artifacts / path.name)
-        self.export(["pcb", "export", "pos", "--format", "csv", "--units", "mm", "board.kicad_pcb"], "position.csv")
-        design = json.loads((self.work / "design.json").read_text())
-        shutil.copyfile(self.work / "design.json", self.artifacts / "design.json")
-        with (self.artifacts / "bom.csv").open("w", newline="", encoding="utf-8") as handle:
-            writer = csv.writer(handle)
-            writer.writerow(["Reference", "Value", "Footprint", "MPN"])
-            for component in design.get("components", []):
-                if component.get("assembly") == "board-only":
-                    continue
-                cells = [str(component.get(key, "")) for key in ("ref", "value", "footprint", "mpn")]
-                writer.writerow(["'" + cell if cell.lstrip(" ").startswith(("=", "+", "-", "@", "\t", "\r", "\n")) else cell for cell in cells])
-        self._assembly_drawing(design.get("silkscreen", []))
+        if is_assembly:
+            self.export(["pcb", "export", "pos", "--format", "csv", "--units", "mm", "board.kicad_pcb"], "position.csv")
+            with (self.artifacts / "bom.csv").open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["Reference", "Value", "Footprint", "MPN"])
+                for component in design.get("components", []):
+                    if component.get("assembly") == "board-only":
+                        continue
+                    cells = [str(component.get(key, "")) for key in ("ref", "value", "footprint", "mpn")]
+                    writer.writerow(["'" + cell if cell.lstrip(" ").startswith(("=", "+", "-", "@", "\t", "\r", "\n")) else cell for cell in cells])
+            self._assembly_drawing(design.get("silkscreen", []))
         self.export(["pcb", "export", "step", "board.kicad_pcb"], "board.step")
 
 

@@ -4,6 +4,7 @@ from collections import Counter
 import pytest
 
 from tracecad.cli import example
+from tracecad.fabrication import required_evidence
 from tracecad.jobs import Jobs
 from tracecad.manufacturing import qualify
 from tracecad.store import Store
@@ -83,7 +84,7 @@ def test_project_evidence_required_before_and_after_export(project):
         {"id": f"requirement-{index}", "about": f"Requirement {index}", "categories": ["decision"],
          "required": index < 5} for index in range(6)
     ]}
-    design["evidence"] = [record("pcbway-placement-origin", "decision", "open")]
+    design["evidence"] = [record("placement-origin", "decision", "open")]
     revision = store.save(design, revision)["revision"]
 
     def items():
@@ -98,26 +99,26 @@ def test_project_evidence_required_before_and_after_export(project):
         assert item["project_required"] is (index < 5)
         assert item["profile_required"] is None
         assert item["accepts_sources"] == ["project_rule"]
-    origin = rows["pcbway-placement-origin"]
+    origin = rows["placement-origin"]
     assert origin["accepts"] == ["decision"]
     assert origin["accepts_sources"] == ["profile"]
     assert origin["profile_required"] is None
 
     design = store.inspect("board")["design"]
     design["rules"]["evidence"].append(
-        {"id": "pcbway-placement-origin", "about": "Origin", "categories": ["decision"]}
+        {"id": "placement-origin", "about": "Origin", "categories": ["decision"]}
     )
     revision = store.save(design, revision)["revision"]
     _, rows = items()
-    assert rows["pcbway-placement-origin"]["accepts_sources"] == ["project_rule", "profile"]
-    assert rows["pcbway-placement-origin"]["project_required"] is True
+    assert rows["placement-origin"]["accepts_sources"] == ["project_rule", "profile"]
+    assert rows["placement-origin"]["project_required"] is True
 
     gate = {"status": "blocked", "steps": [], "blockers": [], "required_evidence": [
-        {"id": "pcbway-placement-origin", "about": "Origin", "categories": ["decision"], "satisfied": False}
+        {"id": "placement-origin", "about": "Origin", "categories": ["decision"], "satisfied": False}
     ]}
     save_job(store, revision, kind="manufacturing", gate=gate)
     _, rows = items()
-    assert rows["pcbway-placement-origin"]["profile_required"] is True
+    assert rows["placement-origin"]["profile_required"] is True
     assert rows["requirement-0"]["profile_required"] is False
 
     design = store.inspect("board")["design"]
@@ -125,7 +126,7 @@ def test_project_evidence_required_before_and_after_export(project):
     store.save(design, revision)
     result, rows = items()
     assert result["package"]["state"] == "not_run"
-    origin = rows["pcbway-placement-origin"]
+    origin = rows["placement-origin"]
     assert origin["project_required"] is True
     assert origin["profile_required"] is None
     assert origin["accepts_sources"] == ["project_rule", "profile"]
@@ -134,7 +135,7 @@ def test_project_evidence_required_before_and_after_export(project):
 def test_profile_categories_refuse_wrong_pre_export_record():
     from tracecad.review import _items
 
-    design = {"evidence": [record("pcbway-placement-origin", "datasheet")]}
+    design = {"evidence": [record("placement-origin", "datasheet")]}
     item = _items({"design": design}, [], None, {}, True)[0]
     assert item["accepts"] == ["decision"]
     assert item["why"] == "refused"
@@ -144,11 +145,11 @@ def test_profile_categories_refuse_wrong_pre_export_record():
 def test_empty_category_intersection_is_not_blamed_on_one_rule():
     from tracecad.review import _items
 
-    design = {"rules": {"evidence": [{"id": "pcbway-placement-origin", "about": "Origin", "categories": ["datasheet"]}]},
-              "evidence": [record("pcbway-placement-origin", "decision")]}
-    gate = {"required_evidence": [{"id": "pcbway-placement-origin", "about": "Origin",
+    design = {"rules": {"evidence": [{"id": "placement-origin", "about": "Origin", "categories": ["datasheet"]}]},
+              "evidence": [record("placement-origin", "decision")]}
+    gate = {"required_evidence": [{"id": "placement-origin", "about": "Origin",
                                    "categories": ["decision"], "satisfied": False}]}
-    item = next(row for row in _items({"design": design}, [], gate, {}, True) if row["id"] == "pcbway-placement-origin")
+    item = next(row for row in _items({"design": design}, [], gate, {}, True) if row["id"] == "placement-origin")
     assert item["accepts"] == []
     assert (item["why"], item["refusal"]) == ("refused", "no category resolves it")
 
@@ -180,7 +181,7 @@ def test_first_article_package_is_not_a_production_submission(project):
     store, _, revision = project
     gate = {"status": "eligible", "release": "first_article", "steps": [], "blockers": [],
             "actions": [{"step": "checks", "action": "Review"}],
-            "required_evidence": [], "submission_files": ["pcbway-first-article.zip"]}
+            "required_evidence": [], "submission_files": ["manufacturing-first-article.zip"]}
     package = _package(store, "board", revision, {"status": "ready", "gate": gate}, [], [])
     assert package["output"] == "first article"
     assert package["actions"] == gate["actions"]
@@ -548,7 +549,7 @@ def test_real_gates_and_findings_are_accounted_for(tmp_path, monkeypatch, case, 
     if case in {"required-open", "required-wrong", "required-resolved"}:
         category = "datasheet" if case == "required-wrong" else "decision"
         status = "open" if case == "required-open" else "resolved"
-        design["evidence"].append(record("pcbway-placement-origin", category, status))
+        design["evidence"].append(record("placement-origin", category, status))
     store = Store(tmp_path / "store")
     jobs = Jobs(store)
     revision = store.save(design, None)["revision"]
@@ -781,3 +782,31 @@ def test_release_coverage_keeps_affected_benches(project):
     reports(folder)
     item = next(item for item in read(store, jobs, "board")["items"] if item["id"] == "release-coverage")
     assert item["findings"][0]["benches"] == ["power"]
+
+
+def test_placement_origin_requires_a_decision_record():
+    evidence = {item["id"]: item for item in required_evidence({"components": [], "evidence": []})}
+    assert evidence["placement-origin"]["categories"] == ["decision"]
+
+
+def test_bare_board_scope_requires_only_fabrication_evidence():
+    design = {"components": [], "evidence": [], "fabrication": {"profile": "generic", "scope": "bare_board"}}
+    assert {item["id"] for item in required_evidence(design)} == {"board-stackup", "land-patterns", "pinout-polarity"}
+
+
+def test_bare_board_open_assembly_records_are_not_review_items(project):
+    from tracecad.review import read
+
+    store, jobs, revision = project
+    design = store.inspect("board")["design"]
+    design["fabrication"] = {"profile": "generic", "scope": "bare_board"}
+    kept = [entry for entry in design["evidence"] if entry["id"] not in {"assembly-process", "placement-origin"}]
+    design["evidence"] = [*kept, {"id": "assembly-process", "category": "decision", "status": "open",
+                                  "text": "Assembly process not reviewed"},
+                          {"id": "placement-origin", "category": "decision", "status": "open",
+                           "text": "Placement origin not reviewed"}]
+    revision = store.save(design, revision)["revision"]
+    result = read(store, jobs, "board", revision)
+    assert not {item["id"] for item in result["items"]} & {"assembly-process", "placement-origin"}
+    stored = {entry["id"]: entry["status"] for entry in store.inspect("board", revision)["design"]["evidence"]}
+    assert stored["assembly-process"] == stored["placement-origin"] == "open"

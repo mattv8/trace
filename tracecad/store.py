@@ -103,11 +103,15 @@ def _modified_at(directory):
         return None
 
 
+FABRICATION_REOPEN_PREFIXES = ("overhang-", "assembly-mask-", "assembly-holes-", "assembly-export-")
+
+
 def reopens(identifier: str, ruled: Collection[str]) -> bool:
     """Say whether a design change reopens this record."""
-    return (identifier in {"engineering-review", "pin-review"} or identifier in ruled
-            or identifier.startswith(("pcbway-", "overhang-", "footprint-",
-                                      "assembly-mask-", "assembly-holes-", "assembly-export-")))
+    from .fabrication import ALL_REQUIRED_EVIDENCE
+
+    return (identifier in {"engineering-review", "pin-review", *ALL_REQUIRED_EVIDENCE} or identifier in ruled
+            or identifier.startswith((*FABRICATION_REOPEN_PREFIXES, "footprint-")))
 
 
 def _footprint_reviews(design: dict) -> set[str]:
@@ -124,6 +128,7 @@ def _footprint_reviews(design: dict) -> set[str]:
 def _reopen_reviews(design: dict, previous: Path, *, source_changed=False) -> dict:
     from .engine import Design
     from .engineering import evidence_rules, reopened_ids
+    from .fabrication import ALL_REQUIRED_EVIDENCE
 
     current = Design.model_validate(design).model_dump(mode="json", exclude_none=True)
     prior = _read_json(previous / "design.json")
@@ -136,11 +141,16 @@ def _reopen_reviews(design: dict, previous: Path, *, source_changed=False) -> di
             entry for entry in current["evidence"]
             if not (entry["id"] in retired and entry["category"] == "decision" and entry in prior["evidence"])
         ]
-    if source_changed or any(current.get(key) != prior.get(key) for key in current.keys() | prior.keys()
-                             if key not in UNREVIEWED_KEYS):
+    changed_keys = {key for key in current.keys() | prior.keys()
+                    if key not in UNREVIEWED_KEYS and current.get(key) != prior.get(key)}
+    if source_changed or changed_keys:
         reopened = reopened_ids(current) | reopened_ids(prior)
         for entry in current["evidence"]:
-            if reopens(entry["id"], reopened) and entry.get("result") != "fail":
+            identifier = entry["id"]
+            target_only = not source_changed and changed_keys == {"fabrication"}
+            should_reopen = (identifier in ALL_REQUIRED_EVIDENCE or identifier.startswith(FABRICATION_REOPEN_PREFIXES)
+                             if target_only else reopens(identifier, reopened))
+            if should_reopen and entry.get("result") != "fail":
                 entry["status"] = "open"
                 entry.pop("result", None)
     return current

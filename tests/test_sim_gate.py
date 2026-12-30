@@ -9,8 +9,8 @@ from types import SimpleNamespace
 import pytest
 from coupling_fixtures import coupling
 
+from tracecad import fabrication, manufacturing
 from tracecad import jobs as jobs_module
-from tracecad import manufacturing, pcbway
 from tracecad.qualification import design_digest
 from tracecad.sim import models
 from tracecad.sim import qualification as gate
@@ -1250,14 +1250,14 @@ def test_general_design_clears_no_validation_profile_with_review():
 
 
 def test_manufacturing_gate_names_file_blockers(tmp_path, monkeypatch):
-    from tracecad import manufacturing, pcbway, qualification
+    from tracecad import fabrication, manufacturing, qualification
 
     design = base_design()
     monkeypatch.setattr(qualification, "simulate", lambda *_: {"blockers": [], "passed": True})
-    monkeypatch.setattr(pcbway, "prepare", lambda *_args, **_kwargs: ["file: missing board"])
-    monkeypatch.setattr(pcbway, "_firmware_reasons", lambda *_, **__: [])
+    monkeypatch.setattr(fabrication, "prepare", lambda *_args, **_kwargs: ["file: missing board"])
+    monkeypatch.setattr(fabrication, "_firmware_reasons", lambda *_, **__: [])
     result = manufacturing.qualify(tmp_path, design, "revision", [])
-    [file] = [item for item in result["blockers"] if item["step"] == "pcbway_rules"]
+    [file] = [item for item in result["blockers"] if item["step"] == "manufacturing_rules"]
     assert "missing board" in file["message"]
 
 
@@ -1390,14 +1390,14 @@ def test_recheck_detects_compiled_drift_at_download(policy, service, monkeypatch
     assert gate.recheck_first_article(design)
 
 
-def test_general_report_without_fresh_run_is_rejected_by_pcbway(policy, service, tmp_path):
+def test_general_report_without_fresh_run_is_rejected_by_fabrication(policy, service, tmp_path):
     design = base_design()
     policy([approval(design)])
     fresh = gate.qualify(design, REVISION)
     directory = tmp_path / "artifacts"
     directory.mkdir()
     (directory / "simulation.json").write_text(json.dumps(fresh))
-    reasons = pcbway.prepare(directory, design, REVISION, [])
+    reasons = fabrication.prepare(directory, design, REVISION, [])
     assert "simulation: fresh qualification report required" in reasons
 
 
@@ -1408,7 +1408,7 @@ def test_archived_report_must_equal_the_fresh_run(policy, service, tmp_path):
     directory = tmp_path / "artifacts"
     directory.mkdir()
     (directory / "simulation.json").write_text(json.dumps({**fresh, "passed": True, "runs": []}))
-    reasons = pcbway.prepare(directory, design, REVISION, [], report=fresh)
+    reasons = fabrication.prepare(directory, design, REVISION, [], report=fresh)
     assert "simulation: archived report does not match the fresh qualification run" in reasons
 
 
@@ -1419,7 +1419,7 @@ def test_matching_fresh_run_passes_simulation_gate(policy, service, tmp_path):
     directory = tmp_path / "artifacts"
     directory.mkdir()
     (directory / "simulation.json").write_text(json.dumps(fresh, allow_nan=False, indent=2))
-    reasons = pcbway.prepare(directory, design, REVISION, [], report=fresh)
+    reasons = fabrication.prepare(directory, design, REVISION, [], report=fresh)
     assert not [reason for reason in reasons if reason.startswith("simulation:")]
 
 
@@ -1466,14 +1466,14 @@ def general_download(tmp_path, design, *, archived_report=None):
     job = jobs.submit("project", store.revision, "manufacturing")
     folder = store.job_dir("project", job["id"])
     (folder / "files").mkdir()
-    archive = folder / "files" / "pcbway-submission.zip"
+    archive = folder / "files" / "manufacturing-submission.zip"
     archive.write_bytes(b"fixture")
     report = folder / "files" / "simulation.json"
     simulation = gate.qualify(design, REVISION) if archived_report is None else archived_report
     report.write_text(json.dumps(simulation, allow_nan=False, indent=2))
     firmware = jobs._firmware("project", store.revision)
     assert firmware["evaluation"]["status"] == "not-applicable"
-    steps = ["checks", "simulation", "firmware", "pcbway_rules", "review_package", "submission_package"]
+    steps = ["checks", "simulation", "firmware", "manufacturing_rules", "review_package", "submission_package"]
     gate_record = {
         "job_id": job["id"], "status": "eligible", "revision": store.revision,
         "steps": [{"id": key, "status": "pass", "revision": store.revision} for key in steps],
@@ -1481,6 +1481,7 @@ def general_download(tmp_path, design, *, archived_report=None):
         "submission_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
         "simulation_sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
         "firmware": firmware["evaluation"], "firmware_binding": firmware,
+        "fabrication": fabrication.target_of(design),
     }
     job.update(status="ready", files=[archive.name, report.name], gate=gate_record)
     (folder / "job.json").write_text(json.dumps(job))
@@ -1558,7 +1559,7 @@ def test_open_submission_refuses_archive_that_omits_the_declared_study_exclusion
     archived_report["design_sha256"] = design_digest(design)
     jobs, job, _, _, _ = general_download(tmp_path, design, archived_report=archived_report)
 
-    with pytest.raises(FileNotFoundError, match=r"pcbway-submission\.zip"), jobs.open_submission("project", job["id"]):
+    with pytest.raises(FileNotFoundError, match=r"manufacturing-submission\.zip"), jobs.open_submission("project", job["id"]):
         pass
 
 
@@ -1634,7 +1635,7 @@ def test_review_archive_keeps_legacy_design_json_and_excludes_private_files(tmp_
     for name in ("board.drl", "simulation.json", "board-F_Cu.gtl", "pcb-F_Cu.svg", "secret.txt", "design.json"):
         (directory / name).write_text("x")
     manufacturing.package_review(directory, [])
-    with zipfile.ZipFile(directory / "pcbway-review.zip") as archive:
+    with zipfile.ZipFile(directory / "manufacturing-review.zip") as archive:
         names = set(archive.namelist())
     assert {"board.drl", "simulation.json", "board-F_Cu.gtl", "pcb-F_Cu.svg", "design.json", "manifest.json"} <= names
     assert "secret.txt" not in names
