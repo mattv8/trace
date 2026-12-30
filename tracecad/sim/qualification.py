@@ -308,6 +308,38 @@ def _parts(design: dict, spec: SimulationSpec) -> list[_Part]:
     return parts
 
 
+@dataclass(frozen=True)
+class _ParameterOverride:
+    name: str
+    fact: dict
+    basis: str
+    overrides: list
+    low: object
+    high: object
+    outside: list
+
+
+def _parameter_overrides(part, spec):
+    characterization = part.manifest.get("characterization")
+    characterization = characterization if isinstance(characterization, dict) else {}
+    facts = characterization.get("facts")
+    facts = facts if isinstance(facts, dict) else {}
+    assumptions = characterization.get("assumptions")
+    assumptions = assumptions if isinstance(assumptions, dict) else {}
+    overrides = [(part.binding.parameters, {"kind": "binding"})]
+    overrides.extend((corner.parameters.get(part.ref, {}),
+                      {"kind": "corner", "bench": bench.id, "corner": corner.id})
+                     for bench in spec.testbenches for corner in bench.corners)
+    for name in sorted({name for values, _ in overrides for name in values}):
+        fact = facts.get(name, assumptions.get(name))
+        if not isinstance(fact, dict):
+            continue
+        low, high = fact.get("min", fact.get("low")), fact.get("max", fact.get("high"))
+        outside = [values[name] for values, _ in overrides if name in values and _finite(values[name])
+                   and ((_finite(low) and values[name] < low) or (_finite(high) and values[name] > high))]
+        yield _ParameterOverride(name, fact, "fact" if name in facts else "assumption", overrides, low, high, outside)
+
+
 def release_warnings(design: dict) -> list[dict]:
     """Classify model corrections and explicit overrides without running a solver."""
     spec, _ = _spec(design)
@@ -322,26 +354,136 @@ def release_warnings(design: dict) -> list[dict]:
         if isinstance(correction, dict) and isinstance(correction.get("message"), str):
             warnings.append({"id": f"simulation:limitation-correction:{part.ref}", "kind": "simulation",
                              "title": f"{part.ref} model limitation correction", "detail": correction["message"]})
-        characterization = part.manifest.get("characterization")
-        characterization = characterization if isinstance(characterization, dict) else {}
-        facts = characterization.get("facts")
-        facts = facts if isinstance(facts, dict) else {}
-        assumptions = characterization.get("assumptions")
-        assumptions = assumptions if isinstance(assumptions, dict) else {}
-        overrides = [part.binding.parameters]
-        overrides.extend(corner.parameters.get(part.ref, {}) for bench in spec.testbenches for corner in bench.corners)
-        for name in sorted({name for values in overrides for name in values}):
-            fact = facts.get(name, assumptions.get(name))
-            if not isinstance(fact, dict):
-                continue
-            low, high = fact.get("min", fact.get("low")), fact.get("max", fact.get("high"))
-            outside = [values[name] for values in overrides if name in values and _finite(values[name])
-                       and ((_finite(low) and values[name] < low) or (_finite(high) and values[name] > high))]
-            if outside:
-                warnings.append({"id": f"simulation:parameter:{part.ref}:{name}", "kind": "simulation",
-                                 "title": f"{part.ref} {name} outside model range",
-                                 "detail": f"Explicit values {outside} exceed the documented range {low} to {high}."})
+        for entry in _parameter_overrides(part, spec):
+            if entry.outside:
+                warnings.append({"id": f"simulation:parameter:{part.ref}:{entry.name}", "kind": "simulation",
+                                 "title": f"{part.ref} {entry.name} outside model range",
+                                 "detail": f"Explicit values {entry.outside} exceed the documented range "
+                                           f"{entry.low} to {entry.high}."})
     return warnings
+
+
+def _range_visual(part, entry, label):
+    name, fact, overrides, raw_low, raw_high, outside = (
+        entry.name, entry.fact, entry.overrides, entry.low, entry.high, entry.outside)
+    low = float(raw_low) if _finite(raw_low) else None
+    high = float(raw_high) if _finite(raw_high) else None
+    raw_typ = fact.get("typ", fact.get("nominal"))
+    typical = float(raw_typ) if _finite(raw_typ) else None
+    if not outside or (low is None and high is None) or (low is not None and high is not None and low > high):
+        return None
+    points = {}
+    for values, origin in overrides:
+        value = values.get(name)
+        if not _finite(value):
+            continue
+        value = float(value)
+        position = "below" if low is not None and value < low else (
+            "above" if high is not None and value > high else "inside")
+        points.setdefault(value, {"value": value, "position": position, "origins": []})["origins"].append(origin)
+    return {"type": "parameter_range", "ref": part.ref, "part_label": label, "parameter": name,
+            "unit": str(fact.get("unit") or ""), "basis": entry.basis,
+            "low": low, "typical": typical, "high": high,
+            "points": sorted(points.values(), key=lambda p: ({"below": 0, "above": 1, "inside": 2}[p["position"]],
+                                                             p["value"]))}
+
+
+def _slope_visual(part, spec, label):
+    defaults = part.manifest.get("parameters") or {}
+    base = defaults | part.binding.parameters
+    device = models.DEVICES.get(part.manifest["kind"])
+    validate = getattr(device, "validate", None)
+    if callable(validate):
+        try:
+            validate(base)
+        except (ValueError, TypeError):
+            return None
+    frequency, peak = base.get("switching_frequency"), base.get("peak_limit")
+    assumption = ((part.manifest.get("characterization") or {}).get("assumptions") or {}).get("slope_compensation") or {}
+    if not (isinstance(assumption, dict) and _finite(frequency) and frequency > 0 and _finite(peak) and peak > 0
+            and _finite(assumption.get("nominal")) and _finite(assumption.get("high"))):
+        return None
+    period = 1.0 / float(frequency)
+    reference, upper = float(assumption["nominal"]) * period, float(assumption["high"]) * period
+    if not all(_finite(v) for v in (period, reference, upper)):
+        return None
+    slopes = {}
+
+    def add(value, freq, origin):
+        per_period = float(value) / float(freq)
+        if not _finite(per_period):
+            return
+        key = (round(float(value), 9), round(per_period, 9))
+        slopes.setdefault(key, {"slope_a_per_s": float(value), "slope_a_per_period": per_period,
+                                "origins": []})["origins"].append(origin)
+
+    binding = part.binding.parameters
+    if "slope_compensation" in binding and _finite(binding["slope_compensation"]):
+        add(binding["slope_compensation"], frequency, {"kind": "binding"})
+    elif "slope_compensation" in defaults and _finite(defaults["slope_compensation"]):
+        add(defaults["slope_compensation"], frequency, {"kind": "default"})
+    for bench in spec.testbenches:
+        for corner in bench.corners:
+            params = corner.parameters.get(part.ref, {})
+            if "slope_compensation" in params or "switching_frequency" in params:
+                if callable(validate):
+                    try:
+                        validate(base | params)
+                    except (ValueError, TypeError):
+                        continue
+                slope = params["slope_compensation"] if "slope_compensation" in params else base.get("slope_compensation")
+                freq = params.get("switching_frequency", frequency)
+                if _finite(slope) and _finite(freq) and freq > 0:
+                    add(slope, freq, {"kind": "corner", "bench": bench.id, "corner": corner.id})
+    valley = base.get("valley_limit")
+    return {"type": "converter_slope", "ref": part.ref, "part_label": label,
+            "switching_frequency_hz": float(frequency), "period_s": period, "peak_limit_a": float(peak),
+            "valley_limit_a": float(valley) if _finite(valley) and valley > 0 else None,
+            "reference_slope_a_per_period": reference, "model_upper_slope_a_per_period": upper,
+            "configured_slopes": sorted(slopes.values(), key=lambda p: (p["slope_a_per_period"], p["slope_a_per_s"]))}
+
+
+def _solver_visual(part, spec, label):
+    base = (part.manifest.get("parameters") or {}) | part.binding.parameters
+    glitch, assertion = base.get("glitch_immunity"), base.get("assertion_delay")
+    if not _finite(assertion) or assertion <= 0:
+        return None
+    glitch = float(glitch) if _finite(glitch) and glitch > 0 else None
+    benches = [{"bench": bench.id, "step_s": float(bench.step_s),
+                "max_step_s": float(bench.solver.max_step_s) if bench.solver
+                and _finite(bench.solver.max_step_s) and bench.solver.max_step_s > 0 else None}
+               for bench in spec.testbenches if bench.analysis == "tran" and _finite(bench.step_s) and bench.step_s > 0]
+    if not benches:
+        return None
+    return {"type": "solver_step", "ref": part.ref, "part_label": label, "glitch_immunity_s": glitch,
+            "assertion_delay_s": float(assertion), "guide_step_s": min(glitch, float(assertion)) / 10
+            if glitch is not None else float(assertion) / 10, "benches": benches}
+
+
+def release_warning_visuals(design: dict) -> dict[str, dict]:
+    spec, _ = _spec(design)
+    if spec is None:
+        return {}
+    visuals = {}
+    for part in _parts(design, spec):
+        if not part.is_packaged:
+            continue
+        label = f"{part.manifest.get('mpn') or part.manifest['id']} v{part.manifest['version']}"
+        correction = versions(part.manifest["kind"]).get(part.manifest["version"], {}).get("limitation_correction")
+        if isinstance(correction, dict) and isinstance(correction.get("message"), str):
+            kind = correction.get("visual_kind")
+            try:
+                visual = (_slope_visual(part, spec, label) if kind == "converter_slope" else
+                          _solver_visual(part, spec, label) if kind == "solver_step" else None)
+            except (TypeError, ValueError, OverflowError, AttributeError):
+                visual = None
+            if visual:
+                visuals[f"simulation:limitation-correction:{part.ref}"] = visual
+        for entry in _parameter_overrides(part, spec):
+            visual = _range_visual(part, entry, label)
+            if visual:
+                visuals[f"simulation:parameter:{part.ref}:{entry.name}"] = visual
+    return visuals
 
 
 def _notes_digest(manifest: dict) -> str:

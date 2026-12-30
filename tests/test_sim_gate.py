@@ -282,6 +282,87 @@ def test_release_warnings_use_resolved_characterization_for_empty_version_deltas
     assert "simulation:parameter:U7:on_resistance" in {row["id"] for row in gate.release_warnings(design)}
 
 
+def test_release_visuals_include_parameter_and_omit_solver_without_transient():
+    design = packaged_design("tps3808g01", parameters={"release_delay": 0.04})
+    visuals = gate.release_warning_visuals(design)
+    point = visuals["simulation:parameter:U7:release_delay"]
+    assert point["basis"] == "fact"
+    assert point["points"][0]["position"] == "above"
+    assert point["points"][0]["origins"] == [{"kind": "binding"}]
+    assert "simulation:limitation-correction:U7" not in visuals
+
+
+def test_solver_visual_uses_shortest_time_and_optional_max_step():
+    from types import SimpleNamespace
+
+    part = SimpleNamespace(ref="U1", manifest={"parameters": {"glitch_immunity": 1e-5, "assertion_delay": 2e-5}},
+                           binding=SimpleNamespace(parameters={}))
+    bench = SimpleNamespace(id="tran", analysis="tran", step_s=1e-6, solver=None)
+    visual = gate._solver_visual(part, SimpleNamespace(testbenches=[bench]), "Part")
+    assert visual["guide_step_s"] == pytest.approx(1e-6, rel=1e-12, abs=0)
+    assert visual["benches"][0]["max_step_s"] is None
+    assert gate._solver_visual(part, SimpleNamespace(testbenches=[]), "Part") is None
+
+
+def test_converter_visual_uses_corner_frequency():
+    from types import SimpleNamespace
+
+    part = SimpleNamespace(ref="U1", manifest={
+        "kind": "lmr36510a_switching",
+        "parameters": {"switching_frequency": 400000, "peak_limit": 2, "valley_limit": 1,
+                       "slope_compensation": 320000},
+        "characterization": {"assumptions": {"slope_compensation": {"nominal": 320000, "high": 640000}}}},
+        binding=SimpleNamespace(parameters={}))
+    corner = SimpleNamespace(id="slow", parameters={"U1": {"slope_compensation": 320000,
+                                                             "switching_frequency": 200000}})
+    bench = SimpleNamespace(id="transient", corners=[corner])
+    visual = gate._slope_visual(part, SimpleNamespace(testbenches=[bench]), "Part")
+    assert visual["reference_slope_a_per_period"] == pytest.approx(0.8)
+    assert visual["model_upper_slope_a_per_period"] == pytest.approx(1.6)
+    assert [p["slope_a_per_period"] for p in visual["configured_slopes"]] == pytest.approx([0.8, 1.6])
+
+
+def test_converter_visual_inherits_slope_and_skips_invalid_corner_frequency():
+    from types import SimpleNamespace
+
+    part = SimpleNamespace(ref="U1", manifest={
+        "kind": "lmr36510a_switching",
+        "parameters": {"switching_frequency": 400000, "peak_limit": 2, "valley_limit": 1,
+                       "slope_compensation": 320000},
+        "characterization": {"assumptions": {"slope_compensation": {"nominal": 320000, "high": 640000}}}},
+        binding=SimpleNamespace(parameters={}))
+    corners = [SimpleNamespace(id="slow", parameters={"U1": {"switching_frequency": 200000}}),
+               SimpleNamespace(id="invalid", parameters={"U1": {"switching_frequency": 0,
+                                                                  "slope_compensation": 640000}}),
+               SimpleNamespace(id="too-slow", parameters={"U1": {"switching_frequency": 1.0}})]
+    visual = gate._slope_visual(part, SimpleNamespace(testbenches=[SimpleNamespace(id="tran", corners=corners)]), "Part")
+    assert [point["slope_a_per_period"] for point in visual["configured_slopes"]] == pytest.approx([0.8, 1.6])
+    assert visual["configured_slopes"][1]["origins"] == [{"kind": "corner", "bench": "tran", "corner": "slow"}]
+    part.binding.parameters["switching_frequency"] = 1.0
+    assert gate._slope_visual(part, SimpleNamespace(testbenches=[]), "Part") is None
+
+
+def test_parameter_visual_groups_origins_and_rejects_invalid_ranges():
+    from types import SimpleNamespace
+
+    part = SimpleNamespace(ref="U1")
+    origin = {"kind": "binding"}
+    corner = {"kind": "corner", "bench": "b", "corner": "c"}
+    fact = {"low": 1, "high": 2, "nominal": 1.5}
+    entry = gate._ParameterOverride("x", fact, "assumption",
+                                    [({"x": 3}, origin), ({"x": 3}, corner), ({"x": 1.5}, corner)],
+                                    1, 2, [3])
+    visual = gate._range_visual(part, entry, "Part")
+    assert visual["basis"] == "assumption"
+    assert visual["points"][0]["origins"] == [origin, corner]
+    assert visual["points"][1]["position"] == "inside"
+    from dataclasses import replace
+
+    assert gate._range_visual(part, replace(entry, low=3, high=2), "Part") is None
+    assert gate._range_visual(part, replace(entry, low=float("nan"), high=None), "Part") is None
+    assert gate._range_visual(part, replace(entry, low=None), "Part")["low"] is None
+
+
 def test_device_provenance_excludes_private_models(monkeypatch):
     model = models.inspect("tlv803ea29dckr")
     design = {"simulation_spec": {"bindings": {ref: {"pin_map": {}} for ref in ("public", "flagged", "private")}}}

@@ -160,6 +160,7 @@ def wide_slope_release(shared: list[str], defaults: dict) -> dict:
         "characterization": _record(ASSUMPTIONS | {"slope_compensation": _WIDE_SLOPE}),
         "limitations": _form_limitations(shared, [_WIDE_NOTE, _FREQUENCY_NOTE, _PINS_NOTE]),
         "limitation_correction": {
+            "visual_kind": "converter_slope",
             "message": ("Correction to the range of the slope compensation: its upper end is 1.6 A per clock period at 400 kHz, "
                         "twice the 0.80 A that follow from equation 5. TI's simulation model SNVMBX9 Rev. A has 0.79 A. "
                         "TI states no tolerance. " + _FIXED_LIMIT_NOTE),

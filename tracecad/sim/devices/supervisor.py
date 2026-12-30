@@ -47,6 +47,7 @@ LIMITATIONS = [
 def reset_timing_correction(timing: str) -> dict:
     """The released text stays in the manifest, including the two statements corrected here."""
     return {
+        "visual_kind": "solver_step",
         "message": ("Correction to “at every solver setting”: coarse steps can make RESET assert early, late or not at all. "
                     "Set max_step_s to at most a tenth of the shortest ripple period or slope, and well below the time "
                     "spent on either side of a threshold. Refine and compare even for a single curved dip. "
