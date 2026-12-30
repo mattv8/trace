@@ -9,6 +9,8 @@ Open a project with a supported microcontroller and choose **Lab → Firmware**.
 Supported u-blox modules include NINA-W106-00B and NINA-W106-10B. Emulation
 doesn't verify their physical boot or radio behavior.
 
+Agents can also upload compiled firmware directly from disk with a short-lived, single-use upload link. Raw 8 and 16 MiB images are supported, and unchanged parts are skipped when the project's access allows it.
+
 ![The U1 device of an example project with Upload firmware and no runs yet](shot:firmware)
 
 ## 2. Review a run

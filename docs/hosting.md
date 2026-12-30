@@ -628,6 +628,13 @@ under emulation, but most runs ended with "The emulator stopped with an error" i
 
 Firmware build and register requests allow up to 22,416,048 bytes (about
 22 MB). A reverse proxy in front of Trace may need a larger body limit.
+Direct binary firmware uploads, started with `firmware_upload_prepare`, carry up
+to about 16.1 MiB. The reverse proxy must preserve the `X-Trace-Upload-Token`
+header and must not log that header. Restarting `web` invalidates unused upload
+links; call `firmware_upload_prepare` again afterwards. Direct firmware upload
+links live in memory in a single `web` process, and startup sweeps the shared
+`.firmware-uploads` staging folder, so running multiple `web` processes against
+one store is not supported.
 Stored serial output can contain anything the firmware prints, including
 credentials; protect the project store and its backups accordingly. Live
 serial output is stored in the project folder in the same way.

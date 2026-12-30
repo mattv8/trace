@@ -298,15 +298,46 @@ are unknown. Its record is complete.
 
 ## Run a scenario
 
-1. Compile source separately using PlatformIO or your normal toolchain.
+1. Compile source separately using PlatformIO or your normal toolchain. Then
+   upload the binaries straight from disk in two steps. First call
+   `firmware_upload_prepare(name, expected, ref, ...)` with the current
+   `expected` revision and MCU `ref`. Pass either `flash: {size, sha256}` for a
+   raw image of 4, 8 or 16 MiB, or `bootloader`, `partitions` and `firmware`,
+   each `{size, sha256}`, for a three-part build. This call does not change the
+   project. It issues a link, supersedes any earlier pending link for that chip,
+   and reconciles finished run usage. It checks the revision, MCU eligibility,
+   part sizes, archive capacity and the account's firmware storage budget up
+   front. If reclaiming finished records or unused images could cover a
+   shortfall, the answer gives `reclaim_needed_bytes`: the shortfall that commit
+   will try to reclaim from disposable runs or unused images in the project.
+   When the image archive is at capacity (`64` images) and a build's assembled
+   image already exists without `build_parts` metadata (for example from a raw
+   upload, `firmware_reuse`, or an older version), `prepare` cannot know the
+   assembled digest beforehand and may refuse with `archive-full`. The same
+   limit applies to repairing a damaged image with a three-part build; a raw
+   upload can repair it in place. Parts and images whose SHA-256 matches a project the caller can run are reused, not
+   sent again. The answer holds a 5-minute, single-use upload URL, an
+   `X-Trace-Upload-Token` header and a copy-ready `curl` command: `PUT
+   --data-binary` for a raw image, `POST -F` multipart for a three-part build,
+   or a 0-byte `POST` when everything is already cached. Exact fit in an app
+   slot is checked during assembly, after the upload. Identical verified images
+   are deduplicated too: after the upload is verified, the owner's projects
+   share the bytes through hardlinks, which storage accounting counts once. This
+   saves the owner's storage quota across projects without disclosing hidden
+   project names.
+   Direct binary uploads need a hosted server with accounts or a token, with
+   `TRACE_PUBLIC_URL` set to an HTTPS origin or to loopback HTTP. Local stdio
+   MCP and unauthenticated local servers do not expose hosted `/mcp` upload
+   links and return `upload-unavailable`. Use the Lab page, or a hosted server.
+   `firmware_build` and `firmware_register` remain for backward compatibility.
    `firmware_build` does **not** compile source: it assembles already-built,
    base64-encoded `bootloader_b64`, `partitions_b64`, and `firmware_b64` into
-   a flash image of exactly the module's size and assigns it. Alternatively
-   call `firmware_register` with `flash_b64` containing an already assembled
-   raw image of that size. Build the firmware for the module's flash size:
-   the boot loader reads the size from its header. Hosted MCP has an 8 MiB
-   request limit, so upload raw images larger than 4 MiB on the Lab page.
-   Both take `name`, current `expected` revision, and MCU `ref`. No remote
+   a flash image of exactly the module's size and assigns it. `firmware_register`
+   takes `flash_b64`, an already assembled raw image of that size. Build the
+   firmware for the module's flash size: the boot loader reads the size from its
+   header. Hosted MCP has an 8 MiB request limit for these, so upload raw images
+   larger than 4 MiB with the direct upload or on the Lab page. Both legacy
+   tools take `name`, current `expected` revision, and MCU `ref`. No remote
    paths or shell commands are accepted.
 2. Call `firmware_scenario(name, expected, ref, scenario)` with the digital
    scenario below, adjusted to connected and reviewed pads.
@@ -659,6 +690,18 @@ Agents use the MCP tools instead.
 - POST `reuse` takes `expected`, `ref` and `from_revision`. It needs permission
   to write. It returns `revision`, `ref`, `target`, `image`, `scenarios` and
   `skipped`.
+- PUT or POST `/api/projects/{name}/firmware/uploads/{upload_id}` takes the body
+  that `firmware_upload_prepare` describes, with the link's
+  `X-Trace-Upload-Token` header. This route is the exception to the browser
+  session: it authenticates by that header alone. No cookie or `Authorization`
+  header is used or mixed in. Each link works once. `401 upload-invalid` means
+  the token is wrong, the user is no longer active or the grant was revoked.
+  `409` (`upload-in-progress` or `upload-used`) means the link is busy or
+  spent. `410 upload-expired` means it is older than 5 minutes. `400` (size,
+  digest or format mismatch), `408` (transfer or idle timeout), `413`
+  (oversized upload) and `409 upload-source-gone` (cached source unavailable at
+  commit) consume the single-use link. A `405` or `429` answer leaves the link
+  usable.
 
 A refusal or conflict answers with `detail` and a stable `code`, for example
 `no-firmware` or `already-on`. MCP has no tools for live sessions or the list of
