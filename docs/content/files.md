@@ -14,25 +14,25 @@ Select **Files**. **PCBWay package** stands above the grouped **Design files**. 
 
 ## 2. Clear the blockers
 
-If the package is **Locked**, select **Resolve in Checks**. **Release package** then shows only what blocks it, for example **Review 1 required item**. Use **Copy prompt** to hand a blocker to your agent.
+If the package is **Locked**, select **Resolve in Checks** and inspect **Release package**. Fix failed or incomplete checks before rebuilding.
 
-![Release package with one required engineering item and a failed PCBWay rule](shot:blockers)
+![Release package showing the checks that block a build](shot:blockers)
 
-Firmware runs are optional. Chips without firmware don’t block the package, but a failed run does until an identical test passes.
+Firmware runs are optional. An unresolved failed qualification blocks the package until an identical test passes or an editor records a firmware override with a reason. The failure remains in the results.
 
 ## 3. Build the package
 
 Once nothing known blocks it, select **Build PCBWay package**. The build runs the checks, simulation and PCBWay rules, so it can find new blockers. If only the last run blocks the package, **Recheck package** in **Release package** repeats it after your fix.
 
-When the package is **Ready**, select **Download pcbway-submission.zip**. Have it reviewed independently before you order, and read which parts are **Excluded from assembly**. Trace places no order.
+When the package is **Ready**, select **Download pcbway-submission.zip**. Read the recorded exceptions and **Excluded from assembly** list. Trace places no order.
 
-## 4. Sign off post-build checks
+## 4. Record a release decision
 
-Some measurements need the built board. **Post-build bench checks** then appears by itself in **Release package**, with who measures what and the limit. It also lists approved simulation models that nobody has compared with hardware.
+For a selected simulation warning, open **Release decisions**, choose **Decide…**, and record a reason with **Bypass once**, **Accept risk**, or **False positive**. Bypass applies to the next build only. For a failed firmware qualification, **Override…** is the only decision; enter a reason and save it. An editor or an agent with edit access can record or withdraw decisions on the current revision.
 
-![The owner reviewing a startup measurement and its limit before approving a prototype build](shot:first-article)
+![Release decisions showing a simulation warning and its decision choices](shot:first-article)
 
-**Check package** looks for other blockers before anyone approves. Only the signed-in project owner can select **Review approval…** and **Approve prototype build**. Then build the package and download `pcbway-first-article.zip`. Use it for the prototype only: production still needs each measurement recorded with its source. A failed one needs a new passing capture.
+Decisions do not turn warnings or failures into passes. Changes to the revision or relevant inputs can invalidate them. Rebuild after a decision changes, and inspect the package checklist and original results.
 
 ## 5. Bring back a KiCad edit
 

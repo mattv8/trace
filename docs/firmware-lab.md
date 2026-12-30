@@ -747,14 +747,17 @@ Only failed runs decide whether firmware blocks a PCB package:
 | Every required test passed | `pass` | Not blocked |
 | Passed, with recorded exceptions | `pass` | Not blocked |
 | Missing, unsupported, unknown or ended with an error | `skipped` | Not blocked. The checklist says that the firmware is not verified |
-| At least one unresolved failed run | `fail` | Blocked |
+| At least one unresolved failed run | `fail` | Blocked unless each failure is overridden with a reason |
 
 `firmware_qualification` still reports every gap as a blocker of the
 qualification itself. Changing or removing a scenario or image does not erase
-a known failure. A later passing identical test is needed to resolve it.
-**Checks → Release package** lists the failed runs.
+a known failure. A later passing identical test resolves it. Alternatively,
+an editor or an editing agent can record a release override with a reason for
+each failure in **Checks → Release package**. The original failure remains
+recorded; an override does not turn it into a pass.
 
-An exception documents a gap in the coverage. The HTTP route `exception` takes
+Separately, a firmware qualification exception documents a gap in coverage.
+The HTTP route `exception` takes
 a `hardware` or `risk` exception for eligible missing, unsupported, or unknown
 coverage, with a reason and the current qualification fingerprint. It needs a
 signed-in owner with review permission, and the server records the actor. The

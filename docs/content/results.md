@@ -6,7 +6,7 @@ Lab results describe a model under the selected conditions. They are simulations
 
 In **Lab → Circuit**, select a result under **Simulation results**. The line above the board names its testbench and corner and counts its checks. Read these, and the model limitations under **Run details**, before interpreting the waveforms. A completed run doesn't make failed or unknown checks pass.
 
-Companion bench results carry a **Diagnostic** tag and do not gate manufacturing sign-off.
+Companion bench results carry a **Diagnostic** tag and do not gate manufacturing production.
 
 For current and charge checks, read the direction shown with the result before
 interpreting a sign. Charge is calculated from solver samples in coulombs; it is
