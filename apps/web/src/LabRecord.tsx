@@ -6,6 +6,7 @@ import './LabRecord.css'
 
 type Props = {
   mcuRef: string
+  namesDevice?: boolean
   /** What stands in the input. The page keeps it. */
   text: string
   onText(text: string): void
@@ -21,7 +22,7 @@ type Props = {
   onRecord(endNs: number): void
 }
 
-export function LabRecord({ mcuRef, text, onText, longestNs: longestChoiceNs, isBlocked, isBusy, isOn, places, refusal, onRecord }: Props) {
+export function LabRecord({ mcuRef, text, onText, longestNs: longestChoiceNs, isBlocked, isBusy, isOn, places, refusal, onRecord, namesDevice = true }: Props) {
   const longestNs = longestChoiceNs ?? Infinity
   const input = useRef<HTMLInputElement>(null)
   const [problem, setProblem] = useState('')
@@ -42,7 +43,9 @@ export function LabRecord({ mcuRef, text, onText, longestNs: longestChoiceNs, is
   function record(event: FormEvent) {
     event.preventDefault()
     if (isBlocked || isBusy) return
-    const time = readChipSeconds(text, longestNs)
+    const current = input.current?.value ?? text
+    if (current !== text) edit(current)
+    const time = readChipSeconds(current, longestNs)
     if (time.problem === undefined) return onRecord(time.ns)
     setProblem(time.problem)
     input.current?.focus()
@@ -55,7 +58,7 @@ export function LabRecord({ mcuRef, text, onText, longestNs: longestChoiceNs, is
     {longestChoiceNs !== null && <span className="lab-record-field"><label htmlFor={inputId}>Chip time</label>
       <input ref={input} id={inputId} className="num lab-record-seconds" inputMode="decimal" autoComplete="off" value={text} aria-invalid={!!problem || undefined}
         aria-describedby={hasNote ? noteId : undefined} onChange={event => edit(event.target.value)} /> s</span>}
-    <span className="mono lab-power-ref">{mcuRef}</span>
+    {namesDevice && <span className="mono lab-power-ref">{mcuRef}</span>}
     {wrong ? <p key="problem" ref={reason} id={noteId} role="alert" className="lab-field-error">{wrong}</p>
       : !isBlocked && <p key="note" id={noteId} className="muted">{recordNote(notedNs, { isOn, places })}</p>}
   </form>

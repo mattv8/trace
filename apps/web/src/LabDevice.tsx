@@ -1,5 +1,5 @@
 import { useId, useRef, type ReactNode } from 'react'
-import { CopyButton } from './CopyButton'
+import { AgentPrompt } from './AgentPrompt'
 import { LabUpload } from './LabUpload.tsx'
 import { MetaRow } from './MetaRow'
 import { formatRevision, type RevisionMeta } from './RevisionSelect'
@@ -16,6 +16,7 @@ export type LabDeviceProps = {
   assignment?: { target: string; image: string }
   upload?: FirmwareUpload
   scenarios: ScenarioRow[]
+  controls?: ReactNode
   reusable?: { revision: string; image: string; uploaded: string | null; scenarios: string[] }
   unavailable: string
   canWrite: boolean
@@ -34,8 +35,7 @@ export type LabDeviceProps = {
 }
 
 export function LabDevice(props: LabDeviceProps) {
-  const { mcu, flashBytes, assignment, upload, scenarios, reusable, unavailable, canWrite, current, busy, problem, notice, uploadProblem, now, projectName, uploadOpen, onUploadOpen, onUpload, onRun, onReuse, revisionMeta } = props
-  const promptRef = useRef<HTMLSpanElement>(null)
+  const { mcu, flashBytes, assignment, upload, scenarios, controls, reusable, unavailable, canWrite, current, busy, problem, notice, uploadProblem, now, projectName, uploadOpen, onUploadOpen, onUpload, onRun, onReuse, revisionMeta } = props
   const uploadRef = useRef<HTMLButtonElement>(null)
   const reasonId = useId()
   const prompt = `Write a firmware scenario for ${mcu.ref} in ${projectName} that checks what the board must do, then run it.`
@@ -61,6 +61,7 @@ export function LabDevice(props: LabDeviceProps) {
       </div>
       <button ref={uploadRef} type="button" className="btn" data-variant={!assignment && !uploadDisabled ? 'primary' : 'secondary'} aria-expanded={uploadOpen} disabled={uploadDisabled} onClick={() => onUploadOpen(!uploadOpen)}>Upload firmware</button>
     </div>
+    {controls}
     {problem && <p role="alert">{problem}</p>}
     {notice && <p role="status" className="muted">{notice}</p>}
     {uploadOpen && <LabUpload mcuRef={mcu.ref} target={mcu.target} flashBytes={flashBytes} busy={busy === 'upload'} error={uploadProblem} onUpload={onUpload} onCancel={() => { onUploadOpen(false); uploadRef.current?.focus() }} />}
@@ -76,12 +77,13 @@ export function LabDevice(props: LabDeviceProps) {
         const badge = scenario.run && endedBadge(scenario.run, scenario.code)
         const disabled = !canWrite || !current || !!unavailable || !assignment || !!mcu.issues.length || !!busy || scenario.run?.status === 'queued' || scenario.run?.status === 'running'
         return <div className="record-row lab-device-scenario" data-firmware-scenario={scenario.id} key={scenario.id}>
-          <span className="mono">{scenario.id}</span>
+          <span><span className="mono">{scenario.id}</span>{(scenario.title || scenario.summary) && <span className="muted lab-device-scenario-description">{scenario.title || scenario.summary}</span>}</span>
           {scenario.isTooLong && <span className="muted">{chipSecondsText(scenario.endNs)}, too long to qualify</span>}
           {badge && <span className="badge" data-status={badge.tone}>{badge.word}</span>}
           <button type="button" className="btn" data-variant="link" aria-disabled={disabled} aria-describedby={runReason ? reasonId : undefined} aria-label={`Run ${scenario.id}${scenario.isTooLong ? ' as an experiment' : ''}`} onClick={() => { if (!disabled) onRun(scenario) }}>{scenario.isTooLong ? 'Run as experiment' : 'Run'}</button>
         </div>
-      }) : <div className="lab-device-empty"><p>No scenarios yet. Ask an agent to write one.</p><span ref={promptRef} className="sr-only">{prompt}</span><CopyButton target="scenario-prompt" name="scenario prompt" text={prompt} source={promptRef} idleLabel="Copy prompt" /></div>}
+      }) : <div className="lab-device-empty"><p>No scenarios yet. Ask an agent to write one.</p></div>}
     </section>
+    <AgentPrompt target={mcu.ref} name="firmware scenario prompt" text={prompt} promptKind="firmware" />
   </section>
 }

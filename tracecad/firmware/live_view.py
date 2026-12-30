@@ -51,7 +51,7 @@ class LiveView:
         self.pins = pins
 
     def answer(self, events_after: int, serial_after: int) -> dict:
-        from tracecad.firmware.service import _injectable
+        from tracecad.firmware.service import _injectable, _injectable_analog
 
         reader = Reader(self.root)
         # First how far the run is, then its events: so everything before `reached_ns` is there, now or with `more`.
@@ -61,10 +61,12 @@ class LiveView:
         session = store.session(self.run_id) if store else None
         phase = _phase(run, session)
         serial = self._serial(reader, store, session, serial_after) if session is not None and self.may_run else None
+        state = reader.input_state(self.run_id) if phase == "on" and self.may_run else None
         return {"run": {key: run[key] for key in ("id", "revision", "ref", "kind", "status", "checks")},
                 "phase": phase, "session": _session_details(run, session), **events, "serial": serial,
                 "serial_allowed": self.may_run,
-                "injectable": _injectable(self.root, run, self.pins) if phase == "on" and self.may_run else []}
+                "injectable": _injectable(self.root, run, self.pins, state) if state is not None else [],
+                "injectable_analog": _injectable_analog(self.root, run, self.pins, state) if state is not None else []}
 
     def _serial(self, reader: Reader, store: LiveStore, session: dict, after: int) -> dict:
         if session["bytes"]:  # Of an older version, which kept the output beside the ledger.

@@ -29,7 +29,23 @@ describe('firmware state', () => {
   })
   it('prefers traced parts, otherwise nets and suppresses GPIO names', () => {
     expect(pinLabels({ ...caps, human_io: [part('D1', 27), part('D2', 27), part('D3', 26, false), part('D4', 28)] }, 'U1'))
-      .toEqual({ '26': { name: 'DOOR' }, '27': { name: 'D1, D2' }, '28': { name: 'D4', kind: 'led', active: 1 } })
+      .toEqual({ '26': { name: 'DOOR' }, '27': { name: 'D1, D2', order: 0 }, '28': { name: 'D4', kind: 'led', active: 1, order: 2 } })
+  })
+  it('labels analog pins in board order and marks injectable pins', () => {
+    const analog = (gpio: number): HumanIoPart => ({ ...part(`R${gpio}`, gpio), kind: 'analog', scale: { unit: 'V', factor: 2 } })
+    const labels = pinLabels({ ...caps, human_io: [part('D', 27), ...[32, 33, 34, 35, 36].map(analog)] }, 'U1', { injectableAnalog: [32, 36] })
+    expect(labels['32']).toMatchObject({ kind: 'analog', order: 1, scopeIndex: 1, liveSettable: true, scale: { unit: 'V', factor: 2 } })
+    expect(labels['33']).toMatchObject({ scopeIndex: 2, liveSettable: false })
+    expect(labels['36']).toMatchObject({ scopeIndex: 1, liveSettable: true })
+    const shared = pinLabels({ ...caps, human_io: [part('D', 32), analog(32), analog(33)] }, 'U1')
+    expect(shared['32']).toMatchObject({ name: 'D, R32', kind: 'analog', scopeIndex: 1 })
+    expect(shared['33']).toMatchObject({ scopeIndex: 2 })
+  })
+  it('uses scenario notes or derives a summary from its pins', () => {
+    const withInputs = { ...scenario, inputs: [{ gpio: 27, at_ns: 0, level: 1 }], analog: [{ gpio: 32, at_ns: 0, mv: 1000 }], checks: [{ kind: 'level' as const, gpio: 27 }] }
+    const data = { ...caps, human_io: [part('D1', 27)], scenarios: { U1: { test: { digest: 'd', scenario: withInputs } } } }
+    expect(scenarioRows(data, 'U1')[0].summary).toBe('1 input (D1); 1 analog input (GPIO32); 1 check')
+    expect(scenarioRows({ ...data, scenario_notes: { U1: { test: { title: 'Test title', summary: 'Test summary' } } } }, 'U1')[0]).toMatchObject({ title: 'Test title', summary: 'Test summary' })
   })
   it('selects active sessions and records', () => {
     const live = run('live', { kind: 'live', status: 'queued' })

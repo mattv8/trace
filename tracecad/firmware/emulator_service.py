@@ -61,6 +61,7 @@ PAUSE, CONTINUE, ALIVE = b"P\n", b"C\n", b"K\n"
 # The answer to each PAUSE, once the kernel has said that no thread of the emulator works any more.
 STANDS_STILL = b"S\n"
 OLD_IMAGE, OLD_IMAGE_WORD = "old-image", b"lab-clock"
+OLD_IMAGE_WORDS = (OLD_IMAGE_WORD, b"lab-live-analog")
 # Directory levels the iterative removal holds open at once; the volume's inode limit (64) is far below it.
 MAX_REMOVAL_DEPTH = 256
 END_NS_LIMIT = 60_000_000_000
@@ -903,7 +904,7 @@ class Service:
             return "output-limit"
         stderr.seek(0)
         said = stderr.read(MAX_STDERR)
-        if code != 0 and OLD_IMAGE_WORD in said:
+        if code != 0 and any(word in said for word in OLD_IMAGE_WORDS):
             return OLD_IMAGE
         if code != 0 or not all(folder.regular(name) for name in execution.OUTPUTS):
             return "exited"
@@ -917,7 +918,7 @@ class Service:
             return "output-limit"
         stderr.seek(0)
         said = stderr.read(MAX_STDERR)
-        if code != 0 and OLD_IMAGE_WORD in said:
+        if code != 0 and any(word in said for word in OLD_IMAGE_WORDS):
             return OLD_IMAGE
         if code != 0 or not all(folder.regular(name) for name in execution.OUTPUTS):
             return "exited"

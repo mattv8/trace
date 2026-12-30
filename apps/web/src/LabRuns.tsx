@@ -12,11 +12,13 @@ type Props = {
   times: Record<string, FirmwareTimes>; endings: FirmwareEndings; selected: string; fresh: ReadonlySet<string>; now: Date; onSelect(id: string): void
   limit: ReactNode
   hasOpenRuns: boolean
+  namesDevice?: boolean
+  hideEnded?: boolean
   /** The runs in progress. They stand above the ended ones, also while these are folded. */
   children: ReactNode
 }
 
-export function LabRuns({ runs, older, times, endings, selected, fresh, now, onSelect, limit, hasOpenRuns, children, revisionMeta }: Props) {
+export function LabRuns({ runs, older, times, endings, selected, fresh, now, onSelect, limit, hasOpenRuns, children, revisionMeta, namesDevice = true, hideEnded = false }: Props) {
   const [expanded, setExpanded] = useState(false)
   const toggle = useRef<HTMLButtonElement>(null)
   const count = runs.length + older.length
@@ -43,15 +45,15 @@ export function LabRuns({ runs, older, times, endings, selected, fresh, now, onS
     const age = relativeTime(time?.finished ?? time?.started ?? time?.submitted, now)
     return <button key={run.id} type="button" className="list-row lab-run-row" data-firmware-run={run.id} aria-current={selected === run.id ? 'true' : undefined} onClick={() => choose(run.id)}>
       {heading(run)}
-      <MetaRow items={[<span className="mono">{run.ref}</span>, ...(isOlder ? [<span><RevisionText meta={revisionMeta} revision={run.revision} /></span>] : []), ...(age ? [age] : [])]} />
+      <MetaRow items={[...(namesDevice ? [<span className="mono">{run.ref}</span>] : []), ...(isOlder ? [<span><RevisionText meta={revisionMeta} revision={run.revision} /></span>] : []), ...(age ? [age] : [])]} />
     </button>
   }
   return <section id="firmware-run-list" className="panel" aria-label="Firmware runs">
-    <div className="pane-header lab-runs-header"><h3>Runs</h3>{showsEnded && <span className="badge" data-status="neutral" data-variant="count">{count}</span>}</div>
+    <div className="pane-header lab-runs-header"><h3>Runs</h3>{!hideEnded && showsEnded && <span className="badge" data-status="neutral" data-variant="count">{count}</span>}</div>
     {limit}
     <div className="lab-run-scroll">
     {children}
-    {showsEnded && <>
+    {!hideEnded && showsEnded && <>
     <div className="lab-run-list-toggle" data-run-list-toggle>
       {selectedRun ? heading(selectedRun) : !count ? <span>No runs yet.</span> : <span />}
       <button ref={toggle} type="button" className="btn" data-variant="secondary" aria-expanded={expanded} aria-controls="firmware-run-list-items" onClick={() => setExpanded(!expanded)}>Runs ({count})</button>

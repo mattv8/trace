@@ -23,7 +23,7 @@ describe('the note of Record', () => {
     expect(note(1200)).toContain('for 1200 s (20 minutes) of')
   })
   it('says what else goes on', () => {
-    expect(note(10, { isOn: true })).toContain('to replay. The device that is on stays on. Not evidence.')
+    expect(note(10, { isOn: true })).toContain('to replay. Not evidence.')
     const alone = 'Everything else waits for it, because this server has one emulator.'
     expect(note(10.1, { places: 1 })).toContain(alone)
     for (const text of [note(10, { places: 1 }), note(1200), note(1200, { places: null })]) expect(text).not.toContain(alone)

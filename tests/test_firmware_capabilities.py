@@ -167,3 +167,107 @@ def test_injectable_requires_root_and_pins():
     import inspect
 
     assert inspect.signature(_injectable).parameters["root"].annotation is __import__("pathlib").Path
+
+
+def test_analog_injection_payload_requires_exactly_one_valid_value():
+    from pydantic import ValidationError
+
+    from tracecad.firmware.routes import Inject
+
+    base = {"expected": "a" * 32, "run_id": "b" * 32, "gpio": 32}
+    assert Inject(**base, mv=3300).mv == 3300
+    assert Inject(**base, level=0).level == 0
+    for invalid in ({}, {"level": 0, "mv": 0}, {"mv": -1}, {"mv": 3301}, {"mv": True}):
+        with pytest.raises(ValidationError):
+            Inject(**base, **invalid)
+    with pytest.raises(ValidationError):
+        Inject(**{**base, "gpio": 31}, mv=0)
+
+
+def test_analog_live_injection_blocks_digital_after_observation(setup):
+    lab, ledger, revision, design = setup
+    register(lab, revision)
+    run = session(ledger, revision, design, "live")
+    ledger.claim("local")
+    assert lab.inject(NAME, revision, run["id"], 32, mv=1200) == {"queued": True}
+    ledger.append(run["id"], [{"at_ns": 1, "kind": "analog", "pin": 32, "mv": 1200}])
+    with pytest.raises(Refusal, match="GPIO cannot be driven now"):
+        lab.inject(NAME, revision, run["id"], 32, 1)
+
+
+def test_analog_eligibility_uses_summary_after_many_events(setup, monkeypatch):
+    import sqlite3
+    from contextlib import contextmanager
+
+    from tracecad.firmware.ledger import Reader
+    from tracecad.firmware.service import _injectable
+
+    lab, ledger, revision, design = setup
+    register(lab, revision)
+    run = session(ledger, revision, design, "live")
+    ledger.claim("local")
+    events = [{"at_ns": n, "kind": "gpio", "gpio": 32, "level": "Z"} for n in range(600)]
+    events.append({"at_ns": 600, "kind": "analog", "pin": 32, "mv": 900})
+    ledger.record(run["id"], events, b"")
+
+    original = Reader._db
+
+    @contextmanager
+    def without_event_reads(reader):
+        with original(reader) as db:
+            db.set_authorizer(lambda action, table, *_: (
+                sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_READ and table == "events" else sqlite3.SQLITE_OK
+            ))
+            yield db
+
+    monkeypatch.setattr(Reader, "_db", without_event_reads)
+    mcu = next(row for row in inventory(design) if row["ref"] == "U1")
+    assert 32 not in _injectable(ledger.root, run, mcu["pins"])
+
+
+def test_scenario_notes_leave_digest_and_snapshot_unchanged(setup):
+    lab, ledger, revision, _ = setup
+    scenario = {"id": "functional", "end_ns": 100}
+    plain = lab.scenario(NAME, revision, "U1", scenario)
+    noted = lab.scenario(NAME, revision, "U1", {**scenario, "title": "Embedded"}, title="Chosen", summary="Summary")
+    assert plain == noted
+    capabilities = lab.capabilities(NAME)
+    assert capabilities["scenarios"] == ledger.snapshot(revision)["scenarios"]
+    assert capabilities["scenario_notes"]["U1"]["functional"] == {"title": "Chosen", "summary": "Summary"}
+    assert "U1" in capabilities["io_guide"]
+
+
+def test_scenario_note_partial_updates_are_visible_in_capabilities(setup):
+    lab, _, revision, _ = setup
+    scenario = {"id": "functional", "end_ns": 100}
+    saved = lab.scenario(NAME, revision, "U1", scenario, title="Boot check", summary="Checks LED")
+    assert lab.scenario(NAME, revision, "U1", scenario)["digest"] == saved["digest"]
+    assert lab.capabilities(NAME)["scenario_notes"]["U1"]["functional"] == {
+        "title": "Boot check", "summary": "Checks LED",
+    }
+    lab.scenario(NAME, revision, "U1", scenario, title="Updated")
+    assert lab.capabilities(NAME)["scenario_notes"]["U1"]["functional"] == {
+        "title": "Updated", "summary": "Checks LED",
+    }
+    lab.scenario(NAME, revision, "U1", scenario, title="", summary="")
+    assert lab.capabilities(NAME)["scenario_notes"] == {}
+
+
+def test_live_seeds_analog(setup, monkeypatch):
+    from tracecad.firmware import service
+
+    lab, _, revision, _ = setup
+    register(lab, revision)
+    monkeypatch.setattr(service.human_io, "parts", lambda *_: [
+        {"kind": "analog", "traced": True, "mcu": "U1", "gpio": 32, "net": "analog", "default_mv": 1650},
+    ])
+    run = lab.live(NAME, revision, "U1")
+    assert run["scenario"]["analog"] == [{"at_ns": 0, "gpio": 32, "mv": 1650}]
+
+
+def test_scenario_warns_for_startup_pin_checks(setup):
+    lab, _, revision, _ = setup
+    saved = lab.scenario(NAME, revision, "U1", {
+        "id": "functional", "end_ns": 100, "checks": [{"kind": "quiet", "gpio": 32}],
+    })
+    assert saved["warnings"]

@@ -913,8 +913,8 @@ Voltages come from the lab script of patch 0013:
 A <time_ns> <gpio> <millivolts>
 ```
 
-`gpio` is 32 to 39 and `millivolts` 0 to 3300. The line is not accepted on the live
-control stream. A pin with an `A` line cannot have a `P`, `F` (as input) or `I` line; a
+`gpio` is 32 to 39 and `millivolts` 0 to 3300. Live control uses a separate,
+opt-in form described in patch 0032. A pin with an `A` line cannot have a `P`, `F` (as input) or `I` line; a
 script that contradicts itself stops the start. When the voltage is applied, the event
 stream gets the same line with the time of that moment. No reset changes a declared
 voltage.
@@ -1502,6 +1502,18 @@ its text says what follows if the choice is wrong. The schema's third value,
 been measured on silicon. Rules about the
 emulator's own timing, such as the virtual-time bound, are `assumed`, because their
 basis is the emulator and not the chip.
+
+## Patch 0032: Live ADC1 voltages on lab-control
+
+Live voltage updates are disabled by default. Enable them with
+`-global driver=esp32.gpio,property=lab-live-analog,value=on`; the `lab-control`
+stream then accepts `A <gpio> <millivolts>` lines for GPIO32–39 and voltages
+from 0 to 3300 mV. Each update applies at the current virtual time and emits
+`A <time_ns> <gpio> <millivolts>` to `lab-events`. A pin may be seeded by
+scripted analog lines, but cannot also have a pull, digital script or feedback
+source. Live digital input is likewise rejected on an analog pin.
+
+The ADC1 model remains an approximation, not a measurement of hardware.
 
 ## Licensing and source
 

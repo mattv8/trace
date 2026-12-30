@@ -306,8 +306,9 @@ class _Edges:
 class _Expected:
     """Compares what was applied to the pins with what the scenario asks for, one event after the other."""
 
-    def __init__(self, scenario: Scenario):
+    def __init__(self, scenario: Scenario, *, live: bool = False):
         self.end_ns = scenario.end_ns
+        self._live = live
         self.inconclusive_feedback = False
         self._pulls = deque(sorted((int(gpio), level) for gpio, level in scenario.pulls.items()))
         self._inputs: dict[int, deque] = {}
@@ -325,15 +326,19 @@ class _Expected:
                 edges.follow(event, self.end_ns)
 
     def apply(self, event: dict, output: int | None) -> None:
-        if self._pulls:
+        if self._pulls and (not self._live or event["kind"] != "analog"):
             if (event["kind"], event["at_ns"], event.get("gpio"), event.get("level")) != ("input", 0, *self._pulls.popleft()):
                 raise ValueError("missing initial pull observation")
         elif event["kind"] == "input":
             self._apply_input(event)
         elif event["kind"] == "analog":
             item = self._analog.popleft() if self._analog else None
-            if item is None or (event["pin"], event["mv"]) != (item.gpio, item.mv) or event["at_ns"] < item.at_ns:
-                raise ValueError("missing or invalid analog input")
+            if item is not None:
+                if (event["pin"], event["mv"]) == (item.gpio, item.mv) and event["at_ns"] >= item.at_ns:
+                    return
+            elif self._live and 32 <= event["pin"] <= 39 and 0 <= event["mv"] <= 3300:
+                return
+            raise ValueError("missing or invalid analog input")
         elif (output, event["gpio"]) not in self._feedback:
             raise ValueError("unexpected feedback link")
         else:
@@ -373,7 +378,7 @@ class Recorder:
     read before the files, and only events before it are handed out. `evidence` gives the record its fixed limits.
     """
 
-    def __init__(self, stage, scenario: Scenario, pins: set[int], *, evidence: bool = False):
+    def __init__(self, stage, scenario: Scenario, pins: set[int], *, evidence: bool = False, live: bool = False):
         self.stage, self.pins = stage, pins
         outputs = {check.gpio for check in scenario.checks if isinstance(check, Check)}
         outputs |= {link.output for link in scenario.feedback}
@@ -381,7 +386,7 @@ class Recorder:
         self._lab = _Lab(stage, scenario.end_ns)
         self._uart = _Output(stage, "uart.log")
         self._most_serial = QUALIFICATION_MAX_UART_BYTES if evidence else inf
-        self._expected = _Expected(scenario)
+        self._expected = _Expected(scenario, live=live)
         self._end_ns = scenario.end_ns
         self._last_ns = 0
         self.reached_ns = 0  # Every event before this moment has been handed out.

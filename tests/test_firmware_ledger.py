@@ -24,6 +24,128 @@ def prepared(tmp_path):
     return ledger
 
 
+def test_scenario_note_partial_updates_and_clearing(tmp_path):
+    ledger = prepared(tmp_path)
+    scenario = {"id": "é", "end_ns": 10}
+    digest = ledger.save_scenario(REVISION, "U1", scenario, title="Boot check", summary="Checks LED")
+    assert ledger.save_scenario(REVISION, "U1", scenario) == digest
+    assert ledger.scenario_notes(REVISION)["U1"]["é"] == {"title": "Boot check", "summary": "Checks LED"}
+    ledger.save_scenario(REVISION, "U1", scenario, title="Updated")
+    assert ledger.scenario_notes(REVISION)["U1"]["é"] == {"title": "Updated", "summary": "Checks LED"}
+    ledger.save_scenario(REVISION, "U1", scenario, title="")
+    assert ledger.scenario_notes(REVISION)["U1"]["é"] == {"summary": "Checks LED"}
+    ledger.save_scenario(REVISION, "U1", scenario, title="Updated")
+    ledger.save_scenario(REVISION, "U1", scenario, summary="Updated summary")
+    assert ledger.scenario_notes(REVISION)["U1"]["é"] == {"title": "Updated", "summary": "Updated summary"}
+    ledger.save_scenario(REVISION, "U1", scenario, title="", summary="")
+    assert ledger.scenario_notes(REVISION) == {}
+
+
+def test_scenario_note_failure_rolls_back_scenario_and_note(tmp_path, monkeypatch):
+    from tracecad.firmware import ledger as module
+
+    ledger = prepared(tmp_path)
+    ledger.save_scenario(REVISION, "U1", {"id": "é", "end_ns": 10}, title="Before")
+    before = ledger.snapshot(REVISION)
+    notes = ledger.scenario_notes(REVISION)
+
+    def fail(*args):
+        raise sqlite3.OperationalError("write failed")
+
+    monkeypatch.setattr(module, "_save_scenario_note", fail)
+    with pytest.raises(sqlite3.OperationalError):
+        ledger.save_scenario(REVISION, "U1", {"id": "é", "end_ns": 20}, title="After")
+    assert ledger.snapshot(REVISION) == before
+    assert ledger.scenario_notes(REVISION) == notes
+
+
+def test_scenario_note_rejects_surrogates_before_save(tmp_path):
+    ledger = prepared(tmp_path)
+    before = ledger.snapshot(REVISION)
+    with pytest.raises(ValueError):
+        ledger.save_scenario(REVISION, "U1", {"id": "é", "end_ns": 20}, title="\ud800")
+    assert ledger.snapshot(REVISION) == before
+
+
+def test_scenario_notes_reader_propagates_other_sqlite_errors(tmp_path, monkeypatch):
+    from tracecad.firmware import ledger as module
+
+    prepared(tmp_path)
+
+    def fail(*args):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(module, "_scenario_notes", fail)
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        module.Reader(tmp_path).scenario_notes(REVISION)
+
+
+def test_pending_cross_kind_commands_are_refused_on_shared_net(tmp_path):
+    from tracecad.firmware.refusals import Refusal
+
+    ledger = prepared(tmp_path)
+    run = ledger.enqueue_session(REVISION, DESIGN, "U1", {"id": "live", "end_ns": 100}, "live", "local")
+    ledger.claim("local")
+    pins = {"32": "shared", "33": "shared"}
+    ledger.inject(run["id"], 32, mv=1234, pins=pins)
+    with pytest.raises(Refusal, match="GPIO cannot"):
+        ledger.inject(run["id"], 33, 1, pins=pins)
+    assert ledger.commands(run["id"]) == [{"gpio": 32, "mv": 1234}]
+    with pytest.raises(Refusal, match="GPIO cannot"):
+        ledger.inject(run["id"], 33, 1, pins=pins)
+    other = ledger.enqueue_session(REVISION, DESIGN, "U1", {"id": "live", "end_ns": 100}, "live", "local")
+    ledger.claim("local")
+    ledger.inject(other["id"], 32, 1, pins=pins)
+    with pytest.raises(Refusal, match="GPIO cannot"):
+        ledger.inject(other["id"], 33, mv=900, pins=pins)
+
+
+def test_scenario_notes_are_separate_from_snapshot_and_adopted(tmp_path):
+    from tracecad.firmware.ledger import Reader
+
+    ledger = prepared(tmp_path)
+    before = ledger.snapshot(REVISION)
+    ledger.save_scenario(REVISION, "U1", {"id": "é", "end_ns": 10}, title="  Title ", summary=" summary ")
+    assert ledger.snapshot(REVISION) == before
+    assert Reader(tmp_path).scenario_notes(REVISION) == {"U1": {"é": {"title": "Title", "summary": "summary"}}}
+    new = "d" * 32
+    ledger.adopt(new, "U1", "esp32-mini-1-n4", IMAGE, [{"id": "é", "end_ns": 10}],
+                 from_revision=REVISION, notes=ledger.scenario_notes(REVISION)["U1"])
+    assert ledger.scenario_notes(new) == ledger.scenario_notes(REVISION)
+    with pytest.raises(ValueError):
+        ledger.save_scenario(REVISION, "U1", {"id": "é", "end_ns": 10}, title="x" * 121)
+    ledger.save_scenario(REVISION, "U1", {"id": "é", "end_ns": 10}, title="  ", summary="")
+    assert ledger.scenario_notes(REVISION) == {}
+    with sqlite3.connect(ledger.path) as db:
+        db.execute("DROP TABLE scenario_notes")
+    assert Reader(tmp_path).scenario_notes(REVISION) == {}
+
+
+def test_live_analog_commands_are_fifo_and_experiment_is_rejected(tmp_path):
+    ledger = prepared(tmp_path)
+    experiment = ledger.enqueue(REVISION, DESIGN, "U1", "é", "experiment", "local")
+    ledger.claim("local")
+    with pytest.raises(ValueError):
+        ledger.inject(experiment["id"], 32, mv=1)
+    ledger.finish(experiment["id"], "error", [], "engine")
+    run = ledger.enqueue_session(REVISION, DESIGN, "U1", {"id": "live", "end_ns": 10}, "live", "local")
+    ledger.claim("local")
+    with pytest.raises(ValueError):
+        ledger.inject(run["id"], 32)
+    with pytest.raises(ValueError):
+        ledger.inject(run["id"], 32, 1, mv=1)
+    for gpio, mv in ((31, 1), (32, -1), (32, 3301), (32, True)):
+        with pytest.raises(ValueError):
+            ledger.inject(run["id"], gpio, mv=mv)
+    ledger.inject(run["id"], 32, mv=3300)
+    ledger.inject(run["id"], 2, 1)
+    assert ledger.commands(run["id"]) == [{"gpio": 32, "mv": 3300}, {"gpio": 2, "level": 1}]
+    with pytest.raises(ValueError, match="unexpected interactive"):
+        ledger.acknowledge(run["id"], 2, 1)
+    ledger.acknowledge(run["id"], 32, mv=3300)
+    ledger.acknowledge(run["id"], 2, 1)
+
+
 def test_retained_usage_deduplicates_image_inodes(tmp_path):
     ledger = prepared(tmp_path)
     images = tmp_path / "images"

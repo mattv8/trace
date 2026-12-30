@@ -7,6 +7,8 @@
 
 .lab-serial-head .section-title { margin: 0; }
 
+#firmware-serial[data-linked='true'] { border-color: var(--color-accent); }
+
 .lab-serial-terminal {
   position: relative;
   box-sizing: border-box;
@@ -14,15 +16,19 @@
   width: 100%;
   height: 320px;
   overflow: hidden;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-control);
-  background: var(--term-background);
 }
+
+.lab-serial-terminal:focus-visible { outline-offset: 2px; }
+.lab-serial-terminal > .empty-state { position: relative; pointer-events: none; }
 
 /* Out of the flow, so that a long text does not make its box taller. */
 .lab-serial-layer {
   position: absolute;
-  inset: var(--space-2) var(--space-3);
+  inset: 0;
+}
+
+.lab-serial-layer .xterm .xterm-viewport {
+  background-color: var(--term-background);
 }
 
 .lab-serial-fallback {

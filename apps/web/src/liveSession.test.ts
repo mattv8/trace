@@ -17,6 +17,12 @@ function answer(overrides: Partial<FirmwareLiveAnswer> = {}): FirmwareLiveAnswer
 const event = { at_ns: 1, kind: 'pin' }
 
 describe('session state', () => {
+  it('tracks analog injection permissions and the answer receipt time', () => {
+    expect(initial()).toMatchObject({ injectableAnalog: [], receivedAt: 0 })
+    const updated = applyAnswer(initial(), answer({ injectable_analog: [32, 39] }), 1234)
+    expect(updated).toMatchObject({ injectableAnalog: [32, 39], receivedAt: 1234 })
+    expect(applyAnswer(updated, answer(), 1500)).toMatchObject({ injectableAnalog: [], receivedAt: 1500 })
+  })
   it('marks a disappeared session off without discarding its data', () => {
     const before = { ...initial(), phase: 'on' as const, lost: true }
     const after = goneSession(before)

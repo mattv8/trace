@@ -48,6 +48,86 @@ def prepared(tmp_path, kind="live", end_ns=None):
     return store, ledger, run["id"]
 
 
+def test_analog_seed_is_not_acknowledged_and_live_updates_are():
+    from unittest.mock import Mock
+
+    from tracecad.firmware.runner import _Inputs
+
+    scenario = Scenario.model_validate({"id": "live", "end_ns": 100, "pulls": {"32": 1},
+                                        "analog": [{"at_ns": 0, "gpio": 33, "mv": 200}]})
+    ledger = Mock()
+    inputs = _Inputs(ledger, {"id": "r", "kind": "live"}, scenario)
+    inputs.check([{"kind": "analog", "pin": 33, "mv": 200, "at_ns": 0}])
+    assert not inputs.has_begun
+    inputs.check([{"kind": "input", "gpio": 32, "level": 1, "at_ns": 0}])
+    assert inputs.has_begun
+    ledger.acknowledge.assert_not_called()
+    inputs.check([{"kind": "analog", "pin": 33, "mv": 400, "at_ns": 5}])
+    ledger.acknowledge.assert_called_once_with("r", 33, mv=400)
+
+
+def test_live_commands_allow_analog_seed_net_but_reject_digital_owned_net():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from tracecad.firmware.runner import _UsersRun
+
+    scenario = Scenario.model_validate({"id": "live", "end_ns": 100, "pulls": {"32": 1},
+                                        "analog": [{"at_ns": 0, "gpio": 33, "mv": 200}]})
+    run = SimpleNamespace(id="r", _live=object(), scenario=scenario,
+                          mcu={"pins": {"32": "button", "33": "analog", "34": "button"}},
+                          ledger=Mock(), _driven_nets=lambda: {"analog"})
+    run.ledger.commands.return_value = [{"gpio": 33, "mv": 300}, {"gpio": 32, "level": 1}]
+    assert _UsersRun._commands(run) == [b"A 33 300\n", b"I 32 1\n"]
+    run.ledger.commands.return_value = [{"gpio": 34, "mv": 300}]
+    with pytest.raises(ValueError, match="invalid interactive GPIO"):
+        _UsersRun._commands(run)
+    run._live = None
+    run.ledger.commands.return_value = [{"gpio": 33, "mv": 300}]
+    with pytest.raises(ValueError, match="invalid interactive GPIO"):
+        _UsersRun._commands(run)
+
+
+def test_interleaved_live_inputs_acknowledge_in_fifo_order(tmp_path):
+    from types import SimpleNamespace
+
+    from tracecad.firmware.refusals import Refusal
+    from tracecad.firmware.runner import _Inputs, _UsersRun
+
+    _, ledger, run_id = prepared(tmp_path)
+    ledger.claim("local")
+    scenario = Scenario.model_validate({
+        "id": "live", "end_ns": 100, "pulls": {"27": 1},
+        "analog": [{"at_ns": 0, "gpio": 32, "mv": 200}, {"at_ns": 0, "gpio": 33, "mv": 300}],
+    })
+    pins = {"25": "d1", "26": "d2", "27": "pull", "32": "a1", "33": "a2", "34": "a1"}
+    inputs = _Inputs(ledger, {"id": run_id, "kind": "live"}, scenario)
+    inputs.check([
+        {"kind": "analog", "pin": 32, "mv": 200, "at_ns": 0},
+        {"kind": "input", "gpio": 27, "level": 1, "at_ns": 0},
+        {"kind": "analog", "pin": 33, "mv": 300, "at_ns": 0},
+    ])
+    assert inputs.has_begun
+    ledger.inject(run_id, 25, 1, pins=pins)
+    ledger.inject(run_id, 32, mv=400, pins=pins)
+    with pytest.raises(Refusal):
+        ledger.inject(run_id, 34, 1, pins=pins)
+    ledger.inject(run_id, 26, 0, pins=pins)
+    ledger.inject(run_id, 33, mv=500, pins=pins)
+    runner = SimpleNamespace(id=run_id, ledger=ledger, scenario=scenario, mcu={"pins": pins},
+                             _live=object(), _driven_nets=lambda: {"a1", "a2"})
+    assert _UsersRun._commands(runner) == [b"I 25 1\n", b"A 32 400\n", b"I 26 0\n", b"A 33 500\n"]
+    inputs.check([
+        {"kind": "input", "gpio": 25, "level": 1, "at_ns": 1},
+        {"kind": "analog", "pin": 32, "mv": 400, "at_ns": 2},
+        {"kind": "input", "gpio": 26, "level": 0, "at_ns": 3},
+        {"kind": "analog", "pin": 33, "mv": 500, "at_ns": 4},
+    ])
+    with sqlite3.connect(ledger.path) as db:
+        assert db.execute("SELECT count(*) FROM commands WHERE run_id=?", (run_id,)).fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM command_faults WHERE run_id=?", (run_id,)).fetchone()[0] == 0
+
+
 def test_storage_counts_shared_image_once(monkeypatch):
     from types import SimpleNamespace
 

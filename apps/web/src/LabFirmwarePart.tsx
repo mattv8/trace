@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import type { createApi } from './api'
 import { firmwareUnavailableReason, type FirmwareCapabilities, type FirmwareRun } from './firmwareLive'
 import type { LabFirmwareRun } from './lab'
@@ -19,6 +19,7 @@ import { problemText, START_UNKNOWN } from './labProblems'
 import { DEFAULT_CHIP_SECONDS, longestChipTime } from './labRecord'
 import { firmwareRunId, type LabRunSession, type LabRunSessionState } from './labRunSession'
 import { LabRuns } from './LabRuns.tsx'
+import { MetaRow } from './MetaRow'
 import { LabRunView, type BoardState } from './LabRunView.tsx'
 import { GUTTER_PX, labFirmwareBenchBounds, labFirmwareRunsBounds } from './panelSizes'
 import { ResizeHandle } from './ResizeHandle'
@@ -71,7 +72,9 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
   const lab = useFirmwareLab({ api, name, revision, revisionMeta: project, visible, onUnauthorized: onError })
   const live = useLiveSession({ api, name, onUnauthorized: onError })
   const [chosen, setChosen] = useState('')
+  const manualLiveChoice = useRef<{ session: string; run: string } | null>(null)
   const [powered, setPowered] = useState({ ref: '', isRestart: false })
+  const powerFocusRef = useRef('')
   const seen = useLastVisit(storageKey)
   const phase = live.session?.phase ?? 'off'
   const now = useNow(phase === 'off' ? TICK_WHILE_OFF_MS : TICK_WHILE_ON_MS)
@@ -90,18 +93,28 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
   // Both lists decide what is shown first.
   const isEveryListKnown = !!capabilities && (open.limitS !== null || open.isOffline)
   // The rows first, because the top one opens if there is nothing better.
-  const shown = isEveryListKnown ? shownRun(chosen, [...ended, ...runs.filter(run => !ended.includes(run))], { entries, revision }) : undefined
-  const shownEntry = open.firmware.find(run => run.firmware.run === shown?.id && isOpen(run)) ?? null
   const running = activeLive(runs)
   const found = capabilities && devices(capabilities)
+  const hasDevice = (ref: string) => !!found?.some(mcu => mcu.ref === ref)
+  const isLiveBench = Boolean(current && live.session && (live.session.phase !== 'off' || live.busy === 'restart') && hasDevice(live.session.ref))
+  const hasOtherOpenRuns = entries.some(entry => entry.kind !== 'live')
+  const liveChoice = live.session && manualLiveChoice.current?.session === live.session.runId ? manualLiveChoice.current.run : live.session?.runId
+  const shown = isEveryListKnown ? shownRun(isLiveBench ? liveChoice ?? chosen : chosen, [...ended, ...runs.filter(run => !ended.includes(run))], { entries, revision }) : undefined
+  const shownEntry = open.firmware.find(run => run.firmware.run === shown?.id && isOpen(run)) ?? null
   const hasWorkbench = Boolean(capabilities && (found?.length || shown || runs.length))
   const hasDevices = Boolean(found?.length)
+  useLayoutEffect(() => {
+    const ref = powerFocusRef.current
+    if (!ref) return
+    root.current?.querySelector<HTMLElement>(`[data-power-for="${CSS.escape(ref)}"] [data-power-button]`)?.focus({ preventScroll: true })
+    powerFocusRef.current = ''
+  }, [isLiveBench])
   const benchSplit = useResizablePane({
-    id: 'lab-firmware-bench-resize', unit: 'pixels', enabled: hasWorkbench, containerRef: workbenchRef,
+    id: 'lab-firmware-bench-resize', unit: 'pixels', enabled: hasWorkbench && !isLiveBench, containerRef: workbenchRef,
     measureBounds: () => labFirmwareBenchBounds({ containerWidth: workbenchRef.current?.clientWidth ?? 0 }),
   })
   const runsSplit = useResizablePane({
-    id: 'lab-firmware-runs-resize', unit: 'pixels', enabled: hasWorkbench && hasDevices, containerRef: workbenchRef, observeRef: benchRef,
+    id: 'lab-firmware-runs-resize', unit: 'pixels', enabled: hasWorkbench && hasDevices && !isLiveBench, containerRef: workbenchRef, observeRef: benchRef,
     measureCurrent: () => devicesRef.current?.getBoundingClientRect().height ?? 0,
     measureBounds: () => {
       const panel = workbenchRef.current?.closest('#lab-panel')
@@ -129,6 +142,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
   const lastIntent = useRef(0)
   function choose(id: string) {
     lastIntent.current++
+    if (isLiveBench && live.session) manualLiveChoice.current = { session: live.session.runId, run: id }
     setChosen(id)
   }
 
@@ -151,6 +165,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
   }
 
   async function power(ref: string, action: 'on' | 'off') {
+    powerFocusRef.current = ref
     setPowered({ ref, isRestart: false })
     if (action === 'on') lab.setNote(ref, { notice: '' })
     if (action === 'off') return live.powerOff()
@@ -210,27 +225,27 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
       busy={live.busy && powered.ref === ref ? 'power' : note.busy} problem={problemAt(note, 'device')} notice={note.notice}
       uploadProblem={note.uploadProblem} uploadOpen={note.uploadOpen} onUploadOpen={open => lab.setNote(ref, { uploadOpen: open, uploadProblem: '' })}
       onUpload={payload => void upload(ref, payload)}
-      onRun={scenario => void runScenario(ref, scenario)} onReuse={() => void reuse(ref)} />
+      controls={renderPower(mcu, loaded)} onRun={scenario => void runScenario(ref, scenario)} onReuse={() => void reuse(ref)} />
   }
 
   function renderPower(mcu: FirmwareCapabilities['mcus'][number], loaded: FirmwareCapabilities) {
     const { ref } = mcu
     const note = lab.note(ref)
     const { session: liveSession } = live
-    // A recording and the device that is on do not get in each other's way.
     const isBusy = !!live.busy || (!!note.busy && note.busy !== 'run')
     const powerView = devicePower({ mcu, capabilities: loaded, session: liveSession, listed: listedLive, places: open.places, busy: isBusy, canWrite, current, now: now.getTime() })
     const longestNs = longestChipTime(loaded.limits)
     const isBlocked = blockedReason({ issues: mcu.issues, current, available: loaded.available !== false, hasFirmware: !!loaded.assignments?.[ref] }) !== null
-    return <Fragment key={ref}>
-      <LabPower mcuRef={ref} power={powerView} problem={powerProblemOf(ref)} isOwnPress={!powered.isRestart} onPower={action => void power(ref, action)} onAllow={seconds => { if (liveSession) void session.raise(firmwareRunId(liveSession.runId), seconds) }} />
-      {canWrite && <LabRecord mcuRef={ref} text={longestNs === null ? DEFAULT_CHIP_SECONDS : chipTimes[ref] ?? DEFAULT_CHIP_SECONDS} onText={text => editChipTime(ref, text)} longestNs={longestNs}
+    return <>
+      <LabPower mcuRef={ref} namesDevice={namesDevice} power={powerView} problem={powerProblemOf(ref)} isOwnPress={!powered.isRestart} onPower={action => void power(ref, action)} onAllow={seconds => { if (liveSession) void session.raise(firmwareRunId(liveSession.runId), seconds) }} />
+      {canWrite && <LabRecord mcuRef={ref} namesDevice={namesDevice} text={longestNs === null ? DEFAULT_CHIP_SECONDS : chipTimes[ref] ?? DEFAULT_CHIP_SECONDS} onText={text => editChipTime(ref, text)} longestNs={longestNs}
         isBlocked={isBlocked} isBusy={!!note.busy} isOn={liveSession?.ref === ref && liveSession.phase !== 'off'} places={open.places} refusal={problemAt(note, 'record')} onRecord={endNs => record(ref, endNs)} />}
-    </Fragment>
+    </>
   }
 
-  const hasDevice = (ref: string) => !!found?.some(mcu => mcu.ref === ref)
-  const namesDevice = (found?.length ?? 0) > 1 || open.firmware.some(run => isOpen(run) && !hasDevice(run.firmware.ref))
+  const namesDevice = (found?.length ?? 0) > 1 || open.firmware.some(run => isOpen(run) && !hasDevice(run.firmware.ref)) || [...rows, ...olderRows].some(run => !hasDevice(run.ref))
+  const liveMcu = found?.find(mcu => mcu.ref === live.session?.ref)
+  const assignment = liveMcu && capabilities?.assignments?.[liveMcu.ref]
   const runList = isOpenPart && <LabOpenRuns revisionMeta={project} session={session} state={{ ...open, starting: lab.isStarting ? { revision, again: null } : null }} entries={entries} revision={revision} canRun={canWrite}
     isCurrentRevision={id => current && id === revision} firmware={{
       shown: shown?.id ?? '', onShow: run => choose(run.firmware.run), places: open.places, namesDevice, liveBadge: run => liveBadge(run, live.session),
@@ -244,34 +259,38 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
     {lab.loadProblem && <div role="alert" className="banner" data-tone="error">{lab.loadProblem} <button type="button" className="btn" data-variant="link" onClick={lab.retry}>Retry</button></div>}
     {!capabilities && !lab.loadProblem && <div className="panel"><p className="empty-state" data-inline>Loading firmware…</p></div>}
     {found?.length === 0 && <div className="panel"><p className="empty-state" data-inline>This design has no microcontroller. Firmware needs one.</p></div>}
-    {capabilities && hasWorkbench && <div ref={workbenchRef} className="lab-firmware-workbench" data-firmware-workbench data-resizable={benchSplit.active || undefined}
+    {capabilities && hasWorkbench && <div ref={workbenchRef} className="lab-firmware-workbench" data-firmware-workbench data-live={isLiveBench || undefined} data-resizable={benchSplit.active && !isLiveBench || undefined}
       style={benchSplit.hasCustomSize ? { '--lab-bench-size': `${benchSplit.value}px` } as CSSProperties : undefined}>
-      <div id="lab-firmware-bench" ref={benchRef} className="lab-firmware-bench"
+      {(!isLiveBench || hasOtherOpenRuns) && <div id="lab-firmware-bench" ref={benchRef} className="lab-firmware-bench"
         data-runs-resizable={hasDevices && runsSplit.active ? 'true' : undefined}
         data-runs-resized={hasDevices && runsSplit.hasCustomSize ? 'true' : undefined}
         style={hasDevices && runsSplit.hasCustomSize ? { '--lab-devices-height': `${runsSplit.value}px` } as CSSProperties : undefined}>
-      {hasDevices && <div id="lab-firmware-devices" ref={devicesRef} className="lab-firmware-devices" data-firmware-devices>{found?.map(mcu => renderDevice(mcu, capabilities))}</div>}
+      {!isLiveBench && hasDevices && <div id="lab-firmware-devices" ref={devicesRef} className="lab-firmware-devices" data-firmware-devices>{found?.map(mcu => renderDevice(mcu, capabilities))}</div>}
       {hasDevices && runsSplit.active && <ResizeHandle id="lab-firmware-runs-resize" controls="lab-firmware-devices" direction="vertical" ariaLabel="Resize device controls and runs list"
         value={runsSplit.value} defaultValue={runsSplit.defaultValue} min={runsSplit.min} max={runsSplit.max} valueUnit="pixels"
         onResize={runsSplit.onResize} onResizeTo={runsSplit.onResizeTo} onResizeEnd={runsSplit.onResizeEnd} onResizeCancel={runsSplit.onResizeCancel} onResizeReset={runsSplit.onResizeReset} />}
-      <LabRuns revisionMeta={project} runs={rows} older={olderRows} times={times} endings={endings} selected={shown?.id ?? ''} fresh={freshRunIds(ended, times, seen, lab.started)} now={now} onSelect={choose}
+      <LabRuns revisionMeta={project} namesDevice={namesDevice} hideEnded={isLiveBench} runs={rows} older={olderRows} times={times} endings={endings} selected={shown?.id ?? ''} fresh={freshRunIds(ended, times, seen, lab.started)} now={now} onSelect={choose}
         limit={limit} hasOpenRuns={entries.length > 0}>{runList}</LabRuns>
-      </div>
+      </div>}
       {benchSplit.active && <ResizeHandle id="lab-firmware-bench-resize" controls="lab-firmware-bench" direction="horizontal" ariaLabel="Resize Bench and Instrument"
         value={benchSplit.value} defaultValue={benchSplit.defaultValue} min={benchSplit.min} max={benchSplit.max} valueUnit="pixels"
         onResize={benchSplit.onResize} onResizeTo={benchSplit.onResizeTo} onResizeEnd={benchSplit.onResizeEnd} onResizeCancel={benchSplit.onResizeCancel} onResizeReset={benchSplit.onResizeReset} stickyGrip />}
       <div id="lab-firmware-instrument" className="lab-firmware-instrument">
-      {found?.map(mcu => renderPower(mcu, capabilities))}
+      {isLiveBench && liveMcu && <LabPower mcuRef={liveMcu.ref} namesDevice={namesDevice}
+        power={devicePower({ mcu: liveMcu, capabilities, session: live.session, listed: listedLive, places: open.places, busy: !!live.busy, canWrite, current, now: now.getTime() })}
+        problem={powerProblemOf(liveMcu.ref)} isOwnPress={!powered.isRestart} onPower={action => void power(liveMcu.ref, action)}
+        onAllow={seconds => { if (live.session) void session.raise(firmwareRunId(live.session.runId), seconds) }}
+        deviceSummary={<MetaRow items={[<strong>{liveMcu.mpn || liveMcu.target}</strong>, ...(assignment ? [<>Firmware <span className="mono">{assignment.image.slice(0, 12)}</span></>] : [])]} />} />}
       {shown ? <LabRunView revisionMeta={project} api={api} name={name} revision={revision} history={project.history} current={current} canWrite={canWrite}
-        runId={shown.id} listed={shown} now={now} times={times[shown.id]} capabilities={capabilities} labels={pinLabels(capabilities, shown.ref)}
+        runId={shown.id} listed={shown} now={now} times={times[shown.id]} capabilities={capabilities} namesDevice={namesDevice} labels={pinLabels(capabilities, shown.ref, { injectableAnalog: live.session?.runId === shown.id ? live.session.injectableAnalog : undefined })}
         live={{ ...live, restart }} board={board} visible={visible} onCreated={show} onRepeat={repeatRecord} repeatProblem={problemAt(lab.note(shown.ref), `experiment ${shown.id}`)} onUnauthorized={onError} open={shownEntry}
-        ending={{ code: endings[shown.id], limitS: open.limitS, canRun: canWrite, isCurrentRevision: current && shown.revision === revision, isStarting: lab.isStarting, problem: problemAt(lab.note(shown.ref), `again ${shown.id}`), onAgain: (run, limitS) => void repeat(run, limitS) }} /> : found?.length ? <section id="lab-firmware-idle" className="panel"><p className="empty-state" data-inline>Power on {found[0].ref} for a live session, or run a scenario.</p></section> : null}
+        ending={{ code: endings[shown.id], limitS: open.limitS, canRun: canWrite, isCurrentRevision: current && shown.revision === revision, isStarting: lab.isStarting, problem: problemAt(lab.note(shown.ref), `again ${shown.id}`), onAgain: (run, limitS) => void repeat(run, limitS) }} /> : found?.length ? <section id="lab-firmware-idle" className="panel"><p className="empty-state" data-inline>Power on{namesDevice ? ` ${found[0].ref}` : ''} for a live session, or run a scenario.</p></section> : null}
       </div>
     </div>}
-    <StoredRecords firmware={firmware} opened={!!openTrace}>
+    {!isLiveBench && <StoredRecords firmware={firmware} opened={!!openTrace}>
       <LabFirmware load={firmware} api={api} projectName={name} onError={onError} onRetry={onRetryFirmware}
         openTrace={openTrace} openCount={openCount} onShowTrace={onShowTrace} onCloseTrace={onCloseTrace} />
-    </StoredRecords>
+    </StoredRecords>}
   </div>
 }
 

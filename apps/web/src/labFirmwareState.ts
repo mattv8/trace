@@ -17,7 +17,19 @@ export function devices(capabilities: FirmwareCapabilities): FirmwareCapabilitie
 }
 
 /** `run` is the last one that counts for the scenario: a qualification, or an experiment if it is too long for that. */
-export type ScenarioRow = { id: string; endNs: number; isTooLong: boolean; run?: FirmwareRun; code?: LabRunReasonCode }
+export type ScenarioRow = { id: string; endNs: number; isTooLong: boolean; title?: string; summary?: string; run?: FirmwareRun; code?: LabRunReasonCode }
+
+function deriveScenarioSummary(scenario: FirmwareRun['scenario'], capabilities: FirmwareCapabilities, ref: string): string | undefined {
+  const labels = pinLabels(capabilities, ref)
+  const describe = (items: { gpio: number }[], name: string) => {
+    if (!items.length) return ''
+    const pins = [...new Set(items.map(item => labels[String(item.gpio)]?.name || `GPIO${item.gpio}`))]
+    return `${items.length} ${name}${items.length === 1 ? '' : 's'} (${pins.join(', ')})`
+  }
+  const parts = [describe(scenario.inputs ?? [], 'input'), describe(scenario.analog ?? [], 'analog input')]
+  if (scenario.checks?.length) parts.push(`${scenario.checks.length} check${scenario.checks.length === 1 ? '' : 's'}`)
+  return parts.filter(Boolean).join('; ') || undefined
+}
 
 export function scenarioRows(capabilities: FirmwareCapabilities, ref: string): ScenarioRow[] {
   const image = capabilities.assignments?.[ref]?.image
@@ -26,14 +38,17 @@ export function scenarioRows(capabilities: FirmwareCapabilities, ref: string): S
     const isTooLong = endNs > (capabilities.limits?.qualification_ns ?? Infinity)
     const kind = isTooLong ? 'experiment' : 'qualification'
     const run = image ? capabilities.runs.find(run => run.ref === ref && run.kind === kind && run.scenario.id === id && run.image === image && run.digest === stored.digest) : undefined
-    return { id, endNs, isTooLong, run, code: run && capabilities.endings?.[run.id] }
+    const notes = capabilities.scenario_notes?.[ref]?.[id]
+    return { id, endNs, isTooLong, title: notes?.title ?? undefined, summary: notes?.summary ?? deriveScenarioSummary(stored.scenario, capabilities, ref), run, code: run && capabilities.endings?.[run.id] }
   })
 }
 
-export function pinLabels(capabilities: FirmwareCapabilities, ref: string): Record<string, PinLabel> {
+export function pinLabels(capabilities: FirmwareCapabilities, ref: string, options?: { injectableAnalog?: ReadonlySet<number> | number[] }): Record<string, PinLabel> {
   const labels: Record<string, PinLabel> = {}
   const nets = capabilities.mcus.find(mcu => mcu.ref === ref)?.pins ?? {}
   const io = (capabilities.human_io ?? []).filter(part => part.mcu === ref && part.gpio !== null && part.traced)
+  const analog = io.filter(part => part.kind === 'analog')
+  const injectable = new Set(options?.injectableAnalog)
   const pins = new Set([...Object.keys(nets), ...io.map(part => String(part.gpio))])
   for (const gpio of pins) {
     const net = nets[gpio] ?? ''
@@ -41,8 +56,13 @@ export function pinLabels(capabilities: FirmwareCapabilities, ref: string): Reco
     if (parts.length === 1) {
       const part = parts[0]
       const kind = part.kind === 'reset' ? undefined : part.kind
-      labels[gpio] = { name: [part.ref, part.label].filter(Boolean).join(' '), ...(kind && { kind }), ...(part.active !== null && { active: part.active }) }
-    } else if (parts.length) labels[gpio] = { name: parts.map(part => part.ref).join(', ') }
+      labels[gpio] = { name: [part.ref, part.label].filter(Boolean).join(' '), order: io.indexOf(part), ...(kind && { kind }), ...(part.active !== null && { active: part.active }),
+        ...(part.kind === 'analog' && { scale: part.scale, scopeIndex: ([1, 2, 3, 4] as const)[analog.indexOf(part) % 4], liveSettable: injectable.has(Number(gpio)) }) }
+    } else if (parts.length) {
+      const analogPart = parts.find(part => part.kind === 'analog')
+      labels[gpio] = { name: parts.map(part => part.ref).join(', '), order: io.indexOf(parts[0]),
+        ...(analogPart && { kind: 'analog', scale: analogPart.scale, scopeIndex: ([1, 2, 3, 4] as const)[analog.indexOf(analogPart) % 4], liveSettable: injectable.has(Number(gpio)) }) }
+    }
     else if (net && net !== `GPIO${gpio}`) labels[gpio] = { name: net }
   }
   return labels

@@ -1947,6 +1947,17 @@ class FirmwareFake:
         self.base = f"{BASE_URL}/api/projects/garage-controller/firmware"
         self.capabilities = page.request.get(f"{self.base}/capabilities").json()
         self.capabilities.update(assignments={}, uploads={}, runs=[], times={}, endings={})
+        self.capabilities.setdefault("human_io", []).append({
+            "ref": "RV1", "kind": "analog", "label": "Dial", "mcu": "U1", "gpio": 34,
+            "net": "DIAL", "active": None, "released": None, "pull": None, "via": None,
+            "strap": False, "traced": True, "reason": None, "analog_kind": "pot", "default_mv": 1650,
+        })
+        for number, gpio in enumerate((32, 33, 35, 36, 37, 38, 39), start=2):
+            self.capabilities["human_io"].append({
+                "ref": f"RV{number}", "kind": "analog", "label": f"Dial {number}", "mcu": "U1", "gpio": gpio,
+                "net": f"DIAL{number}", "active": None, "released": None, "pull": None, "via": None,
+                "strap": False, "traced": True, "reason": None, "analog_kind": "pot", "default_mv": 1650,
+            })
         self.revision = self.capabilities["revision"]
         self.target = next(mcu["target"] for mcu in self.capabilities["mcus"] if mcu["ref"] == "U1")
         self.image = "a" * 64
@@ -1956,8 +1967,10 @@ class FirmwareFake:
             "scenario": {"id": "live", "end_ns": 60000000000, "inputs": [], "feedback": [], "pulls": {"0": 1}},
         }
         self.events = [{"at_ns": 100000000, "kind": "gpio", "gpio": 25, "level": 1},
-                       {"at_ns": 200000000, "kind": "input", "gpio": 0, "level": 1}]
-        self.text = 'serial marker <img src=x onerror="alert(1)"> \x1b]8;;https://example.com\x07link\x1b]8;;\x07'
+                       {"at_ns": 200000000, "kind": "input", "gpio": 0, "level": 1},
+                       {"at_ns": 300000000, "kind": "analog", "pin": 34, "mv": 1650}]
+        self.text = ('serial marker <img src=x onerror="alert(1)"> \x1b]8;;https://example.com\x07link\x1b]8;;\x07'
+                     + "\r\nDevice ready\r\nMonitoring inputs\r\n")
         self.long = LongRecord()
         self.polls = 0
         self.session_polls = 0
@@ -1969,6 +1982,7 @@ class FirmwareFake:
         self.bodies: list[tuple[str, dict]] = []
         self.requests: list[str] = []
         self.injections: list[tuple[int, float]] = []
+        self.analog_injections: list[tuple[int, float]] = []
         self.answered: list[float] = []
         self.evidence = page.request.get(
             f"{BASE_URL}/api/projects/garage-controller/lab/firmware?revision={self.revision}"
@@ -2082,10 +2096,14 @@ class FirmwareFake:
             self.capabilities["runs"] = [self.run.copy(), *self.capabilities["runs"][1:]]
             route.fulfill(json={"stopping": True})
         elif path == "/inject" and method == "POST":
-            self.injections.append((request.post_data_json["level"], time.monotonic()))
-            if request.post_data_json["level"] == 0:
-                time.sleep(0.35)
-                self.answered.append(time.monotonic())
+            body = request.post_data_json
+            if "mv" in body:
+                self.analog_injections.append((body["mv"], time.monotonic()))
+            else:
+                self.injections.append((body["level"], time.monotonic()))
+                if body["level"] == 0:
+                    time.sleep(0.35)
+                    self.answered.append(time.monotonic())
             route.fulfill(json={"queued": True})
         elif path.endswith("/live"):
             self.polls += 1
@@ -2107,6 +2125,8 @@ class FirmwareFake:
                 "serial": {"data": base64.b64encode(serial).decode(), "next": serial_after + len(serial),
                            "bytes": len(data) if phase in ("on", "off") else 0, "truncated": False},
                 "serial_allowed": True, "injectable": [0] if phase == "on" else [],
+                "injectable_analog": [part["gpio"] for part in self.capabilities.get("human_io", [])
+                                      if part.get("kind") == "analog" and part.get("gpio") is not None] if phase == "on" else [],
             })
         elif path.startswith("/runs/smoke-long"):
             self.handle_long(route, path.removeprefix("/runs/smoke-long").strip("/"), parse_qs(urlsplit(request.url).query))
@@ -2158,20 +2178,27 @@ def exercise_firmware(page: Page, label: str) -> None:
     expect(power).to_be_focused()
     assert fake.requests.count("/build") == 1
     expect(power).to_have_attribute("aria-disabled", "false")
-    bar.locator("[data-power-status]").evaluate("""el => {
+    page.locator("#lab-panel").evaluate("""el => {
         window.smokePowerStates = [];
-        new MutationObserver(() => window.smokePowerStates.push(el.textContent)).observe(el, {childList: true, subtree: true, characterData: true});
+        new MutationObserver(() => {
+            const status = el.querySelector('[data-power-for="U1"] [data-power-status]');
+            if (status) window.smokePowerStates.push(status.textContent);
+        }).observe(el, {childList: true, subtree: true, characterData: true});
     }""")
+    page.locator("#lab-firmware-evidence > summary").click()
     power.click()
     expect(bar.locator("[data-power-status]")).to_have_text("On")
+    expect(power).to_be_focused()
+    expect(page.locator('[data-firmware-workbench][data-live="true"]')).to_have_count(1)
+    expect(page.locator("#lab-firmware-evidence")).to_have_count(0)
+    expect(page.locator("#firmware-run-list")).to_have_count(0)
     states = page.evaluate("window.smokePowerStates")
-    assert [state for state in states if state in ("Waiting to start…", "Starting…", "On")] == [
+    assert list(dict.fromkeys(state for state in states if state in ("Waiting to start…", "Starting…", "On"))) == [
         "Waiting to start…", "Starting…", "On"
     ], states
     assert fake.requests.count("/live") == 1
     expect(bar).to_contain_text(re.compile(r"0:0[1-9] of 10:00"))
     expect(page.locator('[data-io-ref="K1"]')).to_have_attribute("data-io-state", "on")
-    page.locator("#lab-firmware-evidence > summary").click()
     page.locator("#lab-panel").evaluate("el => { el.scrollTop = 400 }")
     page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
     position = page.evaluate("""() => {
@@ -2179,6 +2206,15 @@ def exercise_firmware(page: Page, label: str) -> None:
         return {scroll: panel.scrollTop, panel: panel.getBoundingClientRect().top, bar: bar.getBoundingClientRect().top};
     }""")
     assert position["scroll"] > 0 and abs(position["panel"] - position["bar"]) < 2, position
+    other = {**fake.run, "id": "smoke-concurrent", "kind": "start"}
+    fake.capabilities["runs"].append(other)
+    fake.open = [fake.listed(other)]
+    other_entry = page.locator('#lab-open-runs [data-run-kind="own"]')
+    expect(other_entry).to_be_visible(timeout=10000)
+    other_entry.scroll_into_view_if_needed()
+    assert other_entry.bounding_box()["y"] >= bar.bounding_box()["y"] + bar.bounding_box()["height"] - 2
+    fake.open = []
+    fake.capabilities["runs"].remove(other)
     serial = page.locator("#firmware-serial")
     expect(serial).to_contain_text("serial marker")
     expect(serial).to_contain_text("<img src=x")
@@ -2187,7 +2223,15 @@ def exercise_firmware(page: Page, label: str) -> None:
     expect(serial.locator("img, a")).to_have_count(0)
     expect(page.locator('[data-firmware-gpio="25-gpio"]')).to_contain_text("K1")
     expect(page.locator('[data-firmware-gpio="25-gpio"]')).to_contain_text("Closed")
-    boot = page.get_by_role("button", name="Press BOOT")
+    analog = page.locator('[data-io-ref="RV1"]')
+    analog.get_by_role("button", name="100%").click()
+    page.wait_for_timeout(250)
+    assert any(mv == 3300 for mv, _ in fake.analog_injections), fake.analog_injections
+    analog.locator("input[type=range]").fill("1000")
+    page.wait_for_timeout(250)
+    assert any(mv == 1000 for mv, _ in fake.analog_injections), fake.analog_injections
+    expect(page.locator('[data-firmware-gpio="34-analog"]')).to_be_visible()
+    boot = page.locator('button[data-io-control="press"][aria-label="Press BOOT"]')
     boot.scroll_into_view_if_needed()
     box = boot.bounding_box()
     assert box
@@ -2203,7 +2247,7 @@ def exercise_firmware(page: Page, label: str) -> None:
     for index in range(2):
         assert fake.injections[index * 2 + 1][1] - fake.injections[index * 2][1] >= 0.25
         assert fake.injections[index * 2 + 1][1] >= fake.answered[index]
-    restart = page.get_by_role("button", name="Restart", exact=True)
+    restart = page.locator('button[data-io-control="restart"]')
     restart.focus()
     expect(restart).to_be_focused()
     with page.expect_response(lambda response: response.url == f"{fake.base}/live" and response.request.method == "POST"):
@@ -2213,6 +2257,10 @@ def exercise_firmware(page: Page, label: str) -> None:
     assert fake.requests.count("/live") == 2
     assert fake.requests.count("/stop") == 1
     power.click()
+    expect(power).to_be_focused()
+    expect(page.locator("#lab-firmware-evidence")).to_have_count(1)
+    expect(page.locator("#firmware-run-list")).to_have_count(1)
+    expect(device.get_by_text("Scenarios", exact=True)).to_be_visible()
     toggle = page.locator("[data-run-list-toggle] button")
     if toggle.is_visible():
         toggle.click()
@@ -2389,8 +2437,7 @@ def exercise_firmware_absent_device(page: Page, fake: FirmwareFake) -> None:
     expect(bar.locator("[data-power-status]")).to_have_text("On")
     fake.open = [fake.listed(fake.run)]
     entry = page.locator('#lab-open-runs [data-run-kind="live"]')
-    expect(entry).to_contain_text("Power-on session")
-    expect(entry.locator("[data-run-action]")).to_have_count(0)
+    expect(entry).to_have_count(0)
 
     present = {name: fake.capabilities[name] for name in ("mcus", "devices", "assignments")}
     fake.capabilities.update(mcus=[{**mcu, "ref": "U9"} if mcu["ref"] == "U1" else mcu for mcu in present["mcus"]], devices=["U9"],
@@ -2398,6 +2445,7 @@ def exercise_firmware_absent_device(page: Page, fake: FirmwareFake) -> None:
     page.reload(wait_until="domcontentloaded")
     open_view(page, "Lab")
     expect(page.locator('[data-power-for="U9"]')).to_contain_text("Another device of this project is on.")
+    expect(entry).to_contain_text("Power-on session")
     expect(entry).to_contain_text("U1")
     off = entry.get_by_role("button", name="Power off Power-on session, U1")
     page.route(f"{fake.base}/stop", lambda route: route.abort())
