@@ -5,6 +5,7 @@ import type { createApi } from './api'
 import { LabBench } from './LabBench'
 import type { BenchBoard } from './LabBench'
 import { LabChecks } from './LabChecks'
+import { LabStressAdvisories, stressSummaryCounts } from './LabStressAdvisories'
 import { LabCampaigns } from './LabCampaigns'
 import { LabFields } from './LabFields.tsx'
 import { numberRows, retainGeneralSettings, validSettings } from './labFields'
@@ -349,6 +350,7 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
     ...(resultListSplit.hasCustomSize && { '--lab-result-list-height': `${resultListSplit.value}px` }),
   } as CSSProperties
   const reportTally = report ? tallyChecks(report.checks) : null
+  const stressCounts = report && report.status !== 'unavailable' ? stressSummaryCounts(report.stress_advisories) : null
   const pendingSummary = !report && runs.selected ? shownList.find(item => item.id === runs.selected) : undefined
   const stimulusNote = stimulus ? { view: stimulus, load: firmware, onShowTrace } : undefined
   const line: ResultLine | undefined = report ? {
@@ -357,6 +359,7 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
     status,
     exploratory: !!report.generator,
     checks: report.status === 'unavailable' ? null : reportTally,
+    stress: stressCounts && (stressCounts.exceeded > 0 || stressCounts.unverified > 0) ? { exceeded: stressCounts.exceeded, unverified: stressCounts.unverified } : undefined,
     unmodeled: models.find(model => model.missing)?.count ?? 0,
     source: selectedSummary && SOURCE_WORDS[selectedSummary.source],
     age: selectedSummary && relativeTime(selectedSummary.created, new Date()),
@@ -430,6 +433,7 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
                 style={scopeEventsSplit.hasCustomSize ? { '--lab-events-stack-height': `${scopeEventsSplit.value}px` } as CSSProperties : undefined} />}
               {hasNarrowEvents && scopeEventsSplit.active && <ResizeHandle id="lab-events-stack-resize" controls="lab-events" direction="vertical" ariaLabel="Resize events and checks" value={scopeEventsSplit.value} defaultValue={scopeEventsSplit.defaultValue} min={scopeEventsSplit.min} max={scopeEventsSplit.max} valueUnit="pixels" onResize={scopeEventsSplit.onResize} onResizeTo={scopeEventsSplit.onResizeTo} onResizeEnd={scopeEventsSplit.onResizeEnd} onResizeCancel={scopeEventsSplit.onResizeCancel} onResizeReset={scopeEventsSplit.onResizeReset} flexGutter />}
               <LabChecks report={report} general={!!general} />
+              <LabStressAdvisories report={report} />
             </> : <div className="panel"><div className="empty-state" data-inline>{info.profile === 'unsupported' ? 'No circuit model for this revision.' : awaited ? awaitedText(awaited) : `Set inputs and run. Results apply to revision ${revision.slice(0, 12)}.`}</div></div>}
             <LabCircuitModel info={info} coverage={report?.coverage ?? info.coverage} benchElements={report?.bench_elements ?? info.benches?.find(bench => bench.id === (report?.settings.bench ?? settings.bench))?.elements} />
           </div>

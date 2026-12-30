@@ -8,7 +8,8 @@ export type LabSettings = Record<string, string | number>
 export type LabProfile = 'general' | 'unsupported' | (string & {})
 export type BenchPurpose = 'release' | 'diagnostic'
 export type LabDiagnosticSuite = { digest: string | null; benches: LabBench[]; requirements: Record<string, string> }
-export type LabDeviceProvenance = { model: string; version: string; digest: string; mpn: string; footprint: string; pins: Record<string, string>; source: string; verified: boolean; limitations?: string[] }
+export type LabControlPin = { pad: string; net: string; external_parts: string[]; note: string }
+export type LabDeviceProvenance = { model: string; version: string; digest: string; mpn: string | null; footprint: string | null; pins: Record<string, string>; source: string; verified: boolean; limitations?: string[]; shared_pads?: Record<string, string[]>; control_pins?: Record<string, LabControlPin> }
 
 export type LabModel = {
   ref: string
@@ -22,6 +23,8 @@ export type LabModel = {
   mpn?: string | null
   footprint?: string | null
   pins?: Record<string, string>
+  shared_pads?: Record<string, string[]>
+  control_pins?: Record<string, LabControlPin>
   state_codes?: Record<string, string>
 }
 
@@ -159,6 +162,35 @@ export type DeviceLoadingAdvisory = {
   message: string
 }
 
+export type LabStressOmittedPart = { ref: string; value?: string; net: string }
+export type LabStressStatus = 'exceeded' | 'insufficient_data' | 'within_limit'
+export type LabStressAdvisory = {
+  id: string
+  ref: string
+  mpn: string
+  kind: 'capacitor' | 'resistor'
+  quantity: string
+  terminals: [string, string]
+  corner: string
+  source: string
+  status: LabStressStatus
+  peak?: number
+  unit?: string
+  peak_at_s?: number
+  duration_s?: number
+  energy_j?: number
+  peak_diff_v?: number
+  peak_current_a?: number
+  pulse_count?: number
+  allowed?: number
+  allowed_text?: string
+  envelope_notes?: string[]
+  margin?: number
+  detail?: string
+  omitted_protection?: LabStressOmittedPart[]
+  basis?: string
+}
+
 export type LabEvent = {
   time_ms: number
   message: string
@@ -186,6 +218,7 @@ export type LabReport = {
   x: number[]
   traces: LabTrace[]
   checks: LabCheck[]
+  stress_advisories?: LabStressAdvisory[]
   limitations: string[]
   events: LabEvent[]
   featured?: string[]

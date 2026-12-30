@@ -5,8 +5,8 @@ import type { ChecksStage } from './checksBadge'
 import { CopyButton } from './CopyButton'
 import { MetaRow } from './MetaRow'
 import {
-  STILL_REQUIRED, changeLines, changesLead, closeHint, findingText, httpsSource, isCheckItem, itemHeadline, itemName, limitsText,
-  itemTag, kicadPart, packagePart, reviewGroups, reviewPart, shownItem, stageForKey, whySentence,
+  STILL_REQUIRED, acceptsSourceLabel, changeLines, changesLead, closeHint, findingText, formatAcceptsList, httpsSource, isCheckItem, itemHeadline, itemName, limitsText,
+  itemTag, kicadPart, packagePart, requiredByLabel, reviewGroups, reviewPart, shownItem, stageForKey, whySentence,
   type ChangeLine, type KicadSummary, type PackageProgress, type ProjectReview, type ReviewDisposition, type ReviewFinding, type ReviewItem, type Sentence, type SummaryPart, type Tag,
 } from './engineeringReview'
 import type { EngineeringReviewState } from './useEngineeringReview'
@@ -240,6 +240,14 @@ function ReviewDetail({ item, context }: { item: ReviewItem; context: ReviewCont
       <FindingRows item={item} findings={rangeFindings} onOpenRef={onOpenRef} />
     </ReviewSection>}
     {open && <NextStep item={item} context={context} />}
+    {open && (item.required || Boolean(item.accepts_sources?.length)) && <ReviewSection section="requirement" label="Requirement">
+      <dl className="kv">
+        {item.required && <><dt>Required by</dt><dd>{requiredByLabel(item)}</dd></>}
+        {item.required && item.profile_required === null && <><dt>Package profile</dt><dd>Not evaluated until the first export</dd></>}
+        {item.accepts && item.accepts.length > 0 && <><dt>Accepts</dt><dd>{formatAcceptsList(item.accepts)}</dd></>}
+        {Boolean(item.accepts_sources?.length) && <><dt>Rule from</dt><dd><MetaRow items={item.accepts_sources!.map(acceptsSourceLabel)} /></dd></>}
+      </dl>
+    </ReviewSection>}
     {limits && <p className="review-text" data-review-limits>{`Evidence must stay within ${limits}.`}</p>}
     {!item.history_complete && <p className="muted review-text" data-review-history="incomplete">Part of the history could not be read. An earlier resolution may be missing here.</p>}
     {open && item.disposition && <Disposition disposition={item.disposition} />}

@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'vitest'
+import { acceptsSourceLabel, formatAcceptsList, requiredByLabel } from './engineeringReview'
 import {
   changeLines, changesLead, closeHint, closing, findingText, groupOf, httpsSource, itemHeadline, itemName, itemTag, limitsText,
   kicadPart, packagePart, reviewGroups, reviewPart, shownItem, stageForKey, whySentence,
@@ -16,6 +17,32 @@ const review = (items: ReviewItem[] = []): ProjectReview => ({
   package: { state: 'not_run', output: null, firmware: null, steps: [], blockers: [], job_id: null, finished_at: null },
 })
 const resolution = { revision: '123456789012345', same_text: true, changes: { added: ['U1'], removed: ['R1'], changed: [], other: ['width', 'height', 'simulation'], generated: false } }
+
+test.each([
+  [{ project_required: true, profile_required: null }, ' A project rule requires it before export. The package profile is checked at the first export.', 'Project rule'],
+  [{ project_required: true, profile_required: false }, ' A project rule requires it before export.', 'Project rule'],
+  [{ project_required: true, profile_required: true }, ' A project rule and the release package require it.', 'Project rule and release package'],
+  [{ profile_required: true }, ' The release package requires it.', 'Release package'],
+  [{}, ' The release package requires it.', 'Release package'],
+] as const)('describes requirement sources in every closing path', (source, sentence, label) => {
+  const required = item({ required: true, ...source })
+  expect(requiredByLabel(required)).toBe(label)
+  expect(closing(required)?.text).toContain(sentence)
+  expect(closing({ ...required, accepts: null })?.text).toContain(sentence)
+  expect(closing({ ...required, disposition: { needs: 'built-board', responsible: '', action: '' } })?.text).toContain(sentence)
+})
+
+test('adds no requirement sentence to an item that nothing requires', () => {
+  expect(closing(item({ accepts: null, reopens: false }))?.text).not.toMatch(/require/)
+  expect(closing(item({ project_required: true, profile_required: true }))?.text).not.toMatch(/require/)
+})
+
+test('formats evidence categories and their sources', () => {
+  expect(formatAcceptsList(['decision', 'measurement'])).toBe('A decision or a measurement')
+  expect(formatAcceptsList([])).toBe('')
+  expect(['project_rule', 'circuit_model', 'built_in', 'profile', 'other_source'].map(acceptsSourceLabel))
+    .toEqual(['Project rule', 'Circuit model', 'Built-in rule', 'Package profile', 'Other source'])
+})
 
 describe('review grouping and item presentation', () => {
   test('groups built-board work and distinguishes first article archives', () => {
@@ -128,6 +155,8 @@ describe('review explanation', () => {
     expect(httpsSource('https://example.org/a')).toBe('https://example.org/a')
     expect(httpsSource('https://example.org/a and b')).toBeNull()
     expect(httpsSource('http://example.org')).toBeNull()
+    expect(httpsSource('https:example.org/data')).toBeNull()
+    expect(httpsSource('https://')).toBeNull()
   })
 })
 

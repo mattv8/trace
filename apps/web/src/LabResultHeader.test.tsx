@@ -38,8 +38,51 @@ it('shows diagnostic purpose and packaged model provenance', () => {
   expect(html).toContain('Companion diagnostic suite. Does not gate manufacturing sign-off.')
   expect(html).toContain('data-device-provenance="U1"')
   expect(html).toContain('Unverified')
-  expect(html).toContain('<dd class="mono">1=VCC</dd>')
+  expect(html).toContain('data-device-pin="1"')
+  expect(html).toContain('pad <span class="mono">VCC</span>')
   expect(html).toContain('123456789abc')
+})
+
+it('shows shared pads and control pin notes in device provenance', () => {
+  const html = render({ line, report: { ...report, device_provenance: {
+    U1: { model: 'efuse', version: '1', digest: 'abc', mpn: 'part', footprint: 'SOT', source: 'packaged', verified: false,
+      pins: { in: '3', out: '5' }, shared_pads: { in: ['4'] },
+      control_pins: { en: { pad: '1', net: 'EN', external_parts: [], note: 'Enabled externally' } } },
+  } } })
+  expect(html).toContain('data-device-pin="in"><span class="mono">in</span>: pads <span class="mono">3, 4</span>')
+  expect(html).toContain('data-device-pin="out"><span class="mono">out</span>: pad <span class="mono">5</span>')
+  expect(html).toContain('data-device-pins="U1"')
+  expect(html).toContain('data-device-controls="U1"')
+  expect(html).toContain('data-device-control="en"><span class="mono">en</span> (pad <span class="mono">1</span>, <span class="mono">EN</span>): Enabled externally')
+})
+
+it('leaves out empty or missing MPN and footprint rows in device provenance', () => {
+  const device = { model: 'efuse_qod', version: '1', digest: 'abc', source: 'packaged', verified: false, pins: { in: '3' } }
+  const html = render({ line, report: { ...report, device_provenance: { U1: { ...device, mpn: null, footprint: '' } } } })
+  expect(html).toContain('data-device-provenance="U1"')
+  expect(html).not.toContain('<dt>MPN</dt>')
+  expect(html).not.toContain('<dt>Footprint</dt>')
+  const named = render({ line, report: { ...report, device_provenance: { U1: { ...device, mpn: 'part', footprint: 'SOT' } } } })
+  expect(named).toContain('<dt>MPN</dt><dd class="mono">part</dd>')
+  expect(named).toContain('<dt>Footprint</dt><dd>SOT</dd>')
+})
+
+it('shows a control pin without a net or pad as its note alone', () => {
+  const html = render({ line, report: { ...report, device_provenance: { U1: {
+    model: 'efuse', version: '1', digest: 'abc', mpn: null, footprint: null, source: 'packaged', verified: false, pins: { in: '3' },
+    control_pins: { fault: { pad: '', net: '', external_parts: [], note: 'Read by host' } },
+  } } } })
+  expect(html).toContain('data-device-control="fault"><span class="mono">fault</span>: Read by host')
+})
+
+it('shows only the highest-priority stress badge without altering completion', () => {
+  const exceeded = render({ line: { ...line, stress: { exceeded: 2, unverified: 1 }, completion: 'Run complete.' }, report })
+  expect(exceeded).toContain('id="lab-run-stress" class="badge" data-status="fail">2 stress limits exceeded')
+  expect(exceeded).not.toContain('stress limit not verified')
+  expect(exceeded).toContain('<span class="sr-only">Run complete.</span>')
+  expect(render({ line: { ...line, stress: { exceeded: 0, unverified: 1 } } })).toContain('data-status="warning">1 stress limit not verified')
+  expect(render({ line: { ...line, stress: { exceeded: 0, unverified: 0 } } })).not.toContain('id="lab-run-stress"')
+  expect(render({ line })).not.toContain('id="lab-run-stress"')
 })
 
 describe('check counts', () => {
