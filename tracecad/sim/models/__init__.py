@@ -354,6 +354,28 @@ def search(query: str) -> list[dict]:
     return result
 
 
+def _check_exposed_ground_pad(component: dict, pins: dict, mapping: dict, shared_pads: dict | None) -> None:
+    fp_upper = (component.get("footprint") or "").upper()
+    mpn_upper = (component.get("mpn") or "").upper()
+    if "1EP" not in fp_upper and "DSG" not in mpn_upper:
+        return
+    if not shared_pads or not shared_pads.get("gnd"):
+        raise ValueError("missing exposed ground pad")
+    expected_pad: str | None
+    if match := re.search(r"-(\d+)-1EP(?![A-Z0-9])", fp_upper):
+        expected_pad = str(int(match.group(1)) + 1)
+    elif "DSG" in mpn_upper and ("9" in pins or not any(p.isdigit() and int(p) > 9 for p in pins)):
+        expected_pad = "9"
+    elif "EP" in pins:
+        expected_pad = "EP"
+    else:
+        numeric = [int(p) for p in pins if p.isdigit()]
+        expected_pad = str(max(numeric)) if len(numeric) >= 2 else None
+    gnd_pads = {mapping.get("gnd"), *shared_pads.get("gnd", ())}
+    if expected_pad is not None and (expected_pad not in gnd_pads or not pins.get(expected_pad)):
+        raise ValueError("missing exposed ground pad")
+
+
 def resolve(component: dict, binding: dict) -> dict:
     if not isinstance(component, dict) or not isinstance(binding, dict):
         raise ValueError("invalid model binding")  # noqa: TRY004
@@ -375,9 +397,26 @@ def resolve(component: dict, binding: dict) -> dict:
         raise ValueError("pin mapping is required")
     if any(not isinstance(k, str) or not isinstance(v, str) for k, v in mapping.items()):
         raise ValueError("invalid pin mapping")
+    shared_pads = binding.get("shared_pads")
+    if shared_pads is not None:
+        if (not isinstance(shared_pads, dict) or not shared_pads
+                or any(not isinstance(key, str) or not isinstance(pads, list) or not pads
+                       or any(not isinstance(pad, str) for pad in pads)
+                       for key, pads in shared_pads.items())):
+            raise ValueError("invalid shared pads")
+        if name == "digital" or manifest.get("mpn"):
+            raise ValueError("shared pads are unsupported on this model")
+        if not set(shared_pads).issubset(mapping):
+            raise ValueError("shared pad terminal is not in pin mapping")
+    if name in {"protected_path", "efuse_qod", "efuse_flt"}:
+        _check_exposed_ground_pad(component, pins, mapping, shared_pads)
     connected = {pad for pad, net in pins.items() if net}
-    if len(set(mapping.values())) != len(mapping) or set(mapping.values()) != connected:
+    all_pads = [*mapping.values(), *(pad for pads in (shared_pads or {}).values() for pad in pads)]
+    if len(set(all_pads)) != len(all_pads) or set(all_pads) != connected:
         raise ValueError("pin mapping must cover connected pads exactly")
+    if any(pins.get(pad) != pins.get(mapping[terminal])
+           for terminal, extras in (shared_pads or {}).items() for pad in extras):
+        raise ValueError("shared terminal pads must connect to the same net")
     if name == "digital":
         if not set(mapping).issubset(_DIGITAL_ROLES):
             raise ValueError("unsupported digital terminal")
@@ -386,6 +425,15 @@ def resolve(component: dict, binding: dict) -> dict:
         manifest["terminals"] = sorted(mapping)
     elif set(mapping) != set(manifest["terminals"]):
         raise ValueError("pin mapping must cover model terminals exactly")
+    if name in {"protected_path", "efuse_flt"}:
+        if pins.get(mapping["flt"]) in {pins.get(mapping["in"]), pins.get(mapping["out"])}:
+            raise ValueError("flt terminal cannot connect to in or out net; QOD is not FLT")
+        if re.match(r"^TPS2595[0-9][35]", (component.get("mpn") or "").upper()):
+            raise ValueError("QOD device variant cannot bind flt terminal; use efuse_qod")
+    elif name == "efuse_qod" and re.match(r"^TPS2595[0-9][01]", (component.get("mpn") or "").upper()):
+        raise ValueError("FLT device variant cannot bind qod terminal; use efuse_flt")
+    if shared_pads is not None:
+        manifest["shared_pads"] = {key: list(pads) for key, pads in shared_pads.items()}
     if name in DEVICES and manifest["mpn"]:
         if component.get("mpn") != manifest["mpn"]:
             raise ValueError("device MPN does not match model")
