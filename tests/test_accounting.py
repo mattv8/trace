@@ -444,6 +444,150 @@ def test_image_credit_follows_the_owners_retained_inodes(tmp_path, monkeypatch):
     assert error.value.image_bytes == 4096 and error.value.shortfall_bytes == 4096 - 100
 
 
+def test_upload_estimate_counts_reclaimable_space_without_touching_it(tmp_path, monkeypatch):
+    import sqlite3
+    from types import SimpleNamespace
+
+    from tracecad.firmware.ledger import Ledger
+    from tracecad.firmware.refusals import Conflict
+    from tracecad.identity import accounting
+
+    class Connection:
+        def execute(self, query, params):
+            rows = [{"slug": "one"}, {"slug": "two"}] if "SELECT slug FROM projects" in query else []
+            return SimpleNamespace(fetchall=lambda: rows)
+
+    revision, size = "a" * 32, 4096
+    ledger, other = (Ledger(tmp_path / name / "firmware-lab") for name in ("one", "two"))
+    for each in (ledger, other):
+        (each.root / "images").mkdir()
+    assigned, shared, unused = (character * 64 for character in "bcd")
+    for index, image in enumerate((assigned, shared, unused)):
+        (ledger.root / "images" / image).write_bytes(bytes([index]) * size)
+    (other.root / "images" / shared).hardlink_to(ledger.root / "images" / shared)
+    ledger.assign(revision, "U1", "esp32-mini-1-n4", assigned)
+    ledger.assign("e" * 32, "U1", "esp32-mini-1-n4", unused)
+    run = ledger.enqueue_session(revision, "f" * 64, "U1", {"id": "power-on", "end_ns": 100}, "start", "hosted")
+    ledger.claim("hosted")
+    ledger.finish(run["id"], "pass", [], "engine", serial=b"s" * 100)
+    monkeypatch.setattr(accounting, "_reconcile_firmware", lambda *args: pytest.fail("reconciled"))
+    used = ledger.retained_bytes() + other.retained_usage()[0]
+    monkeypatch.setattr(accounting, "FIRMWARE_BUDGET_BYTES", used)
+    account = accounting._FirmwareAccount(Connection(), SimpleNamespace(_project=lambda name: tmp_path / name),
+                                          SimpleNamespace(user_id="user"), owner_id="owner", revision=revision, name="one")
+    with sqlite3.connect(ledger.path) as db:
+        before = list(db.iterdump())
+    account.estimate_bytes(100, size)  # The unused image and the record make just enough room.
+    with pytest.raises(Conflict) as error:
+        account.estimate_bytes(101, size)
+    assert (error.value.code, error.value.shortfall_bytes, error.value.image_bytes) == ("storage-full", size + 101, size)
+    with sqlite3.connect(ledger.path) as db:
+        assert list(db.iterdump()) == before
+    assert {path.name for path in (ledger.root / "images").iterdir()} == {assigned, shared, unused}
+
+
+def test_upload_estimate_reads_an_old_ledger_as_it_is(tmp_path, monkeypatch):
+    import sqlite3
+    from types import SimpleNamespace
+
+    from tracecad.firmware.ledger import Ledger, Reader
+    from tracecad.firmware.refusals import Conflict
+    from tracecad.identity import accounting
+
+    class Connection:
+        def execute(self, query, params):
+            rows = [{"slug": "one"}] if "SELECT slug FROM projects" in query else []
+            return SimpleNamespace(fetchall=lambda: rows)
+
+    revision, event = "a" * 32, '{"kind":"reset"}'
+    ledger = Ledger(tmp_path / "one" / "firmware-lab")
+    ledger.assign(revision, "U1", "esp32-mini-1-n4", "b" * 64)
+    run = ledger.enqueue_session(revision, "f" * 64, "U1", {"id": "power-on"}, "start", "hosted")
+    ledger.claim("hosted")
+    ledger.finish(run["id"], "pass", [], "engine")
+    with sqlite3.connect(ledger.path) as db:
+        db.execute("INSERT INTO events VALUES (?, 1, ?)", (run["id"], event))
+        for table in ("work", "serial", "serial_parts", "marks"):
+            db.execute(f"DROP TABLE {table}")
+        for column in ("trace_bytes", "finished", "submitted", "circuit_sha256"):
+            db.execute(f"ALTER TABLE runs DROP COLUMN {column}")
+    db.close()
+    before = ledger.path.read_bytes()
+    monkeypatch.setattr(accounting, "FIRMWARE_BUDGET_BYTES", Reader(ledger.root).retained_usage()[0])
+    account = accounting._FirmwareAccount(Connection(), SimpleNamespace(_project=lambda name: tmp_path / name),
+                                          SimpleNamespace(user_id="user"), owner_id="owner", revision=revision, name="one")
+    account.estimate_bytes(len(event), 0)
+    with pytest.raises(Conflict, match="storage budget"):
+        account.estimate_bytes(len(event) + 1, 0)
+    assert ledger.path.read_bytes() == before
+
+
+def test_images_without_a_ledger_are_reclaimable_and_no_ledger_is_created(tmp_path):
+    from tracecad.firmware.ledger import Reader
+
+    image = tmp_path / "images" / ("b" * 64)
+    image.parent.mkdir()
+    image.write_bytes(b"firmware")
+    reader, stat = Reader(tmp_path), image.stat()
+    assert reader.reclaimable_bytes("a" * 32) == len(b"firmware")
+    assert reader.reclaimable_bytes("a" * 32, {(stat.st_dev, stat.st_ino)}) == 0
+    (tmp_path / "elsewhere").hardlink_to(image)
+    assert reader.reclaimable_bytes("a" * 32) == 0
+    assert not reader.path.exists()
+
+
+@pytest.mark.parametrize("has_lock_file", [True, False])
+def test_upload_estimate_ignores_runs_that_never_came_to_be(firmware_projects, account, monkeypatch, has_lock_file):
+    import fcntl
+
+    from tracecad.firmware.refusals import Conflict
+    from tracecad.firmware.service import ledger_for
+    from tracecad.identity import accounting
+    from tracecad.identity.context import bind
+    from tracecad.identity.db import connect, now
+
+    with bind(account):
+        ledger = ledger_for(firmware_projects, "project")
+    with connect(account.db, write=True) as conn:
+        conn.execute(
+            """INSERT INTO job_usage (id, job_kind, job_id, project_id, user_id, submitted_at, status)
+               VALUES ('lost', 'firmware:qualification', 'lost', 'project-id', 'user', %s, 'queued')""", (now(),),
+        )
+    monkeypatch.setattr(accounting, "FIRMWARE_BUDGET_BYTES", ledger.retained_bytes() + 100)
+    lock_path = ledger.root / ".publish.lock"
+    if has_lock_file:
+        lock_path.touch()
+    with bind(account), accounting.firmware_estimate(firmware_projects, "project", "a" * 32) as (_, estimate):
+        estimate.estimate_bytes(100, 0)
+        assert lock_path.exists() is has_lock_file
+        with lock_path.open("a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with pytest.raises(Conflict) as refusal:
+                estimate.estimate_bytes(100, 0)
+        assert refusal.value.shortfall_bytes == accounting.RUN_RESERVE_BYTES
+        estimate.estimate_bytes(100, 0)
+    with connect(account.db) as conn:
+        assert conn.execute("SELECT status FROM job_usage").fetchone()["status"] == "queued"
+
+
+def test_upload_estimate_checks_access_and_writes_nothing(firmware_projects, account):
+    import psycopg
+
+    from tracecad.identity.accounting import firmware_estimate
+    from tracecad.identity.context import Principal, bind
+
+    editor = Principal(db=account.db, user_id="editor", site_role="member", source="mcp")
+    with bind(editor):
+        with pytest.raises(FileNotFoundError), firmware_estimate(firmware_projects, "project", "a" * 32):
+            pass
+        with firmware_estimate(firmware_projects, "second", "a" * 32) as (_, estimate):
+            assert estimate.runnable_projects() == []
+            with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
+                estimate.conn.execute("DELETE FROM job_usage")
+    with bind(account), firmware_estimate(firmware_projects, "second", "a" * 32) as (_, estimate):
+        assert estimate.runnable_projects() == ["project"]
+
+
 def test_transfer_accounting_does_not_migrate_other_ledgers(tmp_path, monkeypatch):
     import sqlite3
     from types import SimpleNamespace

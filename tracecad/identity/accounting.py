@@ -24,7 +24,7 @@ from tracecad.firmware.refusals import Conflict
 
 from .context import current, require
 from .db import audit, connect, now, uid
-from .policy import project_access
+from .policy import CAPABILITIES, effective_role, project_access
 
 OFFLINE_KINDS = ("preview", "checks", "manufacturing")
 MONTH_SECONDS = 30 * 24 * 60 * 60
@@ -168,7 +168,36 @@ def lock_firmware(conn, user_id: str) -> None:
     conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('firmware:' || %s, 0))", (user_id,))
 
 
-def _owner_firmware_scan(conn, store, owner_id, *, exclude_project: str | None = None):
+def _recorded_runs(reader: Reader) -> tuple[set[str], int]:
+    """The runs in a ledger, and how many of them are open."""
+    if not reader.path.exists():
+        return set(), 0
+    with reader._db() as db:
+        known = {row[0] for row in db.execute("SELECT id FROM runs")}
+        pending = db.execute("SELECT count(*) FROM runs WHERE status IN ('queued', 'running')").fetchone()[0]
+    return known, pending
+
+
+def _settled_runs(reader: Reader) -> tuple[set[str], int] | None:
+    """As `_recorded_runs`, while nobody can publish a run. None if somebody is publishing one. Creates no file."""
+    try:
+        with (reader.root / ".publish.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            try:
+                return _recorded_runs(reader)
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+    except BlockingIOError:
+        return None
+    except FileNotFoundError:  # Nobody has ever published a run here.
+        return _recorded_runs(reader)
+
+
+def _owner_firmware_scan(conn, store, owner_id, *, exclude_project: str | None = None, ignore_abandoned: bool = False):
+    """The bytes of the owner's ledgers, what open runs reserve, and the images by inode, of all and of the other projects.
+
+    A run in the books that its ledger lacks reserves room too. With `ignore_abandoned` it does only while a run is being
+    published: a caller that has not reconciled the books would otherwise count runs that never came to be."""
     projects = conn.execute("SELECT slug FROM projects WHERE owner_id = %s", (owner_id,)).fetchall()
     unpublished = conn.execute(
         """SELECT p.slug, j.job_id FROM job_usage j JOIN projects p ON p.id = j.project_id
@@ -185,21 +214,14 @@ def _owner_firmware_scan(conn, store, owner_id, *, exclude_project: str | None =
         for project in projects:
             name = project["slug"]
             reader = Reader(store._project(name) / "firmware-lab")
-            known_runs = set()
-            pending = 0
-            if reader.path.exists():
-                with reader._db() as db:
-                    known_runs = {row[0] for row in db.execute("SELECT id FROM runs")}
-                    pending = db.execute(
-                        "SELECT count(*) FROM runs WHERE status IN ('queued', 'running')"
-                    ).fetchone()[0]
-            for run_id in pending_by_project[name]:
-                if run_id not in known_runs:
-                    reserved += RUN_RESERVE_BYTES
+            known_runs, pending = _recorded_runs(reader)
+            unpublished_runs = len(set(pending_by_project[name]) - known_runs)
+            if unpublished_runs and ignore_abandoned and (settled := _settled_runs(reader)) is not None:
+                unpublished_runs, pending = 0, settled[1]
             db_bytes, inodes = reader.retained_usage()
             used += db_bytes
             owner_inodes.update(inodes)
-            reserved += pending * RUN_RESERVE_BYTES
+            reserved += (unpublished_runs + pending) * RUN_RESERVE_BYTES
             if name != exclude_project:
                 other_project_inodes.update(inodes)
     except (sqlite3.Error, OSError) as error:
@@ -364,6 +386,13 @@ def write_now_or_insist(write: Callable[[], None]) -> None:
         insist_in_background(write)
 
 
+def _storage_full(missing: int, image_bytes: int) -> Conflict:
+    error = Conflict("storage-full", "firmware storage budget reached")
+    error.shortfall_bytes = missing
+    error.image_bytes = image_bytes
+    return error
+
+
 class _FirmwareAccount:
     def __init__(self, conn=None, store=None, principal=None, project_id=None, owner_id=None, revision=None, name=None):
         self.conn = conn
@@ -402,11 +431,41 @@ class _FirmwareAccount:
         except (sqlite3.Error, OSError) as error:
             raise Conflict("storage-unavailable", "firmware storage unavailable") from error
         if missing > 0:
-            error = Conflict("storage-full", "firmware storage budget reached")
-            error.shortfall_bytes = missing
-            error.image_bytes = image_bytes
-            raise error
+            raise _storage_full(missing, image_bytes)
         return image_bytes
+
+    def estimate_bytes(self, incoming: int, image_bytes: int) -> None:
+        """Refuse what `admit_bytes` could not take even after it reclaimed space. Reserves and deletes nothing."""
+        if self.conn is None:
+            return
+        db_bytes, reserved, owner_inodes, other_project_inodes = _owner_firmware_scan(
+            self.conn, self.store, self.owner_id, exclude_project=self.project_name, ignore_abandoned=True
+        )
+        missing = db_bytes + reserved + sum(owner_inodes.values()) + incoming + image_bytes - FIRMWARE_BUDGET_BYTES
+        if missing <= 0:
+            return
+        try:
+            reader = Reader(self.store._project(self.project_name) / "firmware-lab")
+            reclaimable = reader.reclaimable_bytes(self.revision, other_project_inodes)
+        except (sqlite3.Error, OSError) as error:
+            raise Conflict("storage-unavailable", "firmware storage unavailable") from error
+        if missing > reclaimable:
+            raise _storage_full(missing, image_bytes)
+
+    def runnable_projects(self) -> list[str]:
+        """The other active projects of the same owner in which the caller may run firmware."""
+        if self.conn is None:
+            return []
+        rows = self.conn.execute(
+            """SELECT p.slug, p.owner_id, p.general_access, owner.status AS owner_status, m.role AS direct_role
+               FROM projects p JOIN users owner ON owner.id = p.owner_id
+               LEFT JOIN project_members m ON m.project_id = p.id AND m.user_id = %s
+               WHERE p.owner_id = %s AND p.id <> %s AND p.state = 'active' AND p.archived_at IS NULL
+               ORDER BY p.slug""", (self.principal.user_id, self.owner_id, self.project_id),
+        ).fetchall()
+        return [row["slug"] for row in rows if "run" in CAPABILITIES.get(effective_role(
+            row["owner_id"], self.principal.user_id, row["direct_role"], row["general_access"],
+            owner_active=row["owner_status"] == "active"), frozenset())]
 
     def admit_run(self, ledger, source_run=None):
         if self.conn is None:
@@ -449,6 +508,40 @@ class _FirmwareAccount:
         self.pending_record = None
 
 
+def _lock_owner(conn, name: str, user_id: str) -> str:
+    """Hold the firmware of this member and of the project's owner, and return the owner."""
+    row = conn.execute("SELECT owner_id FROM projects WHERE slug = %s", (name,)).fetchone()
+    if not row:
+        raise FileNotFoundError(name)
+    owner_id = row["owner_id"]
+    for locked_id in sorted({user_id, owner_id}):
+        lock_firmware(conn, locked_id)
+    return owner_id
+
+
+def _require_owner(conn, project_id: str, owner_id: str) -> None:
+    if conn.execute("SELECT owner_id FROM projects WHERE id = %s", (project_id,)).fetchone()["owner_id"] != owner_id:
+        raise RuntimeError("project owner changed; retry")
+
+
+@contextmanager
+def firmware_estimate(store, name, expected):
+    """The design and the account of a later write, for a look at both. The transaction cannot write anything."""
+    from .scoped_store import ScopedStore
+
+    principal = require() if isinstance(store, ScopedStore) else None
+    if principal is None:
+        with store.firmware_write(name, expected, "write") as design:
+            yield design, _FirmwareAccount()
+        return
+    with connect(principal.db) as conn:
+        owner_id = _lock_owner(conn, name, principal.user_id)
+        project_id, _ = project_access(conn, name, principal.user_id, "write")
+        _require_owner(conn, project_id, owner_id)
+        with store._store.firmware_write(name, expected, "write") as design:
+            yield design, _FirmwareAccount(conn, store._store, principal, project_id, owner_id, expected, name)
+
+
 @contextmanager
 def firmware_admission(store, name, expected, capability):
     from .scoped_store import ScopedStore
@@ -466,16 +559,10 @@ def firmware_admission(store, name, expected, capability):
     finished = False
     try:
         with connect(principal.db, write=True) as conn:
-            row = conn.execute("SELECT owner_id FROM projects WHERE slug = %s", (name,)).fetchone()
-            if not row:
-                raise FileNotFoundError(name)
-            owner_id = row["owner_id"]
-            for user_id in sorted({principal.user_id, owner_id}):
-                lock_firmware(conn, user_id)
+            owner_id = _lock_owner(conn, name, principal.user_id)
             conn.execute("SELECT id FROM users WHERE id = %s FOR KEY SHARE", (principal.user_id,))
             project_id, _ = project_access(conn, name, principal.user_id, capability, lock=True)
-            if conn.execute("SELECT owner_id FROM projects WHERE id = %s", (project_id,)).fetchone()["owner_id"] != owner_id:
-                raise RuntimeError("project owner changed; retry")
+            _require_owner(conn, project_id, owner_id)
             _write_owner_list(conn, store.root, owner_id)
             account = _FirmwareAccount(conn, store._store, principal, project_id, owner_id, expected, name)
             with store._store.firmware_write(name, expected, capability) as design:

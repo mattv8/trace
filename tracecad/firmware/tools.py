@@ -10,7 +10,7 @@ from pydantic import Field
 from . import runs
 from .ledger import MAX_PAGE_EVENTS, MAX_SERIAL_BYTES, MAX_SERIAL_PAGE
 from .models import LONGEST_NS
-from .refusals import Conflict
+from .refusals import Conflict, Refusal
 from .service import START_NS, UPLOAD_SLOTS, Lab
 
 LONGEST_CHARACTER_BYTES = 4  # In UTF-8. A page of text holds at least one character, so that reading always gets on.
@@ -29,6 +29,37 @@ def _upload_slot():
         yield
     finally:
         UPLOAD_SLOTS.release()
+
+
+@contextmanager
+def _storage_shortfall_in_text():
+    """An MCP error is only text, so the sizes that HTTP reports beside a full storage go into its message."""
+    try:
+        yield
+    except Conflict as error:
+        if error.code == "storage-full" and hasattr(error, "additional_bytes"):
+            extra = error.additional_bytes
+            shortfall = getattr(error, "shortfall_bytes", None)
+            parts = [
+                f"additional_bytes total={extra['total_bytes']}",
+                f"image={extra['image_bytes']}",
+                f"metadata={extra['metadata_bytes']}",
+            ]
+            if shortfall is not None:
+                parts.append(f"shortfall_bytes={shortfall}")
+            error.args = (f"{error} ({', '.join(parts)})",)
+        raise
+
+
+def _upload_origin() -> str:
+    """The public address of this server, or nothing on a token server that has none configured."""
+    # Imported here because the worker must not load the server.
+    from tracecad.identity.oauth import public_origin
+
+    try:
+        return public_origin()
+    except RuntimeError:
+        return ""
 
 
 def _followed(run: dict) -> dict:
@@ -87,8 +118,8 @@ def register_tools(expose, store, *, hosted: bool) -> None:
     def firmware_register(name: str, expected: str, ref: str, flash_b64: str) -> dict:
         """Assign a base64 raw flash image of exactly the module's flash size; capabilities lists it.
 
-        Hosted MCP refuses raw images of 8 or 16 MiB, so do not send one: use firmware_build, or ask the user to upload
-        the image on the Lab page. For firmware that an older revision has, use firmware_reuse.
+        Hosted MCP refuses raw images of 8 or 16 MiB here: send those, or any image without base64, with
+        firmware_upload_prepare. For firmware that an older revision has, use firmware_reuse.
         """
         with _upload_slot():
             return lab.register(name, expected, ref, flash_b64)
@@ -98,14 +129,39 @@ def register_tools(expose, store, *, hosted: bool) -> None:
                        partitions_b64: str, firmware_b64: str) -> dict:
         """Assemble and assign flash of the module's size from base64 bootloader, partition table and firmware.
 
-        Encode the files in a script that calls this tool; do not paste them into the conversation. If that is not
-        possible, ask the user to upload them on the Lab page. First check in firmware_capabilities that the module
-        has the flash size and target the firmware was built for, and that the image holds no credentials: it is
-        stored with the project. Record the source commit. An assignment can be replaced but not removed. Hosted MCP
-        takes requests of at most 8 MiB.
+        On a hosted server prefer firmware_upload_prepare, which sends the files without base64. Otherwise encode them in
+        a script that calls this tool; do not paste them into the conversation. If neither is possible, ask the user to
+        upload them on the Lab page. First check in firmware_capabilities that the module has the flash size and target
+        the firmware was built for, and that the image holds no credentials: it is stored with the project. Record the
+        source commit. An assignment can be replaced but not removed. Hosted MCP takes requests of at most 8 MiB.
         """
         with _upload_slot():
             return lab.build(name, expected, ref, bootloader_b64, partitions_b64, firmware_b64)
+
+    @expose
+    def firmware_upload_prepare(name: str, expected: str, ref: str,
+                                flash_bytes: int | None = None, flash_sha256: str | None = None,
+                                bootloader_bytes: int | None = None, bootloader_sha256: str | None = None,
+                                partitions_bytes: int | None = None, partitions_sha256: str | None = None,
+                                firmware_bytes: int | None = None, firmware_sha256: str | None = None) -> dict:
+        """Get a single-use URL to upload firmware as plain binary with curl, also raw images of 8 or 16 MiB. Hosted only.
+
+        Give the size and lowercase SHA-256 of either the raw flash image, or of the bootloader, partitions and firmware
+        together. Revision, chip and storage are checked before you send anything. Then run curl_example, with your own
+        file names, within expires_in_seconds: it sends the files one after another in the order of parts, with the
+        ticket in headers and no other sign-in. If upload_url is only a path, put the server's address before it.
+        The upload assigns the image; its response names it. A refused or repeated upload needs a new ticket. The ticket
+        is a secret. First check that the image holds no credentials: it is stored with the project.
+        """
+        if not hosted:
+            raise Refusal("hosted-only", "Direct binary upload URLs require a hosted or HTTP Trace server; "
+                                         "use firmware_build or firmware_register locally.")
+        with _storage_shortfall_in_text():
+            return lab.upload_prepare(
+                name, expected, ref, flash_bytes=flash_bytes, flash_sha256=flash_sha256,
+                bootloader_bytes=bootloader_bytes, bootloader_sha256=bootloader_sha256,
+                partitions_bytes=partitions_bytes, partitions_sha256=partitions_sha256,
+                firmware_bytes=firmware_bytes, firmware_sha256=firmware_sha256, base_url=_upload_origin())
 
     @expose
     def firmware_reuse(name: str, expected: str, ref: str, from_revision: str,
@@ -118,21 +174,8 @@ def register_tools(expose, store, *, hosted: bool) -> None:
         skipped. Runs are not copied: run the scenarios again. To copy from another project with the same
         owner, set from_project. from_ref defaults to ref; image optionally asserts the source digest.
         """
-        try:
+        with _storage_shortfall_in_text():
             return lab.reuse(name, expected, ref, from_revision, from_project=from_project, from_ref=from_ref, image=image)
-        except Conflict as error:
-            if error.code == "storage-full" and hasattr(error, "additional_bytes"):
-                extra = error.additional_bytes
-                shortfall = getattr(error, "shortfall_bytes", None)
-                parts = [
-                    f"additional_bytes total={extra['total_bytes']}",
-                    f"image={extra['image_bytes']}",
-                    f"metadata={extra['metadata_bytes']}",
-                ]
-                if shortfall is not None:
-                    parts.append(f"shortfall_bytes={shortfall}")
-                error.args = (f"{error} ({', '.join(parts)})",)
-            raise
 
     @expose
     def firmware_scenario(name: str, expected: str, ref: str, scenario: dict) -> dict:

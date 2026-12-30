@@ -1,5 +1,7 @@
 import base64
+import hashlib
 import json
+import struct
 from contextlib import contextmanager
 
 import anyio
@@ -15,7 +17,9 @@ from starlette.responses import Response
 from tracecad import system_notes
 from tracecad.api import create_app
 from tracecad.cli import example
+from tracecad.firmware.service import ledger_for, read_image
 from tracecad.hosted_mcp import FirmwareUploadLimit
+from tracecad.identity import accounting, upload_tickets
 from tracecad.identity.context import Principal, bind
 from tracecad.identity.scoped_store import ScopedStore
 from tracecad.identity.tool_policy import HOSTED_TOOLS, authorize_call
@@ -910,3 +914,196 @@ def test_simulation_actions_are_metered_exactly_once(tmp_path, monkeypatch):
     _call_as(server, "", None, "simulation_run", name="led-circuit")
     _call_as(server, "", None, "lab_run", name="led-circuit", revision=revision, settings={})
     assert events == [("led-circuit", kind) for kind in ("simulation", "simulation", "simulation", "lab")]
+
+
+MIB = 1024 * 1024
+UPLOAD_PROJECT = "garage-controller"
+FLASH = b"x" * (4 * MIB)
+BUILD = {
+    "bootloader": b"boot",
+    "partitions": struct.pack("<2sBBII16sI", b"\xaa\x50", 0, 0, 0x10000, 0x10000, b"factory", 0),
+    "firmware": b"\xe9app",
+}
+
+
+class HostedAgent:
+    """An agent of one member. Its tool calls are signed in; its uploads carry nothing but their ticket."""
+
+    def __init__(self, client: TestClient, token: str, store: Store):
+        self.client, self.token, self.store = client, token, store
+
+    def request(self, tool: str, **arguments) -> dict:
+        response = self.client.post(
+            "/mcp", headers={"Authorization": f"Bearer {self.token}", "Accept": "application/json, text/event-stream"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}})
+        assert response.status_code == 200, response.text
+        return response.json()["result"]
+
+    def call(self, tool: str, **arguments):
+        result = self.request(tool, **arguments)
+        assert not result.get("isError"), result
+        return json.loads(result["content"][0]["text"])
+
+    def error(self, tool: str, **arguments) -> str:
+        result = self.request(tool, **arguments)
+        assert result.get("isError"), result
+        return result["content"][0]["text"]
+
+    def create(self, mpn: str | None = None) -> str:
+        design = example(UPLOAD_PROJECT)
+        if mpn:
+            chip = next(part for part in design["components"] if part["ref"] == "U1")
+            chip["mpn"] = mpn
+        return self.call("project_create", design=design)["revision"]
+
+    def prepare(self, revision: str, **files: bytes) -> dict:
+        return self.call("firmware_upload_prepare", **_announced(revision, **files))
+
+    def put(self, prepared: dict, content: bytes):
+        return self.client.put(prepared["upload_url"], content=content, headers=prepared["headers"])
+
+    def assignments(self, revision: str) -> dict:
+        return self.call("firmware_capabilities", name=UPLOAD_PROJECT, revision=revision)["assignments"]
+
+
+def _announced(revision: str, **files: bytes) -> dict:
+    sizes = {f"{name}_bytes": len(data) for name, data in files.items()}
+    digests = {f"{name}_sha256": hashlib.sha256(data).hexdigest() for name, data in files.items()}
+    return {"name": UPLOAD_PROJECT, "expected": revision, "ref": "U1", **sizes, **digests}
+
+
+@pytest.fixture
+def upload_server(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRACE_PUBLIC_URL", "http://localhost")
+    monkeypatch.setattr(upload_tickets, "_PENDING", {})
+    return Store(tmp_path)
+
+
+@pytest.fixture
+def account_agent(identity_db, upload_server):
+    from mcp_sign_in import access_token
+
+    token = access_token(identity_db, _user(identity_db, "owner@example.test"))
+    with TestClient(create_app(upload_server, None, identity_db=identity_db), base_url="http://localhost") as client:
+        yield HostedAgent(client, token, upload_server)
+
+
+@pytest.fixture
+def token_agent(upload_server):
+    with TestClient(create_app(upload_server, "secret"), base_url="http://localhost") as client:
+        yield HostedAgent(client, "secret", upload_server)
+
+
+@pytest.fixture(params=["token_agent", "account_agent"])
+def agent(request):
+    return request.getfixturevalue(request.param)
+
+
+def _member_agent(owner: HostedAgent, dsn: str, role: str) -> HostedAgent:
+    """The agent of another account, which has this role in every project there is."""
+    from mcp_sign_in import access_token
+
+    from tracecad.identity.db import connect, now
+
+    user_id = _user(dsn, f"{role}@example.test")
+    with connect(dsn, write=True) as conn:
+        conn.execute("""INSERT INTO project_members (project_id, user_id, role, granted_by, created_at, updated_at)
+                        SELECT id, %s, %s, owner_id, %s, %s FROM projects""", (user_id, role, now(), now()))
+    return HostedAgent(owner.client, access_token(dsn, user_id), owner.store)
+
+
+def test_build_files_prepared_over_mcp_are_uploaded_and_assigned(agent):
+    revision = agent.create()
+    prepared = agent.prepare(revision, **BUILD)
+    assert [part["name"] for part in prepared["parts"]] == list(BUILD)
+    assert agent.assignments(revision) == {}
+    response = agent.put(prepared, b"".join(BUILD.values()))
+    assert response.status_code == 200, response.text
+    image = response.json()["image"]
+    assert agent.assignments(revision)["U1"]["image"] == image
+    flash = read_image(agent.store.evidence_dir(UPLOAD_PROJECT).parent / "firmware-lab", image)
+    assert len(flash) == 4 * MIB
+    assert flash[0x10000:0x10000 + len(BUILD["firmware"])] == BUILD["firmware"]
+
+
+@pytest.mark.parametrize("size", [8, 16])
+def test_raw_images_too_large_for_mcp_are_uploaded_and_assigned(agent, size):
+    revision = agent.create(f"ESP32-WROOM-32E-N{size}")
+    flash = b"x" * (size * MIB)
+    response = agent.put(agent.prepare(revision, flash=flash), flash)
+    assert response.status_code == 200, response.text
+    assert response.json()["image"] == hashlib.sha256(flash).hexdigest()
+    assert agent.assignments(revision)["U1"]["image"] == response.json()["image"]
+
+
+def test_upload_of_a_stale_revision_is_refused_before_the_transfer(agent):
+    agent.create()
+    assert "revision conflict" in agent.error("firmware_upload_prepare", **_announced("0" * 32, flash=FLASH))
+    assert not upload_tickets._PENDING
+
+
+def test_upload_over_the_storage_budget_is_refused_before_the_transfer(account_agent, monkeypatch):
+    revision = account_agent.create()
+    monkeypatch.setattr(accounting, "FIRMWARE_BUDGET_BYTES", MIB)
+    message = account_agent.error("firmware_upload_prepare", **_announced(revision, flash=FLASH))
+    assert "firmware storage budget reached (additional_bytes total=" in message
+    assert f"image={len(FLASH)}" in message
+    assert "metadata=" in message
+    assert "shortfall_bytes=" in message
+    assert not upload_tickets._PENDING
+
+
+def test_an_upload_ticket_cannot_be_replayed(agent):
+    revision = agent.create()
+    prepared = agent.prepare(revision, flash=FLASH)
+    assert agent.put(prepared, FLASH).status_code == 200
+    before = agent.assignments(revision)
+    assert agent.put(prepared, FLASH).status_code == 401
+    assert agent.assignments(revision) == before
+
+
+@pytest.mark.parametrize(("content", "status"), [(FLASH + b"x", 413), (b"y" * len(FLASH), 400)],
+                         ids=["oversized", "digest-mismatch"])
+def test_wrong_upload_keeps_the_assigned_image(agent, content, status):
+    revision = agent.create()
+    assert agent.put(agent.prepare(revision, **BUILD), b"".join(BUILD.values())).status_code == 200
+    before = agent.assignments(revision)
+    assert agent.put(agent.prepare(revision, flash=FLASH), content).status_code == status
+    assert agent.assignments(revision) == before
+
+
+def test_expired_upload_keeps_the_assigned_image(agent, monkeypatch):
+    revision = agent.create()
+    assert agent.put(agent.prepare(revision, **BUILD), b"".join(BUILD.values())).status_code == 200
+    before = agent.assignments(revision)
+    prepared = agent.prepare(revision, flash=FLASH)
+    expires = upload_tickets._PENDING[prepared["upload_id"]].expires
+    with monkeypatch.context() as patch:
+        patch.setattr(upload_tickets, "now", lambda: expires)
+        assert agent.put(prepared, FLASH).status_code == 401
+    assert agent.assignments(revision) == before
+
+
+def test_upload_needs_write_access_over_mcp(account_agent, identity_db):
+    revision = account_agent.create()
+    reader = _member_agent(account_agent, identity_db, "viewer")
+    assert "insufficient project permissions" in reader.error(
+        "firmware_upload_prepare", **_announced(revision, flash=FLASH))
+    assert not upload_tickets._PENDING
+
+
+def test_owner_clears_firmware_storage_of_an_archived_project_over_mcp(account_agent, identity_db):
+    from test_ledger_disposal import make_run
+
+    account_agent.create()
+    ledger = ledger_for(account_agent.store, UPLOAD_PROJECT)
+    run_id = make_run(ledger, "experiment", "pass", trace_bytes=10)
+    editor = _member_agent(account_agent, identity_db, "editor")
+    account_agent.call("project_archive", name=UPLOAD_PROJECT)
+    clear = {"name": UPLOAD_PROJECT, "ids": [run_id]}
+
+    assert UPLOAD_PROJECT in editor.error("firmware_storage_clear", **clear)
+    assert [row["id"] for row in ledger.disposable()] == [run_id]
+    assert account_agent.call("firmware_storage_clear", **clear)["records"] == []
+    assert ledger.disposable() == []
+    assert UPLOAD_PROJECT in account_agent.error("project_inspect", name=UPLOAD_PROJECT)

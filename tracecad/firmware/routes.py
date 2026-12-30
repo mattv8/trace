@@ -5,7 +5,7 @@ import re
 from contextlib import contextmanager
 from typing import Annotated, Literal
 
-from anyio import CapacityLimiter, current_time, sleep, to_thread
+from anyio import CapacityLimiter, current_time, fail_after, sleep, to_thread
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -27,6 +27,7 @@ from tracecad.firmware.service import (
     FirmwareUnavailable,
     Lab,
 )
+from tracecad.identity import upload_tickets
 from tracecad.identity.context import current
 from tracecad.identity.policy import authorize
 from tracecad.links import SOURCE_URL_LIMIT
@@ -53,6 +54,7 @@ MAX_DECLARE_BODY = (len(json.dumps({"expected": "0" * 32, "statements": {}}))
 _UPLOAD_WAITERS = CapacityLimiter(2)
 _MAX_INFLIGHT_UPLOADS = 16
 _inflight_uploads = 0
+UPLOAD_READ_SECONDS = 120
 _LIVE_READERS = CapacityLimiter(4)
 _live_waiters = {}
 
@@ -186,6 +188,26 @@ def _upload(body: bytearray, model: type[Payload], method, name: str):
             return method(name, **payload)
 
 
+@contextmanager
+def _upload_place():
+    global _inflight_uploads
+
+    if _inflight_uploads >= _MAX_INFLIGHT_UPLOADS:
+        raise HTTPException(429, "Too many uploads; try again.")
+    _inflight_uploads += 1
+    try:
+        yield
+    except RevisionConflict:
+        raise Conflict("revision-conflict", "The design changed. Nothing was saved.") from None
+    finally:
+        _inflight_uploads -= 1
+
+
+def _complete_upload(lab: Lab, plan: upload_tickets.UploadPlan, body: bytearray) -> dict:
+    with UPLOAD_SLOTS:
+        return lab.upload_complete(plan, body)
+
+
 def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> None:
     if lookup is None:
         from tracecad.parts import create_lookup
@@ -298,10 +320,30 @@ def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> N
         with _missing_run():
             return lab.serial(name, run_id, start, _cursor(limit, 1, MAX_SERIAL_PAGE))
 
+    @app.api_route(base + "/uploads/{upload_id}", methods=sorted(upload_tickets.METHODS))
+    async def upload_binary(name: str, upload_id: str, request: Request):
+        if not upload_tickets.authenticate_local(request):
+            raise HTTPException(401, upload_tickets.REFUSED)
+        with _upload_place():
+            member = current()
+            plan = upload_tickets.consume(upload_id, name, member.user_id if member else upload_tickets.LOCAL_USER)
+            if plan is None:
+                raise HTTPException(401, upload_tickets.REFUSED)
+            if hosted_identity:
+                await run_in_threadpool(authorize, name, "write")
+            try:
+                with fail_after(UPLOAD_READ_SECONDS):
+                    body = await _read_body(request, plan.total_bytes)
+            except TimeoutError:
+                raise HTTPException(408, "The upload took too long. Prepare it again.") from None
+            return await to_thread.run_sync(_complete_upload, lab, plan, body, limiter=_UPLOAD_WAITERS)
+
+    @app.get(base + "/uploads/{upload_id}")
+    def upload_method_not_allowed(name: str, upload_id: str):
+        raise HTTPException(405, "Method Not Allowed", headers={"Allow": "POST, PUT"})
+
     @app.post(base + "/{operation}")
     async def write(name: str, operation: str, request: Request):
-        global _inflight_uploads
-
         model = OPERATIONS.get(operation)
         if model is None:
             raise HTTPException(404, "Not found")
@@ -314,17 +356,10 @@ def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> N
         if upload and hosted_identity and current() is not None:
             await run_in_threadpool(authorize, name, "write")
         if upload:
-            if _inflight_uploads >= _MAX_INFLIGHT_UPLOADS:
-                raise HTTPException(429, "Too many uploads; try again.")
-            _inflight_uploads += 1
-            try:
+            with _upload_place():
                 body = await _read_body(request, maximum)
                 return await to_thread.run_sync(_upload, body, model, getattr(lab, operation), name,
                                                 limiter=_UPLOAD_WAITERS)
-            except RevisionConflict:
-                raise Conflict("revision-conflict", "The design changed. Nothing was saved.") from None
-            finally:
-                _inflight_uploads -= 1
         body = await _read_body(request, maximum)
         payload = _parse_payload(body, model)
         if principal is not None:

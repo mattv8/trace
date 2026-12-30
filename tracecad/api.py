@@ -20,6 +20,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, StrictBool
 from starlette.concurrency import run_in_threadpool
 
 from . import lab, lab_evidence, lab_runs, review
+from .identity import upload_tickets
 from .identity.context import current
 from .lab_runs import answers
 from .lab_runs.rows import TooManyWaiting
@@ -127,6 +128,24 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
     if configured_host is not None:
         allowed_hosts.add(configured_host)
 
+    async def ticketed_upload(request: Request, call_next):
+        """A ticket is the only credential of its upload: no session and no token stands in for it."""
+        if "trace_session" in request.cookies or "authorization" in request.headers:
+            return JSONResponse({"detail": "Mixed credentials denied"}, status_code=403)
+        refused = JSONResponse({"detail": upload_tickets.REFUSED}, status_code=401)
+        if identity_db is None:
+            return await call_next(request) if upload_tickets.authenticate_local(request) else refused
+        try:
+            principal = await run_in_threadpool(upload_tickets.authenticate, identity_db, request)
+            if principal is None:
+                return refused
+            with bind(principal):
+                response = await call_next(request)
+                response.headers["Cache-Control"] = "no-store"
+                return response
+        except psycopg.Error:
+            return JSONResponse({"detail": "Identity service unavailable"}, status_code=503)
+
     @app.middleware("http")
     async def protect(request: Request, call_next):
         host = request.headers.get("host", "")
@@ -156,6 +175,9 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
             expected = configured_origin if parsed.hostname == configured_host else f"{request.url.scheme}://{host}"
             if (origin and origin != expected) or request.headers.get("sec-fetch-site") == "cross-site":
                 return JSONResponse({"detail": "Cross-origin request denied"}, status_code=403)
+
+        if upload_tickets.is_upload_request(request):
+            return await ticketed_upload(request, call_next)
 
         is_api = request.url.path == "/api" or request.url.path.startswith("/api/")
         public_health = request.url.path == "/api/health/ready" and request.method in {"GET", "HEAD"}

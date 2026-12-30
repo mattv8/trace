@@ -19,6 +19,7 @@ TOOLS = {
     "firmware_capabilities", "firmware_register", "firmware_build", "firmware_scenario",
     "firmware_record", "firmware_run", "firmware_status", "firmware_trace", "firmware_serial", "firmware_results",
     "firmware_qualification", "firmware_chips", "firmware_declare", "firmware_reuse",
+    "firmware_upload_prepare",
 }
 PAGE_ONLY = {"live", "inject", "exception"}
 TOOLS_OF_OTHER_NAMES = {"start": "firmware_record", "stop": "lab_run_stop"}
@@ -75,6 +76,29 @@ def test_firmware_registry_and_local_calls(tmp_path):
     assert revision
 
 
+def test_local_server_refuses_to_prepare_an_upload(tmp_path):
+    """Its process is not the one that would receive the upload, so the ticket could never be used."""
+    store = Store(tmp_path)
+    revision = store.save(example("garage-controller"), None)["revision"]
+    with pytest.raises(Exception, match="require a hosted or HTTP Trace server; use firmware_build or firmware_register"):
+        call(create_server(store), "firmware_upload_prepare", name="garage-controller", expected=revision, ref="U1",
+             flash_bytes=4 * 1024 * 1024, flash_sha256="a" * 64)
+
+
+@pytest.mark.parametrize(("public_url", "origin"), [(None, ""), ("https://trace.example", "https://trace.example")])
+def test_prepared_upload_url_has_the_public_origin_when_there_is_one(tmp_path, monkeypatch, public_url, origin):
+    if public_url is None:
+        monkeypatch.delenv("TRACE_PUBLIC_URL", raising=False)
+    else:
+        monkeypatch.setenv("TRACE_PUBLIC_URL", public_url)
+    store = Store(tmp_path)
+    revision = store.save(example("garage-controller"), None)["revision"]
+    prepared = call(create_server(store, hosted=True), "firmware_upload_prepare", name="garage-controller",
+                    expected=revision, ref="U1", flash_bytes=4 * 1024 * 1024, flash_sha256="a" * 64)
+    path = f"/api/projects/garage-controller/firmware/uploads/{prepared['upload_id']}"
+    assert prepared["upload_url"] == origin + path
+
+
 def test_non_programmable_schema_edit_restore_and_capabilities(tmp_path):
     store = Store(tmp_path)
     server = create_server(store)
@@ -104,7 +128,7 @@ def test_firmware_capabilities_have_project_permissions():
         "firmware_scenario": "write", "firmware_record": "run", "firmware_run": "run", "firmware_status": "read",
         "firmware_trace": "read", "firmware_serial": "run", "firmware_results": "read",
         "firmware_qualification": "read", "firmware_chips": "read", "firmware_declare": "write",
-        "firmware_reuse": "write",
+        "firmware_reuse": "write", "firmware_upload_prepare": "write",
     }
 
 

@@ -10,9 +10,11 @@ import sqlite3
 import stat
 import tempfile
 import threading
+from collections.abc import Iterable
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from tracecad import lab_runs
 from tracecad.esp32.flash import (
@@ -61,11 +63,15 @@ from tracecad.firmware.refusals import Conflict, Refusal
 from tracecad.identity.context import current
 from tracecad.store import RevisionConflict
 
+if TYPE_CHECKING:
+    from tracecad.identity.upload_tickets import UploadPlan
+
 TARGETS = SUPPORTED_TARGETS
 MAX_FLASH_BYTES = max(part["flash_bytes"] for part in EMULATOR_PARTS.values())
 MAX_UNSUPPORTED_FLASH_BYTES = 4 * 1024 * 1024
 UPLOAD_SLOTS = threading.BoundedSemaphore(2)
 MAX_IMAGES = 64
+ASSIGNMENT_BYTES = 16 * 1024  # Room in the ledger for what one assignment adds.
 START_NS = 10_000_000_000
 UNAVAILABLE_MESSAGE = "Firmware runs are not available on this server."
 _BUILD_ERRORS = {
@@ -167,6 +173,53 @@ def _validate_mcu_and_image(design: dict, ref: str, mcu: dict, size: int, *, reu
         raise Refusal("flash-size", message)
     if not part and size > MAX_UNSUPPORTED_FLASH_BYTES:
         raise Refusal("image-invalid", "invalid or oversized image")
+
+
+def _require_supported(mcu: dict) -> None:
+    if mcu["target"] not in TARGETS or mcu["issues"]:
+        code = "mcu-unsupported" if mcu["target"] not in TARGETS else "mcu-issues"
+        raise Refusal(code, "unsupported or invalid MCU")
+
+
+def _has_image(root: Path, digest: str, size: int) -> bool:
+    try:
+        stored = (root / "images" / digest).lstat()
+        return stat.S_ISREG(stored.st_mode) and stored.st_size == size and len(read_image(root, digest)) == size
+    except (OSError, ValueError):
+        return False
+
+
+def _find_reusable_owner_image(store, name: str, account, digest: str, size: int) -> Path | None:
+    """An intact copy of this image in the project, or in another of its owner that the caller may run."""
+    raw_store = _unwrapped(store)
+    for project in (name, *account.runnable_projects()):
+        with suppress(FileNotFoundError):
+            root = _ledger_root(raw_store, project)
+            if _has_image(root, digest, size):
+                return root / "images" / digest
+    return None
+
+
+def _assembled_flash(parts: Iterable[bytes], size: int, scratch: Path) -> bytes:
+    """The flash image of a bootloader, a partition table and a firmware file, in this order."""
+    with tempfile.TemporaryDirectory(dir=scratch, prefix=".firmware-build-") as directory:
+        root = Path(directory)
+        paths = [root / str(index) for index in range(3)]
+        hashes = []
+        for path, data in zip(paths, parts, strict=True):
+            path.write_bytes(data)
+            hashes.append(hashlib.sha256(data).hexdigest())
+        image = root / "flash"
+        bootloader, partitions, firmware = hashes
+        try:
+            assemble(image, *paths, bootloader_sha256=bootloader, partitions_sha256=partitions,
+                     firmware_sha256=firmware, size=size)
+        except ValueError as error:
+            code, message = _BUILD_ERRORS.get(
+                str(error), ("build-failed", "The files could not be assembled into a flash image."),
+            )
+            raise Refusal(code, message) from error
+        return image.read_bytes()
 
 
 def _iso(value: float | None) -> str | None:
@@ -352,32 +405,92 @@ class Lab:
               partitions_b64: str, firmware_b64: str) -> dict:
         with self._write(name, expected, "write") as (project, ledger):
             mcu = _mcu(project["design"], ref)
-            if mcu["target"] not in TARGETS or mcu["issues"]:
-                code = "mcu-unsupported" if mcu["target"] not in TARGETS else "mcu-issues"
-                raise Refusal(code, "unsupported or invalid MCU")
-            with tempfile.TemporaryDirectory(dir=ledger.root) as directory:
-                root = Path(directory)
-                paths = [root / str(index) for index in range(3)]
-                hashes = []
-                for path, value, limit in zip(
-                    paths, (bootloader_b64, partitions_b64, firmware_b64),
-                    (PARTITIONS_OFFSET - BOOTLOADER_OFFSET, PARTITION_TABLE_LIMIT, MAX_FLASH_BYTES), strict=True,
-                ):
-                    data = _decode(value, limit)
-                    path.write_bytes(data)
-                    hashes.append(hashlib.sha256(data).hexdigest())
-                    del data
-                image = root / "flash"
-                bootloader, partitions, firmware = hashes
-                try:
-                    assemble(image, *paths, bootloader_sha256=bootloader, partitions_sha256=partitions,
-                             firmware_sha256=firmware, size=target_module(mcu["target"])["flash_bytes"])
-                except ValueError as error:
-                    code, message = _BUILD_ERRORS.get(
-                        str(error), ("build-failed", "The files could not be assembled into a flash image."),
-                    )
-                    raise Refusal(code, message) from error
-                return self._assign(ledger, project, ref, image.read_bytes())
+            _require_supported(mcu)
+            parts = (_decode(value, limit) for value, limit in (
+                (bootloader_b64, PARTITIONS_OFFSET - BOOTLOADER_OFFSET),
+                (partitions_b64, PARTITION_TABLE_LIMIT),
+                (firmware_b64, MAX_FLASH_BYTES),
+            ))
+            flash = _assembled_flash(parts, target_module(mcu["target"])["flash_bytes"], ledger.root)
+            return self._assign(ledger, project, ref, flash)
+
+    def upload_prepare(self, name: str, expected: str, ref: str, *,
+                       flash_bytes: int | None = None, flash_sha256: str | None = None,
+                       bootloader_bytes: int | None = None, bootloader_sha256: str | None = None,
+                       partitions_bytes: int | None = None, partitions_sha256: str | None = None,
+                       firmware_bytes: int | None = None, firmware_sha256: str | None = None,
+                       base_url: str = "") -> dict:
+        """Check an upload before any byte is sent and issue the ticket for it. Nothing is stored or reserved."""
+        from tracecad.firmware import uploads
+        from tracecad.identity import upload_tickets
+        from tracecad.identity.accounting import firmware_estimate
+
+        mode, parts = uploads.planned_parts({
+            "flash": (flash_bytes, flash_sha256), "bootloader": (bootloader_bytes, bootloader_sha256),
+            "partitions": (partitions_bytes, partitions_sha256), "firmware": (firmware_bytes, firmware_sha256),
+        }, MAX_FLASH_BYTES)
+        with firmware_estimate(self.store, name, expected) as (design, account):
+            mcu = _mcu(design, ref)
+            if mode == uploads.BUILD:
+                _require_supported(mcu)
+                size, is_stored = target_module(mcu["target"])["flash_bytes"], False
+            else:
+                _validate_mcu_and_image(design, ref, mcu, flash_bytes)
+                size = flash_bytes
+                is_stored = _find_reusable_owner_image(self.store, name, account, flash_sha256, size) is not None
+            root = _ledger_root(_unwrapped(self.store), name)
+            images = root / "images"
+            is_kept_here = mode == uploads.RAW and (images / flash_sha256).is_file()
+            if (mode == uploads.RAW and not is_kept_here and images.is_dir()
+                    and sum(1 for _ in images.iterdir()) >= MAX_IMAGES):
+                raise Refusal("archive-full", "image archive capacity reached")
+            metadata_bytes = ASSIGNMENT_BYTES
+            if not (root / "ledger.sqlite3").is_file():
+                metadata_bytes += FIRST_LEDGER_BYTES
+            try:
+                account.estimate_bytes(metadata_bytes, 0 if is_stored else size)
+            except Conflict as error:
+                if error.code == "storage-full":
+                    error.additional_bytes = _transfer_bytes(error.image_bytes, metadata_bytes)
+                raise
+        member = current()
+        prepared, ticket = upload_tickets.issue(upload_tickets.UploadPlan(
+            project=name, user_id=member.user_id if member else upload_tickets.LOCAL_USER,
+            expected=expected, ref=ref, mode=mode, flash_bytes=size, parts=parts,
+        ))
+        return {**uploads.instructions(prepared, ticket, base_url), "target": mcu["target"], "deduplicated": is_stored}
+
+    def upload_complete(self, plan: "UploadPlan", body: bytes | bytearray) -> dict:
+        """Assign the uploaded firmware. Its bytes are checked and assembled before any lock is taken."""
+        from tracecad.firmware import uploads
+
+        files = uploads.checked_parts(plan, body)
+        flash = _assembled_flash(files, plan.flash_bytes, self.store.root) if plan.mode == uploads.BUILD else files[0]
+        with self._write(plan.project, plan.expected, "write") as (project, ledger):
+            self._link_owner_image(ledger, project, plan.project, flash)
+            return self._assign(ledger, project, plan.ref, flash)
+
+    def _link_owner_image(self, ledger: Ledger, project: dict, name: str, data: bytes) -> None:
+        """Share an image the owner already stores in another project. Without one, `_assign` stores the data."""
+        digest = hashlib.sha256(data).hexdigest()
+        destination = ledger.root / "images" / digest
+        if destination.exists():
+            return
+        source = _find_reusable_owner_image(self.store, name, project["account"], digest, len(data))
+        if source is None:
+            return
+        try:
+            staged, linked, _, inode = stage_image_transfer(ledger.root, source, digest, len(data))
+        except (OSError, ValueError):  # The source has just gone or changed.
+            return
+        try:
+            project["account"].admit_bytes(ledger, 0, image=(inode if linked else None, len(data), linked))
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if sum(1 for _ in destination.parent.iterdir()) >= MAX_IMAGES:
+                raise Refusal("archive-full", "image archive capacity reached")
+            os.replace(staged, destination)
+        finally:
+            staged.unlink(missing_ok=True)
 
     def scenario(self, name: str, expected: str, ref: str, scenario: dict) -> dict:
         with self._write(name, expected, "write") as (project, ledger):

@@ -164,6 +164,20 @@ def test_upload_inflight_limit_and_recovery(tmp_path, monkeypatch):
     anyio.run(exercise)
 
 
+@pytest.mark.parametrize("method", ["PUT", "POST"])
+def test_binary_upload_without_a_ticket_is_refused_before_reading(tmp_path, monkeypatch, method):
+    from tracecad.firmware import routes
+
+    async def unread(*_args):
+        pytest.fail("body without a ticket was read")
+    monkeypatch.setattr(routes, "_read_body", unread)
+    client = TestClient(create_app(Store(tmp_path), None), base_url="http://localhost")
+    path = f"/api/projects/test/firmware/uploads/{'a' * 32}"
+    assert client.request(method, path, content=b"x").status_code == 401
+    assert client.request(method, path, content=b"x", headers={"X-Trace-Upload-Ticket": "x"}).status_code == 401
+    assert client.get(path).status_code == 405
+
+
 def test_disconnected_upload_releases_inflight_place(tmp_path, monkeypatch):
     from starlette.requests import ClientDisconnect
 
