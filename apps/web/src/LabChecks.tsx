@@ -7,7 +7,7 @@ import './LabChecks.css'
 
 const VALUE_DIGITS = 4
 const MARGIN_DIGITS = 3
-const NO_VALUE = '—'
+export const NO_VALUE = '—'
 const NO_RESULT_NOTE = 'No assertions. Exploration only; nothing is verified.'
 /** The server's stock details for a check with a value. The table already says what they add, so they are left out. */
 const STOCK_DETAILS: readonly string[] = ['measurement evaluated', 'no acceptance bounds']

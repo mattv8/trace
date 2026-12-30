@@ -33,6 +33,34 @@ const summaryHtml = (props: Partial<ComponentProps<typeof ReviewSummary>>) =>
   renderToStaticMarkup(<ReviewSummary review={ready(review([]))} pkg={null} running={false} stage="kicad" onSelectStage={() => {}} findingCount={0} errorFindingCount={0} packageProgress={{ blockerCount: 0 }} {...props} />)
 const detailOf = (html: string) => html.slice(html.indexOf('id="checks-review-detail"'))
 
+it('shows requirement origins and accepted evidence without changing the package blocker tag', () => {
+  const entry = item({ id: 'rule', required: true, project_required: true, profile_required: null, accepts: ['decision'], accepts_sources: ['project_rule', 'profile'] })
+  const html = detailOf(panelHtml(ready(review([entry])), { releaseBlockingIds: new Set(['rule']) }))
+  expect(html).toContain('Blocks package')
+  expect(html).toContain('data-review-section="requirement"')
+  expect(html).toContain('<dt>Required by</dt><dd>Project rule</dd>')
+  expect(html).toContain('<dt>Package profile</dt><dd>Not evaluated until the first export</dd>')
+  expect(html).toContain('<dt>Accepts</dt><dd>A decision</dd>')
+  expect(html).toMatch(/<dt>Rule from<\/dt><dd><[^>]*class="meta-row"[^>]*>.*Project rule.*Package profile/)
+})
+
+it('omits requirement details for resolved items and items without requirements or sources', () => {
+  for (const entry of [
+    item({ id: 'resolved', state: 'resolved', required: true, accepts_sources: ['project_rule'] }),
+    item({ id: 'open' }),
+  ]) {
+    expect(detailOf(panelHtml(ready(review([entry]))))).not.toContain('data-review-section="requirement"')
+  }
+})
+
+it('shows category sources even when evidence is not required', () => {
+  const entry = item({ id: 'rule', accepts: ['measurement'], accepts_sources: ['built_in'] })
+  const html = detailOf(panelHtml(ready(review([entry]))))
+  expect(html).toContain('data-review-section="requirement"')
+  expect(html).toContain('Built-in rule')
+  expect(html).not.toContain('<dt>Required by</dt>')
+})
+
 it('offers retry only for transient non-timeout termination to writable users', () => {
   const data = review([])
   data.kicad = { ...data.kicad, state: 'unknown', termination: { kind: 'memory', step: 'drc.json', transient: true } }

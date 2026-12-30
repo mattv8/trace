@@ -1,9 +1,9 @@
-import type { ComponentProps } from 'react'
+import { act, type ComponentProps } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { createApi } from './api'
 import { testView } from './fieldTestView'
-import type { LabInfo, LabResultSummary } from './lab'
+import type { LabInfo, LabReport, LabResultSummary } from './lab'
 import { LabCircuitPart } from './LabCircuitPart'
 import { createLabRunSession, type LabRunSession } from './labRunSession'
 import { createTestPage } from './reactTestPage'
@@ -11,6 +11,7 @@ import type { Project } from './types'
 
 /** The page of this test cannot hold a select. */
 vi.mock('./LabFields.tsx', () => ({ LabFields: () => null }))
+vi.mock('./LabBench', () => ({ LabBench: () => null }))
 
 const row = (id: string, bench: string): LabResultSummary => ({
   id, revision: 'v1', source: 'page', created: '2026-01-01T00:00:00Z', status: 'simulated', engine: 'engine', axis: 's',
@@ -34,9 +35,9 @@ beforeEach(() => {
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {} })
   root = createRoot(place as unknown as Element)
 })
-afterEach(async () => { root.unmount(); await someTasks(); vi.unstubAllGlobals() })
+afterEach(async () => { await act(async () => { root.unmount() }); place.childNodes = []; await someTasks(); vi.unstubAllGlobals() })
 
-async function open(profile: LabInfo['profile'] = 'general') {
+async function open(profile: LabInfo['profile'] = 'general', report?: LabReport) {
   const calls: string[] = []
   const api = {
     labInspect: async () => ({ ...info, profile }), labCampaigns: async () => [],
@@ -48,13 +49,50 @@ async function open(profile: LabInfo['profile'] = 'general') {
   const props = {
     project, api: api as unknown as ReturnType<typeof createApi>, onError: () => {}, revision: 'v1', canWrite: true, firmware: null, onShowTrace: () => {}, onLabel: () => {},
     storageKey: 'key', onCount: () => {}, limitRequest: null, board: { field } as ComponentProps<typeof LabCircuitPart>['board'], session,
-    runs: { ...stored.get(), revision: 'v1', isListLoaded: true, results: [row('a', 'step'), row('b', 'start')] }, whenShown: { current: () => {} }, isOpenPart: true,
+    runs: { ...stored.get(), revision: 'v1', isListLoaded: true, results: [row('a', 'step'), row('b', 'start')], shown: report ? { id: 'a', report, sent: report.settings, isFromRun: false } : null }, whenShown: { current: () => {} }, isOpenPart: true,
   }
-  root.render(<LabCircuitPart {...props} />)
-  await someTasks()
+  await act(async () => {
+    root.render(<LabCircuitPart {...props} />)
+  })
+  for (let attempt = 0; attempt < 25 && !place.all().some(node => node.handlers?.id as unknown === 'lab-results'); attempt++) {
+    await act(async () => { await someTasks() })
+  }
   const button = (id: string) => place.all().find(node => node.handlers?.['data-lab-result'] as unknown === id)!.handlers
   return { api, calls, field, button }
 }
+
+it('places stress advisories after checks without changing the check tally', async () => {
+  const report: LabReport = {
+    revision: 'v1', status: 'simulated', engine: 'engine', settings: { bench: 'step' }, axis: 's', x: [], traces: [],
+    checks: [{ name: 'supply', status: 'pass', detail: '' }], limitations: [], events: [],
+    stress_advisories: [{ id: 'C1', ref: 'C1', mpn: 'cap', kind: 'capacitor', quantity: 'reverse_voltage', terminals: ['C1.1', 'C1.2'], corner: 'nominal', source: '', status: 'exceeded' }],
+  }
+  await open('general', report)
+  const checks = place.all().find(node => node.handlers?.id as unknown === 'lab-checks')!
+  const stress = place.all().find(node => node.handlers?.id as unknown === 'lab-stress-advisories')!
+  expect(stress.parentNode).toBe(checks.parentNode)
+  expect(checks.parentNode!.childNodes.indexOf(stress)).toBe(checks.parentNode!.childNodes.indexOf(checks) + 1)
+  const summary = place.all().find(node => node.handlers?.id as unknown === 'lab-run-summary')!
+  expect(summary.text).toContain('1 pass')
+  expect(summary.text).toContain('1 stress limit exceeded')
+})
+
+it.each([undefined, []])('hides stress advisories when missing or empty', async stress_advisories => {
+  const report: LabReport = { revision: 'v1', status: 'simulated', engine: 'engine', settings: {}, axis: 's', x: [], traces: [], checks: [], limitations: [], events: [], stress_advisories }
+  await open('general', report)
+  expect(place.all().some(node => node.handlers?.id as unknown === 'lab-stress-advisories')).toBe(false)
+  expect(place.all().some(node => node.handlers?.id as unknown === 'lab-run-stress')).toBe(false)
+})
+
+it.each(['unavailable', 'simulated'] as const)('does not show a stress badge for %s without a problem', async status => {
+  const report: LabReport = {
+    revision: 'v1', status, engine: 'engine', settings: {}, axis: 's', x: [], traces: [], checks: [], limitations: [], events: [],
+    stress_advisories: [{ id: 'C1', ref: 'C1', mpn: 'cap', kind: 'capacitor', quantity: 'reverse_voltage', terminals: ['C1.1', 'C1.2'], corner: 'nominal', source: '', status: status === 'unavailable' ? 'exceeded' : 'within_limit' }],
+  }
+  await open('general', report)
+  expect(place.all().some(node => node.handlers?.id as unknown === 'lab-run-stress')).toBe(false)
+  expect(place.all().some(node => node.handlers?.id as unknown === 'lab-stress-advisories')).toBe(status === 'simulated')
+})
 
 it('marks what the bench of a hovered result names, and selects nothing', async () => {
   const { api, calls, field, button } = await open()

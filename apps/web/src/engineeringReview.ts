@@ -17,6 +17,7 @@ export interface ReviewItem {
   id: string; label: string; state: 'open' | 'resolved'; why: ReviewWhy; refusal: string | null
   resolution: ReviewResolution | null; history_complete: boolean; accepts: string[] | null
   limits: { max_voltage_v: number | null; max_current_a: number | null } | null; reopens: boolean; required: boolean
+  project_required?: boolean; profile_required?: boolean | null; accepts_sources?: string[]
   disposition: ReviewDisposition | null; findings: ReviewFinding[]; record: ReviewRecord | null
   footprint_source?: string
 }
@@ -134,6 +135,30 @@ function categoryList(categories: string[]): string {
   const named = categories.map(category => `a ${category}`)
   return named.length < 2 ? named[0] ?? '' : `${named.slice(0, -1).join(', ')} or ${named[named.length - 1]}`
 }
+export function formatAcceptsList(categories: string[]): string {
+  const text = categoryList(categories)
+  return text.charAt(0).toUpperCase() + text.slice(1)
+}
+export function acceptsSourceLabel(source: string): string {
+  const labels: Record<string, string> = {
+    project_rule: 'Project rule', circuit_model: 'Circuit model', built_in: 'Built-in rule', profile: 'Package profile',
+  }
+  const text = source.replaceAll('_', ' ')
+  return labels[source] ?? text.charAt(0).toUpperCase() + text.slice(1)
+}
+function requiredBySentence(item: ReviewItem): string {
+  if (!item.required) return ''
+  if (item.project_required && item.profile_required === true) return ' A project rule and the release package require it.'
+  if (item.project_required) return item.profile_required === null
+    ? ' A project rule requires it before export. The package profile is checked at the first export.'
+    : ' A project rule requires it before export.'
+  return ' The release package requires it.'
+}
+export function requiredByLabel(item: ReviewItem): string {
+  if (item.project_required && item.profile_required === true) return 'Project rule and release package'
+  if (item.project_required) return 'Project rule'
+  return 'Release package'
+}
 /** The voltage and current that evidence must stay within, or an empty text without limits. */
 export function limitsText({ limits }: ReviewItem): string {
   const voltage = limits?.max_voltage_v
@@ -150,7 +175,7 @@ export function closing(item: ReviewItem): { isUnruled: boolean; text: string } 
     else if (item.accepts && !item.accepts.includes('measurement')) text += ` The rule also requires ${categoryList(item.accepts)}.`
     const limits = limitsText(item)
     if (limits) text += ` It must be within ${limits}.`
-    if (item.required) text += ' The release package requires it.'
+    text += requiredBySentence(item)
     if (item.reopens) text += ' Trace reopens it when the design changes.'
     return { isUnruled: false, text }
   }
@@ -158,11 +183,11 @@ export function closing(item: ReviewItem): { isUnruled: boolean; text: string } 
   const isUnruled = item.accepts === null && !item.required && !item.reopens
   if (isUnruled) return { isUnruled, text: 'Any kind of evidence can close this. No rule limits the record, and Trace does not reopen it when the design changes.' }
   let text: string
-  if (item.accepts === null) text = item.required ? 'Any record with a source. The release package requires it.' : 'Any record with a source.'
+  if (item.accepts === null) text = `Any record with a source.${requiredBySentence(item)}`
   else {
     const limits = limitsText(item)
     text = `Only ${categoryList(item.accepts)}${limits ? `, within ${limits}` : ''}.`
-    if (item.required) text += ' The release package requires it.'
+    text += requiredBySentence(item)
   }
   if (item.reopens) text += ' Trace reopens it when the design changes.'
   return { isUnruled: false, text }
@@ -180,8 +205,8 @@ export function findingText(item: ReviewItem, finding: ReviewFinding): string {
   return item.record && finding.message === item.record.text ? 'The record below is open.' : finding.message
 }
 export function httpsSource(source: string | null): string | null {
-  if (!source || source.trim() !== source || /\s/.test(source)) return null
-  try { return new URL(source).protocol === 'https:' ? source : null } catch { return null }
+  if (!source || source.trim() !== source || /\s/.test(source) || !/^https:\/\//i.test(source)) return null
+  try { return new URL(source).host ? source : null } catch { return null }
 }
 function unloaded(status: ReviewStatus): SummaryPart {
   return { tone: 'neutral', word: status === 'error' ? 'Unknown' : 'Loading…', details: [] }

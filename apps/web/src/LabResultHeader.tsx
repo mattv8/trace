@@ -19,6 +19,7 @@ export type ResultLine = {
   exploratory: boolean
   /** Null when the run has no counts to show, as an unavailable run has none. */
   checks: CheckTally | null
+  stress?: { exceeded: number; unverified: number }
   unmodeled: number
   source?: string
   age?: string
@@ -99,6 +100,9 @@ function LineSummary({ line }: { line: ResultLine }) {
     {line.status && <span className="badge" data-status={line.status.tone} data-variant="tag">{line.status.label}</span>}
     {line.exploratory && <span className="badge" data-status="neutral" data-variant="tag">Exploratory</span>}
     {line.checks && checkBadges(line.checks).map(badge => <span key={badge.word} className="badge" data-status={badge.tone}>{badge.word}</span>)}
+    {line.stress && (line.stress.exceeded > 0
+      ? <span id="lab-run-stress" className="badge" data-status="fail">{`${line.stress.exceeded} stress ${line.stress.exceeded === 1 ? 'limit' : 'limits'} exceeded`}</span>
+      : line.stress.unverified > 0 && <span id="lab-run-stress" className="badge" data-status="warning">{`${line.stress.unverified} stress ${line.stress.unverified === 1 ? 'limit' : 'limits'} not verified`}</span>)}
     {line.unmodeled > 0 && <span className="badge" data-status="warning">{line.unmodeled} not modeled</span>}
     {line.completion && <span className="sr-only">{line.completion}</span>}
   </>
@@ -143,13 +147,19 @@ function RunDetails({ report, models, notes, limitations, comparison, open }: { 
       {Object.entries(report.device_provenance ?? {}).map(([ref, device]) => <div data-device-provenance={ref} key={ref}>
         <dl className="kv">
           <dt>Ref</dt><dd className="mono">{ref}</dd>
-          <dt>MPN</dt><dd className="mono">{device.mpn}</dd>
+          {device.mpn && <><dt>MPN</dt><dd className="mono">{device.mpn}</dd></>}
           <dt>Model</dt><dd>{device.model} v{device.version}</dd>
-          <dt>Footprint</dt><dd>{device.footprint}</dd>
+          {device.footprint && <><dt>Footprint</dt><dd>{device.footprint}</dd></>}
           <dt>Source</dt><dd>{device.source}</dd>
           <dt>Verification</dt><dd><span className="badge" data-status={device.verified ? 'pass' : 'warning'} data-variant="tag">{device.verified ? 'Verified' : 'Unverified'}</span></dd>
           <dt>Digest</dt><dd className="mono" title={device.digest}>{device.digest.slice(0, SHORT_DIGEST)}</dd>
-          <dt>Pins</dt><dd className="mono">{Object.entries(device.pins).map(([pin, signal]) => `${pin}=${signal}`).join(', ')}</dd>
+          <dt>Pins</dt><dd><ul className="lab-pin-map" data-device-pins={ref}>{Object.entries(device.pins).map(([terminal, pad]) => {
+            const pads = [pad, ...(device.shared_pads?.[terminal] ?? [])]
+            return <li key={terminal} data-device-pin={terminal}><span className="mono">{terminal}</span>: {pads.length > 1 ? 'pads' : 'pad'} <span className="mono">{pads.join(', ')}</span></li>
+          })}</ul></dd>
+          {!!Object.keys(device.control_pins ?? {}).length && <><dt>Control pins</dt><dd><ul className="lab-pin-map" data-device-controls={ref}>
+            {Object.entries(device.control_pins ?? {}).map(([name, info]) => <li key={name} data-device-control={name}><span className="mono">{name}</span>{info.pad ? <> (pad <span className="mono">{info.pad}</span>{info.net ? <>, <span className="mono">{info.net}</span></> : null})</> : null}: {info.note}</li>)}
+          </ul></dd></>}
         </dl>
       </div>)}
     </section>}
