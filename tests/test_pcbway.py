@@ -1376,6 +1376,13 @@ def test_failed_run_is_reported_as_a_failure(ready, monkeypatch):
     assert step["failed_cases"] == {"failed": 1, "total": 1, "cases": ["power/hot"]}
 
 
+def test_checklist_reports_firmware_that_passed_in_emulation(ready):
+    directory, design = ready
+    assert prepare_qualified(directory, design, REVISION, []) == []
+    checklist = (directory / pcbway.CHECKLIST).read_text()
+    assert "## Firmware qualification\n\n- Passed in emulation. This is not a measurement on hardware.\n" in checklist
+
+
 @pytest.mark.parametrize("first_article", [False, True])
 def test_post_publication_native_report_disagreement_blocks_download(ready, tmp_path, monkeypatch, first_article):
     from contextlib import nullcontext

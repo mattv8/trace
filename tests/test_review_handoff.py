@@ -1,3 +1,5 @@
+import pytest
+
 from tracecad.review_handoff import handoff
 
 
@@ -129,13 +131,13 @@ def test_handoff_groups_shared_history_and_uses_plain_words():
     second = {"revision": "b" * 32, "changes": other}
     review = {"revision": "c" * 32,
               "kicad": {"state": "unknown", "job_id": None, "problems": []},
-              "package": {"state": "not_run", "output": None, "firmware": "not-applicable", "blockers": []},
+              "package": {"state": "not_run", "output": None, "firmware": "skipped", "blockers": []},
               "items": [item("pin-review", first), item("isolation", first), item("other", second),
                         item("missing", None, why="missing"),
                         item("finding:bad", None, why="finding", findings=[{"message": "Bad"}])]}
     text = handoff("board", review)
     assert "Package: not run" in text
-    assert "Firmware qualification: not applicable" in text
+    assert "Firmware qualification: not run or not complete (optional)" in text
     assert "Reopened, last resolved in `aaaaaaaaaaaa`: `pin-review`, `isolation`. Since then U7 was added." in text
     assert "Reopened, last resolved in `bbbbbbbbbbbb`: `other`. Since then C1 was added." in text
     assert text.count("U7 was added") == 1
@@ -143,6 +145,16 @@ def test_handoff_groups_shared_history_and_uses_plain_words():
     assert "- `missing`: Missing. No record yet." in text
     assert "- `bad`: 1 finding. Bad." in text
     assert "`finding:bad`" not in text
+
+
+@pytest.mark.parametrize(("status", "words"), [
+    ("pass", "pass, emulated"), ("exception", "pass with exceptions"), ("fail", "failed"),
+    ("skipped", "not run or not complete (optional)"), (None, "not known"),
+])
+def test_handoff_names_each_firmware_status(status, words):
+    review = {"revision": "a" * 32, "kicad": {"state": "unknown", "job_id": None, "problems": []},
+              "package": {"state": "not_run", "output": None, "firmware": status, "blockers": []}, "items": []}
+    assert f"- Firmware qualification: {words}\n" in handoff("board", review)
 
 
 def test_open_headline_uses_first_sentence_and_limits_long_text():

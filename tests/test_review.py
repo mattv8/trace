@@ -358,13 +358,20 @@ def test_gate_blocker_is_listed_unless_its_evidence_item_is_open(project, identi
     assert any(blocker["message"] == "Needs attention" for blocker in result["package"]["blockers"])
 
 
-def test_firmware_status_uses_recorded_qualification(project, monkeypatch):
+@pytest.mark.parametrize(("rows", "expected"), [
+    ([{"status": "pass"}], "pass"),
+    ([{"status": "exception", "exception": {"reason": "bench"}}], "exception"),
+    ([{"status": "pass"}, {"status": "fail"}], "fail"),
+    ([{"status": "missing"}], "skipped"),
+    ([{"status": "unrecognised"}], None),
+])
+def test_firmware_status_uses_recorded_qualification(project, monkeypatch, rows, expected):
     from tracecad.review import read
 
     store, jobs, _ = project
-    monkeypatch.setattr("tracecad.review.recorded_qualification", lambda *_: {"status": "pass"})
+    monkeypatch.setattr("tracecad.review.recorded_qualification", lambda *_: {"fingerprint": "f" * 64, "rows": rows})
     monkeypatch.setattr(jobs, "_firmware", lambda *_: {"evaluation": {"status": "blocked"}})
-    assert read(store, jobs, "board")["package"]["firmware"] == "pass"
+    assert read(store, jobs, "board")["package"]["firmware"] == expected
 
 
 def record(identifier, category, status="resolved", text="Reviewed"):
@@ -610,10 +617,10 @@ def test_review_firmware_matches_existing_qualification_without_writing(project)
     from tracecad.review import read
 
     store, jobs, revision = project
-    expected = Lab(store, "local").qualification("board", revision)["status"]
+    assert Lab(store, "local").qualification("board", revision)["rows"] == []
     root = store._project("board")
     before = {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
-    assert read(store, jobs, "board")["package"]["firmware"] == expected
+    assert read(store, jobs, "board")["package"]["firmware"] == "skipped"
     assert {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
 
 

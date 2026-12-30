@@ -19,6 +19,10 @@ OTHER = {
     "rules": "rules", "schematic_groups": "schematic groups", "autoroute": "automatic routing",
     "non_programmable": "chips without firmware", "silkscreen": "labels",
 }
+FIRMWARE = {
+    "pass": "pass, emulated", "exception": "pass with exceptions", "fail": "failed",
+    "skipped": "not run or not complete (optional)",
+}
 HEADLINE_LENGTH = 240
 
 
@@ -152,10 +156,7 @@ def handoff(name: str, review: dict) -> str:
     else:
         checks = f"ERC {kicad['erc']}, DRC {kicad['drc']}, schematic parity {kicad['parity']}"
     lines.append(f"- KiCad: {checks}{_job(kicad)}" + (f". {_text(problems[0])}" if problems else ""))
-    firmware = (package.get("firmware") or "not known").replace("-", " ")
-    if firmware == "pass":
-        firmware = "pass, emulated"
-    lines.append(f"- Firmware qualification: {_text(firmware)}")
+    lines.append(f"- Firmware qualification: {FIRMWARE.get(package.get('firmware'), 'not known')}")
     output = f", {_text(package['output'])}" if package.get("output") else ""
     lines.append(f"- Package: {_text(package['state']).replace('_', ' ')}{output}{_job(package)}")
     opened = [item for item in review["items"] if item["state"] == "open"]

@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 
 from . import engine, engineering, evidence_history
+from .firmware.qualification import release_firmware_summary
 from .firmware.service import recorded_qualification
 from .review_handoff import handoff
 from .store import reopens
@@ -301,7 +302,8 @@ def _package(store, name: str, revision: str, job: dict | None, items: list[dict
     """Keep every release blocker not already visible in open items or KiCad counts."""
     try:
         design = store.inspect(name, revision)["design"]
-        firmware = recorded_qualification(store, name, design, revision)["status"]
+        summary = release_firmware_summary(recorded_qualification(store, name, design, revision))
+        firmware = summary["status"] if summary["valid"] else None
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
         firmware = None
     result = {"state": "not_run", "output": None, "firmware": firmware, "steps": [], "blockers": [],

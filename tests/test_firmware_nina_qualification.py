@@ -6,7 +6,7 @@ import pytest
 
 from tests.test_firmware_service import Store
 from tracecad.firmware.inventory import inventory, non_programmable
-from tracecad.firmware.qualification import digest, evaluate
+from tracecad.firmware.qualification import digest, evaluate, release_firmware_summary
 from tracecad.firmware.service import Lab, ledger_for
 from tracecad.pcbway import _firmware_reasons
 
@@ -65,4 +65,12 @@ def test_nina_registration_and_qualification_bindings(tmp_path):
         item["target"] = "nina-w106-10b"
     wrong_evaluation = evaluate(store.design, revision, wrong_target)
     assert wrong_evaluation["status"] == "blocked"
-    assert _firmware_reasons(store.design, revision, {**binding, "evaluation": wrong_evaluation})
+    assert release_firmware_summary(wrong_evaluation)["status"] == "skipped"
+    assert _firmware_reasons(store.design, revision, {**binding, "evaluation": wrong_evaluation}) == []
+
+    run = ledger.enqueue(revision, digest(store.design), "U1", "functional", "qualification", "local")
+    ledger.claim("local")
+    ledger.finish(run["id"], "fail", [{"status": "fail"}], "engine")
+    failed_evaluation = evaluate(store.design, revision, ledger.snapshot(revision))
+    assert _firmware_reasons(store.design, revision, {**binding, "evaluation": failed_evaluation}) == [
+        "firmware: U1: functional: Unresolved failed test"]

@@ -493,6 +493,13 @@ def test_notes_tools_run_in_worker_with_principal(tmp_path, monkeypatch, tool):
     assert seen and all(user == "alice" and thread != threading.current_thread().name for thread, user in seen)
 
 
+def test_onboarding_says_firmware_emulation_is_optional():
+    from tracecad.mcp_server import ONBOARDING_GUIDANCE
+
+    assert "Firmware emulation is optional" in ONBOARDING_GUIDANCE
+    assert "an unresolved failed run does" in ONBOARDING_GUIDANCE
+
+
 def test_unlisted_hosted_tools_are_denied_by_default():
     with pytest.raises(PermissionError):
         authorize_call("not_a_tool", {})
