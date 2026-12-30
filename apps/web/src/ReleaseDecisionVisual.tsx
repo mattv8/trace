@@ -29,7 +29,7 @@ export function canRenderReleaseDecisionVisual(visual?: Visual): boolean {
     case 'solver_step':
       return typeof visual.part_label === 'string' && (visual.glitch_immunity_s === null || positive(visual.glitch_immunity_s))
         && positive(visual.assertion_delay_s) && positive(visual.guide_step_s) && Array.isArray(visual.benches)
-        && visual.benches.every(bench => bench && typeof bench.bench === 'string' && finite(bench.step_s)
+        && visual.benches.every(bench => bench && typeof bench.bench === 'string' && positive(bench.step_s)
           && (bench.max_step_s === null || positive(bench.max_step_s)))
     case 'firmware_checks':
       return typeof visual.scenario === 'string' && positive(visual.end_ns) && finite(visual.observe_from_ns)
@@ -78,18 +78,21 @@ function RangeVisual({ visual, captionId }: { visual: ParameterRangeVisual; capt
   const shortened = low !== null && high !== null && high > low && max - min > 6 * (high - low)
   const hasLeft = min < rangeLow
   const hasRight = max > rangeHigh
-  const bandStart = shortened ? (hasLeft ? 76 : 24) : 24 + 272 * (rangeLow - min) / (max - min || span)
-  const bandEnd = shortened ? (hasRight ? 244 : 296) : 24 + 272 * (rangeHigh - min) / (max - min || span)
+  const pad = (max - min || span) * 0.08
+  const domainMin = min - pad
+  const domainMax = max + pad
+  const bandStart = shortened ? (hasLeft ? 88 : 24) : 24 + 272 * (rangeLow - domainMin) / (domainMax - domainMin)
+  const bandEnd = shortened ? (hasRight ? 232 : 296) : 24 + 272 * (rangeHigh - domainMin) / (domainMax - domainMin)
   const x = (value: number) => {
-    if (!shortened) return 24 + 272 * (value - min) / (max - min || span)
-    if (value < rangeLow) return 24 + (bandStart - 24) * (value - min) / (rangeLow - min)
-    if (value > rangeHigh) return bandEnd + (296 - bandEnd) * (value - rangeHigh) / (max - rangeHigh)
+    if (!shortened) return 24 + 272 * (value - domainMin) / (domainMax - domainMin)
+    if (value < rangeLow) return 24 + (bandStart - 46) * (value - min) / (rangeLow - min)
+    if (value > rangeHigh) return bandEnd + 22 + (296 - bandEnd - 22) * (value - rangeHigh) / (max - rangeHigh)
     return bandStart + (bandEnd - bandStart) * (value - rangeLow) / (rangeHigh - rangeLow)
   }
   const position = (point: ParameterRangeVisual['points'][number]) => {
     const raw = x(point.value)
-    if (point.position === 'below') return Math.min(raw, bandStart - 6)
-    if (point.position === 'above') return Math.max(raw, bandEnd + 6)
+    if (point.position === 'below') return Math.min(raw, bandStart - 5)
+    if (point.position === 'above') return Math.max(raw, bandEnd + 5)
     return raw
   }
   const nearEdge = points.some(point => point.position !== 'inside' && position(point) !== x(point.value))
@@ -99,10 +102,21 @@ function RangeVisual({ visual, captionId }: { visual: ParameterRangeVisual; capt
     const amount = amountText(offset(point), unit)
     return low !== null && high !== null && high > low ? `${amount}, ${amountText(offset(point) / (high - low) * 100, '%')} of range` : amount
   }
-  const allowed = low === null ? `at most ${amountText(high!, unit)}` : high === null ? `at least ${amountText(low, unit)}` : `${amountText(low, unit)} to ${amountText(high, unit)}`
+  const offsetNode = (point: ParameterRangeVisual['points'][number]) => <>
+    <span>{point.position} by </span><span className="num">{amountText(offset(point), unit)}</span>{low !== null && high !== null && high > low && <> (<span className="num">{amountText(offset(point) / (high - low) * 100, '%')}</span> of range)</>}
+  </>
+  const exact = low !== null && high !== null && low === high
+  const allowed = low === null ? `at most ${amountText(high!, unit)}` : high === null ? `at least ${amountText(low, unit)}` : exact ? `exactly ${amountText(low, unit)}` : `${amountText(low, unit)} to ${amountText(high, unit)}`
+  const lanes: number[] = typical === null ? [] : [x(typical)]
+  const place = (at: number, anchor: 'start' | 'middle' | 'end') => ({ x: at, anchor })
+  const narrow = low !== null && high !== null && bandEnd - bandStart < 56
+  const centre = (bandStart + bandEnd) / 2
+  const exactAt = centre < 48 ? place(centre, 'start') : centre > 272 ? place(centre, 'end') : place(centre, 'middle')
+  const lowAt = narrow && bandStart >= 56 ? place(bandStart - 4, 'end') : bandStart < 52 ? place(bandStart, 'start') : bandStart > 268 ? place(bandStart, 'end') : place(bandStart, 'middle')
+  const highAt = narrow && bandEnd <= 264 ? place(bandEnd + 4, 'start') : bandEnd > 268 ? place(bandEnd, 'end') : bandEnd < 52 ? place(bandEnd, 'start') : place(bandEnd, 'middle')
   return <figure className="release-decision-visual" data-risk-visual="parameter-range" data-risk-basis={visual.basis} aria-labelledby={`${captionId}-title`} aria-describedby={captionId}>
     <Header titleId={`${captionId}-title`} label={visual.basis === 'fact' ? 'Datasheet limit' : 'Model assumption'} refName={visual.ref} name={visual.parameter} monoName warning={nearEdge ? 'Near edge' : undefined} />
-    <svg className="release-decision-svg" aria-hidden="true" height={52} viewBox="0 0 320 52">
+    <svg className="release-decision-svg" aria-hidden="true" height={58} viewBox="0 0 320 58">
       <defs><pattern id={patternId} width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line className="risk-hatch" x1="0" y1="0" x2="0" y2="6" /></pattern></defs>
       <line className="risk-axis" x1="20" y1="27" x2="300" y2="27" />
       <rect className="risk-band" x={bandStart} y="17" width={Math.max(1, bandEnd - bandStart)} height="20" />
@@ -110,25 +124,36 @@ function RangeVisual({ visual, captionId }: { visual: ParameterRangeVisual; capt
       {low !== null ? <line className={visual.basis === 'assumption' ? 'risk-tick risk-dashed' : 'risk-tick'} x1={bandStart} x2={bandStart} y1="12" y2="42" /> : <path className="risk-tick" d={`M ${bandStart + 6} 20 l -6 7 l 6 7`} />}
       {high !== null ? <line className={visual.basis === 'assumption' ? 'risk-tick risk-dashed' : 'risk-tick'} x1={bandEnd} x2={bandEnd} y1="12" y2="42" /> : <path className="risk-tick" d={`M ${bandEnd - 6} 20 l 6 7 l -6 7`} />}
       {typical !== null && <path className="risk-marker" d={`M ${x(typical)} 21 l 5 6 l -5 6 l -5 -6 Z`} />}
-      {points.map(point => point.position === 'inside'
-        ? <circle key={`${point.value}-${point.position}`} className="risk-marker" cx={position(point)} cy="27" r="4" />
-        : <path key={`${point.value}-${point.position}`} className="risk-warning" d={point.position === 'below' ? `M ${position(point)} 27 l 5 -5 v 10 Z` : `M ${position(point)} 27 l -5 -5 v 10 Z`} />)}
-      {shortened && <g data-axis-break="true" className="risk-axis"><path d={`M ${hasLeft ? bandStart - 12 : bandEnd + 6} 23 l 3 8 l 3 -8 l 3 8`} /></g>}
+      {points.map(point => {
+        const pos = position(point)
+        const lane = lanes.filter(previous => Math.abs(previous - pos) < 6).length % 3
+        lanes.push(pos)
+        const cy = [27, 19, 35][lane]
+        return point.position === 'inside'
+          ? <circle key={`${point.value}-${point.position}`} className="risk-marker" cx={pos} cy={cy} r="4" />
+          : <path key={`${point.value}-${point.position}`} className="risk-warning" d={point.position === 'below' ? `M ${pos - 6} ${cy} l 6 -5 v 10 Z` : `M ${pos + 6} ${cy} l -6 -5 v 10 Z`} />
+      })}
+      {shortened && <g data-axis-break="true" className="risk-axis">{hasLeft && <path d={`M ${bandStart - 16} 23 l 3 8 l 3 -8 l 3 8`} />}{hasRight && <path d={`M ${bandEnd + 7} 23 l 3 8 l 3 -8 l 3 8`} />}</g>}
+      {exact ? <text x={exactAt.x} y="54" textAnchor={exactAt.anchor}>{amountText(low, unit)}</text> : <>
+        {low !== null && <text x={lowAt.x} y="54" textAnchor={lowAt.anchor}>{amountText(low, unit)}</text>}
+        {high !== null && <text x={highAt.x} y="54" textAnchor={highAt.anchor}>{amountText(high, unit)}</text>}
+      </>}
     </svg>
     <p className="release-decision-caption" id={captionId}>{outside.length} {outside.length === 1 ? 'value is' : 'values are'} outside the limit{outside.length > 0 ? `: ${outside.map(offsetText).join('; ')}.` : '.'}{shortened && ' Axis shortened.'}</p>
     <dl className="kv release-decision-kv">
-      <dt>Allowed</dt><dd><span className="num">{allowed}</span>{typical !== null && <>; typical <span className="num">{amountText(typical, unit)}</span></>}{low === null && <>. No documented minimum</>}{high === null && <>. No documented maximum</>}</dd>
-      {(expanded ? points : points.slice(0, 4)).map(point => <Fragment key={`${point.value}-${point.position}`}><dt>Value</dt><dd data-range-value={String(point.value)} data-range-position={point.position}><span className="num">{amountText(point.value, unit)}</span>{point.origins.length > 1 && <> <span className="num">×{point.origins.length}</span></>}{point.position !== 'inside' && <> {point.position}, <span className="num">{offsetText(point)}</span></>} <MetaRow items={point.origins.map(originLabel)} /></dd></Fragment>)}
+      <dt>Allowed</dt><dd><MetaRow items={[<span className="num">{allowed}</span>, ...(typical !== null && !(exact && typical === low) ? [<>typical <span className="num">{amountText(typical, unit)}</span></>] : []), ...(low === null ? ['no documented minimum'] : []), ...(high === null ? ['no documented maximum'] : [])]} /></dd>
+      {(expanded ? points : points.slice(0, 4)).map(point => <Fragment key={`${point.value}-${point.position}`}><dt>Value</dt><dd data-range-value={String(point.value)} data-range-position={point.position}><MetaRow items={[<><span className="num">{amountText(point.value, unit)}</span>{point.origins.length > 1 && <> <span className="num">×{point.origins.length}</span></>}</>, ...(point.position !== 'inside' ? [offsetNode(point)] : []), ...point.origins.map(originLabel)]} /></dd></Fragment>)}
     </dl>
-    {points.length > 4 && <button className="btn" data-variant="link" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? 'Show fewer' : `Show ${points.length - 4} more`}</button>}
+    {points.length > 4 && <button type="button" className="btn" data-variant="link" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? 'Show fewer' : `Show ${points.length - 4} more`}</button>}
   </figure>
 }
 
 function formatSlopeCurrent(value: number, useAmps: boolean): string {
-  return useAmps ? `${Number(value.toPrecision(3)).toString().replace('-', '−')} A` : amountText(value, 'A')
+  return useAmps && (value === 0 || Math.abs(value) >= 0.01) ? `${Number(value.toPrecision(3)).toString().replace('-', '−')} A` : amountText(value, 'A')
 }
 
 function SlopeVisual({ visual, captionId }: { visual: ConverterSlopeVisual; captionId: string }) {
+  const [expanded, setExpanded] = useState(false)
   const slopes = visual.configured_slopes.reduce<ConverterSlopeVisual['configured_slopes']>((grouped, point) => {
     const existing = grouped.find(entry => entry.slope_a_per_period === point.slope_a_per_period)
     if (existing) existing.origins.push(...point.origins)
@@ -164,48 +189,69 @@ function SlopeVisual({ visual, captionId }: { visual: ConverterSlopeVisual; capt
       <dt>Peak limit</dt><dd className="num">{formatSlopeCurrent(peak, useAmps)}</dd>
       {visual.valley_limit_a !== null && <><dt>Valley limit</dt><dd className="num">{formatSlopeCurrent(visual.valley_limit_a, useAmps)}</dd></>}
       <dt>Period</dt><dd><MetaRow items={[amountText(visual.period_s, 's'), amountText(visual.switching_frequency_hz, 'Hz')]} /></dd>
-      {slopes.map(point => <Fragment key={point.slope_a_per_period}><dt>Configured</dt><dd><MetaRow items={[`${formatSlopeCurrent(point.slope_a_per_period, useAmps)} per period`, ...point.origins.map(originLabel)]} /></dd></Fragment>)}
+      {(expanded ? slopes : slopes.slice(0, 4)).map(point => <Fragment key={point.slope_a_per_period}><dt>Configured</dt><dd><MetaRow items={[`${formatSlopeCurrent(point.slope_a_per_period, useAmps)} per period`, ...point.origins.map(originLabel)]} /></dd></Fragment>)}
     </dl>
+    {slopes.length > 4 && <button type="button" className="btn" data-variant="link" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? 'Show fewer' : `Show ${slopes.length - 4} more`}</button>}
   </figure>
 }
 
 function SolverVisual({ visual, captionId }: { visual: SolverStepVisual; captionId: string }) {
+  const [expanded, setExpanded] = useState(false)
   const shortest = Math.min(visual.assertion_delay_s, ...(visual.glitch_immunity_s === null ? [] : [visual.glitch_immunity_s]))
-  const values = [visual.guide_step_s, visual.assertion_delay_s, ...(visual.glitch_immunity_s === null ? [] : [visual.glitch_immunity_s]), ...visual.benches.flatMap(bench => bench.max_step_s === null ? [] : [bench.max_step_s])]
+  const values = [visual.guide_step_s, visual.assertion_delay_s, ...(visual.glitch_immunity_s === null ? [] : [visual.glitch_immunity_s]), ...visual.benches.map(bench => bench.max_step_s ?? bench.step_s)]
   const low = Math.min(...values.map(Math.log10)) - 0.3
   const high = Math.max(...values.map(Math.log10)) + 0.3
   const x = (value: number) => 20 + 280 * (Math.log10(value) - low) / (high - low)
   const unset = visual.benches.filter(bench => bench.max_step_s === null).length
   const coarse = visual.benches.filter(bench => bench.max_step_s !== null && bench.max_step_s > visual.guide_step_s).length
   const warning = [unset && `${unset} unset`, coarse && `${coarse} coarse`].filter(Boolean).join(', ')
+  const isResolvedFine = (bench: SolverStepVisual['benches'][number]) => bench.max_step_s !== null && bench.max_step_s <= visual.guide_step_s
+  const sortedBenches = [...visual.benches].sort((a, b) => Number(isResolvedFine(a)) - Number(isResolvedFine(b)))
+  const labelSlots = [{ text: '1/10', x: x(visual.guide_step_s) }, ...(visual.glitch_immunity_s === null ? [] : [{ text: 'Glitch', x: x(visual.glitch_immunity_s) }]), { text: 'Assert', x: x(visual.assertion_delay_s) }].sort((a, b) => a.x - b.x)
+  const labels = labelSlots.reduce<{ text: string; x: number }[]>((placed, label, index) => {
+    const clamped = Math.max(40 + index * 38, Math.min(280 - (labelSlots.length - 1 - index) * 38, label.x))
+    return [...placed, { text: label.text, x: index ? Math.max(clamped, placed[index - 1].x + 38) : clamped }]
+  }, [])
+  const markerPositions: number[] = []
   return <figure className="release-decision-visual" data-risk-visual="solver-step" aria-labelledby={`${captionId}-title`} aria-describedby={captionId}>
     <Header titleId={`${captionId}-title`} label="Solver step resolution" refName={visual.ref} name={visual.part_label} warning={warning || undefined} />
-    <svg className="release-decision-svg" aria-hidden="true" height={74} viewBox="0 0 320 74">
-      <rect className="risk-band" x="20" y="16" width={x(visual.guide_step_s) - 20} height="26" />
-      <line className="risk-axis" x1="20" x2="300" y1="42" y2="42" />
-      <line className="risk-tick" x1={x(visual.guide_step_s)} x2={x(visual.guide_step_s)} y1="12" y2="47" />
-      {visual.glitch_immunity_s !== null && <line className="risk-tick" x1={x(visual.glitch_immunity_s)} x2={x(visual.glitch_immunity_s)} y1="12" y2="47" />}
-      <line className="risk-tick risk-dashed" x1={x(visual.assertion_delay_s)} x2={x(visual.assertion_delay_s)} y1="12" y2="47" />
-      {visual.benches.filter(bench => bench.max_step_s !== null).map(bench => bench.max_step_s! > visual.guide_step_s
-        ? <path key={bench.bench} className="risk-warning" d={`M ${x(bench.max_step_s!)} 21 l -5 -8 h 10 Z`} />
-        : <circle key={bench.bench} className="risk-marker" cx={x(bench.max_step_s!)} cy="27" r="4" />)}
-      <text x="20" y="62">1/10 guide: {amountText(visual.guide_step_s, 's')}</text>
+    <svg className="release-decision-svg" aria-hidden="true" height={80} viewBox="0 0 320 80">
+      <rect className="risk-band" x="20" y="22" width={x(visual.guide_step_s) - 20} height="26" />
+      <line className="risk-axis" x1="20" x2="300" y1="48" y2="48" />
+      <line className="risk-tick" x1={x(visual.guide_step_s)} x2={x(visual.guide_step_s)} y1="22" y2="53" />
+      {visual.glitch_immunity_s !== null && <line className="risk-tick" x1={x(visual.glitch_immunity_s)} x2={x(visual.glitch_immunity_s)} y1="22" y2="53" />}
+      <line className="risk-tick risk-dashed" x1={x(visual.assertion_delay_s)} x2={x(visual.assertion_delay_s)} y1="22" y2="53" />
+      {labels.map(label => <text key={label.text} x={label.x} y="14" textAnchor="middle">{label.text}</text>)}
+      {[...new Set(visual.benches.map(bench => bench.max_step_s ?? bench.step_s))].map(step => {
+        const pos = x(step)
+        const lane = markerPositions.filter(previous => Math.abs(previous - pos) < 6).length % 3
+        markerPositions.push(pos)
+        const cy = [37, 29, 45][lane]
+        return step > visual.guide_step_s
+          ? <path key={step} className="risk-warning" d={`M ${pos} ${cy - 5} l -5 10 h 10 Z`} />
+          : <circle key={step} className="risk-marker" cx={pos} cy={cy} r="4" />
+      })}
+      <text x="20" y="70">1/10 guide: {amountText(visual.guide_step_s, 's')}</text>
     </svg>
     <p className="release-decision-caption" id={captionId}>Shortest reference window: {amountText(shortest, 's')}. A step within the guide is not a timing verdict. Refine <span className="mono">max_step_s</span> and compare threshold timing.</p>
     <dl className="kv release-decision-kv">
       <dt>1/10 guide</dt><dd className="num">{amountText(visual.guide_step_s, 's')}</dd>
       {visual.glitch_immunity_s !== null && <><dt>Glitch immunity</dt><dd className="num">{amountText(visual.glitch_immunity_s, 's')}</dd></>}
       <dt>Assertion delay</dt><dd className="num">{amountText(visual.assertion_delay_s, 's')}</dd>
-      {visual.benches.map(bench => {
-        const steps = bench.max_step_s === null ? 0 : Math.floor(shortest / bench.max_step_s + 1e-9)
-        return <Fragment key={bench.bench}><dt className="mono">{bench.bench}</dt><dd data-solver-bench={bench.bench}>{bench.max_step_s === null ? 'Not set: the solver chooses' : <><span className="num">{amountText(bench.max_step_s, 's')}</span>, {steps < 1 ? 'fewer than 1 step' : `approximately ${steps} steps`} across the shortest window, {bench.max_step_s <= visual.guide_step_s ? 'finer' : 'coarser'} than the 1/10 guide</>}</dd></Fragment>
+      {(expanded ? sortedBenches : sortedBenches.slice(0, 4)).map(bench => {
+        const effectiveStep = bench.max_step_s ?? bench.step_s
+        const steps = Math.floor(shortest / effectiveStep + 1e-9)
+        const stepsText = steps < 1 ? 'fewer than 1 step' : <>approximately <span className="num">{steps}</span> {steps === 1 ? 'step' : 'steps'}</>
+        return <Fragment key={bench.bench}><dt className="mono">{bench.bench}</dt><dd data-solver-bench={bench.bench}>{bench.max_step_s === null ? <><span className="mono">max_step_s</span> not set (uses <span className="num">{amountText(bench.step_s, 's')}</span> bench step)</> : <span className="num">{amountText(bench.max_step_s, 's')}</span>}, {stepsText} across the shortest window, {effectiveStep <= visual.guide_step_s ? 'finer' : 'coarser'} than the 1/10 guide</dd></Fragment>
       })}
     </dl>
     <span className="muted">Ripple period not checked.</span>
+    {sortedBenches.length > 4 && <button type="button" className="btn" data-variant="link" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? 'Show fewer' : `Show ${sortedBenches.length - 4} more`}</button>}
   </figure>
 }
 
 function FirmwareVisual({ visual, captionId, onOpenFirmwareLab }: { visual: FirmwareChecksVisual; captionId: string; onOpenFirmwareLab?: () => void }) {
+  const [expanded, setExpanded] = useState(false)
   const rank = { fail: 0, unknown: 1, pass: 2 }
   const checks = [...visual.checks].sort((a, b) => rank[a.status] - rank[b.status])
   const failed = checks.filter(check => check.status === 'fail').length
@@ -214,12 +260,12 @@ function FirmwareVisual({ visual, captionId, onOpenFirmwareLab }: { visual: Firm
   return <figure className="release-decision-visual" data-risk-visual="firmware-checks" aria-labelledby={`${captionId}-title`} aria-describedby={captionId}>
     <Header titleId={`${captionId}-title`} label="Emulated qualification" refName={visual.ref} name={visual.scenario} monoName />
     <p className="release-decision-caption" id={captionId}>Emulated run: {checks.length} {checks.length === 1 ? 'check' : 'checks'}, {failed} failed.</p>
-    <ul className="release-decision-fw-checks" role="list">{checks.map(check => {
+    <ul className="release-decision-fw-checks" role="list">{(expanded ? checks : checks.slice(0, 6)).map(check => {
       const identity = JSON.stringify(check)
       const occurrence = occurrences.get(identity) ?? 0
       occurrences.set(identity, occurrence + 1)
       const window = check.kind === 'serial'
-        ? [check.after_ns === null ? 'since power-on' : `after ${time(check.after_ns)} chip time`]
+        ? [check.after_ns === null ? 'since power-on' : `after ${time(check.after_ns)} chip time`, ...(check.serial_match === null ? [] : [`${check.serial_match.mode} "${check.serial_match.text}"`])]
         : [`after ${time(check.observe_from_ns)} to ${time(visual.end_ns)} chip time`, ...(check.min_ns === null ? [] : [`min ${time(check.min_ns)}`]), ...(check.max_ns === null ? [] : [`max ${time(check.max_ns)}`])]
       return <li className="release-decision-fw-check" data-firmware-check key={`${identity}-${occurrence}`}>
         <span className="badge" data-status={check.status === 'unknown' ? 'warning' : check.status}>{check.status === 'fail' ? 'Fail' : check.status === 'unknown' ? 'Not verified' : 'Pass'}</span>
@@ -227,7 +273,8 @@ function FirmwareVisual({ visual, captionId, onOpenFirmwareLab }: { visual: Firm
         <MetaRow items={window} /><span>{check.detail}</span>
       </li>
     })}</ul>
-    {onOpenFirmwareLab && <button className="btn" data-variant="link" onClick={onOpenFirmwareLab}>Open Firmware Lab →</button>}
+    {checks.length > 6 && <button type="button" className="btn" data-variant="link" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? 'Show fewer' : `Show ${checks.length - 6} more`}</button>}
+    {onOpenFirmwareLab && <button type="button" className="btn" data-variant="link" onClick={onOpenFirmwareLab}>Open Firmware Lab →</button>}
   </figure>
 }
 

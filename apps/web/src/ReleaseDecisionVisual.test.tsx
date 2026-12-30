@@ -30,7 +30,7 @@ const firmware: FirmwareChecksVisual = {
 const html = (visual?: Visual) => renderToStaticMarkup(<ReleaseDecisionVisual visual={visual} captionId="caption" />)
 
 test('rejects missing, unknown and invalid numeric data', () => {
-  for (const visual of [undefined, { type: 'unknown', ref: 'U1' }, { ...range, low: NaN }, { ...range, low: 11 }, { ...slope, period_s: 0 }, { ...solver, guide_step_s: Infinity }, { ...firmware, end_ns: 0 }]) {
+  for (const visual of [undefined, { type: 'unknown', ref: 'U1' }, { ...range, low: NaN }, { ...range, low: 11 }, { ...slope, period_s: 0 }, { ...solver, guide_step_s: Infinity }, { ...solver, benches: [{ bench: 'invalid', step_s: 0, max_step_s: null }] }, { ...firmware, end_ns: 0 }]) {
     expect(canRenderReleaseDecisionVisual(visual as Visual)).toBe(false)
     expect(html(visual as Visual)).toBe('')
   }
@@ -43,8 +43,8 @@ test('shows fact and assumed ranges, open ends, offsets and merged origins', () 
   expect(fact).toContain('startup, hot')
   expect(fact).toContain('data-range-position="above"')
   expect(html({ ...range, basis: 'assumption' })).toContain('fill="url(#')
-  expect(html({ ...range, low: null })).toContain('No documented minimum')
-  expect(html({ ...range, high: null })).toContain('No documented maximum')
+  expect(html({ ...range, low: null })).toContain('no documented minimum')
+  expect(html({ ...range, high: null })).toContain('no documented maximum')
   expect(fact).not.toContain('·')
   expect(fact).not.toMatch(/#[0-9a-f]{3,8}(?:[";]|$)/i)
 })
@@ -62,7 +62,8 @@ test('renders converter and solver references without a timing verdict', () => {
   expect(converter).toContain('Above reference')
   expect(converter).toContain('per period')
   const noGlitch = html(solver)
-  expect(noGlitch).toContain('Not set: the solver chooses')
+  expect(noGlitch).toContain('bench step')
+  expect(noGlitch).toContain('1 unset, 1 coarse')
   expect(noGlitch).toContain('Ripple period not checked.')
   expect(noGlitch).toContain('not a timing verdict')
   expect(noGlitch).not.toContain('Pass')
@@ -86,8 +87,58 @@ test('labels figures and describes converter values consistently', () => {
 
 test('rounds solver steps and describes sub-step windows', () => {
   const result = html({ ...solver, assertion_delay_s: 3e-7, benches: [{ bench: 'precise', step_s: 1e-8, max_step_s: 1e-8 }, { bench: 'large', step_s: 1e-6, max_step_s: 1e-6 }] })
-  expect(result).toContain('approximately 30 steps')
+  expect(result).toContain('approximately <span class="num">30</span> steps')
   expect(result).toContain('fewer than 1 step')
+})
+
+test('renders range boundaries, breaks, lanes and exact ranges', () => {
+  const points: ParameterRangeVisual['points'] = [
+    { value: -50, position: 'below', origins: [{ kind: 'binding' }] },
+    { value: 100, position: 'above', origins: [{ kind: 'binding' }] },
+    { value: 5, position: 'inside', origins: [{ kind: 'binding' }] },
+    { value: 5.01, position: 'inside', origins: [{ kind: 'binding' }] },
+  ]
+  const result = html({ ...range, points })
+  expect(result).toContain('>0 V</text>')
+  expect(result).toContain('>10 V</text>')
+  expect(result.match(/l 3 8 l 3 -8 l 3 8/g)).toHaveLength(2)
+  expect(result).toContain('cy="19"')
+  expect(result).toContain('class="meta-row"')
+  const exact = html({ ...range, low: 5, high: 5, typical: 5, points: [] })
+  expect(exact).toContain('exactly 5 V')
+  expect(exact.match(/>5 V<\/text>/g)).toHaveLength(1)
+  expect(exact).not.toContain('typical')
+})
+
+test('renders solver references and firmware serial match without unsafe literals', () => {
+  const benches = Array.from({ length: 16 }, (_, index) => ({ bench: `bench${index}`, step_s: 0.01, max_step_s: null }))
+  const result = html({ ...solver, glitch_immunity_s: 0.001, benches })
+  expect(result).toContain('16 unset')
+  expect(result).not.toContain('16 coarse')
+  expect(result).toContain('Show 12 more')
+  expect(result).toContain('>Glitch</text>')
+  expect(result).toContain('>Assert</text>')
+  expect(result.match(/class="risk-warning"/g)).toHaveLength(1)
+  const single = html({ ...solver, benches: [{ bench: 'one', step_s: 0.001, max_step_s: null }] })
+  expect(single).toContain('approximately <span class="num">1</span> step')
+  const serial = { ...firmware.checks[0], serial_match: { mode: 'contains' as const, text: 'READY' } }
+  expect(html({ ...firmware, checks: [serial] })).toContain('contains &quot;READY&quot;')
+  expect(html({ ...firmware, checks: Array.from({ length: 7 }, () => serial) })).toContain('Show 1 more')
+  const slopes = Array.from({ length: 5 }, (_, index) => ({ slope_a_per_s: index, slope_a_per_period: index + 1, origins: [{ kind: 'default' as const }] }))
+  expect(html({ ...slope, reference_slope_a_per_period: 1e-7, configured_slopes: slopes })).toContain('Show 1 more')
+  expect(html({ ...slope, reference_slope_a_per_period: 1e-7 })).not.toContain('e−')
+  for (const visual of [range, slope, solver, firmware]) {
+    expect(html(visual)).not.toMatch(/[·•|]|#[0-9a-f]{3,8}(?:[";]|$)/i)
+  }
+})
+
+test('anchors edge boundary labels inside the axis and keeps the solver disclosure last', () => {
+  const edge = html({ ...range, points: [] })
+  expect(edge).toContain('text-anchor="start"')
+  expect(edge).toContain('text-anchor="end"')
+  const benches = Array.from({ length: 16 }, (_, index) => ({ bench: `bench${index}`, step_s: 0.01, max_step_s: null }))
+  const solverMarkup = html({ ...solver, benches })
+  expect(solverMarkup.indexOf('Ripple period not checked.')).toBeLessThan(solverMarkup.indexOf('Show 12 more'))
 })
 
 test('sorts and describes emulated firmware checks', () => {
@@ -124,6 +175,20 @@ describe('visual interactions', () => {
     await page.someTasks()
     page.press('Open Firmware Lab →')
     expect(open).toHaveBeenCalledOnce()
+    root.unmount()
+    await page.someTasks()
+  })
+  test('expands solver benches', async () => {
+    const page = createTestPage()
+    for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+    const root = createRoot(page.place as unknown as Element)
+    const benches = Array.from({ length: 16 }, (_, index) => ({ bench: `bench${index}`, step_s: 0.01, max_step_s: null }))
+    root.render(<ReleaseDecisionVisual visual={{ ...solver, benches }} captionId="caption" />)
+    await page.someTasks()
+    page.press('Show 12 more')
+    await page.someTasks()
+    expect(page.place.text).toContain('bench15')
+    expect(page.place.text).toContain('Show fewer')
     root.unmount()
     await page.someTasks()
   })

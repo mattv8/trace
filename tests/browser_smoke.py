@@ -12,7 +12,7 @@ import os
 import re
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import partial
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -501,13 +501,40 @@ def exercise_release_decision_visual(page: Page) -> None:
     main_box = item.locator(".release-decision-main").bounding_box()
     visual_box = visual.bounding_box()
     assert main_box and visual_box
-    if page.viewport_size["width"] >= 1440:
-        assert page.locator("#release-decision-items").bounding_box()["width"] >= 880
+    items_box = page.locator("#release-decision-items").bounding_box()
+    assert items_box
+    viewport = page.viewport_size
+    if viewport and viewport["width"] >= 1440:
+        assert items_box["width"] >= 880
         assert visual_box["x"] >= main_box["x"] + main_box["width"]
     else:
+        assert items_box["width"] < 880
         assert visual_box["y"] >= main_box["y"] + main_box["height"] - 2
     expect_no_sideways_scroll(page, "#package-panel")
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    if viewport and viewport["width"] >= 1440:
+        try:
+            page.set_viewport_size({"width": 1000, "height": 900})
+            closed_box = page.locator("#release-decision-items").bounding_box()
+            assert closed_box and closed_box["width"] >= 880
+            main_box = item.locator(".release-decision-main").bounding_box()
+            visual_box = visual.bounding_box()
+            assert main_box and visual_box
+            assert visual_box["x"] >= main_box["x"] + main_box["width"]
+            open_inspector(page)
+            docked_box = page.locator("#release-decision-items").bounding_box()
+            assert docked_box and docked_box["width"] < 880
+            main_box = item.locator(".release-decision-main").bounding_box()
+            visual_box = visual.bounding_box()
+            assert main_box and visual_box
+            assert visual_box["y"] >= main_box["y"] + main_box["height"] - 2
+            expect_no_sideways_scroll(page, "#package-panel")
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        finally:
+            with suppress(Exception):
+                page.set_viewport_size(viewport)
+                if page.locator("#inspector").count():
+                    close_inspector(page)
     item.get_by_role("button", name="Decide…", exact=True).click()
     expect(item.locator("[data-decision-form]")).to_be_visible()
     expect(visual).to_be_visible()
