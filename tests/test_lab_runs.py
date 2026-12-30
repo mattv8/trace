@@ -90,6 +90,59 @@ def test_bulk_order_stores_result_in_bulk_budget(store):
         assert db.execute("SELECT bulk FROM results WHERE id = ?", (run.result,)).fetchone() == (1,)
 
 
+def test_short_bulk_run_publishes_row_before_result_callback(store):
+    from dataclasses import replace
+
+    runs, solver = runs_with(store), Solver()
+    observed = []
+    order = ordered(store, solver)
+
+    def on_result(report, result):
+        observed.append((row_of(store, run), result))
+
+    order = replace(order, id="bulk-short", bulk=True, on_result=on_result)
+    run = runs.start(order)
+    solver.finish()
+    run.finished.result(5)
+    row, result = observed[0]
+    assert result == run.result
+    assert row["result"] == result
+
+
+def test_bulk_run_does_not_simulate_if_row_cannot_be_published(store, monkeypatch):
+    from dataclasses import replace
+
+    runs, solver = runs_with(store), Solver()
+
+    def fail(_run):
+        raise OSError("cannot publish")
+
+    monkeypatch.setattr(runs, "keep_row", fail)
+    run = runs.start(replace(ordered(store, solver), bulk=True))
+    solver.finish()
+    run.finished.result(5)
+    assert run.state == "failed"
+    assert not solver.has_begun.is_set()
+
+
+def test_bulk_run_stopped_during_row_publication_does_not_simulate(store, monkeypatch):
+    from dataclasses import replace
+
+    runs, solver = runs_with(store), Solver()
+    keep_row = runs.keep_row
+
+    def stop_before_publishing(run):
+        runs.stop(NAME, run.id)
+        keep_row(run)
+
+    monkeypatch.setattr(runs, "keep_row", stop_before_publishing)
+    run = runs.start(replace(ordered(store, solver), bulk=True))
+    solver.finish()
+    run.finished.result(5)
+    assert run.state == "stopped"
+    assert not solver.has_begun.is_set()
+
+
 def test_a_run_gets_a_row_after_a_second_of_work_and_says_how_far_it_is(store):
     runs, solver = runs_with(store), Solver()
     run = runs.start(ordered(store, solver))
