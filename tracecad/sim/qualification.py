@@ -388,16 +388,23 @@ def _range_visual(part, entry, label):
                                                              p["value"]))}
 
 
+def _valid_device_params(validate, params: dict) -> bool:
+    if not callable(validate):
+        return True
+    try:
+        validate(params)
+    except (ValueError, TypeError):
+        return False
+    return True
+
+
 def _slope_visual(part, spec, label):
     defaults = part.manifest.get("parameters") or {}
     base = defaults | part.binding.parameters
     device = models.DEVICES.get(part.manifest["kind"])
     validate = getattr(device, "validate", None)
-    if callable(validate):
-        try:
-            validate(base)
-        except (ValueError, TypeError):
-            return None
+    if not _valid_device_params(validate, base):
+        return None
     frequency, peak = base.get("switching_frequency"), base.get("peak_limit")
     assumption = ((part.manifest.get("characterization") or {}).get("assumptions") or {}).get("slope_compensation") or {}
     if not (isinstance(assumption, dict) and _finite(frequency) and frequency > 0 and _finite(peak) and peak > 0
@@ -426,11 +433,8 @@ def _slope_visual(part, spec, label):
         for corner in bench.corners:
             params = corner.parameters.get(part.ref, {})
             if "slope_compensation" in params or "switching_frequency" in params:
-                if callable(validate):
-                    try:
-                        validate(base | params)
-                    except (ValueError, TypeError):
-                        continue
+                if not _valid_device_params(validate, base | params):
+                    continue
                 slope = params["slope_compensation"] if "slope_compensation" in params else base.get("slope_compensation")
                 freq = params.get("switching_frequency", frequency)
                 if _finite(slope) and _finite(freq) and freq > 0:
@@ -445,10 +449,30 @@ def _slope_visual(part, spec, label):
 
 def _solver_visual(part, spec, label):
     base = (part.manifest.get("parameters") or {}) | part.binding.parameters
-    glitch, assertion = base.get("glitch_immunity"), base.get("assertion_delay")
-    if not _finite(assertion) or assertion <= 0:
+    device = models.DEVICES.get(part.manifest.get("kind"))
+    validate = getattr(device, "validate", None)
+    if not _valid_device_params(validate, base):
         return None
-    glitch = float(glitch) if _finite(glitch) and glitch > 0 else None
+    glitches, assertions = [], []
+
+    def collect_positive(params: dict) -> None:
+        for name, values in (("glitch_immunity", glitches), ("assertion_delay", assertions)):
+            value = params.get(name)
+            if _finite(value) and value > 0:
+                values.append(float(value))
+
+    collect_positive(base)
+    for bench in spec.testbenches:
+        for corner in getattr(bench, "corners", ()):
+            params = corner.parameters.get(part.ref, {})
+            if "glitch_immunity" not in params and "assertion_delay" not in params:
+                continue
+            if not _valid_device_params(validate, base | params):
+                continue
+            collect_positive(params)
+    if not assertions:
+        return None
+    glitch, assertion = min(glitches) if glitches else None, min(assertions)
     benches = [{"bench": bench.id, "step_s": float(bench.step_s),
                 "max_step_s": float(bench.solver.max_step_s) if bench.solver
                 and _finite(bench.solver.max_step_s) and bench.solver.max_step_s > 0 else None}
@@ -456,8 +480,8 @@ def _solver_visual(part, spec, label):
     if not benches:
         return None
     return {"type": "solver_step", "ref": part.ref, "part_label": label, "glitch_immunity_s": glitch,
-            "assertion_delay_s": float(assertion), "guide_step_s": min(glitch, float(assertion)) / 10
-            if glitch is not None else float(assertion) / 10, "benches": benches}
+            "assertion_delay_s": assertion, "guide_step_s": (min(glitch, assertion) if glitch is not None
+                                                               else assertion) / 10.0, "benches": benches}
 
 
 def release_warning_visuals(design: dict) -> dict[str, dict]:

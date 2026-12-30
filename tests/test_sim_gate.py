@@ -304,6 +304,29 @@ def test_solver_visual_uses_shortest_time_and_optional_max_step():
     assert gate._solver_visual(part, SimpleNamespace(testbenches=[]), "Part") is None
 
 
+def test_solver_visual_rejects_invalid_supervisor_base():
+    part = SimpleNamespace(ref="U1", manifest={"kind": "tlv803ea29", "parameters": {
+        "glitch_immunity": 1e-5, "assertion_delay": 2e-5}}, binding=SimpleNamespace(parameters={"threshold": -1}))
+    bench = SimpleNamespace(id="tran", analysis="tran", step_s=1e-6, solver=None)
+    assert gate._solver_visual(part, SimpleNamespace(testbenches=[bench]), "Part") is None
+
+
+def test_solver_visual_uses_valid_corner_minima_and_skips_invalid_overrides():
+    part = SimpleNamespace(ref="U1", manifest={"kind": "tlv803ea29", "parameters": {
+        "glitch_immunity": 1e-5, "assertion_delay": 3e-5}}, binding=SimpleNamespace(parameters={}))
+    corners = [SimpleNamespace(parameters={"U1": params}) for params in (
+        {"glitch_immunity": 5e-6}, {"assertion_delay": 1.5e-5},
+        {"glitch_immunity": -1, "assertion_delay": 1e-6},
+        {"glitch_immunity": 1e-6, "assertion_delay": -1},
+        {"assertion_delay": 1e-7},
+    )]
+    bench = SimpleNamespace(id="tran", analysis="tran", step_s=1e-6, solver=None, corners=corners)
+    visual = gate._solver_visual(part, SimpleNamespace(testbenches=[bench]), "Part")
+    assert visual["glitch_immunity_s"] == 5e-6
+    assert visual["assertion_delay_s"] == 1.5e-5
+    assert visual["guide_step_s"] == pytest.approx(5e-7, rel=1e-12, abs=0)
+
+
 def test_converter_visual_uses_corner_frequency():
     from types import SimpleNamespace
 
