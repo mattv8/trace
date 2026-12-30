@@ -109,11 +109,11 @@ def _item(item: dict) -> str:
     why = item.get("why")
     line = f"- `{identifier.removeprefix('finding:')}`"
     if disposition:
-        line += f" ({_text(disposition['responsible'])}): {_text(disposition['action'])}"
+        line += f" ({_text(disposition['responsible'])}): {_text(disposition['action']).rstrip('.')}"
         if disposition.get("limit"):
-            line += f". Limit: {_text(disposition['limit'])}"
+            line += f". Limit: {_text(disposition['limit']).rstrip('.')}"
         if disposition.get("risk"):
-            line += f". Risk: {_text(disposition['risk'])}"
+            line += f". Risk: {_text(disposition['risk']).rstrip('.')}"
     elif identifier.startswith("finding:"):
         findings = item.get("findings", [])
         line += f": {len(findings)} finding{'s' if len(findings) != 1 else ''}"
@@ -160,6 +160,16 @@ def _violations(kicad: dict) -> list[str]:
     return lines
 
 
+def _blocker(row: dict) -> str:
+    step = _text(row["step"])
+    message = _text(row["message"])
+    for prefix in (f"{_text(row.get('raw_step', ''))}: ", f"{step}: "):
+        if message.casefold().startswith(prefix.casefold()):
+            message = message[len(prefix):]
+            break
+    return f"- {step}: {message}"
+
+
 def handoff(name: str, review: dict) -> str:
     """Describe checks, open work and release blockers without treating design text as Markdown."""
     kicad = review["kicad"]
@@ -172,6 +182,14 @@ def handoff(name: str, review: dict) -> str:
     else:
         checks = f"ERC {kicad['erc']}, DRC {kicad['drc']}, schematic parity {kicad['parity']}"
     lines.append(f"- KiCad: {checks}{_job(kicad)}" + (f". {_text(problems[0])}" if problems else ""))
+    if reconciliation := review.get("simulation_reconciliation"):
+        if reconciliation.get("available") and reconciliation.get("lab_results_available"):
+            lines.append(f"- Lab release cases: {reconciliation['lab_matched_pass']}/{reconciliation['release_cases_total']} matched passes; "
+                         f"{reconciliation['lab_stale']} stale, {reconciliation['lab_missing']} missing.")
+        else:
+            lines.append("- Lab release comparison unavailable.")
+        lines.append(f"- Simulation qualification: {_text(reconciliation['qualification_state']).replace('_', ' ')}; "
+                     f"{reconciliation['qualification_skipped']} skipped, {reconciliation['qualification_failed']} failed.")
     if kicad["state"] == "findings" and kicad.get("violations"):
         lines.extend(_violations(kicad))
     lines.append(f"- Firmware qualification: {FIRMWARE.get(package.get('firmware'), 'not known')}")
@@ -204,6 +222,6 @@ def handoff(name: str, review: dict) -> str:
             lines.append(f"- `{_text(item['id'])}`: {_text(record['text'])}. Source: {_text(record.get('source') or 'none')}")
     blockers = package.get("blockers", [])
     if blockers:
-        lines.extend(["", "## Release blockers", *[f"- {_text(row['step'])}: {_text(row['message'])}" for row in blockers]])
+        lines.extend(["", "## Release blockers", *(_blocker(row) for row in blockers)])
     lines.extend(["", "Simulated and emulated results are not measurements. Trace places no orders."])
     return "\n".join(lines)
