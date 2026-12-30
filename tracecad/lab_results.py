@@ -146,6 +146,23 @@ def ids(store, name: str) -> set[str]:
     return {row["id"] for row in read_rows(_path(store, name), "SELECT id FROM results")}
 
 
+def waveform_ids(store, name: str, result_ids: list[str]) -> set[str]:
+    """Find retained results with waveform samples, without loading report bodies."""
+    if len(result_ids) > 32:
+        raise ValueError("too many result ids")
+    if not result_ids:
+        return set()
+    placeholders = ",".join("?" for _ in result_ids)
+    rows = read_rows(_path(store, name), f"SELECT id, summary FROM results WHERE id IN ({placeholders})",
+                     tuple(result_ids))
+    available = set()
+    for row in rows:
+        summary = json.loads(row["summary"])
+        if summary.get("points") and summary.get("traces"):
+            available.add(row["id"])
+    return available
+
+
 def listed_settings(settings: dict | None) -> dict | None:
     """The settings for a list. The points of a generator can take 200 kB, so only their number and digest are named; the
     digest tells two waves apart."""

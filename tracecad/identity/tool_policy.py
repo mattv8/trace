@@ -102,6 +102,7 @@ HOSTED_TOOLS: dict[str, str | None] = {
     "simulation_submit": "run",
     "simulation_campaign_create": "write",
     "simulation_campaign_run": "run",
+    "simulation_campaign_batch": "run",
     "simulation_campaign_status": "read",
     "simulation_result": "read",
     "simulation_compare": "read",
