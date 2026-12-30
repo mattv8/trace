@@ -57,14 +57,22 @@ run, checks use the full solver waveform; the chart may show fewer points.
 
 Each Lab run is stored with its report. The run may come from the **Circuit**
 part of the page, from the agent tools `lab_run`, `simulation_submit` and
-`simulation_run`, or from `tracecad lab` with `--settings`. The newest 50 results per project are kept, at most 8 MiB each
-and 64 MiB in all. A report over 8 MiB is not stored. An identical report for
+`simulation_run`, or from `tracecad lab` with `--settings`. Ordinary reports
+have a per-project budget of 128 reports and 256 MiB compressed. Bulk campaign
+reports have a separate budget of 512 reports and 512 MiB compressed; they
+cannot evict ordinary reports. Each report is limited to 8 MiB before compression. A report over
+that limit is not stored. An identical report for
 the same revision renews the stored time instead of adding a row. If storage
 fails, the simulation still returns its result. Designs with private model
 bindings are not stored. Anyone who can read the project can open its stored
 results. Each result records its revision, so the page marks results from an
 older revision. The legacy resistor-capacitor analysis that `simulation_run`
 uses for a design without `simulation_spec` is not stored.
+
+Field data has separate budgets from these reports; see
+[field storage](hosting.md#field-calculations). Bulk campaign progress and
+compact checks can outlive an evicted waveform; see
+[bulk campaign batches](case-matrices.md#bulk-campaign-batches).
 
 The Lab shows the original diagnostics and adds any `KNOWN_FAULT` notices
 for the models that ran. The notices don't change the saved report or its ID.
@@ -124,7 +132,7 @@ is done within 25 seconds. If it ended without a result, they answer with its st
 `status`, such as `limit`, and a `run` that says why. If it goes on, `status` is `running`. Ask
 `lab_run_status` with its `id` until `state` is no longer `waiting` or `running`. Its
 `answer` is then what the tool would have returned, for `lab_run` a summary or, with
-`report=true`, the full report. If the result has left the list of the newest 50 by
+`report=true`, the full report. If the result has left the retained results by
 then, `answer` says so. A run goes on when your login expires; only your next
 question needs a valid one.
 
@@ -134,6 +142,12 @@ active runs, which do not start again by themselves. Accepted runs waiting for t
 turn survive the restart, but abandoned queued work expires after 24 hours.
 Submissions fail temporarily while the worker is unavailable. Local agent
 (`tracecad mcp`) and command-line runs still end with the program that started them.
+
+For a hosted [bulk campaign batch](case-matrices.md#bulk-campaign-batches),
+restarting web ends its coordinator: no new cases start until explicit resume.
+Cases already accepted by the simulation worker can survive the web restart.
+A worker restart interrupts active simulations; accepted cases waiting for their
+first turn can survive it, subject to the queue expiry above.
 Older combined server commands keep their original behavior.
 
 Firmware runs are listed in the **Firmware** part. `lab_run_status` and `--runs` list both
