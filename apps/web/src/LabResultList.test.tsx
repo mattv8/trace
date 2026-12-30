@@ -1,7 +1,9 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { createRoot } from 'react-dom/client'
 import { LabResultList } from './LabResultList'
 import type { LabResultSummary } from './lab'
+import { createTestPage } from './reactTestPage'
 
 const row = (id: string, revision: string, source: LabResultSummary['source']): LabResultSummary => ({
   id, revision, source, created: '2026-01-01T00:00:00Z', status: 'simulated', engine: 'engine', axis: 's',
@@ -45,5 +47,23 @@ describe('LabResultList', () => {
     expect(render({ results })).toContain('<span class="mono muted">123456789012</span>')
     expect(render({ results })).not.toMatch(/id="lab-older-results" open/)
     expect(render({ results, selected: 'old' })).toMatch(/id="lab-older-results" open/)
+  })
+  it('gives every row its own hint handlers and leaves the markup as it is', async () => {
+    const results = [row('a', 'current', 'page'), row('old', 'old', 'cli')]
+    const handlersOf = new Map(results.map(({ id }) => [id, { onPointerEnter: vi.fn(), onPointerLeave: vi.fn(), onPointerCancel: vi.fn(), onFocus: vi.fn(), onBlur: vi.fn() }]))
+    const list = <LabResultList {...props} results={results} rowHintProps={({ id }) => handlersOf.get(id)} />
+    expect(renderToStaticMarkup(list)).toBe(render({ results }))
+    const { globals, place, someTasks } = createTestPage()
+    for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+    const root = createRoot(place as unknown as Element)
+    root.render(list)
+    await someTasks()
+    for (const [id, handlers] of handlersOf) {
+      const button = place.all().find(node => node.handlers?.['data-lab-result'] as unknown === id)
+      expect(button?.handlers).toMatchObject(handlers)
+    }
+    root.unmount()
+    await someTasks()
+    vi.unstubAllGlobals()
   })
 })
