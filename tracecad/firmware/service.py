@@ -45,6 +45,7 @@ from tracecad.firmware.ledger import (
     MAX_SERIAL_BYTES,
     Ledger,
     Reader,
+    _validate_scenario_notes,
     interactive,
     stage_image_transfer,
 )
@@ -527,7 +528,7 @@ def _iso(value: float | None) -> str | None:
     return None if value is None else datetime.fromtimestamp(value, UTC).isoformat().replace("+00:00", "Z")
 
 
-def _injectable(root: Path, run: dict, pins: dict) -> list[int]:
+def _injectable(root: Path, run: dict, pins: dict, state: dict | None = None) -> list[int]:
     scenario = run["scenario"]
     if "network" in scenario or "coupled" in scenario:
         return []
@@ -536,9 +537,25 @@ def _injectable(root: Path, run: dict, pins: dict) -> list[int]:
     owned.update(pins[str(item["gpio"])] for item in scenario.get("checks", []) if "gpio" in item)
     for link in scenario.get("feedback", []):
         owned.update((pins[str(link["input"])], pins[str(link["output"])]))
-    latest = Reader(root).levels(run["id"])
-    owned.update(pins[str(gpio)] for gpio, level in latest.items() if str(gpio) in pins and level != "Z")
+    state = state if state is not None else Reader(root).input_state(run["id"])
+    owned.update(pins[str(gpio)] for gpio in state["analog"] | state["outputs"] if str(gpio) in pins)
     return sorted(int(gpio) for gpio, net in pins.items() if net not in owned)
+
+
+def _injectable_analog(root: Path, run: dict, pins: dict, state: dict | None = None) -> list[int]:
+    if run["kind"] != "live":
+        return []
+    scenario = run["scenario"]
+    if "network" in scenario or "coupled" in scenario:
+        return []
+    owned = {pins[str(item["gpio"])] for item in scenario.get("inputs", [])}
+    owned.update(pins[str(gpio)] for gpio in scenario.get("pulls", {}) if str(gpio) in pins)
+    owned.update(pins[str(item["gpio"])] for item in scenario.get("checks", []) if "gpio" in item)
+    for link in scenario.get("feedback", []):
+        owned.update((pins[str(link["input"])], pins[str(link["output"])]))
+    state = state if state is not None else Reader(root).input_state(run["id"])
+    owned.update(pins[str(gpio)] for gpio in state["digital"] | state["outputs"] if str(gpio) in pins)
+    return sorted(int(gpio) for gpio, net in pins.items() if 32 <= int(gpio) <= 39 and net not in owned)
 
 
 def _validate_scenario(scenario: dict, mcu: dict) -> dict:
@@ -646,6 +663,7 @@ class Lab:
                 row["owner_id"], principal.user_id, row["direct_role"], row["general_access"],
                 owner_active=row["owner_status"] == "active")}
         times = ledger.run_times([run["id"] for run in runs])
+        io_parts = human_io.parts(project["design"], rows)
         return {"revision": project["revision"], "origin": self.origin, "available": self.available(),
                 "mcus": rows, "targets": list(TARGETS),
                 "flash": {target: target_module(target)["flash_bytes"] for target in TARGETS},
@@ -660,7 +678,11 @@ class Lab:
                 "endings": ledger.endings([run["id"] for run in runs]),
                 "limits": {"start_ns": START_NS, "longest_ns": LONGEST_NS, "qualification_ns": QUALIFICATION_NS,
                            "live_seconds": lab_runs.limit(self.store, name), "serial_bytes": MAX_SERIAL_BYTES},
-                "human_io": human_io.parts(project["design"], rows)}
+                "human_io": io_parts, "scenario_notes": ledger.scenario_notes(project["revision"]),
+                "io_guide": {row["ref"]: {
+                    "parts": [part for part in io_parts if part["traced"] and part["mcu"] == row["ref"]],
+                    "observe_from_ns": "Set after boot for pin checks when startup transitions are not relevant.",
+                } for row in rows}}
 
     def chips(self, name: str, revision: str | None = None) -> dict:
         project = self.store.inspect(name, revision)
@@ -674,7 +696,7 @@ class Lab:
         return {"revision": saved["revision"], "findings": saved["findings"]}
 
     def _assign(self, ledger: Ledger, project: dict, ref: str, data: bytes, *,
-                from_revision: str | None = None, scenarios: list[dict] | None = None) -> dict:
+                from_revision: str | None = None, scenarios: list[dict] | None = None, notes: dict | None = None) -> dict:
         mcu = _mcu(project["design"], ref)
         (ledger.root / "images").mkdir(mode=0o700, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=ledger.root) as directory:
@@ -682,10 +704,11 @@ class Lab:
             path.write_bytes(data)
             staged = _StagedImage(path, hashlib.sha256(data).hexdigest(), len(data))
             return _legacy_assignment(self._commit_staged_image(
-                project, ledger.root, ref, mcu, staged, from_revision=from_revision, scenarios=scenarios, ledger=ledger))
+                project, ledger.root, ref, mcu, staged, from_revision=from_revision, scenarios=scenarios,
+                notes=notes, ledger=ledger))
 
     def _commit_staged_image(self, project: dict, dest_root: Path, ref: str, mcu: dict, staged: _StagedImage, *,
-                             from_revision: str | None = None, scenarios: list[dict] | None = None,
+                             from_revision: str | None = None, scenarios: list[dict] | None = None, notes: dict | None = None,
                              ledger: Ledger | None = None, scratch_dir: Path | None = None,
                              conceals_links: bool = False) -> dict:
         """Store a staged image and assign it. Nothing is written to the project until the budget has admitted it.
@@ -713,7 +736,8 @@ class Lab:
                 ledger.assign(project["revision"], ref, mcu["target"], staged.digest, from_revision=from_revision,
                               parts=staged.build_parts)
             else:
-                ledger.adopt(project["revision"], ref, mcu["target"], staged.digest, scenarios, from_revision=from_revision)
+                ledger.adopt(project["revision"], ref, mcu["target"], staged.digest, scenarios,
+                             from_revision=from_revision, notes=notes)
         except BaseException:
             if is_created:
                 destination.unlink(missing_ok=True)
@@ -913,15 +937,34 @@ class Lab:
                 return _legacy_assignment(self._commit_staged_image(
                     project, ledger.root, ref, mcu, _StagedImage(image, digest, flash_bytes, build_parts), ledger=ledger))
 
-    def scenario(self, name: str, expected: str, ref: str, scenario: dict) -> dict:
+    def scenario(self, name: str, expected: str, ref: str, scenario: dict, *,
+                 title: str | None = None, summary: str | None = None) -> dict:
+        scenario = dict(scenario)
+        embedded_title, embedded_summary = scenario.pop("title", None), scenario.pop("summary", None)
+        title = title if title is not None else embedded_title
+        summary = summary if summary is not None else embedded_summary
+        _validate_scenario_notes(title, summary)
         with self._write(name, expected, "write") as (project, ledger):
             mcu = _mcu(project["design"], ref)
             if mcu["issues"] or mcu["target"] not in TARGETS:
                 raise ValueError("unsupported or invalid MCU")
             data = _validate_scenario(scenario, mcu)
             project["account"].admit_bytes(ledger, len(json.dumps(data, allow_nan=False).encode()) + 16 * 1024)
-            value = ledger.save_scenario(expected, ref, data)
-            return {"digest": value, "scenario": data}
+            value = ledger.save_scenario(expected, ref, data, title=title, summary=summary)
+            warnings = []
+            if data.get("observe_from_ns", 0) == 0 and any(
+                check["kind"] in ("quiet", "pulse") for check in data.get("checks", [])
+            ):
+                warnings.append("Pin checks observe from power-on; consider setting observe_from_ns after boot.")
+            buttons = {row["gpio"] for row in human_io.parts(project["design"], inventory(project["design"]))
+                       if row["kind"] == "button" and row["traced"] and row["mcu"] == ref}
+            pulls = data.get("pulls", {})
+            if any(item["gpio"] in buttons and str(item["gpio"]) not in pulls for item in data.get("inputs", [])):
+                warnings.append("A driven button pin has no release pull.")
+            result = {"digest": value, "scenario": data}
+            if warnings:
+                result["warnings"] = warnings
+            return result
 
     def history(self, name: str, revision: str | None = None) -> dict:
         project = self.store.inspect(name, revision)
@@ -1008,7 +1051,8 @@ class Lab:
                 size = sum(len(json.dumps(data, allow_nan=False).encode()) + 16 * 1024 for _, data in copied)
                 project["account"].admit_bytes(ledger, size)
             result = self._assign(ledger, project, ref, image_data, from_revision=from_revision,
-                                  scenarios=[data for _, data in copied])
+                                  scenarios=[data for _, data in copied],
+                                  notes=ledger.scenario_notes(from_revision).get(source_ref, {}))
             return {**result, "scenarios": [scenario_id for scenario_id, _ in copied], "skipped": skipped}
 
     def _reuse_project(self, project, name, ref, source_project, source_ref, from_revision, asserted_image):
@@ -1121,7 +1165,8 @@ class Lab:
                 provenance = {"source_project_id": source_id, "source_project": source_project,
                               "source_revision": from_revision, "source_ref": source_ref}
                 ledger.adopt(project["revision"], ref, mcu["target"], digest, copied,
-                             from_revision=from_revision, provenance=provenance)
+                             from_revision=from_revision, provenance=provenance,
+                             notes=Reader(source_root).scenario_notes(from_revision).get(source_ref, {}))
                 account.mark_committed(f"reuse:{account.project_name}:{project['revision']}:{ref}:{digest[:12]}")
             except BaseException:
                 if created:
@@ -1147,10 +1192,23 @@ class Lab:
                                  mode="json", exclude_none=True))
 
     def live(self, name: str, expected: str, ref: str) -> dict:
-        def scenario_for(design, _mcu):
-            pulls = {str(row["gpio"]): row["released"] for row in human_io.parts(design, inventory(design))
-                     if row["kind"] == "button" and row["traced"] and row["mcu"] == ref}
-            return Scenario(id="live", end_ns=LONGEST_NS, pulls=pulls).model_dump(mode="json", exclude_none=True)
+        def scenario_for(design, mcu):
+            rows = [row for row in human_io.parts(design, inventory(design)) if row["traced"] and row["mcu"] == ref]
+            buttons = [row for row in rows if row["kind"] == "button"]
+            pulls = {str(row["gpio"]): row["released"] for row in buttons}
+            used_nets = {row["net"] for row in buttons}
+            used_gpios = set()
+            analog = []
+            for row in sorted((row for row in rows if row["kind"] == "analog"
+                               and row.get("default_mv") is not None), key=lambda row: int(row["gpio"])):
+                gpio, net = int(row["gpio"]), row["net"]
+                if gpio not in used_gpios and net not in used_nets:
+                    analog.append({"at_ns": 0, "gpio": gpio, "mv": int(row["default_mv"])})
+                    used_gpios.add(gpio)
+                    used_nets.add(net)
+            model = Scenario(id="live", end_ns=LONGEST_NS, pulls=pulls, analog=analog or None)
+            validate_scenario(model, mcu)
+            return model.model_dump(mode="json", exclude_none=True)
 
         return self._session(name, expected, ref, "live", scenario_for)
 
@@ -1309,7 +1367,10 @@ class Lab:
     def results(self, name: str, run_id: str) -> dict:
         return self.status(name, run_id)
 
-    def inject(self, name: str, expected: str, run_id: str, gpio: int, level: int) -> dict:
+    def inject(self, name: str, expected: str, run_id: str, gpio: int, level: int | None = None, *,
+               mv: int | None = None) -> dict:
+        if (level is None) == (mv is None):
+            raise ValueError("provide exactly one input value")
         with self._write(name, expected, "run") as (project, ledger):
             run = ledger.get(run_id)
             mcu = _mcu(project["design"], run["ref"])
@@ -1317,9 +1378,16 @@ class Lab:
                     or mcu["issues"] or mcu["target"] != run["target"]
                     or not interactive(run["kind"]) or type(gpio) is not int):
                 raise ValueError("run or GPIO configuration mismatch")
-            if gpio not in _injectable(ledger.root, run, mcu["pins"]):
-                raise Refusal("not-injectable", "GPIO cannot be driven now")
-            ledger.inject(run_id, gpio, level)
+            if mv is not None:
+                if run["kind"] != "live":
+                    raise Conflict("not-injectable", "GPIO cannot be driven as analog now")
+                if gpio not in _injectable_analog(ledger.root, run, mcu["pins"]):
+                    raise Refusal("not-injectable", "GPIO cannot be driven as analog now")
+                ledger.inject(run_id, gpio, mv=mv, pins=mcu["pins"])
+            else:
+                if gpio not in _injectable(ledger.root, run, mcu["pins"]):
+                    raise Refusal("not-injectable", "GPIO cannot be driven now")
+                ledger.inject(run_id, gpio, level, pins=mcu["pins"])
             return {"queued": True}
 
     def qualification(self, name: str, revision: str | None = None) -> dict:

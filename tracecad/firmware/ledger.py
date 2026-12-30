@@ -257,11 +257,80 @@ def _serial_page(db, run_id: str, after: int, limit: int) -> dict:
     return records.serial_page(db, run_id, after, limit)
 
 
+def _input_state(db, run_id: str) -> dict[str, set[int]]:
+    row = works.row_of(db, run_id) if works.is_kept(db) else None
+    if row is not None and row["levels"] != "{}":
+        events = [event for _, event in works.levels_of(row).values()]
+    elif row is None or row["last_seq"]:
+        events = [json.loads(item["event"]) for item in
+                  db.execute("SELECT event FROM events WHERE run_id=? ORDER BY seq", (run_id,))]
+    else:
+        events = []
+    latest = {}
+    for event in events:
+        kind = event.get("kind")
+        gpio = event.get("gpio", event.get("pin"))
+        if kind in ("gpio", "analog", "input") and type(gpio) is int:
+            latest[kind, gpio] = event
+    analog = {gpio for (kind, gpio) in latest if kind == "analog"}
+    digital = {gpio for (kind, gpio) in latest if kind == "input"}
+    outputs = {gpio for (kind, gpio), event in latest.items() if kind == "gpio" and event["level"] != "Z"}
+    if _has_table(db, "commands"):
+        for item in db.execute("SELECT command FROM commands WHERE run_id=?", (run_id,)):
+            command = json.loads(item["command"])
+            (analog if "mv" in command else digital).add(command["gpio"])
+    return {"analog": analog, "digital": digital, "outputs": outputs}
+
+
+def _same_net(gpio: int, others: set[int], pins: dict[str, str] | None) -> bool:
+    if pins is None:
+        return gpio in others
+    net = pins.get(str(gpio))
+    return net is not None and any(pins.get(str(other)) == net for other in others)
+
+
 def _disposable(db) -> list[dict]:
     rows = db.execute(f"SELECT id,kind,scenario,ref,trace_bytes FROM runs WHERE {IS_DISPOSABLE} ORDER BY seq").fetchall()
     return [{"id": row["id"], "kind": row["kind"], "scenario": json.loads(row["scenario"])["id"],
              "ref": row["ref"], "estimated_bytes": row["trace_bytes"] + _serial_size(db, row["id"])}
             for row in rows]
+
+
+def _scenario_notes(db, revision: str) -> dict[str, dict[str, dict[str, str]]]:
+    result: dict[str, dict[str, dict[str, str]]] = {}
+    for row in db.execute("SELECT ref,id,title,summary FROM scenario_notes WHERE revision=?", (revision,)):
+        result.setdefault(row["ref"], {})[row["id"]] = {
+            key: row[key] for key in ("title", "summary") if row[key]
+        }
+    return result
+
+
+def _validate_scenario_notes(title: str | None, summary: str | None) -> tuple[str | None, str | None]:
+    result = []
+    for value, limit in ((title, 120), (summary, 500)):
+        if value is not None:
+            if not isinstance(value, str) or len(value) > limit:
+                raise ValueError("invalid scenario note")
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError("invalid scenario note") from None
+            value = value.strip() or None
+        result.append(value)
+    return tuple(result)
+
+
+def _save_scenario_note(db, revision: str, ref: str, scenario_id: str, title: str | None, summary: str | None) -> None:
+    existing = db.execute("SELECT title,summary FROM scenario_notes WHERE revision=? AND ref=? AND id=?",
+                          (revision, ref, scenario_id)).fetchone()
+    if existing is not None:
+        title = existing["title"] if title is None else title
+        summary = existing["summary"] if summary is None else summary
+    title, summary = _validate_scenario_notes(title, summary)
+    if title is None and summary is None:
+        db.execute("DELETE FROM scenario_notes WHERE revision=? AND ref=? AND id=?", (revision, ref, scenario_id))
+    else:
+        db.execute("INSERT OR REPLACE INTO scenario_notes VALUES (?,?,?,?,?)", (revision, ref, scenario_id, title, summary))
 
 
 class Ledger:
@@ -296,6 +365,9 @@ class Ledger:
                     revision TEXT NOT NULL, ref TEXT NOT NULL, id TEXT NOT NULL,
                     digest TEXT NOT NULL, scenario TEXT NOT NULL,
                     PRIMARY KEY(revision, ref, id));
+                CREATE TABLE IF NOT EXISTS scenario_notes (
+                    revision TEXT NOT NULL, ref TEXT NOT NULL, id TEXT NOT NULL,
+                    title TEXT, summary TEXT, PRIMARY KEY(revision, ref, id));
                 CREATE TABLE IF NOT EXISTS runs (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
                     revision TEXT NOT NULL, design_sha256 TEXT NOT NULL, ref TEXT NOT NULL,
@@ -411,12 +483,22 @@ class Ledger:
         db.executemany("INSERT OR REPLACE INTO build_parts (image,part,sha256,offset,size) VALUES (?,?,?,?,?)",
                        [(image, *part) for part in parts])
 
+    def scenario_notes(self, revision: str) -> dict[str, dict[str, dict[str, str]]]:
+        _hex(revision, 32)
+        with self._read() as db:
+            return _scenario_notes(db, revision)
+
     def adopt(self, revision, ref, target, image, scenarios: list[dict], *,
-              from_revision, provenance: dict | None = None) -> None:
+              from_revision, provenance: dict | None = None, notes: dict[str, dict[str, str]] | None = None) -> None:
+        for note in (notes or {}).values():
+            _validate_scenario_notes(note.get("title"), note.get("summary"))
         with self._db() as db:
             self._assign(db, revision, ref, target, image, from_revision, provenance)
             for scenario in scenarios:
                 self._save_scenario(db, revision, ref, scenario)
+                if notes and scenario["id"] in notes:
+                    note = notes[scenario["id"]]
+                    _save_scenario_note(db, revision, ref, scenario["id"], note.get("title"), note.get("summary"))
 
     def uploads_of(self, revision: str) -> dict[str, dict]:
         _hex(revision, 32)
@@ -431,9 +513,14 @@ class Ledger:
         with self._db() as db:
             return [dict(row) for row in db.execute("SELECT * FROM assignments")]
 
-    def save_scenario(self, revision: str, ref: str, scenario: dict) -> str:
+    def save_scenario(self, revision: str, ref: str, scenario: dict, *,
+                      title: str | None = None, summary: str | None = None) -> str:
+        _validate_scenario_notes(title, summary)
         with self._db() as db:
-            return self._save_scenario(db, revision, ref, scenario)
+            value = self._save_scenario(db, revision, ref, scenario)
+            if title is not None or summary is not None:
+                _save_scenario_note(db, revision, ref, scenario["id"], title, summary)
+            return value
 
     @staticmethod
     def _save_scenario(db, revision, ref, scenario):
@@ -1053,20 +1140,39 @@ class Ledger:
         with self._read() as db:
             return db.execute("SELECT count(*) FROM runs WHERE status IN ('queued', 'running')").fetchone()[0]
 
-    def inject(self, run_id: str, gpio: int, level: int) -> None:
-        if type(gpio) is not int or gpio < 0 or type(level) is not int or level not in (0, 1):
+    def inject(self, run_id: str, gpio: int, level: int | None = None, *, mv: int | None = None,
+               pins: dict[str, str] | None = None) -> None:
+        if (level is None) == (mv is None) or type(gpio) is not int or gpio < 0:
             raise ValueError("invalid GPIO command")
+        if mv is not None:
+            if not 32 <= gpio <= 39 or type(mv) is not int or not 0 <= mv <= 3300:
+                raise ValueError("invalid GPIO command")
+            command = {"gpio": gpio, "mv": mv}
+        else:
+            if type(level) is not int or level not in (0, 1):
+                raise ValueError("invalid GPIO command")
+            command = {"gpio": gpio, "level": level}
         with self._db() as db:
             run = self._run(db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
+            if mv is not None and run["kind"] != "live":
+                raise ValueError("analog input requires a live run")
             work = works.row_of(db, run_id)
             has_ended = run["status"] != "running" or work is not None and not work["takes_inputs"]
             if not interactive(run["kind"]) or has_ended:
                 raise ValueError("run is not a running experiment")
+            state = _input_state(db, run_id)
+            if mv is None:
+                conflicts = state["analog"] | {item["gpio"] for item in run["scenario"].get("analog") or []}
+            else:
+                conflicts = state["digital"] | state["outputs"]
+            if _same_net(gpio, conflicts, pins):
+                message = "GPIO cannot be driven as analog now" if mv is not None else "GPIO cannot be driven now"
+                raise Refusal("not-injectable", message)
             count = db.execute("SELECT count(*) FROM commands WHERE run_id=?", (run_id,)).fetchone()[0]
             if count >= MAX_COMMANDS:
                 raise ValueError("command capacity reached")
             db.execute("INSERT INTO commands (run_id,command) VALUES (?,?)",
-                       (run_id, _json({"gpio": gpio, "level": level})))
+                       (run_id, _json(command)))
 
     def end_inputs(self, run_id: str) -> None:
         """Take no new input for this run, as if it had ended. Those that were taken before still count."""
@@ -1084,7 +1190,7 @@ class Ledger:
             db.execute("UPDATE commands SET dispatched=1 WHERE run_id=? AND dispatched=0", (run_id,))
             return [json.loads(row["command"]) for row in rows]
 
-    def acknowledge(self, run_id: str, gpio: int, level: int) -> None:
+    def acknowledge(self, run_id: str, gpio: int, level: int | None = None, *, mv: int | None = None) -> None:
         """Acknowledge the next dispatched command after observing its live input."""
         matched = False
         with self._db() as db:
@@ -1095,7 +1201,9 @@ class Ledger:
                 "SELECT seq,command FROM commands WHERE run_id=? AND dispatched=1 ORDER BY seq LIMIT 1",
                 (run_id,),
             ).fetchone()
-            if row is not None and json.loads(row["command"]) == {"gpio": gpio, "level": level}:
+            expected = ({"gpio": gpio, "level": level} if level is not None and mv is None else
+                        {"gpio": gpio, "mv": mv} if mv is not None and level is None else None)
+            if row is not None and expected is not None and json.loads(row["command"]) == expected:
                 db.execute("DELETE FROM commands WHERE seq=?", (row["seq"],))
                 matched = True
             else:
@@ -1165,6 +1273,19 @@ class Reader:
     def __init__(self, root: Path):
         self.root = Path(root)
         self.path = self.root / "ledger.sqlite3"
+
+    def scenario_notes(self, revision: str) -> dict[str, dict[str, dict[str, str]]]:
+        _hex(revision, 32)
+        if not self.path.exists():
+            return {}
+        try:
+            with self._db() as db:
+                return _scenario_notes(db, revision)
+        except sqlite3.OperationalError as error:
+            message = str(error).lower()
+            if "no such table" in message and "scenario_notes" in message:
+                return {}
+            raise
 
     def retained_usage(self) -> tuple[int, dict[tuple[int, int], int]]:
         """Images count even before the ledger exists: an interrupted transfer can leave one behind."""
@@ -1276,6 +1397,11 @@ class Reader:
         with self._db() as db:
             _known(db, run_id)
             return records.levels(db, run_id)
+
+    def input_state(self, run_id: str) -> dict[str, set[int]]:
+        with self._db() as db:
+            _known(db, run_id)
+            return _input_state(db, run_id)
 
     def followed(self, run_id: str) -> dict:
         """A run with `submitted`, `claimed`, `finished`, the number of its `events` and its row of `work`."""

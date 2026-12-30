@@ -340,6 +340,37 @@ def test_what_evidence_refuses_is_refused(tmp_path, name, old, new, cut_ns):
     os.close(stage.descriptor)
 
 
+def test_live_analog_script_is_validated_in_order_then_accepts_live_values():
+    from tracecad.firmware.recorder import _Expected
+
+    scenario = Scenario.model_validate({"id": "s", "end_ns": 100, "pulls": {"4": 1}, "analog": [
+        {"at_ns": 0, "gpio": 32, "mv": 100}, {"at_ns": 0, "gpio": 33, "mv": 200},
+    ]})
+    events = [{"kind": "analog", "at_ns": 0, "pin": 32, "mv": 100},
+              {"kind": "analog", "at_ns": 0, "pin": 33, "mv": 200},
+              {"kind": "analog", "at_ns": 1, "pin": 32, "mv": 3300}]
+    with pytest.raises(ValueError, match="analog"):
+        _Expected(scenario, live=True).apply(events[1], None)
+    pending = _Expected(scenario, live=True)
+    pending.apply(events[0], None)
+    with pytest.raises(ValueError, match="analog"):
+        pending.apply(events[2], None)
+    expected = _Expected(scenario, live=True)
+    expected.apply(events[0], None)
+    expected.apply({"kind": "input", "at_ns": 0, "gpio": 4, "level": 1}, None)
+    for event in events[1:]:
+        expected.apply(event, None)
+    expected.finish()
+    with pytest.raises(ValueError, match="initial pull"):
+        _Expected(scenario).apply(events[0], None)
+    strict = _Expected(scenario)
+    strict.apply({"kind": "input", "at_ns": 0, "gpio": 4, "level": 1}, None)
+    for event in events[:2]:
+        strict.apply(event, None)
+    with pytest.raises(ValueError, match="analog"):
+        strict.apply(events[2], None)
+
+
 def test_missing_files_and_changed_files_are_refused(stage, tmp_path):
     scenario = Scenario(id="s", end_ns=END_NS)
     recorder = Recorder(stage, scenario, {4})
