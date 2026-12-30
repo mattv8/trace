@@ -36,7 +36,7 @@ services:
         TRACE_RELEASE: local
     image: trace:local
     restart: unless-stopped
-    command: ["sh", "-c", "tracecad accounts migrate && exec tracecad serve --host 0.0.0.0 --port 8300"]
+    command: ["sh", "-c", "tracecad accounts migrate && exec tracecad serve --sim-worker --host 0.0.0.0 --port 8300"]
     environment:
       TRACE_IDENTITY_DB: postgresql://trace:trace_dev@db/trace
       TRACE_PUBLIC_URL: http://localhost:${PORT:-8300}
@@ -86,7 +86,85 @@ services:
         TRACE_RELEASE: local
     image: trace:local
     restart: unless-stopped
-    command: ["tracecad", "worker"]
+    command: ["tracecad", "cad-worker"]
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    network_mode: none
+    volumes:
+      - trace-data:/data
+      - ../tracecad:/app/tracecad:ro
+      - ../examples:/app/examples:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, shutil; assert shutil.which('kicad-cli') and shutil.which('ngspice') and os.access('/data', os.W_OK)"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    develop:
+      watch:
+        - action: restart
+          path: ../tracecad
+        - action: restart
+          path: ../examples
+        - action: rebuild
+          path: ../pyproject.toml
+        - action: rebuild
+          path: ../uv.lock
+
+  sim-worker:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        TRACE_RELEASE: local
+    image: trace:local
+    restart: unless-stopped
+    command: ["tracecad", "sim-worker"]
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    network_mode: none
+    volumes:
+      - trace-data:/data
+      - ../tracecad:/app/tracecad:ro
+      - ../examples:/app/examples:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-m", "tracecad.lab_runs.worker", "--health"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    develop:
+      watch:
+        - action: restart
+          path: ../tracecad
+        - action: restart
+          path: ../examples
+        - action: rebuild
+          path: ../pyproject.toml
+        - action: rebuild
+          path: ../uv.lock
+
+  firmware-worker:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        TRACE_RELEASE: local
+    image: trace:local
+    restart: unless-stopped
+    command: ["tracecad", "firmware-worker"]
     environment:
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       TRACE_EMULATOR_DIR: /run/trace-emulator
@@ -103,8 +181,9 @@ services:
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
+    stop_grace_period: 15s
     healthcheck:
-      test: ["CMD", "python", "-c", "import os, shutil; assert shutil.which('kicad-cli') and shutil.which('ngspice') and os.access('/data', os.W_OK)"]
+      test: ["CMD", "python", "-m", "tracecad.firmware.health"]
       interval: 5s
       timeout: 5s
       retries: 12
@@ -193,7 +272,7 @@ volumes:
   trace-data:
   identity-data:
   ui-node-modules:
-  # Where the worker and the emulators reach each other. No files of a run.
+  # Where the firmware worker and the emulators reach each other. No files of a run.
   emulators:
     driver: local
     driver_opts:

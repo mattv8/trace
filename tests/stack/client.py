@@ -290,6 +290,47 @@ def works_with(name, count):
     print(f"{count} emulators: a run works: pass", flush=True)
 
 
+def simulation():
+    source = Path(__file__).resolve().parents[2] / "examples/amplifier/design.json"
+    circuit = json.loads(source.read_text())
+    circuit["name"] = "stack-simulation"
+    revision = request("/api/snapshots", {"design": circuit, "expected": None})["revision"]
+    base = "/api/projects/stack-simulation/lab"
+    inputs = {"id": "a" * 32, "revision": revision, "settings": {"bench": "operating-point"}}
+    run = request(base + "?wait=0", inputs, 202)["run"]
+    path = base + "/runs/" + run["id"]
+    finished = wait_for(path, lambda value: value["run"]["ended"], timeout=180)
+    if finished["run"]["state"] != "done":
+        raise RuntimeError(f"Simulation did not finish: {finished}")
+    report = request(base + "/results/" + finished["run"]["result"])["report"]
+    voltage = report["traces"][0]["values"][-1]
+    if report["status"] != "simulated" or abs(voltage - 3) > 0.02:
+        raise RuntimeError(f"Unexpected stored simulation report: {report}")
+    print("Hosted simulation and stored voltage: pass", flush=True)
+
+
+def simulation_offline():
+    if request("/api/health/ready")["status"] != "ready":
+        raise RuntimeError("Web is not ready without the simulation worker")
+    base = "/api/projects/stack-simulation/lab"
+    revision = request("/api/projects/stack-simulation")["revision"]
+    request(base, {"id": "b" * 32, "revision": revision, "settings": {"bench": "operating-point"}}, 503)
+    print("Web ready and simulation unavailable: pass", flush=True)
+
+
+def cad_restart(name, command):
+    path = start(name, ENDLESS_RUN_NS)
+    wait_for(path, lambda value: value["run"]["reached"])
+    subprocess.run(command, check=True, timeout=120)
+    run = request(path)["run"]
+    if run["ended"] or not run["started"]:
+        raise RuntimeError(f"Firmware did not survive CAD worker restart: {run}")
+    request(path + "/stop", {})
+    if at_end(path)["state"] != "stopped":
+        raise RuntimeError("Firmware run did not stop cleanly after CAD worker restart")
+    print("Firmware survives CAD worker restart: pass", flush=True)
+
+
 def qualify(name):
     """Run the scenario of the project once more."""
     base, scenario = scenario_of(name)
@@ -388,6 +429,12 @@ if mode == "run":
     for scenario in SCENARIOS:
         run_scenario(scenario)
     run_sessions(PROJECT)
+elif mode == "simulation":
+    simulation()
+elif mode == "simulation-offline":
+    simulation_offline()
+elif mode == "cad-restart":
+    cad_restart(PROJECT, details)
 elif mode == "works":
     works_with(PROJECT, int(details[0]))
 elif mode == "qualify":
@@ -408,4 +455,4 @@ elif mode == "old":
     refuses(PROJECT)
     print("Old Compose: run refused with HTTP 503", flush=True)
 else:
-    raise ValueError("Expected mode: run, works, qualify, wait, off, go-on, one or old")
+    raise ValueError("Unknown mode: " + mode)

@@ -120,7 +120,7 @@ expect_emulators_answer() {
 
 # How many emulators are healthy, how many said that they wait, and how often the worker said that there are too many.
 state_of_eighteen() {
-  "${active[@]}" logs --no-color worker emulator > "$work/eighteen.log"
+  "${active[@]}" logs --no-color firmware-worker emulator > "$work/eighteen.log"
   echo "$(emulators --filter health=healthy | grep -c .)" \
     "$(grep 'All 16 places are taken' "$work/eighteen.log" | cut -d '|' -f 1 | sort -u | grep -c .)" \
     "$(grep -c 'TRACE_EMULATORS in .env is 18' "$work/eighteen.log")"
@@ -144,23 +144,28 @@ fi
 printf '%s\n%s\n' "$STACK_PASSWORD" "$STACK_PASSWORD" |
   "${compose[@]}" exec -T web tracecad accounts bootstrap stack@example.test >"$work/bootstrap.log" 2>&1
 client run
+client simulation
+"${active[@]}" stop sim-worker
+client simulation-offline
+"${active[@]}" start sim-worker
+client cad-restart "${active[@]}" restart worker
 
 # The number of emulators comes from .env alone. A run that waits stays while there are none.
 client wait "$work/runs.json"
 set_emulators 0
-client off "$work/runs.json" "${active[@]}" exec -T worker python -u -
+client off "$work/runs.json" "${active[@]}" exec -T firmware-worker python -u -
 set_emulators 3
 client go-on "$work/runs.json"
 client works 3
 
-before=$(containers --filter label=com.docker.compose.service=worker)
+before=$(containers --filter label=com.docker.compose.service=firmware-worker)
 echo "TRACE_EMULATORS=abc" > "$work/stack.env"
 if "${active[@]}" up -d --pull never; then
   echo "Docker Compose accepted TRACE_EMULATORS=abc" >&2
   exit 1
 fi
 echo "TRACE_EMULATORS=3" > "$work/stack.env"
-test "$before" = "$(containers --filter label=com.docker.compose.service=worker)"
+test "$before" = "$(containers --filter label=com.docker.compose.service=firmware-worker)"
 client works 3
 
 # Trace uses 16 at most. The other two wait for a place.
@@ -199,8 +204,9 @@ client one "${active[@]}" exec -T worker python -u -
 # A Compose file from before the emulator had a service of its own.
 "${compose[@]}" config --format json | jq '
   .services |= with_entries(select(.key | startswith("emulator") | not))
-  | del(.volumes.emulators, .services.worker.environment.TRACE_EMULATOR_DIR, .services.worker.environment.TRACE_EMULATORS)
-  | .services.worker.volumes |= map(select(.source != "emulators"))
+  | del(.volumes.emulators, .services["firmware-worker"], .services["sim-worker"])
+  | .services.worker.command = ["tracecad", "worker"]
+  | .services.web.command = ["sh", "-c", "tracecad accounts migrate && exec tracecad serve --host 0.0.0.0 --port 8300"]
 ' > "$work/old.json"
 replace_with one "${base[@]}" -f "$work/old.json"
 client old
