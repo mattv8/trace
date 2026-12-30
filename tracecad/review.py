@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 
 from . import engine, engineering, evidence_history
+from .fabrication import FIRST_ARTICLE_SUBMISSION, waived_on_bare_board
 from .firmware.qualification import release_firmware_summary
 from .firmware.service import recorded_qualification
 from .lab_reconciliation import reconcile_release_simulation
@@ -308,9 +309,9 @@ def _items(project: dict, findings: list[dict], gate: dict | None,
     if profile_evaluated:
         profile_evidence = {}
     else:
-        from . import pcbway
+        from . import fabrication
 
-        profile_evidence = {row["id"]: row for row in pcbway.required_evidence(design)}
+        profile_evidence = {row["id"]: row for row in fabrication.required_evidence(design)}
     own_rule_ids = frozenset(row["id"] for row in ((design.get("rules") or {}).get("evidence") or [])
                              if isinstance(row, dict) and isinstance(row.get("id"), str))
     model_rule_ids = frozenset(rule.id for rule in rules if rule.origin == engineering.CIRCUIT_MODEL_RULE)
@@ -328,6 +329,7 @@ def _items(project: dict, findings: list[dict], gate: dict | None,
         if not identifier.startswith(CHECK) and identifier not in identifiers:
             identifiers.append(identifier)
     identifiers.extend(identifier for identifier in owners if identifier.startswith(CHECK))
+    identifiers = [identifier for identifier in identifiers if not waived_on_bare_board(design, identifier)]
     accepted = engineering.accepted_records(design)
     ruled = engineering.reopened_ids(design)
     items = [_RecordReview(identifier, records.get(identifier), [rule for rule in rules if rule.id == identifier],
@@ -370,7 +372,7 @@ def _package(store, name: str, revision: str, job: dict | None, items: list[dict
         result["advisories"] = list(gate.get("advisories", []))
         result["advisory_actions"] = list(gate.get("advisory_actions", []))
     files = gate.get("submission_files") or []
-    first_article = gate.get("release") == "first_article" or "pcbway-first-article.zip" in files
+    first_article = gate.get("release") == "first_article" or FIRST_ARTICLE_SUBMISSION in files
     result["output"] = ("first article" if first_article else "submission") if files else (
         "review only" if gate.get("review_files") else None)
     result["steps"] = [{key: step.get(key, "") for key in ("id", "label", "status", "detail")}

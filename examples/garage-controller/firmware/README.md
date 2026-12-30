@@ -130,7 +130,7 @@ The garage circuit is driven from the host's recorded capture, not from a pin tr
 uv run tracecad lab garage-controller --settings '{"scenario": "door"}' --pin-trace <sha256>
 ```
 
-`--pin-trace` needs `--settings`. The HTTP run endpoint, the MCP run and the PCBWay export drive the circuit from the host's recorded capture, not from a pin trace. The garage circuit's result from a pin trace is labelled with the trace's digest and its declaration.
+`--pin-trace` needs `--settings`. The HTTP run endpoint, the MCP run and the manufacturing export drive the circuit from the host's recorded capture, not from a pin trace. The garage circuit's result from a pin trace is labelled with the trace's digest and its declaration.
 
 The trace path has these conditions. Each refusal names its reason:
 

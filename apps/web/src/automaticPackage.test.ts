@@ -56,7 +56,7 @@ describe('automatic release blockers', () => {
 
   it('keeps the ready package count clear when its bypass was consumed', () => {
     const snapshot: ReleaseDecisionsView = { ...decisions, items: [{ id: 'simulation:x', kind: 'simulation', title: 'Warning', detail: '', decision: { id: 'd', item_id: 'simulation:x', kind: 'bypass', reason: 'Known', author: { kind: 'person' }, created: '', revision: 'r', job_id: 'job' } }] }
-    const eligible = { ...view, state: 'eligible' as const, jobId: 'job', gateDecisions: snapshot, submissionFiles: ['pcbway-submission.zip'] }
+    const eligible = { ...view, state: 'eligible' as const, jobId: 'job', gateDecisions: snapshot, submissionFiles: ['manufacturing-submission.zip'] }
     const live = { ...snapshot, items: snapshot.items.map(item => ({ ...item, decision: null })) }
     expect(releaseBlockerCount({ ...checks, view: eligible, decisions: live })).toBe(0)
     expect(packageExceptionCount(eligible)).toBe(1)

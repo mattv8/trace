@@ -1,16 +1,17 @@
 import { Fragment, useState } from 'react'
 import type { ReactNode } from 'react'
 import { AgentPrompt } from './AgentPrompt'
-import { buildPcbwayPrompt, buildSimulationPrompt, productionPrerequisite } from './checkPrompts'
+import { buildManufacturingPrompt, buildSimulationPrompt, productionPrerequisite } from './checkPrompts'
 import { groupFirmwareRows, isLatestRevision, useFirmwareQualification } from './FirmwareExceptions'
 import { ReleaseDecisions, type ReleaseDecisionsState } from './ReleaseDecisions'
 import { InfoTip } from './InfoTip'
+import { PackageTarget, REST_TARGET_SESSION, type PackageTargetSession } from './PackageTarget'
 import { MetaRow } from './MetaRow'
-import { PACKAGE_DISCLAIMER, blockerCountText, canDisclosePackageBuild, copyLabel, errorFindingCount, failedRunTermination, firmwareItemMatchesRow, hasLivePreBuildBlockers, hasSimulationGateBlocker, kicadResults, legacyApprovalCause, needsLabel, normalizeGateText, packageActions, packageArchive, packageBlockers, packageRunGuard, packageStatus, packageStatusBadges, passedChecks, releaseBlockerCount, retryAdvice, statusWord, stepDetail } from './package'
+import { blockerCountText, canDisclosePackageBuild, copyLabel, errorFindingCount, failedRunTermination, fabricationSummaryItems, firmwareItemMatchesRow, hasLivePreBuildBlockers, hasSimulationGateBlocker, kicadResults, legacyApprovalCause, needsLabel, normalizeGateText, packageActions, packageArchive, packageBlockers, packageDisclaimer, packageRunGuard, packageStatus, packageStatusBadges, passedChecks, releaseBlockerCount, resolveFabricationTarget, retryAdvice, statusWord, stepDetail } from './package'
 import type { BlockerGroupId, CopyState, DisplayStep, GroupedFindings, PackageStatus, PackageView } from './package'
 import type { createApi } from './api'
 import type { ProjectReview } from './engineeringReview'
-import type { GateAction, GateStepId, JobTermination, Project, Release, SimulationPrerequisite, SimulationReconciliation } from './types'
+import type { GateAction, GateStepId, JobTermination, Project, Release, ResolvedFabricationTarget, SimulationPrerequisite, SimulationReconciliation } from './types'
 import './Package.css'
 
 type PackageProps = {
@@ -32,6 +33,8 @@ type PackageProps = {
   onSelectRef: (ref: string) => void
   onOpenStage?: (stage: 'kicad' | 'review') => void
   onOpenLab?: (part: 'circuit' | 'firmware') => void
+  /** Edits the manufacturing target above the package. Without one, the saved target only reads at rest. */
+  targetSession?: PackageTargetSession
 }
 
 const NO_FINDINGS: GroupedFindings = []
@@ -161,10 +164,10 @@ function ActionList({ actions, onSelectRef }: { actions: GateAction[]; onSelectR
     <ActionItem key={JSON.stringify([action.evidence_id || action.code, action.responsible, action.step])} action={action} onSelectRef={onSelectRef} />)}</ul>
 }
 
-type BlockerCardProps = { id: BlockerGroupId; title: string; badge: ReactNode; readOnly: boolean; actions?: ReactNode; children?: ReactNode }
+type BlockerCardProps = { id: BlockerGroupId; title: string; badge: ReactNode; readOnly: boolean; actions?: ReactNode; children?: ReactNode; rulesProfile?: string }
 
-function BlockerCard({ id, title, badge, readOnly, actions, children }: BlockerCardProps) {
-  return <li className="record package-blocker-group" data-blocker-group={id}>
+function BlockerCard({ id, title, badge, readOnly, actions, children, rulesProfile }: BlockerCardProps) {
+  return <li className="record package-blocker-group" data-blocker-group={id} data-rules-profile={rulesProfile}>
     <div className="package-blocker-heading"><h4 className="package-panel-title">{title}</h4>{badge}</div>
     {!readOnly && children}
     {!readOnly && actions && <div className="package-blocker-actions">{actions}</div>}
@@ -178,6 +181,7 @@ type BlockerContext = Pick<PackageProps, 'project' | 'firmware' | 'view' | 'onSe
   readOnly: boolean
   reconciliation: SimulationReconciliation | null
   termination?: JobTermination
+  savedTarget: ResolvedFabricationTarget
 }
 
 type GroupCardProps = { context: BlockerContext; jumpVariant: 'primary' | 'secondary' }
@@ -219,12 +223,14 @@ function SimulationCard({ context: { project, view, readOnly, onSelectRef, onOpe
   </BlockerCard>
 }
 
-function PcbwayCard({ context: { project, view, readOnly, onSelectRef } }: GroupCardProps) {
-  const step = stepOf(view, 'pcbway_rules')
+function ManufacturingRulesCard({ context: { project, view, readOnly, onSelectRef, savedTarget } }: GroupCardProps) {
+  const step = stepOf(view, 'manufacturing_rules')
   if (!step) return null
-  const actions = actionsOf(view, 'pcbway_rules')
-  return <BlockerCard id="pcbway" title="PCBWay rules" badge={<StepBadge step={step} />} readOnly={readOnly}
-    actions={<AgentPrompt target="pcbway" name="pcbway" text={buildPcbwayPrompt(project.name, project.revision, step, actions)} promptKind="pcbway" />}>
+  const actions = actionsOf(view, 'manufacturing_rules')
+  const target = view.fabrication ?? savedTarget
+  return <BlockerCard id="manufacturing" title="Manufacturing rules" badge={<StepBadge step={step} />} readOnly={readOnly} rulesProfile={target.profile}
+    actions={actions.length > 0 && <AgentPrompt target="manufacturing" name="Manufacturing rules" text={buildManufacturingPrompt(project.name, project.revision, actions, target)} promptKind="manufacturing" />}>
+    <p className="muted"><MetaRow items={fabricationSummaryItems(target)} /></p>
     {actions.length ? <ActionList actions={actions} onSelectRef={onSelectRef} /> : <StepDetail step={step} />}
   </BlockerCard>
 }
@@ -256,14 +262,14 @@ function LastRunCard({ context: { firmware, otherActions, readOnly, onSelectRef,
 }
 
 const blockerCards: Partial<Record<BlockerGroupId, (props: GroupCardProps) => ReactNode>> = {
-  kicad: KicadCard, simulation: SimulationCard, pcbway: PcbwayCard, firmware: FirmwareCard, run: LastRunCard,
+  kicad: KicadCard, simulation: SimulationCard, manufacturing: ManufacturingRulesCard, firmware: FirmwareCard, run: LastRunCard,
 }
 
 function PassedSummary({ items }: { items: string[] }) {
   return items.length ? <p id="package-passed" className="muted"><MetaRow items={items} /></p> : null
 }
 
-function PackageAbout({ project, view }: Pick<PackageProps, 'project' | 'view'>) {
+function PackageAbout({ project, view, savedTarget }: Pick<PackageProps, 'project' | 'view'> & { savedTarget: ResolvedFabricationTarget }) {
   const [copy, setCopy] = useState<CopyState>('idle')
   const copyRevision = () => {
     const write = navigator.clipboard?.writeText(project.revision)
@@ -272,7 +278,7 @@ function PackageAbout({ project, view }: Pick<PackageProps, 'project' | 'view'>)
   }
   return <>
     <InfoTip id="package-about" label="About this package">
-      <p id="package-idle-note" className="muted">A build runs the checks, simulation and PCBWay rules for this revision, then makes the files for PCBWay. Firmware runs are optional; recorded failures require a release decision.</p>
+      <p id="package-idle-note" className="muted">A build runs the checks, simulation and manufacturing rules for this revision, then makes {savedTarget.scope === 'bare_board' ? 'bare-board fabrication files' : 'fabrication and assembly files'}. Firmware runs are optional; recorded failures require a release decision.</p>
       <dl id="package-revision" className="kv">
         <dt>Revision</dt><dd><span className="mono">{project.revision}</span> <button type="button" className="btn" data-variant="link" onClick={copyRevision}>{copyLabel(copy)}</button></dd>
         {view.evidenceRevision && view.evidenceRevision !== project.revision && <><dt>Evidence</dt><dd className="mono">{view.evidenceRevision}</dd></>}
@@ -282,11 +288,11 @@ function PackageAbout({ project, view }: Pick<PackageProps, 'project' | 'view'>)
   </>
 }
 
-function SubmissionFiles({ view, onDownload }: Pick<PackageProps, 'view' | 'onDownload'>) {
+function SubmissionFiles({ view, onDownload, savedTarget }: Pick<PackageProps, 'view' | 'onDownload'> & { savedTarget: ResolvedFabricationTarget }) {
   return <>
     <div id="package-submission-files">{view.submissionFiles.map((file, index) => <button key={file} type="button" className="btn" data-variant={index === 0 ? 'primary' : 'secondary'} data-file-name={file} onClick={() => onDownload(view.jobId, file)}>Download {file}</button>)}</div>
-    <p id="package-disclaimer" className="muted">{PACKAGE_DISCLAIMER}{view.release === 'first_article' && ' Prototype only — not for production.'}</p>
-    {!!view.excluded?.length && <p id="package-excluded">Excluded from assembly: <span className="mono">{view.excluded.join(', ')}</span></p>}
+    <p id="package-disclaimer" className="muted">{packageDisclaimer(view.release, savedTarget)}</p>
+    {savedTarget.scope === 'assembly' && !!view.excluded?.length && <p id="package-excluded">Excluded from assembly: <span className="mono">{view.excluded.join(', ')}</span></p>}
   </>
 }
 
@@ -302,12 +308,12 @@ function packagePhase({ view, busy, review = null, firmware, groupedFindings = N
 }
 
 const phaseTitles: Record<PackagePhase, string> = {
-  running: 'PCBWay package',
-  checking: 'PCBWay package',
-  eligible: 'PCBWay package',
-  locked: 'Resolve remaining blockers to unlock PCBWay package',
-  recheck: 'PCBWay package',
-  ready: 'PCBWay package',
+  running: 'Manufacturing package',
+  checking: 'Manufacturing package',
+  eligible: 'Manufacturing package',
+  locked: 'Resolve remaining blockers to unlock the manufacturing package',
+  recheck: 'Manufacturing package',
+  ready: 'Manufacturing package',
 }
 const repeatLabels: Partial<Record<PackagePhase, string>> = { eligible: 'Rebuild', recheck: 'Recheck package' }
 
@@ -322,7 +328,7 @@ function PhaseTag({ phase }: { phase: PackagePhase }) {
 }
 
 export function Package(props: PackageProps) {
-  const { project, firmware, view, requestedRevision, busy, disabled = false, readOnly = false, review = null, groupedFindings = NO_FINDINGS, decisions, onRun, onDownload } = props
+  const { project, firmware, view, requestedRevision, busy, disabled = false, readOnly = false, review = null, groupedFindings = NO_FINDINGS, decisions, onRun, onDownload, targetSession = REST_TARGET_SESSION } = props
   const key = JSON.stringify([project.name, project.revision])
 
   const phase = packagePhase(props)
@@ -331,8 +337,11 @@ export function Package(props: PackageProps) {
   const offersBuild = phase === 'ready'
   const guard = packageRunGuard(project, requestedRevision, busy, view)
   const decisionsUnavailable = Boolean(view.decisionStatus || (decisions && (decisions.error || decisions.loading || !decisions.data)))
-  const canRun = guard.enabled && !disabled && !readOnly && !decisionsUnavailable
-  const disabledBy = [guard.reason && 'package-disabled-reason', readOnly && 'package-read-only'].filter(Boolean).join(' ')
+  const isEditingTarget = targetSession.isEditing
+  const busyReason = phase === 'running' ? 'Wait for the package build to finish before changing the target.'
+    : disabled ? 'Wait for the running job to finish before changing the target.' : null
+  const canRun = guard.enabled && !disabled && !readOnly && !decisionsUnavailable && !isEditingTarget
+  const disabledBy = [guard.reason && 'package-disabled-reason', readOnly && 'package-read-only', isEditingTarget && 'package-target-pending'].filter(Boolean).join(' ')
   const run = () => {
     if (!canRun) return
     void onRun('production')
@@ -345,30 +354,33 @@ export function Package(props: PackageProps) {
   const pendingDecisions = decisions?.data?.items.some(item => !item.decision || item.decision.withdrawn) ?? false
   const onlyDecisions = pendingDecisions && visibleGroups.length === 0 && !view.missingSubmission
   const runLabel = decisionsUnavailable || (phase === 'locked' && onlyDecisions) ? undefined
-    : offersBuild ? 'Build PCBWay package' : repeatLabels[phase] ?? (phase === 'locked' && view.state === 'blocked' ? 'Recheck package' : undefined)
+    : offersBuild ? 'Build manufacturing package' : repeatLabels[phase] ?? (phase === 'locked' && view.state === 'blocked' ? 'Recheck package' : undefined)
   const reconciliation = review?.simulation_reconciliation ?? review?.package?.simulation_reconciliation ?? null
   const showsBlockers = phase === 'locked' || phase === 'recheck' || (phase === 'running' && hasLivePreBuildBlockers(checks))
-  const context: BlockerContext = { ...props, review, groupedFindings, otherActions, readOnly: phase === 'running', reconciliation, termination: failedRunTermination(project) }
+  const savedTarget = resolveFabricationTarget(project.design)
+  const context: BlockerContext = { ...props, review, groupedFindings, otherActions, readOnly: phase === 'running', reconciliation, termination: failedRunTermination(project), savedTarget }
   const isSummaryQuiet = phase === 'running' || phase === 'eligible' || view.state === 'blocked' || (view.state === 'idle' && isLatest)
   const blockerCount = releaseBlockerCount(checks)
   const summary = phase === 'running' ? 'Building…' : view.state === 'blocked' ? blockerCount ? `${blockerCountText(blockerCount)} remaining` : 'Recheck the package for the current policy.' : view.summary
 
-  return <section id="package-panel" className="panel" role="tabpanel" aria-labelledby="checks-stage-package" data-package-state={view.state} data-package-phase={phase}>
+  return <section id="package-panel" className="panel" role="tabpanel" aria-labelledby="checks-stage-package" data-package-state={view.state} data-package-phase={phase} data-package-profile={savedTarget.profile} data-package-scope={savedTarget.scope}>
     <div id="package-overview" className="panel-header">
       <div className="package-overview-title"><h3>{phaseTitles[phase]}</h3><PhaseTag phase={phase} /></div>
-      <PackageAbout key={key} project={project} view={view} />
+      <PackageAbout key={key} project={project} view={view} savedTarget={savedTarget} />
     </div>
+    <PackageTarget project={project} session={targetSession} canChange={!readOnly && isLatest} busyReason={busyReason} />
     <p id="package-summary" className={isSummaryQuiet ? 'sr-only' : 'muted'} aria-live="polite">{summary}</p>
-    {phase === 'eligible' && <SubmissionFiles view={view} onDownload={onDownload} />}
+    {phase === 'eligible' && <SubmissionFiles view={view} onDownload={onDownload} savedTarget={savedTarget} />}
     {showsBlockers && visibleGroups.length > 0 && <ul id="package-blocker-groups" className="record-list" role="list">{visibleGroups.map((id, index) => {
       const Card = blockerCards[id]
       return Card ? <Card key={id} context={context} jumpVariant={phase === 'locked' && index === 0 ? 'primary' : 'secondary'} /> : null
     })}</ul>}
-    {phase === 'recheck' && view.missingSubmission && <div className="record-row" id="package-submission-missing"><span className="badge" data-status="fail">Missing</span><div><span className="mono">{packageArchive(view.release)}</span><p>The checks passed, but the run produced no submission ZIP. Recheck the package. If it repeats, report it.</p></div></div>}
+    {phase === 'recheck' && view.missingSubmission && <div className="record-row" id="package-submission-missing"><span className="badge" data-status="fail">Missing</span><div><span className="mono">{view.submissionFiles[0] ?? packageArchive(view.release)}</span><p>The checks passed, but the run produced no submission ZIP. Recheck the package. If it repeats, report it.</p></div></div>}
     {decisions && <ReleaseDecisions state={decisions} readOnly={readOnly || !isLatest} onChanged={decisions.reload} primary={onlyDecisions && !readOnly} packageSnapshot={phase === 'eligible' ? view.gateDecisions : undefined} />}
     {runLabel && <div className="package-blocker-actions"><button id="package-run" className="btn package-run" data-variant={offersBuild || (phase === 'recheck' && !visibleGroups.length) ? 'primary' : 'secondary'} type="button" aria-disabled={!canRun} aria-describedby={disabledBy || undefined} onClick={run}>{runLabel}</button></div>}
+    {isEditingTarget && runLabel && <p id="package-target-pending" className="muted">Save or cancel the target change first.</p>}
     {guard.reason && <p id="package-disabled-reason" className="muted">{guard.reason}</p>}
-    {readOnly && <p id="package-read-only" className="muted">Viewers cannot build packages.</p>}
+    {readOnly && <p id="package-read-only" className="muted">Viewers cannot build packages or change the target.</p>}
     {phase !== 'running' && <PassedSummary items={passedChecks(checks)} />}
   </section>
 }

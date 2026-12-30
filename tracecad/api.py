@@ -16,10 +16,11 @@ import psycopg
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import AfterValidator, BaseModel, ConfigDict, StrictBool
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictBool
 from starlette.concurrency import run_in_threadpool
 
-from . import field_batch, lab, lab_evidence, lab_runs, review
+from . import fabrication, field_batch, lab, lab_evidence, lab_runs, review
+from .engine import FabricationProfile, FabricationScope
 from .identity.context import current
 from .lab_runs import answers
 from .lab_runs.rows import TooManyWaiting
@@ -46,6 +47,15 @@ MEDIA_TYPES = {
     ".pdf": "application/pdf",
     ".zip": "application/zip",
 }
+
+
+class FabricationEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    expected: str = Field(pattern=r"^[0-9a-f]{32}$")
+    profile: FabricationProfile
+    scope: FabricationScope
+    vendor: str | None = None
 
 
 class LabLimit(BaseModel):
@@ -377,6 +387,22 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
         project_data = store.inspect(name, revision, include_revision_created_at=True)
         project_data["project_notes"] = project_notes.summary(store, name)
         return jobs.refreshed(project_data)
+
+    @app.post("/api/projects/{name}/fabrication")
+    async def fabrication_edit(name: str, request: Request):
+        body = await limited_body(request, MAX_BODY_BYTES)
+        payload = checked(lambda: FabricationEdit.model_validate_json(body))
+
+        def save():
+            try:
+                if identity_db is not None:
+                    project_identity.authorize(name, "write")
+                fabrication.save_target(store, jobs, name, payload.expected, payload.profile, payload.scope, payload.vendor)
+                return inspected_project(name)
+            except RevisionConflict:
+                raise HTTPException(status_code=409, detail="Manufacturing target conflict") from None
+
+        return await run_in_threadpool(save)
 
     @app.get("/api/projects/{name}/board-candidates")
     def board_candidates(name: str, revision: str):

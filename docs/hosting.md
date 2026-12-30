@@ -836,11 +836,11 @@ one shared allowance. Trace doesn't cache supplier results, but a part number or
 link saved in a design stays there.
 
 PCB packages don't need supplier keys. **Checks → Release package** lists what
-blocks a package, and **Files** has **Build PCBWay package** once nothing known
+blocks a package, and **Files** has **Build manufacturing package** once nothing known
 blocks it. Neither page looks up chips. A chip without a statement doesn't
 block the package, but someone can ask their agent to look it up with
 `component_lookup` and to save a statement after they confirm it. See
-[Chips without firmware](pcbway.md#chips-without-firmware).
+[Chips without firmware](manufacturing.md#chips-without-firmware).
 
 The operator accepts each supplier's terms and is responsible for whether they
 allow this use. Digi-Key's [API user agreement](https://developer.digikey.com/api-user-agreement)

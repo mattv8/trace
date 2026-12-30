@@ -582,7 +582,7 @@ def test_existing_design_digest_is_unchanged():
         part.pop("non_programmable", None)
     design.pop("rules", None)
     normalized = Design.model_validate(design).model_dump(mode="json", exclude_none=True)
-    assert digest(normalized) == "58523ec2f684eee6daa9653516931fafd6e0c540e4662f33336a74a487a14f81"
+    assert digest(normalized) == "7a6f5cfb9728caff4b823e14b1214ce252357b69abba6eefbefcbc74ae3544eb"
 
 
 def test_classifying_other_part_preserves_failure_and_recognised_mcu_cannot_be_suppressed(tmp_path):

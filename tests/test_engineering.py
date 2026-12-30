@@ -493,7 +493,7 @@ def test_a_design_without_rules_keeps_its_dump_and_digest():
     # Freeze the no-rules dumps independently of the rules in each example.
     expected = {
         "led-circuit": "daffa4e879e7e0a49578e4d63ac670f07f2c433d1ac936e3d337b28bc33dd949",
-        "garage-controller": "48260f1def06420c77952bfa5cd70a751f4aef0007a67e4f740c907f2e5048c9",
+        "garage-controller": "3b8dd172509a99099ff01a042d7bdebc253f828ca93cb8e98ea07955a4730477",
     }
     for name, digest in expected.items():
         data = example(name)
@@ -666,3 +666,65 @@ def test_release_coverage_removed_requirement_without_benches():
     before = {"simulation_spec": {"requirements": {"req": "Voltage"}, "testbenches": []}}
     after = {"simulation_spec": {"requirements": {}, "testbenches": []}}
     assert reduced_release_coverage(before, after) == ["req"]
+
+
+def test_target_only_save_reopens_fabrication_reviews_without_changing_sources(tmp_path):
+    from tracecad.fabrication import ALL_REQUIRED_EVIDENCE
+
+    store = Store(tmp_path)
+    design = example("led-circuit")
+    reopened = set(ALL_REQUIRED_EVIDENCE) | {
+        "overhang-u1", "assembly-mask-u1", "assembly-holes-u1", "assembly-export-u1",
+    }
+    preserved = {"pin-review", "engineering-review", "footprint-u1", "electrical"}
+    design["rules"] = {"evidence": [{"id": "electrical", "about": "Electrical", "categories": ["decision"]}]}
+    design["evidence"] = [
+        {"id": identifier, "category": "decision", "status": "resolved", "text": "Reviewed", "source": "test"}
+        for identifier in sorted(reopened | preserved)
+    ]
+    first = store.save(design, None)
+    before = store.source(design["name"], first["revision"])
+    digests = {name: hashlib.sha256((before / name).read_bytes()).hexdigest()
+               for name in ("board.kicad_pro", "board.kicad_sch", "board.kicad_pcb")}
+    updated = store.inspect(design["name"])["design"]
+    updated["fabrication"] = {"profile": "generic", "scope": "bare_board"}
+    second = store.save(updated, first["revision"])
+    after = store.source(design["name"], second["revision"])
+    assert digests == {name: hashlib.sha256((after / name).read_bytes()).hexdigest() for name in digests}
+    states = {entry["id"]: entry["status"] for entry in store.inspect(design["name"])["design"]["evidence"]}
+    assert all(states[identifier] == "open" for identifier in reopened)
+    assert all(states[identifier] == "resolved" for identifier in preserved)
+
+
+def test_bare_board_retains_fabrication_checks_but_skips_assembly_checks(tmp_path):
+    from tracecad import assembly_checks
+
+    board_path = tmp_path / "input.kicad_pcb"
+    board_path.write_text('''(kicad_pcb
+      (footprint "Project:part" (at 0 0) (property "Reference" "U1")
+        (pad "1" smd rect (at 0 0) (size 1 1)
+          (layers "F.Cu" "F.Paste" "F.Mask") (solder_mask_margin 0.05) (net 1 "A"))
+        (pad "2" smd rect (at 1.15 0) (size 1 1)
+          (layers "F.Cu" "F.Mask") (solder_mask_margin 0.05) (net 2 "B"))
+        (pad "1" thru_hole circle (at 0 0) (size 0.4 0.4) (drill 0.33)
+          (layers "*.Cu" "*.Mask") (net 1 "A"))))''')
+    for name in ("board-F_Mask.gts", "board-B_Mask.gbs", "board.drl", "board-PTH.drl",
+                 "board-F_Paste.gtp", "board-B_Paste.gbp", "assembly.pdf", "position.csv", "board.kicad_pcb"):
+        (tmp_path / name).write_text("invalid")
+    (tmp_path / "board.kicad_pcb").write_text("(")
+    design = {"fabrication": {"scope": "bare_board"}, "components": [{"ref": "U1", "footprint": "Project:part"}],
+              "project_footprints": {"part": {"pads": [{"number": "1"}]}}}
+    findings = assembly_checks.assembly_findings(design, board_path, tmp_path)
+    messages = " ".join(item.get("message", "") for item in findings)
+    assert "mask_web_narrow" in {item["code"] for item in findings}
+    assert "thermal_holes_under_paste" not in {item["code"] for item in findings}
+    assert all(name in messages for name in ("board-F_Mask.gts", "board-B_Mask.gbs", "board.drl",
+                                              "board-PTH.drl", "board.kicad_pcb", "U1"))
+    assert all(name not in messages for name in ("board-F_Paste.gtp", "board-B_Paste.gbp",
+                                                  "assembly.pdf", "position.csv"))
+    design["fabrication"]["scope"] = "assembly"
+    assembly = assembly_checks.assembly_findings(design, board_path, tmp_path)
+    assert "thermal_holes_under_paste" in {item["code"] for item in assembly}
+    assembly_messages = " ".join(item.get("message", "") for item in assembly)
+    assert all(name in assembly_messages for name in ("board-F_Paste.gtp", "board-B_Paste.gbp",
+                                                        "assembly.pdf", "position.csv"))

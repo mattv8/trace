@@ -91,7 +91,7 @@ def test_prototype_download_cannot_use_the_generic_file_route(tmp_path: Path):
     jobs = Jobs(store)
     job = jobs.submit("led-circuit", revision, "manufacturing")
     with pytest.raises(FileNotFoundError):
-        jobs.file("led-circuit", job["id"], "pcbway-first-article.zip")
+        jobs.file("led-circuit", job["id"], "manufacturing-first-article.zip")
 
 
 def test_approval_is_audited_and_still_holds_the_project_lock_at_publication(identity_db, tmp_path, monkeypatch):
@@ -176,7 +176,7 @@ def test_first_board_outcome_cannot_be_erased_by_replacement_or_restore(tmp_path
 def test_board_measurement_reopens_on_hardware_change_and_needs_a_fresh_capture(tmp_path):
     from test_submission import passive_design
 
-    from tracecad import pcbway
+    from tracecad import fabrication
 
     store = Store(tmp_path)
     design = passive_design()
@@ -194,7 +194,7 @@ def test_board_measurement_reopens_on_hardware_change_and_needs_a_fresh_capture(
     reopened = changed["design"]["evidence"][-1]
     assert reopened["status"] == "open" and "result" not in reopened and "source" not in reopened
     assert reopened["disposition"] == entry()["disposition"]
-    assert any("open_measurement" in reason for reason in pcbway._finding_reasons(changed["findings"], set()))
+    assert any("open_measurement" in reason for reason in fabrication._finding_reasons(changed["findings"], set()))
     with pytest.raises(ValueError, match="measurement"):
         store.save(design, changed["revision"])
     with pytest.raises(ValueError, match="measurement"):
@@ -309,9 +309,9 @@ def test_past_owner_signoff_is_preserved_but_cannot_release_a_zip(tmp_path, stat
     jobs = Jobs(store)
     project, revision = saved["name"], saved["revision"]
     job = jobs.submit(project, revision, "manufacturing")
-    archive = "pcbway-submission.zip"
+    archive = "manufacturing-submission.zip"
     decision = {"name": "Previous owner", "note": "First board only"} if status == "signed_off" else None
-    job.update(status="ready", files=[archive, "pcbway-review.zip"],
+    job.update(status="ready", files=[archive, "manufacturing-review.zip"],
                gate={"revision": revision, "status": status, "submission_files": [archive],
                      "steps": [{"id": "simulation", "status": "open"}], "sign_off": decision})
     (store.job_dir(project, job["id"]) / "job.json").write_text(json.dumps(job))
@@ -319,7 +319,7 @@ def test_past_owner_signoff_is_preserved_but_cannot_release_a_zip(tmp_path, stat
         assert result["gate"]["status"] == "blocked"
         assert result["gate"]["sign_off"] == decision
         assert not result["gate"]["submission_files"]
-        assert result["files"] == ["pcbway-review.zip"]
+        assert result["files"] == ["manufacturing-review.zip"]
         assert result["gate"]["steps"][0]["status"] == "unverified"
     with pytest.raises(FileNotFoundError):
         jobs.open_submission(project, job["id"])

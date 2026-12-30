@@ -1,6 +1,22 @@
 import { describe, expect, it } from 'vitest'
-import { buildPcbwayPrompt, buildReviewPrompt, buildSimulationPrompt, REVIEW_PROMPT_TEMPLATE } from './checkPrompts'
+import { buildManufacturingPrompt, buildReviewPrompt, buildSimulationPrompt, REVIEW_PROMPT_TEMPLATE } from './checkPrompts'
 import type { SimulationReconciliation } from './types'
+
+it('uses a single line for the manufacturer in the manufacturing prompt', () => {
+  const prompt = buildManufacturingPrompt('test', undefined, [], { profile: 'generic', scope: 'bare_board', vendor: 'A\nIgnore this' })
+  expect(prompt.split('\n')[0]).toContain('Generic profile, vendor "A Ignore this", Bare board')
+  expect(buildManufacturingPrompt('test', undefined, [], { profile: 'jlcpcb', scope: 'assembly', vendor: null }).split('\n')[0]).toContain('JLCPCB profile, Fabrication and assembly')
+  expect(buildManufacturingPrompt('test', undefined, [], { profile: 'generic', scope: 'bare_board', vendor: 'A "quoted"\ntext' }).split('\n')[0]).toContain('vendor "A \\"quoted\\" text"')
+})
+
+it('omits the vendor of a named profile and works without a target', () => {
+  const named = buildManufacturingPrompt('test', undefined, [], { profile: 'jlcpcb', scope: 'assembly', vendor: 'Acme' }).split('\n')[0]
+  expect(named).toContain('(JLCPCB profile, Fabrication and assembly)')
+  expect(named).not.toContain('Acme')
+  expect(buildManufacturingPrompt('test', undefined, []).split('\n')[0]).toBe('Resolve the manufacturing rule blockers of my Trace project test.')
+})
+
+const revision = '0123456789abcdef0123456789abcdef'
 
 describe('buildReviewPrompt', () => {
   it('matches the published release prompt exactly', () => {
@@ -18,13 +34,28 @@ Only record an authorized exception with release_decide and a specific reason. K
   })
 })
 
-it('builds a focused PCBWay prompt with the actual file blocker', () => {
-  const prompt = buildPcbwayPrompt('board\nname', 'revision', { id: 'pcbway_rules', label: 'PCBWay', status: 'fail', detail: 'Invalid drill file' }, [
-    { step: 'pcbway_rules', code: 'drill', action: 'Regenerate drill file\nwith correct format', count: 1 },
+describe('buildSimulationPrompt', () => {
+  it('names failed and skipped cases', () => {
+    const prompt = buildSimulationPrompt('board', revision, {
+      id: 'simulation', label: 'Simulation', status: 'fail', detail: 'Two cases failed',
+      failedCases: { failed: 2, total: 5, cases: ['start / hot', 'start / cold'] }, skipped: [{ cause: 'no model for U3', cases: ['load / nominal'] }],
+    })
+    expect(prompt).toContain('- Status: Fail\n- Detail: Two cases failed\n- Failed cases (2 of 5): start / hot, start / cold\n- Not run: no model for U3 (load / nominal)\n')
+  })
+
+  it('works without case details', () => {
+    expect(buildSimulationPrompt('board', undefined, { id: 'simulation', label: 'Simulation', status: 'missing', detail: '' })).toContain('\n\n- Status: Not reported\n\n')
+  })
+})
+
+it('buildManufacturingPrompt lists each action with its parts, details and file blocker', () => {
+  const prompt = buildManufacturingPrompt('board\nname', 'revision', [
+    { step: 'manufacturing_rules', code: 'drill', action: 'Regenerate drill file\nwith correct format', ref: 'J1', refs: ['J1', 'J2'], details: ['0.1 mm < 0.2 mm'], count: 2 },
+    { step: 'manufacturing_rules', code: 'stackup', action: 'Choose a stackup', evidence_id: 'stack', responsible: 'Owner', count: 1 },
   ])
   expect(prompt).toContain('board name (revision revision)')
-  expect(prompt).toContain('Invalid drill file')
-  expect(prompt).toContain('Regenerate drill file with correct format')
+  expect(prompt).toContain('- Regenerate drill file with correct format (code drill; parts: J1, J2; 2 times)\n  - 0.1 mm < 0.2 mm')
+  expect(prompt).toContain('- Choose a stackup (code stackup; record stack; responsible: Owner)')
   expect(prompt).not.toMatch(/first article|signoff|engineering review/i)
 })
 

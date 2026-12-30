@@ -5,7 +5,7 @@ import zlib
 from types import SimpleNamespace
 
 import pytest
-from test_pcbway import write_artifacts
+from test_fabrication import write_artifacts
 from test_sim_gate import approval, base_design, packaged_design
 
 from tracecad import engineering, lab_results, manufacturing, review

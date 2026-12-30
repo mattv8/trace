@@ -17,9 +17,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from . import field_store, first_article, worker
-from .manufacturing import (
+from .fabrication import (
+    CHECKLIST,
     FIRST_ARTICLE_SUBMISSION,
+    REQUIRED_STEPS,
+    REVIEW_ARCHIVE,
     SUBMISSION,
+    target_of,
+)
+from .manufacturing import (
     _digest,
     step_cleared,
     verify_first_article,
@@ -40,10 +46,10 @@ KINDS = {"preview", "checks", "manufacturing"}
 SUBMISSIONS = {SUBMISSION, FIRST_ARTICLE_SUBMISSION}
 SOURCE_FILES = ("design.json", "board.kicad_pro", "board.kicad_sch", "board.kicad_pcb")
 OUTPUT_FILES = {
-    "simulation.json", "firmware-qualification.json", "pcbway-checklist.md", *SUBMISSIONS,
+    "simulation.json", "firmware-qualification.json", CHECKLIST, *SUBMISSIONS,
     "erc.json", "drc.json", "parity.json", "schematic.svg", "pcb.svg", "board.kicad_pcb",
     "top.png", "iso.png", "board.glb", "position.csv", "bom.csv", "assembly.pdf",
-    "board.step", "manifest.json", "pcbway-review.zip", "board.drl",
+    "board.step", "manifest.json", REVIEW_ARCHIVE, "board.drl",
     "board-PTH.drl", "board-NPTH.drl",
 } | {f"board-{layer}.gbr" for layer in (
     "F_Cu", "B_Cu", "F_Mask", "B_Mask", "F_Silkscreen", "B_Silkscreen",
@@ -57,9 +63,9 @@ OUTPUT_FILES = {
     "F_Cu", "B_Cu", "F_Silkscreen", "B_Silkscreen", "F_Mask", "B_Mask", "F_Paste", "B_Paste",
     "F_Courtyard", "B_Courtyard", "F_Fab", "B_Fab", "Edge_Cuts", *(f"In{i}_Cu" for i in range(1, 31)),
 )} | {f"pcb-{layer}-nofill.svg" for layer in ("F_Cu", "B_Cu", *(f"In{i}_Cu" for i in range(1, 31)))}
+SERVABLE_FILES = frozenset(OUTPUT_FILES | set(SOURCE_FILES))
 JOB_ID = re.compile(r"^[0-9a-f]{32}$")
 PENDING_LIMIT = 8
-REQUIRED_STEPS = {"checks", "simulation", "firmware", "pcbway_rules", "review_package", "submission_package"}
 
 
 def _complete_steps(gate: dict, revision: str) -> bool:
@@ -67,7 +73,7 @@ def _complete_steps(gate: dict, revision: str) -> bool:
     return (isinstance(steps, list) and len(steps) == len(REQUIRED_STEPS)
             and all(isinstance(step, dict) and step.get("revision") == revision
                     and step_cleared(step) and isinstance(step.get("id"), str) for step in steps)
-            and {step["id"] for step in steps} == REQUIRED_STEPS)
+            and {step["id"] for step in steps} == set(REQUIRED_STEPS))
 
 
 @contextmanager
@@ -155,7 +161,16 @@ def _stamp_findings(findings: list[dict], revision: str) -> list[dict]:
             for finding in findings]
 
 
+def _advertised(job: dict) -> dict:
+    """Name only files this release can serve; stored jobs may list archive names it no longer writes."""
+    files = job.get("files")
+    if not isinstance(files, list):
+        return job
+    return {**job, "files": [filename for filename in files if filename in SERVABLE_FILES]}
+
+
 def _withdraw(job: dict, message: str) -> dict:
+    job = _advertised(job)
     return {**job, "gate": {**job["gate"], "status": "blocked", "submission_files": [], "blockers": [{
         "step": "submission_package", "code": "stale", "message": message,
     }]}, "files": [filename for filename in job.get("files", []) if filename not in SUBMISSIONS]}
@@ -163,6 +178,7 @@ def _withdraw(job: dict, message: str) -> dict:
 
 def _historical_sign_off(job: dict) -> dict:
     """Retain the owner's record, but never translate a blanket sign-off into a release."""
+    job = _advertised(job)
     gate = job.get("gate")
     if not isinstance(gate, dict) or gate.get("status") not in ("needs_sign_off", "signed_off"):
         return job
@@ -465,12 +481,14 @@ class Jobs:
                         and other["created_at"] >= job["created_at"]
                         for other in self._jobs(directory.parent))
             try:
+                from .fabrication import _simulation_reasons
                 from .manufacturing import _has_native_reports, _native_checks
-                from .pcbway import _simulation_reasons
 
                 current = self._firmware(name, job["revision"])
                 design = self.store.inspect(name, job["revision"])["design"]
-                evidence_stale = not self._current_evidence(directory, job, design, current)
+                evidence_stale = (not _complete_steps(gate, job["revision"])
+                                  or gate.get("fabrication") != target_of(design)
+                                  or not self._current_evidence(directory, job, design, current))
                 files_dir = directory / "files"
                 if _has_native_reports(files_dir) and _native_checks(files_dir, [])["state"] == "unknown":
                     raise FileNotFoundError(FIRST_ARTICLE_SUBMISSION if job.get("release") == "first_article" else SUBMISSION)
@@ -531,8 +549,8 @@ class Jobs:
     @staticmethod
     def _current_evidence(directory: Path, job: dict, design: dict, firmware: dict) -> bool:
         """Recompute the live decision set, including any bypass reserved for this job alone."""
+        from .fabrication import _firmware_reasons
         from .manufacturing import _native_checks, decision_reasons
-        from .pcbway import _firmware_reasons
         from .release_decisions import view
 
         gate = job["gate"]
@@ -554,7 +572,7 @@ class Jobs:
         if filename in SUBMISSIONS:
             with self.open_submission(name, job_id, filename):
                 return self._directory(name, job_id) / "files" / filename
-        if not isinstance(filename, str) or filename not in OUTPUT_FILES | set(SOURCE_FILES):
+        if not isinstance(filename, str) or filename not in SERVABLE_FILES:
             raise ValueError("invalid filename")
         job = self.get(name, job_id)
         if filename not in job.get("files", []):
@@ -625,6 +643,8 @@ class Jobs:
                 files_dir = directory / "files"
                 if _has_native_reports(files_dir) and _native_checks(files_dir, [])["state"] == "unknown":
                     raise FileNotFoundError(filename)
+                if gate.get("fabrication") != target_of(design):
+                    raise FileNotFoundError(filename)
                 if not prototype:
                     self._verify_model_gate(directory, design, revision, gate)
                 newer = any(other.get("kind") == "manufacturing" and other.get("revision") == revision
@@ -668,7 +688,7 @@ class Jobs:
 
     def _verify_model_gate(self, directory: Path, design: dict, revision: str, gate: dict) -> None:
         from . import lab
-        from .pcbway import _read_json, _simulation_reasons
+        from .fabrication import _read_json, _simulation_reasons
 
         if design.get("simulation_spec") is not None:
             return
@@ -690,7 +710,7 @@ class Jobs:
     def _verify_general_gate(self, name: str, job_id: str, job: dict, design: dict, gate: dict,
                              filename: str) -> None:
         """Download-time check of a general design against the current policy and archived report."""
-        from .pcbway import _simulation_reasons
+        from .fabrication import _simulation_reasons
         from .sim.qualification import recheck
 
         directory = self._directory(name, job_id)

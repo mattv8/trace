@@ -1,9 +1,10 @@
 import { useState } from 'react'
 import { Icon, capitalizeWord } from './EditorShell'
-import { PACKAGE_DISCLAIMER, blockerCountText, currentRevision, filterRevisionGroups, packageExceptionCount, packageStatus, packageStatusBadges, retryAdvice, revisionFiles } from './package'
+import { blockerCountText, currentRevision, fabricationSummaryItems, filterRevisionGroups, packageDisclaimer, packageExceptionCount, packageStatus, packageStatusBadges, resolveFabricationTarget, retryAdvice, revisionFiles } from './package'
+import { MetaRow } from './MetaRow'
 import { terminationReason } from './engineeringReview'
 import type { PackageView } from './package'
-import type { Project, Release } from './types'
+import type { Project, Release, ResolvedFabricationTarget } from './types'
 import './FilesPanel.css'
 
 type PackageCardProps = {
@@ -25,10 +26,10 @@ type PackageCardProps = {
 
 type FilesPanelProps = Omit<PackageCardProps, 'pkg'> & { pkg: PackageView | null }
 
-function PackageDownloads({ pkg, onDownload }: Pick<PackageCardProps, 'pkg' | 'onDownload'>) {
+function PackageDownloads({ pkg, target, onDownload }: Pick<PackageCardProps, 'pkg' | 'onDownload'> & { target: ResolvedFabricationTarget }) {
   return <>
     <div id="files-package-downloads" className="files-package-actions">{pkg.submissionFiles.map((file, index) => <button key={file} className="btn" data-variant={index === 0 ? 'primary' : 'secondary'} type="button" data-package-file={file} onClick={() => onDownload(pkg.jobId, file)}>Download {file}</button>)}</div>
-    <p id="files-package-disclaimer" className="muted">{PACKAGE_DISCLAIMER}{pkg.release === 'first_article' && ' Prototype only — not for production.'}</p>
+    <p id="files-package-disclaimer" className="muted">{packageDisclaimer(pkg.release, target)}</p>
   </>
 }
 
@@ -36,7 +37,7 @@ function PackageBuild({ project, requestedRevision, disabled, canWrite, onRunPac
   const disabledReason = !canWrite ? 'Viewers cannot build packages.'
     : requestedRevision !== currentRevision(project) ? 'Viewing an older revision. Switch to the current revision to build its package.' : undefined
   return <>
-    <div className="files-package-actions"><button id="files-build-package" className="btn" data-variant="primary" type="button" disabled={disabled || Boolean(disabledReason)} aria-describedby={disabledReason && 'files-build-disabled-reason'} onClick={() => void onRunPackage?.('production')}>Build PCBWay package</button></div>
+    <div className="files-package-actions"><button id="files-build-package" className="btn" data-variant="primary" type="button" disabled={disabled || Boolean(disabledReason)} aria-describedby={disabledReason && 'files-build-disabled-reason'} onClick={() => void onRunPackage?.('production')}>Build manufacturing package</button></div>
     {disabledReason && <p id="files-build-disabled-reason" className="muted">{disabledReason}</p>}
   </>
 }
@@ -46,14 +47,16 @@ function PackageCard(props: PackageCardProps) {
   const state = packageStatus({ view: pkg, isStarting: busy, isLocked: !canBuildPackage })
   const { tone, word } = packageStatusBadges[state]
   const exceptions = state === 'eligible' ? packageExceptionCount(pkg) : 0
-  return <section id="files-package-card" className="panel" aria-labelledby="files-package-title" data-package-card-state={state}>
+  const target = resolveFabricationTarget(props.project.design)
+  return <section id="files-package-card" className="panel" aria-labelledby="files-package-title" data-package-card-state={state} data-package-scope={target.scope}>
     <div className="panel-header"><div className="files-package-heading">
-      <h3 id="files-package-title">PCBWay package</h3>
+      <h3 id="files-package-title">Manufacturing package</h3>
       <span className="badge" data-status={tone} data-variant="tag">{word}</span>
       {exceptions > 0 && <span className="muted">{exceptions} {exceptions === 1 ? 'exception' : 'exceptions'}</span>}
       {state === 'locked' && openBlockerCount > 0 && <span id="files-package-open-count" className="muted">{blockerCountText(openBlockerCount)}</span>}
     </div></div>
-    {state === 'eligible' && <PackageDownloads pkg={pkg} onDownload={props.onDownload} />}
+    <p id="files-package-target" className="muted"><MetaRow items={fabricationSummaryItems(target, { includeDefault: true })} /></p>
+    {state === 'eligible' && <PackageDownloads pkg={pkg} target={target} onDownload={props.onDownload} />}
     {state === 'locked' && <div className="files-package-actions"><button id="files-open-checks" className="btn" data-variant="primary" type="button" onClick={() => props.onOpenChecks?.('package')}>Resolve in Checks</button></div>}
     {state === 'ready' && <PackageBuild {...props} />}
   </section>

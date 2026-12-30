@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 GROUPS = {
     "built-board": "Needs the built board",
     "measurement": "Needs a measurement",
-    "vendor": "Needs a vendor answer",
+    "vendor": "Needs a manufacturer answer",
     "owner": "Needs the project owner",
     "review": "Needs a reviewer",
     "design": "Needs a design change",
@@ -17,7 +17,7 @@ OTHER = {
     "routing": "routing", "simulation_spec": "simulation", "simulation": "simulation",
     "width": "board size", "height": "board size", "layers": "layers", "constraints": "constraints",
     "rules": "rules", "schematic_groups": "schematic groups", "autoroute": "automatic routing",
-    "non_programmable": "chips without firmware", "silkscreen": "labels",
+    "non_programmable": "chips without firmware", "silkscreen": "labels", "fabrication": "manufacturing target",
 }
 FIRMWARE = {
     "pass": "pass, emulated", "exception": "pass with exceptions", "fail": "failed",

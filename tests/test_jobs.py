@@ -63,8 +63,8 @@ def test_refreshed_withdraws_older_revisions_without_reading_jobs(monkeypatch):
     jobs = Jobs(None)
     calls = []
     rows = [{"id": str(i), "revision": str(i), "kind": "manufacturing", "created_at": "2020",
-             "gate": {"status": "eligible", "submission_files": ["pcbway-submission.zip"]},
-             "files": ["pcbway-submission.zip"]} for i in range(3)]
+             "gate": {"status": "eligible", "submission_files": ["manufacturing-submission.zip"]},
+             "files": ["manufacturing-submission.zip"]} for i in range(3)]
     monkeypatch.setattr(jobs, "get", lambda name, identifier: calls.append(identifier) or rows[int(identifier)])
     result = jobs.refreshed({"name": "project", "history": ["2", "1", "0"], "jobs": rows})
     assert calls == ["2"]
@@ -113,8 +113,8 @@ def test_refreshed_preserves_blocked_and_withdraws_malformed_eligible_jobs(key, 
     blocked = {"id": "blocked", "kind": "manufacturing", "revision": "rev", "created_at": "1",
                "gate": {"status": "blocked"}, key: value}
     eligible = {"id": "eligible", "kind": "manufacturing", "revision": "rev", "created_at": "1",
-                "gate": {"status": "eligible", "submission_files": ["pcbway-submission.zip"]},
-                "files": ["pcbway-submission.zip"], key: value}
+                "gate": {"status": "eligible", "submission_files": ["manufacturing-submission.zip"]},
+                "files": ["manufacturing-submission.zip"], key: value}
     monkeypatch.setattr(jobs, "get", lambda *_: pytest.fail("malformed job was read"))
     result = jobs.refreshed({"name": "project", "jobs": [blocked, eligible]})
     assert result["jobs"][0] is blocked
@@ -209,6 +209,8 @@ def test_rerun_replaces_files_without_changing_open_handle(tmp_path, monkeypatch
 def test_submission_download_requires_current_complete_evidence(tmp_path, monkeypatch):
     import hashlib
 
+    from tracecad.fabrication import target_of
+
     store = Store(tmp_path)
     jobs = Jobs(store)
     design = {"components": []}
@@ -221,14 +223,14 @@ def test_submission_download_requires_current_complete_evidence(tmp_path, monkey
     job = jobs.submit("project", store.revision, "manufacturing")
     folder = store.job_dir("project", job["id"])
     (folder / "files").mkdir()
-    archive = folder / "files" / "pcbway-submission.zip"
+    archive = folder / "files" / "manufacturing-submission.zip"
     archive.write_bytes(b"fixture")
-    steps = ["checks", "simulation", "firmware", "pcbway_rules", "review_package", "submission_package"]
+    steps = ["checks", "simulation", "firmware", "manufacturing_rules", "review_package", "submission_package"]
     gate = {"job_id": job["id"], "status": "eligible", "revision": store.revision,
             "steps": [{"id": key, "status": "pass", "revision": store.revision} for key in steps],
             "blockers": [], "submission_files": [archive.name],
             "submission_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
-            "firmware": firmware["evaluation"], "firmware_binding": firmware}
+            "firmware": firmware["evaluation"], "firmware_binding": firmware, "fabrication": target_of(design)}
     job.update(status="ready", files=[archive.name], gate=gate)
     metadata = folder / "job.json"
     metadata.write_text(json.dumps(job))
@@ -258,11 +260,22 @@ def test_submission_download_requires_current_complete_evidence(tmp_path, monkey
         jobs.file("project", job["id"], archive.name)
 
 
+def test_job_files_filter_out_unsupported_archive_names(tmp_path):
+    store = Store(tmp_path)
+    jobs = Jobs(store)
+    job = jobs.submit("project", store.revision, "preview")
+    folder = store.job_dir("project", job["id"])
+    job.update(status="ready", files=["schematic.svg", "retired-review.zip", "retired-submission.zip"])
+    (folder / "job.json").write_text(json.dumps(job))
+    assert jobs.get("project", job["id"])["files"] == ["schematic.svg"]
+
+
 def test_legacy_garage_submission_rechecks_current_policy(tmp_path, monkeypatch):
     import hashlib
 
     from tracecad import lab
     from tracecad.circuits.garage import model as garage_model
+    from tracecad.fabrication import target_of
     from tracecad.qualification import design_digest
 
     store = Store(tmp_path)
@@ -279,7 +292,7 @@ def test_legacy_garage_submission_rechecks_current_policy(tmp_path, monkeypatch)
     folder = store.job_dir("project", job["id"])
     files = folder / "files"
     files.mkdir()
-    archive = files / "pcbway-submission.zip"
+    archive = files / "manufacturing-submission.zip"
     archive.write_bytes(b"fixture")
     checks = [{"name": name, "status": "pass"} for name in
               ("Source handover", "Handover continuity", "Command pulse width")]
@@ -290,12 +303,12 @@ def test_legacy_garage_submission_rechecks_current_policy(tmp_path, monkeypatch)
     report = {"revision": store.revision, "design_sha256": design_digest(design), "profile": "garage",
               "passed": True, "blockers": [], "runs": runs}
     path = files / "simulation.json"
-    steps = ["checks", "simulation", "firmware", "pcbway_rules", "review_package", "submission_package"]
+    steps = ["checks", "simulation", "firmware", "manufacturing_rules", "review_package", "submission_package"]
     gate = {"job_id": job["id"], "status": "eligible", "revision": store.revision,
             "steps": [{"id": key, "status": "pass", "revision": store.revision} for key in steps],
             "blockers": [], "submission_files": [archive.name],
             "submission_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
-            "firmware": firmware["evaluation"], "firmware_binding": firmware}
+            "firmware": firmware["evaluation"], "firmware_binding": firmware, "fabrication": target_of(design)}
     job.update(status="ready", files=[archive.name], gate=gate)
     metadata = folder / "job.json"
 

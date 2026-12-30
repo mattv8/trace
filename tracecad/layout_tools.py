@@ -4,10 +4,19 @@ from typing import Annotated, Literal
 
 from pydantic import Strict
 
+from .engine import FabricationProfile, FabricationScope
 from .identity import context
 
 
 def register_tools(expose, store, jobs) -> None:
+    @expose
+    def pcb_fabrication(name: str, expected: str, profile: FabricationProfile, scope: FabricationScope,
+                        vendor: str | None = None) -> dict:
+        """Save the manufacturing target as a new project revision."""
+        from . import fabrication
+
+        return fabrication.save_target(store, jobs, name, expected, profile, scope, vendor)
+
     @expose
     def pcb_capabilities() -> dict:
         """Read this before you place or route: Trace's copper rules (track widths, clearances, vias, board edge, which

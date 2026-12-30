@@ -1,4 +1,4 @@
-import type { Component, Finding, Job, Project, ProjectNote, ProjectSummary, Release, ReleaseDecisionKind, ReleaseDecisionsView, SystemNotes, SystemNotesText } from './types'
+import type { Component, FabricationProfile, FabricationScope, Finding, Job, Project, ProjectNote, ProjectSummary, Release, ReleaseDecisionKind, ReleaseDecisionsView, SystemNotes, SystemNotesText } from './types'
 import type { LabAnyRun, LabInfo, LabResultSummary, LabRun, LabRunAnswer, LabRunDetail, LabRunList, LabRunRequest, LabStoredResult } from './lab'
 import type { FirmwareEvidenceView, PinTraceView } from './labFirmware'
 import { parseFirmwareEvidence, parsePinTrace } from './labFirmwareGuard'
@@ -183,6 +183,8 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
     onboarding: async (): Promise<OnboardingInfo> => (await request('/api/onboarding')).json(),
     projects: async (): Promise<ProjectSummary[]> => (await request('/api/projects')).json(),
     project: async (name: string, revision?: string): Promise<Project> => (await request(`${projectPath(name)}${revision ? `/revisions/${encodeURIComponent(revision)}` : ''}`)).json(),
+    updateFabrication: async (name: string, body: { expected: string; profile: FabricationProfile; scope: FabricationScope; vendor?: string | null }, signal?: AbortSignal): Promise<Project> =>
+      (await request(`${projectPath(name)}/fabrication`, { method: 'POST', body: JSON.stringify({ expected: body.expected, profile: body.profile, scope: body.scope, vendor: body.profile === 'generic' ? (body.vendor?.trim() || null) : null }), ...(signal ? { signal } : {}) })).json(),
     boardCandidates: async (name: string, revision: string): Promise<import('./BoardCandidates').BoardCandidate[]> => ((await (await request(`${projectPath(name)}/board-candidates?revision=${encodeURIComponent(revision)}`)).json()) as { candidates: import('./BoardCandidates').BoardCandidate[] }).candidates,
     projectReview: async (name: string, revision: string, signal?: AbortSignal): Promise<ProjectReview> =>
       (await request(`${projectPath(name)}/review?revision=${encodeURIComponent(revision)}`, signal ? { signal } : {})).json(),

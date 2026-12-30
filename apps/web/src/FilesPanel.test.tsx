@@ -18,7 +18,7 @@ const render = (jobs: Job[], withPackage = false, history = [revision], canWrite
 const view = (overrides: Partial<PackageView> = {}): PackageView => ({
   state: 'idle', summary: '', jobId: 'package-job', steps: [], blockers: [], submissionFiles: [], reviewFiles: [], ...overrides,
 })
-const eligible = view({ state: 'eligible', submissionFiles: ['pcbway-submission.zip'], reviewFiles: ['pcbway-review.zip'] })
+const eligible = view({ state: 'eligible', submissionFiles: ['manufacturing-submission.zip'], reviewFiles: ['manufacturing-review.zip'] })
 type CardOptions = Partial<ComponentProps<typeof FilesPanel>>
 const panel = (options: CardOptions = {}) => <FilesPanel project={projectWith([job('design', ['pcb.svg'])])} pkg={view()} requestedRevision={revision} busy={false} canWrite onDownload={() => {}} {...options} />
 const renderCard = (options: CardOptions = {}) => renderToStaticMarkup(panel(options)).match(/<section id="files-package-card"[\s\S]*?<\/section>/)?.[0] ?? ''
@@ -48,7 +48,7 @@ function click(options: CardOptions, matches: (props: ElementProps) => boolean) 
   button?.props.onClick?.()
 }
 
-describe('PCBWay package card', () => {
+describe('Manufacturing package card', () => {
   it('is left out without a package view', () => {
     expect(renderCard({ pkg: null })).toBe('')
   })
@@ -56,12 +56,41 @@ describe('PCBWay package card', () => {
   it('offers only the submission download when eligible', () => {
     const html = renderCard({ pkg: eligible })
     expect(html).toContain('<span class="badge" data-status="pass" data-variant="tag">Ready</span>')
-    expect(html).toContain('Download pcbway-submission.zip')
-    expect(html).toContain('Trace places no order.')
+    expect(html).toContain('Download manufacturing-submission.zip')
+    expect(html).toContain('Trace places no order. Verify the package before fabrication.')
     expect(html).not.toContain('Prototype only')
-    expect(html).not.toContain('pcbway-review.zip')
+    expect(html).not.toContain('manufacturing-review.zip')
     expect(html.match(/<button/g)).toHaveLength(1)
-    expect(renderCard({ pkg: eligible, disabled: true })).toContain('Download pcbway-submission.zip')
+    expect(renderCard({ pkg: eligible, disabled: true })).toContain('Download manufacturing-submission.zip')
+  })
+
+  it('states the manufacturing target and marks the default one', () => {
+    const html = renderCard({ pkg: eligible })
+    expect(html).toContain('data-package-scope="assembly"')
+    const target = html.match(/<p id="files-package-target"[\s\S]*?<\/p>/)?.[0] ?? ''
+    expect(target).toContain('<span>Generic</span>')
+    expect(target).toContain('<span>Fabrication &amp; assembly</span>')
+    expect(target).toContain('<span>Default</span>')
+  })
+
+  it('names the vendor of a generic target without the default marker', () => {
+    const base = projectWith([])
+    const project = { ...base, design: { ...base.design, fabrication: { profile: 'generic' as const, scope: 'bare_board' as const, vendor: 'Acme Boards' } } }
+    const html = renderCard({ pkg: eligible, project })
+    expect(html).toContain('data-package-scope="bare_board"')
+    const target = html.match(/<p id="files-package-target"[\s\S]*?<\/p>/)?.[0] ?? ''
+    expect(target).toContain('<span>Generic</span>')
+    expect(target).toContain('<span>Acme Boards</span>')
+    expect(target).toContain('<span>Bare board</span>')
+    expect(target).not.toContain('Default')
+  })
+
+  it('says which profile an eligible package was checked against, never a vendor confirmation', () => {
+    const base = projectWith([])
+    const project = { ...base, design: { ...base.design, fabrication: { profile: 'pcbway' as const, scope: 'assembly' as const, vendor: null } } }
+    const html = renderCard({ pkg: eligible, project })
+    const disclaimer = html.match(/<p id="files-package-disclaimer"[\s\S]*?<\/p>/)?.[0] ?? ''
+    expect(disclaimer).toContain('Checked against Trace&#x27;s PCBWay profile, not confirmed by PCBWay.')
   })
 
   it('shows the number of exceptions on a ready package', () => {
@@ -78,14 +107,14 @@ describe('PCBWay package card', () => {
 
   it('withholds build and download while decisions load or fail', () => {
     for (const state of ['idle', 'eligible'] as const) {
-      const loading = renderCard({ pkg: view({ state, decisionStatus: 'loading', submissionFiles: ['pcbway-submission.zip'] }) })
+      const loading = renderCard({ pkg: view({ state, decisionStatus: 'loading', submissionFiles: ['manufacturing-submission.zip'] }) })
       expect(loading).toContain('Checking…')
       expect(loading).not.toContain('<button')
-      const error = renderCard({ pkg: view({ state, decisionStatus: 'error', submissionFiles: ['pcbway-submission.zip'] }) })
+      const error = renderCard({ pkg: view({ state, decisionStatus: 'error', submissionFiles: ['manufacturing-submission.zip'] }) })
       expect(error).toContain('Locked')
       expect(error).toContain('Resolve in Checks')
-      expect(error).not.toContain('Download pcbway-submission.zip')
-      expect(error).not.toContain('Build PCBWay package')
+      expect(error).not.toContain('Download manufacturing-submission.zip')
+      expect(error).not.toContain('Build manufacturing package')
     }
   })
 
@@ -97,13 +126,13 @@ describe('PCBWay package card', () => {
 
   it('downloads the package from its own job', () => {
     const onDownload = vi.fn()
-    click({ pkg: eligible, onDownload }, props => props['data-package-file'] === 'pcbway-submission.zip')
-    expect(onDownload).toHaveBeenCalledExactlyOnceWith('package-job', 'pcbway-submission.zip')
+    click({ pkg: eligible, onDownload }, props => props['data-package-file'] === 'manufacturing-submission.zip')
+    expect(onDownload).toHaveBeenCalledExactlyOnceWith('package-job', 'manufacturing-submission.zip')
   })
 
   it('names the prototype limit of a first article', () => {
-    const html = renderCard({ pkg: { ...eligible, release: 'first_article', submissionFiles: ['pcbway-first-article.zip'] } })
-    expect(html).toContain('Download pcbway-first-article.zip')
+    const html = renderCard({ pkg: { ...eligible, release: 'first_article', submissionFiles: ['manufacturing-first-article.zip'] } })
+    expect(html).toContain('Download manufacturing-first-article.zip')
     expect(html).toContain('Prototype only — not for production.')
   })
 
@@ -116,7 +145,7 @@ describe('PCBWay package card', () => {
   })
 
   it.each<[string, CardOptions, string]>([
-    ['a blocked gate', { pkg: view({ state: 'blocked', reviewFiles: ['pcbway-review.zip'] }) }, 'Locked'],
+    ['a blocked gate', { pkg: view({ state: 'blocked', reviewFiles: ['manufacturing-review.zip'] }) }, 'Locked'],
     ['a closed build', { canBuildPackage: false }, 'Locked'],
     ['blockers', { canBuildPackage: false, openBlockerCount: 3 }, 'Locked</span><span id="files-package-open-count" class="muted">3 blockers'],
     ['one blocker', { canBuildPackage: false, openBlockerCount: 1 }, 'Locked</span><span id="files-package-open-count" class="muted">1 blocker<'],
@@ -128,14 +157,14 @@ describe('PCBWay package card', () => {
     expect(html.match(/<button/g)).toHaveLength(1)
     expect(html.match(/data-variant="primary"/g)).toHaveLength(1)
     expect(html).not.toContain('Build')
-    expect(html).not.toContain('pcbway-review.zip')
+    expect(html).not.toContain('manufacturing-review.zip')
   })
 
   it('builds a production package when nothing is open', () => {
     for (const state of ['idle', 'stale'] as const) {
       const html = renderCard({ pkg: view({ state }), canBuildPackage: true, openBlockerCount: 2 })
       expect(html).toContain('<span class="badge" data-status="info" data-variant="tag">Ready to build</span>')
-      expect(html).toContain('Build PCBWay package')
+      expect(html).toContain('Build manufacturing package')
       expect(html).not.toContain('disabled')
       expect(html).not.toContain('2 blockers')
     }
@@ -217,7 +246,7 @@ describe('FilesPanel', () => {
     expect(render([invalid])).not.toContain('Earlier owner sign-offs')
   })
   it('merges runs without picker and preserves heading and source hooks', () => {
-    const html = render([job('new', ['pcb.svg', 'pcb-F_Cu.svg']), job('old', ['pcb.svg', 'schematic.svg', 'pcbway-submission.zip'])])
+    const html = render([job('new', ['pcb.svg', 'pcb-F_Cu.svg']), job('old', ['pcb.svg', 'schematic.svg', 'manufacturing-submission.zip'])])
     expect(html).toContain('aria-labelledby="files-title"')
     expect(html).toContain('id="files-title" class="page-title sr-only" tabindex="-1"')
     expect(html).toContain('<h3>Design files</h3>')
@@ -225,7 +254,7 @@ describe('FilesPanel', () => {
     expect(html).toContain('data-file-name="pcb.svg" data-job-id="new"')
     expect(html).toContain('data-file-name="schematic.svg" data-job-id="old"')
     expect(html.match(/data-file-name="pcb.svg"/g)).toHaveLength(1)
-    expect(html).not.toContain('pcbway-submission.zip')
+    expect(html).not.toContain('manufacturing-submission.zip')
     for (const hook of ['popovertarget', 'id="job-list"', 'data-job-list-toggle', 'id="job-about"', 'data-job-row', 'data-job-kind']) expect(html).not.toContain(hook)
     const design = html.match(/<section class="job-file-group" data-file-group="design">[\s\S]*?<\/section>/)?.[0] ?? ''
     expect(design).toContain('schematic.svg')
@@ -235,7 +264,7 @@ describe('FilesPanel', () => {
   })
 
   it('keeps group headings to a label and count unless the source failed', () => {
-    const manufacturing = (status: Job['status']): Job => ({ ...job('manufacture', ['board.gbr', 'pcbway-review.zip']), kind: 'manufacturing', status })
+    const manufacturing = (status: Job['status']): Job => ({ ...job('manufacture', ['board.gbr', 'manufacturing-review.zip']), kind: 'manufacturing', status })
     const heading = (status: Job['status']) => render([manufacturing(status)], true).match(/data-file-group="manufacturing"><h4[^>]*>([\s\S]*?)<\/h4>/)?.[1]
     const labelAndCount = '<span>Manufacturing</span><span class="badge" data-status="neutral" data-variant="count">1</span>'
     expect(heading('ready')).toBe(labelAndCount)
@@ -244,9 +273,9 @@ describe('FilesPanel', () => {
   })
 
   it('leaves package archives out of the design files', () => {
-    const archives: Job = { ...job('manufacture', ['pcbway-review.zip', 'pcbway-submission.zip', 'pcbway-first-article.zip']), kind: 'manufacturing', status: 'partial' }
+    const archives: Job = { ...job('manufacture', ['manufacturing-review.zip', 'manufacturing-submission.zip', 'manufacturing-first-article.zip']), kind: 'manufacturing', status: 'partial' }
     const html = render([archives, job('design', ['pcb.svg'])], true)
-    expect(html).not.toContain('pcbway-')
+    expect(html).not.toContain('manufacturing-')
     expect(html).not.toContain('data-file-group="manufacturing"')
     expect(html).toContain('data-file-name="pcb.svg"')
     expect(render([archives], true)).toContain('No files available.')

@@ -6,6 +6,17 @@ import re
 import zipfile
 from pathlib import Path
 
+from .fabrication import (
+    CHECKLIST,
+    FIRST_ARTICLE_SUBMISSION,
+    REQUIRED_STEPS,
+    REVIEW_ARCHIVE,
+    STEP_ID,
+    SUBMISSION,
+    excluded_components,
+    target_of,
+)
+
 
 def _digest(path: Path) -> str:
     digest = hashlib.sha256()
@@ -16,7 +27,7 @@ def _digest(path: Path) -> str:
 
 
 REVIEW_NAMES = frozenset({
-    "design.json", "simulation.json", "firmware-qualification.json", "pcbway-checklist.md", "erc.json", "drc.json", "parity.json",
+    "design.json", "simulation.json", "firmware-qualification.json", CHECKLIST, "erc.json", "drc.json", "parity.json",
     "schematic.svg", "pcb.svg", "board.kicad_pcb", "top.png", "board.glb", "position.csv",
     "bom.csv", "assembly.pdf", "board.step", "board.drl", "board-PTH.drl", "board-NPTH.drl",
 })
@@ -48,13 +59,9 @@ def package_review(directory: Path, findings: list[dict]) -> None:
     }
     manifest_path = directory / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
-    with zipfile.ZipFile(directory / "pcbway-review.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+    with zipfile.ZipFile(directory / REVIEW_ARCHIVE, "w", zipfile.ZIP_DEFLATED) as archive:
         for path in [*files, manifest_path]:
             archive.write(path, path.name)
-
-
-SUBMISSION = "pcbway-submission.zip"
-FIRST_ARTICLE_SUBMISSION = "pcbway-first-article.zip"
 
 
 def _approval_reasons(design: dict, revision: str, approval: object) -> list[str]:
@@ -76,7 +83,7 @@ def _has_native_reports(directory: Path) -> bool:
 
 
 def _native_checks(directory: Path, findings: list[dict]) -> dict:
-    from .pcbway import _read_json
+    from .fabrication import _read_json
     from .worker import report_findings
 
     unknown = {"state": "unknown", "erc": None, "drc": None, "parity": None}
@@ -199,7 +206,7 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
             firmware: dict | None = None, *, first_article: dict | None = None,
             decisions: dict | None = None) -> dict:
     """Produce review evidence even when the simulation or a fabrication check fails."""
-    from .pcbway import (
+    from .fabrication import (
         _evidence_reason,
         _firmware_reasons,
         _firmware_summary,
@@ -287,7 +294,7 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
                     for reason in firmware_reasons)
     required = required_evidence(design)
     evidence_reasons = {_evidence_reason(item["id"]): item["id"] for item in required}
-    blockers.extend({"code": "pcbway_blocked", "message": reason, "step": "pcbway_rules",
+    blockers.extend({"code": "manufacturing_blocked", "message": reason, "step": STEP_ID,
                      **({"evidence": evidence_reasons[reason]} if reason in evidence_reasons else {})}
                     for reason in file_reasons)
     submission_name = FIRST_ARTICLE_SUBMISSION if prototype else SUBMISSION
@@ -313,7 +320,7 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
         ("checks", "Checks gate", not checks),
         ("simulation", "Simulation", simulation_passed),
         ("firmware", "Firmware qualification", not firmware_reasons),
-        ("pcbway_rules", "PCBWay files", not file_reasons),
+        (STEP_ID, "Manufacturing rules", not file_reasons),
         ("review_package", "Review package", True),
         ("submission_package", "Submission package", eligible),
     ]
@@ -354,10 +361,10 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
         "advisories": advisories,
         "advisory_actions": advisory_actions,
         "native_checks": native_checks,
-        "excluded": sorted(component["ref"] for component in design.get("components", [])
-                           if component.get("assembly") == "board-only"),
+        "fabrication": target_of(design),
+        "excluded": excluded_components(design),
         "required_evidence": required if prototype else [],
-        "review_files": ["pcbway-review.zip", "simulation.json", "pcbway-checklist.md", "manifest.json"]
+        "review_files": [REVIEW_ARCHIVE, "simulation.json", CHECKLIST, "manifest.json"]
                         + (["firmware-qualification.json"] if firmware is not None else []),
         "submission_files": [submission_name] if eligible else [],
         "submission_sha256": _digest(submission) if eligible else None,
@@ -374,7 +381,7 @@ def step_cleared(step: dict) -> bool:
 def verify_first_article(directory: Path, design: dict, revision: str, gate: dict, *,
                          archive_digest: str | None = None) -> None:
     """Revalidate the archived first-article evidence; caller validates owner approval."""
-    from .pcbway import (
+    from .fabrication import (
         _artifact_reasons,
         _evidence_reasons,
         _firmware_reasons,
@@ -388,7 +395,7 @@ def verify_first_article(directory: Path, design: dict, revision: str, gate: dic
         report_path = directory / "simulation.json"
         report = _read_json(report_path, reject_duplicates=True)
         steps = gate.get("steps")
-        expected_steps = {"checks", "simulation", "firmware", "pcbway_rules", "review_package", "submission_package"}
+        expected_steps = set(REQUIRED_STEPS)
         if (gate.get("release") != "first_article" or gate.get("revision") != revision
                 or gate.get("status") != "eligible" or gate.get("blockers") != []
                 or gate.get("submission_files") != [FIRST_ARTICLE_SUBMISSION]
@@ -405,9 +412,9 @@ def verify_first_article(directory: Path, design: dict, revision: str, gate: dic
                 or (_has_native_reports(directory) and _native_checks(directory, [])["state"] == "unknown")
                 or _simulation_reasons(directory, design, revision, report, first_article=True)
                 or _firmware_reasons(design, revision, gate.get("firmware_binding"))
-                or _evidence_reasons(_resolved_evidence(design))
-                or gate.get("excluded") != sorted(component["ref"] for component in design.get("components", [])
-                                                  if component.get("assembly") == "board-only")
+                or gate.get("fabrication") != target_of(design)
+                or _evidence_reasons(design, _resolved_evidence(design))
+                or gate.get("excluded") != excluded_components(design)
                 or _artifact_reasons(directory, design)):
             raise ValueError("invalid first-article evidence")
         binding = gate.get("firmware_binding")
