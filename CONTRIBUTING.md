@@ -30,7 +30,7 @@ docker compose -f docker/docker-compose.dev.yml exec web tracecad accounts boots
 ```
 
 Open http://localhost:8300. Vite reloads UI changes; Compose restarts web and
-worker for Python or example changes and rebuilds them when dependencies change.
+all worker roles for Python or example changes and rebuilds them when dependencies change.
 Stop it with the corresponding task or
 `docker compose -f docker/docker-compose.dev.yml down`; adding `-v` deletes its
 data.
@@ -130,7 +130,8 @@ serve the seeded store on port 18300 and run
 Chromium and WebKit installations.
 
 To run the firmware stack test locally, install `jq`, build a local image and run
-`STACK_IMAGE=local-image tests/stack/run.sh FIRMWARE_DIRECTORY`. The
+`STACK_IMAGE=local-image uv run --frozen bash tests/stack/run.sh FIRMWARE_DIRECTORY`
+so that the HTTP client uses the project's Python. The
 directory must contain `lab-diagnostic`, `lab-analog` and `lab-analog-16mb`
 subdirectories with the built `bootloader.bin`, `partitions.bin` and
 `firmware.bin` files.
@@ -209,10 +210,10 @@ tags, but not move or delete them.
    reused image, keep the link to the run that smoke-tested that digest.
 2. On an authorized deployment, look up the image by its verified digest
    reference. Compare its local image ID with the `Image` field of the running
-   worker and each emulator. A matching `latest` tag alone cannot tell you
+   web service, all workers and each emulator. A matching `latest` tag alone cannot tell you
    which image a container started from.
 3. For matching containers, compare the settings with the release's
-   `docker-compose.yml`. Check that networking is disabled,
+   `docker-compose.yml`. Check that worker and emulator networking is disabled,
    the root filesystem is read-only, all capabilities are dropped and
    `no-new-privileges` is set. Compare memory, CPU and process limits too.
 4. Record differences and any checks you could not make. Keep credentials

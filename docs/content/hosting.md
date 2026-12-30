@@ -27,6 +27,8 @@ Open [localhost:8300](http://localhost:8300) and sign in. For remote access, con
 
 Back up both volumes before replacing the Compose file or pulling a release. Follow the [update and restore procedures](https://github.com/mattv8/trace/blob/development/docs/hosting.md#update), including any one-time upgrade steps that apply to your installation.
 
+The current Compose stack has separate CAD, simulation and firmware workers. Keep the Compose file and image from the same release, and stop all writers when backing up or restoring.
+
 ## Next
 
 - [Connect your agent](/docs/connect/)

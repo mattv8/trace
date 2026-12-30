@@ -1,7 +1,7 @@
 # Hosting Trace
 
 Run one Compose stack for a site with invitations and optional GitHub access requests. Web handles the browser, API,
-MCP and Lab; an offline worker shares `trace-data` with web. PostgreSQL stores
+MCP and Lab; offline workers share `trace-data` with web. PostgreSQL stores
 accounts and permissions in the private `identity-data` volume.
 
 ## Install
@@ -65,6 +65,14 @@ For subsequent updates, [back up both volumes](#back-up-and-restore-both-volumes
 before changing the Compose file or `.env`: a pull can bring in an account
 migration. Replace `docker-compose.yml` with the file from the newest release
 and reapply other local customizations. The file follows `:latest`.
+
+An older Compose file without the two new workers still runs the combined roles
+after an image-only update. Replace the file to separate them. Once you use
+the separate workers, **do not switch back to combined commands on the same
+store**: the combined server cannot pick up queued simulations or settle pending
+usage records. To go back, restore both volumes and the matching Compose file
+and image from the pre-upgrade backup.
+
 **If you restored a backup, first [remove its image setting](#select-the-backup-image-for-a-restore)**,
 or the site silently stays on the restored image. Then run:
 
@@ -147,8 +155,8 @@ Until then, `TRACE_EMULATORS` in `.env` has no effect:
 The steps, for files from v0.25.0 on:
 
 1. Wait until no firmware run works, because the upgrade ends it. Then
-   [back up both volumes](#back-up-and-restore-both-volumes). This stops `web` and
-   `worker`, and keeps the old file and the name of the old image.
+   [back up both volumes](#back-up-and-restore-both-volumes). This stops all writers
+   in the installed file, and keeps the old file and the name of the old image.
 2. Replace `docker-compose.yml` with the file of the release that you install, from
    `https://raw.githubusercontent.com/mattv8/trace/<tag>/docker-compose.yml`. Keep `.env`
    and the name of the directory, and carry over your own changes to the file. If `.env`
@@ -187,7 +195,7 @@ in the directory of the stack. Then select **Edit**,
 replace the Compose file, leave `.env` and the name of the stack as they are, and select
 **Save**. Select **Update** to pull the image, then **Edit** and **Deploy**. Dockge adds
 `--remove-orphans` by itself. The second **Edit** is needed because **Update** only pulls
-while `web` and `worker` are stopped.
+while the writers are stopped.
 
 **To go back**, [restore the backup](#restore-the-live-site) with its image and Compose
 file. The image and the file have to be of the same release: with the new file, an image
@@ -258,13 +266,15 @@ that names the old service or variables.
 
 Stop writes from all clients, operators and workers. Before changing the Compose
 file or `.env`, run these commands in the deployment directory and keep the
-resulting files together in a protected backup location:
+resulting files together in a protected backup location. If your installed file
+has only the original `worker`, omit `sim-worker firmware-worker` from `stop`
+and `start`:
 
 ```sh
 umask 077
 backup="backup-$(date +%Y%m%d-%H%M%S)"
 mkdir "$backup" &&
-docker compose stop web worker &&
+docker compose stop web worker sim-worker firmware-worker &&
 docker inspect "$(docker compose ps -aq web)" --format '{{.Image}}' > "$backup/image-id.txt" &&
 docker image inspect "$(cat "$backup/image-id.txt")" --format '{{index .RepoDigests 0}}' > "$backup/image-digest.txt" &&
 cp .env docker-compose.yml "$backup/" &&
@@ -275,10 +285,11 @@ echo "Backup complete: $backup"
 
 Continue only if it prints `Backup complete`, then copy the new directory to a
 protected location. Recording the digest requires an image pulled from a registry.
-Web and worker remain stopped. For an ordinary backup, resume them with
-`docker compose start web worker`; `start` does not apply a pending update.
+Web and all three workers remain stopped. For an ordinary backup, resume them with
+`docker compose start web worker sim-worker firmware-worker`; `start` does not apply a pending update.
 For an upgrade, leave writers stopped through the switch. For an
-older Compose file, use its database service name (`identity-db`) for the dump
+older Compose file, stop and start only the writer services named in that file,
+use its database service name (`identity-db`) for the dump if applicable,
 and keep its `TRACE_IMAGE` setting, if it has one.
 
 ### Select the backup image for a restore
@@ -304,7 +315,7 @@ services=$(docker compose config --services | grep -vxE 'db|identity-db') &&
 } > compose.override.yml
 ```
 
-It names `web`, `worker` and every service of the restored file that starts with `emulator`.
+It names every image service in the restored file, including all worker roles and emulators.
 
 **Before returning to the latest release, undo this**, or the site silently stays
 on the restored image. Delete the override only if you created it for the
@@ -363,7 +374,7 @@ docker compose config --format json | jq -r '.volumes[].name'
 
 [Select the backup image](#select-the-backup-image-for-a-restore) before any
 `up` or `run`. The printed volumes are `trace-data` and `identity-data`, which
-hold the data the backup restores, and what `worker` shares with the emulators:
+hold the data the backup restores, and what `firmware-worker` (formerly `worker`) shares with the emulators:
 `emulators`, or `firmware-runs`, `firmware-runs-2` and so on in an older file. These hold
 nothing to keep. Remove `trace-data` and
 `identity-data` with `docker volume rm` (with the project prefix Compose prints),
@@ -377,7 +388,7 @@ docker compose up -d --wait
 ```
 
 For an older backup, substitute its database service name in these commands.
-If a step fails, web and worker stay stopped. Remove both volumes again and
+If a step fails, web and the workers stay stopped. Remove both volumes again and
 repeat the load after fixing the cause.
 
 ## Upgrade from the gateway layout
@@ -434,7 +445,7 @@ Accounts start without system notes. If the workspace has some, copy their text
 from **System notes…** before you stop `web`, and paste it there after you have signed
 in. The old text stays in `system-notes/workspace` and accounts don't read it.
 
-Stop web and worker, back up `trace-data`, and keep the same Compose project
+Stop web and all workers in the installed file, back up `trace-data`, and keep the same Compose project
 name. Remove `TRACE_TOKEN` and `TRACE_TOKEN_FILE`, then follow the Quick Start
 through administrator bootstrap. Existing projects remain hidden until an
 operator assigns each one:
@@ -450,14 +461,14 @@ and history. Treat local CLI and stdio access to the volume as privileged.
 ## Firmware runs
 
 Firmware Lab runs firmware in the `emulator` containers, which are separate from
-`web` and `worker`. Each one runs the patched QEMU for one firmware at a time, so as
+`web` and the workers. Each one runs the patched QEMU for one firmware at a time, so as
 many runs work side by side as there are emulators: seven, unless you
 [change the number](#add-emulators).
 
 An emulator has no network, no Docker socket and no project data. The files of a run stay
 in the memory of its own container, where other emulators can't reach them. All emulators
-share the small volume `emulators` with `worker`. It holds only the sockets for talking to
-`worker`, and the emulators can't change it. The container ends after each run on purpose,
+share the small volume `emulators` with `firmware-worker`. It holds only the sockets for talking to
+that worker, and the emulators can't change it. The container ends after each run on purpose,
 and the restart policy starts it again with empty temporary storage, so nothing of one run
 is left for the next. That is why `docker compose ps` shows short uptimes for the emulators.
 
@@ -546,7 +557,7 @@ nothing, [replace your older Compose file](#upgrade-a-compose-file-without-trace
 first.
 
 1. Wait until no firmware run works; the Lab tab of each project lists its open runs. The
-   change replaces `worker`, which ends every run that works. Most are shown as
+   change replaces `firmware-worker`, which ends every run that works. Most are shown as
    interrupted. If its emulator stops first, a run ends with "The emulator stopped with an
    error. Start it again to retry." Either way it keeps what it recorded, but can't be
    continued. Runs that wait start afterwards, and `web` stays up.
@@ -615,11 +626,17 @@ services:
     image: trace:local
   worker:
     image: trace:local
+  sim-worker:
+    image: trace:local
+  firmware-worker:
+    image: trace:local
   emulator:
     image: trace:local
 ```
 
-For an update, build the image of the new release in the same way instead of pulling.
+For an older Compose file, name only the services present in that file, including
+each separately named emulator. For an update, build the image of the new release
+in the same way instead of pulling.
 
 An older Compose file is no way around building: with that of v0.44.0 the emulators do start
 under emulation, but most runs ended with "The emulator stopped with an error" in a test.
@@ -664,7 +681,7 @@ Without an emulator, a run is refused with "Firmware runs are not available on
 this server." Everything else keeps working. A run that waits ends as an error once no
 worker has seen it for 24 hours.
 
-A restart of `web` ends no firmware run. A restart or update of `worker` ends those that
+A restart of `web` ends no firmware run. A restart or update of `firmware-worker` ends those that
 work. They are shown as interrupted or, if an update stops their emulator first, with "The
 emulator stopped with an error. Start it again to retry." Both keep what they recorded, and
 runs that wait start afterwards. Look at the open runs, or wait, before you update.
@@ -678,18 +695,25 @@ stop or restart does not cause this pause.
 
 How long a simulation, a field calculation or a [firmware run](#firmware-runs) may take is a
 [setting of each project](simulation.md#long-simulations), 10 minutes by default, without
-an upper bound. What this means for `web` and its simulations:
+an upper bound. In the current Compose file, `sim-worker` runs hosted simulations;
+`worker` handles CAD and fields, and `firmware-worker` handles firmware. Each worker
+has its own limit of 2 CPUs, 2 GB memory and 256 processes. Older Compose files
+retain their combined worker behavior: install the Compose file matching the release.
+What this means for hosted simulations:
 
-- **Side by side:** `web` runs as many simulations at once as its processors and memory
+- **Side by side:** `sim-worker` runs as many simulations at once as its processors and memory
   allow, two with the supplied limits. The others wait. Long ones take turns.
-- **Memory:** the samples of one simulation may use half of the memory of `web`. A run that
+- **Memory:** the samples of one simulation may use half of the memory of `sim-worker`. A run that
   needs more ends with a message. With a higher `mem_limit` longer recordings fit.
 - **Disk:** a long simulation writes its samples to the project folder, in `lab-runs`, and
   ends if less than 1 GiB stays free and its own files take more than 64 MiB. The files go
   when it ends, except a report that could not be stored as a result: it stays for 24 hours.
   The currents for its fields move to `lab-fields`. A backup that is made meanwhile contains them and can be large.
-- **Updates:** a restart or update of `web` ends its running simulations. They are shown as
-  interrupted and have to be started again. Open the list of runs, or wait, before you update.
+- **Updates:** restarting `web` does not end running simulations. Restarting `sim-worker`
+  interrupts active simulations; start them again. Accepted simulations that have not
+  started survive a worker restart; abandoned queued work expires after 24 hours.
+  Up to 20 simulations per project can wait for their first turn. If the worker is unavailable, new submissions fail
+  temporarily.
 - **Reverse proxy:** a request for a simulation waits up to 25 seconds for its end, or a little longer
   while the database is busy, so the usual timeouts are enough.
 - **Going back:** Trace 0.40.0 and older open a project with a testbench of more than
@@ -722,7 +746,7 @@ projects; the page says how many go first. Owners and editors of its project can
 
 ## View logs
 
-Run `docker compose logs -f web worker` in the deployment directory. Each line
+Run `docker compose logs -f web worker sim-worker firmware-worker` in the deployment directory (omit roles absent from an older file). Each line
 has a timestamp, level, logger name, `request_id` and message. Lines outside a
 request show `request_id=-`. The request ID also appears on the uvicorn access
 line for that request.
