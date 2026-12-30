@@ -86,6 +86,135 @@ def _save_result(store, revision, settings, compiled, *, purpose="release", chec
     lab_results.remember(store, "board", revision, "page", json.dumps(report))
 
 
+@pytest.mark.parametrize(("step", "probe_count", "stage", "estimate", "cap"), [
+    (12.5e-6, 30, "preflight binary output estimate", "19443448", "16.0 MiB"),
+    (1e-6, 1, "preflight transient sample budget", "1000001", "100000"),
+])
+def test_reconciliation_scopes_qualification_budget_to_affected_cases(
+        tmp_path, step, probe_count, stage, estimate, cap):
+    from tracecad.lab_reconciliation import reconcile_release_simulation
+    from tracecad.sim.contracts import excess
+
+    design, revision = base_design(), "a" * 32
+    base = design["simulation_spec"]["testbenches"][0]
+    for i in range(probe_count):
+        ref = f"RX{i}"
+        design["components"].append({**design["components"][0], "ref": ref, "pins": {"1": f"N{i}", "2": "GND"}})
+        design["simulation_spec"]["bindings"][ref] = dict(design["simulation_spec"]["bindings"]["R1"])
+    wide = {**base, "id": "wide", "analysis": "tran", "duration_s": 0.98 if probe_count == 30 else 1.0,
+            "step_s": step, "solver": {"max_step_s": step},
+            "sources": [{"id": f"S{i}", "net": f"N{i}", "kind": "dc", "value": 1.0}
+                        for i in range(probe_count)],
+            "probes": [{"id": f"v{i}", "kind": "voltage", "net": f"N{i}"} for i in range(probe_count)],
+            "assertions": [{**base["assertions"][0], "probe": "v0", "effect": "tran"}],
+            "corners": [{"id": "nominal"}, {"id": "hot"}]}
+    design["simulation_spec"]["testbenches"].append(wide)
+    if probe_count == 30:
+        assert excess(wide) is None
+    store = _store(tmp_path)
+    for settings in ({"bench": "dc"}, {"bench": "wide", "corner": "nominal"}):
+        compiled = service.compile_report(design, settings)
+        assert compiled["status"] == "compiled", compiled.get("limitations")
+        _save_result(store, revision, settings, compiled)
+
+    result = reconcile_release_simulation(store, "board", design, revision)
+    prerequisites = {row["id"]: row for row in result["prerequisites"]}
+    budget = prerequisites["simulation-output-budget"]
+    assert budget["cases"] == ["wide/nominal", "wide/hot"]
+    assert budget["case_count"] == 2
+    assert budget["next_actor"] == "editor"
+    assert budget["applies_to"] == "both"
+    assert all(text in budget["cause"] for text in (stage, estimate, cap))
+    assert "coverage" not in prerequisites
+    cases = {f"{row['bench']}/{row['corner']}": row for row in result["cases"]}
+    assert cases["dc/nominal"]["status"] == "matched_pass"
+    assert cases["dc/nominal"]["allowance_exceeded"] is False
+    assert "reason" not in cases["dc/nominal"]
+    assert cases["wide/nominal"]["status"] == "matched_pass"
+    assert cases["wide/nominal"]["allowance_exceeded"] is True
+    assert all(text in cases["wide/nominal"]["reason"] for text in ("wide/nominal", stage, estimate, cap))
+    assert result["qualification_status"] == "not_run"
+    assert result["qualification_skipped"] == 3
+    gate = {"revision": revision, "steps": [{"id": "simulation", "status": "skipped",
+            "skipped": [{"cause": "budget", "cases": ["wide/nominal", "wide/hot"]}]}]}
+    result = reconcile_release_simulation(store, "board", design, revision, gate)
+    budget = next(row for row in result["prerequisites"] if row["id"] == "simulation-output-budget")
+    assert budget["cases"] == ["wide/nominal", "wide/hot"]
+    assert budget["case_count"] == 2
+    assert result["qualification_state"] == "not_run"
+    assert result["qualification_skipped"] == 3
+
+
+def test_reconciliation_counts_only_release_cases_skipped_after_timeout(tmp_path):
+    from tracecad.lab_reconciliation import reconcile_release_simulation
+
+    design = base_design()
+    bench = design["simulation_spec"]["testbenches"][0]
+    design["simulation_spec"]["testbenches"].append({
+        **bench, "id": "wide", "corners": [{"id": "nominal"}, {"id": "hot"}],
+    })
+    gate = {"revision": "rev", "steps": [{
+        "id": "simulation", "status": "fail", "qualification_status": "failed",
+        "failed_cases": {"failed": 0, "total": 3, "cases": []},
+        "skipped": [{"cause": qualification.NOT_RUN, "cases": ["wide/nominal", "wide/hot", "other/nominal"]}],
+    }]}
+    result = reconcile_release_simulation(_store(tmp_path), "board", design, "rev", gate)
+    assert result["qualification_state"] == "ran"
+    assert result["qualification_status"] == "failed"
+    assert result["qualification_skipped"] == 2
+
+
+def test_reconciliation_handles_extreme_transient_ratio(tmp_path):
+    from tracecad.lab_reconciliation import reconcile_release_simulation
+
+    design = base_design()
+    bench = design["simulation_spec"]["testbenches"][0]
+    bench.update(analysis="tran", duration_s=1e5, step_s=1e-308)
+    bench["assertions"][0]["effect"] = "tran"
+    result = reconcile_release_simulation(_store(tmp_path), "board", design, "rev")
+    assert any(row["id"] == "simulation-output-budget" for row in result["prerequisites"])
+
+
+def test_budget_blockers_are_not_misclassified_as_coverage(monkeypatch):
+    from tracecad.lab_reconciliation import _prerequisites
+    from tracecad.sim import qualification
+
+    design = base_design()
+    bench = design["simulation_spec"]["testbenches"][0]
+    design["simulation_spec"]["testbenches"].append({
+        **bench, "id": "wide", "analysis": "tran", "duration_s": 1.0, "step_s": 1e-6,
+        "assertions": [{**bench["assertions"][0], "effect": "tran"}],
+    })
+    names = ["dc/nominal", "wide/nominal"]
+    monkeypatch.setattr(qualification, "preflight", lambda _: {
+        "blockers": ["bench wide: transient sample budget exceeded", "oversized bench diagnostic"],
+        "oversized_cases": [{"message": "oversized bench diagnostic"}],
+    })
+    rows = _prerequisites(design, "missing", [], names, legacy=False)
+    assert [row["id"] for row in rows] == ["simulation-output-budget"]
+    assert rows[0]["cases"] == ["wide/nominal"]
+
+
+def test_budget_prerequisite_cause_is_bounded_for_many_benches(monkeypatch):
+    from tracecad.lab_reconciliation import _prerequisites
+    from tracecad.sim import qualification
+
+    design = base_design()
+    bench = design["simulation_spec"]["testbenches"][0]
+    design["simulation_spec"]["testbenches"] = [
+        {**bench, "id": f"wide{i}", "analysis": "tran", "duration_s": 1.0, "step_s": 1e-6,
+         "assertions": [{**bench["assertions"][0], "effect": "tran"}]}
+        for i in range(32)
+    ]
+    monkeypatch.setattr(qualification, "preflight", lambda _: {"blockers": []})
+    names = [f"wide{i}/nominal" for i in range(32)]
+    budget = _prerequisites(design, "missing", [], names, legacy=False)[0]
+    assert len(budget["cause"]) <= 500
+    assert "wide0/nominal" in budget["cause"]
+    assert "+31 more" in budget["cause"]
+    assert budget["cases"] == names
+
+
 def test_automatic_reconciliation_does_not_require_operator_policy(tmp_path, monkeypatch):
     from tracecad.lab_reconciliation import reconcile_release_simulation
 
@@ -188,6 +317,19 @@ def test_reconciliation_reports_lab_passes_separately_from_skipped_gate(tmp_path
     assert prerequisites["engineering-review"]["next_actor"] == "reviewer"
     assert prerequisites["operator-approval"]["next_actor"] == "operator"
     assert len(prerequisites) == len(result["prerequisites"])
+
+
+def test_first_article_timeout_is_not_a_prerequisite(tmp_path):
+    from tracecad.lab_reconciliation import reconcile_release_simulation
+
+    design = base_design()
+    design["simulation_spec"]["testbenches"][0]["id"] = "wide"
+    skipped = [{"cause": qualification.NOT_RUN, "cases": ["wide/nominal"]}]
+    gate = {"revision": "rev", "release": "first_article",
+            "steps": [{"id": "simulation", "status": "fail", "skipped": skipped}]}
+    result = reconcile_release_simulation(_store(tmp_path), "board", design, "rev", gate)
+    assert result["qualification_skipped"] == 1
+    assert "simulation-prerequisites" not in {row["id"] for row in result["prerequisites"]}
 
 
 def test_first_article_requires_model_limits_and_matching_operator_policy(tmp_path, monkeypatch):

@@ -15,6 +15,7 @@ from tracecad.qualification import design_digest
 from tracecad.sim import models
 from tracecad.sim import qualification as gate
 from tracecad.sim import service as simulation_service
+from tracecad.sim.allowance import Ended, Reached
 from tracecad.sim.devices import current_limitations, describe, known_fault, versions
 from tracecad.sim.devices.efuse import OMITTED_BEHAVIOR_NOTE
 from tracecad.sim.qualification import APPROVALS_ENV
@@ -119,7 +120,7 @@ def policy(tmp_path, monkeypatch):
 def service(monkeypatch):
     fake = SimpleNamespace(
         compile_report=lambda design, settings: {"compiled_sha256": COMPILED},
-        run=lambda design, settings: solver_result(),
+        run=lambda design, settings, allowance=None: solver_result(),
     )
     monkeypatch.setitem(sys.modules, "tracecad.sim.service", fake)
     monkeypatch.setattr(gate, "_solver_version", lambda: VERSION, raising=False)
@@ -131,6 +132,160 @@ def assert_blocked(design, *, revision=REVISION):
     assert report["passed"] is False
     assert report["blockers"]
     return report
+
+
+def test_qualification_allowance_is_lazy_and_cleans_up():
+    with gate._QualificationAllowance(package_deadline=float("inf")) as allowance:
+        assert allowance._temp is None
+        directory = allowance.directory
+        assert directory.is_dir()
+    assert not directory.exists()
+
+
+def test_allowance_deadlines_do_not_interrupt_completed_solver(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(gate.time, "monotonic", lambda: clock[0])
+    allowance = gate._QualificationAllowance(package_deadline=300)
+    clock[0] = 121
+    for reached in (None, Reached("s", 0.5, 1, 0.5)):
+        with pytest.raises(Ended, match="LIMIT"):
+            allowance.tick(reached, False)
+    assert allowance.tick(Reached("s", 1, 1, 1), False)
+    clock[0] = 0
+    allowance = gate._QualificationAllowance(package_deadline=10)
+    clock[0] = 10
+    with pytest.raises(Ended, match="LIMIT") as caught:
+        allowance.tick(None, False)
+    assert "package" in caught.value.stage
+
+
+def test_preflight_output_budget_is_scoped_without_compiling(monkeypatch):
+    design = base_design()
+    bench = copy.deepcopy(design["simulation_spec"]["testbenches"][0])
+    bench.update(id="large", analysis="tran", duration_s=0.98, step_s=0.0000125,
+                 corners=[{"id": "cold"}, {"id": "hot"}],
+                 probes=[{"id": f"v{i}", "kind": "voltage", "net": f"N{i}"} for i in range(30)],
+                 assertions=[])
+    design["simulation_spec"]["testbenches"].append(bench)
+    monkeypatch.setattr(gate, "_service", lambda: pytest.fail("must not compile"))
+    preflight = gate.preflight(design)
+    oversized = preflight["oversized_cases"]
+    assert [item["case"] for item in oversized] == ["large/cold", "large/hot"]
+    assert "preflight binary output estimate" in oversized[0]["message"]
+    assert "16.0 MiB" in oversized[0]["message"] and "bytes" in oversized[0]["message"]
+    report = gate.qualify(design, REVISION)
+    scoped = next(item for item in report["skipped"] if "preflight binary output estimate" in item["cause"])
+    assert scoped["cases"] == ["large/cold", "large/hot"]
+    assert next(item for item in report["open"] if item["cause"] == scoped["cause"])["names"] == scoped["cases"]
+    bench["probes"] = [{"id": f"v{i}", "kind": "voltage", "net": f"N{i % 2}"} for i in range(30)]
+    assert "oversized_cases" not in gate.preflight(design)
+
+
+def test_extreme_transient_ratio_reports_step_budget_without_overflow(service):
+    design = base_design()
+    bench = design["simulation_spec"]["testbenches"][0]
+    bench.update(analysis="tran", duration_s=1e5, step_s=1e-308)
+    bench["assertions"][0]["effect"] = "tran"
+    assert "bench dc: solver step budget exceeded" in gate.preflight(design)["blockers"]
+    report = gate.qualify(design, REVISION)
+    assert "bench dc: solver step budget exceeded" in report["blockers"]
+    assert report["skipped"][0]["cases"] == ["dc/nominal"]
+
+
+@pytest.mark.parametrize(("end", "expected"), [
+    (Ended("MEMORY", killed=True), "evaluation worker ended with SIGKILL"),
+    (Ended("MEMORY", actual_bytes=300000000), "measured RSS"),
+    (Ended("MEMORY", needed_samples=200, room_samples=100), "estimated >= 200 samples; cap 100 samples"),
+    (Ended("MEMORY", room_samples=100), "exceeded waveform room; cap 100 samples"),
+    (Ended("MEMORY"), "memory allocation failed"),
+])
+def test_memory_diagnostics_only_claim_known_facts(service, monkeypatch, end, expected):
+    def terminate(design, settings, allowance):
+        raise end
+
+    monkeypatch.setattr(service, "run", terminate)
+    report = gate.qualify(base_design(), REVISION)
+    message = report["runs"][0]["limitations"][0]
+    assert expected in message
+    assert "None" not in message
+    assert "host memory pressure" not in message
+
+
+def test_allocation_failure_below_cap_is_an_error(service, monkeypatch):
+    def terminate(design, settings, allowance):
+        raise Ended("MEMORY", stage="waveform evaluation memory", actual_bytes=32 * 1024 * 1024,
+                    cap_bytes=256 * 1024 * 1024, allocation_failed=True)
+
+    monkeypatch.setattr(service, "run", terminate)
+    report = gate.qualify(base_design(), REVISION)
+    assert report["runs"][0]["status"] == "error"
+    assert "memory allocation failed" in report["blockers"][0]
+    assert "measured RSS 32.0 MiB" in report["blockers"][0]
+
+
+@pytest.mark.parametrize(("end", "status", "expected"), [
+    (Ended("OUTPUT_LIMIT", stage="stream", actual_bytes=20000000, cap_bytes=16777216, needed_samples=10),
+     "limit_exceeded", ["stream", "20000000", "16777216"]),
+    (Ended("SAMPLE_LIMIT", needed_samples=100001, room_samples=100000),
+     "limit_exceeded", ["100001", "100000"]),
+    (Ended("MEMORY", actual_bytes=300000000, cap_bytes=268435456),
+     "limit_exceeded", ["300000000", "268435456"]),
+    (Ended("MEMORY", killed=True), "transient_killed", ["SIGKILL", "256.0 MiB"]),
+    (Ended("DISK"), "limit_exceeded", ["temporary plot disk", "64.0 MiB"]),
+    (Ended("LIMIT"), "limit_exceeded", ["elapsed", "120 s", "300 s"]),
+])
+def test_resource_termination_fails_closed(service, monkeypatch, tmp_path, end, status, expected):
+    def terminate(design, settings, allowance):
+        raise end
+
+    monkeypatch.setattr(service, "run", terminate)
+    report = gate.qualify(base_design(), REVISION)
+    assert not report["passed"]
+    assert report["runs"][0]["status"] == status
+    text = " ".join(report["blockers"])
+    assert "dc/nominal" in text
+    assert all(value in text for value in expected)
+    if end.killed:
+        assert "actual" not in text
+    result = manufacturing.qualify(tmp_path, base_design(), REVISION, [])
+    assert not result["submission_files"]
+
+
+def test_stopped_propagates_from_qualification(service, monkeypatch):
+    def stop(design, settings, allowance):
+        raise Ended("STOPPED")
+
+    monkeypatch.setattr(service, "run", stop)
+    with pytest.raises(Ended, match="STOPPED"):
+        gate.qualify(base_design(), REVISION)
+
+
+def test_package_deadline_records_remaining_cases(service, monkeypatch, tmp_path):
+    design = base_design()
+    design["simulation_spec"]["testbenches"][0]["corners"] = [{"id": "a"}, {"id": "b"}, {"id": "c"}]
+    clock = [0.0]
+    monkeypatch.setattr(gate.time, "monotonic", lambda: clock[0])
+
+    def run(design, settings, allowance):
+        clock[0] = 301
+        return solver_result()
+
+    monkeypatch.setattr(service, "run", run)
+    report = gate.qualify(design, REVISION)
+    assert not report["passed"]
+    assert len(report["runs"]) == 1
+    assert report["open"][0]["names"] == ["dc/b", "dc/c"]
+    assert report["open"][0]["cause"] == gate.NOT_RUN
+    assert report["skipped"] == [{"cause": gate.NOT_RUN, "cases": ["dc/b", "dc/c"]}]
+    (tmp_path / "simulation.json").write_text(json.dumps(report))
+    reasons = fabrication._simulation_reasons(tmp_path, design, REVISION, report)
+    assert reasons
+    assert not any("unaccounted" in reason for reason in reasons)
+    clock[0] = 0
+    result = manufacturing.qualify(tmp_path, design, REVISION, [])
+    step = next(step for step in result["steps"] if step["id"] == "simulation")
+    assert step["skipped"] == report["skipped"]
+    assert step["failed_cases"]["total"] == 3
 
 
 def test_production_runs_without_operator_or_engineering_review(monkeypatch, service):
@@ -155,7 +310,7 @@ def test_production_ignores_invalid_operator_policy(policy, service):
 def test_production_rejects_solver_version_mismatch(monkeypatch, service):
     design = base_design()
     assert gate.qualify(design, REVISION)["passed"]
-    monkeypatch.setattr(service, "run", lambda d, s: solver_result(version="ngspice-other"))
+    monkeypatch.setattr(service, "run", lambda d, s, allowance=None: solver_result(version="ngspice-other"))
     report = gate.qualify(design, REVISION)
     assert not report["passed"]
     assert report["blockers"]
@@ -178,7 +333,7 @@ def test_production_rechecks_compiled_digest(monkeypatch, service):
 def test_production_rejects_failed_or_inconsistent_solver_result(monkeypatch, service, result):
     design = base_design()
     assert gate.qualify(design, REVISION)["passed"]
-    monkeypatch.setattr(service, "run", lambda d, s: solver_result(**result))
+    monkeypatch.setattr(service, "run", lambda d, s, allowance=None: solver_result(**result))
     report = gate.qualify(design, REVISION)
     assert not report["passed"]
     assert report["blockers"]
@@ -1318,7 +1473,7 @@ def test_assertion_needs_a_bound(policy, service):
 def test_solver_compiled_digest_must_match_approval(policy, service, monkeypatch):
     design = base_design()
     policy([approval(design)])
-    monkeypatch.setattr(service, "run", lambda d, s: solver_result(compiled_sha256="d" * 64))
+    monkeypatch.setattr(service, "run", lambda d, s, allowance=None: solver_result(compiled_sha256="d" * 64))
     assert_blocked(design)
 
 
@@ -1327,7 +1482,7 @@ def test_unexpected_passing_check_is_rejected(policy, service, monkeypatch):
     policy([approval(design)])
     checks = [{"name": "out-level", "status": "pass", "value": 1.65, "margin": 0.35},
               {"name": "smuggled", "status": "pass"}]
-    monkeypatch.setattr(service, "run", lambda d, s: solver_result(checks=checks))
+    monkeypatch.setattr(service, "run", lambda d, s, allowance=None: solver_result(checks=checks))
     report = assert_blocked(design)
     assert any("unexpected check smuggled" in reason for reason in report["blockers"])
 
@@ -1396,7 +1551,7 @@ def test_compiled_digest_mismatch_never_runs_solver(policy, service, monkeypatch
     design = base_design()
     policy([approval(design)])
     monkeypatch.setattr(service, "compile_report", lambda d, s: {"compiled_sha256": "d" * 64})
-    monkeypatch.setattr(service, "run", lambda d, s: pytest.fail("solver must not run"))
+    monkeypatch.setattr(service, "run", lambda d, s, allowance=None: pytest.fail("solver must not run"))
     report = gate.qualify_first_article(design, REVISION)
     assert not report["passed"]
     assert report["runs"][0]["blockers"] == ["compiled digest is not the approved digest"]
@@ -1434,7 +1589,7 @@ def test_approved_compiled_list_must_cover_every_run(policy, service):
 def test_adversarial_solver_results_fail_closed(policy, service, monkeypatch, changes):
     design = base_design()
     policy([approval(design)])
-    monkeypatch.setattr(service, "run", lambda d, s: solver_result(**changes))
+    monkeypatch.setattr(service, "run", lambda d, s, allowance=None: solver_result(**changes))
     assert_blocked(design)
 
 
@@ -1442,7 +1597,7 @@ def test_solver_exception_fails_closed(policy, service, monkeypatch):
     design = base_design()
     policy([approval(design)])
 
-    def broken(d, s):
+    def broken(d, s, allowance=None):
         raise RuntimeError("solver crashed with a deck fragment")
 
     monkeypatch.setattr(service, "run", broken)

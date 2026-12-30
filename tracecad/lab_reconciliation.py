@@ -9,7 +9,11 @@ from pydantic import ValidationError
 
 from . import engineering, lab_results
 from .sim import qualification, service
-from .sim.contracts import SimulationSpec
+from .sim.contracts import (
+    SimulationSpec,
+    format_qualification_budget_issue,
+    qualification_budget_issue,
+)
 
 
 def _policy_state() -> str:
@@ -115,25 +119,64 @@ def _approval_matches(design: dict, policy: str) -> bool:
         return False
 
 
+def _budget_issues_by_bench(design: dict) -> dict[str, tuple[dict, list[str], str]]:
+    try:
+        spec = SimulationSpec.model_validate(design["simulation_spec"])
+    except (ValidationError, ValueError, TypeError, KeyError):
+        return {}
+    found = {}
+    for bench in spec.testbenches:
+        issue = qualification_budget_issue(bench.model_dump(exclude_none=True))
+        if issue is not None:
+            cases = [f"{bench.id}/{corner.id}" for corner in bench.corners] or [f"{bench.id}/{qualification.NOMINAL}"]
+            found[bench.id] = (issue, cases, format_qualification_budget_issue(cases, issue))
+    return found
+
+
 def _prerequisites(design: dict, policy: str, skipped: list, names: list[str], *, legacy: bool) -> list[dict]:
     grouped = {}
+    budget_issues = _budget_issues_by_bench(design)
+    budget_messages = {message for _, _, message in budget_issues.values()}
     try:
-        preflight = (qualification._prototype_static(design)[0] if legacy
-                     else qualification.preflight(design).get("blockers", []))
+        if legacy:
+            preflight = qualification._prototype_static(design)[0]
+        else:
+            report = qualification.preflight(design)
+            preflight = report.get("blockers", [])
+            budget_messages.update(row.get("message") for row in report.get("oversized_cases", [])
+                                   if isinstance(row, dict))
     except (ValueError, TypeError, KeyError, OSError):
         preflight = ["Simulation prerequisites need attention."]
     causes = [(cause, names) for cause in preflight if isinstance(cause, str)]
     if legacy and not _approval_matches(design, policy):
         causes.append((_NO_MATCH, names))
     if legacy:
-        causes.extend((row.get("cause", ""), row.get("cases", names)) for row in skipped if isinstance(row, dict))
+        causes.extend((row.get("cause", ""), row.get("cases", names)) for row in skipped
+                      if isinstance(row, dict) and qualification.NOT_RUN not in str(row.get("cause", "")))
     for cause, affected in causes:
+        if isinstance(cause, str) and (cause in budget_messages or any(
+                cause.startswith(f"bench {bid}: ")
+                and any(tag in cause for tag in ("sample budget exceeded", "step budget exceeded"))
+                for bid in budget_issues)):
+            continue
         identifier, summary, actor, applies = _prerequisite_kind(str(cause), policy)
         entry = grouped.setdefault(identifier, {"id": identifier, "cause": summary, "cases": [],
                                                 "next_actor": actor, "applies_to": applies})
         for case in affected if isinstance(affected, list) else []:
             if case in names and case not in entry["cases"]:
                 entry["cases"].append(case)
+    if budget_issues:
+        affected = {case for _, cases, _ in budget_issues.values() for case in cases}
+        messages = [message for _, _, message in budget_issues.values()]
+        cause = " ".join(messages)
+        if len(cause) > 500 and len(messages) > 1:
+            cause = f"{messages[0]} (+{len(messages) - 1} more oversized bench(es))"
+        grouped["simulation-output-budget"] = {
+            "id": "simulation-output-budget",
+            "cause": cause,
+            "cases": list(dict.fromkeys(case for case in names if case in affected)),
+            "next_actor": "editor", "applies_to": "both",
+        }
     for entry in grouped.values():
         entry["case_count"] = len(entry["cases"])
     return list(grouped.values())
@@ -185,7 +228,12 @@ def _case(store, name: str, design: dict, item: dict, candidates: dict) -> dict:
     checks = report.get("checks") or []
     if (report.get("status") == "simulated" and isinstance(checks, list) and checks
             and all(isinstance(check, dict) and check.get("status") == "pass" for check in checks)):
-        result.update(status="matched_pass", passing_assertions=len(checks), allowance_exceeded=bool(case.excess))
+        issue = qualification_budget_issue(case.bench)
+        result.update(status="matched_pass", passing_assertions=len(checks), allowance_exceeded=bool(case.excess or issue))
+        if issue is not None:
+            result["reason"] = format_qualification_budget_issue([f"{bench}/{corner}"], issue)
+        elif case.excess:
+            result["reason"] = str(case.excess)
     else:
         result["status"] = "matched_fail"
     return result
@@ -221,8 +269,9 @@ def reconcile_release_simulation(store, name: str, design: dict, revision: str, 
     result.update(available=True, release_cases_total=len(inventory),
                   qualification_state="ran" if ran else "not_run",
                   qualification_status=qualification_status,
-                  qualification_skipped=len({name for row in skipped for name in row.get("cases", [])}) if skipped
-                  else (0 if ran else len(inventory)),
+                  qualification_skipped=(len({case for row in skipped if isinstance(row, dict)
+                                              for case in row.get("cases", []) if case in names})
+                                         if ran else len(inventory)),
                   qualification_failed=failed.get("failed", 0), failed_cases=failed.get("cases", []),
                   changed_benches=_changed_benches(store, name, design, revision),
                   prerequisites=_prerequisites(design, policy, skipped, names,
@@ -246,7 +295,7 @@ def reconcile_release_simulation(store, name: str, design: dict, revision: str, 
         if (entry.get("purpose") != "release" or entry.get("fault_case")
                 or any(key.startswith("gen_") for key in settings)):
             continue
-        key = (settings.get("bench"), settings.get("corner", "nominal"))
+        key = (settings.get("bench"), settings.get("corner", qualification.NOMINAL))
         candidates.setdefault(key, entry)
     for item in inventory:
         case = _case(store, name, design, item, candidates)

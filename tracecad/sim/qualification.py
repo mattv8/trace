@@ -8,6 +8,8 @@ import os
 import re
 import shutil
 import stat
+import tempfile
+import time
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -18,7 +20,17 @@ from pydantic import ValidationError
 from .. import engineering
 from ..qualification import design_digest
 from . import models
-from .contracts import Binding, SimulationSpec, Source, excess
+from .allowance import Broken, Ended, Reached
+from .backends.pipe import OWN_BYTES
+from .contracts import (
+    MAX_SAMPLES,
+    QUALIFICATION_DECLARED_PLOT_BYTES,
+    Binding,
+    SimulationSpec,
+    Source,
+    format_qualification_budget_issue,
+    qualification_budget_issue,
+)
 from .devices import (
     current_limitations,
     describe,
@@ -34,6 +46,11 @@ APPROVALS_MAX_BYTES = 256 * 1024
 APPROVALS_MAX_ITEMS = 64
 MAX_CHECKS = 256
 MAX_RUNS = 32
+QUALIFICATION_RUN_SECONDS = 120.0
+QUALIFICATION_TOTAL_SECONDS = 300.0
+QUALIFICATION_TOTAL_PLOT_BYTES = OWN_BYTES
+QUALIFICATION_MAX_SAMPLES = MAX_SAMPLES
+QUALIFICATION_MEMORY_BYTES = 256 * 1024 * 1024
 NOMINAL = "nominal"
 RELEASE = "release"  # Every run here belongs to a release bench of the design; diagnostic benches never run in a package.
 NOT_RUN = "did not run, because the package run stops simulating after 5 minutes."
@@ -52,6 +69,48 @@ CHARACTERIZATION_KEYS = frozenset({"evidence", "operating_limits", "limitations_
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _REF = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
 _LIMITATION = "Simulation is not physical validation or a manufacturing safety certification."
+
+
+class _QualificationAllowance:
+    def __init__(self, *, package_deadline: float, run_seconds: float = QUALIFICATION_RUN_SECONDS,
+                 memory_bytes: int = QUALIFICATION_MEMORY_BYTES,
+                 max_declared_plot_bytes: int = QUALIFICATION_DECLARED_PLOT_BYTES,
+                 max_total_plot_bytes: int = QUALIFICATION_TOTAL_PLOT_BYTES,
+                 max_samples: int = QUALIFICATION_MAX_SAMPLES):
+        self._temp = None
+        self._started = time.monotonic()
+        self._case_deadline = self._started + run_seconds
+        self._package_deadline = package_deadline
+        self.memory_bytes = memory_bytes
+        self.max_declared_plot_bytes = max_declared_plot_bytes
+        self.max_total_plot_bytes = max_total_plot_bytes
+        self.max_samples = max_samples
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        if self._temp is not None:
+            self._temp.cleanup()
+
+    @property
+    def directory(self) -> Path:
+        if self._temp is None:
+            self._temp = tempfile.TemporaryDirectory(prefix="tracecad-qual-")
+        return Path(self._temp.name)
+
+    @property
+    def elapsed_s(self) -> float:
+        return max(0.0, time.monotonic() - self._started)
+
+    def tick(self, reached: Reached | None, can_pause: bool) -> bool:
+        if reached is None or reached.share < 1:
+            now = time.monotonic()
+            if now >= self._case_deadline:
+                raise Ended("LIMIT", reached, stage="qualification per-case time limit")
+            if now >= self._package_deadline:
+                raise Ended("LIMIT", reached, stage="qualification 5-minute package time limit")
+        return True
 
 # What is wrong with everything that takes the place of the braces, and who has to do what about it.
 _NO_EFFECT = "Assertions without an effect: {}. Set each one to the analysis of its bench."
@@ -710,8 +769,15 @@ def _design_reasons(design: dict, spec: SimulationSpec, parts: list[_Part]) -> I
         yield ("firmware coupling is exploratory and unsupported for qualification",)
     if spec.interconnect is not None:
         yield ("extracted interconnect is exploratory and unsupported for qualification",)
-    yield from ((f"bench {bench.id}: {too_much}",) for bench in spec.testbenches
-                if (too_much := excess(bench.model_dump(exclude_none=True))))
+    for bench in spec.testbenches:
+        issue = qualification_budget_issue(bench.model_dump(exclude_none=True))
+        if issue is None:
+            continue
+        if issue["legacy_reason"] is not None:
+            yield (f"bench {bench.id}: {issue['legacy_reason']}",)
+        else:
+            corners = [corner.id for corner in bench.corners] or [NOMINAL]
+            yield (format_qualification_budget_issue([f"{bench.id}/{corner}" for corner in corners], issue),)
     if not spec.testbenches:
         yield ("no testbenches to qualify",)
     if len(inventory(spec)) > MAX_RUNS:
@@ -850,13 +916,30 @@ def _excluded_studies(spec: SimulationSpec) -> list[str]:
     return [study.id for study in spec.studies or []]
 
 
+def _oversized_cases(spec: SimulationSpec) -> list[dict]:
+    oversized = []
+    keys = ("stage", "metric", "estimated", "cap", "unit", "estimated_points", "columns", "estimated_bytes", "cap_bytes")
+    for bench in spec.testbenches:
+        issue = qualification_budget_issue(bench.model_dump(exclude_none=True))
+        if issue is None:
+            continue
+        corners = [corner.id for corner in bench.corners] or [NOMINAL]
+        message = format_qualification_budget_issue([f"{bench.id}/{corner}" for corner in corners], issue)
+        for corner in corners:
+            oversized.append({"bench": bench.id, "corner": corner, "case": f"{bench.id}/{corner}",
+                              **{key: issue[key] for key in keys}, "message": message})
+    return oversized
+
+
 def preflight(design: dict) -> dict:
     """Report automatic prerequisites and the studies outside the release matrix without running the solver."""
     blockers, _, spec = _automatic_static(design)
     if spec is None:
         return {"blockers": blockers, "packaged": [], "excluded_corners": []}
     parts = _parts(design, spec)
+    oversized = _oversized_cases(spec)
     return {"blockers": blockers,
+            **({"oversized_cases": oversized} if oversized else {}),
             **({"excluded_studies": _excluded_studies(spec)} if spec.studies else {}),
             "packaged": [{key: value for key, value in item.items() if key != "limitations"} for item in _packaged(parts)],
             "excluded_corners": _excluded_corners(spec, parts)}
@@ -952,6 +1035,54 @@ def _report(design: dict, revision: str) -> dict:
             "passed": False, "blockers": [], "runs": [], "inventory": [], "packaged": [], "limitations": [_LIMITATION]}
 
 
+def _format_mib(num_bytes: int) -> str:
+    return f"{num_bytes / (1024 * 1024):.1f} MiB"
+
+
+def _ended_result(case_name: str, end: Ended, allowance: _QualificationAllowance) -> dict:
+    status = "limit_exceeded"
+    if end.code == "OUTPUT_LIMIT":
+        stage = end.stage or "solver binary plot stream"
+        actual = end.actual_bytes
+        size = f"{_format_mib(actual)} ({actual} bytes)" if actual is not None else "unknown"
+        cap = end.cap_bytes or QUALIFICATION_DECLARED_PLOT_BYTES
+        points = f", {end.needed_samples} points" if end.needed_samples is not None else ""
+        message = (f"Simulation output exceeds the size limit for {case_name}: {stage}; "
+                   f"actual/estimated {size}{points}; cap {_format_mib(cap)} ({cap} bytes).")
+    elif end.code == "SAMPLE_LIMIT":
+        message = (f"{case_name}: {end.stage or 'solver recorded sample cap'}; "
+                   f"actual >= {end.needed_samples} samples; cap {end.room_samples or QUALIFICATION_MAX_SAMPLES} samples.")
+    elif end.code == "MEMORY" and end.killed:
+        status = "transient_killed"
+        message = (f"{case_name}: {end.stage or 'waveform evaluation worker'}; evaluation worker ended with "
+                   f"SIGKILL; configured evaluation cap {_format_mib(allowance.memory_bytes)}.")
+    elif end.code == "MEMORY":
+        stage = end.stage or "waveform evaluation memory"
+        cap = end.cap_bytes or allowance.memory_bytes
+        if end.allocation_failed:
+            status = "error"
+            rss_note = (f"; measured RSS {_format_mib(end.actual_bytes)} ({end.actual_bytes} bytes)"
+                        if end.actual_bytes is not None else "")
+            return {"status": status, "limitations": [
+                (f"{case_name}: {stage}; memory allocation failed in evaluation worker{rss_note}; "
+                 f"configured evaluation cap {_format_mib(cap)}.")]}
+        if end.actual_bytes is not None:
+            detail = f"measured RSS {_format_mib(end.actual_bytes)} ({end.actual_bytes} bytes); cap {_format_mib(cap)} ({cap} bytes)"
+        elif end.needed_samples is not None and end.room_samples is not None:
+            detail = f"estimated >= {end.needed_samples} samples; cap {end.room_samples} samples"
+        elif end.room_samples is not None:
+            detail = f"exceeded waveform room; cap {end.room_samples} samples"
+        else:
+            detail = f"memory allocation failed in evaluation worker; configured evaluation cap {_format_mib(cap)}"
+        message = f"{case_name}: {stage}; {detail}."
+    elif end.code == "DISK":
+        message = f"{case_name}: temporary plot disk; total binary plot cap {_format_mib(allowance.max_total_plot_bytes)}."
+    else:
+        message = (f"{case_name}: {end.stage or 'qualification per-case time limit'}; elapsed {allowance.elapsed_s:.1f} s; "
+                   f"caps {QUALIFICATION_RUN_SECONDS:.0f} s per case, {QUALIFICATION_TOTAL_SECONDS:.0f} s package budget.")
+    return {"status": status, "limitations": [message]}
+
+
 def qualify(design: dict, revision: str) -> dict:
     """Run every required analysis and return a bounded, fail-closed report."""
     return _qualify(design, revision, _automatic_static)
@@ -981,9 +1112,20 @@ def _qualify(design: dict, revision: str, static_policy) -> dict:
             report["qualification_state"] = "not_run"
             causes = list(dict.fromkeys(static)) if static else ["operator approval is missing"]
             case_names = [f"{item['bench']}/{item['corner']}" for item in plan] if spec is not None else []
-            report["open"] = [{"message": f"{PREREQUISITE_NOT_RUN}: {cause}", "cause": cause, "names": case_names}
+            budget_cases = {}
+            if isinstance(spec, SimulationSpec):
+                for bench in spec.testbenches:
+                    data = bench.model_dump(exclude_none=True)
+                    issue = qualification_budget_issue(data)
+                    if issue is not None:
+                        names = [f"{bench.id}/{corner.id}" for corner in bench.corners] or [f"{bench.id}/{NOMINAL}"]
+                        legacy = issue["legacy_reason"]
+                        cause = f"bench {bench.id}: {legacy}" if legacy else format_qualification_budget_issue(names, issue)
+                        budget_cases[cause] = names
+            report["open"] = [{"message": f"{PREREQUISITE_NOT_RUN}: {cause}", "cause": cause,
+                               "names": budget_cases.get(cause, case_names)}
                               for cause in causes]
-            report["skipped"] = [{"cause": cause, "cases": case_names} for cause in causes]
+            report["skipped"] = [{"cause": cause, "cases": budget_cases.get(cause, case_names)} for cause in causes]
             return report
         if static_policy is _automatic_static:
             version = _solver_version()
@@ -994,7 +1136,14 @@ def _qualify(design: dict, revision: str, static_policy) -> dict:
             approval = {"solver_version": version}
         report["qualification_state"] = "ran"
         benches = {bench.id: bench for bench in spec.testbenches}
+        package_deadline = time.monotonic() + QUALIFICATION_TOTAL_SECONDS
         for index, item in enumerate(plan):
+            if time.monotonic() >= package_deadline:
+                remaining = [f"{rest['bench']}/{rest['corner']}" for rest in plan[index:]]
+                report["open"] = [{"message": f"{', '.join(remaining)} {NOT_RUN}", "cause": NOT_RUN, "names": remaining}]
+                report["skipped"] = [{"cause": NOT_RUN, "cases": remaining}]
+                report["blockers"].append(f"Cases {', '.join(remaining)} {NOT_RUN}")
+                break
             settings = _settings(item)
             compiled = _compiled_digest(design, settings)
             run = _run_summary(settings, None, compiled)
@@ -1003,16 +1152,26 @@ def _qualify(design: dict, revision: str, static_policy) -> dict:
             elif static_policy is _prototype_static and compiled != approval["compiled_sha256"][index]:
                 run["blockers"].append("compiled digest is not the approved digest")
             else:
-                try:
-                    result = _service().run(design, settings)
-                except Exception as error:  # noqa: BLE001 - qualification must fail closed
-                    result = {"status": "error", "limitations": [type(error).__name__]}
+                case_name = f"{item['bench']}/{item['corner']}"
+                with _QualificationAllowance(package_deadline=package_deadline) as allowance:
+                    try:
+                        result = _service().run(design, settings, allowance)
+                    except Ended as end:
+                        if end.code not in {"OUTPUT_LIMIT", "SAMPLE_LIMIT", "MEMORY", "DISK", "LIMIT"}:
+                            raise
+                        result = _ended_result(case_name, end, allowance)
+                    except Broken:
+                        result = {"status": "error", "limitations": [f"{case_name}: solver process ended unexpectedly during qualification"]}
+                    except Exception as error:  # noqa: BLE001 - qualification must fail closed
+                        result = {"status": "error", "limitations": [type(error).__name__]}
                 run = _run_summary(settings, result, compiled)
                 run["blockers"].extend(_run_reasons(run, benches[item["bench"]], approval))
                 if run["status"] == "simulated" and result.get("compiled_sha256") != compiled:
                     run["blockers"].append("solver compiled digest does not match the compiled digest")
             run["passed"] = not run["blockers"]
             report["runs"].append(run)
+    except Ended:
+        raise
     except Exception as error:  # noqa: BLE001 - qualification must fail closed
         report["blockers"].append(f"Qualification error: {type(error).__name__}")
         return report
