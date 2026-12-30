@@ -33,7 +33,7 @@ export function LabResultList({ results, revision, revisionMeta, selected, fresh
   if (unsupported && !results.length && !loading && !error) return null
   const groups = groupResults(results, revision)
   const now = new Date()
-  const row = (result: LabResultSummary, older: boolean) => <button type="button" className="list-row lab-result-row" data-lab-result={result.id} data-result-purpose={result.purpose ?? 'release'} key={result.id} aria-current={selected === result.id} onClick={() => onSelect(result.id)} {...rowHintProps?.(result)}>
+  const row = (result: LabResultSummary, older: boolean) => <button type="button" className="record lab-result-row" data-lab-result={result.id} data-result-purpose={result.purpose ?? 'release'} key={result.id} aria-current={selected === result.id} onClick={() => onSelect(result.id)} {...rowHintProps?.(result)}>
     <span className="lab-result-title">
       <span>{resultTitle(result)}</span>
       {fresh.has(result.id) && <span className="badge" data-status="info" data-variant="tag">New</span>}
@@ -44,7 +44,7 @@ export function LabResultList({ results, revision, revisionMeta, selected, fresh
         {showsFields && <span className="muted">{fieldWords(result)}</span>}
         {older && <span className="muted"><RevisionText meta={revisionMeta} revision={result.revision} /></span>}
       </span>
-      <span className="muted"><MetaRow items={[SOURCE_SHORT[result.source], relativeTime(result.created, now)]} /></span>
+      <span className="muted lab-result-origin"><MetaRow items={[<span className="lab-result-source">{SOURCE_SHORT[result.source]}</span>, relativeTime(result.created, now)]} /></span>
     </span>
   </button>
   return <nav id="lab-result-list" className="panel lab-result-panel" aria-label="Simulation results">
@@ -53,8 +53,8 @@ export function LabResultList({ results, revision, revisionMeta, selected, fresh
     {children}
     <h3 className="section-title">This revision</h3>
     {error && <div role="alert">{error} <button type="button" className="btn" data-variant="link" onClick={onRetry}>Retry</button></div>}
-    {loading && !results.length ? <div className="empty-state" data-inline>Loading circuit results…</div> : !results.length && !error ? <div className="empty-state" data-inline>{hasRuns ? 'No results yet.' : 'No simulations yet. Run one here, or ask an agent.'}</div> : groups.current.map(item => row(item, false))}
-    {!!groups.older.length && <details id="lab-older-results" open={groups.older.some(item => item.id === selected)}><summary>Older revisions ({groups.older.length})</summary>{groups.older.map(item => row(item, true))}</details>}
+    {loading && !results.length ? <div className="empty-state" data-inline>Loading circuit results…</div> : !results.length && !error ? <div className="empty-state" data-inline>{hasRuns ? 'No results yet.' : 'No simulations yet. Run one here, or ask an agent.'}</div> : groups.current.length > 0 && <div id="lab-current-results" className="record-list lab-result-cards">{groups.current.map(item => row(item, false))}</div>}
+    {!!groups.older.length && <details id="lab-older-results" open={groups.older.some(item => item.id === selected)}><summary>Older revisions ({groups.older.length})</summary><div className="record-list lab-result-cards">{groups.older.map(item => row(item, true))}</div></details>}
     </div>
   </nav>
 }

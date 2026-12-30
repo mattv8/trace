@@ -77,6 +77,7 @@
   .badge[data-status]:not([data-variant])::before { content: ''; flex: none; inline-size: 7px; block-size: 7px; border-radius: 50%; background: var(--badge-tone); forced-color-adjust: none; }
   .badge[data-status='neutral']:not([data-variant])::before { background: transparent; border: 1.5px solid var(--badge-tone); }
   .badge[data-variant='tag'] { block-size: var(--h-tag); padding: 0 6px; gap: 0; border-radius: var(--radius-control); font-size: var(--text-xs); color: var(--badge-tone); background: color-mix(in srgb, var(--badge-tone) 14%, transparent); }
+  .record .badge[data-variant='tag'] { background: color-mix(in srgb, var(--badge-tone) 14%, var(--color-widget)); }
   .badge[data-variant='count'] { justify-content: center; block-size: 16px; min-inline-size: 16px; padding: 0 5px; gap: 0; border-radius: 999px; font-size: var(--text-xs); font-variant-numeric: tabular-nums; color: var(--badge-tone); background: color-mix(in srgb, var(--badge-tone) 18%, transparent); }
   .render-update { pointer-events: auto; display: inline-flex; align-items: center; min-block-size: var(--h-control); }
   .render-update:hover:not([aria-disabled='true']) .badge, .render-update:active:not([aria-disabled='true']) .badge { background: color-mix(in srgb, var(--badge-tone) 20%, var(--color-widget)); }

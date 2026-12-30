@@ -20,6 +20,9 @@ describe('campaign progress', () => {
     expect(html).toContain('hot')
     expect(html).toContain('Fail')
     expect(html).toContain('cold')
+    expect(html).toMatch(/<li data-campaign-case="supply:hot">/)
+    expect(html).toMatch(/<li data-campaign-case="supply:cold">/)
+    expect(html).toMatch(/<div class="lab-campaign-actions"><button[^>]*>Refresh progress<\/button><button[^>]*>Run remaining batch<\/button><\/div>/)
     expect(html).not.toMatch(/<details[^>]* open/)
   })
 
