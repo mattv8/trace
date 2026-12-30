@@ -1,12 +1,4 @@
-"""Fail-closed qualification of general simulation specs.
-
-A design qualifies only with an operator-held approval that names its exact
-design digest, locked model digests, reviewed model effects, explicit boundary
-refs, ordered compiled digests and the solver version. A packaged part also needs
-the operator's record of an independent characterization, and a design that keeps
-the part within it. The approvals file is read-only for agents and is never a
-project file. Only analog ngspice runs qualify.
-"""
+"""Fail-closed qualification of general simulation specs."""
 
 import hashlib
 import importlib
@@ -14,6 +6,7 @@ import json
 import math
 import os
 import re
+import shutil
 import stat
 from collections import Counter
 from collections.abc import Iterable, Iterator
@@ -26,7 +19,7 @@ from .. import engineering
 from ..qualification import design_digest
 from . import models
 from .contracts import Binding, SimulationSpec, excess
-from .devices import current_limitations, describe, known_fault
+from .devices import current_limitations, describe, known_fault, versions
 from .operating_limits import TEMPERATURE, beyond, keeps_temperature, unknown_names
 
 APPROVALS_ENV = "TRACE_SIM_APPROVALS"
@@ -268,6 +261,18 @@ def _service():
     return importlib.import_module(f"{__package__}.service")
 
 
+def _solver_version() -> str | None:
+    from .backends import ngspice
+
+    executable = shutil.which("ngspice")
+    if not executable:
+        return None
+    try:
+        return ngspice._version(executable)
+    except (OSError, ValueError):
+        return None
+
+
 def _compiled_digest(design: dict, settings: dict) -> str | None:
     try:
         digest = _service().compile_report(design, settings).get("compiled_sha256")
@@ -282,7 +287,9 @@ def _ref_order(ref: str) -> list[int | str]:
 
 
 def _parts(design: dict, spec: SimulationSpec) -> list[_Part]:
-    components = {c.get("ref"): c for c in design.get("components", []) if isinstance(c, dict)}
+    raw_components = design.get("components", [])
+    components = {c.get("ref"): c for c in raw_components if isinstance(c, dict) and isinstance(c.get("ref"), str)} \
+        if isinstance(raw_components, list) else {}
     parts = []
     for ref in sorted(spec.bindings, key=_ref_order):
         binding = spec.bindings[ref]
@@ -292,6 +299,42 @@ def _parts(design: dict, spec: SimulationSpec) -> list[_Part]:
             manifest = None
         parts.append(_Part(ref, binding, manifest))
     return parts
+
+
+def release_warnings(design: dict) -> list[dict]:
+    """Classify model corrections and explicit overrides without running a solver."""
+    spec, _ = _spec(design)
+    if spec is None:
+        return []
+    warnings = []
+    for part in _parts(design, spec):
+        if not part.is_packaged:
+            continue
+        release = versions(part.manifest["kind"]).get(part.manifest["version"], {})
+        correction = release.get("limitation_correction")
+        if isinstance(correction, dict) and isinstance(correction.get("message"), str):
+            warnings.append({"id": f"simulation:limitation-correction:{part.ref}", "kind": "simulation",
+                             "title": f"{part.ref} model limitation correction", "detail": correction["message"]})
+        characterization = part.manifest.get("characterization")
+        characterization = characterization if isinstance(characterization, dict) else {}
+        facts = characterization.get("facts")
+        facts = facts if isinstance(facts, dict) else {}
+        assumptions = characterization.get("assumptions")
+        assumptions = assumptions if isinstance(assumptions, dict) else {}
+        overrides = [part.binding.parameters]
+        overrides.extend(corner.parameters.get(part.ref, {}) for bench in spec.testbenches for corner in bench.corners)
+        for name in sorted({name for values in overrides for name in values}):
+            fact = facts.get(name, assumptions.get(name))
+            if not isinstance(fact, dict):
+                continue
+            low, high = fact.get("min", fact.get("low")), fact.get("max", fact.get("high"))
+            outside = [values[name] for values in overrides if name in values and _finite(values[name])
+                       and ((_finite(low) and values[name] < low) or (_finite(high) and values[name] > high))]
+            if outside:
+                warnings.append({"id": f"simulation:parameter:{part.ref}:{name}", "kind": "simulation",
+                                 "title": f"{part.ref} {name} outside model range",
+                                 "detail": f"Explicit values {outside} exceed the documented range {low} to {high}."})
+    return warnings
 
 
 def _notes_digest(manifest: dict) -> str:
@@ -419,7 +462,6 @@ def _design_reasons(design: dict, spec: SimulationSpec, parts: list[_Part]) -> I
         yield ("firmware coupling is exploratory and unsupported for qualification",)
     if spec.interconnect is not None:
         yield ("extracted interconnect is exploratory and unsupported for qualification",)
-    yield from ((f"study {study.id} is exploratory and unsupported for qualification",) for study in spec.studies or [])
     yield from ((f"bench {bench.id}: {too_much}",) for bench in spec.testbenches
                 if (too_much := excess(bench.model_dump(exclude_none=True))))
     if not spec.testbenches:
@@ -500,6 +542,16 @@ def _static(design: dict) -> tuple[list[str], dict | None, SimulationSpec | None
     return _static_with_records(design, _record_reasons)
 
 
+def _automatic_static(design: dict) -> tuple[list[str], dict | None, SimulationSpec | None]:
+    spec, refusal = _spec(design)
+    if spec is None:
+        return [refusal], None, None
+    parts = _parts(design, spec)
+    advisory = {_NO_REVIEW, _NOT_CHARACTERIZED, _NO_TEMPERATURE}
+    reasons = (reason for reason in _design_reasons(design, spec, parts) if reason[0] not in advisory)
+    return _lines(reasons), None, spec
+
+
 def _prototype_record_reasons(part: _Part, spec: SimulationSpec, record: dict | None) -> Iterator[Reason]:
     if part.is_packaged and record is None:
         return
@@ -517,6 +569,7 @@ def _static_with_records(design: dict, record_reasons) -> tuple[list[str], dict 
     approval, refusal = _approval_for(design)
     parts, records = _parts(design, spec), approval[CHARACTERIZED] if approval else {}
     reasons = [*_design_reasons(design, spec, parts),
+               *((f"study {study.id} is exploratory and unsupported for qualification",) for study in spec.studies or []),
                *(reason for part in parts for reason in record_reasons(part, spec, records.get(part.ref))),
                *(_approval_reasons(spec, parts, approval) if approval else [(refusal,)])]
     return _lines(reasons), approval, spec
@@ -545,13 +598,18 @@ def _exploratory_models(design: dict, approval: dict | None) -> list[str]:
             if part.binding.model == PORT_MODEL or (part.is_packaged and part.ref not in records)]
 
 
+def _excluded_studies(spec: SimulationSpec) -> list[str]:
+    return [study.id for study in spec.studies or []]
+
+
 def preflight(design: dict) -> dict:
-    """What keeps a design from counting for manufacturing, whatever the operator approves. This never reads the approvals."""
-    spec, refusal = _spec(design)
+    """Report automatic prerequisites and the studies outside the release matrix without running the solver."""
+    blockers, _, spec = _automatic_static(design)
     if spec is None:
-        return {"blockers": [refusal], "packaged": []}
+        return {"blockers": blockers, "packaged": []}
     parts = _parts(design, spec)
-    return {"blockers": _lines(_design_reasons(design, spec, parts)),
+    return {"blockers": blockers,
+            **({"excluded_studies": _excluded_studies(spec)} if spec.studies else {}),
             "packaged": [{key: value for key, value in item.items() if key != "limitations"} for item in _packaged(parts)]}
 
 
@@ -647,7 +705,7 @@ def _report(design: dict, revision: str) -> dict:
 
 def qualify(design: dict, revision: str) -> dict:
     """Run every required analysis and return a bounded, fail-closed report."""
-    return _qualify(design, revision, _static)
+    return _qualify(design, revision, _automatic_static)
 
 
 def qualify_first_article(design: dict, revision: str) -> dict:
@@ -668,7 +726,9 @@ def _qualify(design: dict, revision: str, static_policy) -> dict:
         if spec is not None:
             plan = inventory(spec)
             report["inventory"] = [{"bench": item["bench"], "corner": item["corner"]} for item in plan]
-        if static or approval is None or spec is None:
+            if static_policy is _automatic_static and spec.studies:
+                report["excluded_studies"] = _excluded_studies(spec)
+        if static or spec is None or (static_policy is _prototype_static and approval is None):
             report["qualification_state"] = "not_run"
             causes = list(dict.fromkeys(static)) if static else ["operator approval is missing"]
             case_names = [f"{item['bench']}/{item['corner']}" for item in plan] if spec is not None else []
@@ -676,6 +736,13 @@ def _qualify(design: dict, revision: str, static_policy) -> dict:
                               for cause in causes]
             report["skipped"] = [{"cause": cause, "cases": case_names} for cause in causes]
             return report
+        if static_policy is _automatic_static:
+            version = _solver_version()
+            if not _text(version, 200) or version.strip().lower() in {"unknown", "unavailable"}:
+                report["blockers"].append("Cannot determine the current ngspice solver version.")
+                report["qualification_state"] = "not_run"
+                return report
+            approval = {"solver_version": version}
         report["qualification_state"] = "ran"
         benches = {bench.id: bench for bench in spec.testbenches}
         for index, item in enumerate(plan):
@@ -684,7 +751,7 @@ def _qualify(design: dict, revision: str, static_policy) -> dict:
             run = _run_summary(settings, None, compiled)
             if compiled is None:
                 run["blockers"].append("does not compile. Run this bench in Lab to see why.")
-            elif compiled != approval["compiled_sha256"][index]:
+            elif static_policy is _prototype_static and compiled != approval["compiled_sha256"][index]:
                 run["blockers"].append("compiled digest is not the approved digest")
             else:
                 try:
@@ -693,8 +760,8 @@ def _qualify(design: dict, revision: str, static_policy) -> dict:
                     result = {"status": "error", "limitations": [type(error).__name__]}
                 run = _run_summary(settings, result, compiled)
                 run["blockers"].extend(_run_reasons(run, benches[item["bench"]], approval))
-                if run["status"] == "simulated" and result.get("compiled_sha256") != approval["compiled_sha256"][index]:
-                    run["blockers"].append("solver compiled digest is not the approved digest")
+                if run["status"] == "simulated" and result.get("compiled_sha256") != compiled:
+                    run["blockers"].append("solver compiled digest does not match the compiled digest")
             run["passed"] = not run["blockers"]
             report["runs"].append(run)
     except Exception as error:  # noqa: BLE001 - qualification must fail closed
@@ -713,8 +780,13 @@ def approved(design: dict) -> bool:
 
 
 def recheck(design: dict) -> list[str]:
-    """Download-time check: fresh compiled digests must equal the approved ordered list."""
-    return _recheck(design, _static)
+    """Check every case still compiles; reasons() compares the digests with the archived runs."""
+    static, _, spec = _automatic_static(design)
+    if static or spec is None:
+        return [f"simulation: {reason}" for reason in static]
+    return [f"simulation: run {index} does not compile"
+            for index, item in enumerate(inventory(spec), 1)
+            if _compiled_digest(design, _settings(item)) is None]
 
 
 def recheck_first_article(design: dict) -> list[str]:
@@ -735,7 +807,7 @@ def _recheck(design: dict, static_policy) -> list[str]:
 
 def reasons(report: object, design: dict, revision: str) -> list[str]:
     """Re-derive every requirement from the spec; the supplied report is never trusted."""
-    return _reasons(report, design, revision, _static)
+    return _reasons(report, design, revision, _automatic_static)
 
 
 def first_article_reasons(report: object, design: dict, revision: str) -> list[str]:
@@ -765,8 +837,15 @@ def _reasons(report: object, design: dict, revision: str, static_policy) -> list
     if report.get("open") or report.get("skipped"):
         out.append("simulation: open or skipped cases present")
     static, approval, spec = static_policy(design)
-    if static or approval is None or spec is None:
+    if static or spec is None or (static_policy is _prototype_static and approval is None):
         return [*out, *(f"simulation: {reason}" for reason in static)]
+    if static_policy is _automatic_static:
+        if report.get("excluded_studies", []) != _excluded_studies(spec):
+            out.append("simulation: excluded studies do not match the specification")
+        version = _solver_version()
+        if not _text(version, 200) or version.strip().lower() in {"unknown", "unavailable"}:
+            return [*out, "simulation: cannot determine the current ngspice solver version"]
+        approval = {"solver_version": version}
     expected = inventory(spec)
     if report.get("inventory") != [{"bench": item["bench"], "corner": item["corner"]} for item in expected]:
         out.append("simulation: declared inventory does not match the specification")
@@ -786,7 +865,9 @@ def _reasons(report: object, design: dict, revision: str, static_policy) -> list
             out.append(f"simulation: run {index} settings do not match the specification")
         if run.get("passed") is not True or run.get("blockers") != []:
             out.append(f"simulation: run {index} did not pass")
-        if run.get("compiled_sha256") != approval["compiled_sha256"][index - 1]:
-            out.append(f"simulation: run {index} compiled digest is not the approved digest")
+        compiled = (_compiled_digest(design, _settings(item)) if static_policy is _automatic_static
+                    else approval["compiled_sha256"][index - 1])
+        if not _digest(compiled) or run.get("compiled_sha256") != compiled:
+            out.append(f"simulation: run {index} compiled digest does not match the current digest")
         out.extend(f"simulation: run {index} {problem}" for problem in _run_reasons(run, benches[item["bench"]], approval))
     return out

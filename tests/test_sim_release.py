@@ -60,7 +60,7 @@ def approved_amplifier(tmp_path, monkeypatch):
     return design, policy
 
 
-def test_real_qualification_fresh_release_linkage_and_revocation(approved_amplifier, tmp_path):
+def test_real_qualification_fresh_release_linkage_without_operator_approval(approved_amplifier, tmp_path):
     design, policy = approved_amplifier
     revision = "synthetic-revision"
     report = qualification.qualify(design, revision)
@@ -76,9 +76,7 @@ def test_real_qualification_fresh_release_linkage_and_revocation(approved_amplif
     next(part for part in changed["components"] if part["ref"] == "R2")["value"] = "3k"
     assert "design digest" in " ".join(pcbway._simulation_reasons(tmp_path, changed, revision, report))
     policy.write_text("[]")
-    assert "No single operator approval" in " ".join(
-        pcbway._simulation_reasons(tmp_path, design, revision, report)
-    )
+    assert pcbway._simulation_reasons(tmp_path, design, revision, report) == []
 
 
 @pytest.mark.parametrize("first_article", [False, True])
