@@ -83,15 +83,24 @@ class SuiteRestore(BaseModel):
 def create_app(store: "Store", token: str | None, *, identity_db: str | None = None) -> FastAPI:
     from tracecad import field_store, project_notes, system_notes
     from tracecad.firmware import owners, runs
+    from tracecad.firmware.routes import install as install_firmware
+    from tracecad.firmware.routes import upload_refusal
+    from tracecad.firmware.uploads import (
+        UPLOAD_TOKEN_HEADER,
+        FirmwareUploadStore,
+        UploadAuthError,
+        is_upload_path,
+        sweep_staging,
+    )
     from tracecad.hosted_mcp import create_hosted_mcp
-    from tracecad.identity import routes
+    from tracecad.identity import routes, snapshot_tickets
     from tracecad.identity.oauth import public_origin
     from tracecad.jobs import Jobs
     from tracecad.parts import create_lookup
 
     raw_store = store
     if identity_db is not None:
-        from tracecad.identity import accounting, auth, db, oauth, snapshot_tickets
+        from tracecad.identity import accounting, auth, db, oauth
         from tracecad.identity import projects as project_identity
         from tracecad.identity.context import bind
         from tracecad.identity.scoped_store import ScopedStore
@@ -103,10 +112,13 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
     jobs = Jobs(store)
     summary_jobs = Jobs(raw_store)
     lookup = create_lookup()
-    mcp, mcp_app = create_hosted_mcp(store, lookup=lookup)
+    upload_store = FirmwareUploadStore()
+    mcp, mcp_app = create_hosted_mcp(store, lookup=lookup, upload_store=upload_store)
 
     @asynccontextmanager
     async def lifespan(app):
+        if getattr(raw_store, "root", None) is not None:
+            await run_in_threadpool(sweep_staging, raw_store.root)
         if identity_db is not None:
             await run_in_threadpool(owners.expect_lists, raw_store.root)
             accounting.insist_in_background(partial(accounting.write_all_owner_lists, identity_db, raw_store))
@@ -157,6 +169,19 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
             if (origin and origin != expected) or request.headers.get("sec-fetch-site") == "cross-site":
                 return JSONResponse({"detail": "Cross-origin request denied"}, status_code=403)
 
+        # The router matches the scope path; URL parsing would drop tabs and line breaks from it.
+        is_firmware_upload = is_upload_path(request.scope["path"]) is not None and request.method in {"POST", "PUT"}
+        has_upload_token = UPLOAD_TOKEN_HEADER in request.headers
+        if has_upload_token and ("trace_session" in request.cookies or request.headers.get("authorization", "")
+                                 or snapshot_tickets.HEADER in request.headers):
+            return JSONResponse({"detail": "Mixed credentials denied"}, status_code=403,
+                                headers={"Cache-Control": "no-store"})
+        if has_upload_token and not is_firmware_upload:
+            return upload_refusal(request, UploadAuthError(401, "upload-invalid", "Invalid upload token"))
+        if is_firmware_upload and not has_upload_token:
+            return upload_refusal(request, UploadAuthError(
+                401, "upload-invalid", "Upload token required. Prepare an upload with firmware_upload_prepare."))
+
         is_api = request.url.path == "/api" or request.url.path.startswith("/api/")
         public_health = request.url.path == "/api/health/ready" and request.method in {"GET", "HEAD"}
         local_mode = identity_db is None and request.url.path == "/api/auth/me" and request.method == "GET"
@@ -168,7 +193,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
                 return JSONResponse({"detail": "Mixed credentials denied"}, status_code=403)
             if is_api and authorization:
                 return JSONResponse({"detail": ACCOUNT_SIGN_IN_REQUIRED}, status_code=401)
-            if (is_api and request.method not in {"GET", "HEAD", "OPTIONS"}
+            if (is_api and not is_firmware_upload and request.method not in {"GET", "HEAD", "OPTIONS"}
                     and request.headers.get("x-trace-request") != "1"):
                 return JSONResponse({"detail": "Request verification required"}, status_code=403)
             anonymous = (
@@ -180,6 +205,8 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
             try:
                 if is_mcp:
                     principal = await run_in_threadpool(oauth.authenticate, identity_db, request)
+                elif is_firmware_upload:
+                    principal = await run_in_threadpool(upload_store.authenticate_middleware, identity_db, request)
                 elif snapshot_tickets.HEADER in request.headers:
                     principal = await run_in_threadpool(snapshot_tickets.authenticate, identity_db, request)
                 else:
@@ -197,9 +224,16 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
                     response = await call_next(request)
                     response.headers["Cache-Control"] = "no-store"
                     return response
+            except UploadAuthError as error:
+                return upload_refusal(request, error)
             except psycopg.Error:
                 return JSONResponse({"detail": "Identity service unavailable"}, status_code=503)
-        if protected and (token is not None or is_mcp):
+        if is_firmware_upload:
+            try:
+                upload_store.verify_token_mode(request)
+            except UploadAuthError as error:
+                return upload_refusal(request, error)
+        elif protected and (token is not None or is_mcp):
             authorization = request.headers.get("authorization", "")
             supplied = authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else ""
             if not token or not hmac.compare_digest(supplied.encode(), token.encode()):
@@ -645,7 +679,6 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
         )
 
     routes.install(app, identity_db)
-    from tracecad.firmware.routes import install as install_firmware
     from tracecad.firmware.storage import install as install_storage
     from tracecad.git_tracking import install as install_git_tracking
 
@@ -653,7 +686,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
     project_notes.install(app, store)
     system_notes.install(app, store)
     install_firmware(app, store, "hosted" if token is not None or identity_db is not None else "local",
-                     identity_db is not None, lookup=lookup)
+                     identity_db is not None, lookup=lookup, upload_store=upload_store)
     if identity_db is not None:
         install_storage(app, store)
         project_identity.install(app, raw_store)
