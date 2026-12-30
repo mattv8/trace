@@ -35,6 +35,4 @@
 }
 @media (max-width: 719px) {
   #lab-firmware .record-row, .lab-evidence-gate { grid-template-columns: minmax(0, 1fr); }
-  #lab-part-switch { width: 100%; }
-  .lab-part-button { flex: 1; }
 }

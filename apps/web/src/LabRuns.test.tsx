@@ -34,9 +34,10 @@ test('does not say that there are no runs beside one in progress', () => {
 
 test('folds older runs except when selected', () => {
   const older = [run('old', 'start', 'unknown')]
-  const folded = renderToStaticMarkup(<LabRuns {...base} runs={[]} older={older} />)
+  const folded = renderToStaticMarkup(<LabRuns {...base} revisionMeta={{ history: ['new', 'abcdef1234567890'], revision_created_at: { abcdef1234567890: null } }} runs={[]} older={older} />)
   expect(folded).toContain('Older revisions (1)')
-  expect(folded).toContain('abcdef123456')
+  expect(folded).toContain('<span class="mono">Rev. 1</span> (Creation time unavailable)')
+  expect(folded).not.toContain('abcdef123456')
   expect(folded).not.toContain('badge mono')
   expect(folded).not.toMatch(/<details[^>]* open/)
   expect(renderToStaticMarkup(<LabRuns {...base} runs={[]} older={older} selected="old" />)).toMatch(/<details[^>]* open/)

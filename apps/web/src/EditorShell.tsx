@@ -1,30 +1,28 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react'
 import type { ActionBadge } from './checksBadge'
 import { FieldDetails, type FieldDetailsProps } from './FieldDetails'
 import { CountMark, InspectorSection } from './InspectorSection'
 import { showsSimulation, takeRequest, useInspectorFolds, type InspectorFolds } from './inspectorSections'
 import { MetaRow } from './MetaRow'
 import { fabricationSummaryItems, resolveFabricationTarget } from './package'
-import { RevisionSelect } from './RevisionSelect'
+import { formatRevision, formatRevisionDate, RevisionSelect, RevisionText, type RevisionMeta } from './RevisionSelect'
 import { ResizeHandle } from './ResizeHandle'
 import { viewPanelBounds } from './panelSizes'
 import { useResizablePane } from './useResizablePane'
 import { relativeTime } from './labRuns'
-import type { Component, GeneralAccess, Project, RoutedPathResult } from './types'
+import type { Component, Project, RoutedPathResult } from './types'
 import { formatMmPair, RoutePair, RoutedReturn, routeReasonText, routeTone, routeWord } from './routedPathUi'
 
 export const fixedTabs = ['Files', 'Schematic', 'PCB', '3D', 'Lab'] as const
 export const extraTabs = ['Components', 'Nets', 'BOM', 'Checks', 'Notes'] as const
 export const tabLabel = (tab: string) => tab === 'PCB' ? 'Layout' : tab === '3D' ? '3D View' : tab
 
-type IconName = 'Files' | 'Schematic' | 'PCB' | '3D' | 'Components' | 'Nets' | 'BOM' | 'Checks' | 'Notes' | 'Lab' | 'Objects' | 'View' | 'Review' | 'Plus' | 'Inspect' | 'Menu' | 'Close' | 'Chevron' | 'Lock' | 'Team' | 'Download' | 'Info'
+type IconName = 'Files' | 'Schematic' | 'PCB' | '3D' | 'Components' | 'Nets' | 'BOM' | 'Checks' | 'Notes' | 'Lab' | 'Objects' | 'View' | 'Review' | 'Plus' | 'Inspect' | 'Menu' | 'Close' | 'Chevron' | 'Download' | 'Info'
 
 export function Icon({ name }: { name: IconName }) {
   const paths: Record<IconName, string> = {
     Info: 'M10 2.5a7.5 7.5 0 100 15 7.5 7.5 0 000-15z M10 9v5 M10 6.5v.01',
     Download: 'M10 3v10m0 0l-3.5-3.5M10 13l3.5-3.5M4 16.5h12',
-    Lock: 'M5 9h10v8H5z M7 9V6.5a3 3 0 016 0V9',
-    Team: 'M7.5 9.5a2.5 2.5 0 100-5 2.5 2.5 0 000 5z M3 16c0-2.5 2-4 4.5-4s4.5 1.5 4.5 4 M13.5 10a2 2 0 100-4 M13 12.2c2 .3 3.8 1.6 3.8 3.8',
     Files: 'M4 2h7l4 4v12H4z M11 2v4h4',
     Schematic: 'M2 10h4m8 0h4M6 6v8l8-4z',
     PCB: 'M3 3h14v14H3z M6 3v4h4V3 M10 17v-4h4v4 M3 10h3m8 0h3',
@@ -68,9 +66,7 @@ interface ViewTabsProps {
   noteCount?: number
   addOpen: boolean
   inspectorOpen: boolean
-  shareOpen?: boolean
-  generalAccess?: GeneralAccess
-  onShare?: () => void
+  onLabSwitchHost?: (node: HTMLDivElement | null) => void
   onActivate: (tab: string) => void
   onClose: (tab: string) => void
   onAddOpen: (open: boolean) => void
@@ -78,7 +74,6 @@ interface ViewTabsProps {
 }
 
 export function ViewTabs(props: ViewTabsProps) {
-  const accessState = props.generalAccess === 'editor' ? 'All Trace members can edit' : props.generalAccess === 'viewer' ? 'All Trace members can view' : 'Private'
   const tabs = orderedTabs(props.openTabs)
   const { checksBadge } = props
   const triggerRef = useRef<HTMLButtonElement>(null)
@@ -147,8 +142,8 @@ export function ViewTabs(props: ViewTabsProps) {
         </span>
       </div>
       <div id="view-tabs-actions">
-      {props.onShare && <button id="share-trigger" type="button" className="icon-btn share-trigger" aria-controls="share-panel" aria-pressed={!!props.shareOpen} aria-label={props.generalAccess === undefined ? 'Share project' : `Share project, ${accessState}`} title={props.generalAccess === undefined ? 'Share project' : props.generalAccess === 'editor' ? 'All Trace members can edit' : props.generalAccess === 'viewer' ? 'All Trace members can view' : 'Private: invited people only'} onClick={props.onShare}><Icon name={props.generalAccess === 'viewer' || props.generalAccess === 'editor' ? 'Team' : 'Lock'} /> <span>Share</span></button>}
-      <button id="inspector-toggle" className="icon-btn" aria-label="Inspector" aria-controls="inspector" aria-expanded={props.inspectorOpen} disabled={props.tab === 'Lab'} title={props.tab === 'Lab' ? 'Inspector is not available in Lab' : undefined} onClick={props.onInspector}><Icon name="Inspect" /> <span>Inspect</span></button>
+      {props.tab === 'Lab' && !props.overlayActive && <div id="lab-part-switch" className="lab-part-tray" role="group" aria-label="Lab part" ref={props.onLabSwitchHost} />}
+      <button id="inspector-toggle" className="icon-btn tray-chip" aria-label="Inspector" aria-controls="inspector" aria-expanded={props.inspectorOpen} onClick={props.onInspector}><Icon name="Inspect" /> <span>Inspect</span></button>
       </div>
     </nav>
   )
@@ -206,6 +201,8 @@ export function Drawers({ objectsOpen, viewOpen, components, filtered, selected,
 
 /** Answers each visualization request once, also when the inspector mounts again. */
 const answeredVisualizationRequests = new WeakSet<object>()
+/** Answers each Project details menu request once, also when the inspector mounts again. */
+const answeredProjectRequests = new WeakSet<object>()
 /** Where the focus goes for such a request: the chosen quantity, else one that this run has. A run without fields has no such section, and Simulation says why. */
 const VISUALIZATION_TARGETS = [
   '#inspector-visualization input[name="field-result"]:checked:enabled', '#inspector-visualization input[name="field-result"]:enabled',
@@ -225,11 +222,11 @@ export interface InspectorRoute {
   onBack: () => void
 }
 
-function RouteDetails({ route, hiddenLayers, onShowLayer, onClear, onBack, folds }: InspectorRoute & { folds: InspectorFolds }) {
+function RouteDetails({ route, hiddenLayers, onShowLayer, onClear, onBack, folds, project }: InspectorRoute & { folds: InspectorFolds; project?: RevisionMeta | null }) {
   const length = route.length_mm === null ? null : formatMmPair(route.length_mm, route.limits.max_length_mm)
   return <InspectorSection id="route-details" name="route" folds={folds} title={<>Route <RoutePair from={route.from_pad} to={route.to_pad} /></>}
     action={<><span className="badge" data-status={routeTone(route)}>{routeWord(route)}</span><ClearButton label="Clear route" onClick={() => { onClear(); document.getElementById('inspector-toggle')?.focus() }} /></>}>
-    <MetaRow items={[<span className="mono">{route.rule_id}</span>, 'From Checks', ...(route.revision ? [<span className="mono">{route.revision.slice(0, 12)}</span>] : [])]} />
+    <MetaRow items={[<span className="mono">{route.rule_id}</span>, 'From Checks', ...(route.revision ? [formatRevision(project, route.revision)] : [])]} />
     {hiddenLayers.map(({ layer, segments }) => <p key={layer} className="banner" data-tone="info">
       {segments} {segments === 1 ? 'segment is' : 'segments are'} on {layer}, which is hidden. <button className="btn" data-variant="link" type="button" onClick={() => onShowLayer(layer)}>Show {layer}</button>
     </p>)}
@@ -249,14 +246,30 @@ function RouteDetails({ route, hiddenLayers, onShowLayer, onClear, onBack, folds
   </InspectorSection>
 }
 
-export function Inspector({ project, part, selected, selectedNet, nets, comparisonRevision, requestedRevision, onClose, onClear, onNet, onSelect, onCompare, onFiles, onRevision, fieldDetails, visualizationRequest, route, storageKey = 'trace-inspector-sections' }: {
+export interface InspectorStatusItem {
+  id: 'checks' | 'package' | 'lab' | 'notes' | 'files' | 'components' | 'nets' | 'bom'
+  label: string
+  badge?: { text: string; tone: 'pass' | 'warning' | 'fail' | 'info' | 'neutral' }
+  detail?: string
+  active?: boolean
+  onClick: () => void
+}
+
+function ShowOnLayoutButton({ onClick }: { onClick: () => void }) {
+  return <p className="inspector-jump"><button type="button" className="btn" data-variant="link" data-inspector-jump="layout" onClick={onClick}>Show on Layout</button></p>
+}
+
+export function Inspector({ project, part, selected, selectedNet, nets, comparisonRevision, requestedRevision, onClose, onClear, onNet, onSelect, onCompare, onRevision, fieldDetails, visualizationRequest, projectRequest, route, activeTab, statusItems, statusSummary, onShowLayout, storageKey = 'trace-inspector-sections' }: {
   project: Project | null; part?: Component; selected: string; selectedNet: string; nets: NetPins
   comparisonRevision: string; requestedRevision?: string; onClose: () => void; onClear: () => void
-  onNet: (net: string) => void; onSelect: (ref: string) => void; onCompare: (revision: string) => void; onFiles?: () => void; onRevision?: (revision: string) => void
+  onNet: (net: string) => void; onSelect: (ref: string) => void; onCompare: (revision: string) => void; onRevision?: (revision: string) => void
+  activeTab?: string; statusItems?: InspectorStatusItem[]; statusSummary?: ReactNode; onShowLayout?: () => void
   /** Only where Lab results are shown: Layout and 3D View. */
   fieldDetails?: Omit<FieldDetailsProps, 'revision' | 'selectedNet' | 'folds'>
   /** Asks to open the Visualization section and focus its quantity. Each request is a new object. */
   visualizationRequest?: object | null
+  /** Asks to open the Project section and focus its summary. Each request is a new object. */
+  projectRequest?: object | null
   /** The route shown on Layout, if any. */
   route?: InspectorRoute | null
   storageKey?: string
@@ -265,6 +278,7 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
   const folds = useInspectorFolds(storageKey, { hasSimulation: !!fieldDetails && showsSimulation(fieldDetails.field), hasSelection: !!selected || !!route })
   const revisionToFocus = useRef<{ project: string; revision: string; previous: string; source: Element | null } | null>(null)
   const viewedRevision = project?.revision ?? ''
+  const showLayout = onShowLayout && activeTab && !['Schematic', 'PCB', '3D', 'Lab'].includes(activeTab)
   useEffect(() => {
     // Switching revision reloads the project and remounts the list; put focus back on the chosen row.
     const pending = revisionToFocus.current
@@ -285,6 +299,11 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
     // The quantity can take the focus only once its fold is open, so the focus waits for the next frame.
     requestAnimationFrame(() => VISUALIZATION_TARGETS.map(target => document.querySelector<HTMLElement>(target)).find(element => element)?.focus())
   }, [visualizationRequest])
+  useEffect(() => {
+    if (!takeRequest(projectRequest ?? null, answeredProjectRequests)) return
+    folds.setOpen('project', true)
+    requestAnimationFrame(() => document.querySelector<HTMLElement>('#project-details > summary')?.focus())
+  }, [projectRequest])
   const switchRevision = (revision: string) => {
     if (!onRevision || revision === viewedRevision) return
     if (project) revisionToFocus.current = { project: project.name, revision, previous: viewedRevision, source: document.activeElement }
@@ -294,7 +313,7 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
     <div className="pane-header"><h2>Inspect</h2><button className="icon-btn" aria-label="Close inspector" onClick={onClose}><Icon name="Close" /></button></div>
     <div id="inspector-body">
     {fieldDetails && <FieldDetails {...fieldDetails} revision={viewedRevision} selectedNet={selectedNet} folds={folds} />}
-    {route && <RouteDetails {...route} folds={folds} />}
+    {route && <RouteDetails {...route} folds={folds} project={project} />}
     {part ? <InspectorSection id="component-details" name="component" folds={folds} title={<span className="mono">{part.ref}</span>} value={part.value} action={<ClearButton label="Clear selection" onClick={onClear} />}>
       <p>{part.value}</p>
       <dl className="kv">
@@ -302,6 +321,7 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
         {part.mpn && <><dt>MPN</dt><dd>{part.mpn}</dd></>}
         <dt>Position</dt><dd>{part.x}, {part.y} mm</dd><dt>Rotation</dt><dd>{part.rotation}°</dd>
       </dl>
+      {showLayout && <ShowOnLayoutButton onClick={onShowLayout} />}
       <h2 className="section-title">Pins</h2>
       {Object.entries(part.pins ?? {}).map(([pin, net]) => net
         ? <button className="list-row inspector-row mono" key={pin} aria-label={`Trace net ${net}, pin ${pin}`} aria-pressed={selectedNet === net} onClick={() => onNet(net)}><span>{pin}</span><span>{net}</span></button>
@@ -309,9 +329,17 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
     </InspectorSection> : selected ? <InspectorSection id="component-details" name="component" folds={folds} title={<span className="mono">{selected}</span>} action={<ClearButton label="Clear selection" onClick={onClear} />}>Not in this revision.</InspectorSection> : null}
     {selectedNet && <InspectorSection id="net-details" name="net" folds={folds} title={<>Net <span className="mono">{selectedNet}</span></>} mark={`${nets.get(selectedNet)?.length ?? 0} pins`} action={<ClearButton label="Clear net" onClick={() => onNet('')} />}>
       {(nets.get(selectedNet) ?? []).map(entry => <button className="list-row inspector-row mono" key={`${entry.ref}.${entry.pin}`} onClick={() => onSelect(entry.ref)}><span>{entry.ref}.{entry.pin}</span><span>{selectedNet}</span></button>)}
+      {showLayout && <ShowOnLayoutButton onClick={onShowLayout} />}
+    </InspectorSection>}
+    {project && !!statusItems?.length && <InspectorSection id="project-status" name="status" folds={folds} title="Status" value={statusSummary}>
+      <ul id="project-status-list" className="project-status-list" role="list">
+        {statusItems.map(item => <li key={item.id}><button type="button" className="list-row project-status-row" data-status-row={item.id} aria-current={item.active ? 'true' : undefined} onClick={item.onClick}>
+          <span>{item.label}</span>{item.badge ? <span className="badge" data-status={item.badge.tone}>{item.badge.text}</span> : item.detail ? <span className="muted">{item.detail}</span> : null}
+        </button></li>)}
+      </ul>
     </InspectorSection>}
     {project && <InspectorSection id="project-details" name="project" folds={folds} title="Project" value={`${project.design.width} × ${project.design.height} mm, ${project.design.layers} layers`}>
-      <dl className="kv" id="project-facts"><dt>Board</dt><dd>{project.design.width} × {project.design.height} mm</dd><dt>Layers</dt><dd>{project.design.layers}</dd><dt>Components</dt><dd>{project.design.components.length}</dd><dt>Manufacturing</dt><dd id="project-manufacturing-target"><MetaRow items={fabricationSummaryItems(resolveFabricationTarget(project.design), { includeDefault: true })} /></dd><dt>Revision</dt><dd className="mono">{project.revision.slice(0, 12)}</dd></dl>
+      <dl className="kv" id="project-facts"><dt>Board</dt><dd>{project.design.width} × {project.design.height} mm</dd><dt>Layers</dt><dd>{project.design.layers}</dd><dt>Components</dt><dd>{project.design.components.length}</dd><dt>Manufacturing</dt><dd id="project-manufacturing-target"><MetaRow items={fabricationSummaryItems(resolveFabricationTarget(project.design), { includeDefault: true })} /></dd><dt>Revision</dt><dd><RevisionText meta={project} revision={project.revision} /></dd></dl>
       <section id="project-compare">
       <h2 className="section-title">Compare</h2>
       <label><span className="sr-only">Compare</span><RevisionSelect className="revision-compare-select" project={project} value={comparisonRevision} onChange={onCompare} compare /></label>
@@ -325,17 +353,21 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
           {time && <span className="muted project-run-time">{time}</span>}
         </div>
       })}</div> : <p className="muted" id="project-runs-empty">No runs for this revision.</p>}
-      {onFiles && <button className="btn project-open-files" data-variant="link" onClick={onFiles}>Open Files</button>}
       </section>
     </InspectorSection>}
     {project && onRevision && <InspectorSection id="project-revisions" name="revisions" folds={folds} title="Revisions" mark={<CountMark count={project.history.length} />}>
         <nav id="project-revision-list" className="project-revision-list" aria-label="Revisions">
-          {project.history.map(item => <div className="project-revision-entry" data-project-revision-entry={item} key={item}><button type="button" className="list-row project-revision-row" data-revision={item}
+          {project.history.map((item, index) => {
+            const name = `Rev. ${project.history.length - index}`
+            const date = formatRevisionDate(project.revision_created_at?.[item])
+            const full = date ? `${name} (${date})` : name
+            const isLatest = item === project.history[0]
+            return <div className="project-revision-entry" data-project-revision-entry={item} key={item}><button type="button" className="list-row project-revision-row" data-revision={item}
             aria-current={item === project.revision ? 'true' : undefined}
-            aria-label={`Revision ${item.slice(0, 12)}${item === project.history[0] ? ', latest' : ''}`}
-            onClick={() => switchRevision(item)}><span className="mono">{item.slice(0, 12)}</span>{item === project.history[0] && <span className="muted">Latest</span>}</button>
-            {item !== project.revision && <button type="button" className="btn" data-variant="ghost" data-compare-revision={item} aria-label={`Compare with ${item.slice(0, 12)}`} aria-pressed={comparisonRevision === item} onClick={() => onCompare(comparisonRevision === item ? '' : item)}>Compare</button>}
-          </div>)}
+            aria-label={`${full}${isLatest ? ', latest' : ''}`}
+            onClick={() => switchRevision(item)}><span className="mono">{name}</span>{isLatest && <span className="muted project-revision-latest">Latest</span>}{date && <span className="muted">({date})</span>}</button>
+            {item !== project.revision && <button type="button" className="btn" data-variant="ghost" data-compare-revision={item} aria-label={`Compare with ${full}`} aria-pressed={comparisonRevision === item} onClick={() => onCompare(comparisonRevision === item ? '' : item)}>Compare</button>}
+          </div>})}
         </nav>
     </InspectorSection>}
     </div>

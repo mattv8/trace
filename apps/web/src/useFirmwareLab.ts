@@ -9,11 +9,12 @@ import { isFromThisPerson } from './labOpenRuns'
 import { problemText, START_UNKNOWN, type LabAction } from './labProblems'
 import { chipTimeRequest } from './labRecord'
 import { within } from './within'
+import type { RevisionMeta } from './RevisionSelect'
 
 /** The button that was refused: one of the device card, Record, or one in the record of a run. */
 export type ProblemPlace = 'device' | 'record' | `again ${string}` | `experiment ${string}`
 export type DeviceNote = { busy: '' | 'upload' | 'power' | 'run' | 'reuse'; problems: Partial<Record<ProblemPlace, string>>; notice: string; uploadProblem: string; uploadOpen: boolean }
-type Options = { api: ReturnType<typeof createApi>; name: string; revision: string; visible(): boolean; onUnauthorized(error: unknown): void }
+type Options = { revisionMeta?: RevisionMeta; api: ReturnType<typeof createApi>; name: string; revision: string; visible(): boolean; onUnauthorized(error: unknown): void }
 type Context = {
   api: Options['api']; name: string; revision: string; active: boolean
   busy: Set<string>; pending: Map<string, StartedRun>; history: FirmwareHistory | null
@@ -205,7 +206,7 @@ export function useFirmwareLab(options: Options) {
     const from = context?.history?.reusable[ref]?.revision
     if (!from) return false
     const result = await perform({ ref, action: 'reuse' }, current => current.api.firmwareReuse(current.name, { expected: current.revision, ref, from_revision: from }), async (current, answer) => {
-      updateNote(current, ref, { notice: reuseNotice(answer, from) })
+      updateNote(current, ref, { notice: reuseNotice(answer, from, optionsRef.current.revisionMeta) })
       await Promise.all([refreshCapabilities(current), refreshHistory(current)])
     })
     return result !== null

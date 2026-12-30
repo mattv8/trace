@@ -931,33 +931,25 @@ def check_share_email(page: Page, messages: queue.Queue[bytes], url: str, projec
 
 
 def exercise_general_access(admin: Page, member: Page) -> None:
-    trigger = admin.locator("#share-trigger")
-    expect(trigger).to_have_attribute("aria-label", "Share project, Private")
-    lock = trigger.locator("svg").inner_html()
-    trigger.click()
-    expect(trigger).to_have_attribute("aria-pressed", "true")
+    expect(admin.locator("#share-trigger")).to_have_count(0)
+    menu(admin, "Share project…")
     expect(admin.locator("#share-panel .page-title")).to_be_focused()
     check_close_uncovered(admin, "#share-panel")
     check_fit(admin, "#main-view .page:visible")
     admin.locator("#share-panel").get_by_role("button", name="Close").click()
-    expect(trigger).to_have_attribute("aria-pressed", "false")
-    expect(trigger).to_be_focused()
-    trigger.click()
+    expect(admin.locator("#menu-trigger")).to_be_focused()
+    menu(admin, "Share project…")
     admin.keyboard.press("Escape")
-    expect(trigger).to_be_focused()
-    expect(trigger).to_have_attribute("aria-pressed", "false")
-    trigger.click()
+    expect(admin.locator("#menu-trigger")).to_be_focused()
+    menu(admin, "Share project…")
     levels = admin.locator("#share-access-level")
     levels.locator('[data-access-level="viewer"]').click()
-    expect(trigger).to_have_attribute("aria-label", "Share project, All Trace members can view")
-    team = trigger.locator("svg").inner_html()
-    assert team != lock
+    expect(levels.locator('[data-access-level="viewer"]')).to_have_attribute("aria-pressed", "true")
     levels.locator('[data-access-level="editor"]').click()
     confirm = admin.locator("#share-access-confirm")
     expect(confirm).to_be_visible()
     confirm.get_by_role("button", name="Allow editing", exact=True).click()
-    expect(trigger).to_have_attribute("aria-label", "Share project, All Trace members can edit")
-    assert trigger.locator("svg").inner_html() == team
+    expect(levels.locator('[data-access-level="editor"]')).to_have_attribute("aria-pressed", "true")
     member.reload()
     expect_project_home(member)
     filters = member.locator("#project-filter")
@@ -969,14 +961,13 @@ def exercise_general_access(admin: Page, member: Page) -> None:
     expect(card.locator("[data-project-owner]")).to_be_visible()
     expect(card.locator("[data-project-access]")).to_be_visible()
     levels.locator('[data-access-level="private"]').click()
-    expect(trigger).to_have_attribute("aria-label", "Share project, Private")
-    assert trigger.locator("svg").inner_html() == lock
+    expect(levels.locator('[data-access-level="private"]')).to_have_attribute("aria-pressed", "true")
 
 
 def exercise_transfer_and_leave(admin: Page, member: Page, messages: queue.Queue[bytes] | None, url: str) -> None:
     admin.locator("#share-panel").get_by_role("button", name="Close").click()
     admin.get_by_role("combobox", name="Project").select_option(OTHER_PROJECT)
-    admin.locator("#share-trigger").click()
+    menu(admin, "Share project…")
     form = admin.locator("#share-form")
     form.locator("#share-member-picker").fill(MEMBER)
     if messages is not None:
@@ -993,8 +984,8 @@ def exercise_transfer_and_leave(admin: Page, member: Page, messages: queue.Queue
     expect(admin.locator("#share-panel")).to_be_visible()
     admin.keyboard.press("Escape")
     expect(admin.locator("#share-panel")).to_have_count(0)
-    expect(admin.locator("#share-trigger")).to_be_focused()
-    admin.locator("#share-trigger").click()
+    expect(admin.locator("#menu-trigger")).to_be_focused()
+    menu(admin, "Share project…")
     transfer.locator("#share-transfer-open").click()
     transfer.get_by_role("button", name="Transfer to Smoke Viewer", exact=True).click()
     transfer.get_by_role("button", name=f"Confirm transfer {MEMBER}").click()
@@ -1004,7 +995,7 @@ def exercise_transfer_and_leave(admin: Page, member: Page, messages: queue.Queue
         check_share_email(admin, messages, url, OTHER_PROJECT)
     member.goto(f"{url}/#/projects/{OTHER_PROJECT}")
     expect(member.get_by_role("combobox", name="Project")).to_have_value(OTHER_PROJECT)
-    member.locator("#share-trigger").click()
+    menu(member, "Share project…")
     transfer = member.locator("#share-transfer")
     transfer.locator("#share-transfer-open").click()
     transfer.get_by_role("button", name="Transfer to Smoke Admin", exact=True).click()
@@ -1024,7 +1015,7 @@ def exercise_transfer_and_leave(admin: Page, member: Page, messages: queue.Queue
     expect(member.locator('#project-home [role="status"]')).to_have_text(f"You left {OTHER_PROJECT}.")
     admin.locator("#share-panel").get_by_role("button", name="Close").click()
     admin.get_by_role("combobox", name="Project").select_option(PROJECT)
-    admin.locator("#share-trigger").click()
+    menu(admin, "Share project…")
 
 
 def exercise_note_conflict_discard(admin: Page, agent, url: str, note: dict, token: str) -> dict:
@@ -1187,7 +1178,7 @@ def exercise_revision_drafts(admin: Page, url: str) -> None:
         expect(admin.locator("#notes-new")).to_be_visible()
         expect(admin.get_by_text("Loading project…")).to_have_count(0)
     expect(admin.locator("#notes-new")).to_have_value("Revision draft")
-    expect(admin.locator("#notes-composer")).to_contain_text(f"This note is saved with the latest one, {latest[:12]}.")
+    expect(admin.locator("#notes-composer")).to_contain_text(re.compile(r"This note is saved with the latest one, Rev\. \d+ \(.*\)\."))
     admin.get_by_role("tab", name="Schematic", exact=True).click()
     with hold_one_get(admin, base) as held:
         revision.select_option(latest)
@@ -1197,7 +1188,7 @@ def exercise_revision_drafts(admin: Page, url: str) -> None:
     expect(admin.locator("#notes-new")).to_be_visible()
     expect(admin.locator("#notes-new")).to_have_value("Revision draft")
     revision.select_option(old)
-    admin.locator(f"#note-{note_id}").get_by_role("button", name=f"View revision {latest[:12]}").click()
+    admin.locator(f"#note-{note_id}").get_by_role("button", name=re.compile(r"^View Rev\. \d+ \(.*\)$")).click()
     expect(revision).to_have_value(latest)
     expect(admin.locator("#notes-view")).to_be_visible()
     expect(admin.locator("#notes-new")).to_have_value("Revision draft")
@@ -1440,7 +1431,7 @@ def exercise_project_notes(admin: Page, member: Page, url: str) -> None:
     admin.get_by_role("button", name="Save note").click()
     person = admin.locator("[data-note-id]").first
     expect(person).to_contain_text("You")
-    expect(person).to_contain_text(revision[:12])
+    expect(person).to_contain_text(re.compile(r"Rev\. \d+ \(.*\)"))
     expect(person).to_be_focused()
     person_id = person.get_attribute("data-note-id")
     person = admin.locator(f"#note-{person_id}")
@@ -1637,7 +1628,7 @@ def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] |
     member.reload()
     member.locator("#project-home").get_by_role("link", name=PROJECT, exact=True).click()
     expect(member.get_by_role("combobox", name="Project")).to_have_value(PROJECT)
-    expect(member.locator("#update-renders")).to_be_disabled()
+    expect(member.locator("#update-renders")).to_have_count(0)
     response = member.request.get(f"{url}/api/projects/{PROJECT}")
     assert response.status == 200
     admin.locator("#share-panel").get_by_role("button", name="Close").click()
@@ -1645,7 +1636,7 @@ def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] |
     exercise_system_notes_account_switch(admin, member, url)
     exercise_project_notes(admin, member, url)
     exercise_revision_drafts(admin, url)
-    admin.locator("#share-trigger").click()
+    menu(admin, "Share project…")
     exercise_archive(admin, member, url)
     exercise_long_project(admin, url)
     exercise_archive_races(admin, url)

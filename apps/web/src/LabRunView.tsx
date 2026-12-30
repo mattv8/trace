@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { ApiError, type createApi } from './api'
 import { firmwareUnavailableReason, type FirmwareCapabilities, type FirmwareRun, type FirmwareTimes, type HumanIoPart } from './firmwareLive'
 import { LabRunDetail } from './LabRunDetail.tsx'
+import type { RevisionMeta } from './RevisionSelect'
 import { LabExperiment } from './LabExperiment.tsx'
 import { LabHumanIo } from './LabHumanIo.tsx'
 import { LabPins } from './LabPins.tsx'
@@ -21,7 +22,7 @@ import { useRunPins } from './useRunPins'
 import { useSerialPart } from './useSerialPart'
 
 export type BoardState = { readings: IoReading[]; live: boolean; pressed: ReadonlySet<string>; blocked(part: HumanIoPart): string; onPress(part: HumanIoPart): void; onRelease(ref: string): void; restart?: { available: boolean; run(): void } }
-type Props = { api: ReturnType<typeof createApi>; name: string; revision: string; history: string[]; now: Date; current: boolean; canWrite: boolean; runId: string; listed: FirmwareRun; times?: FirmwareTimes; capabilities: FirmwareCapabilities; labels: Record<string, PinLabel>; live: ReturnType<typeof useLiveSession>; board: ((state: BoardState) => ReactNode) | null; visible(): boolean; onCreated(run: FirmwareRun): void; onUnauthorized(error: unknown): void
+type Props = { revisionMeta?: RevisionMeta; api: ReturnType<typeof createApi>; name: string; revision: string; history: string[]; now: Date; current: boolean; canWrite: boolean; runId: string; listed: FirmwareRun; times?: FirmwareTimes; capabilities: FirmwareCapabilities; labels: Record<string, PinLabel>; live: ReturnType<typeof useLiveSession>; board: ((state: BoardState) => ReactNode) | null; visible(): boolean; onCreated(run: FirmwareRun): void; onUnauthorized(error: unknown): void
   /** The run in the list of open runs, null once it has ended. */
   open: LabFirmwareRun | null
   ending: RunEnding
@@ -30,7 +31,7 @@ type Props = { api: ReturnType<typeof createApi>; name: string; revision: string
   /** Why that was refused. */
   repeatProblem: string }
 
-export function LabRunView({ api, name, revision, history, now, current, canWrite, runId, listed, times, capabilities, labels, live, board, visible, onCreated, onUnauthorized, open, ending, onRepeat, repeatProblem }: Props) {
+export function LabRunView({ api, name, revision, revisionMeta, history, now, current, canWrite, runId, listed, times, capabilities, labels, live, board, visible, onCreated, onUnauthorized, open, ending, onRepeat, repeatProblem }: Props) {
   const followed = live.session?.runId === runId ? live.session : null
   const following = !!followed && followed.phase !== 'off'
   const loaded = useFirmwareRun({ api, name, runId: following ? '' : runId, canReadSerial: canWrite, visible, onUnauthorized })
@@ -111,7 +112,7 @@ export function LabRunView({ api, name, revision, history, now, current, canWrit
   const choose = (change: Partial<typeof chosen>) => setChosen({ runId, position, partNs, ...change })
   const serial = serialView({ session: followed, serial: data?.serial ?? null, run, loading: loaded.loading || (!!followed && !data && followed.phase === 'off'), hasFailed: !!loaded.problem })
 
-  return <LabRunDetail run={run} times={times} now={now} revision={revision} history={history} problem={loaded.problem ? problemText(loaded.problem, 'run') : ''} onRetry={loaded.retry} serialReadable={canWrite} open={open} ending={ending}
+  return <LabRunDetail revisionMeta={revisionMeta} run={run} times={times} now={now} revision={revision} history={history} problem={loaded.problem ? problemText(loaded.problem, 'run') : ''} onRetry={loaded.retry} serialReadable={canWrite} open={open} ending={ending}
     io={sameRevision ? <LabHumanIo {...boardState} board={board?.(boardState) ?? null} view={view} onView={setView} problem={pressProblem} /> : null}
     serial={partCount > 1
       ? <LabSerial key={runId} text={serialPart.text} live={false} caption="Not on the time axis" pages={serialPart.pages} allowed={canWrite} resolvedTheme={resolved} />

@@ -150,7 +150,8 @@ describe('Checks', () => {
 
   it('explains where the board notes were saved', () => {
     const html = renderToStaticMarkup(<Checks {...handlers} groups={[]} notes={['A note']} revision="53985e49847babcdef" pkg={null} review={noReview} />)
-    expect(html).toContain('<p class="muted design-notes-intro">Facts about the board, saved with revision <span class="mono">53985e49847b</span>. They change only when the design changes.</p>')
+    expect(html).toContain('Facts about the board, saved with Unlisted revision.')
+    expect(html).not.toContain('53985e49847b')
     expect(html.indexOf('Facts about the board')).toBeLessThan(html.indexOf('<ul class="design-notes-list">'))
   })
 
@@ -273,13 +274,14 @@ describe('Checks routed paths', () => {
 
   it('names the revision of a route found in another revision instead of offering it', () => {
     const html = renderRoutes([routedGroup(routed())], 'ffff00001111')
-    expect(html).toContain('abcdef123456')
+    expect(html).toContain('From Unlisted revision.')
+    expect(html).not.toContain('abcdef123456')
     expect(html).toContain('Switch to it to show the route.')
     expect(html).not.toContain('data-route-action')
   })
   it('offers a revision switch and omits an unavailable revision', () => {
     const render = (route: RoutedPathResult) => renderToStaticMarkup(<Checks {...handlers} groups={[routedGroup(route)]} revision="other" pkg={null} review={noReview} onChooseRevision={() => {}} />)
-    expect(render(routed())).toContain('Switch to abcdef123456')
+    expect(render(routed())).toContain('Switch to Unlisted revision')
     const missing = render(routed({ revision: null }))
     expect(missing).toContain('Revision unavailable. Cannot show this route.')
     expect(missing).not.toContain('From revision')

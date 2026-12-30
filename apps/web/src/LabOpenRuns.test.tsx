@@ -15,7 +15,7 @@ function render(runs: LabRun[], more: Partial<Omit<LabOpenRunsProps, 'state'>> &
     estimates: new Map(runs.map(run => [run.id, nextEstimate(undefined, run, 0)])), stopping: new Set<string>(), isOffline: false, limitS: 600, starting: null,
     focusRequest: null, lastStarted: '', becameResult: new Map(), successors: new Map(), ...more.state,
   }
-  return renderToStaticMarkup(<LabOpenRuns session={session} entries={more.entries ?? runEntries({ runs, results: [], dismissed: [], canRun })} revision="r1" isCurrentRevision={id => id === 'r1'} {...more} canRun={canRun} state={state} />)
+  return renderToStaticMarkup(<LabOpenRuns revisionMeta={{ history: ['r1', '0123456789abcdef'], revision_created_at: { '0123456789abcdef': null } }} session={session} entries={more.entries ?? runEntries({ runs, results: [], dismissed: [], canRun })} revision="r1" isCurrentRevision={id => id === 'r1'} {...more} canRun={canRun} state={state} />)
 }
 const text = (html: string) => html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim()
 
@@ -58,7 +58,8 @@ describe('LabOpenRuns', () => {
   })
   it('names another revision, and offers no second run for it', () => {
     const revision = '0123456789abcdef'
-    expect(render([openRun({ revision })])).toContain('<span class="mono muted">0123456789ab</span>')
+    expect(render([openRun({ revision })])).toContain('<span class="mono">Rev. 1</span> (Creation time unavailable)')
+    expect(render([openRun({ revision })])).not.toContain('0123456789ab')
     expect(render([openRun({ revision, state: 'stopped' })])).not.toContain('data-run-action="again"')
   })
   it('shows an ended run with its reason, Dismiss and what can be done', () => {
@@ -110,7 +111,7 @@ describe('LabOpenRuns with runs of the chip', () => {
     expect(chip(chipRun(place), { shown: 'other' })).not.toContain('aria-current')
   })
   it('names the device where there are several, and another revision', () => {
-    expect(text(chip(chipRun({ revision: '0123456789abcdef' }), { namesDevice: true }))).toContain('Recorded start, 1200 s U1 0123456789ab Stop')
+    expect(text(chip(chipRun({ revision: '0123456789abcdef' }), { namesDevice: true }))).toContain('Recorded start, 1200 s U1 Rev. 1 (Creation time unavailable) Stop')
   })
   it('folds those of others, with the share beside the name and the record behind a link', () => {
     const html = chip(chipRun({ ...place, source: 'agent', mine: false, by: 'Maria Weber' }))

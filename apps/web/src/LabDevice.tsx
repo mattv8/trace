@@ -2,6 +2,7 @@ import { useId, useRef, type ReactNode } from 'react'
 import { CopyButton } from './CopyButton'
 import { LabUpload } from './LabUpload.tsx'
 import { MetaRow } from './MetaRow'
+import { formatRevision, type RevisionMeta } from './RevisionSelect'
 import type { FirmwareUpload } from './firmwareLive'
 import type { ScenarioRow } from './labFirmwareState'
 import { chipSecondsText, endedBadge, relativeTime } from './labRuns'
@@ -9,6 +10,7 @@ import { formatBytes, type UploadPayload } from './labUpload'
 import './LabDevice.css'
 
 export type LabDeviceProps = {
+  revisionMeta?: RevisionMeta
   mcu: { ref: string; target: string; mpn?: string; issues: string[] }
   flashBytes: number
   assignment?: { target: string; image: string }
@@ -32,7 +34,7 @@ export type LabDeviceProps = {
 }
 
 export function LabDevice(props: LabDeviceProps) {
-  const { mcu, flashBytes, assignment, upload, scenarios, reusable, unavailable, canWrite, current, busy, problem, notice, uploadProblem, now, projectName, uploadOpen, onUploadOpen, onUpload, onRun, onReuse } = props
+  const { mcu, flashBytes, assignment, upload, scenarios, reusable, unavailable, canWrite, current, busy, problem, notice, uploadProblem, now, projectName, uploadOpen, onUploadOpen, onUpload, onRun, onReuse, revisionMeta } = props
   const promptRef = useRef<HTMLSpanElement>(null)
   const uploadRef = useRef<HTMLButtonElement>(null)
   const reasonId = useId()
@@ -42,10 +44,9 @@ export function LabDevice(props: LabDeviceProps) {
   if (assignment) metadata.push(<>Firmware <span className="mono" title={assignment.image}>{assignment.image.slice(0, 12)}</span></>)
   if (upload?.source_redacted) metadata.push('Reused from another project')
   else if (upload?.source_project) {
-    const details = [(upload.source_revision || upload.from_revision)?.slice(0, 12), upload.source_ref].filter(Boolean).join(', ')
-    metadata.push(`Reused from ${upload.source_project}${details ? ` (${details})` : ''}`)
+    metadata.push(`Reused from ${upload.source_project}${upload.source_ref ? ` (${upload.source_ref})` : ''}`)
   }
-  else if (upload?.from_revision) metadata.push(`Reused from ${upload.from_revision.slice(0, 12)}`)
+  else if (upload?.from_revision) metadata.push(`Reused from ${formatRevision(revisionMeta, upload.from_revision)}`)
   else if (upload?.uploaded) metadata.push(`Uploaded ${relativeTime(upload.uploaded, now)}`)
   const uploadDisabled = !canWrite || !current || !!mcu.issues.length || !flashBytes
   const reuseCount = reusable?.scenarios.length ?? 0
@@ -66,7 +67,7 @@ export function LabDevice(props: LabDeviceProps) {
     {!!mcu.issues.length && <div role="note" className="banner" data-tone="warning">{mcu.ref} can't run until this is fixed:<ul>{mcu.issues.map(issue => <li key={issue}>{issue}</li>)}</ul></div>}
     {!assignment && !mcu.issues.length && <>
       <p className="muted">No firmware for this revision. Upload the boot loader, partition table and application, or one full flash image.</p>
-      {reusable && canWrite && current && <button type="button" className="btn lab-device-reuse" data-variant="secondary" data-lab-reuse={mcu.ref} aria-disabled={busy === 'reuse'} onClick={() => { if (!busy) onReuse() }}>{busy === 'reuse' ? 'Copying…' : `Use firmware${reuseWords} from ${reusable.revision.slice(0, 12)}`}</button>}
+      {reusable && canWrite && current && <button type="button" className="btn lab-device-reuse" data-variant="secondary" data-lab-reuse={mcu.ref} aria-disabled={busy === 'reuse'} onClick={() => { if (!busy) onReuse() }}>{busy === 'reuse' ? 'Copying…' : `Use firmware${reuseWords} from ${formatRevision(revisionMeta, reusable.revision)}`}</button>}
     </>}
     <section data-scenarios-for={mcu.ref}>
       <h3 className="section-title">Scenarios</h3>

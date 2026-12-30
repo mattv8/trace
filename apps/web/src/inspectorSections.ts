@@ -19,7 +19,7 @@ export function escapeAction(state: {
 /** The views that show results on a board: Layout and 3D View. */
 export type ResultTab = 'PCB' | '3D'
 /** The independently remembered folds of the inspector. */
-export const inspectorSectionNames = ['simulation', 'visualization', 'places', 'impedance', 'connections', 'validity', 'route', 'component', 'net', 'project', 'revisions'] as const
+export const inspectorSectionNames = ['simulation', 'visualization', 'places', 'impedance', 'connections', 'validity', 'route', 'component', 'net', 'status', 'project', 'revisions'] as const
 /** A section whose fold can be remembered. */
 export type InspectorSectionName = typeof inspectorSectionNames[number]
 /** The page facts that determine undecided defaults. */
@@ -34,7 +34,7 @@ export interface InspectorFolds {
 
 /** Returns the default until the person decides otherwise. */
 export function defaultInspectorOpen(name: InspectorSectionName, situation: InspectorSituation): boolean {
-  if (name === 'project' || name === 'revisions') return !situation.hasSimulation && !situation.hasSelection
+  if (name === 'status' || name === 'project' || name === 'revisions') return !situation.hasSimulation && !situation.hasSelection
   return name !== 'connections' && name !== 'validity'
 }
 

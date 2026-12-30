@@ -291,7 +291,8 @@ describe('FilesPanel', () => {
   it('combines fallback and pending without suggesting another run', () => {
     const html = render([{ ...job('pending', []), status: 'queued' }, job('old', ['pcb.svg'], 'older-revision123')])
     expect(html).toContain('id="job-files-fallback"')
-    expect(html).toContain('<span class="mono">older-revisi</span>')
+    expect(html).toContain('From <span class="mono">Unlisted revision</span>.')
+    expect(html).not.toContain('older-revisi')
     expect(html).toContain('Files for this revision appear when the job finishes.')
     expect(html).not.toContain('id="job-files-pending"')
     expect(html).not.toContain('Update renders to generate files for this revision.')

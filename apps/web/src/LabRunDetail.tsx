@@ -4,13 +4,14 @@ import type { LabFirmwareRun } from './lab'
 import { isActive } from './labFirmwareState'
 import { chipSecondsText, endedBadge, evidenceLine, lastStep, openBadge, runEnd, runTitle, type RunEnding } from './labRuns'
 import { MetaRow } from './MetaRow'
+import { RevisionText, type RevisionMeta } from './RevisionSelect'
 import { labIoBounds, labRunColumnsBounds } from './panelSizes'
 import { ResizeHandle } from './ResizeHandle'
 import { useRefusalInView } from './useRefusalInView'
 import { useContainerWidthBand, useResizablePane } from './useResizablePane'
 import './LabRunDetail.css'
 
-type Props = { run: FirmwareRun; times?: FirmwareTimes; now: Date; revision: string; history: string[]; problem: string; onRetry(): void; io: ReactNode; serial: ReactNode; pins: ReactNode; experiment: ReactNode; serialReadable: boolean
+type Props = { revisionMeta?: RevisionMeta; run: FirmwareRun; times?: FirmwareTimes; now: Date; revision: string; history: string[]; problem: string; onRetry(): void; io: ReactNode; serial: ReactNode; pins: ReactNode; experiment: ReactNode; serialReadable: boolean
   /** The run in the list of open runs, null once it has ended. */
   open: LabFirmwareRun | null
   ending: RunEnding }
@@ -21,7 +22,7 @@ export function canResizeRunColumnsHeight({ isStacked, hasIo, serialReadable }: 
   return serialReadable || (!isStacked && hasIo)
 }
 
-export function LabRunDetail({ run, times, now, revision, history, problem, onRetry, io, serial, pins, experiment, serialReadable, open, ending }: Props) {
+export function LabRunDetail({ run, times, now, revision, revisionMeta, history, problem, onRetry, io, serial, pins, experiment, serialReadable, open, ending }: Props) {
   const detailRef = useRef<HTMLElement>(null)
   const columnsRef = useRef<HTMLDivElement>(null)
   const refusalRef = useRefusalInView(ending.problem, run.id)
@@ -74,7 +75,7 @@ export function LabRunDetail({ run, times, now, revision, history, problem, onRe
           onClick={() => { if (!ending.isStarting) ending.onAgain(run, end.action!.limitS) }}>{end.action.label}</button>}
       </div>}
       {ending.problem && <p ref={refusalRef} role="alert" className="lab-field-error lab-run-refusal">{ending.problem}</p>}
-    {run.revision !== revision && <div className="banner" data-tone="info"><span>This run used revision <span className="mono">{run.revision.slice(0, 12)}</span>, {isOlder ? 'before the latest design change. Its results may not hold now.' : 'not the one shown.'}</span></div>}
+    {run.revision !== revision && <div className="banner" data-tone="info"><span>This run used <RevisionText meta={revisionMeta} revision={run.revision} />, {isOlder ? 'before the latest design change. Its results may not hold now.' : 'not the one shown.'}</span></div>}
     {run.status === 'error' && !end && !open && <div role="alert" className="banner" data-tone="error"><span>The run ended with an error. It is not a result{detail ? `: ${detail}` : ''}.</span></div>}
     {problem && <div role="alert" className="banner" data-tone="error"><span>{problem}</span> <button className="btn" data-variant="link" type="button" onClick={onRetry}>Retry</button></div>}
     {!io && <p className="muted">Lamps, buttons and relays are shown only for runs of this revision.</p>}

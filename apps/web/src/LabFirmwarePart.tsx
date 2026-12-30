@@ -68,7 +68,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
   const benchRef = useRef<HTMLDivElement>(null)
   const devicesRef = useRef<HTMLDivElement>(null)
   const visible = () => !document.hidden && !root.current?.closest('[hidden]')
-  const lab = useFirmwareLab({ api, name, revision, visible, onUnauthorized: onError })
+  const lab = useFirmwareLab({ api, name, revision, revisionMeta: project, visible, onUnauthorized: onError })
   const live = useLiveSession({ api, name, onUnauthorized: onError })
   const [chosen, setChosen] = useState('')
   const [powered, setPowered] = useState({ ref: '', isRestart: false })
@@ -204,7 +204,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
   function renderDevice(mcu: FirmwareCapabilities['mcus'][number], loaded: FirmwareCapabilities) {
     const { ref } = mcu
     const note = lab.note(ref)
-    return <LabDevice key={ref} mcu={mcu} flashBytes={loaded.flash?.[mcu.target] ?? 0}
+    return <LabDevice revisionMeta={project} key={ref} mcu={mcu} flashBytes={loaded.flash?.[mcu.target] ?? 0}
       assignment={loaded.assignments?.[ref]} upload={loaded.uploads?.[ref]} scenarios={scenarioRows({ ...loaded, runs, endings }, ref)} reusable={history?.reusable[ref]}
       unavailable={firmwareUnavailableReason(loaded)} canWrite={canWrite} current={current} now={now} projectName={name}
       busy={live.busy && powered.ref === ref ? 'power' : note.busy} problem={problemAt(note, 'device')} notice={note.notice}
@@ -231,7 +231,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
 
   const hasDevice = (ref: string) => !!found?.some(mcu => mcu.ref === ref)
   const namesDevice = (found?.length ?? 0) > 1 || open.firmware.some(run => isOpen(run) && !hasDevice(run.firmware.ref))
-  const runList = isOpenPart && <LabOpenRuns session={session} state={{ ...open, starting: lab.isStarting ? { revision, again: null } : null }} entries={entries} revision={revision} canRun={canWrite}
+  const runList = isOpenPart && <LabOpenRuns revisionMeta={project} session={session} state={{ ...open, starting: lab.isStarting ? { revision, again: null } : null }} entries={entries} revision={revision} canRun={canWrite}
     isCurrentRevision={id => current && id === revision} firmware={{
       shown: shown?.id ?? '', onShow: run => choose(run.firmware.run), places: open.places, namesDevice, liveBadge: run => liveBadge(run, live.session),
       absent: absentPower && live.session && { run: live.session.runId, power: absentPower, problem: powerProblemOf(live.session.ref), onPowerOff: () => void power(live.session!.ref, 'off') },
@@ -254,7 +254,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
       {hasDevices && runsSplit.active && <ResizeHandle id="lab-firmware-runs-resize" controls="lab-firmware-devices" direction="vertical" ariaLabel="Resize device controls and runs list"
         value={runsSplit.value} defaultValue={runsSplit.defaultValue} min={runsSplit.min} max={runsSplit.max} valueUnit="pixels"
         onResize={runsSplit.onResize} onResizeTo={runsSplit.onResizeTo} onResizeEnd={runsSplit.onResizeEnd} onResizeCancel={runsSplit.onResizeCancel} onResizeReset={runsSplit.onResizeReset} />}
-      <LabRuns runs={rows} older={olderRows} times={times} endings={endings} selected={shown?.id ?? ''} fresh={freshRunIds(ended, times, seen, lab.started)} now={now} onSelect={choose}
+      <LabRuns revisionMeta={project} runs={rows} older={olderRows} times={times} endings={endings} selected={shown?.id ?? ''} fresh={freshRunIds(ended, times, seen, lab.started)} now={now} onSelect={choose}
         limit={limit} hasOpenRuns={entries.length > 0}>{runList}</LabRuns>
       </div>
       {benchSplit.active && <ResizeHandle id="lab-firmware-bench-resize" controls="lab-firmware-bench" direction="horizontal" ariaLabel="Resize Bench and Instrument"
@@ -262,7 +262,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
         onResize={benchSplit.onResize} onResizeTo={benchSplit.onResizeTo} onResizeEnd={benchSplit.onResizeEnd} onResizeCancel={benchSplit.onResizeCancel} onResizeReset={benchSplit.onResizeReset} stickyGrip />}
       <div id="lab-firmware-instrument" className="lab-firmware-instrument">
       {found?.map(mcu => renderPower(mcu, capabilities))}
-      {shown ? <LabRunView api={api} name={name} revision={revision} history={project.history} current={current} canWrite={canWrite}
+      {shown ? <LabRunView revisionMeta={project} api={api} name={name} revision={revision} history={project.history} current={current} canWrite={canWrite}
         runId={shown.id} listed={shown} now={now} times={times[shown.id]} capabilities={capabilities} labels={pinLabels(capabilities, shown.ref)}
         live={{ ...live, restart }} board={board} visible={visible} onCreated={show} onRepeat={repeatRecord} repeatProblem={problemAt(lab.note(shown.ref), `experiment ${shown.id}`)} onUnauthorized={onError} open={shownEntry}
         ending={{ code: endings[shown.id], limitS: open.limitS, canRun: canWrite, isCurrentRevision: current && shown.revision === revision, isStarting: lab.isStarting, problem: problemAt(lab.note(shown.ref), `again ${shown.id}`), onAgain: (run, limitS) => void repeat(run, limitS) }} /> : found?.length ? <section id="lab-firmware-idle" className="panel"><p className="empty-state" data-inline>Power on {found[0].ref} for a live session, or run a scenario.</p></section> : null}

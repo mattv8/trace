@@ -64,7 +64,7 @@ describe('ProjectHome', () => {
       expect(writer).toContain(`aria-label="${text}, update renders for board / one"`)
       expect(writer).toContain('title="Update renders for board / one"')
       expect(writer).toContain('data-project-render-update="board / one"')
-      expect(writer).toContain('<svg width="12"')
+      expect(writer).not.toContain('<svg width="12"')
       expect(writer.match(/<a /g)).toHaveLength(1)
       const viewer = renderToStaticMarkup(<ProjectHome projects={[{ ...project, preview, role: 'viewer' }]} load={load} focusName="" onUpdateRender={() => {}} />)
       expect(viewer).not.toContain('<button')

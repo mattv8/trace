@@ -7,6 +7,7 @@ import { LabGeneratorResult } from './LabGeneratorResult.tsx'
 import { LabStimulusLine } from './LabFirmware.tsx'
 import { LabDiagnostics } from './LabReview'
 import { MetaRow } from './MetaRow'
+import { RevisionText, type RevisionMeta } from './RevisionSelect'
 import { faultReplayNotice, type CheckTally } from './labResults'
 import './LabResultHeader.css'
 
@@ -34,6 +35,7 @@ export type ResultNotes = { corrections: LabDiagnostic[]; unverified: LabDiagnos
 export type StimulusLine = { view: StimulusView; load: FirmwareLoad | null; onShowTrace: (trace: OpenTrace, opener: HTMLElement) => void }
 
 export type LabResultHeaderProps = {
+  revisionMeta?: RevisionMeta
   line?: ResultLine
   report?: LabReport
   models: ModelLine[]
@@ -50,7 +52,7 @@ export type LabResultHeaderProps = {
 
 /** Names shown in full in a count; a longer list shows two and counts the rest. */
 const NAMES_SHOWN = 2
-/** The start of a revision or a waveform digest that a person can compare by eye. */
+/** The start of a waveform or suite digest that a person can compare by eye. */
 const SHORT_DIGEST = 12
 
 /** A row of the result list keeps the counts and the status of each check, but not the checks. */
@@ -116,13 +118,13 @@ function Limitations({ items, openly }: { items: string[]; openly: boolean }) {
   return <details id="lab-limitations" className="lab-limitations"><summary>All limitations ({items.length}) <Icon name="Chevron" /></summary>{list}</details>
 }
 
-function RunDetails({ report, models, notes, limitations, comparison, open }: { report: LabReport; models: ModelLine[]; notes: ResultNotes; limitations: string[]; comparison: string; open: boolean }) {
+function RunDetails({ report, models, notes, limitations, comparison, open, revisionMeta }: { report: LabReport; models: ModelLine[]; notes: ResultNotes; limitations: string[]; comparison: string; open: boolean; revisionMeta?: RevisionMeta }) {
   const otherModels = report.coverage?.port_only ? models.filter(model => model.label !== 'pin map only') : models
   return <section id="lab-run-details" className="lab-run-details" aria-label="Run details" hidden={!open}>
     <div className="lab-details-columns">
       <dl className="kv">
         <dt>Engine</dt><dd>{[report.engine, report.version].filter(Boolean).join(' ')}</dd>
-        <dt>Revision</dt><dd className="mono">{report.revision.slice(0, SHORT_DIGEST)}</dd>
+        <dt>Revision</dt><dd><RevisionText meta={revisionMeta} revision={report.revision} /></dd>
         {report.purpose === 'diagnostic' && <><dt>Suite</dt><dd>Diagnostic{report.diagnostic_suite_digest && <> <span className="mono" title={report.diagnostic_suite_digest}>{report.diagnostic_suite_digest.slice(0, SHORT_DIGEST)}</span></>}</dd></>}
         {report.waveform_sha256 && <><dt>Waveform</dt><dd className="mono" title={report.waveform_sha256}>{report.waveform_sha256.slice(0, SHORT_DIGEST)}</dd></>}
         {(otherModels.length > 0 || !!report.coverage?.port_only?.total) && <><dt>Models</dt><dd>{otherModels.map((model, index) => <Fragment key={model.label}>
@@ -167,7 +169,7 @@ function RunDetails({ report, models, notes, limitations, comparison, open }: { 
 }
 
 /** The result of the page: its line, then, in full, what concerns this run, then the run's details when there is a report. */
-export function LabResultHeader({ line, report, models, notes, limitations, comparison, differences, faultCase, stimulus, onReuse, detailsOpen, onToggleDetails }: LabResultHeaderProps) {
+export function LabResultHeader({ line, report, models, notes, limitations, comparison, differences, faultCase, stimulus, onReuse, detailsOpen, onToggleDetails, revisionMeta }: LabResultHeaderProps) {
   const probedPorts = report?.coverage?.port_only?.on_probed_rails ?? 0
   const aboveContinuous = (report?.device_loading ?? []).filter(item => item.regime === 'above_continuous')
   // A device-loading note is in the Device loading section of the checks while that section shows.
@@ -185,6 +187,6 @@ export function LabResultHeader({ line, report, models, notes, limitations, comp
     <LabDiagnostics diagnostics={diagnostics} />
     {report && <LabGeneratorResult report={report} onReuse={onReuse} />}
     {stimulus && <LabStimulusLine stimulus={stimulus.view} load={stimulus.load} onShowTrace={stimulus.onShowTrace} />}
-    {report && <RunDetails report={report} models={models} notes={notes} limitations={limitations} comparison={comparison} open={detailsOpen} />}
+    {report && <RunDetails report={report} models={models} notes={notes} limitations={limitations} comparison={comparison} open={detailsOpen} revisionMeta={revisionMeta} />}
   </section>
 }

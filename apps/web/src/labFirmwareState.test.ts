@@ -110,16 +110,17 @@ describe('firmware state', () => {
     expect(freshRunIds([run('one'), run('two')], times, '2026-01-01', new Set(['two']))).toEqual(new Set(['one']))
   })
   it.each([
-    [[], [], 'Firmware copied from 123456789abc.'],
-    [['a'], [], 'Firmware and 1 scenario copied from 123456789abc. Run them again to get results for this revision.'],
-    [['a'], [{ id: 'b', code: 'invalid' }], 'Firmware and 1 scenario copied from 123456789abc. Run them again to get results for this revision. 1 scenario no longer fits this design and was left out.'],
-    [[], [{ id: 'b', code: 'invalid' }, { id: 'c', code: 'invalid' }, { id: 'd', code: 'full' }], 'Firmware copied from 123456789abc. 2 scenarios no longer fit this design and were left out.'],
+    [[], [], 'Firmware copied from Rev. 1 (Creation time unavailable).'],
+    [['a'], [], 'Firmware and 1 scenario copied from Rev. 1 (Creation time unavailable). Run them again to get results for this revision.'],
+    [['a'], [{ id: 'b', code: 'invalid' }], 'Firmware and 1 scenario copied from Rev. 1 (Creation time unavailable). Run them again to get results for this revision. 1 scenario no longer fits this design and was left out.'],
+    [[], [{ id: 'b', code: 'invalid' }, { id: 'c', code: 'invalid' }, { id: 'd', code: 'full' }], 'Firmware copied from Rev. 1 (Creation time unavailable). 2 scenarios no longer fit this design and were left out.'],
   ] as [string[], FirmwareReuse['skipped'], string][])('describes reuse', (scenarios, skipped, result) => {
-    expect(reuseNotice({ revision: 'r', ref: 'U1', target: 'x', image: 'i', scenarios, skipped }, '123456789abcdef')).toBe(result)
+    expect(reuseNotice({ revision: 'r', ref: 'U1', target: 'x', image: 'i', scenarios, skipped }, '123456789abcdef', { history: ['123456789abcdef'], revision_created_at: { '123456789abcdef': null } })).toBe(result)
   })
   it('describes cross-project copies and skipped signal mismatches', () => {
     const notice = reuseNotice({ revision: 'r', ref: 'U1', target: 'x', image: 'i', copied: ['a'], from_project: 'source', from_revision: '123456789abcdef', skipped: [{ id: 'b', code: 'signal_mismatch', detail: 'pin differs' }, { id: 'c', code: 'invalid' }] }, 'fallback')
-    expect(notice).toContain('source (123456789abc)')
+    expect(notice).toContain('copied from source.')
+    expect(notice).not.toContain('123456789abc')
     expect(notice).toContain('1 scenario no longer fits')
     expect(notice).toContain('1 scenario had signal mismatches')
     expect(notice).toContain('b: pin differs')
