@@ -1,5 +1,7 @@
 """Fixed component emitters and manufacturer package pinouts."""
 
+import hashlib
+import json
 from copy import deepcopy
 from dataclasses import dataclass, field
 from itertools import permutations
@@ -19,7 +21,7 @@ from .charging import BQ24074, TPS22950
 from .fuse import FUSE0466, ThermalFuse
 from .power_path import AP2112, TPS2116, PowerMux
 from .protected_path import ProtectedPowerPath
-from .protection import SMAJ33A, SS110, TVS
+from .protection import SMAJ33A, SMF6_0A_TSC, SS110, TVS
 
 _LMR36510A = ("LMR36510ADDAR", "123456789", "Texas Instruments",
               "Package_SO:Texas_HTSOP-8-1EP_3.9x4.9mm_P1.27mm_EP2.95x4.9mm_Mask2.4x3.1mm_ThermalVias")
@@ -31,6 +33,7 @@ _PACKAGES = {
     "aqy212sx": (photomos, "AQY212SX", "1234", "Panasonic", "Package_SO:SO-4_4.4x4.3mm_P2.54mm"),
     "ss110": (SS110, "SS110", "21", "Taiwan Semiconductor", "Diode_SMD:D_SMA"),
     "smaj33a": (SMAJ33A, "SMAJ33A", "21", "Bourns", "Diode_SMD:D_SMA"),
+    "smf6_0a_tsc": (SMF6_0A_TSC, "SMF6.0A", "21", "Taiwan Semiconductor", "Diode_SMD:D_SOD-123F"),
     "fuse0466": (FUSE0466, "0466.750NR", "12", "Littelfuse", "Fuse:Fuse_1206_3216Metric"),
     "lmr36510a": (buck, *_LMR36510A),
     "lmr36510a_switching": (SwitchingLMR36510A, *_LMR36510A),
@@ -135,6 +138,23 @@ def current_limitations(model: dict) -> list[str]:
     if not correction:
         return model["limitations"]
     return [correction["replacements"].get(note, note) for note in model["limitations"]]
+
+
+def limitations_digest(manifest: dict) -> str:
+    return hashlib.sha256(json.dumps(current_limitations(manifest)).encode()).hexdigest()
+
+
+def release_notices_for(kind: str, version: str) -> list[dict]:
+    entry = versions(kind)[version]
+    notices = []
+    if fault := known_fault(kind, version):
+        notice = {"code": "KNOWN_FAULT", "version": version, "message": fault}
+        if "cured_by" in entry:
+            notice["cured_by"] = entry["cured_by"]
+        notices.append(notice)
+    if correction := entry.get("limitation_correction"):
+        notices.append({"code": "LIMITATION_CORRECTION", "version": version, "message": correction["message"]})
+    return notices
 
 
 def describe(name: str, version: str | None = None) -> dict:

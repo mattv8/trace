@@ -323,6 +323,7 @@ def _writing(directory: Path):
         db.execute("BEGIN IMMEDIATE")
         try:
             _prepare(db)
+            db.execute("CREATE TABLE IF NOT EXISTS evicted_backup (result TEXT PRIMARY KEY, payload TEXT NOT NULL)")
             yield db
         except BaseException:
             if db.in_transaction:  # A full disk ends it before.
@@ -496,7 +497,7 @@ def _is_current(store, name: str, row: dict) -> bool:
 
 def _settled(store, name: str, row: dict | None, options: dict | None) -> bool:
     """Whether a request changes nothing. A Lab run (options None) also keeps what somebody asked for by hand."""
-    if row is None or row["state"] == "none":
+    if row is None or row["state"] in ("none", "evicted"):
         return False
     if options is not None and _without_limit(row) != _without_limit({"options": _as_text(options)}):
         return False
@@ -546,29 +547,36 @@ def _request(store, name: str, entry: dict, options: dict | None) -> None:
     if _row(store, name, result) is not None:
         _field_methods()  # The solver can take seconds to say its version. Asked first, nobody waits for it in the transaction.
     with transaction(store, name) as db:
-        row = _first(db, "SELECT * FROM fields WHERE result = ?", result)
-        explicit = options is not None
-        if not explicit and row and row["explicit"]:
-            return
-        settled = _settled(store, name, row, options)
-        needs_waiting_slot = not settled or (row and row["state"] in OPEN and not row["explicit"])
-        if explicit and needs_waiting_slot and not (row and row["explicit"] and row["state"] == "waiting"):
-            waiting = db.execute("SELECT count(*) FROM fields WHERE state IN ('waiting', 'recording', 'calculating') "
-                                 "AND explicit = 1 AND result != ?", (result,)).fetchone()[0]
-            if waiting >= MAX_EXPLICIT_WAITING:
-                raise ExplicitWaitingCapacity("Explicit Copper Fields waiting capacity reached for this project")
-        if settled:
-            if options is not None and row["state"] in OPEN:
-                _set(db, result, {"options": _as_text(options), "explicit": 1})  # Only its own time limit can be another one.
-            return
-        earlier = _first(db, "SELECT * FROM earlier WHERE result = ?", result)
-        if options is not None:
-            _forget_missing_record(store, name, result)
-        if row and earlier and _settled(store, name, {**row, **earlier, "state": "ready"}, chosen):
-            _give_up(db, row, "none", None)
-        else:
-            _replace_request(store, name, db, entry, row, chosen, explicit)
+        request_in(store, name, db, entry, options, chosen)
     _tidy(store, name, remove_unnamed)
+
+
+def request_in(store, name: str, db: sqlite3.Connection, entry: dict, options: dict | None, chosen: dict) -> None:
+    """The request of `_request`, in a transaction its caller holds. Batches queue their items in the same one, with
+    the fields row they wait for. ExplicitWaitingCapacity leaves the transaction without changes."""
+    result = entry["id"]
+    row = _first(db, "SELECT * FROM fields WHERE result = ?", result)
+    explicit = options is not None
+    if not explicit and row and row["explicit"]:
+        return
+    settled = _settled(store, name, row, options)
+    needs_waiting_slot = not settled or (row and row["state"] in OPEN and not row["explicit"])
+    if explicit and needs_waiting_slot and not (row and row["explicit"] and row["state"] == "waiting"):
+        waiting = db.execute("SELECT count(*) FROM fields WHERE state IN ('waiting', 'recording', 'calculating') "
+                             "AND explicit = 1 AND result != ?", (result,)).fetchone()[0]
+        if waiting >= MAX_EXPLICIT_WAITING:
+            raise ExplicitWaitingCapacity("Explicit Copper Fields waiting capacity reached for this project")
+    if settled:
+        if options is not None and row["state"] in OPEN:
+            _set(db, result, {"options": _as_text(options), "explicit": 1})  # Only its own time limit can be another one.
+        return
+    earlier = _first(db, "SELECT * FROM earlier WHERE result = ?", result)
+    if options is not None:
+        _forget_missing_record(store, name, result)
+    if row and earlier and _settled(store, name, {**row, **earlier, "state": "ready"}, chosen):
+        _give_up(db, row, "none", None)
+    else:
+        _replace_request(store, name, db, entry, row, chosen, explicit)
 
 
 def _replace_request(store, name: str, db: sqlite3.Connection, entry: dict, row: dict | None, chosen: dict, explicit: bool) -> None:
@@ -582,6 +590,9 @@ def _replace_request(store, name: str, db: sqlite3.Connection, entry: dict, row:
         columns = ", ".join(_EARLIER)
         db.execute(f"""INSERT OR REPLACE INTO earlier (result, {columns}) SELECT result, {columns} FROM fields
                        WHERE result = ? AND state = 'ready'""", (result,))
+    elif row and _standing(store, name, entry, row)[0] == "evicted" and row["summary"]:
+        saved = {column: row[column] for column in _EARLIER}
+        db.execute("INSERT OR REPLACE INTO evicted_backup VALUES (?, ?)", (result, _as_text(saved)))
     db.execute("""INSERT OR REPLACE INTO fields (result, revision, token, state, options, progress, requested, attempts, traces, record, explicit)
                   VALUES (?, ?, ?, 'waiting', ?, 0, ?, 0, ?, ?, ?)""",
                (result, entry["revision"], uuid.uuid4().hex, _as_text(chosen), time.time(), row and row["traces"], row and row["record"], explicit))
@@ -618,10 +629,45 @@ def _give_up(db: sqlite3.Connection, row: dict | sqlite3.Row, state_name: str, r
     values = {"token": uuid.uuid4().hex, "state": state_name, "code": reason and reason.code, "reason": reason and reason.text,
               "finished": time.time(), "ended_by": ended_by, "needs_seconds": needs_seconds}
     earlier = _first(db, "SELECT * FROM earlier WHERE result = ?", row["result"])
+    kept_summary = None
     if earlier is not None:
         values |= {"state": "ready", "progress": 1, "attempts": 0, **{column: earlier[column] for column in _EARLIER}}
+        kept_summary = earlier["summary"]
         db.execute("DELETE FROM earlier WHERE result = ?", (row["result"],))
+    else:
+        backup = _first(db, "SELECT payload FROM evicted_backup WHERE result = ?", row["result"])
+        if backup is not None:
+            values |= json.loads(backup["payload"])
+            values |= {"state": "evicted", "code": EVICTED.code, "reason": EVICTED.text, "progress": 1, "attempts": 0}
+    db.execute("DELETE FROM evicted_backup WHERE result = ?", (row["result"],))
     _set(db, row["result"], values)
+    outcome = _attempt_outcome(state_name, reason, earlier is not None)
+    _settle_attempt(db, row["result"], row["token"], outcome, reason and reason.code, reason and reason.text,
+                    kept_summary if outcome == "ready" else None)
+
+
+def _attempt_outcome(state_name: str, reason: Reason | None, restored: bool) -> str:
+    """How an attempt of one calculation ended, for the batches that wait for it. Stopped or replaced ones may be resumed."""
+    if reason is not None and reason.code in (Code.REPLACED, Code.STOPPED):
+        return "superseded"
+    if state_name == "none":
+        return "ready" if restored else "superseded"
+    return state_name
+
+
+def _settle_attempt(db: sqlite3.Connection, result: str, token: str, state_name: str, code: str | None, reason: str | None,
+                    summary: str | None) -> None:
+    """Tell the batch items that wait for this attempt how it ended. The batch module decides what that means."""
+    from . import field_batch  # The batch module builds on this one.
+
+    field_batch.on_field_settled(db, result, token, state_name, code, reason, summary)
+
+
+def _unfinished_batch_results(db: sqlite3.Connection) -> set[str]:
+    """Results of batch items without a settled outcome. Their records are what the next calculations need."""
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'field_batch_items'").fetchone() is None:
+        return set()
+    return {row["result"] for row in db.execute("SELECT result FROM field_batch_items WHERE settled_state IS NULL")}
 
 
 def _set(db: sqlite3.Connection, result: str, values: dict) -> None:
@@ -797,10 +843,12 @@ def _standing(store, name: str, entry: dict, row: dict | None) -> tuple[str, Rea
         return ("refused", refused) if refused else ("none", NOT_CALCULATED)
     if row["state"] in ACTIVE and not held(store, FIELD_LOCK):
         return "waiting", INTERRUPTED
-    if row["state"] == "ready" and not _is_current(store, name, row):
+    if row["state"] in ("ready", "evicted") and not _is_current(store, name, row):
         return "none", OUTDATED
+    if row["state"] == "evicted":
+        return "evicted", EVICTED
     if row["state"] == "ready" and not data_path(store, name, row).is_file():
-        return "none", EVICTED
+        return "evicted", EVICTED
     if row["state"] == "waiting":
         return "waiting", QUEUED
     return row["state"], Reason(Code(row["code"]), row["reason"]) if row["code"] else None
@@ -844,7 +892,8 @@ def _state_of(store, name: str, entry: dict, row: dict | None) -> dict:
     if standing == "none":
         return _answer(standing, reason, options=options, **project)
     elapsed = round((row["finished"] or time.time()) - (row["started"] or row["requested"]), 1)
-    summary = json.loads(row["summary"]) if row["summary"] else None
+    raw = _compact_summary(row["summary"]) if standing == "evicted" else row["summary"]  # Never serve an uncompacted one.
+    summary = json.loads(raw) if raw else None
     return _answer(standing, reason, options=options, progress=row["progress"], elapsed_s=elapsed, summary=summary,
                    ended_by=row["ended_by"], needs_seconds=row["needs_seconds"], limit_s=_shown_limit(store, name, row, summary),
                    ahead=_ahead(store, row) if standing == "waiting" else None,
@@ -1045,6 +1094,8 @@ def publish(store, name: str, row: dict, work: Path, summary: dict) -> bool:
             _set(db, row["result"], {"state": "ready", "code": None, "reason": None, "progress": 1, "finished": time.time(),
                                      "summary": done["summary"], "data": done["data"]})
             db.execute("DELETE FROM earlier WHERE result = ?", (row["result"],))
+            db.execute("DELETE FROM evicted_backup WHERE result = ?", (row["result"],))
+            _settle_attempt(db, row["result"], row["token"], "ready", None, None, done["summary"])
             _ask_impedance(db, done, impedance_key(row["revision"], used_stack(done)), ALL_NETS)
     _tidy(store, name, prune)
     return wanted
@@ -1172,7 +1223,7 @@ def prune(store, name: str) -> None:
         return
     with transaction(store, name) as db:
         kept = lab_results.ids(store, name)
-        for table in ("fields", "earlier"):
+        for table in ("fields", "earlier", "evicted_backup"):
             gone = [(row["result"],) for row in db.execute(f"SELECT result FROM {table}") if row["result"] not in kept]
             db.executemany(f"DELETE FROM {table} WHERE result = ?", gone)
         _remove_unnamed(db, directory)
@@ -1201,7 +1252,9 @@ def _fit_records(store, name: str, db: sqlite3.Connection) -> None:
     written = {result: max(path.stat().st_mtime_ns for path in paths) for result, paths in files.items()}
     rows = {row["result"]: row for row in db.execute("SELECT result, state, requested FROM fields")}
     needed = {max(written, key=written.get), *(result for result in files if _is_needed(rows.get(result), written[result]))}
-    for result in sorted(files.keys() - needed, key=lambda item: (_is_long(lab_results.get_summary(store, name, item)), written[item])):
+    unfinished = _unfinished_batch_results(db)
+    spare = sorted(files.keys() - needed, key=lambda item: (_is_long(lab_results.get_summary(store, name, item)), written[item]))
+    for result in sorted(spare, key=lambda item: item in unfinished):  # Records of batch items that wait for a slot go last.
         if total <= MAX_RECORD_BYTES:
             return
         _remove(files[result])
@@ -1210,7 +1263,7 @@ def _fit_records(store, name: str, db: sqlite3.Connection) -> None:
 
 def _is_needed(row: sqlite3.Row | None, written_ns: int) -> bool:
     """Whether fields are or will be calculated from a record. One that is newer than the last request waits for the next."""
-    if row is not None and row["state"] != "none":
+    if row is not None and row["state"] not in ("none", "evicted"):
         return row["state"] in OPEN
     is_asked_for = row is not None and row["requested"] >= written_ns / 10**9
     return not is_asked_for and time.time_ns() - written_ns < HANDOVER_SECONDS * 10**9
@@ -1255,13 +1308,48 @@ def _fit(db, directory: Path, rows: list) -> None:
                     total -= remove_board(item["revision"])
 
 
+def _compact_summary(raw_summary: str | dict | None) -> str | None:
+    if raw_summary is None:
+        return None
+    summary = json.loads(raw_summary) if isinstance(raw_summary, str) else json.loads(json.dumps(raw_summary))
+    compact = {key: summary[key] for key in ("analysis", "stack", "limits", "nets", "places", "connections") if key in summary}
+    for key, limit in (("places", 12), ("connections", 16)):
+        if isinstance(compact.get(key), list):
+            compact[key] = compact[key][:limit]
+
+    def encoded() -> str:
+        return json.dumps(compact, ensure_ascii=True, separators=(",", ":"))
+
+    text = encoded()
+    if len(text.encode()) <= 32768:
+        return text
+    for key in ("connections", "places"):
+        for item in compact.get(key, []):
+            if isinstance(item, dict):
+                for field in ("description", "reason", "note"):
+                    if isinstance(item.get(field), str):
+                        item[field] = item[field][:128]
+    text = encoded()
+    if len(text.encode()) <= 32768:
+        return text
+    # Arbitrarily large metadata must not defeat the storage cap.
+    for key in ("nets", "limits", "stack", "connections", "places", "analysis"):
+        if len(text.encode()) <= 32768:
+            break
+        if key in compact:
+            value = compact[key]
+            compact[key] = {} if isinstance(value, dict) else [] if isinstance(value, list) else None
+        text = encoded()
+    return text
+
+
 def _remove_result(db, directory: Path, row: sqlite3.Row, sizes: dict[Path, int]) -> int:
     """Remove the files of one result and return how many bytes that frees."""
     files = [directory / _data_name(row), directory / _traces_name(row)]
+    if row["state"] in ("ready", "evicted"):  # Committed first: a rollback leaves files that remove_unnamed sweeps later.
+        db.execute("UPDATE fields SET state = 'evicted', code = ?, reason = ?, summary = ? WHERE result = ?",
+                   (EVICTED.code, EVICTED.text, _compact_summary(row["summary"]), row["result"]))
     _remove(files)
-    if row["state"] == "ready":
-        db.execute("UPDATE fields SET state = 'none', code = ?, reason = ?, summary = NULL WHERE result = ?",
-                   (EVICTED.code, EVICTED.text, row["result"]))
     return sum(sizes.get(path, 0) for path in files)
 
 
@@ -1275,6 +1363,8 @@ def describe(store, name: str, result: str, net: str | None = None) -> dict:
     run = ", ".join(str(settings[key]) for key in ("bench", "corner") if settings.get(key))
     lines = [f"Fields of result {result[:12]} ({run or 'Lab run'}): {current['state']}"
              + (f". {current['reason']}" if current["reason"] else "")]
+    if current["state"] == "evicted" and summary:
+        lines.append("Summary retained; raw field pictures were evicted.")
     lines += _course_lines(current)
     lines += [_place_line(index, place) for index, place in enumerate(places, 1)]
     if summary and not places:
@@ -1283,11 +1373,20 @@ def describe(store, name: str, result: str, net: str | None = None) -> dict:
         if known.get("state") != "ok" and net in (None, other):
             lines.append(f"{other}: {known.get('state')}" + (f", {known['reason']}" if known.get("reason") else ""))
     lines += [f"Limit: {note}" for note in summary.get("limits", {}).get("notes", [])]
+    limits = summary.get("limits", {})
+    if limits.get("scope"):
+        lines.append(f"Scope: {json.dumps(limits['scope'], ensure_ascii=False)}")
+    convergence = limits.get("availability", {}).get("mesh_convergence")
+    if summary and convergence:
+        error = f", error {convergence['error_pct']}%" if convergence.get("error_pct") is not None else ""
+        lines.append(f"Mesh convergence: {convergence.get('state')}{error}.")
+    lines += [f"Recovery: {json.dumps(item, ensure_ascii=False)}" for item in limits.get("recovery_options", [])]
     if summary:
         lines.append("Calculated, not measured, and no qualification evidence.")
     answer = {"result_id": result, "revision": entry["revision"], "settings": settings, **current, "text": "\n".join(lines)}
     if net is not None:
-        answer["summary"] = {"places": places, "nets": {net: summary.get("nets", {}).get(net)}} if summary else None
+        answer["summary"] = ({"places": places, "nets": {net: summary.get("nets", {}).get(net)}, "limits": summary.get("limits")}
+                             if summary else None)  # The limits keep the scope and the uncertainty of every number.
         answer["impedance"] = impedance(store, name, result, net)
     return answer
 

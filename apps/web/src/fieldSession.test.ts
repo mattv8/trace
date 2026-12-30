@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, createApi, NetworkError } from './api'
-import type { FieldAnswer, FieldOptions, FieldRunState, FieldTrace } from './fieldApi'
+import type { FieldAnswer, FieldOptions, FieldRunState, FieldSummary, FieldTrace } from './fieldApi'
 import type { FieldData } from './fieldData'
 import { createFieldSession, type FieldSessionApi } from './fieldSession'
 
@@ -944,5 +944,27 @@ describe('loading', () => {
     await expect(session.trace('e:1,2,-1')).resolves.toMatchObject({ values: Float32Array.of(2, 3, -1) })
     await expect(session.trace('e:100,2,1')).rejects.toThrow('no value')
     expect(api.labTrace).not.toHaveBeenCalled()
+  })
+})
+
+describe('expired pictures', () => {
+  const summary = { places: [] } as unknown as FieldSummary
+  it('keep the summary without data, and start nothing by themselves', async () => {
+    const { api, session } = setup([answer('evicted', { code: 'EVICTED', summary })])
+    session.allowStart(true)
+    session.select('one')
+    await settle()
+    expect(session.get()).toMatchObject({ state: 'evicted', code: 'EVICTED', shown: { id: null, data: null, summary, isEarlier: false } })
+    expect(api.labFieldsRun).not.toHaveBeenCalled()
+    expect(api.labFieldsData).not.toHaveBeenCalled()
+  })
+  it('calculate again on demand, and keep the summary until the new fields are ready', async () => {
+    const { api, session } = setup([answer('evicted', { code: 'EVICTED', summary }), answer('calculating', { progress: 0.1 })])
+    session.select('one')
+    await settle()
+    session.calculate()
+    await settle()
+    expect(api.labFieldsRun).toHaveBeenCalledTimes(1)
+    expect(session.get()).toMatchObject({ state: 'calculating', shown: { summary, data: null } })
   })
 })

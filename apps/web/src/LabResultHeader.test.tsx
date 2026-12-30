@@ -200,6 +200,44 @@ describe('Run details', () => {
 })
 
 describe('notes below the line', () => {
+  it('shows every explicit parameter range with its own badge, without changing correction counts', () => {
+    const outside = { code: 'PARAMETER_RANGE', message: 'U1 limit exceeded', ref: 'U1', parameter: 'voltage', basis: 'outside_published' } as LabDiagnostic
+    const neutral = [
+      ['typical_only', 'Typical only'], ['at_published_bound', 'At published bound'], ['assumption', 'Assumption'],
+      ['independent_characterization', 'Independent characterization'], ['no_comparable_fact', 'No comparable fact'],
+    ].map(([basis, word]) => ({ item: { ...outside, message: `${basis} note`, basis } as LabDiagnostic, word }))
+    const html = render({ line, report, notes: { corrections: [note('LIMITATION_CORRECTION', 'Correction')], unverified: [], run: [outside, ...neutral.map(({ item }) => item)] } })
+    expect(html).toContain('data-diagnostic-ref="U1"')
+    expect(html).toContain('data-parameter="voltage"')
+    expect(html).toContain('data-range-basis="outside_published"')
+    expect(html).toContain('Outside published range')
+    expect(html).toContain('1 model correction')
+    for (const { item, word } of neutral) {
+      expect(html).toContain(`data-range-basis="${item.basis}"`)
+      expect(html).toContain(`<span class="badge" data-status="neutral">${word}</span>`)
+      expect(html).toContain(`${item.message}`)
+    }
+    expect(render({ line, report, notes: { corrections: [], unverified: [], run: [neutral[0].item] } })).toContain('id="lab-diagnostics"')
+  })
+
+  it('treats a parameter note without a basis as outside the published range', () => {
+    const html = render({ line, report, notes: { corrections: [], unverified: [], run: [note('PARAMETER_RANGE', 'Raw fallback', 'U2')] } })
+    expect(html).toContain('Raw fallback')
+    expect(html).toContain('data-status="warning">Outside published range</span>')
+    expect(html).toContain('data-diagnostic-ref="U2"')
+  })
+
+  it('shows loading in the summary once and omits duplicate diagnostics', () => {
+    const item = { ref: 'F1', model: 'fuse', observable: 'current', quantity: 'current', steady_value: 2, peak_value: 3, unit: 'A', rating: { min: null, max: 1, unit: 'A' }, regime: 'above_continuous', message: 'above' }
+    const notes = { corrections: [], unverified: [], run: [note('DEVICE_LOADING', 'fuse loading')] }
+    const html = render({ line, report: { ...report, device_loading: [item] } as unknown as LabReport, notes })
+    expect(html).toContain('1 above rating')
+    expect(html).not.toContain('fuse loading')
+    for (const regime of ['within_continuous', 'transient_only']) {
+      expect(render({ line, report: { ...report, device_loading: [{ ...item, regime }] } as unknown as LabReport })).not.toContain('above rating')
+    }
+    expect(render({ line, report, notes })).toContain('fuse loading')
+  })
   it('shows what concerns this run in full, with unknown codes too', () => {
     const html = render({ line, report, notes: { corrections: [], unverified: [], run: [note('KNOWN_FAULT', 'Fault A7 applied.'), note('FUTURE_CODE', 'Something new.')] } })
     expect(html).toContain('id="lab-diagnostics"')

@@ -40,7 +40,13 @@ class Binding(Contract):
     pin_map: dict[Name, Name] = Field(default_factory=dict, max_length=128)
     parameters: dict[Identifier, Number] = Field(default_factory=dict, max_length=128)
     digest: Annotated[str, Field(pattern=r"^[0-9a-fA-F]{64}$")] | None = None
+    manufacturer: str | None = Field(default=None, min_length=1, max_length=120)
     operating_limits: dict[Name, Pair] | None = Field(default=None, min_length=1, max_length=64)
+
+    @field_validator("manufacturer", mode="before")
+    @classmethod
+    def strip_manufacturer(cls, value):
+        return value.strip() if isinstance(value, str) else value
 
     @model_validator(mode="after")
     def validate_limits(self):

@@ -1,5 +1,6 @@
 """What a member or agent can choose about a calculation, and the layer stack it uses."""
 
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -14,7 +15,7 @@ HEIGHTS_MM = (0.5, 1.0, 2.0, 5.0, -0.5, -1.0, -2.0, -5.0)
 _FINEST_MM, _COARSEST_MM = 0.02, 5.0
 _MOST_HEIGHTS, _MOST_REFINEMENTS, _MOST_PLACEMENTS = 8, 32, 256
 _LEAST_HEIGHT_MM = 0.2  # Closer to the copper the slices would need a finer grid than the currents have.
-_FIELDS = {"detail", "mesh_mm", "refine", "max_seconds", "stack", "placement", "heights_mm"}
+_FIELDS = {"detail", "mesh_mm", "refine", "max_seconds", "stack", "placement", "heights_mm", "nets", "time_window_s"}
 _PREPREG_MM, _PERMITTIVITY = 0.2, 4.4
 _OUTER_MM, _INNER_MM = 0.035, 0.0175
 
@@ -50,6 +51,8 @@ class Options:
     stack: Mapping | None = None
     placement: Mapping[str, tuple[str, str]] = field(default_factory=dict)
     heights_mm: tuple[float, ...] = HEIGHTS_MM
+    nets: tuple[str, ...] | None = None
+    time_window_s: tuple[float, float] | None = None
 
     @classmethod
     def from_json(cls, values: Mapping) -> "Options":
@@ -80,7 +83,24 @@ class Options:
             mesh_mm=_number("mesh_mm", given["mesh_mm"], _FINEST_MM, _COARSEST_MM) if "mesh_mm" in given else None,
             max_seconds=checked_limit(given["max_seconds"]) if "max_seconds" in given else None,
             refine=tuple(_refinement(item) for item in _items("refine", given.get("refine", ()), _MOST_REFINEMENTS)),
-            placement=_placement(given.get("placement", {})))
+            placement=_placement(given.get("placement", {})),
+            nets=_nets(given["nets"]) if "nets" in given else None,
+            time_window_s=_time_window(given["time_window_s"]) if "time_window_s" in given else None)
+
+
+def _nets(value: object) -> tuple[str, ...]:
+    nets = _items("nets", value, 16)
+    if not nets or not all(map(_is_name, nets)) or len(set(nets)) != len(nets):
+        raise ValueError("nets must list 1 to 16 unique names in UTF-8")
+    return tuple(nets)
+
+
+def _time_window(value: object) -> tuple[float, float]:
+    values = _items("time_window_s", value, 2)
+    if (len(values) != 2 or any(type(v) not in (int, float) or not 0 <= v <= sys.float_info.max for v in values)
+            or values[0] >= values[1]):
+        raise ValueError("time_window_s must contain finite numbers 0 <= start < stop")
+    return float(values[0]), float(values[1])
 
 
 def _number(name: str, value: object, low: float, high: float) -> float:

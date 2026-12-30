@@ -224,6 +224,8 @@ function ReviewDetail({ item, context }: { item: ReviewItem; context: ReviewCont
   const open = item.state === 'open'
   const checkItem = isCheckItem(item)
   const limits = limitsText(item)
+  const findings = item.findings.filter(finding => !isParameterRange(finding))
+  const rangeFindings = item.findings.filter(isParameterRange)
   return <div id="checks-review-detail" className="review-detail" role="region" tabIndex={0} aria-labelledby="checks-review-detail-title">
     <div className="review-detail-header">
       <h3 id="checks-review-detail-title" className={checkItem ? 'review-detail-title mono' : 'review-detail-title'}>{item.label}</h3>
@@ -231,9 +233,11 @@ function ReviewDetail({ item, context }: { item: ReviewItem; context: ReviewCont
       {open && releaseBlockingIds?.has(item.id) && <TagBadge tag={{ tone: 'fail', word: 'Blocks package' }} />}
       {!checkItem && <span className="mono muted">{item.id}</span>}
     </div>
-    {item.findings.length > 0 && <ReviewSection section="findings" label="Findings">
-      {withUniqueKeys(item.findings, finding => JSON.stringify([finding.code, finding.ref, finding.message])).map(({ key, value }) =>
-        <FindingRow key={key} item={item} finding={value} onOpenRef={onOpenRef} />)}
+    {findings.length > 0 && <ReviewSection section="findings" label="Findings">
+      <FindingRows item={item} findings={findings} onOpenRef={onOpenRef} />
+    </ReviewSection>}
+    {rangeFindings.length > 0 && <ReviewSection section="parameter-ranges" label="Parameter ranges">
+      <FindingRows item={item} findings={rangeFindings} onOpenRef={onOpenRef} />
     </ReviewSection>}
     {open && <NextStep item={item} context={context} />}
     {limits && <p className="review-text" data-review-limits>{`Evidence must stay within ${limits}.`}</p>}
@@ -252,6 +256,16 @@ function ReviewDetail({ item, context }: { item: ReviewItem; context: ReviewCont
       <p className="review-record-text">{item.record.text}</p>
     </ReviewSection>}
   </div>
+}
+
+/** A part run outside its published range by an override of the design, shown apart from the other findings. */
+function isParameterRange(finding: ReviewFinding): boolean {
+  return finding.code === 'PARAMETER_RANGE'
+}
+
+function FindingRows({ item, findings, onOpenRef }: { item: ReviewItem; findings: ReviewFinding[]; onOpenRef: (ref: string) => void }) {
+  return <>{withUniqueKeys(findings, finding => JSON.stringify([finding.code, finding.ref, finding.message])).map(({ key, value }) =>
+    <FindingRow key={key} item={item} finding={value} onOpenRef={onOpenRef} />)}</>
 }
 
 function NextStep({ item, context: { projectName, revision, onOpenLab } }: { item: ReviewItem; context: ReviewContext }) {

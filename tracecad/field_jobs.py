@@ -73,6 +73,7 @@ MAX_IMPEDANCE_BYTES = 4 * 1024 * 1024
 POLL_SECONDS = 0.25
 IDLE_SECONDS = 1.0
 TIDY_SECONDS = 60.0
+BATCH_SECONDS = 5.0  # How often an idle worker looks for batches with unfinished items.
 LOCK_TRIES, LOCK_WAIT_SECONDS = 5, 0.02
 EXIT_SECONDS = 5.0  # For a child that has closed its output.
 # The calculation has threads of its own. Those of the libraries would come on top, and round differently for each number.
@@ -269,6 +270,7 @@ class FieldLane:
         self.child: subprocess.Popen | None = None
         self._requests = field_store.open_fields(Path(store.root))
         self._tidy_at = 0.0
+        self._batch_at = 0.0
 
     def work(self) -> None:
         while not self.stopping.is_set():
@@ -284,7 +286,14 @@ class FieldLane:
         self.stopping.set()
 
     def run_once(self) -> bool:
-        has_turn = self._next() is not None and not Jobs(self.store).is_pending()
+        next_item = self._next()
+        pending = None
+        if next_item is None and time.monotonic() >= self._batch_at:
+            pending = Jobs(self.store).is_pending()
+            if not pending:
+                self._discover_batches()  # Batches whose items still wait find their slots, even with no open field rows.
+                next_item = self._next()
+        has_turn = next_item is not None and not (Jobs(self.store).is_pending() if pending is None else pending)
         memory = host.container_memory_bytes()
         if has_turn and memory is not None and memory <= SMALL_CONTAINER_BYTES and _kicad_running(self.store):
             return False
@@ -297,6 +306,7 @@ class FieldLane:
             if not has_turn or (chosen := self._next()) is None:
                 return False
             self._run(*chosen, lock, waits_for_kicad=True, min_turn=self._requests.max_turn)
+            self._advance_batch(chosen[0])
             return True
 
     def run_result(self, name: str, result: str) -> None:
@@ -311,6 +321,26 @@ class FieldLane:
             for row in field_store.query(self.store, name, "SELECT * FROM fields WHERE result = ?", (result,)):
                 if row["state"] == "waiting" or row["state"] in ACTIVE:
                     self._run(name, row, lock, waits_for_kicad=False)
+                    self._advance_batch(name)
+
+    def _advance_batch(self, name: str) -> None:
+        from . import field_batch
+
+        try:
+            field_batch.advance(self.store, name)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            logger.warning("Field batch cannot advance: project=%s error=%s", name, type(error).__name__)
+
+    def _discover_batches(self) -> None:
+        """Queue the pending batch items of every project under the field lock. It runs before the memory guard, which
+        then judges the turn it may have made."""
+        with _exclusive(self.store, FIELD_LOCK) as lock:
+            if lock is None:
+                return
+            self._batch_at = time.monotonic() + BATCH_SECONDS
+            from . import field_batch
+
+            field_batch.advance_pending(self.store)
 
     def _remove_left_behind(self) -> None:
         """With the lock in hand no calculation is alive, so every folder that is there was left behind. The files take a look
@@ -365,8 +395,8 @@ class FieldLane:
             with tempfile.TemporaryDirectory(prefix=".work-", dir=field_store.folder(self.store, name), ignore_cleanup_errors=True) as folder:
                 work = Path(folder)
                 try:
-                    request = {**self._request(name, row, work), "memory_bytes": most_bytes, "room_bytes": room_bytes,
-                               "spent_s": course.seconds}
+                    request = {**self._request(name, row, work, waits_for_kicad=waits_for_kicad), "memory_bytes": most_bytes,
+                               "room_bytes": room_bytes, "spent_s": course.seconds}
                 except FileNotFoundError:
                     raise Superseded from None
                 outcome = self._try(name, row, request, course, lock, waits_for_kicad)
@@ -400,15 +430,19 @@ class FieldLane:
         self._end(name, row, state, Reason(Code(outcome["code"]), outcome["reason"]),
                   ended_by=outcome.get("ended_by"), needs_seconds=outcome.get("needs_seconds"))
 
-    def _request(self, name: str, row: dict, work: Path) -> dict:
+    def _request(self, name: str, row: dict, work: Path, *, waits_for_kicad: bool = False) -> dict:
         revision, options = row["revision"], json.loads(row["options"])
         summary = lab_results.get_summary(self.store, name, row["result"])
         kept = field_store.board_path(self.store, name, revision)
         filled = kept if kept.is_file() else Jobs(self.store).filled_board(name, revision)
+        lanes = min(host.cpu_lanes(), MOST_THREADS)
+        if lanes == 2 and (host.container_memory_bytes() is not None
+                           or (not waits_for_kicad and Jobs(self.store).is_pending())):
+            lanes = 1
         return {"root": str(self.store.root), "name": name, "row": {key: row[key] for key in ("result", "token", "limit_s")},
                 "result": row["result"], "revision": revision, "settings": summary["settings"], "options": options,
                 "waveform_sha256": summary["waveform_sha256"], "traces_key": field_store.traces_key({**row, "record": None}), "work": str(work),
-                "worker": os.getpid(), "threads": min(host.cpu_lanes(), MOST_THREADS),
+                "worker": os.getpid(), "threads": lanes,
                 "source": str(self.store.source(name, revision)), "filled": str(filled) if filled else None}
 
     def _try(self, name: str, row: dict, request: dict, course: _Course, lock: int, waits_for_kicad: bool) -> dict | None:
@@ -952,4 +986,6 @@ def main(engine: Callable[[], Engine] = _engine) -> None:
 
 
 if __name__ == "__main__":
+    with contextlib.suppress(OSError):
+        os.nice(10)
     main()

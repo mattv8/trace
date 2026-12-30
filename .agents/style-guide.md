@@ -82,6 +82,10 @@ vendor's assets or branding, except the monochrome agent icons with their notice
 - Checks: `#lab-checks` is the section with its heading; general circuits have the table `#lab-checks-table` (Check,
   Value, Allowed, Margin, Requirement), built-in circuits keep rows. `[data-check-name]` stays on every check.
 - Signals that are off stand behind `#lab-more-signals` ("2 more signals"; open: "Fewer signals").
+- Lab checks and diagnostics: `[data-check-crossing]` (a delay check's crossing), `[data-diagnostic-ref]`, `[data-parameter]`
+  (a parameter override in range) and `[data-range-basis]` (its basis). Device loading is `#lab-device-loading`, titled
+  `#lab-device-loading-title`, with `[data-loading-ref]` per device and `[data-loading-state]`. It exists only while a
+  device is `above_continuous`; a neutral diagnostic row never gets it.
 - `#lab-field-status` stands in `#lab-bench-board`, above the legend.
 - Record, one per device: `#lab-record-seconds-<ref>`, `#lab-record-note-<ref>` (also its error).
 - Long records: `#lab-pin-span` (the select "Show" of the pins), `#firmware-serial-pages` (the form below the serial
@@ -107,7 +111,8 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#checks-review-master-detail`, `#checks-review-list` (`[data-review-group]`, `[data-review-item]` with
   `[data-review-state]` and `[data-review-why]`, `[data-review-list-toggle]`), `#checks-review-detail` (its title
   `#checks-review-detail-title`; `[data-review-section]`), `#checks-review-loading`, `#checks-review-error`,
-  `#checks-review-empty`, `#checks-rules`, `[data-rule-filter]`, `[data-rule-list-toggle]`.
+  `#checks-review-empty`, `#checks-rules`, `[data-rule-filter]`, `[data-rule-list-toggle]`. The parameter-range
+  section of the detail is `[data-review-section="parameter-ranges"]`.
 - Release package hooks, all in the package stage of Checks: `#package-panel` (`[data-package-state]`,
   `[data-package-phase]` running, checking, eligible, locked, recheck or ready), `#package-overview`, `#package-about`,
   `#package-summary`, `#package-blocker-groups` (`[data-blocker-group]` kicad, review, simulation, pcbway, firmware or
@@ -115,6 +120,10 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#package-run`, `#package-disabled-reason`, `#package-read-only`, `#package-submission-files`,
   `#package-submission-missing`, `#package-disclaimer`, `#package-excluded`, `#package-first-article`,
   `#package-firmware-qualification`, `#package-open-circuit-lab` and `#package-open-firmware-lab`.
+  Evidence and gate hooks: `#package-lab-evidence` (`[data-gate-detail="lab-evidence"]`, `[data-lab-evidence]`),
+  `[data-prerequisite]`, `[data-acts]`, `#package-release-paths` (`[data-gate-detail="release-paths"]`),
+  `[data-gate-detail="termination"]` (its retry button is `[data-retry]`), `[data-action-needs]` and `[data-action-source]`
+  (where a gate action's responsible person and source come from; a saved engineering disposition is `source` "disposition").
 - Agent prompt hooks (`AgentPrompt.tsx`): `[data-agent-prompt]` (the wrapper), `[data-prompt-toggle]` ("Show prompt" or
   "Hide prompt") and `[data-prompt]` (the open text), each with the kind of prompt: item, simulation, pcbway or
   firmware. System notes uses `[data-prompt]` too, for its "Show prompt" buttons, so scope the selector to
@@ -175,7 +184,7 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   quantity and mark in Visualization), `[data-model-layer]` (`board`, `components`), `[data-field-copper]` (the coloured canvas,
   with the drawn copper layers), `[data-field-pad]` (pad ring), `[data-field-place]` (row and gap mark),
   `[data-field-connection]` (row and triangle), `[data-probe-id]` (channel flag),
-  `[data-field-limited]` (tag in the legend instead of Approximate), `[data-field-action]` (calculate, load, stop, raise). `[data-board-hint]` (`pads`, `point`, `span`, `segment`, `net`, `result`) names the
+  `[data-field-limited]` (tag in the legend instead of Approximate), `[data-field-action]` (calculate, load, stop, raise). Availability and refinement: `#field-availability` (`#field-availability-title`), `[data-field-quality]`, `[data-mesh-error]`, `[data-limited-by]` (on `[data-field-limited]`, the same element), `#field-refine` with `#field-refine-estimate` (`[data-refine-fit]`), `[data-field-action="refine"]` and `[data-field-retained="summary"]` (the kept summary of an evicted result). `[data-board-hint]` (`pads`, `point`, `span`, `segment`, `net`, `result`) names the
   hinted target kind, and `[data-board-hint-end]` (`from`, `to`) marks the two ends of a span. `[data-hint-active]` marks the
   active channel flag or connection triangle, kept at full strength while a hint is shown. Inside
   `[data-board-hint="result"]`, `[data-board-hint-part]` (`connection`, `place`, `scope`, `diff`, `probe`) names each part, with
@@ -398,7 +407,7 @@ No fallback values inside `var()`.
   Inspect"). It and `#field-name` put the focus on the chosen quantity.
 - Visualization (inspector): "Show on board" (`#visualization-shown`) turns the picture on or off in this tab. The six
   quantities are native radios named `field-result` in the group "Visualization"; choosing one turns the picture on. A
-  quantity without data says "Not in this result." under its disabled name. Current flow, Places and Probes are
+  quantity without data says "Not in this result." under its disabled name. A quantity left out because memory ran short says "Not calculated: not enough memory." instead. Current flow, Places and Probes are
   independent checkboxes below. Then opacity, slice height and scale, each on one row. Presets, focus stepping and
   "Reset view" leave all of it alone.
 - Menus: `.menu` with `.menu-item` buttons. App menu groups, in order: All projects and Refresh with no heading, then

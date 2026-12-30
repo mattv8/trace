@@ -8,7 +8,7 @@ Select **Checks**. Three tabs keep separate results: **KiCad checks**, **Enginee
 
 Open **KiCad checks** and select **Run checks**. The table lists every finding, including Trace’s own design checks, so it can have rows while KiCad is **Clean**. Choose a rule under **All rules** to narrow it.
 
-If a transient KiCad stop shows **Run checks again**, select it to rerun. A timeout or an ordinary process exit needs investigation instead.
+If a transient KiCad stop shows **Run checks again**, select it to rerun. Any timeout or ordinary process exit needs investigation.
 
 ![A routed-path finding with supply and return summaries and a Show route link](shot:checks)
 
@@ -22,7 +22,7 @@ For a `routed_path` finding, read the **Supply route** and **Return path** summa
 
 ## 3. Review a proposed edit
 
-Open **Proposed changes** below the tabs. Compare the moved references, changed nets and added or removed copper before your agent saves the edit. The list refreshes while Checks is open. Read the proposal’s warnings even when its status is **ready**: an enclosure collision, for example, needs a mechanical change. The results below still describe the saved revision.
+Open **Proposed changes** below the tabs. Compare the moved references, changed nets and added or removed copper before your agent saves the edit. Read its warnings even when the status is **ready**. The results below still describe the saved revision.
 
 ![A ready proposal that adds the missing tracks, above the saved board’s findings](shot:proposal)
 
@@ -30,7 +30,7 @@ Ask the agent to resolve partial or failed checks before applying the edit. Afte
 
 ## 4. See what blocks the package
 
-Open **Release package**. It lists only what still blocks the build, with a button or prompt for the next step. [Download project files](/docs/files/) explains the build.
+Open **Release package**. It lists only what still blocks the build, with a button or prompt for the next step. A blocker with a saved engineering decision shows its action, the person responsible and any limit. **Release package** shows `Lab: X of Y match` with an **Exploratory** tag beside a skipped qualification. If a package step stops at its time limit under server load, it advises **Recheck package** once the server is idle. **Post-build bench checks** can list exploratory simulations still open. A prototype approval accepts them open, but an exploratory simulation never counts as qualification. [Download project files](/docs/files/) explains the build.
 
 ## Next
 

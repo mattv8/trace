@@ -17,7 +17,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field, Strict, WithJsonSchema
 
-from . import field_store, lab, lab_runs, review
+from . import field_batch, field_store, lab, lab_runs, review
 from . import project_notes as notes
 from . import system_notes as own_notes
 from .engine import prune_orphaned_net_widths
@@ -766,7 +766,9 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None, upload_sto
         relative_uncertainty and permittivity between the layers, all checked by you: a stack that is sent counts as
         declared, so leave out assumed; placement {connection id: [ref, pad]}; heights_mm. With remember
         true, placement and stack are kept for the project's later calculations, outside the design; {} clears them. A
-        list such as ["stack"] keeps only those; what it lists has to be in the same options.
+        list such as ["stack"] keeps only those; what it lists has to be in the same options. nets, up to 16 net names,
+        and time_window_s, [start_s, stop_s], bound a transient convergence check to those nets and that window, reusing
+        the stored currents, so memory stays bounded.
         """
         selected = result or field_store.newest(store, name)
         if stop:
@@ -775,6 +777,21 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None, upload_sto
         else:
             field_store.start(store, name, selected, options or {})
         return field_store.describe(store, name, selected)
+
+    @expose
+    def lab_fields_batch(name: str, results: list[str] | None = None, batch_id: str | None = None,
+                         options: dict | None = None) -> dict:
+        """Calculate fields for up to 64 stored Lab results (their 64-character result ids, not simulation ids), with
+        the same options as lab_fields_run, in one resumable batch. Pass batch_id alone to resume a stopped batch.
+        Results already calculated are reused; the batch fills free slots as calculations finish. Poll
+        lab_fields_batch_status with the returned id."""
+        return field_batch.submit_or_resume(store, name, results, batch_id=batch_id, options=options)
+
+    @expose
+    def lab_fields_batch_status(name: str, batch_id: str) -> dict:
+        """Show each case of a lab_fields_batch: its state, reason, whether a summary survived, and counts. Poll it
+        until status is completed; next_poll_s says how long to wait while it is not."""
+        return field_batch.status(store, name, batch_id)
 
     @expose
     async def simulation_run(name: str, revision: str | None = None, settings: dict | None = None,
@@ -943,9 +960,15 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None, upload_sto
         return simulation.model_search(query, hosted=hosted)
 
     @expose
-    def model_inspect(model: str) -> dict:
-        """Inspect one model manifest by ID. Returns no SPICE text; hosted refuses private models."""
-        return simulation.model_inspect(model, hosted=hosted)
+    def model_inspect(model: str | None = None, digest: str | None = None, name: str | None = None,
+                      revision: str | None = None, ref: str | None = None) -> dict:
+        """Inspect one model manifest. By ID: model alone gives the current release; model with its exact digest gives
+        that historical release. Read-only by project: name, optional revision, and ref (a component's ref) give the
+        release that revision's binding pinned, without changing any binding. Such a result carries the pinned version's
+        facts and assumptions, separate release_notices, and a separate newer_version when the head moved on. Returns no
+        SPICE text; hosted refuses private models."""
+        return simulation.model_inspect(model, digest=digest, store=store, name=name, revision=revision, ref=ref,
+                                        hosted=hosted)
 
     @expose
     def model_bind(name: str, expected: str, ref: str, binding: dict) -> dict:

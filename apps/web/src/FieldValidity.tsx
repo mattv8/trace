@@ -1,5 +1,5 @@
-import { useState, type ReactNode } from 'react'
-import type { FieldOptions, FieldStackOption, FieldSummary } from './fieldApi'
+import { Fragment, useState, type ReactNode } from 'react'
+import type { FieldMeshState, FieldOptions, FieldQualityKey, FieldQualityState, FieldRecoveryOption, FieldStackOption, FieldSummary } from './fieldApi'
 import { Icon } from './EditorShell'
 import { layerNames, stackFromDraft, stackGaps, stackToDraft, typicalStack, type StackDraft } from './fieldStack'
 import { endedAtLimit, limitedText, threeDigits } from './fieldTexts'
@@ -52,9 +52,60 @@ export function validityValue(summary: FieldSummary): ReactNode {
   const limit = endedAtLimit(summary)
   const problems = [
     missing > 0 && `${missing} ${missing === 1 ? 'net' : 'nets'} without a value`,
-    limit && limitedText(limit.errorPct),
+    limit && limitProblem(limit),
+    summary.limits?.availability?.electric_field?.state === 'omitted' && 'electric stress omitted',
   ].filter((problem): problem is string => typeof problem === 'string')
-  return <span className="field-validity-value">{[...problems, summary.stack.assumed ? 'Stack assumed' : 'Stack declared'].join(', ')}</span>
+  return <span className="field-validity-value">{[...problems, summary.stack?.assumed ? 'Stack assumed' : 'Stack declared'].join(', ')}</span>
+}
+
+/** Where memory ended the refinement, the accuracy says so, and an unknown accuracy is never shown as a number. */
+function limitProblem({ errorPct, limitedBy }: { errorPct: number | null; limitedBy: 'time' | 'memory' }): string {
+  if (limitedBy === 'time') return limitedText(errorPct)
+  return errorPct === null ? 'Accuracy unknown (memory)' : `Up to ${threeDigits(errorPct)}\u00a0% error (memory)`
+}
+
+const QUALITY_KEYS: [FieldQualityKey, string][] = [
+  ['voltage_drop', 'Voltage drop'], ['current_density', 'Current density'], ['return_path', 'Return path'],
+  ['magnetic_field', 'Magnetic field'], ['electric_field', 'Electric stress'],
+]
+const QUALITY_WORDS: Record<FieldQualityState, string> = { full: 'Full', reduced: 'Reduced', omitted: 'Omitted', scoped: 'Scoped' }
+
+/** Whether memory ended the refinement or a quantity is less than a healthy full run gives: only then is the availability worth a section. */
+export function hasLessAvailable(summary: FieldSummary): boolean {
+  const availability = summary.limits?.availability
+  const isLess = QUALITY_KEYS.some(([key]) => availability?.[key] && availability[key].state !== 'full')
+  return isLess || summary.limits?.mesh?.limited_by === 'memory'
+}
+
+/** The accuracy in words: the error it reached, or the error it may have, or that it is unknown. */
+function meshWords(convergence: FieldMeshState, errorPct: unknown): string {
+  if (convergence === 'unknown' || typeof errorPct !== 'number') return 'Unknown'
+  return convergence === 'converged' ? `Reached ${threeDigits(errorPct)}\u00a0%` : `Up to ${threeDigits(errorPct)}\u00a0% error`
+}
+
+/** The quantities that are less than full, with the server's note; the full ones and the accuracy in one row each. */
+function Availability({ summary }: { summary: FieldSummary }) {
+  const availability = summary.limits?.availability
+  const errorPct = summary.limits?.mesh?.error_pct
+  const convergence = availability?.mesh_convergence?.state ?? (errorPct == null ? 'unknown' : 'bounded')
+  const quantities = QUALITY_KEYS.flatMap(([key, name]) => availability?.[key] ? [{ name, quality: availability[key] }] : [])
+  const less = quantities.filter(({ quality }) => quality.state !== 'full')
+  const fullCount = quantities.length - less.length
+  return <section id="field-availability" aria-labelledby="field-availability-title">
+    <h3 id="field-availability-title">Availability</h3>
+    <dl className="kv">
+      {less.map(({ name, quality }) => <Fragment key={name}>
+        <dt>{name}</dt>
+        <dd data-field-quality={quality.state}>{quality.note ?? `${QUALITY_WORDS[quality.state]}${quality.reason ? `, ${quality.reason}` : ''}`}</dd>
+      </Fragment>)}
+      <dt>Mesh</dt>
+      <dd data-mesh-error={convergence}>{meshWords(convergence, errorPct)}</dd>
+      {fullCount > 0 && <>
+        <dt>Other quantities</dt>
+        <dd data-field-quality="full">Calculated</dd>
+      </>}
+    </dl>
+  </section>
 }
 
 export function FieldValidityBody({ field, canRun, ...limit }: Props & LimitProps) {
@@ -73,8 +124,9 @@ export function FieldValidityBody({ field, canRun, ...limit }: Props & LimitProp
       <h3>Nets without a value</h3>
       <ul>{without.map(([net, { reason }]) => <li key={net}><span className="mono">{net}</span>{reason && `: ${reason}`}</li>)}</ul>
     </section>}
+    {hasLessAvailable(summary) && <Availability summary={summary} />}
     <Stack stack={summary.stack} field={field} canRun={canRun} />
-    <Mesh used={meshText(mesh ?? {})} field={field} canRun={canRun} {...limit} />
+    <Mesh used={meshText(mesh ?? {})} options={summary.limits.recovery_options ?? []} field={field} canRun={canRun} {...limit} />
   </div>
 }
 
@@ -163,7 +215,28 @@ export function detailNote(detail: Detail, inUse: Detail): string {
   return detail === 'fine' ? 'Fine uses a finer mesh and takes longer, within the time limit.' : 'Standard uses a coarser mesh and is usually quicker.'
 }
 
-function Mesh({ used, field, canRun, changeLabel, onChangeLimit }: Props & LimitProps & { used: string }) {
+/** One compact row to check convergence in another scope, with what it needs. The fit is the server's word. */
+function Refine({ options, field, canRun }: Props & { options: FieldRecoveryOption[] }) {
+  const [position, setPosition] = useState(0)
+  const selected = options[Math.min(position, options.length - 1)]
+  const notes = [
+    `About ${Math.ceil(selected.estimated_mib)} of ${Math.floor(selected.budget_mib)}\u00a0MiB, about ${Math.ceil(selected.estimated_s)}\u00a0s.`,
+    !selected.fits_memory && 'Does not fit in memory budget.',
+    !canRun && 'Viewers cannot refine the fields.',
+  ].filter(Boolean)
+  return <div id="field-refine" className="field-refine">
+    <div className="field-buttons">
+      <select className="field-control" aria-label="Scope for convergence check" value={position} onChange={event => setPosition(Number(event.target.value))}>
+        {options.map((option, index) => <option key={option.id} value={index}>{option.label}</option>)}
+      </select>
+      <button type="button" className="btn" data-variant="secondary" data-field-action="refine" disabled={!selected.fits_memory || !canRun} aria-describedby="field-refine-estimate"
+        onClick={() => field.calculate(selected.options)}>Check convergence</button>
+    </div>
+    <p id="field-refine-estimate" className="muted" data-refine-fit={selected.fits_memory ? 'fits' : 'too-large'}>{notes.join(' ')}</p>
+  </div>
+}
+
+function Mesh({ used, options, field, canRun, changeLabel, onChangeLimit }: Props & LimitProps & { used: string; options: FieldRecoveryOption[] }) {
   const inUse = field.options?.detail ?? 'standard'
   const isPending = areFieldsPending(field.state)
   const [chosen, setChosen] = useState<Detail | null>(null)
@@ -180,6 +253,7 @@ function Mesh({ used, field, canRun, changeLabel, onChangeLimit }: Props & Limit
       </div>
       <p id="field-mesh-note" className="muted">{isPending && detail === inUse ? `Calculating with ${nameOf(inUse)}.` : detailNote(detail, inUse)}</p>
     </> : <p className="muted">Viewers cannot recalculate the fields.</p>}
+    {options.length > 0 && <Refine options={options} field={field} canRun={canRun} />}
     {field.projectLimitS !== null && <p id="field-limit">Time limit: {minutesText(field.projectLimitS)} for this project.{canRun && <>{' '}
       <button id="field-limit-change" type="button" className="btn" data-variant="link" onClick={onChangeLimit}>{changeLabel}<span className="sr-only">, time limit</span></button></>}</p>}
   </section>

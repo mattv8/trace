@@ -108,10 +108,17 @@ def _native_checks(directory: Path, findings: list[dict]) -> dict:
         return unknown
 
 
-def _actions(blockers: list[dict], design: dict, required: list[dict]) -> tuple[list[dict], list[dict]]:
+def _actions(blockers: list[dict], design: dict, required: list[dict], findings: list[dict] = ()) -> tuple[list[dict], list[dict]]:
     from . import engineering
+    from .review import _owners, _RecordReview
 
     rules = {item["id"]: item for item in engineering.evidence_rules(design)}
+    states = engineering.rule_states(design)
+    associated = {}
+    for item in findings or [*engineering.validate(design), *(b for b in blockers if b.get("severity"))]:
+        for owner in _owners(item, states):
+            associated.setdefault(owner, []).append(item)
+    records = {item["id"]: item for item in design.get("evidence", [])}
     descriptions = {item["id"]: item["about"] for item in required}
     actions = {}
     enriched = []
@@ -122,10 +129,19 @@ def _actions(blockers: list[dict], design: dict, required: list[dict]) -> tuple[
             identifier = "simulation-approval"
         rule = rules.get(identifier, {})
         built_in = engineering.built_in_review(identifier) if identifier else None
-        action = rule.get("action") or descriptions.get(identifier) or (
-            built_in.about if built_in else None
-        ) or blocker["message"]
-        responsible = rule.get("responsible")
+        record = records.get(identifier)
+        disposition = None
+        if record:
+            review = _RecordReview(identifier, record, [state for state in states if state.id == identifier],
+                                   [row for row in required if row["id"] == identifier], associated.get(identifier, []), None, True,
+                                   engineering.accepted_records(design), engineering.reopened_ids(design))
+            if review.item()["state"] == "open":
+                disposition = record.get("disposition")
+        disposition = disposition if isinstance(disposition, dict) else {}
+        finding = descriptions.get(identifier) or (built_in.about if built_in else None) or blocker["message"]
+        explicit = disposition.get("action") or rule.get("action")
+        action = explicit or re.split(r"(?<=[.!?])\s+", finding, maxsplit=1)[0]
+        responsible = disposition.get("responsible") or rule.get("responsible")
         if identifier:
             blocker["evidence_id"] = identifier
         if responsible:
@@ -142,13 +158,18 @@ def _actions(blockers: list[dict], design: dict, required: list[dict]) -> tuple[
             actions[key] = {key: blocker[key] for key in
                             ("step", "evidence_id", "responsible", "action", "code", "source_kind")
                             if key in blocker}
-            actions[key]["action"] = re.split(r"(?<=[.!?])\s+", action, maxsplit=1)[0]
+            actions[key]["source"] = "disposition" if disposition else "finding"
+            for field in ("needs", "limit"):
+                if disposition.get(field):
+                    actions[key][field] = disposition[field]
+            if finding != action:
+                actions[key]["finding"] = finding
             actions[key]["count"] = 0
             actions[key]["details"] = []
             actions[key]["refs"] = []
         actions[key]["count"] += 1
         title = actions[key]["action"]
-        for detail in (action, blocker["message"]):
+        for detail in (finding if not explicit else action, blocker["message"]):
             if detail.startswith(title):
                 detail = detail[len(title):].strip()
             if detail and detail not in actions[key]["details"]:
@@ -247,7 +268,7 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
         if not blockers:
             blockers.append({"code": "missing_evidence", "message": "Incomplete submission evidence.",
                              "step": "submission_package"})
-    blockers, actions = _actions(blockers, design, required)
+    blockers, actions = _actions(blockers, design, required, selected_findings)
     findings.extend({"severity": "warning", "code": item["code"], "message": item["message"]}
                     for item in blockers if item["step"] != "checks" and item["code"] != "release_coverage")
     findings.append({"severity": "warning", "code": "review_required",

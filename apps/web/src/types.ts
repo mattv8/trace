@@ -31,11 +31,39 @@ export interface RoutedPathResult {
 export interface Finding { severity: 'error' | 'warning' | 'info'; code: string; message: string; ref?: string; evidence?: string; rule_id?: string; routed_path?: RoutedPathResult }
 export type GateStepId = 'checks' | 'simulation' | 'firmware' | 'pcbway_rules' | 'review_package' | 'submission_package'
 export type GateStepStatus = 'pass' | 'fail' | 'partial' | 'unsupported' | 'stale' | 'unverified' | 'skipped' | 'queued' | 'running'
-export interface JobTermination { kind: 'timeout' | 'memory' | 'signal' | 'cancelled' | 'exit'; step: string; transient: boolean; signal?: number; exit_code?: number }
+export interface JobTermination { kind: 'timeout' | 'memory' | 'signal' | 'cancelled' | 'exit'; step: string; transient: boolean; signal?: number; exit_code?: number; contended?: boolean; retry_advised?: boolean; elapsed_ms?: number }
 export interface GateSkippedGroup { cause: string; cases: string[] }
+export type ReconciliationCaseStatus = 'missing' | 'stale' | 'matched_pass' | 'matched_fail'
+export interface SimulationReconciliationCase { bench: string; corner: string; status: ReconciliationCaseStatus; result_id: string | null; passing_assertions: number; reason?: string; allowance_exceeded?: boolean }
+export interface SimulationPrerequisite { id: string; cause: string; cases: string[]; case_count: number; next_actor: string; applies_to: 'both' | 'production_only' }
+/** `first_article` and `production` are the server's sentences on what each release needs of this path. */
+export interface SimulationReleasePath { id: string; label: string; applies_to: 'both' | 'production_only'; first_article: string; production: string; operator_policy_state?: 'missing' | 'invalid' | 'configured' }
+/** Lab evidence and release prerequisites of the circuit simulation. Lab runs are exploratory and never qualify a release. */
+export interface SimulationReconciliation {
+  revision: string
+  available: boolean
+  operator_policy_state: 'missing' | 'invalid' | 'configured'
+  qualification_state: 'not_run' | 'ran'
+  qualification_status: 'not_run' | 'pass' | 'failed'
+  qualification_skipped: number
+  qualification_failed: number
+  failed_cases: string[]
+  release_cases_total: number
+  lab_matched_pass: number
+  lab_matched_fail: number
+  lab_stale: number
+  lab_missing: number
+  unretained_results_count: number
+  passing_assertions: number
+  excluded_diagnostics: number
+  cases: SimulationReconciliationCase[]
+  changed_benches: string[]
+  prerequisites: SimulationPrerequisite[]
+  release_paths: SimulationReleasePath[]
+}
 export interface GateFailedCases { failed: number; total: number; cases: string[] }
 export interface GateNativeChecks { state: 'clean' | 'findings' | 'unknown'; erc: number | null; drc: number | null; parity: number | null }
-export interface GateAction { step: string; evidence_id?: string; responsible?: string; action: string; code: string; ref?: string; refs?: string[]; details?: string[]; source_kind?: 'decision' | 'kicad'; count: number }
+export interface GateAction { step: string; evidence_id?: string; responsible?: string; action: string; code: string; ref?: string; refs?: string[]; details?: string[]; source_kind?: 'decision' | 'kicad'; count: number; needs?: string; limit?: string; finding?: string; source?: 'disposition' | 'finding' }
 export interface GateStep { id: GateStepId; label: string; status: GateStepStatus; detail: string; revision: string; job_id?: string; skipped?: GateSkippedGroup[]; failed_cases?: GateFailedCases }
 export interface GateBlocker { code: string; message: string; step: string; ref?: string; refs?: string[]; details?: string[]; source_kind?: 'decision' | 'kicad'; evidence_id?: string; responsible?: string; action?: string }
 export type Release = 'production' | 'first_article'

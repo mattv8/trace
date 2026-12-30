@@ -87,6 +87,53 @@ describe('marginText', () => {
 })
 
 describe('LabChecks', () => {
+  it('shows resolved delay crossings and only narrowed windows in both layouts', () => {
+    const check = { ...duration, metric: 'delay', probe: 'EN', reference: 'VIN', threshold: 2.475, threshold_unit: 'V', reference_threshold: 2.475, reference_threshold_inherited: true, direction: 'rising', reference_direction: 'rising', window_s: [0, 1] } as unknown as LabCheck
+    for (const general of [true, false]) {
+      const full = plain(render([check], general, { x: [0, 1] }))
+      expect(full).toContain('data-check-crossing="resolved"')
+      expect(full).toContain('2.475 V')
+      expect(full).toContain('(from <span class="mono">EN</span>)')
+      expect(full).not.toContain('0 to 1 s')
+      const narrowed = plain(render([{ ...check, window_s: [0.1, 0.9], reference_threshold: 3, threshold: 0.6, reference_direction: 'falling', direction: 'falling' } as LabCheck], general, { x: [0, 1] }))
+      expect(narrowed).toContain('3 V')
+      expect(narrowed).toContain('600 mV')
+      expect(narrowed).toContain('falling')
+      expect(narrowed).toContain('100 to 900 ms')
+      const zero = plain(render([{ ...check, threshold: 0, reference_threshold: 0 }], general))
+      expect(zero.match(/0 V/g)).toHaveLength(2)
+      expect(plain(render([check], general, { x: [] }))).toContain('0 to 1 s')
+    }
+  })
+
+  it('marks older delay settings as unknown, without guessing a direction or unit', () => {
+    expect(render([{ ...duration, metric: 'delay' }])).toContain('data-check-crossing="unknown"')
+    const settled = { ...duration, metric: 'delay', probe: 'EN', reference: 'VIN', threshold: 2, reference_threshold: 2, direction: 'rising', reference_direction: 'rising' } as unknown as LabCheck
+    expect(render([{ ...settled, direction: undefined }])).toContain('Crossing settings not stored.')
+    expect(render([{ ...settled, reference_direction: undefined }])).toContain('Crossing settings not stored.')
+    expect(render([{ ...settled, unit: undefined, threshold_unit: undefined }])).toContain('Crossing settings not stored.')
+    expect(render([{ ...settled, reference: null }])).not.toContain('rising')
+  })
+
+  it('shows an empty unit as a unitless crossing, which is still stored', () => {
+    const check = { ...duration, metric: 'delay', probe: 'EN', reference: 'VIN', threshold: 2, threshold_unit: '', reference_threshold: 2, direction: 'rising', reference_direction: 'rising' } as unknown as LabCheck
+    expect(render([check])).toContain('data-check-crossing="resolved"')
+  })
+
+  it('shows only above-continuous device loading without changing check counts', () => {
+    const item = { ref: 'F1', model: 'fuse', observable: 'current', quantity: 'current', steady_value: 2, peak_value: 3, unit: 'A', rating: { min: null, max: 1, unit: 'A' }, regime: 'above_continuous', message: 'above', conditions: '25 C', source: 'datasheet', mpn: 'PART' }
+    const above = render([duration], true, { device_loading: [item] } as unknown as Partial<LabReport>)
+    expect(above).toContain('id="lab-device-loading"')
+    expect(above).toContain('data-loading-ref="F1"')
+    expect(above).toContain('1 pass')
+    expect(above).toContain('25 C')
+    expect(above).toContain('datasheet')
+    expect(above).toContain('>Above rating</span>')
+    expect(above).not.toContain('Above continuous rating')
+    for (const regime of ['within_continuous', 'transient_only']) {
+      expect(render([duration], true, { device_loading: [{ ...item, regime }] } as unknown as Partial<LabReport>)).not.toContain('id="lab-device-loading"')
+    }
+  })
   it('shows charge kind, window and sign in both layouts', () => {
     const check: LabCheck = { ...duration, metric: 'excess_charge', threshold: 0.002, unit: 'C', value: -0.000001, window_s: [0.001, 0.002], sign_convention: 'Positive: probe reference' }
     for (const html of [render([check]), render([check], false)]) {

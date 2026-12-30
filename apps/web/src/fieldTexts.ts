@@ -28,6 +28,8 @@ export type StatusAction =
 export interface StatusLine {
   /** With a dot in front: the fields can be seen, but they are not as good as they should be. */
   isWarning: boolean
+  /** The pictures expired, and the summary is kept. */
+  isRetained?: true
   /** All pieces. */
   text: string
   pieces: StatusPiece[]
@@ -44,6 +46,7 @@ const CANNOT_RESTART = 'Viewers cannot start them again.'
 const MISSING_RENDERS = 'No fields: the renders for this revision are missing.'
 const NOT_MEASURED = 'Calculated, not measured.'
 const STOOD_STILL = 'the calculation stood still for 10 minutes.'
+const EXPIRED = 'Field pictures expired.'
 
 /** Codes whose text the page words itself. The others show the reason as the server sent it. */
 const CODE_LINES: Partial<Record<FieldCode, CodeLine>> = {
@@ -65,11 +68,12 @@ const extra = (text: string): StatusPiece => ({ text, isExtra: true })
 
 const failure = (code: string, reason: string) => code === 'TIMEOUT' ? STOOD_STILL : reason
 
-/** The error that remains where the time limit ended the refinement, or null where something else ended it. */
-export function endedAtLimit(summary: Pick<FieldSummary, 'limits'> | null): { errorPct: number | null } | null {
-  if (summary?.limits.mesh.limited_by !== 'time') return null
+/** The error that remains where the time or the memory limit ended the refinement, or null where something else ended it. */
+export function endedAtLimit(summary: Pick<FieldSummary, 'limits'> | null): { errorPct: number | null; limitedBy: 'time' | 'memory' } | null {
+  const limitedBy = summary?.limits?.mesh?.limited_by
+  if (!summary || (limitedBy !== 'time' && limitedBy !== 'memory')) return null
   const { error_pct: error } = summary.limits.mesh
-  return { errorPct: typeof error === 'number' ? error : null }
+  return { errorPct: typeof error === 'number' ? error : null, limitedBy }
 }
 
 /** For the tag at the legend. */
@@ -97,25 +101,40 @@ function workingPieces({ state, elapsedS, limitS }: StatusInput): StatusPiece[] 
   return [{ text: `Fields: ${isLate ? 'finishing' : 'calculating'}… ${clock}` }, ...limit]
 }
 
+/** Accuracy of fields that memory cut short: the server's error, or an unknown one. */
+const memoryAccuracy = (errorPct: number | null) => errorPct === null ? 'accuracy unknown' : `up to ${threeDigits(errorPct)}\u00a0% error`
+
 /** Fields that are shown, and what became of a later calculation. */
 function readyLine(input: StatusInput, canRun: boolean): StatusLine {
   const { code, reason, shown, limitS, projectLimitS, endedBy } = input
   const limited = endedAtLimit(shown?.summary ?? null)
+  const isMemory = limited?.limitedBy === 'memory'
   const wasStopped = code === 'STOPPED', wasReplaced = code === 'REPLACED'
   const hasFailed = !!code && !wasStopped && !wasReplaced
   const limit = limitName(shown?.limitS ?? limitS ?? 0)
   const accuracy = limited && (limited.errorPct === null ? 'accuracy unknown' : `up to ${threeDigits(limited.errorPct)}\u00a0% off`)
   const sentences = [
     hasFailed ? `Fields ready. The last recalculation failed: ${failure(code, reason)}${limited ? ` These were cut short by the ${limit}, ${accuracy}.` : ''}`
-      : limited ? `Fields cut short by the ${limit}, ${accuracy}.`
-        : wasStopped ? 'Fields ready. The last recalculation was stopped.'
-          : wasReplaced ? 'Fields ready. The last recalculation did not run, because a newer request took its place.' : 'Fields ready.',
+      : limited && isMemory ? `Fields ready, ${memoryAccuracy(limited.errorPct)} (memory).`
+        : limited ? `Fields cut short by the ${limit}, ${accuracy}.`
+          : wasStopped ? 'Fields ready. The last recalculation was stopped.'
+            : wasReplaced ? 'Fields ready. The last recalculation did not run, because a newer request took its place.' : 'Fields ready.',
     NOT_MEASURED,
   ]
   const neededMore = hasFailed && endedBy === 'LIMIT'
-  const action = !limited && !neededMore ? null : raise(neededMore ? projectLimitS : limitS, input)
+  // More time does not help where memory ended the refinement: the other fields are offered in Validity instead.
+  const offersMore = (!!limited && !isMemory) || neededMore
+  const action = offersMore ? raise(neededMore ? projectLimitS : limitS, input) : null
   if (action && !canRun) sentences.push('Viewers cannot recalculate the fields.')
-  return { ...said(sentences.join(' '), canRun ? action : null), isWarning: !!limited }
+  const pieces: StatusPiece[] = [{ text: sentences.join(' ') }]
+  if (shown?.summary?.limits.availability?.electric_field?.state === 'omitted') pieces.push(extra(' Electric stress omitted.'))
+  return { ...lineOf(pieces, canRun ? action : null), isWarning: !!limited }
+}
+
+/** The pictures expired, but the summary stays readable: writers may calculate them again. */
+function expiredLine(canRun: boolean): StatusLine {
+  if (!canRun) return { ...said(`${EXPIRED} Viewers cannot calculate them.`), isRetained: true }
+  return { ...said(`${EXPIRED} Summary kept.`, { does: 'calculate', label: CALCULATE }), isRetained: true }
 }
 
 function failedLine(input: StatusInput, canRun: boolean): StatusLine {
@@ -141,6 +160,7 @@ export function statusLine(input: StatusInput, { canRun, isStarting = false }: V
   if (state === null) return said('Checking for fields…')
   if (state === 'ready') return input.dataFailed ? said('Could not load the fields.', { does: 'load', label: TRY_AGAIN })
     : isComing(input) ? lineOf([{ text: 'Fields: loading…' }], null, true) : readyLine(input, canRun)
+  if (state === 'evicted' && input.shown?.summary) return expiredLine(canRun)
   if (state !== 'waiting' && state !== 'recording' && state !== 'calculating') return endedLine(input, canRun)
   const stop: StatusAction | null = canRun ? { does: 'stop', label: 'Stop', isPressed: input.isStopping } : null
   if (input.isStopping) return lineOf([{ text: 'Fields: stopping…' }], stop, true)

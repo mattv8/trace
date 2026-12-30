@@ -3,10 +3,10 @@
 import math
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
-import shapely
 
 from . import memory
 from .board import Board, layers_of
@@ -15,6 +15,13 @@ from .crew import crew
 from .dataset import FieldSet
 from .options import Options, Room, stack_of
 from .picture import MOST_BYTES, Picture, expected_seconds
+from .recovery import (
+    ScopeInfo,
+    refinements_for,
+    schedule_for,
+    scoped_inputs,
+    scoped_placed,
+)
 from .response import MOST_RATES
 from .run import Run
 from .solution import Solution
@@ -25,10 +32,6 @@ Progress = Callable[[str, float], None]
 _AGREE = 0.05
 _LEAST_ERROR = 0.02  # Single values move by this much between any two meshes, however fine.
 _SAFETY = 2.0  # A still finer mesh can change values a little more than the last step did.
-_LEVELS = {"standard": ((0.4, 2), (0.2, 3), (0.1, 4)), "fine": ((0.4, 2), (0.2, 3), (0.1, 4), (0.05, 6))}
-_LARGE_MM2, _LARGE_LEVELS = 3000.0, ((1.6, 1), (0.8, 2))  # Boards from this area on begin with coarser meshes.
-_COARSER_LEVELS = (3.2, 1), (1.6, 1), (0.8, 2), (0.4, 2)  # Where the memory is too small for the first mesh.
-_FINE_MM = 0.1  # Sizes below, asked for by somebody, can take any memory. Then a plain coarse mesh comes first.
 _SLOWER = 1.9  # Time of a finer mesh against the number of its cells, at most as measured.
 _SLOWER_WITH_MORE_RATES = 3.5  # The same if the coarser one needed fewer rates than there are: the finer one can need them all.
 _DRAWING = 3.0  # Time that all copper takes to be drawn against that of the first mesh, at most as measured.
@@ -45,13 +48,21 @@ def calculate(design: dict, path: Path, record, placed: Sequence, options: Optio
         names, thickness = layers_of(path)
         stack, assumed = stack_of(design, options, names, thickness)
         board = Board.read(design, path, stack)
-        refinement = _Refinement(Run.of(design, board, record, placed), options, room, lambda text, share: bar(text, 0.05 + _FOR_MESHES * share))
+        full_board, full_record, full_placed = board, record, tuple(placed)
+        board, record = scoped_inputs(board, record, options)
+        if options.nets is not None:
+            placed = scoped_placed(placed, board)
+        run = replace(Run.of(design, board, record, placed), retained=full_record if full_record is not record else None)
+        refinement = _Refinement(run, options, room, lambda text, share: bar(text, 0.05 + _FOR_MESHES * share))
         refinement.go_on()
         while True:
             begun = time.monotonic()
             spare = memory.for_pictures(refinement.run, refinement.solution, room.memory_bytes), memory.for_parts(room.memory_bytes)
+            baseline_bytes = max(1.0, memory.needed_first(refinement.run, refinement.facts["pitch_mm"], room.memory_bytes))
+            scope = ScopeInfo(design, full_board, full_record, full_placed, refinement._spent, baseline_bytes)
             found = Picture(refinement.run, refinement.solution, refinement.facts, refinement.unsure, options, assumed, spare,
-                            lambda text, share: bar(text, 0.05 + _FOR_MESHES + (0.95 - _FOR_MESHES) * share)).field_set(MOST_BYTES)
+                              lambda text, share: bar(text, 0.05 + _FOR_MESHES + (0.95 - _FOR_MESHES) * share),
+                              scope_info=scope, room_bytes=room.memory_bytes).field_set(MOST_BYTES)
             refinement.pictures_s = time.monotonic() - begun
             # Somebody may have allowed more time while the pictures were made.
             if refinement.limited != "time" or refinement.hindrance():
@@ -85,24 +96,9 @@ class _Refinement:
     def __init__(self, run: Run, options: Options, room: Room, progress: Progress):
         self.run, self.solution, self.unsure, self.limited, self.pictures_s = run, None, [], "", 0.0
         self._options, self._room, self._progress = options, room, progress
-        self._refine = _refinements(run.board, options)
-        left, top, right, bottom = run.board.bounds
-        is_large = options.mesh_mm is None and (right - left) * (bottom - top) > _LARGE_MM2
-        self._levels = [*(_LARGE_LEVELS if is_large else ()), *_levels(options)]
-        before = self._coarser_that_fit(self._levels[0][0])
-        if not before and min((size for *_, size in self._refine), default=math.inf) < _FINE_MM:
-            before = [(_LARGE_LEVELS if is_large else _LEVELS["standard"])[0]]
-        self._levels[:0] = before
-        self._plain = len(before) if self._refine else 0  # So many meshes come without the sizes that somebody asked for.
+        self._refine = refinements_for(run.board, options)
+        self._levels, self._plain = schedule_for(run, options, self._refine, room.memory_bytes)
         self._done, self._spent, self._error, self._values = 0, 0.0, math.inf, {}
-
-    def _coarser_that_fit(self, first: float) -> list[tuple[float, int]]:
-        """What has to come before the first mesh if the memory is too small for that: coarser ones, from one that fits on."""
-        room, coarser = self._room.memory_bytes, [level for level in _COARSER_LEVELS if level[0] > first]
-        if memory.needed_first(self.run, first, room) <= room:
-            return []
-        fits = [number for number, (pitch, _) in enumerate(coarser) if memory.needed_first(self.run, pitch, room) <= room]
-        return coarser[fits[-1] if fits else 0:]
 
     def go_on(self) -> None:
         while self._done < len(self._levels):
@@ -155,29 +151,6 @@ class _Refinement:
                 "plane_cells": int(sum((sheet.label > 0).sum() for sheet in copper.sheets.values())),
                 "error_pct": round(100 * self._error, 2) if math.isfinite(self._error) else None, "limited_by": self.limited,
                 "automatic": self._options.mesh_mm is None}
-
-
-def _levels(options: Options) -> list[tuple[float, int]]:
-    if options.mesh_mm is None:
-        return list(_LEVELS[options.detail])
-    return [(2 * options.mesh_mm, 2), (options.mesh_mm, 4)]
-
-
-def _refinements(board: Board, options: Options) -> list[tuple[str | None, shapely.Geometry | None, float]]:
-    found = [(None, None, options.mesh_mm)] if options.mesh_mm else []
-    for item in options.refine:
-        if item.net is not None:
-            if item.net not in board.nets:
-                raise ValueError(f"refine names {item.net}, which has no copper that can be calculated")
-            found.append((item.net, None, item.mesh_mm))
-        elif item.ref is not None:
-            pads = [pad.shape for net in board.nets.values() for pin, pad in net.pads.items() if pin[0] == item.ref]
-            if not pads:
-                raise ValueError(f"refine names {item.ref}, which is not on the board")
-            found.append((None, shapely.box(*shapely.union_all(pads).bounds).buffer(1.0), item.mesh_mm))
-        else:
-            found.append((None, shapely.box(*item.box_mm), item.mesh_mm))
-    return found
 
 
 def _values(solution: Solution) -> dict[tuple[str, str], float]:

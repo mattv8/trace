@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..own_code import module_command
-from . import children, evaluation
+from . import children, device_loading, evaluation
 from .allowance import TICK_S, Broken, Course, Ended, Reached
 from .backends import digital, isolated, ngspice, pipe
 from .backends.plot import Plot
@@ -100,7 +100,8 @@ def _full_disk_ends(course: Course) -> Iterator[None]:
 
 
 @contextmanager
-def solved(compiled: dict, compiled_sha256: str, bench: dict, course: Course, recorded: list[str] | None = None) -> Iterator[Solved]:
+def solved(compiled: dict, compiled_sha256: str, bench: dict, course: Course, recorded: list[str] | None = None, *,
+           loading_plan: tuple[dict, ...] | list[dict] = (), corner: dict | None = None) -> Iterator[Solved]:
     """Run the solver on one circuit, and leave a record of these further vectors in the folder of the allowance.
 
     ValueError is a fault of the circuit, Ended the end of what is allowed.
@@ -109,9 +110,10 @@ def solved(compiled: dict, compiled_sha256: str, bench: dict, course: Course, re
     with _full_disk_ends(course), tempfile.TemporaryDirectory(prefix="solver-", dir=folder) as own:
         try:
             try:
-                order = _Solver(compiled, bench, course, Path(own)).run(recorded)
+                order = _Solver(compiled, bench, course, Path(own)).run(recorded, device_loading.sensed_vectors(loading_plan))
             except (KeyError, TypeError, OverflowError):
                 raise ValueError("Invalid simulation request or output") from None
+            order["loading_plan"], order["corner"] = loading_plan, corner
             yield Solved(order, compiled_sha256, course)
         except BaseException:
             for name in (_RECORD, _PROOF):
@@ -186,7 +188,7 @@ class _Solver:
         self._compiled, self._bench, self._course, self._folder = compiled, bench, course, folder
         self._analysis, self._axis = bench["analysis"], ngspice.axis_unit(bench)
 
-    def run(self, recorded: list[str] | None) -> dict:
+    def run(self, recorded: list[str] | None, sensed: tuple[str, ...] | list[str] = ()) -> dict:
         """The order for the evaluation of the finished run."""
         if self._is_isolated:
             self._course.tick()
@@ -198,7 +200,7 @@ class _Solver:
             point, _, _ = self._solve(self._compiled["operating_point"], watched, None, lambda _: None)
             ngspice._check_guards(evaluation.read_plot(point), guards)
             guards = []
-        columns = _once([*self._compiled["vectors"], *(guard["vector"] for guard in guards)])
+        columns = _once([*self._compiled["vectors"], *(guard["vector"] for guard in guards), *sensed])
         self._rows_left = self._room(len({name.lower() for name in columns}) + (self._analysis != "op"))
         kept = self._course.allowance.directory / _RECORD
         if recorded is not None:

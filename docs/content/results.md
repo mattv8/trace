@@ -24,6 +24,8 @@ Open **3D View**. In **Inspect**, choose a run under **Simulation** and **Voltag
 
 Copper Fields can be calculated for diagnostic and release runs. They are calculated, not measured.
 
+If memory runs short, a quantity that cannot fit says "Not calculated: not enough memory." Other quantities without data still say "Not in this result." A check of one net or one time window uses less memory. When a picture expires, its places and checks stay readable. For many results at once, ask your agent to use `lab_fields_batch`.
+
 Hover or focus a row in **Places** or **Connections** to highlight its pads, trace segment, whole net, or start-to-stop span on the board. The view does not move. Targets on the opposite side of the board appear dashed, with their side named. These highlights are calculated overlays, not measurements.
 
 Hovering or focusing a same-revision run under **Simulation results** in **Lab** previews its Scope places, connections, and one Place with its value, or its declared probes before fields are calculated, on the board. The copper colours and legend stay on the selected result, and the preview starts no calculation.

@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { canDisclosePackageBuild, copyLabel, filterRevisionGroups, groupJobFiles, hasFailedFirmware, hasLivePreBuildBlockers, historyFiles, packageActions, packageBlockers, packageRunGuard, packageView, passedChecks, releaseBlockerCount, requiresFirstArticleApproval, revalidatePackageView, revisionFiles, stepDetail } from './package'
+import { canDisclosePackageBuild, copyLabel, failedRunTermination, filterRevisionGroups, groupJobFiles, hasFailedFirmware, hasLivePreBuildBlockers, historyFiles, isRetryableTermination, normalizeGateText, packageActions, packageBlockers, packageRunGuard, packageView, passedChecks, releaseBlockerCount, requiresFirstArticleApproval, retryAdvice, revalidatePackageView, revisionFiles, stepDetail } from './package'
 import type { ProjectReview, ReviewItem } from './engineeringReview'
 import type { FirmwareQualification } from './firmwareLive'
-import type { Finding, FirstArticle, Gate, GateStep, GateStepId, Job, Project } from './types'
+import type { Finding, FirstArticle, Gate, GateAction, GateStep, GateStepId, Job, JobTermination, Project } from './types'
 
 // Realistic API shape: history is newest-first, history[0] is current, project.revision is the selected one.
 const current = 'a'.repeat(40)
@@ -569,5 +569,52 @@ describe('first-article requirement', () => {
     expect(requiresFirstArticleApproval({ ...record, deferred })).toBe(true)
     expect(requiresFirstArticleApproval({ ...record, exploratory: ['buck: missing characterization'] })).toBe(true)
     expect(requiresFirstArticleApproval({ ...record, exploratory: ['J1: boundary port'] })).toBe(false)
+  })
+})
+
+describe('gate text', () => {
+  it('drops the machine prefix, doubled stops and a repeated step name', () => {
+    expect(normalizeGateText('evidence: Measure the rail.. Limit: 3 V')).toBe('Measure the rail. Limit: 3 V')
+    expect(normalizeGateText('Simulation: simulation: Approval missing')).toBe('Simulation: Approval missing')
+    expect(normalizeGateText('Keep the fuse rated..')).toBe('Keep the fuse rated.')
+  })
+})
+
+describe('gate actions', () => {
+  it('keeps the whole disposition sentence and the facts that explain it when two sources merge', () => {
+    const actions: GateAction[] = [
+      { code: 'evidence', step: 'checks', evidence_id: 'rail', responsible: 'Lee', action: 'Measure the 5 V rail under load. Keep the fuse rated for 48 V peak.', needs: 'measurement', limit: 'Limit: 48 V peak, 0.25 A', source: 'disposition', count: 1 },
+      { code: 'evidence', step: 'checks', evidence_id: 'rail', responsible: 'Lee', action: 'Measure the 5 V rail under load.', finding: '100 V connector', source: 'finding', count: 1 },
+    ]
+    const view = packageView(project([job({ gate: blockedGate({ actions, steps: stepIds.map(id => step(id)) }) })]))
+    expect(view.actions).toHaveLength(1)
+    expect(view.actions?.[0]).toMatchObject({
+      action: 'Measure the 5 V rail under load. Keep the fuse rated for 48 V peak.', needs: 'measurement', limit: 'Limit: 48 V peak, 0.25 A', finding: '100 V connector', source: 'disposition',
+    })
+  })
+})
+
+describe('retry advice', () => {
+  it('repeats only a transient stop, and a timeout is judged by whether the server was busy', () => {
+    expect(isRetryableTermination({ kind: 'memory', step: 'drc.json', transient: true })).toBe(true)
+    expect(isRetryableTermination({ kind: 'timeout', step: 'parity.json', transient: false })).toBe(false)
+    expect(retryAdvice({ kind: 'memory', step: 'drc.json', transient: true })?.state).toBe('advised')
+    expect(retryAdvice({ kind: 'memory', step: 'drc.json', transient: false })).toBeNull()
+    expect(retryAdvice({ kind: 'exit', step: 'drc.json', transient: true, exit_code: 1 })).toBeNull()
+    expect(retryAdvice({ kind: 'timeout', step: 'parity.json', transient: false, retry_advised: true })?.state).toBe('advised')
+    expect(retryAdvice({ kind: 'timeout', step: 'parity.json', transient: false, retry_advised: false })?.state).toBe('not-advised')
+    expect(retryAdvice({ kind: 'timeout', step: 'parity.json', transient: false })?.state).toBe('unknown')
+    expect(retryAdvice(undefined)).toBeNull()
+  })
+
+  it('words the timeout advice for Checks and Files alike', () => {
+    expect(retryAdvice({ kind: 'timeout', step: 'parity.json', transient: false, retry_advised: true })?.text).toBe('Server load was active; recheck the package in Checks once idle.')
+    expect(retryAdvice({ kind: 'timeout', step: 'parity.json', transient: false, retry_advised: false })?.text).toBe('No server load was detected; retrying unchanged inputs is unlikely to help.')
+  })
+
+  it('reports the stop of the latest failed attempt that left no gate', () => {
+    const termination: JobTermination = { kind: 'timeout', step: 'parity.json', transient: false, retry_advised: true }
+    expect(failedRunTermination(project([job({ status: 'failed', termination })]))).toEqual(termination)
+    expect(failedRunTermination(project([job({ status: 'ready', termination })]))).toBeUndefined()
   })
 })

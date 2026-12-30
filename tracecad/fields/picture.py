@@ -4,6 +4,7 @@ import json
 import math
 import timeit
 from collections.abc import Callable, Sequence
+from copy import copy
 from dataclasses import dataclass
 from itertools import batched, pairwise
 
@@ -23,11 +24,18 @@ from .mesh import MOST_CELLS
 from .options import Options
 from .places import Voltages, copper_of, ranked
 from .raster import Grid
+from .recovery import (
+    ScopeInfo,
+    build_availability,
+    build_scope,
+    suggest_recovery_options,
+)
 from .run import Run
 from .solution import (
     FAST_HZ,
     Solution,
     blocks,
+    can_have_eddies,
     cell_densities,
     highest_hz,
 )
@@ -92,15 +100,16 @@ class Picture:
     """Everything that the page and agents see of one solution."""
 
     def __init__(self, run: Run, solution: Solution, mesh: dict, unsure: Sequence[tuple[str, str]], options: Options, assumed: bool,
-                 memory: tuple[float, float], progress: Progress):
+                 memory: tuple[float, float], progress: Progress, *, scope_info: ScopeInfo | None = None, room_bytes: float = 0.0):
         """`unsure` names kinds and nets of values that only one mesh has. `memory` is what may be held beside the solution, and
-        what the parts that work side by side may hold together."""
+        what the parts that work side by side may hold together. `scope_info` is the whole run, and `room_bytes` the memory of the room."""
         self._run, self._solution, self._mesh, self._options, self._assumed = run, solution, mesh, options, assumed
         self._board, self._stack, self._progress = run.board, run.board.stack, progress
         self._record, self._arrays, self._unsure = run.record, Arrays(), unsure
         self._spare_bytes, self._parts_bytes = memory
         self._electric_note, self._is_magnetic_coarse = "", False
         self._drawing_error, self._is_coarser, self._rounding_v = 0.0, False, 0.0
+        self._scope, self._room_bytes = scope_info, room_bytes
 
     def field_set(self, most_bytes: int) -> FieldSet:
         self._progress("Voltage along the nets", 0.0)
@@ -127,9 +136,47 @@ class Picture:
         electric, surface = self._electric(volts, left * _ELECTRIC_SHARE, left * _SURFACE_SHARE)
         self._progress("Places", 0.95)
         places = ranked(solution, self._circuit_volts(volts), lines, peak, self._record.axis)
+        full_board, full_record = (self._scope.full_board, self._scope.full_record) if self._scope else (self._board, self._record)
+        omitted = sorted(set(full_board.nets) - set(self._board.nets))
+        full_span = (float(full_record.x[0]), float(full_record.x[-1])) if full_record.analysis == "tran" and len(full_record.x) else None
+        missing_history = (self._options.time_window_s is not None and len(full_record.x) > 0
+                           and self._options.time_window_s[0] > float(full_record.x[0]))
+        effective_window = (float(self._record.x[0]), float(self._record.x[-1])) if self._options.time_window_s is not None else None
+        scope = build_scope(self._options, omitted_nets=omitted, full_span_s=full_span, missing_prefix_history=missing_history,
+                            effective_window_s=effective_window)
+        nets.update({name: {"state": "omitted", "reason": "Excluded by selected net scope.", "reference": None, "drop_range": None} for name in omitted})
         limits = {
             "highest_hz": highest_hz(self._board), "reproduction_error_pct": round(float(100 * self._reproduction_error()), 2),
             "voltage_error_v": volts.error_v + self._rounding_v + self._missed.volts, "mesh": self._mesh, "notes": self._notes(volts)}
+        solution = self._solution
+        full_return_planes = set()
+        if self._options.nets is not None and any(full_board.nets[name].fills for name in omitted):
+            full_copper = copy(solution.copper)
+            full_copper.board, full_copper.planes, full_copper._small = full_board, {}, {}
+            for net in full_board.nets.values():
+                for layer, fill in net.fills.items():
+                    full_copper._place(net, layer, fill)
+            areas = {}
+            for (net, _), area in full_copper.planes.items():
+                areas[net] = areas.get(net, 0.0) + area.area
+            if areas:
+                full_return_planes.add(max(areas, key=areas.get))
+            del full_copper
+        limits["availability"] = build_availability(self._mesh, is_magnetic_coarse=self._is_magnetic_coarse,
+                                                    electric_present=bool(electric or surface), electric_note=self._electric_note, is_scoped=scope is not None,
+                                                    has_returns=bool(solution.returns), has_without_return=bool(solution.without_return),
+                                                    magnetic_present=bool(magnetic),
+                                                    excluded_return_plane=bool(full_return_planes - set(self._board.nets)))
+        if missing_history and can_have_eddies(self._record.analysis, self._record.x) and any(n.fills for n in self._board.nets.values()):
+            note = "Time window omits earlier transient history; decaying plane eddy currents from prior edges are not carried over."
+            for quantity in ("current_density", "return_path", "magnetic_field"):
+                if limits["availability"][quantity]["state"] != "omitted" and limits["availability"][quantity].get("reason") != "partial_return":
+                    limits["availability"][quantity] = {"state": "reduced", "reason": "window_history", "note": note}
+            limits["notes"].append(note)
+        limits["recovery_options"] = self._recovery_options(places)
+        if scope is not None:
+            limits["scope"] = scope
+            limits["notes"].append(f"Scoped calculation: time window {scope['time_window_s']}; omitted nets: {', '.join(omitted) or 'none'}.")
         header = {
             **facts, "limits": limits, "places": places,
             "axis": {"unit": self._record.axis, "values": self._arrays.add(self._record.x[kept], "f8")},
@@ -138,6 +185,14 @@ class Picture:
         summary = {"analysis": self._record.analysis, "stack": stack, "limits": limits, "nets": nets, "places": places,
                    "connections": facts["connections"], "impedance": lines, "bytes": self._arrays.size}
         return FieldSet(header, self._arrays.chunks, summary)
+
+    def _recovery_options(self, places: list[dict]) -> list[dict]:
+        """Narrower calculations that fit this room, when memory alone ended the refinement before a second mesh."""
+        if self._scope is None:
+            return []
+        scope = self._scope
+        return suggest_recovery_options(scope.design, scope.full_board, scope.full_record, scope.full_placed, self._solution, places,
+                                        self._mesh, self._options, self._room_bytes, scope.first_mesh_s, scope.baseline_bytes)
 
     def _fitting(self, most_bytes: float) -> tuple[_Volts, Drawing]:
         """Voltages, and all copper on triangles. A board whose copper needs more room than that gets fewer patterns."""

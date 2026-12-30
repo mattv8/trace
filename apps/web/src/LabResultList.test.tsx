@@ -9,7 +9,7 @@ const row = (id: string, revision: string, source: LabResultSummary['source']): 
   id, revision, source, created: '2026-01-01T00:00:00Z', status: 'simulated', engine: 'engine', axis: 's',
   settings: { scenario: id }, checks: { pass: 1, fail: 0, unknown: 0 }, check_status: {}, traces: [], points: 0, waveform_sha256: null,
 })
-const props = { results: [] as LabResultSummary[], revision: 'current', selected: '', fresh: new Set<string>(), loading: false, error: '', unsupported: false, hasRuns: false, onSelect: (_id: string) => {}, onRetry: () => {} }
+const props = { results: [] as LabResultSummary[], revision: 'current', selected: '', fresh: new Set<string>(), loading: false, error: '', unsupported: false, hasRuns: false, showsFields: false, onSelect: (_id: string) => {}, onRetry: () => {} }
 const render = (overrides: Partial<typeof props> = {}) => renderToStaticMarkup(<LabResultList {...props} {...overrides} />)
 
 describe('LabResultList', () => {
@@ -24,6 +24,10 @@ describe('LabResultList', () => {
     expect(render({ unsupported: true, loading: true })).toContain('Loading circuit results…')
     expect(render({ unsupported: true, error: 'failed' })).toContain('Retry')
     expect(render({ unsupported: true, results: [row('old', 'old', 'page')] })).toContain('Older revisions (1)')
+  })
+  it('names expired and replaced fields in the rows', () => {
+    expect(render({ results: [{ ...row('a', 'current', 'page'), fields: 'evicted', fields_code: 'EVICTED' }], showsFields: true })).toContain('>Fields expired<')
+    expect(render({ results: [{ ...row('a', 'current', 'page'), fields: 'none', fields_code: 'REPLACED' }], showsFields: true })).toContain('>Fields replaced<')
   })
   it('shows rows, source words, badges, selected and fresh state', () => {
     const html = render({ results: [row('a', 'current', 'page'), row('b', 'current', 'agent'), row('c', 'current', 'cli')], selected: 'a', fresh: new Set(['b']) })

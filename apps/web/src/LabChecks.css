@@ -4,6 +4,8 @@
 .lab-checks-scroll { overflow-x: auto; min-width: 0; max-width: 100%; }
 .lab-checks-table[data-reflow='cards'], .lab-checks-table .lab-checks-head { background: transparent; }
 .lab-checks-note { display: block; white-space: normal; max-width: 36ch; overflow-wrap: anywhere; }
+#lab-device-loading { margin-top: var(--space-3); }
+@media (max-width: 480px) { #lab-device-loading .record-row { grid-template-columns: minmax(0, 1fr); } }
 .lab-checks-row .lab-checks-requirement { white-space: normal; overflow-wrap: anywhere; }
 .lab-checks-requirement > div { margin-top: var(--space-1); max-width: 68ch; }
 @media (min-width: 720px) {

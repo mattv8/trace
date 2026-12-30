@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import first_article
+from . import field_store, first_article, worker
 from .manufacturing import (
     FIRST_ARTICLE_SUBMISSION,
     SUBMISSION,
@@ -27,6 +27,14 @@ from .manufacturing import (
 from .worker import KICAD_LOCK, MAX_FILE_BYTES, run_job
 
 logger = logging.getLogger(__name__)
+
+
+def _contention_probe(probe, fallback):
+    try:
+        return probe()
+    except Exception:  # noqa: BLE001 - diagnostics must never stop the job
+        return fallback
+
 
 KINDS = {"preview", "checks", "manufacturing"}
 SUBMISSIONS = {SUBMISSION, FIRST_ARTICLE_SUBMISSION}
@@ -743,7 +751,19 @@ class Jobs:
                     options.update(generation_findings=findings, revision=job["revision"], firmware=firmware)
 
                 with _lock(Path(self.store.root) / "locks" / KICAD_LOCK):
+                    field_busy_before = _contention_probe(
+                        lambda: bool(getattr(self.store, "root", None) and field_store.held(self.store, field_store.FIELD_LOCK)), False)
+                    cpu_before = _contention_probe(worker._cgroup_cpu_throttled, None)
                     result = run_job(source_copy, output, job["kind"], **options)
+                    field_busy_after = _contention_probe(
+                        lambda: bool(getattr(self.store, "root", None) and field_store.held(self.store, field_store.FIELD_LOCK)), False)
+                    cpu_after = _contention_probe(worker._cgroup_cpu_throttled, None)
+                if isinstance(result.get("termination"), dict) and result["termination"].get("kind") == "timeout":
+                    throttled = (cpu_before and cpu_after
+                                 and any(cpu_after.get(path, 0) > value for path, value in cpu_before.items()))
+                    contended = bool(field_busy_before or field_busy_after or throttled)
+                    result["termination"] = {**result["termination"], "contended": contended,
+                                             "retry_advised": contended}
                 if job["kind"] == "route_candidate" and any(
                     not _regular_file(source_copy / filename) or _digest(source_copy / filename) != digests[filename]
                     for filename in SOURCE_FILES
@@ -783,7 +803,10 @@ class Jobs:
             job.update(finished_at=int(time.time()), duration_ms=int((time.monotonic() - started) * 1000))
             _write_job(directory / "job.json", job)
             raise
-        job.update(finished_at=int(time.time()), duration_ms=int((time.monotonic() - started) * 1000))
+        duration_ms = int((time.monotonic() - started) * 1000)
+        if isinstance(job.get("termination"), dict) and job["termination"].get("kind") == "timeout":
+            job["termination"] = {**job["termination"], "elapsed_ms": duration_ms}
+        job.update(finished_at=int(time.time()), duration_ms=duration_ms)
         _write_job(directory / "job.json", job)
         level = {"ready": logging.INFO, "partial": logging.WARNING, "failed": logging.ERROR}[job["status"]]
         if error_type:

@@ -2,7 +2,7 @@ import type { ComponentProps, ReactElement, ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { FilesPanel } from './FilesPanel'
-import { packageView, type PackageView } from './package'
+import { packageView, retryAdvice, type PackageView } from './package'
 import type { Job, Project } from './types'
 
 const revision = 'revision123456789'
@@ -280,5 +280,21 @@ describe('FilesPanel', () => {
     const pending = render([{ ...job('pending', []), status: 'running' }])
     expect(pending).toContain('Files appear when the job finishes.')
     expect(pending).not.toContain('No files available.')
+  })
+})
+
+describe('failed run advice and the package card', () => {
+  it('gives a timeout the same advice as the Checks tab', () => {
+    const failed = (retryAdvised: boolean) => ({ ...job('failed', []), kind: 'preview', status: 'failed', termination: { kind: 'timeout', transient: false, step: 'render', retry_advised: retryAdvised } }) as Job
+    const advice = retryAdvice({ kind: 'timeout', transient: false, step: 'render', retry_advised: true })
+    expect(render([failed(true)])).toContain(advice?.text ?? '')
+    expect(render([failed(true)])).not.toContain('Run it again.')
+    expect(render([failed(false)])).not.toEqual(render([failed(true)]))
+  })
+
+  it('never lists the blockers of the release package', () => {
+    const html = renderCard({ pkg: view({ state: 'blocked', blockers: [{ code: 'gap', message: 'Simulation gap text', step: 'simulation' }] }), openBlockerCount: 1 })
+    expect(html).toContain('1 blocker')
+    expect(html).not.toContain('Simulation gap text')
   })
 })

@@ -283,6 +283,24 @@ def _evaluated(assertion: dict, bench: dict, wave: dict, effects: list[str]) -> 
         traces = {trace["name"]: trace for trace in wave["traces"]}
         trace = traces[assertion["probe"]]
         y = trace["values"]
+        if metric == "delay":
+            reference_trace = traces.get(assertion.get("reference"))
+            inherited = assertion.get("reference_threshold") is None
+            raw_threshold = assertion.get("threshold")
+            raw_reference_threshold = raw_threshold if inherited else assertion.get("reference_threshold")
+            result.update(reference=assertion.get("reference"),
+                          direction=assertion.get("direction") or "rising",
+                          reference_direction=assertion.get("reference_direction") or "rising",
+                          threshold_unit=trace.get("unit", ""),
+                          reference_threshold_unit=(reference_trace or {}).get("unit", trace.get("unit", "")),
+                          reference_threshold_inherited=inherited)
+            for name, raw in (("threshold", raw_threshold), ("reference_threshold", raw_reference_threshold)):
+                try:
+                    value = float(raw) if raw is not None else None
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if value is not None and math.isfinite(value):
+                    result[name] = value
         axis = wave.get("axis")
         digital = wave.get("engine") == "digital"
         time_metrics = {"rise_time", "fall_time", "frequency", "energy", "duration_above", "delay",
@@ -325,7 +343,7 @@ def _evaluated(assertion: dict, bench: dict, wave: dict, effects: list[str]) -> 
             if digital and any(value not in (0, 1) for value in reference):
                 raise ValueError("unknown digital reference")
         xx, yy = _window(x, y, assertion, digital=digital)
-        if metric in CHARGE_METRICS:
+        if metric in CHARGE_METRICS or metric == "delay":
             result["window_s"] = [float(xx[0]), float(xx[-1])]
         if digital and any(value not in (0, 1) for value in yy):
             raise ValueError("unknown digital signal")

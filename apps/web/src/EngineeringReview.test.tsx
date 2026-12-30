@@ -365,3 +365,18 @@ describe('ReviewPanel records', () => {
     expect(html.split('>generic_symbols<').length - 1).toBe(2)
   })
 })
+
+describe('ReviewPanel parameter ranges', () => {
+  const range = { severity: 'warning' as const, code: 'PARAMETER_RANGE', message: 'Q1 Vce 30 V is above the published 20 V', accepted: false, ref: 'Q1' }
+
+  it('shows the out-of-range overrides of the selected item once, in their own section', () => {
+    const html = panelHtml(ready(review([item({ id: 'power', findings: [range] })])))
+    expect(detailOf(html)).toContain('data-review-section="parameter-ranges"')
+    expect(html.split(range.message).length - 1).toBe(1)
+  })
+
+  it('leaves an item without out-of-range overrides unchanged', () => {
+    const html = panelHtml(ready(review([item({ id: 'power', findings: [{ ...range, code: 'GENERIC' }] })])))
+    expect(detailOf(html)).not.toContain('parameter-ranges')
+  })
+})

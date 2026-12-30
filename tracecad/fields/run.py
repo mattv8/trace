@@ -25,6 +25,7 @@ class Run:
     placed: "Sequence[Placed]"
     amperes: dict[str, dict[Pin, np.ndarray]]
     states: dict[str, tuple[str, str]]
+    retained: object = None
 
     @classmethod
     def of(cls, design: dict, board: Board, record, placed: Sequence) -> "Run":
@@ -33,13 +34,13 @@ class Run:
         for part in design["components"]:
             for pad, net in part["pins"].items():
                 pin = part["ref"], pad
-                if net and pin in record.pads and net not in states:
+                if net in board.nets and pin in record.pads and net not in states:
                     nets.setdefault(net, {})[pin] = record.pads[pin]
         for net, reason in board.refused.items():
             states[net] = ("missing", reason)
         amperes = {}
         for net, currents in nets.items():
-            if net in states or net not in board.nets:
+            if net in states:
                 continue
             most = max(np.abs(current).max(initial=0.0) for current in currents.values())
             if most <= _QUIET_A:

@@ -8,7 +8,14 @@ import re
 import stat
 from pathlib import Path
 
-from ..devices import DEVICES, describe, versions
+from ..devices import (
+    DEVICES,
+    current_limitations,
+    describe,
+    limitations_digest,
+    release_notices_for,
+    versions,
+)
 from ..operating_limits import check_names
 
 _BUILTINS = {
@@ -302,6 +309,29 @@ def inspect(model: str) -> dict:
     return _manifest(payload, digest)
 
 
+def inspect_pinned(model: str, *, digest: str | None = None) -> dict:
+    if not isinstance(model, str):
+        raise ValueError("invalid model")  # noqa: TRY004
+    if digest is None:
+        return inspect(model)
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("invalid model digest")
+    manifest = (_released(model, digest) or _builtin(model)) if model in DEVICES else inspect(model)
+    if manifest["digest"] != digest:
+        raise ValueError(f"model digest {digest} is unavailable for {model}")
+    if model in DEVICES:
+        head = _builtin(model)
+        manifest = {
+            **manifest,
+            "limitations_sha256": limitations_digest(manifest),
+            "corrected_limitations": current_limitations(manifest),
+            "release_notices": release_notices_for(model, manifest["version"]),
+            "newer_version": ({"version": head["version"], "digest": head["digest"]}
+                              if head["digest"] != digest else None),
+        }
+    return manifest
+
+
 def search(query: str) -> list[dict]:
     if not isinstance(query, str) or len(query) > 256:
         raise ValueError("invalid query")
@@ -359,6 +389,14 @@ def resolve(component: dict, binding: dict) -> dict:
     if name in DEVICES and manifest["mpn"]:
         if component.get("mpn") != manifest["mpn"]:
             raise ValueError("device MPN does not match model")
+        supplied = binding.get("manufacturer") or component.get("manufacturer")
+        if getattr(DEVICES[name], "REQUIRES_MANUFACTURER", False) and not (
+                isinstance(supplied, str) and supplied.strip()):
+            raise ValueError(f"manufacturer is required to bind {manifest['mpn']} ({manifest['manufacturer']})")
+        for manufacturer in (binding.get("manufacturer"), component.get("manufacturer")):
+            if manufacturer and (not isinstance(manufacturer, str)
+                                 or manufacturer.strip().casefold() != manifest["manufacturer"].casefold()):
+                raise ValueError("device manufacturer does not match model")
         if component.get("footprint") != manifest["footprint"]:
             raise ValueError("device footprint does not match model")
         if mapping != manifest["pin_map"]:

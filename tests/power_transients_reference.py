@@ -21,7 +21,7 @@ def part(model: str, value: str = "", parameters: dict | None = None, digest: st
     manifest = inspect(model)
     pads = manifest.get("pin_map") or {terminal: str(pad) for pad, terminal in enumerate(manifest["terminals"], 1)}
     component = {"value": value or model, "pins": {pads[terminal]: net for terminal, net in nets.items()}}
-    component |= {key: manifest[key] for key in ("mpn", "footprint") if manifest.get(key)}
+    component |= {key: manifest[key] for key in ("mpn", "manufacturer", "footprint") if manifest.get(key)}
     binding = {"model": model, "pin_map": pads}
     binding |= {"parameters": parameters} if parameters else {}
     return {"component": component, "binding": binding | ({"digest": digest} if digest else {})}

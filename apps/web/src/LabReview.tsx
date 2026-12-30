@@ -47,14 +47,35 @@ export function splitDiagnostics(diagnostics: LabDiagnostic[]) {
   }
 }
 
+type DiagnosticBadge = { word: string; status: 'warning' | 'neutral' }
+
+const RANGE_BADGES: Record<NonNullable<LabDiagnostic['basis']>, DiagnosticBadge> = {
+  outside_published: { word: 'Outside published range', status: 'warning' },
+  at_published_bound: { word: 'At published bound', status: 'neutral' },
+  typical_only: { word: 'Typical only', status: 'neutral' },
+  assumption: { word: 'Assumption', status: 'neutral' },
+  independent_characterization: { word: 'Independent characterization', status: 'neutral' },
+  no_comparable_fact: { word: 'No comparable fact', status: 'neutral' },
+}
+
+/** A parameter note says how its value compares with the published range; a note without a basis is outside it. */
+function badgeOf(item: LabDiagnostic): DiagnosticBadge {
+  if (item.code !== 'PARAMETER_RANGE') return { word: item.code, status: 'warning' }
+  return RANGE_BADGES[item.basis ?? 'outside_published'] ?? { word: item.code, status: 'warning' }
+}
+
 /** The notes of a result, each in full. */
 export function LabDiagnostics({ diagnostics }: { diagnostics: LabDiagnostic[] }) {
   if (!diagnostics.length) return null
   return <section id="lab-diagnostics" aria-label="Diagnostics">
-    {diagnostics.map((item, index) => <p className="lab-diagnostic" data-diagnostic-code={item.code} key={`${item.code}-${item.ref ?? ''}-${index}`}>
-      <span className="badge" data-status="warning">{item.code}</span>
-      <span>{item.message}{item.ref && !item.message.includes(item.ref) && <> <span className="mono">{item.ref}</span></>}</span>
-    </p>)}
+    {diagnostics.map((item, index) => {
+      const range = item.code === 'PARAMETER_RANGE'
+      const badge = badgeOf(item)
+      return <p className="lab-diagnostic" data-diagnostic-code={item.code} data-diagnostic-ref={range ? item.ref : undefined} data-parameter={range ? item.parameter : undefined} data-range-basis={range ? item.basis : undefined} key={`${item.code}-${item.ref ?? ''}-${index}`}>
+        <span className="badge" data-status={badge.status}>{badge.word}</span>
+        <span>{item.message}{item.ref && !item.message.includes(item.ref) && <> <span className="mono">{item.ref}</span></>}</span>
+      </p>
+    })}
   </section>
 }
 
