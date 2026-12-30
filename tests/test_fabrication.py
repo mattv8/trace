@@ -1175,7 +1175,7 @@ def test_automatic_findings_keep_errors_but_make_review_warnings_advisory():
         {"severity": "warning", "code": "release_coverage", "message": "Coverage changed"},
         {"severity": "error", "code": "drc_clearance", "message": "Clearance violation"},
     ]
-    assert pcbway._finding_reasons(findings, set(), automatic=True) == [
+    assert fabrication._finding_reasons(findings, set(), automatic=True) == [
         "finding drc_clearance: Clearance violation"
     ]
 
@@ -1187,7 +1187,7 @@ def test_pin_review_is_advisory_but_cannot_clear_a_driver_error():
         {"severity": "error", "code": "pin_undriven_input", "message": "Missing driver"},
     ]
     for resolved in (set(), {"pin-review"}):
-        assert pcbway._finding_reasons(findings, resolved, automatic=True) == [
+        assert fabrication._finding_reasons(findings, resolved, automatic=True) == [
             "finding pin_driver_conflict: Two drivers",
             "finding pin_undriven_input: Missing driver",
         ]
@@ -1219,7 +1219,7 @@ def test_automatic_gate_does_not_drop_unreported_native_violations(ready, monkey
     from tracecad import manufacturing, qualification
 
     directory, design = ready
-    report = json.loads((directory / pcbway.SIMULATION).read_text())
+    report = json.loads((directory / fabrication.SIMULATION).read_text())
     monkeypatch.setattr(qualification, "simulate", lambda *_: report)
     (directory / "erc.json").write_text(json.dumps({"sheets": [{"violations": [
         {"severity": "warning", "type": "pin_not_connected", "description": "Unconnected pin"}
@@ -1233,7 +1233,7 @@ def test_native_exclusions_are_informational(ready, monkeypatch):
     from tracecad import manufacturing, qualification
 
     directory, design = ready
-    report = json.loads((directory / pcbway.SIMULATION).read_text())
+    report = json.loads((directory / fabrication.SIMULATION).read_text())
     monkeypatch.setattr(qualification, "simulate", lambda *_: report)
     (directory / "erc.json").write_text(json.dumps({"sheets": [{"violations": [
         {"severity": "exclusion", "type": "excluded", "description": "Excluded pin"}

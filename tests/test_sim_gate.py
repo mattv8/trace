@@ -1537,14 +1537,14 @@ def test_package_status_withdraws_changed_general_report(policy, service, tmp_pa
 def test_package_discloses_studies_outside_the_required_inventory(service, tmp_path):
     from html import unescape
 
-    from tracecad import manufacturing, pcbway
+    from tracecad import fabrication, manufacturing
 
     design = base_design()
     design["simulation_spec"]["studies"] = [supply_study()]
     result = manufacturing.qualify(tmp_path, design, REVISION, [])
     assert any(item["code"] == "excluded_study" and "supply-range" in item["message"]
                for item in result["advisories"])
-    assert "supply-range" in unescape((tmp_path / pcbway.CHECKLIST).read_text())
+    assert "supply-range" in unescape((tmp_path / fabrication.CHECKLIST).read_text())
 
 
 def test_open_submission_refuses_archive_that_omits_the_declared_study_exclusion(policy, service, tmp_path):
