@@ -15,13 +15,26 @@ def test_libraries_are_derived_from_trusted_roots_and_embedded_symbols(tmp_path,
     stock = tmp_path / "stock"
     stock.mkdir()
     (stock / "Resistor_SMD.pretty").mkdir()
+    (stock / "Resistor_SMD.pretty" / "R_0603.kicad_mod").write_text("footprint")
+    (stock / "Unused_Lib.pretty").mkdir()
+    (stock / "Unused_Lib.pretty" / "U_01.kicad_mod").write_text("unused")
     (stock / 'bad"name.pretty').mkdir()
+    (stock / 'bad"name.pretty' / "Bad.kicad_mod").write_text("bad")
+    (stock / "Project.pretty").mkdir()
+    (stock / "Project.pretty" / "StockPart.kicad_mod").write_text("project")
     outside = tmp_path / "outside.pretty"
     outside.mkdir()
+    (outside / "Escaped.kicad_mod").write_text("escaped")
     (stock / "Escape.pretty").symlink_to(outside, target_is_directory=True)
     monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(stock))
     work = tmp_path / "work"
     work.mkdir()
+    (work / "design.json").write_text(json.dumps({"components": [
+        {"ref": "R1", "footprint": "Resistor_SMD:R_0603"},
+        {"ref": "R2", "footprint": "Escape:Escaped"},
+        {"ref": "R3", "footprint": 'bad"name:Bad'},
+        {"ref": "R4", "footprint": "Project:StockPart"},
+    ]}))
     (work / "board.kicad_sch").write_text(
         '(kicad_sch (version 20231120) (lib_symbols '
         '(symbol "Trace:R1" (property "Value" "10k"))))'
@@ -33,7 +46,12 @@ def test_libraries_are_derived_from_trusted_roots_and_embedded_symbols(tmp_path,
     assert "Resistor_SMD" in table
     assert 'bad"name' not in table
     assert "Escape" not in table
-    assert "${KICAD10_FOOTPRINT_DIR}/Resistor_SMD.pretty" in table
+    assert "Unused_Lib" not in table
+    assert "Project" not in table
+    for name in ('bad"name', "Escape", "Unused_Lib", "Project"):
+        assert not (work / "StockFootprints" / f"{name}.pretty").exists()
+    assert "${KIPRJMOD}/StockFootprints/Resistor_SMD.pretty" in table
+    assert (work / "StockFootprints" / "Resistor_SMD.pretty" / "R_0603.kicad_mod").is_file()
     assert "${KIPRJMOD}/Espressif.pretty" in table
     assert (work / "Espressif.pretty" / "ESP32-MINI-1.kicad_mod").is_file()
     assert "${KIPRJMOD}/TraceEdge.pretty" in table
@@ -42,6 +60,94 @@ def test_libraries_are_derived_from_trusted_roots_and_embedded_symbols(tmp_path,
     symbol = next(item for item in symbols if isinstance(item, list) and str(item[0]) == "symbol")
     assert symbol[1] == "R1"
     assert "${KIPRJMOD}/Trace.kicad_sym" in (work / "sym-lib-table").read_text()
+
+
+def test_deeply_nested_schematic_footprint_collection():
+    from tracecad.kicad_libraries import _referenced_footprints
+
+    node = [sexpdata.Symbol("symbol"), [sexpdata.Symbol("property"), "Footprint", "Parts:Deep"]]
+    for _ in range(2000):
+        node = [node]
+    assert _referenced_footprints({}, [], node) == {"Parts": {"Deep"}}
+
+
+def test_stock_footprint_names_with_parentheses_and_missing_parts(tmp_path, monkeypatch):
+    stock = tmp_path / "stock"
+    library = stock / "Connector_Hirose_DF40.pretty"
+    library.mkdir(parents=True)
+    name = "Hirose_DF40C(2.0)-40DS"
+    (library / f"{name}.kicad_mod").write_text("footprint")
+    (stock / "Missing.pretty").mkdir()
+    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(stock))
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "design.json").write_text(json.dumps({"components": [
+        {"ref": "J1", "footprint": f"Connector_Hirose_DF40:{name}"},
+        {"ref": "J2", "footprint": "Missing:Part"},
+    ]}))
+    (work / "board.kicad_sch").write_text("(kicad_sch (lib_symbols))")
+
+    prepare_libraries(work)
+
+    assert (work / "StockFootprints" / library.name / f"{name}.kicad_mod").is_file()
+    missing = work / "StockFootprints" / "Missing.pretty"
+    assert missing.is_dir() and not list(missing.iterdir())
+    table = (work / "fp-lib-table").read_text()
+    assert "${KIPRJMOD}/StockFootprints/Connector_Hirose_DF40.pretty" in table
+    assert "${KIPRJMOD}/StockFootprints/Missing.pretty" in table
+
+
+def test_untrusted_footprint_references_and_symlinks_are_not_copied(tmp_path, monkeypatch):
+    stock = tmp_path / "stock"
+    library = stock / "Resistor_SMD.pretty"
+    library.mkdir(parents=True)
+    outside = tmp_path / "outside.kicad_mod"
+    outside.write_text("outside")
+    (library / "linked.kicad_mod").symlink_to(outside)
+    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(stock))
+    work = tmp_path / "work"
+    work.mkdir()
+    identifiers = ["../../outside:foo", "Resistor_SMD:../escape", "Resistor_SMD:linked"]
+    (work / "design.json").write_text(json.dumps({"components": [
+        {"ref": f"R{index}", "footprint": identifier} for index, identifier in enumerate(identifiers)
+    ]}))
+    (work / "board.kicad_pcb").write_text(
+        "(kicad_pcb " + " ".join(f'(footprint "{i}")' for i in identifiers) + ")"
+    )
+    (work / "board.kicad_sch").write_text(
+        '(kicad_sch (lib_symbols (symbol "Test" '
+        + " ".join(f'(property "Footprint" "{i}")' for i in identifiers) + ")))"
+    )
+
+    prepare_libraries(work)
+
+    staged = work / "StockFootprints" / "Resistor_SMD.pretty"
+    assert staged.is_dir() and not list(staged.iterdir())
+    assert "../../outside" not in (work / "fp-lib-table").read_text()
+    assert outside.read_text() == "outside"
+
+
+def test_board_and_schematic_only_footprints_are_staged(tmp_path, monkeypatch):
+    stock = tmp_path / "stock"
+    library = stock / "Parts.pretty"
+    library.mkdir(parents=True)
+    for name in ("Board", "Embedded", "Placed"):
+        (library / f"{name}.kicad_mod").write_text(name)
+    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(stock))
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "board.kicad_pcb").write_text('(kicad_pcb (footprint "Parts:Board"))')
+    (work / "board.kicad_sch").write_text(
+        '(kicad_sch (lib_symbols (symbol "Trace:Embedded" (property "Footprint" "Parts:Embedded"))) '
+        '(symbol (property "Footprint" "Parts:Placed")))'
+    )
+
+    prepare_libraries(work)
+
+    staged = work / "StockFootprints" / "Parts.pretty"
+    assert {path.name for path in staged.iterdir()} == {
+        "Board.kicad_mod", "Embedded.kicad_mod", "Placed.kicad_mod",
+    }
 
 
 def test_edited_stock_footprint_is_not_taken_for_a_stored_project_footprint(tmp_path, monkeypatch):

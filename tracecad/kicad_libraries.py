@@ -85,21 +85,79 @@ def _board_footprints(board: Path) -> list:
     return children(root, "footprint") if isinstance(root, list) else []
 
 
+def _referenced_footprints(design: dict, board: list, schematic: list) -> dict[str, set[str]]:
+    referenced: dict[str, set[str]] = {}
+
+    def _tag(node):
+        if isinstance(node[0], _S):
+            return node[0].value()
+        return node[0] if isinstance(node[0], str) else None
+
+    def add(identifier):
+        if isinstance(identifier, str) and ":" in identifier:
+            library, _, name = identifier.partition(":")
+            if library and name:
+                referenced.setdefault(library, set()).add(name)
+
+    for component in design.get("components") or []:
+        if isinstance(component, dict):
+            add(component.get("footprint"))
+    for node in board:
+        if isinstance(node, list) and len(node) > 1:
+            add(node[1])
+
+    stack = [schematic]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, list) or not node:
+            continue
+        if _tag(node) == "symbol":
+            for prop in node[1:]:
+                if (isinstance(prop, list) and len(prop) > 2
+                        and _tag(prop) == "property" and prop[1] == "Footprint"):
+                    add(prop[2])
+        stack.extend(node)
+    return referenced
+
+
 def prepare_libraries(work: Path) -> None:
     """Write project-local tables without interpreting design data as paths."""
+    design_path = work / "design.json"
+    design = json.loads(design_path.read_text()) if design_path.is_file() else {}
+    definitions = design.get("project_footprints") or {}
+    board_footprints = _board_footprints(work / "board.kicad_pcb")
+    schematic = sexpdata.loads((work / "board.kicad_sch").read_text())
+    referenced = _referenced_footprints(design, board_footprints, schematic)
+    edits = {}
+    if design:
+        from .artwork import adjusted_footprint, adjusted_node, edits_by_ref
+
+        edits = edits_by_ref(design)
+    overrides = {"Espressif", "TraceEdge", "Project"}
+    if edits:
+        overrides.add("TraceArtwork")
     entries = []
     root = os.environ.get("KICAD10_FOOTPRINT_DIR")
     if root and Path(root).is_dir():
         stock = Path(root).resolve()
         for path in sorted(stock.glob("*.pretty")):
             name = path.name[:-7]
-            if _NAME.fullmatch(name) and path.is_dir() and path.resolve().is_relative_to(stock):
-                entries.append(_library_entry(name, f"${{KICAD10_FOOTPRINT_DIR}}/{name}.pretty", "KiCad"))
+            if (name not in referenced or name in overrides or not _NAME.fullmatch(name)
+                    or path.is_symlink() or not path.is_dir() or not path.resolve().is_relative_to(stock)):
+                continue
+            resolved_lib = path.resolve()
+            dest = work / "StockFootprints" / f"{name}.pretty"
+            dest.mkdir(parents=True, exist_ok=True)
+            wanted = referenced[name]
+            for mod in sorted(resolved_lib.glob("*.kicad_mod")):
+                if (mod.stem in wanted and not mod.is_symlink() and mod.is_file()
+                        and mod.resolve().is_relative_to(resolved_lib)):
+                    shutil.copyfile(mod, dest / mod.name)
+            entries.append(_library_entry(name, f"${{KIPRJMOD}}/StockFootprints/{name}.pretty", "KiCad"))
     bundled = Path(__file__).parent / "footprints" / "Espressif.pretty" / "ESP32-MINI-1.kicad_mod"
     destination = work / "Espressif.pretty"
     destination.mkdir()
     shutil.copyfile(bundled, destination / bundled.name)
-    entries = [entry for entry in entries if entry[1][1] != "Espressif"]
     entries.append(_library_entry("Espressif", "${KIPRJMOD}/Espressif.pretty", "KiCad"))
     edge = work / "TraceEdge.pretty"
     edge.mkdir()
@@ -109,34 +167,23 @@ def prepare_libraries(work: Path) -> None:
         except (OSError, ValueError):
             continue
         (edge / (identifier.split(":")[1] + ".kicad_mod")).write_text(sexpdata.dumps(footprint) + "\n")
-    entries = [entry for entry in entries if entry[1][1] != "TraceEdge"]
     entries.append(_library_entry("TraceEdge", "${KIPRJMOD}/TraceEdge.pretty", "KiCad"))
-    design_path = work / "design.json"
-    design = json.loads(design_path.read_text()) if design_path.is_file() else {}
-    definitions = design.get("project_footprints") or {}
-    board_footprints = _board_footprints(work / "board.kicad_pcb") if definitions else []
-    if design:
-        from .artwork import adjusted_footprint, adjusted_node, edits_by_ref
-
-        edits = edits_by_ref(design)
-        if edits:
-            derived = work / "TraceArtwork.pretty"
-            derived.mkdir()
-            for component in design["components"]:
-                if component["ref"] in edits:
-                    library, _, name = component["footprint"].partition(":")
-                    if library == "Project" and uses_legacy_fab_artwork(board_footprints, name, {component["ref"]}):
-                        source = footprint_node(name, definitions[name], fab_artwork=False)
-                        identifier, footprint = adjusted_node(source, edits[component["ref"]])
-                    else:
-                        identifier, footprint = adjusted_footprint(component, edits[component["ref"]], definitions)
-                    if library == "Project":
-                        footprint.insert(2, [_S("version"), PCB_FORMAT_VERSION])
-                    (derived / (identifier.split(":")[1] + ".kicad_mod")).write_text(
-                        sexpdata.dumps(footprint) + "\n")
-            entries = [entry for entry in entries if entry[1][1] != "TraceArtwork"]
-            entries.append(_library_entry("TraceArtwork", "${KIPRJMOD}/TraceArtwork.pretty", "KiCad"))
-    entries = [entry for entry in entries if entry[1][1] != "Project"]
+    if edits:
+        derived = work / "TraceArtwork.pretty"
+        derived.mkdir()
+        for component in design["components"]:
+            if component["ref"] in edits:
+                library, _, name = component["footprint"].partition(":")
+                if library == "Project" and uses_legacy_fab_artwork(board_footprints, name, {component["ref"]}):
+                    source = footprint_node(name, definitions[name], fab_artwork=False)
+                    identifier, footprint = adjusted_node(source, edits[component["ref"]])
+                else:
+                    identifier, footprint = adjusted_footprint(component, edits[component["ref"]], definitions)
+                if library == "Project":
+                    footprint.insert(2, [_S("version"), PCB_FORMAT_VERSION])
+                (derived / (identifier.split(":")[1] + ".kicad_mod")).write_text(
+                    sexpdata.dumps(footprint) + "\n")
+        entries.append(_library_entry("TraceArtwork", "${KIPRJMOD}/TraceArtwork.pretty", "KiCad"))
     if definitions:
         project = work / "Project.pretty"
         project.mkdir()
@@ -150,7 +197,6 @@ def prepare_libraries(work: Path) -> None:
         entries.append(_library_entry("Project", "${KIPRJMOD}/Project.pretty", "KiCad"))
     (work / "fp-lib-table").write_text(sexpdata.dumps([_S("fp_lib_table"), *entries]) + "\n")
 
-    schematic = sexpdata.loads((work / "board.kicad_sch").read_text())
     embedded = next((node for node in schematic if isinstance(node, list) and node
                      and str(node[0]) == "lib_symbols"), [])
     symbols = []
