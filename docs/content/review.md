@@ -42,7 +42,7 @@ If an item says **No record can close this**, change the design and run the chec
 
 ## 5. Hand it over
 
-**Copy handoff** copies the revision, the checks that ran, the open items and the release blockers as Markdown. To read it first, open **Review handoff** below the list.
+**Copy handoff** copies the revision, the checks that ran, the open items and the release blockers as Markdown. If KiCad reports ERC, DRC or schematic parity findings, grouped summaries follow the counts. To read it first, open **Review handoff** below the list.
 
 Trace places no orders. To review a prototype deferral, open [Files](/docs/files/).
 

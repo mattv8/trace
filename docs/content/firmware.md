@@ -6,6 +6,9 @@ Firmware Lab runs an uploaded program on a virtual device and shows its recorded
 
 Open a project with a supported microcontroller and choose **Lab → Firmware**. Check the device name before you choose **Upload firmware**. Use only firmware you trust.
 
+On a hosted server, your agent can upload a build directly, including 8 and 16 MiB
+flash images. It uses `firmware_upload_prepare` to get a short-lived, single-use URL.
+
 Supported u-blox modules include NINA-W106-00B and NINA-W106-10B. Emulation
 doesn't verify their physical boot or radio behavior.
 
@@ -13,9 +16,9 @@ doesn't verify their physical boot or radio behavior.
 
 ## 2. Review a run
 
-If **Scenarios** is empty, use **Copy prompt** to ask your agent for a test. Once a run finishes, select it under **Runs** and compare the pin states and serial output with what you expected.
+If **Scenarios** is empty, use **Copy prompt** to ask your agent for a test. Select a finished run under **Runs** and compare its pin states and serial output with what you expected.
 
-Scroll to **Checks**. In this example, the firmware drove GPIO27 low about 349 ms after power-on and kept it low. The **quiet** check passed because observation began at 1.5 s. It doesn't establish the voltage during startup. If a pin feeds back into the firmware, uncertainty on that pin can affect other checks too.
+Scroll to **Checks**. In this example, the firmware drove GPIO27 low about 349 ms after power-on and kept it low. The **quiet** check passed because observation began at 1.5 s. It doesn't establish the voltage during startup. If a pin feeds back into the firmware, its uncertainty can affect other checks.
 
 ![Five passing checks with GPIO27’s uncertainty ending before observation](shot:firmware-checks)
 
@@ -30,7 +33,7 @@ Expand **Stored firmware records**, then **Scenarios and checks**. An ESP32 faul
 
 ![The PRO-only reset under Scenarios and checks, with the failed modelled check still visible](shot:diagnostic-reset)
 
-For a networked run, a project can provide its own committed production build profile. The [ESP32 guide](https://github.com/mattv8/trace/blob/development/docs/esp32-lab.md#build-the-production-firmware) shows how to build the image and store the result.
+A networked run can use the project's own committed production build profile. The [ESP32 guide](https://github.com/mattv8/trace/blob/development/docs/esp32-lab.md#build-the-production-firmware) shows how.
 
 ## 4. Ask for a hosted experiment
 
@@ -40,7 +43,7 @@ The simulated WebSocket peer can report a DNS lookup, upgrade, GPIO change and r
 
 ## 5. Make room for another run
 
-Open **Account** and find **Firmware storage**. Your projects share the limit. Select finished records from one project, then **Review deletion**. Check the estimated space and project name before you permanently delete them.
+Open **Account** and find **Firmware storage**. Your projects share the limit. Owners can delete finished recordings from active and archived projects. Select records from one project, then **Review deletion**. Check the estimated space and project name before you delete them permanently.
 
 ![Firmware storage showing the owner’s available space and one recording selected for deletion](shot:firmware-storage)
 

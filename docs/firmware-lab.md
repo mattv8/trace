@@ -218,10 +218,23 @@ runs get more time at once. Lowering it takes nothing from them. You choose the
 chip time for each run, and it has no practical upper bound (104 days).
 
 **A qualification run is different.** Its limits are fixed, so that a result
-means the same everywhere: 60 seconds of chip time, 2 minutes of computing,
-10,000 events and 16 MiB for each output of the emulator. A run that needs more
-ends with an error, which is no passing evidence. It shows no progress and gets
-no more time, but you can stop it. Then it has neither passed nor failed.
+means the same everywhere:
+
+| | Limit |
+|---|---|
+| Chip time | 60 seconds |
+| Computing | 2 minutes |
+| Recorded events | 500,000 |
+| Recorded trace, as JSON | 32 MiB |
+| Resets after power-on | 1,024 |
+| Unmodeled writes | 1,024 |
+| UART0 output | 8 MiB |
+| Each output file of the emulator | 16 MiB |
+
+A run that needs more ends with an error, which is no passing evidence. It also
+ends early, like any other run, when the owner's [firmware storage](#hosted-limits)
+of 512 MiB is full or less than 1 GiB is free on the server. It shows no progress
+and gets no more time, but you can stop it. Then it has neither passed nor failed.
 
 If a qualification run needs more than its 2 minutes, it ends with an error that
 gives its time and this limit. Run it again when the machine has less to do. If
@@ -246,7 +259,7 @@ run goes on when you close or reload the page.
 | Set the limit | **Change** above the list of runs | `lab_limit` | `tracecad lab NAME --limit 1800` |
 | Give one run more time | **Allow** | `lab_limit` with `run_id` | |
 | Read pins from the start | Slider | `firmware_trace` | `tracecad firmware NAME trace RUN` |
-| Read pins from a time on (not in a qualification run or a run of an older version) | Slider and **Show** | `firmware_trace` with `from_ns` | `tracecad firmware NAME trace RUN --from 600` |
+| Read pins from a time on (not in a run whose events are [not in the order of time](#worker-and-access)) | Slider and **Show** | `firmware_trace` with `from_ns` | `tracecad firmware NAME trace RUN --from 600` |
 | Read the serial output | **Serial output** | `firmware_serial`, with `after` for the next part | `tracecad firmware NAME serial RUN` |
 
 **Allow** and `lab_limit` with `run_id` also raise the limit of the project if
@@ -293,8 +306,13 @@ cannot be continued: start it again, which begins at power-on.
 | Interrupted | The server restarted while the run worked | **Run again** |
 | Error | The emulator stopped with an error | **Run again** |
 
-If an experiment has more pin events than there is memory to check, its checks
-are unknown. Its record is complete.
+For a run that ended with an error, `work.reason` in the run gives the cause when
+Trace knows it, for example "Recorded trace exceeded the qualification event
+limit." These are fixed sentences of Trace. They never quote the firmware or the
+emulator.
+
+If an experiment or a qualification run has more pin events than there is memory
+to check, its checks are unknown. Its record is complete.
 
 ## Run a scenario
 
@@ -305,9 +323,10 @@ are unknown. Its record is complete.
    call `firmware_register` with `flash_b64` containing an already assembled
    raw image of that size. Build the firmware for the module's flash size:
    the boot loader reads the size from its header. Hosted MCP has an 8 MiB
-   request limit, so upload raw images larger than 4 MiB on the Lab page.
-   Both take `name`, current `expected` revision, and MCU `ref`. No remote
-   paths or shell commands are accepted.
+   request limit, so send raw images larger than 4 MiB with
+   `firmware_upload_prepare` (see [Upload without base64](#upload-without-base64))
+   or on the Lab page. All three take `name`, current `expected` revision, and
+   MCU `ref`. No remote paths or shell commands are accepted.
 2. Call `firmware_scenario(name, expected, ref, scenario)` with the digital
    scenario below, adjusted to connected and reviewed pads.
 3. Call `firmware_run(name, expected, ref, scenario_id)` to queue qualification.
@@ -325,6 +344,38 @@ Experiments use `kind="experiment"` and do not qualify. They run a saved scenari
 for as long as you like. With a `source_run` they repeat that run's firmware and
 scenario unchanged. Interactive input is available through the
 HTTP injection endpoint for eligible experiment GPIOs, not through MCP.
+
+### Upload without base64
+
+On a hosted server, `firmware_upload_prepare` returns a URL that takes the plain
+binary files, including raw images of 8 and 16 MiB. A local MCP server refuses it:
+use `firmware_build` or `firmware_register` there.
+
+1. Call it with `name`, `expected`, `ref` and the size and lowercase SHA-256 of
+   each file. For a raw image, give `flash_bytes` and `flash_sha256`. For a
+   build of three files, give all of `bootloader_bytes`, `bootloader_sha256`,
+   `partitions_bytes`, `partitions_sha256`, `firmware_bytes` and
+   `firmware_sha256`. Trace checks the revision, the chip and the storage before
+   you send anything.
+2. Run the returned `curl_example` with your own file names. It sends the files
+   one after another, in the order of `parts`, with the ticket in the
+   `X-Trace-Upload-Ticket` header. The ticket must be the only credential: a
+   request that also has a browser session cookie or an `Authorization` header
+   is refused with `403`. If `upload_url` is only a path, put the server's
+   address before it.
+3. The response names the assigned `image`, as `firmware_build` does.
+
+The ticket is a secret. It is valid for 5 minutes and for one upload. Once the
+upload route accepts the request, any failure uses the ticket up, including a
+timeout (`408`), a wrong size or digest, or a refused write. Only `429`, when too
+many uploads are in flight, leaves it valid. Tickets are kept in the memory of a
+single server process. A restart ends them all, and another process of the same
+server does not know them. Prepare the upload again to get a new one.
+
+If the owner already stores the same image, by SHA-256, in this project or in
+another active project where you have `run` access, Trace shares that copy where
+it can. For a raw image `deduplicated` then says `true`; the bytes still have to
+be sent.
 
 ### Diagnostic example
 
@@ -409,8 +460,9 @@ On account-backed servers `firmware_storage(name, scenario_id)` reports
 owner-wide used, reserved and available bytes. Owners also get disposable
 records and, when available, an estimate from a previous scenario.
 `firmware_storage_clear(name, ids)` removes only selected finished records
-of that project. Use unprefixed run IDs. Quota can return before SQLite
-finishes purging the record.
+of that project. Only the project's owner can call it. The project can be active
+or archived. Qualification runs and open runs are refused. Use unprefixed run
+IDs. Quota can return before SQLite finishes purging the record.
 
 ### Serial checks
 
@@ -442,8 +494,9 @@ as in the example. A serial check shows what firmware printed, not what the
 board did.
 
 Trace stores all the UART0 output of recordings, ordinary experiments and powered-on
-devices, and the first 64 KiB of a qualification run, with its total byte count.
-Qualification checks use the whole output. A closed loop records hashes of
+devices. Of a qualification run it stores the first 64 KiB and the total byte
+count, also when the run fails or its emulator crashes. Qualification checks use
+the whole output, up to the limit of 8 MiB. A closed loop records hashes of
 its guest outputs. A network experiment is limited to 64 KiB of serial output
 and 10,000 events. Runs of older versions kept the first 64
 KiB only. Read the text with
@@ -569,10 +622,11 @@ finished recorded starts and sessions, and unused images. At most 50 finished
 recorded starts and sessions are kept per project; the oldest go first.
 Qualification runs and their events, current assignments, scenarios, exceptions,
 and queued or running runs are retained. Data in another project is not removed;
-write to that project to reduce its data. Images used only by older revisions
-may be removed; their run records and traces still identify the image by its
-hash. Register the same file again to use it in a new run. An old run cannot be
-replayed from a different revision.
+write to that project to reduce its data, or delete its finished recordings with
+`firmware_storage_clear`, which also works for an archived project. Images used
+only by older revisions may be removed; their run records and traces still
+identify the image by its hash. Register the same file again to use it in a new
+run. An old run cannot be replayed from a different revision.
 
 ## Worker and access
 
@@ -598,8 +652,8 @@ network-disabled containers, a fresh one for each run, with 512 MiB of memory
 each. A local worker runs one emulator for each GiB of memory, at most six, and
 shares them out [as a server does](hosting.md#firmware-runs). Execution or
 stream errors are not passing evidence. Build the image from the same version as
-Trace. With an older image, recordings, experiments and devices end with "This
-emulator image is older than Trace. Build it again."
+Trace. With an older image, recordings, experiments, devices and qualification
+runs end with "This emulator image is older than Trace. Build it again."
 
 `tracecad firmware` hands its runs to the worker that serves the store. Without a
 worker, a run in a local store waits, and the command says so. In the store of a
@@ -631,12 +685,14 @@ Agents use the MCP tools instead.
 - GET `runs/{run_id}/trace` returns a page of at most 512 events, also while a
   recording or an experiment runs. It accepts `after` and `limit`, or `from_ns`
   in place of `after`: the page then begins at that chip time, and `state` has
-  the last events of every pin before it. Qualification runs and runs of older versions are
-  not stored in the order of time, so they refuse a `from_ns` above 0 with the code
+  the last events of every pin before it. Qualification runs can be read this way
+  too. Qualification runs and other recordings created by older versions are not
+  stored in the order of time. They refuse a `from_ns` above 0 with the code
   `not-in-order`: read them from the start with `after`.
 - GET `runs/{run_id}/marks` accepts `from_ns` and `to_ns`. It returns at most
   2,000 `marks`, places in a long record with the last events of every pin, and
-  the number of `events` between the two times. Use it for an overview only.
+  the number of `events` between the two times. Use it for an overview only. It
+  refuses the same runs with `not-in-order`.
 - GET `runs/{run_id}/serial` returns `text`, `bytes` and `truncated`. With
   `after`, and `limit` up to 262,144 bytes, it returns `data` (base64), `next`,
   `more` and `bytes`. It needs permission to run.
@@ -651,6 +707,8 @@ Agents use the MCP tools instead.
 - POST `register`, `build`, `scenario`, `run`, `inject` and `exception` take the
   corresponding fields above. `inject` also accepts live sessions. It is refused
   once the emulator of the run has ended, also while its checks go on.
+- PUT or POST `uploads/{upload_id}` takes the binary body of an upload prepared
+  with `firmware_upload_prepare`. Its ticket replaces the browser session.
 - POST `start` takes `expected`, `ref` and optionally `end_ns`, 10 s of chip
   time by default, and records it. POST `live` takes `expected` and `ref` and
   powers a device on. Each returns the run.

@@ -30,7 +30,7 @@ MEASURED_S = {
     "test_converter_operating.py": 25, "test_interconnect.py": 25, "test_mux_campaign.py": 25,
     "test_sim_thinning.py": 25, "test_converter_energy.py": 20, "test_device_buck.py": 20,
     "test_esp32_accept.py": 20, "test_lab_runs.py": 20, "test_mux_voltage_timing.py": 20, "test_worker.py": 20,
-    "test_lab_run_processes.py": 15, "test_lab_turns.py": 10,
+    "test_lab_run_processes.py": 15, "test_firmware_uploads.py": 10, "test_lab_turns.py": 10,
     "test_device_protected_path.py": 5, "test_assembly_checks.py": 1, "test_firmware_nina_qualification.py": 1,
     "test_pcbway_nina_and_assembly.py": 1, "test_sim_charge_integrals.py": 1, "test_worker_termination.py": 1,
     "test_sim_release.py": 2, "test_project_footprint_board.py": 1,
