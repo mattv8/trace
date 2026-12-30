@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'vitest'
 import {
-  changeLines, changesLead, closing, findingText, groupOf, httpsSource, itemHeadline, itemName, itemTag,
-  kicadPart, packagePart, reviewGroups, reviewPart, shownItem, whySentence,
+  changeLines, changesLead, closeHint, closing, findingText, groupOf, httpsSource, itemHeadline, itemName, itemTag, limitsText,
+  kicadPart, packagePart, reviewGroups, reviewPart, shownItem, stageForKey, whySentence,
 } from './engineeringReview'
 import type { ProjectReview, ReviewItem } from './engineeringReview'
 import type { PackageView } from './package'
@@ -22,7 +22,7 @@ describe('review grouping and item presentation', () => {
     const row = item({ disposition: { needs: 'built-board', responsible: 'Lee', action: 'Measure', limit: '50 mV' } })
     expect(reviewGroups([row])[0].heading).toBe('Needs the built board')
     expect(packagePart({ state: 'eligible', release: 'first_article', summary: '', jobId: '', steps: [],
-      blockers: [], submissionFiles: ['pcbway-first-article.zip'], reviewFiles: [] }).output).toBe('first article')
+      blockers: [], submissionFiles: ['pcbway-first-article.zip'], reviewFiles: [] }, { blockerCount: 0 }).output).toBe('first article')
   })
   test.each([
     ['measurement', 'Needs a measurement'], ['vendor', 'Needs a vendor answer'], ['owner', 'Needs the project owner'],
@@ -73,25 +73,25 @@ describe('review explanation', () => {
     for (const entry of [built, failed]) {
       const result = closing(entry)!
       expect(result.isUnruled).toBe(false)
-      expect(result.text).toContain('sourced physical measurement')
-      expect(result.text).toContain('explicit pass/fail')
-      expect(result.text).toContain('passing result')
+      expect(result.text).toContain('physical measurement with a source')
+      expect(result.text).toContain('explicit pass or fail')
+      expect(result.text).toContain('must be a pass')
     }
-    expect(closing(failed)?.text).toContain('new source')
+    expect(closing(failed)?.text).toContain('next one needs a new source')
     expect(closing(failed)?.text).toContain('5 V and 0.5 A')
-    expect(closing(built)?.text).not.toContain('new source')
+    expect(closing(built)?.text).not.toContain('next one needs a new source')
   })
   test.each([
-    [item({ why: 'not_resolved' }), 'Recorded, never resolved.'],
-    [item({ why: 'not_resolved', history_complete: false }), 'Recorded. Part of the history could not be read, so an earlier resolution may be missing here.'],
-    [item(), 'No record yet. The checks ask for one.'],
-    [item({ why: 'refused', refusal: 'only a measurement resolves it' }), 'The record is resolved, but it does not count: only a measurement resolves it.'],
-    [item({ why: 'finding' }), 'Raised by a check on the design.'],
+    [item({ why: 'not_resolved' }), 'This item has a record, but nobody has resolved it yet.'],
+    [item({ why: 'not_resolved', history_complete: false }), 'This item has a record, but part of its history could not be read. An earlier resolution may be missing here.'],
+    [item(), 'A check asks for a record, and there is none yet.'],
+    [item({ why: 'refused', refusal: 'only a measurement resolves it' }), 'The record is marked as resolved, but it does not count: only a measurement resolves it.'],
+    [item({ why: 'finding' }), 'A design check reported this.'],
   ])('explains an open record', (entry, text) => expect(whySentence(entry).before).toBe(text))
   test('explains the revision and source of a reopened or resolved item', () => {
-    expect(whySentence(item({ why: 'reopened', resolution }))).toEqual({ before: 'Last resolved in ', revision: '123456789012', after: ' with the same text and source.' })
-    expect(whySentence(item({ why: 'reopened', resolution: { ...resolution, same_text: false } })).after).toBe(' with another text or source.')
-    expect(whySentence(item({ state: 'resolved', why: null, resolution }))).toEqual({ before: 'Resolved in ', revision: '123456789012', after: '.' })
+    expect(whySentence(item({ why: 'reopened', resolution }))).toEqual({ before: 'Last resolved in revision ', revision: '123456789012', after: ' with the same text and source.' })
+    expect(whySentence(item({ why: 'reopened', resolution: { ...resolution, same_text: false } })).after).toBe(' with a different text or source.')
+    expect(whySentence(item({ state: 'resolved', why: null, resolution }))).toEqual({ before: 'Resolved in revision ', revision: '123456789012', after: '.' })
   })
   test('describes unchanged and generated-only revisions', () => {
     const changes = { added: [], removed: [], changed: [], other: [], generated: false }
@@ -101,13 +101,27 @@ describe('review explanation', () => {
   })
   test.each([
     [item({ accepts: [] }), 'No record can close this. Change the design, then run the checks again.'],
-    [item({ accepts: null, reopens: false }), 'Any kind of evidence. No rule limits this record, and Trace does not reopen it when the design changes.'],
-    [item({ accepts: null, required: true, reopens: false }), 'A sourced record. The package requires it.'],
-    [item({ accepts: null, reopens: true }), 'A sourced record of any kind. Trace reopens it when the design changes.'],
+    [item({ accepts: null, reopens: false }), 'Any kind of evidence can close this. No rule limits the record, and Trace does not reopen it when the design changes.'],
+    [item({ accepts: null, required: true, reopens: false }), 'Any record with a source. The release package requires it.'],
+    [item({ accepts: null, reopens: true }), 'Any record with a source. Trace reopens it when the design changes.'],
     [item({ reopens: false }), 'Only a measurement.'],
     [item({ accepts: ['datasheet', 'decision'], reopens: false }), 'Only a datasheet or a decision.'],
-    [item({ limits: { max_voltage_v: 48, max_current_a: 0.5 }, required: true, reopens: false }), 'Only a measurement, within 48 V and 0.5 A. The package requires it.'],
+    [item({ limits: { max_voltage_v: 48, max_current_a: 0.5 }, required: true, reopens: false }), 'Only a measurement, within 48 V and 0.5 A. The release package requires it.'],
   ])('describes what closes a record', (entry, text) => expect(closing(entry)?.text).toBe(text))
+  test.each([
+    ['a check finding', item({ id: 'finding:x', accepts: null }), 'Closes with a design fix'],
+    ['no accepted record', item({ accepts: [] }), 'Closes with a design fix'],
+    ['no rule', item({ accepts: null, reopens: false }), 'Closes with a sourced record'],
+    ['a required record of any kind', item({ accepts: null, required: true }), 'Closes with a sourced record'],
+    ['a measurement rule', item(), 'Closes with a physical measurement'],
+    ['an assigned measurement', item({ accepts: null, reopens: false, disposition: { needs: 'measurement', responsible: 'Lee', action: 'Measure' } }), 'Closes with a physical measurement'],
+    ['the built board', item({ accepts: null, disposition: { needs: 'built-board', responsible: 'Lee', action: 'Measure' } }), 'Closes with a physical measurement'],
+    ['a decision rule', item({ accepts: ['decision'] }), 'Closes with a sourced decision'],
+  ])('hints in one line how %s closes', (_name, entry, hint) => expect(closeHint(entry)).toBe(hint))
+  test.each([
+    [null, ''], [{ max_voltage_v: null, max_current_a: null }, ''], [{ max_voltage_v: 0, max_current_a: null }, '0 V'],
+    [{ max_voltage_v: null, max_current_a: 0.5 }, '0.5 A'], [{ max_voltage_v: 48, max_current_a: 0.5 }, '48 V and 0.5 A'],
+  ])('words the limits %j', (limits, text) => expect(limitsText(item({ limits }))).toBe(text))
   test('replaces repeated record text and accepts only single HTTPS addresses', () => {
     const record = { category: 'task', text: 'Repeat', source: null }
     expect(findingText(item({ record }), { severity: 'warning', code: 'x', message: 'Repeat', accepted: false })).toBe('The record below is open.')
@@ -119,29 +133,48 @@ describe('review explanation', () => {
 
 describe('summary parts', () => {
   const now = new Date('2026-01-01T12:00:00Z')
+  const noFindings = { findingCount: 0, errorFindingCount: 0 }
   test('represents loading, failure and running', () => {
-    expect(kicadPart({ review: null, status: 'loading', running: false, now }).word).toBe('Loading…')
-    expect(kicadPart({ review: null, status: 'error', running: false, now }).word).toBe('Unknown')
-    expect(kicadPart({ review: null, status: 'loading', running: true, now }).word).toBe('Running…')
+    expect(kicadPart({ review: null, status: 'loading', running: false, now, ...noFindings }).word).toBe('Loading…')
+    expect(kicadPart({ review: null, status: 'error', running: false, now, ...noFindings }).word).toBe('Unknown')
+    expect(kicadPart({ review: null, status: 'loading', running: true, now, ...noFindings }).word).toBe('Running…')
     expect(reviewPart(null, 'error').word).toBe('Unknown')
-    expect(packagePart(null).word).toBe('Loading…')
+    expect(packagePart(null, { blockerCount: 0 }).word).toBe('Loading…')
   })
   test('represents clean, findings, not run and unknown checks', () => {
     const data = review()
-    expect(kicadPart({ review: data, status: 'ready', running: false, now })).toMatchObject({ word: 'Clean', details: ['ERC 0', 'DRC 0', 'Parity 0'] })
+    expect(kicadPart({ review: data, status: 'ready', running: false, now, ...noFindings })).toMatchObject({ word: 'Clean', details: ['ERC 0', 'DRC 0', 'Parity 0'] })
     data.kicad = { ...data.kicad, state: 'findings', erc: 1, drc: 2 }
-    expect(kicadPart({ review: data, status: 'ready', running: false, now })).toMatchObject({ word: '3 findings', showsFindings: true })
+    expect(kicadPart({ review: data, status: 'ready', running: false, now, ...noFindings })).toMatchObject({ word: '3 findings' })
     data.kicad = { ...data.kicad, state: 'unknown', job_id: null }
-    expect(kicadPart({ review: data, status: 'ready', running: false, now }).word).toBe('Not run')
+    expect(kicadPart({ review: data, status: 'ready', running: false, now, ...noFindings }).word).toBe('Not run')
     data.kicad.problems = ['Failed']
-    expect(kicadPart({ review: data, status: 'ready', running: false, now })).toMatchObject({ word: 'Unknown', details: ['Failed'], showsFindings: true })
+    expect(kicadPart({ review: data, status: 'ready', running: false, now, ...noFindings })).toMatchObject({ word: 'Unknown', details: ['Failed'] })
     data.kicad = { ...data.kicad, state: 'clean', finished_at: '2026-01-01T10:00:00Z' }
-    expect(kicadPart({ review: data, status: 'ready', running: false, now })).toMatchObject({ word: 'Clean', showsFindings: true, details: expect.arrayContaining(['2 h ago']) })
+    expect(kicadPart({ review: data, status: 'ready', running: false, now, ...noFindings })).toMatchObject({ word: 'Clean', details: expect.arrayContaining(['2 h ago']) })
+  })
+  test('never calls checks clean above a design error', () => {
+    const part = (findingCount: number, errorFindingCount: number, data = review()) => kicadPart({ review: data, status: 'ready', running: false, now, findingCount, errorFindingCount })
+    expect(part(3, 1)).toMatchObject({ tone: 'fail', word: '1 error', details: expect.arrayContaining(['3 design findings']) })
+    expect(part(2, 2).word).toBe('2 errors')
+    expect(part(1, 0)).toMatchObject({ tone: 'pass', word: 'Clean', details: expect.arrayContaining(['1 design finding']) })
+    const notRun = review()
+    notRun.kicad = { ...notRun.kicad, state: 'unknown', job_id: null }
+    expect(part(2, 1, notRun)).toMatchObject({ word: 'Not run', details: expect.arrayContaining(['2 findings listed']) })
+  })
+  test.each([
+    [{ state: 'eligible' }, {}, 'Ready'], [{ state: 'eligible', checkingFirmware: true }, {}, 'Checking…'],
+    [{ state: 'running' }, {}, 'Building…'], [{ state: 'eligible' }, { isStarting: true }, 'Building…'],
+    [{ state: 'blocked' }, {}, 'Locked'], [{ state: 'idle' }, { blockerCount: 1, awaitsApproval: true }, 'Locked'],
+    [{ state: 'stale' }, { awaitsApproval: true }, 'Post-build sign-off'], [{ state: 'idle' }, {}, 'Ready to build'], [{ state: 'stale' }, {}, 'Ready to build'],
+  ] as const)('names the package status %#', (view, progress, word) => {
+    const base: PackageView = { state: 'idle', summary: '', jobId: '', blockers: [], reviewFiles: [], submissionFiles: [], steps: [] }
+    expect(packagePart({ ...base, ...view }, { blockerCount: 0, ...progress }).word).toBe(word)
   })
   test('reports the actual termination without claiming checks are clean', () => {
     const data = review()
     data.kicad = { ...data.kicad, state: 'unknown', termination: { kind: 'signal', signal: 9, step: 'parity.json', transient: true } }
-    expect(kicadPart({ review: data, status: 'ready', running: false, now })).toMatchObject({ word: 'Unknown', showsFindings: false, details: ['KiCad stopped: signal 9', 'ERC, DRC and parity not known'] })
+    expect(kicadPart({ review: data, status: 'ready', running: false, now, ...noFindings })).toMatchObject({ word: 'Unknown', details: ['KiCad stopped: signal 9', 'ERC, DRC and parity not known'] })
   })
   test('represents open, resolved, empty and unassigned reviews', () => {
     expect(reviewPart(review([item()]), 'ready')).toMatchObject({ word: '1 open', details: ['0 resolved', '1 not assigned'] })
@@ -153,12 +186,26 @@ describe('summary parts', () => {
     const view: PackageView = { state: 'blocked', summary: '', jobId: '', blockers: [], reviewFiles: ['x'], submissionFiles: [], steps: [
       { id: 'checks', label: '', status: 'pass', detail: '' }, { id: 'firmware', label: '', status: 'exception', detail: '' }, { id: 'simulation', label: '', status: 'fail', detail: '' },
     ] }
-    expect(packagePart(view)).toMatchObject({ word: 'Blocked', output: 'review only', details: [] })
-    expect(packagePart({ ...view, state: 'eligible', submissionFiles: ['output.zip'], steps: view.steps.slice(0, 2) })).toMatchObject({ word: 'Eligible', output: 'submission', details: [] })
+    expect(packagePart(view, { blockerCount: 0 })).toMatchObject({ word: 'Locked', output: null, details: [] })
+    expect(packagePart({ ...view, state: 'eligible', submissionFiles: ['output.zip'], steps: view.steps.slice(0, 2) }, { blockerCount: 0 })).toMatchObject({ word: 'Ready', output: 'submission', details: [] })
     const queued = view.steps.map(step => ({ ...step, status: 'queued' as const }))
-    expect(packagePart({ ...view, state: 'running', steps: queued })).toMatchObject({ word: 'Running', details: [] })
-    expect(packagePart({ ...view, state: 'blocked', steps: queued })).toMatchObject({ details: [] })
-    expect(packagePart({ ...view, actions: [{ code: 'x', action: 'Fix', step: 'checks', count: 1 }], steps: [{ ...view.steps[2], status: 'skipped' }] }).details).toEqual(['1 action', '1 not run'])
-    expect(packagePart({ ...view, actions: [{ code: 'x', action: 'Fix', step: 'checks', count: 1 }], steps: queued }).details).toEqual(['1 action'])
+    expect(packagePart({ ...view, state: 'running', steps: queued }, { blockerCount: 0 })).toMatchObject({ word: 'Building…', details: [] })
+    expect(packagePart({ ...view, state: 'blocked', steps: queued }, { blockerCount: 0 })).toMatchObject({ details: [] })
+    expect(packagePart({ ...view, steps: [{ ...view.steps[2], status: 'skipped' }] }, { blockerCount: 1 }).details).toEqual(['1 blocker', '1 step not run'])
+    const actions = [1, 2, 3].map(number => ({ step: 'checks' as const, code: `x${number}`, action: 'Fix', count: 1 }))
+    expect(packagePart({ ...view, actions }, { blockerCount: 2 }).details).toEqual(['2 blockers'])
   })
+})
+
+test.each([
+  ['kicad', 'ArrowRight', 'review'], ['package', 'ArrowRight', 'kicad'], ['kicad', 'ArrowLeft', 'package'],
+  ['kicad', 'ArrowDown', 'review'], ['kicad', 'ArrowUp', 'package'],
+  ['review', 'Home', 'kicad'], ['review', 'End', 'package'], ['review', 'Enter', null],
+] as const)('moves from the %s stage with %s', (stage, key, next) => expect(stageForKey(stage, key)).toBe(next))
+
+test('counts only skipped steps that leave a gap in the package', () => {
+  const skipped = (id: 'firmware' | 'submission_package' | 'simulation') => ({ id, label: '', status: 'skipped' as const, detail: '' })
+  const view: PackageView = { state: 'blocked', summary: '', jobId: '', blockers: [], reviewFiles: [], submissionFiles: [], steps: [skipped('firmware'), skipped('submission_package')] }
+  expect(packagePart(view, { blockerCount: 0 }).details).toEqual([])
+  expect(packagePart({ ...view, steps: [...view.steps, skipped('simulation')] }, { blockerCount: 0 }).details).toEqual(['1 step not run'])
 })

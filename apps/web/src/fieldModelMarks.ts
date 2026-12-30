@@ -1,8 +1,13 @@
 import type { FieldChannel } from './fieldApi'
-import type { FieldPad, Point } from './fieldData'
+import type { BoardPart } from './boardGeometry'
+import type { FieldData, FieldLayer, FieldPad, Point } from './fieldData'
 import { padKey, ringedPads, type RingChoice } from './boardMarks'
 import { labelledPieces, type FieldPicture, type FlowTrack } from './fieldPicture'
-import { clampEdgePin, connectorGeometry, hintActiveChannels, hintPadKeys, hintTrackHalfWidthPx, isLayerFarSide, isPadFarSide, netHintSegments, padLookup, sideSuffix, HINT_COLLAPSE_GAP_PX, HINT_SEGMENT_TICK_PX, HINT_TARGET_DOT_PX, HINT_TARGET_RADIUS_PX, type BoardHint, type ChannelNumber, type HintEnd } from './boardHint'
+import {
+  clampEdgePin, connectorGeometry, hintActiveChannels, hintConnectionTriangle, hintPadKeys, hintTrackHalfWidthPx, isLayerFarSide, isPadFarSide, midpointOf, netHintSegments, padLookup, placeResultTags, sideSuffix,
+  HINT_COLLAPSE_GAP_PX, HINT_CONNECTION_OFFSET_PX, HINT_DIFF_CHIP_PX, HINT_DIFF_MIN_PX, HINT_RESULT_PLACE_MIN_RADIUS_PX, HINT_SEGMENT_TICK_PX, HINT_TAG_LAYOUT, HINT_TARGET_DOT_PX, HINT_TARGET_RADIUS_PX,
+  type BoardHint, type ChannelNumber, type HintEnd, type PlacedResultTag, type ResultHintConnection, type ResultHintDeclaredProbe, type ResultHintDiff, type ResultHintPlace, type ResultHintScope, type ResultTagRequest, type TagBox,
+} from './boardHint'
 import { facingLayer, freeBox, layerStrength, pieceLabels, sliceHeight, touches, type BoardSide, type Box } from './fieldModelGeometry'
 
 export interface MarksShown {
@@ -18,6 +23,15 @@ export interface MarksShown {
   chosenNet: string
   isCopperShown: (layer: string) => boolean
   focus: string | null
+}
+
+/** What hints are drawn from while no result, or a result without a picture, is shown. */
+export interface MarksHintContext {
+  pads: readonly FieldPad[]
+  parts: readonly BoardPart[]
+  tracks: readonly FlowTrack[]
+  layers: readonly FieldLayer[]
+  data?: FieldData | null
 }
 
 export interface MarksLens {
@@ -48,6 +62,19 @@ const GAP_RING = { leastPixels: 14, mm: 0 }
 const PLACE_RING = { leastPixels: 30, mm: 2.6 }
 const FLAG = { width: 16, height: 15, aside: 13, above: 20, step: 17 }
 const LABEL_OFFSETS = [-16, 20, -36, 40]
+/** Between a ring and a line or tag beside it. */
+const RING_GAP_PX = 2
+
+/** Where and from what a hint is drawn. */
+interface HintView extends Omit<MarksHintContext, 'layers'> {
+  data: FieldData | null
+  lens: MarksLens
+  facing: ReturnType<typeof facingLayer>
+  topHeight: number
+  heightOf(layer?: string | null, heightMm?: number | null): number
+  padHeight(pad: FieldPad): number
+  project(at: Point, height: number): Point | null
+}
 
 /** Rings, flags and labels over the model. They face the reader at every angle and never lie on top of each other. */
 export class BoardMarks {
@@ -59,6 +86,7 @@ export class BoardMarks {
   private ringed: (pointed: string | null) => Set<string> = () => new Set()
   private hovered: string | null = null
   private hint: BoardHint | null = null
+  private hintContext: MarksHintContext | null = null
   private shown: MarksShown | null = null
   private readonly hintSvg = svgEl('svg', { class: 'board-hint-svg', 'aria-hidden': 'true' })
 
@@ -124,14 +152,32 @@ export class BoardMarks {
     return true
   }
 
+  setHintContext(context: MarksHintContext | null): void {
+    this.hintContext = context
+  }
+
+  get hasHint(): boolean {
+    return this.hint !== null
+  }
+
+  get hasHintContext(): boolean {
+    return this.hintContext !== null
+  }
+
   private applyHintClasses(): void {
     const active = hintActiveChannels(this.hint)
-    const hasHint = this.hint !== null
+    const { hasHint } = this
+    // The hint of a result draws its own probes and place.
+    const isResult = this.hint?.kind === 'result'
     for (const ring of this.rings) ring.element.classList.toggle('board-mark-dimmed', hasHint)
-    for (const mark of this.places) if (mark.element.classList.contains('board-mark-gap')) mark.element.classList.toggle('board-mark-dimmed', hasHint && mark.element.dataset.fieldPlace !== this.shown?.place)
+    for (const { element } of this.places) {
+      if (element.classList.contains('board-mark-gap')) element.classList.toggle('board-mark-dimmed', isResult || hasHint && element.dataset.fieldPlace !== this.shown?.place)
+      else element.classList.toggle('board-mark-hint-hidden', isResult)
+    }
     for (const label of this.labels) label.element.classList.toggle('board-mark-dimmed', hasHint)
     for (const flag of this.flags) {
       const isActive = active.has(flag.number)
+      flag.element.classList.toggle('board-mark-hint-hidden', isResult)
       flag.element.classList.toggle('board-mark-dimmed', hasHint && !isActive)
       if (isActive) flag.element.setAttribute('data-hint-active', 'true')
       else flag.element.removeAttribute('data-hint-active')
@@ -211,48 +257,53 @@ export class BoardMarks {
     this.placeHint(lens)
   }
 
+  /** Undefined without layers, since nothing has a height then. */
+  private hintView(lens: MarksLens): HintView | undefined {
+    const { hintContext: context } = this
+    const picture = this.shown?.picture
+    const header = picture?.data.header
+    const layers = [...(header?.layers ?? context?.layers ?? [])]
+    if (!layers.length) return undefined
+    const heights = new Map(layers.map(layer => [layer.name, layer.model_z_mm]))
+    const surface = sliceHeight(layers, 0)
+    return {
+      lens, facing: facingLayer(lens.side), topHeight: heights.get('F.Cu') ?? surface,
+      pads: header?.pads ?? context?.pads ?? [], parts: context?.parts ?? [], tracks: this.shown?.tracks ?? context?.tracks ?? [], data: picture?.data ?? context?.data ?? null,
+      heightOf: (layer, heightMm) => heightMm != null ? sliceHeight(layers, heightMm) : (layer ? heights.get(layer) : undefined) ?? sliceHeight(layers, picture?.heightMm ?? 0),
+      padHeight: pad => heights.get(pad.layers[0]) ?? surface,
+      project: (at, height) => {
+        const point = lens.project(at, height)
+        return point ? [point.x, point.y] : null
+      },
+    }
+  }
+
   private placeHint(lens: MarksLens): void {
     this.hintSvg.setAttribute('viewBox', `0 0 ${lens.width} ${lens.height}`)
     this.hintSvg.replaceChildren()
-    const hint = this.hint, shown = this.shown
-    if (!hint || !shown) return
-    const layers = shown.picture.data.header.layers
-    const heights = new Map(layers.map(layer => [layer.name, layer.model_z_mm]))
-    const facing = facingLayer(lens.side)
-    const heightOf = (layer?: string | null, heightMm?: number | null) =>
-      heightMm != null ? sliceHeight(layers, heightMm) : (layer ? heights.get(layer) : undefined) ?? sliceHeight(layers, shown.picture.heightMm ?? 0)
-    const project = (at: Point, height: number): Point | null => {
-      const point = lens.project(at, height)
-      return point ? [point.x, point.y] : null
-    }
+    const { hint } = this
+    const view = hint && this.hintView(lens)
+    if (!view) return
+    const { facing, heightOf, padHeight, project } = view
     const group = svgEl('g', { 'data-board-hint': hint.kind })
     this.hintSvg.append(group)
     const target = (at: Point | null, label: string, options: { far?: boolean; channel?: ChannelNumber; mono?: boolean; dot?: boolean; above?: boolean } = {}, parent = group) => {
-      if (!at) return
-      const edge = clampEdgePin(at, lens)
-      const pos = edge?.at ?? at
-      if (edge) parent.append(svgEl('path', { d: edge.arrowPath, class: `board-hint-arrow${options.far ? ' board-hint-far' : ''}` }))
-      else {
-        const circles = svgEl('g', { class: options.far ? 'board-hint-far' : '' })
-        circles.append(svgEl('circle', { cx: pos[0], cy: pos[1], r: HINT_TARGET_RADIUS_PX, class: 'board-hint-casing' }), svgEl('circle', { cx: pos[0], cy: pos[1], r: HINT_TARGET_RADIUS_PX, class: 'board-hint-ring' }))
-        if (options.dot) circles.append(svgEl('circle', { cx: pos[0], cy: pos[1], r: HINT_TARGET_DOT_PX + 1.5, class: 'board-hint-dot-casing' }), svgEl('circle', { cx: pos[0], cy: pos[1], r: HINT_TARGET_DOT_PX, class: 'board-hint-dot' }))
-        parent.append(circles)
-      }
-      appendTag(parent, pos, label, options, lens)
+      if (at) appendTag(parent, appendTarget(parent, at, options, lens), label, options, lens)
     }
     const end = (item: HintEnd) => {
-      const pad = item.pin && padLookup(shown.picture.data.header.pads, item.pin)
+      const pad = item.pin && padLookup(view.pads, item.pin)
       const layer = item.layer ?? pad?.layers[0]
-      const height = pad && !item.layer && item.heightMm == null ? heights.get(pad.layers[0]) ?? sliceHeight(layers, 0) : heightOf(layer, item.heightMm)
+      const height = pad && !item.layer && item.heightMm == null ? padHeight(pad) : heightOf(layer, item.heightMm)
       const far = pad ? isPadFarSide(pad, facing) : isLayerFarSide(layer, facing)
       return { at: project(pad?.at_mm ?? item.at, height), far, layer, label: item.label + sideSuffix(layer, far) }
     }
-    if (hint.kind === 'pads') {
-      const pads = hint.pins.map(pin => padLookup(shown.picture.data.header.pads, pin)).filter((pad): pad is FieldPad => !!pad)
+    if (hint.kind === 'result') {
+      appendResult(group, hint, view)
+    } else if (hint.kind === 'pads') {
+      const pads = hint.pins.map(pin => padLookup(view.pads, pin)).filter((pad): pad is FieldPad => !!pad)
       pads.forEach((pad, index) => {
-        const layer = pad.layers[0], far = isPadFarSide(pad, facing)
-        const at = project(pad.at_mm, heights.get(layer) ?? sliceHeight(layers, 0))
-        target(at, index === 0 ? hint.label + sideSuffix(layer, far) : '', { far, channel: index === 0 ? hint.channel : undefined, mono: true })
+        const far = isPadFarSide(pad, facing)
+        target(project(pad.at_mm, padHeight(pad)), index === 0 ? hint.label + sideSuffix(pad.layers[0], far) : '', { far, channel: index === 0 ? hint.channel : undefined, mono: true })
       })
     } else if (hint.kind === 'point') {
       const far = isLayerFarSide(hint.layer, facing)
@@ -263,41 +314,22 @@ export class BoardMarks {
       const dist = Math.hypot(to.at[0] - from.at[0], to.at[1] - from.at[1])
       if (hint.collapsedLabel && dist < HINT_COLLAPSE_GAP_PX) {
         const farEnd = from.far ? from : to
-        target([(from.at[0] + to.at[0]) / 2, (from.at[1] + to.at[1]) / 2], hint.collapsedLabel + sideSuffix(farEnd.layer, farEnd.far), { far: farEnd.far, mono: true })
+        target(midpointOf(from.at, to.at), hint.collapsedLabel + sideSuffix(farEnd.layer, farEnd.far), { far: farEnd.far, mono: true })
       } else {
-        const connector = connectorGeometry(from.at, to.at, HINT_TARGET_RADIUS_PX)
-        if (connector) {
-          appendLineCased(group, connector.start, connector.end)
-          group.append(svgEl('path', { d: connector.arrowPath, class: 'board-hint-arrow' }))
-        }
+        appendConnector(group, from.at, to.at)
         const first = svgEl('g', { 'data-board-hint-end': 'from' }), last = svgEl('g', { 'data-board-hint-end': 'to' })
         group.append(first, last)
         target(from.at, from.label, { far: from.far, channel: hint.from.channel, mono: hint.from.mono }, first)
         target(to.at, to.label, { far: to.far, channel: hint.to.channel, mono: hint.to.mono, dot: true, above: dist < 50 }, last)
       }
     } else {
-      const segments = hint.kind === 'segment' ? [hint] : netHintSegments(hint.net, shown.tracks ?? [], shown.picture.data)
-      for (const segment of segments) {
-        const z = heightOf(segment.layer), from = project(segment.from, z), to = project(segment.to, z)
-        if (!from || !to) continue
-        const dx = to[0] - from[0], dy = to[1] - from[1], length = Math.hypot(dx, dy)
-        if (!length) continue
-        const mid: Point = [(segment.from[0] + segment.to[0]) / 2, (segment.from[1] + segment.to[1]) / 2]
-        const offset = hintTrackHalfWidthPx(segment.widthMm, lens.pixelsPerMm(mid, z))
-        const normal: Point = [-dy / length, dx / length]
-        const far = isLayerFarSide(segment.layer, facing)
-        for (const sign of segment.widthMm > 0 ? [-1, 1] : [0]) appendLineCased(group, [from[0] + normal[0] * offset * sign, from[1] + normal[1] * offset * sign], [to[0] + normal[0] * offset * sign, to[1] + normal[1] * offset * sign], far)
-        if (hint.kind === 'segment') for (const point of [from, to]) appendLineCased(group, [point[0] - normal[0] * HINT_SEGMENT_TICK_PX / 2, point[1] - normal[1] * HINT_SEGMENT_TICK_PX / 2], [point[0] + normal[0] * HINT_SEGMENT_TICK_PX / 2, point[1] + normal[1] * HINT_SEGMENT_TICK_PX / 2], far)
-      }
-      const at: Point = hint.kind === 'segment' ? [(hint.from[0] + hint.to[0]) / 2, (hint.from[1] + hint.to[1]) / 2] : hint.at
+      const segments = hint.kind === 'segment' ? [hint] : netHintSegments(hint.net, view.tracks, view.data)
+      for (const segment of segments) appendTrackOutline(group, segment, view, hint.kind === 'segment')
+      const at: Point = hint.kind === 'segment' ? midpointOf(hint.from, hint.to) : hint.at
       const layer = hint.kind === 'segment' ? hint.layer : segments[0]?.layer
       const far = isLayerFarSide(layer, facing)
       const point = project(at, heightOf(layer))
-      if (point) {
-        const edge = clampEdgePin(point, lens)
-        if (edge) group.append(svgEl('path', { d: edge.arrowPath, class: `board-hint-arrow${far ? ' board-hint-far' : ''}` }))
-        appendTag(group, edge?.at ?? point, hint.label + sideSuffix(layer, far), {}, lens)
-      }
+      if (point) appendTag(group, appendEdgeArrow(group, point, far, lens) ?? point, hint.label + sideSuffix(layer, far), {}, lens)
     }
   }
 
@@ -332,6 +364,197 @@ function svgEl<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<strin
   return element
 }
 
+const isOnCanvas = ([x, y]: Point, { width, height }: MarksLens) => x >= 0 && x <= width && y >= 0 && y <= height
+
+const circle = (at: Point, r: number, className: string) => svgEl('circle', { cx: at[0], cy: at[1], r, class: className })
+
+/** Points to a place outside the canvas from its edge. Returns the point on the edge, or null for a place on the canvas. */
+function appendEdgeArrow(parent: SVGElement, at: Point, far: boolean, lens: MarksLens): Point | null {
+  const edge = clampEdgePin(at, lens)
+  if (!edge) return null
+  parent.append(svgEl('path', { d: edge.arrowPath, class: `board-hint-arrow${far ? ' board-hint-far' : ''}` }))
+  return edge.at
+}
+
+/** A ring around the place, or an arrow at the edge towards it. Returns where the mark is: `at` itself for a ring. */
+function appendTarget(parent: SVGElement, at: Point, { far = false, dot = false }: { far?: boolean; dot?: boolean }, lens: MarksLens): Point {
+  const edge = appendEdgeArrow(parent, at, far, lens)
+  if (edge) return edge
+  const circles = svgEl('g', { class: far ? 'board-hint-far' : '' })
+  circles.append(circle(at, HINT_TARGET_RADIUS_PX, 'board-hint-casing'), circle(at, HINT_TARGET_RADIUS_PX, 'board-hint-ring'))
+  if (dot) circles.append(circle(at, HINT_TARGET_DOT_PX + 1.5, 'board-hint-dot-casing'), circle(at, HINT_TARGET_DOT_PX, 'board-hint-dot'))
+  parent.append(circles)
+  return at
+}
+
+type TrackPiece = Pick<Extract<BoardHint, { kind: 'segment' }>, 'from' | 'to' | 'layer' | 'widthMm'>
+
+function appendTrackOutline(parent: SVGElement, segment: TrackPiece, { facing, heightOf, project, lens }: HintView, hasTicks = false): void {
+  const z = heightOf(segment.layer), from = project(segment.from, z), to = project(segment.to, z)
+  if (!from || !to) return
+  const dx = to[0] - from[0], dy = to[1] - from[1], length = Math.hypot(dx, dy)
+  if (!length) return
+  const beside = (point: Point, offset: number): Point => [point[0] - dy / length * offset, point[1] + dx / length * offset]
+  const offset = hintTrackHalfWidthPx(segment.widthMm, lens.pixelsPerMm(midpointOf(segment.from, segment.to), z))
+  const far = isLayerFarSide(segment.layer, facing)
+  for (const sign of segment.widthMm > 0 ? [-1, 1] : [0]) appendLineCased(parent, beside(from, offset * sign), beside(to, offset * sign), far)
+  if (hasTicks) for (const point of [from, to]) appendLineCased(parent, beside(point, -HINT_SEGMENT_TICK_PX / 2), beside(point, HINT_SEGMENT_TICK_PX / 2), far)
+}
+
+type ResultHint = Extract<BoardHint, { kind: 'result' }>
+
+/** Everything of a result at once, from bottom to top. Each step returns the tags it wants, which find their places together. */
+function appendResult(group: SVGElement, hint: ResultHint, view: HintView): void {
+  const ends = scopeEnds(hint, view)
+  const probes = hint.declared.flatMap(probe => appendDeclaredProbe(group, probe, view))
+  const tags = [
+    ...probes.map(({ tag }) => tag),
+    ...hint.connections.flatMap(connection => appendConnection(group, connection, view)),
+    ...hint.place ? appendPlace(group, hint.place, view) : [],
+  ]
+  const obstacles = [...probes.flatMap(({ obstacle }) => obstacle ?? []), ...hint.diffs.flatMap(diff => appendDifference(group, diff, ends))]
+  for (const end of ends.values()) {
+    const at = appendScope(group, end, view.lens)
+    if (at === end.at) obstacles.push(targetBox(at))
+    tags.push({ id: end.item.key, kind: 'scope', at, channels: end.item.channels, label: end.item.label + sideSuffix(end.layer, end.far), mono: end.item.mono })
+  }
+  for (const tag of placeResultTags(tags, obstacles, view.lens)) appendResultTag(group, tag)
+}
+
+const squareAround = ([x, y]: Point, size: number): TagBox => ({ x: x - size / 2, y: y - size / 2, width: size, height: size })
+
+/** Without the casing: the clearance of placeResultTags() covers it, and a larger box would touch the ring's own tag. */
+const targetBox = (at: Point): TagBox => squareAround(at, HINT_TARGET_RADIUS_PX * 2)
+
+function appendPart(group: SVGElement, part: 'probe' | 'connection' | 'place' | 'diff' | 'scope', hooks: Record<string, string>): SVGGElement {
+  const element = svgEl('g', { 'data-board-hint-part': part, ...hooks })
+  group.append(element)
+  return element
+}
+
+function centreOfPads(pads: readonly FieldPad[]): Point | null {
+  if (!pads.length) return null
+  const [x, y] = pads.reduce(([sumX, sumY], { at_mm: at }) => [sumX + at[0], sumY + at[1]], [0, 0])
+  return [x / pads.length, y / pads.length]
+}
+
+function appendDeclaredProbe(group: SVGElement, { id, kind, name }: ResultHintDeclaredProbe, view: HintView): { tag: ResultTagRequest; obstacle?: TagBox }[] {
+  const { pads, parts, topHeight, lens } = view
+  const segments = kind === 'net' ? netHintSegments(name, view.tracks, view.data) : []
+  const [first] = segments
+  const found = parts.find(part => kind === 'part' && part.ref === name)
+  const place = first ? midpointOf(first.from, first.to)
+    : found ? [found.x + found.width / 2, found.y + found.height / 2] as Point
+      : kind === 'part' ? centreOfPads(pads.filter(pad => pad.ref === name)) : pads.find(pad => pad.net === name)?.at_mm
+  const at = place && view.project(place, first ? view.heightOf(first.layer) : topHeight)
+  if (!segments.length && !at) return []
+  const element = appendPart(group, 'probe', { 'data-hint-probe': name })
+  for (const segment of segments) appendTrackOutline(element, segment, view)
+  if (!at) return []
+  const mark = kind === 'part' ? appendTarget(element, at, {}, lens) : appendEdgeArrow(element, at, false, lens) ?? at
+  return [{ tag: { id, kind: 'probe', at: mark, label: name, mono: true }, obstacle: kind === 'part' && mark === at ? targetBox(at) : undefined }]
+}
+
+function appendConnection(group: SVGElement, { id, pins, isLoad, isGenerator }: ResultHintConnection, view: HintView): ResultTagRequest[] {
+  const pad = view.pads.find(item => pins.some(([ref, name]) => item.ref === ref && item.pad === name))
+  const at = pad && view.project(pad.at_mm, view.padHeight(pad))
+  if (!at || !isOnCanvas(at, view.lens)) return []
+  const element = appendPart(group, 'connection', { 'data-hint-connection': id })
+  element.append(svgEl('path', { class: 'board-hint-connection', d: hintConnectionTriangle(at, view.lens.width / 2, isLoad, HINT_CONNECTION_OFFSET_PX) }))
+  return isGenerator ? [{ id: `connection:${id}`, kind: 'generator', at, label: 'Generator', mono: false }] : []
+}
+
+function appendPlace(group: SVGElement, place: ResultHintPlace, { heightOf, project, facing, lens }: HintView): ResultTagRequest[] {
+  const z = heightOf(place.layer, place.heightMm), at = project(place.at, z)
+  if (!at || !isOnCanvas(at, lens)) return []
+  const far = isLayerFarSide(place.layer, facing)
+  const element = appendPart(group, 'place', { 'data-hint-place': place.id, ...far && { class: 'board-hint-far' } })
+  const radius = Math.max(HINT_RESULT_PLACE_MIN_RADIUS_PX, PLACE_RING.mm * lens.pixelsPerMm(place.at, z) / 2)
+  element.append(circle(at, radius, 'board-hint-place-casing'), circle(at, radius, 'board-hint-place-ring'))
+  return [{ id: `place:${place.id}`, kind: 'place', at, label: place.label + sideSuffix(place.layer, far), mono: false, aside: radius + RING_GAP_PX }]
+}
+
+interface ScopeEnd { item: ResultHintScope; at: Point; layer: string | null; far: boolean }
+
+/** The pads and spots of the channels that can be projected, by their key. */
+function scopeEnds({ scope }: ResultHint, { pads, padHeight, heightOf, project, facing }: HintView): Map<string, ScopeEnd> {
+  return new Map(scope.flatMap((item): [string, ScopeEnd][] => {
+    const pad = item.pin && padLookup(pads, item.pin)
+    const place = pad?.at_mm ?? item.at
+    const at = place && project(place, pad ? padHeight(pad) : heightOf(null, item.heightMm))
+    return at ? [[item.key, { item, at, layer: pad?.layers[0] ?? null, far: pad ? isPadFarSide(pad, facing) : false }]] : []
+  }))
+}
+
+/** Returns false, and draws nothing, where the ends are too close for an arrow between them. */
+function appendConnector(parent: SVGElement, from: Point, to: Point): boolean {
+  const connector = connectorGeometry(from, to, HINT_TARGET_RADIUS_PX)
+  if (!connector) return false
+  appendLineCased(parent, connector.start, connector.end)
+  parent.append(svgEl('path', { d: connector.arrowPath, class: 'board-hint-arrow' }))
+  return true
+}
+
+/** Returns the box of its channel, which no tag may cover. */
+function appendDifference(group: SVGElement, { channel, fromKey, toKey }: ResultHintDiff, ends: ReadonlyMap<string, ScopeEnd>): TagBox[] {
+  const from = ends.get(fromKey)?.at, to = ends.get(toKey)?.at
+  if (!from || !to) return []
+  const distance = Math.hypot(to[0] - from[0], to[1] - from[1])
+  if (distance < HINT_DIFF_MIN_PX) return []
+  const element = appendPart(group, 'diff', { 'data-hint-channel': String(channel) })
+  if (!appendConnector(element, from, to)) appendLineBetweenRings(element, from, to)
+  const chip = squareAround(midpointOf(from, to), HINT_DIFF_CHIP_PX)
+  appendChannelChip(element, { channel, x: chip.x, y: chip.y, size: HINT_DIFF_CHIP_PX, className: 'board-hint-diff-chip' })
+  return [chip]
+}
+
+function appendLineBetweenRings(parent: SVGElement, from: Point, to: Point): void {
+  const clip = HINT_TARGET_RADIUS_PX + RING_GAP_PX
+  const dx = to[0] - from[0], dy = to[1] - from[1], distance = Math.hypot(dx, dy)
+  if (distance <= clip * 2) return
+  const clipX = dx / distance * clip, clipY = dy / distance * clip
+  appendLineCased(parent, [from[0] + clipX, from[1] + clipY], [to[0] - clipX, to[1] - clipY])
+}
+
+/** Returns where the mark is, which is the end itself unless that is outside the canvas. */
+function appendScope(group: SVGElement, { item, at, far }: ScopeEnd, lens: MarksLens): Point {
+  const element = appendPart(group, 'scope', {
+    ...item.pin ? { 'data-hint-pad': item.pin.join('.') } : { 'data-hint-spot': item.key },
+    ...item.channels.length > 0 && { 'data-hint-channels': item.channels.join(' ') },
+  })
+  return appendTarget(element, at, { far, dot: item.kind === 'spot' }, lens)
+}
+
+function appendChannelChip(parent: SVGElement, { channel, x, y, size = HINT_TAG_LAYOUT.chip, className = '' }: { channel: ChannelNumber; x: number; y: number; size?: number; className?: string }): void {
+  const digit = svgEl('text', { x: x + size / 2, y: y + size / 2, class: 'board-hint-ch-text' })
+  digit.textContent = String(channel)
+  parent.append(svgEl('rect', { x, y, width: size, height: size, rx: 2, fill: `var(--scope-${channel})`, class: className }), digit)
+}
+
+function appendTagBox(parent: SVGElement, { x, y, width, height }: TagBox): SVGGElement {
+  const group = svgEl('g', { class: 'board-hint-tag' })
+  group.append(svgEl('rect', { x, y, width, height, rx: 4, class: 'board-hint-tag-bg' }))
+  parent.append(group)
+  return group
+}
+
+function appendTagText(parent: SVGElement, { x, y, label, mono = false }: { x: number; y: number; label: string; mono?: boolean }): void {
+  const text = svgEl('text', { x, y, class: `board-hint-tag-text${mono ? ' board-hint-mono' : ''}` })
+  text.textContent = label
+  parent.append(text)
+}
+
+function appendResultTag(parent: SVGElement, tag: PlacedResultTag): void {
+  const { x, y, channels, label, mono } = tag
+  const { padding, chip, chipGap, labelGap, height } = HINT_TAG_LAYOUT
+  const group = appendTagBox(parent, tag)
+  group.setAttribute('data-hint-tag', tag.id)
+  const left = x + padding, step = chip + chipGap
+  channels.forEach((channel, index) => appendChannelChip(group, { channel, x: left + index * step, y: y + (height - chip) / 2 }))
+  const chipsWidth = channels.length ? channels.length * step - chipGap + labelGap : 0
+  if (label) appendTagText(group, { x: left + chipsWidth, y: y + height / 2, label, mono })
+}
+
 function appendLineCased(parent: SVGElement, from: Point, to: Point, far = false): void {
   const attrs = { x1: from[0], y1: from[1], x2: to[0], y2: to[1] }
   const group = svgEl('g', { class: far ? 'board-hint-far' : '' })
@@ -345,18 +568,9 @@ function appendTag(parent: SVGElement, at: Point, label: string, options: { chan
   const width = Math.min(Math.max(0, lens.width - margin * 2), label.length * 7 + 12 + (options.channel ? 17 : 0))
   const x = Math.max(margin, Math.min(at[0] + 14, lens.width - width - margin))
   const y = Math.max(margin, Math.min(at[1] + (options.above ? -32 : 14), lens.height - height - margin))
-  const group = svgEl('g', { class: 'board-hint-tag' })
-  group.append(svgEl('rect', { x, y, width, height: 20, rx: 4, class: 'board-hint-tag-bg' }))
-  if (options.channel) {
-    group.append(svgEl('rect', { x: x + 4, y: y + 3, width: 14, height: 14, rx: 2, fill: `var(--scope-${options.channel})` }))
-    const digit = svgEl('text', { x: x + 11, y: y + 10, class: 'board-hint-ch-text' })
-    digit.textContent = String(options.channel)
-    group.append(digit)
-  }
-  const text = svgEl('text', { x: x + 6 + (options.channel ? 17 : 0), y: y + 10, class: `board-hint-tag-text${options.mono ? ' board-hint-mono' : ''}` })
-  text.textContent = label
-  group.append(text)
-  parent.append(group)
+  const group = appendTagBox(parent, { x, y, width, height })
+  if (options.channel) appendChannelChip(group, { channel: options.channel, x: x + 4, y: y + 3 })
+  appendTagText(group, { x: x + 6 + (options.channel ? 17 : 0), y: y + 10, label, mono: options.mono })
 }
 
 function move(element: HTMLElement, x: number, y: number): void {

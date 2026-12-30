@@ -1,8 +1,11 @@
 """Bounded HTTP interface to the firmware lab."""
 
+import itertools
 import json
 import re
+import tempfile
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Annotated, Literal
 
 from anyio import CapacityLimiter, current_time, sleep, to_thread
@@ -26,6 +29,19 @@ from tracecad.firmware.service import (
     UPLOAD_SLOTS,
     FirmwareUnavailable,
     Lab,
+    _unwrapped,
+)
+from tracecad.firmware.uploads import (
+    UPLOAD_TOKEN_HEADER,
+    FirmwareUploadStore,
+    InflightUploadGate,
+    UploadAuthError,
+    UploadTicket,
+    invalid_upload_token,
+    is_multipart_content_type,
+    receive_multipart_upload,
+    receive_raw_upload,
+    staging_root,
 )
 from tracecad.identity.context import current
 from tracecad.identity.policy import authorize
@@ -52,7 +68,9 @@ MAX_DECLARE_BODY = (len(json.dumps({"expected": "0" * 32, "statements": {}}))
                     + _JSON_CHARACTER_BYTES * (MAX_IDENTIFIER + MAX_REASON + SOURCE_URL_LIMIT)))
 _UPLOAD_WAITERS = CapacityLimiter(2)
 _MAX_INFLIGHT_UPLOADS = 16
-_inflight_uploads = 0
+_MAX_INFLIGHT_UPLOADS_PER_USER = 4
+_UPLOAD_GATE = InflightUploadGate(max_total=_MAX_INFLIGHT_UPLOADS, max_per_user=_MAX_INFLIGHT_UPLOADS_PER_USER)
+_legacy_upload_counter = itertools.count()
 _LIVE_READERS = CapacityLimiter(4)
 _live_waiters = {}
 
@@ -186,7 +204,39 @@ def _upload(body: bytearray, model: type[Payload], method, name: str):
             return method(name, **payload)
 
 
-def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> None:
+@contextmanager
+def _upload_place(user_key: str):
+    if not _UPLOAD_GATE.try_acquire(user_key):
+        raise HTTPException(429, "Too many uploads; try again.")
+    try:
+        yield
+    finally:
+        _UPLOAD_GATE.release(user_key)
+
+
+@contextmanager
+def _unchanged_design():
+    try:
+        yield
+    except RevisionConflict:
+        raise Conflict("revision-conflict", "The design changed. Nothing was saved.") from None
+
+
+def _check_upload_method(request: Request, ticket: UploadTicket) -> None:
+    if request.method == "PUT" and ticket.mode != "raw":
+        raise HTTPException(405, "Method Not Allowed", headers={"Allow": "POST"})
+    is_multipart = is_multipart_content_type(request.headers.get("content-type"))
+    if request.method == "POST" and ticket.mode == "raw" and ticket.upload_parts and not is_multipart:
+        raise HTTPException(405, "Method Not Allowed", headers={"Allow": "PUT"})
+
+
+def upload_refusal(_request: Request, error: UploadAuthError) -> JSONResponse:
+    return JSONResponse({"detail": error.detail, "code": error.code}, status_code=error.status_code,
+                        headers={"Cache-Control": "no-store"})
+
+
+def install(app, store, origin: str, hosted_identity: bool, *, lookup=None,
+            upload_store: FirmwareUploadStore | None = None) -> None:
     if lookup is None:
         from tracecad.parts import create_lookup
 
@@ -211,6 +261,7 @@ def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> N
     app.add_exception_handler(FirmwareUnavailable, unavailable)
     app.add_exception_handler(Refusal, refusal)
     app.add_exception_handler(Conflict, conflict)
+    app.add_exception_handler(UploadAuthError, upload_refusal)
 
     @app.get(base + "/capabilities")
     def capabilities(name: str, revision: str | None = None):
@@ -298,10 +349,50 @@ def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> N
         with _missing_run():
             return lab.serial(name, run_id, start, _cursor(limit, 1, MAX_SERIAL_PAGE))
 
+    async def receive_and_commit(request: Request, ticket: UploadTicket) -> dict:
+        stage_dir = staging_root(_unwrapped(store).root)
+        if stage_dir.is_symlink():
+            raise RuntimeError("unsafe staging directory")
+        stage_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="up-", dir=stage_dir) as temp_dir:
+            scratch = Path(temp_dir)
+            receive = receive_raw_upload if request.method == "PUT" else receive_multipart_upload
+            staged_parts = await receive(request, ticket, scratch)
+
+            def commit() -> dict:
+                with UPLOAD_SLOTS:
+                    return lab.commit_prepared_upload(ticket, staged_parts, scratch)
+
+            with _unchanged_design():
+                return await to_thread.run_sync(commit, limiter=_UPLOAD_WAITERS)
+
+    @app.api_route(base + "/uploads/{upload_id}", methods=["POST", "PUT"])
+    async def direct_upload(name: str, upload_id: str, request: Request):
+        token = request.headers.get(UPLOAD_TOKEN_HEADER, "")
+        if upload_store is None or not token:
+            raise invalid_upload_token()
+        # Asked first: a member who lost write access must not learn the state of the ticket.
+        if hosted_identity and current() is not None:
+            await run_in_threadpool(authorize, name, "write")
+        ticket = upload_store.inspect_ticket(upload_id, token, name)
+        _check_upload_method(request, ticket)
+        with _upload_place(ticket.user_id):
+            claimed = upload_store.claim(upload_id, token, name)
+            succeeded = False
+            try:
+                result = await receive_and_commit(request, claimed)
+                succeeded = True
+            finally:
+                upload_store.finish(upload_id, succeeded=succeeded)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    # Without this route, the web page's catch-all answers a GET with 404.
+    @app.get(base + "/uploads/{upload_id}")
+    def direct_upload_method_not_allowed(name: str, upload_id: str):
+        raise HTTPException(405, "Method Not Allowed", headers={"Allow": "POST, PUT"})
+
     @app.post(base + "/{operation}")
     async def write(name: str, operation: str, request: Request):
-        global _inflight_uploads
-
         model = OPERATIONS.get(operation)
         if model is None:
             raise HTTPException(404, "Not found")
@@ -314,23 +405,14 @@ def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> N
         if upload and hosted_identity and current() is not None:
             await run_in_threadpool(authorize, name, "write")
         if upload:
-            if _inflight_uploads >= _MAX_INFLIGHT_UPLOADS:
-                raise HTTPException(429, "Too many uploads; try again.")
-            _inflight_uploads += 1
-            try:
+            # A key per request leaves these routes with only the shared limit.
+            with _upload_place(f"legacy:{next(_legacy_upload_counter)}"), _unchanged_design():
                 body = await _read_body(request, maximum)
                 return await to_thread.run_sync(_upload, body, model, getattr(lab, operation), name,
                                                 limiter=_UPLOAD_WAITERS)
-            except RevisionConflict:
-                raise Conflict("revision-conflict", "The design changed. Nothing was saved.") from None
-            finally:
-                _inflight_uploads -= 1
         body = await _read_body(request, maximum)
         payload = _parse_payload(body, model)
         if principal is not None:
             payload["actor"] = principal.user_id
-        with _missing_run():
-            try:
-                return await run_in_threadpool(getattr(lab, operation), name, **payload)
-            except RevisionConflict:
-                raise Conflict("revision-conflict", "The design changed. Nothing was saved.") from None
+        with _missing_run(), _unchanged_design():
+            return await run_in_threadpool(getattr(lab, operation), name, **payload)

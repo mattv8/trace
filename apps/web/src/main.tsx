@@ -25,7 +25,7 @@ import { useResizablePane } from './useResizablePane'
 import { Lab } from './Lab.tsx'
 import { FilesPanel } from './FilesPanel'
 import { useFirmwareQualification } from './FirmwareExceptions'
-import { useChips } from './useChips'
+import { useFirstArticleState } from './FirstArticle'
 import { useEngineeringReview } from './useEngineeringReview'
 import { Onboarding } from './Onboarding.tsx'
 import { ProjectHome } from './ProjectHome.tsx'
@@ -34,9 +34,10 @@ import { LogoMark } from './LogoMark'
 import type { OnboardingInfo } from './onboarding'
 import { hasRenderNotice, RenderNotice, UpdateRendersButton } from './RenderStatus.tsx'
 import { needsRender, renderState, updateRendersTitle } from './renderStatus'
-import { packageView, revalidatePackageView } from './package'
+import { canDisclosePackageBuild, packageView, releaseBlockerCount, revalidatePackageView } from './package'
+import { checksActionBadge, type ChecksStage } from './checksBadge'
 import { ApiError, createApi, currentFindings, groupFindings, isProjectHomeHash, isUnreachable, matchesComponent, projectFromHash, viewerProject } from './api'
-import type { Job, Project, ProjectSummary, RoutedPathResult } from './types'
+import type { Job, Project, ProjectSummary, Release, RoutedPathResult } from './types'
 import { hiddenRouteLayers } from './LayoutCanvas'
 import type { User } from './accountApi'
 import { AccountGate, githubAccountReturn } from './accounts/AccountGate'
@@ -111,7 +112,8 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const [views, setViews] = useState(() => storedViews(viewsKey))
   const { tab, openTabs } = views[name] ?? defaultViews
   const [checksRoute, setChecksRoute] = useState<string | null>(null)
-  const setTab = (next: string) => { setChecksRoute(null); setViews(current => ({ ...current, [name]: { ...(current[name] ?? defaultViews), tab: next } })) }
+  const [checksVisits, setChecksVisits] = useState(0)
+  const setTab = (next: string) => { setChecksRoute(null); if (next === 'Checks' && tab !== 'Checks') setChecksVisits(count => count + 1); setViews(current => ({ ...current, [name]: { ...(current[name] ?? defaultViews), tab: next } })) }
   const setOpenTabs = (next: string[] | ((current: string[]) => string[])) => setViews(current => {
     const state = current[name] ?? defaultViews
     return { ...current, [name]: { ...state, openTabs: typeof next === 'function' ? next(state.openTabs) : next } }
@@ -119,7 +121,6 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const [labVisited, setLabVisited] = useState(false)
   const [notesVisited, setNotesVisited] = useState(false)
   const [systemNotesVisited, setSystemNotesVisited] = useState(false)
-  const [packageVisited, setPackageVisited] = useState(false)
   const [selected, setSelected] = useState('')
   const [selectedNet, setSelectedNet] = useState('')
   /** A route shown on Layout. It is kept only for the revision it came from; never in storage. */
@@ -131,6 +132,10 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const [limitRequest, setLimitRequest] = useState<object | null>(null)
   /** Asks Lab to open the Circuit part. Each request is a new object. */
   const [circuitRequest, setCircuitRequest] = useState<object | null>(null)
+  /** Asks Lab to open the Firmware part. Each request is a new object. */
+  const [firmwareRequest, setFirmwareRequest] = useState<object | null>(null)
+  /** Asks Checks for a stage. Each request is a new object. */
+  const [checksStageRequest, setChecksStageRequest] = useState<{ stage: ChecksStage } | null>(null)
   /** Asks the inspector to open Visualization. Each request is a new object. */
   const [visualizationRequest, setVisualizationRequest] = useState<object | null>(null)
   const [objectsOpen, setObjectsOpen] = useState(false)
@@ -239,7 +244,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       // Losing access closes Share, which belongs to the project, but not Account or Administration.
       setAccountPanel(current => (nextName || current === 'share') ? null : current)
       nameRef.current = nextName
-      setSearch(''); setRevision(''); setComparisonRevision(''); setSelected(''); setSelectedNet(''); setProject(null); setComparison(null); setGeneratorTarget(null); setLimitRequest(null); setCircuitRequest(null); setVisualizationRequest(null); setLabVisited(false); setNotesVisited(false); setPackageVisited(false); setName(nextName)
+      setSearch(''); setRevision(''); setComparisonRevision(''); setSelected(''); setSelectedNet(''); setProject(null); setComparison(null); setGeneratorTarget(null); setLimitRequest(null); setCircuitRequest(null); setFirmwareRequest(null); setChecksStageRequest(null); setVisualizationRequest(null); setLabVisited(false); setNotesVisited(false); setName(nextName)
     }
     if (updateHash) window.location.hash = nextName ? `/projects/${encodeURIComponent(nextName)}` : '/projects'
   }, [])
@@ -590,10 +595,16 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     document.addEventListener('pointerdown', dismiss)
     return () => document.removeEventListener('pointerdown', dismiss)
   }, [menuOpen, addOpen])
-  const activateTab = (item: string) => { setAccountPanel(null); setOnboardingOpen(false); setTab(item); if (window.matchMedia('(max-width: 719px)').matches && !['Schematic', 'PCB', '3D'].includes(item)) setInspectorOpen(false); if ((extraTabs as readonly string[]).includes(item)) setOpenTabs(current => current.includes(item) ? current : [...current, item]); if (item === 'Lab') setLabVisited(true); if (item === 'Notes') setNotesVisited(true); if (item === 'Files') setPackageVisited(true) }
+  const activateTab = (item: string) => { setAccountPanel(null); setOnboardingOpen(false); setTab(item); if (window.matchMedia('(max-width: 719px)').matches && !['Schematic', 'PCB', '3D'].includes(item)) setInspectorOpen(false); if ((extraTabs as readonly string[]).includes(item)) setOpenTabs(current => current.includes(item) ? current : [...current, item]); if (item === 'Lab') setLabVisited(true); if (item === 'Notes') setNotesVisited(true) }
   const connectGenerator = (target: GeneratorTarget) => { setGeneratorTarget({ ...target }); activateTab('Lab') }
   const changeLimit = () => { setLimitRequest({}); activateTab('Lab') }
   const openResultsIn = (view: 'PCB' | '3D') => { field.setShownIn('PCB', true); field.setShownIn('3D', true); activateTab(view) }
+  const openLabPart = (part: 'circuit' | 'firmware') => {
+    if (part === 'firmware') setFirmwareRequest({})
+    else setCircuitRequest({})
+    activateTab('Lab')
+  }
+  const openChecksStage = (stage: ChecksStage = 'package') => { setChecksStageRequest({ stage }); activateTab('Checks') }
   /** Lab shows the run on display, not the one it had, and opens the Circuit part. */
   const showInLab = () => {
     if (field.shownRun) field.pickRun(field.shownRun)
@@ -649,7 +660,6 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   useEffect(() => { sessionStorage.setItem(viewsKey, JSON.stringify(views)) }, [views, viewsKey])
   useEffect(() => { if (tab === 'Lab') setLabVisited(true) }, [tab, name])
   useEffect(() => { if (tab === 'Notes') setNotesVisited(true) }, [tab, name])
-  useEffect(() => { if (tab === 'Files') setPackageVisited(true) }, [tab, name])
   useEffect(() => {
     if (window.matchMedia('(min-width: 1024px)').matches) {
       localStorage.setItem(inspectorKey, inspectorOpen ? 'open' : 'closed')
@@ -752,20 +762,21 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   }, [selected, selectedNet, layoutRoute, objectsOpen, viewOpen, addOpen, menuOpen, inspectorOpen, tab, openTabs, name, isCanvas, layout, field, showOnboarding, onboardingOpen, projects.length, accountPanel])
   const findings = currentFindings(project)
   const groupedFindings = groupFindings(findings)
-  const worst = groupedFindings[0]?.finding.severity
   const firmware = useFirmwareQualification(project, api)
-  const pkg = project ? revalidatePackageView(project, packageView(project), firmware.qualification) : null
+  const pkg = project ? revalidatePackageView(project, packageView(project), firmware) : null
+  const review = useEngineeringReview(project, api, Boolean(project) && !accountPanel && !showOnboarding, checksVisits)
+  const blockerCount = pkg ? releaseBlockerCount({ view: pkg, review: review.review, firmware: firmware.qualification, groupedFindings }) : 0
+  const badge = checksActionBadge({ review, blockerCount, groupedFindings })
+  const canBuildPackage = !!pkg && canDisclosePackageBuild({ view: pkg, review: review.review, firmware: firmware.qualification, groupedFindings })
   const currentRevision = project?.history[0]
   const historicalRevision = !!currentRevision && (!!revision && revision !== currentRevision || !!project && project.revision !== currentRevision)
+  const offersPackageBuild = canBuildPackage && (pkg?.state === 'idle' || pkg?.state === 'stale') && !historicalRevision
+  const { state: firstArticle, reload: reloadFirstArticle } = useFirstArticleState(project, api, offersPackageBuild && (tab === 'Files' || tab === 'Checks') && !accountPanel && !showOnboarding)
   const state = renderState(project)
-  const noticeProps = { state, findingCount: groupedFindings.length, unreachable, onChecks: tab === 'Checks' ? undefined : () => activateTab('Checks') }
+  const noticeProps = { state, actionNotice: badge?.noticeText ?? null, unreachable, onChecks: tab === 'Checks' ? undefined : () => activateTab('Checks') }
   const renderEnabled = canWrite && !!project && !busy && !unreachable && !!currentRevision && !historicalRevision
   const renderInactive = !renderEnabled || state === 'queued' || state === 'running'
   const refreshData = () => setRefresh((value) => value + 1)
-  // Drops a chosen revision and follows the head; the package page and the chip drafts stay mounted.
-  const showLatest = () => { setRevision(''); refreshData() }
-  const chips = useChips(project, api, packageVisited, showLatest)
-  const review = useEngineeringReview(project, api, tab === 'Checks')
   const leftProject = (projectName: string, remainingRole: 'viewer' | 'editor' | null) => {
     if (remainingRole === null && (nameRef.current === projectName || shareClosedByPoll.current === projectName)) {
       shareClosedByPoll.current = ''
@@ -805,7 +816,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     projectRestored(projectName)
   }
   const dismissAuth = () => { setAuthRequired(false); document.getElementById('menu-trigger')?.focus() }
-  async function startJob(kind: string, release?: 'production' | 'first_article') {
+  async function startJob(kind: string, release?: Release) {
     if (!canWrite || !project || (kind === 'preview' && (!currentRevision || historicalRevision || project.revision !== currentRevision))) return false
     const targetName = project.name
     const targetRevision = project.revision
@@ -824,6 +835,12 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       startingJobsRef.current = next
       setStartingJobs(next)
     }
+  }
+  /** A refused start may mean that the approval no longer holds. */
+  async function runPackage(release: Release) {
+    const isStarted = await startJob('manufacturing', release)
+    if (!isStarted) reloadFirstArticle()
+    return isStarted
   }
   async function retryKicad(jobId: string) {
     if (!canWrite || !project) return
@@ -894,7 +911,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
               </label>}
               <button className="menu-item" disabled={renderInactive} title={renderTitle} onClick={() => { void startJob('preview'); setMenuOpen(false) }}>Update renders</button>
               <button className="menu-item" disabled={!canWrite || !project || busy} onClick={() => { void startJob('checks'); setMenuOpen(false) }}>Run checks</button>
-              <button className="menu-item" onClick={() => { activateTab('Files'); setMenuOpen(false); requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('#package-panel button')?.focus()) }}>Manufacturing files</button>
+              <button className="menu-item" onClick={() => { activateTab('Files'); setMenuOpen(false); requestAnimationFrame(() => document.querySelector<HTMLElement>('#files-package-card button, #job-files-filter')?.focus()) }}>Manufacturing files</button>
               <button className="menu-item" onClick={() => { setAccountPanel(null); setSelected(''); setSelectedNet(''); setInspectorOpen(true); setMenuOpen(false) }}>Project details</button>
               {user && <button className="menu-item" onClick={() => openAccountPanel('share', 'menu')}>Share project…</button>}
             </div>
@@ -936,7 +953,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       {project && <label className="revision-label">Rev. <RevisionSelect id="revision-picker" className="field-quiet" project={project} value={revision || project.revision} onChange={value => { desktopRevisionFocus.current = { project: name, revision: value === currentRevision ? '' : value, source: document.activeElement, target: 'revision' }; chooseRevision(value) }} /></label>}</>}
       <div className="top-actions" data-home={!name}><span id="render-status" role="status">{(name || unreachable) && <RenderNotice {...noticeProps} />}</span>{name && <UpdateRendersButton state={state} starting={startingKind === 'preview'} enabled={renderEnabled} title={renderTitle} onRun={() => void startJob('preview')} />}</div>
     </header>
-    {!!name && <ViewTabs tab={tab} openTabs={openTabs} worst={worst} findingCount={groupedFindings.length} noteCount={project?.project_notes?.count} overlayActive={Boolean(accountPanel) || showOnboarding}
+    {!!name && <ViewTabs tab={tab} openTabs={openTabs} checksBadge={badge} noteCount={project?.project_notes?.count} overlayActive={Boolean(accountPanel) || showOnboarding}
       addOpen={addOpen} inspectorOpen={inspectorOpen} shareOpen={accountPanel === 'share'} generalAccess={currentProjectSummary?.general_access} onShare={user ? () => { if (accountPanel === 'share') closeAccountPanel(); else openAccountPanel('share', 'share-trigger') } : undefined} onActivate={activateTab}
       onClose={item => { setAccountPanel(null); setOpenTabs(current => current.filter(value => value !== item)); if (tab === item) setTab('Schematic') }}
       onAddOpen={open => { setAddOpen(open); if (open) requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('#add-view-menu button')?.focus()) }}
@@ -970,7 +987,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
             <DesignTable key={`${name}:${tab}`} projectName={`${name}${suffix}`} kind={tab} components={components} onSelect={(ref) => { selectRef(ref); setTab('PCB') }} onNet={selectNet} />}
           {tab === 'Checks' && <Checks
             key={`${name}:${project.revision}`}
-            initialMode={checksRoute === null ? 'review' : 'findings'}
+            stageRequest={checksStageRequest}
             initialRouteRule={checksRoute}
             groups={groupedFindings}
             notes={project.design.notes}
@@ -978,21 +995,32 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
             candidateSource={{ project: name, load: api.boardCandidates }}
             pkg={pkg}
             review={review}
+            project={project}
+            projectName={project.name}
+            api={api}
+            firmware={firmware}
+            requestedRevision={revision || project.revision}
             busy={busy}
+            packageStarting={startingKind === 'manufacturing'}
             readOnly={!canWrite}
             running={project.jobs.some(job => job.kind === 'checks' && job.revision === project.revision && (job.status === 'queued' || job.status === 'running'))}
             onRun={() => void startJob('checks')}
             onRetryKicad={jobId => void retryKicad(jobId)}
-            onPackage={() => activateTab('Files')}
+            awaitsApproval={!!firstArticle?.requiresApproval && !firstArticle.approved}
+            onRunPackage={runPackage}
+            onPackageApproved={reloadFirstArticle}
+            onDownload={(jobId, file) => void download(jobId, file)}
+            onOpenLab={openLabPart}
             onSelect={ref => { selectRef(ref); setTab('PCB') }}
             onShowRoute={showRoute}
             onChooseRevision={chooseRevision}
           />}
-          {tab === 'Files' && <FilesPanel project={project} api={api} firmware={firmware} chips={chips} pkg={pkg} requestedRevision={revision || project.revision} busy={busy} canWrite={canWrite} onRunPackage={release => startJob('manufacturing', release)} onDownload={(jobId, file) => void download(jobId, file)} onSelectRef={(ref) => { selectRef(ref); setTab('PCB') }} />}
+          {tab === 'Files' && <FilesPanel project={project} pkg={pkg} requestedRevision={revision || project.revision} busy={startingKind === 'manufacturing'} disabled={busy || !firstArticle} canWrite={canWrite}
+            canBuildPackage={canBuildPackage} openBlockerCount={blockerCount} requiresFirstArticle={firstArticle?.requiresApproval} firstArticleApproved={firstArticle?.approved} onOpenChecks={openChecksStage} onRunPackage={runPackage} onDownload={(jobId, file) => void download(jobId, file)} />}
         </>)}
         </>}
         {project && labVisited && <div id="lab-view" hidden={!!accountPanel || tab !== 'Lab' || showOnboarding}><Lab project={project} api={api} onError={handleError} requestedRevision={revision || project.revision} canWrite={canWrite} storageKey={`${name}${suffix}`}
-          active={tab === 'Lab' && !accountPanel && !showOnboarding} field={field} layout={layout} load={load} selected={selected} onSelect={markRef} selectedNet={selectedNet} chosenNet={chosenNet} onNet={markNet} onPlaceNet={markPlaceNet} onOpen={openResultsIn} generatorTarget={generatorTarget} limitRequest={limitRequest} circuitRequest={circuitRequest} onChangeLimit={changeLimit} /></div>}
+          active={tab === 'Lab' && !accountPanel && !showOnboarding} field={field} layout={layout} load={load} selected={selected} onSelect={markRef} selectedNet={selectedNet} chosenNet={chosenNet} onNet={markNet} onPlaceNet={markPlaceNet} onOpen={openResultsIn} generatorTarget={generatorTarget} limitRequest={limitRequest} circuitRequest={circuitRequest} firmwareRequest={firmwareRequest} onChangeLimit={changeLimit} /></div>}
         {!!name && notesVisited && <div id="notes-view" hidden={!project || !!accountPanel || tab !== 'Notes' || showOnboarding}><Notes key={name} name={name} change={project?.project_notes?.change} history={project?.history ?? []} viewed={project?.revision} canWrite={canWrite} api={api} onRevision={chooseRevision} onSystemNotes={() => openAccountPanel('systemNotes')} /></div>}
       </section>
       {inspectorVisible && inspectorSplit.active && <ResizeHandle id="inspector-resize" controls="inspector" direction="horizontal" ariaLabel="Resize Inspector" value={inspectorSplit.value} defaultValue={inspectorSplit.defaultValue} min={inspectorSplit.min} max={inspectorSplit.max} valueUnit="pixels" onResize={inspectorSplit.onResize} onResizeTo={inspectorSplit.onResizeTo} onResizeEnd={inspectorSplit.onResizeEnd} onResizeCancel={inspectorSplit.onResizeCancel} onResizeReset={inspectorSplit.onResizeReset} flexGutter />}

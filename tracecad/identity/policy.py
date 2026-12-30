@@ -27,7 +27,14 @@ def access_source(owner_id: str, user_id: str, direct_role: str | None) -> str:
     return "direct" if direct_role is not None else "workspace"
 
 
-def project_access(conn, name: str, user_id: str, capability: str, *, lock: bool = False):
+def _open_to(row, user_id: str, *, archived_owner: bool) -> bool:
+    """Active projects are open; archived ones only to their owner, and only when asked."""
+    if row["state"] == "active":
+        return True
+    return archived_owner and row["state"] == "archived" and row["owner_id"] == user_id
+
+
+def project_access(conn, name: str, user_id: str, capability: str, *, lock: bool = False, archived_owner: bool = False):
     if capability not in {"read", "write", "run", "share"}:
         raise ValueError("invalid capability")
     if lock and not conn.execute("SELECT id FROM projects WHERE slug = %s FOR UPDATE", (name,)).fetchone():
@@ -41,7 +48,7 @@ def project_access(conn, name: str, user_id: str, capability: str, *, lock: bool
            WHERE p.slug = %s""",
         (user_id, name),
     ).fetchone()
-    if not row or row["state"] != "active":
+    if not row or not _open_to(row, user_id, archived_owner=archived_owner):
         raise FileNotFoundError(name)
     role = effective_role(
         row["owner_id"], user_id, row["direct_role"], row["general_access"],
@@ -54,8 +61,8 @@ def project_access(conn, name: str, user_id: str, capability: str, *, lock: bool
     return row["id"], role
 
 
-def authorize(name: str, capability: str) -> str:
+def authorize(name: str, capability: str, *, archived_owner: bool = False) -> str:
     principal = require()
     with connect(principal.db) as conn:
-        _, role = project_access(conn, name, principal.user_id, capability)
+        _, role = project_access(conn, name, principal.user_id, capability, archived_owner=archived_owner)
     return role

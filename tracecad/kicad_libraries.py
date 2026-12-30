@@ -9,7 +9,7 @@ from pathlib import Path
 
 import sexpdata
 
-from .project_footprints import footprint_node
+from .project_footprints import children, footprint_node, uses_legacy_fab_artwork
 
 _NAME = re.compile(r"^[A-Za-z0-9_+-][A-Za-z0-9_.+-]*$")
 _S = sexpdata.Symbol
@@ -75,6 +75,16 @@ def _library_entry(name: str, uri: str, kind: str) -> list:
             [_S("uri"), uri], [_S("options"), ""], [_S("descr"), ""]]
 
 
+def _board_footprints(board: Path) -> list:
+    """The footprints of a stored board, or none if it is missing or cannot be read."""
+    try:
+        root = sexpdata.loads(board.read_text())
+    except (OSError, ValueError, TypeError, AssertionError, AttributeError,  # sexpdata's own on some broken input
+            sexpdata.ExpectClosingBracket, sexpdata.ExpectNothing, sexpdata.ExpectSExp):
+        return []
+    return children(root, "footprint") if isinstance(root, list) else []
+
+
 def prepare_libraries(work: Path) -> None:
     """Write project-local tables without interpreting design data as paths."""
     entries = []
@@ -103,8 +113,10 @@ def prepare_libraries(work: Path) -> None:
     entries.append(_library_entry("TraceEdge", "${KIPRJMOD}/TraceEdge.pretty", "KiCad"))
     design_path = work / "design.json"
     design = json.loads(design_path.read_text()) if design_path.is_file() else {}
+    definitions = design.get("project_footprints") or {}
+    board_footprints = _board_footprints(work / "board.kicad_pcb") if definitions else []
     if design:
-        from .artwork import adjusted_footprint, edits_by_ref
+        from .artwork import adjusted_footprint, adjusted_node, edits_by_ref
 
         edits = edits_by_ref(design)
         if edits:
@@ -112,21 +124,25 @@ def prepare_libraries(work: Path) -> None:
             derived.mkdir()
             for component in design["components"]:
                 if component["ref"] in edits:
-                    identifier, footprint = adjusted_footprint(
-                        component, edits[component["ref"]], design.get("project_footprints"))
-                    if component["footprint"].startswith("Project:"):
+                    library, _, name = component["footprint"].partition(":")
+                    if library == "Project" and uses_legacy_fab_artwork(board_footprints, name, {component["ref"]}):
+                        source = footprint_node(name, definitions[name], fab_artwork=False)
+                        identifier, footprint = adjusted_node(source, edits[component["ref"]])
+                    else:
+                        identifier, footprint = adjusted_footprint(component, edits[component["ref"]], definitions)
+                    if library == "Project":
                         footprint.insert(2, [_S("version"), PCB_FORMAT_VERSION])
                     (derived / (identifier.split(":")[1] + ".kicad_mod")).write_text(
                         sexpdata.dumps(footprint) + "\n")
             entries = [entry for entry in entries if entry[1][1] != "TraceArtwork"]
             entries.append(_library_entry("TraceArtwork", "${KIPRJMOD}/TraceArtwork.pretty", "KiCad"))
     entries = [entry for entry in entries if entry[1][1] != "Project"]
-    definitions = design.get("project_footprints") or {}
     if definitions:
         project = work / "Project.pretty"
         project.mkdir()
         for identifier, definition in definitions.items():
-            node = footprint_node(identifier, definition)
+            legacy = uses_legacy_fab_artwork(board_footprints, identifier)
+            node = footprint_node(identifier, definition, fab_artwork=not legacy)
             node[1] = identifier
             # Without a version, KiCad applies legacy through-hole defaults to the library copy.
             node.insert(2, [_S("version"), PCB_FORMAT_VERSION])

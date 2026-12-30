@@ -1,5 +1,6 @@
 """Recordings, experiments and live views: what their allowance ends, and what is kept of them."""
 
+import base64
 import hashlib
 import sqlite3
 import sys
@@ -13,10 +14,11 @@ from test_firmware_runner import RunnerStore, prepared_runner, write_clock, writ
 
 from tracecad.firmware import allowance as allowances
 from tracecad.firmware import checking, execution, owners, runner, worker
-from tracecad.firmware.ledger import Ledger, Reader
+from tracecad.firmware.ledger import QUALIFICATION_MAX_EVENTS, Ledger, Reader
 from tracecad.firmware.live import LiveStore
 from tracecad.firmware.models import LONGEST_NS, Scenario
 from tracecad.firmware.qualification import digest
+from tracecad.firmware.records import MAX_SERIAL_BYTES
 from tracecad.firmware.service import ledger_for
 from tracecad.sim.allowance import Ended
 
@@ -405,6 +407,38 @@ def test_an_old_image_says_what_to_do(tmp_path):
     assert run_one(store, "test", "local", FakeBackend(execute))
     work = Reader(ledger.root).followed(run)["work"]
     assert work["reason"] == "This emulator image is older than Trace. Build it again."
+
+
+def test_an_input_that_was_never_applied_does_not_hide_why_the_run_failed(tmp_path):
+    store, ledger, run = prepared(tmp_path)
+
+    def execute(root, image, end_ns, pump, *_):
+        trace(root)
+        pump()
+        ledger.inject(run, 32, 1)
+        raise ValueError("QEMU output limit exceeded")
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    assert ending(ledger, run) == "CRASHED"
+    assert Reader(ledger.root).followed(run)["work"]["reason"] == (
+        "An output file of QEMU exceeded its size limit. 1 input had not arrived by then.")
+
+
+def test_the_last_words_of_a_long_output_are_kept(tmp_path):
+    store, ledger, run = prepared(tmp_path, "start")
+    printed = b"x" * (2 * MAX_SERIAL_BYTES)
+
+    def execute(root, image, end_ns, pump, *_):
+        trace(root, printed, lab="")
+        pump()
+        with (root.path / "uart.log").open("ab") as output:
+            output.write(b"panic")
+        raise ValueError("QEMU exited unsuccessfully")
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    assert ending(ledger, run) == "CRASHED"
+    page = ledger.serial(run, len(printed))
+    assert (base64.b64decode(page["data"]), page["bytes"]) == (b"panic", len(printed) + 5)
 
 
 def test_time_goes_on_until_a_pause_is_confirmed(tmp_path):
@@ -949,11 +983,12 @@ def test_recordings_are_paced_and_qualifications_are_not(tmp_path, monkeypatch):
     assert durations["start"] >= 0.045 > durations["qualification"]
 
 
-@pytest.mark.parametrize(("record", "count"), [("P 1 27 L N gpio p\n", 10001), ("R 1 1 3 0\n", 1025), ("U 1 gpio 0 0\n", 1025)])
-def test_evidence_keeps_its_fixed_sizes(tmp_path, monkeypatch, record, count):
-    from tracecad.firmware import stream
-
-    monkeypatch.setattr(stream, "_CHUNK", 1024 * 1024)
+@pytest.mark.parametrize(("record", "count", "reason"), [
+    ("P 1 27 L N gpio p\n", QUALIFICATION_MAX_EVENTS + 1, "event limit"),
+    ("R 1 1 3 0\n", 1025, "reset limit"),
+    ("U 1 gpio 0 0\n", 1025, "limit for unmodeled writes"),
+])
+def test_evidence_keeps_its_fixed_sizes(tmp_path, record, count, reason):
     store, ledger, run = prepared_runner(tmp_path, "qualification")
 
     def execute(root, image, end_ns, pump, *_):
@@ -965,6 +1000,21 @@ def test_evidence_keeps_its_fixed_sizes(tmp_path, monkeypatch, record, count):
 
     assert run_one(store, "test", "local", FakeBackend(execute))
     assert ledger.get(run["id"])["status"] == "error"
+    assert reason in Reader(ledger.root).followed(run["id"])["work"]["reason"]
+
+
+@pytest.mark.parametrize("record", ["R 1 1 3 0\n", "U 1 gpio 0 0\n"])
+def test_evidence_may_reach_its_fixed_sizes(tmp_path, record):
+    store, ledger, run = prepared_runner(tmp_path, "qualification", [])
+
+    def execute(root, image, end_ns, pump, *_):
+        write_trace(root)
+        with (root.path / "tap.txt").open("a") as output:
+            output.write(record * 1024)
+        return "engine"
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    assert ledger.get(run["id"])["status"] == "unknown"
 
 
 def test_a_qualification_is_stopped_by_its_pump(tmp_path):

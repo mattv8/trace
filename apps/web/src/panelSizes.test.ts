@@ -1,20 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { applyResizeDelta, clampSize, clearPanelSize, designNotesBounds, drawersBounds, hasUsableRange, inspectorBounds, labCircuitSidebarBounds, labEventsBounds, labFirmwareBenchBounds, labIoBounds, labNewSimulationBounds, packagePanelBounds, PANEL_SIZES_STORAGE_KEY, readPanelSize, readPanelSizes, viewPanelBounds, writePanelSize } from './panelSizes';
-import { labBenchEventsBounds, labBoardHeightBounds, labPlacesHeightBounds, labResultListBounds, packagePanelStackBounds, notesComposerBounds, labFirmwareRunsBounds, labRunColumnsBounds, labScopeHeightBounds, labEventsStackBounds, readTokenPx } from './panelSizes';
+import { applyResizeDelta, clampSize, clearPanelSize, designNotesBounds, drawersBounds, hasUsableRange, inspectorBounds, labCircuitSidebarBounds, labEventsBounds, labFirmwareBenchBounds, labIoBounds, labNewSimulationBounds, PANEL_SIZES_STORAGE_KEY, readPanelSize, readPanelSizes, viewPanelBounds, writePanelSize } from './panelSizes';
+import { labBenchEventsBounds, labBoardHeightBounds, labPlacesHeightBounds, labResultListBounds, notesComposerBounds, labFirmwareRunsBounds, labRunColumnsBounds, labScopeHeightBounds, labEventsStackBounds, readTokenPx } from './panelSizes';
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe('panel sizing', () => {
-  it('bounds stacked package panels at breakpoints and range limits', () => {
-    const params = { containerWidth: 1099, viewportWidth: 720, panelHeight: 433 };
-    expect(packagePanelStackBounds(params)).toEqual({ active: true, min: 180, max: 244, defaultValue: 217, spanPx: 433 });
-    expect(packagePanelStackBounds({ ...params, panelHeight: 432 }).active).toBe(false);
-    expect(packagePanelStackBounds({ ...params, panelHeight: 0 })).toMatchObject({ active: false, min: 180, max: 180, defaultValue: 180 });
-    expect(packagePanelStackBounds({ ...params, viewportWidth: 719 }).active).toBe(false);
-    expect(packagePanelStackBounds({ ...params, containerWidth: 1100 }).active).toBe(false);
-    expect(packagePanelStackBounds({ ...params, containerWidth: 0 }).active).toBe(false);
-  });
-
   it('bounds the notes composer against its toolbar and list', () => {
     const params = { viewportWidth: 720, toolbarHeight: 40, panelHeight: 462 };
     expect(notesComposerBounds(params)).toEqual({ active: true, min: 160, max: 224, defaultValue: 224, spanPx: 462 });
@@ -199,8 +189,8 @@ describe('panel sizing', () => {
     const view = (viewportWidth: number, drawersHeight: number) => viewPanelBounds({ viewportWidth, drawersHeight });
     const notes = (viewportWidth: number, panelHeight: number) => designNotesBounds({ viewportWidth, panelHeight, keptHeights: [40], notesSummaryHeight: 40 });
     const simulation = (containerWidth: number, budgetHeight: number) => labNewSimulationBounds({ containerWidth, budgetHeight, summaryHeight: 40, viewportWidth: 0, viewportHeight: 0, contentHeight: 0 });
-    for (const bounds of [inspector(719, 1600), drawers(1023, 1200), view(719, 1000), notes(719, 1000), simulation(959, 1000), packagePanelBounds({ containerWidth: 1099 }), labFirmwareBenchBounds({ containerWidth: 959 }), labCircuitSidebarBounds({ containerWidth: 959 }), labEventsBounds({ containerWidth: 879 })]) expect(bounds.active).toBe(false);
-    for (const bounds of [inspector(720, 1600), drawers(1024, 1200), view(720, 1000), notes(720, 1000), simulation(960, 1000), packagePanelBounds({ containerWidth: 1100 }), labFirmwareBenchBounds({ containerWidth: 960 }), labCircuitSidebarBounds({ containerWidth: 960 }), labEventsBounds({ containerWidth: 880 }), labIoBounds({ containerWidth: 600 })]) expect(bounds.active).toBe(true);
+    for (const bounds of [inspector(719, 1600), drawers(1023, 1200), view(719, 1000), notes(719, 1000), simulation(959, 1000), labFirmwareBenchBounds({ containerWidth: 959 }), labCircuitSidebarBounds({ containerWidth: 959 }), labEventsBounds({ containerWidth: 879 })]) expect(bounds.active).toBe(false);
+    for (const bounds of [inspector(720, 1600), drawers(1024, 1200), view(720, 1000), notes(720, 1000), simulation(960, 1000), labFirmwareBenchBounds({ containerWidth: 960 }), labCircuitSidebarBounds({ containerWidth: 960 }), labEventsBounds({ containerWidth: 880 }), labIoBounds({ containerWidth: 600 })]) expect(bounds.active).toBe(true);
     for (const bounds of [inspector(1024, 700), drawers(1024, 700), view(720, 300), notes(720, 400), simulation(960, 300), labIoBounds({ containerWidth: 500 })]) {
       expect(bounds.active).toBe(false);
       expect(bounds.max).toBeGreaterThanOrEqual(bounds.min);
@@ -229,8 +219,6 @@ describe('panel sizing', () => {
   });
 
   it('covers wide and breakpoint states for fixed-minimum range calculators', () => {
-    expect(packagePanelBounds({ containerWidth: 1100 }).active).toBe(true);
-    expect(packagePanelBounds({ containerWidth: 2000 }).active).toBe(true);
     expect(labFirmwareBenchBounds({ containerWidth: 960 }).active).toBe(true);
     expect(labFirmwareBenchBounds({ containerWidth: 1800 }).active).toBe(true);
     expect(labCircuitSidebarBounds({ containerWidth: 960 }).active).toBe(true);
@@ -239,7 +227,6 @@ describe('panel sizing', () => {
     expect(labEventsBounds({ containerWidth: 1800 }).active).toBe(true);
     expect(labIoBounds({ containerWidth: 599 }).active).toBe(false);
     expect(labIoBounds({ containerWidth: 2000 }).active).toBe(true);
-    expect(packagePanelStackBounds({ viewportWidth: 720, containerWidth: 1000, panelHeight: 1000 }).active).toBe(true);
     expect(notesComposerBounds({ viewportWidth: 720, panelHeight: 1000, toolbarHeight: 40 }).active).toBe(true);
     expect(labFirmwareRunsBounds({ containerWidth: 1600, budgetHeight: 1000 }).active).toBe(true);
   });

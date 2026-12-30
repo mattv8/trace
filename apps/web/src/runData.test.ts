@@ -63,7 +63,7 @@ it('reports once per round and preserves unchanged event arrays', async () => {
   expect(changes[3].serial).toEqual({ stored })
 })
 
-it('does not request serial for error runs or without permission', async () => {
+it('does not request serial for error runs of older versions or without permission', async () => {
   let calls = 0
   for (const options of [{ canReadSerial: false }, { status: async () => run('error') }]) {
     const test = setup({ ...options, serial: { ...serial, stored: async () => { calls++; return stored } } })
@@ -75,6 +75,12 @@ it('does not request serial for error runs or without permission', async () => {
 
 it('reads the serial output of a qualification from what evidence keeps', async () => {
   const { options, changes } = setup({ status: async () => ({ ...run(), kind: 'qualification', work: work('done', 1) }) })
+  await loadRun(options)
+  expect(changes[0].serial).toEqual({ stored })
+})
+
+it('reads the text that a qualification kept before it ended with an error', async () => {
+  const { options, changes } = setup({ status: async () => ({ ...run('error'), kind: 'qualification', work: work('failed', 1) }) })
   await loadRun(options)
   expect(changes[0].serial).toEqual({ stored })
 })
@@ -175,17 +181,17 @@ it('reads every one of 10000 events, and an overview of more', async () => {
 
 it.each<[string, Partial<FirmwareRun>]>([
   ['evidence', { kind: 'qualification', work: work('done', 10, 10_501) }],
+  ['evidence that does not say how long it is', { kind: 'qualification', work: work('done', 10) }],
   ['a run of an older version', {}],
 ])('reads all of %s and puts it into the order of time, however long it is', async (_, kind) => {
   const late = { ...event(2 * S + 1), gpio: 4, kind: 'input' }
   const events = [...busyRecord(10_500, 10 * S), late]
-  const server = recordServer(events)
-  const { options, changes } = setup({ source: server, status: async () => ({ ...run(), ...kind }) })
+  const marks = async () => { throw new ApiError(400, 'not in order', 'not-in-order') }
+  const { options, changes } = setup({ source: { ...recordServer(events), marks }, status: async () => ({ ...run(), ...kind }) })
   await loadRun(options)
   const { record } = changes[0]
   const times = 'events' in record ? record.events.map(({ at_ns }) => at_ns) : []
   expect(times).toEqual(events.map(({ at_ns }) => at_ns).sort((a, b) => a - b))
-  expect(server.requests.every(request => request.startsWith('after'))).toBe(true)
 })
 
 it('turns to an overview when a run outgrows its events, and lets it grow', async () => {
@@ -231,10 +237,12 @@ it('shows the last level of a long run that ends without going on', async () => 
   expect(last).toEqual([0, 1])
 })
 
-it('goes to the overview at once if the run says that it is long', async () => {
+it.each(['start', 'qualification'] as const)('goes to the overview at once if a run of kind %s says that it is long', async kind => {
   const server = recordServer(busyRecord(20_000, S))
-  const { options } = setup({ source: server, canReadSerial: false, status: async () => ({ ...run(), work: work('done', 1, 20_000) }) })
+  const { options, changes } = setup({ source: server, canReadSerial: false, status: async () => ({ ...run(), kind, work: work('done', 1, 20_000) }) })
   await loadRun(options)
+  expect(changes[0].record).toHaveProperty('overview')
+  expect(server.requests.some(request => request.startsWith('marks'))).toBe(true)
   expect(server.requests.some(request => request.startsWith('after'))).toBe(false)
 })
 

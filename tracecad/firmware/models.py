@@ -79,6 +79,66 @@ class SerialCheck(StrictModel):
         return self
 
 
+class SerialMatches:
+    """Finds the texts of serial checks while the output passes. models.evaluate asks it as it asks the bytes."""
+
+    def __init__(self, checks: list):
+        texts = [check.contains or check.excludes for check in checks
+                 if isinstance(check, SerialCheck) and check.after_ns is None]
+        self._found = {text.encode("ascii"): False for text in texts}
+        self._kept = max((len(text) for text in self._found), default=1) - 1
+        self._tail = b""
+        self._is_empty = True
+        boundaries = {check.after_ns for check in checks if isinstance(check, SerialCheck) and check.after_ns is not None}
+        self._timed = {boundary: SerialMatches([
+            SerialCheck(kind="serial", contains=check.contains or check.excludes)
+            for check in checks if isinstance(check, SerialCheck) and check.after_ns == boundary
+        ]) for boundary in boundaries}
+        self._verified = False
+
+    def stored(self) -> dict:
+        """What another process needs to go on asking."""
+        return {"found": {text.decode("ascii"): is_found for text, is_found in self._found.items()},
+                "tail": self._tail.hex(), "is_empty": self._is_empty,
+                "timed": {str(key): value.stored() for key, value in self._timed.items()}, "verified": self._verified}
+
+    @classmethod
+    def restored(cls, stored: dict) -> "SerialMatches":
+        matches = cls([])
+        matches._found = {text.encode("ascii"): is_found for text, is_found in stored["found"].items()}
+        matches._tail, matches._is_empty = bytes.fromhex(stored["tail"]), stored["is_empty"]
+        matches._kept = max((len(text) for text in matches._found), default=1) - 1
+        matches._timed = {int(key): cls.restored(value) for key, value in stored.get("timed", {}).items()}
+        matches._verified = stored.get("verified", False)
+        return matches
+
+    def feed_timed(self, at_ns: int, byte: int) -> None:
+        for boundary, matches in self._timed.items():
+            if at_ns > boundary:
+                matches.feed(bytes([byte]))
+
+    def timed(self, after_ns: int):
+        return self._timed.get(after_ns) if self._verified else None
+
+    def feed(self, data: bytes) -> None:
+        if not data:
+            return
+        self._is_empty = False
+        window = self._tail + data
+        for text, is_found in self._found.items():
+            self._found[text] = is_found or text in window
+        self._tail = window[-self._kept:] if self._kept else b""
+
+    def __contains__(self, text: bytes) -> bool:
+        return self._found[text]
+
+    def __bool__(self) -> bool:
+        return not self._is_empty
+
+    def endswith(self, text: bytes) -> bool:
+        return self._tail.endswith(text)
+
+
 class Scenario(StrictModel):
     id: Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.-]+$")]
     end_ns: Annotated[int, Field(strict=True, ge=1, le=LONGEST_NS)]

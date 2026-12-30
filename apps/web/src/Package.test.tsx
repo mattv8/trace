@@ -1,15 +1,16 @@
-import { describe, expect, it, vi } from 'vitest'
-import { canExceptFirmware, groupFirmwareRows, isExceptionReviewCurrent, pollFirmware } from './FirmwareExceptions'
-import type { FirmwareQualification } from './firmwareLive'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { createRoot, type Root } from 'react-dom/client'
+import type { ComponentProps } from 'react'
+import { groupFirmwareRows, pollFirmware } from './FirmwareExceptions'
 import { Package } from './Package.tsx'
 import { packageView } from './package'
-import { initialChipsState } from './chips'
-import type { useChips } from './useChips'
-import type { createApi } from './api'
-import type { Project } from './types'
-import { createRoot } from 'react-dom/client'
 import { createTestPage } from './reactTestPage'
+import type { createApi } from './api'
+import type { ProjectReview, ReviewItem } from './engineeringReview'
+import type { FirmwareQualification } from './firmwareLive'
+import type { PackageView } from './package'
+import type { FirstArticle, Project } from './types'
 
 const row: FirmwareQualification['rows'][number] = {
   ref: 'U1', scenario: 'functional', image: 'image', status: 'missing',
@@ -18,249 +19,368 @@ const row: FirmwareQualification['rows'][number] = {
 const qualification: FirmwareQualification = {
   status: 'blocked', rows: [row], blockers: [], fingerprint: 'fingerprint', can_review: true,
 }
+const project = { name: 'board', revision: 'r', history: ['r'], jobs: [], design: { components: [] } } as unknown as Project
+const older = { ...project, history: ['new', 'r'] }
+const idle = packageView(project)
+const viewOf = (overrides: Partial<PackageView>): PackageView => ({ ...idle, ...overrides })
+const firmwareOf = (rows: FirmwareQualification['rows'], error = '') => ({ qualification: { ...qualification, rows }, error, reload: () => undefined })
+const failedRow = { ...row, ref: 'U9', status: 'fail', detail: 'Boot timed out', can_except: false }
+const openItem = (id: string, overrides: Partial<ReviewItem> = {}) => ({ id, state: 'open', required: true, disposition: null, findings: [], ...overrides }) as unknown as ReviewItem
+const reviewOf = (items: ReviewItem[], kicad: Partial<ProjectReview['kicad']> = {}) => ({ revision: 'r', items, kicad: { state: 'clean', erc: 0, drc: 0, parity: 0, ...kicad } }) as unknown as ProjectReview
+const errorFinding = { finding: { severity: 'error' as const, code: 'drc', message: 'Short' }, count: 1 }
+const skippedSimulation = { id: 'simulation' as const, label: 'Simulation', status: 'skipped' as const, detail: '', skipped: [{ cause: 'Approval missing', cases: ['a/1'] }] }
 
-describe('package steps display', () => {
-  const renderView = (overrides: Partial<ReturnType<typeof packageView>>) => {
-    const project = { name: 'board', revision: 'r', history: ['r'], jobs: [], design: { components: [] } } as unknown as Project
-    const view = { ...packageView(project), state: 'blocked' as const, ...overrides }
-    const chips = { state: initialChipsState, actions: {} } as unknown as ReturnType<typeof useChips>
-    return renderToStaticMarkup(<Package project={project} api={{} as ReturnType<typeof createApi>} firmware={{ qualification, error: '', reload: () => undefined }} chips={chips} view={view} requestedRevision="r" busy={false} onRun={() => undefined} onDownload={() => undefined} onSelectRef={() => undefined} />)
-  }
+type Props = ComponentProps<typeof Package>
 
-  it('renders skipped simulation causes as a wrapped list without duplicate keys or redundant detail', () => {
-    const longCause = 'Corners that change a BOM value: references/low, references/high. They cannot count for manufacturing; keep such cases in another project.'
+function panel(overrides: Partial<Props> = {}) {
+  return <Package project={project} api={{} as ReturnType<typeof createApi>} firmware={firmwareOf([row])} view={idle} requestedRevision="r" busy={false}
+    onRun={() => undefined} onDownload={() => undefined} onSelectRef={() => undefined} onOpenStage={() => undefined} onOpenLab={() => undefined} {...overrides} />
+}
+const render = (overrides: Partial<Props> = {}) => renderToStaticMarkup(panel(overrides))
+const groupsIn = (html: string) => [...html.matchAll(/data-blocker-group="([^"]+)"/g)].map(match => match[1])
+const primaryButtons = (html: string) => [...html.matchAll(/<button[^>]*data-variant="primary"[^>]*>(.*?)<\/button>/g)].map(match => match[1])
+
+describe('package phases', () => {
+  it.each([
+    ['running', { view: viewOf({ state: 'running' }) }],
+    ['busy', { busy: true }],
+    ['busy with a finished package', { busy: true, view: viewOf({ state: 'eligible', submissionFiles: ['pcbway-submission.zip'] }) }],
+  ])('shows only the build state while %s', (_name, overrides) => {
+    const html = render({ ...overrides, review: reviewOf([openItem('power')]) })
+    expect(html).toContain('data-status="info" data-variant="tag">Building…</span>')
+    expect(groupsIn(html)).toEqual(['review'])
+    expect(html).toContain('1 required')
+    expect(html).not.toContain('Review 1 required item')
+    expect(html).not.toContain('id="package-run"')
+    expect(primaryButtons(html)).toEqual([])
+  })
+
+  it('offers the download first and a rebuild second when eligible', () => {
+    const html = render({ view: viewOf({ state: 'eligible', submissionFiles: ['pcbway-submission.zip'], reviewFiles: ['pcbway-review.zip'], excluded: ['H1'], steps: [
+      { id: 'simulation', label: 'Simulation', status: 'pass', detail: '' }, { id: 'firmware', label: 'Firmware', status: 'skipped', detail: 'Optional' },
+    ] }) })
+    expect(html).toContain('data-status="pass" data-variant="tag">Ready</span>')
+    expect(primaryButtons(html)).toEqual(['Download pcbway-submission.zip'])
+    expect(html).toMatch(/id="package-run"[^>]*data-variant="secondary"[^>]*>Rebuild</)
+    expect(html).toContain('For operator review — independent engineering review is still required. Trace places no order.</p>')
+    expect(html).toMatch(/id="package-excluded">Excluded from assembly: <span class="mono">H1/)
+    expect(html).toMatch(/id="package-passed"[^>]*>.*Simulation passed.*Firmware not run \(optional\)/)
+    expect(html).not.toContain('Prototype only')
+    expect(html).not.toContain('pcbway-review.zip')
+    expect(html).not.toContain('id="package-release"')
+  })
+
+  it('keeps the download while another job starts, and only withholds the rebuild', () => {
+    const html = render({ disabled: true, view: viewOf({ state: 'eligible', submissionFiles: ['pcbway-submission.zip'] }) })
+    expect(primaryButtons(html)).toEqual(['Download pcbway-submission.zip'])
+    expect(html).not.toContain('Building…')
+    expect(html).toMatch(/id="package-run"[^>]*aria-disabled="true"[^>]*>Rebuild</)
+  })
+
+  it('has one primary download when there are several files', () => {
+    expect(primaryButtons(render({ view: viewOf({ state: 'eligible', submissionFiles: ['a.zip', 'b.zip'] }) }))).toEqual(['Download a.zip'])
+  })
+
+  it('is the panel of its stage tab and counts its cards, not the actions in them', () => {
+    const actions = ['a', 'b', 'c'].map(code => ({ code, step: 'simulation' as const, action: code, count: 1 }))
+    const html = render({ groupedFindings: [errorFinding], view: viewOf({ state: 'blocked', actions, steps: [skippedSimulation] }) })
+    expect(html).toContain('role="tabpanel" aria-labelledby="checks-stage-package"')
+    expect(groupsIn(html)).toHaveLength(2)
+    expect(html).toContain('>2 blockers remaining</p>')
+  })
+
+  it('withholds the package without a blocker while the firmware state loads', () => {
+    const html = render({ view: viewOf({ state: 'eligible', checkingFirmware: true, summary: 'Checking current firmware qualification.' }) })
+    expect(html).toContain('data-status="info" data-variant="tag">Checking…</span>')
+    expect(html).toContain('class="muted" aria-live="polite">Checking current firmware qualification.')
+    expect(html).not.toContain('id="package-run"')
+    expect(html).not.toContain('Download')
+    expect(groupsIn(html)).toEqual([])
+  })
+
+  it('names the missing ZIP of its release and ends with what passed', () => {
+    const html = render({ review: reviewOf([]), view: viewOf({ state: 'blocked', release: 'first_article', missingSubmission: true }) })
+    expect(html).toContain('<span class="mono">pcbway-first-article.zip</span>')
+    expect(html).toMatch(/id="package-run".*id="package-passed"[^>]*>(?:(?!<\/p>).)*<\/p><\/section>$/)
+  })
+
+  it('warns that a first-article package is a prototype', () => {
+    expect(render({ view: viewOf({ state: 'eligible', release: 'first_article', submissionFiles: ['pcbway-first-article.zip'] }) })).toContain('Prototype only — not for production.')
+  })
+
+  it.each([
+    ['KiCad findings', { review: reviewOf([openItem('power')], { state: 'findings', erc: 2 }) }, ['kicad', 'review'], ['View KiCad checks →']],
+    ['an error finding', { groupedFindings: [errorFinding] }, ['kicad'], ['View KiCad checks →']],
+    ['open review items', { review: reviewOf([openItem('power'), openItem('usb'), openItem('scope', { disposition: { needs: 'built-board', responsible: 'Lee', action: 'Measure' } })]) }, ['review'], ['Review 2 required items →']],
+    ['one open review item', { review: reviewOf([openItem('power')]) }, ['review'], ['Review 1 required item →']],
+    ['a failed firmware run', { firmware: firmwareOf([row, failedRow]) }, ['firmware'], []],
+  ])('locks the build on %s', (_name, overrides, groups, primary) => {
+    const html = render({ ...overrides, view: viewOf({ state: 'blocked', reviewFiles: ['pcbway-review.zip'] }) })
+    expect(html).toContain('<h3>Resolve remaining blockers to unlock PCBWay package</h3>')
+    expect(html).toContain('id="package-about"')
+    expect(groupsIn(html)).toEqual(groups)
+    expect(primaryButtons(html)).toEqual(primary)
+    expect(html).not.toContain('Package build unlocks')
+    expect(html).toContain('<p id="package-summary" class="sr-only"')
+    expect(html).not.toContain('id="package-run"')
+    expect(html).not.toContain('pcbway-review.zip')
+  })
+
+  it('names only the failed firmware rows', () => {
+    const html = render({ firmware: firmwareOf([row, failedRow]) })
+    expect(html).toContain('Boot timed out')
+    expect(html).not.toContain('Missing coverage')
+    expect(html).toContain('Open Firmware Lab →')
+    expect(html).toContain('data-agent-prompt="firmware"')
+  })
+
+  it('offers a recheck when only the last gate blocks', () => {
+    const html = render({ review: reviewOf([]), view: viewOf({ state: 'blocked', summary: 'Blocked', steps: [skippedSimulation], reviewFiles: ['pcbway-review.zip'] }) })
+    expect(groupsIn(html)).toEqual(['simulation'])
+    expect(html).toContain('data-gate-detail="skipped"')
+    expect(html).toContain('Open Lab →')
+    expect(html).toContain('data-agent-prompt="simulation"')
+    expect(html).toMatch(/id="package-run"[^>]*data-variant="secondary"[^>]*>Recheck package</)
+    expect(html).toContain('1 blocker remaining')
+    expect(primaryButtons(html)).toEqual([])
+    expect(html).not.toContain('pcbway-review.zip')
+  })
+
+  it('shows a missing submission once, with a recheck', () => {
+    const html = render({ view: viewOf({ state: 'blocked', missingSubmission: true, blockers: [{ code: 'submission_missing', step: 'submission_package', message: 'Missing' }] }) })
+    expect(html).toContain('id="package-submission-missing"')
+    expect(groupsIn(html)).toEqual([])
+    expect(html).toContain('>Recheck package<')
+  })
+
+  it('shows a blocker without a card of its own, and why the firmware state is not known', () => {
+    const html = render({ firmware: { qualification: null, error: 'Server unreachable', reload: () => undefined },
+      view: viewOf({ state: 'blocked', blockers: [{ code: 'firmware_changed', step: 'firmware', message: 'Checking current firmware qualification.' }] }) })
+    expect(groupsIn(html)).toEqual(['run'])
+    expect(html).toContain('Checking current firmware qualification.')
+    expect(html).toContain('Server unreachable')
+  })
+
+  it('shows a firmware step that failed without a failed row', () => {
+    const html = render({ view: viewOf({ state: 'blocked', steps: [{ id: 'firmware', label: 'Firmware', status: 'fail', detail: 'firmware: trusted current qualification required' }] }) })
+    expect(groupsIn(html)).toEqual(['firmware'])
+    expect(html).toContain('trusted current qualification required')
+    expect(html).toContain('>Recheck package<')
+  })
+
+  it.each(['idle', 'stale'] as const)('offers the build when %s, whatever optional firmware says', state => {
+    const html = render({ view: viewOf({ state }), review: null })
+    expect(html).toContain('<h3>PCBWay package</h3>')
+    expect(primaryButtons(html)).toEqual(['Build PCBWay package'])
+    expect(groupsIn(html)).toEqual([])
+  })
+
+  it.each(['idle', 'blocked'] as const)('says why a viewer or an older revision cannot build when %s', state => {
+    const view = viewOf({ state })
+    const viewer = render({ view, readOnly: true })
+    expect(viewer).toMatch(/id="package-run"[^>]*aria-disabled="true"/)
+    expect(viewer).toContain('Viewers cannot build packages.')
+    const old = render({ view, project: older })
+    expect(old).toMatch(/id="package-run"[^>]*aria-disabled="true" aria-describedby="package-disabled-reason"/)
+    expect(old).toContain('Viewing an older revision.')
+  })
+
+  it('has no nested panel, fold or separator character', () => {
+    const html = render({ groupedFindings: [errorFinding], firmware: firmwareOf([failedRow]), review: reviewOf([openItem('power')]), view: viewOf({ state: 'blocked', steps: [skippedSimulation] }) })
+    expect(html.match(/class="panel"/g)).toHaveLength(1)
+    expect(html).not.toContain('<details')
+    expect(html).not.toMatch(/[·•|]/)
+    expect(primaryButtons(html)).toHaveLength(1)
+  })
+})
+
+describe('blocker details', () => {
+  const simulation = (step: Partial<PackageView['steps'][number]>, actions: PackageView['actions'] = []) =>
+    render({ view: viewOf({ state: 'blocked', actions, steps: [{ ...skippedSimulation, skipped: undefined, ...step }] }) })
+
+  it('renders skipped simulation causes without duplicate keys or redundant detail', () => {
+    const cause = 'Corners that change a BOM value: references/low.'
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
-      const html = renderView({
-        steps: [
-          {
-            id: 'simulation',
-            label: 'Simulation',
-            status: 'skipped',
-            detail: `simulation: ${longCause}`,
-            skipped: [
-              { cause: longCause, cases: ['bench/single'] },
-              { cause: longCause, cases: [] },
-              { cause: 'No operator approval file is configured.', cases: ['a/1', 'a/2', 'a/3'] },
-            ],
-          },
-          { id: 'submission_package', label: 'Submission package', status: 'skipped', detail: 'Withheld until blocking gates pass.' },
-        ],
-      })
-      expect(html).toContain('<ul class="package-step-skipped" data-gate-detail="skipped" role="list">')
-      expect(html).not.toMatch(/<dl[^>]*data-gate-detail="skipped"/)
+      const html = simulation({ detail: `simulation: ${cause}`, skipped: [{ cause, cases: ['bench/single'] }, { cause, cases: [] }, { cause: 'No approval.', cases: ['a/1', 'a/2', 'a/3'] }] })
       expect(html).toContain('1 release case not run: <span class="mono">bench/single</span>')
       expect(html).toContain('3 release cases not run: <span class="mono">a/1</span>, <span class="mono">a/2</span> and 1 more')
       expect(html).not.toContain('0 release cases not run')
-      expect(html).not.toContain(`simulation: ${longCause}`)
-      expect(html).toContain('Withheld until blocking gates pass.')
+      expect(html).not.toContain(`simulation: ${cause}`)
       expect(spy.mock.calls.filter(args => String(args[0]).includes('same key'))).toHaveLength(0)
-
-      const distinct = renderView({
-        steps: [{
-          id: 'simulation',
-          label: 'Simulation',
-          status: 'skipped',
-          detail: 'simulation: Additional coverage finding',
-          skipped: [{ cause: 'Approval missing', cases: [] }],
-        }],
-      })
-      expect(distinct).toContain('simulation: Additional coverage finding')
     } finally {
       spy.mockRestore()
     }
   })
 
   it.each([
-    { state: 'clean' as const, erc: 0, drc: 0, parity: 0, tone: 'pass', word: 'Clean', decisionsTone: 'pass', decisionsWord: 'None' },
-    { state: 'findings' as const, erc: 1, drc: 2, parity: 0, tone: 'warning', word: 'Findings', decisionsTone: 'pass', decisionsWord: 'None' },
-    { state: 'unknown' as const, erc: null, drc: null, parity: null, tone: 'warning', word: 'Unknown', decisionsTone: 'neutral', decisionsWord: 'Not checked' },
-  ])('separates KiCad badge and MetaRow counts for $state native checks', ({ state, erc, drc, parity, tone, word, decisionsTone, decisionsWord }) => {
-    const html = renderView({
-      steps: [{ id: 'checks', label: 'Checks gate', status: 'fail', detail: 'Check blocked' }],
-      nativeChecks: { state, erc, drc, parity },
-    })
-    expect(html).toContain('<dl class="kv package-gate-checks" data-gate-detail="checks">')
-    expect(html).toContain(`<dd class="package-gate-value"><span class="badge" data-status="${tone}">${word}</span><span class="package-gate-counts"><span class="meta-row"><span>ERC ${erc ?? 'unknown'}</span>`)
-    expect(html).toContain(`DRC ${drc ?? 'unknown'}`)
-    expect(html).toContain(`Parity ${parity ?? 'unknown'}`)
-    expect(html).toContain(`<dt data-gate-part="decisions">Engineering decisions</dt><dd class="package-gate-value"><span class="badge" data-status="${decisionsTone}">${decisionsWord}</span></dd>`)
+    [{ failed: 1, total: 1, cases: ['power/hot'] }, '1 of 1 release case failed an assertion: <span class="mono">power/hot</span>'],
+    [{ failed: 2, total: 3, cases: [] }, '2 of 3 release cases failed an assertion.</p>'],
+  ])('counts failed simulation cases %#', (failedCases, expected) => {
+    expect(simulation({ status: 'fail', failedCases })).toContain(`data-gate-detail="failed">${expected}`)
   })
 
-  it('handles singular, plural, empty-case and zero failedCases rows', () => {
-    const one = renderView({ steps: [{ id: 'simulation', label: 'Simulation', status: 'fail', detail: '', failedCases: { failed: 1, total: 1, cases: ['power/hot'] } }] })
-    expect(one).toContain('data-gate-detail="failed">1 of 1 release case failed an assertion: <span class="mono">power/hot</span>')
-    const many = renderView({ steps: [{ id: 'simulation', label: 'Simulation', status: 'fail', detail: '', failedCases: { failed: 2, total: 3, cases: ['a/1', 'a/2'] } }] })
-    expect(many).toContain('data-gate-detail="failed">2 of 3 release cases failed an assertion: <span class="mono">a/1</span>, <span class="mono">a/2</span>')
-    const noNames = renderView({ steps: [{ id: 'simulation', label: 'Simulation', status: 'fail', detail: '', failedCases: { failed: 1, total: 2, cases: [] } }] })
-    expect(noNames).toContain('data-gate-detail="failed">1 of 2 release cases failed an assertion.</p>')
-    const zero = renderView({ steps: [{ id: 'simulation', label: 'Simulation', status: 'fail', detail: '', failedCases: { failed: 0, total: 2, cases: [] } }] })
-    expect(zero).not.toContain('data-gate-detail="failed"')
+  it('lists the simulation actions when the step itself explains nothing', () => {
+    const html = simulation({ status: 'fail', detail: 'First reason' }, [
+      { code: 'a', step: 'simulation', action: 'First reason', count: 1 }, { code: 'b', step: 'simulation', action: 'Second reason', count: 1 }])
+    expect(html).toContain('First reason')
+    expect(html).toContain('Second reason')
+    expect(html).not.toContain('data-gate-detail="failed"')
+  })
+
+  it('links the parts of a PCBWay rule and repeats no text', () => {
+    const html = render({ view: viewOf({ state: 'blocked', steps: [{ id: 'pcbway_rules', label: 'PCBWay files', status: 'fail', detail: 'Run again.' }],
+      actions: [{ code: 'custom', step: 'pcbway_rules', action: 'Run again.', ref: 'U1', refs: ['U1', 'U2'], details: ['Run again.', 'Run again. Follow-up', 'Extra detail', 'Extra detail'], count: 1 }] }) })
+    expect(html.match(/Run again\./g)).toHaveLength(1)
+    expect(html.match(/Follow-up/g)).toHaveLength(1)
+    expect(html.match(/Extra detail/g)).toHaveLength(1)
+    expect(html.match(/Show U1 on PCB/g)).toHaveLength(1)
+    expect(html).toContain('Show U2 on PCB')
+    expect(html).toContain('data-agent-prompt="pcbway"')
+  })
+
+  it('names a missing record once, without its machine prefix', () => {
+    const steps = [{ id: 'pcbway_rules' as const, label: 'PCBWay files', status: 'fail' as const, detail: '' }]
+    const actions = [
+      { code: 'evidence', step: 'pcbway_rules', evidence_id: 'pcbway-stackup', action: 'evidence: pcbway-stackup must be resolved with a source', details: ['evidence: pcbway-stackup must be resolved with a source'], count: 1 },
+      { code: 'evidence', step: 'pcbway_rules', evidence_id: 'finish', action: 'Choose a surface', count: 1 },
+    ]
+    const html = render({ view: viewOf({ state: 'blocked', steps, actions }) })
+    expect(html).toContain('<p>pcbway-stackup must be resolved with a source</p></li>')
+    expect(html).not.toContain('evidence: ')
+    expect(html).toContain('<span class="mono">finish</span>')
+  })
+
+  it('shows the KiCad counts of the last run while there is no review', () => {
+    const html = render({ view: viewOf({ state: 'blocked', nativeChecks: { state: 'unknown', erc: null, drc: 3, parity: 0 } }) })
+    expect(groupsIn(html)).toEqual(['kicad'])
+    expect(html).toContain('ERC unknown')
+    expect(html).toContain('DRC 3')
+    expect(html).toContain('data-status="warning">Unknown</span>')
   })
 })
 
-it('renders an action title once when stored details repeat it', () => {
-  const project = { name: 'board', revision: 'r', history: ['r'], jobs: [], design: { components: [] } } as unknown as Project
-  const view = { ...packageView(project), state: 'blocked' as const,
-    actions: [{ code: 'custom', step: 'checks', action: 'Run again.', details: ['Run again.', 'Run again. Follow-up', 'Extra detail', 'Extra detail'], count: 1 }],
-    blockers: [] }
-  const chips = { state: initialChipsState, actions: {} } as unknown as ReturnType<typeof useChips>
-  const html = renderToStaticMarkup(<Package project={project} api={{} as ReturnType<typeof createApi>} firmware={{ qualification, error: '', reload: () => undefined }} chips={chips} view={view} requestedRevision="r" busy={false} onRun={() => undefined} onDownload={() => undefined} onSelectRef={() => undefined} />)
-  const actions = html.slice(html.indexOf('id="package-actions"'))
-  expect(actions.match(/Run again\./g)).toHaveLength(1)
-  expect(actions.match(/Follow-up/g)).toHaveLength(1)
-  expect(actions.match(/Extra detail/g)).toHaveLength(1)
-})
+describe('building', () => {
+  const deferred = [{ id: 'scope', responsible: 'Lee', action: 'Measure output', limit: '3 V' }]
+  const record: FirstArticle = { revision: 'r', fingerprint: 'f', can_approve: true, approved_by: null, approved_at: null, requires_first_article: true, deferred }
+  const approvedRecord = { ...record, approved_by: 'Lee', approved_at: 'now' }
+  const notRequired = { ...record, requires_first_article: false, deferred: [] }
+  const apiOf = (firstArticle: ReturnType<typeof vi.fn>, approveFirstArticle = vi.fn()) => ({ firstArticle, approveFirstArticle }) as unknown as ReturnType<typeof createApi>
+  let page: ReturnType<typeof createTestPage>
+  let root: Root
+  const show = async (overrides: Partial<Props>) => { root.render(panel(overrides)); await page.someTasks() }
 
-it('distinguishes missing submission and open action rows', () => {
-  const project = { name: 'board', revision: 'r', history: ['r'], jobs: [], design: { components: [] } } as unknown as Project
-  const view = { ...packageView(project), state: 'blocked' as const, missingSubmission: true,
-    blockers: [{ code: 'submission_missing', step: 'submission_package', message: 'Missing' }],
-    actions: [{ code: 'submission_missing', step: 'submission_package', action: 'Run again', count: 1 }],
-    consequences: [{ code: 'submission_withheld', message: 'Review only' }] }
-  const chips = { state: initialChipsState, actions: {} } as unknown as ReturnType<typeof useChips>
-  const html = renderToStaticMarkup(<Package project={project} api={{} as ReturnType<typeof createApi>} firmware={{ qualification, error: '', reload: () => undefined }} chips={chips} view={view} requestedRevision="r" busy={false} onRun={() => undefined} onDownload={() => undefined} onSelectRef={() => undefined} />)
-  expect(html).toContain('id="package-submission-missing"')
-  expect(html.match(/data-blocker-code="submission_missing"/g)).toHaveLength(1)
-  expect(html).toContain('id="package-consequences"')
-  expect(html).toMatch(/data-action-step="submission_package"><span class="badge" data-status="warning">Open<\/span>/)
-  expect(html).not.toContain('data-gate-detail="checks"')
-})
+  beforeEach(() => {
+    page = createTestPage()
+    for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+    root = createRoot(page.place as unknown as Element)
+  })
+  afterEach(async () => { root.unmount(); await page.someTasks(); vi.unstubAllGlobals() })
 
-it('labels the actual first-article files and reports excluded references', () => {
-  const project = { name: 'board', revision: 'r', history: ['r'], jobs: [], design: { components: [] } } as unknown as Project
-  const view = { ...packageView(project), state: 'eligible' as const, release: 'first_article' as const, excluded: ['H1'], submissionFiles: ['pcbway-first-article.zip'] }
-  const chips = { state: initialChipsState, actions: {} } as unknown as ReturnType<typeof useChips>
-  const html = renderToStaticMarkup(<Package project={project} api={{} as ReturnType<typeof createApi>} firmware={{ qualification, error: '', reload: () => undefined }} chips={chips} view={view} requestedRevision="r" busy={false} onRun={() => undefined} onDownload={() => undefined} onSelectRef={() => undefined} />)
-  expect(html).toContain('First article')
-  expect(html).toContain('H1')
-  expect(html).toContain('Latest run: First article')
-  expect(html).toContain('Prototype only. Not for production.')
-  expect(html).not.toContain('Submission files</h5>')
-})
-
-it('blocks a first-article run until approval and resets the choice on revision changes', async () => {
-  const page = createTestPage()
-  for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
-  const root = createRoot(page.place as unknown as Element)
-  const onRun = vi.fn()
-  const record = { revision: 'r', fingerprint: 'f', can_approve: false, approved_by: null, approved_at: null, deferred: [] }
-  const api = { firstArticle: vi.fn().mockResolvedValue(record) } as unknown as ReturnType<typeof createApi>
-  const chips = { state: initialChipsState, actions: {} } as unknown as ReturnType<typeof useChips>
-  const show = (revision: string) => {
-    const project = { name: 'board', revision, history: [revision], jobs: [], design: { components: [] } } as unknown as Project
-    root.render(<Package project={project} api={api} firmware={{ qualification, error: '', reload: () => undefined }} chips={chips} view={packageView(project)} requestedRevision={revision} busy={false} onRun={onRun} onDownload={() => undefined} onSelectRef={() => undefined} />)
-  }
-  try {
-    show('r')
+  it('builds for production when no bench check is needed, and only once that is known', async () => {
+    let answer!: (value: FirstArticle) => void
+    const onRun = vi.fn()
+    await show({ onRun, api: apiOf(vi.fn().mockReturnValue(new Promise(resolve => { answer = resolve }))) })
+    page.press('Build PCBWay package')
+    expect(onRun).not.toHaveBeenCalled()
+    answer(notRequired)
     await page.someTasks()
-    page.press('Run checks and build package')
+    expect(page.place.text).not.toContain('Post-build bench checks')
+    page.press('Build PCBWay package')
+    expect(onRun).toHaveBeenCalledExactlyOnceWith('production')
+  })
+
+  it.each([
+    ['nothing has run', idle, 'Build PCBWay package'],
+    ['a check found more', viewOf({ state: 'blocked', release: 'production', steps: [skippedSimulation] }), 'Build PCBWay package'],
+    ['a prototype build was blocked', viewOf({ state: 'blocked', release: 'first_article', steps: [skippedSimulation] }), 'Recheck package'],
+  ])('offers only a check before the owner approved, when %s', async (_name, view, label) => {
+    const onRun = vi.fn()
+    const onApproved = vi.fn()
+    await show({ view, onRun, onApproved, api: apiOf(vi.fn().mockResolvedValue(record), vi.fn().mockResolvedValue(approvedRecord)) })
+    const runVariant = () => page.place.all().find(node => (node.handlers?.id as unknown) === 'package-run')?.handlers['data-variant'] as unknown
+    expect(page.place.text).toContain('Post-build bench checks')
+    expect(page.place.text).not.toContain(label)
+    expect(runVariant()).toBe('secondary')
+    page.press('Check package')
     expect(onRun).toHaveBeenLastCalledWith('production')
-    page.press('First article')
+    page.press('Review approval…')
     await page.someTasks()
-    page.press('Build first-article package')
-    expect(onRun).toHaveBeenCalledTimes(1)
-    show('r2')
+    page.press('Approve prototype build')
     await page.someTasks()
-    show('r')
-    await page.someTasks()
-    page.press('Run checks and build package')
-    expect(onRun).toHaveBeenLastCalledWith('production')
-    expect(onRun).toHaveBeenCalledTimes(2)
-  } finally {
-    root.unmount()
-    await page.someTasks()
-    vi.unstubAllGlobals()
-  }
-})
+    expect(onApproved).toHaveBeenCalledOnce()
+    expect(page.place.text).not.toContain('Check package')
+    expect(runVariant()).toBe(label === 'Build PCBWay package' ? 'primary' : 'secondary')
+    page.press(label)
+    expect(onRun).toHaveBeenLastCalledWith('first_article')
+  })
 
-it('refreshes approval when a first-article submission is refused', async () => {
-  const page = createTestPage()
-  for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
-  const root = createRoot(page.place as unknown as Element)
-  const record = { revision: 'r', fingerprint: 'f', can_approve: true, approved_by: 'Lee', approved_at: 'now', deferred: [] }
-  const firstArticle = vi.fn().mockResolvedValueOnce(record).mockResolvedValue({ ...record, approved_by: null, approved_at: null })
-  const api = { firstArticle } as unknown as ReturnType<typeof createApi>
-  const project = { name: 'board', revision: 'r', history: ['r'], jobs: [], design: { components: [] } } as unknown as Project
-  const chips = { state: initialChipsState, actions: {} } as unknown as ReturnType<typeof useChips>
-  const onRun = vi.fn().mockResolvedValue(false)
-  try {
-    root.render(<Package project={project} api={api} firmware={{ qualification, error: '', reload: () => undefined }} chips={chips} view={packageView(project)} requestedRevision="r" busy={false} onRun={onRun} onDownload={() => undefined} onSelectRef={() => undefined} />)
+  it('lets an editor check the package without the right to approve, but not a viewer', async () => {
+    const onRun = vi.fn()
+    const api = apiOf(vi.fn().mockResolvedValue({ ...record, can_approve: false }))
+    await show({ onRun, api, readOnly: true })
+    page.press('Check package')
+    expect(onRun).not.toHaveBeenCalled()
+    await show({ onRun, api })
+    page.press('Check package')
+    expect(onRun).toHaveBeenCalledExactlyOnceWith('production')
+  })
+
+  it('does not ask for bench checks before the live blockers are gone', async () => {
+    const firstArticle = vi.fn().mockResolvedValue(record)
+    await show({ api: apiOf(firstArticle), firmware: firmwareOf([failedRow]) })
+    expect(firstArticle).not.toHaveBeenCalled()
+    await show({ api: apiOf(firstArticle) })
+    expect(firstArticle).toHaveBeenCalledOnce()
+  })
+
+  it('still builds when the bench checks cannot be loaded', async () => {
+    const onRun = vi.fn()
+    await show({ onRun, api: apiOf(vi.fn().mockRejectedValue(new Error('Offline'))) })
+    page.press('Build PCBWay package')
+    expect(onRun).toHaveBeenCalledExactlyOnceWith('production')
+  })
+
+  it('asks again when a first-article build is refused', async () => {
+    const firstArticle = vi.fn().mockResolvedValueOnce(approvedRecord).mockResolvedValue(record)
+    const onRun = vi.fn().mockResolvedValue(false)
+    await show({ onRun, api: apiOf(firstArticle) })
+    page.press('Build PCBWay package')
     await page.someTasks()
-    page.press('First article')
-    await page.someTasks()
-    page.press('Build first-article package')
-    await page.someTasks()
-    expect(onRun).toHaveBeenCalledWith('first_article')
+    expect(onRun).toHaveBeenCalledExactlyOnceWith('first_article')
     expect(firstArticle).toHaveBeenCalledTimes(2)
-    page.press('Build first-article package')
-    expect(onRun).toHaveBeenCalledTimes(1)
-  } finally {
-    root.unmount()
-    await page.someTasks()
-    vi.unstubAllGlobals()
-  }
-})
+    expect(page.place.text).toContain('Review approval…')
+    expect(page.place.text).not.toContain('Build PCBWay package')
+  })
 
-it('renders the ordered path, state, details and package information', () => {
-  const project = { name: 'board', revision: 'r', history: ['r'], jobs: [], design: { components: [] } } as unknown as Project
-  const view = packageView(project)
-  const chips = { state: { ...initialChipsState, announcement: 'Saved', load: 'ready', answer: { revision: 'r', catalog: { label: '', version: null, available: true }, suppliers: [], stated: [], accepted: [], open: [] } }, actions: {} } as unknown as ReturnType<typeof useChips>
-  const firmware = { qualification, error: '', reload: () => undefined }
-  const render = (state: typeof view) => renderToStaticMarkup(<Package project={project} api={{} as ReturnType<typeof createApi>} firmware={firmware} chips={chips} view={state} requestedRevision="r" busy={false} onRun={() => undefined} onDownload={() => undefined} onSelectRef={() => undefined} />)
-  const html = render(view)
-  expect([...html.matchAll(/data-path-step="([^"]+)" data-path-state="([^"]+)"/g)].map(match => [match[1], match[2]])).toEqual([['chips', 'none'], ['firmware', 'attention'], ['run', 'todo'], ['files', 'locked']])
-  expect(html).toMatch(/data-path-step="chips" data-path-state="none"><details>/)
-  expect(html).toMatch(/class="package-path-node" aria-hidden="true">–<\/span>[\s\S]*?data-status="neutral">None<\/span>/)
-  expect(html).toMatch(/data-path-step="firmware" data-path-state="attention"><details open=""/)
-  expect(html).toMatch(/id="package-chips-title" tabindex="-1"/)
-  expect(html).toContain('<span id="package-chips-status" class="sr-only" aria-live="polite">Saved</span>')
-  expect(html.indexOf('id="package-chips-status"')).toBeLessThan(html.indexOf('<details'))
-  expect(html).toMatch(/id="package-about"[^>]*>[\s\S]*id="package-idle-note"[\s\S]*id="package-revision"/)
-  expect(html).toMatch(/id="package-firmware-about"[^>]*>[\s\S]*Only signed-in project owners/)
-  const steps = [...html.matchAll(/<li data-path-step="([^"]+)"[\s\S]*?<\/details>(?:<div id="package-(?:chips|firmware)-about"[\s\S]*?<\/div>)?<\/li>/g)]
-  expect(steps).toHaveLength(4)
-  for (const [, id, markup] of steps.map(match => [match[0], match[1], match[0]])) {
-    const summary = markup.match(/<summary[\s\S]*?<\/summary>/)?.[0] ?? ''
-    expect((summary.match(/data-info-tip-button/g) ?? []).length).toBe(id === 'firmware' ? 1 : 0)
-    expect(markup).not.toMatch(/class="package-path-body">[\s\S]*<details/)
-    if (id === 'firmware') expect(markup).toMatch(/<\/details><div id="package-firmware-about"/)
-  }
-  const blocked = render({ ...view, state: 'blocked', blockers: [{ code: 'x', message: 'Blocked', step: 'checks' }] })
-  expect(blocked).toMatch(/<section id="package-blockers"><h5 class="package-panel-title">All gate findings/)
-  expect(blocked.match(/<section id="package-blockers">[\s\S]*?<\/section>/)?.[0]).not.toContain('<summary')
-  expect(html).not.toContain('id="package-chips-about"')
-  expect(html).toMatch(/id="package-summary" class="sr-only" aria-live="polite"/)
-  expect(render({ ...view, state: 'running' })).toMatch(/id="package-summary" class="muted" aria-live="polite"/)
-  const older = { ...project, history: ['new', 'r'] }
-  const olderHtml = renderToStaticMarkup(<Package project={older} api={{} as ReturnType<typeof createApi>} firmware={firmware} chips={chips} view={{ ...view, summary: 'Viewing an older revision. Current is new' }} requestedRevision="r" busy={false} onRun={() => undefined} onDownload={() => undefined} onSelectRef={() => undefined} />)
-  expect(olderHtml).toContain('id="package-summary" class="muted" aria-live="polite">Viewing an older revision.')
-  const accepted = { ref: 'U1', mpn: '', catalog: '', version: null, category: '', entry: '', description: null, source: '' }
-  const completedChips = { ...chips, state: { ...chips.state, answer: { ...chips.state.answer!, accepted: [accepted] } } }
-  const doneHtml = renderToStaticMarkup(<Package project={project} api={{} as ReturnType<typeof createApi>} firmware={firmware} chips={completedChips} view={view} requestedRevision="r" busy={false} onRun={() => undefined} onDownload={() => undefined} onSelectRef={() => undefined} />)
-  expect(doneHtml).toMatch(/data-path-step="chips" data-path-state="done"><details>/)
-  expect(doneHtml).toContain('>1 accepted</span>')
-  const openChip = { ref: 'U2', mpn: 'X', value: 'X', can_declare: false, found: null, statement: null, note: null }
-  const openChips = { ...chips, state: { ...chips.state, answer: { ...chips.state.answer!, open: [openChip] } } }
-  const tipHtml = renderToStaticMarkup(<Package project={project} api={{} as ReturnType<typeof createApi>} firmware={firmware} chips={openChips} view={view} requestedRevision="r" busy={false} onRun={() => undefined} onDownload={() => undefined} onSelectRef={() => undefined} />)
-  expect(tipHtml).toMatch(/id="package-chips-title"[^>]*>[^<]*<\/h4><button[^>]*data-info-tip-button/)
-  expect(tipHtml).toMatch(/<\/details><div id="package-chips-about"[^>]*>[\s\S]*id="package-chips-mcu-note"/)
-  for (const state of [{ ...firmware, qualification: null }, { ...firmware, error: 'Error' }]) {
-    const noTip = renderToStaticMarkup(<Package project={project} api={{} as ReturnType<typeof createApi>} firmware={state} chips={chips} view={view} requestedRevision="r" busy={false} onRun={() => undefined} onDownload={() => undefined} onSelectRef={() => undefined} />)
-    expect(noTip).not.toContain('id="package-firmware-about"')
-  }
-})
+  it('does not carry an approval over to another revision', async () => {
+    const api = apiOf(vi.fn().mockImplementation((_name, revision) => Promise.resolve(revision === 'r' ? approvedRecord : { ...record, revision })))
+    await show({ api })
+    expect(page.place.text).toContain('Build PCBWay package')
+    await show({ api, project: { ...project, revision: 'r2', history: ['r2', 'r'] }, requestedRevision: 'r2' })
+    expect(page.place.text).not.toContain('Build PCBWay package')
+  })
 
-describe('firmware exception authorization', () => {
-  it('requires reviewer access, the current revision, a fingerprint and an eligible non-failed row', () => {
-    expect(canExceptFirmware(qualification, row, true)).toBe(true)
-    expect(canExceptFirmware({ ...qualification, can_review: false }, row, true)).toBe(false)
-    expect(canExceptFirmware(qualification, row, false)).toBe(false)
-    expect(canExceptFirmware({ ...qualification, fingerprint: '' }, row, true)).toBe(false)
-    expect(canExceptFirmware(qualification, { ...row, can_except: false }, true)).toBe(false)
-    expect(canExceptFirmware(qualification, { ...row, status: 'fail' }, true)).toBe(false)
-    expect(canExceptFirmware(qualification, { ...row, status: 'exception' }, true)).toBe(false)
-    expect(canExceptFirmware({ ...qualification, rows: [row, { ...row, image: 'old', status: 'fail', can_except: false }] }, row, true)).toBe(false)
+  it.each([
+    ['production' as const, 'pcbway-submission.zip'],
+    ['first_article' as const, 'pcbway-first-article.zip'],
+  ])('rebuilds and downloads a finished %s package', async (release, file) => {
+    const onRun = vi.fn()
+    const onDownload = vi.fn()
+    await show({ onRun, onDownload, view: viewOf({ state: 'eligible', jobId: 'job', release, submissionFiles: [file] }) })
+    page.press('Rebuild')
+    expect(onRun).toHaveBeenCalledExactlyOnceWith(release)
+    page.press(`Download ${file}`)
+    expect(onDownload).toHaveBeenCalledExactlyOnceWith('job', file)
+  })
+
+  it('opens the stage and the Lab part of a blocker', async () => {
+    const onOpenStage = vi.fn()
+    const onOpenLab = vi.fn()
+    await show({ onOpenStage, onOpenLab, review: reviewOf([openItem('power')], { state: 'findings' }), firmware: firmwareOf([failedRow]), view: viewOf({ state: 'blocked', steps: [skippedSimulation] }) })
+    for (const label of ['View KiCad checks →', 'Review 1 required item →', 'Open Lab →', 'Open Firmware Lab →']) page.press(label)
+    expect(onOpenStage.mock.calls).toEqual([['kicad'], ['review']])
+    expect(onOpenLab.mock.calls).toEqual([['circuit'], ['firmware']])
   })
 })
 
@@ -269,16 +389,6 @@ it('groups identical historical rows without duplicate keys', () => {
   const groups = groupFirmwareRows([failed, failed, { ...failed, detail: 'other failure' }])
   expect(groups.map(group => group.rows.length)).toEqual([3])
   expect(new Set(groups.map(group => group.key)).size).toBe(1)
-})
-
-it('requires a fresh review when fingerprint or selected row changes', () => {
-  const review = { row, fingerprint: qualification.fingerprint, project: 'project', revision: 'revision' }
-  const context = { project: 'project', revision: 'revision', current: true }
-  expect(isExceptionReviewCurrent(review, qualification, context)).toBe(true)
-  expect(isExceptionReviewCurrent(review, { ...qualification, fingerprint: 'new' }, context)).toBe(false)
-  expect(isExceptionReviewCurrent(review, { ...qualification, rows: [{ ...row, image: 'new' }] }, context)).toBe(false)
-  expect(isExceptionReviewCurrent(review, qualification, { ...context, current: false })).toBe(false)
-  expect(isExceptionReviewCurrent(review, qualification, { ...context, project: 'other' })).toBe(false)
 })
 
 it('polls serially after each read settles and stops on cleanup', async () => {

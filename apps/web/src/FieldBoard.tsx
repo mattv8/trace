@@ -214,7 +214,7 @@ function ModelCanvas({ field, project, layout, load, assets, isOlder, jobId, sel
   useLayoutEffect(() => { setTarget(null) }, [data])
   const { chooseNet, clearNote, note } = useNetChoice({ components: project.design.components, onNet, scope: data })
   return <div className="viewer-canvas field-board-model" onClickCapture={clearNote}>
-    {model && model.jobId === jobId && !problem && <BoardModel blob={model.blob} onError={setProblem} controlsRef={controls} field={field} tab="Lab" selected={selected} selectedNet={selectedNet} chosenNet={chosenNet} vias={isOlder ? undefined : assets.board?.vias} onNet={chooseNet} onSelect={onSelect}
+    {model && model.jobId === jobId && !problem && <BoardModel blob={model.blob} board={isOlder ? undefined : assets.board} onError={setProblem} controlsRef={controls} field={field} tab="Lab" selected={selected} selectedNet={selectedNet} chosenNet={chosenNet} vias={isOlder ? undefined : assets.board?.vias} onNet={chooseNet} onSelect={onSelect}
       onPad={pad => { if (pad.ref) onSelect(pad.ref); setTarget(pad) }} isCopperShown={layout.isVisible} focus={layout.focus} tracks={tracks} isModelHidden={isOlder} />}
     {!model && !problem && <div className="empty-state viewer-loading" role="status">Loading the 3D model…</div>}
     {problem && <p className="viewer-notice" role="status">{problem}</p>}

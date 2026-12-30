@@ -12,6 +12,7 @@ import time
 import uuid
 from collections.abc import Iterable
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from tracecad.firmware import records
@@ -23,6 +24,7 @@ from tracecad.firmware.records import (
     MAX_PAGE_EVENTS,
     MAX_SERIAL_BYTES,
     MAX_SERIAL_PAGE,
+    LastSerial,
 )
 from tracecad.firmware.refusals import Refusal
 
@@ -30,6 +32,8 @@ MAX_RUNS = 10000
 _PROVENANCE_COLUMNS = ("source_project_id", "source_project", "source_revision", "source_ref")
 MAX_EVENTS = 10000
 MAX_TRACE_BYTES = 2 * 1024 * 1024
+QUALIFICATION_MAX_EVENTS = 500_000
+QUALIFICATION_MAX_TRACE_BYTES = 32 * 1024 * 1024
 MAX_COMMANDS = 1024
 MAX_JSON_BYTES = 262144
 MAX_PENDING = 8
@@ -45,14 +49,19 @@ LOCKED_SECONDS = 30  # So long everybody waits for a writer.
 PURGE_ROWS = 5000
 LEAST_GAP_SECONDS = 0.15  # SQLite looks every 0.1 s whether it can go on, so everybody who waits gets a look in each gap.
 LONG_SERIAL_BYTES = 4 * 1024 * 1024
+_EVENT_BYTES = "coalesce((SELECT sum(length(CAST(event AS BLOB))) FROM events WHERE run_id=runs.id), 0)"
 IS_RUBBISH = "run_id NOT IN (SELECT id FROM runs)"
 RUBBISH = f"SELECT run_id FROM work WHERE {IS_RUBBISH} LIMIT 1"
+IS_DISPOSABLE = "kind IN ('experiment','start','live') AND status NOT IN ('queued','running')"
+RUN_OVERHEAD_BYTES = 64 * 1024  # What the rows and pages of a removed run may free beyond its contents and events.
+EVENT_OVERHEAD_BYTES = 256  # SQLite's row and index entries take more room than the text of a small event.
+BUILD_PARTS = ("bootloader", "partitions", "firmware")
 MAX_MARKS = 2000
 EVIDENCE_STOPPED = "stopped before the run ended"
 NOT_IN_ORDER = 'Read this recording from the start with "after": its events are not stored in the order of time.'
 WORKER_GONE = "worker stopped before the run ended"
 UNTAKEN = "No worker took it for a day."
-FIRST_LEDGER_BYTES = 256 * 1024  # A new ledger is 26 pages of 4 KiB; this leaves room for its schema to grow.
+FIRST_LEDGER_BYTES = 256 * 1024  # A new ledger is 32 pages of 4 KiB; this leaves room for its schema to grow.
 
 
 def interactive(kind: str) -> bool:
@@ -61,6 +70,14 @@ def interactive(kind: str) -> bool:
 
 class CapacityReached(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class Capacity:
+    """The fixed size of a record that is evidence. Of its serial output only the beginning is stored."""
+
+    events: int
+    trace_bytes: int
 
 
 def _json(value: object) -> str:
@@ -73,6 +90,14 @@ def _json(value: object) -> str:
 def _hex(value: str, length: int) -> None:
     if not isinstance(value, str) or not re.fullmatch(rf"[0-9a-f]{{{length}}}", value):
         raise ValueError("invalid digest or revision")
+
+
+def _check_build_part(part: str, sha256: str, size: int) -> None:
+    if part not in BUILD_PARTS:
+        raise ValueError("invalid build part")
+    _hex(sha256, 64)
+    if type(size) is not int or size <= 0:
+        raise ValueError("invalid build part size")
 
 
 def stage_image_transfer(root: Path, source_path: Path, digest: str, expected_size: int):
@@ -135,6 +160,40 @@ def _reading(path: Path, timeout: float):
         db.close()
 
 
+def _has_table(db, name: str) -> bool:
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def _protected_images(db, revision: str) -> set[str]:
+    """The images that must stay: those the revision uses, its evidence and those of open runs."""
+    return {row[0] for row in db.execute(
+        "SELECT image FROM assignments WHERE revision=? UNION "
+        "SELECT image FROM runs WHERE status IN ('queued','running') UNION "
+        "SELECT image FROM runs WHERE kind='qualification' AND revision=?", (revision, revision)
+    )}
+
+
+def _is_shared(info: os.stat_result, shared_inodes: set[tuple[int, int]] | None) -> bool:
+    """Whether another project's image of the same owner, or a second name, keeps the bytes of this image."""
+    return (info.st_dev, info.st_ino) in shared_inodes if shared_inodes is not None else info.st_nlink > 1
+
+
+def _serial_size(db, run_id: str) -> int:
+    parts = records.serial_bytes(db, run_id) if _has_table(db, "serial_parts") else 0
+    if parts:
+        return parts
+    old = (db.execute("SELECT length(content) FROM serial WHERE run_id=?", (run_id,)).fetchone()
+           if _has_table(db, "serial") else None)
+    return old[0] if old else 0
+
+
+def _event_count(db, run_id: str) -> int:
+    work = works.row_of(db, run_id) if works.is_kept(db) else None
+    if work is not None and work["last_seq"] > 0:
+        return work["last_seq"]
+    return db.execute("SELECT count(*) FROM events WHERE run_id=?", (run_id,)).fetchone()[0]
+
+
 def _known(db, run_id: str) -> sqlite3.Row:
     row = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
     if row is None:
@@ -169,11 +228,15 @@ def _trace(db, run_id: str, after: int, limit: int) -> dict:
 
 
 def _check_order(db, run) -> None:
-    """Refuse a record that nobody can enter at a time. Older versions and evidence store the events of every look by their
-    source, and only `Ledger.record` counts events for a run that is no evidence."""
+    """Refuse a record that nobody can enter at a time. Older versions stored the events of every look by their source.
+
+    `Ledger.record` alone keeps the levels of the pins. Evidence of older versions has a count of its events too, but any
+    other run with one was written by `Ledger.record`, even if no pin was in it."""
     work = works.row_of(db, run["id"]) if works.is_kept(db) else None
-    if work is None or run["kind"] == "qualification" or (
-            not work["last_seq"] and records.page(db, run["id"], 0, 1)["events"]):
+    is_ordered = work is not None and (
+        work["levels"] != "{}" or (run["kind"] != "qualification" and work["last_seq"] > 0)
+        or not records.page(db, run["id"], 0, 1)["events"])
+    if not is_ordered:
         raise Refusal("not-in-order", NOT_IN_ORDER)
 
 
@@ -192,6 +255,13 @@ def _serial_page(db, run_id: str, after: int, limit: int) -> dict:
         raise ValueError("invalid serial cursor or limit")
     _known(db, run_id)
     return records.serial_page(db, run_id, after, limit)
+
+
+def _disposable(db) -> list[dict]:
+    rows = db.execute(f"SELECT id,kind,scenario,ref,trace_bytes FROM runs WHERE {IS_DISPOSABLE} ORDER BY seq").fetchall()
+    return [{"id": row["id"], "kind": row["kind"], "scenario": json.loads(row["scenario"])["id"],
+             "ref": row["ref"], "estimated_bytes": row["trace_bytes"] + _serial_size(db, row["id"])}
+            for row in rows]
 
 
 class Ledger:
@@ -249,6 +319,12 @@ class Ledger:
                     transition TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS command_faults (
                     run_id TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS build_parts (
+                    image TEXT NOT NULL,
+                    part TEXT NOT NULL CHECK (part IN ('bootloader', 'partitions', 'firmware')),
+                    sha256 TEXT NOT NULL, offset INTEGER NOT NULL, size INTEGER NOT NULL,
+                    PRIMARY KEY(image, part));
+                CREATE INDEX IF NOT EXISTS build_parts_lookup ON build_parts(part, sha256, size);
                 CREATE INDEX IF NOT EXISTS commands_run_id ON commands(run_id);
                 CREATE INDEX IF NOT EXISTS run_transitions_run_id ON run_transitions(run_id);
             """ + works.TABLE + records.TABLES)
@@ -265,8 +341,7 @@ class Ledger:
             if "trace_bytes" not in {row["name"] for row in db.execute("PRAGMA table_info(runs)")}:
                 db.execute("ALTER TABLE runs ADD COLUMN trace_bytes INTEGER NOT NULL DEFAULT 0")
                 db.execute(
-                    """UPDATE runs SET trace_bytes = coalesce(
-                       (SELECT sum(length(CAST(event AS BLOB))) FROM events WHERE run_id=runs.id), 0)"""
+                    f"UPDATE runs SET trace_bytes = {_EVENT_BYTES}"
                 )
             if "dispatched" not in {row["name"] for row in db.execute("PRAGMA table_info(commands)")}:
                 db.execute("ALTER TABLE commands ADD COLUMN dispatched INTEGER NOT NULL DEFAULT 0")
@@ -306,18 +381,25 @@ class Ledger:
         return run
 
     def assign(self, revision: str, ref: str, target: str, image: str, *,
-               from_revision: str | None = None) -> None:
+               from_revision: str | None = None,
+               parts: list[tuple[str, str, int, int]] | None = None) -> None:
+        """Assign an image. `parts` lists the (part, sha256, offset, size) it was built from."""
         with self._db() as db:
-            self._assign(db, revision, ref, target, image, from_revision)
+            self._assign(db, revision, ref, target, image, from_revision, parts=parts)
 
     @staticmethod
-    def _assign(db, revision, ref, target, image, from_revision, provenance=None):
+    def _assign(db, revision, ref, target, image, from_revision, provenance=None, parts=None):
         _hex(revision, 32)
         _hex(image, 64)
         if from_revision is not None:
             _hex(from_revision, 32)
         if not ref or not target:
             raise ValueError("ref and target are required")
+        parts = parts or []
+        for part, sha256, offset, size in parts:
+            _check_build_part(part, sha256, size)
+            if type(offset) is not int or offset < 0:
+                raise ValueError("invalid build part offset")
         db.execute("INSERT OR REPLACE INTO assignments VALUES (?, ?, ?, ?)", (revision, ref, target, image))
         provenance = provenance or {}
         db.execute(
@@ -326,6 +408,8 @@ class Ledger:
                VALUES (?, ?, ?, ?, ?, {", ".join("?" for _ in _PROVENANCE_COLUMNS)})""",
             (revision, ref, image, time.time(), from_revision, *(provenance.get(key) for key in _PROVENANCE_COLUMNS)),
         )
+        db.executemany("INSERT OR REPLACE INTO build_parts (image,part,sha256,offset,size) VALUES (?,?,?,?,?)",
+                       [(image, *part) for part in parts])
 
     def adopt(self, revision, ref, target, image, scenarios: list[dict], *,
               from_revision, provenance: dict | None = None) -> None:
@@ -622,21 +706,46 @@ class Ledger:
             db.execute("UPDATE runs SET trace_bytes=trace_bytes+? WHERE id=?", (size, run_id))
             db.execute("UPDATE work SET last_seq=? WHERE run_id=?", (count + len(texts), run_id))
 
-    def record(self, run_id: str, events: list[dict], serial: bytes) -> None:
-        """Add to the record of a run that is no evidence. Its events come in the order of time, and it has no fixed size."""
+    def record(self, run_id: str, events: list[dict], serial: bytes, *, capacity: Capacity | None = None) -> None:
+        """Add to the record of a run. Its events come in the order of time. Without a capacity it has no fixed size.
+
+        Raises CapacityReached, and adds nothing, if the events do not fit."""
         if len(events) > MAX_BATCH_EVENTS or not isinstance(serial, bytes):
             raise ValueError("invalid batch")
         texts = [_json(event) for event in events]
+        size = sum(len(text.encode()) for text in texts)
         with self._db() as db:
-            if _known(db, run_id)["status"] != "running":
+            run = _known(db, run_id)
+            if run["status"] != "running":
                 raise ValueError("run is not running")
             works.ensure(db, run_id)
+            if capacity is not None and works.row_of(db, run_id)["last_seq"] + len(texts) > capacity.events:
+                raise CapacityReached("event capacity reached")
+            if capacity is not None and run["trace_bytes"] + size > capacity.trace_bytes:
+                raise CapacityReached("trace capacity reached")
             if texts:
                 records.add_events(db, run_id, texts, events)
-                db.execute("UPDATE runs SET trace_bytes=trace_bytes+? WHERE id=?",
-                           (sum(len(text.encode()) for text in texts), run_id))
-            if serial:
+                db.execute("UPDATE runs SET trace_bytes=trace_bytes+? WHERE id=?", (size, run_id))
+            if serial and capacity is None:
                 records.add_serial(db, run_id, serial)
+            elif serial:
+                records.add_beginning(db, run_id, serial, records.printed_bytes(db, run_id) + len(serial))
+
+    def keep_last_serial(self, run_id: str, last: LastSerial) -> None:
+        """Add what a failed run printed last. Of evidence only the beginning of the output is kept.
+
+        If a piece before it was lost, only the size of the whole output is noted."""
+        with self._db() as db:
+            run = _known(db, run_id)
+            if run["status"] != "running":
+                raise ValueError("run is not running")
+            works.ensure(db, run_id)
+            beginning = b""
+            if run["kind"] == "qualification":
+                beginning = last.data if last.start == records.printed_bytes(db, run_id) else b""
+            elif last.data and last.start == records.serial_bytes(db, run_id):
+                records.add_serial(db, run_id, last.data)
+            records.add_beginning(db, run_id, beginning, last.printed)
 
     def trace(self, run_id: str, after: int = 0, limit: int = MAX_PAGE_EVENTS) -> dict:
         with self._read() as db:
@@ -712,7 +821,9 @@ class Ledger:
 
         dropped = db.execute("DELETE FROM commands WHERE run_id=?", (run_id,)).rowcount
         if dropped:
-            db.execute("UPDATE work SET reason=? WHERE run_id=?", (dropped_text(dropped), run_id))
+            work, note = works.row_of(db, run_id), dropped_text(dropped)
+            reason = f"{work['reason']} {note}" if work is not None and work["reason"] else note
+            db.execute("UPDATE work SET reason=? WHERE run_id=?", (reason, run_id))
 
     @staticmethod
     def _end(db, run, status: str, checks: list[dict], engine: str, now: float | None = None) -> None:
@@ -812,28 +923,14 @@ class Ledger:
     def disposable(self) -> list[dict]:
         """List completed non-evidence runs and their retained content estimate."""
         with self._db() as db:
-            rows = db.execute(
-                "SELECT id,kind,scenario,ref,trace_bytes FROM runs "
-                "WHERE kind IN ('experiment','start','live') AND status NOT IN ('queued','running') "
-                "ORDER BY seq"
-            ).fetchall()
-            result = []
-            for row in rows:
-                serial = records.serial_bytes(db, row["id"])
-                if not serial:
-                    old = db.execute("SELECT length(content) FROM serial WHERE run_id=?", (row["id"],)).fetchone()
-                    serial = old[0] if old else 0
-                result.append({"id": row["id"], "kind": row["kind"], "scenario": json.loads(row["scenario"])["id"],
-                               "ref": row["ref"], "estimated_bytes": row["trace_bytes"] + serial})
-            return result
+            return _disposable(db)
 
     def clear_selected(self, ids: list[str]) -> int:
         """Remove the whole selection only if every run remains disposable."""
         with self._db() as db:
             for run_id in ids:
                 row = db.execute(
-                    "SELECT 1 FROM runs WHERE id=? AND kind IN ('experiment','start','live') "
-                    "AND status NOT IN ('queued','running')", (run_id,)
+                    f"SELECT 1 FROM runs WHERE id=? AND {IS_DISPOSABLE}", (run_id,)
                 ).fetchone()
                 if row is None:
                     raise ValueError("run is missing or protected")
@@ -894,8 +991,7 @@ class Ledger:
                         stat = path.stat()
                         files.append((stat.st_mtime, path.name, path))
             rows = db.execute(
-                "SELECT id FROM runs WHERE kind IN ('experiment','start','live') AND status NOT IN ('queued','running') "
-                "ORDER BY coalesce(finished, claimed, 0), seq"
+                f"SELECT id FROM runs WHERE {IS_DISPOSABLE} ORDER BY coalesce(finished, claimed, 0), seq"
             ).fetchall()
 
             freed = 0
@@ -905,11 +1001,7 @@ class Ledger:
                 freed = before - self._retained_bytes(db)
                 if freed >= needed:
                     break
-            protected = {row[0] for row in db.execute(
-                "SELECT image FROM assignments WHERE revision=? UNION "
-                "SELECT image FROM runs WHERE status IN ('queued','running') UNION "
-                "SELECT image FROM runs WHERE kind='qualification' AND revision=?", (revision, revision)
-            )}
+            protected = _protected_images(db, revision)
             selected = []
             expected = freed
             remaining = {}
@@ -921,9 +1013,7 @@ class Ledger:
                 if expected < needed and name not in protected:
                     info = path.stat()
                     key = (info.st_dev, info.st_ino)
-                    # Another project's image of the same owner, or one with a second name here, frees nothing when removed.
-                    is_shared = key in shared_inodes if shared_inodes is not None else info.st_nlink > 1
-                    if is_shared:
+                    if _is_shared(info, shared_inodes):
                         continue
                     remaining[key] -= 1
                     selected.append(path)
@@ -941,17 +1031,22 @@ class Ledger:
                 continue
             key = (info.st_dev, info.st_ino)
             remaining[key] = remaining.get(key, 0) + 1
+        unlinked_digests = []
         for path in selected:
             try:
                 info = path.stat()
                 path.unlink()
             except OSError:
                 continue
+            unlinked_digests.append(path.name)
             key = (info.st_dev, info.st_ino)
             remaining[key] -= 1
             if (key not in shared_inodes and remaining[key] == 0
                     if shared_inodes is not None else info.st_nlink <= 1):
                 freed += info.st_size
+        if unlinked_digests:
+            with self._db() as db:
+                db.executemany("DELETE FROM build_parts WHERE image=?", [(digest,) for digest in unlinked_digests])
         return freed
 
     def pending(self) -> int:
@@ -1084,6 +1179,79 @@ class Reader:
             raise KeyError("run not found")
         with _reading(self.path, timeout=5) as db:
             yield db
+
+    def _read_with_timeout(self, timeout: float = 0.5):
+        return _reading(self.path, timeout=timeout)
+
+    def find_build_part(self, part: str, sha256: str, size: int, *, timeout: float = 0.5) -> list[dict]:
+        """The stored images that contain this part, and where."""
+        _check_build_part(part, sha256, size)
+        if not self.path.exists():
+            return []
+        with self._read_with_timeout(timeout) as db:
+            if not _has_table(db, "build_parts"):
+                return []
+            return [dict(row) for row in db.execute(
+                "SELECT image,offset,size FROM build_parts WHERE part=? AND sha256=? AND size=? ORDER BY image",
+                (part, sha256, size))]
+
+    def find_assembled_image(self, boot_sha: str, part_sha: str, app_sha: str, *, timeout: float = 0.5) -> list[str]:
+        """The stored images that were built from exactly these three parts."""
+        for digest in (boot_sha, part_sha, app_sha):
+            _hex(digest, 64)
+        if not self.path.exists():
+            return []
+        with self._read_with_timeout(timeout) as db:
+            if not _has_table(db, "build_parts"):
+                return []
+            return [row["image"] for row in db.execute(
+                """SELECT boot.image FROM build_parts boot
+                   JOIN build_parts partitions ON partitions.image=boot.image AND partitions.part='partitions'
+                   JOIN build_parts firmware ON firmware.image=boot.image AND firmware.part='firmware'
+                   WHERE boot.part='bootloader' AND boot.sha256=? AND partitions.sha256=? AND firmware.sha256=?
+                   ORDER BY boot.image""", (boot_sha, part_sha, app_sha))]
+
+    def reclaimable_upper_bound(self, revision: str,
+                                shared_inodes: set[tuple[int, int]] | None = None) -> tuple[int, int]:
+        """An estimate of the most bytes `Ledger.reclaim` can free, and the number of images it can remove."""
+        db_upper_bytes, images_bytes, image_count = self.reclaimable_breakdown(revision, shared_inodes)
+        return db_upper_bytes + images_bytes, image_count
+
+    def reclaimable_breakdown(self, revision: str,
+                              shared_inodes: set[tuple[int, int]] | None = None) -> tuple[int, int, int]:
+        """The most bytes that `Ledger.reclaim` can free from runs, those of images, and the number of these images."""
+        _hex(revision, 32)
+        if not self.path.exists():
+            return 0, *self._removable_images(set(), shared_inodes)
+        with self._db() as db:
+            return self._disposable_bytes(db), *self._removable_images(_protected_images(db, revision), shared_inodes)
+
+    def _disposable_bytes(self, db) -> int:
+        has_trace_bytes = any(row["name"] == "trace_bytes" for row in db.execute("PRAGMA table_info(runs)"))
+        # A ledger of an older version has no such column, and a reader does not add it.
+        trace_bytes = "trace_bytes" if has_trace_bytes else _EVENT_BYTES
+        runs = db.execute(f"SELECT id,{trace_bytes} AS trace_bytes FROM runs WHERE {IS_DISPOSABLE}").fetchall()
+        estimate = sum(2 * (run["trace_bytes"] + _serial_size(db, run["id"]))
+                       + EVENT_OVERHEAD_BYTES * _event_count(db, run["id"]) + RUN_OVERHEAD_BYTES for run in runs)
+        return min(max(0, Ledger._retained_usage(db, self.root)[0]), estimate)
+
+    def _removable_images(self, protected: set[str], shared_inodes: set[tuple[int, int]] | None) -> tuple[int, int]:
+        """The bytes and names of the images that nothing keeps. One protected name keeps all names of an inode."""
+        images = self.root / "images"
+        if not images.is_dir():
+            return 0, 0
+        sizes, kept, names = {}, set(), []
+        for path in images.iterdir():
+            if not path.is_file() or path.is_symlink():
+                continue
+            info = path.stat()
+            key = (info.st_dev, info.st_ino)
+            sizes[key] = info.st_size
+            names.append(key)
+            if path.name in protected or _is_shared(info, shared_inodes):
+                kept.add(key)
+        return (sum(size for key, size in sizes.items() if key not in kept),
+                sum(key not in kept for key in names))
 
     def snapshot(self, revision: str) -> dict:
         _hex(revision, 32)

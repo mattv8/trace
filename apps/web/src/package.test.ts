@@ -1,32 +1,14 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createElement } from 'react'
-import { renderToStaticMarkup } from 'react-dom/server'
-import { Package } from './Package.tsx'
-import { copyLabel, engineeringDecisionCount, filterRevisionGroups, groupBlockers, groupJobFiles, historyFiles, jobTag, packagePath, packageRunGuard, packageView, pathStepTone, revalidatePackageView, revisionFiles, stepDetail } from './package'
-import type { PackageView } from './package'
-import type { ChipsAnswer, ChipsState } from './chips'
+import { describe, expect, it } from 'vitest'
+import { canDisclosePackageBuild, copyLabel, filterRevisionGroups, groupJobFiles, hasFailedFirmware, hasLivePreBuildBlockers, historyFiles, packageActions, packageBlockers, packageRunGuard, packageView, passedChecks, releaseBlockerCount, requiresFirstArticleApproval, revalidatePackageView, revisionFiles, stepDetail } from './package'
+import type { ProjectReview, ReviewItem } from './engineeringReview'
 import type { FirmwareQualification } from './firmwareLive'
-import type { Gate, GateStep, GateStepId, Job, Project } from './types'
-import { createApi } from './api'
-import { initialChipsState } from './chips'
-import type { ChipsActions } from './useChips'
+import type { Finding, FirstArticle, Gate, GateStep, GateStepId, Job, Project } from './types'
 
 // Realistic API shape: history is newest-first, history[0] is current, project.revision is the selected one.
 const current = 'a'.repeat(40)
 const older = 'b'.repeat(40)
 const stepIds: GateStepId[] = ['checks', 'simulation', 'firmware', 'pcbway_rules', 'review_package', 'submission_package']
 const shortCurrent = current.slice(0, 12)
-
-it('counts only explicitly classified checks decisions', () => {
-  const action = { step: 'checks', action: 'Review', code: 'x', count: 1 }
-  expect(engineeringDecisionCount([
-    { ...action, source_kind: 'decision' },
-    { ...action, source_kind: 'kicad', evidence_id: 'native' },
-    { ...action, evidence_id: 'legacy' },
-    action,
-    { ...action, step: 'simulation', source_kind: 'decision' },
-  ])).toBe(1)
-})
 
 describe('stepDetail', () => {
   const baseStep = { id: 'simulation' as const, label: 'Simulation', status: 'skipped' as const, detail: '' }
@@ -127,8 +109,6 @@ describe('first-article package', () => {
     const view = packageView(project([source]))
     expect(view).toMatchObject({ state: 'eligible', release: 'first_article', submissionFiles: [archive], exploratory: ['uncorrelated'], excluded: ['H1'] })
     expect(view.summary.toLowerCase()).toContain('first article')
-    expect(jobTag(source, view)).toBe('first article')
-    expect(revisionFiles([source], current, view).groups.find(group => group.id === 'manufacturing')?.tag).toBe('first article')
   })
 
   it.each([
@@ -148,7 +128,7 @@ describe('first-article package', () => {
     expect(packageView(project([source])).reviewFiles).toEqual(['pcbway-review.zip'])
     expect(historyFiles(source)).not.toContain(archive)
     expect(historyFiles(job({ files: [archive] }))).toEqual([])
-    expect(revisionFiles([source], current, null).groups.flatMap(group => group.files.map(file => file.name))).not.toContain(archive)
+    expect(revisionFiles([source], current).groups.flatMap(group => group.files.map(file => file.name))).not.toContain(archive)
   })
 
   it('never exposes prototype archives from a production gate', () => {
@@ -176,7 +156,7 @@ describe('revision files', () => {
       job({ id: 'new', kind: 'preview', status: 'partial', files: ['pcb.svg', 'schematic.svg', 'pcbway-submission.zip'] }),
       job({ id: 'old', kind: 'preview', status: 'failed', files: ['pcb.svg', 'board.glb', 'pcb-F_Cu.svg'] }),
     ]
-    const result = revisionFiles(jobs, current, null)
+    const result = revisionFiles(jobs, current)
     expect(result).toEqual({ revision: current, fallback: false, pending: false, failedRuns: [], groups: [
       { id: 'design', label: 'Design & 3D', defaultFolded: false, status: 'failed', files: [{ name: 'pcb.svg', jobId: 'new' }, { name: 'schematic.svg', jobId: 'new' }, { name: 'board.glb', jobId: 'old' }] },
       { id: 'layers', label: 'PCB layers', defaultFolded: true, status: 'failed', files: [{ name: 'pcb-F_Cu.svg', jobId: 'old' }] },
@@ -186,42 +166,32 @@ describe('revision files', () => {
   it.each(['failed', 'partial', 'running', 'queued', 'ready'] as const)('orders severity with %s as worst', status => {
     const order = ['failed', 'partial', 'running', 'queued', 'ready'] as const
     const jobs = order.slice(order.indexOf(status)).map((value, i) => job({ id: value, status: value, files: [`file${i}.png`] }))
-    expect(revisionFiles(jobs, current, null).groups[0].status).toBe(status)
+    expect(revisionFiles(jobs, current).groups[0].status).toBe(status)
   })
 
   it('falls back to all runs of the newest revision with visible files while retaining pending', () => {
     const jobs = [job({ status: 'running', files: ['pcbway-submission.zip'] }), job({ id: 'old1', revision: older, files: ['pcb.svg'] }), job({ id: 'old2', revision: older, files: ['schematic.svg'] })]
-    expect(revisionFiles(jobs, current, null)).toMatchObject({ revision: older, fallback: true, pending: true, groups: [{ files: [{ name: 'pcb.svg', jobId: 'old1' }, { name: 'schematic.svg', jobId: 'old2' }] }] })
-    expect(revisionFiles([job({ status: 'queued', files: [] })], current, null)).toEqual({ revision: current, fallback: false, pending: true, groups: [], failedRuns: [] })
-    expect(revisionFiles([], current, null)).toEqual({ revision: current, fallback: false, pending: false, groups: [], failedRuns: [] })
-    expect(revisionFiles([job({ status: 'ready', files: [] }), job({ status: 'running', files: [] })], current, null).pending).toBe(false)
-  })
-
-  it('tags only manufacturing sources and treats mixed manufacturing sources as review only', () => {
-    const eligible = { ...packageView(project([])), state: 'eligible' as const, jobId: 'one' }
-    const one = job({ id: 'one', files: ['board.gbr'] })
-    const two = job({ id: 'two', files: ['board.drl'] })
-    expect(revisionFiles([one], current, eligible).groups[0].tag).toBe('submission')
-    expect(revisionFiles([one, two], current, eligible).groups[0].tag).toBe('review only')
-    expect(revisionFiles([one], current, null).groups[0].tag).toBeUndefined()
-    expect(revisionFiles([{ ...one, kind: 'preview' }], current, eligible).groups[0].tag).toBeUndefined()
+    expect(revisionFiles(jobs, current)).toMatchObject({ revision: older, fallback: true, pending: true, groups: [{ files: [{ name: 'pcb.svg', jobId: 'old1' }, { name: 'schematic.svg', jobId: 'old2' }] }] })
+    expect(revisionFiles([job({ status: 'queued', files: [] })], current)).toEqual({ revision: current, fallback: false, pending: true, groups: [], failedRuns: [] })
+    expect(revisionFiles([], current)).toEqual({ revision: current, fallback: false, pending: false, groups: [], failedRuns: [] })
+    expect(revisionFiles([job({ status: 'ready', files: [] }), job({ status: 'running', files: [] })], current).pending).toBe(false)
   })
 
   it('reports only newest failed runs of each kind that contribute no files', () => {
     const failed = job({ id: 'failed', kind: 'preview', status: 'failed', files: [] })
     const ready = job({ id: 'ready', kind: 'preview', files: ['pcb.svg'] })
-    const result = revisionFiles([failed, ready], current, null)
+    const result = revisionFiles([failed, ready], current)
     expect(result.failedRuns).toEqual(['preview'])
     expect(result.groups[0]).toMatchObject({ status: 'ready', files: [{ name: 'pcb.svg', jobId: 'ready' }] })
-    expect(revisionFiles([{ ...failed, files: ['pcb.svg'] }, ready], current, null).failedRuns).toEqual([])
-    expect(revisionFiles([{ ...failed, kind: 'manufacturing' }, ready], current, null).failedRuns).toEqual(['manufacturing'])
-    expect(revisionFiles([{ ...failed, revision: older }, ready], current, null).failedRuns).toEqual([])
-    expect(revisionFiles([ready, failed], current, null).failedRuns).toEqual([])
-    expect(revisionFiles([failed, { ...failed, id: 'm', kind: 'manufacturing' }], current, null).failedRuns).toEqual(['preview', 'manufacturing'])
+    expect(revisionFiles([{ ...failed, files: ['pcb.svg'] }, ready], current).failedRuns).toEqual([])
+    expect(revisionFiles([{ ...failed, kind: 'manufacturing' }, ready], current).failedRuns).toEqual(['manufacturing'])
+    expect(revisionFiles([{ ...failed, revision: older }, ready], current).failedRuns).toEqual([])
+    expect(revisionFiles([ready, failed], current).failedRuns).toEqual([])
+    expect(revisionFiles([failed, { ...failed, id: 'm', kind: 'manufacturing' }], current).failedRuns).toEqual(['preview', 'manufacturing'])
   })
 
   it('filters groups case-insensitively while preserving group metadata', () => {
-    const groups = revisionFiles([job({ kind: 'preview', files: ['pcb.svg', 'schematic.svg', 'pcb-F_Cu.svg', 'drc.json'] })], current, null).groups
+    const groups = revisionFiles([job({ kind: 'preview', files: ['pcb.svg', 'schematic.svg', 'pcb-F_Cu.svg', 'drc.json'] })], current).groups
     const one = filterRevisionGroups(groups, ' SCHEMATIC ')
     expect(one).toHaveLength(1)
     expect(one[0].files.map(file => file.name)).toEqual(['schematic.svg'])
@@ -230,100 +200,14 @@ describe('revision files', () => {
     expect(across[1]).toMatchObject({ defaultFolded: true, status: 'ready', files: [{ name: 'pcb-F_Cu.svg' }] })
     expect(filterRevisionGroups(groups, 'missing')).toEqual([])
     expect(filterRevisionGroups(groups, '  ')).toBe(groups)
-    const tagged = [{ ...groups[0], tag: 'review only', status: 'partial' as const }]
-    expect(filterRevisionGroups(tagged, 'pcb')[0]).toMatchObject({ tag: 'review only', status: 'partial', defaultFolded: false })
+    const partial = [{ ...groups[0], status: 'partial' as const }]
+    expect(filterRevisionGroups(partial, 'pcb')[0]).toMatchObject({ status: 'partial', defaultFolded: false })
   })
 
   it('uses a visible failed status for an unexpected source status', () => {
     const unexpected = job({ status: 'unknown' as Job['status'], files: ['pcb.svg'] })
-    expect(revisionFiles([unexpected], current, null).groups[0].status).toBe('failed')
+    expect(revisionFiles([unexpected], current).groups[0].status).toBe('failed')
   })
-})
-
-describe('package path', () => {
-  const view = packageView(project([]))
-  const answer: ChipsAnswer = { revision: current, catalog: { label: '', version: null, available: true }, suppliers: [], stated: [], accepted: [], open: [] }
-  const openChip: ChipsAnswer['open'][number] = { ref: 'U1', mpn: null, value: null, can_declare: true, found: null, statement: null, note: null }
-  const acceptedChip: ChipsAnswer['accepted'][number] = { ref: 'U2', mpn: '', catalog: '', version: null, category: '', entry: '', description: null, source: '' }
-  const statedChip: ChipsAnswer['stated'][number] = { ref: 'U3', mpn: '', reason: '', source: '' }
-  const qualification: FirmwareQualification = { status: 'pass', rows: [], blockers: [], fingerprint: '', can_review: false }
-  const firmware = { qualification: null, error: '' }
-  const chips: Pick<ChipsState, 'load' | 'answer'> = { load: 'ready', answer }
-
-  it('returns four ordered steps with their labels and default open states', () => {
-    expect(packagePath(view, firmware, chips)).toEqual([
-      { id: 'chips', label: 'Chips without firmware', state: 'none', word: 'None', open: false },
-      { id: 'firmware', label: 'Firmware qualification', state: 'todo', word: 'Loading…', open: false },
-      { id: 'run', label: 'Checks', state: 'todo', word: 'Not run', open: false },
-      { id: 'files', label: 'Package files', state: 'locked', word: 'Not built', open: false },
-    ])
-  })
-
-  it.each([
-    [{ load: 'error', answer }, { state: 'fail', word: 'Error', open: true }],
-    [{ load: 'loading', answer }, { state: 'todo', word: 'Checking…', open: false }],
-    [{ load: 'ready', answer: null }, { state: 'todo', word: 'Checking…', open: false }],
-    [{ load: 'ready', answer: { ...answer, open: [openChip] as ChipsAnswer['open'], accepted: [acceptedChip] as ChipsAnswer['accepted'] } }, { state: 'attention', word: '1 open', open: true }],
-    [{ load: 'ready', answer: { ...answer, accepted: [acceptedChip] as ChipsAnswer['accepted'], stated: [statedChip] as ChipsAnswer['stated'] } }, { state: 'done', word: '2 accepted', open: false }],
-    [{ load: 'ready', answer }, { state: 'none', word: 'None', open: false }],
-  ] as const)('classifies chips %#', (input, expected) => {
-    expect(packagePath(view, firmware, input)[0]).toEqual({ id: 'chips', label: 'Chips without firmware', ...expected })
-  })
-
-  it.each([
-    [{ qualification, error: 'failed' }, { state: 'fail', word: 'Error', open: true }],
-    [{ qualification: null, error: '' }, { state: 'todo', word: 'Loading…', open: false }],
-    [{ qualification, error: '' }, { state: 'done', word: 'Pass', open: false }],
-    [{ qualification: { ...qualification, status: 'not-applicable' }, error: '' }, { state: 'none', word: 'Not applicable', open: false }],
-    [{ qualification: { ...qualification, status: 'exception' }, error: '' }, { state: 'attention', word: 'Eligible with exceptions', open: true }],
-    [{ qualification: { ...qualification, status: 'blocked' }, error: '' }, { state: 'attention', word: 'Blocked', open: true }],
-  ] as const)('classifies firmware %#', (input, expected) => {
-    expect(packagePath(view, input, chips)[1]).toEqual({ id: 'firmware', label: 'Firmware qualification', ...expected })
-  })
-
-  it.each([
-    [{ state: 'idle', blockers: [] }, { state: 'todo', word: 'Not run', open: false }],
-    [{ state: 'running', blockers: [] }, { state: 'running', word: 'Running…', open: true }],
-    [{ state: 'blocked', blockers: [] }, { state: 'fail', word: 'Blocked', open: true }],
-    [{ state: 'blocked', blockers: [{ code: 'x', message: 'x', step: 'checks' }] }, { state: 'fail', word: 'Blocked', count: 1, open: true }],
-    [{ state: 'stale', blockers: [] }, { state: 'attention', word: 'Stale', open: true }],
-    [{ state: 'eligible', blockers: [] }, { state: 'done', word: 'Pass', open: false }],
-  ] as const)('classifies checks %#', (input, expected) => {
-    expect(packagePath({ ...view, state: input.state, blockers: [...input.blockers] }, firmware, chips)[2]).toEqual({ id: 'run', label: 'Checks', ...expected })
-  })
-
-  it.each([
-    [[], [], { state: 'locked', word: 'Not built', open: false }],
-    [[], ['review'], { state: 'attention', word: 'Review only', count: 1, open: true }],
-    [['submission'], ['review'], { state: 'done', word: 'Ready', count: 2, open: true }],
-    [['submission'], [], { state: 'done', word: 'Ready', count: 1, open: true }],
-  ])('classifies package files %#', (submissionFiles, reviewFiles, expected) => {
-    expect(packagePath({ ...view, submissionFiles: submissionFiles as string[], reviewFiles: reviewFiles as string[] }, firmware, chips)[3]).toEqual({ id: 'files', label: 'Package files', ...expected })
-  })
-
-  it.each([
-    ['done', 'pass'], ['attention', 'warning'], ['fail', 'fail'],
-    ['running', 'info'], ['todo', 'neutral'], ['locked', 'neutral'], ['none', 'neutral'],
-  ] as const)('maps %s to %s', (state, tone) => {
-    expect(pathStepTone(state)).toBe(tone)
-  })
-})
-
-function render(data: Project, view: PackageView = packageView(data), requestedRevision = data.revision) {
-  return renderToStaticMarkup(createElement(Package, {
-    project: data, api: createApi(''), firmware: { qualification: null, error: '', reload: () => {} },
-    chips: { state: initialChipsState, actions: {} as ChipsActions }, view, requestedRevision, busy: false, onRun: () => {}, onDownload: () => {}, onSelectRef: () => {},
-  }))
-}
-
-it('shows all grouped action references and details', () => {
-  const data = project([])
-  const view = packageView(data)
-  const html = render(data, { ...view, actions: [{ step: 'checks', code: 'decision', action: 'Review', count: 2, refs: ['U1', 'U2'], details: ['First detail', 'Second detail'] }] })
-  expect(html).toContain('Show U1 on PCB')
-  expect(html).toContain('Show U2 on PCB')
-  expect(html).toContain('First detail')
-  expect(html).toContain('Second detail')
 })
 
 function blockedGate(overrides: Partial<Gate> = {}): Gate {
@@ -334,8 +218,6 @@ function blockedGate(overrides: Partial<Gate> = {}): Gate {
     ...overrides,
   })
 }
-
-afterEach(() => { vi.restoreAllMocks() })
 
 describe('revision selection', () => {
   it('treats history[0] as current when an older revision is selected', () => {
@@ -349,13 +231,6 @@ describe('revision selection', () => {
     expect(guard.reason).toContain('older revision')
   })
 
-  it('does not link blocker refs when the result is stale', () => {
-    const data = project([job({ gate: blockedGate({ revision: older, steps: stepIds.map((id) => step(id, { revision: older })) }) })])
-    const html = render(data)
-    expect(data.revision).toBe(current)
-    expect(html).toContain('U1')
-    expect(html).not.toContain('Show U1 on PCB')
-  })
 })
 
 describe('latest manufacturing job', () => {
@@ -380,7 +255,6 @@ describe('latest manufacturing job', () => {
     expect(view.state).toBe('eligible')
     expect(view.jobId).toBe('job-1')
     expect(view.submissionFiles).toEqual(['pcbway-submission.zip'])
-    expect(render(data)).toContain('data-package-state="eligible"')
   })
 
   it('ignores a newer historical finished job and keeps the current eligible result', () => {
@@ -419,11 +293,12 @@ describe('latest manufacturing job', () => {
 })
 
 describe('eligibility', () => {
-  it('treats a withheld submission as a consequence of upstream blockers', () => {
+  it('does not count a withheld submission as another blocker', () => {
     const steps = stepIds.map(id => step(id, id === 'submission_package' ? { status: 'skipped' } : {}))
     const view = packageView(project([job({ status: 'partial', files: ['pcbway-review.zip'], gate: blockedGate({ steps, submission_files: [] }) })]))
     expect(view.blockers.map(item => item.code)).toEqual(['pcbway_gap'])
-    expect(view.consequences?.map(item => item.code)).toEqual(['submission_withheld'])
+    expect(view.summary).toBe('Blocked')
+    expect(JSON.stringify([view.summary, view.blockers, view.actions])).not.toContain('pcbway-review.zip')
   })
 
   it('flags a missing eligible submission as inconsistent', () => {
@@ -440,33 +315,49 @@ describe('eligibility', () => {
     ]
     const view = packageView(project([job({ gate: blockedGate({ blockers, steps: stepIds.map(id => step(id)) }) })]))
     expect(view.actions).toHaveLength(2)
-    expect(view.actions?.[0]).toMatchObject({ refs: ['U1', 'U2'], details: ['First detail', 'Second detail'] })
+    expect(view.actions?.[0]).toMatchObject({ refs: ['U1', 'U2'], details: ['First detail', 'Second', 'Second detail'] })
+    expect(view.summary).toBe('Blocked')
   })
 
-  it('displays native checks and skipped qualification evidence', () => {
-    const steps = stepIds.map(id => step(id, id === 'simulation' ? { status: 'skipped', skipped: [{ cause: 'Approval missing', cases: ['start/nominal', 'start/hot', 'start/cold'] }] } : {}))
-    const data = project([job({ gate: blockedGate({ steps, native_checks: { state: 'unknown', erc: null, drc: null, parity: null } }) })])
-    const html = render(data)
-    expect(html).toContain('data-gate-part="kicad"')
-    expect(html).toContain('>Unknown<')
-    expect(html).toContain('3 release cases not run:')
-    expect(html).toContain('<span class="mono">start/nominal</span>')
-    expect(html).toContain('<span class="mono">start/hot</span> and 1 more')
-    expect(html).toContain('data-gate-detail="checks"')
-    expect(html).toContain('data-gate-detail="skipped"')
-    expect(html).toContain('<span class="badge" data-status="neutral">Not checked</span>')
-    expect(html).toContain('<span class="badge" data-status="warning">Open</span>')
-  })
   it('withholds saved submission until current firmware exactly matches its evidence', () => {
     const evidence = { status: 'pass', rows: [], blockers: [], fingerprint: 'first' } as const
     const data = project([job({ gate: gate({ firmware: evidence }) })])
     const view = packageView(data)
-    expect(revalidatePackageView(data, view, null).submissionFiles).toEqual([])
-    expect(revalidatePackageView(data, view, { ...evidence, rows: [], blockers: [], fingerprint: 'changed', can_review: false }).submissionFiles).toEqual([])
-    expect(revalidatePackageView(data, view, { ...evidence, rows: [], blockers: [], fingerprint: 'changed', can_review: false }).steps.find(item => item.id === 'firmware')?.status).toBe('stale')
-    expect(revalidatePackageView(data, view, { ...evidence, status: 'exception', rows: [], blockers: [], can_review: false }).submissionFiles).toEqual([])
-    expect(revalidatePackageView(data, view, { ...evidence, rows: [], blockers: [], can_review: true }).submissionFiles).toEqual(['pcbway-submission.zip'])
+    const revalidated = (qualification: FirmwareQualification | null, error = '') => revalidatePackageView(data, view, { qualification, error })
+    const loaded: FirmwareQualification = { ...evidence, rows: [], blockers: [], can_review: true }
+    expect(revalidated(loaded)).toBe(view)
+    for (const changed of [{ ...loaded, fingerprint: 'changed' }, { ...loaded, status: 'exception' as const }]) {
+      expect(revalidated(changed)).toMatchObject({ state: 'blocked', submissionFiles: [], blockers: [{ code: 'firmware_changed' }] })
+      expect(revalidated(changed).steps.find(item => item.id === 'firmware')?.status).toBe('stale')
+    }
+    expect(revalidated(null, 'Offline')).toMatchObject({ state: 'blocked', submissionFiles: [], summary: 'Could not check the current firmware qualification.' })
   })
+
+  it('withholds the submission without a blocker while the firmware state loads', () => {
+    const data = project([job({ gate: gate() })])
+    const view = revalidatePackageView(data, packageView(data), { qualification: null, error: '' })
+    expect(view).toMatchObject({ state: 'eligible', checkingFirmware: true, submissionFiles: [], blockers: [] })
+    expect(releaseBlockerCount({ ...noBlockers, view, review: reviewOf([]) })).toBe(0)
+    expect(passedChecks({ ...noBlockers, view, review: null })).not.toContain('Firmware runs passed, emulated')
+  })
+
+  it('accepts skipped firmware, because firmware runs are optional', () => {
+    const steps = stepIds.map(id => step(id, id === 'firmware' ? { status: 'skipped', detail: 'Optional — no failed firmware runs.' } : {}))
+    const view = packageView(project([job({ gate: gate({ steps }) })]))
+    expect(view.state).toBe('eligible')
+    expect(view.submissionFiles).toEqual(['pcbway-submission.zip'])
+  })
+
+  it.each(stepIds.filter(id => id !== 'firmware'))('does not accept a skipped %s step', id => {
+    const steps = stepIds.map(other => step(other, other === id ? { status: 'skipped' } : {}))
+    expect(packageView(project([job({ gate: gate({ steps }) })])).state).toBe('blocked')
+  })
+
+  it.each(['fail', 'stale', 'unverified'] as const)('does not accept a firmware step that is %s', status => {
+    const steps = stepIds.map(id => step(id, id === 'firmware' ? { status } : {}))
+    expect(packageView(project([job({ gate: gate({ steps }) })])).state).toBe('blocked')
+  })
+
   it('withholds submission when firmware qualification is missing', () => {
     const steps = stepIds.filter(id => id !== 'firmware').map(id => step(id))
     const view = packageView(project([job({ gate: gate({ steps }) })]))
@@ -526,7 +417,7 @@ describe('eligibility', () => {
   it('keeps the review ZIP alone and withholds submission on a blocked gate', () => {
     const view = packageView(project([job({ gate: blockedGate({ review_files: ['pcbway-review.zip', 'pcbway-submission.zip'] }) })]))
     expect(view.state).toBe('blocked')
-    expect(view.summary).toBe('Blocked by 1 issue')
+    expect(view.summary).toBe('Blocked')
     expect(view.submissionFiles).toEqual([])
     expect(view.reviewFiles).toEqual(['pcbway-review.zip'])
   })
@@ -541,36 +432,21 @@ describe('guards, history and checks line', () => {
     expect(packageRunGuard(idle, current, false, packageView(idle)).enabled).toBe(true)
   })
 
-  it('never lists the submission ZIP in job history and dedupes files', () => {
-    const eligibleJob = job({ files: ['pcbway-review.zip', 'pcbway-submission.zip', 'pcbway-review.zip'], gate: gate() })
-    expect(historyFiles(eligibleJob)).toEqual(['pcbway-review.zip'])
-    expect(historyFiles(job({ files: ['pcbway-submission.zip'] }))).toEqual([])
-  })
-
-  it('tags manufacturing jobs as submission only when eligible and current', () => {
-    const data = project([job({ gate: gate() })])
-    expect(jobTag(data.jobs[0], packageView(data))).toBe('submission')
-    const blocked = project([job({ gate: blockedGate() })])
-    expect(jobTag(blocked.jobs[0], packageView(blocked))).toBe('review only')
-    expect(jobTag(job({ kind: 'preview' }), packageView(data))).toBeUndefined()
+  it('never lists the package ZIPs in job history and dedupes files', () => {
+    const eligibleJob = job({ files: ['pcbway-review.zip', 'pcbway-submission.zip', 'board.gbr', 'board.gbr'], gate: gate() })
+    expect(historyFiles(eligibleJob)).toEqual(['board.gbr'])
+    expect(historyFiles(job({ files: ['pcbway-submission.zip', 'pcbway-review.zip'] }))).toEqual([])
   })
 
   it('summarises a failed latest run on the Checks tab', () => {
     const data = project([job({ status: 'failed', files: [] })])
     const view = packageView(data)
     expect(view.state).toBe('blocked')
-    expect(view.summary).toBe('Blocked by 1 issue')
+    expect(view.summary).toBe('Blocked')
   })
 })
 
-describe('blockers and copy', () => {
-  it('groups repeated blockers with a count and unique keys', () => {
-    const repeated = { code: 'drc', message: 'Clearance', step: 'checks', ref: 'C1' }
-    const groups = groupBlockers([repeated, repeated, repeated, { ...repeated, ref: 'C2' }])
-    expect(groups.map((group) => [group.blocker.ref, group.count])).toEqual([['C1', 3], ['C2', 1]])
-    expect(new Set(groups.map((group) => group.key)).size).toBe(groups.length)
-  })
-
+describe('copy', () => {
   it('labels copy feedback', () => {
     expect(copyLabel('idle')).toBe('Copy')
     expect(copyLabel('copied')).toBe('Copied')
@@ -578,72 +454,120 @@ describe('blockers and copy', () => {
   })
 })
 
-describe('panel render', () => {
-  it('renders the hooks, list roles and no submit or order wording when eligible', () => {
-    const data = project([job({ gate: gate() })])
-    const html = render(data)
-    for (const hook of ['id="package-panel"', 'id="package-summary"', 'id="package-run"', 'id="package-revision"', 'id="package-steps"', 'id="package-submission"', 'id="package-review"', 'data-gate-step="submission_package"', 'data-file-name="pcbway-submission.zip"', 'data-file-name="pcbway-review.zip"', 'role="list"']) {
-      expect(html).toContain(hook)
-    }
-    expect(html).toContain('Ready for operator review')
-    expect(html).not.toContain('Submit<')
-    expect(html).not.toContain('Order')
+const firmwareRow = (status: string): FirmwareQualification['rows'][number] => ({ ref: 'U1', scenario: 'boot', image: 'i', status, detail: '', exception: null, can_except: false })
+const firmware = (...statuses: string[]): FirmwareQualification => ({ status: 'blocked', rows: statuses.map(firmwareRow), blockers: [], fingerprint: 'f', can_review: false })
+const reviewItem = (overrides: Partial<ReviewItem> = {}) => ({ id: 'power', state: 'open', required: true, disposition: null, findings: [], ...overrides }) as ReviewItem
+const needs = (kind: string) => ({ needs: kind, responsible: 'Lee', action: 'Do it' }) as ReviewItem['disposition']
+const reviewOf = (items: ReviewItem[], kicad: ProjectReview['kicad']['state'] = 'clean') => ({ revision: current, items, kicad: { state: kicad, erc: 0, drc: 0, parity: 0 } }) as unknown as ProjectReview
+const finding = (severity: Finding['severity']) => ({ finding: { severity, code: 'x', message: 'x' }, count: 1 })
+const noBlockers = { review: null, firmware: null, groupedFindings: [] }
+
+describe('pre-build blockers', () => {
+  it('counts any failed firmware row, but no optional or missing run', () => {
+    expect(hasFailedFirmware(null)).toBe(false)
+    expect(hasFailedFirmware(firmware())).toBe(false)
+    expect(hasFailedFirmware(firmware('missing', 'unknown', 'unsupported', 'exception', 'pass'))).toBe(false)
+    expect(hasFailedFirmware(firmware('pass', 'fail'))).toBe(true)
   })
 
-  it('shows the disclaimer before the submission download', () => {
-    const html = render(project([job({ gate: gate() })]))
-    expect(html.indexOf('No order is placed')).toBeLessThan(html.indexOf('data-file-name="pcbway-submission.zip"'))
+  it('stays open while nothing has loaded', () => {
+    expect(hasLivePreBuildBlockers(noBlockers)).toBe(false)
   })
 
-  it('exposes semantic hooks on the submission and review file lists', () => {
-    const html = render(project([job({ gate: gate() })]))
-    expect(html).toContain('id="package-submission-files"')
-    expect(html).toContain('id="package-review-files"')
+  it.each([
+    ['an error finding', { groupedFindings: [finding('error')] }, true],
+    ['a warning finding', { groupedFindings: [finding('warning')] }, false],
+    ['KiCad findings', { review: reviewOf([], 'findings') }, true],
+    ['unknown KiCad results', { review: reviewOf([], 'unknown') }, false],
+    ['an open required item', { review: reviewOf([reviewItem()]) }, true],
+    ['an open item for the designer', { review: reviewOf([reviewItem({ disposition: needs('design') })]) }, true],
+    ['an open built-board item', { review: reviewOf([reviewItem({ disposition: needs('built-board') })]) }, false],
+    ['an open optional item', { review: reviewOf([reviewItem({ required: false })]) }, false],
+    ['a resolved required item', { review: reviewOf([reviewItem({ state: 'resolved' })]) }, false],
+    ['a failed firmware run', { firmware: firmware('fail') }, true],
+    ['a missing firmware run', { firmware: firmware('missing') }, false],
+  ])('judges %s', (_name, overrides, expected) => {
+    expect(hasLivePreBuildBlockers({ ...noBlockers, ...overrides })).toBe(expected)
   })
 
-  it('distinguishes blocker rows that share a code by their content', () => {
-    const first = { code: 'drc_short', message: 'Pad short to GND', step: 'checks', ref: 'U1' }
-    const second = { code: 'drc_short', message: 'Pad short to GND', step: 'checks', ref: 'U2' }
-    const html = render(project([job({ gate: blockedGate({ blockers: [first, second] }) })]))
-    const rows = html.match(/data-blocker-code="drc_short"[^>]*data-blocker-key="[^"]*"/g) ?? []
-    expect(rows).toHaveLength(2)
-    expect(new Set(rows.map((row) => row.match(/data-blocker-key="([^"]*)"/)?.[1])).size).toBe(2)
+  it('discloses the build only without live blockers and without a blocked gate', () => {
+    const idle = packageView(project([]))
+    expect(canDisclosePackageBuild({ view: idle, firmware: null })).toBe(true)
+    expect(canDisclosePackageBuild({ view: { ...idle, state: 'stale' }, firmware: null })).toBe(true)
+    expect(canDisclosePackageBuild({ view: { ...idle, state: 'blocked' }, firmware: null })).toBe(false)
+    expect(canDisclosePackageBuild({ view: idle, firmware: firmware('fail') })).toBe(false)
+  })
+})
+
+describe('package blocker groups', () => {
+  const blockedView = (steps: GateStep[], blockers: Gate['blockers'], overrides: Partial<Gate> = {}) =>
+    packageView(project([job({ gate: blockedGate({ steps, blockers, ...overrides }) })]))
+
+  it('orders the active groups and leaves out what passed or is optional', () => {
+    const steps = stepIds.map(id => step(id, id === 'simulation' || id === 'firmware' ? { status: 'skipped' } : id === 'pcbway_rules' ? { status: 'fail' } : {}))
+    const view = blockedView(steps, [{ code: 'gap', message: 'Gap', step: 'pcbway_rules' }])
+    const checks = { ...noBlockers, view, review: reviewOf([reviewItem()], 'findings'), firmware: firmware('missing') }
+    expect(packageBlockers(checks)).toEqual({ groups: ['kicad', 'review', 'simulation', 'pcbway'], otherActions: [] })
+    expect(packageBlockers({ ...checks, firmware: firmware('fail') }).groups).toContain('firmware')
   })
 
-  it('renders no submission section and no submission file when blocked', () => {
-    const html = render(project([job({ gate: blockedGate({ review_files: ['pcbway-review.zip', 'pcbway-submission.zip'] }) })]))
-    expect(html).toContain('data-blocker-code="pcbway_gap"')
-    expect(html).not.toContain('id="package-submission"')
-    expect(html).not.toContain('pcbway-submission.zip')
+  it('counts one release blocker for each card, and none once a build is offered', () => {
+    const steps = stepIds.map(id => step(id, id === 'simulation' ? { status: 'skipped' } : {}))
+    const gap = { code: 'gap', message: 'Gap', step: 'simulation' }
+    const view = blockedView(steps, [gap, { ...gap, code: 'other', message: 'Other' }])
+    const live = { ...noBlockers, review: reviewOf([reviewItem(), reviewItem({ id: 'second' })], 'findings') }
+    expect(releaseBlockerCount({ ...live, view })).toBe(3)
+    expect(releaseBlockerCount({ ...live, view: { ...view, state: 'idle' } })).toBe(2)
+    expect(releaseBlockerCount({ ...noBlockers, view, review: reviewOf([]) })).toBe(1)
+    expect(releaseBlockerCount({ ...noBlockers, view: { ...view, state: 'idle' }, review: reviewOf([], 'unknown') })).toBe(0)
+    expect(releaseBlockerCount({ ...live, view: { ...view, state: 'eligible' } })).toBe(0)
+    const missing = packageView(project([job({ files: ['pcbway-review.zip'], gate: gate() })]))
+    expect(releaseBlockerCount({ ...noBlockers, view: missing, review: reviewOf([]) })).toBe(1)
   })
 
-  it('running shows no invented progress counts or dimming', () => {
-    const html = render(project([job({ status: 'running' })]))
-    expect(html).toContain('Running…')
-    expect(html).not.toMatch(/of 5|step \d/)
-    expect(html).not.toContain('package-dimmed')
+  it('keeps an action that no group covers', () => {
+    const view = blockedView(stepIds.map(id => step(id)), [{ code: 'pin_review', message: 'Review pins', step: 'checks', source_kind: 'decision' }])
+    const result = packageBlockers({ ...noBlockers, view, review: reviewOf([]) })
+    expect(result.groups).toEqual(['run'])
+    expect(result.otherActions.map(action => action.action)).toEqual(['Review pins'])
   })
 
-  it('idle explains what Run does', () => {
-    const html = render(project([job({ gate: undefined })]))
-    expect(html).toContain('Runs engineering checks')
+  it('ignores the last run while a new one replaces it', () => {
+    const view = { ...blockedView(stepIds.map(id => step(id, { status: 'fail' })), []), state: 'running' as const }
+    expect(packageBlockers({ ...noBlockers, view, review: reviewOf([], 'unknown') }).groups).toEqual([])
   })
 
-  it('renders repeated blockers once and no duplicate keys', () => {
-    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
-    const repeated = { code: 'drc', message: 'Clearance', step: 'checks', ref: 'C1' }
-    const data = project([job({ gate: blockedGate({ blockers: [repeated, repeated, repeated], review_files: ['pcbway-review.zip', 'pcbway-review.zip'] }) })])
-    const html = render(data)
-    expect(html.match(/data-blocker-code="drc"/g)).toHaveLength(1)
-    expect(html).toContain('× 3')
-    expect(html.match(/data-file-name="pcbway-review.zip"/g)).toHaveLength(1)
-    expect(spy.mock.calls.filter((args) => String(args[0]).includes('same key'))).toHaveLength(0)
+  it('falls back to the blockers when the gate named no actions', () => {
+    const view = packageView(project([job({ status: 'failed', files: [], findings: [
+      { severity: 'error', code: 'short', message: 'Short on U1', ref: 'U1' }, { severity: 'error', code: 'short', message: 'Short on U2', ref: 'U2' },
+    ] })]))
+    expect(packageActions(view).map(action => action.code)).toEqual(['job_not_ready', 'short'])
+    expect(packageActions(view)[1]).toMatchObject({ refs: ['U1', 'U2'], details: ['Short on U2'] })
   })
 
-  it('does not link blocker refs when stale and uses the step label', () => {
-    const data = project([job({ gate: blockedGate({ revision: older, steps: stepIds.map((id) => step(id, { revision: older })) }) })], older)
-    const html = render(data)
-    expect(html).not.toContain('Show U1 on PCB')
-    expect(html).toContain('pcbway_rules label')
+  it('says what passed without claiming that skipped firmware did', () => {
+    const steps = stepIds.map(id => step(id, id === 'firmware' ? { status: 'skipped' } : {}))
+    const view = packageView(project([job({ gate: gate({ steps }) })]))
+    const checks = { ...noBlockers, view, review: reviewOf([]) }
+    expect(passedChecks(checks)).toEqual(['KiCad checks clean', 'Simulation passed', 'Firmware not run (optional)', 'PCBWay rules passed'])
+    expect(passedChecks({ ...checks, view: { ...view, state: 'stale' } })).toEqual(['KiCad checks clean'])
+    expect(passedChecks({ ...checks, groupedFindings: [finding('error')], firmware: firmware('fail') })).toEqual(['Simulation passed', 'PCBWay rules passed'])
+  })
+})
+
+describe('first-article requirement', () => {
+  const record: FirstArticle = { revision: current, fingerprint: 'f', can_approve: true, deferred: [], approved_by: null, approved_at: null }
+  const deferred = [{ id: 'scope', responsible: 'Lee', action: 'Measure', limit: '3 V' }]
+
+  it('follows the server when it says so', () => {
+    expect(requiresFirstArticleApproval({ ...record, requires_first_article: true })).toBe(true)
+    expect(requiresFirstArticleApproval({ ...record, requires_first_article: false, deferred })).toBe(false)
+  })
+
+  it('derives it from deferrals and missing characterization otherwise', () => {
+    expect(requiresFirstArticleApproval(record)).toBe(false)
+    expect(requiresFirstArticleApproval({ ...record, deferred })).toBe(true)
+    expect(requiresFirstArticleApproval({ ...record, exploratory: ['buck: missing characterization'] })).toBe(true)
+    expect(requiresFirstArticleApproval({ ...record, exploratory: ['J1: boundary port'] })).toBe(false)
   })
 })

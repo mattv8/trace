@@ -57,6 +57,13 @@ LINKS = (
         "https://www.pcbway.com/helpcenter/generate_gerber/How_to_Export_Gerber__BOM__and_Pick_and_Place_Files_in_KiCad_9_0.html",
     ),
 )
+FIRMWARE_NOTES = {
+    "pass": "Passed in emulation. This is not a measurement on hardware.",
+    "exception": "Passed with reviewer exceptions. The excepted coverage was not verified.",
+    "fail": "Failed. These firmware runs are unresolved:",
+    "skipped": "Optional: not run or not complete, so the firmware is not verified. No failed firmware runs.",
+    "invalid": "Blocked: the firmware qualification is not trusted or not current.",
+}
 COORDINATE_NOTES = (
     "- Origin: the board's top-left corner, shared by the Gerber, drill and placement (CPL) files (design 0,0).",
     "- Units: mm. X increases to the right; Y increases upward (Y = -design y).",
@@ -97,7 +104,7 @@ def prepare(
         *_artifact_reasons(directory, design),
         *(approval_reasons or []),
     ]
-    checklist = _checklist(design, revision, reasons)
+    checklist = _checklist(design, revision, reasons, firmware)
     if first_article is not None:
         checklist = ("# First article only — not for production\n\n"
                      + checklist.replace(SUBMISSION, FIRST_ARTICLE_SUBMISSION))
@@ -134,29 +141,19 @@ def finding_step(finding: dict) -> str:
     return "simulation" if finding.get("code") in SIMULATION_FINDINGS else "checks"
 
 
-def _firmware_reasons(design: dict, revision: str, firmware: dict | None) -> list[str]:
-    from .firmware.inventory import chips_to_qualify
-    from .firmware.qualification import digest
+def _firmware_summary(design: dict, revision: str, firmware: dict | None) -> dict:
+    """The release summary of a firmware binding; one made for another revision or design is invalid."""
+    from .firmware.qualification import digest, release_firmware_summary
 
-    if firmware is None and not chips_to_qualify(design):
-        return []
-    if (not isinstance(firmware, dict) or firmware.get("revision") != revision
-            or firmware.get("design_sha256") != digest(design)
-            or not isinstance(firmware.get("evaluation"), dict)):
-        return ["firmware: trusted current qualification required"]
-    evaluation = firmware["evaluation"]
-    applicable = bool(chips_to_qualify(design))
-    allowed = {"pass", "exception"} if applicable else {"not-applicable"}
-    if (evaluation.get("status") not in allowed
-            or evaluation.get("blockers") != []
-            or not re.fullmatch(r"[0-9a-f]{64}", str(evaluation.get("fingerprint", "")))
-            or not isinstance(evaluation.get("rows"), list)
-            or (applicable and not evaluation["rows"])
-            or any(not isinstance(row, dict) or row.get("status") not in {"pass", "exception"}
-                   or (row["status"] == "exception" and not isinstance(row.get("exception"), dict))
-                   for row in evaluation["rows"])):
-        return ["firmware: qualification blocked or incomplete"]
-    return []
+    if firmware is None:
+        return {"valid": True, "status": "skipped", "failed_rows": [], "reasons": []}
+    is_current = (isinstance(firmware, dict) and firmware.get("revision") == revision
+                  and firmware.get("design_sha256") == digest(design))
+    return release_firmware_summary(firmware.get("evaluation") if is_current else None)
+
+
+def _firmware_reasons(design: dict, revision: str, firmware: dict | None) -> list[str]:
+    return _firmware_summary(design, revision, firmware)["reasons"]
 
 
 def _nonempty_text(value: object) -> bool:
@@ -789,7 +786,13 @@ def _csv_bytes(fieldnames: list[str], rows: list[dict]) -> bytes:
     return buffer.getvalue().encode()
 
 
-def _checklist(design: dict, revision: str, reasons: list[str]) -> str:
+def _firmware_lines(summary: dict) -> list[str]:
+    return [f'- {FIRMWARE_NOTES[summary["status"]]}',
+            *(f'- {_markdown_text(str(row.get("ref")))}: {_markdown_text(str(row.get("scenario")))}: '
+              f'{_markdown_text(str(row.get("detail", "failed")))}' for row in summary["failed_rows"])]
+
+
+def _checklist(design: dict, revision: str, reasons: list[str], firmware: dict | None = None) -> str:
     from .firmware.inventory import accepted_chips, non_programmable
 
     eligible = not reasons
@@ -825,6 +828,10 @@ def _checklist(design: dict, revision: str, reasons: list[str]) -> str:
         "## Blockers",
         "",
         *([f"- {reason}" for reason in reasons] or ["- None."]),
+        "",
+        "## Firmware qualification",
+        "",
+        *_firmware_lines(_firmware_summary(design, revision, firmware)),
         "",
         "## Non-programmable declarations",
         "",

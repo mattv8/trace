@@ -166,6 +166,7 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
     from .pcbway import (
         _evidence_reason,
         _firmware_reasons,
+        _firmware_summary,
         finding_step,
         prepare,
         required_evidence,
@@ -271,6 +272,9 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
         failed = [f"{run.get('settings', {}).get('bench')}/{run.get('settings', {}).get('corner', 'nominal')}"
                   for run in runs if not run.get("passed")]
         simulation_step["failed_cases"] = {"failed": len(failed), "total": len(runs), "cases": failed}
+    firmware_step = next(step for step in step_details if step["id"] == "firmware")
+    if not firmware_reasons and _firmware_summary(design, revision, firmware)["status"] == "skipped":
+        firmware_step.update(status="skipped", detail="Optional — no failed firmware runs.")
     submission_step = next(step for step in step_details if step["id"] == "submission_package")
     if not eligible and not any(b["step"] == "submission_package" for b in blockers):
         submission_step.update(status="skipped", detail="Withheld until blocking gates pass.")
@@ -296,6 +300,11 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
     }
 
 
+def step_cleared(step: dict) -> bool:
+    """Whether a gate step allows release; only the optional firmware step may be skipped."""
+    return step.get("status") == "pass" or (step.get("id") == "firmware" and step.get("status") == "skipped")
+
+
 def verify_first_article(directory: Path, design: dict, revision: str, gate: dict, *,
                          archive_digest: str | None = None) -> None:
     """Revalidate the archived first-article evidence; caller validates owner approval."""
@@ -319,7 +328,7 @@ def verify_first_article(directory: Path, design: dict, revision: str, gate: dic
                 or gate.get("submission_files") != [FIRST_ARTICLE_SUBMISSION]
                 or not isinstance(steps, list) or len(steps) != len(expected_steps)
                 or any(not isinstance(step, dict) or step.get("revision") != revision
-                       or step.get("status") != "pass" for step in steps)
+                       or not step_cleared(step) for step in steps)
                 or {step.get("id") for step in steps} != expected_steps
                 or _approval_reasons(design, revision, gate.get("first_article"))
                 or archive.is_symlink() or not archive.is_file()

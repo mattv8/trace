@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -18,13 +19,20 @@ from tracecad.firmware.allowance import RunAllowance, Storage, Turnstile, Upkeep
 from tracecad.firmware.emulator_service import remove_entry
 from tracecad.firmware.execution import RunFolder, open_child, open_directory
 from tracecad.firmware.inventory import inventory, target_module
-from tracecad.firmware.ledger import MAX_EVENTS, Ledger, interactive
+from tracecad.firmware.ledger import (
+    MAX_EVENTS,
+    QUALIFICATION_MAX_EVENTS,
+    QUALIFICATION_MAX_TRACE_BYTES,
+    Capacity,
+    CapacityReached,
+    Ledger,
+    interactive,
+)
 from tracecad.firmware.live import LiveStore, session_check
-from tracecad.firmware.models import Scenario, check_evidence, evaluate
+from tracecad.firmware.models import Scenario, check_evidence
 from tracecad.firmware.qualification import digest
 from tracecad.firmware.recorder import Recorder
 from tracecad.firmware.service import TARGETS, ledger_for, read_image
-from tracecad.firmware.stream import Stream
 from tracecad.sim.allowance import Ended, interruptible
 
 logger = logging.getLogger(__name__)
@@ -36,6 +44,88 @@ CLAIM_SECONDS = 0.5  # For each of the two locks. Whoever waits for them holds a
 LOCK_RETRY_SECONDS = 0.01
 DISK_LOOK_SECONDS = 1.0  # While there is output but nothing to record.
 LAST_READING_SECONDS = 10.0  # Of a container that could not be removed and may go on writing.
+_INCOMPLETE = "Incomplete emulator trace."
+_INVALID_TRACE = "Invalid emulator trace."
+_FILE_CHANGED = "Trace file truncated or changed."
+_BAD_COMMAND = "Invalid control command."
+_NOT_ENDED = "QEMU did not reach the end of the run."
+_NO_SERVICE = "The emulator service did not take the run."
+# The only words about a failure that anybody reads. An error that is not here may quote foreign firmware.
+_REASONS = {
+    "event capacity reached": "Recorded trace exceeded the qualification event limit.",
+    "trace capacity reached": "Recorded trace exceeded the qualification size limit.",
+    "reset capacity reached": "Recorded trace exceeded the qualification reset limit.",
+    "unmodeled record capacity reached": "Recorded trace exceeded the qualification limit for unmodeled writes.",
+    "serial output limit exceeded": "Serial output exceeded the 8 MiB qualification limit.",
+    "invalid UART input echo": "Invalid UART input echo.",
+    "unexpected UART input echo": "Unexpected UART input echo.",
+    "unexpected UART trace": "Unexpected UART trace.",
+    "invalid UART event": "Invalid UART trace.",
+    "invalid UART event value": "Invalid UART trace.",
+    "incomplete or inconsistent UART trace": "Incomplete or inconsistent UART trace.",
+    "timestamp lower than previous record": "Timestamp lower than previous record.",
+    "trace event outside run": "Trace event outside run.",
+    "incomplete trace": _INCOMPLETE,
+    "incomplete lab event stream": _INCOMPLETE,
+    "missing trace file": _INCOMPLETE,
+    "missing power-on reset": _INCOMPLETE,
+    "the initial block must give all pads": _INCOMPLETE,
+    "invalid trace line": _INVALID_TRACE,
+    "invalid trace encoding": _INVALID_TRACE,
+    "invalid trace header": _INVALID_TRACE,
+    "invalid tap record": _INVALID_TRACE,
+    "invalid register": _INVALID_TRACE,
+    "invalid reset-pad provenance": _INVALID_TRACE,
+    "repeated pad in the initial block": _INVALID_TRACE,
+    "power-on reset outside the start of the run": _INVALID_TRACE,
+    "invalid decimal number": _INVALID_TRACE,
+    "invalid hex number": _INVALID_TRACE,
+    "number out of range": _INVALID_TRACE,
+    "invalid token": _INVALID_TRACE,
+    "invalid drive": _INVALID_TRACE,
+    "invalid pull": _INVALID_TRACE,
+    "invalid timing": _INVALID_TRACE,
+    "GPIO outside 0 to 39": _INVALID_TRACE,
+    "invalid lab event": _INVALID_TRACE,
+    "invalid lab event number": _INVALID_TRACE,
+    "invalid lab event value": _INVALID_TRACE,
+    "trace file disappeared": _FILE_CHANGED,
+    "trace file replaced": _FILE_CHANGED,
+    "trace file truncated": _FILE_CHANGED,
+    "missing initial pull observation": "Missing initial pull observation.",
+    "missing or invalid scripted input": "Missing or invalid scripted input.",
+    "unexpected scripted input": "Unexpected scripted input.",
+    "unexpected input": "Unexpected unscripted input.",
+    "unexpected interactive input observation": "Unexpected unscripted input.",
+    "missing or invalid analog input": "Missing or invalid analog input.",
+    "invalid feedback application": "Invalid feedback application.",
+    "missing or unexpected feedback application": "Missing or unexpected feedback application.",
+    "unexpected feedback link": "Unexpected feedback link.",
+    "missing feedback source": "Missing feedback source.",
+    "invalid interactive GPIO": _BAD_COMMAND,
+    "invalid control commands": _BAD_COMMAND,
+    "invalid control command": _BAD_COMMAND,
+    "control backlog exceeded": "Too many control commands were waiting.",
+    "control stream disconnected": "The connection to QEMU was lost.",
+    "emulator disconnected": "The connection to the emulator was lost.",
+    "emulator refused the run": _NO_SERVICE,
+    "the emulator service stayed busy": _NO_SERVICE,
+    "the emulator service did not come back": _NO_SERVICE,
+    "emulator binary differs": "The emulator service runs another version of the emulator.",
+    "image resolution failed": "The emulator image could not be looked up.",
+    "the container did not start": "The emulator container did not start.",
+    "QEMU execution failed": "QEMU could not be run.",
+    "QEMU exited unsuccessfully": "QEMU exited with an error.",
+    "QEMU did not complete": _NOT_ENDED,
+    "missing QEMU end marker": _NOT_ENDED,
+    "QEMU output limit exceeded": "An output file of QEMU exceeded its size limit.",
+    "QEMU wall timeout": "QEMU exceeded the wall-clock timeout.",
+    "diagnostic output limit exceeded": "QEMU printed too many messages.",
+    "missing QEMU output": "An output file of QEMU is missing.",
+    **{f"invalid or oversized {name}": "An output file of QEMU exceeded its size limit." for name in execution.OUTPUTS},
+    "the checks could not be answered": "The checks could not be answered.",
+}
+_LINE_NUMBER = re.compile(r"line [0-9]+: ", re.ASCII)
 
 
 class ProjectLocked(Exception):
@@ -110,15 +200,15 @@ def _locked_staging(root: Path, run_id: str):
             os.close(descriptor)
 
 
-def _streams_match(published: list[dict], complete: list[dict]) -> bool:
-    for kinds in ({"gpio", "reset", "unknown"}, {"input", "feedback", "analog"}):
-        observed = sorted((event for event in published if event.get("kind") in kinds),
-                          key=lambda event: event["at_ns"])
-        final = [event for event in complete if event.get("kind") in kinds]
-        if observed != final:
-            return False
-    return all(event.get("kind") in {"gpio", "reset", "unknown", "input", "feedback", "analog", "uart"}
-               for event in published + complete)
+def _safe_reason(error: BaseException | None) -> str | None:
+    """What a failure was, in words of Trace. None if its cause is not among those that are known to be safe."""
+    while error is not None:
+        if isinstance(error, execution.OldImage):
+            return str(error)
+        if isinstance(error, ValueError) and (reason := _REASONS.get(_LINE_NUMBER.sub("", str(error), count=1))):
+            return reason
+        error = error.__cause__
+    return None
 
 
 class _Inputs:
@@ -160,6 +250,11 @@ class _Run:
         self.id = run["id"]
         self.engine = ""
         self.phase = "validation"
+        self.upkeep: Upkeep | None = None
+        self._reading = threading.Lock()
+        self._has_ended = False
+        self._failure: Exception | None = None  # The first one of the reading. Nothing may follow it in the record.
+        self._last_disk_look = float("-inf")
         self.cleanup_error: execution.ContainerCleanupError | None = None  # Its container may still be there.
 
     def prepare(self) -> None:
@@ -189,6 +284,93 @@ class _Run:
         folder.create("efuse.bin", efuse(b"\x02\x00\x00\x00\x00\x01", self.part["package"]))
         folder.create("lab.script", self.script.encode("ascii"))
 
+    def _watched_storage(self) -> Storage:
+        return Storage(self.upkeep, partial(owners.projects_with, self.store.root, self.name),
+                       partial(_retained_usage, cache(partial(_ledger_of, self.store))))
+
+    def _look(self) -> None:
+        """Raise Ended once the end of the run is decided."""
+        if self.upkeep.ending is not None:
+            raise Ended(self.upkeep.ending)
+
+    @contextmanager
+    def _noting_failure(self):
+        """The emulator may end before its back end hears of a failure of the reading."""
+        try:
+            yield
+        except Exception as error:
+            self._failure = error
+            raise
+
+    def _read_on(self) -> None:
+        until = time.monotonic() + READING_SECONDS
+        while time.monotonic() < until:
+            events, serial = self.recorder.poll()
+            self._write(events, serial)
+            if not events and not serial:
+                return
+
+    def _write(self, events: list[dict], serial: bytes) -> None:
+        self._record(events, serial)
+        if events:
+            self.inputs.check(events)
+
+    def _record(self, events: list[dict], serial: bytes) -> None:
+        size = len(events) * EVENT_BYTES + len(serial)
+        self._look_at_disk(size)
+        if size:
+            self._store(events, serial)
+            self.storage.add(size)
+
+    def _store(self, events: list[dict], serial: bytes) -> None:
+        self.ledger.record(self.id, events, serial)
+
+    def _look_at_disk(self, size: int) -> None:
+        now = time.monotonic()
+        if size or now - self._last_disk_look >= DISK_LOOK_SECONDS:
+            self._last_disk_look = now
+            outputs = [self.folder.stat(name) for name in execution.OUTPUTS]
+            self.storage.check_disk(size, sum(output.st_size for output in outputs if output is not None))
+
+    def _read_rest(self, *, partial: bool, seconds: float = float("inf")) -> None:
+        until = time.monotonic() + seconds
+        self.phase = "stream"
+        if self._failure is not None:
+            raise self._failure
+        rest = self.recorder.finish(partial=partial)
+        has_more = True
+        while has_more and time.monotonic() < until:
+            with self._noting_failure():
+                has_more = (batch := next(rest, None)) is not None
+                if has_more:
+                    self._write(*batch)
+            if not partial:
+                self._look()
+        self.upkeep.reached_ns = self.recorder.reached_ns
+
+    @contextmanager
+    def _keeping_last_serial(self):
+        """What the chip printed just before a failure often says more than the failure. Its files are still there."""
+        try:
+            yield
+        except Ended:
+            raise
+        except Exception:
+            with suppress(Exception):
+                self.ledger.keep_last_serial(self.id, self.recorder.last_serial())
+            raise
+
+    def explain(self, error: Exception) -> None:
+        """Store why the run fails, unless its end was decided before."""
+        if self.upkeep is not None and self.upkeep.ending is not None:
+            return
+        if (reason := _safe_reason(self._failure) or _safe_reason(error)) is None:
+            return
+        try:
+            self.ledger.exchange(self.id, reason=reason)
+        except (sqlite3.Error, OSError, KeyError) as failure:
+            logger.warning("Firmware run %s: %s", self.id, type(failure).__name__)
+
     def fail(self) -> None:
         self.ledger.finish(self.id, "error", [{"status": "error", "detail": f"worker {self.phase} failed"}], self.engine)
 
@@ -199,72 +381,63 @@ class _Evidence(_Run):
     def serve(self, backend, marker: RunFolder, turnstile: Turnstile) -> None:
         check_evidence(self.run["scenario"])
         self.prepare()
-        with Upkeep(self.ledger, self.run, turnstile) as upkeep:
-            result = self._work(backend, marker, turnstile, upkeep)
+        self.upkeep = Upkeep(self.ledger, self.run, turnstile)
+        self.storage = self._watched_storage()
+        with self.upkeep:
+            result = self._work(backend, marker, turnstile)
         self.phase = "recording"
-        if upkeep.ending == work.DONE:
-            self.ledger.finish(self.id, result["status"], result["checks"], self.engine, serial=self.stream.serial)
-        elif upkeep.ending == work.INTERRUPTED:
+        if self.upkeep.ending == work.DONE:
+            self.ledger.finish(self.id, result["status"], result["checks"], self.engine)
+        elif self.upkeep.ending == work.INTERRUPTED:
             self.ledger.abandon(self.id)
         else:
             self.ledger.finish(self.id, "error", [{"status": "error", "detail": "stopped before the run ended"}], self.engine)
 
-    def _work(self, backend, marker: RunFolder, turnstile: Turnstile, upkeep: Upkeep) -> dict | None:
-        with backend.stage(self.id, marker) as folder:
-            self.fill(folder)
-            self._emulate(backend, folder, upkeep)
-            if upkeep.ending is not None:
-                return None
-            complete = self._last_reading()
-        turnstile.give_back()
-        self.phase = "evaluation"
-        stream = self.stream
-        result = evaluate(self.scenario, complete, serial=stream.serial,
-                          inconclusive_feedback=stream.inconclusive_feedback, restarted=stream.restarted)
-        upkeep.settle(work.DONE)
+    def _work(self, backend, marker: RunFolder, turnstile: Turnstile) -> dict | None:
+        try:
+            with self.storage, backend.stage(self.id, marker) as folder:
+                self.fill(folder)
+                folder.end_ns = self.scenario.end_ns
+                self.folder = folder
+                self.recorder = Recorder(folder, self.scenario, self.pins, evidence=True)
+                with self._keeping_last_serial():
+                    self._emulate(backend, folder)
+                    self._look()
+                    self._read_rest(partial=False)
+            turnstile.give_back()
+            self.phase = "evaluation"
+            result = checking.check(self.ledger.root, self.id, self.scenario, self.recorder, self._look)
+        except Ended as end:
+            self.upkeep.settle(end.code)
+            return None
+        self.upkeep.settle(work.DONE)
         return result
 
-    def _emulate(self, backend, folder: RunFolder, upkeep: Upkeep) -> None:
-        self.stream = Stream(folder, self.scenario, self.pins)
-        self.published = []
-        reading = threading.Lock()
-        has_ended = False
-
-        def pump():
-            with reading:
-                if has_ended:
-                    return []
-                if upkeep.ending is not None:
-                    return execution.STOP
-                self._publish()
-                return []
-
+    def _emulate(self, backend, folder: RunFolder) -> None:
         self.phase = "execution"
         try:
-            self.engine = backend.execute(self.id, folder, self.scenario.end_ns, pump)
+            self.engine = backend.execute(self.id, folder, self.scenario.end_ns, self._pump)
         finally:
-            with reading:
-                has_ended = True
+            with self._reading:
+                self._has_ended = True
 
-    def _publish(self) -> bool:
-        events = self.stream.poll()
-        if events:
-            self.ledger.append(self.id, events)
-            self.published.extend(events)
-            self.inputs.check(events)
-        return bool(events)
+    def _pump(self) -> list[bytes] | object:
+        with self._reading:
+            if self._has_ended:
+                return []
+            if self.upkeep.ending is not None:
+                return execution.STOP
+            with self._noting_failure():
+                self._read_on()
+            return []
 
-    def _last_reading(self) -> list[dict]:
-        self.phase = "stream"
-        complete = self.stream.finish()
-        for _ in range(MAX_EVENTS + 1):
-            if not self._publish():
-                break
-        else:
-            raise ValueError("stream did not drain")
-        if not _streams_match(self.published, complete):
-            raise ValueError("stream changed after publication")
-        return complete
+    def _store(self, events: list[dict], serial: bytes) -> None:
+        capacity = Capacity(QUALIFICATION_MAX_EVENTS, QUALIFICATION_MAX_TRACE_BYTES)
+        try:
+            self.ledger.record(self.id, events, serial, capacity=capacity)
+        except CapacityReached:
+            self.ledger.record(self.id, [], serial, capacity=capacity)
+            raise
 
 
 class _UsersRun(_Run):
@@ -274,26 +447,21 @@ class _UsersRun(_Run):
         super().__init__(store, name, ledger, run)
         self._live = LiveStore(ledger.root) if run["kind"] == "live" else None
         self._has_begun = False
-        self._reading = threading.Lock()
-        self._has_ended = False
         self._takes_inputs = True
-        self._failure: Exception | None = None  # The first one of the reading. Nothing may follow it in the record.
-        self._last_pump = self._last_disk_look = float("-inf")
+        self._last_pump = float("-inf")
 
     def serve(self, backend, marker: RunFolder, turnstile: Turnstile) -> None:
         if self._live is not None:
             self._live.create(self.id)
         self.upkeep = RunAllowance(self.ledger, self.run, turnstile, partial(lab_runs.limit, self.store, self.name),
                                     self._end_inputs)
-        self.storage = Storage(self.upkeep, partial(owners.projects_with, self.store.root, self.name),
-                               partial(_retained_usage, cache(partial(_ledger_of, self.store))))
+        self.storage = self._watched_storage()
         result = None
         with self.upkeep, self.storage:
             try:
                 result = self._work(backend, marker, turnstile)
-            except Exception as error:
+            except Exception:
                 if self.upkeep.ending is None:
-                    self._explain(error)
                     raise
                 # Its end was decided before, so a clean-up that failed after it is not what ended it.
         self.phase = "recording"
@@ -316,19 +484,20 @@ class _UsersRun(_Run):
             self.fill(folder)
             self.folder = folder
             self.recorder = Recorder(folder, self.scenario, self.pins)
-            try:
-                self._emulate(backend, folder)
-                self._read_rest(partial=False)
-            except Ended as end:
-                self.upkeep.settle(end.code)
-                self._read_rest(partial=True)
-                return None
-            except execution.ContainerCleanupError as error:
-                self.cleanup_error = error
-                if self.upkeep.ending is None:
-                    raise
-                self._read_rest(partial=True, seconds=LAST_READING_SECONDS)
-                return None
+            with self._keeping_last_serial():
+                try:
+                    self._emulate(backend, folder)
+                    self._read_rest(partial=False)
+                except Ended as end:
+                    self.upkeep.settle(end.code)
+                    self._read_rest(partial=True)
+                    return None
+                except execution.ContainerCleanupError as error:
+                    self.cleanup_error = error
+                    if self.upkeep.ending is None:
+                        raise
+                    self._read_rest(partial=True, seconds=LAST_READING_SECONDS)
+                    return None
         turnstile.give_back()
         self._end_inputs()
         self.phase = "evaluation"
@@ -412,45 +581,15 @@ class _UsersRun(_Run):
             # While it stands still, its commands wait in the ledger.
             return self._commands() if interactive(self.run["kind"]) and self.upkeep.works else []
 
-    @contextmanager
-    def _noting_failure(self):
-        """The emulator may end before its back end hears of a failure of the reading."""
-        try:
-            yield
-        except Exception as error:
-            self._failure = error
-            raise
-
-    def _read_on(self) -> None:
-        until = time.monotonic() + READING_SECONDS
-        while time.monotonic() < until:
-            events, serial = self.recorder.poll()
-            self._write(events, serial)
-            if not events and not serial:
-                return
+    def _look(self) -> None:
+        self.upkeep.look()
 
     def _write(self, events: list[dict], serial: bytes) -> None:
-        self._record(events, serial)
-        if events:
-            self.inputs.check(events)
+        super()._write(events, serial)
         self.upkeep.reached_ns = self.recorder.reached_ns
         if self._live is not None and not self._has_begun and self.recorder.reached_ns and self.inputs.has_begun:
             self._live.begin(self.id)
             self._has_begun = True
-
-    def _record(self, events: list[dict], serial: bytes) -> None:
-        size = len(events) * EVENT_BYTES + len(serial)
-        self._look_at_disk(size)
-        if size:
-            self.ledger.record(self.id, events, serial)
-            self.storage.add(size)
-
-    def _look_at_disk(self, size: int) -> None:
-        now = time.monotonic()
-        if size or now - self._last_disk_look >= DISK_LOOK_SECONDS:
-            self._last_disk_look = now
-            outputs = [self.folder.stat(name) for name in execution.OUTPUTS]
-            self.storage.check_disk(size, sum(output.st_size for output in outputs if output is not None))
 
     def _commands(self) -> list[bytes]:
         lines = []
@@ -468,31 +607,11 @@ class _UsersRun(_Run):
                   *(item.gpio for item in scenario.analog or [])]
         return {pins[str(gpio)] for gpio in driven}
 
-    def _read_rest(self, *, partial: bool, seconds: float = float("inf")) -> None:
-        until = time.monotonic() + seconds
-        self.phase = "stream"
-        if self._failure is not None:
-            raise self._failure
-        rest = self.recorder.finish(partial=partial)
-        has_more = True
-        while has_more and time.monotonic() < until:
-            with self._noting_failure():
-                has_more = (batch := next(rest, None)) is not None
-                if has_more:
-                    self._write(*batch)
-            if not partial:
-                self.upkeep.look()
-        self.upkeep.reached_ns = self.recorder.reached_ns
-
     def _end_early(self, detail: str) -> None:
         check = session_check(detail, int(self.upkeep.seconds() * 1000))
         self.ledger.finish(self.id, "unknown", [check], self.engine or self.upkeep.engine)
         if self._live is not None:
             self._live.end_best_effort(self.id, detail)
-
-    def _explain(self, error: Exception) -> None:
-        if isinstance(error, execution.OldImage):
-            self.ledger.exchange(self.id, reason=str(error))
 
 
 def _ledger_of(store, name: str) -> Ledger:
@@ -519,6 +638,7 @@ def _serve(run: _Run, backend, marker: RunFolder, turnstile: Turnstile) -> None:
         if isinstance(error, execution.ContainerCleanupError):
             run.cleanup_error = error
         try:
+            run.explain(error)
             run.fail()  # Diagnostics of foreign firmware stay out of the record.
         except Exception as failure:
             if run.cleanup_error is None:

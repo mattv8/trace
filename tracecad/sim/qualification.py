@@ -490,6 +490,11 @@ def _approval_for(design: dict) -> tuple[dict | None, str]:
     return (matching[0], "") if len(matching) == 1 else (None, _NO_APPROVAL)
 
 
+def has_operator_approval(design: dict) -> bool:
+    """Whether the operator approved exactly this design; the approval itself stays private."""
+    return _approval_for(design)[0] is not None
+
+
 def _static(design: dict) -> tuple[list[str], dict | None, SimulationSpec | None]:
     """Every check that needs no solver. Returns all reasons, the matching approval and the spec."""
     return _static_with_records(design, _record_reasons)

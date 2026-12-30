@@ -10,9 +10,14 @@ import sqlite3
 import stat
 import tempfile
 import threading
+import time
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path
+from typing import TYPE_CHECKING, Literal
+from urllib.parse import quote
 
 from tracecad import lab_runs
 from tracecad.esp32.flash import (
@@ -33,6 +38,7 @@ from tracecad.firmware.inventory import (
     target_module,
 )
 from tracecad.firmware.ledger import (
+    BUILD_PARTS,
     FIRST_LEDGER_BYTES,
     MAX_JSON_BYTES,
     MAX_SCENARIOS,
@@ -61,11 +67,29 @@ from tracecad.firmware.refusals import Conflict, Refusal
 from tracecad.identity.context import current
 from tracecad.store import RevisionConflict
 
+if TYPE_CHECKING:  # The worker imports this module, and uploads would load the web server and the database driver.
+    from tracecad.firmware.uploads import (
+        CachedPartSource,
+        FirmwareUploadStore,
+        InflightUploadGate,
+        UploadPartSpec,
+        UploadTicket,
+    )
+
 TARGETS = SUPPORTED_TARGETS
 MAX_FLASH_BYTES = max(part["flash_bytes"] for part in EMULATOR_PARTS.values())
 MAX_UNSUPPORTED_FLASH_BYTES = 4 * 1024 * 1024
 UPLOAD_SLOTS = threading.BoundedSemaphore(2)
 MAX_IMAGES = 64
+MAX_PREPARING = 4
+MAX_PREPARING_PER_USER = 1
+MAX_DEDUP_PROJECTS = 32
+DEDUP_SCAN_BUDGET_SECONDS = 1.0
+DEDUP_READ_TIMEOUT_SECONDS = 0.5
+ASSIGNMENT_BYTES = 16 * 1024  # What the rows of one assignment may add to a ledger.
+LOCAL_BASE_URL = "http://127.0.0.1:8300"
+RECLAIM_WARNING = ("Commit will reclaim disposable runs or unused images in this project to stay within the firmware "
+                   "storage budget.")
 START_NS = 10_000_000_000
 UNAVAILABLE_MESSAGE = "Firmware runs are not available on this server."
 _BUILD_ERRORS = {
@@ -82,6 +106,14 @@ _BUILD_ERRORS = {
         ("build-too-large", "A file is larger than the space the partition table gives it."),
     ),
 }
+
+
+@cache
+def _prepare_gate() -> "InflightUploadGate":
+    """The process-wide limit on uploads being prepared, made at first use because the worker must not import uploads."""
+    from tracecad.firmware.uploads import InflightUploadGate
+
+    return InflightUploadGate(max_total=MAX_PREPARING, max_per_user=MAX_PREPARING_PER_USER)
 
 
 class FirmwareUnavailable(Exception):
@@ -134,6 +166,38 @@ def read_image(root: Path, image: str) -> bytes:
     return data
 
 
+def _open_regular(path: Path):
+    """Open a file for reading. Refuses symbolic links and anything else that is no regular file with an OSError."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError("not a regular file")
+    return os.fdopen(fd, "rb")
+
+
+def _verify_regular_image(path: Path, expected_size: int, expected_sha256: str) -> tuple[tuple[int, int], bool] | None:
+    """The inode of a stored image and whether it is read-only, or None if it is not exactly this image."""
+    try:
+        with _open_regular(path) as source:
+            info = os.fstat(source.fileno())
+            if info.st_size != expected_size or hashlib.file_digest(source, "sha256").hexdigest() != expected_sha256:
+                return None
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino), not info.st_mode & 0o222
+
+
+def _extract_and_verify_slice(root: Path, image: str, offset: int, size: int, expected_sha256: str) -> bytes | None:
+    """A build part cut out of a stored image, or None if the image does not hold exactly this part there."""
+    try:
+        with _open_regular(root / "images" / image) as source:
+            source.seek(offset)
+            data = source.read(size)
+    except OSError:
+        return None
+    return data if len(data) == size and hashlib.sha256(data).hexdigest() == expected_sha256 else None
+
+
 def _decode(value: str, maximum: int = MAX_FLASH_BYTES) -> bytes:
     if not isinstance(value, str) or len(value) > 4 * ((maximum + 2) // 3):
         raise Refusal("image-invalid", "invalid or oversized image")
@@ -167,6 +231,296 @@ def _validate_mcu_and_image(design: dict, ref: str, mcu: dict, size: int, *, reu
         raise Refusal("flash-size", message)
     if not part and size > MAX_UNSUPPORTED_FLASH_BYTES:
         raise Refusal("image-invalid", "invalid or oversized image")
+
+
+def _require_supported(mcu: dict) -> None:
+    if mcu["target"] not in TARGETS or mcu["issues"]:
+        code = "mcu-unsupported" if mcu["target"] not in TARGETS else "mcu-issues"
+        raise Refusal(code, "unsupported or invalid MCU")
+
+
+def _assemble_build(destination: Path, paths: dict[str, Path], digests: dict[str, str],
+                    flash_bytes: int) -> tuple[str, list[tuple[str, str, int, int]]]:
+    """Write the flash image of a build. Returns its digest and the (part, sha256, offset, size) of its parts."""
+    try:
+        built = assemble(destination, *(paths[part] for part in BUILD_PARTS), size=flash_bytes,
+                         **{f"{part}_sha256": digests[part] for part in BUILD_PARTS})
+    except ValueError as error:
+        code, message = _BUILD_ERRORS.get(
+            str(error), ("build-failed", "The files could not be assembled into a flash image."),
+        )
+        raise Refusal(code, message) from error
+    offsets = {"bootloader": BOOTLOADER_OFFSET, "partitions": PARTITIONS_OFFSET, "firmware": built.app_offset}
+    return built.image_sha256, [(part, digests[part], offsets[part], paths[part].stat().st_size) for part in BUILD_PARTS]
+
+
+def _is_archive_full(root: Path) -> bool:
+    images = root / "images"
+    return images.is_dir() and sum(1 for _ in images.iterdir()) >= MAX_IMAGES
+
+
+def _will_reclaim_images(reader: Reader, expected: str, account, storage: dict | None) -> bool:
+    """Whether the commit surely frees a place in the archive: it removes images only when removing runs is not enough."""
+    if storage is None or storage["reclaim_needed_bytes"] <= 0:
+        return False
+    shared_inodes = account.other_project_inodes()
+    try:
+        db_upper, _, reclaimable_images = reader.reclaimable_breakdown(expected, shared_inodes=shared_inodes)
+    except (sqlite3.Error, OSError) as error:
+        raise Conflict("storage-unavailable", "firmware storage unavailable") from error
+    return reclaimable_images > 0 and storage["reclaim_needed_bytes"] > db_upper
+
+
+def _is_repairable(path: Path) -> bool:
+    """Whether a plain file is stored here, which the commit replaces if it is damaged. That adds no name to the archive."""
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except OSError:
+        return False
+
+
+def _assignment_bytes(root: Path) -> int:
+    """What an assignment may add to a ledger, or to the new one that it needs."""
+    return ASSIGNMENT_BYTES + (0 if (root / "ledger.sqlite3").is_file() else FIRST_LEDGER_BYTES)
+
+
+def _announced_parts(flash, bootloader, partitions, firmware) -> 'tuple[Literal["raw", "build"], dict[str, UploadPartSpec]]':
+    from tracecad.firmware.uploads import UploadPartSpec
+
+    build = {"bootloader": bootloader, "partitions": partitions, "firmware": firmware}
+    given = [part for part, spec in build.items() if spec is not None]
+    if flash is not None and not given:
+        return "raw", {"flash": UploadPartSpec.model_validate(flash)}
+    if flash is None and len(given) == len(build):
+        return "build", {part: UploadPartSpec.model_validate(spec) for part, spec in build.items()}
+    raise Refusal("upload-invalid", "Pass either flash (raw image) or all three of bootloader, partitions, and firmware.")
+
+
+def _check_part_sizes(parts: "dict[str, UploadPartSpec]", flash_bytes: int) -> None:
+    """Refuse parts that no partition table could make room for."""
+    table_bytes = parts["partitions"].size
+    if parts["bootloader"].size > PARTITIONS_OFFSET - BOOTLOADER_OFFSET - 1:
+        raise Refusal("build-too-large", "Bootloader exceeds space before partition table.")
+    if table_bytes > min(PARTITION_TABLE_LIMIT, max(0, flash_bytes - PARTITIONS_OFFSET)):
+        raise Refusal("build-partition-table", "The partition table is too large for this module's flash size.")
+    if parts["firmware"].size > flash_bytes - PARTITIONS_OFFSET - table_bytes:
+        raise Refusal("build-too-large", "The application file is larger than the available flash space.")
+
+
+@dataclass(frozen=True)
+class _StoredParts:
+    """What an upload may leave out. `image` = (project, digest) if the whole image is stored."""
+
+    sources: "dict[str, CachedPartSource]" = field(default_factory=dict)
+    image: tuple[str, str] | None = None
+    linkable_inode: tuple[int, int] | None = None
+
+
+class _StoredPartSearch:
+    """Looks for the parts of an upload in stored images, for a bounded time. It may miss some, but never fails."""
+
+    def __init__(self, store, projects: list[str]):
+        self._store = store
+        self._projects = projects[:MAX_DEDUP_PROJECTS]
+        self._deadline = time.monotonic() + DEDUP_SCAN_BUDGET_SECONDS
+
+    def raw(self, flash: "UploadPartSpec") -> _StoredParts:
+        from tracecad.firmware.uploads import CachedPartSource
+
+        def probe(project: str, root: Path) -> _StoredParts | None:
+            verified = _verify_regular_image(root / "images" / flash.sha256, flash.size, flash.sha256)
+            if verified is None:
+                return None
+            source = CachedPartSource(project, flash.sha256, 0, flash.size, flash.sha256)
+            return self._whole_image(project, flash.sha256, verified, {"flash": source})
+
+        return self._first(probe) or _StoredParts()
+
+    def build(self, parts: "dict[str, UploadPartSpec]", flash_bytes: int) -> _StoredParts:
+        def probe_image(project: str, root: Path) -> _StoredParts | None:
+            digests = [parts[part].sha256 for part in BUILD_PARTS]
+            for image in Reader(root).find_assembled_image(*digests, timeout=self._timeout()):
+                verified = _verify_regular_image(root / "images" / image, flash_bytes, image)
+                if verified is None:
+                    continue
+                sources = {part: self._part(project, root, part, spec, image) for part, spec in parts.items()}
+                if all(sources.values()):
+                    return self._whole_image(project, image, verified, sources)
+            return None
+
+        if whole := self._first(probe_image):
+            return whole
+        found = {part: self._first(lambda project, root, part=part, spec=spec: self._part(project, root, part, spec))
+                 for part, spec in parts.items()}
+        return _StoredParts({part: source for part, source in found.items() if source is not None})
+
+    @staticmethod
+    def _whole_image(project, image, verified, sources) -> _StoredParts:
+        inode, is_read_only = verified
+        return _StoredParts(sources, (project, image), inode if is_read_only else None)
+
+    def _part(self, project: str, root: Path, part: str, spec: "UploadPartSpec",
+              image: str | None = None) -> "CachedPartSource | None":
+        from tracecad.firmware.uploads import CachedPartSource
+
+        for row in Reader(root).find_build_part(part, spec.sha256, spec.size, timeout=self._timeout()):
+            if image is not None and row["image"] != image:
+                continue
+            if _extract_and_verify_slice(root, row["image"], row["offset"], spec.size, spec.sha256) is not None:
+                return CachedPartSource(project, row["image"], row["offset"], spec.size, spec.sha256)
+        return None
+
+    def _first(self, probe):
+        for project in self._projects:
+            if time.monotonic() >= self._deadline:
+                return None
+            try:
+                found = probe(project, _ledger_root(self._store, project))
+            except (sqlite3.Error, OSError, ValueError):  # A busy or damaged project only saves no transfer.
+                continue
+            if found is not None:
+                return found
+        return None
+
+    def _timeout(self) -> float:
+        return max(0.0, min(DEDUP_READ_TIMEOUT_SECONDS, self._deadline - time.monotonic()))
+
+
+@dataclass(frozen=True)
+class _StagedImage:
+    """An image outside the archive. `build_parts` = (part, sha256, offset, size) of what it was assembled from."""
+
+    path: Path
+    digest: str
+    size: int
+    build_parts: list[tuple[str, str, int, int]] | None = None
+
+
+def _is_replaceable(destination: Path) -> bool:
+    """Whether a damaged image is stored here, which the right bytes may replace. Refuses anything that is no plain file."""
+    try:
+        info = destination.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("invalid image content")
+    return True
+
+
+def _install_image(source: Path, destination: Path, staged: _StagedImage) -> None:
+    """Move the file into the archive, after a last check that it still holds the staged image."""
+    verified = _verify_regular_image(source, staged.size, staged.digest)
+    if verified is None:
+        raise ValueError("invalid image content")
+    _, is_read_only = verified
+    if not is_read_only:
+        source.chmod(0o444)
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.replace(source, destination)
+
+
+def _is_accounted(account) -> bool:
+    return getattr(account, "conn", None) is not None
+
+
+def _source_gone() -> Conflict:
+    return Conflict("upload-source-gone", "Cached firmware source is no longer accessible; prepare a new upload.")
+
+
+@contextmanager
+def _reading_source():
+    try:
+        yield
+    except (sqlite3.Error, OSError, ValueError) as error:
+        raise _source_gone() from error
+
+
+def _source_project(ticket: "UploadTicket", part: str) -> str:
+    if source := ticket.reused_sources.get(part):
+        return source.project
+    if ticket.dedup_image_source is None:
+        raise _source_gone()
+    return ticket.dedup_image_source[0]
+
+
+def _cached_part(store, ticket: "UploadTicket", part: str) -> "tuple[CachedPartSource, bytes]":
+    """A part that was not sent, read again from the image it was found in."""
+    with _reading_source():
+        source = ticket.reused_sources.get(part) or _part_of_image(store, ticket, part)
+        root = _ledger_root(store, source.project)
+        data = _extract_and_verify_slice(root, source.image, source.offset, source.size, source.sha256)
+    if data is None or source.sha256 != ticket.parts[part].sha256:
+        raise _source_gone()
+    return source, data
+
+
+def _part_of_image(store, ticket: "UploadTicket", part: str) -> "CachedPartSource":
+    from tracecad.firmware.uploads import CachedPartSource
+
+    project, image = ticket.dedup_image_source
+    spec = ticket.parts[part]
+    for row in Reader(_ledger_root(store, project)).find_build_part(part, spec.sha256, spec.size):
+        if row["image"] == image:
+            return CachedPartSource(project, image, row["offset"], spec.size, spec.sha256)
+    raise _source_gone()
+
+
+def _stage_cached_image(store, project: str, digest: str, size: int, scratch_dir: Path) -> Path:
+    with _reading_source():
+        source = _ledger_root(store, project) / "images" / digest
+        staged, _, _, _ = stage_image_transfer(scratch_dir, source, digest, size)
+    return staged
+
+
+def _authorize_sources(account, own_project: str, projects: set[str]) -> None:
+    """Check again that the member may use these projects. Sorted, so that two commits lock them in the same order."""
+    from tracecad.identity.accounting import verify_reuse_source
+
+    if account.conn is None:
+        return
+    for project in sorted(projects - {own_project}):
+        verify_reuse_source(account.conn, account.principal, account.owner_id, project)
+
+
+def _link_owner_image(account, digest: str, size: int, scratch_dir: Path) -> tuple[Path, tuple[int, int]] | None:
+    """Stage a hard link to the same image in another project of the owner, which adds no bytes. Returns it and its inode."""
+    from tracecad.identity.accounting import owner_project_slugs
+
+    for project in owner_project_slugs(account.conn, account.owner_id):
+        if project == account.project_name:
+            continue
+        try:
+            source = _ledger_root(account.store, project) / "images" / digest
+            verified = _verify_regular_image(source, size, digest)
+            if verified is None or not verified[1]:
+                continue
+            staged, is_linked, _, inode = stage_image_transfer(scratch_dir, source, digest, size)
+        except (OSError, ValueError):  # Without a link the image is stored once more.
+            continue
+        if is_linked:
+            return staged, inode
+        staged.unlink()
+    return None
+
+
+def _check_ticket_holder(account, ticket: "UploadTicket") -> None:
+    """Refuse a ticket whose user, grant or project owner changed while its bytes were on their way."""
+    from tracecad.firmware.uploads import invalid_upload_token, verify_upload_actor
+
+    if account.conn is None:
+        return
+    verify_upload_actor(account.conn, ticket.user_id, ticket.grant_id)
+    if ticket.owner_id is not None and account.owner_id != ticket.owner_id:
+        raise invalid_upload_token()
+
+
+def _conceals_links(account, ticket: "UploadTicket") -> bool:
+    """Whether a link would tell this member of a project they cannot see. Prepare already named an image they can reuse."""
+    return account.conn is not None and account.principal.user_id != account.owner_id and ticket.dedup_image_source is None
+
+
+def _legacy_assignment(committed: dict) -> dict:
+    return {key: committed[key] for key in ("image", "target", "ref", "revision")}
 
 
 def _iso(value: float | None) -> str | None:
@@ -322,27 +676,215 @@ class Lab:
     def _assign(self, ledger: Ledger, project: dict, ref: str, data: bytes, *,
                 from_revision: str | None = None, scenarios: list[dict] | None = None) -> dict:
         mcu = _mcu(project["design"], ref)
-        _validate_mcu_and_image(project["design"], ref, mcu, len(data))
-        image = hashlib.sha256(data).hexdigest()
-        directory = ledger.root / "images"
-        directory.mkdir(parents=True, exist_ok=True)
-        destination = directory / image
-        if destination.exists():
-            read_image(ledger.root, image)
-        else:
-            project["account"].admit_bytes(ledger, len(data))
-            if sum(1 for _ in directory.iterdir()) >= MAX_IMAGES:
-                raise Refusal("archive-full", "image archive capacity reached")
-            with tempfile.NamedTemporaryFile(dir=directory) as temp:
-                temp.write(data)
-                temp.flush()
-                Path(temp.name).chmod(0o444)
-                Path(temp.name).replace(destination)
-        if scenarios is None:
-            ledger.assign(project["revision"], ref, mcu["target"], image, from_revision=from_revision)
-        else:
-            ledger.adopt(project["revision"], ref, mcu["target"], image, scenarios, from_revision=from_revision)
-        return {"image": image, "target": mcu["target"], "ref": ref, "revision": project["revision"]}
+        (ledger.root / "images").mkdir(mode=0o700, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ledger.root) as directory:
+            path = Path(directory) / "flash"
+            path.write_bytes(data)
+            staged = _StagedImage(path, hashlib.sha256(data).hexdigest(), len(data))
+            return _legacy_assignment(self._commit_staged_image(
+                project, ledger.root, ref, mcu, staged, from_revision=from_revision, scenarios=scenarios, ledger=ledger))
+
+    def _commit_staged_image(self, project: dict, dest_root: Path, ref: str, mcu: dict, staged: _StagedImage, *,
+                             from_revision: str | None = None, scenarios: list[dict] | None = None,
+                             ledger: Ledger | None = None, scratch_dir: Path | None = None,
+                             conceals_links: bool = False) -> dict:
+        """Store a staged image and assign it. Nothing is written to the project until the budget has admitted it.
+
+        `conceals_links` reports an image that another project of the owner already holds as if it were new.
+        """
+        _validate_mcu_and_image(project["design"], ref, mcu, staged.size)
+        account = project["account"]
+        destination = dest_root / "images" / staged.digest
+        metadata_bytes = _assignment_bytes(dest_root)
+        is_stored = _verify_regular_image(destination, staged.size, staged.digest) is not None
+        is_repairing = not is_stored and _is_replaceable(destination)
+        image_bytes, is_deduplicated, is_created = 0, is_stored, False
+        try:
+            if not is_stored:
+                source, image_bytes, is_deduplicated = self._admit_image(
+                    account, dest_root, staged, metadata_bytes, ledger, scratch_dir or staged.path.parent, conceals_links)
+                # Asked after admission, which may have removed images. A repair adds no name.
+                if not is_repairing and _is_archive_full(dest_root):
+                    raise Refusal("archive-full", "image archive capacity reached")
+                _install_image(source, destination, staged)
+                is_created = not is_repairing
+            ledger = ledger or self._open_ledger(dest_root)
+            if scenarios is None:
+                ledger.assign(project["revision"], ref, mcu["target"], staged.digest, from_revision=from_revision,
+                              parts=staged.build_parts)
+            else:
+                ledger.adopt(project["revision"], ref, mcu["target"], staged.digest, scenarios, from_revision=from_revision)
+        except BaseException:
+            if is_created:
+                destination.unlink(missing_ok=True)
+            raise
+        if _is_accounted(account):
+            account.mark_committed(f"assign:{project['revision']}:{ref}:{staged.digest[:12]}")
+        return {"image": staged.digest, "target": mcu["target"], "ref": ref, "revision": project["revision"],
+                "deduplicated": is_deduplicated, "additional_bytes": _transfer_bytes(image_bytes, metadata_bytes)}
+
+    def _admit_image(self, account, dest_root: Path, staged: _StagedImage, metadata_bytes: int, ledger: Ledger | None,
+                     scratch_dir: Path, conceals_links: bool) -> tuple[Path, int, bool]:
+        """Returns the file to install, and as the caller may know them: the image bytes charged and whether it is linked."""
+        if not _is_accounted(account):
+            account.admit_bytes(ledger, staged.size)
+            return staged.path, staged.size, False
+        link = _link_owner_image(account, staged.digest, staged.size, scratch_dir)
+        source, inode = link or (staged.path, None)
+        is_linked = link is not None
+        is_concealed = is_linked and conceals_links
+        if ledger is None and (dest_root / "ledger.sqlite3").is_file():
+            ledger = self._open_ledger(dest_root)
+        try:
+            image_bytes = account.admit_bytes(ledger, metadata_bytes, image=(inode, staged.size, is_linked))
+        except Conflict as error:
+            if is_concealed and error.code == "storage-full":
+                error.shortfall_bytes += staged.size - error.image_bytes
+                error.image_bytes = staged.size
+            raise
+        return (source, staged.size, False) if is_concealed else (source, image_bytes, is_linked)
+
+    def prepare_upload(self, upload_store: "FirmwareUploadStore", name: str, expected: str, ref: str, *,
+                       flash=None, bootloader=None, partitions=None, firmware=None, base_url: str | None = None) -> dict:
+        """Check an upload before its bytes are sent, and issue the single-use link that takes them."""
+        gate, user_key = _prepare_gate(), self._uploader()
+        if not gate.try_acquire(user_key):
+            raise Conflict("too-many-uploads", "Too many uploads preparing; try again.")
+        try:
+            mode, parts = _announced_parts(flash, bootloader, partitions, firmware)
+            return self._prepare_upload(upload_store, name, expected, ref, mode, parts, base_url or LOCAL_BASE_URL)
+        finally:
+            gate.release(user_key)
+
+    def _uploader(self) -> str:
+        """Whom uploads count for: the member, or everyone who shares this server without accounts."""
+        principal = current()
+        if principal is not None:
+            return principal.user_id
+        return "token" if self.origin == "hosted" else "local"
+
+    def _prepare_upload(self, upload_store, name, expected, ref, mode, parts, base_url) -> dict:
+        from tracecad.identity.accounting import firmware_prepare_context
+
+        with firmware_prepare_context(self.store, name, expected) as (design, account, accessible_projects):
+            mcu = _mcu(design, ref)
+            search = _StoredPartSearch(_unwrapped(self.store), accessible_projects)
+            if mode == "raw":
+                flash_bytes = parts["flash"].size
+                _validate_mcu_and_image(design, ref, mcu, flash_bytes)
+                stored = search.raw(parts["flash"])
+            else:
+                _require_supported(mcu)
+                flash_bytes = target_module(mcu["target"])["flash_bytes"]
+                _check_part_sizes(parts, flash_bytes)
+                stored = search.build(parts, flash_bytes)
+            storage = self._check_upload_room(account, name, expected, flash_bytes, stored, parts)
+        principal = current()
+        ticket, token = upload_store.create(
+            user_id=self._uploader(),
+            grant_id=principal.grant_id if principal else None, owner_id=account.owner_id,
+            project=name, expected=expected, ref=ref, target=mcu["target"], flash_bytes=flash_bytes,
+            mode=mode, parts=parts, reused_sources=stored.sources, dedup_image_source=stored.image,
+        )
+        return {**self._upload_request(ticket, token, base_url), **({"storage": storage} if storage is not None else {})}
+
+    def _check_upload_room(self, account, name: str, expected: str, flash_bytes: int, stored: _StoredParts,
+                           parts: "dict[str, UploadPartSpec]") -> dict | None:
+        """Refuse an upload that the archive or the budget could not take, without removing anything yet."""
+        root = _ledger_root(_unwrapped(self.store), name)
+        reader = Reader(root)
+        is_in_project = stored.image is not None and stored.image[0] == name
+        storage = account.check_upload_budget(reader, _assignment_bytes(root), 0 if is_in_project else flash_bytes,
+                                              image_inode=stored.linkable_inode, allow_over_budget=is_in_project)
+        is_repairing = "flash" in parts and _is_repairable(root / "images" / parts["flash"].sha256)
+        needs_place = not is_in_project and not is_repairing
+        if needs_place and _is_archive_full(root) and not _will_reclaim_images(reader, expected, account, storage):
+            raise Refusal("archive-full", "image archive capacity reached")
+        if storage is not None and storage["reclaim_needed_bytes"] > 0:
+            storage["warning"] = RECLAIM_WARNING
+        return storage
+
+    @staticmethod
+    def _upload_request(ticket: "UploadTicket", token: str, base_url: str) -> dict:
+        """What the client has to send, and where."""
+        from tracecad.firmware.uploads import build_curl_command
+
+        url = (f"{base_url.rstrip('/')}/api/projects/{quote(ticket.project, safe='')}"
+               f"/firmware/uploads/{ticket.upload_id}")
+        upload_parts = ticket.upload_parts
+        method = "PUT" if upload_parts and ticket.mode == "raw" else "POST"
+        content_type = None
+        if upload_parts:
+            content_type = "application/octet-stream" if method == "PUT" else "multipart/form-data"
+        ttl_seconds = int(ticket.expires_at - ticket.created_at)
+        what_to_send = ("Run curl from the directory of the files, with the path of each file after its @"
+                        if upload_parts else "Every byte is already stored: run curl as it is, without a body, to assign it")
+        return {
+            "upload_id": ticket.upload_id, "url": url, "method": method, "content_type": content_type,
+            "header": "X-Trace-Upload-Token", "token": token,
+            "expires_at": _iso(ticket.expires_at), "ttl_seconds": ttl_seconds, "mode": ticket.mode,
+            "project": ticket.project, "revision": ticket.expected, "ref": ticket.ref, "target": ticket.target,
+            "flash_bytes": ticket.flash_bytes, "upload_parts": upload_parts,
+            "reused_parts": [part for part in ticket.parts if part not in upload_parts],
+            "curl": build_curl_command(url, token, method, upload_parts),
+            "instructions": (f"{what_to_send}. The link works once and for {ttl_seconds} seconds; nothing is assigned until "
+                             "it answers with the image. Keep the token out of files and logs. If it is refused or has "
+                             "expired, call firmware_upload_prepare again."),
+        }
+
+    def commit_prepared_upload(self, ticket: "UploadTicket", staged_parts: dict[str, Path], scratch_dir: Path) -> dict:
+        """Store and assign a received upload. Parts that were not sent are read again from where they were found."""
+        with self._admit(ticket.project, ticket.expected, "write") as project:
+            account = project["account"]
+            _check_ticket_holder(account, ticket)
+            mcu = _mcu(project["design"], ticket.ref)
+            if mcu["issues"]:
+                raise Refusal("mcu-issues", "MCU inventory has unresolved issues")
+            if mcu["target"] != ticket.target:
+                raise Refusal("target-changed", "module changed")
+            stage = self._stage_raw if ticket.mode == "raw" else self._stage_build
+            staged = stage(account, ticket, staged_parts, scratch_dir)
+            root = _ledger_root(_unwrapped(self.store), ticket.project)
+            try:
+                committed = self._commit_staged_image(project, root, ticket.ref, mcu, staged, scratch_dir=scratch_dir,
+                                                      conceals_links=_conceals_links(account, ticket))
+            except Conflict as error:
+                if error.code == "storage-full":
+                    error.additional_bytes = _transfer_bytes(error.image_bytes, _assignment_bytes(root))
+                raise
+            return {**committed, "reused_parts": [part for part in ticket.parts if part not in staged_parts]}
+
+    def _stage_raw(self, account, ticket: "UploadTicket", staged_parts: dict[str, Path],
+                   scratch_dir: Path) -> _StagedImage:
+        flash = ticket.parts["flash"]
+        if "flash" in staged_parts:
+            return _StagedImage(staged_parts["flash"], flash.sha256, flash.size)
+        source_project = _source_project(ticket, "flash")
+        _authorize_sources(account, ticket.project, {source_project})
+        staged = _stage_cached_image(_unwrapped(self.store), source_project, flash.sha256, flash.size, scratch_dir)
+        return _StagedImage(staged, flash.sha256, flash.size)
+
+    def _stage_build(self, account, ticket: "UploadTicket", staged_parts: dict[str, Path],
+                     scratch_dir: Path) -> _StagedImage:
+        store = _unwrapped(self.store)
+        omitted = [part for part in BUILD_PARTS if part not in staged_parts]
+        whole_image = ticket.dedup_image_source if not staged_parts else None
+        projects = {_source_project(ticket, part) for part in omitted} | ({whole_image[0]} if whole_image else set())
+        _authorize_sources(account, ticket.project, projects)
+        if whole_image is not None:
+            sources = {part: _cached_part(store, ticket, part)[0] for part in BUILD_PARTS}
+            staged = _stage_cached_image(store, *whole_image, ticket.flash_bytes, scratch_dir)
+            return _StagedImage(staged, whole_image[1], ticket.flash_bytes,
+                                [(part, source.sha256, source.offset, source.size) for part, source in sources.items()])
+        paths = dict(staged_parts)
+        for part in omitted:
+            _, data = _cached_part(store, ticket, part)
+            paths[part] = scratch_dir / f"{part}.reused"
+            paths[part].write_bytes(data)
+        staged = scratch_dir / "flash.assembled"
+        digest, build_parts = _assemble_build(
+            staged, paths, {part: ticket.parts[part].sha256 for part in BUILD_PARTS}, ticket.flash_bytes)
+        return _StagedImage(staged, digest, ticket.flash_bytes, build_parts)
 
     def register(self, name: str, expected: str, ref: str, flash_b64: str) -> dict:
         with self._write(name, expected, "write") as (project, ledger):
@@ -352,32 +894,24 @@ class Lab:
               partitions_b64: str, firmware_b64: str) -> dict:
         with self._write(name, expected, "write") as (project, ledger):
             mcu = _mcu(project["design"], ref)
-            if mcu["target"] not in TARGETS or mcu["issues"]:
-                code = "mcu-unsupported" if mcu["target"] not in TARGETS else "mcu-issues"
-                raise Refusal(code, "unsupported or invalid MCU")
+            _require_supported(mcu)
+            flash_bytes = target_module(mcu["target"])["flash_bytes"]
             with tempfile.TemporaryDirectory(dir=ledger.root) as directory:
                 root = Path(directory)
-                paths = [root / str(index) for index in range(3)]
-                hashes = []
-                for path, value, limit in zip(
-                    paths, (bootloader_b64, partitions_b64, firmware_b64),
+                paths, digests = {}, {}
+                for part, value, limit in zip(
+                    BUILD_PARTS, (bootloader_b64, partitions_b64, firmware_b64),
                     (PARTITIONS_OFFSET - BOOTLOADER_OFFSET, PARTITION_TABLE_LIMIT, MAX_FLASH_BYTES), strict=True,
                 ):
                     data = _decode(value, limit)
-                    path.write_bytes(data)
-                    hashes.append(hashlib.sha256(data).hexdigest())
+                    paths[part] = root / part
+                    paths[part].write_bytes(data)
+                    digests[part] = hashlib.sha256(data).hexdigest()
                     del data
                 image = root / "flash"
-                bootloader, partitions, firmware = hashes
-                try:
-                    assemble(image, *paths, bootloader_sha256=bootloader, partitions_sha256=partitions,
-                             firmware_sha256=firmware, size=target_module(mcu["target"])["flash_bytes"])
-                except ValueError as error:
-                    code, message = _BUILD_ERRORS.get(
-                        str(error), ("build-failed", "The files could not be assembled into a flash image."),
-                    )
-                    raise Refusal(code, message) from error
-                return self._assign(ledger, project, ref, image.read_bytes())
+                digest, build_parts = _assemble_build(image, paths, digests, flash_bytes)
+                return _legacy_assignment(self._commit_staged_image(
+                    project, ledger.root, ref, mcu, _StagedImage(image, digest, flash_bytes, build_parts), ledger=ledger))
 
     def scenario(self, name: str, expected: str, ref: str, scenario: dict) -> dict:
         with self._write(name, expected, "write") as (project, ledger):

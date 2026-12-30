@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react'
+import type { ActionBadge } from './checksBadge'
 import { FieldDetails, type FieldDetailsProps } from './FieldDetails'
 import { CountMark, InspectorSection } from './InspectorSection'
 import { showsSimulation, takeRequest, useInspectorFolds, type InspectorFolds } from './inspectorSections'
@@ -53,7 +54,7 @@ export function capitalizeWord(value: string): string {
   return value ? value[0].toUpperCase() + value.slice(1) : value
 }
 
-export function jobBadgeTone(status: string) {
+function jobBadgeTone(status: string) {
   return status === 'succeeded' || status === 'complete' ? 'pass' : status === 'failed' ? 'fail' : status === 'partial' ? 'warning' : 'neutral'
 }
 
@@ -61,8 +62,8 @@ interface ViewTabsProps {
   tab: string
   overlayActive?: boolean
   openTabs: string[]
-  worst?: string
-  findingCount: number
+  /** The count on Checks; null shows none. */
+  checksBadge: Pick<ActionBadge, 'count' | 'tone' | 'label'> | null
   noteCount?: number
   addOpen: boolean
   inspectorOpen: boolean
@@ -78,6 +79,7 @@ interface ViewTabsProps {
 export function ViewTabs(props: ViewTabsProps) {
   const accessState = props.generalAccess === 'editor' ? 'All Trace members can edit' : props.generalAccess === 'viewer' ? 'All Trace members can view' : 'Private'
   const tabs = orderedTabs(props.openTabs)
+  const { checksBadge } = props
   const triggerRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const [menuPosition, setMenuPosition] = useState({ left: 0, top: 0 })
@@ -127,7 +129,7 @@ export function ViewTabs(props: ViewTabsProps) {
               title={tabLabel(item)} onClick={() => props.onActivate(item)}
               onKeyDown={event => onTabKey(event, item)}>
               <Icon name={item as IconName} /> <span>{tabLabel(item)}</span>
-              {item === 'Checks' && props.worst && <span className="badge" data-variant="count" data-status={props.worst === 'error' ? 'fail' : props.worst === 'warning' ? 'warning' : 'info'} aria-label={`${props.findingCount} unique findings, worst severity ${props.worst}`}>{props.findingCount}</span>}
+              {item === 'Checks' && checksBadge && <span className="badge" data-variant="count" data-status={checksBadge.tone} aria-label={checksBadge.label}>{checksBadge.count}</span>}
               {item === 'Notes' && !!props.noteCount && <span className="badge" data-variant="count" data-status="neutral" aria-label={`${props.noteCount} ${props.noteCount === 1 ? 'note' : 'notes'}`}>{props.noteCount}</span>}
             </button>
             {props.openTabs.includes(item) && <button className="icon-btn" aria-label={`Close ${item} view`} onClick={() => props.onClose(item)}><Icon name="Close" /></button>}

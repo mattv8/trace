@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js'
-import type { BoardVia } from './boardGeometry'
+import type { BoardGeometry, BoardVia } from './boardGeometry'
+import { boardPadsToFieldPads, fallbackModelLayers } from './boardHint'
 import { resultTracks } from './boardView'
 import type { PadTarget } from './FieldPadActions'
 import { layerStrength } from './fieldModelGeometry'
@@ -39,6 +40,8 @@ export interface BoardModelProps {
   /** The straight tracks of the board. Without them only tracks with an impedance have dashes and lines. */
   tracks?: FlowTrack[]
   vias?: BoardVia[]
+  /** The board of the model. Places the highlights of a result without calculated fields. */
+  board?: BoardGeometry
   /** The result belongs to another revision than the model. */
   isModelHidden?: boolean
 }
@@ -100,7 +103,7 @@ function noteFor(picture: FieldPicture, isCopperShown: (layer: string) => boolea
 
 /** KiCad's 3D model, and the results of a simulation over it while the tab shows them. */
 export function BoardModel({
-  blob, onError, controlsRef, field, tab, selected = '', selectedNet = '', chosenNet = '', onNet, onSelect, onPad, isCopperShown, focus, tracks, vias = NO_VIAS, isModelHidden = false,
+  blob, onError, controlsRef, field, tab, selected = '', selectedNet = '', chosenNet = '', onNet, onSelect, onPad, isCopperShown, focus, tracks, vias = NO_VIAS, board, isModelHidden = false,
 }: BoardModelProps) {
   const container = useRef<HTMLDivElement>(null)
   const [scene, setScene] = useState<BoardScene | null>(null)
@@ -132,6 +135,15 @@ export function BoardModel({
       made?.dispose()
     }
   }, [blob, onError, controlsRef, tab])
+
+  useEffect(() => {
+    if (!scene) return
+    const header = picture?.data.header
+    scene.setHintContext(isOn ? {
+      pads: header?.pads ?? boardPadsToFieldPads(board?.pads ?? []), parts: board?.parts ?? [], tracks: known,
+      layers: header?.layers ?? fallbackModelLayers(board), data: picture?.data ?? null,
+    } : null)
+  }, [scene, picture, board, known, isOn])
 
   const { clock, display, channels, place = null, peak: isPeak = false } = field ?? {}
   useEffect(() => {

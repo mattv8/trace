@@ -62,8 +62,8 @@ LAYOUT_GUIDANCE = (
 
 ONBOARDING_GUIDANCE = (
     "This connection is already authorized: no tool needs an API key, token or password. Never ask the user for one, "
-    "and do not call Trace's HTTP API yourself. If no tool can do a step, say so and give the user the preview_open "
-    "link to do it in the browser. "
+    "and do not call Trace's HTTP API yourself, except scoped URLs from firmware_upload_prepare. "
+    "If no tool can do a step, say so and give the user the preview_open link to do it in the browser. "
     "Whatever the task, read system_notes when you start work on a project: which parts the user has and how they like "
     "boards made, for all their projects. If there are none yet, offer once to set them up, for example from photos of "
     "their parts, but don't hold up the task for it. "
@@ -72,7 +72,8 @@ ONBOARDING_GUIDANCE = (
     "Edits require the current head revision as expected; after saving, queue preview_generate or pcb_validate, "
     "poll job_status through completion, and call preview_open for the browser URL. "
     "A new revision starts without firmware: after your last change, copy it with firmware_reuse. "
-    "Use firmware_chips to see what is still open, and component_lookup to find documentation before declaring programmability. "
+    "Firmware emulation is optional: chips without firmware or tests do not block manufacturing, but an unresolved failed "
+    "run does. Use firmware_chips to see what is still open, and component_lookup to find documentation before declaring programmability. "
     "Keep test firmware and deliberate failures out of the user's project: use one scratch project, reuse it instead of "
     "creating more, and say in its notes that it is scratch. When you are done, archive it with project_archive if that "
     "tool is listed, and name it in your report. "
@@ -128,7 +129,7 @@ def _replace_project_footprints(design: dict, definitions: dict) -> None:
     design["project_footprints"] = definitions or None
 
 
-def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP:
+def create_server(store: Store, *, hosted: bool = False, lookup=None, upload_store=None) -> FastMCP:
     from .jobs import Jobs
 
     security = TransportSecuritySettings(enable_dns_rebinding_protection=False) if hosted else None
@@ -162,7 +163,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
     from .firmware.tools import register_tools
     from .layout_tools import register_tools as register_layout_tools
 
-    register_tools(expose, store, hosted=hosted)
+    register_tools(expose, store, hosted=hosted, upload_store=upload_store)
     register_layout_tools(expose, store, jobs)
     register_board_edits(expose, store, jobs)
     register_storage(expose, store)

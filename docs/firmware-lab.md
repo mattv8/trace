@@ -11,6 +11,8 @@ Verified images can use hardlinks; owner storage accounting deduplicates by
 device and inode. If hardlinking fails, a charged copy is used instead.
 
 Firmware Lab runs bounded instruction emulation for a revision of a design.
+It is optional: only an unresolved failed qualification run blocks a PCB package
+(see [Exceptions and manufacturing](#exceptions-and-manufacturing)).
 It records modeled digital GPIO observations, not electrical behavior or proof
 that physical hardware works. Run only trusted firmware and trusted QEMU images.
 
@@ -27,15 +29,16 @@ footprints in a library containing `Module`, and footprints in a library
 starting with `Package_`, except references consisting of `Q` or `D` followed
 by digits. Emulator-supported parts are also inventoried. A chip with another
 reference in a private footprint library is not recognised automatically; the
-designer must declare it. Inventory issues block execution. Look up each unknown
+designer must declare it. Inventory issues block execution and qualification,
+but not the PCB package. Look up each unknown
 part in its manufacturer's datasheet or a supplier or KiCad catalog; never guess
 from its name.
 The default required scenario is `functional`. Name each behaviour the
 board must show in `required`; a scenario's name says nothing about its checks,
 so the reviewer must read the scenario.
 
-An IC that Trace does not recognise needs firmware evidence, a statement, or
-acceptance by Trace. The classification rules above decide which parts are
+To qualify the firmware of a design, an IC that Trace does not recognise needs
+firmware evidence, a statement, or acceptance by Trace. The classification rules above decide which parts are
 checked. Transistors and diodes, with `Q` or `D` references, generally are not.
 
 Trace accepts a chip with no statement when KiCad's library files its part
@@ -101,8 +104,8 @@ are recognised but cannot run. They can be declared with their own unsupported
 target and an HTTPS source for an exception. They cannot be declared
 non-programmable.
 
-An existing undeclared WROOM-32E with a supported ordering code now needs
-firmware coverage. One declared with its own unsupported target keeps its
+For qualification, an existing undeclared WROOM-32E with a supported ordering
+code now needs firmware coverage. One declared with its own unsupported target keeps its
 exception; one declared non-programmable now has an inventory issue.
 
 Call `firmware_capabilities(name, revision)` to inspect inventory, issues,
@@ -218,10 +221,23 @@ runs get more time at once. Lowering it takes nothing from them. You choose the
 chip time for each run, and it has no practical upper bound (104 days).
 
 **A qualification run is different.** Its limits are fixed, so that a result
-means the same everywhere: 60 seconds of chip time, 2 minutes of computing,
-10,000 events and 16 MiB for each output of the emulator. A run that needs more
-ends with an error, which is no passing evidence. It shows no progress and gets
-no more time, but you can stop it. Then it has neither passed nor failed.
+means the same everywhere:
+
+| | Limit |
+|---|---|
+| Chip time | 60 seconds |
+| Computing | 2 minutes |
+| Recorded events | 500,000 |
+| Recorded trace, as JSON | 32 MiB |
+| Resets after power-on | 1,024 |
+| Unmodeled writes | 1,024 |
+| UART0 output | 8 MiB |
+| Each output file of the emulator | 16 MiB |
+
+A run that needs more ends with an error, which is no passing evidence. It also
+ends early, like any other run, when the owner's [firmware storage](#hosted-limits)
+of 512 MiB is full or less than 1 GiB is free on the server. It shows no progress
+and gets no more time, but you can stop it. Then it has neither passed nor failed.
 
 If a qualification run needs more than its 2 minutes, it ends with an error that
 gives its time and this limit. Run it again when the machine has less to do. If
@@ -246,7 +262,7 @@ run goes on when you close or reload the page.
 | Set the limit | **Change** above the list of runs | `lab_limit` | `tracecad lab NAME --limit 1800` |
 | Give one run more time | **Allow** | `lab_limit` with `run_id` | |
 | Read pins from the start | Slider | `firmware_trace` | `tracecad firmware NAME trace RUN` |
-| Read pins from a time on (not in a qualification run or a run of an older version) | Slider and **Show** | `firmware_trace` with `from_ns` | `tracecad firmware NAME trace RUN --from 600` |
+| Read pins from a time on (not in a run whose events are [not in the order of time](#worker-and-access)) | Slider and **Show** | `firmware_trace` with `from_ns` | `tracecad firmware NAME trace RUN --from 600` |
 | Read the serial output | **Serial output** | `firmware_serial`, with `after` for the next part | `tracecad firmware NAME serial RUN` |
 
 **Allow** and `lab_limit` with `run_id` also raise the limit of the project if
@@ -293,20 +309,56 @@ cannot be continued: start it again, which begins at power-on.
 | Interrupted | The server restarted while the run worked | **Run again** |
 | Error | The emulator stopped with an error | **Run again** |
 
-If an experiment has more pin events than there is memory to check, its checks
-are unknown. Its record is complete.
+For a run that ended with an error, `work.reason` in the run gives the cause when
+Trace knows it, for example "Recorded trace exceeded the qualification event
+limit." These are fixed sentences of Trace. They never quote the firmware or the
+emulator.
+
+If an experiment or a qualification run has more pin events than there is memory
+to check, its checks are unknown. Its record is complete.
 
 ## Run a scenario
 
-1. Compile source separately using PlatformIO or your normal toolchain.
+1. Compile source separately using PlatformIO or your normal toolchain. Then
+   upload the binaries straight from disk in two steps. First call
+   `firmware_upload_prepare(name, expected, ref, ...)` with the current
+   `expected` revision and MCU `ref`. Pass either `flash: {size, sha256}` for a
+   raw image of 4, 8 or 16 MiB, or `bootloader`, `partitions` and `firmware`,
+   each `{size, sha256}`, for a three-part build. This call does not change the
+   project. It issues a link, supersedes any earlier pending link for that chip,
+   and reconciles finished run usage. It checks the revision, MCU eligibility,
+   part sizes, archive capacity and the account's firmware storage budget up
+   front. If reclaiming finished records or unused images could cover a
+   shortfall, the answer gives `reclaim_needed_bytes`: the shortfall that commit
+   will try to reclaim from disposable runs or unused images in the project.
+   When the image archive is at capacity (`64` images) and a build's assembled
+   image already exists without `build_parts` metadata (for example from a raw
+   upload, `firmware_reuse`, or an older version), `prepare` cannot know the
+   assembled digest beforehand and may refuse with `archive-full`. The same
+   limit applies to repairing a damaged image with a three-part build; a raw
+   upload can repair it in place. Parts and images whose SHA-256 matches a project the caller can run are reused, not
+   sent again. The answer holds a 5-minute, single-use upload URL, an
+   `X-Trace-Upload-Token` header and a copy-ready `curl` command: `PUT
+   --data-binary` for a raw image, `POST -F` multipart for a three-part build,
+   or a 0-byte `POST` when everything is already cached. Exact fit in an app
+   slot is checked during assembly, after the upload. Identical verified images
+   are deduplicated too: after the upload is verified, the owner's projects
+   share the bytes through hardlinks, which storage accounting counts once. This
+   saves the owner's storage quota across projects without disclosing hidden
+   project names.
+   Direct binary uploads need a hosted server with accounts or a token, with
+   `TRACE_PUBLIC_URL` set to an HTTPS origin or to loopback HTTP. Local stdio
+   MCP and unauthenticated local servers do not expose hosted `/mcp` upload
+   links and return `upload-unavailable`. Use the Lab page, or a hosted server.
+   `firmware_build` and `firmware_register` remain for backward compatibility.
    `firmware_build` does **not** compile source: it assembles already-built,
    base64-encoded `bootloader_b64`, `partitions_b64`, and `firmware_b64` into
-   a flash image of exactly the module's size and assigns it. Alternatively
-   call `firmware_register` with `flash_b64` containing an already assembled
-   raw image of that size. Build the firmware for the module's flash size:
-   the boot loader reads the size from its header. Hosted MCP has an 8 MiB
-   request limit, so upload raw images larger than 4 MiB on the Lab page.
-   Both take `name`, current `expected` revision, and MCU `ref`. No remote
+   a flash image of exactly the module's size and assigns it. `firmware_register`
+   takes `flash_b64`, an already assembled raw image of that size. Build the
+   firmware for the module's flash size: the boot loader reads the size from its
+   header. Hosted MCP has an 8 MiB request limit for these, so upload raw images
+   larger than 4 MiB with the direct upload or on the Lab page. Both legacy
+   tools take `name`, current `expected` revision, and MCU `ref`. No remote
    paths or shell commands are accepted.
 2. Call `firmware_scenario(name, expected, ref, scenario)` with the digital
    scenario below, adjusted to connected and reviewed pads.
@@ -409,8 +461,9 @@ On account-backed servers `firmware_storage(name, scenario_id)` reports
 owner-wide used, reserved and available bytes. Owners also get disposable
 records and, when available, an estimate from a previous scenario.
 `firmware_storage_clear(name, ids)` removes only selected finished records
-of that project. Use unprefixed run IDs. Quota can return before SQLite
-finishes purging the record.
+of that project. Only the project's owner can call it. The project can be active
+or archived. Qualification runs and open runs are refused. Use unprefixed run
+IDs. Quota can return before SQLite finishes purging the record.
 
 ### Serial checks
 
@@ -442,8 +495,9 @@ as in the example. A serial check shows what firmware printed, not what the
 board did.
 
 Trace stores all the UART0 output of recordings, ordinary experiments and powered-on
-devices, and the first 64 KiB of a qualification run, with its total byte count.
-Qualification checks use the whole output. A closed loop records hashes of
+devices. Of a qualification run it stores the first 64 KiB and the total byte
+count, also when the run fails or its emulator crashes. Qualification checks use
+the whole output, up to the limit of 8 MiB. A closed loop records hashes of
 its guest outputs. A network experiment is limited to 64 KiB of serial output
 and 10,000 events. Runs of older versions kept the first 64
 KiB only. Read the text with
@@ -569,7 +623,8 @@ finished recorded starts and sessions, and unused images. At most 50 finished
 recorded starts and sessions are kept per project; the oldest go first.
 Qualification runs and their events, current assignments, scenarios, exceptions,
 and queued or running runs are retained. Data in another project is not removed;
-write to that project to reduce its data. Images used only by older revisions
+write to that project to reduce its data, or delete its finished recordings with
+`firmware_storage_clear`, which also works for an archived project. Images used only by older revisions
 may be removed; their run records and traces still identify the image by its
 hash. Register the same file again to use it in a new run. An old run cannot be
 replayed from a different revision.
@@ -598,8 +653,8 @@ network-disabled containers, a fresh one for each run, with 512 MiB of memory
 each. A local worker runs one emulator for each GiB of memory, at most six, and
 shares them out [as a server does](hosting.md#firmware-runs). Execution or
 stream errors are not passing evidence. Build the image from the same version as
-Trace. With an older image, recordings, experiments and devices end with "This
-emulator image is older than Trace. Build it again."
+Trace. With an older image, recordings, experiments, devices and qualification
+runs end with "This emulator image is older than Trace. Build it again."
 
 `tracecad firmware` hands its runs to the worker that serves the store. Without a
 worker, a run in a local store waits, and the command says so. In the store of a
@@ -631,12 +686,14 @@ Agents use the MCP tools instead.
 - GET `runs/{run_id}/trace` returns a page of at most 512 events, also while a
   recording or an experiment runs. It accepts `after` and `limit`, or `from_ns`
   in place of `after`: the page then begins at that chip time, and `state` has
-  the last events of every pin before it. Qualification runs and runs of older versions are
-  not stored in the order of time, so they refuse a `from_ns` above 0 with the code
+  the last events of every pin before it. Qualification runs can be read this way
+  too. Qualification runs and other recordings created by older versions are not
+  stored in the order of time. They refuse a `from_ns` above 0 with the code
   `not-in-order`: read them from the start with `after`.
 - GET `runs/{run_id}/marks` accepts `from_ns` and `to_ns`. It returns at most
   2,000 `marks`, places in a long record with the last events of every pin, and
-  the number of `events` between the two times. Use it for an overview only.
+  the number of `events` between the two times. Use it for an overview only. It
+  refuses the same runs with `not-in-order`.
 - GET `runs/{run_id}/serial` returns `text`, `bytes` and `truncated`. With
   `after`, and `limit` up to 262,144 bytes, it returns `data` (base64), `next`,
   `more` and `bytes`. It needs permission to run.
@@ -659,6 +716,18 @@ Agents use the MCP tools instead.
 - POST `reuse` takes `expected`, `ref` and `from_revision`. It needs permission
   to write. It returns `revision`, `ref`, `target`, `image`, `scenarios` and
   `skipped`.
+- PUT or POST `/api/projects/{name}/firmware/uploads/{upload_id}` takes the body
+  that `firmware_upload_prepare` describes, with the link's
+  `X-Trace-Upload-Token` header. This route is the exception to the browser
+  session: it authenticates by that header alone. No cookie or `Authorization`
+  header is used or mixed in. Each link works once. `401 upload-invalid` means
+  the token is wrong, the user is no longer active or the grant was revoked.
+  `409` (`upload-in-progress` or `upload-used`) means the link is busy or
+  spent. `410 upload-expired` means it is older than 5 minutes. `400` (size,
+  digest or format mismatch), `408` (transfer or idle timeout), `413`
+  (oversized upload) and `409 upload-source-gone` (cached source unavailable at
+  commit) consume the single-use link. A `405` or `429` answer leaves the link
+  usable.
 
 A refusal or conflict answers with `detail` and a stable `code`, for example
 `no-firmware` or `already-on`. MCP has no tools for live sessions or the list of
@@ -671,14 +740,26 @@ it. The routes under `firmware/` take the ID without it.
 
 ## Exceptions and manufacturing
 
-A signed-in web owner with review permission can record a `hardware` or `risk`
-exception for eligible missing, unsupported, or unknown coverage, with a
-reason and the current qualification fingerprint. The server records the
-actor. Exceptions are not exposed through MCP; local or token-only access
-cannot record them. A failure, pending run, execution error, missing image, or
-inventory issue cannot be excepted. Changing or removing a scenario or image
-does not erase a known failure. A later passing identical test is needed to
-resolve it.
+Only failed runs decide whether firmware blocks a PCB package:
+
+| Qualification | Gate step `firmware` | PCB package |
+|---|---|---|
+| Every required test passed | `pass` | Not blocked |
+| Passed, with recorded exceptions | `pass` | Not blocked |
+| Missing, unsupported, unknown or ended with an error | `skipped` | Not blocked. The checklist says that the firmware is not verified |
+| At least one unresolved failed run | `fail` | Blocked |
+
+`firmware_qualification` still reports every gap as a blocker of the
+qualification itself. Changing or removing a scenario or image does not erase
+a known failure. A later passing identical test is needed to resolve it.
+**Checks → Release package** lists the failed runs.
+
+An exception documents a gap in the coverage. The HTTP route `exception` takes
+a `hardware` or `risk` exception for eligible missing, unsupported, or unknown
+coverage, with a reason and the current qualification fingerprint. It needs a
+signed-in owner with review permission, and the server records the actor. The
+web app has no form for it, and MCP does not expose it. A failure, pending run,
+execution error, missing image, or inventory issue cannot be excepted.
 
 Firmware qualification is independent of the PCB package's other checks:
 passing or excepting firmware coverage does not waive KiCad, simulation, or

@@ -20,6 +20,9 @@ Two programs mark moments without end, under a lab script (E lines: the chip ena
   each fall and each dip of the supply has to reset the chip once, on time.
 - `duet` keeps both CPUs busy. One more event in the script, without any effect, may not move a single record: a circuit
   simulation adds events and runs the script again.
+
+`burst` sleeps while a lab script (U lines) sends bytes to UART0, whose receive timeout is longer than the time between two
+bytes. Every byte has to arrive on time, although each one arms the timeout before the next byte has a timer.
 """
 
 import struct
@@ -214,6 +217,37 @@ DUET_RUN_NS = 450_000_000
 DUET_SCRIPT = "V 0 3300\n"
 DUET_EXTRA_EVENTS = ("V 310000001 3300\n", "V 400000003 3300\n", "V 400000003 3300\nV 430000005 3300\n")
 
+UART0 = 0x3FF40000
+BAUD_RATE = 115_200
+UART_CLOCK_DIVIDER = 0x0030015B  # 40 MHz / (347 + 3/16)
+# Interrupt at 112 bytes, so the burst does not wake the CPU; a timeout after 6 * 8 bit times, 4.8 bytes
+UART_TIMEOUT_WITHOUT_WAKING = 0x86000070
+BURST = Program(
+    "burst",
+    (TIMG0_WDTCONFIG0, 0, UART0, UART_CLOCK_DIVIDER, UART_TIMEOUT_WITHOUT_WAKING),
+    (
+        0x006232,  # s32i a3, a2, 0   the boot watchdog off
+        0x036432,  # s32i a3, a4, 12  no interrupt enabled
+        0x056452,  # s32i a5, a4, 20  baud rate
+        0x096462,  # s32i a6, a4, 36  receive threshold and timeout
+        0x0020C0,  # memw
+        0x007000,  # waiti 0
+        0xFFFE46,  # j     .-3
+    ),
+)
+BURST_START_NS = 420_000_000
+BURST_BYTES = bytes(range(0x41, 0x41 + 21))
+BITS_PER_BYTE = 10
+BURST_SCHEDULE = tuple((BURST_START_NS + index * BITS_PER_BYTE * 1_000_000_000 // BAUD_RATE, byte)
+                       for index, byte in enumerate(BURST_BYTES))
+BURST_SCRIPT = "".join(f"U {at} {byte}\n" for at, byte in BURST_SCHEDULE)
+BURST_RUN_NS = 430_000_000
+
+
+class Recording(NamedTuple):
+    tap: str
+    lab_events: str  # empty without a lab script
+
 
 def load_literal(register: int, literal: int, at: int) -> bytes:
     offset = (literal - ((at + 3) & ~3)) >> 2 & 0xFFFF
@@ -257,6 +291,10 @@ def lab_arguments(root: Path, script: str) -> list[str]:
 
 
 def run(qemu: str, rom_dir: str, program: Program, *, run_ns: int = RUN_NS, script: str = "") -> str:
+    return record(qemu, rom_dir, program, run_ns=run_ns, script=script).tap
+
+
+def record(qemu: str, rom_dir: str, program: Program, *, run_ns: int, script: str) -> Recording:
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         (root / "flash.bin").write_bytes(flash_image(program))
@@ -268,7 +306,8 @@ def run(qemu: str, rom_dir: str, program: Program, *, run_ns: int = RUN_NS, scri
              "-global", "driver=esp32.gpio,property=tap,value=tap", *(lab_arguments(root, script) if script else [])],
             stdin=subprocess.DEVNULL, check=True, timeout=WALL_SECONDS,
         )
-        return (root / "tap.txt").read_text()
+        lab_events = (root / "lab.events").read_text() if script else ""
+        return Recording((root / "tap.txt").read_text(), lab_events)
 
 
 def app_reset_passes(tap: str) -> bool:
@@ -323,6 +362,15 @@ def duet_passes(qemu: str, rom_dir: str) -> bool:
     return min(marks) > 0 and all(same)
 
 
+def burst_passes(lab_events: str) -> bool:
+    records = [line.split() for line in lab_events.splitlines()]
+    arrivals = [(int(record[1]), int(record[2])) for record in records if record[0] == "U"]
+    whole = [byte for _, byte in arrivals] == list(BURST_BYTES)
+    delays = [at - due for (at, _), (due, _) in zip(arrivals, BURST_SCHEDULE, strict=False)]
+    print(f"burst: {len(arrivals)} bytes, late by {delays} ns", flush=True)
+    return whole and all(0 <= delay <= LATEST_EVENT_NS for delay in delays)
+
+
 def main() -> int:
     qemu, rom_dir = sys.argv[1:3]
     results = [passes(program, digital_resets(run(qemu, rom_dir, program))) for program in (HANG, RESTART)]
@@ -331,6 +379,7 @@ def main() -> int:
     results.append(watch_passes(run(qemu, rom_dir, WATCH, run_ns=WATCH_RUN_NS)))
     results.append(beat_passes(run(qemu, rom_dir, BEAT, run_ns=BEAT_RUN_NS, script=BEAT_SCRIPT)))
     results.append(duet_passes(qemu, rom_dir))
+    results.append(burst_passes(record(qemu, rom_dir, BURST, run_ns=BURST_RUN_NS, script=BURST_SCRIPT).lab_events))
     return 0 if all(results) else 1
 
 

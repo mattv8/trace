@@ -196,9 +196,9 @@ from before `TRACE_EMULATORS` gets no healthy emulator and refuses firmware runs
 Reload pages that were open during the upgrade. An old page can miss the last part of
 what a powered-on device printed, although the record has it.
 
-If your old file had no `emulator`, package checks change too: packages made before the
-upgrade must be made again, and an ordinary IC needs a classification before a package is
-accepted.
+If your old file had no `emulator`, packages made before the upgrade must be made again.
+Firmware runs are optional for a PCB package: ordinary ICs without a statement and
+microcontrollers without firmware don't block it, but an unresolved failed run does.
 See [declaring MCUs](firmware-lab.md#declare-and-inspect-mcus) and
 [exceptions and manufacturing](firmware-lab.md#exceptions-and-manufacturing).
 
@@ -628,6 +628,13 @@ under emulation, but most runs ended with "The emulator stopped with an error" i
 
 Firmware build and register requests allow up to 22,416,048 bytes (about
 22 MB). A reverse proxy in front of Trace may need a larger body limit.
+Direct binary firmware uploads, started with `firmware_upload_prepare`, carry up
+to about 16.1 MiB. The reverse proxy must preserve the `X-Trace-Upload-Token`
+header and must not log that header. Restarting `web` invalidates unused upload
+links; call `firmware_upload_prepare` again afterwards. Direct firmware upload
+links live in memory in a single `web` process, and startup sweeps the shared
+`.firmware-uploads` staging folder, so running multiple `web` processes against
+one store is not supported.
 Stored serial output can contain anything the firmware prints, including
 credentials; protect the project store and its backups accordingly. Live
 serial output is stored in the project folder in the same way.
@@ -796,13 +803,11 @@ restart resets them. A server that uses one shared token instead of accounts has
 one shared allowance. Trace doesn't cache supplier results, but a part number or
 link saved in a design stays there.
 
-The package page has a button for one chip that has no statement yet. It is
-shown to people who can change the project, and only for suppliers with keys.
-The button sends the chip's part number from the design, not typed text. It
-counts against the same limits as a lookup. Trace shows the supplier's text
-with the supplier's name and does not save it. The person writes the reason. A
-supplier's link can fill the datasheet field, and the design keeps that link
-only when the person confirms the chips. See
+PCB packages don't need supplier keys. **Checks → Release package** lists what
+blocks a package, and **Files** has **Build PCBWay package** once nothing known
+blocks it. Neither page looks up chips. A chip without a statement doesn't
+block the package, but someone can ask their agent to look it up with
+`component_lookup` and to save a statement after they confirm it. See
 [Chips without firmware](pcbway.md#chips-without-firmware).
 
 The operator accepts each supplier's terms and is responsible for whether they

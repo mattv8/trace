@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import re
 import shutil
@@ -299,3 +300,38 @@ def test_documented_rules_cite_a_source_and_carry_no_consequence():
             assert not rule["reference"].startswith("none"), (name, rule["id"])
             assert any(source in rule["reference"] for source in SOURCE_NAMES), (name, rule["id"])
             assert ASSUMED_PHRASE not in rule["text"], (name, rule["id"])
+
+
+def load_reset_loop():
+    spec = importlib.util.spec_from_file_location("reset_loop", ROOT / "reset-loop.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def burst_events(schedule, delays=None):
+    delays = delays or {}
+    return "trace-lab 1\n" + "".join(
+        f"U {at + delays.get(index, 0)} {byte}\n" for index, (at, byte) in enumerate(schedule)
+    )
+
+
+def test_burst_accepts_only_whole_and_punctual_bytes():
+    reset_loop = load_reset_loop()
+    schedule = reset_loop.BURST_SCHEDULE
+    latest = reset_loop.LATEST_EVENT_NS
+    assert reset_loop.burst_passes(burst_events(schedule))
+    assert reset_loop.burst_passes(burst_events(schedule, {1: latest}))
+    assert not reset_loop.burst_passes(burst_events(schedule, {1: latest + 1}))
+    assert not reset_loop.burst_passes(burst_events(schedule, {1: -1}))
+    assert not reset_loop.burst_passes(burst_events(schedule[:-1]))
+    assert not reset_loop.burst_passes("")
+
+
+def test_burst_timeout_outlasts_the_next_bytes():
+    reset_loop = load_reset_loop()
+    timeout_bits = 8 * (reset_loop.UART_TIMEOUT_WITHOUT_WAKING >> 24 & 0x7F)
+    full_threshold = reset_loop.UART_TIMEOUT_WITHOUT_WAKING & 0x7F
+    assert timeout_bits > 2 * reset_loop.BITS_PER_BYTE
+    assert len(reset_loop.BURST_SCHEDULE) == 21 < full_threshold
+    assert reset_loop.BURST_SCHEDULE[-1][0] < reset_loop.BURST_RUN_NS

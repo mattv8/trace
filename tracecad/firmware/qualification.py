@@ -1,7 +1,8 @@
-"""Fail-closed qualification of revision-bound firmware evidence."""
+"""Evaluate revision-bound firmware coverage and summarize what it means for release."""
 
 import hashlib
 import json
+import re
 from datetime import UTC, datetime
 
 from tracecad.firmware.inventory import (
@@ -11,6 +12,8 @@ from tracecad.firmware.inventory import (
     non_programmable,
 )
 from tracecad.firmware.ledger import Ledger
+
+ROW_STATUSES = ("pass", "fail", "missing", "unknown", "unsupported", "exception", "error")
 
 
 def digest(data: dict) -> str:
@@ -185,6 +188,36 @@ def evaluate(design: dict, revision: str, snapshot: dict) -> dict:
                      "category": part["category"], "entry": part["entry"]} for part in accepted]
     return {"status": status, "rows": rows, "blockers": blockers, "fingerprint": fingerprint,
             "non_programmable": sorted(non_programmable(design) + catalog_rows, key=lambda part: part["ref"])}
+
+
+def _valid_row(row: object) -> bool:
+    return (isinstance(row, dict) and row.get("status") in ROW_STATUSES
+            and (row["status"] != "exception" or isinstance(row.get("exception"), dict)))
+
+
+def release_firmware_summary(evaluation: dict | None) -> dict:
+    """What an evaluation means for release: firmware tests are optional, but unresolved failures block."""
+    def summary(status: str, failed_rows: list[dict], reasons: list[str]) -> dict:
+        return {"valid": status != "invalid", "status": status, "failed_rows": failed_rows, "reasons": reasons}
+
+    if (not isinstance(evaluation, dict)
+            or not isinstance(evaluation.get("fingerprint"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", evaluation["fingerprint"])
+            or not isinstance(evaluation.get("rows"), list)
+            or not all(_valid_row(row) for row in evaluation["rows"])):
+        return summary("invalid", [], ["firmware: trusted current qualification required"])
+    rows = evaluation["rows"]
+    failed_rows = [row for row in rows if row["status"] == "fail"]
+    if failed_rows:
+        return summary("fail", failed_rows, [
+            f'firmware: {row.get("ref")}: {row.get("scenario")}: {row.get("detail", "failed")}' for row in failed_rows
+        ])
+    statuses = {row["status"] for row in rows}
+    if statuses == {"pass"}:
+        return summary("pass", [], [])
+    if statuses and statuses <= {"pass", "exception"}:
+        return summary("exception", [], [])
+    return summary("skipped", [], [])
 
 
 def record_exception(ledger: Ledger, design: dict, revision: str, ref: str, scenario: str,

@@ -19,7 +19,13 @@ OTHER = {
     "rules": "rules", "schematic_groups": "schematic groups", "autoroute": "automatic routing",
     "non_programmable": "chips without firmware", "silkscreen": "labels",
 }
+FIRMWARE = {
+    "pass": "pass, emulated", "exception": "pass with exceptions", "fail": "failed",
+    "skipped": "not run or not complete (optional)",
+}
 HEADLINE_LENGTH = 240
+KICAD_CHECKS = {"erc": "ERC", "drc": "DRC", "parity": "Schematic parity"}
+SHOWN_VIOLATIONS = 12
 
 
 def _text(value: object) -> str:
@@ -140,6 +146,20 @@ def _item(item: dict) -> str:
     return line if line.endswith("…") else line.rstrip(".") + "."
 
 
+def _violations(kicad: dict) -> list[str]:
+    """List the violations behind each non-zero KiCad count."""
+    lines = []
+    for check, label in KICAD_CHECKS.items():
+        shown = kicad["violations"][check][:SHOWN_VIOLATIONS]
+        for row in shown:
+            repeated = f" ({row['count']} times)" if row["count"] > 1 else ""
+            lines.append(f"  - {label} {_text(row['severity'])} `{_text(row['code'])}`: {_text(row['message'])}{repeated}")
+        hidden = kicad[check] - sum(row["count"] for row in shown)
+        if hidden:
+            lines.append(f"  - {label}: and {hidden} more")
+    return lines
+
+
 def handoff(name: str, review: dict) -> str:
     """Describe checks, open work and release blockers without treating design text as Markdown."""
     kicad = review["kicad"]
@@ -152,10 +172,9 @@ def handoff(name: str, review: dict) -> str:
     else:
         checks = f"ERC {kicad['erc']}, DRC {kicad['drc']}, schematic parity {kicad['parity']}"
     lines.append(f"- KiCad: {checks}{_job(kicad)}" + (f". {_text(problems[0])}" if problems else ""))
-    firmware = (package.get("firmware") or "not known").replace("-", " ")
-    if firmware == "pass":
-        firmware = "pass, emulated"
-    lines.append(f"- Firmware qualification: {_text(firmware)}")
+    if kicad["state"] == "findings" and kicad.get("violations"):
+        lines.extend(_violations(kicad))
+    lines.append(f"- Firmware qualification: {FIRMWARE.get(package.get('firmware'), 'not known')}")
     output = f", {_text(package['output'])}" if package.get("output") else ""
     lines.append(f"- Package: {_text(package['state']).replace('_', ' ')}{output}{_job(package)}")
     opened = [item for item in review["items"] if item["state"] == "open"]
