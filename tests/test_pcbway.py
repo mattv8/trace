@@ -1170,6 +1170,19 @@ def test_automatic_findings_keep_errors_but_make_review_warnings_advisory():
     ]
 
 
+def test_pin_review_is_advisory_but_cannot_clear_a_driver_error():
+    findings = [
+        {"severity": "warning", "code": "pin_driver_uncertain", "message": "Unknown enable"},
+        {"severity": "error", "code": "pin_driver_conflict", "message": "Two drivers"},
+        {"severity": "error", "code": "pin_undriven_input", "message": "Missing driver"},
+    ]
+    for resolved in (set(), {"pin-review"}):
+        assert pcbway._finding_reasons(findings, resolved, automatic=True) == [
+            "finding pin_driver_conflict: Two drivers",
+            "finding pin_undriven_input: Missing driver",
+        ]
+
+
 def test_decision_reasons_only_require_undecided_simulation_warnings():
     from tracecad.manufacturing import decision_reasons
 

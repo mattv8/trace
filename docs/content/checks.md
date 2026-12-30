@@ -14,7 +14,7 @@ If a transient KiCad stop shows **Run checks again**, select it to rerun. Any ti
 
 ## 2. Follow up
 
-For example, `generic_symbols` means Trace drew the pins as passive. Ask your agent to compare the pin numbers and types with the datasheet, then rerun the checks after any change.
+For example, `generic_symbols` means Trace drew the pins as passive. Compare the pins with the datasheet, then rerun checks after any change. For parts with sourced `pin_roles`, driver conflicts and undriven inputs are errors. A `pin_driver_uncertain` warning is advisory. Check the enable signals and record any findings in the project evidence.
 
 For a `routed_path` finding, read the **Supply route** and **Return path** summary. When available, select **Show route ↗** to inspect the highlighted path on Layout.
 

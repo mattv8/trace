@@ -191,6 +191,10 @@ class _RecordReview:
     complete: bool
     accepted: set[str]
     ruled: set[str]
+    profile_rule: dict | None = None
+    profile_evaluated: bool = False
+    own_rule_ids: frozenset[str] = frozenset()
+    model_rule_ids: frozenset[str] = frozenset()
 
     @property
     def is_check(self) -> bool:
@@ -201,7 +205,8 @@ class _RecordReview:
         """Give the categories permitted by every applicable requirement."""
         if self.is_check:
             return []
-        return _categories(self.rules, engineering.built_in_review(self.identifier), self.required)
+        profile = [self.profile_rule] if not self.profile_evaluated and self.profile_rule else []
+        return _categories(self.rules, engineering.built_in_review(self.identifier), [*self.required, *profile])
 
     def label(self) -> str:
         """Prefer the rule's description, retaining finding codes verbatim."""
@@ -228,11 +233,11 @@ class _RecordReview:
             isinstance(self.record.get("source"), str) and self.record["source"].strip()
         ):
             return "a source is required"
+        if categories is not None and self.record.get("category") not in categories:
+            return engineering.category_refusal(categories)
         rule_refusal = next((rule.refusal for rule in self.rules if rule.refusal), None)
         if rule_refusal:
             return rule_refusal
-        if categories is not None and self.record.get("category") not in categories:
-            return engineering.category_refusal(categories)
         if any(not row.get("satisfied") for row in self.required):
             return "the release package does not accept it"
         if any(not finding["accepted"] for finding in findings):
@@ -265,12 +270,27 @@ class _RecordReview:
         refusal = self.refusal(categories, findings)
         why = self.why(refusal)
         record = self.record
+        builtin = engineering.built_in_review(self.identifier)
+        sources = []
+        if self.identifier in self.own_rule_ids:
+            sources.append("project_rule")
+        if self.identifier in self.model_rule_ids:
+            sources.append("circuit_model")
+        if builtin and builtin.categories is not None:
+            sources.append("built_in")
+        if any(row.get("categories") is not None for row in self.required) or (
+            not self.profile_evaluated and self.profile_rule and self.profile_rule.get("categories") is not None
+        ):
+            sources.append("profile")
+        project_required = any(rule.required for rule in self.rules)
         return {"id": self.identifier, "label": self.label(), "state": "open" if why else "resolved", "why": why,
                 "refusal": refusal if why == "refused" else None,
                 "resolution": asdict(self.history) if self.history else None, "history_complete": self.complete,
                 "accepts": categories, "limits": self.limits(),
                 "reopens": not self.is_check and reopens(self.identifier, self.ruled),
-                "required": bool(self.required), "disposition": record.get("disposition") if record and why else None,
+                "required": bool(project_required or self.required), "project_required": project_required,
+                "profile_required": bool(self.required) if self.profile_evaluated else None,
+                "accepts_sources": sources, "disposition": record.get("disposition") if record and why else None,
                 "findings": findings,
                 "record": ({**{key: record.get(key) for key in ("category", "text", "source")},
                             **({"result": record["result"]} if record.get("result") is not None else {})}
@@ -284,6 +304,16 @@ def _items(project: dict, findings: list[dict], gate: dict | None,
     records = {record["id"]: record for record in design.get("evidence", [])}
     rules = engineering.rule_states(design)
     required = gate.get("required_evidence", []) if gate else []
+    profile_evaluated = gate is not None and "required_evidence" in gate
+    if profile_evaluated:
+        profile_evidence = {}
+    else:
+        from . import pcbway
+
+        profile_evidence = {row["id"]: row for row in pcbway.required_evidence(design)}
+    own_rule_ids = frozenset(row["id"] for row in ((design.get("rules") or {}).get("evidence") or [])
+                             if isinstance(row, dict) and isinstance(row.get("id"), str))
+    model_rule_ids = frozenset(rule.id for rule in rules if rule.origin == engineering.CIRCUIT_MODEL_RULE)
     owners = defaultdict(list)
     for finding in findings:
         for identifier in _owners(finding, rules):
@@ -292,7 +322,7 @@ def _items(project: dict, findings: list[dict], gate: dict | None,
                   for component in design.get("components", [])
                   if isinstance(component.get("footprint"), str) and component["footprint"].startswith("Project:")}
     identifiers = list(records)
-    for identifier in [*owners, *(rule.id for rule in rules if rule.is_unverified or rule.refusal),
+    for identifier in [*owners, *(rule.id for rule in rules if rule.is_unverified or rule.refusal or rule.id in own_rule_ids),
                        *(row["id"] for row in required),
                        *(engineering.FOOTPRINT_PREFIX + name for name in sorted(footprints))]:
         if not identifier.startswith(CHECK) and identifier not in identifiers:
@@ -302,7 +332,8 @@ def _items(project: dict, findings: list[dict], gate: dict | None,
     ruled = engineering.reopened_ids(design)
     items = [_RecordReview(identifier, records.get(identifier), [rule for rule in rules if rule.id == identifier],
                            [row for row in required if row["id"] == identifier], owners[identifier],
-                           histories.get(identifier), complete, accepted, ruled).item()
+                           histories.get(identifier), complete, accepted, ruled, profile_evidence.get(identifier),
+                           profile_evaluated, own_rule_ids, model_rule_ids).item()
              for identifier in identifiers]
     for item in items:
         name = item["id"].removeprefix(engineering.FOOTPRINT_PREFIX)

@@ -519,7 +519,7 @@ def _finding_reasons(findings: list[dict], resolved: set[str], *, automatic: boo
                 continue
             if finding.get("severity") == "warning" and (
                 code.startswith("open_") or code in SIMULATION_FINDINGS or code in {
-                    WARNING_ONLY_CODE, "generic_symbols", "unlisted_pads", "footprint_review",
+                    WARNING_ONLY_CODE, "generic_symbols", "unlisted_pads", "footprint_review", "pin_driver_uncertain",
                     "unverified_assumptions", "no_validation_profile", "courtyard_overhang",
                     "mask_web_narrow", "thermal_holes_under_paste", "pcbway_blocked", "failed_measurement",
                 }

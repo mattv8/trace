@@ -1021,7 +1021,12 @@ def require_pin_review(route) -> None:
     response = route.fetch()
     review = response.json()
     for item in review["items"]:
-        item["required"] = item["id"] == "pin-review"
+        is_pin = item["id"] == "pin-review"
+        item["required"] = is_pin
+        item["project_required"] = is_pin
+        item["profile_required"] = None
+        if is_pin:
+            item["accepts_sources"] = ["project_rule"]
     route.fulfill(response=response, json=review)
 
 
@@ -1036,6 +1041,15 @@ def exercise_advisory_review(page: Page) -> None:
         expect(page.locator("#files-package-card")).to_have_attribute("data-package-card-state", "ready")
         expect(page.locator("#files-build-package")).to_be_enabled()
         expect(page.locator("#files-package-open-count")).to_have_count(0)
+        open_view(page, "Checks")
+        notes = page.locator("#engineering-notes")
+        expect(notes).not_to_have_attribute("open", "")
+        notes.locator("summary").click()
+        requirement = notes.locator('[data-engineering-note="pin-review"] [data-review-section="requirement"]')
+        expect(requirement).to_be_visible()
+        expect(requirement).to_contain_text("Project rule")
+        expect(requirement).to_contain_text("Not evaluated until the first export")
+        expect(page.locator("#checks-stage-review")).to_have_count(0)
     finally:
         page.unroute(pattern, require_pin_review)
 
@@ -1105,9 +1119,39 @@ def exercise_diagnostic_lab(page: Page) -> None:
         "revision": revision, "purpose": "diagnostic", "diagnostic_suite_digest": digest, "settings": settings,
         "status": "simulated", "engine": "smoke", "axis": "ms", "x": [], "traces": [], "checks": [],
         "limitations": [], "events": [],
-        "device_provenance": {"U1": {"model": "supervisor", "version": "1", "digest": digest,
-                                      "mpn": "TLV803EA29DCKR", "footprint": "SOT", "pins": {"1": "VCC"},
-                                      "source": "packaged", "verified": False}},
+        "device_provenance": {
+            "U1": {"model": "supervisor", "version": "1", "digest": digest,
+                   "mpn": "TLV803EA29DCKR", "footprint": "SOT", "pins": {"1": "VCC"},
+                   "source": "packaged", "verified": False},
+            "U2": {"model": "efuse_qod", "version": "1", "digest": digest,
+                   "mpn": "TPS259535DSGR", "footprint": "WSON-8-1EP",
+                   "pins": {"in": "3", "out": "1", "en": "5", "dvdt": "6", "ilim": "7", "qod": "2", "gnd": "8"},
+                   "shared_pads": {"in": ["4"], "gnd": ["9"]},
+                   "control_pins": {"dvdt": {
+                       "pad": "6", "net": "DVDT", "external_parts": ["C_DVDT"],
+                       "note": "External parts on DVDT: C_DVDT; transfer law not modeled, uses output_slew_v_per_s.",
+                   }},
+                   "source": "Built-in behavioral approximation", "verified": False},
+        },
+        "stress_advisories": [
+            {"id": "C3:differential_voltage:nominal", "ref": "C3", "mpn": "GRM155R71E104KE14",
+             "kind": "capacitor", "quantity": "differential_voltage", "terminals": ["C3.1", "C3.2"],
+             "corner": "nominal", "source": "https://example.com/c3-datasheet", "status": "within_limit",
+             "peak": 12.9, "unit": "V", "peak_at_s": 4e-6, "duration_s": 0.0,
+             "allowed": 25.0, "allowed_text": "at most 25 V", "margin": 12.1, "omitted_protection": []},
+            {"id": "R7:pulse_power:hot", "ref": "R7", "mpn": "ERJ-3GEYJ103V",
+             "kind": "resistor", "quantity": "pulse_power", "terminals": ["R7.1", "R7.2"],
+             "corner": "hot", "source": "https://example.com/r7-pulse-note", "status": "insufficient_data",
+             "peak": 233.0, "unit": "W", "peak_diff_v": 12.59, "peak_current_a": 18.51,
+             "duration_s": 2e-6, "energy_j": 4.66e-4,
+             "detail": "Trace does not extrapolate beyond published curves.", "omitted_protection": []},
+            {"id": "C12:reverse_voltage:hot", "ref": "C12", "mpn": "GRM188R71H104KA93",
+             "kind": "capacitor", "quantity": "reverse_voltage", "terminals": ["C12.2", "C12.1"],
+             "corner": "hot", "source": "Vendor datasheet table 4", "status": "exceeded",
+             "peak": 63.2, "unit": "V", "peak_at_s": 12.4e-6, "duration_s": 3.1e-6,
+             "allowed": 50.0, "allowed_text": "at most 50 V", "margin": -13.2,
+             "omitted_protection": [{"ref": "D3", "value": "SMAJ15A", "net": "VIN"}]},
+        ],
     }
 
     def answer_info(route) -> None:
@@ -1133,8 +1177,23 @@ def exercise_diagnostic_lab(page: Page) -> None:
         expect(page.locator('[data-result-purpose="diagnostic"]')).to_be_visible()
         expect(page.locator("#lab-run-purpose")).to_be_visible()
         expect(page.locator('[data-lab-purpose-notice="diagnostic"]')).to_be_visible()
+        expect(page.locator("#lab-run-stress")).to_have_text("1 stress limit exceeded")
+        expect(page.locator("#lab-run-stress")).to_have_attribute("data-status", "fail")
+        expect(page.locator("#lab-stress-advisories")).to_be_visible()
+        expect(page.locator("#lab-stress-advisories .panel")).to_have_count(0)
+        expect(page.locator("#lab-stress-omitted")).to_contain_text("Left out of these peaks:")
+        expect(page.locator("#lab-stress-omitted")).to_contain_text("D3")
+        stress_rows = page.locator("#lab-stress-advisories-table tbody tr")
+        expect(stress_rows).to_have_count(3)
+        expect(stress_rows.nth(0)).to_have_attribute("data-stress-status", "exceeded")
+        expect(stress_rows.nth(1)).to_have_attribute("data-stress-status", "insufficient_data")
+        expect(stress_rows.nth(1)).to_contain_text("12.59")
+        expect(stress_rows.nth(1)).to_contain_text("Trace does not extrapolate")
+        expect(stress_rows.nth(2)).to_have_attribute("data-stress-status", "within_limit")
         page.locator("#lab-run-details-toggle").click()
-        expect(page.locator("#lab-device-provenance [data-device-provenance]")).to_contain_text("TLV803EA29DCKR")
+        expect(page.locator('#lab-device-provenance [data-device-provenance="U1"]')).to_contain_text("TLV803EA29DCKR")
+        expect(page.locator('#lab-device-provenance [data-device-pins="U2"] [data-device-pin="in"]')).to_contain_text("pads 3, 4")
+        expect(page.locator('#lab-device-provenance [data-device-controls="U2"] [data-device-control="dvdt"]')).to_contain_text("pad 6")
         expect_unique_ids(page)
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     finally:

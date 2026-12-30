@@ -56,6 +56,19 @@ items are open. Read the gate and the findings before choosing any files.
    All three use the top-left board origin in millimetres, positive Y upward.
    Confirm rotation and polarity with the assembler. Trace places no order.
 
+## Evidence rules before export
+
+Each engineering review item reports where its requirement comes from.
+`project_required` is true when a design rule requires the item. `profile_required`
+is true when the package profile requires it, and `null` until the first export,
+because the profile is not evaluated before then. `required` combines the two.
+These fields describe the evidence record, not automatic production eligibility.
+`accepts_sources` lists which sources can satisfy the item, in order: `project_rule`,
+`circuit_model`, `built_in` and `profile`. Before the first export, the profile's
+category limits still apply, for example `pcbway-placement-origin` accepts only a
+decision. Trace registers no built-in record for `pcbway-*` IDs, so record them
+in project evidence.
+
 ## Release decisions and legacy first articles
 
 Production is the default for the web app, API and MCP. Required checks,
@@ -255,6 +268,25 @@ measured:
   ]
 }
 ```
+
+## Sourced pin roles
+
+A component can record the electrical role of each pin in `pin_roles`, with the
+source it comes from. Roles are `input`, `output`, `bidirectional`, `tri_state`,
+`passive`, `free`, `unspecified`, `power_in`, `power_out`, `open_collector`,
+`open_emitter` and `no_connect`. An output or tri-state pin can name an enable
+pin and its active level. Trace checks the roles on every save:
+
+- `pin_driver_conflict` (error): two active push-pull drivers share a net, or one
+  shares it with an open-collector or open-emitter driver.
+- `pin_driver_uncertain` (warning): a tri-state driver whose enable cannot be
+  shown exclusive shares a net with other drivers. The `pin-review` record closes it.
+- `pin_undriven_input` (error): an input net has no possible driver, every pin on
+  it has a role, and the net is not in `rules.external_drivers`.
+
+`rules.external_drivers` lists nets that a source outside the design drives, such
+as a connector. Generated passive pins keep their `generic_symbols` warning, and
+sourced roles do not remove it, so `pin-review` still applies.
 
 ## Passive circuit targets
 

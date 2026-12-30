@@ -69,6 +69,14 @@ def _check_pads(design: dict, entry: dict, nodes: dict) -> None:
                 raise ValueError(f"UNKNOWN_PAD: {ref}.{pad} is not on {net}")
         if bindings.get(terminal["ref"], {}).get("model") == "digital":
             raise ValueError(f"UNSUPPORTED: {terminal['ref']}: a digital gate stays on the common node of its net")
+    assigned = {(item["ref"], item["pad"]): item["node"] for item in entry["terminals"]}
+    for ref, binding in bindings.items():
+        for terminal, extras in (binding.get("shared_pads") or {}).items():
+            coassigned = [binding["pin_map"][terminal], *extras]
+            present = [assigned[ref, pad] for pad in coassigned if (ref, pad) in assigned]
+            if len(set(present)) > 1 or (present and present[0] != entry["anchor"] and len(present) != len(coassigned)):
+                raise ValueError(f"INTERCONNECT_SHARED_PAD: {entry['id']}: join co-assigned pads of "
+                                 f"{ref}.{terminal} on one interconnect node")
 
 
 def _factors(entry: dict, scales: dict, corner: dict) -> dict[str, float]:
@@ -170,9 +178,12 @@ def _lower(index: int, entry: dict, located: dict, ground: str, scale: dict[str,
 def _split(design: dict, part: Element, pins: dict) -> Element:
     if not part.nodes:
         return part
-    pin_map = design["simulation_spec"]["bindings"][part.ref]["pin_map"]
-    return replace(part, nodes=tuple(pins.get((part.ref, pin_map[terminal]), node)
-                                     for terminal, node in zip(part.manifest["terminals"], part.nodes, strict=True)))
+    binding = design["simulation_spec"]["bindings"][part.ref]
+    shared = binding.get("shared_pads") or {}
+    return replace(part, nodes=tuple(
+        next((pins[part.ref, pad] for pad in (binding["pin_map"][terminal], *shared.get(terminal, ()))
+              if (part.ref, pad) in pins), node)
+        for terminal, node in zip(part.manifest["terminals"], part.nodes, strict=True)))
 
 
 def _scope(entry: dict, sweep: dict | None) -> str:

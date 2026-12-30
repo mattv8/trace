@@ -33,6 +33,7 @@ from .multilayer import (
     VIA_RADIUS_MM,
 )
 from .pcb import write_board
+from .pin_roles import PinRoles
 from .project_footprints import ProjectFootprint
 from .routing import CLEARANCE, EDGE_CLEARANCE, TRACE_WIDTH
 from .schematic import generate_schematic
@@ -111,6 +112,20 @@ class Component(Record):
         max_length=256, description="Pad number to net. An empty string marks an intentional no-connect. "
         "Only board-only footprints without numbered pads can have an empty map."
     )
+    pin_roles: PinRoles | None = None
+
+    @model_validator(mode="after")
+    def validate_pin_roles(self):
+        if self.pin_roles is None:
+            return self
+        if self.assembly == "board-only":
+            raise ValueError("Board-only features cannot declare pin_roles")
+        for pin, spec in self.pin_roles.pins.items():
+            if pin not in self.pins or (spec.enable_pin is not None and spec.enable_pin not in self.pins):
+                raise ValueError("pin roles and enable pins must exist in pins")
+            if spec.role == "no_connect" and self.pins[pin] != "":
+                raise ValueError("no_connect pins must be unconnected")
+        return self
 
     @model_validator(mode="after")
     def validate_programmability(self):
@@ -209,6 +224,7 @@ class RoutedPathRule(Record):
 
 
 class Rules(Record):
+    external_drivers: list[Net] = Field(default_factory=list, max_length=256)
     nets: dict[Net, Annotated[list[Pad], Field(max_length=256)]] = Field(default_factory=dict, max_length=256,
                                               description="Net to the exact pads on it; an empty list means the net must not be used.")
     pads: dict[Pad, Net | Literal[""]] = Field(default_factory=dict, max_length=256,
@@ -222,12 +238,14 @@ class Rules(Record):
 
     @model_validator(mode="after")
     def validate_rules(self):
-        if not (self.nets or self.pads or self.values or self.evidence or self.routed_paths):
+        if not (self.nets or self.pads or self.values or self.evidence or self.routed_paths or self.external_drivers):
             raise ValueError("rules must state at least one net, pad, value or evidence rule, or a routed path rule")
         if len({rule.id for rule in self.evidence}) != len(self.evidence):
             raise ValueError("duplicate evidence rule ID")
         if len({rule.id for rule in self.routed_paths}) != len(self.routed_paths):
             raise ValueError("duplicate routed_path rule ID")
+        if len(set(self.external_drivers)) != len(self.external_drivers):
+            raise ValueError("duplicate external driver net")
         return self
 
     @model_serializer(mode="wrap")
@@ -235,6 +253,8 @@ class Rules(Record):
         result = handler(self)
         if not self.routed_paths:
             result.pop("routed_paths", None)
+        if not self.external_drivers:
+            result.pop("external_drivers", None)
         return result
 
 

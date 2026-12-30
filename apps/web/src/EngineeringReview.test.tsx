@@ -55,6 +55,44 @@ it('hides notes for an empty or unavailable review', () => {
   expect(renderToStaticMarkup(<EngineeringNotes review={{ ...ready(review([])), status: 'error', review: null }} />)).toBe('')
 })
 
+it('shows requirement origins and accepted evidence as advisory notes', () => {
+  const entry = item({ id: 'rule', required: true, project_required: true, profile_required: null, accepts: ['decision'], accepts_sources: ['project_rule', 'profile'] })
+  const html = renderToStaticMarkup(<EngineeringNotes review={ready(review([entry]))} />)
+  expect(html).not.toContain('Blocks package')
+  expect(html).not.toContain('<button')
+  expect(html).toContain('data-review-section="requirement"')
+  expect(html).toContain('<dt>Required by</dt><dd>Project rule</dd>')
+  expect(html).toContain('<dt>Package profile</dt><dd>Not evaluated until the first export</dd>')
+  expect(html).toContain('<dt>Accepts</dt><dd>A decision</dd>')
+  expect(html).toMatch(/<dt>Rule from<\/dt><dd><[^>]*class="meta-row"[^>]*>.*Project rule.*Package profile/)
+})
+
+it('omits requirement details for resolved items and items without requirements or sources', () => {
+  for (const entry of [
+    item({ id: 'resolved', state: 'resolved', required: true, accepts_sources: ['project_rule'] }),
+    item({ id: 'open' }),
+  ]) {
+    expect(renderToStaticMarkup(<EngineeringNotes review={ready(review([entry]))} />)).not.toContain('data-review-section="requirement"')
+  }
+})
+
+it('shows category sources even when evidence is not required', () => {
+  const entry = item({ id: 'rule', accepts: ['measurement'], accepts_sources: ['built_in'] })
+  const html = renderToStaticMarkup(<EngineeringNotes review={ready(review([entry]))} />)
+  expect(html).toContain('data-review-section="requirement"')
+  expect(html).toContain('Built-in rule')
+  expect(html).not.toContain('<dt>Required by</dt>')
+})
+
+it('keeps requirement metadata on finding items without repeating KiCad findings', () => {
+  const entry = item({ id: 'finding:pin', project_required: true, profile_required: null, accepts: [], findings: [{ code: 'PIN', message: 'KiCad finding', severity: 'error', accepted: false }] })
+  const html = renderToStaticMarkup(<EngineeringNotes review={ready(review([entry]))} />)
+  expect(html).toContain('Project rule')
+  expect(html).toContain('Not evaluated until the first export')
+  expect(html).toContain('No categories')
+  expect(html).not.toContain('KiCad finding')
+})
+
 it('offers retry only for transient non-timeout termination to writable users', () => {
   const data = review([])
   data.kicad = { ...data.kicad, state: 'unknown', termination: { kind: 'memory', step: 'drc.json', transient: true } }

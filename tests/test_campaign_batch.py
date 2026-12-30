@@ -79,10 +79,12 @@ def test_recover_only_matching_retained_report(tmp_path, monkeypatch, mismatch):
     async def look(fn, *args, **kwargs):
         return fn(*args)
 
+    store = SimpleNamespace(inspect=lambda name, revision: {"revision": revision, "design": {}})
+    monkeypatch.setattr(campaigns.campaign_manifest, "_case_design", lambda *args: {"simulation_spec": {"testbenches": []}})
     monkeypatch.setattr(campaigns.answers, "look", look)
     monkeypatch.setattr(campaigns.answers, "found", lambda *args: row)
     monkeypatch.setattr(campaigns.answers, "report_of", lambda *args: report)
-    asyncio.run(campaigns._active(None, "p", book, "c"))
+    asyncio.run(campaigns._active(store, "p", book, "c"))
     assert book.status("c")["cases"][0]["status"] == ("pass" if mismatch is None else "missing")
 
 
@@ -123,6 +125,66 @@ def test_worker_attaches_pinned_case_identity(monkeypatch):
     monkeypatch.setattr(campaigns.service, "run", lambda *args: {"status": "simulated", "campaign_case": "spoof"})
     identity = {"campaign": "c", "ordinal": 0, "run": "r", "case": {"bench": "b", "corner": "c"}}
     assert campaigns._work({}, {}, identity, None)["campaign_case"] == identity
+
+
+WAVE_CASE = {"bench": "b", "corner": "c"}
+
+
+def _evicted_case(tmp_path, monkeypatch, *, result):
+    """A case whose worker staged its summary, then whose completion never reached the ledger."""
+    path = tmp_path / "campaigns.sqlite3"
+    book = campaigns.CampaignLedger(path)
+    manifest = {"id": "c", "revision": "r", "cases": [WAVE_CASE]}
+    book.add(manifest)
+    book.claim("c", "run")
+    identity = {"campaign": "c", "ordinal": 0, "run": "run", "case": WAVE_CASE}
+    runs = []
+
+    def run(design, case, allowance):
+        runs.append(case)
+        return {"status": "simulated", "checks": [{"name": "rail", "status": "pass"}], **WAVE}
+
+    monkeypatch.setattr(campaigns.service, "run", run)
+    design = {"simulation_spec": {"testbenches": []}}
+    campaigns._run_case(book, "c", "run", "r", design, WAVE_CASE, identity, None)
+    row = {"id": "run", "state": "done", "revision": "r", "result": result, "private": False}
+    store = SimpleNamespace(inspect=lambda name, revision: {"revision": revision, "design": design})
+
+    async def look(fn, *args, **kwargs):
+        return fn(*args)
+
+    def evicted(*args):
+        raise FileNotFoundError("Result not found")
+
+    monkeypatch.setattr(campaigns.answers, "look", look)
+    monkeypatch.setattr(campaigns.answers, "found", lambda *args: row)
+    monkeypatch.setattr(campaigns.answers, "report_of", evicted)
+    monkeypatch.setattr(campaigns, "runs_of", lambda _store: SimpleNamespace(report=lambda name, row: None))
+    monkeypatch.setattr(campaigns.campaign_manifest, "_case_design", lambda *args: design)
+    asyncio.run(campaigns._active(store, "p", book, "c"))
+    return path, book, runs
+
+
+def test_interrupted_run_recovers_from_staged_summary_after_lab_result_eviction(tmp_path, monkeypatch):
+    from tracecad.sim import campaign_ledger
+
+    path, book, runs = _evicted_case(tmp_path, monkeypatch, result="evicted-result")
+
+    assert len(runs) == 1
+    case = book.status("c")["cases"][0]
+    assert case["status"] == "pass" and case["result_id"] == "evicted-result"
+    assert campaign_ledger.read_case_by_result(path, "evicted-result")["summary"]["probe_summaries"][0]["max"] == 3.0
+    assert book.claim("c", "later") is None
+
+
+def test_interrupted_unstored_run_recovers_from_staged_summary_without_rerun(tmp_path, monkeypatch):
+    _, book, runs = _evicted_case(tmp_path, monkeypatch, result=None)
+
+    assert len(runs) == 1
+    case = book.status("c")["cases"][0]
+    assert case["status"] == "pass"
+    assert case["result_id"] is not None
+    assert book.claim("c", "later") is None
 
 
 def test_preparation_obeys_deadline_and_does_not_block_event_loop(monkeypatch):
@@ -238,3 +300,55 @@ def test_invalid_case_does_not_block_later_cases(tmp_path, monkeypatch):
     monkeypatch.setattr(campaigns.answers, "start", start)
     result = asyncio.run(campaigns.run_batch(None, "p", "c"))
     assert [case["status"] for case in result["cases"]] == ["unknown", "pass"]
+
+
+WAVE = {"x": [0.0, 1.0], "traces": [{"name": "v(out)", "unit": "V", "values": [0.0, 3.0]}]}
+
+
+def test_finish_persists_waveform_free_summary_with_probe_peak(tmp_path):
+    from tracecad.sim import campaign_ledger
+
+    path = tmp_path / "campaigns.sqlite3"
+    book = campaigns.CampaignLedger(path)
+    book.add({"id": "c", "revision": "r", "cases": [{"bench": "b", "corner": "c"}]})
+    book.claim("c", "run")
+    report = {"status": "simulated", "checks": [{"name": "rail", "status": "pass"}], **WAVE}
+    campaigns._finish(book, "c", "run", report, None, revision="r",
+                      settings={"bench": "b", "corner": "c"}, design={"simulation_spec": {"testbenches": []}})
+    result_id = book.status("c")["cases"][0]["result_id"]
+    summary = campaign_ledger.read_case_by_result(path, result_id)["summary"]
+    assert summary["probe_summaries"][0]["max"] == 3.0
+    assert summary["campaign_id"] == "c" and summary["revision"] == "r"
+    assert "x" not in summary and "values" not in str(summary["probe_summaries"][0])
+
+
+def test_recovery_persists_summary_when_lab_result_is_evicted_without_rerun(tmp_path, monkeypatch):
+    from tracecad.sim import campaign_ledger
+
+    path = tmp_path / "campaigns.sqlite3"
+    book = campaigns.CampaignLedger(path)
+    manifest = {"id": "c", "revision": "r", "cases": [{"bench": "b", "corner": "c"}]}
+    book.add(manifest)
+    book.claim("c", "run")
+    identity = {"campaign": "c", "ordinal": 0, "run": "run", "case": manifest["cases"][0]}
+    report = {"campaign_case": identity, "status": "simulated", "checks": [{"name": "rail", "status": "pass"}], **WAVE}
+    row = {"state": "done", "revision": "r", "result": "evicted-result", "private": False}
+    store = SimpleNamespace(inspect=lambda name, revision: {"revision": revision, "design": {}})
+
+    async def look(fn, *args, **kwargs):
+        return fn(*args)
+
+    def evicted(*args):
+        raise FileNotFoundError("Result not found")
+
+    monkeypatch.setattr(campaigns.answers, "look", look)
+    monkeypatch.setattr(campaigns.answers, "found", lambda *args: row)
+    monkeypatch.setattr(campaigns.answers, "report_of", evicted)
+    monkeypatch.setattr(campaigns, "runs_of", lambda _store: SimpleNamespace(report=lambda name, row: report))
+    monkeypatch.setattr(campaigns.campaign_manifest, "_case_design", lambda *args: {"simulation_spec": {"testbenches": []}})
+    asyncio.run(campaigns._active(store, "p", book, "c"))
+
+    case = book.status("c")["cases"][0]
+    assert case["status"] == "pass" and case["result_id"] == "evicted-result"
+    assert campaign_ledger.read_case_by_result(path, "evicted-result")["summary"]["probe_summaries"][0]["max"] == 3.0
+    assert book.claim("c", "later") is None

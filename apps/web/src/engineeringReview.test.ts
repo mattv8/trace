@@ -1,11 +1,29 @@
 import { describe, expect, test } from 'vitest'
-import { kicadPart, packagePart, stageForKey } from './engineeringReview'
-import type { ProjectReview } from './engineeringReview'
+import { acceptsSourceLabel, formatAcceptsList, httpsSource, kicadPart, packagePart, requiredByLabel, stageForKey } from './engineeringReview'
+import type { ProjectReview, ReviewItem } from './engineeringReview'
 import type { PackageView } from './package'
 
 const review = (): ProjectReview => ({
   revision: 'rev', items: [], handoff: '', kicad: { state: 'clean', erc: 0, drc: 0, parity: 0, problems: [], job_id: 'job', finished_at: null },
   package: { state: 'not_run', output: null, firmware: null, steps: [], blockers: [], job_id: null, finished_at: null },
+})
+
+test('formats requirement categories and origins', () => {
+  expect(formatAcceptsList(['decision', 'measurement'])).toBe('A decision or a measurement')
+  expect(formatAcceptsList([])).toBe('')
+  expect(['project_rule', 'circuit_model', 'built_in', 'profile', 'other_source'].map(acceptsSourceLabel))
+    .toEqual(['Project rule', 'Circuit model', 'Built-in rule', 'Package profile', 'Other source'])
+  expect(requiredByLabel({ project_required: true, profile_required: null } as ReviewItem)).toBe('Project rule')
+  expect(requiredByLabel({ project_required: true, profile_required: true } as ReviewItem)).toBe('Project rule and package profile')
+  expect(requiredByLabel({ profile_required: true } as ReviewItem)).toBe('Package profile')
+  expect(requiredByLabel({} as ReviewItem)).toBe('Rule not specified')
+})
+
+test('only accepts absolute HTTPS sources', () => {
+  expect(httpsSource('https://example.org/a')).toBe('https://example.org/a')
+  for (const source of [null, 'http://example.org', 'https:example.org/data', 'https://', 'https://example.org/a and b']) {
+    expect(httpsSource(source)).toBeNull()
+  }
 })
 
 describe('summary parts', () => {

@@ -39,6 +39,8 @@ MEASURED_S = {
     "test_sim_delay_crossings.py": 2, "test_sim_parameter_ranges.py": 3,
     "test_sim_device_loading.py": 12, "test_field_batch_and_eviction.py": 25,
     "test_fields_memory_recovery.py": 35, "test_hosted_mcp_163_172.py": 6,
+    "test_sim_stress.py": 4, "test_pin_roles.py": 2, "test_device_efuse.py": 3,
+    "test_sim_shared_pads_copper.py": 4,
 }
 _OTHER_S = 2.2  # the mean of all other files
 

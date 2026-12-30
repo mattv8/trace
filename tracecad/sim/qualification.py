@@ -18,7 +18,7 @@ from pydantic import ValidationError
 from .. import engineering
 from ..qualification import design_digest
 from . import models
-from .contracts import Binding, SimulationSpec, excess
+from .contracts import Binding, SimulationSpec, Source, excess
 from .devices import (
     current_limitations,
     describe,
@@ -26,6 +26,7 @@ from .devices import (
     limitations_digest,
     versions,
 )
+from .devices.efuse import EFUSE_MODELS, OMITTED_BEHAVIOR_NOTE
 from .operating_limits import TEMPERATURE, beyond, keeps_temperature, unknown_names
 
 APPROVALS_ENV = "TRACE_SIM_APPROVALS"
@@ -58,11 +59,11 @@ _OTHER_EFFECT = "Assertions whose effect is not the analysis of their bench: {}.
 _NO_BOUND = "Assertions without a minimum or maximum: {}. State at least one."
 _NOT_ASSERTED = "Requirements without an assertion: {}. Add at least one for each."
 _NO_SOURCE = "Requirements without a source: {}. State where each one comes from."
-_NOT_ANALOG = "Benches with a digital or mixed analysis: {}. They cannot count for manufacturing; keep such benches in another project."
+_NOT_ANALOG = "Benches with a digital or mixed analysis: {}. They cannot count for manufacturing; move such benches to the companion diagnostic suite."
 _NO_ASSERTIONS = "Benches without assertions: {}. Their coverage is unverified; state what each one has to prove."
 _BINDING_VALUE = "Passive parts whose binding sets the value: {}. Remove it there; the value comes from the BOM."
-_CORNER_VALUE = "Corners that change a BOM value: {}. They cannot count for manufacturing; keep such cases in another project."
-_VARIATION = "Corners with exploratory variations: {}. They cannot count for manufacturing; keep such cases in another project."
+_CORNER_VALUE = "Corners that change a BOM value: {}. They cannot count for manufacturing; move such cases to the companion diagnostic suite."
+_VARIATION = "Corners with exploratory variations: {}. They cannot count for manufacturing; move such cases to the companion diagnostic suite (or declare external cable impedances as separate fixed benches for release review)."
 _NOT_BOUND = "Parts without a model: {}. Bind each one; declare connectors and parts without a model as a port."
 _NO_PART = "Bindings without a part: {}. Remove each binding or add its part."
 _UNRESOLVED = "Parts whose model cannot be resolved: {}. Lab shows the reason for each."
@@ -70,7 +71,7 @@ _UNPINNED = "Bindings that do not pin the digest of their model: {}. Bind these 
 _UNSUPPORTED = "Models that are private or unsupported for qualification: {}. Bind a built-in electrical model, or declare the part as a port."
 _GENERIC = "Models that stand for no particular product: {}. Bind the model of the fitted part, or declare the part as a port."
 _KNOWN_FAULT = "Packaged models with a known fault: {}. Bind these parts again to the current release of their model."
-_FAULTED = "Corners that open or short a packaged part: {}. No characterization covers them; keep such cases in another project."
+_FAULTED = "Corners that open or short a packaged part: {}. No characterization covers them; move such cases to the companion diagnostic suite."
 _NOT_CHARACTERIZED = ("Packaged models without an independent characterization: {}. Compare each with the real part and state the "
                       "limits it holds for in its binding.")
 _NO_TEMPERATURE = "Packaged models whose operating limits name no temperature: {}. Add temperature_c; every characterization states it."
@@ -350,9 +351,16 @@ def _notes_digest(manifest: dict) -> str:
 
 def _packaged(parts: list[_Part]) -> list[dict]:
     """Each packaged part once, with every warning on its model. The summary of a run has no room for all of them."""
-    return [{"ref": part.ref, "model": part.manifest["id"], "version": part.manifest["version"], "digest": part.manifest["digest"],
+    return [_packaged_entry(part) for part in parts if part.is_packaged]
+
+
+def _packaged_entry(part: _Part) -> dict:
+    entry = {"ref": part.ref, "model": part.manifest["id"], "version": part.manifest["version"], "digest": part.manifest["digest"],
              "operating_limits": part.binding.operating_limits or {}, "limitations_sha256": _notes_digest(part.manifest),
-             "limitations": current_limitations(part.manifest)} for part in parts if part.is_packaged]
+             "limitations": current_limitations(part.manifest)}
+    if part.manifest["kind"] in EFUSE_MODELS:
+        entry["omitted_behavior"] = OMITTED_BEHAVIOR_NOTE
+    return entry
 
 
 def _model_reasons(part: _Part, refs: set[str]) -> Iterator[Reason]:
@@ -421,12 +429,80 @@ def _override_reasons(spec: SimulationSpec, packaged: set[str]) -> Iterator[Reas
     """Passive values come from the BOM, and a characterization is one of an intact part."""
     passive = {ref for ref, binding in spec.bindings.items() if binding.model in PASSIVE_MODELS}
     yield from ((_BINDING_VALUE, ref) for ref in sorted(passive, key=_ref_order) if "value" in spec.bindings[ref].parameters)
-    corners = [(f"{bench.id}/{corner.id}", corner) for bench in spec.testbenches for corner in bench.corners]
-    yield from ((_CORNER_VALUE, name) for name, corner in corners
+    corners = [(f"{bench.id}/{corner.id}", bench, corner) for bench in spec.testbenches for corner in bench.corners]
+    yield from ((_CORNER_VALUE, name) for name, _, corner in corners
                 if any("value" in values for ref, values in corner.parameters.items() if ref in passive))
-    yield from ((_VARIATION, name) for name, corner in corners
-                if corner.variations or corner.source_resistance_ohm or corner.source_inductance_h or corner.load_scale)
-    yield from ((_FAULTED, name) for name, corner in corners if packaged & set(corner.faults))
+    yield from ((_VARIATION, name) for name, bench, corner in corners
+                if any(field.startswith(("variations.", "source_resistance_ohm.", "source_inductance_h.", "load_scale."))
+                       for field in _corner_fields(bench, corner, passive, packaged)[0]))
+    yield from ((_FAULTED, name) for name, _, corner in corners if packaged & set(corner.faults))
+
+
+def _corner_fields(bench, corner, passive: set[str], packaged: set[str]) -> tuple[list[str], list[str]]:
+    excluded, unchanged = [], []
+    sources = {source.id: source for source in bench.sources}
+    for field, attribute in (("source_resistance_ohm", "resistance_ohm"), ("source_inductance_h", "inductance_h")):
+        for sid, value in (getattr(corner, field) or {}).items():
+            (unchanged if value == getattr(sources[sid], attribute) else excluded).append(f"{field}.{sid}")
+    for sid, value in corner.sources.items():
+        if value == sources[sid].value:
+            unchanged.append(f"sources.{sid}")
+    for lid, value in (corner.load_scale or {}).items():
+        (unchanged if value == 1.0 else excluded).append(f"load_scale.{lid}")
+    for ref, variation in corner.variations.items():
+        fields = variation.model_dump(exclude_none=True)
+        excluded.extend(f"variations.{ref}.{field}" for field in fields)
+        if not fields:
+            excluded.append(f"variations.{ref}")
+    excluded.extend(f"parameters.{ref}.value" for ref, values in corner.parameters.items()
+                    if ref in passive and "value" in values)
+    excluded.extend(f"faults.{ref}" for ref in corner.faults if ref in packaged)
+    return excluded, unchanged
+
+
+def _fixture_sources(bench, corner) -> list[dict] | None:
+    """The bench sources with this corner's overrides, or None where the compiler would refuse them."""
+    normalized = []
+    for source in bench.sources:
+        data = source.model_dump(mode="json", exclude_none=True)
+        for field, attribute in (("sources", "value"), ("source_resistance_ohm", "resistance_ohm"),
+                                 ("source_inductance_h", "inductance_h")):
+            values = getattr(corner, field) or {}
+            if source.id in values:
+                data[attribute] = values[source.id]
+        normalized.append(data)
+    try:
+        validated = [Source.model_validate(data) for data in normalized]
+    except ValidationError:
+        return None
+    # The compiler refuses any series lead on a current source, whatever its kind of impedance.
+    leads = any(source.resistance_ohm is not None or source.inductance_h is not None or source.contact is not None
+                for source in validated if source.kind == "current")
+    return None if leads else normalized
+
+
+def _excluded_corners(spec: SimulationSpec, parts: list[_Part]) -> list[dict]:
+    passive = {ref for ref, binding in spec.bindings.items() if binding.model in PASSIVE_MODELS}
+    packaged = {part.ref for part in parts if part.is_packaged}
+    result = []
+    for bench in spec.testbenches:
+        for corner in bench.corners:
+            excluded, unchanged = _corner_fields(bench, corner, passive, packaged)
+            if not excluded:
+                continue
+            impedance_only = all(field.startswith(("source_resistance_ohm.", "source_inductance_h.")) for field in excluded)
+            normalized = _fixture_sources(bench, corner) if impedance_only else None
+            fixed = normalized is not None
+            reason = ("Per-corner source impedance overrides are excluded from release corners; declare equivalent external cables "
+                      "as separate fixed benches for release review or move exploratory sweeps to the companion diagnostic suite."
+                      if fixed else "Exploratory overrides and faults are excluded from release corners; move these cases to the companion diagnostic suite.")
+            if unchanged:
+                reason += " Restated bench defaults are unchanged and were not flagged."
+            result.append({"bench": bench.id, "corner": corner.id, "excluded_fields": excluded,
+                           "unchanged_fields": unchanged, "policy_reason": reason, "equivalent_fixed_fixture": fixed,
+                           "normalized_sources": normalized or [],
+                           "remediation": "fixed_bench_or_diagnostic_suite" if fixed else "diagnostic_suite"})
+    return result
 
 
 def _temperature_reasons(spec: SimulationSpec, parts: list[_Part]) -> Iterator[Reason]:
@@ -612,11 +688,12 @@ def preflight(design: dict) -> dict:
     """Report automatic prerequisites and the studies outside the release matrix without running the solver."""
     blockers, _, spec = _automatic_static(design)
     if spec is None:
-        return {"blockers": blockers, "packaged": []}
+        return {"blockers": blockers, "packaged": [], "excluded_corners": []}
     parts = _parts(design, spec)
     return {"blockers": blockers,
             **({"excluded_studies": _excluded_studies(spec)} if spec.studies else {}),
-            "packaged": [{key: value for key, value in item.items() if key != "limitations"} for item in _packaged(parts)]}
+            "packaged": [{key: value for key, value in item.items() if key != "limitations"} for item in _packaged(parts)],
+            "excluded_corners": _excluded_corners(spec, parts)}
 
 
 def _check_summary(checks: object) -> list[dict]:

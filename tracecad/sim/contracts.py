@@ -38,6 +38,7 @@ class Binding(Contract):
 
     model: Name
     pin_map: dict[Name, Name] = Field(default_factory=dict, max_length=128)
+    shared_pads: dict[Name, Annotated[list[Name], Field(min_length=1, max_length=32)]] | None = Field(default=None, min_length=1, max_length=64)
     parameters: dict[Identifier, Number] = Field(default_factory=dict, max_length=128)
     digest: Annotated[str, Field(pattern=r"^[0-9a-fA-F]{64}$")] | None = None
     manufacturer: str | None = Field(default=None, min_length=1, max_length=120)
@@ -432,10 +433,68 @@ def excess(bench: dict) -> str | None:
     return None
 
 
+class CapacitorStressLimit(Contract):
+    kind: Literal["capacitor"]
+    mpn: Annotated[str, Field(min_length=1, max_length=96)]
+    terminals: tuple[Name, Name] = Field(strict=False)
+    source: Annotated[str, Field(min_length=1, max_length=1024)]
+    max_peak_v: Positive | None = None
+    max_reverse_v: Nonnegative | None = None
+    max_peak_to_peak_v: Positive | None = None
+
+    @model_validator(mode="after")
+    def validate_limit(self):
+        _validate_stress_identity(self)
+        if all(value is None for value in (self.max_peak_v, self.max_reverse_v, self.max_peak_to_peak_v)):
+            raise ValueError("at least one capacitor limit is required")
+        return self
+
+
+class ResistorStressLimit(Contract):
+    kind: Literal["resistor"]
+    mpn: Annotated[str, Field(min_length=1, max_length=96)]
+    footprint: Annotated[str, Field(min_length=1, max_length=192)]
+    terminals: tuple[Name, Name] = Field(strict=False)
+    source: Annotated[str, Field(min_length=1, max_length=1024)]
+    resistance_ohm_range: Pair
+    waveform: Literal["rectangular", "exponential_decay", "single_pulse"] = "single_pulse"
+    max_pulses: Annotated[int, Field(ge=1, le=1000)] = 1
+    temperature_c_range: Pair | None = None
+    continuous_power_w: Positive | None = None
+    max_pulse_voltage_v: Positive | None = None
+    pulse_power_curve_w: list[Pair] | None = Field(default=None, min_length=2, max_length=64)
+    pulse_energy_curve_j: list[Pair] | None = Field(default=None, min_length=2, max_length=64)
+
+    @model_validator(mode="after")
+    def validate_limit(self):
+        _validate_stress_identity(self)
+        if not self.footprint.strip() or not self.footprint.isprintable():
+            raise ValueError("footprint must be printable and non-blank")
+        low, high = self.resistance_ohm_range
+        if not 0 < low <= high:
+            raise ValueError("invalid resistance range")
+        if self.temperature_c_range:
+            low, high = self.temperature_c_range
+            if not -273.15 < low <= high:
+                raise ValueError("invalid temperature range")
+        for curve in (self.pulse_power_curve_w, self.pulse_energy_curve_j):
+            if curve and (not increasing(curve) or any(x <= 0 or y <= 0 for x, y in curve)):
+                raise ValueError("curves must contain positive, increasing durations and positive limits")
+        return self
+
+
+def _validate_stress_identity(limit):
+    if limit.terminals[0] == limit.terminals[1]:
+        raise ValueError("terminals must be distinct")
+    if any(not value.strip() or not value.isprintable() for value in (limit.mpn, limit.source)):
+        raise ValueError("mpn and source must be printable and non-blank")
+
+
 class SimulationSpec(Contract):
     version: Literal[1]
     ground: Name
     bindings: dict[Name, Binding] = Field(default_factory=dict, max_length=512)
+    stress_limits: dict[Name, Annotated[CapacitorStressLimit | ResistorStressLimit, Field(discriminator="kind")]] | None = Field(default=None, min_length=1, max_length=256)
     boundary_refs: list[Name] | None = Field(default=None, min_length=1, max_length=256)
     testbenches: list[Bench] = Field(default_factory=list, max_length=32)
     requirements: dict[Identifier, Annotated[str, Field(max_length=4096)]] = Field(default_factory=dict, max_length=256)
@@ -454,6 +513,9 @@ class SimulationSpec(Contract):
 
     @model_validator(mode="after")
     def validate_budget_and_links(self):
+        if any(ref not in self.bindings or self.bindings[ref].model != limit.kind
+               for ref, limit in (self.stress_limits or {}).items()):
+            raise ValueError("stress limits require matching bindings")
         boundaries = self.boundary_refs or []
         if len(set(boundaries)) != len(boundaries) or any(
             ref not in self.bindings or self.bindings[ref].model != "port" for ref in boundaries

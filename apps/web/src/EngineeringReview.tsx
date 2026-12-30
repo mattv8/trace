@@ -1,7 +1,7 @@
 import type { KeyboardEvent, ReactNode } from 'react'
 import type { ChecksStage } from './checksBadge'
 import { MetaRow } from './MetaRow'
-import { isCheckItem, kicadPart, packagePart, stageForKey, type KicadSummary, type PackageProgress, type ReviewFinding, type SummaryPart } from './engineeringReview'
+import { acceptsSourceLabel, formatAcceptsList, isCheckItem, kicadPart, packagePart, requiredByLabel, stageForKey, type KicadSummary, type PackageProgress, type ReviewFinding, type ReviewItem, type SummaryPart } from './engineeringReview'
 import type { EngineeringReviewState } from './useEngineeringReview'
 import { needsLabel, type PackageView } from './package'
 import './EngineeringReview.css'
@@ -97,8 +97,15 @@ function noteFindings(findings: ReviewFinding[]) {
   </li>)
 }
 
+function hasRequirementContext(item: ReviewItem): boolean {
+  return item.state === 'open' && (item.required || !!item.project_required || item.profile_required !== undefined
+    || item.accepts != null || !!item.accepts_sources?.length)
+}
+
 export function EngineeringNotes({ review }: { review: EngineeringReviewState }) {
-  const items = review.review?.items.filter(item => !isCheckItem(item) || item.record || item.disposition || item.limits || item.footprint_source || item.findings.some(finding => finding.code === 'PARAMETER_RANGE')) ?? []
+  const items = review.review?.items.filter(item =>
+    !isCheckItem(item) || item.record || item.disposition || item.limits || item.footprint_source
+    || item.findings.some(finding => finding.code === 'PARAMETER_RANGE') || hasRequirementContext(item)) ?? []
   if (!items.length) return null
   return <details id="engineering-notes" className="details-panel engineering-notes">
     <summary>Engineering notes</summary>
@@ -107,6 +114,16 @@ export function EngineeringNotes({ review }: { review: EngineeringReviewState })
         {items.map(item => <li key={item.id} data-engineering-note={item.id} data-note-state={item.state}>
           <strong>{item.label}</strong>{' '}
           <span>{item.state === 'open' ? 'Open' : 'Resolved'}</span>
+          {hasRequirementContext(item) && <section data-review-section="requirement" aria-label="Requirement context">
+            <strong>Requirement context</strong>
+            <dl className="kv">
+              {(item.required || item.project_required || item.profile_required === true) && <><dt>Required by</dt><dd>{requiredByLabel(item)}</dd></>}
+              {item.profile_required === null && <><dt>Package profile</dt><dd>Not evaluated until the first export</dd></>}
+              {item.profile_required === false && <><dt>Package profile</dt><dd>Not required by profile</dd></>}
+              {item.accepts != null && <><dt>Accepts</dt><dd>{formatAcceptsList(item.accepts) || 'No categories'}</dd></>}
+              {!!item.accepts_sources?.length && <><dt>Rule from</dt><dd><MetaRow items={item.accepts_sources.map(acceptsSourceLabel)} /></dd></>}
+            </dl>
+          </section>}
           {item.disposition && <dl className="kv" data-note-disposition>
             <dt>Needs</dt><dd>{needsLabel(item.disposition.needs)}</dd>
             <dt>Action</dt><dd>{item.disposition.action}</dd>

@@ -73,14 +73,23 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `[data-route-endpoint]` and `[data-route-outline]`.
 - Lab purpose and provenance hooks: `#lab-bench-purpose`, `#lab-run-purpose`,
   `[data-bench-purpose]`, `[data-result-purpose]`, `[data-lab-purpose-notice]`,
-  `#lab-device-provenance` and `[data-device-provenance]`.
+  `#lab-device-provenance` and `[data-device-provenance]`. Device pins and controls: `[data-device-pins]`,
+  `[data-device-pin]`, `[data-device-controls]` and `[data-device-control]`.
 - Result header: `#lab-result-header` holds the one line `.lab-result-line` (`#lab-run-summary`, a live region;
-  `#lab-run-details-toggle`, "Run details", with the count of model corrections). Below it stand in full
+  `#lab-run-details-toggle`, "Run details", with the count of model corrections; `#lab-run-stress`, a single dot badge
+  reading `N stress limit(s) exceeded` in `fail` tone or else `N stress limit(s) not verified` in `warning` tone,
+  absent when every advisory is within its limit). Below it stand in full
   `[data-lab-purpose-notice]`, `#lab-fault-replay`, the server's adjustments, `#lab-diagnostics` (notes that are not about a model in general),
   the generator and the stimulus. `#lab-run-details` (closed at first) holds `.kv` facts, `#lab-model-corrections`,
   `#lab-comparison` and `#lab-limitations` ("All limitations (n)", `#lab-limitations-list`). An unavailable run opens it.
 - Checks: `#lab-checks` is the section with its heading; general circuits have the table `#lab-checks-table` (Check,
   Value, Allowed, Margin, Requirement), built-in circuits keep rows. `[data-check-name]` stays on every check.
+- Component stress: `#lab-stress-advisories` is a sibling `.panel` below `#lab-checks`, labelled by
+  `#lab-stress-advisories-heading` (`aria-labelledby="lab-stress-advisories-heading"`), with its title
+  `#lab-stress-advisories-title` and the caveat `#lab-stress-caveat`. `#lab-stress-omitted` is the warning banner, its sentence wrapped in one `<span>`.
+  `#lab-stress-advisories-table` is a `.data-table` with `data-reflow='cards'` and the columns Part, Peak, Allowed, Margin,
+  Source; exceeded rows come first, then not verified, then within limit. Each row is `[data-stress-advisory]` with
+  `[data-stress-status]` set to `exceeded`, `insufficient_data` or `within_limit`.
 - Signals that are off stand behind `#lab-more-signals` ("2 more signals"; open: "Fewer signals").
 - Lab checks and diagnostics: `[data-check-crossing]` (a delay check's crossing), `[data-diagnostic-ref]`, `[data-parameter]`
   (a parameter override in range) and `[data-range-basis]` (its basis). Device loading is `#lab-device-loading`, titled
@@ -110,7 +119,7 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#checks-findings-header`, `#checks-review-header`, `#checks-review-title`, `#checks-read-only`,
   `#checks-review-master-detail`, `#checks-review-list` (`[data-review-group]`, `[data-review-item]` with
   `[data-review-state]` and `[data-review-why]`, `[data-review-list-toggle]`), `#checks-review-detail` (its title
-  `#checks-review-detail-title`; `[data-review-section]`), `#checks-review-loading`, `#checks-review-error`,
+  `#checks-review-detail-title`; `[data-review-section]`, with `[data-review-section="requirement"]` for "Required by", "Package profile", "Accepts" and "Rule from"), `#checks-review-loading`, `#checks-review-error`,
   `#checks-review-empty`, `#checks-rules`, `[data-rule-filter]`, `[data-rule-list-toggle]`. The parameter-range
   section of the detail is `[data-review-section="parameter-ranges"]`.
 - Release package hooks, all in the package stage of Checks: `#package-panel` (`[data-package-state]`,
@@ -561,7 +570,8 @@ button for its form.
 - Lab checks of a general circuit are the `.data-table` `#lab-checks-table` (Check, Value, Allowed, Margin, Requirement),
   failed checks first; on phones it reflows into cards (`data-reflow='cards'`). Built-in circuits keep `.record-row`
   checks. Backends, package steps and blockers are `.record-row`, with a badge close to the name.
-  The Lab models table is `.data-table`; "Not modeled" is a neutral badge.
+  The Lab models table is `.data-table`; "Not modeled" is a neutral badge. `#lab-stress-advisories-table` reuses the
+  `.lab-checks-*` classes and is always labelled as calculated from simulated waveforms, never a measurement or rating.
 - Key and value pairs: `.kv` on a `dl`, with `overflow-wrap: anywhere`. `.lab-cursor-row` is a local subgrid row
   inside `#lab-cursor-values`; `.lab-cursor-row[data-board-linked='true']` gates hover fill to linked rows. It does not alter `.kv`.
 - System notes render headings as `h4` (levels 1 and 2) and `h5` (deeper levels); Notes shows the same headings as

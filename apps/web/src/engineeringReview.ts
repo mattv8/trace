@@ -17,6 +17,7 @@ export interface ReviewItem {
   id: string; label: string; state: 'open' | 'resolved'; why: ReviewWhy; refusal: string | null
   resolution: ReviewResolution | null; history_complete: boolean; accepts: string[] | null
   limits: { max_voltage_v: number | null; max_current_a: number | null } | null; reopens: boolean; required: boolean
+  project_required?: boolean; profile_required?: boolean | null; accepts_sources?: string[]
   disposition: ReviewDisposition | null; findings: ReviewFinding[]; record: ReviewRecord | null
   footprint_source?: string
 }
@@ -42,6 +43,28 @@ export interface SummaryPart { tone: Tone; word: string; details: string[] }
 const CHECKS_STAGES: ChecksStage[] = ['kicad', 'package']
 
 export function isCheckItem(item: ReviewItem): boolean { return item.id.startsWith('finding:') }
+export function formatAcceptsList(categories: string[]): string {
+  const named = categories.map(category => `a ${category.replaceAll('_', ' ')}`)
+  const text = named.length < 2 ? named[0] ?? '' : `${named.slice(0, -1).join(', ')} or ${named[named.length - 1]}`
+  return text.charAt(0).toUpperCase() + text.slice(1)
+}
+export function acceptsSourceLabel(source: string): string {
+  const labels: Record<string, string> = {
+    project_rule: 'Project rule', circuit_model: 'Circuit model', built_in: 'Built-in rule', profile: 'Package profile',
+  }
+  const text = source.replaceAll('_', ' ')
+  return labels[source] ?? text.charAt(0).toUpperCase() + text.slice(1)
+}
+export function requiredByLabel(item: ReviewItem): string {
+  if (item.project_required && item.profile_required === true) return 'Project rule and package profile'
+  if (item.project_required) return 'Project rule'
+  if (item.profile_required === true) return 'Package profile'
+  return 'Rule not specified'
+}
+export function httpsSource(source: string | null): string | null {
+  if (!source || source.trim() !== source || /\s/.test(source) || !/^https:\/\//i.test(source)) return null
+  try { return new URL(source).host ? source : null } catch { return null }
+}
 function unloaded(status: ReviewStatus): SummaryPart {
   return { tone: 'neutral', word: status === 'error' ? 'Unknown' : 'Loading…', details: [] }
 }

@@ -23,7 +23,9 @@ The **Testbench** picker groups release and diagnostic benches. Diagnostic runs 
 Open the completed run under **Simulation results**. The line above the board counts its checks. In this example, all seven passed, but the models are still unverified. **Lab checks**, below the board, shows the value, allowed range and margin of each check. **Run details** holds the engine, the models and their corrections. The copper overlay requires a routed board and a general circuit simulation. Hover or focus a channel, readout row, measurement, spectrum row, or place in **Scope** or **Places** to highlight the probed pad, field point, or difference span on the board beside it (**Traces** or **3D model**). Hovering or focusing a row under **Simulation results** previews that run's Scope places, connections, and one Place with its calculated value, or its declared probes before fields are calculated. The preview switches no result, moves no board and starts no calculation.
 
 In **Run details**, check **Packaged device models** and the **Models** table for provenance.
-Some behavioral models are unverified; a completed run does not verify them.
+Each packaged device lists its **Pins**. A terminal can cover several pads on one net, and
+**Control pins** names the pins that set its behavior. Some behavioral models are unverified;
+a completed run does not verify them.
 
 Open **About this circuit model** to inspect **Ports without device behavior**.
 **Boundary** and **Pin map only** identify connections, not simulated loads or
@@ -41,7 +43,7 @@ For a [TPS389001DSER supervisor](https://github.com/mattv8/trace/blob/developmen
 
 ## 4. Resume a campaign
 
-Ask your agent to use `simulation_campaign_create` with your saved benches and any extra ones. A campaign keeps up to 128 cases on one revision. In **Circuit**, expand the campaign under **Simulation results**. **Run remaining batch** starts up to 32 missing cases. Choose **Refresh progress** to see which corners finished.
+Ask your agent to use `simulation_campaign_create` with your saved benches and any extra ones. A campaign keeps up to 128 cases on one revision. In **Circuit**, expand the campaign under **Simulation results**. **Run remaining batch** starts up to 32 missing cases. Choose **Refresh progress** to see which corners finished. Ask your agent to read a finished case by its ID. The ID stays readable and comparable after the full waveforms age out.
 
 ![The USB recovery campaign has one completed case and one missing corner](shot:campaign)
 

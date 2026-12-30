@@ -65,8 +65,15 @@ SUMMARY_KEYS = (
     "purpose",
     "diagnostic_suite_digest",
     "device_loading",
+    "probe_summaries",
+    "stress_advisories",
+    "campaign_case",
+    "truncated_sections",
 )
 ADVISORY_KEYS = ("ref", "model", "regime", "steady_value", "peak_value", "unit", "rating")
+TRUNCATABLE_KEYS = ("device_provenance", "bench_elements", "bench_elements_note", "diagnostics", "limitations")
+ADVISORY_RANK = {"exceeded": 0, "insufficient_data": 1, "within_limit": 2}
+THINNED_DISPLAY_NOTE = "Display samples reduced"
 PROVENANCE_KEYS = ("model", "version", "digest", "mpn", "footprint", "pins", "source", "verified")  # No limitation text.
 COMPACT_PROVENANCE_KEYS = ("model", "version", "digest", "mpn", "verified")
 
@@ -352,6 +359,135 @@ def _bounded_loading(record: dict) -> dict:
     return trimmed
 
 
+def _probe_fallback(report: dict) -> list[dict] | None:
+    """Probe summaries of a report that predates them. The full waveform of the raw report is needed for these.
+
+    A report whose display samples were thinned keeps only part of its waveform, so its peaks are not reported."""
+    from . import evaluation
+
+    if any(isinstance(text, str) and THINNED_DISPLAY_NOTE in text for text in report.get("limitations") or ()):
+        return None
+    try:
+        return evaluation.summarize_probes({"solver": {}}, report)
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+        return None
+
+
+def _strip_requirement_text(checks, requirements: dict):
+    if not isinstance(checks, list):
+        return checks
+    return [
+        {key: value for key, value in check.items() if key != "requirement_text"}
+        if isinstance(check, dict) and check.get("requirement") in requirements else check
+        for check in checks
+    ]
+
+
+def _advisory_rank(item) -> int:
+    return ADVISORY_RANK.get(item.get("status"), 3) if isinstance(item, dict) else 3
+
+
+def _keep_fitting_prefix(candidate: dict, key: str, items: list, fits) -> None:
+    """Keep the longest prefix of items that fits; drop the key when not even one item fits."""
+    low, high, kept = 0, len(items) - 1, 0
+    while low <= high:
+        middle = (low + high) // 2
+        candidate[key] = items[:middle]
+        if fits(candidate):
+            kept, low = middle, middle + 1
+        else:
+            high = middle - 1
+    if kept:
+        candidate[key] = items[:kept]
+    else:
+        del candidate[key]
+
+
+def _fit_summary_budget(record: dict, limit_bytes: int) -> dict:
+    """Drop optional sections, then trim advisories and probes, until the canonical record fits.
+
+    Every trimmed section is named in truncated_sections, so a reader knows the record is partial."""
+    def fits(candidate: dict) -> bool:
+        return len(_canonical_bytes(candidate)) <= limit_bytes
+
+    if fits(record):
+        return record
+    candidate = dict(record)
+    truncated: list[str] = []
+
+    def mark(section: str) -> None:
+        truncated.append(section)
+        candidate["truncated_sections"] = list(truncated)
+
+    for key in TRUNCATABLE_KEYS:
+        if key in candidate:
+            del candidate[key]
+            mark(key)
+            if fits(candidate):
+                return candidate
+    advisories = candidate.get("stress_advisories")
+    if isinstance(advisories, list) and advisories:
+        mark("stress_advisories")
+        _keep_fitting_prefix(candidate, "stress_advisories", sorted(advisories, key=_advisory_rank), fits)
+        if fits(candidate):
+            return candidate
+    probes = candidate.get("probe_summaries")
+    if isinstance(probes, list) and probes:
+        mark("probe_summaries")
+        _keep_fitting_prefix(candidate, "probe_summaries", probes, fits)
+    return candidate
+
+
+def build_campaign_summary(
+    design: dict, revision: str, settings: dict, report: dict, *, lab_result: str | None, campaign_id: str
+) -> tuple[dict | None, str | None]:
+    """The bounded, waveform-free summary of one campaign case, kept durably with the case.
+
+    Returns (None, None) when it cannot fit within the ledger's limit."""
+    from . import campaign_ledger
+
+    safe_report = _safe_report(report)
+    summary = _summary(safe_report)
+    if "probe_summaries" not in summary and isinstance(report.get("x"), list) and isinstance(report.get("traces"), list):
+        probes = _probe_fallback(report)
+        if probes is not None:
+            summary["probe_summaries"] = probes
+    requirements = (design.get("simulation_spec") or {}).get("requirements") or {}
+    if "checks" in summary:
+        summary["checks"] = _strip_requirement_text(summary["checks"], requirements)
+    compact = {**summary, "revision": revision, "settings": settings, "lab_result": lab_result, "campaign_id": campaign_id}
+    compact = _with_bounded_provenance(compact, safe_report.get("device_provenance"))
+    fitted = _fit_summary_budget(compact, campaign_ledger.MAX_SUMMARY_BYTES)
+    if len(_canonical_bytes(fitted)) > campaign_ledger.MAX_SUMMARY_BYTES:
+        return None, None
+    return fitted, hashlib.sha256(_canonical_bytes(fitted)).hexdigest()
+
+
+def _enrich_requirements(record: dict, design: dict, result_id: str) -> dict:
+    """Add the requirement text that stored checks omit, then name the record by its id."""
+    requirements = (design.get("simulation_spec") or {}).get("requirements", {})
+    checks = record.get("checks")
+    if isinstance(checks, list):
+        record = {
+            **record,
+            "checks": [
+                {**check, "requirement_text": _safe(requirements[check["requirement"]])}
+                if isinstance(check, dict) and "requirement_text" not in check
+                and check.get("requirement") in requirements else check
+                for check in checks
+            ],
+        }
+    return {**record, "lab_result": record.get("lab_result"), "id": result_id}
+
+
+def _campaign_db(store, name: str) -> Path | None:
+    """The campaign ledger of a project if it exists. Reading never creates a folder or a database."""
+    if not hasattr(store, "evidence_dir"):
+        return None
+    path = store.evidence_dir(name).parent / "campaigns.sqlite3"
+    return path if path.is_file() else None
+
+
 @_public
 def persist_submission(store, name: str, revision: str, settings: dict, report: dict, *, lab_result: str | None = None) -> dict:
     """Store the bounded record of a submitted run for read_result and compare. Repeating it changes nothing.
@@ -364,18 +500,18 @@ def persist_submission(store, name: str, revision: str, settings: dict, report: 
     design = _inspect_readonly(store, name, revision)["design"]
     requirements = (design.get("simulation_spec") or {}).get("requirements", {})
     compact = {**record}
-    if isinstance(record.get("checks"), list):
-        compact["checks"] = [
-            {key: value for key, value in check.items() if key != "requirement_text"}
-            if isinstance(check, dict) and check.get("requirement") in requirements else check
-            for check in record["checks"]
-        ]
+    if "checks" in record:
+        compact["checks"] = _strip_requirement_text(record["checks"], requirements)
     compact = _bounded_loading(compact)
     compact = _with_bounded_provenance(compact, safe_report.get("device_provenance"))
-    if "device_provenance" in compact:
-        record["device_provenance"] = compact["device_provenance"]
-    record.update({key: compact[key] for key in LOADING_KEYS if key in compact})
-    return {**record, "id": _persist(store, name, revision, compact)}
+    stored = _fit_summary_budget(compact, MAX_RECORD_BYTES)
+    return {**_returned_record(record, stored), "id": _persist(store, name, revision, stored)}
+
+
+def _returned_record(record: dict, stored: dict) -> dict:
+    """The stored record's fields, with checks that keep their requirement text as the record has them."""
+    kept = {key: value for key, value in record.items() if key == "checks" or key in stored}
+    return {**kept, **{key: value for key, value in stored.items() if key != "checks"}}
 
 
 @_public
@@ -391,21 +527,66 @@ def read_result(
     try:
         body = path.read_bytes()
     except FileNotFoundError:
-        raise ValueError("simulation result not found") from None
+        return _read_unstored(store, name, result_id, project)
     if len(body) > MAX_RECORD_BYTES or hashlib.sha256(body).hexdigest() != result_id:
         raise ValueError("simulation result is invalid")
     record = json.loads(body)
     if not isinstance(record, dict) or record.get("revision") != selected:
         raise ValueError("simulation result is invalid")
-    requirements = (project["design"].get("simulation_spec") or {}).get("requirements", {})
-    if isinstance(record.get("checks"), list):
-        record["checks"] = [
-            {**check, "requirement_text": _safe(requirements[check["requirement"]])}
-            if isinstance(check, dict) and "requirement_text" not in check
-            and check.get("requirement") in requirements else check
-            for check in record["checks"]
-        ]
-    return {**record, "lab_result": record.get("lab_result"), "id": result_id}
+    return _enrich_requirements(record, project["design"], result_id)
+
+
+def _read_unstored(store, name: str, result_id: str, project: dict) -> dict:
+    """A result that is not in the record store: a campaign case, a Lab result, or none of them."""
+    from .. import lab_results
+
+    selected = project["revision"]
+    results = _results(store) / _project_name(name)
+    if next(results.glob(f"*/{result_id}.json"), None) is not None:
+        raise ValueError("simulation result belongs to another revision")
+    if (db_path := _campaign_db(store, name)) is not None:
+        from . import campaign_ledger
+
+        case = campaign_ledger.read_case_by_result(db_path, result_id)
+        if case is not None:
+            if case["revision"] != selected:
+                raise ValueError("simulation result belongs to another revision")
+            if isinstance(case["summary"], dict):
+                return _enrich_requirements(case["summary"], project["design"], result_id)
+            return _enrich_requirements(
+                _synthesized_case(store, name, project, case, result_id), project["design"], result_id
+            )
+    if hasattr(store, "evidence_dir"):
+        if lab_results.was_evicted(store, name, result_id):
+            raise ValueError("simulation result was evicted from retention history")
+        try:
+            summary = lab_results.get_summary(store, name, result_id)
+        except lab_results.ResultNotFound:
+            pass
+        else:
+            if summary["revision"] != selected:
+                raise ValueError("simulation result belongs to another revision")
+            raise ValueError("Lab result id is not a stored submission or campaign summary; run simulation_submit")
+    raise ValueError("simulation result not found")
+
+
+def _synthesized_case(store, name: str, project: dict, case: dict, result_id: str) -> dict:
+    """The summary of a case that finished before summaries were kept, from its Lab result if that is still stored."""
+    from .. import lab_results
+
+    try:
+        stored = lab_results.get_result(store, name, result_id)
+    except FileNotFoundError:
+        if lab_results.was_evicted(store, name, result_id):
+            raise ValueError("simulation result was evicted from retention history") from None
+        raise ValueError("campaign case summary is not retrievable") from None
+    summary, _ = build_campaign_summary(
+        project["design"], project["revision"], case["case"], stored["report"],
+        lab_result=result_id, campaign_id=case["campaign_id"],
+    )
+    if summary is None:
+        raise ValueError("campaign case summary is not retrievable")
+    return summary
 
 
 def _checks(record: dict) -> dict:
@@ -433,12 +614,15 @@ def _spec_of(store, name: str, record: dict) -> dict:
 
 
 def _baselines(store, name: str, record: dict) -> dict:
+    from . import campaign_ledger
+
     spec = _spec_of(store, name, record)
+    benches = list(spec.get("testbenches", []))
+    if isinstance(record.get("campaign_id"), str) and (db_path := _campaign_db(store, name)) is not None:
+        manifest = campaign_ledger.read_manifest_readonly(db_path, record["campaign_id"])
+        benches += (manifest or {}).get("extra_benches", [])
     settings = record.get("settings") or {}
-    bench = next(
-        (item for item in spec.get("testbenches", []) if item["id"] == settings.get("bench")),
-        {},
-    )
+    bench = next((item for item in benches if item["id"] == settings.get("bench")), {})
     requirements = spec.get("requirements", {})
     return {
         item["id"]: {

@@ -41,7 +41,7 @@ export function nearestIndex(x: Series, value: number): number {
   return after < x.length && x[after] - value < value - x[after - 1] ? after : after - 1
 }
 
-export const SI_UNITS = ['s', 'Hz', 'V', 'A', 'W', 'T', 'C']
+export const SI_UNITS = ['s', 'Hz', 'V', 'A', 'W', 'J', 'T', 'C']
 
 const PREFIXES: [number, string][] = [[1e9, 'G'], [1e6, 'M'], [1e3, 'k'], [1, ''], [1e-3, 'm'], [1e-6, 'µ'], [1e-9, 'n'], [1e-12, 'p']]
 

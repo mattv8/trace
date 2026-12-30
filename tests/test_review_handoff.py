@@ -73,6 +73,15 @@ def test_handoff_lists_built_board_limit():
     assert "passing result" in text
 
 
+def test_handoff_explains_pre_export_project_requirement():
+    from tracecad.review_handoff import _item
+
+    item = {"id": "audit", "label": "Audit.", "why": "missing", "project_required": True,
+            "profile_required": None}
+    assert _item(item).endswith(". Required by project rule (package profile not evaluated yet).")
+    assert "Required by project rule" not in _item({**item, "profile_required": False})
+
+
 def test_handoff_failed_measurement_requires_new_source_and_retains_limits():
     review = {"revision": "rev", "kicad": {"state": "unknown", "job_id": None, "problems": []},
               "package": {"state": "not_run", "output": None, "firmware": None, "blockers": []},

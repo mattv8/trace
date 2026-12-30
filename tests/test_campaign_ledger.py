@@ -1,8 +1,15 @@
+import json
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from tracecad.sim.campaign_ledger import CampaignLedger
+from tracecad.sim.campaign_ledger import (
+    MAX_SUMMARY_BYTES,
+    CampaignLedger,
+    read_case_by_result,
+    read_manifest_readonly,
+)
 
 
 def manifest(number=0, count=2):
@@ -76,3 +83,96 @@ def test_checks_are_bounded_and_do_not_store_waveforms(tmp_path):
         with pytest.raises(ValueError):
             ledger.finish(item["id"], "run", "pass", checks)
     assert ledger.running(item["id"])[0] == "run"
+
+
+def _legacy_database(path, item):
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE campaigns (id TEXT PRIMARY KEY, revision TEXT NOT NULL, manifest TEXT NOT NULL);
+            CREATE TABLE cases (campaign TEXT NOT NULL, ordinal INTEGER NOT NULL, status TEXT NOT NULL,
+                run_id TEXT, claimed REAL, result_id TEXT, checks TEXT,
+                PRIMARY KEY (campaign, ordinal));
+        """)
+        db.execute("INSERT INTO campaigns VALUES (?, ?, ?)", (item["id"], item["revision"], json.dumps(item)))
+        db.execute("INSERT INTO cases VALUES (?, 0, 'pass', 'run', NULL, 'result', ?)",
+                   (item["id"], json.dumps([{"name": "ok"}])))
+
+
+def test_read_only_legacy_lookup_and_migration(tmp_path):
+    path = tmp_path / "legacy.sqlite"
+    item = manifest()
+    _legacy_database(path, item)
+    expected = {"campaign_id": item["id"], "revision": item["revision"], "ordinal": 0,
+                "case": item["cases"][0], "status": "pass", "result_id": "result",
+                "checks": [{"name": "ok"}], "summary": None}
+    assert read_case_by_result(path, "result") == expected
+    assert read_manifest_readonly(path, item["id"]) == item
+    CampaignLedger(path)
+    assert read_case_by_result(path, "result") == expected
+    with sqlite3.connect(path) as db:
+        assert "summary" in {row[1] for row in db.execute("PRAGMA table_info(cases)")}
+
+
+def test_concurrent_legacy_migration_adds_summary_once(tmp_path):
+    path = tmp_path / "legacy.sqlite"
+    _legacy_database(path, manifest())
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        ledgers = list(pool.map(CampaignLedger, [path, path]))
+    assert all(isinstance(ledger, CampaignLedger) for ledger in ledgers)
+    with sqlite3.connect(path) as db:
+        columns = [row[1] for row in db.execute("PRAGMA table_info(cases)")]
+    assert columns.count("summary") == 1
+
+
+def test_summary_persistence_and_status_shape(tmp_path):
+    path = tmp_path / "ledger.sqlite"
+    ledger = CampaignLedger(path)
+    item = manifest()
+    ledger.add(item)
+    ledger.claim(item["id"], "run")
+    summary = {"traces": ["output"], "probe_summaries": [{"peak": 3.0}]}
+    ledger.finish(item["id"], "run", "pass", [{"name": "ok"}], "result", summary)
+    assert read_case_by_result(path, "result")["summary"] == summary
+    assert ledger.status(item["id"])["cases"][0] == {
+        "bench": "bench", "corner": "0", "status": "pass", "run_id": "run",
+        "result_id": "result", "checks": [{"name": "ok"}],
+    }
+
+
+@pytest.mark.parametrize("summary", [
+    {"x": [0, 1]}, {"nested": {"samples": [1]}}, {"traces": [{"values": [1]}]},
+    {"traces": [[1]]}, {"detail": "a" * MAX_SUMMARY_BYTES}, ["not a dict"],
+])
+def test_invalid_summaries_are_rejected(tmp_path, summary):
+    ledger = CampaignLedger(tmp_path / "ledger.sqlite")
+    item = manifest()
+    ledger.add(item)
+    ledger.claim(item["id"], "run")
+    with pytest.raises(ValueError):
+        ledger.finish(item["id"], "run", "pass", [], "result", summary)
+    assert ledger.running(item["id"])[0] == "run"
+
+
+def test_read_only_missing_database_and_tables(tmp_path):
+    path = tmp_path / "missing.sqlite"
+    assert read_case_by_result(path, "result") is None
+    assert read_manifest_readonly(path, "campaign") is None
+    assert not path.exists()
+    with sqlite3.connect(path):
+        pass
+    assert read_case_by_result(path, "result") is None
+    assert read_manifest_readonly(path, "campaign") is None
+    assert read_case_by_result(path, "") is None
+
+
+def test_missing_status_clears_summary(tmp_path):
+    path = tmp_path / "ledger.sqlite"
+    ledger = CampaignLedger(path)
+    item = manifest()
+    ledger.add(item)
+    ledger.claim(item["id"], "run")
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE cases SET summary=? WHERE run_id='run'", ('{"old":true}',))
+    ledger.finish(item["id"], "run", "missing", [], summary={"new": True})
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT summary FROM cases WHERE campaign=? AND ordinal=0", (item["id"],)).fetchone()[0] is None
