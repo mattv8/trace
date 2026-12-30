@@ -131,6 +131,15 @@ describe('reading a file', () => {
     expect(errorOf(buffer)).toContain(reason)
   })
 
+  it('reads a net that is omitted from the scope of the calculation', () => {
+    const data = parsed(small(header => { header.nets.V5 = { state: 'omitted', reason: 'outside the scope' } }))
+    expect(data.header.nets.V5).toMatchObject({ state: 'omitted', reason: 'outside the scope' })
+  })
+
+  it('still refuses a net state it does not know', () => {
+    expect(errorOf(small(header => { header.nets.V5 = { state: 'dropped' } }))).toContain('nets.V5.state')
+  })
+
   it('never throws and never accepts a file cut at any length', () => {
     const file = small()
     for (let length = 0; length < file.byteLength; length++) expect(parseFieldData(file.slice(0, length)).ok).toBe(false)

@@ -85,7 +85,7 @@ function Legend({ picture, field, selectedNet, ground }: { picture: FieldPicture
     {legend.mark?.text.endsWith('Ω') && <span className="field-strip-note num">usual {legend.mark.text}</span>}
     {field.shown?.isEarlier && <span className="badge" data-variant="tag" data-status="neutral" data-field-earlier>Earlier fields</span>}
     {limited
-      ? <span className="badge" data-variant="tag" data-status="warning" data-field-limited>{limitedText(limited.errorPct)}</span>
+      ? <span className="badge" data-variant="tag" data-status="warning" data-field-limited="true" data-limited-by={limited.limitedBy}>{limitedText(limited.errorPct)}</span>
       : picture.approximate && <span className="badge" data-variant="tag" data-status="neutral">Approximate</span>}
     {without.length > 0 && <span className="field-strip-note">No value: {without.length} {without.length === 1 ? 'net' : 'nets'}</span>}
     {legend.short.place && <span className="field-strip-note field-legend-place">{legend.short.place}</span>}

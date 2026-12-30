@@ -1,9 +1,9 @@
 import type { KeyboardEvent, ReactNode } from 'react'
 import type { ChecksStage } from './checksBadge'
 import { MetaRow } from './MetaRow'
-import { isCheckItem, kicadPart, packagePart, stageForKey, type KicadSummary, type PackageProgress, type SummaryPart } from './engineeringReview'
+import { isCheckItem, kicadPart, packagePart, stageForKey, type KicadSummary, type PackageProgress, type ReviewFinding, type SummaryPart } from './engineeringReview'
 import type { EngineeringReviewState } from './useEngineeringReview'
-import type { PackageView } from './package'
+import { needsLabel, type PackageView } from './package'
 import './EngineeringReview.css'
 
 interface StageTabProps {
@@ -86,8 +86,19 @@ export function RunChecksButton({ running, busy, readOnly, onRun }: Required<Run
   return <button className="btn" data-variant="secondary" type="button" disabled={busy || running || readOnly} aria-describedby={readOnly ? 'checks-read-only' : undefined} onClick={onRun}>{running ? 'Running…' : 'Run checks'}</button>
 }
 
+function noteFindings(findings: ReviewFinding[]) {
+  const unique = new Map(findings.map(finding => [JSON.stringify(finding), finding]))
+  return Array.from(unique, ([key, finding]) => <li key={key} data-note-finding={finding.code}>
+    <span>{finding.code}{finding.ref && ` · ${finding.ref}`}: {finding.message}</span>
+    {finding.rule_id && <div>Rule: {finding.rule_id}</div>}
+    {finding.routed_path && <div>{`${finding.routed_path.from_pad} → ${finding.routed_path.to_pad}: ${finding.routed_path.status}`}</div>}
+    {!!finding.benches?.length && <div>Benches: {finding.benches.join(', ')}</div>}
+    {finding.accepted && <div>Accepted</div>}
+  </li>)
+}
+
 export function EngineeringNotes({ review }: { review: EngineeringReviewState }) {
-  const items = review.review?.items.filter(item => !isCheckItem(item)) ?? []
+  const items = review.review?.items.filter(item => !isCheckItem(item) || item.record || item.disposition || item.limits || item.footprint_source || item.findings.some(finding => finding.code === 'PARAMETER_RANGE')) ?? []
   if (!items.length) return null
   return <details id="engineering-notes" className="details-panel engineering-notes">
     <summary>Engineering notes</summary>
@@ -96,9 +107,30 @@ export function EngineeringNotes({ review }: { review: EngineeringReviewState })
         {items.map(item => <li key={item.id} data-engineering-note={item.id} data-note-state={item.state}>
           <strong>{item.label}</strong>{' '}
           <span>{item.state === 'open' ? 'Open' : 'Resolved'}</span>
+          {item.disposition && <dl className="kv" data-note-disposition>
+            <dt>Needs</dt><dd>{needsLabel(item.disposition.needs)}</dd>
+            <dt>Action</dt><dd>{item.disposition.action}</dd>
+            {item.disposition.responsible && <><dt>Responsible</dt><dd>{item.disposition.responsible}</dd></>}
+            {item.disposition.limit && <><dt>Limit</dt><dd>{item.disposition.limit}</dd></>}
+            {item.disposition.risk && <><dt>Risk</dt><dd>{item.disposition.risk}</dd></>}
+          </dl>}
+          {item.limits && <dl className="kv" data-note-limits>
+            {item.limits.max_voltage_v != null && <><dt>Voltage limit</dt><dd>{item.limits.max_voltage_v} V</dd></>}
+            {item.limits.max_current_a != null && <><dt>Current limit</dt><dd>{item.limits.max_current_a} A</dd></>}
+          </dl>}
+          {item.findings.some(finding => finding.code === 'PARAMETER_RANGE') && <section data-review-section="parameter-ranges" aria-label="Parameter ranges">
+            <strong>Parameter ranges</strong>
+            <ul data-note-findings="ranges">{noteFindings(item.findings.filter(finding => finding.code === 'PARAMETER_RANGE'))}</ul>
+          </section>}
+          {!isCheckItem(item) && item.findings.some(finding => finding.code !== 'PARAMETER_RANGE') && <ul data-note-findings="other">
+            {noteFindings(item.findings.filter(finding => finding.code !== 'PARAMETER_RANGE'))}
+          </ul>}
+          {item.footprint_source && <p>Drawing source: {item.footprint_source}</p>}
           {item.record && <div data-note-evidence>
+            {item.record.category && <p>{`Category: ${item.record.category}`}</p>}
             {item.record.text && <p>{item.record.text}</p>}
             {item.record.source && <p>{item.record.source}</p>}
+            {item.record.result && <p>{`Result: ${item.record.result}`}</p>}
           </div>}
         </li>)}
       </ul>

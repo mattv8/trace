@@ -1,6 +1,17 @@
 import { describe, expect, it } from 'vitest'
 import type { LabCheck } from './lab'
-import { changedChecks, checkWords, comparisonLine, faultReplayNotice, groupResults, previousResult, resultBadges, resultTitle, SOURCE_WORDS, tallyChecks } from './labResults'
+import { changedChecks, checkWords, comparisonLine, faultReplayNotice, fieldWords, groupResults, previousResult, resultBadges, resultTitle, SOURCE_WORDS, tallyChecks } from './labResults'
+
+describe('the words of fields in the list', () => {
+  it('says why a result has no fields, and keeps the plain words for the rest', () => {
+    expect(fieldWords({ status: 'simulated', fields: 'evicted', fields_code: 'EVICTED' })).toBe('Fields expired')
+    expect(fieldWords({ status: 'simulated', fields: 'none', fields_code: 'EVICTED' })).toBe('Fields expired')
+    expect(fieldWords({ status: 'simulated', fields: 'none', fields_code: 'REPLACED' })).toBe('Fields replaced')
+    expect(fieldWords({ status: 'simulated', fields: 'none', fields_code: 'STOPPED' })).toBe('Fields stopped')
+    expect(fieldWords({ status: 'simulated', fields: 'none' })).toBe('No fields')
+    expect(fieldWords({ status: 'simulated', fields: 'ready' })).toBe('')
+  })
+})
 
 it('compares diagnostic results only within their pinned suite', () => {
   const base = { revision: 'r', settings: {}, purpose: 'diagnostic' as const, diagnostic_suite_digest: 'one' }

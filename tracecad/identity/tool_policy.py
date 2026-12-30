@@ -70,6 +70,8 @@ HOSTED_TOOLS: dict[str, str | None] = {
     "lab_limit": "run",
     "lab_fields": "read",
     "lab_fields_run": "run",
+    "lab_fields_batch": "run",
+    "lab_fields_batch_status": "read",
     "firmware_capabilities": "read",
     "firmware_storage": "read",
     "firmware_storage_clear": "write",
@@ -98,7 +100,7 @@ HOSTED_TOOLS: dict[str, str | None] = {
     "diagnostic_suite_copy": "write",
     "diagnostic_suite_restore": "write",
     "model_search": None,
-    "model_inspect": None,
+    "model_inspect": None,  # A named project is checked in authorize_call through OPTIONAL_PROJECT.
     "model_bind": "write",
     "testbench_apply": "write",
     "simulation_compile": "run",
@@ -118,6 +120,9 @@ HOSTED_TOOLS: dict[str, str | None] = {
 }
 
 
+OPTIONAL_PROJECT = {"model_inspect": "read"}  # Tools whose project name is optional; checked whenever it is given.
+
+
 def authorize_call(tool_name: str, arguments: dict) -> None:
     """Decide one tool call for the request-bound principal; raises when refused."""
     if tool_name not in HOSTED_TOOLS:
@@ -125,6 +130,11 @@ def authorize_call(tool_name: str, arguments: dict) -> None:
     capability = HOSTED_TOOLS[tool_name]
     if capability is None:
         require()
+        name = arguments.get("name")
+        if tool_name in OPTIONAL_PROJECT and name is not None:
+            if not isinstance(name, str):
+                raise TypeError("project name must be a string")
+            authorize(name, OPTIONAL_PROJECT[tool_name])
         return
     name = arguments.get("name")
     if not isinstance(name, str):

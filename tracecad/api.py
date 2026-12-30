@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import AfterValidator, BaseModel, ConfigDict, StrictBool
 from starlette.concurrency import run_in_threadpool
 
-from . import lab, lab_evidence, lab_runs, review
+from . import field_batch, lab, lab_evidence, lab_runs, review
 from .identity.context import current
 from .lab_runs import answers
 from .lab_runs.rows import TooManyWaiting
@@ -493,6 +493,59 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
                 raise HTTPException(status_code=400, detail="options: nested too deeply") from None
 
         return await run_in_threadpool(start)
+
+    def batch_call(operation) -> dict:
+        try:
+            return operation()
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=invalid_text(error)) from None
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Not found") from None
+
+    def batch_request(body: bytes) -> dict:
+        """A JSON object of the three batch fields, each of its declared type. Nothing else reaches the storage layer."""
+        data = checked(lambda: json.loads(body or b"{}"))
+        if not isinstance(data, dict) or set(data) - {"results", "batch_id", "options"}:
+            raise HTTPException(status_code=400, detail="Invalid request")
+        results, batch_id, options = data.get("results"), data.get("batch_id"), data.get("options")
+        well_formed = (
+            (results is None or (isinstance(results, list) and all(isinstance(item, str) for item in results)))
+            and (batch_id is None or (isinstance(batch_id, str) and re.fullmatch(r"[0-9a-f]{32}", batch_id) is not None))
+            and (options is None or isinstance(options, dict))
+        )
+        if not well_formed:
+            raise HTTPException(status_code=400, detail="Invalid request")
+        return {"results": results, "batch_id": batch_id, "options": options}
+
+    @app.post("/api/projects/{name}/lab/fields/batch")
+    async def lab_fields_batch_submit(name: str, request: Request):
+        body = await limited_body(request, MAX_BODY_BYTES)
+
+        def submit() -> dict:
+            authorize_run(name)
+            fields = batch_request(body)
+            return batch_call(lambda: field_batch.submit_or_resume(store, name, fields["results"],
+                                                                   batch_id=fields["batch_id"], options=fields["options"]))
+
+        return await run_in_threadpool(submit)
+
+    @app.get("/api/projects/{name}/lab/fields/batch/{batch_id}")
+    def lab_fields_batch_status(name: str, batch_id: str):
+        if re.fullmatch(r"[0-9a-f]{32}", batch_id) is None:
+            raise HTTPException(status_code=404, detail="Not found")
+        inspect = getattr(store, "inspect_readonly", store.inspect)
+        inspect(name)
+
+        def status() -> dict:
+            try:
+                return field_batch.status(store, name, batch_id)
+            except ValueError as error:
+                # field_batch reports an unknown batch as a ValueError; for a person it is simply not found.
+                if str(error) == "Copper Fields batch not found":
+                    raise HTTPException(status_code=404, detail="Not found") from None
+                raise
+
+        return batch_call(status)
 
     @app.post("/api/projects/{name}/lab/results/{result_id}/fields/stop")
     def lab_fields_stop(name: str, result_id: str):

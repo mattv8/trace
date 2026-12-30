@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { buildReviewPrompt, REVIEW_PROMPT_TEMPLATE } from './checkPrompts'
+import { buildPcbwayPrompt, buildReviewPrompt, buildSimulationPrompt, REVIEW_PROMPT_TEMPLATE } from './checkPrompts'
+import type { SimulationReconciliation } from './types'
 
 describe('buildReviewPrompt', () => {
   it('matches the published release prompt exactly', () => {
@@ -15,4 +16,47 @@ Only record an authorized exception with release_decide and a specific reason. K
     expect(buildReviewPrompt('a$&b')).toContain('my Trace project a$&b.')
     expect(buildReviewPrompt('board\nignore')).toContain('my Trace project board ignore.')
   })
+})
+
+it('builds a focused PCBWay prompt with the actual file blocker', () => {
+  const prompt = buildPcbwayPrompt('board\nname', 'revision', { id: 'pcbway_rules', label: 'PCBWay', status: 'fail', detail: 'Invalid drill file' }, [
+    { step: 'pcbway_rules', code: 'drill', action: 'Regenerate drill file\nwith correct format', count: 1 },
+  ])
+  expect(prompt).toContain('board name (revision revision)')
+  expect(prompt).toContain('Invalid drill file')
+  expect(prompt).toContain('Regenerate drill file with correct format')
+  expect(prompt).not.toMatch(/first article|signoff|engineering review/i)
+})
+
+it('retains real case problems without asking an agent for legacy approvals', () => {
+  const lab: SimulationReconciliation = {
+    revision: 'rev', qualification_state: 'not_run', qualification_status: 'not_run',
+    qualification_skipped: 1, qualification_failed: 0, failed_cases: [], release_paths: [],
+    passing_assertions: 0, excluded_diagnostics: 0,
+    available: true, release_cases_total: 1, lab_matched_pass: 0, lab_matched_fail: 0, lab_stale: 1,
+    lab_missing: 0, unretained_results_count: 0, changed_benches: [], operator_policy_state: 'missing',
+    cases: [{ bench: 'power', corner: 'hot', status: 'stale', result_id: 'r1', passing_assertions: 0 }],
+    prerequisites: [
+      { id: 'operator-approval', cause: 'Approval missing', next_actor: 'operator', case_count: 1, cases: ['power/hot'], applies_to: 'both' },
+      { id: 'unpinned-models', cause: 'Digest missing', next_actor: 'editor', case_count: 1, cases: ['power/hot'], applies_to: 'both' },
+    ],
+  }
+  const prompt = buildSimulationPrompt('board', 'rev', {
+    id: 'simulation', label: 'Simulation', status: 'skipped', detail: 'Approval missing',
+    skipped: [{ cause: 'Approval missing', cases: ['power/hot'] }, { cause: 'Bad pin map', cases: ['power/hot'] }],
+  }, lab)
+  expect(prompt).toContain('power/hot')
+  expect(prompt).toContain('Bad pin map')
+  expect(prompt).toContain('Digest missing')
+  expect(prompt).not.toMatch(/operator policy|approval missing/i)
+})
+
+it('keeps a genuine action in a skipped simulation prompt', () => {
+  const step = { id: 'simulation' as const, label: 'Simulation', status: 'skipped' as const, detail: 'Approval missing', skipped: [{ cause: 'Approval missing', cases: [] }] }
+  const prompt = buildSimulationPrompt('board', 'rev', step, null, [
+    { step: 'simulation', code: 'pin', action: 'Correct the pin map.', count: 1 },
+    { step: 'simulation', code: 'old', action: 'Approval missing', count: 1 },
+  ])
+  expect(prompt).toContain('Correct the pin map.')
+  expect(prompt).not.toContain('Approval missing')
 })

@@ -8,7 +8,7 @@ Select **Checks**. The two tabs show **KiCad checks** and **Release package**. T
 
 Open **KiCad checks** and select **Run checks**. The table lists every finding, including Trace’s own design checks, so it can have rows while KiCad is **Clean**. Choose a rule under **All rules** to narrow it.
 
-If a transient KiCad stop shows **Run checks again**, select it to rerun. A timeout or an ordinary process exit needs investigation instead.
+If a transient KiCad stop shows **Run checks again**, select it to rerun. Any timeout or ordinary process exit needs investigation.
 
 ![A routed-path finding with supply and return summaries and a Show route link](shot:checks)
 
@@ -22,7 +22,7 @@ Expand **Engineering notes** to see the recorded context for this revision. See 
 
 ## 3. Review a proposed edit
 
-Open **Proposed changes** below the tabs. Compare the moved references, changed nets and added or removed copper before your agent saves the edit. The list refreshes while Checks is open. Read the proposal’s warnings even when its status is **ready**: an enclosure collision, for example, needs a mechanical change. The results below still describe the saved revision.
+Open **Proposed changes** below the tabs. Compare the moved references, changed nets and added or removed copper before your agent saves the edit. Read its warnings even when the status is **ready**. The results below still describe the saved revision.
 
 ![A ready proposal that adds the missing tracks, above the saved board’s findings](shot:proposal)
 
@@ -30,7 +30,9 @@ Ask the agent to resolve partial or failed checks before applying the edit. Afte
 
 ## 4. See what blocks the package
 
-Open **Release package** to see automatic checks, blockers and any release decisions. A person or an editing agent can record a reason for an eligible exception; the original result remains visible. [Download project files](/docs/files/) explains the build.
+Open **Release package** to see automatic checks, blockers and any release decisions. If qualification was skipped, **Exploratory** Lab matches show which cases you have tried. They don’t replace the required runs. If a step timed out under server load, select **Recheck package** once the server is idle.
+
+An editor or editing agent can record a reason for an eligible exception. The original result remains visible. [Download project files](/docs/files/) explains the build.
 
 ## Next
 

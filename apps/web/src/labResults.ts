@@ -57,12 +57,15 @@ export function resultBadges(summary: { status: string | null; checks: Checks; f
 
 const FIELD_WORDS: Record<FieldRunState, string> = {
   none: 'No fields', waiting: 'Fields waiting', recording: 'Calculating fields', calculating: 'Calculating fields',
-  ready: '', failed: 'Fields failed', refused: 'No fields',
+  ready: '', evicted: 'Fields expired', failed: 'Fields failed', refused: 'No fields',
 }
+
+/** Why a result has no fields, where the server says it: the same words for a result whose fields were removed or replaced. */
+const CODE_WORDS: Partial<Record<string, string>> = { STOPPED: 'Fields stopped', EVICTED: 'Fields expired', REPLACED: 'Fields replaced' }
 
 /** What the list says about the fields of a result. Nothing when they are ready or cannot exist. */
 export function fieldWords({ status, fields, fields_code: code }: { status: string | null; fields?: FieldRunState; fields_code?: string | null }): string {
-  if (fields === 'none' && code === 'STOPPED') return 'Fields stopped'
+  if (fields === 'none' && code && CODE_WORDS[code]) return CODE_WORDS[code]
   return fields && status !== 'unavailable' ? FIELD_WORDS[fields] : ''
 }
 

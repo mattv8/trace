@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { FieldChannel, FieldCode, FieldRunState, FieldTrace } from './fieldApi'
 import type { FieldPlace } from './fieldData'
-import { boardResult, channelFor, choosePlace, firstChannels, firstMoment, followedResult, placeBeside, putChannel, statesBesideList, viewedSlice, withProbe, type FieldResult } from './useFieldView'
+import { boardResult, channelFor, choosePlace, firstChannels, firstMoment, followedResult, hasResults, placeBeside, putChannel, statesBesideList, viewedSlice, withProbe, type FieldResult } from './useFieldView'
 import { testPlace } from './fieldTestView'
 
 vi.mock('./fieldPicture', () => ({ fieldTrace: () => null }))
@@ -11,6 +11,14 @@ const listed = (id: string, revision: string, fields?: 'ready' | 'none' | 'calcu
 const trace = (id: string, more: Partial<FieldTrace> = {}): FieldTrace =>
   ({ id, label: `V5 at ${id.slice(2)}`, unit: 'V', net: 'V5', ref: 'J2', pad: '1', report_name: null, default: null, points: 1, complex: false, ...more })
 const channel = (number: FieldChannel['number'], id: string, shown = true): FieldChannel => ({ number, trace: id, label: `V5 at ${id.slice(2)}`, unit: 'V', shown })
+
+describe('expired fields on the board', () => {
+  it('keep their result chosen and offered, as their summary stays readable', () => {
+    const state: FieldRunState = 'evicted'
+    expect(boardResult(chosen, state, [], { revision: 'r1', followed: null })).toBe(chosen)
+    expect(hasResults({ result: chosen, state })).toBe(true)
+  })
+})
 
 describe('the result for Layout and 3D View', () => {
   const results = [listed('new', 'r1', 'none'), listed('other', 'r2', 'ready'), listed('ready', 'r1', 'ready'), listed('old', 'r1', 'ready')]

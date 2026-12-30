@@ -1,4 +1,4 @@
-import type { Finding, Gate, GateAction, GateBlocker, GateFailedCases, GateNativeChecks, GateSkippedGroup, GateStep, GateStepId, GateStepStatus, Job, Project, Release, ReleaseDecisionsView } from './types'
+import type { Finding, Gate, GateAction, GateBlocker, GateFailedCases, GateNativeChecks, GateSkippedGroup, GateStep, GateStepId, GateStepStatus, Job, JobTermination, Project, Release, ReleaseDecisionsView } from './types'
 import type { ProjectReview } from './engineeringReview'
 import type { FirmwareQualification } from './firmwareLive'
 
@@ -170,6 +170,46 @@ export function copyLabel(state: CopyState): string {
   return { idle: 'Copy', copied: 'Copied', failed: 'Copy failed' }[state]
 }
 
+/** Gate wording for people: no machine prefix, no doubled full stop, no step name repeated. */
+export function normalizeGateText(text: string): string {
+  return text
+    .replace(/^\s*evidence:\s*/i, '')
+    .replace(/\bsimulation:\s*simulation:/gi, 'Simulation:')
+    .replace(/\.\.(?=\s*(?:Limit:|Risk:)|\s*$)/g, '.')
+    .trim()
+}
+
+const neededWords: Record<string, string> = {
+  'built-board': 'built board', measurement: 'measurement', vendor: 'vendor answer', owner: 'owner decision',
+  review: 'reviewer', design: 'design change', software: 'software change',
+}
+
+/** The words for what a disposition needs, such as "built board". */
+export function needsLabel(needs: string): string {
+  return neededWords[needs] ?? needs.replaceAll('-', ' ')
+}
+
+export type RetryState = 'advised' | 'not-advised' | 'unknown'
+export interface RetryAdvice { state: RetryState; text: string }
+
+/** The server repeats only a stop it marks transient, never a timeout. */
+export function isRetryableTermination(termination?: JobTermination): boolean {
+  return termination?.transient === true
+}
+
+function timeoutRetryAdvice(retryAdvised: boolean | undefined): RetryAdvice {
+  if (retryAdvised === true) return { state: 'advised', text: 'Server load was active; recheck the package in Checks once idle.' }
+  if (retryAdvised === false) return { state: 'not-advised', text: 'No server load was detected; retrying unchanged inputs is unlikely to help.' }
+  return { state: 'unknown', text: 'Server load was not recorded; recheck once the server is idle.' }
+}
+
+/** What to tell someone about running a stopped job again, or null when a repeat would not help. */
+export function retryAdvice(termination?: JobTermination): RetryAdvice | null {
+  if (termination?.kind === 'timeout') return timeoutRetryAdvice(termination.retry_advised)
+  if (!isRetryableTermination(termination) || termination?.kind === 'exit') return null
+  return { state: 'advised', text: 'Run it again.' }
+}
+
 // history is newest-first; history[0] is the current revision even when project.revision is an older selection.
 export function currentRevision(project: Project): string {
   return project.history[0] ?? project.revision
@@ -318,6 +358,10 @@ function mergeActions(items: GateAction[]): GateAction[] {
     const existing = merged.get(key)
     merged.set(key, !existing ? item : {
       ...existing,
+      needs: existing.needs ?? item.needs,
+      limit: existing.limit ?? item.limit,
+      finding: existing.finding ?? item.finding,
+      source: existing.source ?? item.source,
       refs: unique([...actionRefs(existing), ...actionRefs(item)]),
       details: unique([...(existing.details ?? []), ...(item.action === existing.action ? [] : [item.action]), ...(item.details ?? [])]),
     })
@@ -336,6 +380,12 @@ function attemptFor(project: Project): Job | undefined {
   const manufacturing = project.jobs.filter((item) => item.kind === 'manufacturing')
   return manufacturing.find((item) => item.revision === project.revision)
     ?? manufacturing.find((item) => !isActive(item) && !(item.gate && isInProgress(item.gate)))
+}
+
+/** The stop of the latest manufacturing attempt when it failed and left no gate. */
+export function failedRunTermination(project: Project): JobTermination | undefined {
+  const job = attemptFor(project)
+  return job?.status === 'failed' && !job.gate ? job.termination : undefined
 }
 
 export function packageView(project: Project): PackageView {
@@ -497,12 +547,16 @@ function gateBlockerGroups({ view }: PackageChecks): BlockerGroupId[] {
   ]
 }
 
+export function legacyApprovalCause(text: string): boolean {
+  return /^(Approval missing|Operator approval|Operator setup|Operator policy|No operator approval|No single operator approval|The engineering review is missing|Packaged models without an independent characterization)/i.test(text.replace(/^simulation:\s*/i, ''))
+}
+
 function legacyApprovalOnly(view: PackageView): boolean {
   if (view.automaticGate !== false) return false
   const step = view.steps.find(item => item.id === 'simulation')
   if (step?.status !== 'skipped' || step.failedCases?.failed || !step.skipped?.length) return false
   const causes = step.skipped.map(group => group.cause.replace(/^simulation: /, ''))
-  if (!causes.every(cause => /^(Approval missing|No operator approval file|No single operator approval|The engineering review is missing|Packaged models without an independent characterization)/i.test(cause))) return false
+  if (!causes.every(legacyApprovalCause)) return false
   const consequences = ['qualification did not run', 'not passed or original blockers present', 'open or skipped cases present']
   return view.blockers.filter(item => item.step === 'simulation').every(item => {
     const text = item.message.replace(/^simulation: /, '')

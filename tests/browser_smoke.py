@@ -729,6 +729,27 @@ def exercise_lab(page: Page, label: str) -> None:
     expect(details).to_be_hidden()  # The earlier run keeps the details as they were left: closed.
 
 
+def exercise_calm_lab(page: Page) -> None:
+    """Device loading appears only as a whole section that names its devices."""
+    loading = page.locator("#lab-device-loading")
+    if loading.count():
+        expect(page.locator("#lab-device-loading-title")).to_be_visible()
+        expect(loading.locator("[data-loading-ref]").first).to_be_attached()
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+
+
+def exercise_calm_fields(page: Page) -> None:
+    """Availability and refinement stay out of Inspect on a run that memory did not limit."""
+    open_view(page, "3D View")
+    open_inspector(page)
+    expect(page.locator("#inspector-visualization")).to_be_visible()
+    if page.locator('[data-limited-by="memory"]').count():
+        return
+    expect(page.locator("#field-availability")).to_have_count(0)
+    expect(page.locator("#field-refine")).to_have_count(0)
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+
+
 def open_bench(page: Page) -> None:
     page.goto(URL.replace("led-circuit", "plane-feed"))
     expect(page.get_by_role("combobox", name="Project", exact=True)).to_have_value("plane-feed")
@@ -1340,6 +1361,7 @@ def exercise_fields(context: BrowserContext, label: str, desktop: bool) -> None:
     exercise_generator(page)
     for tab in ("Layout", "3D View"):
         exercise_field_layers(page, tab, label, desktop)
+    exercise_calm_fields(page)
     if desktop:
         exercise_pick(page)
     exercise_field_states(page)
@@ -2470,6 +2492,7 @@ def main() -> None:
                             exercise_routed_path(page, viewport_name == "desktop")
                             exercise_diagnostic_lab(page)
                             exercise_lab(page, label)
+                            exercise_calm_lab(page)
                             exercise_firmware(page, label)
                             exercise_fields(context, label, viewport_name == "desktop")
                             if viewport_name == "desktop":

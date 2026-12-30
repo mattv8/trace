@@ -34,6 +34,11 @@ MEASURED_S = {
     "test_device_protected_path.py": 5, "test_assembly_checks.py": 1, "test_firmware_nina_qualification.py": 1,
     "test_pcbway_nina_and_assembly.py": 1, "test_sim_charge_integrals.py": 1, "test_worker_termination.py": 1,
     "test_sim_release.py": 2, "test_project_footprint_board.py": 1,
+    "test_gate_dispositions_and_reconciliation.py": 4, "test_worker_parity_contention.py": 2,
+    "test_device_tvs_profiles.py": 8, "test_model_inspect_pinned.py": 2,
+    "test_sim_delay_crossings.py": 2, "test_sim_parameter_ranges.py": 3,
+    "test_sim_device_loading.py": 12, "test_field_batch_and_eviction.py": 25,
+    "test_fields_memory_recovery.py": 35, "test_hosted_mcp_163_172.py": 6,
 }
 _OTHER_S = 2.2  # the mean of all other files
 

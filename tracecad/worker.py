@@ -187,6 +187,24 @@ def _cgroup_oom_kills() -> tuple[Path, int] | None:
     return None
 
 
+def _cgroup_cpu_throttled() -> dict[Path, int] | None:
+    try:
+        chains = [chain for chain in host._cgroup_chains("cpu") if chain.kind == "v2" and chain.resolved]
+        if len(chains) != 1:
+            return None
+        result = {}
+        for directory in chains[0].directories:
+            path = directory / "cpu.stat"
+            try:
+                values = dict(line.split() for line in path.read_text().splitlines() if len(line.split()) == 2)
+                result[path] = int(values["throttled_usec"])
+            except (OSError, ValueError, KeyError):
+                continue
+        return result or None
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def _violation_message(violation: dict) -> str:
     message = str(violation.get("description", violation.get("message", "KiCad violation")))
     items = violation.get("items", [])

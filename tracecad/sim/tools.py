@@ -26,7 +26,7 @@ REVISION = re.compile(r"[0-9a-f]{32}\Z")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 PROJECT = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 PRIVATE_PREFIX = "private-"
-ABSOLUTE = re.compile(r"(^|\s)/\S*")
+ABSOLUTE = re.compile(r"(^|\s)/\S+")  # A bare " / " is division, not a path.
 DENIED_KEYS = frozenset(
     {
         "deck",
@@ -64,7 +64,9 @@ SUMMARY_KEYS = (
     "compiled_sha256",
     "purpose",
     "diagnostic_suite_digest",
+    "device_loading",
 )
+ADVISORY_KEYS = ("ref", "model", "regime", "steady_value", "peak_value", "unit", "rating")
 PROVENANCE_KEYS = ("model", "version", "digest", "mpn", "footprint", "pins", "source", "verified")  # No limitation text.
 COMPACT_PROVENANCE_KEYS = ("model", "version", "digest", "mpn", "verified")
 
@@ -288,7 +290,10 @@ def inspect_design(
                 }
             ],
         }
-    return {**_safe(service.inspect_design(design, **_companion(store, name, selected))), "qualification": qualification.preflight(design), "revision": selected}
+    from ..lab_reconciliation import reconcile_release_simulation
+
+    report = {**_safe(service.inspect_design(design, **_companion(store, name, selected))), "qualification": qualification.preflight(design), "revision": selected}
+    return {**report, "reconciliation": _safe(reconcile_release_simulation(store, name, design, selected))}
 
 
 def _companion(store, name: str, revision: str) -> dict:
@@ -328,6 +333,25 @@ def submission(store, name: str, revision: str | None, settings, *, hosted: bool
     return Run(revision=selected, settings=_settings(settings), max_seconds=max_seconds)
 
 
+LOADING_KEEP = 32
+LOADING_KEYS = ("device_loading", "device_loading_omitted")
+
+
+def _bounded_loading(record: dict) -> dict:
+    """When the record would exceed MAX_RECORD_BYTES, keep the overloads first and at most LOADING_KEEP entries.
+
+    A record too large even then drops device_loading whole, so the result is still stored and keeps its id."""
+    entries = record.get("device_loading")
+    if not isinstance(entries, list) or len(_canonical_bytes(record)) <= MAX_RECORD_BYTES:
+        return record
+    ordered = sorted(entries, key=lambda entry: not (isinstance(entry, dict) and entry.get("regime") == "above_continuous"))
+    kept = ordered[:LOADING_KEEP]
+    trimmed = {**record, "device_loading": kept, "device_loading_omitted": len(entries) - len(kept)}
+    if len(_canonical_bytes(trimmed)) > MAX_RECORD_BYTES:
+        trimmed = {**record, "device_loading": [], "device_loading_omitted": len(entries)}
+    return trimmed
+
+
 @_public
 def persist_submission(store, name: str, revision: str, settings: dict, report: dict, *, lab_result: str | None = None) -> dict:
     """Store the bounded record of a submitted run for read_result and compare. Repeating it changes nothing.
@@ -346,9 +370,11 @@ def persist_submission(store, name: str, revision: str, settings: dict, report: 
             if isinstance(check, dict) and check.get("requirement") in requirements else check
             for check in record["checks"]
         ]
+    compact = _bounded_loading(compact)
     compact = _with_bounded_provenance(compact, safe_report.get("device_provenance"))
     if "device_provenance" in compact:
         record["device_provenance"] = compact["device_provenance"]
+    record.update({key: compact[key] for key in LOADING_KEYS if key in compact})
     return {**record, "id": _persist(store, name, revision, compact)}
 
 
@@ -449,6 +475,20 @@ def _delta(left, right):
     return result if math.isfinite(result) else None
 
 
+def _advisories(record: dict) -> list[dict]:
+    return [
+        {key: entry.get(key) for key in ADVISORY_KEYS}
+        for entry in record.get("device_loading") or []
+        if isinstance(entry, dict) and entry.get("regime") == "above_continuous"
+    ]
+
+
+def _loading_advisory_context(left: dict, right: dict) -> dict:
+    """Overloads that either side reports, so a check that still passes is not read as unchanged. Absent when neither does."""
+    before, after = _advisories(left), _advisories(right)
+    return {"loading_advisories": {"before": before, "after": after}} if before or after else {}
+
+
 def _side(result_id: str, record: dict) -> dict:
     """What compare names of one side. The purpose and suite digest show which benches were judged."""
     return {
@@ -514,6 +554,7 @@ def compare(
         "changed_checks": changed,
         "changed_baselines": baselines,
         "measurement_deltas": deltas,
+        **_loading_advisory_context(left, right),
     }
 
 
@@ -549,10 +590,57 @@ def model_search(query: str, *, hosted: bool = False) -> list[dict]:
     ]
 
 
+def _bound_model(store, name, ref, revision, digest, hosted: bool) -> dict:
+    """The model a project binds to one component at a revision, at the release that binding pinned."""
+    if store is None or not isinstance(name, str) or not isinstance(ref, str) or not ref.strip():
+        raise ValueError("project name and component ref are required")
+    if digest is not None:
+        raise ValueError("digest cannot be combined with project name and ref; project lookup uses the revision's saved binding")
+    _project_name(name)
+    project = _inspect_readonly(store, name, revision)
+    check_private(project["design"], hosted)
+    binding = ((project["design"].get("simulation_spec") or {}).get("bindings") or {}).get(ref)
+    if not isinstance(binding, dict):
+        raise ValueError(f"no simulation binding for {ref}")  # noqa: TRY004 - unknown component reference
+    _reject_private(binding.get("model"), hosted)
+    pinned = binding.get("digest")
+    manifest = models.inspect_pinned(binding["model"], digest=pinned)
+    if hosted and manifest.get("private"):
+        raise ValueError("private models are unavailable on hosted projects")
+    facts = {
+        "project": name,
+        "revision": project["revision"],
+        "ref": ref,
+        "pinned": bool(pinned),
+        "digest": pinned,
+        "manufacturer": binding.get("manufacturer"),
+        "pin_map": binding.get("pin_map"),
+        "parameter_overrides": binding.get("parameters", {}),
+        "operating_limits": binding.get("operating_limits", {}),
+    }
+    return _model_summary({**manifest, "binding": facts})
+
+
 @_public
-def model_inspect(model: str, *, hosted: bool = False) -> dict:
+def model_inspect(
+    model: str | None = None,
+    *,
+    digest: str | None = None,
+    store=None,
+    name: str | None = None,
+    revision: str | None = None,
+    ref: str | None = None,
+    hosted: bool = False,
+) -> dict:
+    """Inspect a model by ID, optionally at one released digest, or the model bound to a project's component."""
+    if name is not None or ref is not None or revision is not None:
+        if model is not None:
+            raise ValueError("specify either model (with optional digest) or project name and ref, not both")
+        return _bound_model(store, name, ref, revision, digest, hosted)
+    if not isinstance(model, str) or not model:
+        raise ValueError("model ID or project name and ref is required")
     _reject_private(model, hosted)
-    manifest = models.inspect(model)
+    manifest = models.inspect_pinned(model, digest=digest)
     if hosted and manifest.get("private"):
         raise ValueError("private models are unavailable on hosted projects")
     return _model_summary(manifest)

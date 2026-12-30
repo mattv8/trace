@@ -52,7 +52,7 @@ def for_pictures(run: Run, solution: Solution, memory_bytes: float) -> float:
 def _for_samples(run: Run, solution: Solution) -> float:
     """The record, and what works on all of its samples: courses are copied to be reduced, and every pad gets its voltage."""
     pads = sum(len(net.pads) for net in run.board.nets.values())
-    return _held([run.record, run.amperes]) + (_COURSES * len(solution.course) + _PAD_COURSES * pads) * len(solution.axis) * solution.course.itemsize
+    return _held([run.retained, run.record, run.amperes]) + (_COURSES * len(solution.course) + _PAD_COURSES * pads) * len(solution.axis) * solution.course.itemsize
 
 
 def needed(run: Run, solution: Solution, pitch: float, divisions: int, refine: Refine, memory_bytes: float) -> float:
@@ -71,7 +71,28 @@ def needed(run: Run, solution: Solution, pitch: float, divisions: int, refine: R
 def needed_first(run: Run, pitch: float, memory_bytes: float) -> float:
     """About what the first mesh will hold, from the board alone, without its tracks."""
     eddies = min(_FIRST_PATTERNS * len(run.amperes), MOST_EDDY) if can_have_eddies(run.record.analysis, run.record.x) else 0
-    return _whole(run, memory_bytes, _held([run.record, run.amperes]) + _for_planes(run, pitch, dict.fromkeys(run.amperes, _FIRST_PATTERNS), eddies, 0.0))
+    return _whole(run, memory_bytes, _held([run.retained, run.record, run.amperes]) + _for_planes(run, pitch, dict.fromkeys(run.amperes, _FIRST_PATTERNS), eddies, 0.0))
+
+
+def estimate_scoped_second_mesh(full_record, run: Run, solution: Solution, second_pitch: float, second_divisions: int,
+                                refine: Refine, room_bytes: float) -> float:
+    """Estimate a scoped mesh while retaining the original recording."""
+    nets = [net for net in solution.currents.nets if net.net in run.board.nets]
+    copper, currents = solution.copper, solution.currents
+    scale = second_divisions / copper.divisions
+    tracks = sum(_held(flow) * _more_triangles(net.net, flow.mesh, scale, refine) for net in nets for flow in net.flow.meshes)
+    poured = {net.net: net.columns.stop - net.columns.start for net in nets}
+    if currents.eddies:
+        eddies = len(currents.eddy_course)
+        more = (currents.eddies.unknowns - _plane_cells(run, copper.grid.pitch)) * (copper.grid.pitch / second_pitch) ** 2
+    else:
+        eddies = min(currents.resistive, MOST_EDDY) if can_have_eddies(solution.analysis, solution.axis) else 0
+        more = 0.0
+    patterns = max(sum(poured.values()), 2 * len(run.board.nets)) + eddies * MOST_RATES
+    pads = sum(len(net.pads) for net in run.board.nets.values())
+    samples = (_held([run.retained, run.record, run.amperes])
+               + (_COURSES * patterns + _PAD_COURSES * pads) * len(run.record.x) * solution.course.itemsize)
+    return float(_whole(run, room_bytes, samples + tracks + _for_planes(run, second_pitch, poured, eddies, max(more, 0.0))))
 
 
 def _whole(run: Run, memory_bytes: float, arrays: float) -> float:

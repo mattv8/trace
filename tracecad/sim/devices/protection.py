@@ -56,6 +56,81 @@ def _forward_junction(index: int, cathode: str) -> list[str]:
             f"dforwardz{index} junctionz{index} {cathode} tvsforwardz{index}"]
 
 
+class ReviewedTVS(_Protection):
+    """A reviewed unidirectional clamp without an assumed pulse-survival curve."""
+
+    PULSE_CURVE: ClassVar[tuple | None] = None
+    STATES: ClassVar[dict[str, str]] = {}
+    REQUIRES_MANUFACTURER: ClassVar[bool] = True
+    TEST_CURRENT_A: ClassVar[float] = 1e-3
+
+    @classmethod
+    def validate(cls, parameters: dict) -> None:
+        super().validate(parameters)
+        if parameters["breakdown_voltage"] <= cls.TEST_CURRENT_A * parameters["dynamic_resistance"]:
+            raise ValueError("suppressor knee must be positive")
+
+    @staticmethod
+    def context(part: Element, parts: list[Element], corner: dict) -> dict:
+        return {"ambient_c": corner.get("temperature_c", _REFERENCE_C)}
+
+    @classmethod
+    def emit(cls, part: Element, index: int, fault: str | None, *, ambient_c: float = _REFERENCE_C) -> list[str]:
+        cls.validate(part.parameters)
+        if fault is not None:
+            raise ValueError("unsupported suppressor fault")
+        anode, cathode = part.nodes
+        p = part.parameters
+        breakdown = p["breakdown_voltage"] * (1 + p["breakdown_tempco"] * (ambient_c - _REFERENCE_C))
+        knee = breakdown - cls.TEST_CURRENT_A * p["dynamic_resistance"]
+        if not math.isfinite(knee) or knee <= 0:
+            raise ValueError("ambient temperature is outside the suppressor model")
+        return [
+            f"vjunctionz{index} {anode} junctionz{index} 0",
+            *_forward_junction(index, cathode),
+            (f"bclampz{index} junctionz{index} {cathode} "
+             f"i=-max(0,(-v(junctionz{index},{cathode})-{knee:.17g})/{p['dynamic_resistance']:.17g})"),
+        ]
+
+
+class SMF6_0A_TSC(ReviewedTVS):
+    DEFAULTS: ClassVar[dict[str, float]] = {
+        "breakdown_voltage": 7.02, "dynamic_resistance": 0.151, "breakdown_tempco": 6e-4,
+    }
+    LIMITATIONS: ClassVar[list[str]] = [
+        ("Only Taiwan Semiconductor SMF6.0A in SOD-123FL is represented; other manufacturers or "
+         "SOD-123W/SOD-123F packages require their own reviewed profile."),
+        ("The 8/20 µs clamp and pulse-width survival or stress curve, including durations shorter than "
+         "10/1000 µs, are unknown and unmodeled."),
+        "Junction capacitance and reverse leakage below breakdown are unmodeled.",
+        ("At 25 °C, parameter combinations where breakdown_voltage + 19.399 * dynamic_resistance exceeds 10.3 V "
+         "leave the published 10/1000 µs clamp envelope."),
+    ]
+    VERSIONS: ClassVar[dict[str, dict]] = {"1": {
+        "named_in_results": True,
+        "states": {},
+        "characterization": {
+            "part": "SMF6.0A",
+            "facts": {name: limit._asdict() for name, limit in {
+                "standoff_voltage": Limit(None, None, 6.0, "V", "Taiwan Semiconductor SMF5.0A SERIES D2103 p.2, VRWM"),
+                "breakdown_voltage": Limit(6.67, None, 7.37, "V", "Taiwan Semiconductor SMF5.0A SERIES D2103 p.2, VBR at IT = 1 mA, 25 °C"),
+                "reverse_leakage_at_standoff": Limit(None, None, 800e-6, "A", "Taiwan Semiconductor SMF5.0A SERIES D2103 p.2, IR at VRWM = 6.0 V, 25 °C"),
+                "clamp_voltage_10_1000": Limit(None, None, 10.3, "V", "Taiwan Semiconductor SMF5.0A SERIES D2103 p.2, VC at IPP = 19.4 A, 10/1000 µs"),
+                "peak_pulse_current_10_1000": Limit(None, None, 19.4, "A", "Taiwan Semiconductor SMF5.0A SERIES D2103 p.2, IPP, 10/1000 µs"),
+                "surge_power_10_1000": Limit(200.0, None, None, "W", "Taiwan Semiconductor SMF5.0A SERIES D2103 p.1, PPP, 10/1000 µs at 25 °C"),
+                "operating_junction_temperature": Limit(-55.0, None, 150.0, "C", "Taiwan Semiconductor SMF5.0A SERIES D2103 p.1, TJ"),
+            }.items()},
+            "assumptions": {name: assumption._asdict() for name, assumption in {
+                "dynamic_resistance": Assumption(0.120, 0.151, 0.151, "ohm", (
+                    "Piecewise linear slope from VBR (6.67..7.37 V at 1 mA) to 10.3 V max clamp at 19.4 A "
+                    "(10/1000 µs); R <= (10.3 - VBR) / 19.399 ohm. 0.151 ohm fits VBR,max.")),
+                "breakdown_tempco": Assumption(3e-4, 6e-4, 9e-4, "1/K", (
+                    "Typical low-voltage silicon avalanche temperature coefficient near 7 V; D2103 publishes no per-type αT.")),
+            }.items()},
+        },
+    }}
+
+
 class TVS(_Protection):
     """A unidirectional suppressor of any make, from its breakdown, slope, heating and pulse rating.
 

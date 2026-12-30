@@ -134,9 +134,11 @@ describe('statusLine with fields', () => {
     expect(line('ready', { ...limited, projectLimitS: 2700 }).action).toMatchObject({ label: 'Recalculate with 45 minutes', limitS: 2700 })
     expect(line('ready', { ...limited, projectLimitS: 60 }).action).toMatchObject(more)
   })
-  it('names the error that remains only where time ended the calculation', () => {
+  it('names the error that remains only where time or memory ended the calculation', () => {
     expect(endedAtLimit(null)).toBeNull()
-    for (const by of ['agreement', 'memory', 'finest', undefined]) expect(endedAtLimit(summaryAt({ limited_by: by, error_pct: 3 }))).toBeNull()
+    expect(endedAtLimit(summaryAt({ limited_by: 'memory', error_pct: null }))).toEqual({ errorPct: null, limitedBy: 'memory' })
+    expect(endedAtLimit(summaryAt({ limited_by: 'time', error_pct: 3 }))).toEqual({ errorPct: 3, limitedBy: 'time' })
+    for (const by of ['agreement', 'finest', undefined]) expect(endedAtLimit(summaryAt({ limited_by: by, error_pct: 3 }))).toBeNull()
     expect(plain(limitedText(7.94321))).toBe('Up to 7.94 % off')
     expect(limitedText(null)).toBe('Accuracy unknown')
   })

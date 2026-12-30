@@ -14,6 +14,11 @@ REFERENCE_C = 25.0  # Where the datasheet values of the packaged models hold. Th
 Limits = dict[str, list[float]]
 
 
+def device_current_vector(observable: str, index: int) -> str:
+    """Name the solver vector for a packaged device current."""
+    return f"i(v{observable}z{index})"
+
+
 def currents(manifest: dict) -> list[str]:
     """What this release of a packaged model reports, which can differ from the current one."""
     return manifest.get("currents", DEVICES[manifest["kind"]].CURRENTS)
@@ -75,7 +80,7 @@ def range_checks(part: Element, index: int) -> list[dict]:
         if name == TEMPERATURE:
             continue
         if name in currents(part.manifest):
-            quantity, what, unit = f"i(v{name}z{index})", f"the current {name} leaves", "A"
+            quantity, what, unit = device_current_vector(name, index), f"the current {name} leaves", "A"
         else:
             quantity, what, unit = f"v({','.join(nodes[terminal] for terminal in name.split('-'))})", f"the voltage {name} leaves", "V"
         checks.append({"quantity": quantity, "range": (low, high), "message": _refusal(part.ref, what, low, high, unit)})

@@ -16,7 +16,36 @@ export interface FieldChannel {
   shown: boolean
 }
 
-export type FieldRunState = 'none' | 'waiting' | 'recording' | 'calculating' | 'ready' | 'failed' | 'refused'
+export type FieldRunState = 'none' | 'waiting' | 'recording' | 'calculating' | 'ready' | 'evicted' | 'failed' | 'refused'
+
+export type FieldQualityState = 'full' | 'reduced' | 'omitted' | 'scoped'
+export type FieldQualityKey = 'voltage_drop' | 'current_density' | 'return_path' | 'magnetic_field' | 'electric_field'
+export type FieldMeshState = 'converged' | 'bounded' | 'unknown'
+
+export interface FieldQuality {
+  state: FieldQualityState
+  reason?: string
+  note?: string
+}
+
+export interface FieldRecoveryOption {
+  id: string
+  label: string
+  target_place?: string | null
+  options: FieldOptions
+  estimated_mib: number
+  budget_mib: number
+  estimated_s: number
+  fits_memory: boolean
+  omits: string[]
+}
+
+export interface FieldScope {
+  nets: string[] | null
+  omitted_nets: string[]
+  time_window_s: [number, number] | null
+  full_span_s: [number, number] | null
+}
 
 /** field_store.Code. */
 export type FieldCode =
@@ -49,6 +78,10 @@ export interface FieldOptions {
   /** Connection id to the chosen pad. Empty: the automatic choice. */
   placement?: Record<string, FieldPin>
   heights_mm?: number[]
+  /** Only these nets get their fields calculated. */
+  nets?: string[]
+  /** Only this span of the run gets its fields calculated, in seconds. */
+  time_window_s?: [number, number]
   /** Which of the options named here the project keeps; true keeps both. The server never sends this back. */
   remember?: boolean | ('placement' | 'stack')[]
 }
@@ -57,7 +90,12 @@ export interface FieldSummary {
   analysis: FieldAnalysis
   places: FieldPlace[]
   nets: Record<string, FieldNetState>
-  limits: FieldLimits & { voltage_error_v?: number }
+  limits: FieldLimits & {
+    voltage_error_v?: number
+    availability?: Partial<Record<FieldQualityKey, FieldQuality>> & { mesh_convergence?: { state: FieldMeshState; error_pct: number | null; limited_by?: string } }
+    scope?: FieldScope | null
+    recovery_options?: FieldRecoveryOption[]
+  }
   stack: FieldStackOption & { assumed: boolean }
   connections: FieldConnection[]
   impedance: FieldImpedance[]
@@ -87,7 +125,7 @@ export interface FieldAnswer {
   earlier?: EarlierFields | null
 }
 
-export type EarlierFields = { data_id: string } & Pick<FieldAnswer, 'options' | 'summary' | 'limit_s'>
+export type EarlierFields = { data_id: string | null } & Pick<FieldAnswer, 'options' | 'summary' | 'limit_s'>
 
 export interface FieldTrace {
   id: string

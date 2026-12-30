@@ -59,6 +59,27 @@ calculation is stopped or fails, they stay, with the reason beside them.
 | It stood still for 10 minutes, without any work | Start it again. A step that only takes long does not count |
 | The board needs more memory than there is, also with the coarser mesh that is tried then | Leave out `mesh_mm`, `refine` and `detail` fine |
 
+**Memory limits.** `summary.limits.availability` gives each of `voltage_drop`, `current_density`,
+`return_path`, `magnetic_field`, `electric_field` and `mesh_convergence` a `state` of `full`, `reduced`,
+`omitted` or `scoped`, with a `reason`. The mesh's convergence is `limits.availability.mesh_convergence.state` (`converged`, `bounded` or
+`unknown`), `error_pct` and `limited_by`. When memory is the limit and no error is known,
+`limits.recovery_options` lists up to three candidates, each with `options`, `estimated_mib`,
+`estimated_s`, `fits_memory` and `omits` (what the candidate leaves out). A quantity left out for memory says "Not calculated: not
+enough memory." in Visualization. Pass `nets` (up to 16 names) and `time_window_s` as `[start_s, stop_s]`
+to bound a transient convergence check. It reuses the stored currents, so memory stays bounded, and
+`summary.limits.scope` names the `nets`, the `time_window_s` and the `omitted_nets`.
+
+**Evicted results.** When a picture is dropped, the result keeps its compact summary (at most 32 KiB)
+with `state` `evicted`, `code` `EVICTED` and a `reason`. It is not calculated again until someone asks
+for it, and the places and checks stay readable from the summary.
+
+**Batches.** `lab_fields_batch` calculates up to 64 stored results (their 64-character result ids) with
+one set of options, and returns a `batch_id`. Results that are already calculated are reused, at most 8
+wait explicitly, and each finished calculation feeds the next waiting result. A result that the byte
+limit evicts stops once and is not queued again. Poll `lab_fields_batch_status` with the id until
+`status` is `completed`; `next_poll_s` says how long to wait meanwhile. Pass `batch_id` alone to resume
+a stopped batch. Starting a batch needs run access; reading its status needs read access.
+
 **What is kept.** Each project keeps 128 MiB of fields and 256 MiB of currents. The oldest go first, and the currents of runs that simulated for more than a minute
 go last. The newest always stay, and so does what a waiting or running calculation needs. Currents may take at most a quarter of the disk that is
 free when they are written.
@@ -70,7 +91,8 @@ highest magnetic field differed by 1 to 4 % from that of all samples on the two 
 
 **Memory and processors.** In a container the calculation may use its memory less 648 MiB for KiCad: 1,400 MiB of 2 GiB. Without a container it is
 a quarter of the machine's memory, at least 3 GiB. It uses as many processors as it may, at most 8.
-From about 200 nets with changing currents, a worker with 2 GB may be too small and the calculation then ends as too large for the memory. Raise the
+On a machine with two or fewer CPU lanes, a calculation runs at lower scheduler priority, and while a
+project job is pending it uses one fewer thread than there are lanes, at least one. From about 200 nets with changing currents, a worker with 2 GB may be too small and the calculation then ends as too large for the memory. Raise the
 worker's `mem_limit` in that case, as [Hosting](hosting.md) describes.
 
 ## Method

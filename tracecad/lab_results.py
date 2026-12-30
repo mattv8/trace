@@ -238,7 +238,8 @@ def get_result(store, name: str, digest: str) -> dict:
         design = None
         if "models" not in report:
             try:
-                design = store.inspect(name, revision)["design"]
+                inspect_fn = getattr(store, "inspect_readonly", store.inspect)
+                design = inspect_fn(name, revision)["design"]
             except (OSError, ValueError):
                 pass
         additional = archived_diagnostics(report, design)

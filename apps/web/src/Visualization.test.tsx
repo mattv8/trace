@@ -13,6 +13,12 @@ const html = (field: FieldView, tab: 'PCB' | '3D' = 'PCB', hasKicad = true) => r
 const row = (markup: string, name: string) => markup.match(new RegExp(`<label[^>]*data-field-layer="${name}".*?</label>`))![0]
 
 describe('the visualization', () => {
+  it('says that memory left out the electric stress, and keeps the plain reason for the rest', () => {
+    const omitted = { ...testSummary, limits: { ...testSummary.limits, availability: { electric_field: { state: 'omitted' as const, reason: 'memory' } } } }
+    const markup = html(testView({ summary: omitted, data }))
+    expect(row(markup, 'electric-stress')).toContain('Not calculated: not enough memory.')
+    expect(row(markup, 'magnetic-field')).toContain('Not in this result.')
+  })
   it('shows the quantity or Off', () => {
     expect(visualizationValue(testView(), 'PCB')).toBe('Voltage drop')
     expect(visualizationValue(testView({ shownIn: () => false }), '3D')).toBe('Off')

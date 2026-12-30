@@ -19,7 +19,13 @@ from .. import engineering
 from ..qualification import design_digest
 from . import models
 from .contracts import Binding, SimulationSpec, excess
-from .devices import current_limitations, describe, known_fault, versions
+from .devices import (
+    current_limitations,
+    describe,
+    known_fault,
+    limitations_digest,
+    versions,
+)
 from .operating_limits import TEMPERATURE, beyond, keeps_temperature, unknown_names
 
 APPROVALS_ENV = "TRACE_SIM_APPROVALS"
@@ -339,7 +345,7 @@ def release_warnings(design: dict) -> list[dict]:
 
 def _notes_digest(manifest: dict) -> str:
     """Of the warnings as they read now. A later correction changes them, but not the digest of the released model."""
-    return hashlib.sha256(json.dumps(current_limitations(manifest)).encode()).hexdigest()
+    return limitations_digest(manifest)
 
 
 def _packaged(parts: list[_Part]) -> list[dict]:

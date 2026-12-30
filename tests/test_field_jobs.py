@@ -489,11 +489,14 @@ def test_the_project_budget_removes_the_oldest_fields_and_keeps_their_results(pr
         results.append(run())
         assert lane.run_once()
     size = sum(path.stat().st_size for path in field_store.folder(project, NAME).iterdir() if path.suffix in field_store.FILES)
+    first = field_store._row(project, NAME, results[0])
+    removed_paths = (field_store.data_path(project, NAME, first), field_store.traces_path(project, NAME, first))
     monkeypatch.setattr(field_store, "MAX_BYTES", size - 1)
     field_store.prune(project, NAME)
     states = [field_store.state(project, NAME, result) for result in results]
-    assert [state["state"] for state in states] == ["none", "ready", "ready"]
-    assert states[0]["code"] == "EVICTED" and states[0]["summary"] is None
+    assert [state["state"] for state in states] == ["evicted", "ready", "ready"]
+    assert states[0]["code"] == "EVICTED" and states[0]["summary"]["places"] == [field_calculation.PLACE]
+    assert all(not path.exists() for path in removed_paths)
     assert field_store.traces(project, NAME, results[0]) == {"traces": [], "moments": [], "reason": None}
     assert len(lab_results.list_results(project, NAME)) == 3
 
@@ -528,7 +531,7 @@ def test_boards_of_older_revisions_make_room_for_the_newest_result(project, run,
         assert field_store.state(project, NAME, results[-1])["state"] == "ready", number
         assert stored_bytes(project) <= field_store.MAX_BYTES
     states = [field_store.state(project, NAME, result)["state"] for result in results]
-    assert states == ["none"] * 6 + ["ready"] * 2
+    assert states == ["evicted"] * 6 + ["ready"] * 2
     assert field_store.board_path(project, NAME, project.revision).is_file()
     assert field_store.data(project, NAME, results[-1])
     monkeypatch.setattr(field_store, "MAX_BYTES", 1)

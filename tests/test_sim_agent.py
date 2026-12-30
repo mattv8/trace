@@ -7,10 +7,11 @@ from lab_submit import submit
 from test_sim_gate import base_design
 from test_sim_gate import diagnostic_suite as companion_suite
 
-from tracecad import git_tracking, lab
+from tracecad import git_tracking, lab, lab_results
 from tracecad.cli import example
 from tracecad.identity import db, policy
 from tracecad.identity.scoped_store import ScopedStore
+from tracecad.lab_reconciliation import reconcile_release_simulation
 from tracecad.sim import devices, service, tools
 from tracecad.sim import diagnostic_suite as suites
 from tracecad.store import Store
@@ -271,6 +272,7 @@ def test_scoped_simulation_reads_do_not_recover_pending_audits(tmp_path, monkeyp
             pytest.fail("read-only simulation must not open a write transaction")
         return original_connect(*args, **kwargs)
     monkeypatch.setattr(db, "connect", readonly_connect)
+    monkeypatch.setattr("tracecad.identity.scoped_store.connect", readonly_connect)
     calls = []
     monkeypatch.setattr(policy, "authorize", lambda name, role: calls.append((name, role)))
     pending = store.diagnostic_suites_dir("divider") / "audit-pending" / "pending.json"
@@ -279,6 +281,10 @@ def test_scoped_simulation_reads_do_not_recover_pending_audits(tmp_path, monkeyp
     report = {"purpose": "diagnostic", "diagnostic_suite_digest": saved["digest"]}
     record = tools.persist_submission(store, "divider", revision, {"bench": "wide"}, report)
     release = tools.persist_submission(store, "divider", revision, {"bench": "dc"}, {})
+    design = store.inspect("divider", revision)["design"]
+    older = {"purpose": "release", "settings": {"bench": "dc"}, "status": "simulated", "engine": "ngspice",
+             "checks": [{"name": "voltage", "status": "pass"}]}
+    seeded = lab_results.remember(store, "divider", revision, "page", json.dumps(older))
     tools.inspect_design(scoped, "divider", revision)
     tools.compile_design(scoped, "divider", revision, {"bench": "wide"})
     tools.read_result(scoped, "divider", record["id"], revision)
@@ -286,6 +292,9 @@ def test_scoped_simulation_reads_do_not_recover_pending_audits(tmp_path, monkeyp
     tools.compare(scoped, "divider", release["id"], release["id"], revision, revision)
     lab.inspect_lab(scoped, "divider", revision)
     git_tracking.snapshot_manifest(scoped, "divider", revision)
+    assert lab_results.get_result(scoped, "divider", seeded)["id"] == seeded
+    reconciled = reconcile_release_simulation(scoped, "divider", design, revision)
+    assert reconciled["lab_results_available"] is True
     assert calls and all(call == ("divider", "read") for call in calls)
     assert pending.read_text() == '{"pending": true}'
     def deny(name, role):

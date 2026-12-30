@@ -136,3 +136,25 @@ it('keeps the run button disabled for viewers and describes why', () => {
   expect(html).toContain('disabled=""')
   expect(html).toContain('aria-describedby="checks-read-only"')
 })
+
+describe('EngineeringNotes parameter ranges', () => {
+  const range = { severity: 'warning' as const, code: 'PARAMETER_RANGE', message: 'Q1 Vce 30 V is above the published 20 V', accepted: false, ref: 'Q1' }
+
+  it('shows range and saved context on finding items without controls', () => {
+    const html = renderToStaticMarkup(<EngineeringNotes review={ready(review([item({
+      id: 'finding:power', findings: [range, { ...range, code: 'clearance', message: 'Already shown by KiCad' }], limits: { max_voltage_v: 20, max_current_a: 0 },
+      disposition: { needs: 'measurement', action: 'Measure rail', responsible: 'Alex', limit: '20 V', risk: 'Damage' },
+      record: { category: 'decision', text: 'Saved evidence', source: 'Bench', result: 'pass' },
+    })]))} />)
+    expect(html).toContain('data-review-section="parameter-ranges"')
+    expect(html.split(range.message).length - 1).toBe(1)
+    expect(html).not.toContain('Already shown by KiCad')
+    for (const text of ['Measure rail', 'Alex', '20 V', '0 A', 'Damage', 'Saved evidence', 'Bench', 'Result: pass']) expect(html).toContain(text)
+    expect(html).not.toContain('<button')
+  })
+
+  it('leaves an item without out-of-range overrides unchanged', () => {
+    const html = renderToStaticMarkup(<EngineeringNotes review={ready(review([item({ id: 'power', findings: [{ ...range, code: 'GENERIC' }] })]))} />)
+    expect(html).not.toContain('parameter-ranges')
+  })
+})

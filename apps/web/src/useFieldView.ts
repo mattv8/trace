@@ -142,7 +142,8 @@ const DEFAULT_SLICES_MM = { 'magnetic-field': 0.5, 'electric-stress': 0 }
 const sliceKey = (quantity: FieldQuantity) => quantity === 'electric-stress' ? quantity : 'magnetic-field'
 const savedAs = { PCB: 'shownInLayout', '3D': 'shownIn3D' } as const
 
-const hasFields = (state: FieldRunState | null) => state === 'ready' || isActive(state)
+// Expired fields still keep their summary, so the result stays on the board as it did with its pictures.
+const hasFields = (state: FieldRunState | null) => state === 'ready' || state === 'evicted' || isActive(state)
 
 function listedResult(run: ListedResult): FieldResult {
   const { bench, corner } = run.settings ?? {}

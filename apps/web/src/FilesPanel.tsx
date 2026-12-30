@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Icon, capitalizeWord } from './EditorShell'
-import { PACKAGE_DISCLAIMER, blockerCountText, currentRevision, filterRevisionGroups, packageExceptionCount, packageStatus, packageStatusBadges, revisionFiles } from './package'
+import { PACKAGE_DISCLAIMER, blockerCountText, currentRevision, filterRevisionGroups, packageExceptionCount, packageStatus, packageStatusBadges, retryAdvice, revisionFiles } from './package'
 import { terminationReason } from './engineeringReview'
 import type { PackageView } from './package'
 import type { Project, Release } from './types'
@@ -84,7 +84,8 @@ export function FilesPanel({ pkg, ...packageProps }: FilesPanelProps) {
             {result.pending && !result.fallback && <p id="job-files-pending" className="muted">Files appear when the job finishes.</p>}
             {result.failedRuns.map(kind => {
               const termination = project.jobs.find(job => job.kind === kind && job.revision === requestedRevision)?.termination
-              return <p key={kind} className="job-files-failed" data-failed-run={kind}><span className="badge" data-status="fail">Failed</span> {termination ? `The latest ${capitalizeWord(kind)} run stopped: ${terminationReason(termination)}.${termination.transient === true && termination.kind !== 'timeout' && termination.kind !== 'exit' ? ' Run it again.' : ''}` : `The latest ${capitalizeWord(kind)} run produced no files.`}</p>
+              const advice = retryAdvice(termination)
+              return <p key={kind} className="job-files-failed" data-failed-run={kind}><span className="badge" data-status="fail">Failed</span> {termination ? `The latest ${capitalizeWord(kind)} run stopped: ${terminationReason(termination)}.${advice ? ` ${advice.text}` : ''}` : `The latest ${capitalizeWord(kind)} run produced no files.`}</p>
             })}
             {!result.groups.length && !result.pending ? <p className="muted">No files available.</p> : result.groups.length > 0 && !filtered.length ? <p className="muted">No files match "{query.trim()}".</p> : filtered.map(group => {
             const buttons = <div className="job-file-grid">{group.files.map(file => <button type="button" className="list-row job-file" key={file.name} data-file-name={file.name} data-job-id={file.jobId} aria-label={`Download ${file.name}`} title={file.name} onClick={() => onDownload(file.jobId, file.name)}><span className="mono job-file-name">{file.name}</span><Icon name="Download" /></button>)}</div>

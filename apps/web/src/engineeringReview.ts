@@ -2,7 +2,7 @@ import type { ChecksStage } from './checksBadge'
 import { relativeTime } from './labRuns'
 import { blockerCountText, packageExceptionCount, packageStatus, packageStatusBadges } from './package'
 import type { PackageView } from './package'
-import type { RoutedPathResult } from './types'
+import type { RoutedPathResult, SimulationReconciliation } from './types'
 
 import type { JobTermination } from './types'
 
@@ -32,8 +32,9 @@ export interface ReviewPackage {
   state: 'not_run' | 'running' | 'blocked' | 'eligible' | 'unknown'; output: 'review only' | 'submission' | 'first article' | null
   firmware: string | null; steps: { id: string; label: string; status: string; detail: string }[]
   blockers: { step: string; message: string }[]; job_id: string | null; finished_at: string | null
+  simulation_reconciliation?: SimulationReconciliation | null
 }
-export interface ProjectReview { revision: string; kicad: KicadSummary; items: ReviewItem[]; package: ReviewPackage; handoff: string }
+export interface ProjectReview { revision: string; kicad: KicadSummary; items: ReviewItem[]; package: ReviewPackage; handoff: string; simulation_reconciliation?: SimulationReconciliation | null }
 export type ReviewStatus = 'loading' | 'ready' | 'error'
 export type Tone = 'pass' | 'fail' | 'warning' | 'info' | 'neutral'
 export interface SummaryPart { tone: Tone; word: string; details: string[] }

@@ -1,5 +1,6 @@
 """Bounded batch execution and strict reading of ngspice ASCII raw files."""
 
+import io
 import math
 import os
 import re
@@ -106,9 +107,9 @@ def is_ended_by_signal(code: int) -> bool:
     return code < 0 or code > 128
 
 
-def _parse_raw(raw: bytes, vectors: int = MAX_PROBES) -> dict:
+def _parse_raw(raw: bytes, vectors: int = MAX_PROBES, *, raw_limit: int | None = None) -> dict:
     """Read one complete real or complex ASCII raw plot of at most so many vectors and an axis, without trusting its counts."""
-    if len(raw) > MAX_RAW_BYTES:
+    if len(raw) > (MAX_RAW_BYTES if raw_limit is None else raw_limit):
         raise ValueError("Simulation output exceeds the size limit")
     try:
         text = raw.decode("ascii")
@@ -159,6 +160,31 @@ def _parse_raw(raw: bytes, vectors: int = MAX_PROBES) -> dict:
         return {"variables": names, "values": values, "complex": is_complex}
     except (ValueError, KeyError, IndexError, UnicodeError, OverflowError):
         raise ValueError("Invalid or incomplete simulation output") from None
+
+
+def _check_sensed_budget(raw: bytes, extra: Sequence[str]) -> None:
+    """Keep the original plot budget independent of optional sense columns."""
+    header, _, data = raw.partition(b"Values:\n")
+    _, _, variables = header.partition(b"Variables:\n")
+    requested = {name.lower().encode("ascii") for name in extra}
+    sizes = {}
+    count = 0
+    for line in io.BytesIO(variables):
+        parts = line.split()
+        if parts:
+            if parts[1].lower() in requested:
+                sizes[count] = len(line)
+            count += 1
+    row = 0
+    for line in io.BytesIO(data):
+        if not line.strip():
+            continue
+        column = row % count
+        if column in sizes:
+            sizes[column] += len(line)
+        row += 1
+    if any(size > MAX_POINTS * 32 for size in sizes.values()) or len(raw) - sum(sizes.values()) > MAX_RAW_BYTES:
+        raise ValueError("Simulation output exceeds the size limit")
 
 
 def _solver_identity(executable: str) -> tuple[str, int, int, int, int, int]:
@@ -232,8 +258,10 @@ def _run_limited(command, *, timeout, **options):
                 process.kill()
 
 
-def _execute(executable: str, deck: str, timeout_s: float | None = None) -> bytes:
+def _execute(executable: str, deck: str, timeout_s: float | None = None, *, raw_limit: int | None = None) -> bytes:
     wall_s, cpu_s = _timeout_bounds(timeout_s)
+    limited_exec = (LIMITED_EXEC if raw_limit is None else
+                    LIMITED_EXEC.replace(str(MAX_RAW_BYTES + 1), str(raw_limit + 1)))
     try:
         with tempfile.TemporaryDirectory(prefix="tracecad-spice-") as directory:
             path = Path(directory)
@@ -241,7 +269,8 @@ def _execute(executable: str, deck: str, timeout_s: float | None = None) -> byte
             try:
                 with (path / "diagnostic").open("wb") as diagnostic:
                     stopped = _run_limited(
-                        [sys.executable, "-I", "-S", "-c", LIMITED_EXEC, str(cpu_s), executable, "-n", "-b", "-r", "result.raw", "circuit.cir"],
+                        [sys.executable, "-I", "-S", "-c", limited_exec, str(cpu_s),
+                         executable, "-n", "-b", "-r", "result.raw", "circuit.cir"],
                         cwd=directory,
                         stdin=subprocess.DEVNULL,
                         stdout=diagnostic,
@@ -263,8 +292,10 @@ def _execute(executable: str, deck: str, timeout_s: float | None = None) -> byte
         raise ValueError("Simulation failed or exceeded its limits") from None
 
 
-def _container_io(command: list[str], deck: bytes, name: str, timeout_s: float | None = None) -> tuple[bytes, bytes]:
+def _container_io(command: list[str], deck: bytes, name: str, timeout_s: float | None = None, *,
+                  raw_limit: int | None = None) -> tuple[bytes, bytes]:
     wall_s, _ = _timeout_bounds(timeout_s)
+    raw_limit = MAX_RAW_BYTES if raw_limit is None else raw_limit
     process = None
     completed = False
     stdout, stderr = bytearray(), bytearray()
@@ -299,7 +330,7 @@ def _container_io(command: list[str], deck: bytes, name: str, timeout_s: float |
                             continue
                         target = stdout if stream is process.stdout else stderr
                         target.extend(chunk)
-                        limit = MAX_RAW_BYTES + MAX_DIAGNOSTIC_BYTES if target is stdout else MAX_DIAGNOSTIC_BYTES
+                        limit = raw_limit + MAX_DIAGNOSTIC_BYTES if target is stdout else MAX_DIAGNOSTIC_BYTES
                         if len(target) > limit:
                             raise ValueError
         if process.wait(timeout=max(0.01, deadline - time.monotonic())):
@@ -391,7 +422,7 @@ def isolated_command(name: str, limits: list[str], program: tuple[str, ...] = ("
     ]
 
 
-def _execute_private(deck: str, vectors: int, timeout_s: float | None = None) -> tuple[bytes, str]:
+def _execute_private(deck: str, vectors: int, timeout_s: float | None = None, *, raw_limit: int | None = None) -> tuple[bytes, str]:
     wall_s, cpu_s = _timeout_bounds(timeout_s)
     name = "tracecad-ngspice-" + secrets.token_hex(16)
     # The kernel ends the solver at the first limit even if nobody is left to remove the container.
@@ -400,11 +431,11 @@ def _execute_private(deck: str, vectors: int, timeout_s: float | None = None) ->
         data = deck.encode("ascii")
         if not data or len(data) > MAX_RAW_BYTES:
             raise ValueError
-        output, stderr = (
-            _container_io(command, data, name)
-            if timeout_s is None
-            else _container_io(command, data, name, wall_s)
-        )
+        if raw_limit is not None:
+            output, stderr = _container_io(command, data, name, timeout_s, raw_limit=raw_limit)
+        else:
+            output, stderr = (_container_io(command, data, name) if timeout_s is None
+                              else _container_io(command, data, name, wall_s))
         try:
             return _container_raw(output, stderr, vectors)
         except ValueError:
@@ -532,20 +563,28 @@ def native_solver() -> Iterator[Solver]:
         raise ValueError("ngspice changed during simulation")
 
 
-def _solve(deck: str, saved: list[str], private: bool, timeout_s: float | None = None) -> tuple[dict, str]:
+def _solve(deck: str, saved: list[str], private: bool, timeout_s: float | None = None, *,
+           raw_limit: int | None = None, extra: Sequence[str] = ()) -> tuple[dict, str]:
     """The saved vectors of one compiler-generated deck, and the version of the solver."""
     check_deck(deck, saved, private)
     deck += "\n.option filetype=ascii\n.save " + " ".join(saved) + "\n"
     if private:
         private_deck = deck + ".control\nset filetype=ascii\nrun\nwrite /dev/stdout\nquit\n.endc\n.end\n"
-        output, version = _execute_private(private_deck, len(saved), timeout_s)
+        output, version = (_execute_private(private_deck, len(saved), timeout_s) if raw_limit is None
+                           else _execute_private(private_deck, len(saved), timeout_s, raw_limit=raw_limit))
     else:
         with native_solver() as solver:
             version = solver.version
-            output = (_execute(solver.executable, deck + ".end\n") if timeout_s is None
-                      else _execute(solver.executable, deck + ".end\n", timeout_s))
+            if raw_limit is not None:
+                output = _execute(solver.executable, deck + ".end\n", timeout_s, raw_limit=raw_limit)
+            else:
+                output = (_execute(solver.executable, deck + ".end\n") if timeout_s is None
+                          else _execute(solver.executable, deck + ".end\n", timeout_s))
             solver.check_stamp(output[:4096])
-    return _parse_raw(output, len(saved)), version
+    parsed = _parse_raw(output, len(saved), raw_limit=raw_limit)
+    if extra:
+        _check_sensed_budget(output, extra)
+    return parsed, version
 
 
 def check_request(compiled: dict, bench: dict) -> bool:
@@ -568,6 +607,12 @@ def check_request(compiled: dict, bench: dict) -> bool:
 
 def run(compiled: dict, bench: dict, *, timeout_s: float | None = None) -> dict:
     """Run compiler-generated decks only, within the limits of released evidence."""
+    return run_sensed(compiled, bench, timeout_s=timeout_s)[0]
+
+
+def run_sensed(compiled: dict, bench: dict, *, sensed: Sequence[str] = (),
+               timeout_s: float | None = None) -> tuple[dict, dict]:
+    """Run a deck and return extra sensed columns separately from its wave."""
     _timeout_bounds(timeout_s)
     private = check_request(compiled, bench)
     analysis, vectors, deck = bench["analysis"], compiled["vectors"], compiled["deck"]
@@ -582,9 +627,17 @@ def run(compiled: dict, bench: dict, *, timeout_s: float | None = None) -> dict:
             )
             _check_guards(point, guards)
             guards, watched = [], []
-        saved = [*vectors, *watched]
-        parsed, version = _solve(deck, saved, private) if timeout_s is None else _solve(deck, saved, private, timeout_s)
+        saved = list(dict.fromkeys([*vectors, *watched, *sensed]))
+        original = {v.lower() for v in [*vectors, *watched]}
+        extra = list(dict.fromkeys(v.lower() for v in sensed if v.lower() not in original))
+        if extra:
+            raw_limit = min(4 * MAX_RAW_BYTES, MAX_RAW_BYTES + len(extra) * (MAX_RAW_BYTES // 4))
+            parsed, version = _solve(deck, saved, private, timeout_s, raw_limit=raw_limit, extra=extra)
+        else:
+            parsed, version = _solve(deck, saved, private) if timeout_s is None else _solve(deck, saved, private, timeout_s)
         _check_guards(parsed, guards)
-        return _wave(parsed, compiled, bench, version)
+        names = parsed["variables"]
+        columns = {v.lower(): _column(parsed, names.index(v.lower())) for v in sensed if v.lower() in names}
+        return _wave(parsed, compiled, bench, version), columns
     except (KeyError, TypeError, OverflowError):
         raise ValueError("Invalid simulation request or output") from None

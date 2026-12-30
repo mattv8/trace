@@ -394,3 +394,86 @@ describe('impedance of a net', () => {
     ])
   })
 })
+
+describe('expired pictures and memory-limited fields', () => {
+  const memory = (error_pct: number | null, more: Partial<typeof testSummary.limits> = {}) =>
+    ({ ...testSummary, limits: { ...testSummary.limits, mesh: { limited_by: 'memory', error_pct }, ...more } })
+  const electricOmitted = { availability: { electric_field: { state: 'omitted' as const, reason: 'memory' } } }
+  const refineButton = (html: string) => html.match(/<button[^>]*data-field-action="refine"[^>]*>/)![0]
+  const recovery = (fits: boolean) => [{ id: 'v5', label: 'Only V5', options: { nets: ['V5'] }, estimated_mib: 120, budget_mib: 256, estimated_s: 40, fits_memory: fits, omits: ['GND'] }]
+  const withRecovery = (options: ReturnType<typeof recovery>) => ({ ...testSummary, limits: { ...testSummary.limits, recovery_options: options } })
+
+  it('keeps the summary of expired pictures, and lets writers calculate them again', () => {
+    const html = renderToStaticMarkup(<FieldStatus field={testView({ state: 'evicted', code: 'EVICTED' })} canRun />)
+    expect(html).toContain('data-field-retained="summary"')
+    expect(text(html)).toContain('Field pictures expired. Summary kept.')
+    expect(html).toMatch(/<button[^>]*data-field-action="calculate"[^>]*>Calculate fields<\/button>/)
+    const viewer = renderToStaticMarkup(<FieldStatus field={testView({ state: 'evicted', code: 'EVICTED' })} canRun={false} />)
+    expect(text(viewer)).toBe('Field pictures expired. Viewers cannot calculate them.')
+    expect(viewer).not.toContain('<button')
+  })
+  it('keeps the places and the validity of expired fields, without a picture', () => {
+    const html = details(true, { state: 'evicted', code: 'EVICTED', summary: testSummary })
+    expect(html).toContain('id="inspector-places"')
+    expect(html).toContain('id="field-validity"')
+    expect(html).not.toContain('id="inspector-visualization"')
+  })
+  it('reads memory-limited fields in one line, and never shows an unknown accuracy as a number', () => {
+    const unknown = renderToStaticMarkup(<FieldStatus field={testView({ summary: memory(null) })} canRun />)
+    expect(text(unknown)).toBe('Fields ready, accuracy unknown (memory). Calculated, not measured.')
+    expect(unknown).toContain('data-status="warning"')
+    expect(unknown).not.toContain('data-field-action')
+    const known = renderToStaticMarkup(<FieldStatus field={testView({ summary: memory(4.2) })} canRun />)
+    expect(text(known)).toBe('Fields ready, up to 4.2 % error (memory). Calculated, not measured.')
+  })
+  it('names an omitted electric stress as an extra, which narrow lines leave out', () => {
+    const html = renderToStaticMarkup(<FieldStatus field={testView({ summary: memory(null, electricOmitted) })} canRun />)
+    expect(html).toMatch(/<span class="field-status-extra"> Electric stress omitted\.<\/span>/)
+  })
+  it('folds unknown accuracy and omitted electric stress into the validity line', () => {
+    expect(text(renderToStaticMarkup(<>{validityValue(memory(null, electricOmitted))}</>))).toBe('1 net without a value, Accuracy unknown (memory), electric stress omitted, Stack assumed')
+    expect(text(renderToStaticMarkup(<>{validityValue(memory(4.2))}</>))).toBe('1 net without a value, Up to 4.2 % error (memory), Stack assumed')
+  })
+  it('shows availability only where memory ended the refinement or a quantity is less than full', () => {
+    expect(details()).not.toContain('field-availability')
+    const unknownOnly = { ...testSummary, limits: { ...testSummary.limits, mesh: { error_pct: null } } }
+    expect(details(true, { summary: unknownOnly })).not.toContain('field-availability')
+    const html = details(true, { summary: memory(null, electricOmitted) })
+    expect(html).toContain('id="field-availability"')
+    expect(html).toMatch(/<dd data-field-quality="omitted">/)
+    expect(html).toMatch(/data-mesh-error="unknown"/)
+    expect(html).toContain('<dt>Mesh</dt>')
+    expect(html).not.toContain('<div><dt>')
+  })
+  it('shows only less-than-full quantities with the server note, and sums up the full ones in one row', () => {
+    const availability = {
+      voltage_drop: { state: 'full' as const },
+      current_density: { state: 'reduced' as const, reason: 'memory', note: 'Coarser mesh in memory' },
+      return_path: { state: 'full' as const },
+    }
+    const html = details(true, { summary: memory(4.2, { availability }) })
+    expect(html).toContain('<dd data-field-quality="reduced">Coarser mesh in memory</dd>')
+    expect(html).not.toContain('<dt>Voltage drop</dt>')
+    expect(html).toContain('<dt>Other quantities</dt><dd data-field-quality="full">Calculated</dd>')
+    expect(html).toMatch(/<dd data-mesh-error="bounded">Up to 4\.2\u00a0% error<\/dd>/)
+  })
+  it('offers one compact row to check convergence in another scope, when memory allows it', () => {
+    const html = details(true, { summary: withRecovery(recovery(true)) })
+    expect(html).toContain('id="field-refine"')
+    expect(html).toContain('aria-label="Scope for convergence check"')
+    expect(html).toContain('>Only V5</option>')
+    expect(refineButton(html)).not.toContain('disabled')
+    expect(html).toContain('data-refine-fit="fits"')
+    expect(text(html)).toContain('About 120 of 256 MiB, about 40 s.')
+    expect(details(true, { summary: testSummary })).not.toContain('field-refine')
+  })
+  it('disables the check for a scope too large for the budget, and for viewers', () => {
+    const large = details(true, { summary: withRecovery(recovery(false)) })
+    expect(refineButton(large)).toContain('disabled')
+    expect(large).toContain('data-refine-fit="too-large"')
+    expect(text(large)).toContain('Does not fit in memory budget.')
+    const viewer = details(false, { summary: withRecovery(recovery(true)) })
+    expect(refineButton(viewer)).toContain('disabled')
+    expect(text(viewer)).toContain('Viewers cannot refine the fields.')
+  })
+})

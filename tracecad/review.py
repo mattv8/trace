@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from . import engine, engineering, evidence_history
 from .firmware.qualification import release_firmware_summary
 from .firmware.service import recorded_qualification
+from .lab_reconciliation import reconcile_release_simulation
 from .review_handoff import handoff
 from .store import reopens
 from .worker import report_findings
@@ -358,8 +359,9 @@ def _package(store, name: str, revision: str, job: dict | None, items: list[dict
                 continue
         elif "release_decisions" not in gate and blocker.get("evidence") in open_ids:
             continue
-        result["blockers"].append({"step": labels.get(blocker.get("step"), blocker.get("step", "")),
-                                   "message": blocker["message"]})
+        raw_step = blocker.get("step", "")
+        label = labels.get(raw_step, raw_step)
+        result["blockers"].append({"step": label, "message": blocker["message"], "raw_step": raw_step})
     if "required_evidence" not in gate:
         result["blockers"].append({"step": "Package",
                                    "message": "Build the package again. This run does not say which records it requires."})
@@ -381,5 +383,9 @@ def read(store, jobs, name: str, revision: str | None = None) -> dict:
     items = _items(project, findings, gate, histories, complete)
     package = _package(store, name, revision, manufacturing, items, violations)
     result = {"revision": revision, "kicad": kicad, "items": items, "package": package}
+    reconciliation = reconcile_release_simulation(store, name, project["design"], revision, gate)
+    if reconciliation is not None:
+        result["simulation_reconciliation"] = reconciliation
+        package["simulation_reconciliation"] = reconciliation
     result["handoff"] = handoff(project["name"], result)
     return result

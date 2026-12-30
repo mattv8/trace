@@ -8,6 +8,8 @@ Select **Checks** and expand **Engineering notes**. When a record has a descript
 
 ![Engineering notes on the selected revision](shot:review)
 
+An assigned action shows what to do, who is responsible and any recorded limit. Check the model’s published range when a note flags a parameter override.
+
 ## 2. Find out what blocks the package
 
 Select **Release package**. A failed automatic check needs a correction or a successful rerun. Only eligible firmware failures and selected simulation warnings offer [release decisions](/docs/files/).
