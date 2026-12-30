@@ -76,7 +76,7 @@ def _read(store, name: str, limit: int | None = None) -> list[tuple]:
     if not path.is_file():
         return []
     try:
-        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0)) as db:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=5)) as db:
             query = "SELECT job_id, seconds, succeeded, ended FROM usage_receipts ORDER BY RANDOM()"
             return db.execute(query + (" LIMIT ?" if limit is not None else ""),
                               (limit,) if limit is not None else ()).fetchall()
@@ -124,7 +124,7 @@ def _settle(dsn: str, name: str, receipt: tuple) -> bool:
 
 def _acknowledge(store, name: str, receipt: tuple) -> None:
     path = rows.folder(store, name) / "runs.sqlite3"
-    with closing(sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True, timeout=0)) as db, db:
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True, timeout=5)) as db, db:
         db.execute("DELETE FROM usage_receipts WHERE job_id=? AND seconds=? AND succeeded=? AND ended=?", receipt)
 
 
