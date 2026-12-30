@@ -475,11 +475,24 @@ switching converters only `tran`. Their digests cover the model version,
 default parameters, pinout, limitations and source records. The compiled
 digest also covers the emitted circuit, including overrides.
 
+A binding may set `manufacturer` (for example `Taiwan Semiconductor` for `smf6_0a_tsc`). Trace
+accepts it only when it matches the model's manufacturer, ignoring case, the same check as `mpn`.
+
+`model_inspect` takes `model` alone for the current release, or `model` with `digest` (64
+lowercase hexadecimal characters) for that exact release; a digest that no release has is
+refused. The result carries `limitations_sha256`, `corrected_limitations`, `release_notices`
+and `newer_version` (`version` and `digest`, only when the head has moved on). Some packaged
+models omit a digest from their current version, so a digest cannot be checked for them. To read the release
+that a binding pinned in a revision, give `name`, the `revision` and the component `ref` instead.
+That read changes no binding. On hosted MCP, `name` needs read access, and `private-` models are
+always refused.
+
 | Model | Current observables (A) | Scope |
 |---|---|---|
 | `aqy212sx` | `led`, `contact` | LED and isolated contact. It closes after the turn-on time above the operate current, opens after the turn-off time below the release current and keeps its state in between; `led_open`, `contact_open`, `contact_short` |
 | `ss110` | `junction` | Forward junction and approximate reverse behavior |
 | `smaj33a`, `tvs` | `junction` | Clamping that rises with heat. State `stress`: an index of the pulse rating, 1 at the end of a rated pulse. No prediction that the part survives |
+| `smf6_0a_tsc` | `junction` | Taiwan Semiconductor SMF6.0A, a reviewed TVS clamp without the SMAJ pulse-rating stress; `a` on pad 2, `k` on pad 1 of `Diode_SMD:D_SOD-123F` |
 | `fuse0466`, `thermal_fuse` | `fuse` | Heats, cools and opens once; forced open/short. States `melting`, `temperature` and `opened` |
 | `lmr36510a`, `buck_averaged` | `input`, `inductor` | Averaged step-down converter: losses, dropout, start-up and loop response. Needs one inductor at the switch pin |
 | `lmr36510a_switching`, `buck_switching` | `input`, `inductor` | The same converters pulse by pulse, for short windows: ripple, peak current and input current edges |
@@ -555,12 +568,34 @@ exact solution stays just inside. A smaller `max_step_s` may resolve it.
 `below_while_enabled` totals time below `threshold` while a `reference`
 trace exceeds `reference_threshold`. `delay` accepts `direction` and
 `reference_direction` (`rising` by default or `falling`) and a separate
-reference threshold. `settling_time` uses an absolute band around the
+reference threshold. A `delay` result reports its `reference`, `direction`, `reference_direction`,
+`threshold` with `threshold_unit`, `reference_threshold` with `reference_threshold_unit`, the
+`window_s` it covers and `reference_threshold_inherited`, which is true when the reference threshold
+is the same as `threshold`. `settling_time` uses an absolute band around the
 last sample of the selected window; it cannot establish future stability.
 
 See the [controller example](../examples/garage-controller/simulation/README.md)
 for complete benches and [hardware correlation](hardware-correlation.md)
 for local comparison against independently collected captures.
+
+### Parameter overrides and device loading
+
+A `parameters` override outside the range that a model's published data gives for that
+parameter produces a `PARAMETER_RANGE` diagnostic. It names `ref`, `model`, `version`,
+`parameter`, `requested`, `unit`, `min`, `typ`, `max`, `source` and a `basis`:
+`outside_published`, `at_published_bound`, `typical_only`, `assumption` or
+`no_comparable_fact`. An override inside the published range produces nothing. The diagnostic
+appears in the compile report, in each run's diagnostics and in `inspect_design` under
+`coverage["parameter_overrides"]`.
+
+Each run reports `device_loading`, one entry per packaged part with a continuous current
+rating: its `observable`, `steady_value` and `peak_value` in `unit`, its `rating` (`min`,
+`max`, `unit`), `conditions`, `source` and `transient_duration_s`. The `regime` is
+`above_continuous`, `within_continuous`, `transient_only` or `insufficient_data`. Only
+`above_continuous` adds a `DEVICE_LOADING` diagnostic. These are calculated from the model,
+not measured. The solver reads each device current through `.save` vectors named
+`i(v<observable>z<index>)`, added while the solver runs. They never enter the compiled deck,
+its vectors or the waveform digest, so an allowance run and a run without one match byte for byte.
 
 ### Check a TPS389001DSER reset
 
@@ -762,6 +797,17 @@ services:
     volumes:
       - /etc/trace/review:/run/trace-review:ro
 ```
+
+### Reconcile release results
+
+`review.read` returns `simulation_reconciliation`, and `inspect_design` returns it as
+`reconciliation`. It matches the stored Lab results of a revision with the release cases: same
+revision, same bench and corner, `purpose` release, no generator and no fault case. For each case
+it checks the newest candidate's `compiled_sha256` and models. `unretained_results_count` counts
+evicted results. The reconciliation also notes a pass that used an allowance beyond the released
+limits (`case.excess`). Its policy state is `configured`, `missing` or `invalid`, and nothing more:
+no policy contents, paths or reviewer names. It reports the match; a reconciled result does not
+qualify a design.
 
 ### See what is missing
 

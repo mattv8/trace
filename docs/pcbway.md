@@ -178,6 +178,11 @@ cancelled, exit and unknown stops. KiCad reserves 896 MiB and uses the shared
 the Checks retry control is limited to transient stops other than timeout or
 exit. Files says "Run it again." when that control is applicable.
 
+A timeout also records `contended` (the field lock was held or the cgroup CPU was throttled while
+the job ran), `retry_advised` (equal to `contended`) and `elapsed_ms`. It keeps `transient` false, so a
+timeout still fails closed. A timed-out `parity.json` is removed, has `status` `failed`, and makes no
+gate eligible.
+
 Trace checks the distance from copper to the **drilled edge** separately
 from pad copper clearance. This includes round alignment holes and slotted
 holes in footprints. When `pcb_route_check` rejects a segment or via, use
@@ -232,6 +237,13 @@ An open record can carry a `disposition` with `needs` (`measurement`, `built-boa
 characters) and `action` (up to 240 characters). A resolved record has none.
 `project_evidence` takes one record or a list and saves one revision. An older
 Trace release can read a project with dispositions, but not save it.
+
+The release gate carries each open record's disposition into its action. The action keeps the
+whole `disposition.action` text, not its first sentence. `responsible` is the disposition's
+`responsible`, or the rule's when there is none, and `needs` and `limit` come from the disposition
+when present. `source` is `disposition` when a disposition was used and `finding` when the action
+fell back to the finding. The finding's original description appears as `finding` only when it
+differs from the action. Saved evidence is not rewritten.
 
 A design states its requirements as `rules.evidence`. The controller example has `contacts` (a
 measurement of external load voltage/current against PhotoMOS ratings, limited

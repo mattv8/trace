@@ -31,6 +31,8 @@ switches. **Bench loads and sources** lists the selected bench's declared inputs
 
 ![Circuit Lab showing the door-command run at the nominal corner, with hovering its row in Simulation results highlighting Scope places, connections and the 3V3 drop on the board beside the scope](shot:lab)
 
+The result summary line shows an `N above rating` badge when a steady load is above a published continuous rating, and **Exploratory** when a signal generator drives the run. An exploratory run is not a qualification pass. A delay check names its crossing, with the threshold and direction for each signal. An override outside a part's published range is flagged. A device whose calculated current is above its continuous rating gets a loading advisory, which is a calculation, not a failure. Protection parts include the Taiwan Semiconductor SMF6.0A, `smf6_0a_tsc`. Ask your agent to read a model's limitations at a pinned release with `model_inspect`.
+
 Check the **Requirement** column for **Assumed limit**. The [results guide](/docs/results/) shows a failure against an illustrative target.
 
 To vary uncertain inputs together, use a [study](https://github.com/mattv8/trace/blob/development/docs/variability.md). The [example studies](https://github.com/mattv8/trace/blob/development/examples/garage-controller/simulation/tolerance-studies.md) examine the 3.3 V rail during USB takeover and explain how to repeat them from the command line. In `recovering-limit`, the converter gradually restores its current limit; in `every-range`, recovery is off by default.
