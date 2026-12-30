@@ -34,6 +34,8 @@ export function FieldDetails({ field, tab, revision, canRun, hasKicad, selectedN
   const places = field.shown?.data?.header.places ?? field.shown?.summary?.places
   const connections = field.shown?.data?.header.connections ?? field.shown?.summary?.connections
   const summary = field.shown?.summary
+  // Expired pictures keep their places: the summary is all that is left, and it still names them.
+  const keepsPlaces = hasPicture || (field.state === 'evicted' && !!summary)
   const showsImpedance = isShown && field.quantity === 'impedance' && !!field.shown && !!selectedNet
   return <>
     {showsSimulation(field) && <InspectorSection id="inspector-simulation" name="simulation" folds={folds} title="Simulation" value={<SimulationValue field={field} />}>
@@ -42,7 +44,7 @@ export function FieldDetails({ field, tab, revision, canRun, hasKicad, selectedN
     {hasPicture && <InspectorSection id="inspector-visualization" name="visualization" folds={folds} title="Visualization" value={visualizationValue(field, tab)}>
       <Visualization field={field} tab={tab} hasKicad={hasKicad} />
     </InspectorSection>}
-    {hasPicture && isShown && <InspectorSection id="inspector-places" name="places" folds={folds} title="Places" mark={places && <CountMark count={places.length} />}>
+    {keepsPlaces && isShown && <InspectorSection id="inspector-places" name="places" folds={folds} title="Places" mark={places && <CountMark count={places.length} />}>
       {places ? <FieldPlaces field={field} selectedNet={selectedNet} onNet={onPlaceNet} withHeading={false} /> : <p className="muted">They appear when the fields are calculated.</p>}
     </InspectorSection>}
     {showsImpedance && <InspectorSection id="inspector-impedance" name="impedance" folds={folds} title={<>Impedance of <span className="mono">{selectedNet}</span></>}>

@@ -9,8 +9,8 @@ export type FieldSessionApi = Pick<ReturnType<typeof createApi>, 'labFields' | '
 
 /** The fields on display. All of it belongs to one finished calculation, whatever is being calculated meanwhile. */
 export interface ShownFields {
-  /** Names their data. */
-  id: string
+  /** Names their data. Null where the pictures expired and only the summary is kept. */
+  id: string | null
   options: FieldOptions
   summary: FieldSummary | null
   /** The limit they were calculated with. */
@@ -98,9 +98,10 @@ const placementKey = (options: FieldOptions) => JSON.stringify(Object.entries(op
 
 const message = (error: unknown) => error instanceof Error ? error.message : 'Request failed'
 
-/** The fields that can be seen by now: the finished ones, or those from before the calculation that goes on. */
+/** The fields that can be seen by now: the finished ones, the summary that is kept, or those from before the calculation that goes on. */
 function readableFields({ state, data_id: id, options, summary, limit_s: limitS, earlier }: FieldAnswer): EarlierFields | null {
   if (state === 'ready' && id !== null) return { data_id: id, options, summary, limit_s: limitS }
+  if (state === 'evicted' && summary) return { data_id: null, options, summary, limit_s: limitS }
   return isActive(state) && earlier ? earlier : null
 }
 
@@ -204,11 +205,19 @@ export function createFieldSession(api: FieldSessionApi, project: string, onErro
   }
   const mayStartLate = (result: string) => Date.now() < (lateStarts.get(result) ?? 0)
 
+  /** While expired fields are calculated again, their kept summary stays on show until the new fields are ready. */
+  function keptSummary(next: FieldRunState): EarlierFields | null {
+    const kept = state.shown
+    return isActive(next) && kept && kept.id === null && kept.summary
+      ? { data_id: null, options: kept.options, summary: kept.summary, limit_s: kept.limitS }
+      : null
+  }
+
   function accept(result: string, answer: FieldAnswer) {
     if (isActive(answer.state)) started.add(result)
     if (answer.state === 'none' && answer.code !== 'STOPPED' && startOnce(result)) return
     const isNewState = answer.state !== state.state
-    readable = readableFields(answer)
+    readable = readableFields(answer) ?? keptSummary(answer.state)
     const id = readable?.data_id ?? null
     if (id !== loadingId) {
       dataAsked++
@@ -222,7 +231,8 @@ export function createFieldSession(api: FieldSessionApi, project: string, onErro
     })
     if (isActive(answer.state)) later(ASK_AGAIN_MS)
     else if (mayStartLate(result)) later(RETRY_MS)
-    if (readable && !hasShown(readable) && !state.dataFailed && id !== loadingId) void loadData(result, readable)
+    // Expired pictures have no data to load: the kept summary is all there is.
+    if (readable && id !== null && !hasShown(readable) && !state.dataFailed && id !== loadingId) void loadData(result, readable, id)
     if (state.shown && state.shown.id !== id) return // Its traces come together with its data.
     if (!readable && (answer.state === 'waiting' || answer.state === 'recording')) {
       // The simulation may run again, and its new record can have other samples.
@@ -243,11 +253,12 @@ export function createFieldSession(api: FieldSessionApi, project: string, onErro
   function shownBeside(fields: EarlierFields | null, newState: FieldRunState): ShownFields | null {
     if (!fields) return null
     const { shown } = state
+    if (fields.data_id === null) return shownFrom(fields, null, newState)
     if (shown?.data && shown.id !== fields.data_id) return { ...shown, isEarlier: true }
     return shownFrom(fields, shown?.id === fields.data_id ? shown.data : null, newState)
   }
   const shownFrom = ({ data_id: id, options, summary, limit_s: limitS }: EarlierFields, data: FieldData | null, newState: FieldRunState | null): ShownFields =>
-    ({ id, options, summary, limitS, data, isEarlier: newState !== 'ready' })
+    ({ id, options, summary, limitS, data, isEarlier: isActive(newState) })
 
   function startOnce(result: string): boolean {
     if (!mayStart || started.has(result)) return false
@@ -255,7 +266,7 @@ export function createFieldSession(api: FieldSessionApi, project: string, onErro
     return true
   }
 
-  async function loadData(result: string, { data_id: id, options }: EarlierFields) {
+  async function loadData(result: string, { options }: EarlierFields, id: string) {
     const number = ++dataAsked
     loadingId = id
     const fail = (more: Partial<FieldSessionState> = {}) => {

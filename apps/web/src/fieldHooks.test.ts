@@ -274,7 +274,7 @@ it.each<[string, (field: FieldView) => unknown]>([
   const wave = { x: Float64Array.of(0, 1), values: Float32Array.of(1, 2), imaginary: null }
   const trace = vi.fn().mockResolvedValueOnce(wave).mockRejectedValue(new Error('No value here.'))
   const channels: FieldView['channels'] = [{ number: 1, trace: 'b:1,2,0.5', label: 'B', unit: 'T', shown: true }]
-  const drawn: [string, unknown][] = []
+  const drawn: [string | null, unknown][] = []
   const Reader = ({ shown }: { shown: typeof before }) => { drawn.push([shown.id, use({ ...testView(), channels, trace, shown })]); return null }
   root.render(createElement(Reader, { shown: before }))
   await someTasks()

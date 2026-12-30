@@ -1,11 +1,13 @@
 import { useId } from 'react'
-import { fieldQuantities } from './fieldApi'
+import { fieldQuantities, type FieldSummary } from './fieldApi'
 import { fieldHeights, fieldResults, heightName } from './fieldPicture'
 import { availableQuantities } from './useFieldView'
 import type { FieldDisplay, FieldQuantity, FieldScale, FieldView } from './useFieldView'
 import './Visualization.css'
 
 type Tab = 'PCB' | '3D'
+const NOT_IN_RESULT = 'Not in this result.'
+const NOT_CALCULATED_MEMORY = 'Not calculated: not enough memory.'
 const MARKS = [['flow', 'Current flow'], ['places', 'Places'], ['probes', 'Probes']] as const
 const SCALES: readonly FieldScale[] = ['auto', 'linear', 'log']
 const SCALE_NAMES: Record<FieldScale, string> = { auto: 'Auto', linear: 'Linear', log: 'Log' }
@@ -15,11 +17,17 @@ export function visualizationValue(field: FieldView, tab: Tab): string {
   return field.shownIn(tab) ? fieldResults[field.quantity].name : 'Off'
 }
 
+/** Why a quantity is missing: memory is the reason where it left out the electric stress. */
+function missingText(quantity: FieldQuantity, summary: FieldSummary | null): string {
+  const omitted = summary?.limits.availability?.electric_field
+  return quantity === 'electric-stress' && omitted?.state === 'omitted' && omitted.reason === 'memory' ? NOT_CALCULATED_MEMORY : NOT_IN_RESULT
+}
+
 function Quantity({ field, tab, quantity, available }: { field: FieldView; tab: Tab; quantity: FieldQuantity; available: boolean }) {
   const reason = useId()
   return <label className="visualization-quantity" data-field-layer={quantity}>
     <input type="radio" name="field-result" checked={field.quantity === quantity} disabled={!available} aria-describedby={available ? undefined : reason} onChange={() => { field.setQuantity(quantity); field.setShownIn(tab, true) }} />
-    <span>{fieldResults[quantity].name}{!available && <small id={reason}>Not in this result.</small>}</span>
+    <span>{fieldResults[quantity].name}{!available && <small id={reason}>{missingText(quantity, field.shown?.summary ?? null)}</small>}</span>
   </label>
 }
 

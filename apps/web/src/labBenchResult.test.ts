@@ -71,7 +71,7 @@ describe('the state of the fields', () => {
       .toEqual(['No fields', 'Fields waiting', 'Calculating fields', 'Calculating fields', '', 'Fields failed', 'No fields'])
     expect(words(undefined)).toBe('')
     expect(fieldWords({ status: 'simulated', fields: 'none', fields_code: 'STOPPED' })).toBe('Fields stopped')
-    expect(fieldWords({ status: 'simulated', fields: 'none', fields_code: 'REPLACED' })).toBe('No fields')
+    expect(fieldWords({ status: 'simulated', fields: 'none', fields_code: 'REPLACED' })).toBe('Fields replaced')
     expect(words('refused', 'unavailable')).toBe('')
   })
 })

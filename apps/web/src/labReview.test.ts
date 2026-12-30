@@ -21,6 +21,13 @@ describe('lab review rendering', () => {
     expect(withRef).toContain('<span class="mono">R1</span>')
   })
 
+  it('falls back to the code and a warning for a range basis it does not know', () => {
+    const html = renderToStaticMarkup(createElement(LabDiagnostics, { diagnostics: [{ code: 'PARAMETER_RANGE', message: 'Future note', ref: 'R1', basis: 'future_basis' as never }] }))
+    expect(html).toContain('<span class="badge" data-status="warning">PARAMETER_RANGE</span>')
+    expect(html).toContain('data-range-basis="future_basis"')
+    expect(html).toContain('Future note')
+  })
+
   it('does not repeat a reference already in the message', () => {
     const html = renderToStaticMarkup(createElement(LabDiagnostics, { diagnostics: [{ code: 'no_model', message: 'R1 has no model', ref: 'R1' }] }))
     expect(html).not.toContain('class="mono"')

@@ -61,7 +61,8 @@ export interface FieldNetReturn {
 }
 
 export interface FieldNetState {
-  state: 'ok' | 'approximate' | 'missing'
+  /** Omitted: the net lies outside the scope of this calculation, so it has no value by choice. */
+  state: 'ok' | 'approximate' | 'missing' | 'omitted'
   reason?: string | null
   reference?: [string, string] | null
   return?: FieldNetReturn | null
@@ -229,7 +230,7 @@ const CONNECTION: Record<string, Check> = {
   pads: listOf(pairOf(isText)), return_pads: listOf(pairOf(isText)), candidates: listOf(pairOf(isText)),
 }
 const NET: Record<string, Check> = {
-  state: oneOf('ok', 'approximate', 'missing'), reason: orNone(isText), reference: orNone(pairOf(isText)),
+  state: oneOf('ok', 'approximate', 'missing', 'omitted'), reason: orNone(isText), reference: orNone(pairOf(isText)),
   return: orNone(shaped({ net: isText, layers: listOf(isText) })), drop_range: orNone(pairOf(isNumber)),
 }
 const PLACE: Record<string, Check> = {

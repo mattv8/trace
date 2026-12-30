@@ -70,6 +70,16 @@ export type LabDiagnostic = {
   message: string
   ref?: string
   source?: string
+  bench?: string
+  corner?: string
+  parameter?: string
+  requested?: number
+  unit?: string
+  min?: number | null
+  typ?: number | null
+  max?: number | null
+  basis?: 'outside_published' | 'at_published_bound' | 'typical_only' | 'assumption' | 'independent_characterization' | 'no_comparable_fact'
+  conditions?: string | null
 }
 
 export type LabCoverage = Record<string, number | string | boolean | string[] | { covered: number; total: number } | PortOnlyCoverage | undefined> & { port_only?: PortOnlyCoverage }
@@ -121,6 +131,32 @@ export type LabCheck = {
   sign_convention?: string
   threshold?: number
   metric?: string
+  probe?: string
+  reference?: string | null
+  direction?: 'rising' | 'falling'
+  reference_direction?: 'rising' | 'falling'
+  threshold_unit?: string
+  reference_threshold?: number | null
+  reference_threshold_unit?: string
+  reference_threshold_inherited?: boolean
+}
+
+export type DeviceLoadingAdvisory = {
+  ref: string
+  model: string
+  version?: string | null
+  mpn?: string | null
+  observable: string
+  quantity: string
+  steady_value: number | null
+  peak_value: number | null
+  unit: string
+  rating: { min: number | null; max: number | null; unit: string } | null
+  conditions?: string | null
+  source?: string | null
+  regime: 'above_continuous' | 'within_continuous' | 'transient_only' | 'insufficient_data'
+  transient_duration_s?: number | null
+  message: string
 }
 
 export type LabEvent = {
@@ -156,6 +192,7 @@ export type LabReport = {
   stimulus?: LabStimulus
   generator?: LabGeneratorEcho
   diagnostics?: LabDiagnostic[]
+  device_loading?: DeviceLoadingAdvisory[]
   coverage?: LabCoverage
   bench_elements?: BenchElement[]
   bench_elements_note?: string

@@ -60,6 +60,12 @@ describe('FieldStrip', () => {
     const summary = { ...testSummary, limits: { ...testSummary.limits, mesh: { limited_by: 'time', error_pct: null } } }
     expect(text(render({ shown: testShown({ data, summary, isEarlier: true }), state: 'waiting' }))).toContain('Earlier fieldsAccuracy unknown')
   })
+  it('tags memory-limited fields with the limit, and says accuracy unknown rather than a number', () => {
+    const at = (error_pct: number | null) => render({ summary: { ...testSummary, limits: { ...testSummary.limits, mesh: { limited_by: 'memory', error_pct } } } })
+    expect(at(null)).toMatch(/data-status="warning" data-field-limited="true" data-limited-by="memory">Accuracy unknown</)
+    expect(at(null)).not.toMatch(/0\u00a0% (off|error)/)
+    expect(at(4.2)).toMatch(/data-field-limited="true" data-limited-by="memory">Up to 4\.2\u00a0% off</)
+  })
   it('counts new fields as ready for the announcement only once they are shown', () => {
     const stateWhile = (more: TestView) => heard(testView({ data, ...more }), true).state
     expect(stateWhile({ shown: testShown({ data, isEarlier: true }) })).toBe('calculating')
@@ -84,7 +90,7 @@ describe('FieldStrip', () => {
     const at = (error_pct: number | null) => ({ summary: { ...testSummary, limits: { ...testSummary.limits, mesh: { limited_by: 'time', error_pct } } } })
     for (const tab of ['PCB', '3D', 'Lab'] as const) {
       const html = render(at(7.94321), { tab })
-      expect(html).toMatch(/data-status="warning" data-field-limited="true">Up to 7\.94\u00a0% off</)
+      expect(html).toMatch(/data-status="warning" data-field-limited="true" data-limited-by="time">Up to 7\.94\u00a0% off</)
       expect(html).not.toContain('Approximate')
       expect(render(at(null), { tab })).toContain('>Accuracy unknown<')
       expect(render({}, { tab })).not.toContain('data-field-limited')

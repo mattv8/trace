@@ -5,7 +5,7 @@ import type { StimulusView } from './labFirmwareGuard'
 import { Icon } from './EditorShell'
 import { LabGeneratorResult } from './LabGeneratorResult.tsx'
 import { LabStimulusLine } from './LabFirmware.tsx'
-import { LabDiagnostics } from './LabReview.tsx'
+import { LabDiagnostics } from './LabReview'
 import { MetaRow } from './MetaRow'
 import { faultReplayNotice, type CheckTally } from './labResults'
 import './LabResultHeader.css'
@@ -159,17 +159,20 @@ function RunDetails({ report, models, notes, limitations, comparison, open }: { 
 /** The result of the page: its line, then, in full, what concerns this run, then the run's details when there is a report. */
 export function LabResultHeader({ line, report, models, notes, limitations, comparison, differences, faultCase, stimulus, onReuse, detailsOpen, onToggleDetails }: LabResultHeaderProps) {
   const probedPorts = report?.coverage?.port_only?.on_probed_rails ?? 0
-  return <section id="lab-result-header" className="panel" hidden={!line && !notes.run.length}>
+  const aboveContinuous = (report?.device_loading ?? []).filter(item => item.regime === 'above_continuous')
+  // A device-loading note is in the Device loading section of the checks while that section shows.
+  const diagnostics = notes.run.filter(item => item.code !== 'DEVICE_LOADING' || aboveContinuous.length === 0)
+  return <section id="lab-result-header" className="panel" hidden={!line && !diagnostics.length}>
     <div className="lab-result-line">
       {/* It also stands here while it is empty: a live region tells only of what changes after it was added. */}
-      <div id="lab-run-summary" className="lab-run-summary" aria-live="polite">{line && <LineSummary line={line} />}{probedPorts > 0 && <span className="badge" data-status="warning">{probedPorts} {probedPorts === 1 ? 'port' : 'ports'} without behavior</span>}</div>
+      <div id="lab-run-summary" className="lab-run-summary" aria-live="polite">{line && <LineSummary line={line} />}{probedPorts > 0 && <span className="badge" data-status="warning">{probedPorts} {probedPorts === 1 ? 'port' : 'ports'} without behavior</span>}{aboveContinuous.length > 0 && <span className="badge" data-status="warning">{aboveContinuous.length} above rating</span>}</div>
       {line?.source && <span className="muted"><MetaRow items={[line.source, line.age].filter(Boolean)} /></span>}
       {report && <DetailsToggle corrections={notes.corrections.length} open={detailsOpen} onToggle={onToggleDetails} />}
     </div>
     {line?.benchPurpose === 'diagnostic' && <div className="banner" data-tone="info" data-lab-purpose-notice="diagnostic">Companion diagnostic suite. Does not gate manufacturing sign-off.</div>}
     {faultCase && <div id="lab-fault-replay" className="banner" data-tone="warning">{faultReplayNotice(faultCase)}</div>}
     {differences.length > 0 && <div className="banner" data-tone="info">Server adjusted: {differences.join(', ')}</div>}
-    <LabDiagnostics diagnostics={notes.run} />
+    <LabDiagnostics diagnostics={diagnostics} />
     {report && <LabGeneratorResult report={report} onReuse={onReuse} />}
     {stimulus && <LabStimulusLine stimulus={stimulus.view} load={stimulus.load} onShowTrace={stimulus.onShowTrace} />}
     {report && <RunDetails report={report} models={models} notes={notes} limitations={limitations} comparison={comparison} open={detailsOpen} />}

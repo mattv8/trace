@@ -3,7 +3,7 @@ import type { ReviewItem } from './engineeringReview'
 import type { FirmwareQualification } from './firmwareLive'
 import { statusWord, stepDetail } from './package'
 import type { DisplayStep } from './package'
-import type { GateAction } from './types'
+import type { GateAction, ReconciliationCaseStatus, SimulationReconciliation } from './types'
 
 const PROJECT_PLACEHOLDER = '[project]'
 const SHORT_REVISION_LENGTH = 12
@@ -86,7 +86,22 @@ export function buildFirmwarePrompt(project: string, revision: string | undefine
   ].join('\n')
 }
 
-export function buildSimulationPrompt(project: string, revision: string | undefined, step: DisplayStep): string {
+/** The full Lab and release state for an agent; the Web UI shows only its counts. */
+function reconciliationLines(reconciliation: SimulationReconciliation | null | undefined): string[] {
+  if (!reconciliation?.available) return []
+  const caseNames = (status: ReconciliationCaseStatus) => reconciliation.cases
+    .filter(item => item.status === status).map(item => `${item.bench}/${item.corner}`).join(', ')
+  return [
+    ...bullet('Lab evidence', `${reconciliation.lab_matched_pass} matched by a passing Lab run (of ${reconciliation.release_cases_total} release cases); ${reconciliation.lab_matched_fail} matched by a failing run; ${reconciliation.lab_stale} stale; ${reconciliation.lab_missing} missing; ${reconciliation.unretained_results_count} unretained. Lab runs are exploratory and do not qualify a release`),
+    ...bullet('Stale cases', caseNames('stale')),
+    ...bullet('Missing cases', caseNames('missing')),
+    ...bullet('Changed benches', reconciliation.changed_benches.join(', ')),
+    ...reconciliation.prerequisites.flatMap(item => bullet(`Prerequisite ${item.id}`, `${item.cause}; ${item.case_count} release cases; next: ${item.next_actor}`)),
+    ...bullet('Operator policy', reconciliation.operator_policy_state),
+  ]
+}
+
+export function buildSimulationPrompt(project: string, revision: string | undefined, step: DisplayStep, reconciliation?: SimulationReconciliation | null): string {
   const { failedCases, skipped = [] } = step
   return [
     `Resolve the circuit simulation blocker of my Trace project ${projectLabel(project, revision)}.`,
@@ -95,6 +110,7 @@ export function buildSimulationPrompt(project: string, revision: string | undefi
     ...bullet('Detail', stepDetail(step)),
     ...(failedCases ? bullet(`Failed cases (${failedCases.failed} of ${failedCases.total})`, failedCases.cases.join(', ') || 'not named') : []),
     ...skipped.flatMap(group => bullet('Not run', `${group.cause}${group.cases.length ? ` (${group.cases.join(', ')})` : ''}`)),
+    ...reconciliationLines(reconciliation),
     '',
     'Read project_notes and simulation_inspect for the current revision first. Verify the model pin maps against the datasheets, then run each affected bench and corner with simulation_compile and simulation_submit. Tell me whether the design, the model or the bench is wrong, and ask me before you change the design or a limit. Don\'t loosen an assertion only to make it pass. Then start manufacturing_export and ask job_status until it finishes. A simulated result is never a measurement.',
   ].join('\n')

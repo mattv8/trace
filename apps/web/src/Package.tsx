@@ -7,11 +7,11 @@ import { FirstArticle } from './FirstArticle'
 import type { FirstArticleState } from './FirstArticle'
 import { InfoTip } from './InfoTip'
 import { MetaRow } from './MetaRow'
-import { PACKAGE_DISCLAIMER, blockerCountText, canDisclosePackageBuild, copyLabel, errorFindingCount, hasLivePreBuildBlockers, kicadResults, openRequiredReviewItems, packageActions, packageArchive, packageBlockers, packageRunGuard, packageStatus, packageStatusBadges, passedChecks, releaseBlockerCount, statusWord, stepDetail } from './package'
+import { PACKAGE_DISCLAIMER, blockerCountText, canDisclosePackageBuild, copyLabel, errorFindingCount, failedRunTermination, hasLivePreBuildBlockers, kicadResults, needsLabel, normalizeGateText, openRequiredReviewItems, packageActions, packageArchive, packageBlockers, packageRunGuard, packageStatus, packageStatusBadges, passedChecks, releaseBlockerCount, retryAdvice, statusWord, stepDetail } from './package'
 import type { BlockerGroupId, CopyState, DisplayStep, GroupedFindings, PackageStatus, PackageView } from './package'
 import type { createApi } from './api'
 import type { ProjectReview } from './engineeringReview'
-import type { GateAction, GateStepId, Project, Release } from './types'
+import type { GateAction, GateStepId, JobTermination, Project, Release, SimulationPrerequisite, SimulationReconciliation, SimulationReleasePath } from './types'
 import './Package.css'
 
 type PackageProps = {
@@ -61,21 +61,51 @@ function StepDetail({ step }: { step: DisplayStep }) {
   return detail ? <p className="package-step-detail muted">{detail}</p> : null
 }
 
-function SimulationDetail({ step }: { step: DisplayStep }) {
+const actorWords: Record<string, string> = { editor: 'an editor', reviewer: 'a reviewer', operator: 'the server operator', owner: 'the project owner' }
+const policyWords: Record<SimulationReconciliation['operator_policy_state'], string> = { missing: 'not configured', invalid: 'needs operator repair', configured: 'configured' }
+
+/** A list of names in a sentence: "A", "A and B", "A, B and C". */
+function joinNames(names: string[]): string {
+  if (names.length < 2) return names.join('')
+  return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`
+}
+
+function prerequisiteFacts(item: SimulationPrerequisite, reconciliation: SimulationReconciliation): ReactNode[] {
+  const policy = policyWords[reconciliation.operator_policy_state]
+  const scope = item.id === 'operator-approval'
+    ? (item.cause.includes(policy) ? [] : [`Operator setup: ${policy}`])
+    : [plural(item.case_count, 'release case')]
+  return [...scope, `Next: ${actorWords[item.next_actor] ?? item.next_actor}`]
+}
+
+/** Each cause once: the grouped prerequisites when the server gave them, else the causes that the step names. */
+function SkippedCauses({ step, reconciliation }: { step: DisplayStep; reconciliation: SimulationReconciliation | null }) {
+  if (step.status !== 'skipped') return null
+  if (reconciliation?.prerequisites.length) return <ul className="package-step-skipped" data-gate-detail="skipped" role="list">
+    {reconciliation.prerequisites.map(item => <li className="package-step-skipped-item" key={item.id} data-prerequisite={item.id} data-acts={item.next_actor}>
+      <p className="package-step-cause">{item.cause}</p>
+      <p className="package-step-cases muted"><MetaRow items={prerequisiteFacts(item, reconciliation)} /></p>
+    </li>)}
+  </ul>
+  if (!step.skipped?.length) return null
   const seenCauses = new Map<string, number>()
+  return <ul className="package-step-skipped" data-gate-detail="skipped" role="list">
+    {step.skipped.map(group => {
+      const occurrence = seenCauses.get(group.cause) ?? 0
+      seenCauses.set(group.cause, occurrence + 1)
+      return <li className="package-step-skipped-item" key={`${group.cause}#${occurrence}`}>
+        <p className="package-step-cause">{group.cause}</p>
+        {group.cases.length > 0 && <p className="package-step-cases muted">
+          {plural(group.cases.length, 'release case')} not run: {caseNames(group.cases)}
+        </p>}
+      </li>
+    })}
+  </ul>
+}
+
+function SimulationDetail({ step, reconciliation }: { step: DisplayStep; reconciliation: SimulationReconciliation | null }) {
   return <>
-    {step.status === 'skipped' && !!step.skipped?.length && <ul className="package-step-skipped" data-gate-detail="skipped" role="list">
-      {step.skipped.map(group => {
-        const occurrence = seenCauses.get(group.cause) ?? 0
-        seenCauses.set(group.cause, occurrence + 1)
-        return <li className="package-step-skipped-item" key={`${group.cause}#${occurrence}`}>
-          <p className="package-step-cause">{group.cause}</p>
-          {group.cases.length > 0 && <p className="package-step-cases muted">
-            {plural(group.cases.length, 'release case')} not run: {caseNames(group.cases)}
-          </p>}
-        </li>
-      })}
-    </ul>}
+    <SkippedCauses step={step} reconciliation={reconciliation} />
     {step.status === 'fail' && step.failedCases && step.failedCases.failed > 0 && <p className="package-step-detail" data-gate-detail="failed">
       {step.failedCases.failed} of {plural(step.failedCases.total, 'release case')} failed an assertion{step.failedCases.cases.length > 0 ? <>: {caseNames(step.failedCases.cases)}</> : '.'}
     </p>}
@@ -83,15 +113,49 @@ function SimulationDetail({ step }: { step: DisplayStep }) {
   </>
 }
 
-/** The gate marks missing records with "evidence:", which says nothing to a reader. */
-function readable(text: string): string {
-  return text.replace(/^evidence:\s*/i, '').trim()
+/** One quiet line: the Lab match of the release cases, what the assertions do not prove, and changed benches. */
+function labMatch(reconciliation: SimulationReconciliation): ReactNode {
+  const { lab_matched_pass: matched, lab_matched_fail: failed, lab_stale: stale, release_cases_total: total, unretained_results_count: expired } = reconciliation
+  if (matched === total && !failed && !stale) return <>
+    <span className="badge" data-status="pass" data-lab-evidence="matching">{`Lab: ${matched} of ${total} match`}</span>{' '}
+    <span className="badge" data-status="neutral" data-variant="tag">Exploratory</span>
+  </>
+  if (matched + failed > 0 || stale > 0) {
+    const problems = [stale && `${stale} stale`, failed && `${failed} failed`, expired && `${expired} expired`].filter(Boolean)
+    return <>
+      <span className="badge" data-status="warning" data-lab-evidence="partial">{`Lab: ${matched} of ${total} match${problems.length ? ` (${problems.join(', ')})` : ''}`}</span>{' '}
+      <span className="badge" data-status="neutral" data-variant="tag">Exploratory</span>
+    </>
+  }
+  return <span className="badge" data-status="neutral" data-lab-evidence="none">Lab: none for this revision</span>
 }
 
-/** An action in words: what to do, then each detail that adds to it. */
+function LabEvidence({ reconciliation }: { reconciliation: SimulationReconciliation }) {
+  const changed = reconciliation.changed_benches.length
+  const items: ReactNode[] = [labMatch(reconciliation)]
+  if (reconciliation.passing_assertions > 0) items.push(`${reconciliation.passing_assertions} assertions passed`)
+  if (changed > 0) items.push(<span className="badge" data-status="warning">{`${changed} changed ${changed === 1 ? 'bench awaits' : 'benches await'} review`}</span>)
+  return <p id="package-lab-evidence" className="muted" data-gate-detail="lab-evidence"><MetaRow items={items} /></p>
+}
+
+/** Folded, so that the release rules are there to read when someone asks and nothing else. */
+function ReleasePaths({ reconciliation }: { reconciliation: SimulationReconciliation }) {
+  // A route is shared only when both releases need it the same way; every other route gets its own line with both sentences.
+  const isShared = (path: SimulationReleasePath) => path.applies_to === 'both' && path.first_article === path.production
+  const shared = reconciliation.release_paths.filter(isShared).map(path => path.label)
+  const perRoute = reconciliation.release_paths.filter(path => !isShared(path))
+  return <details id="package-release-paths" className="package-release-paths" data-gate-detail="release-paths">
+    <summary>First article or production</summary>
+    {shared.length > 0 && <p className="muted">Both need {joinNames(shared)}.</p>}
+    {perRoute.map(path => <p className="muted" key={path.id} data-release-path={path.id}>{path.label}. First article: {path.first_article} Production: {path.production}</p>)}
+    <p className="muted">{`Operator approval policy: ${policyWords[reconciliation.operator_policy_state]}. Read-only; does not change release gates.`}</p>
+  </details>
+}
+
+/** Gate text in words: the lead, its extra lines, then the facts. */
 function actionText({ action, details = [] }: GateAction): { lead: string; details: string[] } {
-  const lead = readable(action)
-  const rest = details.map(readable).map(detail => detail.startsWith(lead) ? detail.slice(lead.length).trim() : detail)
+  const lead = normalizeGateText(action)
+  const rest = details.map(normalizeGateText).map(detail => detail.startsWith(lead) ? detail.slice(lead.length).trim() : detail)
   return { lead, details: [...new Set(rest.filter(Boolean))] }
 }
 
@@ -99,11 +163,20 @@ function ActionItem({ action, onSelectRef }: { action: GateAction; onSelectRef: 
   const evidence = action.evidence_id || action.code
   const refs = [...new Set([...(action.refs ?? []), ...(action.ref ? [action.ref] : [])])]
   const { lead, details } = actionText(action)
+  const finding = action.finding ? normalizeGateText(action.finding) : ''
   const isEvidenceNamed = [lead, ...details].some(text => text.includes(evidence))
-  const facts: ReactNode[] = [...(action.responsible ? [`Responsible: ${action.responsible}`] : []), ...(isEvidenceNamed ? [] : [<span className="mono">{evidence}</span>])]
-  return <li className="package-action" data-action-evidence={evidence} data-action-responsible={action.responsible || ''} data-action-step={action.step}>
+  const isUnassigned = !action.responsible && action.step === 'checks' && action.source_kind === 'decision'
+  const facts: ReactNode[] = [
+    ...(action.responsible ? [`Responsible: ${action.responsible}`] : []),
+    ...(isUnassigned ? [<span className="badge" data-status="warning">Not assigned</span>] : []),
+    ...(action.needs ? [`Needs: ${needsLabel(action.needs)}`] : []),
+    ...(action.limit ? [`Limit: ${normalizeGateText(action.limit).replace(/^limit:\s*/i, '')}`] : []),
+    ...(isEvidenceNamed ? [] : [<span className="mono">{evidence}</span>]),
+  ]
+  return <li className="package-action" data-action-evidence={evidence} data-action-responsible={action.responsible || ''} data-action-step={action.step} data-action-needs={action.needs || ''} data-action-source={action.source || 'finding'}>
     <p>{lead}</p>
     {details.map(detail => <p className="muted" key={detail}>{detail}</p>)}
+    {finding && finding !== lead && <p className="muted">Finding: {finding}</p>}
     {facts.length > 0 && <MetaRow items={facts} />}
     {refs.length > 0 && <div className="package-action-refs">{refs.map(ref => <button key={ref} className="btn mono" data-variant="link" type="button" onClick={() => onSelectRef(ref)} aria-label={`Show ${ref} on PCB`}>{ref} ↗</button>)}</div>}
   </li>
@@ -129,6 +202,8 @@ type BlockerContext = Pick<PackageProps, 'project' | 'firmware' | 'view' | 'onSe
   groupedFindings: GroupedFindings
   otherActions: GateAction[]
   readOnly: boolean
+  reconciliation: SimulationReconciliation | null
+  termination?: JobTermination
 }
 
 type GroupCardProps = { context: BlockerContext; jumpVariant: 'primary' | 'secondary' }
@@ -160,16 +235,18 @@ function actionsOf(view: PackageView, id: GateStepId): GateAction[] {
   return packageActions(view).filter(action => action.step === id)
 }
 
-function SimulationCard({ context: { project, view, readOnly, onSelectRef, onOpenLab } }: GroupCardProps) {
+function SimulationCard({ context: { project, view, readOnly, onSelectRef, onOpenLab, reconciliation } }: GroupCardProps) {
   const step = stepOf(view, 'simulation')
   if (!step) return null
   const actions = actionsOf(view, 'simulation')
   const isExplained = !!step.skipped?.length || !!step.failedCases?.failed || !actions.length
   return <BlockerCard id="simulation" title="Circuit simulation" badge={<StepBadge step={step} />} readOnly={readOnly} actions={<>
     {onOpenLab && <button id="package-open-circuit-lab" type="button" className="btn" data-variant="secondary" onClick={() => onOpenLab('circuit')}>Open Lab →</button>}
-    <AgentPrompt target="simulation" name="simulation" text={buildSimulationPrompt(project.name, project.revision, step)} promptKind="simulation" />
+    <AgentPrompt target="simulation" name="simulation" text={buildSimulationPrompt(project.name, project.revision, step, reconciliation)} promptKind="simulation" />
   </>}>
-    {isExplained ? <SimulationDetail step={step} /> : <ActionList actions={actions} onSelectRef={onSelectRef} />}
+    {reconciliation?.available && reconciliation.release_cases_total > 0 && <LabEvidence reconciliation={reconciliation} />}
+    {isExplained ? <SimulationDetail step={step} reconciliation={reconciliation} /> : <ActionList actions={actions} onSelectRef={onSelectRef} />}
+    {reconciliation && <ReleasePaths reconciliation={reconciliation} />}
   </BlockerCard>
 }
 
@@ -198,8 +275,15 @@ function FirmwareCard({ context: { project, firmware, view, readOnly, onOpenLab 
   </BlockerCard>
 }
 
-function LastRunCard({ context: { firmware, otherActions, readOnly, onSelectRef } }: GroupCardProps) {
+/** A timeout names the step and says what no check counted, then whether running it again can help. */
+function TimeoutNote({ termination }: { termination: JobTermination }) {
+  const advice = retryAdvice(termination)
+  return advice && <p className="muted" data-gate-detail="termination" data-retry={advice.state}>The <span className="mono">{termination.step}</span> step stopped at the time limit. No release checks counted. {advice.text}</p>
+}
+
+function LastRunCard({ context: { firmware, otherActions, readOnly, onSelectRef, termination } }: GroupCardProps) {
   return <BlockerCard id="run" title="Last package run" badge={<span className="badge" data-status="fail">Blocked</span>} readOnly={readOnly}>
+    {termination?.kind === 'timeout' && <TimeoutNote termination={termination} />}
     <ActionList actions={otherActions} onSelectRef={onSelectRef} />
     {firmware.error && <div className="banner" data-tone="error" role="alert"><p>{firmware.error}</p><button type="button" className="btn" data-variant="secondary" onClick={firmware.reload}>Retry</button></div>}
   </BlockerCard>
@@ -316,8 +400,9 @@ export function Package(props: PackageProps) {
   }
 
   const { groups, otherActions } = packageBlockers(checks)
+  const reconciliation = review?.simulation_reconciliation ?? review?.package?.simulation_reconciliation ?? null
   const showsBlockers = phase === 'locked' || phase === 'recheck' || (phase === 'running' && hasLivePreBuildBlockers(checks))
-  const context: BlockerContext = { ...props, review, groupedFindings, otherActions, readOnly: phase === 'running' }
+  const context: BlockerContext = { ...props, review, groupedFindings, otherActions, readOnly: phase === 'running', reconciliation, termination: failedRunTermination(project) }
   const isSummaryQuiet = phase === 'running' || phase === 'eligible' || view.state === 'blocked' || (view.state === 'idle' && isLatest)
   const summary = phase === 'running' ? 'Building…' : view.state === 'blocked' ? `${blockerCountText(releaseBlockerCount(checks))} remaining` : view.summary
 

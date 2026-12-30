@@ -10,7 +10,8 @@ import type { createApi } from './api'
 import type { ProjectReview, ReviewItem } from './engineeringReview'
 import type { FirmwareQualification } from './firmwareLive'
 import type { PackageView } from './package'
-import type { FirstArticle, Project } from './types'
+import type { FirstArticle, GateAction, JobTermination, Project, SimulationReconciliation } from './types'
+import { buildSimulationPrompt } from './checkPrompts'
 
 const row: FirmwareQualification['rows'][number] = {
   ref: 'U1', scenario: 'functional', image: 'image', status: 'missing',
@@ -406,4 +407,166 @@ it('polls serially after each read settles and stops on cleanup', async () => {
     await vi.advanceTimersByTimeAsync(10000)
     expect(read).toHaveBeenCalledTimes(2)
   } finally { vi.useRealTimers() }
+})
+
+const reconciliation = (overrides: Partial<SimulationReconciliation> = {}): SimulationReconciliation => ({
+  revision: 'r', available: true, operator_policy_state: 'configured', qualification_state: 'not_run', qualification_status: 'not_run',
+  qualification_skipped: 0, qualification_failed: 0, failed_cases: [], release_cases_total: 27, lab_matched_pass: 27, lab_matched_fail: 0,
+  lab_stale: 0, lab_missing: 0, unretained_results_count: 0, passing_assertions: 81, excluded_diagnostics: 0,
+  cases: [], changed_benches: [], prerequisites: [], release_paths: [], ...overrides,
+})
+const simulationHtml = (rec: SimulationReconciliation | null, step = skippedSimulation, extra: Partial<PackageView> = {}) =>
+  render({ review: { ...reviewOf([]), simulation_reconciliation: rec }, view: viewOf({ state: 'blocked', steps: [step], ...extra }) })
+const summaryOf = (html: string) => html.match(/id="package-summary"[^>]*>([^<]*)</)?.[1]
+
+describe('simulation evidence', () => {
+  it('shows the Lab match of every release case in one quiet line', () => {
+    const html = simulationHtml(reconciliation())
+    expect(html).toContain('data-gate-detail="lab-evidence"')
+    expect(html).toContain('data-lab-evidence="matching"')
+    expect(html).toContain('Lab: 27 of 27 match')
+    expect(html).toContain('81 assertions passed')
+    expect(html).not.toContain('not qualification')
+    expect(html).not.toContain('excluded')
+    expect(html).not.toContain('<table')
+  })
+
+  it.each([
+    ['stale and expired cases', { lab_matched_pass: 24, lab_stale: 2, unretained_results_count: 1 }],
+    ['a failed case', { lab_matched_pass: 25, lab_matched_fail: 1, lab_stale: 0 }],
+  ])('marks partial Lab evidence for %s', (_name, overrides) => {
+    expect(simulationHtml(reconciliation(overrides))).toContain('data-lab-evidence="partial"')
+  })
+
+  it('says that no Lab run matches this revision', () => {
+    const html = simulationHtml(reconciliation({ lab_matched_pass: 0, passing_assertions: 0 }))
+    expect(html).toContain('data-lab-evidence="none"')
+    expect(html).not.toContain('data-lab-evidence="matching"')
+  })
+
+  it('shows nothing extra without reconciliation or release cases', () => {
+    expect(simulationHtml(null)).not.toContain('data-gate-detail="lab-evidence"')
+    expect(simulationHtml(null)).not.toContain('id="package-release-paths"')
+    expect(simulationHtml(reconciliation({ release_cases_total: 0, lab_matched_pass: 0 }))).not.toContain('data-gate-detail="lab-evidence"')
+  })
+
+  it('lists each grouped prerequisite once, with its case count and who acts next', () => {
+    const prerequisites: SimulationReconciliation['prerequisites'] = [
+      { id: 'lab-evidence', cause: 'No passing Lab run for these cases', cases: ['power/hot'], case_count: 27, next_actor: 'editor', applies_to: 'production_only' },
+      { id: 'operator-approval', cause: 'Operator approval is not configured', cases: [], case_count: 0, next_actor: 'operator', applies_to: 'both' },
+    ]
+    const html = simulationHtml(reconciliation({ lab_matched_pass: 0, operator_policy_state: 'missing', prerequisites }), { ...skippedSimulation, skipped: [{ cause: 'Repeated', cases: ['a/1'] }] })
+    expect(html.match(/data-prerequisite="lab-evidence"/g)).toHaveLength(1)
+    expect(html).toContain('data-prerequisite="lab-evidence" data-acts="editor"')
+    expect(html).toContain('27 release cases')
+    expect(html).toContain('Next: an editor')
+    expect(html).toContain('Next: the server operator')
+    // The cause already says that the operator setup is not configured, so the fact is not repeated.
+    expect(html).not.toContain('Operator setup:')
+    expect(html).not.toContain('Repeated')
+  })
+
+  it('names the release paths of each release in a sentence, and keeps the rest folded', () => {
+    const paths: SimulationReconciliation['release_paths'] = [
+      { id: 'lab', label: 'Circuit simulation', applies_to: 'both', first_article: 'Required before package.', production: 'Required before package.' },
+      { id: 'built-board', label: 'Built-board measurements', applies_to: 'production_only', first_article: 'Deferred to post-build bench checks with owner approval.', production: 'Required before package.' },
+    ]
+    const html = simulationHtml(reconciliation({ operator_policy_state: 'missing', release_paths: paths }))
+    expect(html).toContain('<details id="package-release-paths" class="package-release-paths" data-gate-detail="release-paths">')
+    expect(html).not.toContain('<details open')
+    expect(html).toContain('<summary>First article or production</summary>')
+    expect(html).toContain('<p class="muted">Both need Circuit simulation.</p>')
+    expect(html).not.toContain('may leave')
+    expect(html).toContain('<p class="muted" data-release-path="built-board">Built-board measurements. First article: Deferred to post-build bench checks with owner approval. Production: Required before package.</p>')
+    expect(html).not.toContain('<p class="muted">Both need Built-board')
+    expect(html).toContain('Operator approval policy: not configured.')
+    expect(html).toContain('Read-only; does not change release gates.')
+  })
+
+  it('joins several names of a release path with commas and and', () => {
+    const paths: SimulationReconciliation['release_paths'] = ['A', 'B', 'C'].map(label => ({ id: label, label, applies_to: 'both', first_article: 'x', production: 'x' }))
+    expect(simulationHtml(reconciliation({ release_paths: paths }))).toContain('<p class="muted">Both need A, B and C.</p>')
+  })
+
+  it('gives a shared route its own line when the two releases need it differently', () => {
+    const paths: SimulationReconciliation['release_paths'] = [{ id: 'scope', label: 'Scope capture', applies_to: 'both', first_article: 'Bench check first.', production: 'Required before package.' }]
+    const html = simulationHtml(reconciliation({ release_paths: paths }))
+    expect(html).not.toContain('Both need')
+    expect(html).toContain('<p class="muted" data-release-path="scope">Scope capture. First article: Bench check first. Production: Required before package.</p>')
+  })
+
+  it('leaves the blocker count and the summary as they were', () => {
+    const without = render({ view: viewOf({ state: 'blocked', steps: [skippedSimulation] }) })
+    const withLab = simulationHtml(reconciliation({ lab_matched_pass: 24, lab_stale: 3, operator_policy_state: 'missing' }))
+    expect(summaryOf(withLab)).toBe(summaryOf(without))
+    expect(summaryOf(withLab)).toContain('1 blocker remaining')
+    expect(groupsIn(withLab)).toEqual(['simulation'])
+  })
+
+  it('gives the agent the counts, the stale and missing cases, the changed benches and who acts next', () => {
+    const prompt = buildSimulationPrompt('board', 'rev', skippedSimulation, reconciliation({
+      lab_matched_pass: 24, lab_stale: 2, changed_benches: ['power'], operator_policy_state: 'missing',
+      cases: [
+        { bench: 'power', corner: 'hot', status: 'stale', result_id: 'r1', passing_assertions: 0, reason: 'circuit changed' },
+        { bench: 'power', corner: 'cold', status: 'missing', result_id: null, passing_assertions: 0 },
+      ],
+      prerequisites: [{ id: 'lab-evidence', cause: 'No passing Lab run', cases: [], case_count: 27, next_actor: 'editor', applies_to: 'production_only' }],
+    }))
+    expect(prompt).toContain('24 matched by a passing Lab run')
+    expect(prompt).toContain('power/hot')
+    expect(prompt).toContain('power/cold')
+    expect(prompt).toContain('Changed benches: power')
+    expect(prompt).toContain('next: editor')
+    expect(prompt).toContain('Operator policy: missing')
+  })
+})
+
+describe('gate actions in words', () => {
+  const action = (overrides: Partial<GateAction>): GateAction => ({ step: 'pcbway_rules', code: 'evidence', action: 'Measure the rail under load.', count: 1, ...overrides })
+  const actionHtml = (...actions: GateAction[]) => render({ view: viewOf({ state: 'blocked', steps: [{ id: 'pcbway_rules', label: 'PCBWay rules', status: 'fail', detail: '' }], actions }) })
+
+  it('keeps the whole disposition sentence and folds its facts into one meta row', () => {
+    const html = actionHtml(action({ evidence_id: 'bus', responsible: 'Lee', needs: 'measurement', limit: 'Limit: 48 V peak, 0.25 A', source: 'disposition', action: 'Measure the rail under load. Keep the fuse rated for 48 V peak.' }))
+    expect(html).toContain('<p>Measure the rail under load. Keep the fuse rated for 48 V peak.</p>')
+    expect(html).toContain('data-action-needs="measurement" data-action-source="disposition"')
+    expect(html).toContain('Responsible: Lee')
+    expect(html).toContain('Needs: measurement')
+    expect(html.match(/Limit:/g)).toHaveLength(1)
+    expect(html).toContain('Limit: 48 V peak, 0.25 A')
+    expect(html).not.toContain('Finding:')
+  })
+
+  it('shows a differing finding as a quiet line, never as the limit', () => {
+    const html = actionHtml(action({ action: 'Use a rated connector.', finding: '100 V connector', source: 'finding' }))
+    expect(html).toContain('<p class="muted">Finding: 100 V connector</p>')
+    expect(html).not.toContain('Limit:')
+  })
+
+  it('reads the gate text without its machine prefix or doubled stops', () => {
+    expect(actionHtml(action({ action: 'evidence: Measure the rail.. Limit: 3 V' }))).toContain('<p>Measure the rail. Limit: 3 V</p>')
+  })
+
+  it('marks a decision without a responsible person as not assigned', () => {
+    const html = render({ view: viewOf({ state: 'blocked', actions: [action({ step: 'checks', code: 'decision', action: 'Pick a finish', source_kind: 'decision' })] }) })
+    expect(html).toContain('Not assigned')
+    expect(html).toContain('data-action-responsible=""')
+  })
+})
+
+describe('failed package run', () => {
+  const failedRun = (termination: JobTermination) => {
+    const failedProject = { ...project, jobs: [{ id: 'job', revision: 'r', kind: 'manufacturing', status: 'failed', findings: [], files: [], termination }] } as unknown as Project
+    return render({ project: failedProject, view: packageView(failedProject) })
+  }
+
+  it.each([
+    [true, 'advised'],
+    [false, 'not-advised'],
+    [undefined, 'unknown'],
+  ])('says whether a repeat helps after a timeout when retry_advised is %s', (retryAdvised, state) => {
+    const html = failedRun({ kind: 'timeout', step: 'parity.json', transient: false, retry_advised: retryAdvised })
+    expect(html).toContain(`data-gate-detail="termination" data-retry="${state}"`)
+    expect(html).toContain('parity.json')
+    expect(html).toContain('No release checks counted.')
+  })
 })
