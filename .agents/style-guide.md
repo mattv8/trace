@@ -1,7 +1,7 @@
 # Trace web style guide
 
 For each change to a user workflow, update its [public guide and screenshots](docs-style-guide.md)
-in both themes. Check labels against the running app.
+in light mode and dark mode. Check labels against the running app.
 
 Use this guide to review a change to the Trace web UI (`apps/web`). It is a review aid, not a
 replacement for the source. Mark each applicable checklist item **Pass**, **Fail** or **N/A**.
@@ -37,8 +37,7 @@ vendor's assets or branding, except the monochrome agent icons with their notice
 - Names: "Project views" holds every tab and "Add view". Tabs: "Files", "Schematic", "Layout",
   "3D View", "Components", "Nets", "BOM", "Lab", "Checks…", "Notes…". Buttons "Inspector", "Objects", "View"
   and "Update renders" are fixed; no new control may take the exact name "View", "Objects" or
-  "Inspector". The Share button's accessible name includes general access, for example
-  "Share project, Private"; `#share-trigger` omits the state until its summary loads.
+  "Inspector". Share opens from `#app-menu` → "Share project…".
 - "Lab" is a fixed tab, after "3D View" and before "Checks…"; it is not offered in "Add view".
 - "Checks…" and "Notes…" carry their counts after the name. Checks and Notes are open by default,
   closable and offered in "Add view". The Checks count is what is open and needs an action (`checksActionBadge`):
@@ -53,12 +52,12 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#update-renders`, `#layer-list`, `#display-options`, `#layout-hint`, `#layout-status`,
   `#flip-board`, `#measure-distance`, the `#package-*` ids, `#account-panel`, `#share-panel`,
   `#admin-panel`, `#admin-views`, `#account-archived`, `#share-archived-state`,
-  `#view-tabs-actions`, `#share-trigger`, `#share-access`, `#share-access-level`,
+  `#view-tabs-actions`, `#inspector-toggle`, `#viewer-render-update`, `#share-access`, `#share-access-level`,
   `#share-access-summary`, `#share-access-confirm`, `#share-copy-link`, `#share-member-picker`,
   `#share-member-options`, `#share-picker-status`, `#share-picked`, `#share-notify`, `#share-status`,
   `#share-transfer`, `#share-transfer-open`, `#share-transfer-form`, `#project-filter`,
   `#project-list-empty`, `#project-facts`, `#project-compare`, `#project-runs`,
-  `#project-revisions`, `#project-revision-list`,
+  `#project-revisions`, `#project-revision-list`, `#project-status`, `#project-status-list`,
   `#account-github-choice`, `#account-github-result`,
   `#admin-github-requests` and `#admin-github-request-list`.
 - Lab ids: `#lab-part-switch`, `#lab-firmware-part`, `#lab-circuit-part`, `#lab-new-simulation`,
@@ -192,7 +191,7 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#field-show-lab`), `#inspector-visualization` (`#visualization-shown`, the quantities, the marks, then `#field-opacity`,
   `#field-slice`, `#field-scale`), `#inspector-places`, `#inspector-impedance`, `#inspector-connections`, `#field-validity`
   (Validity and stack; `#field-limit`, `#field-limit-change`), `#route-details` (open by default when a route is active),
-  `#component-details`, `#net-details`, `#project-details`,
+  `#component-details`, `#net-details`, `#project-status`, `#project-details`,
   `#project-revisions`. `#field-places` and `#field-connections` stay inside their sections. Canvas: `#field-pad-actions`, `#camera-top`, `#camera-bottom`,
   `#camera-3d`. Lab's board: `#lab-bench-board`, `#lab-board-mode`, `#lab-open-board`; `#lab-board`
   belongs to Firmware. In Lab, `#field-name` is the select "Visualization". Lab's board and the viewers share
@@ -347,8 +346,10 @@ No fallback values inside `var()`.
   actions trays. The brand is a link with a mark and text, not a heading.
 - Project home: empty hash is replaced by `#/projects`; `#/projects` and `#/projects/` show home,
   and `#/projects/<name>` opens a project. Cards are flat, with tonal status tags overlaid in the corner.
-  For writers, actionable render status wraps the 18px tag in local `.project-render-update`;
-  viewers see static tags. On desktop that wrapper is a 28px (`--h-control`) box with negative block
+  For writers, actionable render status wraps the 18px tag in `.project-render-update`, built on the
+  `.render-update` primitive shared with `#viewer-render-update`;
+  it has no reload icon and shows a spinner only while updating.
+  Viewers see static tags. On desktop that wrapper is a 28px (`--h-control`) box with negative block
   margins; under `pointer: coarse` it is a 44px (`--h-touch`) box with lopsided padding and negative
   margins, so tags stay aligned without changing card height. Below 720px `.project-card-pills` uses
   `position: relative; z-index: 1`, keeping tags above the card's stretched link.
@@ -366,8 +367,13 @@ No fallback values inside `var()`.
   transport switch; other servers show `#onboarding-transport` and the configuration directly.
   "Copy prompt" is the first-login page's one primary button.
 - Tab strip: inset icon chips, centred in the row at 720px and wider (`1fr auto 1fr`).
-  `#view-tabs-actions` at the end holds `#share-trigger` on account servers, followed by
-  `#inspector-toggle`. It may shrink and scroll. The active tab is `--color-tab-active` with strong text
+  `#view-tabs-actions` holds `#inspector-toggle` on every tab. On Lab it also holds
+  `#lab-part-switch.lab-part-tray`, with Firmware and Circuit `.tray-chip` buttons and count badges.
+  Each count badge has `aria-hidden="true"` and accompanying `.sr-only` text, ", N runs" or ", N results".
+  `#lab-part-switch:empty` is hidden. At 720–1023px and at 719px and below,
+  `#view-tabs:has(#lab-part-switch)` adapts without clipping.
+  `#lab-header` holds only the circuit model name, when Circuit is selected and the label exists.
+  The active tab is `--color-tab-active` with strong text
   and a link-coloured icon: neutral, not a solid accent, because the accent is kept for actions.
 - Tool rail: `.icon-btn[data-size='lg']` buttons, the first BOM. Objects and View drawers stack
   beside it. Each opens with a `.pane-header`: an `h2` title (Objects with its count) and a close
@@ -375,18 +381,30 @@ No fallback values inside `var()`.
 - Inspect in project views: `#inspector` on `--color-panel`, a flex column. Only the body under its
   `.pane-header` scrolls (`scrollbar-gutter: stable`). Sections are native `details`, each with an `h2` in its
   `summary`, in this order: Simulation, Visualization, Places, Impedance of a net, Connections, Validity and stack
-  (Layout and 3D View, while a result stands), component, net, Project, Revisions. Each folds on its own; until a person
-  decides, all are open except Connections and Validity, and Project and Revisions are open only without a simulation
+  (Layout and 3D View only), component, net, Status, Project, Revisions. Inspector and the `I` shortcut
+  work on every tab, including Lab; the shortcut ignores `.lab-serial-terminal, .xterm`.
+  Each folds on its own; until a person
+  decides, all are open except Connections and Validity, and Status, Project and Revisions are open only without a simulation
   and without a selected component. Decisions are kept under `trace-inspector-sections`. A folded section says its
   value (`.inspector-section-value`), with an ellipsis where there is no room. A problem is never cut off, such as a failed check,
   fields that failed or nets without a value: it takes another line.
   "Project" (`#project-details`) holds the facts
   (`#project-facts`, with the manufacturing target in `#project-manufacturing-target`), Compare (`#project-compare`) and Runs (`#project-runs`): read-only
   `[data-run-id]` rows for the viewed
-  revision. "Open Files" appears only off the Files tab. The app bar and mobile menu show "Rev." with
-  the accessible name "Revision". Its select and Compare show at most ten revisions, newest first, with a selected
-  older revision retained. Options show a short hash and creation date and time; an unavailable
-  timestamp says "Creation time unavailable", and a timestamp not yet loaded leaves the hash alone.
+  revision. Status (`#project-status`, `#project-status-list`, `[data-status-row]`) lists the project
+  destinations, with `aria-current="true"` on the open tab or Checks stage. It reuses the `kicadPart`
+  and `packagePart` status words without redundant "Open" labels.
+  Component and net details offer "Show on Layout" (`data-inspector-jump="layout"`) when the part
+  exists and the active tab is outside Schematic, Layout, 3D View and Lab.
+  The app bar `#revision-picker` and mobile `#mobile-revision` have the accessible name "Revision"
+  without a separate visible "Rev." label. Its select and Compare show at most ten revisions, newest first, with a selected
+  older revision retained. Revisions use `Rev. N (date)`; an unavailable
+  timestamp says "Creation time unavailable", and a timestamp not yet loaded leaves the number alone.
+  Use mono for `Rev. N` and UI font for `(date)` where styled separately. Never expose full or partial
+  project revision SHAs, including copied check prompts and PackageAbout. The timestamp map covers full history.
+  `RevisionText` from `RevisionSelect.tsx` is the single shared component for mono `Rev. N` with a
+  muted parenthetical date. `checkPrompts.ts` uses the comma-separated format
+  `<project>, Rev. N (<date>)`, without nested brackets.
   Compare has a "None" option, and each select adds a disabled hint when older history is available;
   neither counts toward the ten-revision limit.
   Revisions lists the full history: its revision buttons switch views using the app bar handler, and
@@ -395,9 +413,14 @@ No fallback values inside `var()`.
 - Inspect placement: 720px to 1023px docks it beside page views (Files, Checks, tables) with no
   shadow; canvas views still overlay. At 719px and below, opening a page view closes the sheet.
 - Header status: the right end of `#app-bar` holds one notice (`RenderNotice`, in `#render-status`);
-  project views also show the project select and "Update renders" button. The button is primary only when renders are missing, out of date
-  or failed. There is no permanent connection indicator; the only connection notice is "Can't reach
+  neither it nor `#render-status-banner` shows "Renders out of date" or "No renders yet".
+  `#update-renders.app-bar-update` is a borderless `--color-active` chip with no reload icon and a spinner
+  only while updating. It is hidden when ready or idle, on older revisions and for viewers; when it
+  disappears, focus returns to `#revision-picker` or the mobile `#menu-trigger`.
+  There is no permanent connection indicator; the only connection notice is "Can't reach
   server". At 719px and below the notice moves to `#render-status-banner` under the tabs.
+  `#render-status:not(:has(.sr-only))` hides visible notices on phones while keeping `.sr-only`
+  completion announcements active for screen readers.
 - Layout shortcuts: `B` flips, `M` measures, `,` and `.` step through visible layers, Page Up and Page
   Down focus F.Cu and B.Cu outside the panels, `=` and `-` zoom.
 - Result shortcuts on Layout and 3D View, once a result has fields: `1` to `6` show a result and turn
@@ -408,6 +431,9 @@ No fallback values inside `var()`.
 - Zoom bar: `#zoom-controls`, bottom left, `max-width: calc(100% - 72px)`. The first button is Fit.
   On Layout the order is Fit, zoom out, zoom in, percent, Bottom, Measure. On 3D View with results it is
   Fit, zoom out, zoom in, Top, Bottom, 3D. With results, at 719px or less, the bar scrolls sideways when it is too long.
+- Canvas render update: `#viewer-render-update` is a `.render-update` pill inside `.viewer-canvas`,
+  matching the dashboard pills, without a reload icon and with a spinner only while updating. Guard
+  its pointer events from canvas gestures; when it disappears, restore focus to `#zoom-controls button`.
 - Field strip: `#field-strip` is docked at the foot of the viewer pane, below `[data-viewer-stage]`. It
   has a 1px top border and no shadow, and never floats over the canvas. On Layout and 3D View, the name is the button
   `#field-name`: it opens the inspector with Visualization unfolded. Below 480px of its own width the
@@ -446,11 +472,11 @@ No fallback values inside `var()`.
 `styles/primitives.css` holds `.btn` (`data-variant` primary, secondary, ghost, link), `.icon-btn`,
 `.field-quiet`, the `.menu` family, `.segmented`, `.badge`, `.banner`, `.data-table`, the `.page`
 family, `.pane-header`, `.list-row`, `.record-row`, `.meta-row`, `.kv`, `.toolbar`, `.num`,
-`.empty-state`, `.spinner`, `.progress` (a native `progress`, 4px high), `.panel`, `.panel-header`, `.details-panel`, `.record-list`, `.record`,
+`.empty-state`, `.spinner`, `.render-update`, `.progress` (a native `progress`, 4px high), `.panel`, `.panel-header`, `.details-panel`, `.record-list`, `.record`,
 `.record-actions`, `.popover`, `.info-tip`, `.prompt-text` (the `pre` of a copied prompt) and `.resize-handle` (`ResizeHandle.tsx`). A `.details-panel` is a native `details` with a
 direct `summary` and a `.details-panel-body`. Its summary draws a trailing rotating chevron that
 respects `prefers-reduced-motion`. Desk pages use `.page[data-ground='desk']`.
-The member picker uses the local class `.share-picker`; the Share button uses `.share-trigger`.
+The member picker uses the local class `.share-picker`.
 `InfoTip` (`InfoTip.tsx`) is an `.icon-btn` with the `Info` icon that opens a native `[popover]`
 note. `.popover` is the surface for any native popover and anchors to its invoker where
 `position-area` is supported. `.field-control[data-multiline]` is the multiline text field; Notes uses it for
@@ -478,7 +504,7 @@ button for its form.
 - System notes: Versions and the banner of an earlier version show the version number and a clock time, because rows that
   all say "just now" cannot be told apart. In a conflict the choices stand directly under the banner, before the field.
   When they move there, a focused Save or Cancel hands the focus to the field, not to the choice that took its place.
-- Share opens from `#share-trigger` or the app menu for every project role; only the owner
+- Share opens from the app menu for every project role; only the owner
   changes access, transfers ownership or archives.
 - Errors and one-time links appear in the panel that caused them.
 - Confirmations expand in place, state the consequence, and focus Cancel.

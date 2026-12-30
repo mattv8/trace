@@ -22,9 +22,9 @@ Ask your agent to compare the record with the current revision and the source it
 
 ## 4. Compare revisions
 
-Saving creates a new revision. Open the newest one using **Rev.** in the app bar or, on a phone, the app menu. The picker shows up to ten revisions.
+Saving creates a new revision. Use the revision picker in the app bar or, on a phone, the app menu. It shows up to ten numbered revisions with dates, for example `Rev. 1 (Dec 29, 8:18 PM)`; revision hashes are not shown.
 
-For older ones, open **Inspect → Revisions**. Select a revision to view it, or press **Compare** beside another to see what changed. Press it again to clear the comparison.
+For older ones, open **Inspect → Revisions**. Select a revision to view it, or press **Compare** beside another to see what changed. Press it again to clear the comparison. **Inspect → Status** lists project views and marks the active one.
 
 ![Inspect shows revision history and a comparison with an older revision](shot:review-revisions)
 
