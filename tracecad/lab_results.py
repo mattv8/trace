@@ -15,8 +15,10 @@ from . import lab_runs
 _LOG = logging.getLogger(__name__)
 
 MAX_REPORT = 8 * 1024 * 1024
-MAX_TOTAL = 64 * 1024 * 1024
-MAX_RESULTS = 50
+MAX_TOTAL = 256 * 1024 * 1024
+MAX_RESULTS = 128
+MAX_BULK_TOTAL = 512 * 1024 * 1024
+MAX_BULK_RESULTS = 512
 MAX_EVICTED_RESULTS = 500
 
 
@@ -53,7 +55,7 @@ def result_id(revision: str, body: str) -> str:
 
 
 def remember(store, name: str, revision: str, source: str, body: str, report: dict | None = None, *,
-             run_seconds: float | None = None) -> str | None:
+             run_seconds: float | None = None, bulk: bool = False) -> str | None:
     """Store a report and return its id, or None when it is too large to keep. `report` saves reading the body again."""
     if is_too_large(body):
         return None
@@ -64,13 +66,23 @@ def remember(store, name: str, revision: str, source: str, body: str, report: di
     path = _path(store, name)
     path.parent.mkdir(exist_ok=True)  # Never the folder of a project that is gone.
     with closing(sqlite3.connect(path, timeout=5)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
         db.execute("CREATE TABLE IF NOT EXISTS results "
-                   "(id TEXT PRIMARY KEY, revision TEXT, created REAL, source TEXT, summary TEXT, report BLOB)")
+                   "(id TEXT PRIMARY KEY, revision TEXT, created REAL, source TEXT, summary TEXT, report BLOB, "
+                   "bulk INTEGER NOT NULL DEFAULT 0)")
+        if "bulk" not in {row[1] for row in db.execute("PRAGMA table_info(results)")}:
+            db.execute("ALTER TABLE results ADD COLUMN bulk INTEGER NOT NULL DEFAULT 0")
         db.execute("CREATE TABLE IF NOT EXISTS evicted_results (id TEXT PRIMARY KEY, evicted_at REAL NOT NULL)")
-        db.execute("INSERT OR REPLACE INTO results VALUES (?, ?, ?, ?, ?, ?)",
-                   (digest, revision, time.time(), source, json.dumps(summary), zlib.compress(body.encode("utf-8"))))
+        db.execute("CREATE TABLE IF NOT EXISTS bulk_evicted_results (id TEXT PRIMARY KEY, evicted_at REAL NOT NULL)")
+        existing = db.execute("SELECT bulk FROM results WHERE id = ?", (digest,)).fetchone()
+        if bulk and existing and not existing[0]:
+            return digest
+        db.execute("INSERT OR REPLACE INTO results (id, revision, created, source, summary, report, bulk) "
+                   "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                   (digest, revision, time.time(), source, json.dumps(summary), zlib.compress(body.encode("utf-8")), bulk))
         db.execute("DELETE FROM evicted_results WHERE id = ?", (digest,))
-        evicted = _make_room(db, digest)
+        db.execute("DELETE FROM bulk_evicted_results WHERE id = ?", (digest,))
+        evicted = _make_room(db, digest, bulk)
     if evicted:
         _prune_fields(store, name)
     return digest
@@ -86,19 +98,22 @@ def _prune_fields(store, name: str) -> None:
         _LOG.warning("Fields of removed results of %s: %s", name, type(error).__name__)
 
 
-def _make_room(db: sqlite3.Connection, newest: str) -> int:
+def _make_room(db: sqlite3.Connection, newest: str, bulk: bool) -> int:
     """Remove the oldest results that are too many, those of long runs last, and return how many. The newest stays."""
-    rows = db.execute("""SELECT id, length(report) FROM results
+    rows = db.execute("""SELECT id, length(report) FROM results WHERE bulk = ?
                          ORDER BY id = ? DESC, coalesce(json_extract(summary, '$.run_seconds'), 0) > ? DESC, created DESC, rowid DESC""",
-                      (newest, lab_runs.LONG_SECONDS)).fetchall()
+                      (bulk, newest, lab_runs.LONG_SECONDS)).fetchall()
+    max_results = MAX_BULK_RESULTS if bulk else MAX_RESULTS
+    max_total = MAX_BULK_TOTAL if bulk else MAX_TOTAL
+    history = "bulk_evicted_results" if bulk else "evicted_results"
     total = evicted = 0
     for index, (old, size) in enumerate(rows):
         total += size
-        if index >= MAX_RESULTS or total > MAX_TOTAL:
-            db.execute("INSERT OR REPLACE INTO evicted_results VALUES (?, ?)", (old, time.time()))
+        if index >= max_results or total > max_total:
+            db.execute(f"INSERT OR REPLACE INTO {history} VALUES (?, ?)", (old, time.time()))
             db.execute("DELETE FROM results WHERE id = ?", (old,))
             evicted += 1
-    db.execute("DELETE FROM evicted_results WHERE id IN (SELECT id FROM evicted_results "
+    db.execute(f"DELETE FROM {history} WHERE id IN (SELECT id FROM {history} "
                "ORDER BY evicted_at DESC, rowid DESC LIMIT -1 OFFSET ?)", (MAX_EVICTED_RESULTS,))
     return evicted
 
@@ -108,9 +123,9 @@ def was_evicted(store, name: str, digest: str) -> bool:
     if not path.is_file():
         return False
     with closing(sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True, timeout=5)) as db:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'evicted_results'").fetchone():
-            return False
-        return db.execute("SELECT 1 FROM evicted_results WHERE id = ?", (digest,)).fetchone() is not None
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        return any(db.execute(f"SELECT 1 FROM {table} WHERE id = ?", (digest,)).fetchone() is not None
+                   for table in ("evicted_results", "bulk_evicted_results") if table in tables)
 
 
 def read_rows(path: Path, statement: str, values: tuple = (), timeout: float = 1) -> list[sqlite3.Row]:

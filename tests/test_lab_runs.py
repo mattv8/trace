@@ -78,6 +78,18 @@ def test_a_short_run_leaves_only_its_result(store):
     assert runs.listed(NAME) == []
 
 
+def test_bulk_order_stores_result_in_bulk_budget(store):
+    import sqlite3
+    from dataclasses import replace
+
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(replace(ordered(store, solver), bulk=True))
+    solver.finish()
+    run.finished.result(5)
+    with sqlite3.connect(lab_results._path(store, NAME)) as db:
+        assert db.execute("SELECT bulk FROM results WHERE id = ?", (run.result,)).fetchone() == (1,)
+
+
 def test_a_run_gets_a_row_after_a_second_of_work_and_says_how_far_it_is(store):
     runs, solver = runs_with(store), Solver()
     run = runs.start(ordered(store, solver))
@@ -788,7 +800,9 @@ def test_a_thread_that_breaks_after_the_result_was_stored_still_says_done(store,
     assert (run.state, run.reason) == ("done", None) and run.result in lab_results.ids(store, NAME)
 
 
-def test_results_of_long_runs_leave_last_and_the_newest_never(store):
+def test_results_of_long_runs_leave_last_and_the_newest_never(store, monkeypatch):
+    monkeypatch.setattr(lab_results, "MAX_RESULTS", 50)
+
     def add(number, seconds):
         return lab_results.remember(store, NAME, store.revision, "page", json.dumps({"x": [number]}), run_seconds=seconds)
 

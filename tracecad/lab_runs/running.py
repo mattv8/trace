@@ -539,7 +539,9 @@ class Runs:
         order = run.order
         if not rows.has_project(self.store, order.name):
             return texts.NOT_STORED
-        lab_results.remember(self.store, order.name, order.revision, order.source, body, run.report, run_seconds=run.clock.seconds())
+        options = {"bulk": True} if order.bulk else {}
+        lab_results.remember(self.store, order.name, order.revision, order.source, body, run.report,
+                             run_seconds=run.clock.seconds(), **options)
         return None
 
     @staticmethod
