@@ -144,6 +144,12 @@ def _record(root: Path, db: sqlite3.Connection, digest: str) -> dict:
             "actor": row["actor"] if row else None, "note": row["note"] if row else None}
 
 
+def pinned(store, name: str, digest: str) -> dict:
+    """Reopen an immutable snapshot for a queued solve without waiting for the mutable history index."""
+    root = _suites_dir(store, name, recover=False)
+    return {**json.loads(_blob(root, digest)), "digest": digest}
+
+
 def get_snapshot(store, name: str, digest: str, *, recover: bool = True) -> dict:
     root = _suites_dir(store, name, recover=recover)
     if not (root / "index.sqlite3").is_file():

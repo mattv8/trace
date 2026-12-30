@@ -244,7 +244,8 @@ def _replay_profile(design: dict) -> str:
 
 
 def order(store: Store, name: str, request: Run, stimulus: tuple[PinTrace, StimulusInput] | None = None, *,
-          source: str = "agent", kind: str = "lab", fault_stimulus: tuple | None = None) -> "Order":
+          source: str = "agent", kind: str = "lab", fault_stimulus: tuple | None = None,
+          pinned_suite: dict | None = None) -> "Order":
     """What the queue of Lab runs needs to know about a request. A bench of the design itself follows the time limit of
     the project; a built-in circuit and a replay keep their own short ones."""
     from .lab_runs.run import Order
@@ -260,11 +261,12 @@ def order(store: Store, name: str, request: Run, stimulus: tuple[PinTrace, Stimu
         return Order(**shared, profile=_replay_profile(design), work=lambda: _analyze_fault(design, settings, fault_stimulus))
     if stimulus is not None or design.get("simulation_spec") is None:
         return Order(**shared, profile=_profile(design)[0] if stimulus is None else _replay_profile(design),
-                     work=lambda: _analyze(design, settings, stimulus))
+                     work=lambda: _analyze(design, settings, stimulus),
+                     hosted={"type": "lab"} if stimulus is None else None)
     from .sim import diagnostic_suite
 
     # Pinned at queue time: an edit of the companion suite while the run waits changes nothing about this run.
-    suite = diagnostic_suite.current(store, name, revision)
+    suite = pinned_suite if pinned_suite is not None else diagnostic_suite.current(store, name, revision)
     diagnostic_spec, diagnostic_digest = _suite_spec(suite), suite["digest"]
     analysis = _analysis_of(design["simulation_spec"], settings, diagnostic_spec)
 
@@ -275,7 +277,8 @@ def order(store: Store, name: str, request: Run, stimulus: tuple[PinTrace, Stimu
         record = analysis != "digital" and _can_have_fields(store, name, revision, settings, diagnostic_digest)
         return _analyze(design, settings, None, allowance, record, **companion)
 
-    return Order(**shared, work=simulate, is_digital=analysis == "digital")
+    return Order(**shared, work=simulate, is_digital=analysis == "digital",
+                 hosted={"type": "lab", "diagnostic_digest": diagnostic_digest})
 
 
 def _analysis_of(spec: dict, settings: dict, diagnostic_spec: dict | None = None) -> str | None:

@@ -31,8 +31,17 @@ NOT_WRITTEN_TO_COMPARE = "The summary for simulation_result and simulation_compa
 
 
 class Unavailable(RuntimeError):
+    def __init__(self, message="The database of this project is busy. Try again in a moment."):
+        super().__init__(message)
+
+
+class WorkerUnavailable(Unavailable):
     def __init__(self):
-        super().__init__("The database of this project is busy. Try again in a moment.")
+        super().__init__("The simulation worker is unavailable. Try again in a moment.")
+
+
+class InvalidSettings(ValueError):
+    """A field-specific error safe to return before publishing a run."""
 
 
 @contextmanager

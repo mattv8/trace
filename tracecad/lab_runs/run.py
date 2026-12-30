@@ -8,16 +8,22 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from ..identity.accounting import Usage
-from ..identity.context import Principal
 from .turns import Turn
 
 if TYPE_CHECKING:
     from ..sim.allowance import Reached
 
 OPEN_STATES = frozenset({"waiting", "running"})
+
+
+class Member(Protocol):
+    """The scheduler needs only an id. A worker never receives the principal's credentials."""
+
+    @property
+    def user_id(self) -> str: ...
 
 
 @dataclass(frozen=True)
@@ -37,6 +43,7 @@ class Order:
     is_digital: bool = False
     is_private: bool = False
     on_result: Callable[[dict, str | None], None] | None = None
+    hosted: dict | None = None
 
     @property
     def is_built_in(self) -> bool:
@@ -63,7 +70,7 @@ class Clock:
 @dataclass(eq=False)
 class Run:
     order: Order
-    member: Principal | None
+    member: Member | None
     max_seconds: float | None
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     usage: Usage | None = None
