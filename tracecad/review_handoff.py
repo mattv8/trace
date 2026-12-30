@@ -143,6 +143,8 @@ def _item(item: dict) -> str:
             line += ". No record can close this; change the design and run the checks again"
         elif categories is not None and "measurement" not in categories:
             line += ". The rule also requires " + _list(categories)
+    if item.get("project_required") is True and item.get("profile_required") is None:
+        line = line.rstrip(".") + ". Required by project rule (package profile not evaluated yet)"
     return line if line.endswith("…") else line.rstrip(".") + "."
 
 

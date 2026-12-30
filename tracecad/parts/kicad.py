@@ -10,6 +10,7 @@ from datetime import date
 from pathlib import Path
 from types import MappingProxyType
 
+from tracecad.links import source_url
 from tracecad.parts.models import (
     MATCH_ORDER,
     NAME_LIMIT,
@@ -21,6 +22,7 @@ from tracecad.parts.models import (
     compare_number,
     processor_hint,
 )
+from tracecad.pin_roles import VALID_ROLES
 
 _SYMBOL = re.compile(r'^\t\(symbol "((?:[^"\\]|\\.)*)"', re.MULTILINE)
 _PROPERTY = re.compile(r'\(property\s+"((?:[^"\\]|\\.)*)"\s+"((?:[^"\\]|\\.)*)"')
@@ -41,6 +43,7 @@ FIXED_FUNCTION_LIBRARIES: frozenset[str] = frozenset((
     "Triac_Thyristor",
 ))
 _PIN = re.compile(r'\(name\s+"((?:[^"\\]|\\.)*)"')
+_PIN_OPEN = re.compile(r"\(pin\s")
 _EXTENDS = re.compile(r'\(extends\s+"((?:[^"\\]|\\.)*)"')
 _BUS = frozenset((
     "SDA", "SCL", "SCLK", "SCK", "MOSI", "MISO", "SDI", "SDO", "SDIO", "SMBCLK", "SMBDAT", "SMBALERT",
@@ -56,6 +59,7 @@ class Symbol:
     name: str
     properties: Mapping[str, str]
     marked: bool = False
+    body: str = ""
 
 
 @dataclass(frozen=True)
@@ -175,6 +179,106 @@ class Library:
     def part(self, match: _RankedMatch) -> Part:
         return _make_part(match, self.version, self.as_of)
 
+    def extract_pin_roles(self, mpn: str, footprint: str) -> dict | None:
+        matches = [match for match in self.matches(mpn)
+                   if match.kind == "exact"
+                   and match.symbol.properties.get("Footprint") == footprint]
+        if len(matches) != 1:
+            return None
+        match = matches[0]
+        part = self.part(match)
+        source = part.source_url or part.datasheet
+        if not source:
+            return None
+        try:
+            source_url(source)
+        except ValueError:
+            return None
+        symbol = match.symbol
+        library_symbol = f"{symbol.library}:{symbol.name}"
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}:[A-Za-z0-9_.+-]{1,128}", library_symbol):
+            return None
+        pins = {}
+        seen = set()
+        while True:
+            if symbol.name in seen:
+                return None
+            seen.add(symbol.name)
+            for pin in _pin_expressions(symbol.body):
+                header = re.match(r'\(pin\s+(\S+)\s+\S+', pin)
+                name = re.search(r'\(name\s+"((?:[^"\\]|\\.)*)"', pin)
+                number = re.search(r'\(number\s+"((?:[^"\\]|\\.)*)"', pin)
+                if not header or not number:
+                    return None
+                role, num = header.group(1), _unescape(number.group(1))
+                if role not in VALID_ROLES or not re.fullmatch(r"[A-Za-z0-9_.-]{1,12}", num):
+                    return None
+                item = {"role": role}
+                if name:
+                    value = _unescape(name.group(1)).strip()
+                    if value and len(value) <= 64:
+                        item["name"] = value
+                if num in pins and pins[num] != item:
+                    return None
+                pins[num] = item
+            parent = _EXTENDS.search(symbol.body)
+            if not parent:
+                break
+            name = _unescape(parent.group(1))
+            parents = [entry for entry in self.symbols if entry.library == symbol.library and entry.name == name]
+            if len(parents) != 1:
+                return None
+            symbol = parents[0]
+        if not pins or len(pins) > 256:
+            return None
+        return {"source": source, "library_symbol": library_symbol, "library_version": self.version, "pins": pins}
+
+
+def _pin_expressions(body: str):
+    """Yield balanced pin expressions without treating quoted parentheses as syntax."""
+    pos = 0
+    quoted = escaped = False
+    while pos < len(body):
+        char = body[pos]
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+            pos += 1
+            continue
+        if char == '"':
+            quoted = True
+            pos += 1
+            continue
+        if not _PIN_OPEN.match(body, pos):
+            pos += 1
+            continue
+        start = pos
+        depth, quoted, escaped = 0, False, False
+        while pos < len(body):
+            char = body[pos]
+            if quoted:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    quoted = False
+            elif char == '"':
+                quoted = True
+            elif char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if not depth:
+                    yield body[start:pos + 1]
+                    pos += 1
+                    break
+            pos += 1
+
 
 def _properties(body: str) -> Mapping[str, str]:
     return MappingProxyType({_unescape(prop.group(1)): _unescape(prop.group(2))
@@ -230,7 +334,7 @@ def _read_file(library: str, path: Path) -> list[_ParsedSymbol]:
             interface = _interface_pins(body)
             marked = bool(_STORED.search(" ".join((name, properties.get("Description", ""),
                                                    properties.get("ki_keywords", "")))))
-        entries.append(_ParsedSymbol(Symbol(library, name, properties, marked), parent, pins, interface, complete))
+        entries.append(_ParsedSymbol(Symbol(library, name, properties, marked, body), parent, pins, interface, complete))
     return entries
 
 
@@ -291,6 +395,9 @@ class KiCad:
     def search(self, part: str, limit: int) -> list[Part]:
         library = self.library()
         return [library.part(match) for match in _rank(part, library.symbols)[:limit]]
+
+    def extract_pin_roles(self, mpn: str, footprint: str) -> dict | None:
+        return self.library().extract_pin_roles(mpn, footprint)
 
 
 KICAD = KiCad()
