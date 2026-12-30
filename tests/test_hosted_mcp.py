@@ -502,7 +502,8 @@ def test_onboarding_says_firmware_emulation_is_optional():
     from tracecad.mcp_server import ONBOARDING_GUIDANCE
 
     assert "Firmware emulation is optional" in ONBOARDING_GUIDANCE
-    assert "an unresolved failed run does" in ONBOARDING_GUIDANCE
+    assert "a failed qualification run blocks" in ONBOARDING_GUIDANCE
+    assert "release_decide" in ONBOARDING_GUIDANCE
 
 
 def test_unlisted_hosted_tools_are_denied_by_default():

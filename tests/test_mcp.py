@@ -1,6 +1,4 @@
 import json
-import sys
-import types
 
 import anyio
 import pytest
@@ -32,7 +30,7 @@ def server(tmp_path, monkeypatch):
             (destination / name).write_text(name)
         return []
 
-    monkeypatch.setitem(sys.modules, "tracecad.engine", types.SimpleNamespace(generate=generate))
+    monkeypatch.setattr("tracecad.engine.generate", generate)
     return create_server(Store(tmp_path))
 
 

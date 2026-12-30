@@ -342,6 +342,37 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
     def project_review(name: str, revision: str | None = None):
         return review.read(store, jobs, name, revision)
 
+    @app.get("/api/projects/{name}/release-decisions")
+    def release_decisions_read(name: str, revision: str | None = None):
+        from . import release_decisions
+
+        if identity_db is not None:
+            project_identity.authorize(name, "read")
+        return release_decisions.read(jobs, name, revision)
+
+    @app.post("/api/projects/{name}/release-decisions")
+    async def release_decisions_write(name: str, request: Request):
+        from . import release_decisions
+
+        try:
+            data = json.loads(await limited_body(request, MAX_BODY_BYTES))
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPException(status_code=400, detail="Invalid request") from None
+        decision_keys = {"expected", "fingerprint", "item_id", "kind", "reason"}
+        withdrawal_keys = {"expected", "fingerprint", "withdraw"}
+        if (not isinstance(data, dict) or set(data) not in (decision_keys, withdrawal_keys)
+                or any(not isinstance(value, str) or not value.strip() for value in data.values())
+                or ("kind" in data and data["kind"] not in {"bypass", "risk", "false_positive", "override"})):
+            raise HTTPException(status_code=400, detail="Invalid request")
+        if identity_db is not None:
+            await run_in_threadpool(project_identity.authorize, name, "write")
+        if "withdraw" in data:
+            return await run_in_threadpool(release_decisions.withdraw, jobs, name, data["expected"],
+                                           data["fingerprint"], data["withdraw"], agent=False)
+        return await run_in_threadpool(release_decisions.decide, jobs, name, data["expected"],
+                                       data["fingerprint"], data["item_id"], data["kind"], data["reason"],
+                                       agent=False)
+
     def inspected_project(name: str, revision: str | None = None) -> dict:
         project_data = store.inspect(name, revision, include_revision_created_at=True)
         project_data["project_notes"] = project_notes.summary(store, name)
