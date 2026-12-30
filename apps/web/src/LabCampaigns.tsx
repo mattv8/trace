@@ -23,8 +23,10 @@ export function CampaignList({ campaigns, canWrite, staleRevision, busy, onRun, 
             {item.bench}, {item.corner}: <span className="badge" data-status={item.status}>{statusWords[item.status]}</span>
           </li>)}
         </ul>
-        <button type="button" className="btn" data-variant="secondary" disabled={busy} onClick={onRefresh}>Refresh progress</button>
-        {canWrite && <button type="button" className="btn" data-variant="secondary" disabled={busy || !campaign.cases.some(item => item.status === 'missing') || campaign.cases.some(item => item.status === 'running')} onClick={() => onRun(campaign.id)}>Run remaining batch</button>}
+        <div className="lab-campaign-actions">
+          <button type="button" className="btn" data-variant="secondary" disabled={busy} onClick={onRefresh}>Refresh progress</button>
+          {canWrite && <button type="button" className="btn" data-variant="secondary" disabled={busy || !campaign.cases.some(item => item.status === 'missing') || campaign.cases.some(item => item.status === 'running')} onClick={() => onRun(campaign.id)}>Run remaining batch</button>}
+        </div>
         {canWrite && staleRevision && <p className="muted">This batch uses the selected historical revision.</p>}
         {canWrite && <p className="muted">Each batch starts at most 32 cases.</p>}
       </div>

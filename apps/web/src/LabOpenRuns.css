@@ -7,6 +7,13 @@
 #lab-open-runs-more { margin: var(--space-1) var(--space-3) var(--space-1) calc(var(--space-3) + 2px); }
 .lab-open-runs { list-style: none; margin: 0; padding: 0; }
 .lab-open-run { scroll-margin-block: var(--space-3); padding: 6px var(--run-inset) var(--space-2) calc(var(--space-3) + 2px); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+#lab-result-list #lab-open-runs { border-bottom: 0; padding-bottom: 0; }
+#lab-result-list .lab-open-runs-heading { padding-right: var(--lab-list-inset-end); }
+#lab-result-list #lab-open-runs-more { margin: var(--space-1) var(--space-2); }
+#lab-result-list .lab-open-runs { display: grid; gap: var(--space-1); padding: 0 var(--lab-list-inset-end) var(--space-1) var(--space-2); }
+#lab-result-list .lab-open-run { padding: var(--space-1) var(--space-2) var(--space-2); border: 1px solid var(--color-border); border-radius: var(--radius-pane); background: var(--color-widget); }
+#lab-result-list .lab-open-run:focus-visible { outline-offset: 1px; }
+#lab-result-list .lab-open-run-action.icon-btn { margin: -4px -4px -4px 0; }
 .lab-open-run p { margin: 0; }
 .lab-open-run:not([data-run-kind='other']) { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: 'name action' 'line line' 'bar bar' 'note note' 'actions actions'; gap: var(--space-1) var(--space-3); }
 .lab-open-run[data-run-kind='ended'] { grid-template-areas: 'name action' 'note note' 'actions actions'; }
@@ -38,6 +45,7 @@
 .lab-open-run-actions { grid-area: actions; display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-1); }
 
 .lab-open-run summary { display: grid; grid-template-columns: minmax(0, 1fr) auto 16px; gap: 0 var(--space-2); align-items: center; margin: -4px calc(-1 * min(6px, var(--run-inset))) -4px -6px; padding: 4px min(6px, var(--run-inset)) 4px 6px; border-radius: var(--radius-control); cursor: pointer; list-style: none; }
+#lab-result-list .lab-open-run summary { margin: -4px -6px; padding: 4px 6px; }
 .lab-open-run summary::-webkit-details-marker { display: none; }
 .lab-open-run summary .lab-open-run-name { grid-area: auto; }
 .lab-open-run summary svg { width: 16px; height: 16px; grid-row: span 2; color: var(--color-text-secondary); rotate: -90deg; }

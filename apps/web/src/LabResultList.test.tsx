@@ -45,6 +45,9 @@ describe('LabResultList', () => {
   })
   it('shows rows, source words, badges, selected and fresh state', () => {
     const html = render({ results: [row('a', 'current', 'page'), row('b', 'current', 'agent'), row('c', 'current', 'cli')], selected: 'a', fresh: new Set(['b']) })
+    expect(html).toContain('id="lab-current-results" class="record-list lab-result-cards"')
+    expect(html).toContain('class="record lab-result-row"')
+    expect(html).toContain('class="lab-result-source"')
     expect(html).toContain('aria-current="true"')
     expect(html).toContain('data-status="info" data-variant="tag">New')
     expect(html).toContain('data-variant="count">3')
@@ -62,6 +65,8 @@ describe('LabResultList', () => {
   it('groups old revisions and opens them for an older selection', () => {
     const results = [row('old', '1234567890123456', 'page')]
     expect(render({ results })).toContain('Older revisions (1)')
+    expect(render({ results })).toContain('class="record-list lab-result-cards"')
+    expect(render({ results })).not.toContain('id="lab-current-results"')
     expect(render({ results })).toContain('<span class="mono">Rev. 1</span> (Creation time unavailable)')
     expect(render({ results })).not.toContain('123456789012')
     expect(render({ results })).not.toMatch(/id="lab-older-results" open/)
