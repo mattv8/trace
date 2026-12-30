@@ -11,6 +11,7 @@ from .campaign_manifest import MAX_CASES, MAX_MANIFEST_BYTES
 MAX_CAMPAIGNS = 32
 MAX_CHECK_BYTES = 64 * 1024
 MAX_CHECKS = 256
+MAX_SUMMARY_BYTES = 128 * 1024
 
 
 def _json(value: object) -> str:
@@ -34,6 +35,84 @@ def _checks_text(checks: list) -> str:
     return text
 
 
+def _summary_text(summary: dict | None) -> str | None:
+    if summary is None:
+        return None
+    if not isinstance(summary, dict):
+        raise ValueError("invalid summary")  # noqa: TRY004 - validation contract
+    text = _json(summary)
+
+    def reject_waveforms(value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key in {"x", "waveform", "samples"} or (
+                    key == "traces" and (
+                        isinstance(item, dict) or isinstance(item, (list, tuple))
+                        and any(isinstance(trace, (dict, list, tuple)) for trace in item)
+                    )
+                ):
+                    raise ValueError("summary contains waveform data")
+                reject_waveforms(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                reject_waveforms(item)
+
+    reject_waveforms(summary)
+    if len(text.encode()) > MAX_SUMMARY_BYTES:
+        raise ValueError("summary exceeds size limit")
+    return text
+
+
+@contextmanager
+def _readonly(path: Path):
+    db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)
+    db.row_factory = sqlite3.Row
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def _has_tables(db: sqlite3.Connection, *names: str) -> bool:
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    return all(name in tables for name in names)
+
+
+def read_case_by_result(path: Path, result_id: str) -> dict | None:
+    if not path.is_file() or not isinstance(result_id, str) or not result_id:
+        return None
+    with _readonly(path) as db:
+        if not _has_tables(db, "campaigns", "cases"):
+            return None
+        columns = {row[1] for row in db.execute("PRAGMA table_info(cases)")}
+        summary_column = "cases.summary" if "summary" in columns else "NULL"
+        row = db.execute(
+            f"SELECT campaigns.id AS campaign_id, campaigns.revision, campaigns.manifest, "
+            f"cases.ordinal, cases.status, cases.result_id, cases.checks, {summary_column} AS summary "
+            "FROM cases JOIN campaigns ON cases.campaign=campaigns.id WHERE cases.result_id=? LIMIT 1",
+            (result_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        manifest = json.loads(row["manifest"])
+        return {
+            "campaign_id": row["campaign_id"], "revision": row["revision"], "ordinal": row["ordinal"],
+            "case": manifest["cases"][row["ordinal"]], "status": row["status"], "result_id": row["result_id"],
+            "checks": json.loads(row["checks"]) if row["checks"] else None,
+            "summary": json.loads(row["summary"]) if row["summary"] else None,
+        }
+
+
+def read_manifest_readonly(path: Path, campaign_id: str) -> dict | None:
+    if not path.is_file():
+        return None
+    with _readonly(path) as db:
+        if not _has_tables(db, "campaigns"):
+            return None
+        row = db.execute("SELECT manifest FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
+        return json.loads(row["manifest"]) if row else None
+
+
 class CampaignLedger:
     DEFAULT_TIMEOUT = 30.0
 
@@ -41,24 +120,35 @@ class CampaignLedger:
         self.path = path
         self.timeout = timeout
         with self._db() as db:
-            db.executescript("""
+            # One transaction, so concurrent openers of a legacy file cannot both add the column.
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("""
                 CREATE TABLE IF NOT EXISTS campaigns (
                     id TEXT PRIMARY KEY, revision TEXT NOT NULL, manifest TEXT NOT NULL
-                );
+                )
+            """)
+            db.execute("""
                 CREATE TABLE IF NOT EXISTS cases (
                     campaign TEXT NOT NULL, ordinal INTEGER NOT NULL, status TEXT NOT NULL,
                     run_id TEXT, claimed REAL, result_id TEXT, checks TEXT,
                     PRIMARY KEY (campaign, ordinal),
                     FOREIGN KEY (campaign) REFERENCES campaigns(id)
-                );
+                )
+            """)
+            db.execute("""
                 CREATE TABLE IF NOT EXISTS used_runs (
                     campaign TEXT NOT NULL, run_id TEXT NOT NULL,
                     PRIMARY KEY (campaign, run_id),
                     FOREIGN KEY (campaign) REFERENCES campaigns(id)
-                );
-                CREATE UNIQUE INDEX IF NOT EXISTS one_running_campaign
-                    ON cases(campaign) WHERE status = 'running';
+                )
             """)
+            db.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS one_running_campaign
+                    ON cases(campaign) WHERE status = 'running'
+            """)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(cases)")}
+            if "summary" not in columns:
+                db.execute("ALTER TABLE cases ADD COLUMN summary TEXT")
 
     @contextmanager
     def _db(self):
@@ -166,24 +256,39 @@ class CampaignLedger:
                        (run_id, time.time(), id, row["ordinal"]))
             return row["ordinal"]
 
-    def finish(self, id: str, run_id: str, status: str, checks: list, result_id: str | None = None) -> None:
+    def finish(self, id: str, run_id: str, status: str, checks: list, result_id: str | None = None,
+               summary: dict | None = None) -> None:
         if status not in ("missing", "pass", "fail", "unknown"):
             raise ValueError("invalid case status")
         if result_id is not None and (not isinstance(result_id, str) or not result_id or len(result_id) > 256):
             raise ValueError("invalid result id")
         text = _checks_text(checks)
+        summary_text = _summary_text(summary)
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             if status == "missing":
-                values = (status, None, None, None, None, id, run_id)
+                values = (status, None, None, None, None, None, id, run_id)
             else:
-                values = (status, run_id, None, result_id, text, id, run_id)
+                values = (status, run_id, None, result_id, text, summary_text, id, run_id)
             changed = db.execute(
-                "UPDATE cases SET status=?, run_id=?, claimed=?, result_id=?, checks=? "
+                "UPDATE cases SET status=?, run_id=?, claimed=?, result_id=?, checks=?, summary=? "
                 "WHERE campaign=? AND run_id=? AND status='running'", values,
             ).rowcount
             if changed != 1:
                 raise ValueError("run is not active")
+
+    def stage_summary(self, id: str, run_id: str, summary: dict | None) -> None:
+        summary_text = _summary_text(summary)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE cases SET summary=? WHERE campaign=? AND run_id=? AND status='running'",
+                       (summary_text, id, run_id))
+
+    def staged_summary(self, id: str, run_id: str) -> dict | None:
+        with self._db() as db:
+            row = db.execute("SELECT summary FROM cases WHERE campaign=? AND run_id=? AND status='running'",
+                             (id, run_id)).fetchone()
+        return json.loads(row["summary"]) if row and row["summary"] else None
 
     def running(self, id: str) -> tuple[str, float] | None:
         with self._db() as db:
