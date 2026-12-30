@@ -16,6 +16,7 @@ PROBLEMS = frozenset({"kicad_unavailable", "kicad_command_failed", "missing_outp
                       "invalid_report", "parity_unavailable", "job_failed", "unknown_job"})
 FINISHED = frozenset({"ready", "partial", "failed"})
 CHECK = "finding:"
+MAX_VIOLATIONS = 50
 SHOWN_KEYS = ("severity", "code", "message", "ref", "rule_id", "routed_path", "benches")
 
 
@@ -30,9 +31,17 @@ def _time(job: dict | None) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _violation_details(findings: list[dict]) -> list[dict]:
+    """Group repeated violations and bound them, errors first."""
+    counts = Counter((finding["severity"], finding["code"], finding["message"]) for finding in findings)
+    ordered = sorted(counts.items(), key=lambda entry: entry[0][0] != "error")
+    return [{"severity": severity, "code": code, "message": message, "count": count}
+            for (severity, code, message), count in ordered[:MAX_VIOLATIONS]]
+
+
 def _kicad(jobs, name: str, job: dict | None) -> tuple[dict, list[dict]]:
     """Count only complete reports; otherwise leave violations with the job findings."""
-    result = {"state": "unknown", "erc": None, "drc": None, "parity": None,
+    result = {"state": "unknown", "erc": None, "drc": None, "parity": None, "violations": None,
               "problems": [], "job_id": job.get("id") if job else None, "finished_at": _time(job)}
     if not job:
         return result, []
@@ -53,12 +62,14 @@ def _kicad(jobs, name: str, job: dict | None) -> tuple[dict, list[dict]]:
             if not isinstance(drc[key], list):
                 raise TypeError("invalid DRC report")
         erc_findings = list(report_findings(erc))
-        drc_findings = list(report_findings(drc))
+        drc_findings = list(report_findings({key: value for key, value in drc.items() if key != "schematic_parity"}))
         parity_findings = list(report_findings({"schematic_parity": drc["schematic_parity"]}))
-        violations = erc_findings + drc_findings
+        violations = erc_findings + drc_findings + parity_findings
         if not any(finding.get("code") in {"parity_unavailable", "invalid_report"} for finding in findings):
-            counts = len(erc_findings), len(drc_findings) - len(parity_findings), len(parity_findings)
-            result.update(state="findings" if any(counts) else "clean", erc=counts[0], drc=counts[1], parity=counts[2])
+            result.update(state="findings" if violations else "clean", erc=len(erc_findings), drc=len(drc_findings),
+                          parity=len(parity_findings),
+                          violations={"erc": _violation_details(erc_findings), "drc": _violation_details(drc_findings),
+                                      "parity": _violation_details(parity_findings)})
     except (OSError, ValueError, TypeError, KeyError, RecursionError):
         pass
     if result["state"] == "unknown" and not result["problems"]:

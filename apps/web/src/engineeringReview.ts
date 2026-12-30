@@ -19,8 +19,11 @@ export interface ReviewItem {
   disposition: ReviewDisposition | null; findings: ReviewFinding[]; record: ReviewRecord | null
   footprint_source?: string
 }
+export interface KicadViolation { severity: ReviewFinding['severity']; code: string; message: string; count: number }
+export interface KicadViolations { erc: KicadViolation[]; drc: KicadViolation[]; parity: KicadViolation[] }
 export interface KicadSummary {
   state: 'clean' | 'findings' | 'unknown'; erc: number | null; drc: number | null; parity: number | null
+  violations?: KicadViolations | null
   problems: string[]; job_id: string | null; finished_at: string | null
   termination?: JobTermination
 }

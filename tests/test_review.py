@@ -171,6 +171,42 @@ def test_violation_counts_are_separate_and_not_duplicated_as_items(project):
     assert all(f["code"] != "overlap" for item in result["items"] for f in item["findings"])
 
 
+def test_violation_details_are_grouped_by_check_with_errors_first(project):
+    from tracecad.review import read
+
+    store, jobs, revision = project
+    reports(save_job(store, revision),
+            erc={"sheets": [{"violations": [{"type": "pin_open", "description": "Open pin", "severity": "warning"}]}]},
+            drc={"violations": [{"type": "silk", "description": "Clipped", "severity": "warning"},
+                                *[{"type": "overlap", "description": "Collision"}] * 2],
+                 "unconnected_items": [{"type": "unconnected_items", "description": "Missing connection"}],
+                 "schematic_parity": [{"type": "net_conflict", "description": "Wrong net"}]})
+    result = read(store, jobs, "board")
+    kicad = result["kicad"]
+    assert (kicad["erc"], kicad["drc"], kicad["parity"]) == (1, 4, 1)
+    assert kicad["violations"] == {
+        "erc": [{"severity": "warning", "code": "pin_open", "message": "Open pin", "count": 1}],
+        "drc": [{"severity": "error", "code": "overlap", "message": "Collision", "count": 2},
+                {"severity": "error", "code": "unconnected_items", "message": "Missing connection", "count": 1},
+                {"severity": "warning", "code": "silk", "message": "Clipped", "count": 1}],
+        "parity": [{"severity": "error", "code": "net_conflict", "message": "Wrong net", "count": 1}],
+    }
+    assert "Schematic parity error `net_conflict`: Wrong net" in result["handoff"]
+
+
+def test_violation_details_are_bounded_but_counts_are_not(project):
+    from tracecad.review import MAX_VIOLATIONS, read
+
+    store, jobs, revision = project
+    violations = [{"type": "overlap", "description": f"Collision {index}"} for index in range(MAX_VIOLATIONS + 5)]
+    reports(save_job(store, revision),
+            drc={"violations": violations, "unconnected_items": [], "schematic_parity": []})
+    result = read(store, jobs, "board")
+    assert len(result["kicad"]["violations"]["drc"]) == MAX_VIOLATIONS
+    assert result["kicad"]["drc"] == MAX_VIOLATIONS + 5
+    assert f"DRC: and {MAX_VIOLATIONS + 5 - 12} more" in result["handoff"]
+
+
 def test_foreign_required_evidence_is_visible(project):
     from tracecad.review import read
 

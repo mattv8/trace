@@ -230,3 +230,27 @@ def test_centered_unrotated_project_part_export_is_checked(tmp_path, missing):
         assert findings == []
     else:
         assert [item["code"] for item in findings] == ["assembly_export_mismatch"]
+
+
+@pytest.mark.parametrize(("name", "positions", "expected"), [
+    ("Project:p", "U1,0,0\n", []),
+    ("TraceArtwork:fp0123", "U1,0,0\n", []),
+    ("Project:p", "", ["assembly_export_mismatch"]),
+])
+def test_board_stored_before_fab_artwork_still_needs_its_position(tmp_path, name, positions, expected):
+    from tracecad.project_footprints import footprint_node
+
+    definition = {
+        "source": "Package drawing",
+        "courtyard": {"x": -2, "y": -2, "width": 4, "height": 4},
+        "outline": {"x": -1, "y": -1, "width": 2, "height": 2},
+        "pads": [{"number": "1", "x": -0.5, "y": 0, "width": 0.6, "height": 0.6, "shape": "rect"}],
+    }
+    node = footprint_node("p", definition, fab_artwork=False)
+    node[1] = name
+    next(item for item in node if str(item[0]) == "property")[2] = "U1"
+    board = tmp_path / "board.kicad_pcb"
+    board.write_text(f"(kicad_pcb {sexpdata.dumps(node)})")
+    (tmp_path / "position.csv").write_text("Ref,PosX,PosY\n" + positions)
+    design = {"project_footprints": {"p": definition}, "components": [{"ref": "U1", "footprint": "Project:p"}]}
+    assert [item["code"] for item in assembly_findings(design, board, tmp_path)] == expected

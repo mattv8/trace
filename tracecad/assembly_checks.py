@@ -12,6 +12,7 @@ from shapely.geometry import Point, Polygon
 from shapely.strtree import STRtree
 
 from .pcb import _courtyard
+from .project_footprints import children, uses_legacy_fab_artwork
 from .sim.parasitics.kicad import (
     PAD_SHAPES,
     pad_center,
@@ -27,17 +28,13 @@ SETUP_ALIASES = {"solder_mask_margin": "pad_to_mask_clearance",
                  "solder_paste_margin_ratio": "pad_to_paste_clearance_ratio"}
 
 
-def _children(node, name):
-    return [item for item in node if isinstance(item, list) and item and str(item[0]) == name]
-
-
 def _value(node, name, default=0.0):
-    items = _children(node, name)
+    items = children(node, name)
     return float(items[0][1]) if items else default
 
 
 def _layers(pad):
-    return {str(layer) for item in _children(pad, "layers") for layer in item[1:]}
+    return {str(layer) for item in children(pad, "layers") for layer in item[1:]}
 
 
 def _on_side(layers, side, kind):
@@ -45,7 +42,7 @@ def _on_side(layers, side, kind):
 
 
 def _reference(footprint):
-    return next((str(item[2]) for item in _children(footprint, "property")
+    return next((str(item[2]) for item in children(footprint, "property")
                  if len(item) > 2 and item[1] == "Reference"), "")
 
 
@@ -65,7 +62,7 @@ def _inherited(pad, footprint, setup, name):
 
 
 def _paste_geometry(footprint, pad, setup):
-    width, height = map(float, _children(pad, "size")[0][1:3])
+    width, height = map(float, children(pad, "size")[0][1:3])
     margin = _inherited(pad, footprint, setup, "solder_paste_margin")
     ratio = _inherited(pad, footprint, setup, "solder_paste_margin_ratio")
     paste_width = max(0.0, width + 2 * margin + 2 * ratio * width)
@@ -105,8 +102,8 @@ def _mask_findings(footprint, pads, ref, default_margin):
                 if other_index <= index:
                     continue
                 other, other_shape = openings[other_index]
-                net = _children(pad, "net")
-                other_net = _children(other, "net")
+                net = children(pad, "net")
+                other_net = children(other, "net")
                 try:
                     if (str(pad[1]) == str(other[1]) or
                             (net and other_net and net[0][1] not in (0, "") and net[0][1] == other_net[0][1])):
@@ -153,19 +150,19 @@ def _hole_findings(footprint, pads, ref, setup):
 
 def _pin_one_mark(footprint):
     try:
-        pad = next((pad for pad in _children(footprint, "pad") if len(pad) > 1 and str(pad[1]) == "1"), None)
+        pad = next((pad for pad in children(footprint, "pad") if len(pad) > 1 and str(pad[1]) == "1"), None)
         if pad is None:
             return False
-        at = _children(pad, "at")[0]
+        at = children(pad, "at")[0]
         center = Point(float(at[1]), float(at[2]))
-        size = _children(pad, "size")[0]
+        size = children(pad, "size")[0]
         reach = min(2.0, max(0.5, max(float(size[1]), float(size[2])) / 2 + 0.25))
         courtyard = _courtyard(footprint, {"x": 0, "y": 0})
         if courtyard is None:
             return False
         for item in footprint:
             if (not isinstance(item, list) or not item or str(item[0]) not in {"fp_circle", "fp_line", "fp_poly"}
-                    or _children(item, "layer") != [[sexpdata.Symbol("layer"), "F.Fab"]]):
+                    or children(item, "layer") != [[sexpdata.Symbol("layer"), "F.Fab"]]):
                 continue
             shape = drawn(item)
             if shape.length <= 2.0 and courtyard.covers(shape) and center.buffer(reach).covers(shape):
@@ -196,7 +193,7 @@ def _artifact_findings(export_dir, footprints):
             problems.append(name)
             continue
         has_pads = any(_on_side(_layers(pad), side, kind)
-                       for fp in footprints for pad in _children(fp, "pad"))
+                       for fp in footprints for pad in children(fp, "pad"))
         if not content.endswith("M02*") or (has_pads and not (
                 "%ADD" in content or re.search(r"[XY][+-]?\d+.*D0?[123]\*", content))):
             problems.append(name)
@@ -230,7 +227,7 @@ def _export_findings(design, footprints, export_dir):
     exported_board = export_dir / "board.kicad_pcb"
     if exported_board.exists():
         try:
-            footprints = _children(sexpdata.loads(exported_board.read_text()), "footprint")
+            footprints = children(sexpdata.loads(exported_board.read_text()), "footprint")
         except (OSError, ValueError, IndexError, TypeError,
                 sexpdata.ExpectClosingBracket, sexpdata.ExpectNothing, sexpdata.ExpectSExp):
             problems.append(exported_board.name)
@@ -244,12 +241,14 @@ def _export_findings(design, footprints, export_dir):
             continue
         ref = component["ref"]
         footprint = next((item for item in footprints if _reference(item) == ref), None)
-        properties = _children(footprint, "property") if footprint else []
-        visible = any(len(item) > 1 and item[1] == "Reference" and _children(item, "layer") == [[sexpdata.Symbol("layer"), "F.Fab"]]
-                      and not _children(item, "hide") for item in properties)
+        properties = children(footprint, "property") if footprint else []
+        visible = any(len(item) > 1 and item[1] == "Reference" and children(item, "layer") == [[sexpdata.Symbol("layer"), "F.Fab"]]
+                      and not children(item, "hide") for item in properties)
         has_pin_one = any(str(pad["number"]) == "1" for pad in definitions[identifier[8:]].get("pads", []))
         mark = not has_pin_one or (footprint and _pin_one_mark(footprint))
-        if (refs is not None and component.get("assembly") != "board-only" and ref not in refs) or not visible or not mark:
+        legacy = bool(footprint) and uses_legacy_fab_artwork([footprint], identifier[8:], {ref})
+        unplaced = refs is not None and component.get("assembly") != "board-only" and ref not in refs
+        if unplaced or not (legacy or (visible and mark)):
             findings.append(_finding("assembly_export_mismatch", ref, "export",
                                      f"{ref}: assembly export is missing the position, visible reference or pin-one mark."))
     return findings
@@ -258,8 +257,8 @@ def _export_findings(design, footprints, export_dir):
 def assembly_findings(design: dict, board_path: Path, export_dir: Path | None = None) -> list[dict]:
     """Report mask, plated-hole and assembly-export review findings."""
     board = sexpdata.loads(board_path.read_text())
-    footprints = _children(board, "footprint")
-    setup = next(iter(_children(board, "setup")), [])
+    footprints = children(board, "footprint")
+    setup = next(iter(children(board, "setup")), [])
     try:
         default_margin = _inherited([], [], setup, "solder_mask_margin")
     except (ValueError, IndexError, TypeError):
@@ -268,7 +267,7 @@ def assembly_findings(design: dict, board_path: Path, export_dir: Path | None = 
     for footprint in footprints:
         try:
             ref = _reference(footprint)
-            pads = _children(footprint, "pad")
+            pads = children(footprint, "pad")
             findings.extend(_mask_findings(footprint, pads, ref, default_margin))
             findings.extend(_hole_findings(footprint, pads, ref, setup))
         except (ValueError, IndexError, TypeError):

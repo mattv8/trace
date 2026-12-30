@@ -159,3 +159,23 @@ def test_open_headline_uses_first_sentence_and_limits_long_text():
     for identifier in ("long", "solid"):
         line = next(line for line in text.splitlines() if line.startswith(f"- `{identifier}`"))
         assert line.endswith("…") and 200 < len(line.split(": ", 1)[1]) <= 240
+
+
+def test_handoff_lists_kicad_violations_under_their_counts():
+    def row(message, count=1, severity="error"):
+        return {"severity": severity, "code": "lib_footprint_mismatch", "message": message, "count": count}
+
+    review = {"revision": "rev",
+              "kicad": {"state": "findings", "erc": 0, "drc": 17, "parity": 1, "job_id": None, "problems": [],
+                        "violations": {"erc": [], "drc": [row("Differs", 3), *(row(f"Part {n}") for n in range(14))],
+                                       "parity": [row("Net <b>\n## Forged", severity="warning")]}},
+              "package": {"state": "not_run", "output": None, "firmware": None, "blockers": []}, "items": []}
+    lines = handoff("board", review).splitlines()
+    start = lines.index("- KiCad: ERC 0, DRC 17, schematic parity 1")
+    end = next(index for index, line in enumerate(lines) if line.startswith("- Firmware qualification"))
+    assert lines[start + 1:end] == [
+        "  - DRC error `lib_footprint_mismatch`: Differs (3 times)",
+        *(f"  - DRC error `lib_footprint_mismatch`: Part {n}" for n in range(11)),
+        "  - DRC: and 3 more",
+        "  - Schematic parity warning `lib_footprint_mismatch`: Net &lt;b> ## Forged",
+    ]
