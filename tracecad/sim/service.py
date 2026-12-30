@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Literal
 
-from . import device_loading, evaluation, generator, models
+from . import device_loading, evaluation, generator, models, stress
 from .allowance import Allowance, Course
 from .connectivity import resolve_elements
 from .contracts import (
@@ -20,6 +20,7 @@ from .contracts import (
     validate_diagnostic_suite,
 )
 from .devices import current_limitations, known_fault, versions
+from .devices.efuse import EFUSE_MODELS, OMITTED_BEHAVIOR_NOTE, inspect_efuse_controls
 from .evaluation import DISPLAY_POINTS, Verdict, waveform_digest
 from .firmware import replay
 from .parameter_ranges import check_case_overrides, inspect_design_overrides
@@ -311,12 +312,18 @@ def _inspect(design: dict, suite: DiagnosticSuiteSpec | None, diagnostic_suite_d
         resolved[ref] = model
         if not model["verified"]:
             unverified.append(ref)
+        controls = model.get("control_pins") or inspect_efuse_controls(design, ref, component, binding, model)
+        if model["kind"] in EFUSE_MODELS:
+            diagnostics.append({"code": "OMITTED_BEHAVIOR", "ref": ref,
+                                "message": f"{ref}: {OMITTED_BEHAVIOR_NOTE}"})
         behavioral = model["kind"] in models.DEVICES or model["kind"] in {"digital", "regulator", "opamp", "comparator"}
         fidelity = "port" if model["kind"] == "port" else "behavioral" if behavioral else "spice"
         parts.append({"ref": ref, "model": model["id"], "fidelity": fidelity,
                       **{key: model[key] for key in ("digest", "source", "verified", "private", "effects")},
                       **({"state_codes": model["state_codes"]} if "state_codes" in model else {}),
                       "mpn": model.get("mpn"), "footprint": model.get("footprint"), "pins": binding["pin_map"],
+                      **({"shared_pads": binding["shared_pads"]} if binding.get("shared_pads") else {}),
+                      **({"control_pins": controls} if controls else {}),
                       "limitations": current_limitations(model)})
     board_only = {component["ref"] for component in design["components"]
                   if component.get("assembly") == "board-only"}
@@ -463,15 +470,23 @@ def _generated(compiled: dict) -> dict:
 
 def _device_provenance(design: dict, compiled: dict) -> dict:
     bindings = design["simulation_spec"]["bindings"]
-    return {
-        ref: {
+    components_by_ref = {component["ref"]: component for component in design.get("components") or ()}
+    provenance = {}
+    for ref, model in compiled["models"].items():
+        if not (((model.get("mpn") and model["kind"] in models.DEVICES)
+                 or bindings[ref].get("shared_pads") or model["kind"] in EFUSE_MODELS)
+                and not model.get("private") and not model["id"].startswith("private-")):
+            continue
+        controls = model.get("control_pins") or inspect_efuse_controls(
+            design, ref, components_by_ref.get(ref, {}), bindings[ref], model)
+        provenance[ref] = {
             "model": model["id"], "version": model["version"], "digest": model["digest"],
-            "mpn": model["mpn"], "footprint": model["footprint"], "pins": bindings[ref]["pin_map"],
+            "mpn": model.get("mpn"), "footprint": model.get("footprint"), "pins": bindings[ref]["pin_map"],
             "source": model["source"], "verified": model["verified"], "limitations": model["limitations"],
+            **({"shared_pads": bindings[ref]["shared_pads"]} if bindings[ref].get("shared_pads") else {}),
+            **({"control_pins": controls} if controls else {}),
         }
-        for ref, model in compiled["models"].items()
-        if model.get("mpn") and model["kind"] in models.DEVICES and not model.get("private") and not model["id"].startswith("private-")
-    }
+    return provenance
 
 
 def _blocked(error: ValueError, info: dict) -> dict:
@@ -605,15 +620,17 @@ def _judged(design: dict, settings: dict, suite: DiagnosticSuiteSpec | None, dia
     if case.excess:
         raise ValueError(case.excess)
     bench, corner, compiled = _compile_case(case)
+    targets = stress.prepare_stress_targets(design, bench, corner, compiled["models"])
     with _with_notes(compiled):
         if bench["analysis"] == "digital":
             wave = evaluation.digital_wave(design, bench, corner)
-            return bench, corner, compiled, evaluation.judge(bench, compiled, wave)
+            return bench, corner, compiled, evaluation.judge(bench, compiled, wave, targets)
         from .backends import ngspice
 
         plan = device_loading.plan_loading(compiled, bench, corner)
         wave, sensed = ngspice.run_sensed(compiled, bench, sensed=device_loading.sensed_vectors(plan))
-        return bench, corner, compiled, evaluation.judge(bench, compiled, wave, loading_plan=plan, sensed=sensed, corner=corner)
+        return bench, corner, compiled, evaluation.judge(
+            bench, compiled, wave, targets, loading_plan=plan, sensed=sensed, corner=corner)
 
 
 def _judged_within(allowance: Allowance, design: dict, settings: dict, record: bool, suite: DiagnosticSuiteSpec | None,
@@ -623,12 +640,13 @@ def _judged_within(allowance: Allowance, design: dict, settings: dict, record: b
     case = _prepare(design, settings, suite, diagnostic_suite_digest)
     course = Course(allowance)
     bench, corner, compiled = _compile_case(case)
+    targets = stress.prepare_stress_targets(case.design, bench, corner, compiled["models"])
     with _with_notes(compiled):
         if bench["analysis"] == "digital":
-            return bench, corner, compiled, metered.judged_digital(case.design, bench, corner, compiled, course)
+            return bench, corner, compiled, metered.judged_digital(case.design, bench, corner, compiled, course, targets)
         plan = device_loading.plan_loading(compiled, bench, corner)
         with metered.solved(compiled, _hash(compiled), bench, course, _recorded(case, compiled) if record else None,
-                            loading_plan=plan, corner=corner) as solved:
+                            targets, loading_plan=plan, corner=corner) as solved:
             return bench, corner, compiled, solved.judged()
 
 
@@ -675,11 +693,15 @@ def run(design: dict, settings: dict, allowance: Allowance | None = None, record
     coverage, diagnostics = _bench_coverage(design, info, bench, compiled["models"])
     diagnostics += check_case_overrides(design, bench, corner, compiled["models"])
     loading = list(getattr(verdict, "device_loading", ()) or ())
+    probe_summaries = getattr(verdict, "probe_summaries", [])
+    stress_advisories = getattr(verdict, "stress_advisories", [])
     return {**wave, "status": "simulated", "waveform_sha256": verdict.waveform_sha256,
             "compiled_sha256": _hash(compiled),
             "models": {ref: model["digest"] for ref, model in compiled["models"].items()},
             "device_provenance": _device_provenance(design, compiled),
-            "checks": checks, "limitations": limitations, "device_loading": loading,
+            "checks": checks, "probe_summaries": probe_summaries, "limitations": limitations,
+            "device_loading": loading,
+            **({"stress_advisories": stress_advisories} if stress_advisories else {}),
             "settings": _echo(bench, corner, settings), **_generated(compiled),
             "purpose": compiled.get("purpose", "release"), "diagnostic_suite_digest": compiled.get("diagnostic_suite_digest"),
             "coverage": coverage, "bench_elements": _bench_elements(bench, corner),

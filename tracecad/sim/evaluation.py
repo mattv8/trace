@@ -5,6 +5,7 @@ The wave of a run with an allowance is read from the file of its solver into com
 
 import hashlib
 import json
+import math
 from array import array
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, field, replace
@@ -13,7 +14,8 @@ from pathlib import Path
 from . import device_loading
 from .backends import digital, ngspice
 from .backends.plot import Plot
-from .bench import evaluate
+from .bench import _integral, _squared_integral, evaluate
+from .stress import evaluate_stress
 
 DISPLAY_POINTS = 2000
 _PIECE = 16_384  # Rows or numbers that are handled at once. No thread is held up for longer than that takes.
@@ -38,6 +40,8 @@ class Verdict:
     checks: list[dict]
     record_sha256: str | None = None
     device_loading: list[dict] = field(default_factory=list)
+    probe_summaries: list[dict] = field(default_factory=list)
+    stress_advisories: list[dict] = field(default_factory=list)
 
 
 def most_rows(columns: int, is_complex: bool, memory_bytes: int) -> int:
@@ -47,11 +51,52 @@ def most_rows(columns: int, is_complex: bool, memory_bytes: int) -> int:
     return max(0, memory_bytes - BASE_BYTES) // (columns * per_column + _COPIED_COLUMNS * _NUMBER_BYTES)
 
 
-def judge(bench: dict, compiled: dict, wave: dict, *, loading_plan: tuple[dict, ...] | list[dict] = (),
+def judge(bench: dict, compiled: dict, wave: dict, stress_targets=(), *,
+          loading_plan: tuple[dict, ...] | list[dict] = (),
           sensed: dict | None = None, corner: dict | None = None) -> Verdict:
     advisories = device_loading.evaluate_loading(loading_plan, wave["x"], sensed or {}, bench, corner or {})
     return Verdict(display(wave), len(wave["x"]), waveform_digest(wave), checks(bench, compiled, wave),
-                   device_loading=advisories)
+                   device_loading=advisories,
+                   probe_summaries=summarize_probes(bench, wave),
+                   stress_advisories=evaluate_stress(list(stress_targets), wave, bench) if stress_targets else [])
+
+
+def summarize_probes(bench: dict, wave: dict) -> list[dict]:
+    """Summarize every complete trace from the full, undisplayed waveform."""
+    x = wave.get("x", [])
+    summaries = []
+    recorded_from = (bench.get("solver") or {}).get("record_from_s", 0)
+    for trace in wave.get("traces", []):
+        values = trace["values"]
+        if not len(x) or len(x) != len(values):
+            continue
+        low = high = float(values[0])
+        low_at = high_at = float(x[0])
+        valid = True
+        for index in range(len(x)):
+            value, at = float(values[index]), float(x[index])
+            if not math.isfinite(value) or not math.isfinite(at):
+                valid = False
+                break
+            if value < low:
+                low, low_at = value, at
+            if value > high:
+                high, high_at = value, at
+        if not valid:
+            continue
+        summary = {"name": trace["name"], "unit": trace["unit"], "min": low, "max": high,
+                   "peak_abs": max(abs(low), abs(high)), "peak_to_peak": high - low,
+                   "last": float(values[-1])}
+        if len(x) > 1:
+            summary.update(min_at=low_at, max_at=high_at, window=[float(x[0]), float(x[-1])])
+            if wave.get("axis") == "s" and wave.get("engine") != "digital" and x[-1] > x[0]:
+                duration = float(x[-1] - x[0])
+                summary["mean"] = float(_integral(x, values) / duration)
+                summary["rms"] = float(math.sqrt(_squared_integral(x, values) / duration))
+        if recorded_from > 0:
+            summary["recorded_from_s"] = float(recorded_from)
+        summaries.append(summary)
+    return summaries
 
 
 def judge_plot(order: dict, is_dropped: Callable[[], bool]) -> Verdict:
@@ -59,18 +104,22 @@ def judge_plot(order: dict, is_dropped: Callable[[], bool]) -> Verdict:
     names = parsed["variables"]
     vectors = device_loading.sensed_vectors(order.get("loading_plan", []))
     sensed = {v.lower(): ngspice._column(parsed, names.index(v.lower())) for v in vectors if v.lower() in names}
-    verdict = judge(order["bench"], order["compiled"], wave, loading_plan=order.get("loading_plan", []),
-                    sensed=sensed, corner=order.get("corner"))
+    verdict = judge(order["bench"], order["compiled"], wave, order.get("stress_targets", ()),
+                    loading_plan=order.get("loading_plan", []), sensed=sensed, corner=order.get("corner"))
     return replace(verdict, record_sha256=file_digest(order["record"]) if order["record"] else None)
 
 
 def judge_digital(order: dict, reach: Callable[[float], None]) -> Verdict:
-    return judge(order["bench"], order["compiled"], digital_wave(order["design"], order["bench"], order["corner"], reach))
+    return judge(order["bench"], order["compiled"], digital_wave(order["design"], order["bench"], order["corner"], reach),
+                 order.get("stress_targets", ()))
 
 
-def plot_order(plot: Plot, compiled: dict, bench: dict, version: str, guards: list[dict], record: str | None) -> dict:
+def plot_order(plot: Plot, compiled: dict, bench: dict, version: str, guards: list[dict], record: str | None,
+               stress_targets=()) -> dict:
     """All that an evaluation needs, as JSON. `record` is the path of the record, whose digest comes with the verdict."""
-    return {"plot": asdict(plot), "compiled": {"vectors": compiled["vectors"], "models": judged_models(compiled)}, "bench": bench, "version": version, "guards": guards, "record": record}
+    return {"plot": asdict(plot), "compiled": {"vectors": compiled["vectors"], "models": judged_models(compiled)},
+            "bench": bench, "version": version, "guards": guards, "record": record,
+            **({"stress_targets": list(stress_targets)} if stress_targets else {})}
 
 
 def judged_models(compiled: dict) -> dict:

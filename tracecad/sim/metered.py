@@ -100,8 +100,9 @@ def _full_disk_ends(course: Course) -> Iterator[None]:
 
 
 @contextmanager
-def solved(compiled: dict, compiled_sha256: str, bench: dict, course: Course, recorded: list[str] | None = None, *,
-           loading_plan: tuple[dict, ...] | list[dict] = (), corner: dict | None = None) -> Iterator[Solved]:
+def solved(compiled: dict, compiled_sha256: str, bench: dict, course: Course, recorded: list[str] | None = None,
+           stress_targets=(), *, loading_plan: tuple[dict, ...] | list[dict] = (),
+           corner: dict | None = None) -> Iterator[Solved]:
     """Run the solver on one circuit, and leave a record of these further vectors in the folder of the allowance.
 
     ValueError is a fault of the circuit, Ended the end of what is allowed.
@@ -110,7 +111,8 @@ def solved(compiled: dict, compiled_sha256: str, bench: dict, course: Course, re
     with _full_disk_ends(course), tempfile.TemporaryDirectory(prefix="solver-", dir=folder) as own:
         try:
             try:
-                order = _Solver(compiled, bench, course, Path(own)).run(recorded, device_loading.sensed_vectors(loading_plan))
+                order = _Solver(compiled, bench, course, Path(own)).run(
+                    recorded, device_loading.sensed_vectors(loading_plan), stress_targets=stress_targets)
             except (KeyError, TypeError, OverflowError):
                 raise ValueError("Invalid simulation request or output") from None
             order["loading_plan"], order["corner"] = loading_plan, corner
@@ -121,12 +123,12 @@ def solved(compiled: dict, compiled_sha256: str, bench: dict, course: Course, re
             raise
 
 
-def judged_digital(design: dict, bench: dict, corner: dict, compiled: dict, course: Course) -> Verdict:
+def judged_digital(design: dict, bench: dict, corner: dict, compiled: dict, course: Course, stress_targets=()) -> Verdict:
     """A digital bench. One that turns out long moves to a process of its own, which starts from the beginning."""
     course.wait_for_turn()
 
     def short(_: threading.Event) -> Verdict:
-        return evaluation.judge(bench, compiled, evaluation.digital_wave(design, bench, corner))
+        return evaluation.judge(bench, compiled, evaluation.digital_wave(design, bench, corner), stress_targets)
 
     try:
         verdict = children.meanwhile(course, short)
@@ -136,6 +138,8 @@ def judged_digital(design: dict, bench: dict, corner: dict, compiled: dict, cour
         course.wait_for_turn()
         needed = {"components": design["components"], "simulation_spec": {"bindings": design["simulation_spec"]["bindings"]}}
         order = {"design": needed, "bench": bench, "corner": corner, "compiled": {"models": evaluation.judged_models(compiled)}}
+        if stress_targets:
+            order["stress_targets"] = list(stress_targets)
         verdict = _apart(order, course, course.allowance.memory_bytes // 4, can_pause=True,
                          take=lambda answer: course.reach(_place("s", answer["x"], end)))
     course.reach(_done("s", float(bench["duration_s"])))
@@ -188,7 +192,8 @@ class _Solver:
         self._compiled, self._bench, self._course, self._folder = compiled, bench, course, folder
         self._analysis, self._axis = bench["analysis"], ngspice.axis_unit(bench)
 
-    def run(self, recorded: list[str] | None, sensed: tuple[str, ...] | list[str] = ()) -> dict:
+    def run(self, recorded: list[str] | None, sensed: tuple[str, ...] | list[str] = (), *,
+            stress_targets=()) -> dict:
         """The order for the evaluation of the finished run."""
         if self._is_isolated:
             self._course.tick()
@@ -211,7 +216,8 @@ class _Solver:
         if is_recorded:
             (self._folder / _RECORD).replace(kept)
         self._course.reach(_done(self._axis, self._end))
-        return evaluation.plot_order(plot, self._compiled, self._bench, version, guards, str(kept) if is_recorded else None)
+        return evaluation.plot_order(plot, self._compiled, self._bench, version, guards,
+                                     str(kept) if is_recorded else None, stress_targets)
 
     @property
     def _end(self) -> float:

@@ -89,3 +89,47 @@ def test_unseen_active_design_tracks_corners_and_rejects_unmodeled_effect(tmp_pa
         assert result["checks"][1]["requirement_text"] == "junction temperature"
         assert result["coverage"]["unverified"]
         assert len(result["waveform_sha256"]) == 64
+        summary = result["probe_summaries"][0]
+        assert summary["name"] == "out"
+        assert summary["min"] == summary["max"] == summary["last"]
+        assert summary["peak_to_peak"] == 0.0
+
+
+def test_probe_summaries_cover_transient_digital_and_invalid_traces():
+    from tracecad.sim.evaluation import summarize_probes
+
+    wave = {"axis": "s", "engine": "ngspice", "x": [0, 1, 3],
+            "traces": [{"name": "unasserted", "unit": "V", "values": [0, 4, 2]},
+                       {"name": "bad", "unit": "V", "values": [0, float("nan"), 2]},
+                       {"name": "short", "unit": "V", "values": [1]}]}
+    summary, = summarize_probes({"solver": {"record_from_s": 0.5}}, wave)
+    assert summary == {"name": "unasserted", "unit": "V", "min": 0.0, "min_at": 0.0,
+                       "max": 4.0, "max_at": 1.0, "peak_abs": 4.0, "peak_to_peak": 4.0,
+                       "last": 2.0, "window": [0.0, 3.0], "recorded_from_s": 0.5,
+                       "mean": pytest.approx(8 / 3), "rms": pytest.approx(8 ** 0.5)}
+    digital, = summarize_probes({}, {**wave, "engine": "digital", "traces": wave["traces"][:1]})
+    assert "mean" not in digital and "rms" not in digital
+    assert summarize_probes({}, {**wave, "x": []}) == []
+
+
+def test_probe_summaries_support_operating_point_and_sweeps():
+    from tracecad.sim.evaluation import summarize_probes
+
+    wave = {"axis": "V", "x": [0], "traces": [{"name": "v", "unit": "V", "values": [-2]}]}
+    assert summarize_probes({}, wave) == [{"name": "v", "unit": "V", "min": -2.0, "max": -2.0,
+                                          "peak_abs": 2.0, "peak_to_peak": 0.0, "last": -2.0}]
+    swept = {**wave, "x": [0, 1], "traces": [{"name": "v", "unit": "V", "values": [-2, 3]}]}
+    summary, = summarize_probes({}, swept)
+    assert summary["window"] == [0.0, 1.0]
+    assert "mean" not in summary and "rms" not in summary
+
+
+def test_digital_run_reports_probe_summaries():
+    from test_sim_allowance import ring_design
+
+    from tracecad.sim.service import run
+
+    report = run(ring_design(100), {})
+    assert report["status"] == "simulated"
+    assert {item["name"] for item in report["probe_summaries"]} == {"a", "enable"}
+    assert all("mean" not in item and "rms" not in item for item in report["probe_summaries"])
