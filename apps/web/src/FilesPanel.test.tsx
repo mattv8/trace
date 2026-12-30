@@ -1,20 +1,166 @@
+import type { ComponentProps, ReactElement, ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { FilesPanel } from './FilesPanel'
-import { packageView } from './package'
-import type { createApi } from './api'
-import type { useFirmwareQualification } from './FirmwareExceptions'
-import type { useChips } from './useChips'
+import { packageView, type PackageView } from './package'
 import type { Job, Project } from './types'
 
 const revision = 'revision123456789'
 const job = (id: string, files: string[], jobRevision = revision): Job => ({
   id, revision: jobRevision, kind: 'render', status: 'ready', findings: [], files,
 })
+const projectWith = (jobs: Job[], history = [revision]): Project => ({ name: 'board', revision, history, design: { name: 'board', width: 40, height: 30, layers: 4, components: [] }, findings: [], jobs })
 const render = (jobs: Job[], withPackage = false, history = [revision], canWrite = true) => {
-  const project: Project = { name: 'board', revision, history, design: { name: 'board', width: 40, height: 30, layers: 4, components: [] }, findings: [], jobs }
-  return renderToStaticMarkup(<FilesPanel project={project} api={{} as ReturnType<typeof createApi>} firmware={{ qualification: null, error: '', reload: () => {} } as ReturnType<typeof useFirmwareQualification>} chips={{ state: { load: 'loading', answer: null }, actions: {} } as ReturnType<typeof useChips>} pkg={withPackage ? packageView(project) : null} requestedRevision={revision} busy={false} canWrite={canWrite} onRunPackage={() => {}} onDownload={() => {}} onSelectRef={() => {}} />)
+  const project = projectWith(jobs, history)
+  return renderToStaticMarkup(<FilesPanel project={project} pkg={withPackage ? packageView(project) : null} requestedRevision={revision} busy={false} canWrite={canWrite} onDownload={() => {}} />)
 }
+
+const view = (overrides: Partial<PackageView> = {}): PackageView => ({
+  state: 'idle', summary: '', jobId: 'package-job', steps: [], blockers: [], submissionFiles: [], reviewFiles: [], ...overrides,
+})
+const eligible = view({ state: 'eligible', submissionFiles: ['pcbway-submission.zip'], reviewFiles: ['pcbway-review.zip'] })
+type CardOptions = Partial<ComponentProps<typeof FilesPanel>>
+const panel = (options: CardOptions = {}) => <FilesPanel project={projectWith([job('design', ['pcb.svg'])])} pkg={view()} requestedRevision={revision} busy={false} canWrite onDownload={() => {}} {...options} />
+const renderCard = (options: CardOptions = {}) => renderToStaticMarkup(panel(options)).match(/<section id="files-package-card"[\s\S]*?<\/section>/)?.[0] ?? ''
+
+type ElementProps = { id?: string; children?: ReactNode; onClick?: () => void; 'data-package-file'?: string }
+/** Finds an element below the package card by expanding its hook-free components. */
+function findElement(node: ReactNode, matches: (props: ElementProps) => boolean): ReactElement<ElementProps> | undefined {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findElement(child, matches)
+      if (found) return found
+    }
+    return undefined
+  }
+  if (!node || typeof node !== 'object' || !('props' in node)) return undefined
+  const element = node as ReactElement<ElementProps>
+  if (typeof element.type === 'function') return findElement((element.type as (props: ElementProps) => ReactNode)(element.props), matches)
+  return matches(element.props) ? element : findElement(element.props.children, matches)
+}
+function click(options: CardOptions, matches: (props: ElementProps) => boolean) {
+  let tree: ReactNode
+  // FilesPanel holds state, so its own output is captured during a server render.
+  const Capture = () => { tree = FilesPanel(panel(options).props); return null }
+  renderToStaticMarkup(<Capture />)
+  const button = findElement(tree, matches)
+  expect(button).toBeDefined()
+  button?.props.onClick?.()
+}
+
+describe('PCBWay package card', () => {
+  it('is left out without a package view', () => {
+    expect(renderCard({ pkg: null })).toBe('')
+  })
+
+  it('offers only the submission download when eligible', () => {
+    const html = renderCard({ pkg: eligible })
+    expect(html).toContain('<span class="badge" data-status="pass" data-variant="tag">Ready</span>')
+    expect(html).toContain('Download pcbway-submission.zip')
+    expect(html).toContain('For operator review — independent engineering review is still required. Trace places no order.')
+    expect(html).not.toContain('Prototype only')
+    expect(html).not.toContain('pcbway-review.zip')
+    expect(html.match(/<button/g)).toHaveLength(1)
+    expect(renderCard({ pkg: eligible, disabled: true })).toContain('Download pcbway-submission.zip')
+  })
+
+  it('withholds the download without a blocker while the firmware state loads', () => {
+    const html = renderCard({ pkg: { ...eligible, submissionFiles: [], checkingFirmware: true } })
+    expect(html).toContain('<span class="badge" data-status="info" data-variant="tag">Checking…</span>')
+    expect(html).not.toContain('<button')
+  })
+
+  it('has one primary download when there are several files', () => {
+    const html = renderCard({ pkg: { ...eligible, submissionFiles: ['a.zip', 'b.zip'] } })
+    expect(html.match(/data-variant="primary"/g)).toHaveLength(1)
+    expect(html).toMatch(/data-variant="secondary"[^>]*>Download b\.zip/)
+  })
+
+  it('downloads the package from its own job', () => {
+    const onDownload = vi.fn()
+    click({ pkg: eligible, onDownload }, props => props['data-package-file'] === 'pcbway-submission.zip')
+    expect(onDownload).toHaveBeenCalledExactlyOnceWith('package-job', 'pcbway-submission.zip')
+  })
+
+  it('names the prototype limit of a first article', () => {
+    const html = renderCard({ pkg: { ...eligible, release: 'first_article', submissionFiles: ['pcbway-first-article.zip'] } })
+    expect(html).toContain('Download pcbway-first-article.zip')
+    expect(html).toContain('Prototype only — not for production.')
+  })
+
+  it('offers no action while a package is building', () => {
+    for (const options of [{ pkg: view({ state: 'running' }) }, { busy: true }, { busy: true, canBuildPackage: false }, { busy: true, pkg: eligible }]) {
+      const html = renderCard(options)
+      expect(html).toContain('<span class="badge" data-status="info" data-variant="tag">Building…</span>')
+      expect(html).not.toContain('<button')
+    }
+  })
+
+  it.each<[string, CardOptions, string]>([
+    ['a blocked gate', { pkg: view({ state: 'blocked', reviewFiles: ['pcbway-review.zip'] }) }, 'Locked'],
+    ['a closed build', { canBuildPackage: false }, 'Locked'],
+    ['blockers', { canBuildPackage: false, openBlockerCount: 3, requiresFirstArticle: true }, 'Locked</span><span id="files-package-open-count" class="muted">3 blockers'],
+    ['one blocker', { canBuildPackage: false, openBlockerCount: 1 }, 'Locked</span><span id="files-package-open-count" class="muted">1 blocker<'],
+  ])('only leads to Checks for %s', (_name, options, state) => {
+    const html = renderCard(options)
+    expect(html).toContain(`<span class="badge" data-status="fail" data-variant="tag">${state}`)
+    expect(html).toContain('id="files-open-checks"')
+    expect(html).toContain('Resolve in Checks')
+    expect(html.match(/<button/g)).toHaveLength(1)
+    expect(html.match(/data-variant="primary"/g)).toHaveLength(1)
+    expect(html).not.toContain('Build')
+    expect(html).not.toContain('pcbway-review.zip')
+  })
+
+  it('builds a production package when nothing is open', () => {
+    for (const state of ['idle', 'stale'] as const) {
+      const html = renderCard({ pkg: view({ state }), canBuildPackage: true, openBlockerCount: 2 })
+      expect(html).toContain('<span class="badge" data-status="info" data-variant="tag">Ready to build</span>')
+      expect(html).toContain('Build PCBWay package')
+      expect(html).not.toContain('disabled')
+      expect(html).not.toContain('2 blockers')
+    }
+    const onRunPackage = vi.fn()
+    click({ onRunPackage }, props => props.id === 'files-build-package')
+    expect(onRunPackage).toHaveBeenCalledExactlyOnceWith('production')
+  })
+
+  it('keeps the build in place but disabled while another job starts', () => {
+    const html = renderCard({ disabled: true })
+    expect(html).toMatch(/<button id="files-build-package"[^>]* disabled=""/)
+    expect(html).toContain('Ready to build')
+    expect(html).not.toContain('Building…')
+  })
+
+  it('disables the build with a visible reason for viewers and older revisions', () => {
+    const viewer = renderCard({ canWrite: false })
+    const older = renderCard({ project: projectWith([], ['newer-revision', revision]) })
+    for (const html of [viewer, older]) {
+      expect(html).toMatch(/<button id="files-build-package"[^>]* disabled=""[^>]*aria-describedby="files-build-disabled-reason"/)
+      expect(html).toContain('<p id="files-build-disabled-reason" class="muted">')
+    }
+    expect(viewer).toContain('Viewers cannot build packages.')
+    expect(older).toContain('Viewing an older revision.')
+  })
+
+  it('asks for the post-build sign-off before it builds a first article', () => {
+    const waiting = renderCard({ requiresFirstArticle: true })
+    expect(waiting).toContain('<span class="badge" data-status="warning" data-variant="tag">Post-build sign-off</span>')
+    expect(waiting).toContain('Review in Checks')
+    expect(waiting).not.toContain('Build PCBWay package')
+    const onRunPackage = vi.fn()
+    click({ requiresFirstArticle: true, firstArticleApproved: true, onRunPackage }, props => props.id === 'files-build-package')
+    expect(onRunPackage).toHaveBeenCalledExactlyOnceWith('first_article')
+  })
+
+  it('opens the package stage of Checks', () => {
+    for (const options of [{ canBuildPackage: false }, { requiresFirstArticle: true }]) {
+      const onOpenChecks = vi.fn()
+      click({ ...options, onOpenChecks }, props => props.id === 'files-open-checks')
+      expect(onOpenChecks).toHaveBeenCalledExactlyOnceWith('package')
+    }
+  })
+})
 
 describe('FilesPanel', () => {
   it('only suggests retry for transient stops other than timeout and exit', () => {
@@ -72,11 +218,29 @@ describe('FilesPanel', () => {
     expect(html).toMatch(/<details class="job-file-fold" data-file-group="layers"><summary>/)
   })
 
-  it('shows non-ready status and manufacturing tag in headings', () => {
-    const html = render([{ ...job('manufacture', ['board.gbr']), kind: 'manufacturing', status: 'partial' }], true)
-    const group = html.match(/<section class="job-file-group" data-file-group="manufacturing">[\s\S]*?<\/section>/)?.[0] ?? ''
-    expect(group).toContain('>Partial</span>')
-    expect(group).toContain('data-variant="tag">review only</span>')
+  it('keeps group headings to a label and count unless the source failed', () => {
+    const manufacturing = (status: Job['status']): Job => ({ ...job('manufacture', ['board.gbr', 'pcbway-review.zip']), kind: 'manufacturing', status })
+    const heading = (status: Job['status']) => render([manufacturing(status)], true).match(/data-file-group="manufacturing"><h4[^>]*>([\s\S]*?)<\/h4>/)?.[1]
+    const labelAndCount = '<span>Manufacturing</span><span class="badge" data-status="neutral" data-variant="count">1</span>'
+    expect(heading('ready')).toBe(labelAndCount)
+    expect(heading('partial')).toBe(labelAndCount)
+    expect(heading('failed')).toBe(`${labelAndCount}<span class="badge" data-status="fail">Failed</span>`)
+  })
+
+  it('leaves package archives out of the design files', () => {
+    const archives: Job = { ...job('manufacture', ['pcbway-review.zip', 'pcbway-submission.zip', 'pcbway-first-article.zip']), kind: 'manufacturing', status: 'partial' }
+    const html = render([archives, job('design', ['pcb.svg'])], true)
+    expect(html).not.toContain('pcbway-')
+    expect(html).not.toContain('data-file-group="manufacturing"')
+    expect(html).toContain('data-file-name="pcb.svg"')
+    expect(render([archives], true)).toContain('No files available.')
+  })
+
+  it('stacks its panels in one column without resize handles', () => {
+    const html = renderToStaticMarkup(panel())
+    expect(html.indexOf('id="files-package-card"')).toBeLessThan(html.indexOf('id="job-history"'))
+    expect(html).not.toContain('role="separator"')
+    expect(html).not.toContain('id="package-panel"')
   })
 
   it('combines fallback and pending without suggesting another run', () => {

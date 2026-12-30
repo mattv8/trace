@@ -1,5 +1,6 @@
+import type { ChecksStage } from './checksBadge'
 import { relativeTime } from './labRuns'
-import { packageStateBadge } from './package'
+import { blockerCountText, packageStatus, packageStatusBadges } from './package'
 import type { PackageView } from './package'
 import type { RoutedPathResult } from './types'
 
@@ -35,12 +36,13 @@ export type Tone = 'pass' | 'fail' | 'warning' | 'info' | 'neutral'
 export interface Tag { tone: Tone; word: string }
 export type ReviewGroupId = ReviewNeeds | 'unassigned' | 'resolved'
 export interface ReviewGroup { id: ReviewGroupId; heading: string; items: ReviewItem[] }
-export interface SummaryPart { tone: Tone; word: string; details: string[]; showsFindings: boolean }
+export interface SummaryPart { tone: Tone; word: string; details: string[] }
 export interface Sentence { before: string; revision: string; after: string }
 export interface ChangeLine { label: 'Added' | 'Removed' | 'Changed' | 'Also'; refs: string[]; more: number; isOnBoard: boolean; text: string }
 
-export const SEPARATE_RESULTS = 'These are three separate results. Clean KiCad checks do not complete the engineering review, and the review does not release the package.'
 export const STILL_REQUIRED = 'Independent engineering review is still required.'
+
+const CHECKS_STAGES: ChecksStage[] = ['kicad', 'review', 'package']
 
 const headings: Record<ReviewGroupId, string> = {
   'built-board': 'Needs the built board',
@@ -55,10 +57,9 @@ export function itemName(item: ReviewItem): string { return isCheckItem(item) ? 
 export function groupOf(item: ReviewItem): ReviewGroupId {
   return item.state === 'resolved' ? 'resolved' : isCheckItem(item) ? 'design' : item.disposition?.needs ?? 'unassigned'
 }
-export function groupHeading(id: ReviewGroupId): string { return headings[id] }
 export function reviewGroups(items: ReviewItem[]): ReviewGroup[] {
   return groupOrder.map(id => ({
-    id, heading: groupHeading(id),
+    id, heading: headings[id],
     items: items.filter(item => groupOf(item) === id).sort((a, b) =>
       Number(b.findings.some(finding => finding.severity === 'error')) - Number(a.findings.some(finding => finding.severity === 'error'))),
   })).filter(group => group.items.length)
@@ -86,16 +87,16 @@ export function shownItem(items: ReviewItem[], chosen: string | null): ReviewIte
 export function whySentence(item: ReviewItem): Sentence {
   const plain = (before: string): Sentence => ({ before, revision: '', after: '' })
   if (item.state === 'resolved') return item.resolution
-    ? { before: 'Resolved in ', revision: item.resolution.revision.slice(0, 12), after: '.' }
+    ? { before: 'Resolved in revision ', revision: item.resolution.revision.slice(0, 12), after: '.' }
     : plain('')
   switch (item.why) {
     case 'reopened': return item.resolution
-      ? { before: 'Last resolved in ', revision: item.resolution.revision.slice(0, 12), after: item.resolution.same_text ? ' with the same text and source.' : ' with another text or source.' }
+      ? { before: 'Last resolved in revision ', revision: item.resolution.revision.slice(0, 12), after: item.resolution.same_text ? ' with the same text and source.' : ' with a different text or source.' }
       : plain('')
-    case 'not_resolved': return plain(item.history_complete ? 'Recorded, never resolved.' : 'Recorded. Part of the history could not be read, so an earlier resolution may be missing here.')
-    case 'missing': return plain('No record yet. The checks ask for one.')
-    case 'refused': return plain(`The record is resolved, but it does not count: ${item.refusal}.`)
-    case 'finding': return plain('Raised by a check on the design.')
+    case 'not_resolved': return plain(item.history_complete ? 'This item has a record, but nobody has resolved it yet.' : 'This item has a record, but part of its history could not be read. An earlier resolution may be missing here.')
+    case 'missing': return plain('A check asks for a record, and there is none yet.')
+    case 'refused': return plain(`The record is marked as resolved, but it does not count: ${item.refusal}.`)
+    case 'finding': return plain('A design check reported this.')
     default: return plain('')
   }
 }
@@ -129,32 +130,47 @@ function categoryList(categories: string[]): string {
   const named = categories.map(category => `a ${category}`)
   return named.length < 2 ? named[0] ?? '' : `${named.slice(0, -1).join(', ')} or ${named[named.length - 1]}`
 }
+/** The voltage and current that evidence must stay within, or an empty text without limits. */
+export function limitsText({ limits }: ReviewItem): string {
+  const voltage = limits?.max_voltage_v
+  const current = limits?.max_current_a
+  return [voltage != null ? `${voltage} V` : '', current != null ? `${current} A` : ''].filter(Boolean).join(' and ')
+}
 export function closing(item: ReviewItem): { isUnruled: boolean; text: string } | null {
   if (item.state === 'resolved') return null
   const physical = item.disposition?.needs === 'built-board' || item.record?.result === 'fail'
   if (physical) {
-    let text = 'A sourced physical measurement with explicit pass/fail and a passing result is required.'
-    if (item.record?.result === 'fail') text += ' Use a new source after the failure.'
+    let text = 'A physical measurement with a source and an explicit pass or fail. The result must be a pass.'
+    if (item.record?.result === 'fail') text += ' The last measurement failed, so the next one needs a new source.'
     if (item.accepts?.length === 0) text += ' No record can close this. Change the design, then run the checks again.'
     else if (item.accepts && !item.accepts.includes('measurement')) text += ` The rule also requires ${categoryList(item.accepts)}.`
-    const limits = item.limits ? [item.limits.max_voltage_v != null ? `${item.limits.max_voltage_v} V` : '', item.limits.max_current_a != null ? `${item.limits.max_current_a} A` : ''].filter(Boolean) : []
-    if (limits.length) text += ` It must be within ${limits.join(' and ')}.`
-    if (item.required) text += ' The package requires it.'
+    const limits = limitsText(item)
+    if (limits) text += ` It must be within ${limits}.`
+    if (item.required) text += ' The release package requires it.'
     if (item.reopens) text += ' Trace reopens it when the design changes.'
     return { isUnruled: false, text }
   }
   if (item.accepts?.length === 0) return { isUnruled: false, text: 'No record can close this. Change the design, then run the checks again.' }
   const isUnruled = item.accepts === null && !item.required && !item.reopens
-  if (isUnruled) return { isUnruled, text: 'Any kind of evidence. No rule limits this record, and Trace does not reopen it when the design changes.' }
+  if (isUnruled) return { isUnruled, text: 'Any kind of evidence can close this. No rule limits the record, and Trace does not reopen it when the design changes.' }
   let text: string
-  if (item.accepts === null) text = item.required ? 'A sourced record. The package requires it.' : 'A sourced record of any kind.'
+  if (item.accepts === null) text = item.required ? 'Any record with a source. The release package requires it.' : 'Any record with a source.'
   else {
-    const limits = item.limits ? [item.limits.max_voltage_v != null ? `${item.limits.max_voltage_v} V` : '', item.limits.max_current_a != null ? `${item.limits.max_current_a} A` : ''].filter(Boolean) : []
-    text = `Only ${categoryList(item.accepts)}${limits.length ? `, within ${limits.join(' and ')}` : ''}.`
-    if (item.required) text += ' The package requires it.'
+    const limits = limitsText(item)
+    text = `Only ${categoryList(item.accepts)}${limits ? `, within ${limits}` : ''}.`
+    if (item.required) text += ' The release package requires it.'
   }
   if (item.reopens) text += ' Trace reopens it when the design changes.'
   return { isUnruled: false, text }
+}
+/** One line on what closes an open item. closing() has the full rule. */
+export function closeHint(item: ReviewItem): string {
+  const noRecordCanClose = isCheckItem(item) || item.accepts?.length === 0
+  if (noRecordCanClose) return 'Closes with a design fix'
+  const needs = item.disposition?.needs
+  const onlyMeasurement = item.accepts?.length === 1 && item.accepts[0] === 'measurement'
+  if (needs === 'measurement' || needs === 'built-board' || item.record?.result === 'fail' || onlyMeasurement) return 'Closes with a physical measurement'
+  return item.accepts === null ? 'Closes with a sourced record' : 'Closes with a sourced decision'
 }
 export function findingText(item: ReviewItem, finding: ReviewFinding): string {
   return item.record && finding.message === item.record.text ? 'The record below is open.' : finding.message
@@ -164,7 +180,7 @@ export function httpsSource(source: string | null): string | null {
   try { return new URL(source).protocol === 'https:' ? source : null } catch { return null }
 }
 function unloaded(status: ReviewStatus): SummaryPart {
-  return { tone: 'neutral', word: status === 'error' ? 'Unknown' : 'Loading…', details: [], showsFindings: false }
+  return { tone: 'neutral', word: status === 'error' ? 'Unknown' : 'Loading…', details: [] }
 }
 export function terminationReason(term: JobTermination): string {
   if (term.kind === 'memory') return 'memory limit'
@@ -173,35 +189,59 @@ export function terminationReason(term: JobTermination): string {
   if (term.kind === 'signal') return `signal ${term.signal ?? ''}`.trim()
   return `exit code ${term.exit_code ?? ''}`.trim()
 }
-export function kicadPart({ review, status, running, now }: { review: ProjectReview | null; status: ReviewStatus; running: boolean; now: Date }): SummaryPart {
-  if (running) return { tone: 'info', word: 'Running…', details: [], showsFindings: false }
+/** Up and down work too, because the tabs stack on a narrow page. */
+const STAGE_STEPS: Partial<Record<string, number>> = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }
+/** The stage that a key pressed on a stage tab moves to, or null for a key that moves nowhere. */
+export function stageForKey(current: ChecksStage, key: string): ChecksStage | null {
+  if (key === 'Home') return CHECKS_STAGES[0]
+  if (key === 'End') return CHECKS_STAGES[CHECKS_STAGES.length - 1]
+  const step = STAGE_STEPS[key]
+  if (!step) return null
+  return CHECKS_STAGES[(CHECKS_STAGES.indexOf(current) + step + CHECKS_STAGES.length) % CHECKS_STAGES.length]
+}
+interface KicadState { review: ProjectReview | null; status: ReviewStatus; running: boolean; now: Date }
+function nativeKicadPart({ review, status, running, now }: KicadState): SummaryPart {
+  if (running) return { tone: 'info', word: 'Running…', details: [] }
   if (!review) return unloaded(status)
   const { kicad } = review
   if (kicad.state === 'unknown') {
-    if (kicad.termination) return { tone: 'warning', word: 'Unknown', details: [`KiCad stopped: ${terminationReason(kicad.termination)}`, 'ERC, DRC and parity not known'], showsFindings: false }
-    if (!kicad.job_id && !kicad.problems.length) return { tone: 'neutral', word: 'Not run', details: ['Run checks to get ERC, DRC and schematic parity.'], showsFindings: false }
-    return { tone: 'warning', word: 'Unknown', details: kicad.problems.slice(0, 1), showsFindings: true }
+    if (kicad.termination) return { tone: 'warning', word: 'Unknown', details: [`KiCad stopped: ${terminationReason(kicad.termination)}`, 'ERC, DRC and parity not known'] }
+    if (!kicad.job_id && !kicad.problems.length) return { tone: 'neutral', word: 'Not run', details: ['Run checks to get ERC, DRC and schematic parity.'] }
+    return { tone: 'warning', word: 'Unknown', details: kicad.problems.slice(0, 1) }
   }
   const counts = [kicad.erc, kicad.drc, kicad.parity]
   const details = counts.map((count, index) => `${['ERC', 'DRC', 'Parity'][index]} ${count ?? 'unknown'}`)
   const age = relativeTime(kicad.finished_at, now)
   if (age) details.push(age)
   const total = counts.reduce<number>((sum, count) => sum + (count ?? 0), 0)
-  return { tone: kicad.state === 'clean' ? 'pass' : 'warning', word: kicad.state === 'clean' ? 'Clean' : `${total} ${total === 1 ? 'finding' : 'findings'}`, details, showsFindings: kicad.state === 'findings' || kicad.problems.length > 0 }
+  return { tone: kicad.state === 'clean' ? 'pass' : 'warning', word: kicad.state === 'clean' ? 'Clean' : `${total} ${total === 1 ? 'finding' : 'findings'}`, details }
+}
+/** KiCad's own results together with the design findings listed below them, so that Clean never stands above an error. */
+export function kicadPart({ errorFindingCount, findingCount, ...state }: KicadState & { errorFindingCount: number; findingCount: number }): SummaryPart {
+  const native = nativeKicadPart(state)
+  if (!findingCount) return native
+  const noun = findingCount === 1 ? 'finding' : 'findings'
+  const isClean = !state.running && state.review?.kicad.state === 'clean'
+  if (!isClean) return { ...native, details: [...native.details, `${findingCount} ${noun} listed`] }
+  const details = [...native.details, `${findingCount} design ${noun}`]
+  return errorFindingCount ? { tone: 'fail', word: `${errorFindingCount} ${errorFindingCount === 1 ? 'error' : 'errors'}`, details } : { ...native, details }
 }
 export function reviewPart(review: ProjectReview | null, status: ReviewStatus): SummaryPart {
   if (!review) return unloaded(status)
   const open = review.items.filter(item => item.state === 'open')
   const resolved = review.items.length - open.length
-  if (!open.length) return { tone: resolved ? 'pass' : 'neutral', word: resolved ? 'All resolved' : 'Nothing to review', details: [STILL_REQUIRED], showsFindings: false }
+  if (!open.length) return { tone: resolved ? 'pass' : 'neutral', word: resolved ? 'All resolved' : 'Nothing to review', details: [STILL_REQUIRED] }
   const unassigned = open.filter(item => !item.disposition && !isCheckItem(item)).length
-  return { tone: 'warning', word: `${open.length} open`, details: [`${resolved} resolved`, unassigned ? `${unassigned} not assigned` : 'All assigned'], showsFindings: false }
+  return { tone: 'warning', word: `${open.length} open`, details: [`${resolved} resolved`, unassigned ? `${unassigned} not assigned` : 'All assigned'] }
 }
-export function packagePart(view: PackageView | null): SummaryPart & { output: 'submission' | 'first article' | 'review only' | null } {
+/** Steps that may stay out of a package without anything missing from it. */
+const UNCOUNTED_WHEN_SKIPPED: ReadonlySet<string> = new Set(['firmware', 'submission_package'])
+export interface PackageProgress { blockerCount: number; isStarting?: boolean; awaitsApproval?: boolean }
+export function packagePart(view: PackageView | null, { blockerCount, isStarting = false, awaitsApproval = false }: PackageProgress): SummaryPart & { output: 'submission' | 'first article' | null } {
   if (!view) return { ...unloaded('loading'), output: null }
   const firstArticle = view.release === 'first_article' || view.submissionFiles.includes('pcbway-first-article.zip')
-  const output = view.submissionFiles.length ? firstArticle ? 'first article' : 'submission' : view.reviewFiles.length ? 'review only' : null
-  const notRun = view.state === 'running' ? 0 : view.steps.filter(step => step.status === 'skipped').length
-  const actions = view.actions?.length ?? view.blockers.length
-  return { ...packageStateBadge(view.state), output, details: [...(actions ? [`${actions} ${actions === 1 ? 'action' : 'actions'}`] : []), ...(notRun ? [`${notRun} not run`] : [])], showsFindings: false }
+  const output = view.submissionFiles.length ? firstArticle ? 'first article' : 'submission' : null
+  const notRun = view.state === 'running' ? 0 : view.steps.filter(step => step.status === 'skipped' && !UNCOUNTED_WHEN_SKIPPED.has(step.id)).length
+  const status = packageStatus({ view, isStarting, isLocked: blockerCount > 0, awaitsApproval })
+  return { ...packageStatusBadges[status], output, details: [...(blockerCount ? [blockerCountText(blockerCount)] : []), ...(notRun ? [`${notRun} ${notRun === 1 ? 'step' : 'steps'} not run`] : [])] }
 }

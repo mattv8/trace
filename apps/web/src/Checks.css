@@ -4,12 +4,11 @@
 .board-candidate { padding-block: var(--space-2); overflow-wrap: anywhere; }
 .board-candidate + .board-candidate { border-top: 1px solid var(--color-border); }
 .board-candidate-line { margin: var(--space-1) 0; }
-#checks-mode { margin-inline-end: var(--space-5); }
-.checks-toolbar-panel { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); padding: var(--space-2) var(--space-3); flex: none; }
+.checks-findings-header { height: auto; min-height: var(--h-titlebar); flex-wrap: wrap; justify-content: flex-start; gap: var(--space-2) var(--space-3); padding: var(--space-1) var(--space-3); font-weight: 400; }
+.checks-findings-header > .btn { margin-inline-start: auto; }
 #checks-filters { min-width: 0; max-width: 100%; overflow-x: auto; }
 .checks-search { min-width: 0; width: 220px; max-width: 100%; }
-.checks-toolbar-actions { margin-inline-start: auto; display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); }
-.checks-readonly-note { flex-basis: 100%; }
+.checks-readonly-note { flex-basis: 100%; margin: 0; }
 .checks-findings-panel { padding: 0; gap: 0; overflow: hidden; flex: 1; min-height: 260px; display: flex; flex-direction: column; container-type: inline-size; }
 .checks-rule-toggle { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-2) var(--space-3); }
 .checks-master-detail { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
@@ -24,7 +23,7 @@
 #checks-scroll .empty-state { padding: var(--space-3); }
 .finding-severity { width: 90px; }
 .finding-severity, .finding-rule, .finding-body, .finding-reports { vertical-align: baseline; }
-.checks-summary, #checks-handoff { flex: none; }
+.checks-summary, #checks-panel > #package-panel { flex: none; }
 #design-notes { flex: none; }
 #design-notes[open] .details-panel-body { max-height: var(--checks-notes-height); overflow-y: auto; }
 #checks-panel[data-notes-resized='true'] #design-notes[open] .details-panel-body { height: var(--checks-notes-height); }
@@ -45,8 +44,6 @@ tr[data-route-rule]:focus { outline: 2px solid var(--color-focus); outline-offse
   .checks-rules, .checks-rules[data-expanded='true'] { display: block; max-height: none; border-inline-end: 1px solid var(--color-border); }
 }
 @media (max-width: 719px) {
-  #checks-mode { display: flex; flex: 1 1 100%; margin-inline-end: 0; }
-  #checks-mode > button { flex: 1; }
   .checks-findings-panel { min-height: min(480px, 80cqh); }
   #design-notes-resize { display: none; }
   .checks-search { width: 100%; }

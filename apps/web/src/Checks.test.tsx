@@ -1,9 +1,14 @@
+import type { ComponentProps } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { createApi } from './api'
 import { Checks, summarizeRules } from './Checks'
 import { Inspector } from './EditorShell'
+import type { ProjectReview, ReviewItem } from './engineeringReview'
+import { createTestPage } from './reactTestPage'
 import { formatMm } from './routedPathUi'
-import type { Finding, RoutedPathResult } from './types'
+import type { Finding, Project, RoutedPathResult } from './types'
 import type { PackageView } from './package'
 import type { EngineeringReviewState } from './useEngineeringReview'
 
@@ -14,7 +19,25 @@ const group = (code: string, severity: Finding['severity'], count = 1, message =
 
 const noReview: EngineeringReviewState = { status: 'loading', review: null, retry: () => {}, chosen: null, choose: () => {} }
 const idlePackage: PackageView = { state: 'idle', summary: 'Not run', jobId: '', steps: [], blockers: [], submissionFiles: [], reviewFiles: [] }
-const handlers = { busy: false, running: false, onRun: () => {}, onPackage: () => {}, onSelect: () => {}, onShowRoute: () => {} }
+const handlers = { busy: false, running: false, onRun: () => {}, onSelect: () => {}, onShowRoute: () => {} }
+const project = { name: 'board', revision: 'abc', history: ['abc'], jobs: [], findings: [], design: { components: [] } } as unknown as Project
+const packageProps = {
+  project, projectName: 'board', revision: 'abc', requestedRevision: 'abc', pkg: idlePackage,
+  api: { firstArticle: () => new Promise(() => {}) } as unknown as ReturnType<typeof createApi>,
+  firmware: { qualification: null, error: '', reload: () => {} },
+}
+const reviewItem = (id: string, overrides: Partial<ReviewItem> = {}): ReviewItem => ({
+  id, label: id, state: 'open', why: 'not_resolved', refusal: null, resolution: null, history_complete: true, accepts: null,
+  limits: null, reopens: false, required: false, disposition: null, findings: [], record: null, ...overrides,
+})
+const loadedReview = (items: ReviewItem[], state: ProjectReview['kicad']['state'] = 'clean'): EngineeringReviewState => ({
+  ...noReview, status: 'ready', review: {
+    revision: 'abc', items, handoff: '# Handoff',
+    kicad: { state, erc: 0, drc: 0, parity: 0, problems: [], job_id: null, finished_at: null },
+    package: { state: 'not_run', output: null, firmware: null, steps: [], blockers: [], job_id: null, finished_at: null },
+  },
+})
+const selectedStage = (html: string) => html.match(/id="checks-stage-(\w+)" aria-selected="true"/)?.[1]
 const geometry = { segments: [{ from_mm: [0, 0] as [number, number], to_mm: [5, 0] as [number, number], layer: 'F.Cu', width_mm: 0.2 }], vias: [], pads: [] }
 const routed = (changes: Partial<RoutedPathResult> = {}): RoutedPathResult => ({
   rule_id: 'decouple', from_pad: 'U17.3', to_pad: 'C33.1', net: 'VDD', status: 'fail', reason: null,
@@ -26,7 +49,7 @@ const routedGroup = (route: RoutedPathResult, message = 'Routed path too long') 
   count: 1,
 })
 const renderRoutes = (groups: ReturnType<typeof routedGroup>[], revision = 'abcdef123456789') => renderToStaticMarkup(
-  <Checks {...handlers} groups={groups} revision={revision} pkg={null} review={noReview} initialMode="findings" />)
+  <Checks {...handlers} groups={groups} revision={revision} pkg={null} review={noReview} initialRouteRule="decouple" />)
 
 it('formats millimetres to two decimal places without trailing zeroes', () => {
   expect([12.3456789, 37.300000000000004, 10].map(formatMm)).toEqual(['12.35', '37.3', '10'])
@@ -57,9 +80,10 @@ describe('summarizeRules', () => {
 })
 
 describe('Checks', () => {
-  it('keeps the findings hooks, the toolbar and the notes in Findings mode', () => {
-    const html = renderToStaticMarkup(<Checks {...handlers} groups={[group('open_decision', 'warning', 2)]} notes={['A note']} pkg={idlePackage} review={noReview} initialMode="findings" />)
-    for (const id of ['checks-panel', 'checks-toolbar', 'checks-filters', 'checks-count', 'checks-findings-panel', 'checks-rules', 'finding-table', 'finding-list']) {
+  it('keeps the findings hooks and the notes in the KiCad stage', () => {
+    const html = renderToStaticMarkup(<Checks {...handlers} groups={[group('open_decision', 'error', 2)]} notes={['A note']} pkg={idlePackage} review={noReview} />)
+    expect(selectedStage(html)).toBe('kicad')
+    for (const id of ['checks-panel', 'checks-findings-header', 'checks-filters', 'checks-count', 'checks-findings-panel', 'checks-rules', 'finding-table', 'finding-list']) {
       expect(html).toContain(`id="${id}"`)
     }
     expect(html).toContain('id="checks-title" class="page-title sr-only"')
@@ -67,32 +91,71 @@ describe('Checks', () => {
     expect(html).toContain('id="checks-master-detail"')
     expect(html).toContain('>Reports</th>')
     expect(html).toContain('Design and job findings for this revision. Identical findings share a row.')
-    expect(html).toContain('class="finding" data-finding-code="open_decision" data-severity="warning"')
+    expect(html).toContain('class="finding" data-finding-code="open_decision" data-severity="error"')
     expect(html).toContain('<details id="design-notes" class="details-panel">')
     expect(html).toContain('<summary>Board notes <span')
     expect(html).not.toContain('Design notes')
+    expect(html).toMatch(/data-variant="secondary" type="button">Run checks</)
   })
 
-  it('opens on the review and keeps the findings table out of that mode', () => {
-    const html = renderToStaticMarkup(<Checks {...handlers} groups={[group('open_decision', 'warning', 2)]} pkg={idlePackage} review={noReview} />)
-    expect(html).toContain('id="checks-summary"')
-    expect(html).toContain('data-checks-mode="review" aria-pressed="true"')
-    expect(html).toContain('data-checks-mode="findings" aria-pressed="false"')
-    expect(html).toContain('id="checks-review-loading"')
-    expect(html).not.toContain('id="finding-table"')
-    expect(html).not.toContain('id="checks-filters"')
-    expect(html).not.toContain('id="checks-handoff"')
+  it('opens on the review while items are open and marks those that block the package', () => {
+    const review = loadedReview([
+      reviewItem('power', { required: true }), reviewItem('optional'),
+      reviewItem('scope', { required: true, disposition: { needs: 'built-board', responsible: 'Lee', action: 'Measure' } }),
+    ])
+    const html = (chosen: string, pkg: PackageView = idlePackage) => renderToStaticMarkup(<Checks {...handlers} {...packageProps} groups={[group('open_decision', 'warning', 2)]} pkg={pkg} review={{ ...review, chosen }} />)
+    const power = html('power')
+    expect(selectedStage(power)).toBe('review')
+    expect(power).toContain('Copy review prompt')
+    expect(power).toContain('>Run checks<')
+    expect(power).toContain('>Blocks package<')
+    expect(power).not.toContain('id="finding-table"')
+    expect(power).not.toContain('id="checks-filters"')
+    for (const id of ['optional', 'scope']) expect(html(id)).not.toContain('>Blocks package<')
+    const actions = [{ code: 'c', step: 'checks' as const, action: 'Resolve it', evidence_id: 'optional', count: 1 }]
+    expect(html('optional', { ...idlePackage, state: 'blocked', actions })).toContain('>Blocks package<')
   })
 
-  it('shows the findings count on the Findings switch and keeps the package link', () => {
-    const html = renderToStaticMarkup(<Checks {...handlers} groups={[group('a', 'info'), group('b', 'error')]} pkg={idlePackage} review={noReview} />)
-    expect(html).toContain('data-checks-mode="findings" aria-pressed="false">Findings <span>2</span>')
+  it('shows the package beside the summary when nothing else is open', () => {
+    const html = renderToStaticMarkup(<Checks {...handlers} {...packageProps} groups={[]} review={loadedReview([])} />)
+    expect(selectedStage(html)).toBe('package')
+    expect(html).toContain('</section><section id="package-panel" class="panel" role="tabpanel" aria-labelledby="checks-stage-package"')
     expect(html).toContain('id="checks-package-status"')
-    expect(html).toContain('>View package<')
+    expect(html).not.toContain('id="checks-findings-panel"')
+  })
+
+  it('does not call KiCad checks clean above an error', () => {
+    const html = renderToStaticMarkup(<Checks {...handlers} {...packageProps} groups={[group('routed_path', 'error'), group('a', 'info')]} review={loadedReview([])} />)
+    const tab = html.match(/id="checks-stage-kicad".*?<\/button>/)?.[0]
+    expect(tab).toContain('data-status="fail">1 error<')
+    expect(tab).toContain('2 design findings')
+    expect(tab).not.toContain('Clean')
+  })
+
+  it('counts one blocker on the package tab for each card', () => {
+    const html = renderToStaticMarkup(<Checks {...handlers} {...packageProps} groups={[group('a', 'error'), group('b', 'error')]} review={loadedReview([reviewItem('power', { required: true }), reviewItem('optional')])} />)
+    expect(html).toMatch(/id="checks-stage-package".*?>2 blockers</)
+  })
+
+  it.each([
+    ['kicad', [group('a', 'error')], loadedReview([])],
+    ['review', [], loadedReview([reviewItem('power')])],
+    ['package', [], loadedReview([])],
+  ])('nests no panel and keeps no former control in the %s stage', (stage, groups, review) => {
+    const html = renderToStaticMarkup(<Checks {...handlers} {...packageProps} groups={groups} notes={['A note']} review={review} readOnly />)
+    expect(selectedStage(html)).toBe(stage)
+    for (const id of ['checks-mode', 'checks-toolbar', 'checks-review-caveat', 'checks-handoff']) expect(html).not.toContain(`id="${id}"`)
+    expect(html.match(/class="panel[ "]/g)).toHaveLength(2)
+    expect(panelDepth(html)).toBe(1)
+    expect(html).toContain(`role="tabpanel" aria-labelledby="checks-stage-${stage}"`)
+    const controls = html.match(/aria-selected="true" aria-controls="([^"]+)"/)?.[1]
+    expect(html).toContain(`id="${controls}" class="panel`)
+    expect(html.match(/id="checks-read-only"/g) ?? []).toHaveLength(stage === 'package' ? 0 : 1)
+    expect(html).toContain('id="design-notes"')
   })
 
   it('explains where the board notes were saved', () => {
-    const html = renderToStaticMarkup(<Checks {...handlers} groups={[]} notes={['A note']} revision="53985e49847babcdef" pkg={null} review={noReview} initialMode="findings" />)
+    const html = renderToStaticMarkup(<Checks {...handlers} groups={[]} notes={['A note']} revision="53985e49847babcdef" pkg={null} review={noReview} />)
     expect(html).toContain('<p class="muted design-notes-intro">Facts about the board, saved with revision <span class="mono">53985e49847b</span>. They change only when the design changes.</p>')
     expect(html.indexOf('Facts about the board')).toBeLessThan(html.indexOf('<ul class="design-notes-list">'))
   })
@@ -104,34 +167,89 @@ describe('Checks', () => {
   })
 
   it('omits the reports column when no findings repeat', () => {
-    const html = renderToStaticMarkup(<Checks {...handlers} groups={[group('one', 'info')]} pkg={null} review={noReview} initialMode="findings" />)
+    const html = renderToStaticMarkup(<Checks {...handlers} groups={[group('one', 'error')]} pkg={null} review={noReview} />)
     expect(html).not.toContain('>Reports</th>')
     expect(html).not.toContain('finding-reports')
   })
 
   it('keeps actions available without findings', () => {
-    const html = renderToStaticMarkup(<Checks {...handlers} groups={[]} pkg={null} review={noReview} initialMode="findings" />)
-    expect(html).toContain('id="checks-toolbar"')
+    const html = renderToStaticMarkup(<Checks {...handlers} groups={[]} pkg={null} review={loadedReview([], 'unknown')} />)
+    expect(html).toContain('id="checks-findings-header"')
+    expect(html).not.toContain('id="checks-filters"')
     expect(html).toContain('Run checks')
     expect(html).toContain('No findings to show')
   })
+})
 
-  it('offers the handoff copy and the folded handoff once the review is loaded', () => {
-    const review: EngineeringReviewState = { status: 'ready', review: { revision: 'abc', kicad: { state: 'clean', erc: 0, drc: 0, parity: 0, problems: [], job_id: null, finished_at: null }, items: [], package: { state: 'not_run', output: null, firmware: null, steps: [], blockers: [], job_id: null, finished_at: null }, handoff: '# Handoff' }, retry: () => {}, chosen: null, choose: () => {} }
-    const html = renderToStaticMarkup(<Checks {...handlers} groups={[]} pkg={null} review={review} />)
-    expect(html).toContain('data-copy="handoff"')
-    expect(html).toContain('Copy handoff')
-    expect(html).toContain('<span class="sr-only"> for this revision</span>')
-    expect(html).toContain('aria-label="Checks view"')
-    expect(html).toContain('<summary>Review handoff</summary>')
-    expect(html).toContain('id="checks-handoff-text"')
+/** The most panels that stand inside each other. */
+function panelDepth(html: string): number {
+  const open: boolean[] = []
+  let deepest = 0
+  for (const [tag, close, isPanel] of html.matchAll(/<(\/?)(?:div|section|details|nav)\b(?:[^>]*? class="(panel)[ "])?[^>]*>/g)) {
+    if (close) open.pop()
+    else if (tag) open.push(Boolean(isPanel))
+    deepest = Math.max(deepest, open.filter(Boolean).length)
+  }
+  return deepest
+}
+
+describe('Checks stage choice', () => {
+  let page: ReturnType<typeof createTestPage>
+  let root: Root
+  beforeEach(() => {
+    page = createTestPage()
+    for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+    root = createRoot(page.place as unknown as Element)
+  })
+  afterEach(async () => { root.unmount(); await page.someTasks(); vi.unstubAllGlobals() })
+  const show = async (props: Partial<ComponentProps<typeof Checks>> = {}, key = 'r1') => {
+    root.render(<Checks key={key} {...handlers} {...packageProps} groups={[]} review={noReview} {...props} />)
+    await page.someTasks()
+  }
+  const tabs = () => page.place.all().filter(node => (node.handlers?.role as unknown) === 'tab')
+  const stage = () => tabs().find(tab => tab.handlers['aria-selected'] as unknown)?.handlers.id as unknown
+  const click = async (name: string) => { tabs().find(tab => (tab.handlers.id as unknown) === `checks-stage-${name}`)!.handlers.onClick(); await page.someTasks() }
+
+  it('follows the loaded review until a tab is chosen', async () => {
+    await show()
+    expect(stage()).toBe('checks-stage-package')
+    await show({ review: loadedReview([reviewItem('power')]) })
+    expect(stage()).toBe('checks-stage-review')
+    await click('kicad')
+    await show({ review: loadedReview([]) })
+    expect(stage()).toBe('checks-stage-kicad')
+  })
+
+  it('takes each stage request once, also after it mounts again', async () => {
+    const review = loadedReview([reviewItem('power')])
+    const stageRequest = { stage: 'package' as const }
+    await show({ review, stageRequest })
+    expect(stage()).toBe('checks-stage-package')
+    await click('kicad')
+    await show({ review, stageRequest })
+    expect(stage()).toBe('checks-stage-kicad')
+    await show({ review, stageRequest: { stage: 'package' } })
+    expect(stage()).toBe('checks-stage-package')
+    await show({ review, stageRequest }, 'r2')
+    expect(stage()).toBe('checks-stage-review')
+  })
+
+  it('leads from a package blocker to its stage', async () => {
+    const choose = vi.fn()
+    const review = loadedReview([reviewItem('optional'), reviewItem('power', { required: true })])
+    await show({ review: { ...review, choose }, stageRequest: { stage: 'package' } })
+    page.press('Review 1 required item →')
+    await page.someTasks()
+    expect(choose).toHaveBeenCalledExactlyOnceWith('power')
+    expect(stage()).toBe('checks-stage-review')
   })
 })
 
 describe('Checks routed paths', () => {
-  it('shows a route row immediately when initialized in Findings mode', () => {
-    const html = renderRoutes([routedGroup(routed())])
-    expect(html).toContain('data-checks-mode="findings" aria-pressed="true"')
+  it('shows the row of a requested route at once, whatever the review says', () => {
+    const route = routedGroup(routed())
+    const html = renderToStaticMarkup(<Checks {...handlers} pkg={null} groups={[{ ...route, finding: { ...route.finding, severity: 'info' } }]} review={loadedReview([reviewItem('power')])} initialRouteRule="decouple" />)
+    expect(selectedStage(html)).toBe('kicad')
     expect(html).toMatch(/<tr[^>]*data-finding-code="routed_path"[^>]*data-route-rule="decouple"/)
   })
 
@@ -169,7 +287,7 @@ describe('Checks routed paths', () => {
     expect(html).not.toContain('data-route-action')
   })
   it('offers a revision switch and omits an unavailable revision', () => {
-    const render = (route: RoutedPathResult) => renderToStaticMarkup(<Checks {...handlers} groups={[routedGroup(route)]} revision="other" pkg={null} review={noReview} initialMode="findings" onChooseRevision={() => {}} />)
+    const render = (route: RoutedPathResult) => renderToStaticMarkup(<Checks {...handlers} groups={[routedGroup(route)]} revision="other" pkg={null} review={noReview} onChooseRevision={() => {}} />)
     expect(render(routed())).toContain('Switch to abcdef123456')
     const missing = render(routed({ revision: null }))
     expect(missing).toContain('Revision unavailable. Cannot show this route.')

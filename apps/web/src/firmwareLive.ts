@@ -1,14 +1,5 @@
 import type { LabFirmwareRun, LabRunReasonCode } from './lab'
 
-export type FirmwareExceptionRequest = {
-  expected: string
-  ref: string
-  scenario: string
-  kind: 'hardware' | 'risk'
-  reason: string
-  fingerprint: string
-}
-
 export type FirmwareQualification = {
   status: 'pass' | 'blocked' | 'exception' | 'not-applicable'
   rows: { ref: string; scenario: string; image: string; status: string; detail: string; exception: Record<string, unknown> | null; can_except: boolean }[]

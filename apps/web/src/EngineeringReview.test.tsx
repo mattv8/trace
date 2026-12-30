@@ -1,8 +1,11 @@
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
-import { ReviewHandoff, ReviewPanel, ReviewSummary } from './EngineeringReview.tsx'
+import type { ComponentProps } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ReviewPanel, ReviewSummary } from './EngineeringReview.tsx'
 import type { PackageView } from './package'
 import type { ProjectReview, ReviewItem } from './engineeringReview'
+import { createTestPage } from './reactTestPage'
 import type { EngineeringReviewState } from './useEngineeringReview'
 
 const noChanges = { added: [], removed: [], changed: [], other: [], generated: false }
@@ -24,16 +27,19 @@ function review(items: ReviewItem[], handoff = '# Handoff'): ProjectReview {
 }
 
 const ready = (data: ProjectReview): EngineeringReviewState => ({ status: 'ready', review: data, retry: () => {}, chosen: null, choose: () => {} })
-const panelHtml = (state: EngineeringReviewState) => renderToStaticMarkup(<ReviewPanel review={state} onOpenRef={() => {}} onShowFindings={() => {}} />)
+const panelHtml = (state: EngineeringReviewState, props: Partial<ComponentProps<typeof ReviewPanel>> = {}) =>
+  renderToStaticMarkup(<ReviewPanel review={state} onOpenRef={() => {}} onShowFindings={() => {}} {...props} />)
+const summaryHtml = (props: Partial<ComponentProps<typeof ReviewSummary>>) =>
+  renderToStaticMarkup(<ReviewSummary review={ready(review([]))} pkg={null} running={false} stage="kicad" onSelectStage={() => {}} findingCount={0} errorFindingCount={0} packageProgress={{ blockerCount: 0 }} {...props} />)
+const detailOf = (html: string) => html.slice(html.indexOf('id="checks-review-detail"'))
 
 it('offers retry only for transient non-timeout termination to writable users', () => {
   const data = review([])
   data.kicad = { ...data.kicad, state: 'unknown', termination: { kind: 'memory', step: 'drc.json', transient: true } }
-  const renderSummary = (readOnly = false) => renderToStaticMarkup(<ReviewSummary review={ready(data)} pkg={null} running={false} readOnly={readOnly} onRetryKicad={() => {}} onShowFindings={() => {}} onPackage={() => {}} />)
-  expect(renderSummary()).toContain('id="checks-kicad-retry"')
-  const running = renderToStaticMarkup(<ReviewSummary review={ready(data)} pkg={null} running readOnly={false} onRetryKicad={() => {}} onShowFindings={() => {}} onPackage={() => {}} />)
+  const renderSummary = (readOnly = false) => summaryHtml({ review: ready(data), readOnly, onRetryKicad: () => {} })
+  expect(renderSummary()).toMatch(/data-summary-part="kicad">.*?<\/button><button id="checks-kicad-retry"/)
+  const running = summaryHtml({ review: ready(data), running: true, onRetryKicad: () => {} })
   expect(running).toMatch(/id="checks-kicad-retry"[^>]*disabled=""/)
-  expect(running).toContain('aria-live="polite">Running…')
   expect(renderSummary(true)).not.toContain('id="checks-kicad-retry"')
   data.kicad.termination = { kind: 'timeout', step: 'drc.json', transient: true }
   expect(renderSummary()).not.toContain('id="checks-kicad-retry"')
@@ -75,39 +81,98 @@ it('shows built-board limits, drawing sources and failed results in the selected
   expect(html).toContain('under 50 mV')
   expect(html).toContain('Drawing 123')
   expect(html).toContain('>fail<')
-  expect(html).toContain('data-review-section="closing"')
-  expect(html).toContain('sourced physical measurement')
-  expect(html).toContain('new source')
-  expect(html).not.toContain('>No rule<')
+  expect(html).toContain('Closes with a physical measurement')
 })
 
 describe('ReviewSummary', () => {
-  it('keeps the three results apart with the caveat and the package link', () => {
-    const pkg: PackageView = { state: 'blocked', summary: 'Blocked', jobId: '', steps: [{ id: 'checks', label: 'Checks', status: 'fail', detail: '' }], blockers: [], submissionFiles: ['pcbway-submission.zip'], reviewFiles: [] }
-    const html = renderToStaticMarkup(<ReviewSummary review={ready(review([pinReview]))} pkg={pkg} running={false} onShowFindings={() => {}} onPackage={() => {}} />)
-    for (const part of ['kicad', 'review', 'package']) expect(html).toContain(`data-summary-part="${part}"`)
-    expect(html).toContain('id="checks-review-caveat"')
-    expect(html).toContain('These are three separate results.')
+  const pkg: PackageView = { state: 'blocked', summary: 'Blocked', jobId: '', steps: [{ id: 'checks', label: 'Checks', status: 'fail', detail: '' }], blockers: [], submissionFiles: ['pcbway-submission.zip'], reviewFiles: [] }
+
+  it('shows the three results as tabs without controls inside them', () => {
+    const html = summaryHtml({ review: ready(review([pinReview])), pkg, stage: 'review', findingCount: 4, packageProgress: { blockerCount: 2 } })
+    expect(html).toContain('role="tablist" aria-label="Checks stages"')
+    for (const part of ['kicad', 'review', 'package']) expect(html).toContain(`<div role="presentation" class="checks-summary-part" data-summary-part="${part}"><button type="button" role="tab" id="checks-stage-${part}"`)
+    expect(html).toContain('id="checks-stage-review" aria-selected="true" aria-controls="checks-findings-panel" tabindex="0"')
+    expect(html).toContain('id="checks-stage-kicad" aria-selected="false" aria-controls="checks-findings-panel" tabindex="-1"')
+    expect(html.match(/<button/g)).toHaveLength(3)
     expect(html).toContain('ERC 0')
+    expect(html).toContain('4 design findings')
+    expect(html).toContain('id="checks-stage-package" aria-selected="false" aria-controls="package-panel"')
+    expect(html).toContain('>2 blockers<')
+    expect(html).not.toContain('review only')
     expect(html).toContain('1 open')
-    expect(html).toContain('</h3><span class="badge checks-summary-badge"')
-    expect(html).toContain('>Blocked<')
-    expect(html).toContain('id="checks-package-status"')
+    expect(html).toContain('id="checks-package-status" class="badge checks-summary-badge" data-status="fail"')
     expect(html).toContain('>submission<')
-    expect(html).toContain('>View package<')
+    expect(html).not.toContain('checks-review-caveat')
   })
 
-  it('shows a running KiCad check without a count', () => {
-    const html = renderToStaticMarkup(<ReviewSummary review={ready(review([]))} pkg={null} running onShowFindings={() => {}} onPackage={() => {}} />)
-    expect(html).toContain('Running…')
-    expect(html).toContain('Loading…')
+  it('announces the KiCad state once, outside the tabs', () => {
+    const html = summaryHtml({ running: true })
+    expect(html.match(/aria-live/g)).toHaveLength(1)
+    expect(html).toMatch(/<\/div><span class="sr-only" aria-live="polite">KiCad checks: Running…<\/span><\/section>$/)
   })
 
-  it('reports the review as unknown after an error, with a link to the findings', () => {
-    const state: EngineeringReviewState = { status: 'error', review: null, retry: () => {}, chosen: null, choose: () => {} }
-    const html = renderToStaticMarkup(<ReviewSummary review={state} pkg={null} running={false} onShowFindings={() => {}} onPackage={() => {}} />)
-    expect(html).toContain('>Unknown<')
-    expect(html).not.toContain('Show findings')
+  it('reports the review as unknown after an error', () => {
+    expect(summaryHtml({ review: { status: 'error', review: null, retry: () => {}, chosen: null, choose: () => {} } })).toContain('>Unknown<')
+  })
+})
+
+describe('ReviewSummary stage choice', () => {
+  let page: ReturnType<typeof createTestPage>
+  let root: Root
+  beforeEach(() => {
+    page = createTestPage()
+    for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+    root = createRoot(page.place as unknown as Element)
+  })
+  afterEach(async () => { root.unmount(); await page.someTasks(); vi.unstubAllGlobals() })
+  const tab = (stage: string) => page.place.all().find(node => node.handlers?.id as unknown === `checks-stage-${stage}`)!
+  const props = { review: ready(review([])), pkg: null, running: false, findingCount: 0, errorFindingCount: 0, packageProgress: { blockerCount: 0 } }
+
+  it('selects by click and by arrow key, and moves the focus with the key', async () => {
+    const onSelectStage = vi.fn()
+    const focus = vi.fn()
+    const getElementById = vi.fn(() => ({ focus }))
+    root.render(<ReviewSummary {...props} stage="kicad" onSelectStage={onSelectStage} />)
+    await page.someTasks()
+    tab('package').handlers.onClick()
+    expect(onSelectStage).toHaveBeenLastCalledWith('package')
+    vi.stubGlobal('document', { getElementById })
+    const preventDefault = vi.fn()
+    tab('kicad').handlers.onKeyDown({ key: 'ArrowRight', preventDefault })
+    tab('kicad').handlers.onKeyDown({ key: 'Enter', preventDefault })
+    vi.stubGlobal('document', page.globals.document)
+    expect(getElementById).toHaveBeenCalledWith('checks-stage-review')
+    expect(focus).toHaveBeenCalledTimes(1)
+    expect(preventDefault).toHaveBeenCalledTimes(1)
+    expect(onSelectStage).toHaveBeenLastCalledWith('review')
+    expect(onSelectStage).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('ReviewPanel header', () => {
+  it('counts the open items and makes the review prompt the one primary button', () => {
+    const html = panelHtml(ready(review([pinReview])), { onRun: () => {} })
+    expect(html).toContain('Open items <span class="badge" data-status="warning" data-variant="count">1</span>')
+    expect(html).toContain('data-variant="primary" type="button" data-copy="review-prompt">Copy review prompt')
+    expect(html.match(/data-variant="primary"/g)).toHaveLength(1)
+    expect(html).toContain('data-copy="handoff">Copy Markdown')
+    expect(html).toContain('>Run checks<')
+    expect(html).not.toContain('id="checks-read-only"')
+  })
+
+  it('has no primary button when nothing is open and no Run checks without a handler', () => {
+    const html = panelHtml(ready(review([])))
+    expect(html).not.toContain('data-variant="primary"')
+    expect(html).not.toContain('Run checks')
+  })
+
+  it('disables Run checks while busy or running and explains it to viewers', () => {
+    const run = { onRun: () => {} }
+    expect(panelHtml(ready(review([])), { ...run, busy: true })).toMatch(/disabled="">Run checks</)
+    expect(panelHtml(ready(review([])), { ...run, running: true })).toMatch(/disabled="">Running…</)
+    const viewer = panelHtml(ready(review([])), { ...run, readOnly: true })
+    expect(viewer).toMatch(/disabled="" aria-describedby="checks-read-only">Run checks</)
+    expect(viewer).toContain('Viewers cannot run checks.')
   })
 })
 
@@ -151,9 +216,43 @@ describe('ReviewPanel states', () => {
     expect(fallback).toContain('class="review-detail-title">Pin types and package mappings')
   })
 
-  it('states the next step without a disabled look', () => {
-    const html = panelHtml(ready(review([item({ id: 'undecided', label: 'Undecided' })])))
-    expect(html).toContain('<p class="review-text">None recorded yet. Ask your agent to review the open items.</p>')
+  it('offers the item prompt without an empty disposition, reason or record', () => {
+    const detail = detailOf(panelHtml(ready(review([item({ id: 'undecided', label: 'Undecided' })]))))
+    expect(detail).toContain('Copy item prompt')
+    expect(detail.match(/data-review-section="/g)).toHaveLength(1)
+    expect(detail).toContain('data-review-section="next-step"')
+  })
+})
+
+describe('ReviewPanel evidence notes', () => {
+  it('shows limits and an incomplete history only when there are any', () => {
+    const plain = panelHtml(ready(review([item({ id: 'plain', limits: { max_voltage_v: null, max_current_a: null } })])))
+    expect(plain).not.toContain('data-review-limits')
+    expect(plain).not.toContain('data-review-history')
+    const noted = panelHtml(ready(review([item({ id: 'noted', limits: { max_voltage_v: 48, max_current_a: null }, history_complete: false })])))
+    expect(noted).toContain('Evidence must stay within 48 V.')
+    expect(noted).toContain('Part of the history could not be read.')
+  })
+})
+
+describe('ReviewPanel next step', () => {
+  const software = item({ id: 'boot', disposition: { needs: 'software', responsible: 'Agent', action: 'Fix the boot code' } })
+
+  it('opens the firmware part of Lab only for software work', () => {
+    const onOpenLab = () => {}
+    expect(panelHtml(ready(review([software])), { onOpenLab })).toContain('Open Firmware Lab →')
+    expect(panelHtml(ready(review([software])))).not.toContain('Open Firmware Lab')
+    expect(panelHtml(ready(review([pinReview])), { onOpenLab })).not.toContain('Open Firmware Lab')
+  })
+
+  it('marks an open item that blocks the package, and never a resolved one', () => {
+    const releaseBlockingIds = new Set(['boot'])
+    expect(panelHtml(ready(review([software])), { releaseBlockingIds })).toContain('>Blocks package<')
+    expect(panelHtml(ready(review([{ ...software, state: 'resolved' }])), { releaseBlockingIds })).not.toContain('Blocks package')
+  })
+
+  it('offers no next step for a resolved item', () => {
+    expect(panelHtml(ready(review([{ ...software, state: 'resolved' }])))).not.toContain('data-review-section="next-step"')
   })
 })
 
@@ -175,7 +274,7 @@ describe('ReviewPanel hooks', () => {
 
   it('names the reference links and sets the record as a link when https', () => {
     expect(html).toContain('aria-label="Show U7 on PCB"')
-    expect(html).toContain('>U7 ↗<')
+    expect(html).toContain('>Show U7 on PCB ↗<')
     expect(html).toContain('href="https://example.com/datasheet" target="_blank" rel="noopener noreferrer"')
   })
 
@@ -192,16 +291,15 @@ describe('ReviewPanel hooks', () => {
     expect(page).not.toContain('aria-label="Show R9 on PCB"')
   })
 
-  it('gives the record remaining action, why and what can close it', () => {
-    expect(html).toContain('<h4 class="review-section-title">Remaining action</h4>')
+  it('gives the assigned action, why it reopened and what closes it', () => {
     expect(html).toContain('Add U7 to the pin table and check J3 pad order.')
-    expect(html).toContain('Responsible: Agent, then Matt')
-    expect(html).toContain('Last resolved in ')
+    expect(html).toContain('<dt>Responsible</dt><dd>Agent, then Matt</dd>')
+    expect(html).toContain('Last resolved in revision ')
     expect(html).toContain('with the same text and source.')
     expect(html).toContain('Added')
     expect(html).toContain('Also')
     expect(html).toContain('Routing')
-    expect(html).toContain('A sourced record of any kind.')
+    expect(html).toContain('Closes with a sourced record')
   })
 
   it('shows the tag and the findings of the item', () => {
@@ -224,17 +322,17 @@ describe('ReviewPanel records', () => {
   it('renders a finding item with its code as the heading and never shows the id prefix', () => {
     const check = item({ id: 'finding:courtyard_overhang', label: 'courtyard_overhang', findings: [{ severity: 'warning', code: 'courtyard_overhang', message: 'C2 overhangs the edge', ref: 'C2', accepted: false }] })
     const html = panelHtml(ready(review([check])))
-    const detail = html.slice(html.indexOf('id="checks-review-detail"'))
+    const detail = detailOf(html)
     expect(detail).toContain('id="checks-review-detail-title" class="review-detail-title mono"')
     expect(detail).not.toContain('finding:')
-    expect(detail).not.toContain('Remaining action')
-    expect(detail).not.toContain('>Record<')
+    expect(detail).toContain('Closes with a design fix')
+    expect(detail).not.toContain('data-review-section="record"')
   })
 
   it('shows a resolved item with its state and without the group heading again', () => {
     const done = item({ id: 'done', label: 'Done item', state: 'resolved', why: null, resolution: { revision: 'rev12345678901', same_text: true, changes: noChanges } })
     const html = panelHtml(ready(review([done])))
-    const area = html.slice(html.indexOf('id="checks-review-detail"'))
+    const area = detailOf(html)
     expect(area).toContain('data-status="pass">Resolved</span>')
     expect(area).not.toContain('<span>Resolved</span>')
   })
@@ -256,8 +354,8 @@ describe('ReviewPanel records', () => {
   it('leaves out the Record section when there is no record', () => {
     const missing = item({ id: 'pcbway-stackup', label: 'Stackup', why: 'missing' })
     const html = panelHtml(ready(review([missing])))
-    expect(html).toContain('No record yet. The checks ask for one.')
-    expect(html).not.toContain('>Record<')
+    expect(html).toContain('>No record<')
+    expect(html).not.toContain('data-review-section="record"')
     expect(html).not.toContain('None yet')
   })
 
@@ -265,15 +363,5 @@ describe('ReviewPanel records', () => {
     const twin = { severity: 'warning' as const, code: 'generic_symbols', message: 'Generated pins are passive', ref: 'U7', accepted: false }
     const html = panelHtml(ready(review([item({ id: 'pin-review', label: 'Pins', findings: [twin, twin] })])))
     expect(html.split('>generic_symbols<').length - 1).toBe(2)
-  })
-})
-
-describe('ReviewHandoff', () => {
-  it('renders the handoff as escaped text in a folded panel', () => {
-    const html = renderToStaticMarkup(<ReviewHandoff handoff={'# <b>Handoff</b>'} textRef={{ current: null }} open={false} onToggle={() => {}} />)
-    expect(html).toContain('<details id="checks-handoff" class="details-panel">')
-    expect(html).toContain('<summary>Review handoff</summary>')
-    expect(html).toContain('id="checks-handoff-text"')
-    expect(html).toContain('&lt;b&gt;Handoff&lt;/b&gt;')
   })
 })

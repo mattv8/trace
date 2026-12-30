@@ -12,20 +12,26 @@ const job = (overrides: Partial<Job> & Pick<Job, 'id'>): Job => ({ revision: 'r1
 test('reload key ignores the jobs of other revisions', () => {
   const checks = job({ id: 'checks' })
   const other = job({ id: 'other', revision: 'r2' })
-  expect(reviewLoadKey(project([checks, other]), 0)).toEqual(reviewLoadKey(project([checks]), 0))
-  expect(reviewLoadKey(project([checks]), 0)).not.toEqual(reviewLoadKey(project([]), 0))
+  expect(reviewLoadKey(project([checks, other]), 0, 0)).toEqual(reviewLoadKey(project([checks]), 0, 0))
+  expect(reviewLoadKey(project([checks]), 0, 0)).not.toEqual(reviewLoadKey(project([]), 0, 0))
 })
 
 test('reload key follows a package that finishes after the checks', () => {
   const checks = job({ id: 'checks' })
   const packageRun = job({ id: 'package', kind: 'manufacturing', status: 'running' })
-  const before = reviewLoadKey(project([checks, packageRun]), 0)
-  const after = reviewLoadKey(project([checks, { ...packageRun, status: 'ready' }]), 0)
+  const before = reviewLoadKey(project([checks, packageRun]), 0, 0)
+  const after = reviewLoadKey(project([checks, { ...packageRun, status: 'ready' }]), 0, 0)
   expect(after).not.toEqual(before)
 })
 
 test('reload key changes with a retry', () => {
-  expect(reviewLoadKey(project([job({ id: 'checks' })]), 1)).not.toEqual(reviewLoadKey(project([job({ id: 'checks' })]), 0))
+  expect(reviewLoadKey(project([job({ id: 'checks' })]), 1, 0)).not.toEqual(reviewLoadKey(project([job({ id: 'checks' })]), 0, 0))
+})
+
+test('reload key changes with each visit to Checks', () => {
+  const board = project([job({ id: 'checks' })])
+  expect(reviewLoadKey(board, 0, 1)).not.toEqual(reviewLoadKey(board, 0, 0))
+  expect(reviewLoadKey(board, 0, 1)).not.toEqual(reviewLoadKey(board, 1, 0))
 })
 
 test('the chosen item belongs to its project only', () => {

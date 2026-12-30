@@ -4,21 +4,22 @@ import type { RenderState } from './renderStatus'
 
 export interface RenderNoticeProps {
   state: RenderState
-  findingCount: number
+  /** What to do in Checks once renders are ready; null shows nothing. */
+  actionNotice: string | null
   unreachable: boolean
   onChecks?: () => void
 }
 
-export function hasRenderNotice({ state, findingCount, unreachable, onChecks }: RenderNoticeProps): boolean {
+export function hasRenderNotice({ state, actionNotice, unreachable, onChecks }: RenderNoticeProps): boolean {
   return unreachable || state === 'failed' || state === 'outdated' || state === 'missing' ||
-    (state === 'ready' && findingCount > 0 && !!onChecks)
+    (state === 'ready' && !!actionNotice && !!onChecks)
 }
 
-export function RenderNotice({ state, findingCount, unreachable, onChecks }: RenderNoticeProps): ReactNode {
+export function RenderNotice({ state, actionNotice, unreachable, onChecks }: RenderNoticeProps): ReactNode {
   let content: ReactNode
   if (unreachable) content = <><i className="status-dot error" aria-hidden="true" /><span className="render-notice-error">Can’t reach server</span></>
   else if (state === 'failed') content = <><span className="render-notice-error">Render stopped</span>{onChecks && <button className="btn" data-variant="link" onClick={onChecks}>View checks</button>}</>
-  else if (state === 'ready' && findingCount > 0 && onChecks) content = <button className="btn" data-variant="link" onClick={onChecks}>{findingCount} {findingCount === 1 ? 'finding' : 'findings'}</button>
+  else if (state === 'ready' && actionNotice && onChecks) content = <button className="btn" data-variant="link" onClick={onChecks}>{actionNotice}</button>
   else if (state === 'outdated') content = 'Renders out of date'
   else if (state === 'missing') content = 'No renders yet'
   else if (state === 'queued') content = <span className="sr-only">Renders queued</span>
