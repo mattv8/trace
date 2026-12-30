@@ -748,6 +748,7 @@ def exercise_probe_and_trigger(page: Page) -> None:
     trigger = page.locator("#lab-trigger")
     trigger.click()
     source = page.locator("#lab-trigger-settings select").first
+    expect(source).to_contain_text("Current at J2.1")
     name = next(text for text in source.locator("option").all_inner_texts() if "Current at J2.1" in text)
     source.select_option(label=name)
     expect(trigger).to_contain_text(re.compile(r"Current at J2\.1 rising, 600\smA"))
@@ -769,8 +770,14 @@ def exercise_generator(page: Page) -> None:
     expect_fields(page)
 
 
+def expect_result_hint(view: Locator) -> None:
+    expect(view.locator('[data-board-hint="result"]')).to_be_visible()
+    expect(view.locator('[data-board-hint-part="scope"]').first).to_be_visible()
+    expect(view.locator('[data-board-hint-part="connection"]').first).to_be_visible()
+
+
 def exercise_hover_highlights(page: Page) -> None:
-    """Hovering rows in Lab Places and Scope highlights pads/spans on both 2D Traces and 3D model."""
+    """Hovering rows in Lab Places, Scope and results highlights them on both 2D Traces and 3D model."""
     board = page.locator("#lab-bench-board")
     places_button = page.locator("#field-places button").first
     title = page.locator("#lab-board-title")
@@ -801,6 +808,15 @@ def exercise_hover_highlights(page: Page) -> None:
     title.hover()
     expect(board.locator("[data-board-hint]")).to_have_count(0)
 
+    # 2D Traces: selected result hint in place of the passive flags
+    selected_row = page.locator('#lab-result-list [data-lab-result][aria-current="true"]')
+    selected_row.hover()
+    expect_result_hint(board)
+    expect(board.locator('[data-board-hint-part="place"]')).to_be_visible()
+    expect(board.locator(".field-flag")).to_have_count(0)
+    title.hover()
+    expect(board.locator("[data-board-hint]")).to_have_count(0)
+
     # 3D model: span hint + dark color-scheme on hint SVG overlay
     if page.evaluate("!!document.createElement('canvas').getContext('webgl2')"):
         mode_group = page.locator("#lab-board-mode")
@@ -812,6 +828,14 @@ def exercise_hover_highlights(page: Page) -> None:
         expect(hint_svg.locator('[data-board-hint="span"]')).to_be_visible()
         scheme = hint_svg.evaluate("el => getComputedStyle(el).colorScheme")
         assert scheme == "dark", f"Expected dark color-scheme on .board-hint-svg, got {scheme!r}"
+        title.hover()
+        expect(board.locator("[data-board-hint]")).to_have_count(0)
+
+        # 3D model: selected result hint in place of the passive flags
+        selected_row.hover()
+        expect_result_hint(hint_svg)
+        expect(hint_svg.locator('[data-board-hint-part="place"]')).to_be_visible()
+        expect(board.locator(".board-mark-flag:not(.board-mark-hint-hidden)")).to_have_count(0)
         title.hover()
         expect(board.locator("[data-board-hint]")).to_have_count(0)
         mode_group.get_by_role("button", name="Traces", exact=True).click()
@@ -1127,6 +1151,47 @@ def exercise_open_runs(page: Page) -> None:
     page.unroute_all()
 
 
+def exercise_unselected_result_hover(page: Page, selected_row: Locator, hovered_row: Locator) -> None:
+    """Hovering a result with a generator highlights it, without choosing it or calculating its fields."""
+    board = page.locator("#lab-bench-board")
+    title = page.locator("#lab-board-title")
+    field_posts: list[str] = []
+
+    def record_field_post(request: Request) -> None:
+        if request.method == "POST" and "/fields" in request.url:
+            field_posts.append(request.url)
+
+    def expect_hovered_hint(view: Locator) -> None:
+        hovered_row.hover()
+        expect_result_hint(view)
+        expect(view.locator("[data-hint-tag]").filter(has_text="Generator")).to_be_visible()
+        expect(selected_row).to_have_attribute("aria-current", "true")
+        expect(hovered_row).not_to_have_attribute("aria-current", "true")
+        expect(page.locator("#lab-result-generator")).to_have_count(0)
+
+    page.on("request", record_field_post)
+    try:
+        expect_hovered_hint(board)
+        title.hover()
+        expect(board.locator("[data-board-hint]")).to_have_count(0)
+
+        if page.evaluate("!!document.createElement('canvas').getContext('webgl2')"):
+            mode_group = page.locator("#lab-board-mode")
+            mode_group.get_by_role("button", name="3D model", exact=True).click()
+            expect(board.locator(".viewer-model canvas")).to_be_visible()
+            hint_svg = board.locator(".board-hint-svg")
+            expect_hovered_hint(hint_svg)
+            scheme = hint_svg.evaluate("el => getComputedStyle(el).colorScheme")
+            assert scheme == "dark", f"Expected dark color-scheme on .board-hint-svg, got {scheme!r}"
+            title.hover()
+            expect(board.locator("[data-board-hint]")).to_have_count(0)
+            mode_group.get_by_role("button", name="Traces", exact=True).click()
+            expect(board.locator(".field-copper")).to_be_visible()
+    finally:
+        page.remove_listener("request", record_field_post)
+    assert not field_posts, field_posts
+
+
 def exercise_pick(page: Page) -> None:
     """A simulation chosen in the inspector is the one on display in 3D View, Layout and Lab, and the other way round."""
     newest, earlier = result_ids(page, "plane-feed", 2)
@@ -1144,11 +1209,13 @@ def exercise_pick(page: Page) -> None:
     page.locator("#field-show-lab").click()
 
     expect(page.get_by_role("tab", name="Lab", exact=True)).to_have_attribute("aria-selected", "true")
-    expect(page.locator(f'#lab-result-list [data-lab-result="{earlier}"]')).to_have_attribute("aria-current", "true")
+    earlier_row = page.locator(f'#lab-result-list [data-lab-result="{earlier}"]')
+    expect(earlier_row).to_have_attribute("aria-current", "true")
     expect(page.locator("#lab-result-generator")).to_have_count(0)
     expect_fields(page)
 
     newest_row = page.locator(f'#lab-result-list [data-lab-result="{newest}"]')
+    exercise_unselected_result_hover(page, earlier_row, newest_row)
     newest_row.click()
     expect(newest_row).to_have_attribute("aria-current", "true")
     expect(page.locator("#lab-result-generator")).to_contain_text("into J2.1")
@@ -1195,7 +1262,7 @@ def exercise_fields(context: BrowserContext, label: str, desktop: bool) -> None:
 
 
 def exercise_revision_picker(page: Page) -> None:
-    base = "http://127.0.0.1:18300/api/projects/led-circuit"
+    base = f"{BASE_URL}/api/projects/led-circuit"
     project = page.request.get(base).json()
     history = [project["revision"], *[f"{index:012x}" + "f" * 20 for index in range(1, 15)]]
     project["history"] = history
@@ -1276,7 +1343,7 @@ def exercise_revision_picker(page: Page) -> None:
 
 
 def exercise_revision_head_advances(page: Page) -> None:
-    base = "http://127.0.0.1:18300/api/projects/led-circuit"
+    base = f"{BASE_URL}/api/projects/led-circuit"
     project = page.request.get(base).json()
     old_head = project["revision"]
     viewed = "f" * 32
