@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { ApiError } from './api'
 import type { createApi } from './api'
 import { isCurrentLabRevision } from './firmwareLive'
@@ -11,7 +12,6 @@ import { devices } from './labFirmwareState'
 import { shortHash, type FirmwareLoad, type OpenTrace } from './labFirmware'
 import { defaultPart, readLabState, writeLabState, type LabPart } from './labPart'
 import { createLabRunSession, nothingShown } from './labRunSession'
-import { MetaRow } from './MetaRow'
 import type { Project } from './types'
 import type { FieldView } from './useFieldView'
 import type { LayoutView } from './useLayoutView'
@@ -19,6 +19,7 @@ import { useSession } from './useSession'
 import './Lab.css'
 
 type LabProps = {
+  partSwitchHost: HTMLElement | null
   project: Project
   api: ReturnType<typeof createApi>
   onError: (error: unknown) => void
@@ -51,10 +52,6 @@ type LabProps = {
   onChangeLimit: () => void
 }
 
-function countedLabel(name: string, count: number | null): string {
-  return count === null ? name : `${name} (${count})`
-}
-
 // Outlives Lab, which mounts again when the project was gone for a moment: an old request must not change the part then.
 const openedFor = new WeakSet<object>()
 
@@ -67,7 +64,7 @@ export function takePartRequest({ circuit, firmware }: PartRequests, answered: W
   return newCircuitRequests.length ? 'circuit' : null
 }
 
-export function Lab({ project, api, onError, requestedRevision, canWrite = true, storageKey, active, generatorTarget, limitRequest, circuitRequest, firmwareRequest, onChangeLimit, field, layout, load, selected, onSelect, selectedNet, chosenNet, onNet, onPlaceNet, onOpen }: LabProps) {
+export function Lab({ project, api, onError, requestedRevision, canWrite = true, storageKey, active, partSwitchHost, generatorTarget, limitRequest, circuitRequest, firmwareRequest, onChangeLimit, field, layout, load, selected, onSelect, selectedNet, chosenNet, onNet, onPlaceNet, onOpen }: LabProps) {
   const revision = requestedRevision || project.revision
   const identity = `${project.name}\0${revision}`
   const [selection, setSelection] = useState<{ identity: string; part: LabPart | undefined }>(() => ({
@@ -180,16 +177,15 @@ export function Lab({ project, api, onError, requestedRevision, canWrite = true,
     traceFromCircuit.current = false
   }
 
+  const partButtons = <>
+    <button className="lab-part-button tray-chip" type="button" aria-pressed={part === 'firmware'} onClick={() => choosePart('firmware')}>Firmware {firmwareCount !== null && <><span className="badge" data-variant="count" data-status="neutral" aria-hidden="true">{firmwareCount}</span><span className="sr-only">, {firmwareCount} {firmwareCount === 1 ? 'run' : 'runs'}</span></>}</button>
+    <button className="lab-part-button tray-chip" type="button" aria-pressed={part === 'circuit'} onClick={() => choosePart('circuit')}>Circuit {circuitCount !== null && <><span className="badge" data-variant="count" data-status="neutral" aria-hidden="true">{circuitCount}</span><span className="sr-only">, {circuitCount} {circuitCount === 1 ? 'result' : 'results'}</span></>}</button>
+  </>
   return <section id="lab-panel" className="page" data-ground="desk" aria-labelledby="lab-title">
     <h2 id="lab-title" className="page-title sr-only" tabIndex={-1}>Lab</h2>
     <p id="lab-run-announce" className="sr-only" aria-live="polite">{runs.announcement}</p>
-    <div id="lab-header">
-      <div id="lab-part-switch" className="segmented" role="group" aria-label="Lab part">
-        <button className="lab-part-button" type="button" aria-pressed={part === 'firmware'} onClick={() => choosePart('firmware')}>{countedLabel('Firmware', firmwareCount)}</button>
-        <button className="lab-part-button" type="button" aria-pressed={part === 'circuit'} onClick={() => choosePart('circuit')}>{countedLabel('Circuit', circuitCount)}</button>
-      </div>
-      <p className="muted lab-header-meta"><MetaRow items={[<>Revision <span className="mono">{revision.slice(0, 12)}</span></>, ...(part === 'circuit' && label ? [label] : [])]} /></p>
-    </div>
+    {active && partSwitchHost ? createPortal(partButtons, partSwitchHost) : null}
+    {part === 'circuit' && label && <div id="lab-header"><p className="muted lab-header-meta">{label}</p></div>}
     {!part && <div className="empty-state" data-inline>Loading firmware…</div>}
     <div id="lab-firmware-part" hidden={part !== 'firmware'}>
       {(visited.firmware || part === 'firmware') && <LabFirmwarePart project={project} api={api} onError={onError} revision={revision} canWrite={canWrite}

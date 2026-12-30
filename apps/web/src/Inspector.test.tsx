@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { Inspector } from './EditorShell'
+import { formatRevisionDate } from './RevisionSelect'
 import { testView } from './fieldTestView'
 import type { Component, Job, Project } from './types'
 import type { FieldView } from './useFieldView'
@@ -11,14 +12,14 @@ const job = (id: string, kind: string, status: Job['status'], jobRevision = revi
   id, kind, status, revision: jobRevision, created_at, findings: [], files: [],
 })
 const project = (jobs: Job[]): Project => ({
-  name: 'Unique project name', revision, history: [revision, 'older'], findings: [], jobs,
+  name: 'Unique project name', revision, history: [revision, 'older'], revision_created_at: { [revision]: '2024-01-02T12:00:00Z', older: '2023-01-02T12:00:00Z' }, findings: [], jobs,
   design: { name: 'board', width: 40, height: 30, layers: 4, components: [part] },
 })
-const render = (jobs: Job[], options: { files?: boolean; selected?: boolean; net?: boolean; revisions?: boolean; viewed?: string; field?: FieldView } = {}) => renderToStaticMarkup(
+const render = (jobs: Job[], options: { selected?: boolean; net?: boolean; revisions?: boolean; viewed?: string; field?: FieldView; activeTab?: string } = {}) => renderToStaticMarkup(
   <Inspector project={{ ...project(jobs), revision: options.viewed ?? revision }} part={options.selected ? part : undefined} selected={options.selected ? 'R1' : ''}
     selectedNet={options.selected || options.net ? 'GND' : ''} nets={new Map([['GND', [{ ref: 'R1', pin: '1' }]]])}
     comparisonRevision="" onClose={() => {}} onClear={() => {}} onNet={() => {}} onSelect={() => {}}
-    onCompare={() => {}} onFiles={options.files ? () => {} : undefined} onRevision={options.revisions ? () => {} : undefined}
+    onCompare={() => {}} onRevision={options.revisions ? () => {} : undefined} activeTab={options.activeTab} onShowLayout={() => {}}
     fieldDetails={options.field && { field: options.field, tab: 'PCB', canRun: true, hasKicad: false, onPlaceNet: () => {}, onOpenLab: () => {}, onChangeLimit: () => {} }} />,
 )
 const sectionIds = (html: string) => [...html.matchAll(/<details id="([^"]+)"/g)].map(match => match[1])
@@ -32,7 +33,7 @@ describe('Inspector', () => {
     expect(html).toContain('<dt>Board</dt><dd>40 × 30 mm</dd>')
     expect(html).toContain('<dt>Layers</dt><dd>4</dd>')
     expect(html).toContain('<dt>Components</dt><dd>1</dd>')
-    expect(html).toContain('<dt>Revision</dt><dd class="mono">revision1234</dd>')
+    expect(html).toContain(`<dt>Revision</dt><dd><span class="mono">Rev. 2</span> (${formatRevisionDate('2024-01-02T12:00:00Z')})</dd>`)
   })
 
   it('shows only viewed revision runs in supplied order with status and available time', () => {
@@ -52,9 +53,62 @@ describe('Inspector', () => {
     expect(render([job('other', 'preview', 'ready', 'older')])).toContain('No runs for this revision.')
   })
 
-  it('only offers Open Files when a handler is provided', () => {
+  it('does not offer Open Files in runs', () => {
     expect(render([])).not.toContain('Open Files')
-    expect(render([], { files: true })).toContain('Open Files')
+    expect(render([])).not.toContain('project-open-files')
+  })
+
+  it('offers layout jumps for component and net only on non-canvas tabs', () => {
+    expect(render([], { selected: true, activeTab: 'Files' }).match(/data-inspector-jump="layout"/g)).toHaveLength(2)
+    for (const activeTab of ['Schematic', 'PCB', '3D', 'Lab']) {
+      expect(render([], { selected: true, activeTab })).not.toContain('Show on Layout')
+    }
+  })
+
+  it('does not offer a layout jump for a component missing from the revision', () => {
+    const html = renderToStaticMarkup(<Inspector project={project([])} selected="R2" selectedNet="" nets={new Map()} comparisonRevision=""
+      onClose={() => {}} onClear={() => {}} onNet={() => {}} onSelect={() => {}} onCompare={() => {}} activeTab="Files" onShowLayout={() => {}} />)
+    expect(html).toContain('Not in this revision.')
+    expect(html).not.toContain('data-inspector-jump="layout"')
+  })
+
+  it('renders the supplied checks and package badges and active stage', () => {
+    for (const active of ['checks', 'package'] as const) {
+      const html = renderToStaticMarkup(<Inspector project={project([])} selected="" selectedNet="" nets={new Map()} comparisonRevision=""
+        onClose={() => {}} onClear={() => {}} onNet={() => {}} onSelect={() => {}} onCompare={() => {}}
+        statusItems={[
+          { id: 'checks', label: 'KiCad checks', badge: { text: 'Unknown', tone: 'warning' }, active: active === 'checks', onClick: () => {} },
+          { id: 'package', label: 'Release package', badge: { text: 'Checking…', tone: 'info' }, active: active === 'package', onClick: () => {} },
+        ]} />)
+      expect(html).toContain('data-status="warning">Unknown</span>')
+      expect(html).toContain('data-status="info">Checking…</span>')
+      expect(html.match(new RegExp(`<button[^>]*data-status-row="${active}"[^>]*>`))?.[0]).toContain('aria-current="true"')
+      expect(html.match(/aria-current="true"/g)).toHaveLength(1)
+    }
+  })
+
+  it('shows status rows and marks the active item', () => {
+    const ids = ['checks', 'package', 'lab', 'notes', 'files', 'components', 'nets', 'bom'] as const
+    const html = renderToStaticMarkup(<Inspector project={project([])} selected="" selectedNet="" nets={new Map()} comparisonRevision=""
+      onClose={() => {}} onClear={() => {}} onNet={() => {}} onSelect={() => {}} onCompare={() => {}}
+      statusItems={ids.map(id => ({ id, label: id, active: id === 'lab', onClick: () => {} }))} />)
+    expect(html).toContain('id="project-status"')
+    for (const id of ids) expect(html).toContain(`data-status-row="${id}"`)
+    expect(html.match(/<button[^>]*data-status-row="lab"[^>]*>/)?.[0]).toContain('aria-current="true"')
+  })
+
+  it('shows a route revision by name and date, never by its identifier', () => {
+    const route = {
+      rule_id: 'decouple', from_pad: 'U17.3', to_pad: 'C33.1', net: 'VDD', status: 'fail' as const, reason: null,
+      length_mm: 14.2, via_count: 3, layer_changes: 2, layers: ['F.Cu'], limits: { max_length_mm: 10, max_vias: 1 },
+      geometry: { segments: [], vias: [], pads: [] }, return_path: { status: 'not_requested' as const }, revision,
+    }
+    const html = renderToStaticMarkup(<Inspector project={project([])} selected="" selectedNet="" nets={new Map()} comparisonRevision=""
+      onClose={() => {}} onClear={() => {}} onNet={() => {}} onSelect={() => {}} onCompare={() => {}}
+      route={{ route, hiddenLayers: [], onShowLayer: () => {}, onClear: () => {}, onBack: () => {} }} />)
+    const details = html.match(/<details id="route-details"[\s\S]*?<\/details>/)?.[0] ?? ''
+    expect(details).toContain(`Rev. 2 (${formatRevisionDate('2024-01-02T12:00:00Z')})`)
+    expect(details).not.toContain(revision)
   })
 
   it('preserves selected component and net details and folds project details', () => {
@@ -76,17 +130,20 @@ describe('Inspector', () => {
     expect(html).toContain('data-status="neutral" data-variant="count">2</span>')
     expect(html.match(/data-revision=/g)).toHaveLength(2)
     expect(html.indexOf(`data-revision="${revision}"`)).toBeLessThan(html.indexOf('data-revision="older"'))
-    expect(html).toContain('<span class="mono">revision1234</span>')
+    expect(html).toContain('<span class="mono">Rev. 2</span>')
     expect(html.match(/>Latest</g)).toHaveLength(1)
-    expect(html).toContain('aria-label="Revision revision1234, latest"')
-    expect(html).toContain('aria-label="Revision older"')
+    expect(html).toContain(`<span class="mono">Rev. 2</span><span class="muted project-revision-latest">Latest</span><span class="muted">(${formatRevisionDate('2024-01-02T12:00:00Z')})</span>`)
+    const revisionList = html.match(/<nav id="project-revision-list"[\s\S]*?<\/nav>/)?.[0] ?? ''
+    expect(revisionList.replace(/ data-(?:project-revision-entry|revision|compare-revision)="[^"]*"/g, '')).not.toContain(revision)
+    expect(html).toContain(`aria-label="Rev. 2 (${formatRevisionDate('2024-01-02T12:00:00Z')}), latest"`)
+    expect(html).toContain(`aria-label="Rev. 1 (${formatRevisionDate('2023-01-02T12:00:00Z')})"`)
     expect(html.match(/aria-current="true"/g)).toHaveLength(1)
   })
 
   it('marks an older viewed revision and folds revisions when a component is selected', () => {
     const html = render([], { revisions: true, viewed: 'older', selected: true })
-    expect(html).toContain('aria-label="Revision revision1234, latest"')
-    expect(html).toContain('aria-label="Revision older"')
+    expect(html).toContain(`aria-label="Rev. 2 (${formatRevisionDate('2024-01-02T12:00:00Z')}), latest"`)
+    expect(html).toContain(`aria-label="Rev. 1 (${formatRevisionDate('2023-01-02T12:00:00Z')})"`)
     expect(html.match(/<button[^>]*data-revision="older"[^>]*>/)?.[0]).toContain('aria-current="true"')
     expect(html.match(/aria-current="true"/g)).toHaveLength(1)
     expect(html.match(/<details[^>]*id="project-revisions"[^>]*>/)?.[0]).not.toContain('open=')
@@ -104,7 +161,7 @@ describe('Inspector', () => {
     expect(html.match(/data-revision=/g)).toHaveLength(15)
     expect(html).toContain('data-project-revision-entry="revision-14"')
     expect(html).toContain('data-compare-revision="revision-14"')
-    expect(html).toContain('aria-label="Compare with revision-14"')
+    expect(html).toContain('aria-label="Compare with Rev. 1"')
     expect(html).toContain('aria-pressed="true"')
   })
 })
