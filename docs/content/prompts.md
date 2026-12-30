@@ -1,6 +1,6 @@
 # Prompts for your agent
 
-Use these prompts as starting points. Name your project and describe the change you want before allowing an agent to edit it.
+Name your project and describe the change you want before an agent edits it. **Checks** also has prompts with the project and revision filled in: **Copy review prompt**, **Copy item prompt** and, beside some release blockers, **Copy prompt**.
 
 ## 1. Review the current design
 
@@ -22,7 +22,7 @@ Inspect the latest Lab result for my project. Name its revision, bench, corner, 
 
 ## 4. Review the engineering warnings
 
-Use this prompt after the checks run, to work through the open items under **Checks**, **Review**.
+Use this after the checks run. **Copy review prompt** under **Checks → Engineering review** copies the same text for your project.
 
 ```text
 Review the open engineering items of my Trace project [project].

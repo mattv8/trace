@@ -11,6 +11,8 @@ import bisect
 import os
 import re
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -33,6 +35,8 @@ SCHEMES = ("dark", "light")
 LAB_RUNS = {f"{BASE_URL}/api/projects/{name}/lab" for name in ("garage-controller", "plane-feed")}
 FIELD_TIMEOUT_MS = 180_000
 RUN_TIMEOUT_MS = 60_000
+CHECKS_STAGES = ("kicad", "review", "package")
+REVIEW_ARCHIVE = "pcbway-review.zip"
 LAB_RUN_ROUTES = re.compile(r"/api/projects/garage-controller/lab/(runs|limit)")
 
 
@@ -445,83 +449,126 @@ def exercise_workspace(page: Page, label: str) -> None:
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-3d.png"))
 
     open_view(page, "Checks")
-    summary = page.locator("#checks-summary")
-    for part in ("kicad", "review", "package"):
-        expect(summary.locator(f'[data-summary-part="{part}"]')).to_be_visible()
-    retry = summary.locator("#checks-kicad-retry")
-    if retry.count():
-        expect(retry).to_have_text("Run checks again")
-    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
-    expect(page.locator("#checks-review-caveat")).to_contain_text("three separate results")
-    expect(page.locator("#checks-review-list [data-review-item]").first).to_be_visible()
-    exercise_review_choice(page)
-    page.locator('[data-checks-mode="findings"]').click()
-    expect(page.locator("#checks-panel")).to_contain_text("Design and job findings")
-    expect(page.locator("#finding-list .finding").first).to_be_visible()
+    exercise_stage_tabs(page)
+    exercise_review_stage(page)
+    page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-checks-review.png"))
+    exercise_package_stage(page)
+    page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-checks-package.png"))
+    exercise_kicad_stage(page)
+    page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-checks-kicad.png"))
     page.get_by_role("tab", name="Files", exact=True).click()
-    expect(page.locator("#files-panel")).to_contain_text("schematic.svg")
-    expect(page.locator("#files-panel")).to_contain_text("pcb.svg")
-    exercise_package_chips(page)
+    exercise_files(page)
+    page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-files.png"))
     exercise_tables(page)
 
 
-def exercise_review_choice(page: Page) -> None:
-    """A chosen item opens its detail and is still chosen after a look at the findings."""
-    row = page.locator("#checks-review-list [data-review-item]").last
+def expect_no_sideways_scroll(page: Page, selector: str) -> None:
+    assert page.locator(selector).evaluate("el => el.scrollWidth <= el.clientWidth + 1"), f"{selector} scrolls sideways"
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+
+
+def expect_stage(page: Page, name: str) -> None:
+    """Only the tab of this stage is selected and in the tab order, and the panel it controls is on display."""
+    for stage in CHECKS_STAGES:
+        tab = page.locator(f"#checks-stage-{stage}")
+        expect(tab).to_have_attribute("aria-selected", "true" if stage == name else "false")
+        expect(tab).to_have_attribute("tabindex", "0" if stage == name else "-1")
+    panel = page.locator('#checks-panel [role="tabpanel"]')
+    expect(panel).to_have_count(1)
+    expect(panel).to_be_visible()
+    expect(panel).to_have_attribute("aria-labelledby", f"checks-stage-{name}")
+    assert panel.get_attribute("id") == page.locator(f"#checks-stage-{name}").get_attribute("aria-controls")
+
+
+def choose_stage(page: Page, name: str) -> None:
+    page.locator(f"#checks-stage-{name}").click()
+    expect_stage(page, name)
+
+
+def exercise_stage_tabs(page: Page) -> None:
+    summary = page.locator("#checks-summary")
+    expect(summary.get_by_role("tablist", name="Checks stages").get_by_role("tab")).to_have_count(len(CHECKS_STAGES))
+    for part, title in zip(CHECKS_STAGES, ("KiCad checks", "Engineering review", "Release package"), strict=True):
+        expect(summary.locator(f'[data-summary-part="{part}"]').get_by_role("tab")).to_contain_text(title)
+    retry = summary.locator("#checks-kicad-retry")
+    if retry.count():
+        expect(retry).to_have_text("Run checks again")
+        expect(summary.locator('[role="tab"] #checks-kicad-retry')).to_have_count(0)
+    choose_stage(page, "kicad")
+    page.keyboard.press("End")
+    expect_stage(page, "package")
+    expect(page.locator("#checks-stage-package")).to_be_focused()
+    page.keyboard.press("ArrowLeft")
+    expect_stage(page, "review")
+    expect(page.locator("#checks-stage-review")).to_be_focused()
+    if page.viewport_size and page.viewport_size["width"] < 720:  # The tabs stand one above the other.
+        for key, stage in (("ArrowDown", "package"), ("ArrowUp", "review"), ("ArrowUp", "kicad")):
+            page.keyboard.press(key)
+            expect_stage(page, stage)
+            expect(page.locator(f"#checks-stage-{stage}")).to_be_focused()
+    expect(page.locator("#checks-review-caveat, #checks-mode, [data-checks-mode], #checks-handoff")).to_have_count(0)
+    expect_no_sideways_scroll(page, "#checks-panel")
+
+
+def exercise_review_stage(page: Page) -> None:
+    """A chosen item opens its detail and is still chosen after a look at the KiCad checks."""
+    choose_stage(page, "review")
+    expect(page.locator("#checks-review-header").get_by_role("button", name="Copy review prompt")).to_be_enabled()
+    row = page.locator('#checks-review-list [data-review-state="open"]').last
     item = row.get_attribute("data-review-item")
+    name = item.removeprefix("finding:")
     row.get_by_role("button").click()
-    expect(page.locator("#checks-review-detail")).to_contain_text(item.removeprefix("finding:"))
+    detail = page.locator("#checks-review-detail")
+    expect(detail).to_contain_text(name)
     items = page.locator("[data-review-list-toggle] button")
     if items.is_visible():
         expect(items).to_be_focused()
         expect(page.locator("#checks-review-list")).to_be_hidden()
-    page.locator('[data-checks-mode="findings"]').click()
-    page.locator('[data-checks-mode="review"]').click()
+    exercise_item_prompt(detail, name)
+    expect_unique_ids(page)
+    expect_no_sideways_scroll(page, "#checks-panel")
+    choose_stage(page, "kicad")
+    expect(detail).to_have_count(0)
+    choose_stage(page, "review")
     expect(page.locator(f'[data-review-item="{item}"] button')).to_have_attribute("aria-current", "true")
+    expect(detail).to_contain_text(name)
 
 
-def exercise_package_chips(page: Page) -> None:
-    expect(page.locator("#package-path [data-path-step]")).to_have_count(4)
-    actions = page.locator("#package-actions")
-    if actions.count():
-        expect(actions.locator("[data-action-evidence][data-action-responsible][data-action-step]").first).to_be_visible()
-    consequences = page.locator("#package-consequences")
-    if consequences.count():
-        expect(consequences.locator("[data-consequence]").first).to_be_visible()
-    blockers = page.locator("#package-blockers")
-    if blockers.count():
-        expect(blockers).to_be_visible()
-        expect(blockers.locator("summary")).to_have_count(0)
-    missing = page.locator("#package-submission-missing")
-    if missing.count():
-        expect(missing).to_contain_text("pcbway-submission.zip")
-    gate = page.locator('[data-gate-detail="checks"]')
-    if gate.count():
-        expect(gate.locator('[data-gate-part="kicad"]')).to_be_visible()
-        expect(gate.locator('[data-gate-part="decisions"]')).to_be_visible()
-        assert gate.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
-        kicad_dd = gate.locator('[data-gate-part="kicad"] + dd')
-        badge = kicad_dd.locator(".badge")
-        meta = kicad_dd.locator(".meta-row")
-        if badge.count() and meta.count():
-            badge_box = badge.bounding_box()
-            meta_box = meta.bounding_box()
-            assert badge_box and meta_box
-            if abs(meta_box["y"] - badge_box["y"]) < badge_box["height"]:
-                assert meta_box["x"] >= badge_box["x"] + badge_box["width"] + 4
-            else:
-                assert meta_box["y"] >= badge_box["y"] + badge_box["height"] - 1
-    steps = page.locator("#package-steps")
-    if steps.count():
-        assert steps.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
-        assert page.locator("#package-panel").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
-    skipped = page.locator('[data-gate-detail="skipped"]')
-    if skipped.count():
-        expect(skipped).to_be_visible()
-        assert skipped.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
-    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
-    for name in ("schematic.svg", "pcb.svg"):
-        expect(page.locator(f'#files-panel [data-file-name="{name}"]')).to_be_visible()
+def exercise_item_prompt(detail: Locator, name: str) -> None:
+    """The prompt of an open item stays folded until someone asks to read it."""
+    expect(detail.get_by_role("button", name="Copy item prompt")).to_be_visible()
+    toggle = detail.locator('[data-prompt-toggle="item"]')
+    prompt = detail.locator('[data-prompt="item"]')
+    expect(toggle).to_have_attribute("aria-expanded", "false")
+    expect(prompt).to_have_count(0)
+    toggle.click()
+    expect(toggle).to_have_attribute("aria-expanded", "true")
+    expect(prompt).to_contain_text(name)
+    toggle.click()
+    expect(prompt).to_have_count(0)
+
+
+def expect_package_panel(page: Page) -> None:
+    """What holds for the release package in every state."""
+    expect(page.locator("#checks-panel > #package-panel")).to_be_visible()
+    expect(page.locator("#checks-panel .panel .panel")).to_have_count(0)
+    expect(page.locator("#package-release, #package-chips")).to_have_count(0)
+    expect(page.locator("#package-panel")).not_to_contain_text(REVIEW_ARCHIVE)
+    expect(page.locator('[data-summary-part="package"]')).not_to_contain_text("review only", ignore_case=True)
+    expect_unique_ids(page)
+    expect_no_sideways_scroll(page, "#package-panel")
+
+
+def exercise_package_stage(page: Page) -> None:
+    choose_stage(page, "package")
+    expect(page.locator("#package-panel")).not_to_have_attribute("data-package-phase", "locked")
+    expect(page.locator("#package-run")).to_be_visible()
+    expect(page.locator("#checks-package-status")).to_have_text("Ready to build")
+    expect_package_panel(page)
+    exercise_package_about(page)
+
+
+def exercise_package_about(page: Page) -> None:
     about_button = page.get_by_role("button", name="About this package")
     about = page.locator("#package-about")
     about_button.click()
@@ -535,45 +582,56 @@ def exercise_package_chips(page: Page) -> None:
     page.keyboard.press("Escape")
     expect(about).to_be_hidden()
     expect(about_button).to_be_focused()
-    expect(page.get_by_role("tab", name="Files", exact=True)).to_be_visible()
-    expect(page.locator("#files-panel")).to_be_visible()
-    expect(page.locator("#job-list")).to_have_count(0)
-    expect(page.locator("[data-job-list-toggle]")).to_have_count(0)
-    first_file = page.locator("#job-files [data-file-name]").first
-    expect(first_file).to_be_visible()
-    assert first_file.get_attribute("data-job-id")
+
+
+def choose_rule(page: Page, rule: str) -> None:
+    toggle = page.locator("[data-rule-list-toggle] button")
+    if toggle.is_visible():
+        toggle.click()
+    page.locator(f'#checks-rules [data-rule-filter="{rule}"]').click()
+
+
+def exercise_kicad_stage(page: Page) -> None:
+    choose_stage(page, "kicad")
+    findings = page.locator("#finding-list .finding")
+    expect(findings.first).to_be_visible()
+    total = findings.count()
+    rule = findings.last.get_attribute("data-finding-code")
+    matching = page.locator(f'#finding-list [data-finding-code="{rule}"]').count()
+    assert matching < total, "The rule filter needs findings of more than one rule"
+    choose_rule(page, rule)
+    expect(findings).to_have_count(matching)
+    expect(page.locator(f'#finding-list .finding:not([data-finding-code="{rule}"])')).to_have_count(0)
+    choose_rule(page, "all")
+    expect(findings).to_have_count(total)
+    expect_no_sideways_scroll(page, "#checks-panel")
+
+
+def expect_files_panel(page: Page) -> None:
+    """What holds for Files in every state of the package."""
+    expect(page.locator("#files-package-card")).to_be_visible()
+    expect(page.locator("#files-panel .panel .panel")).to_have_count(0)
+    expect(page.locator("#files-panel")).not_to_contain_text(REVIEW_ARCHIVE)
+    expect_unique_ids(page)
+    expect_no_sideways_scroll(page, "#files-panel")
+
+
+def exercise_files(page: Page) -> None:
+    expect_files_panel(page)
+    expect(page.locator("#files-package-card .panel-header .badge")).to_have_text("Ready to build")
+    schematic = page.locator('#job-files [data-file-name="schematic.svg"]')
+    pcb = page.locator('#job-files [data-file-name="pcb.svg"]')
+    for file in (schematic, pcb):
+        assert file.get_attribute("data-job-id")
+        with page.expect_download() as download:
+            file.click()
+        assert download.value.suggested_filename == file.get_attribute("data-file-name")
     files_filter = page.locator("#job-files-filter")
     files_filter.fill("pcb.svg")
-    expect(page.locator('#job-files [data-file-name="pcb.svg"]')).to_be_visible()
-    expect(page.locator('#job-files [data-file-name="schematic.svg"]')).to_be_hidden()
+    expect(pcb).to_be_visible()
+    expect(schematic).to_be_hidden()
     files_filter.fill("")
-    expect(page.locator('#job-files [data-file-name="schematic.svg"]')).to_be_visible()
-    chips = page.locator("#package-chips")
-    expect(chips).to_be_attached()
-    page.wait_for_function("() => document.querySelector('#package-chips')?.dataset.chipsState !== 'loading'")
-    expect(chips).to_have_attribute("data-chips-state", re.compile(r"^(ready|empty)$"))
-    firmware_details = page.locator('[data-path-step="firmware"] > details')
-    firmware_tip = firmware_details.locator("summary [data-info-tip-button]")
-    if firmware_tip.count():
-        was_open = firmware_details.evaluate("el => el.open")
-        firmware_tip.click()
-        expect(page.locator("#package-firmware-about")).to_be_visible()
-        assert firmware_details.evaluate("el => el.open") == was_open
-        page.keyboard.press("Escape")
-        expect(page.locator("#package-firmware-about")).to_be_hidden()
-        firmware_tip.focus()
-        firmware_tip.press("Enter")
-        expect(page.locator("#package-firmware-about")).to_be_visible()
-        assert firmware_details.evaluate("el => el.open") == was_open
-        page.keyboard.press("Escape")
-        expect(page.locator("#package-firmware-about")).to_be_hidden()
-    accepted = page.locator("#package-chips-accepted")
-    if accepted.count():
-        details = page.locator('[data-path-step="chips"] > details')
-        if details.get_attribute("open") is None:
-            details.locator(":scope > summary").click()
-        expect(page.locator("#package-chips-accepted-list")).to_be_visible()
-    assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+    expect(schematic).to_be_visible()
 
 
 def exercise_tables(page: Page) -> None:
@@ -906,13 +964,91 @@ def answer_with_route_finding(route) -> None:
     route.fulfill(response=response, json=project)
 
 
-def exercise_routed_path(page: Page, desktop: bool) -> None:
+@contextmanager
+def route_finding(page: Page) -> Iterator[None]:
+    """The server's led-circuit with an error finding, so its package is locked as well."""
     pattern = re.compile(r"/api/projects/led-circuit(?:\?.*)?$")
     page.route(pattern, answer_with_route_finding)
     try:
+        yield
+    finally:
+        page.unroute(pattern, answer_with_route_finding)
+
+
+def exercise_locked_package(page: Page, label: str) -> None:
+    """An error locks the package. Files then leads to the blockers in Checks, even with Checks closed."""
+    with route_finding(page):
+        page.goto("about:blank")
         page.goto(URL)
         open_view(page, "Checks")
-        page.locator('[data-checks-mode="findings"]').click()
+        expect_stage(page, "kicad")
+        kicad_tab = page.locator('[data-summary-part="kicad"]')
+        expect(kicad_tab.locator(".checks-summary-badge")).to_have_text("1 error")
+        expect(kicad_tab.locator(".checks-summary-badge")).to_have_attribute("data-status", "fail")
+        expect(kicad_tab).not_to_contain_text("Clean")
+        page.get_by_role("button", name="Close Checks view").click()
+        checks_tab = page.locator("#view-tabs").get_by_role("tab", name=re.compile(r"^Checks"))
+        expect(checks_tab).to_have_count(0)
+        page.get_by_role("tab", name="Files", exact=True).click()
+        expect(page.locator("#files-package-card")).to_have_attribute("data-package-card-state", "locked")
+        expect(page.locator("#files-package-card .panel-header .badge")).to_have_text("Locked")
+        expect(page.locator("#files-package-open-count")).to_have_text("1 blocker")
+        expect(page.locator("#files-build-package")).to_have_count(0)
+        expect_files_panel(page)
+        page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-files-locked.png"))
+        page.get_by_role("button", name="Resolve in Checks").click()
+        expect(checks_tab).to_have_attribute("aria-selected", "true")
+        expect_stage(page, "package")
+        expect(page.locator("#package-panel")).to_have_attribute("data-package-phase", "locked")
+        expect(page.locator("#checks-package-status")).to_have_text("Locked")
+        expect(page.locator("#package-run")).to_have_count(0)
+        expect_package_panel(page)
+        exercise_package_about(page)
+        page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-checks-package-locked.png"))
+        page.locator('[data-blocker-group="kicad"] [data-open-stage="kicad"]').click()
+        expect_stage(page, "kicad")
+        expect(page.locator("#checks-stage-kicad")).to_be_focused()
+
+
+def require_pin_review(route) -> None:
+    """The server's review, with one item that the package requires. It is not the first item of the list."""
+    response = route.fetch()
+    review = response.json()
+    for item in review["items"]:
+        item["required"] = item["id"] == "pin-review"
+    route.fulfill(response=response, json=review)
+
+
+def exercise_required_review(page: Page) -> None:
+    """The notice counts every open item. The package counts the required one, and leads to it."""
+    pattern = re.compile(r"/api/projects/led-circuit/review(?:\?.*)?$")
+    page.route(pattern, require_pin_review)
+    try:
+        page.goto("about:blank")
+        page.goto(URL)
+        page.get_by_role("tab", name="Files", exact=True).click()
+        expect(page.locator(".render-notice:visible")).to_have_text("2 open review items")
+        expect(page.locator("#tab-Checks .badge")).to_have_attribute("data-status", "warning")
+        expect(page.locator("#files-package-open-count")).to_have_text("1 blocker")
+        page.get_by_role("button", name="Resolve in Checks").click()
+        expect_stage(page, "package")
+        card = page.locator('[data-blocker-group="review"]')
+        expect(card.locator(".badge")).to_have_text("1 required")
+        card.get_by_role("button", name="Review 1 required item").click()
+        expect_stage(page, "review")
+        expect(page.locator("#checks-stage-review")).to_be_focused()
+        expect(page.locator("#checks-review-list [data-review-item]").first).not_to_have_attribute("data-review-item", "pin-review")
+        expect(page.locator('[data-review-item="pin-review"] button')).to_have_attribute("aria-current", "true")
+        expect(page.locator("#checks-review-detail")).to_contain_text("Blocks package")
+    finally:
+        page.unroute(pattern, require_pin_review)
+
+
+def exercise_routed_path(page: Page, desktop: bool) -> None:
+    with route_finding(page):
+        page.goto(URL)
+        open_view(page, "Checks")
+        choose_stage(page, "kicad")
         row = page.locator('tr[data-finding-code="routed_path"][data-route-rule="smoke-route"]')
         expect(row).to_be_visible()
         action = row.locator('[data-route-action="show"]')
@@ -939,21 +1075,19 @@ def exercise_routed_path(page: Page, desktop: bool) -> None:
             expect(page.locator('[data-route-highlight="true"]')).to_have_count(0)
             expect(page.locator("#inspector-toggle")).to_be_focused()
             open_view(page, "Checks")
-            page.locator('[data-checks-mode="findings"]').click()
+            choose_stage(page, "kicad")
             row.locator('[data-route-action="show"]').click()
             page.locator("#route-details").get_by_role("button", name="Back to Checks").click()
-            expect(page.locator('[data-checks-mode="findings"]')).to_have_attribute("aria-pressed", "true")
+            expect_stage(page, "kicad")
             expect(row).to_be_focused()
         else:
             expect(page.locator("#layout-hint")).to_contain_text("U1.1")
             page.locator("#layout-hint").get_by_role("button", name="Details").click()
             page.locator("#route-details").get_by_role("button", name="Back to Checks").click()
-            expect(page.locator('[data-checks-mode="findings"]')).to_have_attribute("aria-pressed", "true")
+            expect_stage(page, "kicad")
             expect(row).to_be_focused()
         expect_unique_ids(page)
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
-    finally:
-        page.unroute(pattern, answer_with_route_finding)
 
 
 def exercise_diagnostic_lab(page: Page) -> None:
@@ -2312,6 +2446,8 @@ def main() -> None:
                             if viewport_name == "desktop":
                                 exercise_saved_layers(page)
                             exercise_model_fallback(page)
+                            exercise_locked_package(page, label)
+                            exercise_required_review(page)
                             exercise_routed_path(page, viewport_name == "desktop")
                             exercise_diagnostic_lab(page)
                             exercise_lab(page, label)

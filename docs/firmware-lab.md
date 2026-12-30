@@ -11,6 +11,8 @@ Verified images can use hardlinks; owner storage accounting deduplicates by
 device and inode. If hardlinking fails, a charged copy is used instead.
 
 Firmware Lab runs bounded instruction emulation for a revision of a design.
+It is optional: only an unresolved failed qualification run blocks a PCB package
+(see [Exceptions and manufacturing](#exceptions-and-manufacturing)).
 It records modeled digital GPIO observations, not electrical behavior or proof
 that physical hardware works. Run only trusted firmware and trusted QEMU images.
 
@@ -27,15 +29,16 @@ footprints in a library containing `Module`, and footprints in a library
 starting with `Package_`, except references consisting of `Q` or `D` followed
 by digits. Emulator-supported parts are also inventoried. A chip with another
 reference in a private footprint library is not recognised automatically; the
-designer must declare it. Inventory issues block execution. Look up each unknown
+designer must declare it. Inventory issues block execution and qualification,
+but not the PCB package. Look up each unknown
 part in its manufacturer's datasheet or a supplier or KiCad catalog; never guess
 from its name.
 The default required scenario is `functional`. Name each behaviour the
 board must show in `required`; a scenario's name says nothing about its checks,
 so the reviewer must read the scenario.
 
-An IC that Trace does not recognise needs firmware evidence, a statement, or
-acceptance by Trace. The classification rules above decide which parts are
+To qualify the firmware of a design, an IC that Trace does not recognise needs
+firmware evidence, a statement, or acceptance by Trace. The classification rules above decide which parts are
 checked. Transistors and diodes, with `Q` or `D` references, generally are not.
 
 Trace accepts a chip with no statement when KiCad's library files its part
@@ -101,8 +104,8 @@ are recognised but cannot run. They can be declared with their own unsupported
 target and an HTTPS source for an exception. They cannot be declared
 non-programmable.
 
-An existing undeclared WROOM-32E with a supported ordering code now needs
-firmware coverage. One declared with its own unsupported target keeps its
+For qualification, an existing undeclared WROOM-32E with a supported ordering
+code now needs firmware coverage. One declared with its own unsupported target keeps its
 exception; one declared non-programmable now has an inventory issue.
 
 Call `firmware_capabilities(name, revision)` to inspect inventory, issues,
@@ -671,14 +674,26 @@ it. The routes under `firmware/` take the ID without it.
 
 ## Exceptions and manufacturing
 
-A signed-in web owner with review permission can record a `hardware` or `risk`
-exception for eligible missing, unsupported, or unknown coverage, with a
-reason and the current qualification fingerprint. The server records the
-actor. Exceptions are not exposed through MCP; local or token-only access
-cannot record them. A failure, pending run, execution error, missing image, or
-inventory issue cannot be excepted. Changing or removing a scenario or image
-does not erase a known failure. A later passing identical test is needed to
-resolve it.
+Only failed runs decide whether firmware blocks a PCB package:
+
+| Qualification | Gate step `firmware` | PCB package |
+|---|---|---|
+| Every required test passed | `pass` | Not blocked |
+| Passed, with recorded exceptions | `pass` | Not blocked |
+| Missing, unsupported, unknown or ended with an error | `skipped` | Not blocked. The checklist says that the firmware is not verified |
+| At least one unresolved failed run | `fail` | Blocked |
+
+`firmware_qualification` still reports every gap as a blocker of the
+qualification itself. Changing or removing a scenario or image does not erase
+a known failure. A later passing identical test is needed to resolve it.
+**Checks → Release package** lists the failed runs.
+
+An exception documents a gap in the coverage. The HTTP route `exception` takes
+a `hardware` or `risk` exception for eligible missing, unsupported, or unknown
+coverage, with a reason and the current qualification fingerprint. It needs a
+signed-in owner with review permission, and the server records the actor. The
+web app has no form for it, and MCP does not expose it. A failure, pending run,
+execution error, missing image, or inventory issue cannot be excepted.
 
 Firmware qualification is independent of the PCB package's other checks:
 passing or excepting firmware coverage does not waive KiCad, simulation, or

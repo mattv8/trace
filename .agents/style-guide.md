@@ -41,7 +41,11 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   "Share project, Private"; `#share-trigger` omits the state until its summary loads.
 - "Lab" is a fixed tab, after "3D View" and before "Checks…"; it is not offered in "Add view".
 - "Checks…" and "Notes…" carry their counts after the name. Checks and Notes are open by default,
-  closable and offered in "Add view".
+  closable and offered in "Add view". The Checks count is what is open and needs an action (`checksActionBadge`):
+  open review items first, then release blockers, then error findings. While the review loads or cannot load,
+  it falls back to the number of findings so the phone notice banner keeps its height. Its accessible name says what it counts, and it is hidden at 0. A count of review items
+  is always a warning, also beside error findings; blockers and errors are fail. The notice in the app bar names the same
+  count, for example "3 open review items", "2 blockers" or "1 error".
 - Ids: `#app-bar`, `#brand-home`, `#project-home`, `#project-home-status`, `#project-list`, `#view-tabs`, `#app-menu`, `#revision-picker`, `#theme-switch`, `#inspector`, `#inspector-peek`,
   `#objects-panel`, `#net-list`, `#view-panel`, `#zoom-controls`, `#finding-table`,
   `#finding-list`, `#lab-panel`, `#lab-title`, `#files-title`, `#checks-title`, `#checks-master-detail`,
@@ -87,20 +91,34 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#lab-limit-save`, `#lab-limit-cancel`, `#lab-limit-note`, `#lab-limit-error`, `#lab-limit-form` (an empty form beside
   `#lab-settings`, so that Enter in the input starts no simulation). `Lab` keeps one session for both parts. A part mounts
   the list and the limit only while it is open, so these ids exist once.
-- Files hooks: `#package-overview`, `#package-path`, `[data-path-step]`, `[data-path-state]`,
-  `#package-actions`, `#package-action-list`, `[data-action-*]`, `#package-consequences`, `[data-consequence]`,
-  `[data-blocker-role]`, `[data-gate-part]`, `[data-gate-detail]`, `#package-submission-missing`,
-  `#job-history`, `#job-files`, `#job-files-filter`, `#job-files-fallback`, `#job-files-pending`,
+- Files hooks: `#files-package-card` (`[data-package-card-state]` running, checking, eligible, locked, sign-off or
+  ready),
+  `#files-open-checks`, `#files-build-package`, `#files-build-disabled-reason`, `#files-package-downloads`,
+  `#files-package-disclaimer`, `#files-package-open-count`, `#job-history`, `#job-files`, `#job-files-filter`, `#job-files-fallback`, `#job-files-pending`,
   `[data-file-group]`, `[data-files-layout]`, `[data-info-tip]` (each (i) popover). `[data-job-id]` on each file button
   names its source job.
-- Checks hooks: `#checks-summary` (`[data-summary-part]` kicad, review and package; `#checks-package-status`),
-  `#checks-kicad-retry`,
-  `#checks-review-caveat`, `#checks-mode` (`[data-checks-mode]`, review or findings; labelled "Checks view"),
-  `#checks-findings-panel`,
+- Checks hooks: `#checks-summary` holds the `tablist` "Checks stages" with the tabs `#checks-stage-kicad`,
+  `#checks-stage-review` and `#checks-stage-package`, each in its `[data-summary-part]` (kicad, review, package);
+  `#checks-package-status`. Each tab has `aria-controls` for the panel of its stage: `#checks-findings-panel` for
+  kicad and review, `#package-panel` for package. That panel is the `role="tabpanel"`, with
+  `aria-labelledby="checks-stage-<stage>"` for the open stage. `#checks-kicad-retry` is a sibling of its tab,
+  never inside it. One `sr-only` polite live span outside the `tablist` announces the KiCad result.
+  `#checks-findings-header`, `#checks-review-header`, `#checks-review-title`, `#checks-read-only`,
   `#checks-review-master-detail`, `#checks-review-list` (`[data-review-group]`, `[data-review-item]` with
   `[data-review-state]` and `[data-review-why]`, `[data-review-list-toggle]`), `#checks-review-detail` (its title
-  `#checks-review-detail-title`), `#checks-review-loading`, `#checks-review-error`, `#checks-review-empty`,
-  `#checks-handoff` (`#checks-handoff-text`), `#checks-rules`, `[data-rule-filter]`, `[data-rule-list-toggle]`.
+  `#checks-review-detail-title`; `[data-review-section]`), `#checks-review-loading`, `#checks-review-error`,
+  `#checks-review-empty`, `#checks-rules`, `[data-rule-filter]`, `[data-rule-list-toggle]`.
+- Release package hooks, all in the package stage of Checks: `#package-panel` (`[data-package-state]`,
+  `[data-package-phase]` running, checking, eligible, locked, recheck or ready), `#package-overview`, `#package-about`,
+  `#package-summary`, `#package-blocker-groups` (`[data-blocker-group]` kicad, review, simulation, pcbway, firmware or
+  run), `[data-open-stage]`, `[data-gate-detail]`, `[data-action-*]`, `#package-passed`,
+  `#package-run`, `#package-disabled-reason`, `#package-read-only`, `#package-submission-files`,
+  `#package-submission-missing`, `#package-disclaimer`, `#package-excluded`, `#package-first-article`,
+  `#package-firmware-qualification`, `#package-open-circuit-lab` and `#package-open-firmware-lab`.
+- Agent prompt hooks (`AgentPrompt.tsx`): `[data-agent-prompt]` (the wrapper), `[data-prompt-toggle]` ("Show prompt" or
+  "Hide prompt") and `[data-prompt]` (the open text), each with the kind of prompt: item, simulation, pcbway or
+  firmware. System notes uses `[data-prompt]` too, for its "Show prompt" buttons, so scope the selector to
+  `[data-agent-prompt]` or `#system-notes-page`.
 - Notes hooks: `#notes-view`, `#notes-panel`, `#notes-title`, `#notes-status`, `#notes-toolbar`,
   `#notes-search`, `#notes-count`, `#notes-add`, `#notes-read-only`, `#notes-composer`, `#notes-new`,
   `#notes-composer-error`, `#notes-list-panel`, `#notes-list`, `#notes-empty`. Each note is
@@ -169,11 +187,10 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `trace-layout-view:<project>` (also results on or off per tab, opacities and model parts),
   `trace-lab:<project>` (also result, scale, channels per bench, board mode and the last 20 dismissed runs), `trace-theme`,
   `trace-panel-sizes`.
-- Vertical dividers (8): `#inspector-resize`, `#drawers-resize`, `#package-panel-resize`,
+- Vertical dividers (7): `#inspector-resize`, `#drawers-resize`,
   `#lab-firmware-bench-resize`, `#lab-io-resize`, `#lab-circuit-sidebar-resize`, `#lab-events-resize`,
   `#lab-bench-resize` (board and scope, 0.8 to 1 until it is moved).
-- Horizontal dividers (12): `#view-panel-resize`, `#design-notes-resize`,
-  `#package-panel-stack-resize`, `#notes-composer-resize`, `#lab-firmware-runs-resize`,
+- Horizontal dividers (11): `#view-panel-resize`, `#design-notes-resize`, `#notes-composer-resize`, `#lab-firmware-runs-resize`,
   `#lab-run-columns-resize`, `#lab-new-simulation-resize`, `#lab-scope-height-resize`,
   `#lab-events-stack-resize`, `#lab-board-height-resize`, `#lab-places-height-resize`,
   `#lab-result-list-resize`.
@@ -279,7 +296,7 @@ No fallback values inside `var()`.
   and normal text (fail text uses `--color-error`), without border or fill. Use in rows, lists,
   tables, steps, checks and inline alerts.
 - `.badge[data-status][data-variant='tag']` is an 18px-high, borderless 4px-radius tag with 14%
-  tonal fill. Use for categories (KiCad, Stated, submission, review only, Viewer, Editor, Agent, New,
+  tonal fill. Use for categories (KiCad, Stated, submission, Viewer, Editor, Agent, New,
   Private, Unverified) and at most one headline status per panel header.
 - Project home actionable status tags retain their status tone: warning for out-of-date renders and
   fail for failed renders. Their 20% hover/active tonal fill preserves AA contrast in both modes;
@@ -450,16 +467,33 @@ button for its form.
   list takes two lines: the title, then its badges at the start and its source and age at the end. The list has no
   "Simulated" badge.
 - Findings are rows of `#finding-table` (`.data-table`); on phones CSS reflows them into cards.
-- Files puts the numbered package path (`#package-path`: chips, firmware, checks, package files;
-  each a native `details`) beside the design files of the viewed revision, merged from its runs and
-  grouped by purpose. A group heading names a non-ready source status and a `submission` or
-  `review only` tag. There is no job picker. Each step has one fold and no nested disclosure.
-  A step body never restates its summary. Checks opens on the engineering review: a summary of three separate
-  parts (KiCad checks, engineering review, release package), a grouped list beside a detail that scrolls on its own,
-  and a folded handoff. The summary stacks by the width of the Checks page, so a docked Inspect counts. The chosen
-  item is kept per project, and the list scrolls itself to it. Its Findings mode keeps the rule-family master-detail
-  and a 78ch finding measure. The sibling `#design-notes` panel labelled "Board notes" stays in both modes and
-  never shrinks. Notes has a
+- Files puts `#files-package-card` above the design files of the viewed revision, merged from its runs and
+  grouped by purpose. A group heading names a failed source status. There is no job picker. The card has one state tag
+  and at most one primary button: "Resolve in Checks" (Locked), "Review in Checks" (Post-build sign-off),
+  "Build PCBWay package" (Ready to build) or "Download <zip>" (Ready). Beside "Locked" it says "1 blocker" or
+  "N blockers", the number of blocker cards in Release package, not the Checks count. It never lists
+  blockers, and Files never offers `pcbway-review.zip`. The Release package tab uses the same words, from
+  `packageStatusBadges`; add no second wording. "Building…" stands for a build, "Checking…" while an eligible package
+  waits for the current firmware qualification, without a download or a button.
+- Checks has three stages behind the tabs in `#checks-summary`: KiCad checks, Engineering review and Release package.
+  Until a person chooses, it opens the stage that needs attention. ArrowLeft, ArrowRight, ArrowUp, ArrowDown, Home and
+  End move between the tabs; ArrowUp and ArrowDown are there because the tabs can stack. With a design error the KiCad tab says "1 error", never "Clean". The
+  summary stacks by the width of the Checks page, so a docked Inspect counts. KiCad checks keeps the rule-family
+  master-detail and a 78ch finding measure, and lists every finding, also those of Trace's own design checks.
+  Engineering review is a grouped list beside a detail that scrolls on its own. The chosen item is kept per project,
+  and the list scrolls itself to it. The sibling `#design-notes` panel labelled "Board notes" stays in every stage and
+  never shrinks.
+- Release package discloses only the next step. While something blocks it, it shows the cards of the active blockers
+  and no build button; what passed is one quiet line at the bottom. The review card counts only what the package
+  requires ("1 required") and its jump says "Review 1 required item" or "Review N required items". The one primary
+  button is the jump to the first blocker, then "Build PCBWay package", then the download. "Recheck package" and
+  "Rebuild" are secondary, and so is "Check package", which stands in place of the build while the owner's sign-off is
+  missing and runs the production gate. There is no choice of release: "Post-build bench checks" appears only when the server asks for the owner's approval. `#package-panel` is a
+  direct child of `#checks-panel`, never inside another panel. Its stage tab has no "review only" tag, because the web
+  app does not offer the review ZIP.
+- A prompt for an agent is an `AgentPrompt`: a secondary copy button and a "Show prompt" link that opens the text in
+  place. Its copy button is never primary.
+- Notes has a
   toolbar panel, a composer panel while adding, and a list panel of `.record` notes with a 78ch
   measure. Notes are a small part of Markdown, rendered as elements and never as HTML; the page
   stays mounted while hidden, so a draft survives. Lab splits Firmware Bench and
