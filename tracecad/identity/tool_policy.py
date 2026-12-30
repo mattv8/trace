@@ -124,7 +124,10 @@ def authorize_call(tool_name: str, arguments: dict) -> None:
     name = arguments.get("name")
     if not isinstance(name, str):
         raise TypeError("project name is required")
-    authorize(name, capability)
+    if tool_name == "firmware_storage_clear":
+        authorize(name, capability, archived_owner=True)
+    else:
+        authorize(name, capability)
     source = arguments.get("from_project")
     if tool_name == "firmware_reuse" and source is not None and source != name:
         if not isinstance(source, str):

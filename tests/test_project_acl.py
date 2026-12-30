@@ -2,14 +2,14 @@
 
 import base64
 import json
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 import pytest
 
 from tracecad.cli import example
 from tracecad.firmware.refusals import Refusal
 from tracecad.firmware.service import Lab
-from tracecad.identity import scoped_store
+from tracecad.identity import scoped_store, tool_policy
 from tracecad.identity.context import Principal, bind
 from tracecad.identity.db import connect, now
 from tracecad.identity.policy import effective_role
@@ -203,9 +203,45 @@ def test_disabling_the_owner_pauses_only_workspace_access(direct, workspace, act
     assert effective_role("owner", "member", direct, workspace, owner_active=False) == paused_role
 
 
-def test_firmware_reuse_guard_checks_source_run(monkeypatch):
-    from tracecad.identity import tool_policy
+def _set_project_state(db, name, state):
+    with connect(db, write=True) as conn:
+        conn.execute("UPDATE projects SET state = %s WHERE slug = %s", (state, name))
 
+
+@pytest.mark.parametrize(("state", "user", "error"), [
+    ("archived", "owner", None),
+    ("archived", "editor", FileNotFoundError),
+    ("archived", "viewer", FileNotFoundError),
+    ("archived", "outsider", FileNotFoundError),
+    ("provisioning", "owner", FileNotFoundError),
+    ("active", "editor", None),
+    ("active", "viewer", PermissionError),
+    ("active", "outsider", FileNotFoundError),
+])
+def test_clear_guard_opens_archived_projects_only_to_owner(identity_db, tmp_path, state, user, error):
+    for user_id in ("owner", "editor", "viewer", "outsider"):
+        _user(identity_db, user_id)
+    store = ScopedStore(Store(tmp_path))
+    with bind(Principal(identity_db, "owner", "member", "web")):
+        store.save(example("led-circuit"), None)
+    _grant(identity_db, "led-circuit", "editor", "editor")
+    _grant(identity_db, "led-circuit", "viewer", "viewer")
+    _set_project_state(identity_db, "led-circuit", state)
+    with bind(Principal(identity_db, user, "member", "web")), (pytest.raises(error) if error else nullcontext()):
+        tool_policy.authorize_call("firmware_storage_clear", {"name": "led-circuit"})
+
+
+def test_archived_owner_exemption_covers_only_storage_clear(identity_db, tmp_path):
+    _user(identity_db, "owner")
+    store = ScopedStore(Store(tmp_path))
+    with bind(Principal(identity_db, "owner", "member", "web")):
+        store.save(example("led-circuit"), None)
+    _set_project_state(identity_db, "led-circuit", "archived")
+    with bind(Principal(identity_db, "owner", "member", "web")), pytest.raises(FileNotFoundError):
+        tool_policy.authorize_call("project_inspect", {"name": "led-circuit"})
+
+
+def test_firmware_reuse_guard_checks_source_run(monkeypatch):
     calls = []
     monkeypatch.setattr(tool_policy, "authorize", lambda name, capability: calls.append((name, capability)))
     tool_policy.authorize_call("firmware_reuse", {"name": "destination", "from_project": "source"})
