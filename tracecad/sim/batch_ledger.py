@@ -337,7 +337,8 @@ class BatchLedger:
             db.execute("UPDATE batches SET state='stopping' WHERE id=? AND state='running'" + fence,
                        (id,) if owner is UNSPECIFIED_OWNER else (id, owner))
 
-    def close(self, id: str, owner: str, state: str, reason: str | None = None) -> None:
+    def close(self, id: str, owner: str, state: str, reason: str | None = None, *,
+              expected_state: str | None = None) -> bool:
         if state not in ("done", "stopped", "interrupted", "stale"):
             raise ValueError("invalid batch state")
         with self._db() as db:
@@ -345,6 +346,10 @@ class BatchLedger:
             row = self._batch(db, id)
             if row["owner"] != owner or row["state"] not in ("running", "stopping"):
                 raise ValueError("batch owner is not active")
+            if (expected_state is not None and row["state"] != expected_state) or (
+                state != "stopped" and row["state"] == "stopping"
+            ):
+                return False
             unfinished = db.execute("SELECT status FROM batch_cases WHERE batch=? "
                                     "AND status IN ('pending','running')", (id,)).fetchall()
             if (state == "done" and unfinished) or (state != "interrupted"
@@ -354,6 +359,7 @@ class BatchLedger:
                        "closed_seq=(SELECT coalesce(max(closed_seq),0)+1 FROM batches) WHERE id=?",
                        (state, reason, id))
             self._prune(db)
+            return True
 
     def resume(self, id: str, owner: str) -> None:
         if not owner:

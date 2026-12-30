@@ -59,6 +59,15 @@ def test_owner_fenced_finish_and_stop_distinguish_none_from_unspecified(tmp_path
     assert book.summary(batch)["state"] == "stopping"
 
 
+def test_close_expected_state_cannot_overwrite_stop(tmp_path):
+    book = BatchLedger(tmp_path / "campaigns.sqlite3")
+    batch, _ = book.create("key", {}, [source()], "owner")
+    book.stop(batch)
+    assert book.close(batch, "owner", "interrupted", expected_state="running") is False
+    assert book.summary(batch)["state"] == "stopping"
+    assert book.close(batch, "owner", "stopped", expected_state="stopping") is True
+
+
 def test_release_does_not_allow_old_run_to_finish_new_attempt(tmp_path):
     book = BatchLedger(tmp_path / "ledger.sqlite3")
     batch, _ = book.create("key", {}, [source()], "owner")
