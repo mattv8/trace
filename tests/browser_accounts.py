@@ -1530,6 +1530,7 @@ def exercise_prototype_approval(admin: Page) -> None:
 
     admin.get_by_role("combobox", name="Project").select_option(OTHER_PROJECT)
     expect(admin.get_by_role("combobox", name="Project")).to_have_value(OTHER_PROJECT)
+    admin.get_by_role("tab", name="Files", exact=True).click()
     expect(admin.locator("#files-package-card")).to_have_attribute("data-package-card-state", "sign-off")
     expect(admin.locator("#files-open-checks")).to_have_text("Review in Checks")
     admin.locator("#files-open-checks").click()
