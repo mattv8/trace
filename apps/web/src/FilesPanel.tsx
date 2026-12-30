@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Icon, capitalizeWord } from './EditorShell'
 import { blockerCountText, currentRevision, fabricationSummaryItems, filterRevisionGroups, packageDisclaimer, packageExceptionCount, packageStatus, packageStatusBadges, resolveFabricationTarget, retryAdvice, revisionFiles } from './package'
+import { RevisionText } from './RevisionSelect'
 import { MetaRow } from './MetaRow'
 import { terminationReason } from './engineeringReview'
 import type { PackageView } from './package'
@@ -83,7 +84,7 @@ export function FilesPanel({ pkg, ...packageProps }: FilesPanelProps) {
       </div>
       {!project.jobs.length ? <div className="empty-state" data-inline>{requestedRevision === currentRevision(project) ? 'No jobs yet. Update renders to generate files.' : 'No files were generated for this revision.'}</div> : <div id="job-history-body" className="job-history-body">
           <div id="job-files">
-            {result.fallback && <p id="job-files-fallback" className="muted">From revision <span className="mono">{result.revision.slice(0, 12)}</span>. {result.pending ? 'Files for this revision appear when the job finishes.' : 'Update renders to generate files for this revision.'}</p>}
+            {result.fallback && <p id="job-files-fallback" className="muted">From <RevisionText meta={project} revision={result.revision} />. {result.pending ? 'Files for this revision appear when the job finishes.' : 'Update renders to generate files for this revision.'}</p>}
             {result.pending && !result.fallback && <p id="job-files-pending" className="muted">Files appear when the job finishes.</p>}
             {result.failedRuns.map(kind => {
               const termination = project.jobs.find(job => job.kind === kind && job.revision === requestedRevision)?.termination

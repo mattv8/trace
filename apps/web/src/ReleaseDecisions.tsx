@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { formatRevision, type RevisionMeta } from './RevisionSelect'
 import type { FormEvent, KeyboardEvent } from 'react'
 import type { createApi } from './api'
 import type { Project, ReleaseDecision, ReleaseDecisionAuthor, ReleaseDecisionKind, ReleaseDecisionsView } from './types'
@@ -138,7 +139,7 @@ function localTime(value: string): string {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
 }
 
-export function ReleaseDecisions({ state, readOnly, onChanged, primary = false, packageSnapshot }: { state: ReleaseDecisionsState; readOnly: boolean; onChanged: () => void; primary?: boolean; packageSnapshot?: ReleaseDecisionsView }) {
+export function ReleaseDecisions({ state, project, readOnly, onChanged, primary = false, packageSnapshot }: { state: ReleaseDecisionsState; project?: RevisionMeta; readOnly: boolean; onChanged: () => void; primary?: boolean; packageSnapshot?: ReleaseDecisionsView }) {
   const prefix = useId()
   const actions = useRef(new Map<string, HTMLButtonElement>())
   const heading = useRef<HTMLHeadingElement>(null)
@@ -231,7 +232,7 @@ export function ReleaseDecisions({ state, readOnly, onChanged, primary = false, 
           {decision.detail && <p>{decision.detail}</p>}
           <DecisionDetails decision={decision} />
           <p>Item: {decision.item_id}</p>
-          <p>Revision: {decision.revision}</p>
+          <p>Revision: {formatRevision(project, decision.revision)}</p>
           {decision.job_id && <p>Job: {decision.job_id}</p>}
           {decision.withdrawn && <p>Withdrawn {decision.withdrawn_by && <>by <Attribution writer={decision.withdrawn_by} /></>} {decision.withdrawn_at && <time dateTime={decision.withdrawn_at}>{localTime(decision.withdrawn_at)}</time>}</p>}
           {decision.kind === 'bypass' && !!decision.job_id && !decision.withdrawn && !state.data!.items.some(item => item.decision?.id === decision.id) && withdrawalControls(decision, 'Withdraw bypass', `${prefix}-history-${encodeURIComponent(decision.id)}`, `history:${decision.id}`)}

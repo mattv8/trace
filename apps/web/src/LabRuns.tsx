@@ -2,9 +2,11 @@ import { useRef, useState, type ReactNode } from 'react'
 import type { FirmwareEndings, FirmwareRun, FirmwareTimes } from './firmwareLive'
 import { endedBadge, relativeTime, runTitle } from './labRuns'
 import { MetaRow } from './MetaRow'
+import { RevisionText, type RevisionMeta } from './RevisionSelect'
 import './LabRuns.css'
 
 type Props = {
+  revisionMeta?: RevisionMeta
   /** Ended ones. */
   runs: FirmwareRun[]; older: FirmwareRun[]
   times: Record<string, FirmwareTimes>; endings: FirmwareEndings; selected: string; fresh: ReadonlySet<string>; now: Date; onSelect(id: string): void
@@ -14,7 +16,7 @@ type Props = {
   children: ReactNode
 }
 
-export function LabRuns({ runs, older, times, endings, selected, fresh, now, onSelect, limit, hasOpenRuns, children }: Props) {
+export function LabRuns({ runs, older, times, endings, selected, fresh, now, onSelect, limit, hasOpenRuns, children, revisionMeta }: Props) {
   const [expanded, setExpanded] = useState(false)
   const toggle = useRef<HTMLButtonElement>(null)
   const count = runs.length + older.length
@@ -41,7 +43,7 @@ export function LabRuns({ runs, older, times, endings, selected, fresh, now, onS
     const age = relativeTime(time?.finished ?? time?.started ?? time?.submitted, now)
     return <button key={run.id} type="button" className="list-row lab-run-row" data-firmware-run={run.id} aria-current={selected === run.id ? 'true' : undefined} onClick={() => choose(run.id)}>
       {heading(run)}
-      <MetaRow items={[<span className="mono">{run.ref}</span>, ...(isOlder ? [<span className="mono">{run.revision.slice(0, 12)}</span>] : []), ...(age ? [age] : [])]} />
+      <MetaRow items={[<span className="mono">{run.ref}</span>, ...(isOlder ? [<span><RevisionText meta={revisionMeta} revision={run.revision} /></span>] : []), ...(age ? [age] : [])]} />
     </button>
   }
   return <section id="firmware-run-list" className="panel" aria-label="Firmware runs">

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react'
+import { formatRevision } from './RevisionSelect'
 import { ApiError, type createApi } from './api'
 import { InlineConfirm } from './accounts/shared'
 import { InfoTip } from './InfoTip'
@@ -13,7 +14,6 @@ const SCOPE_DESCRIPTIONS: Record<FabricationScope, string> = {
   bare_board: 'Gerbers and drill files only. Assembly checks do not apply.',
 }
 const PROFILES = Object.keys(PROFILE_LABELS) as FabricationProfile[]
-const SHORT_REVISION_LENGTH = 12
 
 export interface TargetDraft {
   profile: FabricationProfile
@@ -118,7 +118,7 @@ export function usePackageTargetSession(project: Project | null, api: ReturnType
   function finish(saved: Project) {
     onProjectUpdated(saved)
     closeDraft()
-    setStatusMessage(`Target saved as revision ${saved.revision.slice(0, SHORT_REVISION_LENGTH)}.`)
+    setStatusMessage(`Target saved as ${formatRevision(saved, saved.revision)}.`)
     focusRequest.current = 'change'
   }
 

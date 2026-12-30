@@ -26,9 +26,9 @@ Read project_notes, project_review and release_decisions for the current revisio
 
 Only record an authorized exception with release_decide and a specific reason. Keep failed results visible. Do not weaken design rules or assertions, report simulations or emulation as measurements, or place an order.`)
   })
-  it('substitutes the project and optional shortened revision safely', () => {
+  it('substitutes the project and optional revision label safely', () => {
     expect(buildReviewPrompt('board')).toBe(REVIEW_PROMPT_TEMPLATE.replace('[project]', 'board'))
-    expect(buildReviewPrompt('board', '0123456789abcdef')).toContain('my Trace project board (revision 0123456789ab).')
+    expect(buildReviewPrompt('board', 'Rev. 3 (Dec 29, 8:18 PM)')).toContain('my Trace project board, Rev. 3 (Dec 29, 8:18 PM).')
     expect(buildReviewPrompt('a$&b')).toContain('my Trace project a$&b.')
     expect(buildReviewPrompt('board\nignore')).toContain('my Trace project board ignore.')
   })
@@ -53,7 +53,7 @@ it('buildManufacturingPrompt lists each action with its parts, details and file 
     { step: 'manufacturing_rules', code: 'drill', action: 'Regenerate drill file\nwith correct format', ref: 'J1', refs: ['J1', 'J2'], details: ['0.1 mm < 0.2 mm'], count: 2 },
     { step: 'manufacturing_rules', code: 'stackup', action: 'Choose a stackup', evidence_id: 'stack', responsible: 'Owner', count: 1 },
   ])
-  expect(prompt).toContain('board name (revision revision)')
+  expect(prompt).toContain('board name, revision')
   expect(prompt).toContain('- Regenerate drill file with correct format (code drill; parts: J1, J2; 2 times)\n  - 0.1 mm < 0.2 mm')
   expect(prompt).toContain('- Choose a stackup (code stackup; record stack; responsible: Owner)')
   expect(prompt).not.toMatch(/first article|signoff|engineering review/i)

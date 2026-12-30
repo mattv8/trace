@@ -795,7 +795,7 @@ describe('manufacturing target editor', () => {
     await press('Save as new revision')
     expect(onProjectUpdated).toHaveBeenCalledWith(saved)
     expect(has('package-target-form')).toBe(false)
-    expect(field('package-target-status')!.text).toBe('Target saved as revision abcdef123456.')
+    expect(field('package-target-status')!.text).toBe('Target saved as Rev. 2.')
     expect(focusedId()).toBe('package-target-change')
   })
 
@@ -882,7 +882,7 @@ describe('manufacturing target editor', () => {
     await openEditor()
     await pick('package-target-profile', 'jlcpcb')
     await press('Save as new revision')
-    expect(field('package-target-status')!.text).toBe('Target saved as revision abcdef123456.')
+    expect(field('package-target-status')!.text).toBe('Target saved as Unlisted revision.')
     await mount({ project: null as unknown as Project })
     await mount({ project: { ...project, name: 'other' } as unknown as Project })
     expect(field('package-target-status')!.text).toBe('')

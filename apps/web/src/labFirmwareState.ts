@@ -8,6 +8,7 @@ import { elapsedNow, type LiveSession } from './liveSession'
 import type { PinLabel } from './labPins'
 import { longestChipTime } from './labRecord'
 import { awaitedByText } from './openRunTexts'
+import { formatRevision, type RevisionMeta } from './RevisionSelect'
 
 export function devices(capabilities: FirmwareCapabilities): FirmwareCapabilities['mcus'] {
   return capabilities.mcus.filter(mcu => capabilities.devices
@@ -134,9 +135,9 @@ export function runEndings(runs: FirmwareRun[], endings: FirmwareEndings): Firmw
 export function freshRunIds(runs: FirmwareRun[], times: Record<string, FirmwareTimes>, seen: string | undefined, started: ReadonlySet<string>): Set<string> {
   return new Set(runs.filter(run => isNew(times[run.id]?.finished, seen, started.has(run.id))).map(run => run.id))
 }
-export function reuseNotice(answer: FirmwareReuse, from: string): string {
+export function reuseNotice(answer: FirmwareReuse, from: string, revisionMeta?: RevisionMeta): string {
   const total = (answer.copied ?? answer.scenarios ?? []).length
-  const source = answer.from_project ? `${answer.from_project} (${(answer.from_revision ?? from).slice(0, 12)})` : from.slice(0, 12)
+  const source = answer.from_project || formatRevision(revisionMeta, from)
   const base = total ? `Firmware and ${total} scenario${total === 1 ? '' : 's'} copied from ${source}. Run them again to get results for this revision.`
     : `Firmware copied from ${source}.`
   const count = answer.skipped.filter(item => item.code === 'invalid').length

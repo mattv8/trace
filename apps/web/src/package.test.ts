@@ -25,7 +25,6 @@ it('resolves and compares manufacturing targets and formats their summaries', ()
 const current = 'a'.repeat(40)
 const older = 'b'.repeat(40)
 const stepIds: GateStepId[] = ['checks', 'simulation', 'firmware', 'manufacturing_rules', 'review_package', 'submission_package']
-const shortCurrent = current.slice(0, 12)
 
 describe('stepDetail', () => {
   const baseStep = { id: 'simulation' as const, label: 'Simulation', status: 'skipped' as const, detail: '' }
@@ -275,7 +274,8 @@ describe('revision selection', () => {
     const view = packageView(data)
     expect(view.state).toBe('stale')
     expect(view.submissionFiles).toEqual([])
-    expect(view.summary).toContain(shortCurrent)
+    expect(view.summary).toContain('Rev. 2')
+    expect(view.summary).not.toContain(current.slice(0, 12))
     const guard = packageRunGuard(data, older, false, view)
     expect(guard.enabled).toBe(false)
     expect(guard.reason).toContain('older revision')
@@ -447,7 +447,7 @@ describe('eligibility', () => {
   it('is ready only when every condition holds', () => {
     const view = packageView(project([job({ gate: gate() })]))
     expect(view.state).toBe('eligible')
-    expect(view.summary).toBe(`Package ready at revision ${shortCurrent}`)
+    expect(view.summary).toBe('Package ready at Rev. 2')
     expect(view.submissionFiles).toEqual(['manufacturing-submission.zip'])
   })
 

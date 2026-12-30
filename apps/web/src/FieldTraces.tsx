@@ -15,11 +15,13 @@ import type { Assets } from './useLayerAssets'
 import type { FieldView } from './useFieldView'
 import { useNetChoice } from './useNetChoice'
 import type { LayoutView } from './useLayoutView'
+import { formatRevision } from './RevisionSelect'
 
 /** Says that a result belongs to another revision than the one on screen. The history begins with the latest. */
-export function olderNote(of: string, { revision, history }: Pick<Project, 'revision' | 'history'>, isKicadHidden: boolean): string {
+export function olderNote(of: string, project: Pick<Project, 'revision' | 'history'> & { revision_created_at?: Project['revision_created_at'] }, isKicadHidden: boolean): string {
+  const { revision, history } = project
   const isBefore = history.indexOf(of) > history.indexOf(revision)
-  const fields = `Fields from revision ${of.slice(0, 12)}${isBefore ? ', before the latest design change.' : `. The design shown is revision ${revision.slice(0, 12)}.`}`
+  const fields = `Fields from ${formatRevision(project, of)}${isBefore ? ', before the latest design change.' : `. The design shown is ${formatRevision(project, revision)}.`}`
   return isKicadHidden ? `${fields} KiCad's model is hidden because it shows another revision.` : fields
 }
 

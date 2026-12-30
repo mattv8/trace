@@ -111,11 +111,18 @@ describe('NotesView', () => {
     await store.load()
     expect(html()).toContain('Edit note by OpenCode, 12 min ago')
     expect(html()).toContain('for Dana')
-    expect(html()).toContain('View revision 123456789012')
+    expect(html()).toContain('View Unlisted revision')
+    expect(html()).not.toContain('123456789012')
     expect(html()).toContain('dateTime="2026-12-23T12:00:00Z"')
-    expect(html(true, ['different'])).not.toContain('View revision')
+    expect(html(true, ['different'])).not.toMatch(/<button[^>]*aria-label="View /)
     expect(html(false)).not.toContain('note-edit-abc')
     expect(html(false)).not.toContain('note-remove-abc')
+  })
+  it('names a dated revision without exposing its identifier', () => {
+    const html = renderToStaticMarkup(<NotesView state={state({ notes: [note] })} store={fakeStore()} history={['newer', note.revision]} revisionCreatedAt={{ [note.revision]: null }} canWrite onRevision={vi.fn()} onSystemNotes={vi.fn()} now={now} />)
+    expect(html).toContain('View Rev. 1 (Creation time unavailable)')
+    expect(html).toContain('<span class="mono">Rev. 1</span> (Creation time unavailable)')
+    expect(html).not.toContain(note.revision.slice(0, 12))
   })
   it('renders search, composer, and one-form restriction', async () => {
     const { store, html } = setup()
@@ -292,7 +299,7 @@ describe('Notes interactions', () => {
     const onRevision = vi.fn()
     const edited = { ...note, edited: '2026-12-23T12:10:00Z' }
     const view = tree(state({ notes: [edited] }), store, onRevision)
-    const revision = find(view, props => props['aria-label'] === 'View revision 123456789012')!
+    const revision = find(view, props => props['aria-label'] === 'View Unlisted revision')!
     ;(revision.onClick as () => void)()
     expect(onRevision).toHaveBeenCalledWith(note.revision)
     const html = renderToStaticMarkup(view)
