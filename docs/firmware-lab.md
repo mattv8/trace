@@ -61,7 +61,7 @@ Trace does not accept the chip when:
 
 Trace writes nothing into the design. The package's checklist lists every
 accepted chip with KiCad's version and link; see
-[PCBWay package](pcbway.md#chips-without-firmware). Acceptance says what KiCad
+[Manufacturing package](manufacturing.md#chips-without-firmware). Acceptance says what KiCad
 files under the number. It does not check the part. Without a KiCad library,
 nothing is accepted.
 
@@ -142,8 +142,8 @@ Over HTTP, the same overview is at
 Two limits. First, KiCad names many parts differently from their ordering
 codes, so an ordinary regulator can still need a statement. For example, a
 suffix such as `/NOPB` or a prefix such as `SN74` can keep a part from matching
-KiCad's name. Second, saving statements starts a new revision. Its pin and
-PCBWay reviews reopen, and it has no firmware assignments or test results yet.
+KiCad's name. Second, saving statements starts a new revision. Its pin review and
+all five manufacturing evidence records reopen, and it has no firmware assignments or test results yet.
 Confirm the chips before you assign firmware. The Lab page can copy firmware and
 scenarios from the older revision (see [Use the Lab page](#use-the-lab-page));
 runs have to be repeated.

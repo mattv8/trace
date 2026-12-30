@@ -1,4 +1,86 @@
-# Review a PCBWay package
+# Review a manufacturing package
+
+## Choose the manufacturing target
+
+A manufacturing target sets the fabrication rules, the artifacts and the
+vendor label of a package. It has three parts:
+
+- `profile`: `generic`, `jlcpcb`, `pcbway` or `oshpark`. Each profile is a peer.
+  `generic` is the default.
+- `scope`: `assembly` (fabrication and assembly) or `bare_board`.
+- `vendor`: an optional name of 1 to 60 printable characters. Only `generic`
+  accepts one, and it only labels the package. A name that matches a profile
+  (`jlcpcb`, `pcbway`, `oshpark`, `osh park`, `generic`) is rejected. Choose
+  the matching profile instead.
+
+The target is saved in `design.json` as `fabrication`. A design without that
+field uses `generic`, `assembly` and no vendor.
+
+| Profile | Scopes | Minimum board, both sides | Minimum board, assembly | Minimum drill | BOM columns in `bom.csv` | Capability references |
+|---|---|---|---|---|---|---|
+| Generic | Fabrication & assembly, Bare board | 5.0 mm | 5.0 mm | 0.20 mm | `Designator,Quantity,Value,Footprint,MPN` | None; Trace's general limits |
+| JLCPCB | Fabrication & assembly, Bare board | 5.0 mm | 10.0 mm | 0.20 mm | `Comment,Designator,Footprint,MPN` | [JLCPCB: PCB & PCBA capabilities](https://jlcpcb.com/capabilities/pcb-capabilities) |
+| PCBWay | Fabrication & assembly, Bare board | 5.0 mm | 10.0 mm | 0.15 mm | `Designator,Quantity,Value,Footprint,MPN` | [PCBWay: PCB capabilities](https://www.pcbway.com/capabilities.html), [PCBWay: assembly file requirements](https://www.pcbway.com/helpcenter/pcb_assembly_ordering/What_files_are_requested_for_assembly_production_.html) |
+| OSH Park | Bare board only | 6.35 mm | 6.35 mm | 0.254 mm | None | [OSH Park: 2 and 4 layer design rules](https://docs.oshpark.com/services/) |
+
+Trace checks both the width and the height of the board against the minimum.
+It checks every Excellon tool diameter in the drill files and every pad drill
+in `project_footprints` against the minimum drill.
+
+Choose the target in **Checks → Release package**, under **Manufacturing
+target**. Select **Change…**, pick a **Profile**, enter an optional **Vendor
+name (optional)** for `generic`, choose a **Scope**, then select **Save as new
+revision**. Saving an unchanged target creates no revision. OSH Park locks the
+scope to **Bare board**.
+
+Agents use `POST /api/projects/{name}/fabrication` with the JSON fields
+`expected`, `profile`, `scope` and `vendor`. With MCP, call
+`pcb_fabrication(name, expected, profile, scope, vendor=None)`. Pass `profile`
+and `scope` on every call. They have no defaults, so a call cannot reset the
+profile by omission. A save with a stale `expected` revision returns a conflict
+(HTTP 409). Read the project again before you retry.
+
+### Scope: assembly or bare board
+
+**Fabrication & assembly** builds a package for a board that a manufacturer
+fabricates and assembles. It adds the paste layers, `bom.csv`, `positions.csv`
+and `assembly.pdf` to the package. It runs the assembly checks: paste apertures,
+thermal holes under paste, the assembly drawing, and unplaced references in the
+placement file. Parts marked `board-only` are listed under **Excluded from
+assembly**.
+
+**Bare board** builds fabrication files only. It leaves out the paste layers,
+`bom.csv`, `positions.csv` and the assembly drawing. The checklist says that no
+BOM, placement file or assembly checks were run, and no parts are excluded.
+
+Bare board still requires these checks: ERC, DRC, schematic parity, the
+simulation and firmware gates, the land patterns, pad numbering and pin 1, the
+board stackup, mask and drill Gerber validation, the `board.kicad_pcb` parse
+check, the `F.Fab` reference and pin-1 marks, and placement inside the board
+outline.
+
+## Evidence the package requires
+
+Both scopes require these records, each resolved with a source:
+
+- `board-stackup` ("Board stackup")
+- `land-patterns` ("Land patterns")
+- `pinout-polarity` ("Pad numbering and pin 1")
+
+Only **Fabrication & assembly** also requires these:
+
+- `assembly-process` ("Assembly process")
+- `placement-origin` ("Placement origin"). This record must be a `decision`
+  with a non-empty `source` and `text`.
+
+No required record can be deferred. The gate lists every record in
+`required_evidence`, marked satisfied or not. A package built by an older Trace
+release has no such list, so build it again.
+
+Confirm the stackup, copper weights, finish, tolerances, slots and sourcing with
+the manufacturer named by your profile. For `placement-origin`, confirm that the
+assembler accepts KiCad footprint origins in `Mid X` and `Mid Y`. An axial
+resistor's origin, for example, can be pad 1 rather than the body centre.
 
 ## Routed paths and release coverage
 
@@ -12,9 +94,9 @@ release benches whose coverage was reduced. Companion diagnostic runs do not
 gate manufacturing; review the package blockers before ordering.
 
 Open **Checks → Release package** on the current revision. Select **Build
-PCBWay package**, here or in **Files**. The build runs the production checks
-and can find additional blockers. Open engineering review items and historical
-sign-offs are context, not production gates.
+manufacturing package**, here or in **Files**. The build runs the production
+checks and can find additional blockers. Open engineering review items and
+historical sign-offs are context, not production gates.
 If nothing but the last run blocks the package, **Recheck package** repeats it.
 With MCP, call `manufacturing_export(name, revision)`, then
 `job_status(name, id)` using the returned job ID. An agent can start it while
@@ -32,29 +114,41 @@ items are open. Read the gate and the findings before choosing any files.
    The LED example currently has a partial model. For a design with
    `simulation_spec`, the blockers name what the design still lacks.
 3. Compare the BOM, manufacturer part numbers, fitted quantities and placement
-   against the assembly drawing. Confirm the stackup, copper weights, finish,
-   tolerances, slots, assembly sides and sourcing choices with
-   [PCBWay](https://www.pcbway.com/capabilities.html). Record useful decisions
+   against the assembly drawing. Confirm the items in the
+   [evidence table](#evidence-the-package-requires) and record useful decisions
    and sources in project evidence. **Checks → Engineering notes** and
-   `project_review` show advisory records. For placement origin, confirm the assembler
-   accepts KiCad footprint origins in `Mid X` and `Mid Y`. An axial resistor's
-   origin, for example, can be pad 1 rather than the body center. Generated
-   passive schematic pins do not verify the maker’s pin functions.
+   `project_review` show advisory records. For placement origin, confirm the
+   assembler accepts KiCad footprint origins in `Mid X` and `Mid Y`. An axial
+   resistor's origin, for example, can be pad 1 rather than the body center.
+   Generated passive schematic pins do not verify the maker’s pin functions.
    For a design with `simulation_spec`, the findings also name pads that the
    design does not list, up to 30 per part. Check them too. Recording an
    intended no-connect with an empty net removes its finding.
 4. Run the package job again after editing the design or evidence. Each edit
-   creates a new revision.
+   creates a new revision. Changing only the manufacturing target reopens the
+   five evidence records and the assembly-specific checks. Engineering, pin and
+   footprint reviews reopen on any design change outside `notes`, and firmware
+   assignments do not carry over to the new revision.
    If a job fails before it can export files, inspect the job error.
-   Otherwise, read `pcbway-checklist.md`. The job also writes
-   `pcbway-review.zip` for inspection. `job_status` lists it, but the web app
+   Otherwise, read `manufacturing-checklist.md`. The job also writes
+   `manufacturing-review.zip` for inspection. `job_status` lists it, but the web app
    does not offer it, because it is not a submission.
-5. Only a current, eligible job provides `pcbway-submission.zip`.
-   **Files** and **Release package** then show **Ready** and
-   the download. Verify `SHA256SUMS.txt`, inspect the Gerbers and drill
-   data in a separate viewer, and overlay placement on the fabrication outline.
-   All three use the top-left board origin in millimetres, positive Y upward.
-   Confirm rotation and polarity with the assembler. Trace places no order.
+5. Only a current, eligible job provides `manufacturing-submission.zip`.
+   **Files** and **Release package** then show **Ready** and the download.
+   Verify `SHA256SUMS.txt`, inspect the Gerbers and drill data in a separate
+   viewer, and overlay placement on the fabrication outline. All three use the
+   top-left board origin in millimetres, positive Y upward. Confirm rotation and
+   polarity with the assembler. Trace places no order.
+
+The submission ZIP holds neutral file names:
+
+- `bom.csv`, with the columns of the profile in the table above (assembly only)
+- `positions.csv`, with `Designator,Mid X,Mid Y,Layer,Rotation` (assembly only)
+- `assembly.pdf` (assembly only)
+- the Gerber and drill files, with paste layers only for assembly
+
+The checklist, `manufacturing-checklist.md`, shows **Profile** and **Vendor** on
+separate lines. Trace escapes the vendor name before it writes it there.
 
 ## Evidence rules before export
 
@@ -65,9 +159,9 @@ because the profile is not evaluated before then. `required` combines the two.
 These fields describe the evidence record, not automatic production eligibility.
 `accepts_sources` lists which sources can satisfy the item, in order: `project_rule`,
 `circuit_model`, `built_in` and `profile`. Before the first export, the profile's
-category limits still apply, for example `pcbway-placement-origin` accepts only a
-decision. Trace registers no built-in record for `pcbway-*` IDs, so record them
-in project evidence.
+category limits still apply, for example `placement-origin` accepts only a
+decision. Trace registers no built-in record for the five manufacturing evidence
+IDs, so record them in project evidence.
 
 ## Release decisions and legacy first articles
 
@@ -84,9 +178,10 @@ Use `release_decisions`, `release_decide` and `release_withdraw` through MCP
 to inspect, record and withdraw decisions. Rebuild a package after its decisions
 change. Historical sign-offs do not authorize a production download.
 
+<a id="first-article"></a>
 Legacy first-article builds remain an explicit compatibility path, not the
 default production flow. Their prototype-only archive is
-`pcbway-first-article.zip`, with `first-article.json` and its checklist.
+`manufacturing-first-article.zip`, with `first-article.json` and its checklist.
 Keep historical records and measurements; neither a simulation nor an
 emulation is a physical measurement.
 
@@ -176,7 +271,7 @@ override with a reason. The failed result remains visible.
 
 With nothing qualified and nothing failed, the gate step `firmware` is
 `skipped`, never `pass`. **Release package** then says **Firmware not run
-(optional)**. `pcbway-checklist.md` says under **Firmware qualification** that
+(optional)**. `manufacturing-checklist.md` says under **Firmware qualification** that
 the firmware is not run or not complete, so it is not verified. The review
 handoff says "not run or not complete (optional)". Neither counts as evidence
 that the firmware works.
@@ -185,8 +280,8 @@ Statements about chips are still useful, because they record which parts need
 no program. The web app does not list the chips; ask your agent to use
 `firmware_chips` and `firmware_declare`, described in
 [Declare and inspect MCUs](firmware-lab.md#declare-and-inspect-mcus). Saving
-statements starts a new revision. Its pin and PCBWay reviews reopen, and it has
-no firmware assignments or test results yet.
+statements starts a new revision. Its pin review and all five manufacturing
+evidence records reopen, and it has no firmware assignments or test results yet.
 
 The checklist lists the statements under **Non-programmable declarations**. Its
 section **Chips accepted from KiCad's library** gives, for each chip that Trace
@@ -295,7 +390,7 @@ contract](simulation.md#qualification). The worker reruns the required matrix;
 a standalone Lab run cannot substitute for the package checks.
 The worker also compares the generated board's pad assignments to the design.
 
-For a legacy resistor/capacitor network, set `simulation` in `design.json`.
+For a resistor/capacitor network, set `simulation` in `design.json`.
 This example expects 2.4–2.6 V at `OUT` after 10 ms with a 5 V supply:
 
 ```json

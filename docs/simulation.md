@@ -812,7 +812,7 @@ The manufacturing worker reruns the matrix and checks simulated values
 and margins. At download, Trace checks the archived report digest and
 revalidates the runs against the current policy, including solver version.
 A stale, incomplete or failed run blocks submission.
-[PCBWay checks](pcbway.md) remain independent.
+[Manufacturing checks](manufacturing.md) remain independent.
 
 Production does not require `TRACE_SIM_APPROVALS` or a characterization
 record. Selected model correction and parameter-range warnings need a release
@@ -893,6 +893,6 @@ Declare it as a `port`. Drive the nets of its outputs with sources that repeat a
 capture or the worst case of the datasheet, and load the nets of its inputs. The
 operator names the part in `boundary_refs`. The simulation then covers the circuit
 around the part, not the part itself, so require a
-[measurement on the board](pcbway.md#rules-a-design-states-for-itself) as well.
+[measurement on the board](manufacturing.md#rules-a-design-states-for-itself) as well.
 
 The amplifier example is for schematic simulation. Its board is unrouted.

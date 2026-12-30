@@ -84,7 +84,7 @@ the form. Changing a role directly in the member list does not send an email.
 - **Owner:** also change access, remove members and archive the project. Owners
   have the same note permissions as editors.
 
-Editors and their MCP clients can record and withdraw [release decisions](pcbway.md)
+Editors and their MCP clients can record and withdraw [release decisions](manufacturing.md)
 with a reason. Production builds do not require a separate owner sign-off.
 
 Agents, meaning connected MCP clients, act with their editor's or owner's
