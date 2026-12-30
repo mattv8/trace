@@ -22,6 +22,7 @@ from . import children, device_loading, evaluation
 from .allowance import TICK_S, Broken, Course, Ended, Reached
 from .backends import digital, isolated, ngspice, pipe
 from .backends.plot import Plot
+from .contracts import fewest_samples
 from .evaluation import Verdict
 
 # Up to 100,000 samples with 10 probes are evaluated in this process.
@@ -171,8 +172,12 @@ def _apart(order: dict, course: Course, memory_bytes: int, *, can_pause: bool, t
         answer = child.follow(course, take, can_pause)
     if answer["end"] == "refused":
         raise ValueError(answer["reason"])
+    if answer["end"] == "killed":
+        raise course.ended("MEMORY", stage="waveform evaluation worker", cap_bytes=memory_bytes, killed=True)
     if answer["end"] != "verdict":
-        raise course.ended("MEMORY")
+        raise course.ended("MEMORY", stage="waveform evaluation memory",
+                           actual_bytes=answer.get("rss_bytes"), cap_bytes=memory_bytes,
+                           allocation_failed=bool(answer.get("allocation_failed")))
     return Verdict(**answer["verdict"])
 
 
@@ -191,6 +196,10 @@ class _Solver:
         self._is_isolated = ngspice.check_request(compiled, bench)
         self._compiled, self._bench, self._course, self._folder = compiled, bench, course, folder
         self._analysis, self._axis = bench["analysis"], ngspice.axis_unit(bench)
+        allowance = self._course.allowance
+        self._max_samples = getattr(allowance, "max_samples", None)
+        self._max_declared_bytes = getattr(allowance, "max_declared_plot_bytes", None)
+        self._max_total_bytes = getattr(allowance, "max_total_plot_bytes", None)
 
     def run(self, recorded: list[str] | None, sensed: tuple[str, ...] | list[str] = (), *,
             stress_targets=()) -> dict:
@@ -206,13 +215,22 @@ class _Solver:
             ngspice._check_guards(evaluation.read_plot(point), guards)
             guards = []
         columns = _once([*self._compiled["vectors"], *(guard["vector"] for guard in guards), *sensed])
-        self._rows_left = self._room(len({name.lower() for name in columns}) + (self._analysis != "op"))
+        itemsize = 16 if self._analysis == "ac" else 8
+        has_axis = int(self._analysis != "op")
+        declared_cols = len({name.lower() for name in self._compiled["vectors"]}) + has_axis
+        total_cols = len({name.lower() for name in columns}) + has_axis
+        self._declared_row_bytes = declared_cols * itemsize
+        self._total_row_bytes = total_cols * itemsize
+        if self._analysis == "tran":
+            self._check_plot_caps(self._fewest_rows, precheck=True)
+        self._rows_left = self._room(total_cols)
         kept = self._course.allowance.directory / _RECORD
         if recorded is not None:
             # Holds until the record is proven. On a full disk nobody could write it then.
             kept.with_name(_PROOF).write_text(json.dumps({"missing": _NO_ROOM}), encoding="ascii")
         record = None if recorded is None else self._record(columns, recorded)
         plot, version, is_recorded = self._solve(self._compiled["deck"], columns, record, self._follow)
+        self._check_plot_caps(plot.rows, precheck=False)
         if is_recorded:
             (self._folder / _RECORD).replace(kept)
         self._course.reach(_done(self._axis, self._end))
@@ -228,11 +246,7 @@ class _Solver:
     @property
     def _fewest_rows(self) -> int:
         """The solver takes at least one sample for each of its longest steps. Mostly it takes many more."""
-        if self._analysis == "tran":
-            solver = self._bench.get("solver") or {}
-            recorded = self._bench["duration_s"] - solver.get("record_from_s", 0)
-            return math.floor(recorded / solver.get("max_step_s", self._bench["step_s"]))
-        return 1 if self._analysis == "op" else int(self._bench["sweep"]["points"])
+        return int(self._bench["sweep"]["points"]) if self._analysis in ("dc", "ac") else fewest_samples(self._bench)
 
     def _room(self, columns: int) -> int:
         """How many rows can be evaluated. A run that needs more in any case is refused."""
@@ -244,6 +258,33 @@ class _Solver:
         if self._fewest_rows > room:
             raise Ended("MEMORY", self._course.reached, needed_samples=self._fewest_rows, room_samples=room)
         return room
+
+    def _check_plot_caps(self, rows: int, *, precheck: bool) -> None:
+        if self._max_declared_bytes is not None and self._declared_row_bytes and rows * self._declared_row_bytes > self._max_declared_bytes:
+            raise self._course.ended(
+                "OUTPUT_LIMIT", stage="solver plot precheck" if precheck else "solver binary plot stream",
+                actual_bytes=rows * self._declared_row_bytes, cap_bytes=self._max_declared_bytes,
+                needed_samples=rows, room_samples=self._max_declared_bytes // self._declared_row_bytes)
+        if self._max_total_bytes is not None and self._total_row_bytes and rows * self._total_row_bytes > self._max_total_bytes:
+            raise self._course.ended(
+                "OUTPUT_LIMIT", stage="solver total plot precheck" if precheck else "solver total binary plot stream",
+                actual_bytes=rows * self._total_row_bytes, cap_bytes=self._max_total_bytes,
+                needed_samples=rows, room_samples=self._max_total_bytes // self._total_row_bytes)
+        if self._max_samples is not None and rows > self._max_samples:
+            raise self._course.ended(
+                "SAMPLE_LIMIT", stage="solver sample precheck" if precheck else "solver recorded sample cap",
+                actual_bytes=rows * self._declared_row_bytes, cap_bytes=self._max_declared_bytes,
+                needed_samples=rows, room_samples=self._max_samples)
+
+    def _hard_plot_bytes(self) -> int:
+        limits = []
+        if self._max_total_bytes is not None:
+            limits.append(self._max_total_bytes)
+        if self._max_declared_bytes is not None and self._declared_row_bytes:
+            limits.append((self._max_declared_bytes // self._declared_row_bytes) * self._total_row_bytes)
+        if self._max_samples is not None:
+            limits.append(self._max_samples * self._total_row_bytes)
+        return min(limits) if limits else 0
 
     def _record(self, columns: list[str], recorded: list[str]) -> tuple[list[str], int] | None:
         """All vectors of the record and how large it may get, or None if it cannot fit."""
@@ -261,8 +302,10 @@ class _Solver:
         elif self._analysis != "op" and answer["seen"]:
             share = min(answer["seen"] / self._bench["sweep"]["points"], _NOT_YET)
             self._course.reach(Reached(self._axis, answer["x"], self._end, share))
+        self._check_plot_caps(answer["kept"], precheck=False)
         if answer["kept"] > self._rows_left:
-            raise self._course.ended("MEMORY")
+            raise self._course.ended("MEMORY", stage="solver waveform memory",
+                                     room_samples=self._rows_left)
 
     def _solve(self, deck: str, columns: list[str], record: tuple[list[str], int] | None,
                take: Callable[[dict], None]) -> tuple[Plot, str, bool]:
@@ -276,8 +319,13 @@ class _Solver:
         with ngspice.native_solver() as solver:
             start, deck = _from_zero(deck)
             (self._folder / "circuit.cir").write_text(f"{deck}{save}.end\n", encoding="ascii")
+            plot_bytes = self._hard_plot_bytes() if take == self._follow else 0
+            if take == self._follow and plot_bytes == 0 and any(
+                    cap is not None for cap in (self._max_total_bytes, self._max_declared_bytes, self._max_samples)):
+                plot_bytes = -1
             order = {"executable": solver.executable, "deck": "circuit.cir", "start": start, "record_bytes": record_bytes,
-                     "columns": [name.lower() for name in columns], "patterns": ngspice.PATTERNS}
+                     "columns": [name.lower() for name in columns], "patterns": ngspice.PATTERNS,
+                     "plot_bytes": plot_bytes}
             environment = {"PATH": os.defpath, "HOME": str(self._folder), "LC_ALL": "C"}
             with children.Child(_PIPE, order, cwd=self._folder, env=environment) as child:
                 answer = child.follow(self._course, take)
@@ -285,9 +333,14 @@ class _Solver:
                 raise Broken(f"The process around the solver ended with {signal.SIGKILL.name}")
             if answer["end"] == "disk":
                 raise self._course.ended("DISK")
-            take(answer)
+            if answer["end"] == "plot_limit":
+                self._check_plot_caps(answer["kept"], precheck=False)
+                raise self._course.ended("OUTPUT_LIMIT", stage="solver total binary plot stream",
+                                         actual_bytes=answer["plot_bytes"], cap_bytes=self._hard_plot_bytes(),
+                                         needed_samples=answer["kept"])
             ngspice.refuse_failed(answer["exit"], answer["found"], "Simulation failed or exceeded its limits")
             solver.check_stamp(answer["header"].encode("latin-1"))
+            take(answer)
         if not answer["whole"] or not answer["kept"]:
             raise ValueError("Invalid or incomplete simulation output")
         header = answer["header"].partition("Variables:")[0]

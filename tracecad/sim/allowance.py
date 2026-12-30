@@ -35,13 +35,20 @@ class Reached:
 class Ended(Exception):
     """A run that was ended from outside. It says nothing about the circuit."""
 
-    def __init__(self, code: str, reached: Reached | None = None, *, needed_samples: int | None = None, room_samples: int | None = None) -> None:
+    def __init__(self, code: str, reached: Reached | None = None, *, needed_samples: int | None = None,
+                 room_samples: int | None = None, stage: str | None = None, actual_bytes: int | None = None,
+                 cap_bytes: int | None = None, killed: bool = False, allocation_failed: bool = False) -> None:
         super().__init__(code)
-        self.code = code  # STOPPED, LIMIT, MEMORY or DISK
+        self.code = code
         self.reached = reached
-        # Of a run that was refused with MEMORY before it began: what it would record at least, and what there is room for.
+        # For MEMORY, needed_samples is set only when the run was refused before starting.
         self.needed_samples = needed_samples
         self.room_samples = room_samples
+        self.stage = stage
+        self.actual_bytes = actual_bytes
+        self.cap_bytes = cap_bytes
+        self.killed = killed
+        self.allocation_failed = allocation_failed
 
 
 class Broken(Exception):
@@ -49,7 +56,10 @@ class Broken(Exception):
 
 
 class Allowance(Protocol):
-    """What one run may use. Without one, the limits of released evidence hold."""
+    """What one run may use. Lab uses a project/host allowance; qualification uses fixed release bounds.
+
+    Studies, gates, and closed loops run without an allowance.
+    """
 
     @property
     def directory(self) -> Path:
@@ -86,5 +96,5 @@ class Course:
         while not self.tick(can_pause=True):
             time.sleep(TICK_S)
 
-    def ended(self, code: str) -> Ended:
-        return Ended(code, self.reached)
+    def ended(self, code: str, **details) -> Ended:
+        return Ended(code, self.reached, **details)

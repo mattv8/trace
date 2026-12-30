@@ -62,6 +62,12 @@ class _Full(Exception):
     """The disk has no room for the rows that a run cannot do without."""
 
 
+class _PlotLimit(Exception):
+    def __init__(self, attempted_bytes: int, attempted_rows: int) -> None:
+        self.attempted_bytes = attempted_bytes
+        self.attempted_rows = attempted_rows
+
+
 class File:
     """Writes at once and in full. A piece that did not fit leaves nothing behind."""
 
@@ -98,9 +104,10 @@ class File:
 class Rows:
     """The plot as it arrives. Its rows go to `plot`, as far as they are asked for, and in full to the record."""
 
-    def __init__(self, start: float, columns: list[str], record_bytes: int) -> None:
+    def __init__(self, start: float, columns: list[str], record_bytes: int, plot_bytes: int = 0) -> None:
         self.header, self.x, self.seen, self.kept = None, None, 0, 0
         self._start, self._columns, self._record_bytes = start, columns, record_bytes
+        self._plot_bytes = plot_bytes
         self._plot, self._record = File("plot"), File("record.raw") if record_bytes else None
         self._begun, self._rest = start <= 0, b""
 
@@ -145,6 +152,11 @@ class Rows:
             self._record.close()
         return whole
 
+    def abort(self) -> None:
+        self._plot.close()
+        if self._record:
+            self.forget_record()
+
     def forget_record(self) -> None:
         self._record.remove()
         self._record = None
@@ -181,6 +193,8 @@ class Rows:
         if self._record and (self._record.size + len(rows) > self._record_bytes or not self._record.write(rows)):
             self.forget_record()
         chosen = rows if self._all else self._chosen(rows)
+        if self._plot_bytes and self._plot.size + len(chosen) > self._plot_bytes:
+            raise _PlotLimit(self._plot.size + len(chosen), self.kept)
         while not self._plot.write(chosen):
             if not self._record:
                 raise _Full
@@ -232,7 +246,7 @@ class _Run:
     def __init__(self, order: dict) -> None:
         self._owner = order["owner"]
         self._messages = Messages(order["patterns"])
-        self._rows = Rows(spice_number(order["start"]), order["columns"], order["record_bytes"])
+        self._rows = Rows(spice_number(order["start"]), order["columns"], order["record_bytes"], order.get("plot_bytes", 0))
         plot, plot_in = os.pipe()
         printed, printed_in = os.pipe()
         os.set_inheritable(plot_in, True)
@@ -251,7 +265,13 @@ class _Run:
             self._read_all()
         except _Full:
             self._end_solver()
+            self._rows.abort()
             _tell(end="disk")
+            return
+        except _PlotLimit as limit:
+            self._end_solver()
+            self._rows.abort()
+            _tell(**{**self._reached(), "kept": limit.attempted_rows}, end="plot_limit", plot_bytes=limit.attempted_bytes)
             return
         self._messages.finish()
         code = os.waitstatus_to_exitcode(os.waitpid(self._solver, 0)[1])

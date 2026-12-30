@@ -661,8 +661,9 @@ def run(design: dict, settings: dict, allowance: Allowance | None = None, record
         diagnostic_spec: dict | DiagnosticSuiteSpec | None = None, diagnostic_suite_digest: str | None = None) -> dict:
     """The report of the selected bench and corner. A circuit that cannot run gives one that says why.
 
-    Without an allowance the limits of released evidence hold. With one the run ends when it is done, or by the exception
-    `Ended`. `record` then leaves `record.raw` and `record.json` in the folder of the allowance, for the currents of all pads.
+    Lab uses a project/host allowance and qualification uses fixed release bounds; studies, gates and closed loops run
+    without an allowance. With one, the run ends when it is done or by the exception `Ended`. `record` then leaves
+    `record.raw` and `record.json` in the folder of the allowance, for the currents of all pads.
     A diagnostic bench of `diagnostic_spec` runs only when named; its report says so with `purpose` and the suite digest.
     """
     try:

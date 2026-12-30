@@ -44,8 +44,9 @@ class _Owner:
         self._may_work.wait()
 
     def keep_to_memory(self) -> None:
-        if _resident_bytes() > self.order["memory_bytes"]:
-            self.tell(end="memory")
+        rss = _resident_bytes()
+        if rss > self.order["memory_bytes"]:
+            self.tell(end="memory", rss_bytes=rss)
             os._exit(0)
 
     def _listen(self) -> None:
@@ -94,7 +95,10 @@ def main() -> None:
     except ValueError as error:
         owner.tell(end="refused", reason=str(error))
     except MemoryError:
-        owner.tell(end="memory")
+        rss = None
+        with suppress(OSError, ValueError):
+            rss = _resident_bytes()
+        owner.tell(end="memory", allocation_failed=True, **({"rss_bytes": rss} if rss is not None else {}))
     os._exit(0)  # The other threads wait for the owner, and the interpreter would wait for them.
 
 
