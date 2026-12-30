@@ -7,8 +7,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tracecad.firmware.ledger import Ledger
-from tracecad.firmware.qualification import digest, evaluate, record_exception
+from tracecad.firmware.qualification import (
+    digest,
+    evaluate,
+    record_exception,
+    release_firmware_summary,
+)
 from tracecad.firmware.service import Lab, ledger_for
+from tracecad.firmware.work import STOPPED
 from tracecad.jobs import Jobs
 from tracecad.pcbway import _checklist, _firmware_reasons
 
@@ -173,14 +179,154 @@ def test_checklist_states_when_no_non_programmable_declarations():
     assert "## Non-programmable declarations\n\n- None.\n" in checklist
 
 
-def test_missing_and_stale_firmware_evaluation_block():
+FINGERPRINT = "f" * 64
+UNTRUSTED = ["firmware: trusted current qualification required"]
+
+
+def firmware_step(gate):
+    return next(step for step in gate["steps"] if step["id"] == "firmware")
+
+
+def coverage(status, **extra):
+    return {"ref": "U1", "scenario": "functional", "status": status, "detail": f"Run result: {status}", **extra}
+
+
+@pytest.fixture
+def manufacturing_case(tmp_path, monkeypatch):
+    """A board with an ESP32 whose every other gate passes, and the binding of a firmware evaluation to it."""
+    from test_pcbway import make_design, passing_garage_runs, write_artifacts
+
+    design = make_design()
+    revision = "a" * 32
+    write_artifacts(tmp_path, design)
+    report = {"revision": revision, "design_sha256": digest(design), "profile": "garage",
+              "passed": True, "blockers": [], "runs": passing_garage_runs()}
+    monkeypatch.setattr("tracecad.qualification.simulate", lambda *args: report)
+
+    def bind(snapshot):
+        return {"revision": revision, "design_sha256": digest(design), "evaluation": evaluate(design, revision, snapshot)}
+
+    return tmp_path, design, revision, bind
+
+
+@pytest.mark.parametrize(("rows", "status"), [
+    ([], "skipped"),
+    ([coverage("pass")], "pass"),
+    ([coverage("pass"), coverage("exception", exception={"reason": "bench"})], "exception"),
+    ([coverage("pass"), coverage("missing")], "skipped"),
+    ([coverage("unknown")], "skipped"),
+    ([coverage("unsupported")], "skipped"),
+    ([coverage("error")], "skipped"),
+    ([coverage("pass"), coverage("error")], "skipped"),
+])
+def test_release_summary_allows_everything_but_failures(rows, status):
+    assert release_firmware_summary({"fingerprint": FINGERPRINT, "rows": rows}) == {
+        "valid": True, "status": status, "failed_rows": [], "reasons": []}
+
+
+def test_release_summary_reports_each_failed_row():
+    failed = [coverage("fail"), {"ref": "U2", "scenario": "old", "status": "fail"}]
+    summary = release_firmware_summary({"fingerprint": FINGERPRINT, "rows": [coverage("pass"), *failed]})
+    assert summary == {"valid": True, "status": "fail", "failed_rows": failed, "reasons": [
+        "firmware: U1: functional: Run result: fail", "firmware: U2: old: failed"]}
+
+
+@pytest.mark.parametrize("evaluation", [
+    None, {}, [], {"fingerprint": int("1" * 64), "rows": []}, {"fingerprint": FINGERPRINT}, {"fingerprint": "f" * 63, "rows": []},
+    {"fingerprint": FINGERPRINT + "\n", "rows": []}, {"fingerprint": FINGERPRINT, "rows": {}},
+    {"fingerprint": FINGERPRINT, "rows": ["pass"]}, {"fingerprint": FINGERPRINT, "rows": [coverage("green")]},
+    {"fingerprint": FINGERPRINT, "rows": [coverage(["pass"])]}, {"fingerprint": FINGERPRINT, "rows": [coverage("exception")]},
+])
+def test_release_summary_refuses_malformed_evaluations(evaluation):
+    assert release_firmware_summary(evaluation) == {
+        "valid": False, "status": "invalid", "failed_rows": [], "reasons": UNTRUSTED}
+
+
+def test_unclassified_chip_does_not_block_but_stale_binding_does():
     design = {"components": [{"ref": "U1", "value": "mystery", "pins": {}}]}
     revision = "a" * 32
-    evaluation = evaluate(design, revision, {})
-    trusted = {"revision": revision, "design_sha256": digest(design), "evaluation": evaluation}
-    assert _firmware_reasons(design, revision, None)
-    assert _firmware_reasons(design, revision, trusted)
-    assert _firmware_reasons(design, "b" * 32, trusted)
+    trusted = {"revision": revision, "design_sha256": digest(design), "evaluation": evaluate(design, revision, {})}
+    assert _firmware_reasons(design, revision, None) == []
+    assert _firmware_reasons(design, revision, trusted) == []
+    assert _firmware_reasons(design, "b" * 32, trusted) == UNTRUSTED
+
+
+@pytest.mark.parametrize("change", [
+    {"revision": "b" * 32}, {"design_sha256": "0" * 64}, {"evaluation": None}, {"evaluation": {"rows": []}},
+])
+def test_untrusted_firmware_binding_blocks_manufacturing(manufacturing_case, change):
+    from tracecad.manufacturing import qualify
+
+    directory, design, revision, bind = manufacturing_case
+    gate = qualify(directory, design, revision, [], {**bind({}), **change})
+    assert gate["status"] == "blocked"
+    assert firmware_step(gate)["status"] == "fail"
+    assert firmware_step(gate)["detail"] == UNTRUSTED[0]
+    assert "- Blocked: the firmware qualification is not trusted" in (directory / "pcbway-checklist.md").read_text()
+    assert not (directory / "pcbway-submission.zip").exists()
+
+
+def stop_waiting(ledger, run_id):
+    ledger.ask_to_stop(run_id, "owner")
+
+
+def stop_running(ledger, run_id):
+    ledger.claim("local")
+    assert ledger.ask_to_stop(run_id, "owner")
+    ledger.settle(run_id, STOPPED, 1.0)
+    ledger.abandon(run_id)
+
+
+def abandon(ledger, run_id):
+    ledger.claim("local")
+    ledger.abandon(run_id)
+
+
+@pytest.mark.parametrize("has_failed_before", [False, True])
+@pytest.mark.parametrize("end_early", [stop_waiting, stop_running, abandon])
+def test_run_that_ends_early_is_skipped_but_never_hides_a_failure(tmp_path, end_early, has_failed_before):
+    design = {"components": [{"ref": "U1", "mpn": "NINA-W106-00B", "pins": {"7": "signal"}}]}
+    revision = "a" * 32
+    ledger = Ledger(tmp_path / "lab")
+    ledger.assign(revision, "U1", "nina-w106-00b", "b" * 64)
+    ledger.save_scenario(revision, "U1", {"id": "functional", "end_ns": 100, "checks": [{"kind": "level"}]})
+
+    def enqueue():
+        return ledger.enqueue(revision, digest(design), "U1", "functional", "qualification", "local")["id"]
+
+    if has_failed_before:
+        failed = enqueue()
+        ledger.claim("local")
+        ledger.finish(failed, "fail", [{"status": "fail"}], "engine")
+    ended = enqueue()
+    end_early(ledger, ended)
+    snapshot = ledger.snapshot(revision)
+    assert next(run for run in snapshot["runs"] if run["id"] == ended)["status"] == "error"
+    evaluation = evaluate(design, revision, snapshot)
+    assert evaluation["rows"][0]["status"] == ("fail" if has_failed_before else "error")
+    assert release_firmware_summary(evaluation)["status"] == ("fail" if has_failed_before else "skipped")
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_unresolved_failed_run_blocks_manufacturing(manufacturing_case, tmp_path, replaced):
+    from tracecad.manufacturing import qualify
+
+    directory, design, revision, bind = manufacturing_case
+    ledger = Ledger(tmp_path / "lab")
+    ledger.assign(revision, "U1", "esp32-mini-1-n4", "b" * 64)
+    ledger.save_scenario(revision, "U1", {"id": "functional", "end_ns": 100, "checks": [{"kind": "level"}]})
+    run = ledger.enqueue(revision, digest(design), "U1", "functional", "qualification", "local")
+    ledger.claim("local")
+    ledger.finish(run["id"], "fail", [{"status": "fail"}], "engine")
+    if replaced:
+        ledger.assign(revision, "U1", "esp32-mini-1-n4", "c" * 64)
+    gate = qualify(directory, design, revision, [], bind(ledger.snapshot(revision)))
+    detail = "Unresolved historical failed test" if replaced else "Unresolved failed test"
+    assert gate["status"] == "blocked"
+    assert firmware_step(gate)["status"] == "fail"
+    assert firmware_step(gate)["detail"] == f"firmware: U1: functional: {detail}"
+    assert f"unresolved:\n- U1: functional: {detail}\n" in (directory / "pcbway-checklist.md").read_text()
+    assert not (directory / "pcbway-submission.zip").exists()
 
 
 def test_non_mcu_does_not_require_firmware_evaluation():
@@ -202,7 +348,7 @@ def test_lm358_classification_allows_full_manufacturing_gate(tmp_path, monkeypat
     monkeypatch.setattr("tracecad.qualification.simulate", lambda *args: report)
     evaluation = evaluate(design, revision, {})
     trusted = {"revision": revision, "design_sha256": digest(design), "evaluation": evaluation}
-    assert qualify(tmp_path, design, revision, [], trusted)["status"] == "blocked"
+    assert qualify(tmp_path, design, revision, [], trusted)["status"] == "eligible"
     statement = {"mpn": "LM358", "reason": "Analog amplifier", "source": "https://example.com/lm358.pdf"}
     design["components"][0]["non_programmable"] = statement
     report["design_sha256"] = digest(design)
@@ -210,29 +356,50 @@ def test_lm358_classification_allows_full_manufacturing_gate(tmp_path, monkeypat
     trusted = {"revision": revision, "design_sha256": digest(design), "evaluation": evaluation}
     gate = qualify(tmp_path, design, revision, [], trusted)
     assert gate["status"] == "eligible", gate["blockers"]
+    assert firmware_step(gate)["status"] == "skipped"
     checklist = (tmp_path / "pcbway-checklist.md").read_text()
     assert "LM358" in checklist and statement["source"] in unescape(checklist) and "not checked" in checklist
 
 
-def test_standalone_manufacturing_blocks_mcu_without_trusted_evaluation(tmp_path, monkeypatch):
-    from test_pcbway import make_design, passing_garage_runs, write_artifacts
-
+@pytest.mark.parametrize("is_bound", [False, True])
+def test_unassigned_mcu_skips_firmware_and_allows_manufacturing(manufacturing_case, is_bound):
     from tracecad.manufacturing import qualify
-    from tracecad.pcbway import prepare
 
-    design = make_design()
-    revision = "a" * 32
-    write_artifacts(tmp_path, design)
-    (tmp_path / "firmware-qualification.json").write_text('{"status":"pass"}')
-    assert "firmware: trusted current qualification required" in prepare(tmp_path, design, revision, [])
-    assert not (tmp_path / "pcbway-submission.zip").exists()
-    report = {"revision": revision, "design_sha256": digest(design), "profile": "garage",
-              "passed": True, "blockers": [], "runs": passing_garage_runs()}
-    monkeypatch.setattr("tracecad.qualification.simulate", lambda *args: report)
-    gate = qualify(tmp_path, design, revision, [])
-    assert gate["status"] == "blocked"
-    assert any(item["step"] == "firmware" for item in gate["blockers"])
-    assert not (tmp_path / "pcbway-submission.zip").exists()
+    directory, design, revision, bind = manufacturing_case
+    (directory / "firmware-qualification.json").write_text('{"status":"pass"}')
+    gate = qualify(directory, design, revision, [], bind({}) if is_bound else None)
+    assert gate["status"] == "eligible", gate["blockers"]
+    assert firmware_step(gate)["status"] == "skipped"
+    assert firmware_step(gate)["detail"] == "Optional — no failed firmware runs."
+    assert (directory / "pcbway-submission.zip").is_file()
+    assert (directory / "firmware-qualification.json").exists() is is_bound
+    section = (directory / "pcbway-checklist.md").read_text().split("## Firmware qualification\n")[1].split("\n## ")[0]
+    assert "Optional" in section and "not verified" in section
+    assert "pass" not in section.lower()
+
+
+@pytest.mark.parametrize("identifier", [
+    "checks", "simulation", "firmware", "pcbway_rules", "review_package", "submission_package",
+])
+def test_only_the_firmware_step_may_be_skipped(manufacturing_case, identifier):
+    from tracecad.jobs import _complete_steps
+    from tracecad.manufacturing import qualify, verify_first_article
+
+    directory, design, revision, bind = manufacturing_case
+    approval = {"revision": revision, "fingerprint": "a" * 64, "approved_by": "owner",
+                "approved_at": "2026-01-01T00:00:00Z", "deferred": []}
+    gate = qualify(directory, design, revision, [], bind({}), first_article=approval)
+    assert gate["status"] == "eligible", gate["blockers"]
+    assert _complete_steps(gate, revision)
+    verify_first_article(directory, design, revision, gate)
+    next(step for step in gate["steps"] if step["id"] == identifier)["status"] = "skipped"
+    is_firmware = identifier == "firmware"
+    assert _complete_steps(gate, revision) is is_firmware
+    if not is_firmware:
+        with pytest.raises(ValueError):
+            verify_first_article(directory, design, revision, gate)
+    firmware_step(gate)["status"] = "fail"
+    assert not _complete_steps(gate, revision)
 
 
 def test_blocked_gate_reports_board_only_features(tmp_path, monkeypatch):
@@ -384,6 +551,8 @@ def test_job_archives_real_lab_decision_and_invalidates_changed_evidence(tmp_pat
     ledger.claim("local")
     ledger.finish(run["id"], "fail", [{"status": "fail"}], "engine")
     assert jobs.get("project", submitted["id"])["gate"]["status"] == "blocked"
+    with pytest.raises(FileNotFoundError):
+        jobs.open_submission("project", submitted["id"])
     for path in project_paths:
         result = client.get(path)
         assert result.status_code == 200

@@ -63,8 +63,15 @@ Patches 0025 and 0026 cure two writes with which a CPU that has run away stopped
 emulator. A few others still can, and such a run does not pass; see
 [which ones](../tools/esp32/qemu/README.md#patches-0025-and-0026-a-runaway-cpu-does-not-stop-the-emulator).
 Patch 0028 extends reset output-disable modeling to more output pads. Patch 0029
-distinguishes known clear-to-clear digital hold writes in the tap. Rebuild the
-image after changing the series, including when adding these patches.
+distinguishes known clear-to-clear digital hold writes in the tap.
+Patch 0031 (`0031-icount-no-warp-inside-virtual-timer-callback.patch`) keeps the
+clock from skipping ahead while a virtual timer is being served. Before it, a timed
+UART burst to a sleeping guest armed the receive timeout, `rx_timeout_timer`, and
+the clock skipped to its end, so the remaining bytes arrived late together. An
+emulator image built before patch 0031 can give wrong UART input times: build it
+again. See
+[the patch](../tools/esp32/qemu/README.md#patch-0031-no-time-skip-while-a-timer-is-being-served).
+Rebuild the image after changing the series, including when adding these patches.
 These changes do not turn an emulated run into a hardware measurement.
 
 ## The fixture build

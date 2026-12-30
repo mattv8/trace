@@ -46,8 +46,9 @@ lists the QEMU unit tests the test stage builds with `ninja` and runs with the
 build's own `meson test`, one name per line, in the same format. The file is
 optional: a missing or empty `unittests.txt` runs no unit tests. The stage ends
 with `reset-loop.py`, which boots small programs and checks their watchdog, software and
-APP CPU resets, the chip enable, the brown-out detector's reset, and that a later event of
-the lab script does not move an earlier record.
+APP CPU resets, the chip enable, the brown-out detector's reset, that a later event of
+the lab script does not move an earlier record, and that a UART burst arrives on time while the
+CPUs sleep.
 A qtest binary that runs longer than ten minutes fails the stage.
 On the arm64 build, the configure, compilation and both qtests completed in
 those network-disabled steps. A whole-build `docker build --network none`
@@ -1461,6 +1462,31 @@ These limits hold only without `lab-clock`:
 The times in `trace-faults` stay at 900 s at most in both cases.
 
 The tests are in `tests/qtest/esp32-lab-clock-test.c`, under `/esp32/lab-clock/`.
+
+## Patch 0031: no time skip while a timer is being served
+
+This patch changes QEMU's timers and its instruction-counting clock (`util/qemu-timer.c`,
+`accel/tcg/icount-common.c`), not an ESP32 device. QEMU takes a timer out of its list before it
+calls the timer's function. With `-icount sleep=off` and every CPU idle, arming another timer in that
+function skipped the clock to the first timer still in the list, although the function had not yet
+armed its own timer again.
+
+A UART burst of the lab script showed it. Each byte (`U` line) arms the receive timeout of UART0, and
+only then does the script's timer get the time of the next byte. If the CPUs slept and no other
+timer came first, the clock skipped to the end of the timeout, and the bytes in between came late
+together. In the program `burst` of `reset-loop.py`, which sends 21 bytes at 115200 baud with a
+timeout of 48 bit times, 20 of the bytes came 69 to 1649 us late.
+
+With the patch the clock waits until every due timer of `QEMU_CLOCK_VIRTUAL` has been served, also
+when one of their functions serves timers itself, and then skips to the first timer that is left.
+Two cases keep the old order: record and replay, whose logs hold the skips, and timers that an
+iothread serves without QEMU's global lock. The lab uses neither.
+There is a third limit: a virtual-timer callback that itself waits in a nested event loop for a
+*later* virtual timer no longer triggers a clock skip until it returns, so with `sleep=off` and
+every CPU idle that wait would stall; the ESP32 lab has no such callback.
+
+Test. The qtests move the clock themselves and do not see this. `burst` checks that each byte arrives
+at most 7 ns after its time. Without the patch it fails.
 
 ## Model rules
 

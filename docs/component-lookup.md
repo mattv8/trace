@@ -61,7 +61,9 @@ example, after checking the source, a non-programmable declaration can be:
 
 This example is invented; do not use its link as evidence.
 
-The firmware check does not use this lookup to decide. It accepts a chip by
+The firmware check does not use this lookup to decide. A chip without a
+statement does not block a PCB package, but its firmware qualification stays
+incomplete. The check accepts a chip by
 itself only when KiCad's library files its part number under a fixed-function
 family, such as a voltage regulator. Such a chip needs no statement. See
 [Declare and inspect MCUs](firmware-lab.md#declare-and-inspect-mcus).

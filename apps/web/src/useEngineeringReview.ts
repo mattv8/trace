@@ -33,10 +33,10 @@ export function reviewLoadReducer(state: ReviewLoad, action: ReviewLoadAction): 
   return { ...state, status: 'error', review: null }
 }
 
-/** Every job of the shown revision, so that a package finishing after the checks also reloads the review. */
-export function reviewLoadKey(project: Project | null, retries: number): string {
+/** Every job of the shown revision, so that a package finishing after the checks also reloads the review. A visit reloads it too, because a firmware run in Lab is no job. */
+export function reviewLoadKey(project: Project | null, retries: number, visits: number): string {
   const jobs = project?.jobs.filter(item => item.revision === project.revision).map(item => `${item.id}:${item.status}`) ?? []
-  return JSON.stringify([project?.name ?? '', project?.revision ?? '', jobs, retries])
+  return JSON.stringify([project?.name ?? '', project?.revision ?? '', jobs, retries, visits])
 }
 
 /** The choice is kept per project: a new revision or a switch of mode or tab keeps it. */
@@ -56,13 +56,13 @@ export async function loadEngineeringReview(
   }
 }
 
-export function useEngineeringReview(project: Project | null, api: ReviewApi, enabled: boolean): EngineeringReviewState {
+export function useEngineeringReview(project: Project | null, api: ReviewApi, enabled: boolean, visits: number): EngineeringReviewState {
   const [store, setStore] = useState(initialReviewLoad)
   const [retries, setRetries] = useState(0)
   const [choice, setChoice] = useState<ReviewChoice | null>(null)
   const name = project?.name ?? ''
   const revision = project?.revision ?? ''
-  const loadKey = reviewLoadKey(project, retries)
+  const loadKey = reviewLoadKey(project, retries, visits)
   const retry = useCallback(() => setRetries(count => count + 1), [])
   const choose = useCallback((id: string) => setChoice({ name, id }), [name])
   useEffect(() => {

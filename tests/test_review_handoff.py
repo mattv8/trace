@@ -1,3 +1,5 @@
+import pytest
+
 from tracecad.review_handoff import handoff
 
 
@@ -129,13 +131,13 @@ def test_handoff_groups_shared_history_and_uses_plain_words():
     second = {"revision": "b" * 32, "changes": other}
     review = {"revision": "c" * 32,
               "kicad": {"state": "unknown", "job_id": None, "problems": []},
-              "package": {"state": "not_run", "output": None, "firmware": "not-applicable", "blockers": []},
+              "package": {"state": "not_run", "output": None, "firmware": "skipped", "blockers": []},
               "items": [item("pin-review", first), item("isolation", first), item("other", second),
                         item("missing", None, why="missing"),
                         item("finding:bad", None, why="finding", findings=[{"message": "Bad"}])]}
     text = handoff("board", review)
     assert "Package: not run" in text
-    assert "Firmware qualification: not applicable" in text
+    assert "Firmware qualification: not run or not complete (optional)" in text
     assert "Reopened, last resolved in `aaaaaaaaaaaa`: `pin-review`, `isolation`. Since then U7 was added." in text
     assert "Reopened, last resolved in `bbbbbbbbbbbb`: `other`. Since then C1 was added." in text
     assert text.count("U7 was added") == 1
@@ -143,6 +145,16 @@ def test_handoff_groups_shared_history_and_uses_plain_words():
     assert "- `missing`: Missing. No record yet." in text
     assert "- `bad`: 1 finding. Bad." in text
     assert "`finding:bad`" not in text
+
+
+@pytest.mark.parametrize(("status", "words"), [
+    ("pass", "pass, emulated"), ("exception", "pass with exceptions"), ("fail", "failed"),
+    ("skipped", "not run or not complete (optional)"), (None, "not known"),
+])
+def test_handoff_names_each_firmware_status(status, words):
+    review = {"revision": "a" * 32, "kicad": {"state": "unknown", "job_id": None, "problems": []},
+              "package": {"state": "not_run", "output": None, "firmware": status, "blockers": []}, "items": []}
+    assert f"- Firmware qualification: {words}\n" in handoff("board", review)
 
 
 def test_open_headline_uses_first_sentence_and_limits_long_text():
@@ -159,3 +171,23 @@ def test_open_headline_uses_first_sentence_and_limits_long_text():
     for identifier in ("long", "solid"):
         line = next(line for line in text.splitlines() if line.startswith(f"- `{identifier}`"))
         assert line.endswith("…") and 200 < len(line.split(": ", 1)[1]) <= 240
+
+
+def test_handoff_lists_kicad_violations_under_their_counts():
+    def row(message, count=1, severity="error"):
+        return {"severity": severity, "code": "lib_footprint_mismatch", "message": message, "count": count}
+
+    review = {"revision": "rev",
+              "kicad": {"state": "findings", "erc": 0, "drc": 17, "parity": 1, "job_id": None, "problems": [],
+                        "violations": {"erc": [], "drc": [row("Differs", 3), *(row(f"Part {n}") for n in range(14))],
+                                       "parity": [row("Net <b>\n## Forged", severity="warning")]}},
+              "package": {"state": "not_run", "output": None, "firmware": None, "blockers": []}, "items": []}
+    lines = handoff("board", review).splitlines()
+    start = lines.index("- KiCad: ERC 0, DRC 17, schematic parity 1")
+    end = next(index for index, line in enumerate(lines) if line.startswith("- Firmware qualification"))
+    assert lines[start + 1:end] == [
+        "  - DRC error `lib_footprint_mismatch`: Differs (3 times)",
+        *(f"  - DRC error `lib_footprint_mismatch`: Part {n}" for n in range(11)),
+        "  - DRC: and 3 more",
+        "  - Schematic parity warning `lib_footprint_mismatch`: Net &lt;b> ## Forged",
+    ]

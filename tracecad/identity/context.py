@@ -13,6 +13,7 @@ class Principal:
     source: str
     session_id: str | None = None
     client: str | None = None
+    grant_id: str | None = None
 
 
 _principal = ContextVar[Principal | None]("trace_principal", default=None)

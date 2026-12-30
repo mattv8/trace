@@ -103,8 +103,43 @@ def _rectangle(rectangle: Rectangle, layer: str) -> list:
             [S("fill"), S("none")], [S("layer"), layer]]
 
 
-def footprint_node(identifier: str, definition: dict) -> list:
-    """Build native KiCad geometry without loading or parsing external content."""
+def _fab_property(name: str, at: list, *, hidden: bool) -> list:
+    return [S("property"), name, name, [S("at"), *at], [S("layer"), "F.Fab"],
+            *([[S("hide"), S("yes")]] if hidden else []), [S("effects"), [S("font"), [S("size"), 1, 1]]]]
+
+
+def children(node: list, name: str) -> list[list]:
+    return [item for item in node if isinstance(item, list) and item and str(item[0]) == name]
+
+
+def _has_legacy_fab_artwork(footprint: list) -> bool:
+    reference = next((item for item in children(footprint, "property") if item[1:2] == ["Reference"]), [])
+    fab_layer = [S("layer"), "F.Fab"]
+    return (fab_layer in reference and [S("hide"), S("yes")] in reference
+            and any(at[1:3] == [0, 0] for at in children(reference, "at"))
+            and not any(fab_layer in circle for circle in children(footprint, "fp_circle")))
+
+
+def uses_legacy_fab_artwork(board_footprints: list, identifier: str, refs: set[str] | None = None) -> bool:
+    """Whether the board's copies of a project footprint predate the visible reference and pin-one mark (v0.77).
+
+    A silkscreen edit renames a copy to a TraceArtwork digest, so those copies are found by the given references."""
+    def is_copy(footprint):
+        if len(footprint) < 2:
+            return False
+        if footprint[1] == f"Project:{identifier}":
+            return True
+        return str(footprint[1]).startswith("TraceArtwork:") and any(
+            item[1:3] == ["Reference", ref] for item in children(footprint, "property") for ref in refs or ())
+
+    copies = [footprint for footprint in board_footprints if is_copy(footprint)]
+    return bool(copies) and all(_has_legacy_fab_artwork(footprint) for footprint in copies)
+
+
+def footprint_node(identifier: str, definition: dict, *, fab_artwork: bool = True) -> list:
+    """Build native KiCad geometry without loading or parsing external content.
+
+    Without fab_artwork, the fabrication layer matches boards stored before v0.77."""
     if not isinstance(identifier, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,39}", identifier):
         raise ValueError("invalid project footprint identifier")
     footprint = ProjectFootprint.model_validate(definition)
@@ -116,12 +151,10 @@ def footprint_node(identifier: str, definition: dict) -> list:
             node.append([S(name), value])
     center = [round(footprint.outline.x + footprint.outline.width / 2, 6),
               round(footprint.outline.y + footprint.outline.height / 2, 6)]
-    node.append([S("property"), "Reference", "Reference", [S("at"), *center], [S("layer"), "F.Fab"],
-                 [S("effects"), [S("font"), [S("size"), 1, 1]]]])
-    node.append([S("property"), "Value", "Value", [S("at"), 0, 0], [S("layer"), "F.Fab"],
-                 [S("hide"), S("yes")], [S("effects"), [S("font"), [S("size"), 1, 1]]]])
+    node.append(_fab_property("Reference", center if fab_artwork else [0, 0], hidden=not fab_artwork))
+    node.append(_fab_property("Value", [0, 0], hidden=True))
     pin_one = next((pad for pad in footprint.pads if pad.number == "1"), None)
-    if pin_one:
+    if fab_artwork and pin_one:
         courtyard = footprint.courtyard
         radius = min(0.2, courtyard.width / 4, courtyard.height / 4)
         x = min(max(pin_one.x, courtyard.x + 2 * radius), courtyard.x + courtyard.width - 2 * radius)

@@ -1522,13 +1522,24 @@ def exercise_project_notes(admin: Page, member: Page, url: str) -> None:
 
 
 def exercise_prototype_approval(admin: Page) -> None:
-    """A confirmation applies to the viewed revision and never selects production on approval."""
+    """Owner prototype sign-off unlocks the first-article package build in Checks and Files."""
     admin.get_by_role("tab", name="Files", exact=True).click()
-    release = admin.locator("#package-release")
-    expect(release.get_by_role("button", name="Production")).to_have_attribute("aria-pressed", "true")
-    release.get_by_role("button", name="First article").click()
+    expect(admin.locator("#package-release")).to_have_count(0)
+    expect(admin.locator("#files-package-card")).to_have_attribute("data-package-card-state", "locked")
+    expect(admin.locator("#files-open-checks")).to_have_text("Resolve in Checks")
+
+    admin.get_by_role("combobox", name="Project").select_option(OTHER_PROJECT)
+    expect(admin.get_by_role("combobox", name="Project")).to_have_value(OTHER_PROJECT)
+    expect(admin.locator("#files-package-card")).to_have_attribute("data-package-card-state", "sign-off")
+    expect(admin.locator("#files-open-checks")).to_have_text("Review in Checks")
+    admin.locator("#files-open-checks").click()
+
+    expect(admin.locator("#package-panel")).to_be_visible()
+    expect(admin.locator("#checks-package-status")).to_have_text("Post-build sign-off")
+    expect(admin.locator("#package-first-article")).to_contain_text("Measure output")
     run = admin.locator("#package-run")
-    expect(run).to_have_attribute("aria-disabled", "true")
+    expect(run).to_have_text("Check package")
+    expect(run).to_have_attribute("data-variant", "secondary")
     review = admin.get_by_role("button", name="Review approval…")
     review.click()
     confirm = admin.locator("#package-first-article-confirm")
@@ -1536,11 +1547,19 @@ def exercise_prototype_approval(admin: Page) -> None:
     admin.keyboard.press("Escape")
     expect(review).to_be_focused()
     review.click()
-    confirm.get_by_role("button", name="Approve first article").click()
+    confirm.get_by_role("button", name="Approve prototype build").click()
     expect(run).to_be_focused()
+    expect(run).to_have_text("Build PCBWay package")
+    expect(run).to_have_attribute("data-variant", "primary")
     expect(run).to_have_attribute("aria-disabled", "false")
-    expect(release.get_by_role("button", name="First article")).to_have_attribute("aria-pressed", "true")
-    release.get_by_role("button", name="Production").click()
+    expect(admin.locator("#checks-package-status")).to_have_text("Ready to build")
+    expect(admin.locator("#package-first-article")).to_contain_text("Approved by Smoke Admin")
+
+    admin.get_by_role("tab", name="Files", exact=True).click()
+    expect(admin.locator("#files-package-card")).to_have_attribute("data-package-card-state", "ready")
+    expect(admin.locator("#files-build-package")).to_be_enabled()
+    admin.get_by_role("combobox", name="Project").select_option(PROJECT)
+    expect(admin.get_by_role("combobox", name="Project")).to_have_value(PROJECT)
     admin.get_by_role("tab", name="Schematic", exact=True).click()
 
 
@@ -1755,6 +1774,26 @@ def main() -> None:
                 adopt(isolated, store, PROJECT, ADMIN)
                 other = example(PROJECT)
                 other["name"] = OTHER_PROJECT
+                other["width"] = 30
+                other["project_footprints"] = {"part": {
+                    "source": "Synthetic 2-pin fixture, drawing 1",
+                    "courtyard": {"x": -1.5, "y": -1.5, "width": 5.5, "height": 3.0},
+                    "outline": {"x": -0.5, "y": -0.8, "width": 3.5, "height": 1.6},
+                    "pads": [{"number": number, "x": x, "y": 0, "width": 1.0, "height": 1.0, "shape": "rect"}
+                             for number, x in (("1", 0), ("2", 2.5))],
+                }}
+                for index, component in enumerate(other["components"]):
+                    component["footprint"] = "Project:part"
+                    component["x"] = 4 + index * 8
+                    component["y"] = 7.5
+                other["evidence"] = [
+                    *(row for row in other.get("evidence", []) if row.get("id") != "built-board"),
+                    {"id": "footprint-part", "category": "decision", "text": "Matched pad centres",
+                     "status": "resolved", "source": "Synthetic drawing 1"},
+                    {"id": "built-board", "category": "measurement", "text": "Measure assembled output",
+                     "status": "open", "disposition": {"needs": "built-board", "responsible": "Test operator",
+                                                         "action": "Measure output", "limit": "2.4 to 2.6 V"}},
+                ]
                 store.save(other, None)
                 adopt(isolated, store, OTHER_PROJECT, ADMIN)
                 long_project = example(PROJECT)

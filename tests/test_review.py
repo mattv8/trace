@@ -171,6 +171,42 @@ def test_violation_counts_are_separate_and_not_duplicated_as_items(project):
     assert all(f["code"] != "overlap" for item in result["items"] for f in item["findings"])
 
 
+def test_violation_details_are_grouped_by_check_with_errors_first(project):
+    from tracecad.review import read
+
+    store, jobs, revision = project
+    reports(save_job(store, revision),
+            erc={"sheets": [{"violations": [{"type": "pin_open", "description": "Open pin", "severity": "warning"}]}]},
+            drc={"violations": [{"type": "silk", "description": "Clipped", "severity": "warning"},
+                                *[{"type": "overlap", "description": "Collision"}] * 2],
+                 "unconnected_items": [{"type": "unconnected_items", "description": "Missing connection"}],
+                 "schematic_parity": [{"type": "net_conflict", "description": "Wrong net"}]})
+    result = read(store, jobs, "board")
+    kicad = result["kicad"]
+    assert (kicad["erc"], kicad["drc"], kicad["parity"]) == (1, 4, 1)
+    assert kicad["violations"] == {
+        "erc": [{"severity": "warning", "code": "pin_open", "message": "Open pin", "count": 1}],
+        "drc": [{"severity": "error", "code": "overlap", "message": "Collision", "count": 2},
+                {"severity": "error", "code": "unconnected_items", "message": "Missing connection", "count": 1},
+                {"severity": "warning", "code": "silk", "message": "Clipped", "count": 1}],
+        "parity": [{"severity": "error", "code": "net_conflict", "message": "Wrong net", "count": 1}],
+    }
+    assert "Schematic parity error `net_conflict`: Wrong net" in result["handoff"]
+
+
+def test_violation_details_are_bounded_but_counts_are_not(project):
+    from tracecad.review import MAX_VIOLATIONS, read
+
+    store, jobs, revision = project
+    violations = [{"type": "overlap", "description": f"Collision {index}"} for index in range(MAX_VIOLATIONS + 5)]
+    reports(save_job(store, revision),
+            drc={"violations": violations, "unconnected_items": [], "schematic_parity": []})
+    result = read(store, jobs, "board")
+    assert len(result["kicad"]["violations"]["drc"]) == MAX_VIOLATIONS
+    assert result["kicad"]["drc"] == MAX_VIOLATIONS + 5
+    assert f"DRC: and {MAX_VIOLATIONS + 5 - 12} more" in result["handoff"]
+
+
 def test_foreign_required_evidence_is_visible(project):
     from tracecad.review import read
 
@@ -358,13 +394,20 @@ def test_gate_blocker_is_listed_unless_its_evidence_item_is_open(project, identi
     assert any(blocker["message"] == "Needs attention" for blocker in result["package"]["blockers"])
 
 
-def test_firmware_status_uses_recorded_qualification(project, monkeypatch):
+@pytest.mark.parametrize(("rows", "expected"), [
+    ([{"status": "pass"}], "pass"),
+    ([{"status": "exception", "exception": {"reason": "bench"}}], "exception"),
+    ([{"status": "pass"}, {"status": "fail"}], "fail"),
+    ([{"status": "missing"}], "skipped"),
+    ([{"status": "unrecognised"}], None),
+])
+def test_firmware_status_uses_recorded_qualification(project, monkeypatch, rows, expected):
     from tracecad.review import read
 
     store, jobs, _ = project
-    monkeypatch.setattr("tracecad.review.recorded_qualification", lambda *_: {"status": "pass"})
+    monkeypatch.setattr("tracecad.review.recorded_qualification", lambda *_: {"fingerprint": "f" * 64, "rows": rows})
     monkeypatch.setattr(jobs, "_firmware", lambda *_: {"evaluation": {"status": "blocked"}})
-    assert read(store, jobs, "board")["package"]["firmware"] == "pass"
+    assert read(store, jobs, "board")["package"]["firmware"] == expected
 
 
 def record(identifier, category, status="resolved", text="Reviewed"):
@@ -610,10 +653,10 @@ def test_review_firmware_matches_existing_qualification_without_writing(project)
     from tracecad.review import read
 
     store, jobs, revision = project
-    expected = Lab(store, "local").qualification("board", revision)["status"]
+    assert Lab(store, "local").qualification("board", revision)["rows"] == []
     root = store._project("board")
     before = {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
-    assert read(store, jobs, "board")["package"]["firmware"] == expected
+    assert read(store, jobs, "board")["package"]["firmware"] == "skipped"
     assert {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
 
 

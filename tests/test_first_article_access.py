@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -139,8 +140,6 @@ def test_unapproved_board_measurement_can_be_corrected_or_discarded(tmp_path):
 
 
 def _approve_measurement(store, project):
-    import json
-
     from tracecad.first_article import proposal
 
     record = proposal(project["design"], project["revision"], {})
@@ -253,10 +252,58 @@ def test_operator_policy_change_invalidates_approval_even_with_identical_model_l
     assert proposal(design, "r", {})["fingerprint"] != newer["fingerprint"]
 
 
+@pytest.mark.parametrize(("operator", "has_deferral", "expected"), [
+    ("missing", False, False),
+    ("other design", False, False),
+    ("matching", False, True),
+    ("characterized", False, False),
+    ("missing", True, True),
+])
+def test_first_article_is_required_only_when_an_owner_can_release_it(tmp_path, monkeypatch, operator, has_deferral, expected):
+    from test_sim_gate import JobStore, approval, characterization, packaged_design
+
+    from tracecad import first_article
+    from tracecad.sim.qualification import APPROVALS_ENV
+
+    design = packaged_design()
+    if has_deferral:
+        design["evidence"].append(entry())
+    approvals = {
+        "missing": [], "other design": [approval(design, design_sha256="0" * 64)], "matching": [approval(design)],
+        "characterized": [approval(design, characterized={"U7": characterization(design)})],
+    }[operator]
+    policy = tmp_path / "approvals.json"
+    policy.write_text(json.dumps(approvals))
+    policy.chmod(0o600)
+    root = tmp_path / "store"
+    root.mkdir()
+    monkeypatch.chdir(root)  # the policy must lie outside the project directory
+    monkeypatch.setenv(APPROVALS_ENV, str(policy))
+    jobs = Jobs(JobStore(root, design))
+    review = jobs.first_article_review("project")
+    assert ("U7 tps389001dser: missing characterization" in review["exploratory"]) is (operator != "characterized")
+    assert review["requires_first_article"] is expected
+
+    proposed = first_article.proposal(design, review["revision"], jobs._firmware("project", review["revision"]))
+    assert "requires_first_article" not in proposed
+    record = {**proposed, "approved_by": "Owner", "approved_at": "2026-01-01T00:00:00Z"}
+    jobs._project_jobs("project").mkdir(parents=True, exist_ok=True)
+    (jobs._project_jobs("project") / ".first-article.json").write_text(json.dumps(record))
+    assert first_article.approved(jobs._project_jobs("project"), proposed) == record
+    approved = jobs.first_article_review("project")
+    assert approved["approved_by"] == "Owner"
+    assert approved["requires_first_article"] is expected
+
+
+def test_boundary_ports_alone_do_not_require_a_first_article(monkeypatch):
+    from tracecad import jobs
+
+    monkeypatch.setattr("tracecad.sim.qualification.has_operator_approval", lambda _: True)
+    assert not jobs._requires_first_article({}, {"deferred": [], "exploratory": ["J1 port: boundary port"]})
+
+
 @pytest.mark.parametrize("status", ["signed_off", "needs_sign_off"])
 def test_past_owner_signoff_is_preserved_but_cannot_release_a_zip(tmp_path, status):
-    import json
-
     store = Store(tmp_path)
     saved = store.save(example("led-circuit"), None)
     jobs = Jobs(store)

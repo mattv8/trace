@@ -1,44 +1,42 @@
 # Download project files
 
-Files collects artifacts for the selected revision and shows the steps toward a manufacturing package.
+Download the files of the selected revision and build its manufacturing package.
 
 ## 1. Open Files
 
-Select **Files** and inspect the grouped files and their source status. Download the `.kicad_pro`, `.kicad_sch` and `.kicad_pcb` together if you want to open the project in KiCad.
+Select **Files**. **PCBWay package** stands above the grouped **Design files**. Download the `.kicad_pro`, `.kicad_sch` and `.kicad_pcb` together to open the project in KiCad.
 
-![Files view with package steps and design files](shot:files)
+![Files view with a package that is ready to build above the design files](shot:files)
 
-For an older revision, look below the file groups for **Earlier owner sign-offs**. These records show when someone signed and any note they left. They cannot authorize a new submission. Run the current package checks before ordering.
+**Earlier owner sign-offs** below the files are historical records. They can’t authorize a submission.
 
 ![Earlier owner sign-off shown below the filtered design files](shot:history)
 
-## 2. Read what blocks the package
+## 2. Clear the blockers
 
-Leave **Production** selected and select **Run checks and build package**. When it is done, expand step 3, **Checks**, in **PCBWay package** and find **Checks gate**. Read each blocker, including any missing firmware evidence or assembly decisions.
+If the package is **Locked**, select **Resolve in Checks**. **Release package** then shows only what blocks it, for example **Review 1 required item**. Use **Copy prompt** to hand a blocker to your agent.
 
-The **Checks gate** separates **KiCad** from **Engineering decisions**. **Not checked** is not a pass. Read **Actions** and **All gate findings, including actions**; a withheld submission is a consequence of other blockers. **Not run** cases differ from failed assertions.
+![Release package with one required engineering item and a failed PCBWay rule](shot:blockers)
 
-![Open decisions, firmware qualification and placement blockers in an example project](shot:blockers)
+Firmware runs are optional. Chips without firmware don’t block the package, but a failed run does until an identical test passes.
 
-Under **Package files**, check which board-only features were excluded from purchasing and placement.
+## 3. Build the package
 
-## 3. Review a first article
+Once nothing known blocks it, select **Build PCBWay package**. The build runs the checks, simulation and PCBWay rules, so it can find new blockers. If only the last run blocks the package, **Recheck package** in **Release package** repeats it after your fix.
 
-If a measurement needs a built prototype, ask your agent to record who will measure it, what to measure and the deciding limit. Select **First article** and read the proposed deferrals and exploratory simulations. Installation measurements and other pre-order work still block the package.
+When the package is **Ready**, select **Download pcbway-submission.zip**. Have it reviewed independently before you order, and read which parts are **Excluded from assembly**. Trace places no order.
 
-Only the signed-in project owner can choose **Review approval…** and **Approve first article**. A shared token cannot approve. Then select **Build first-article package**.
+## 4. Sign off post-build checks
 
-![The owner reviewing the startup measurement, its limit and the first-article confirmation](shot:first-article)
+Some measurements need the built board. **Post-build bench checks** then appears by itself in **Release package**, with who measures what and the limit. It also lists approved simulation models that nobody has compared with hardware.
 
-Use `pcbway-first-article.zip` only for the prototype. Its checklist names the measurements that stay open. Record each result and source before requesting production. A failure needs a new passing capture. Changing the hardware reopens passing first-board tests and requires new approval.
+![The owner reviewing a startup measurement and its limit before approving a prototype build](shot:first-article)
 
-## 4. Check the archive
+**Check package** looks for other blockers before anyone approves. Only the signed-in project owner can select **Review approval…** and **Approve prototype build**. Then build the package and download `pcbway-first-article.zip`. Use it for the prototype only: production still needs each measurement recorded with its source. A failed one needs a new passing capture.
 
-Trace regenerates its files from the versioned design. For a checked edit on a four-layer board, start with the `.kicad_pcb` from a completed check of the current revision. Move parts and edit straight tracks and through vias in KiCad, keeping the original netlist, footprints, track widths and via sizes.
+## 5. Bring back a KiCad edit
 
-Give your agent the edited file and base revision. Ask it to use `pcb_edit_check`, show the changes and follow the native checks. Unsupported edits or a newer revision require another check; only `pcb_route_apply` saves a ready proposal.
-
-A review-only archive isn't a submission package; inspect the package's blockers and checks before ordering anything.
+On a four-layer board you can move parts and edit straight tracks and through vias in KiCad. Start with the `.kicad_pcb` from a completed check of this revision. Give your agent the edited file and ask it to use `pcb_edit_check`. Only a **ready** proposal can be saved.
 
 ## Next
 

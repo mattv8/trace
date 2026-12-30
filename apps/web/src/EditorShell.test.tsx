@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { Drawers, ViewTabs, extraTabs, orderedTabs } from './EditorShell'
 
 const tabProps = {
-  tab: 'Schematic', openTabs: ['Checks', 'Notes'], findingCount: 0, addOpen: false, inspectorOpen: false,
+  tab: 'Schematic', openTabs: ['Checks', 'Notes'], checksBadge: null, addOpen: false, inspectorOpen: false,
   onActivate: () => {}, onClose: () => {}, onAddOpen: () => {}, onInspector: () => {},
 }
 
@@ -29,6 +29,17 @@ describe('project view tabs', () => {
     const html = renderToStaticMarkup(<ViewTabs {...tabProps} openTabs={['Checks']} addOpen />)
     expect(html).not.toContain('id="tab-Notes"')
     expect(html).toContain('class="menu-item">Notes</button>')
+  })
+
+  it.each(['fail', 'warning', 'info'] as const)('shows the %s Checks badge', tone => {
+    const html = renderToStaticMarkup(<ViewTabs {...tabProps} checksBadge={{ count: 2, tone, label: '2 items to resolve' }} />)
+    expect(html).toContain(`<span class="badge" data-variant="count" data-status="${tone}" aria-label="2 items to resolve">2</span>`)
+  })
+
+  it('shows no count on Checks when the badge is null', () => {
+    const html = renderToStaticMarkup(<ViewTabs {...tabProps} />)
+    expect(html).toContain('id="tab-Checks"')
+    expect(html).not.toContain('class="badge"')
   })
 })
 

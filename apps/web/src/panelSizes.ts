@@ -104,11 +104,6 @@ export function viewPanelBounds({ drawersHeight, viewportWidth }: { drawersHeigh
   return pixelBounds({ available: viewportWidth >= 720 && drawersHeight > 0, min: 120, rawMax: max, defaultValue: clampSize(Math.round(drawersHeight * 0.5), 120, max), spanPx: drawersHeight });
 }
 
-export function packagePanelBounds({ containerWidth }: { containerWidth: number }): SplitBounds {
-  const spanPx = containerWidth - GUTTER_PX;
-  return percentBounds({ available: containerWidth >= 1100, spanPx, minPx: Math.max(400, spanPx * 0.33), maxPx: spanPx - 360 });
-}
-
 /** `keptHeights` are the panels above the notes that keep their height, each followed by its gutter. */
 export function designNotesBounds({ panelHeight, keptHeights, notesSummaryHeight, viewportWidth }: {
   panelHeight: number; keptHeights: number[]; notesSummaryHeight: number; viewportWidth: number;
@@ -145,14 +140,6 @@ export function labNewSimulationBounds({ containerWidth, budgetHeight, summaryHe
 
 export function labEventsBounds({ containerWidth }: { containerWidth: number }): SplitBounds {
   return pixelBounds({ available: containerWidth >= 880, min: 220, rawMax: Math.min(420, containerWidth - GUTTER_PX - 480), defaultValue: 260, spanPx: containerWidth });
-}
-
-export function packagePanelStackBounds({ containerWidth, panelHeight, viewportWidth }: {
-  containerWidth: number; panelHeight: number; viewportWidth: number;
-}): SplitBounds {
-  const min = 180;
-  const rawMax = panelHeight - GUTTER_PX - 180;
-  return pixelBounds({ available: viewportWidth >= 720 && containerWidth > 0 && containerWidth < 1100 && panelHeight > 0, min, rawMax, defaultValue: clampSize(Math.round(panelHeight * 0.5), min, Math.max(min, rawMax)), spanPx: panelHeight });
 }
 
 export function notesComposerBounds({ panelHeight, toolbarHeight, viewportWidth }: {

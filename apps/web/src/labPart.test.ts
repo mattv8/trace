@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { takePartRequest } from './Lab.tsx'
 import { defaultPart, readLabState, writeLabState } from './labPart'
 
 const values = new Map<string, string>()
@@ -19,6 +20,30 @@ describe('defaultPart', () => {
     [undefined, false, 'circuit'],
   ] as const)('chooses %s with microcontroller %s', (stored, hasMicrocontroller, expected) => {
     expect(defaultPart(stored, hasMicrocontroller)).toBe(expected)
+  })
+})
+
+describe('takePartRequest', () => {
+  it('opens the part that was asked for, once for each request', () => {
+    const answered = new WeakSet<object>()
+    const circuitRequest = {}
+    const firmwareRequest = {}
+    expect(takePartRequest({ circuit: [null, undefined, circuitRequest], firmware: null }, answered)).toBe('circuit')
+    expect(takePartRequest({ circuit: [circuitRequest], firmware: firmwareRequest }, answered)).toBe('firmware')
+    expect(takePartRequest({ circuit: [circuitRequest], firmware: firmwareRequest }, answered)).toBeNull()
+    expect(takePartRequest({ circuit: [{}], firmware: firmwareRequest }, answered)).toBe('circuit')
+    expect(takePartRequest({ circuit: [circuitRequest], firmware: {} }, answered)).toBe('firmware')
+  })
+
+  it('opens Firmware when both arrive together and does not return to Circuit later', () => {
+    const answered = new WeakSet<object>()
+    const requests = { circuit: [{}, {}], firmware: {} }
+    expect(takePartRequest(requests, answered)).toBe('firmware')
+    expect(takePartRequest(requests, answered)).toBeNull()
+  })
+
+  it('does nothing without a request', () => {
+    expect(takePartRequest({ circuit: [null], firmware: undefined }, new WeakSet())).toBeNull()
   })
 })
 

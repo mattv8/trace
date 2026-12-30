@@ -76,6 +76,7 @@ def test_native_first_article_separates_installation_and_built_board_work(tmp_pa
     base = f"/api/projects/{name}"
     proposal = client.get(f"{base}/first-article").json()
     assert proposal.pop("can_approve") is False
+    assert proposal.pop("requires_first_article") is True
     # The identity tests cover the web-only approval operation. Here we exercise the worker's
     # persisted side of that boundary against a real native export and its download.
     proposal.update(approved_by="Synthetic test owner", approved_at="2026-01-01T00:00:00Z")

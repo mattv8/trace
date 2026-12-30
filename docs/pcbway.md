@@ -11,10 +11,16 @@ The engineering review also reports `release_coverage` warnings identifying
 release benches whose coverage was reduced. Companion diagnostic runs do not
 gate manufacturing; review the package blockers before ordering.
 
-Open **Files → PCBWay package** on the current revision. Select **Run checks
-and build package**. With MCP, call `manufacturing_export(name, revision)`,
-then `job_status(name, id)` using the returned job ID. Read the gate and the
-findings before choosing any files.
+Open **Checks → Release package** on the current revision. It lists what
+blocks the package and hides the build until those items are resolved. Then
+select **Build PCBWay package**, here or in **Files**. The build can find
+more blockers, because some records are required only once the gate has run.
+**Review N required items** opens the engineering review, which can hold more
+open items than the package needs.
+If nothing but the last run blocks the package, **Recheck package** repeats it.
+With MCP, call `manufacturing_export(name, revision)`, then
+`job_status(name, id)` using the returned job ID. An agent can start it while
+items are open. Read the gate and the findings before choosing any files.
 
 1. Check the revision and the results of ERC, DRC and schematic parity.
    Correct missing connections, mismatched footprints and unresolved findings
@@ -36,9 +42,9 @@ findings before choosing any files.
    `pcbway-assembly`, `pcbway-pinout`, `pcbway-footprints` and
    `pcbway-placement-origin`. The gate lists these records in
    `required_evidence`, each marked satisfied or not. A package built by an
-   older Trace release has no such list; build it again. **Checks**,
-   **Review** and the MCP tool `project_review` show every open item with
-   what can close it. For `pcbway-placement-origin`, confirm the assembler
+   older Trace release has no such list; build it again. **Checks →
+   Engineering review** and the MCP tool `project_review` show every open item
+   with what can close it. For `pcbway-placement-origin`, confirm the assembler
    accepts KiCad footprint origins in `Mid X` and `Mid Y`. An axial resistor's
    origin, for example, can be pad 1 rather than the body center. Generated
    passive schematic pins require a separate `pin-review` against datasheets.
@@ -51,23 +57,35 @@ findings before choosing any files.
    and PCBWay reviews. Changes to the design's `notes` do not reopen them.
    Recheck the edited design before resolving them.
    If a job fails before it can export files, inspect the job error.
-   Otherwise, read `pcbway-checklist.md` and inspect `pcbway-review.zip`.
+   Otherwise, read `pcbway-checklist.md`. The job also writes
+   `pcbway-review.zip` for inspection. `job_status` lists it, but the web app
+   does not offer it, because it is not a submission.
 5. Only a current, eligible job provides `pcbway-submission.zip` for independent
-   operator review. Verify `SHA256SUMS.txt`, inspect the Gerbers and drill
+   operator review. **Files** and **Release package** then show **Ready** and
+   the download. Verify `SHA256SUMS.txt`, inspect the Gerbers and drill
    data in a separate viewer, and overlay placement on the fabrication outline.
    All three use the top-left board origin in millimetres, positive Y upward.
    Confirm rotation and polarity with the assembler. Trace places no order.
 
 ## First article
 
+There is one **Build PCBWay package** button and no release to choose. The
+page builds a first article, a package for a prototype only, when a check
+needs the built board or when an operator-approved simulation uses a model
+without a physical characterization. **Post-build bench checks** then appears
+in **Checks → Release package**, and the project owner has to approve it before
+the build. Until then **Check package** runs the production gate on the same
+revision, so you can find other blockers before anyone approves. It cannot
+release the prototype. Otherwise the page builds the production package. The MCP tool
+`manufacturing_export` always builds the production package.
+
 After upgrading from single sign-off, rebuild old packages with matching
 web and worker versions. Prior sign-offs remain in job history but do not
 authorize a download under either release policy. Existing `risk` notes
 remain part of their records.
 
-The default release is **Production**. For a prototype, use **Files → First
-article**. A measurement at the installation is due before ordering. A
-measurement that needs the built board can be proposed with `project_evidence`:
+A measurement at the installation is due before ordering. A measurement that
+needs the built board can be proposed with `project_evidence`:
 
 ```json
 {"id":"startup-voltage","category":"task","status":"open",
@@ -77,12 +95,13 @@ measurement that needs the built board can be proposed with `project_evidence`:
 ```
 
 Only a signed-in project owner can approve the displayed deferrals and
-exploratory simulations. There is no approval by shared token or MCP.
+exploratory simulations, with **Review approval…** and **Approve prototype
+build**. There is no approval by shared token or MCP.
 The approval covers the revision, firmware evidence and exploratory model
 list. A new revision, changed evidence or a newer package attempt invalidates
 the previous download. The owner must review a changed proposal again.
 
-ERC, DRC, parity, firmware, sourcing, pin mapping, footprint, stackup,
+ERC, DRC, parity, failed firmware runs, sourcing, pin mapping, footprint, stackup,
 assembly, placement, decisions and installation measurements still count.
 For a general simulation the operator must review the exact design, models,
 effects, ports, solver and compiled inputs. A packaged model without a
@@ -174,37 +193,32 @@ drawing and Gerbers. Labelling alone does not reroute copper.
 
 ## Chips without firmware
 
-The **Firmware qualification** step blocks the package until each chip has a
-statement or firmware evidence. A chip that Trace accepts from KiCad, or that
-has a statement, does not count. Microcontrollers need firmware evidence.
+Firmware qualification is optional. A chip without a statement, a
+microcontroller without firmware and a missing or unfinished test do not block
+the package. An unresolved failed qualification run does, also when its
+firmware is no longer assigned. **Release package** then shows a **Firmware**
+card with the failed runs, a prompt and **Open Firmware Lab →**. An identical
+passing test clears the failure. A qualification that Trace cannot match to the
+current revision blocks too.
 
-The package page section **Chips without firmware** lists the chips of the
-revision that still wait for a decision. Microcontrollers are not listed there.
-For each chip, the section shows the reference, the part number, and KiCad's
-entry with a prepared statement when KiCad has one. The prepared statement is a
-proposal. Read it and change it if needed. A chip with
-no part number, or one that KiCad files as a processor, cannot be confirmed
-here. Its note says what to change.
+With nothing qualified and nothing failed, the gate step `firmware` is
+`skipped`, never `pass`. **Release package** then says **Firmware not run
+(optional)**. `pcbway-checklist.md` says under **Firmware qualification** that
+the firmware is not run or not complete, so it is not verified. The review
+handoff says "not run or not complete (optional)". Neither counts as evidence
+that the firmware works.
 
-Nothing is ticked when the section opens. Tick each chip that the design uses
-as delivered, or use the link button that ticks every prepared chip. Then press
-the confirm button, which names the number of ticked chips. Trace saves all
-ticked chips in one new revision, or none of them.
+Statements about chips are still useful, because they record which parts need
+no program. The web app does not list the chips; ask your agent to use
+`firmware_chips` and `firmware_declare`, described in
+[Declare and inspect MCUs](firmware-lab.md#declare-and-inspect-mcus). Saving
+statements starts a new revision. Its pin and PCBWay reviews reopen, and it has
+no firmware assignments or test results yet.
 
-Saving starts a new revision. Its pin and PCBWay reviews reopen, and firmware
-assignments and test results do not carry over. Confirm chips before you assign
-firmware. The **Lab** tab can copy firmware and scenarios from the older
-revision; an agent can use `firmware_reuse`. See
-[Use the Lab page](firmware-lab.md#use-the-lab-page). For a chip
-that has no statement yet, the page can also ask the suppliers that have keys,
-one press per chip. See
-[Connect part suppliers](hosting.md#connect-part-suppliers).
-
-The folded list **Accepted** shows the chips that need nothing: those with a
-statement and those that Trace accepts from KiCad's library. For the latter,
-the checklist, `pcbway-checklist.md`, has a section **Chips accepted from
-KiCad's library**. Each line gives the reference, KiCad's version when known,
-the entry, the category and the link. Trace does not check the link.
+The checklist lists the statements under **Non-programmable declarations**. Its
+section **Chips accepted from KiCad's library** gives, for each chip that Trace
+accepts without a statement, the reference, KiCad's version when known, the
+entry, the category and the link. Trace does not check the links.
 
 ## Evidence for intentional overhangs and design rules
 

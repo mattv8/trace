@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ApiError } from './api'
 import type { createApi } from './api'
 import { isCurrentLabRevision } from './firmwareLive'
+import { takeRequest } from './inspectorSections'
 import { LabCircuitPart } from './LabCircuitPart'
 import type { GeneratorTarget } from './FieldPadActions'
 import { LabFirmwarePart } from './LabFirmwarePart'
@@ -45,6 +46,8 @@ type LabProps = {
   limitRequest: object | null
   /** Asks to open the Circuit part. Each request is a new object. */
   circuitRequest?: object | null
+  /** Asks to open the Firmware part. Each request is a new object. */
+  firmwareRequest?: object | null
   onChangeLimit: () => void
 }
 
@@ -55,7 +58,16 @@ function countedLabel(name: string, count: number | null): string {
 // Outlives Lab, which mounts again when the project was gone for a moment: an old request must not change the part then.
 const openedFor = new WeakSet<object>()
 
-export function Lab({ project, api, onError, requestedRevision, canWrite = true, storageKey, active, generatorTarget, limitRequest, circuitRequest, onChangeLimit, field, layout, load, selected, onSelect, selectedNet, chosenNet, onNet, onPlaceNet, onOpen }: LabProps) {
+type PartRequests = { circuit: (object | null | undefined)[]; firmware: object | null | undefined }
+
+/** Takes each new request once. Firmware wins when both parts are asked for at the same time: only a direct link asks for it. */
+export function takePartRequest({ circuit, firmware }: PartRequests, answered: WeakSet<object>): LabPart | null {
+  const newCircuitRequests = circuit.filter(request => takeRequest(request ?? null, answered))
+  if (takeRequest(firmware ?? null, answered)) return 'firmware'
+  return newCircuitRequests.length ? 'circuit' : null
+}
+
+export function Lab({ project, api, onError, requestedRevision, canWrite = true, storageKey, active, generatorTarget, limitRequest, circuitRequest, firmwareRequest, onChangeLimit, field, layout, load, selected, onSelect, selectedNet, chosenNet, onNet, onPlaceNet, onOpen }: LabProps) {
   const revision = requestedRevision || project.revision
   const identity = `${project.name}\0${revision}`
   const [selection, setSelection] = useState<{ identity: string; part: LabPart | undefined }>(() => ({
@@ -118,11 +130,9 @@ export function Lab({ project, api, onError, requestedRevision, canWrite = true,
   }, [part])
 
   useEffect(() => {
-    const requests = [generatorTarget, limitRequest, circuitRequest].filter(request => request != null && !openedFor.has(request)) as object[]
-    if (!requests.length) return
-    requests.forEach(request => openedFor.add(request))
-    choosePart('circuit')
-  }, [generatorTarget, limitRequest, circuitRequest, identity, storageKey])
+    const requestedPart = takePartRequest({ circuit: [generatorTarget, limitRequest, circuitRequest], firmware: firmwareRequest }, openedFor)
+    if (requestedPart) choosePart(requestedPart)
+  }, [generatorTarget, limitRequest, circuitRequest, firmwareRequest, identity, storageKey])
 
   useEffect(() => {
     let active = true

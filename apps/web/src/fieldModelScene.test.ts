@@ -1,6 +1,40 @@
-import { PerspectiveCamera, Vector3 } from 'three'
-import { describe, expect, it } from 'vitest'
-import { boxDistance } from './fieldModelScene'
+import { BoxGeometry, Group, Mesh, MeshBasicMaterial, PerspectiveCamera, Vector3 } from 'three'
+import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { BoardHint } from './boardHint'
+import { BoardMarks, type MarksHintContext } from './fieldModelMarks'
+import { BoardScene, boxDistance } from './fieldModelScene'
+import type * as FlowMarks from './flowMarks'
+
+const frame = vi.hoisted(() => ({ draw: (_now: number): unknown => undefined }))
+
+vi.mock('three', async importOriginal => ({
+  ...await importOriginal<object>(),
+  WebGLRenderer: class {
+    domElement = { style: {}, addEventListener: () => {}, remove: () => {} }
+    setPixelRatio() {}
+    getPixelRatio() { return 1 }
+    setSize() {}
+    render() {}
+  },
+}))
+vi.mock('./flowMarks', async importOriginal => ({
+  ...await importOriginal<typeof FlowMarks>(),
+  framesInView: (_host: unknown, draw: typeof frame.draw) => { frame.draw = draw; return { wake: () => {}, stop: () => {} } },
+}))
+vi.mock('three/examples/jsm/controls/OrbitControls.js', async () => {
+  const three = await import('three')
+  return {
+    OrbitControls: class {
+      target = new three.Vector3()
+      minDistance = 0
+      maxDistance = Infinity
+      constructor(private readonly camera: PerspectiveCamera) {}
+      update() { this.camera.lookAt(this.target) }
+      addEventListener() {}
+    },
+  }
+})
 
 describe('boxDistance', () => {
   it.each([[50, 1.6, 18, 1.5], [40, 12, 30, 1.5], [50, 1.6, 18, 0.5]])('fits a board of %s x %s x %s mm into a canvas of %s', (x, y, z, aspect) => {
@@ -16,5 +50,64 @@ describe('boxDistance', () => {
       return Math.max(Math.abs(corner.x), Math.abs(corner.y))
     })))
     expect(Math.max(...reached)).toBeCloseTo(1, 6)
+  })
+})
+
+describe('hints over the model alone', () => {
+  const hint: BoardHint = { kind: 'result', resultId: 'run-1', scope: [], diffs: [], connections: [], place: null, declared: [{ id: 'part:U1', kind: 'part', name: 'U1' }] }
+  const context: MarksHintContext = {
+    pads: [], tracks: [], parts: [{ ref: 'U1', x: -1, y: -1, width: 2, height: 2 }], layers: [{ name: 'F.Cu', depth_mm: 0, thickness_mm: 0.035, model_z_mm: 1.5 }],
+  }
+  const element = () => ({ style: {}, dataset: {}, append: () => {}, replaceChildren: () => {}, setAttribute: () => {} })
+
+  beforeEach(() => {
+    vi.stubGlobal('document', { createElement: element, createElementNS: element })
+    vi.stubGlobal('window', { devicePixelRatio: 1, matchMedia: () => ({ matches: true, addEventListener: () => {} }) })
+    vi.stubGlobal('ResizeObserver', class { observe() {} })
+  })
+  afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks() })
+
+  function sceneOfModel() {
+    const model = new Group()
+    model.add(new Mesh(new BoxGeometry(0.05, 0.0016, 0.03), new MeshBasicMaterial()))
+    const host = { clientWidth: 600, clientHeight: 400, append: () => {} } as unknown as HTMLElement
+    const scene = new BoardScene(host, { scene: model } as unknown as GLTF, { onPart: () => {}, onNet: () => {}, onPad: () => {} }, 'top')
+    scene.show(null)
+    frame.draw(0)
+    return { scene, place: vi.spyOn(BoardMarks.prototype, 'place'), show: vi.spyOn(scene, 'show'), showMarks: vi.spyOn(BoardMarks.prototype, 'show') }
+  }
+
+  it('places a hint once there is a context, without showing the scene again', () => {
+    const { scene, place, show, showMarks } = sceneOfModel()
+    scene.setHint(hint)
+    expect(place).not.toHaveBeenCalled()
+    scene.setHintContext(context)
+    expect(place).toHaveBeenCalledTimes(1)
+    scene.setHint({ ...hint })
+    scene.setHint(null)
+    expect(place).toHaveBeenCalledTimes(3)
+    scene.setHintContext(null)
+    expect(place).toHaveBeenCalledTimes(3)
+    expect(show).not.toHaveBeenCalled()
+    expect(showMarks).not.toHaveBeenCalled()
+  })
+
+  it('follows the camera and its side only while there is a hint', () => {
+    const { scene, place } = sceneOfModel()
+    scene.setHintContext(context)
+    scene.zoom(2)
+    frame.draw(100)
+    expect(place).not.toHaveBeenCalled()
+    scene.setHint(hint)
+    place.mockClear()
+    frame.draw(200)
+    expect(place).not.toHaveBeenCalled()
+    scene.zoom(2)
+    frame.draw(300)
+    expect(place.mock.lastCall?.[0].side).toBe('top')
+    scene.look('bottom')
+    frame.draw(400)
+    expect(place).toHaveBeenCalledTimes(2)
+    expect(place.mock.lastCall?.[0].side).toBe('bottom')
   })
 })

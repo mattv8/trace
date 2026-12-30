@@ -493,6 +493,13 @@ def test_notes_tools_run_in_worker_with_principal(tmp_path, monkeypatch, tool):
     assert seen and all(user == "alice" and thread != threading.current_thread().name for thread, user in seen)
 
 
+def test_onboarding_says_firmware_emulation_is_optional():
+    from tracecad.mcp_server import ONBOARDING_GUIDANCE
+
+    assert "Firmware emulation is optional" in ONBOARDING_GUIDANCE
+    assert "an unresolved failed run does" in ONBOARDING_GUIDANCE
+
+
 def test_unlisted_hosted_tools_are_denied_by_default():
     with pytest.raises(PermissionError):
         authorize_call("not_a_tool", {})
@@ -910,3 +917,35 @@ def test_simulation_actions_are_metered_exactly_once(tmp_path, monkeypatch):
     _call_as(server, "", None, "simulation_run", name="led-circuit")
     _call_as(server, "", None, "lab_run", name="led-circuit", revision=revision, settings={})
     assert events == [("led-circuit", kind) for kind in ("simulation", "simulation", "simulation", "lab")]
+
+
+def test_owner_clears_firmware_storage_of_an_archived_project_over_mcp(identity_db, tmp_path):
+    from test_ledger_disposal import make_run
+
+    from tracecad.firmware.service import ledger_for
+    from tracecad.identity.db import connect, now
+
+    owner = _user(identity_db, "archive-clear-owner@example.test")
+    editor = _user(identity_db, "archive-clear-editor@example.test")
+    raw_store = Store(tmp_path)
+    server = create_server(ScopedStore(raw_store), hosted=True)
+    name = "garage-controller"
+    _call_as(server, identity_db, owner, "project_create", design=example(name))
+    with connect(identity_db, write=True) as conn:
+        project = conn.execute("SELECT id FROM projects WHERE slug = %s", (name,)).fetchone()
+        conn.execute(
+            """INSERT INTO project_members (project_id, user_id, role, granted_by, created_at, updated_at)
+               VALUES (%s, %s, 'editor', %s, %s, %s)""",
+            (project["id"], editor, owner, now(), now()),
+        )
+    ledger = ledger_for(raw_store, name)
+    run_id = make_run(ledger, "experiment", "pass", trace_bytes=10)
+    _call_as(server, identity_db, owner, "project_archive", name=name)
+
+    with pytest.raises(Exception, match=name):
+        _call_as(server, identity_db, editor, "firmware_storage_clear", name=name, ids=[run_id])
+    assert [row["id"] for row in ledger.disposable()] == [run_id]
+    assert _call_as(server, identity_db, owner, "firmware_storage_clear", name=name, ids=[run_id])["records"] == []
+    assert ledger.disposable() == []
+    with pytest.raises(Exception, match=name):
+        _call_as(server, identity_db, owner, "project_inspect", name=name)

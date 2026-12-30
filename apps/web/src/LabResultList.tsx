@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 import type { LabResultSummary } from './lab'
+import type { HintFocusHandlers } from './boardHint'
 import { fieldWords, groupResults, resultBadges, resultTitle } from './labResults'
 import { relativeTime } from './labRuns'
 import { MetaRow } from './MetaRow'
@@ -15,6 +16,8 @@ type Props = {
   /** Only general circuits have fields. */
   showsFields?: boolean
   onSelect: (id: string) => void
+  /** Marks on the board what a result is about, while the pointer or the focus is on its row. */
+  rowHintProps?: (result: LabResultSummary) => HintFocusHandlers | undefined
   onRetry: () => void
   /** There are simulations that are not a result yet. */
   hasRuns?: boolean
@@ -24,11 +27,11 @@ type Props = {
 
 const SOURCE_SHORT = { page: 'Page', agent: 'Agent', cli: 'Command line' }
 
-export function LabResultList({ results, revision, selected, fresh, loading, error, unsupported, showsFields = false, onSelect, onRetry, hasRuns = false, children }: Props) {
+export function LabResultList({ results, revision, selected, fresh, loading, error, unsupported, showsFields = false, onSelect, rowHintProps, onRetry, hasRuns = false, children }: Props) {
   if (unsupported && !results.length && !loading && !error) return null
   const groups = groupResults(results, revision)
   const now = new Date()
-  const row = (result: LabResultSummary, older: boolean) => <button type="button" className="list-row lab-result-row" data-lab-result={result.id} data-result-purpose={result.purpose ?? 'release'} key={result.id} aria-current={selected === result.id} onClick={() => onSelect(result.id)}>
+  const row = (result: LabResultSummary, older: boolean) => <button type="button" className="list-row lab-result-row" data-lab-result={result.id} data-result-purpose={result.purpose ?? 'release'} key={result.id} aria-current={selected === result.id} onClick={() => onSelect(result.id)} {...rowHintProps?.(result)}>
     <span className="lab-result-title">
       <span>{resultTitle(result)}</span>
       {fresh.has(result.id) && <span className="badge" data-status="info" data-variant="tag">New</span>}

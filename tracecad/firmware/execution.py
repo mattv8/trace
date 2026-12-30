@@ -6,6 +6,7 @@ import fcntl
 import os
 import queue
 import re
+import signal
 import socket
 import stat
 import struct
@@ -30,6 +31,7 @@ from tracecad.sim.host import machine_cores, memory_bytes
 _WALL_SECONDS = QUALIFICATION_SECONDS
 _DOCKER_SECONDS = 10
 OUTPUT_LIMIT = 16 * 1024 * 1024
+_OUTPUT_LIMIT_EXCEEDED = "QEMU output limit exceeded"
 _DIAGNOSTIC_LIMIT = 1024 * 1024
 _COMMAND_LIMIT = 4096
 _ALIVE_SECONDS = 0.2
@@ -160,8 +162,9 @@ def valid_command(command: object) -> bool:
             and int(command.split()[1]) <= 39)
 
 
-def qemu_arguments(root: str, end_ns: int, *, realtime: bool = False, faults: str | None = None) -> list[str]:
-    """QEMU arguments for a run whose files are under `root`, as the process sees them."""
+def qemu_arguments(root: str, end_ns: int, *, realtime: bool = False, faults: str | None = None,
+                   clock: str | None = None) -> list[str]:
+    """QEMU arguments for a run whose files are under `root`, as the process sees them. It shows its chip time in `clock`."""
     qemu = arguments(Launch(workdir=Path(root), end_ns=end_ns, faults=faults), root)
     if realtime:
         qemu[qemu.index("-icount") + 1] = "shift=3,align=off,sleep=on"
@@ -171,6 +174,7 @@ def qemu_arguments(root: str, end_ns: int, *, realtime: bool = False, faults: st
         "-global", "driver=esp32.gpio,property=lab-events,value=lab-events",
         "-chardev", "stdio,id=lab-control,signal=off",
         "-global", "driver=esp32.gpio,property=lab-control,value=lab-control",
+        *(["-global", f"driver=esp32.gpio,property=lab-clock,value={clock}"] if clock else []),
     ]
 
 
@@ -178,9 +182,9 @@ def user_arguments(root: str, end_ns: int, *, realtime: bool = False, clock: str
     """QEMU arguments for a run of a user, which may last longer and shows its chip time in the file `clock`."""
     if type(end_ns) is not int or not 1 <= end_ns <= emulator_service.LONGEST_NS:
         raise ValueError("end_ns out of range")
-    qemu = qemu_arguments(root, 1, realtime=realtime)
+    qemu = qemu_arguments(root, 1, realtime=realtime, clock=clock)
     qemu[qemu.index("-machine") + 1] = f"esp32,trace-end-ns={end_ns}"
-    return qemu + (["-global", f"driver=esp32.gpio,property=lab-clock,value={clock}"] if clock else [])
+    return qemu
 
 
 def end_marker(end_ns: int) -> str:
@@ -223,7 +227,7 @@ class RunFiles:
         self._clock_ns = None
 
     def clock(self) -> int | None:
-        """The chip time of a user's run in nanoseconds, which never falls. None before the emulator shows it.
+        """The chip time of a run in nanoseconds, which never falls. None before the emulator shows it.
 
         What happened before that time is already in the outputs. A file that shows no possible time is no new reading.
         """
@@ -585,11 +589,13 @@ def _container(root: Path, run_id: str, store_label: str, cidfile: Path, limits:
 
 def _command(root: Path, image: str, end_ns: int, run_id: str, store_label: str, cidfile: Path,
              *, realtime: bool = False, faults: str | None = None) -> list[str]:
+    """It shows its chip time, but not to a sleeping chip, which would then wait in short steps, and not beside faults."""
     limits = ["--ulimit", f"fsize={OUTPUT_LIMIT}:{OUTPUT_LIMIT}"]
+    clock = f"/work/{CLOCK}" if faults is None and not realtime else None
     return [
         *_container(root, run_id, store_label, cidfile, limits), "timeout",
         image, "--foreground", "-k", "5", str(_WALL_SECONDS + 10), "qemu-system-xtensa",
-        *qemu_arguments("/work", end_ns, realtime=realtime, faults=faults),
+        *qemu_arguments("/work", end_ns, realtime=realtime, faults=faults, clock=clock),
     ]
 
 
@@ -609,13 +615,22 @@ def _longest(allowance: EmulatorAllowance | None) -> int:
 
 def _evidence_status(process, stage: RunFolder, diagnostics, pump, end_ns: int):
     status = _supervise(process, stage, diagnostics, pump)
-    if status is not STOP and status:
-        raise ValueError("QEMU exited unsuccessfully")
+    if status is not STOP:
+        if status and _has_hit_output_limit(status, stage):
+            raise ValueError(_OUTPUT_LIMIT_EXCEEDED)
+        _check_exit(status, diagnostics)
     _check_outputs(stage)
     _check_diagnostics(diagnostics)
     if status is not STOP:
         _check_end_marker(diagnostics, end_ns)
     return status
+
+
+def _has_hit_output_limit(status: int, stage: RunFolder) -> bool:
+    """Whether a failed QEMU wanted to write more than its container lets it. QEMU may also report that as an error of its own."""
+    if status in (-signal.SIGXFSZ, 128 + signal.SIGXFSZ):
+        return True
+    return any(_is_regular(stage, name) and stage.stat(name).st_size >= OUTPUT_LIMIT for name in OUTPUTS)
 
 
 def _user_status(process, stage: RunFolder, diagnostics, pump, end_ns: int, attendance: _Attendance) -> int:
@@ -632,13 +647,18 @@ def _user_status(process, stage: RunFolder, diagnostics, pump, end_ns: int, atte
     _check_diagnostics(diagnostics)
     if status == _KILLED:
         raise attendance.course.ended("MEMORY")
-    diagnostics.seek(0)
-    if status and emulator_service.OLD_IMAGE_WORD in diagnostics.read():
-        raise OldImage
-    if status:
-        raise ValueError("QEMU exited unsuccessfully")
+    _check_exit(status, diagnostics)
     _check_end_marker(diagnostics, end_ns)
     return status
+
+
+def _check_exit(status: int, diagnostics) -> None:
+    if not status:
+        return
+    diagnostics.seek(0)
+    if emulator_service.OLD_IMAGE_WORD in diagnostics.read(_DIAGNOSTIC_LIMIT):
+        raise OldImage
+    raise ValueError("QEMU exited unsuccessfully")
 
 
 def _check_end_marker(diagnostics, end_ns: int) -> None:
@@ -1445,6 +1465,10 @@ class ServiceBackend:
             if not all(_is_regular(stage, name) for name in OUTPUTS):
                 raise ValueError("missing QEMU output")
             return "emulator:" + digest
+        if _reason(answer) == emulator_service.OLD_IMAGE:
+            raise OldImage
+        if _reason(answer) == "output-limit":
+            raise ValueError(_OUTPUT_LIMIT_EXCEEDED)
         keys = {"exit", "ended"} | ({"observations"} if peer is not None else set())
         if set(answer) != keys or type(answer["exit"]) is not int or answer["exit"] != 0:
             raise ValueError("QEMU exited unsuccessfully")

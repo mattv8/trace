@@ -21,10 +21,11 @@ from tracecad.firmware import owners
 from tracecad.firmware.ledger import QUEUED_LIMIT_SECONDS, Reader
 from tracecad.firmware.owners import FIRMWARE_BUDGET_BYTES
 from tracecad.firmware.refusals import Conflict
+from tracecad.store import RevisionConflict
 
-from .context import current, require
+from .context import Principal, current, require
 from .db import audit, connect, now, uid
-from .policy import project_access
+from .policy import effective_role, project_access
 
 OFFLINE_KINDS = ("preview", "checks", "manufacturing")
 MONTH_SECONDS = 30 * 24 * 60 * 60
@@ -397,7 +398,7 @@ class _FirmwareAccount:
             total = db_bytes + reserved + sum(owner_inodes.values())
             image_bytes = 0 if image is None or image[0] in owner_inodes else image[1]
             missing = total + incoming + image_bytes - FIRMWARE_BUDGET_BYTES
-            if missing > 0 and not preserve_source:
+            if missing > 0 and not preserve_source and ledger is not None:
                 missing -= ledger.reclaim(self.revision, missing, shared_inodes=other_project_inodes)
         except (sqlite3.Error, OSError) as error:
             raise Conflict("storage-unavailable", "firmware storage unavailable") from error
@@ -407,6 +408,44 @@ class _FirmwareAccount:
             error.image_bytes = image_bytes
             raise error
         return image_bytes
+
+    def other_project_inodes(self) -> set[tuple[int, int]]:
+        """The images that the owner's other projects keep, so that removing them here frees nothing."""
+        return _owner_firmware_scan(self.conn, self.store, self.owner_id, exclude_project=self.project_name)[3]
+
+    def check_upload_budget(self, reader: Reader, metadata_bytes: int, image_bytes: int, *,
+                            image_inode: tuple[int, int] | None = None, allow_over_budget: bool = False) -> dict | None:
+        """Refuse an upload that would not fit even after reclaiming, without reclaiming anything yet.
+
+        `allow_over_budget` only reports, for an image the project already stores: its commit admits and reclaims no bytes.
+        """
+        if self.conn is None:
+            return None
+        _reconcile_firmware(self.conn, self.store, self.principal.user_id, self.owner_id)
+        db_bytes, reserved, owner_inodes, other_project_inodes = _owner_firmware_scan(
+            self.conn, self.store, self.owner_id, exclude_project=self.project_name
+        )
+        used = db_bytes + sum(owner_inodes.values())
+        charged_image_bytes = 0 if image_inode is not None and image_inode in owner_inodes else image_bytes
+        additional_bytes = 0 if allow_over_budget else charged_image_bytes + metadata_bytes
+        raw_missing = 0 if allow_over_budget else max(0, used + reserved + additional_bytes - FIRMWARE_BUDGET_BYTES)
+        max_reclaimable = 0
+        if raw_missing > 0:
+            try:
+                max_reclaimable, _ = reader.reclaimable_upper_bound(self.revision, shared_inodes=other_project_inodes)
+            except (sqlite3.Error, OSError) as error:
+                raise Conflict("storage-unavailable", "firmware storage unavailable") from error
+        if raw_missing > max_reclaimable:
+            error = Conflict("storage-full", "firmware storage budget reached")
+            error.shortfall_bytes = raw_missing - max_reclaimable
+            error.image_bytes = charged_image_bytes
+            error.additional_bytes = {"image_bytes": charged_image_bytes, "metadata_bytes": metadata_bytes,
+                                      "total_bytes": additional_bytes}
+            raise error
+        return {"used_bytes": used, "reserved_bytes": reserved,
+                "available_bytes": max(0, FIRMWARE_BUDGET_BYTES - used - reserved),
+                "limit_bytes": FIRMWARE_BUDGET_BYTES, "estimated_additional_bytes": additional_bytes,
+                "reclaim_needed_bytes": raw_missing}
 
     def admit_run(self, ledger, source_run=None):
         if self.conn is None:
@@ -449,6 +488,86 @@ class _FirmwareAccount:
         self.pending_record = None
 
 
+def owner_project_slugs(conn, owner_id: str) -> list[str]:
+    rows = conn.execute(
+        "SELECT slug FROM projects WHERE owner_id = %s AND state = 'active' AND archived_at IS NULL ORDER BY slug",
+        (owner_id,),
+    ).fetchall()
+    return [row["slug"] for row in rows]
+
+
+def verify_reuse_source(conn, principal: Principal, owner_id: str, source_project: str) -> None:
+    """Lock the project that holds a cached part, and refuse if the member may no longer run its firmware."""
+    row = conn.execute(
+        "SELECT id, owner_id, state, archived_at FROM projects WHERE slug = %s FOR UPDATE", (source_project,)
+    ).fetchone()
+    is_reusable = (row is not None and row["owner_id"] == owner_id
+                   and row["state"] == "active" and row["archived_at"] is None)
+    if is_reusable:
+        try:
+            project_id, _ = project_access(conn, source_project, principal.user_id, "run")
+            is_reusable = project_id == row["id"]
+        except (FileNotFoundError, PermissionError):
+            is_reusable = False
+    if not is_reusable:
+        raise Conflict("upload-source-gone", "Cached firmware source is no longer accessible; prepare a new upload.")
+
+
+def _lock_firmware_project(conn, principal: Principal, name: str, capability: str) -> tuple[str, str]:
+    """Lock the member, the owner and the project, in this order. Returns the ids of the project and its owner."""
+    row = conn.execute("SELECT owner_id FROM projects WHERE slug = %s", (name,)).fetchone()
+    if not row:
+        raise FileNotFoundError(name)
+    owner_id = row["owner_id"]
+    for user_id in sorted({principal.user_id, owner_id}):
+        lock_firmware(conn, user_id)
+    conn.execute("SELECT id FROM users WHERE id = %s FOR KEY SHARE", (principal.user_id,))
+    project_id, _ = project_access(conn, name, principal.user_id, capability, lock=True)
+    if conn.execute("SELECT owner_id FROM projects WHERE id = %s", (project_id,)).fetchone()["owner_id"] != owner_id:
+        raise RuntimeError("project owner changed; retry")
+    return project_id, owner_id
+
+
+def _editable_siblings(conn, principal: Principal, owner_id: str, name: str) -> list[str]:
+    """The other active projects of this owner that the member may change."""
+    rows = conn.execute(
+        """SELECT p.slug, p.general_access, owner.status AS owner_status, m.role AS direct_role
+           FROM projects p JOIN users owner ON owner.id = p.owner_id
+           LEFT JOIN project_members m ON m.project_id = p.id AND m.user_id = %s
+           WHERE p.owner_id = %s AND p.slug <> %s AND p.state = 'active' AND p.archived_at IS NULL""",
+        (principal.user_id, owner_id, name),
+    ).fetchall()
+    return sorted(
+        row["slug"] for row in rows
+        if effective_role(owner_id, principal.user_id, row["direct_role"], row["general_access"],
+                          owner_active=row["owner_status"] == "active") in {"owner", "editor"}
+    )
+
+
+def _inspect_head(store, name: str, expected: str) -> dict:
+    project = store.inspect(name)
+    if project["revision"] != expected:
+        raise RevisionConflict("revision conflict")
+    return project
+
+
+@contextmanager
+def firmware_prepare_context(store, name: str, expected: str):
+    """The design, the account and the projects to reuse parts from, for an upload that is only announced."""
+    from .scoped_store import ScopedStore
+
+    if not isinstance(store, ScopedStore):
+        yield _inspect_head(store, name, expected)["design"], _FirmwareAccount(), [name]
+        return
+    principal = require()
+    with connect(principal.db, write=True) as conn:
+        project_id, owner_id = _lock_firmware_project(conn, principal, name, "write")
+        accessible_projects = [name, *_editable_siblings(conn, principal, owner_id, name)]
+        project = _inspect_head(store._store, name, expected)
+        account = _FirmwareAccount(conn, store._store, principal, project_id, owner_id, expected, name)
+        yield project["design"], account, accessible_projects
+
+
 @contextmanager
 def firmware_admission(store, name, expected, capability):
     from .scoped_store import ScopedStore
@@ -466,16 +585,7 @@ def firmware_admission(store, name, expected, capability):
     finished = False
     try:
         with connect(principal.db, write=True) as conn:
-            row = conn.execute("SELECT owner_id FROM projects WHERE slug = %s", (name,)).fetchone()
-            if not row:
-                raise FileNotFoundError(name)
-            owner_id = row["owner_id"]
-            for user_id in sorted({principal.user_id, owner_id}):
-                lock_firmware(conn, user_id)
-            conn.execute("SELECT id FROM users WHERE id = %s FOR KEY SHARE", (principal.user_id,))
-            project_id, _ = project_access(conn, name, principal.user_id, capability, lock=True)
-            if conn.execute("SELECT owner_id FROM projects WHERE id = %s", (project_id,)).fetchone()["owner_id"] != owner_id:
-                raise RuntimeError("project owner changed; retry")
+            project_id, owner_id = _lock_firmware_project(conn, principal, name, capability)
             _write_owner_list(conn, store.root, owner_id)
             account = _FirmwareAccount(conn, store._store, principal, project_id, owner_id, expected, name)
             with store._store.firmware_write(name, expected, capability) as design:

@@ -1,7 +1,7 @@
-"""Reads what an emulator writes while it runs, for runs that are no evidence and have no fixed size.
+"""Reads what an emulator writes while it runs. It reads every byte once and frees it.
 
-`stream.py` does the same for evidence: it keeps everything, reads it again at every look and has fixed limits. This one
-reads every byte once and frees it. Both give the same events, and tests hold them equal.
+A user's run has no fixed size, and evidence has fixed limits. `stream.py`, which network experiments use, keeps everything
+and reads it again at every look. Both give the same events, and tests hold them equal.
 """
 
 import hashlib
@@ -9,6 +9,7 @@ import os
 from array import array
 from collections import deque
 from collections.abc import Iterator
+from math import inf
 
 from tracecad.esp32.tap import (
     _DRIVES,
@@ -19,6 +20,7 @@ from tracecad.esp32.tap import (
     _RESET_PADS,
     _TIMING,
     ALL_PADS,
+    MAX_UNMODELLED,
     _cause,
     _choice,
     _gpio,
@@ -33,78 +35,20 @@ from tracecad.firmware.models import (
     UART_BYTE_NS,
     Check,
     Scenario,
-    SerialCheck,
+    SerialMatches,
 )
-from tracecad.firmware.records import MAX_BATCH_EVENTS
+from tracecad.firmware.records import MAX_BATCH_EVENTS, LastSerial
 from tracecad.firmware.stream import _ICOUNT_ROUNDING_NS, _pin_events
+from tracecad.pintrace import MAX_RESETS
 
 Batch = tuple[list[dict], bytes]
 _CHUNK = 64 * 1024
 _MAX_SERIAL_BATCH = 1024 * 1024
 _MAX_LINE = 256
+QUALIFICATION_MAX_UART_BYTES = 8 * 1024 * 1024
 _LAB_HEADER = "trace-lab 1"
 _TAP_HEADER = "trace-tap 1"
 _LEVELS = (0, 1, "Z", "X")
-
-
-class SerialMatches:
-    """Finds the texts of serial checks while the output passes. models.evaluate asks it as it asks the bytes."""
-
-    def __init__(self, checks: list):
-        texts = [check.contains or check.excludes for check in checks
-                 if isinstance(check, SerialCheck) and check.after_ns is None]
-        self._found = {text.encode("ascii"): False for text in texts}
-        self._kept = max((len(text) for text in self._found), default=1) - 1
-        self._tail = b""
-        self._is_empty = True
-        boundaries = {check.after_ns for check in checks if isinstance(check, SerialCheck) and check.after_ns is not None}
-        self._timed = {boundary: SerialMatches([
-            SerialCheck(kind="serial", contains=check.contains or check.excludes)
-            for check in checks if isinstance(check, SerialCheck) and check.after_ns == boundary
-        ]) for boundary in boundaries}
-        self._verified = False
-
-    def stored(self) -> dict:
-        """What another process needs to go on asking."""
-        return {"found": {text.decode("ascii"): is_found for text, is_found in self._found.items()},
-                "tail": self._tail.hex(), "is_empty": self._is_empty,
-                "timed": {str(key): value.stored() for key, value in self._timed.items()}, "verified": self._verified}
-
-    @classmethod
-    def restored(cls, stored: dict) -> "SerialMatches":
-        matches = cls([])
-        matches._found = {text.encode("ascii"): is_found for text, is_found in stored["found"].items()}
-        matches._tail, matches._is_empty = bytes.fromhex(stored["tail"]), stored["is_empty"]
-        matches._kept = max((len(text) for text in matches._found), default=1) - 1
-        matches._timed = {int(key): cls.restored(value) for key, value in stored.get("timed", {}).items()}
-        matches._verified = stored.get("verified", False)
-        return matches
-
-    def feed_timed(self, at_ns: int, byte: int) -> None:
-        for boundary, matches in self._timed.items():
-            if at_ns > boundary:
-                matches.feed(bytes([byte]))
-
-    def timed(self, after_ns: int):
-        return self._timed.get(after_ns) if self._verified else None
-
-    def feed(self, data: bytes) -> None:
-        if not data:
-            return
-        self._is_empty = False
-        window = self._tail + data
-        for text, is_found in self._found.items():
-            self._found[text] = is_found or text in window
-        self._tail = window[-self._kept:] if self._kept else b""
-
-    def __contains__(self, text: bytes) -> bool:
-        return self._found[text]
-
-    def __bool__(self) -> bool:
-        return not self._is_empty
-
-    def endswith(self, text: bytes) -> bool:
-        return self._tail.endswith(text)
 
 
 class _Output:
@@ -113,6 +57,7 @@ class _Output:
     def __init__(self, stage, name: str):
         self.stage, self.name = stage, name
         self.offset = 0
+        self.size = 0  # At the last look.
         self._identity = None
 
     def exists(self) -> bool:
@@ -134,6 +79,7 @@ class _Output:
             self._identity = identity
             if info.st_size < self.offset:
                 raise ValueError("trace file truncated")
+            self.size = info.st_size
             source.seek(self.offset)
             data = source.read(_CHUNK)
         if data:
@@ -201,12 +147,14 @@ class _Lines:
 
 
 class _Tap(_Lines):
-    """The pins as the chip drives them, by the rules of tracecad.esp32.tap.decode, without its limits."""
+    """The pins as the chip drives them, by the rules of tracecad.esp32.tap.decode. Of its limits only evidence has those
+    for resets and unmodeled writes."""
 
     header = _TAP_HEADER
 
-    def __init__(self, stage, end_ns: int, pins: set[int], outputs: set[int]):
+    def __init__(self, stage, end_ns: int, pins: set[int], outputs: set[int], *, evidence: bool = False):
         super().__init__(stage, "tap.txt", end_ns)
+        self._resets_left, self._unmodeled_left = (MAX_RESETS, MAX_UNMODELLED) if evidence else (inf, inf)
         self.pins, self.outputs = pins, outputs
         self.restarted = False
         self._initial: set[int] | None = set()  # The pads of the first block, until it is complete.
@@ -234,6 +182,9 @@ class _Tap(_Lines):
                 _token(fields[2], number)
                 _number(fields[3], number, base=16)
                 _number(fields[4], number, base=16)
+                self._unmodeled_left -= 1
+                if self._unmodeled_left < 0:
+                    raise ValueError("unmodeled record capacity reached")
                 self.waiting.append((at_ns, {"at_ns": at_ns, "kind": "unknown", "detail": "unmodeled peripheral write"}))
             else:
                 gpio = _gpio(fields[2], number)
@@ -277,6 +228,9 @@ class _Tap(_Lines):
         cause, app_cause = (_number(field, number) for field in fields[3:])
         if mask == _POWER_ON_MASK and at_ns == 0:
             raise ValueError("power-on reset outside the start of the run")
+        self._resets_left -= 1
+        if self._resets_left < 0:
+            raise ValueError("reset capacity reached")
         self._reset_pad_ns = at_ns if mask == _POWER_ON_MASK or (mask == 0x7 and cause == app_cause) else None
         self._reset_pads.clear()
         self.restarted |= bool(mask & _PRO_CPU_BIT)
@@ -416,16 +370,17 @@ class Recorder:
     """Turns the files of a run into events in the order of time, and frees what it has read.
 
     The order is `(at_ns, chip before lab, order in the file)` and does not depend on when somebody looks: QEMU's clock is
-    read before the files, and only events before it are handed out.
+    read before the files, and only events before it are handed out. `evidence` gives the record its fixed limits.
     """
 
-    def __init__(self, stage, scenario: Scenario, pins: set[int]):
+    def __init__(self, stage, scenario: Scenario, pins: set[int], *, evidence: bool = False):
         self.stage, self.pins = stage, pins
         outputs = {check.gpio for check in scenario.checks if isinstance(check, Check)}
         outputs |= {link.output for link in scenario.feedback}
-        self._tap = _Tap(stage, scenario.end_ns, pins, outputs)
+        self._tap = _Tap(stage, scenario.end_ns, pins, outputs, evidence=evidence)
         self._lab = _Lab(stage, scenario.end_ns)
         self._uart = _Output(stage, "uart.log")
+        self._most_serial = QUALIFICATION_MAX_UART_BYTES if evidence else inf
         self._expected = _Expected(scenario)
         self._end_ns = scenario.end_ns
         self._last_ns = 0
@@ -466,6 +421,11 @@ class Recorder:
             if self._rx or self._tx_hash.digest() != self._raw_hash.digest():
                 raise ValueError("incomplete or inconsistent UART trace")
             self.serial_matches._verified = True
+
+    def last_serial(self) -> LastSerial:
+        """The next piece of the output after a failure, for people only: no check hears of it."""
+        start = self._uart.offset
+        return LastSerial(start, self._uart.read(), self._uart.size)
 
     def _batch(self, clock_ns: int) -> Batch:
         events = self._events(clock_ns)
@@ -519,6 +479,8 @@ class Recorder:
         while size < _MAX_SERIAL_BATCH and (data := self._uart.read()):
             pieces.append(data)
             size += len(data)
+        if self._uart.offset > self._most_serial:
+            raise ValueError("serial output limit exceeded")
         serial = b"".join(pieces)
         if self._timed_uart:
             self._raw_hash.update(serial)

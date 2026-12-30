@@ -36,7 +36,6 @@ export interface GateSkippedGroup { cause: string; cases: string[] }
 export interface GateFailedCases { failed: number; total: number; cases: string[] }
 export interface GateNativeChecks { state: 'clean' | 'findings' | 'unknown'; erc: number | null; drc: number | null; parity: number | null }
 export interface GateAction { step: string; evidence_id?: string; responsible?: string; action: string; code: string; ref?: string; refs?: string[]; details?: string[]; source_kind?: 'decision' | 'kicad'; count: number }
-export interface PackageConsequence { code: string; message: string }
 export interface GateStep { id: GateStepId; label: string; status: GateStepStatus; detail: string; revision: string; job_id?: string; skipped?: GateSkippedGroup[]; failed_cases?: GateFailedCases }
 export interface GateBlocker { code: string; message: string; step: string; ref?: string; refs?: string[]; details?: string[]; source_kind?: 'decision' | 'kicad'; evidence_id?: string; responsible?: string; action?: string }
 export type Release = 'production' | 'first_article'
@@ -44,6 +43,7 @@ export interface FirstArticle {
   revision: string
   fingerprint: string
   can_approve: boolean
+  requires_first_article?: boolean
   exploratory?: string[]
   deferred: { id: string; responsible: string; action: string; limit: string; risk?: string }[]
   approved_by: string | null

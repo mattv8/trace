@@ -1,3 +1,5 @@
+import json
+
 import pytest
 import sexpdata
 
@@ -40,6 +42,47 @@ def test_libraries_are_derived_from_trusted_roots_and_embedded_symbols(tmp_path,
     symbol = next(item for item in symbols if isinstance(item, list) and str(item[0]) == "symbol")
     assert symbol[1] == "R1"
     assert "${KIPRJMOD}/Trace.kicad_sym" in (work / "sym-lib-table").read_text()
+
+
+def test_edited_stock_footprint_is_not_taken_for_a_stored_project_footprint(tmp_path, monkeypatch):
+    from tracecad.artwork import inspect_artwork
+    from tracecad.engine import generate
+
+    library = tmp_path / "library" / "Demo.pretty"
+    library.mkdir(parents=True)
+    (library / "Part.kicad_mod").write_text(
+        '(footprint "Part" (layer "F.Cu") (property "Reference" "REF**" (at 0 0) (layer "F.Fab") (hide yes)) '
+        '(fp_text user "1" (at 1 2) (layer "F.SilkS")) '
+        '(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask")))'
+    )
+    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(library.parent))
+    box = {"x": -1, "y": -1, "width": 2, "height": 2}
+    pad = {"number": "1", "x": 0, "y": 0, "width": 1, "height": 1, "shape": "rect"}
+    design = {"name": "board", "width": 20, "height": 20, "layers": 2,
+              "project_footprints": {"part": {"source": "Drawing", "courtyard": box, "outline": box, "pads": [pad]}},
+              "components": [{"ref": "D1", "value": "LED", "footprint": "Demo:Part", "x": 5, "y": 5, "pins": {"1": "N"}}]}
+    inspected = inspect_artwork(design, "D1")
+    design["artwork"] = [{"ref": "D1", "source": inspected["source"],
+                          "mark": inspected["marks"][0]["mark"], "at": [3, 4]}]
+    work = tmp_path / "work"
+    work.mkdir()
+    generate(design, work)
+    prepare_libraries(work)
+    derived, = (work / "TraceArtwork.pretty").iterdir()
+    assert "(at 3.0 4.0)" in derived.read_text()
+
+
+@pytest.mark.parametrize("board", [b"", b"(", b"(kicad_pcb))", b'(kicad_pcb "open', b"\xff", b"text", b"(kicad_pcb (footprint))"])
+def test_corrupt_stored_board_does_not_stop_the_libraries(tmp_path, monkeypatch, board):
+    monkeypatch.delenv("KICAD10_FOOTPRINT_DIR", raising=False)
+    box = {"x": -1, "y": -1, "width": 2, "height": 2}
+    pad = {"number": "1", "x": 0, "y": 0, "width": 1, "height": 1, "shape": "rect"}
+    definition = {"source": "Drawing", "courtyard": box, "outline": box, "pads": [pad]}
+    (tmp_path / "design.json").write_text(json.dumps({"project_footprints": {"part": definition}, "components": []}))
+    (tmp_path / "board.kicad_pcb").write_bytes(board)
+    (tmp_path / "board.kicad_sch").write_text("(kicad_sch (lib_symbols))")
+    prepare_libraries(tmp_path)
+    assert "fp_circle" in (tmp_path / "Project.pretty" / "part.kicad_mod").read_text()
 
 
 def test_untrusted_schematic_symbol_names_are_not_used_as_paths(tmp_path, monkeypatch):

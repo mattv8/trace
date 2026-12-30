@@ -6,10 +6,12 @@ from copy import deepcopy
 import pytest
 import sexpdata
 
+from tracecad.assembly_checks import assembly_findings
 from tracecad.engine import Design, generate
 from tracecad.kicad_libraries import prepare_libraries
 from tracecad.pcb import write_board
 from tracecad.placement import propose
+from tracecad.project_footprints import footprint_node
 from tracecad.store import Store, _reopen_reviews
 from tracecad.worker import run_job
 
@@ -27,6 +29,11 @@ def design():
                                "height": 1, "shape": "rect"}]},
         },
     }
+
+
+def legacy_node(identifier, definition):
+    """The footprint as boards stored before v0.77 embed it."""
+    return footprint_node(identifier, definition, fab_artwork=False)
 
 
 def test_design_roundtrip_and_placement():
@@ -167,6 +174,29 @@ def test_project_footprint_artwork_uses_revision_geometry(tmp_path, monkeypatch)
     assert (tmp_path / "Project.pretty" / "part.kicad_mod").is_file()
 
 
+def test_silkscreen_edits_on_a_stored_board_keep_its_fab_artwork(tmp_path, monkeypatch):
+    from tracecad import kicad_libraries, pcb
+    from tracecad.artwork import inspect_artwork
+
+    def with_silkscreen(identifier, definition, *, fab_artwork=False):
+        node = footprint_node(identifier, definition, fab_artwork=fab_artwork)
+        node.append(sexpdata.loads('(fp_text user "mark" (at 0 1) (layer "F.SilkS"))'))
+        return node
+
+    data = design()
+    with monkeypatch.context() as stored:
+        stored.setattr(pcb, "footprint_node", with_silkscreen)
+        inspected = inspect_artwork(data, "R1")
+        data["artwork"] = [{"ref": "R1", "source": inspected["source"],
+                            "mark": inspected["marks"][0]["mark"], "at": [1, 1]}]
+        generate(data, tmp_path)
+    monkeypatch.setattr(kicad_libraries, "footprint_node", with_silkscreen)
+    prepare_libraries(tmp_path)
+    placed, = _items(sexpdata.loads((tmp_path / "board.kicad_pcb").read_text()), "footprint")
+    derived = tmp_path / "TraceArtwork.pretty" / f'{placed[1].split(":")[1]}.kicad_mod'
+    assert "fp_circle" not in derived.read_text()
+
+
 def test_missing_project_never_loads_library(tmp_path, monkeypatch):
     library = tmp_path / "Project.pretty"
     library.mkdir()
@@ -300,6 +330,43 @@ def test_worker_library_uses_revision_geometry(tmp_path):
             for part in _items(placed, tag)
         ]
         assert placed_geometry == _items(library, tag)
+
+
+@pytest.mark.parametrize("stored", [True, False], ids=["before-v0.77", "current"])
+def test_worker_library_follows_the_fab_artwork_of_the_stored_board(tmp_path, monkeypatch, stored):
+    if stored:
+        monkeypatch.setattr("tracecad.pcb.footprint_node", legacy_node)
+    data = design()
+    generate(data, tmp_path)
+    prepare_libraries(tmp_path)
+    library = sexpdata.loads((tmp_path / "Project.pretty/part.kicad_mod").read_text())
+    expected = footprint_node("part", data["project_footprints"]["part"], fab_artwork=not stored)
+    for tag in ("property", "fp_circle", "fp_rect", "pad"):
+        assert _items(library, tag) == _items(expected, tag)
+
+
+@pytest.mark.skipif(not shutil.which("kicad-cli"), reason="KiCad CLI unavailable")
+@pytest.mark.kicad
+@pytest.mark.parametrize("rotation", [0, 90])
+@pytest.mark.parametrize("drifted", [False, True], ids=["same-pads", "changed-pads"])
+def test_native_checks_accept_a_board_stored_before_fab_artwork(tmp_path, monkeypatch, rotation, drifted):
+    source, output = tmp_path / "source", tmp_path / "output"
+    source.mkdir()
+    data = design()
+    data["components"][0]["rotation"] = rotation
+    monkeypatch.setattr("tracecad.pcb.footprint_node", legacy_node)
+    findings = generate(data, source)
+    if drifted:
+        design_path = source / "design.json"
+        revision = json.loads(design_path.read_text())
+        revision["project_footprints"]["part"]["pads"][0]["width"] = 1.5
+        design_path.write_text(json.dumps(revision))
+    run_job(source, output, "checks" if drifted else "manufacturing", findings)
+    report = json.loads((output / "parity.json").read_text())
+    assert [violation["type"] for violation in report["violations"]] == (["lib_footprint_mismatch"] if drifted else [])
+    if not drifted:
+        assert (output / "position.csv").is_file()
+        assert assembly_findings(data, output / "board.kicad_pcb", output) == []
 
 
 @pytest.mark.skipif(not shutil.which("kicad-cli"), reason="KiCad CLI unavailable")

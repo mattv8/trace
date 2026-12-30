@@ -6,7 +6,11 @@ from pydantic import ValidationError
 
 from tracecad import pcb
 from tracecad.engine import Design
-from tracecad.project_footprints import ProjectFootprint, footprint_node
+from tracecad.project_footprints import (
+    ProjectFootprint,
+    footprint_node,
+    uses_legacy_fab_artwork,
+)
 
 
 @pytest.fixture
@@ -299,3 +303,50 @@ def test_footprint_level_margins_validate_emit_and_preserve_default_digest(defin
         ProjectFootprint.model_validate({**definition, "solder_mask_margin": 0.8})
     with pytest.raises(ValidationError):
         ProjectFootprint.model_validate({**definition, "solder_paste_margin_ratio": 0.1})
+
+
+def test_legacy_fab_artwork_changes_only_the_fabrication_layer(definition):
+    definition["outline"]["x"] = -1
+    current = footprint_node("example", definition)
+    legacy = footprint_node("example", definition, fab_artwork=False)
+
+    def artwork(node):
+        return [item for item in node if isinstance(item, list) and str(item[0]) in {"property", "fp_circle"}]
+
+    assert [item for item in legacy if item not in artwork(legacy)] == [
+        item for item in current if item not in artwork(current)]
+    effects = "(effects (font (size 1 1)))"
+    assert artwork(legacy) == [
+        sexpdata.loads(f'(property "{name}" "{name}" (at 0 0) (layer "F.Fab") (hide yes) {effects})')
+        for name in ("Reference", "Value")]
+
+
+def test_legacy_fab_artwork_is_recognized_only_when_every_copy_has_it(definition):
+    legacy = footprint_node("example", definition, fab_artwork=False)
+    current = footprint_node("example", definition)
+    assert uses_legacy_fab_artwork([legacy, legacy], "example")
+    assert not uses_legacy_fab_artwork([legacy, current], "example")
+    assert not uses_legacy_fab_artwork([current], "example")
+    assert not uses_legacy_fab_artwork([legacy], "other")
+    assert not uses_legacy_fab_artwork([], "example")
+    assert not uses_legacy_fab_artwork([[sexpdata.Symbol("footprint")]], "example", {"U1"})
+    circle = next(item for item in current if str(item[0]) == "fp_circle")
+    assert not uses_legacy_fab_artwork([[*legacy, circle]], "example")
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    ("(at 0 0)", "(at 1 0)"), ('"F.Fab"', '"F.SilkS"'), ("(hide yes)", "(hide no)"), ('"Reference"', '"Other"'),
+])
+def test_legacy_reference_must_be_hidden_at_the_fab_origin(definition, before, after):
+    text = sexpdata.dumps(footprint_node("example", definition, fab_artwork=False))
+    assert before in text
+    assert not uses_legacy_fab_artwork([sexpdata.loads(text.replace(before, after))], "example")
+
+
+def test_silkscreen_edited_copies_are_found_by_reference(definition):
+    node = footprint_node("example", definition, fab_artwork=False)
+    node[1] = "TraceArtwork:fp0123"
+    next(item for item in node if str(item[0]) == "property")[2] = "U1"
+    assert uses_legacy_fab_artwork([node], "example", {"U1"})
+    assert not uses_legacy_fab_artwork([node], "example", {"U2"})
+    assert not uses_legacy_fab_artwork([node], "example")

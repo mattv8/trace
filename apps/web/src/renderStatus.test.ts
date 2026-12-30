@@ -17,7 +17,7 @@ const project = (jobs: Job[] = [], overrides: Partial<Project> = {}): Project =>
   ...overrides,
 })
 const notice = (props: Partial<RenderNoticeProps> = {}): RenderNoticeProps => ({
-  state: 'ready', findingCount: 0, unreachable: false, ...props,
+  state: 'ready', actionNotice: null, unreachable: false, ...props,
 })
 const noticeHtml = (props: RenderNoticeProps) => renderToStaticMarkup(createElement(RenderNotice, props))
 const buttonHtml = (state: RenderState, overrides: { starting?: boolean; enabled?: boolean } = {}) =>
@@ -89,15 +89,33 @@ describe('render notice', () => {
     expect(noticeHtml(props)).not.toContain('Render failed')
   })
 
-  test('renders findings links only when checks are available', () => {
-    expect(hasRenderNotice(notice({ findingCount: 1 }))).toBe(false)
-    expect(noticeHtml(notice({ findingCount: 1 }))).toBe('')
+  test('links a failed render to Checks only when they are available', () => {
     const onChecks = () => {}
-    expect(hasRenderNotice(notice({ findingCount: 1, onChecks }))).toBe(true)
-    expect(noticeHtml(notice({ findingCount: 1, onChecks }))).toContain('1 finding</button>')
-    expect(noticeHtml(notice({ findingCount: 2, onChecks }))).toContain('2 findings</button>')
     expect(noticeHtml(notice({ state: 'failed', onChecks }))).toContain('View checks</button>')
     expect(noticeHtml(notice({ state: 'failed' }))).not.toContain('<button')
+  })
+
+  test('shows the action notice as a link to Checks', () => {
+    const onChecks = () => {}
+    const props = notice({ actionNotice: '2 items need review', onChecks })
+    expect(hasRenderNotice(props)).toBe(true)
+    expect(noticeHtml(props)).toBe('<span class="render-notice"><button class="btn" data-variant="link">2 items need review</button></span>')
+  })
+
+  test.each([
+    ['is null', { actionNotice: null, onChecks: () => {} }],
+    ['is empty', { actionNotice: '', onChecks: () => {} }],
+    ['has no way to Checks', { actionNotice: '2 items need review' }],
+  ])('shows nothing when the action notice %s', (_, overrides) => {
+    const props = notice(overrides)
+    expect(hasRenderNotice(props)).toBe(false)
+    expect(noticeHtml(props)).toBe('')
+  })
+
+  test('keeps other render states ahead of the action notice', () => {
+    const props = notice({ state: 'outdated', actionNotice: '2 items need review', onChecks: () => {} })
+    expect(noticeHtml(props)).toContain('Renders out of date')
+    expect(noticeHtml(props)).not.toContain('2 items need review')
   })
 })
 

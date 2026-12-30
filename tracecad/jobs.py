@@ -21,6 +21,7 @@ from .manufacturing import (
     FIRST_ARTICLE_SUBMISSION,
     SUBMISSION,
     _digest,
+    step_cleared,
     verify_first_article,
 )
 from .worker import KICAD_LOCK, MAX_FILE_BYTES, run_job
@@ -57,7 +58,7 @@ def _complete_steps(gate: dict, revision: str) -> bool:
     steps = gate.get("steps")
     return (isinstance(steps, list) and len(steps) == len(REQUIRED_STEPS)
             and all(isinstance(step, dict) and step.get("revision") == revision
-                    and step.get("status") == "pass" and isinstance(step.get("id"), str) for step in steps)
+                    and step_cleared(step) and isinstance(step.get("id"), str) for step in steps)
             and {step["id"] for step in steps} == REQUIRED_STEPS)
 
 
@@ -107,6 +108,16 @@ def _firmware_binding(design: dict, revision: str, snapshot: dict) -> dict:
 
     return {"revision": revision, "design_sha256": digest(design),
             "evaluation": evaluate(design, revision, snapshot), "snapshot": {"runs": snapshot["runs"]}}
+
+
+def _requires_first_article(design: dict, proposed: dict) -> bool:
+    """Whether only a first article can release this design; without operator approval it cannot be released at all."""
+    from .sim.qualification import has_operator_approval
+
+    if proposed["deferred"]:
+        return True
+    is_uncharacterized = any(item.endswith(": missing characterization") for item in proposed["exploratory"])
+    return is_uncharacterized and has_operator_approval(design)
 
 
 def _judged_today(project: dict) -> list[dict]:
@@ -231,7 +242,8 @@ class Jobs:
         if (principal and principal.source == "web" and principal.session_id
                 and selected == project["history"][0] and hasattr(self.store, "first_article_review")):
             can_approve = authorize(name, "read") == "owner"
-        return {"approved_by": None, "approved_at": None, **(approval or proposed), "can_approve": can_approve}
+        return {"approved_by": None, "approved_at": None, **(approval or proposed), "can_approve": can_approve,
+                "requires_first_article": _requires_first_article(project["design"], proposed)}
 
     def approve_first_article(self, name: str, expected: str, fingerprint: str) -> dict:
         from .firmware.service import ledger_for

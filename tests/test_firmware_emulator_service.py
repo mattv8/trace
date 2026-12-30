@@ -876,7 +876,7 @@ def test_the_answers_to_an_evidence_run_and_a_ping(service, volume, stub):
     assert data == b'{"accepted":true,"sha256":"' + digest + b'"}\n{"exit":0,"ended":"complete"}\n'
 
 
-def test_the_service_starts_qemu_for_evidence_with_the_arguments_of_before(service, volume, stub):
+def test_the_service_starts_qemu_for_evidence_with_these_arguments(service, volume, stub):
     service()
     root = str(stage_inputs(volume))
     with connect(volume) as connection:
@@ -893,7 +893,24 @@ def test_the_service_starts_qemu_for_evidence_with_the_arguments_of_before(servi
         "-nic", "none", "-global", f"driver=esp32.gpio,property=lab-script,value={root}/lab.script",
         "-chardev", f"file,id=lab-events,path={root}/lab.events",
         "-global", "driver=esp32.gpio,property=lab-events,value=lab-events",
-        "-chardev", "stdio,id=lab-control,signal=off", "-global", "driver=esp32.gpio,property=lab-control,value=lab-control"]
+        "-chardev", "stdio,id=lab-control,signal=off", "-global", "driver=esp32.gpio,property=lab-control,value=lab-control",
+        "-global", f"driver=esp32.gpio,property=lab-clock,value={root}/lab.clock"]
+
+
+@pytest.mark.parametrize("changes", [{"realtime": True}, {"peer": {"hostname": "api.example.com", "path": "/", "message": "hello"}}])
+def test_a_sleeping_chip_without_an_allowance_gets_no_clock(volume, stub, changes):
+    """With one, its idle waits would be cut into short steps."""
+    request = protocol._request(run_request(params={"end_ns": 100, **changes}))
+    stage_inputs(volume)
+    process, stderr = protocol.Service(volume, stub("complete"))._start(request)
+    process.wait(timeout=10)
+    process.stdin.close()
+    stderr.close()
+    if request.peer is not None:
+        process.peer_socket.close()
+    arguments = json.loads(Path(str(stub.pidfile) + ".args").read_text())
+    assert "shift=3,align=off,sleep=on" in arguments
+    assert not any("lab-clock" in argument for argument in arguments)
 
 
 # --- the fixed clock of evidence -----------------------------------------------------------------
@@ -1183,15 +1200,29 @@ def test_an_end_that_the_kernel_brought_has_a_code(users_run, mode, code):
     assert not users_run.unconfirmed.exists()
 
 
-@pytest.mark.parametrize("mode", ["SIGKILL", "SIGXFSZ"])
-def test_evidence_that_the_kernel_ended_is_an_error_as_before(users_run, mode):
-    with pytest.raises(ValueError, match="exited unsuccessfully"):
+@pytest.mark.parametrize(("mode", "words"), [
+    ("SIGKILL", "exited unsuccessfully"), ("SIGXFSZ", "output limit exceeded"), ("oversize", "output limit exceeded")])
+def test_evidence_that_the_kernel_ended_is_an_error(users_run, mode, words):
+    with pytest.raises(ValueError, match=words):
         users_run(mode, None, end_ns=100)
 
 
-def test_an_older_emulator_is_named(users_run):
+@pytest.mark.parametrize(("allowance", "end_ns"), [(Allowance(), LONG_NS), (None, 100)])
+def test_an_older_emulator_is_named(users_run, allowance, end_ns):
     with pytest.raises(execution.OldImage, match="Build it again"):
-        users_run("old-image", Allowance())
+        users_run("old-image", allowance, end_ns=end_ns)
+
+
+def test_the_pump_of_evidence_reads_the_clock_of_the_service(users_run):
+    seen = []
+
+    def pump():
+        seen.append(users_run.staged.clock())
+        return []
+
+    users_run("steps", None, pump, end_ns=100)
+    shown = [at_ns for at_ns in seen if at_ns is not None]
+    assert shown == sorted(shown) and len(set(shown)) > 5
 
 
 @pytest.mark.parametrize("mode", ["fail", "silent", "flood"])
