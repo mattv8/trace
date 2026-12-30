@@ -1,5 +1,6 @@
 """Persistent batch execution records, independent of campaign assessments."""
 
+import fcntl
 import hashlib
 import json
 import sqlite3
@@ -329,8 +330,15 @@ class BatchLedger:
             db.execute("DELETE FROM batch_cases WHERE batch=?", (id,))
             db.execute("DELETE FROM batches WHERE id=?", (id,))
 
+    @contextmanager
+    def admission(self):
+        """Serialize Stop with queue publication without locking out solver callbacks that write this ledger."""
+        with self.path.with_suffix(".admission.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
     def stop(self, id: str, *, owner: str | None | object = UNSPECIFIED_OWNER) -> None:
-        with self._db() as db:
+        with self.admission(), self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             self._batch(db, id)
             fence = "" if owner is UNSPECIFIED_OWNER else " AND owner IS ?"

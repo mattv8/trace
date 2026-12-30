@@ -3,6 +3,7 @@
 from .. import lab_results
 from ..lab_runs.run import Order
 from . import campaign_manifest, campaigns
+from .allowance import Ended
 from .batch_ledger import UNSPECIFIED_OWNER
 
 _DIAGNOSTIC_CODES = frozenset({"SIMULATION_ERROR", "NO_BENCH", "INVALID_BINDING", "MISSING_BINDING",
@@ -61,8 +62,14 @@ def make(book, name: str, batch_id: str, case: dict, source: dict, design: dict)
     settings = manifest["cases"][ordinal]
     selected = campaign_manifest._case_design(manifest, design, ordinal)
     analysis = selected["simulation_spec"]["testbenches"]
+
+    def work(allowance):
+        if book.summary(batch_id)["state"] in ("stopping", "stopped"):
+            raise Ended("STOPPED")
+        return campaigns._work(selected, settings, identity(batch_id, case), allowance)
+
     return Order(name=name, revision=case["revision"], settings=settings, design=selected,
-                 work=lambda allowance: campaigns._work(selected, settings, identity(batch_id, case), allowance),
+                 work=work,
                  source="agent", kind="simulation", id=case["run_id"], bulk=True,
                  is_digital=bool(analysis and analysis[0].get("analysis") == "digital"),
                  hosted={"type": "batch", "batch_id": batch_id, "ordinal": case["ordinal"]},

@@ -1,5 +1,6 @@
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from types import SimpleNamespace
 
 from tracecad.sim import batch_runner
@@ -57,8 +58,23 @@ def test_stop_during_publication_cancels_published_run(tmp_path, monkeypatch):
     monkeypatch.setattr(batch_runner.batch_orders, "make", lambda _book, _name, _batch, case, *_: case)
     batch = batch_runner.start(store, "project", "key", {})
     assert entered.wait(5)
-    batch_runner.stop(store, "project", batch)
-    publish.set()
+    stopping = threading.Event()
+    stop = book.stop
+
+    def request_stop(*args, **kwargs):
+        stopping.set()
+        return stop(*args, **kwargs)
+
+    monkeypatch.setattr(book, "stop", request_stop)
+    with ThreadPoolExecutor(1) as pool:
+        acknowledged = pool.submit(batch_runner.stop, store, "project", batch)
+        try:
+            assert stopping.wait(5)
+            # The queue has not accepted the case yet. Stop must not report success ahead of publication.
+            assert not wait([acknowledged], timeout=0.2).done
+        finally:
+            publish.set()
+        acknowledged.result(timeout=5)
     wait_for(lambda: book.summary(batch)["state"] == "stopped")
     assert stopped
     assert book.summary(batch)["remaining"] == 1

@@ -138,11 +138,12 @@ def _coordinate(store, name, book, batch_id, owner, principal):
                     try:
                         order = batch_orders.make(book, name, batch_id, case, source, design)
                         batch_access.check(store, name)
-                        current_batch = book.summary(batch_id)
-                        if current_batch["owner"] != owner.id or current_batch["state"] != "running":
-                            book.release_unpublished(batch_id, run_id)
-                            continue
-                        runs.start(order)
+                        with book.admission():
+                            current_batch = book.summary(batch_id)
+                            if current_batch["owner"] != owner.id or current_batch["state"] != "running":
+                                book.release_unpublished(batch_id, run_id)
+                                continue
+                            runs.start(order)
                     except rows.TooManyWaiting:
                         book.release_unpublished(batch_id, run_id)
                     except answers.WorkerUnavailable:

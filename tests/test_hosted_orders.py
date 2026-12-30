@@ -151,6 +151,12 @@ def test_batch_rehydrates_claim_and_rejects_tampering(tmp_path, monkeypatch):
             orders.decode(store, "project", run_id, json.dumps(dict(data, hosted=meta)))
     with pytest.raises(ValueError):
         restored.on_result({"campaign_case": {}, "status": "simulated", "checks": []}, "result")
+    from tracecad.sim.allowance import Ended
+
+    book.stop(batch_id)
+    with pytest.raises(Ended) as stopped:
+        restored.work(None)
+    assert stopped.value.code == "STOPPED"
     restored.on_result({"campaign_case": expected, "status": "simulated",
                         "checks": [{"status": "pass"}]}, "result")
     assert book.case(batch_id, 0)["status"] == "pass"

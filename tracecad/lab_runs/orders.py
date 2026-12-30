@@ -146,14 +146,8 @@ def _batch(store, name: str, run_id: str, data: dict) -> Order:
         raise ValueError("invalid batch source")
     source = sources[case["source_index"]]
     design = batch_spec.verify(store, name, source)
-    manifest = source["manifest"]
-    index = case["case_index"]
-    if (index not in source["ordinals"] or not 0 <= index < len(manifest["cases"])
-            or case["campaign_id"] != source["campaign_id"]
-            or case["revision"] != manifest["revision"] or case["revision"] != data["revision"]
-            or manifest["cases"][index] != {"bench": case["bench"], "corner": case["corner"]}
-            or data["settings"] != manifest["cases"][index]):
-        raise ValueError("batch order mismatch")
     book.timeout = batch_ledger.DEFAULT_TIMEOUT
-    return replace(batch_orders.make(book, name, meta["batch_id"], case, source, design),
-                   max_seconds=data["max_seconds"])
+    order = batch_orders.make(book, name, meta["batch_id"], case, source, design)
+    if order.revision != data["revision"] or order.settings != data["settings"]:
+        raise ValueError("batch order mismatch")
+    return replace(order, max_seconds=data["max_seconds"])
