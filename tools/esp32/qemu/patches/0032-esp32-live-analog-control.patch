@@ -1,0 +1,233 @@
+diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
+index 45bfd95..fa9dc6a 100644
+--- a/hw/gpio/esp32_gpio.c
++++ b/hw/gpio/esp32_gpio.c
+@@ -2323,6 +2323,20 @@ static void lab_line(Esp32GpioState *s, const char *line, bool live)
+         input->analog = true;
+         lab_schedule(s, (LabEdge){ when, -1, pin, LAB_ANALOG,
+                                    lab_number(fields[3], LAB_MAX_MV) });
++    } else if (live && count == 3 && !strcmp(fields[0], "A")) {
++        if (!s->lab_live_analog) {
++            lab_invalid();
++        }
++        pin = lab_pin(fields[1]);
++        input = &s->lab->inputs[pin];
++        if (pin < LAB_FIRST_ANALOG_PIN || input->source >= 0 ||
++            input->pull || input->scripted) {
++            lab_invalid();
++        }
++        input->analog = true;
++        lab_schedule(s, (LabEdge){ qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
++                                   -1, pin, LAB_ANALOG,
++                                   lab_number(fields[2], LAB_MAX_MV) });
+     } else {
+         lab_invalid();
+     }
+@@ -2468,6 +2482,7 @@ static Property esp32_gpio_properties[] = {
+     DEFINE_PROP_STRING("lab-clock", Esp32GpioState, lab_clock),
+     DEFINE_PROP_CHR("lab-events", Esp32GpioState, lab_events),
+     DEFINE_PROP_CHR("lab-control", Esp32GpioState, lab_control),
++    DEFINE_PROP_BOOL("lab-live-analog", Esp32GpioState, lab_live_analog, false),
+     DEFINE_PROP_END_OF_LIST(),
+ };
+ 
+diff --git a/include/hw/gpio/esp32_gpio.h b/include/hw/gpio/esp32_gpio.h
+index 88de0fd..2c5386c 100644
+--- a/include/hw/gpio/esp32_gpio.h
++++ b/include/hw/gpio/esp32_gpio.h
+@@ -113,6 +113,7 @@ typedef struct Esp32GpioState {
+     char *lab_clock;
+     CharBackend lab_events;
+     CharBackend lab_control;
++    bool lab_live_analog;
+     struct Esp32Lab *lab;
+     ESP32UARTState *lab_uart;
+     const Esp32LabPowerOps *lab_power;
+diff --git a/tests/qtest/trace-esp32-sens-test.c b/tests/qtest/trace-esp32-sens-test.c
+index 13be561..2b1e3eb 100644
+--- a/tests/qtest/trace-esp32-sens-test.c
++++ b/tests/qtest/trace-esp32-sens-test.c
+@@ -5,6 +5,7 @@
+  */
+ #include "qemu/osdep.h"
+ #include "qemu/bitops.h"
++#include "qemu/sockets.h"
+ #include "libqtest.h"
+ #include "esp32-tap.h"
+ 
+@@ -487,6 +488,165 @@ static void test_resets(void)
+     stop(qts, events);
+ }
+ 
++static void test_live_analog(void)
++{
++    g_autofree char *script = NULL;
++    g_autofree char *events = NULL;
++    g_autofree char *socket_path = NULL;
++    g_autofree char *extra = NULL;
++    g_autofree char *text = NULL;
++    QTestState *qts;
++    unsigned before;
++    int fd;
++
++    esp32_tap_open(&tap);
++    script = g_build_filename(tap.dir, "script", NULL);
++    events = g_build_filename(tap.dir, "events", NULL);
++    socket_path = g_build_filename(tap.dir, "control", NULL);
++    g_assert_true(g_file_set_contents(script, "A 0 32 1950\n", -1, NULL));
++    extra = g_strdup_printf(
++        "-global driver=esp32.gpio,property=lab-script,value=%s "
++        "-chardev file,id=events,path=%s "
++        "-global driver=esp32.gpio,property=lab-events,value=events "
++        "-chardev socket,id=control,path=%s,server=on,wait=off "
++        "-global driver=esp32.gpio,property=lab-control,value=control "
++        "-global driver=esp32.gpio,property=lab-live-analog,value=on",
++        script, events, socket_path);
++    qts = esp32_tap_start_args(&tap, "esp32", extra);
++    fd = unix_connect(socket_path, NULL);
++    g_assert_cmpint(fd, >=, 0);
++    qtest_clock_step(qts, 1);
++    before = sample(qts, 4, DEFAULT_ATTEN);
++    g_assert_cmpint(write(fd, "A 32 1700\nA 32 2100\nA 35 2480\n", 30),
++                    ==, 30);
++    for (unsigned i = 0; i < 500; i++) {
++        g_free(g_steal_pointer(&text));
++        g_assert_true(g_file_get_contents(events, &text, NULL, NULL));
++        if (strstr(text, " 32 1700\n") && strstr(text, " 32 2100\n") &&
++            strstr(text, " 35 2480\n")) {
++            break;
++        }
++        g_usleep(10000);
++    }
++    g_assert_true(g_regex_match_simple("(^|\n)A [0-9]+ 32 1700\n",
++                                       text, 0, 0));
++    g_assert_true(g_regex_match_simple("(^|\n)A [0-9]+ 32 2100\n",
++                                       text, 0, 0));
++    g_assert_true(g_regex_match_simple("(^|\n)A [0-9]+ 35 2480\n",
++                                       text, 0, 0));
++    g_assert_true(strstr(text, " 32 1700\n") < strstr(text, " 32 2100\n"));
++    g_assert_cmpuint(sample(qts, 4, DEFAULT_ATTEN), >, before);
++    g_assert_cmpuint(sample(qts, 7, DEFAULT_ATTEN), ==, 2907);
++    close(fd);
++    qtest_quit(qts);
++    g_unlink(script);
++    g_unlink(events);
++    g_unlink(socket_path);
++    esp32_tap_close(&tap);
++}
++
++static void stop_failed_live_child(GPid pid, int fd, int stderr_fd,
++                                   const char *path, const char *script,
++                                   const char *dir)
++{
++    int status;
++
++    kill(pid, SIGKILL);
++    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
++    }
++    if (fd >= 0) {
++        close(fd);
++    }
++    close(stderr_fd);
++    g_spawn_close_pid(pid);
++    g_unlink(path);
++    g_unlink(script);
++    g_rmdir(dir);
++}
++
++static void test_refused_live_analog(void)
++{
++    static const struct {
++        const char *script;
++        const char *command;
++        bool enabled;
++    } cases[] = {
++        { "", "A 32 1700\n", false },
++        { "", "A 31 1700\n", true },
++        { "", "A 32 3301\n", true },
++        { "P 32 1\n", "A 32 1700\n", true },
++        { "I 0 32 1\n", "A 32 1700\n", true },
++        { "F 25 32 0 0\n", "A 32 1700\n", true },
++        { "A 0 32 1700\n", "I 32 1\n", true },
++    };
++
++    for (unsigned i = 0; i < G_N_ELEMENTS(cases); i++) {
++        g_autofree char *dir = g_dir_make_tmp("esp32-live-XXXXXX", NULL);
++        g_autofree char *script = g_build_filename(dir, "script", NULL);
++        g_autofree char *path = g_build_filename(dir, "control", NULL);
++        g_autofree char *script_arg = g_strdup_printf(
++            "driver=esp32.gpio,property=lab-script,value=%s", script);
++        g_autofree char *socket_arg = g_strdup_printf(
++            "socket,id=control,path=%s,server=on,wait=off", path);
++        const char *argv[] = {
++            g_getenv("QTEST_QEMU_BINARY"), "-machine", "esp32", "-smp", "2",
++            "-display", "none", "-global", script_arg,
++            "-chardev", "null,id=events", "-global",
++            "driver=esp32.gpio,property=lab-events,value=events",
++            "-chardev", socket_arg, "-global",
++            "driver=esp32.gpio,property=lab-control,value=control",
++            cases[i].enabled ? "-global" : NULL,
++            cases[i].enabled ?
++                "driver=esp32.gpio,property=lab-live-analog,value=on" : NULL,
++            NULL
++        };
++        GPid pid;
++        int fd = -1, status, stderr_fd, result = 0;
++        char error[4096] = { 0 };
++
++        g_assert_true(g_file_set_contents(script, cases[i].script, -1, NULL));
++        g_assert_true(g_spawn_async_with_pipes(NULL, (char **)argv, NULL,
++                                              G_SPAWN_DO_NOT_REAP_CHILD,
++                                              NULL, NULL, &pid, NULL, NULL,
++                                              &stderr_fd, NULL));
++        for (unsigned j = 0; j < 500 && fd < 0; j++) {
++            fd = unix_connect(path, NULL);
++            if (fd < 0) {
++                g_usleep(10000);
++            }
++        }
++        if (fd < 0) {
++            stop_failed_live_child(pid, fd, stderr_fd, path, script, dir);
++            g_assert_cmpint(fd, >=, 0);
++        }
++        g_assert_cmpint(write(fd, cases[i].command, strlen(cases[i].command)),
++                        ==, strlen(cases[i].command));
++        for (unsigned j = 0; j < 500; j++) {
++            do {
++                result = waitpid(pid, &status, WNOHANG);
++            } while (result < 0 && errno == EINTR);
++            if (result != 0) {
++                break;
++            }
++            g_usleep(10000);
++        }
++        if (result != pid) {
++            stop_failed_live_child(pid, fd, stderr_fd, path, script, dir);
++            g_assert_cmpint(result, ==, pid);
++        }
++        g_assert_true(WIFEXITED(status));
++        g_assert_cmpint(WEXITSTATUS(status), ==, 1);
++        g_assert_cmpint(read(stderr_fd, error, sizeof(error) - 1), >, 0);
++        g_assert_nonnull(strstr(error, "ESP32 lab stream"));
++        close(stderr_fd);
++        close(fd);
++        g_spawn_close_pid(pid);
++        g_unlink(path);
++        g_unlink(script);
++        g_rmdir(dir);
++    }
++}
++
+ /* Scripts that contradict themselves stop the start with status 1 */
+ static void test_refused_scripts(void)
+ {
+@@ -557,6 +717,9 @@ int main(int argc, char **argv)
+     qtest_add_func("/trace/esp32/sens/other-controllers",
+                    test_other_controllers);
+     qtest_add_func("/trace/esp32/sens/resets", test_resets);
++    qtest_add_func("/trace/esp32/sens/live-analog", test_live_analog);
++    qtest_add_func("/trace/esp32/sens/refused-live-analog",
++                   test_refused_live_analog);
+     qtest_add_func("/trace/esp32/sens/refused-scripts", test_refused_scripts);
+     return g_test_run();
+ }
