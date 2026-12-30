@@ -7,9 +7,10 @@ import hashlib
 import json
 from array import array
 from collections.abc import Callable, Iterator
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
+from . import device_loading
 from .backends import digital, ngspice
 from .backends.plot import Plot
 from .bench import evaluate
@@ -36,6 +37,7 @@ class Verdict:
     waveform_sha256: str
     checks: list[dict]
     record_sha256: str | None = None
+    device_loading: list[dict] = field(default_factory=list)
 
 
 def most_rows(columns: int, is_complex: bool, memory_bytes: int) -> int:
@@ -45,12 +47,20 @@ def most_rows(columns: int, is_complex: bool, memory_bytes: int) -> int:
     return max(0, memory_bytes - BASE_BYTES) // (columns * per_column + _COPIED_COLUMNS * _NUMBER_BYTES)
 
 
-def judge(bench: dict, compiled: dict, wave: dict) -> Verdict:
-    return Verdict(display(wave), len(wave["x"]), waveform_digest(wave), checks(bench, compiled, wave))
+def judge(bench: dict, compiled: dict, wave: dict, *, loading_plan: tuple[dict, ...] | list[dict] = (),
+          sensed: dict | None = None, corner: dict | None = None) -> Verdict:
+    advisories = device_loading.evaluate_loading(loading_plan, wave["x"], sensed or {}, bench, corner or {})
+    return Verdict(display(wave), len(wave["x"]), waveform_digest(wave), checks(bench, compiled, wave),
+                   device_loading=advisories)
 
 
 def judge_plot(order: dict, is_dropped: Callable[[], bool]) -> Verdict:
-    verdict = judge(order["bench"], order["compiled"], plot_wave(order, is_dropped))
+    parsed, wave = _plot_data(order, is_dropped)
+    names = parsed["variables"]
+    vectors = device_loading.sensed_vectors(order.get("loading_plan", []))
+    sensed = {v.lower(): ngspice._column(parsed, names.index(v.lower())) for v in vectors if v.lower() in names}
+    verdict = judge(order["bench"], order["compiled"], wave, loading_plan=order.get("loading_plan", []),
+                    sensed=sensed, corner=order.get("corner"))
     return replace(verdict, record_sha256=file_digest(order["record"]) if order["record"] else None)
 
 
@@ -69,10 +79,14 @@ def judged_models(compiled: dict) -> dict:
 
 
 def plot_wave(order: dict, is_dropped: Callable[[], bool]) -> dict:
+    return _plot_data(order, is_dropped)[1]
+
+
+def _plot_data(order: dict, is_dropped: Callable[[], bool]) -> tuple[dict, dict]:
     parsed = _read(Plot(**order["plot"]), is_dropped)
     try:
         ngspice._check_guards(parsed, order["guards"])
-        return ngspice._wave(parsed, order["compiled"], order["bench"], order["version"])
+        return parsed, ngspice._wave(parsed, order["compiled"], order["bench"], order["version"])
     except (KeyError, TypeError, OverflowError):
         raise ValueError("Invalid simulation request or output") from None
 

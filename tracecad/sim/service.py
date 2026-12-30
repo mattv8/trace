@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Literal
 
-from . import evaluation, generator, models
+from . import device_loading, evaluation, generator, models
 from .allowance import Allowance, Course
 from .connectivity import resolve_elements
 from .contracts import (
@@ -22,6 +22,7 @@ from .contracts import (
 from .devices import current_limitations, known_fault, versions
 from .evaluation import DISPLAY_POINTS, Verdict, waveform_digest
 from .firmware import replay
+from .parameter_ranges import check_case_overrides, inspect_design_overrides
 
 LIMIT = "Schematic simulation only. Ratings, layout and physical operation require independent review."
 Purpose = Literal["release", "diagnostic"]
@@ -265,7 +266,23 @@ def _listed(release_benches: list[dict], suite: DiagnosticSuiteSpec | None) -> l
 
 def inspect_design(design: dict, *, diagnostic_spec: dict | DiagnosticSuiteSpec | None = None,
                    diagnostic_suite_digest: str | None = None) -> dict:
-    return _inspect(design, _suite(design, diagnostic_spec), diagnostic_suite_digest)
+    suite = _suite(design, diagnostic_spec)
+    report = _inspect(design, suite, diagnostic_suite_digest)
+    spec = design.get("simulation_spec") or {}
+    bindings = spec.get("bindings", {})
+    resolved = {}
+    for component in design.get("components") or ():
+        ref = component["ref"]
+        if component.get("assembly") == "board-only" or ref not in bindings:
+            continue
+        try:
+            resolved[ref] = models.resolve(component, bindings[ref])
+        except ValueError:
+            continue
+    overrides, diagnostics = inspect_design_overrides(design, resolved, _listed(spec.get("testbenches", []), suite))
+    report["coverage"]["parameter_overrides"] = overrides
+    report["diagnostics"].extend(diagnostics)
+    return report
 
 
 def _inspect(design: dict, suite: DiagnosticSuiteSpec | None, diagnostic_suite_digest: str | None) -> dict:
@@ -323,7 +340,8 @@ def _inspect(design: dict, suite: DiagnosticSuiteSpec | None, diagnostic_suite_d
                 "unlocked": sorted(ref for ref, b in bindings.items() if not b.get("digest")),
                 "requirements": {"covered": len(required & exercised), "total": len(required)},
                 "runs": sum(len(b["corners"]) for b in release),
-                "unverified": unverified, "terminals": {"covered": terminals, "total": total},
+                "unverified": unverified,
+                "terminals": {"covered": terminals, "total": total},
                 "port_only": _port_only_coverage(
                     design, resolved, _probed_nets([bench for bench, _ in listed], spec.get("ground", ""), design["components"]), spec)}
     report = {"profile": "general", "defaults": defaults, "benches": benches, "models": parts,
@@ -489,6 +507,7 @@ def compile_report(design: dict, settings: dict, *, diagnostic_spec: dict | Diag
     resolved = {ref: {"parameters": model["parameters"], "pin_map": design["simulation_spec"]["bindings"][ref]["pin_map"],
                       "effects": model["effects"], "kind": model["kind"]} for ref, model in compiled["models"].items()}
     coverage, diagnostics = _bench_coverage(design, info, bench, compiled["models"])
+    diagnostics += check_case_overrides(design, bench, corner, compiled["models"])
     return {"status": "compiled", "settings": _echo(bench, corner, settings), **_generated(compiled),
             "purpose": compiled.get("purpose", "release"), "diagnostic_suite_digest": compiled.get("diagnostic_suite_digest"),
             "design_sha256": _hash(design), "resolved": resolved,
@@ -582,8 +601,19 @@ def _recorded(case: Case, compiled: dict) -> list[str] | None:
 
 
 def _judged(design: dict, settings: dict, suite: DiagnosticSuiteSpec | None, diagnostic_suite_digest: str | None) -> tuple[dict, dict, dict, Verdict]:
-    solution = _solve(design, settings, suite, diagnostic_suite_digest)
-    return solution.bench, solution.corner, solution.compiled, evaluation.judge(solution.bench, solution.compiled, solution.wave)
+    case = _prepare(design, settings, suite, diagnostic_suite_digest)
+    if case.excess:
+        raise ValueError(case.excess)
+    bench, corner, compiled = _compile_case(case)
+    with _with_notes(compiled):
+        if bench["analysis"] == "digital":
+            wave = evaluation.digital_wave(design, bench, corner)
+            return bench, corner, compiled, evaluation.judge(bench, compiled, wave)
+        from .backends import ngspice
+
+        plan = device_loading.plan_loading(compiled, bench, corner)
+        wave, sensed = ngspice.run_sensed(compiled, bench, sensed=device_loading.sensed_vectors(plan))
+        return bench, corner, compiled, evaluation.judge(bench, compiled, wave, loading_plan=plan, sensed=sensed, corner=corner)
 
 
 def _judged_within(allowance: Allowance, design: dict, settings: dict, record: bool, suite: DiagnosticSuiteSpec | None,
@@ -596,7 +626,9 @@ def _judged_within(allowance: Allowance, design: dict, settings: dict, record: b
     with _with_notes(compiled):
         if bench["analysis"] == "digital":
             return bench, corner, compiled, metered.judged_digital(case.design, bench, corner, compiled, course)
-        with metered.solved(compiled, _hash(compiled), bench, course, _recorded(case, compiled) if record else None) as solved:
+        plan = device_loading.plan_loading(compiled, bench, corner)
+        with metered.solved(compiled, _hash(compiled), bench, course, _recorded(case, compiled) if record else None,
+                            loading_plan=plan, corner=corner) as solved:
             return bench, corner, compiled, solved.judged()
 
 
@@ -641,14 +673,16 @@ def run(design: dict, settings: dict, allowance: Allowance | None = None, record
     check_spec = suite.model_dump() if compiled.get("purpose") == "diagnostic" and suite else design["simulation_spec"]
     checks = enrich_checks(check_spec, verdict.checks)
     coverage, diagnostics = _bench_coverage(design, info, bench, compiled["models"])
+    diagnostics += check_case_overrides(design, bench, corner, compiled["models"])
+    loading = list(getattr(verdict, "device_loading", ()) or ())
     return {**wave, "status": "simulated", "waveform_sha256": verdict.waveform_sha256,
             "compiled_sha256": _hash(compiled),
             "models": {ref: model["digest"] for ref, model in compiled["models"].items()},
             "device_provenance": _device_provenance(design, compiled),
-            "checks": checks, "limitations": limitations,
+            "checks": checks, "limitations": limitations, "device_loading": loading,
             "settings": _echo(bench, corner, settings), **_generated(compiled),
             "purpose": compiled.get("purpose", "release"), "diagnostic_suite_digest": compiled.get("diagnostic_suite_digest"),
             "coverage": coverage, "bench_elements": _bench_elements(bench, corner),
             "bench_elements_note": "Explicit bench loads and sources do not stand in for unmodeled behaviors of port-only parts.",
-            "diagnostics": diagnostics + (
+            "diagnostics": diagnostics + device_loading.loading_diagnostics(loading) + (
                 _unmodeled(design, settings, suite, diagnostic_suite_digest) if "generator" in compiled else [])}
