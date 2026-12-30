@@ -28,3 +28,7 @@
 .field-hint-tag-text, .field-hint-mono { fill: var(--overlay-mark); font-size: var(--text-sm); font-weight: 600; dominant-baseline: central; }
 .field-hint-mono { font-family: var(--font-mono); }
 .field-hint-ch-text { fill: var(--color-canvas); font-size: var(--text-xs); font-weight: 700; text-anchor: middle; dominant-baseline: central; }
+.field-hint-connection { fill: var(--field-pad); stroke: var(--color-canvas); stroke-width: 1.25; stroke-linejoin: round; }
+.field-hint-place-casing { fill: none; stroke: var(--color-canvas); stroke-width: 4; stroke-dasharray: 5 3; }
+.field-hint-place-ring { fill: none; stroke: var(--overlay-mark); stroke-width: 2; stroke-dasharray: 5 3; }
+.field-hint-diff-chip { stroke: var(--color-canvas); stroke-width: 1.5; }

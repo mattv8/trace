@@ -10,7 +10,7 @@ import { spotAt, type Point } from './fieldData'
 import type { FlowTrack } from './fieldPicture'
 import { besideTrack, facingLayer, layerStrength, sliceHeight, type BoardSide } from './fieldModelGeometry'
 import { ResultLayers, type LayerColours } from './fieldModelLayers'
-import { BoardMarks, type MarksLens, type MarksShown } from './fieldModelMarks'
+import { BoardMarks, type MarksHintContext, type MarksLens, type MarksShown } from './fieldModelMarks'
 import { flowMotion, framesInView, type Frames } from './flowMarks'
 
 const MM = 1000
@@ -80,7 +80,13 @@ export class BoardScene {
 
   setHint(hint: BoardHint | null): void {
     if (!this.marks.setHint(hint)) return
-    if (this.shown) this.marks.place(this.marksLens())
+    if (this.shown || this.marks.hasHintContext) this.marks.place(this.marksLens())
+  }
+
+  /** What hints are drawn from while the model stands alone. */
+  setHintContext(context: MarksHintContext | null): void {
+    this.marks.setHintContext(context)
+    if (this.marks.hasHint) this.marks.place(this.marksLens())
   }
 
   constructor(private readonly host: HTMLElement, gltf: GLTF, private readonly events: SceneEvents, start: LookFrom) {
@@ -209,6 +215,8 @@ export class BoardScene {
       this.model.useOriginal()
       this.renderer.autoClear = true
       this.renderer.render(this.scene, this.camera)
+      this.side = this.sideInView
+      if (isMoved && this.marks.hasHint) this.marks.place(this.marksLens())
       return
     }
     this.updateSide(this.shown, this.layers)
@@ -224,8 +232,12 @@ export class BoardScene {
     if (isMoved) this.marks.place(this.marksLens())
   }
 
+  private get sideInView(): BoardSide {
+    return this.camera.position.y >= this.sphere.center.y ? 'top' : 'bottom'
+  }
+
   private updateSide(shown: ResultsShown, layers: ResultLayers): void {
-    const side = this.camera.position.y >= this.sphere.center.y ? 'top' : 'bottom'
+    const side = this.sideInView
     if (side === this.side) return
     this.side = side
     layers.arrange({

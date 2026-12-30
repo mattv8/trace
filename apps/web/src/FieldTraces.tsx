@@ -165,7 +165,7 @@ export function FieldTraces(props: FieldTracesProps) {
     <div ref={stage} className="field-stage">
       {size.width > 0 && drawn && <FieldCopper picture={drawn} view={view} clock={clock} peak={field.peak} layers={layers} focus={layout.focus} selectedNet={selectedNet} tracks={tracks} vias={board?.vias ?? NO_VIAS} />}
       {size.width > 0 && flows && <FieldFlow picture={drawn} view={view} clock={clock} layers={layers} tracks={tracks} />}
-      {size.width > 0 && <FieldMarks field={field} picture={drawn} view={view} layers={layers} tracks={tracks} selected={props.selected} chosenNet={props.chosenNet} hovered={hovered} />}
+      {size.width > 0 && <FieldMarks field={field} picture={drawn} view={view} layers={layers} tracks={tracks} selected={props.selected} chosenNet={props.chosenNet} hovered={hovered} board={board} />}
     </div>
     <div className="viewer-content" style={style} onClickCapture={openActions} onPointerMove={markPad} onPointerLeave={() => setHovered(null)}>
       <LayoutCanvas assets={targets} view={layout} components={isOlder ? [] : props.components} selected={props.selected} selectedNet={selectedNet} highlightedRefs={props.highlightedRefs}
