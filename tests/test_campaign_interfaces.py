@@ -1,6 +1,8 @@
 import json
+import sqlite3
 import threading
 import time
+from contextlib import closing
 
 import anyio
 import pytest
@@ -322,3 +324,145 @@ def test_campaign_actual_scheduler_reopens_missing_cases(tmp_path, monkeypatch):
     assert call(server, "simulation_campaign_status", **args) == second
     with pytest.raises(Exception, match="limit"):
         call(server, "simulation_campaign_run", limit=33, **args)
+
+
+def _waved(peak: float) -> dict:
+    return {"x": [0.0, 1.0, 2.0], "traces": [{"name": "v(out)", "unit": "V", "values": [0.0, peak, 0.5]}]}
+
+
+def _campaign_server(tmp_path, monkeypatch):
+    from tracecad.sim import matrix, service
+
+    monkeypatch.setattr(matrix, "solver_build", lambda: "fake")
+    store = Store(tmp_path)
+    bench = {
+        "id": "saved",
+        "analysis": "op",
+        "probes": [{"id": "vout", "kind": "voltage", "net": "OUT"}],
+        "assertions": [{"id": "rail", "requirement": "req", "probe": "vout", "metric": "max", "maximum": 2.0}],
+    }
+    project = store.save({"name": "demo", "width": 20, "height": 20, "layers": 2,
+                          "components": [{"ref": "R1", "value": "1k", "footprint": "Test:Point",
+                                          "x": 4, "y": 5, "pins": {"1": "OUT", "2": "GND"}}],
+                          "simulation_spec": {"version": 1, "ground": "GND",
+                                              "requirements": {"req": "Output rail ceiling"},
+                                              "bindings": {"R1": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}}},
+                                              "testbenches": [bench]}}, None)
+
+    def solve(design, settings, allowance):
+        status = "fail" if settings["bench"] == "extra31" else "pass"
+        peak = 1.0 if settings["bench"] == "saved" else 2.5
+        return {"status": "simulated",
+                "checks": [{"name": "rail", "requirement": "req", "status": status,
+                            "value": peak, "unit": "V", "margin": 2.0 - peak}],
+                "settings": settings, **_waved(peak)}
+
+    monkeypatch.setattr(service, "run", solve)
+    server = create_server(store, hosted=True)
+    saved = call(server, "simulation_campaign_create", name="demo", revision=project["revision"],
+                 extra_benches=[dict(bench, id=f"extra{i}") for i in range(32)])
+    return store, server, project, saved["id"]
+
+
+def test_campaign_case_results_read_after_resumed_batch(tmp_path, monkeypatch):
+    _, server, _, campaign = _campaign_server(tmp_path, monkeypatch)
+    args = {"id": campaign, "name": "demo"}
+    call(server, "simulation_campaign_run", **args)
+    status = call(server, "simulation_campaign_run", **args)
+    cases = {case["bench"]: case for case in status["cases"]}
+    saved_id, extra_id, last_id = cases["saved"]["result_id"], cases["extra0"]["result_id"], cases["extra31"]["result_id"]
+
+    saved = call(server, "simulation_result", name="demo", id=saved_id)
+    assert saved["probe_summaries"][0]["max"] == 1.0
+    assert saved["campaign_id"] == campaign
+    extra = call(server, "simulation_result", name="demo", id=extra_id)
+    assert extra["probe_summaries"][0]["max"] == 2.5
+    assert call(server, "simulation_result", name="demo", id=last_id)["checks"][0]["status"] == "fail"
+    compared = call(server, "simulation_compare", name="demo", before=saved_id, after=extra_id)
+    assert compared["before"]["id"] == saved_id and compared["after"]["id"] == extra_id
+    assert compared["measurement_deltas"] == [{"name": "rail", "unit": "V", "value_delta": 1.5, "margin_delta": -1.5}]
+    failing = call(server, "simulation_compare", name="demo", before=saved_id, after=last_id)
+    assert failing["after"]["settings"]["bench"] == "extra31"
+    assert {"name": "rail", "before": "pass", "after": "fail"} in failing["changed_checks"]
+
+
+def _oversized_report(advisories: int = 256) -> dict:
+    """Stress advisories alone exceed both the record and the campaign summary budgets."""
+    return {
+        "status": "simulated",
+        "checks": [{"name": "rail", "requirement": "rail", "status": "pass"}],
+        **_waved(1.0),
+        "probe_summaries": [{"name": "v(out)", "unit": "V", "min": 0.0, "max": 1.0,
+                             "peak_abs": 1.0, "peak_to_peak": 1.0, "last": 0.5}],
+        "stress_advisories": [
+            {"id": f"C{index}:energy:nominal", "status": "within_limit", "source": "s" * 900, "detail": "d" * 200}
+            for index in range(advisories)
+        ],
+    }
+
+
+def test_oversized_advisories_trim_within_both_budgets(tmp_path):
+    from tracecad.sim import tools
+
+    store = Store(tmp_path)
+    project = store.save({"name": "demo", "width": 20, "height": 20, "layers": 2,
+                          "components": [{"ref": "R1", "value": "1k", "footprint": "Test:Point",
+                                          "x": 4, "y": 5, "pins": {"1": "OUT", "2": "GND"}}]}, None)
+    report = _oversized_report()
+
+    record = tools.persist_submission(store, "demo", project["revision"], {"bench": "wide"}, report)
+    assert "stress_advisories" in record["truncated_sections"]
+    assert 0 < len(record["stress_advisories"]) < 256
+    assert record["probe_summaries"] == report["probe_summaries"]
+    assert record["checks"] == report["checks"]
+    stored = tools.read_result(store, "demo", record["id"])
+    assert stored["probe_summaries"] == report["probe_summaries"]
+    assert "stress_advisories" in stored["truncated_sections"]
+
+    summary, digest = tools.build_campaign_summary(
+        {}, project["revision"], {"bench": "wide"}, report, lab_result=None, campaign_id="c"
+    )
+    assert summary is not None and digest
+    assert "stress_advisories" in summary["truncated_sections"]
+    assert summary["probe_summaries"] == report["probe_summaries"]
+    assert summary["checks"] == report["checks"]
+
+
+def test_thinned_legacy_report_omits_probe_summaries():
+    from tracecad.sim import tools
+
+    settings = {"bench": "saved"}
+    report = {"status": "simulated", "checks": [], **_waved(1.0)}
+    summary, _ = tools.build_campaign_summary({}, "a" * 32, settings, report, lab_result=None, campaign_id="c")
+    assert summary["probe_summaries"][0]["max"] == 1.0
+
+    thinned = {**report, "limitations": ["Display samples reduced; checks use full solver data."]}
+    summary, _ = tools.build_campaign_summary({}, "a" * 32, settings, thinned, lab_result=None, campaign_id="c")
+    assert "probe_summaries" not in summary
+
+
+def test_campaign_result_errors_are_distinct(tmp_path, monkeypatch):
+    from tracecad import lab_results
+
+    store, server, project, campaign = _campaign_server(tmp_path, monkeypatch)
+    call(server, "simulation_campaign_run", id=campaign, name="demo")
+    status = call(server, "simulation_campaign_run", id=campaign, name="demo")
+    result_id = status["cases"][0]["result_id"]
+    live_lab = lab_results.remember(store, "demo", project["revision"], "agent",
+                        json.dumps({"status": "simulated", "checks": [], "settings": {"bench": "other"}}, sort_keys=True))
+    evicted = "f" * 64
+    with closing(sqlite3.connect(store.evidence_dir("demo").parent / "lab-results" / "results.sqlite3")) as db, db:
+        db.execute("INSERT INTO evicted_results VALUES (?, ?)", (evicted, time.time()))
+    other = store.save({**store.inspect("demo")["design"], "width": 21}, project["revision"])["revision"]
+
+    pinned = {"revision": project["revision"]}
+    cases = [
+        ({"id": "not-a-digest", **pinned}, "invalid result id"),
+        ({"id": result_id, "revision": other}, "belongs to another revision"),
+        ({"id": evicted, **pinned}, "evicted from retention history"),
+        ({"id": live_lab, **pinned}, "run simulation_submit"),
+        ({"id": "0" * 64, **pinned}, "simulation result not found"),
+    ]
+    for arguments, message in cases:
+        with pytest.raises(Exception, match=message):
+            call(server, "simulation_result", name="demo", **arguments)

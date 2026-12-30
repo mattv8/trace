@@ -6,11 +6,11 @@ import secrets
 import time
 from contextlib import suppress
 
-from ..lab_runs import answers
+from ..lab_runs import answers, runs_of
 from ..lab_runs.rows import TooManyWaiting
 from ..lab_runs.run import OPEN_STATES, Order
 from ..lab_runs.running import IdTaken
-from . import campaign_manifest, service
+from . import campaign_manifest, service, tools
 from .campaign_ledger import MAX_CHECK_BYTES, MAX_CHECKS, CampaignLedger
 
 LEASE_SECONDS = 60
@@ -67,10 +67,27 @@ def verdict(report: dict) -> tuple[str, list[dict]]:
     return outcome, compact
 
 
-def _finish(book: CampaignLedger, campaign_id: str, run_id: str, report: dict, result_id: str | None) -> None:
+def _finish(book: CampaignLedger, campaign_id: str, run_id: str, report: dict, result_id: str | None, *,
+            revision: str | None = None, settings: dict | None = None, design: dict | None = None) -> None:
     outcome, compact = verdict(report)
-    with suppress(ValueError):
-        book.finish(campaign_id, run_id, outcome, compact, result_id)
+    summary, summary_digest = None, None
+    if revision is not None and settings is not None and design is not None:
+        try:
+            summary, summary_digest = tools.build_campaign_summary(
+                design, revision, settings, report, lab_result=result_id, campaign_id=campaign_id)
+        except ValueError:
+            summary, summary_digest = None, None
+    # The digest names a case whose result is not stored, so its summary stays findable.
+    effective_result_id = result_id if result_id is not None else summary_digest
+    try:
+        book.finish(campaign_id, run_id, outcome, compact, effective_result_id,
+                    *((summary,) if summary is not None else ()))
+    except ValueError:
+        if summary is None:
+            return
+        # A summary the ledger refuses must not keep the case from finishing.
+        with suppress(ValueError):
+            book.finish(campaign_id, run_id, outcome, compact, effective_result_id)
 
 
 def _recover(store, name: str, book: CampaignLedger, campaign_id: str) -> bool:
@@ -90,16 +107,27 @@ def _recover(store, name: str, book: CampaignLedger, campaign_id: str) -> bool:
         status = book.status(campaign_id)
         ordinal = next((i for i, case in enumerate(status["cases"])
                         if case.get("run_id") == run_id and case["status"] == "running"), None)
-        if (ordinal is not None and row.get("result") and "private" in row and not row["private"]
+        if (ordinal is not None and row.get("state") == "done" and "private" in row and not row["private"]
                 and row.get("revision") == manifest["revision"]):
-            try:
-                report = answers.report_of(store, name, row)
-            except FileNotFoundError:
-                report = None
+            report = None
+            if row.get("result"):
+                try:
+                    report = answers.report_of(store, name, row)
+                except FileNotFoundError:
+                    report = None
+            if report is None:
+                # The Lab result may be evicted from retention; the run's own report may still be offered.
+                report = runs_of(store).report(name, row)
+            if report is None:
+                # Staged while the run was live, so it survives both eviction and an interrupted hand-off.
+                report = book.staged_summary(campaign_id, run_id)
             expected = {"campaign": campaign_id, "ordinal": ordinal, "run": run_id,
                         "case": manifest["cases"][ordinal]}
             if isinstance(report, dict) and report.get("campaign_case") == expected:
-                _finish(book, campaign_id, run_id, report, row["result"])
+                design = campaign_manifest._case_design(
+                    manifest, store.inspect(name, manifest["revision"])["design"], ordinal)
+                _finish(book, campaign_id, run_id, report, row["result"],
+                        revision=manifest["revision"], settings=manifest["cases"][ordinal], design=design)
                 return False
     with suppress(ValueError):
         book.finish(campaign_id, run_id, "missing", [])
@@ -136,17 +164,45 @@ def _work(design: dict, case: dict, identity: dict, allowance) -> dict:
     return {**service.run(design, case, allowance), "campaign_case": identity}
 
 
+def _run_case(book, campaign_id: str, run_id: str, revision: str,
+              design: dict, case: dict, identity: dict, allowance) -> dict:
+    report = _work(design, case, identity, allowance)
+    if isinstance(report, dict) and hasattr(book, "stage_summary"):
+        _stage_summary(book, campaign_id, run_id, revision, design, case, report, identity)
+    return report
+
+
+def _stage_summary(book: CampaignLedger, campaign_id: str, run_id: str, revision: str,
+                   design: dict, case: dict, report: dict, identity: dict) -> None:
+    """Keep the bounded summary durable as soon as the run has its report, not only at completion."""
+    try:
+        provisional, _ = tools.build_campaign_summary(design, revision, case, report,
+                                                      lab_result=None, campaign_id=campaign_id)
+    except ValueError:
+        return
+    if provisional is None:
+        return
+    # Oversized summaries are refused by the ledger; the case then falls back to the retained report.
+    with suppress(ValueError, OSError):
+        book.stage_summary(campaign_id, run_id, {**provisional, "campaign_case": identity})
+
+
 def _case_order(book, manifest, design, name, campaign_id, run_id, source, ordinal, *, max_seconds=None):
     case = manifest["cases"][ordinal]
     selected = campaign_manifest._case_design(manifest, design, ordinal)
     analysis = selected["simulation_spec"]["testbenches"]
     identity = {"campaign": campaign_id, "ordinal": ordinal, "run": run_id, "case": case}
-    return Order(name=name, revision=manifest["revision"], settings=case, design=selected,
-                 work=lambda allowance: _work(selected, case, identity, allowance), source=source,
-                 kind="simulation", id=run_id, max_seconds=max_seconds,
-                 is_digital=bool(analysis and analysis[0].get("analysis") == "digital"),
-                 hosted={"type": "campaign", "campaign": campaign_id, "ordinal": ordinal},
-                 on_result=lambda report, result_id: _finish(book, campaign_id, run_id, report, result_id))
+    return Order(
+        name=name, revision=manifest["revision"], settings=case, design=selected,
+        work=lambda allowance: _run_case(book, campaign_id, run_id, manifest["revision"],
+                                         selected, case, identity, allowance),
+        source=source, kind="simulation", id=run_id, max_seconds=max_seconds,
+        is_digital=bool(analysis and analysis[0].get("analysis") == "digital"),
+        hosted={"type": "campaign", "campaign": campaign_id, "ordinal": ordinal},
+        on_result=lambda report, result_id: _finish(
+            book, campaign_id, run_id, report, result_id,
+            revision=manifest["revision"], settings=case, design=selected),
+    )
 
 
 def _order(book, manifest, design, name, campaign_id, run_id, source, until):
