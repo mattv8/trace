@@ -19,6 +19,11 @@ test('formats requirement categories and origins', () => {
   expect(requiredByLabel({} as ReviewItem)).toBe('Rule not specified')
 })
 
+test('recognizes a first article archive without a release field', () => {
+  const view: PackageView = { state: 'eligible', summary: '', jobId: '', steps: [], blockers: [], submissionFiles: ['manufacturing-first-article.zip'], reviewFiles: [] }
+  expect(packagePart(view, { blockerCount: 0 }).output).toBe('first article')
+})
+
 test('only accepts absolute HTTPS sources', () => {
   expect(httpsSource('https://example.org/a')).toBe('https://example.org/a')
   for (const source of [null, 'http://example.org', 'https:example.org/data', 'https://', 'https://example.org/a and b']) {
@@ -82,7 +87,7 @@ describe('summary parts', () => {
     expect(packagePart({ ...view, steps: [{ ...view.steps[2], status: 'skipped' }] }, { blockerCount: 1 }).details).toEqual(['1 blocker', '1 step not run'])
     const actions = [1, 2, 3].map(number => ({ step: 'checks' as const, code: `x${number}`, action: 'Fix', count: 1 }))
     expect(packagePart({ ...view, actions }, { blockerCount: 2 }).details).toEqual(['2 blockers'])
-    expect(packagePart({ ...view, state: 'eligible', release: 'first_article', submissionFiles: ['pcbway-first-article.zip'] }, { blockerCount: 0 }).output).toBe('first article')
+    expect(packagePart({ ...view, state: 'eligible', release: 'first_article', submissionFiles: ['manufacturing-first-article.zip'] }, { blockerCount: 0 }).output).toBe('first article')
   })
 })
 

@@ -337,7 +337,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None, upload_sto
         in mm from the board's top-left, y down. height defaults to 1.0 mm (0.8..20); line_width defaults to
         15% of height, at least 0.15 mm (maximum a quarter of height). rotation is 0, 90, 180 or 270 degrees
         clockwise as read on the printed side, default 0; side is top or bottom, default top.
-        pin-review, every pcbway-* and overhang-* record, and every record with a rule except measurement-only rules
+        pin-review, manufacturing evidence and overhang-* records, and every record with a rule except measurement-only rules
         reopen and must be settled or written up again. Run pcb_validate to
         report text over pads, mask openings or the board edge.
         """
@@ -1069,7 +1069,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None, upload_sto
 
     @expose
     def manufacturing_export(name: str, revision: str | None = None) -> dict:
-        """Run KiCad, simulation and PCBWay checks. Read job_status.gate before using any package."""
+        """Run KiCad, simulation and manufacturing checks. Read job_status.gate before using any package."""
         return submit(name, revision, "manufacturing")
 
     @expose

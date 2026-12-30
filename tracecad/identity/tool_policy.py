@@ -53,6 +53,7 @@ HOSTED_TOOLS: dict[str, str | None] = {
     "pcb_fit": "read",
     "pcb_edit_check": "write",
     "pcb_board": "write",
+    "pcb_fabrication": "write",
     "pcb_route_export": "read",
     "pcb_place": "write",
     "pcb_route": "write",

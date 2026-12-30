@@ -1,14 +1,14 @@
 # Download project files
 
-Download the files of the selected revision and build its manufacturing package.
+Download files for the selected revision and build its manufacturing package.
 
 ## 1. Open Files
 
-Select **Files**. **PCBWay package** stands above the grouped **Design files**. Download the `.kicad_pro`, `.kicad_sch` and `.kicad_pcb` together to open the project in KiCad.
+Select **Files**. **Manufacturing package** sits above **Design files**. Download `.kicad_pro`, `.kicad_sch` and `.kicad_pcb` together for KiCad.
 
 ![Files view with a package that is ready to build above the design files](shot:files)
 
-**Earlier owner sign-offs** below the files are historical records. They can’t authorize a submission.
+**Earlier owner sign-offs** are historical and can’t authorize a submission.
 
 ![Earlier owner sign-off shown below the filtered design files](shot:history)
 
@@ -18,25 +18,27 @@ If the package is **Locked**, select **Resolve in Checks** and inspect **Release
 
 ![Release package showing the checks that block a build](shot:blockers)
 
-Firmware runs are optional. An unresolved failed qualification blocks the package until an identical test passes or an editor records a firmware override with a reason. The failure remains in the results.
+Firmware runs are optional. A failed qualification blocks the package until an identical test passes or an editor records an override with a reason. The failure stays visible.
 
 ## 3. Build the package
 
-Once nothing known blocks it, select **Build PCBWay package**. The build runs the checks, simulation and PCBWay rules, so it can find new blockers. If only the last run blocks the package, **Recheck package** in **Release package** repeats it after your fix.
+Check **Manufacturing target** in **Checks → Release package** (**Change…** saves a new revision). Its profile and scope (**Fabrication & assembly** or **Bare board**) set files and checks.
 
-When the package is **Ready**, select **Download pcbway-submission.zip**. Read the recorded exceptions and **Excluded from assembly** list. Trace places no order.
+Once unblocked, select **Build manufacturing package**. The build runs checks, simulation and manufacturing rules and can find new blockers. If only the last run blocks it, select **Recheck package**.
+
+When the package is **Ready**, select **Download manufacturing-submission.zip**. Read recorded exceptions and **Excluded from assembly**. Trace places no order.
 
 ## 4. Record a release decision
 
-For a selected simulation warning, open **Release decisions**, choose **Decide…**, and record a reason with **Bypass once**, **Accept risk**, or **False positive**. Bypass applies to the next build only. For a failed firmware qualification, **Override…** is the only decision; enter a reason and save it. An editor or an agent with edit access can record or withdraw decisions on the current revision.
+For a selected simulation warning, open **Release decisions**, choose **Decide…**, and record a reason with **Bypass once**, **Accept risk**, or **False positive**. Bypass applies once. For a failed firmware qualification, save **Override…** with a reason. Editors and editing agents can record or withdraw decisions on the current revision.
 
 ![Release decisions showing a simulation warning and its decision choices](shot:first-article)
 
-Decisions do not turn warnings or failures into passes. Changes to the revision or relevant inputs can invalidate them. Rebuild after a decision changes, and inspect the package checklist and original results.
+Decisions keep warnings and failures visible. Changes to the revision or inputs can invalidate them. Rebuild after changes and inspect the checklist and results.
 
 ## 5. Bring back a KiCad edit
 
-On a four-layer board you can move parts and edit straight tracks and through vias in KiCad. Start with the `.kicad_pcb` from a completed check of this revision. Give your agent the edited file and ask it to use `pcb_edit_check`. Only a **ready** proposal can be saved.
+On a four-layer board, edit parts, straight tracks and through vias in KiCad using `.kicad_pcb` from a completed check. Give your agent the file to run `pcb_edit_check`. Only a **ready** proposal can be saved.
 
 ## Next
 

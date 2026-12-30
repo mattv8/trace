@@ -6,6 +6,7 @@ from html import unescape
 import pytest
 from fastapi.testclient import TestClient
 
+from tracecad.fabrication import _checklist, _firmware_reasons
 from tracecad.firmware.ledger import Ledger
 from tracecad.firmware.qualification import (
     digest,
@@ -16,11 +17,10 @@ from tracecad.firmware.qualification import (
 from tracecad.firmware.service import Lab, ledger_for
 from tracecad.firmware.work import STOPPED
 from tracecad.jobs import Jobs
-from tracecad.pcbway import _checklist, _firmware_reasons
 
 
 def test_clear_chips_pass_manufacturing_and_appear_safely(tmp_path, monkeypatch, clear_chip_library):
-    from test_pcbway import make_design, passing_garage_runs, write_artifacts
+    from test_fabrication import make_design, passing_garage_runs, write_artifacts
 
     from tracecad.manufacturing import qualify
 
@@ -36,7 +36,7 @@ def test_clear_chips_pass_manufacturing_and_appear_safely(tmp_path, monkeypatch,
     trusted = {"revision": revision, "design_sha256": digest(design), "evaluation": evaluation}
     gate = qualify(tmp_path, design, revision, [], trusted)
     assert gate["status"] == "eligible", gate["blockers"]
-    checklist = (tmp_path / "pcbway-checklist.md").read_text()
+    checklist = (tmp_path / "manufacturing-checklist.md").read_text()
     assert "## Chips accepted from KiCad's library" in checklist
     assert "Amplifier&#95;Operational" in checklist
     assert "https&#58;&#47;&#47;example&#46;com" in checklist
@@ -74,9 +74,7 @@ def simulated_board_review(monkeypatch):
 @pytest.mark.usefixtures("simulated_board_review")
 @pytest.mark.parametrize("statement", [False, True])
 def test_catalog_gate_download_stability(tmp_path, clear_chip_library, monkeypatch, statement):
-    from test_pcbway import make_design, passing_garage_runs, write_artifacts
-
-    from tracecad import worker
+    from test_fabrication import make_design
 
     design = make_design()
     design["components"][0].update(value="LM358", mpn="LM358", footprint="Package_SO:SOIC-8")
@@ -84,6 +82,58 @@ def test_catalog_gate_download_stability(tmp_path, clear_chip_library, monkeypat
     if statement:
         design["components"][0]["non_programmable"] = {
             "mpn": "LM358", "reason": "Analog amplifier", "source": "https://example.com/lm358"}
+        monkeypatch.delenv("KICAD10_SYMBOL_DIR")
+    jobs, submitted = _eligible_package(tmp_path, monkeypatch, design)
+    other = tmp_path / "new-symbols"
+    other.mkdir()
+    (other / "Amplifier_Operational.kicad_sym").write_text(
+        '(kicad_symbol_lib\n\t(symbol "LM358"\n'
+        '\t\t(property "Description" "changed")\n'
+        '\t\t(property "Datasheet" "https://example.com/changed")\n'
+        '\t\t(symbol "unit" (pin input line (name "VCC")))\n\t)\n)\n')
+    (other / "trace-library.json").write_text('{"version":"10.1.0","date":"2026-12-11"}')
+    monkeypatch.setenv("KICAD10_SYMBOL_DIR", str(other))
+    assert jobs.file("project", submitted["id"], "manufacturing-submission.zip").is_file()
+    missing = tmp_path / "missing-symbols"
+    missing.mkdir()
+    (missing / "Memory_Test.kicad_sym").write_text('(kicad_symbol_lib\n\t(symbol "LM358"\n\t)\n)')
+    monkeypatch.setenv("KICAD10_SYMBOL_DIR", str(missing))
+    if statement:
+        assert jobs.file("project", submitted["id"], "manufacturing-submission.zip").is_file()
+    else:
+        with pytest.raises(FileNotFoundError):
+            jobs.file("project", submitted["id"], "manufacturing-submission.zip")
+
+
+@pytest.mark.usefixtures("simulated_board_review")
+@pytest.mark.parametrize("change", ["target", "missing_rules_step"])
+def test_stale_gate_is_withdrawn(tmp_path, clear_chip_library, monkeypatch, change):
+    from test_fabrication import make_design
+
+    design = make_design()
+    design["components"][0].update(value="LM358", mpn="LM358", footprint="Package_SO:SOIC-8")
+    design["components"][0].pop("mcu")
+    jobs, submitted = _eligible_package(tmp_path, monkeypatch, design)
+    if change == "target":
+        design["fabrication"] = {"profile": "jlcpcb", "scope": "assembly"}
+    else:
+        job_path = tmp_path / "jobs" / "project" / submitted["id"] / "job.json"
+        job = json.loads(job_path.read_text())
+        job["gate"]["steps"] = [step for step in job["gate"]["steps"] if step["id"] != "manufacturing_rules"]
+        job_path.write_text(json.dumps(job))
+    assert jobs.get("project", submitted["id"])["gate"]["status"] != "eligible"
+    with pytest.raises(FileNotFoundError):
+        jobs.open_submission("project", submitted["id"], "manufacturing-submission.zip")
+    with pytest.raises(FileNotFoundError):
+        jobs.file("project", submitted["id"], "manufacturing-submission.zip")
+
+
+def _eligible_package(tmp_path, monkeypatch, design):
+    """Submit a manufacturing job for ``design`` and assert its gate is eligible."""
+    from test_fabrication import passing_garage_runs, write_artifacts
+
+    from tracecad import worker
+
     revision = "a" * 32
 
     class Store:
@@ -116,8 +166,6 @@ def test_catalog_gate_download_stability(tmp_path, clear_chip_library, monkeypat
         def list(self):
             return [{"name": "project"}]
 
-    if statement:
-        monkeypatch.delenv("KICAD10_SYMBOL_DIR")
     store = Store()
     monkeypatch.setattr(worker.shutil, "which", lambda _: "/bin/true")
     monkeypatch.setattr(worker, "prepare_libraries", lambda _: None)
@@ -131,26 +179,8 @@ def test_catalog_gate_download_stability(tmp_path, clear_chip_library, monkeypat
     submitted = jobs.submit("project", revision, "manufacturing")
     assert jobs.run_once()
     assert jobs.get("project", submitted["id"])["gate"]["status"] == "eligible"
-    assert jobs.file("project", submitted["id"], "pcbway-submission.zip").is_file()
-    other = tmp_path / "new-symbols"
-    other.mkdir()
-    (other / "Amplifier_Operational.kicad_sym").write_text(
-        '(kicad_symbol_lib\n\t(symbol "LM358"\n'
-        '\t\t(property "Description" "changed")\n'
-        '\t\t(property "Datasheet" "https://example.com/changed")\n'
-        '\t\t(symbol "unit" (pin input line (name "VCC")))\n\t)\n)\n')
-    (other / "trace-library.json").write_text('{"version":"10.1.0","date":"2026-12-11"}')
-    monkeypatch.setenv("KICAD10_SYMBOL_DIR", str(other))
-    assert jobs.file("project", submitted["id"], "pcbway-submission.zip").is_file()
-    missing = tmp_path / "missing-symbols"
-    missing.mkdir()
-    (missing / "Memory_Test.kicad_sym").write_text('(kicad_symbol_lib\n\t(symbol "LM358"\n\t)\n)')
-    monkeypatch.setenv("KICAD10_SYMBOL_DIR", str(missing))
-    if statement:
-        assert jobs.file("project", submitted["id"], "pcbway-submission.zip").is_file()
-    else:
-        with pytest.raises(FileNotFoundError):
-            jobs.file("project", submitted["id"], "pcbway-submission.zip")
+    assert jobs.file("project", submitted["id"], "manufacturing-submission.zip").is_file()
+    return jobs, submitted
 
 
 def test_checklist_renders_reason_as_literal_text():
@@ -194,7 +224,7 @@ def coverage(status, **extra):
 @pytest.fixture
 def manufacturing_case(tmp_path, monkeypatch):
     """A board with an ESP32 whose every other gate passes, and the binding of a firmware evaluation to it."""
-    from test_pcbway import make_design, passing_garage_runs, write_artifacts
+    from test_fabrication import make_design, passing_garage_runs, write_artifacts
 
     design = make_design()
     revision = "a" * 32
@@ -262,8 +292,8 @@ def test_untrusted_firmware_binding_blocks_manufacturing(manufacturing_case, cha
     assert gate["status"] == "blocked"
     assert firmware_step(gate)["status"] == "fail"
     assert firmware_step(gate)["detail"] == UNTRUSTED[0]
-    assert "- Blocked: the firmware qualification is not trusted" in (directory / "pcbway-checklist.md").read_text()
-    assert not (directory / "pcbway-submission.zip").exists()
+    assert "- Blocked: the firmware qualification is not trusted" in (directory / "manufacturing-checklist.md").read_text()
+    assert not (directory / "manufacturing-submission.zip").exists()
 
 
 def stop_waiting(ledger, run_id):
@@ -325,8 +355,8 @@ def test_unresolved_failed_run_blocks_manufacturing(manufacturing_case, tmp_path
     assert gate["status"] == "blocked"
     assert firmware_step(gate)["status"] == "fail"
     assert firmware_step(gate)["detail"] == f"firmware: U1: functional: {detail}"
-    assert f"\n- U1: functional: {detail}\n" in (directory / "pcbway-checklist.md").read_text()
-    assert not (directory / "pcbway-submission.zip").exists()
+    assert f"\n- U1: functional: {detail}\n" in (directory / "manufacturing-checklist.md").read_text()
+    assert not (directory / "manufacturing-submission.zip").exists()
 
 
 def test_non_mcu_does_not_require_firmware_evaluation():
@@ -334,7 +364,7 @@ def test_non_mcu_does_not_require_firmware_evaluation():
 
 
 def test_lm358_classification_allows_full_manufacturing_gate(tmp_path, monkeypatch):
-    from test_pcbway import make_design, passing_garage_runs, write_artifacts
+    from test_fabrication import make_design, passing_garage_runs, write_artifacts
 
     from tracecad.manufacturing import qualify
 
@@ -357,7 +387,7 @@ def test_lm358_classification_allows_full_manufacturing_gate(tmp_path, monkeypat
     gate = qualify(tmp_path, design, revision, [], trusted)
     assert gate["status"] == "eligible", gate["blockers"]
     assert firmware_step(gate)["status"] == "skipped"
-    checklist = (tmp_path / "pcbway-checklist.md").read_text()
+    checklist = (tmp_path / "manufacturing-checklist.md").read_text()
     assert "LM358" in checklist and statement["source"] in unescape(checklist) and "not checked" in checklist
 
 
@@ -371,15 +401,15 @@ def test_unassigned_mcu_skips_firmware_and_allows_manufacturing(manufacturing_ca
     assert gate["status"] == "eligible", gate["blockers"]
     assert firmware_step(gate)["status"] == "skipped"
     assert firmware_step(gate)["detail"] == "Optional — no failed firmware runs."
-    assert (directory / "pcbway-submission.zip").is_file()
+    assert (directory / "manufacturing-submission.zip").is_file()
     assert (directory / "firmware-qualification.json").exists() is is_bound
-    section = (directory / "pcbway-checklist.md").read_text().split("## Firmware qualification\n")[1].split("\n## ")[0]
+    section = (directory / "manufacturing-checklist.md").read_text().split("## Firmware qualification\n")[1].split("\n## ")[0]
     assert "Optional" in section and "not verified" in section
     assert "pass" not in section.lower()
 
 
 @pytest.mark.parametrize("identifier", [
-    "checks", "simulation", "firmware", "pcbway_rules", "review_package", "submission_package",
+    "checks", "simulation", "firmware", "manufacturing_rules", "review_package", "submission_package",
 ])
 def test_only_the_firmware_step_may_be_skipped(manufacturing_case, identifier):
     from tracecad.jobs import _complete_steps
@@ -403,7 +433,7 @@ def test_only_the_firmware_step_may_be_skipped(manufacturing_case, identifier):
 
 
 def test_blocked_gate_reports_board_only_features(tmp_path, monkeypatch):
-    from test_pcbway import make_design
+    from test_fabrication import make_design
 
     from tracecad.manufacturing import qualify
 
@@ -447,7 +477,7 @@ def test_current_qualified_firmware_allows_gate(tmp_path, decision):
 @pytest.mark.usefixtures("simulated_board_review")
 @pytest.mark.parametrize("decision", ["pass", "exception"])
 def test_job_archives_real_lab_decision_and_invalidates_changed_evidence(tmp_path, monkeypatch, decision):
-    from test_pcbway import make_design, passing_garage_runs, write_artifacts
+    from test_fabrication import make_design, passing_garage_runs, write_artifacts
 
     from tracecad import worker
 
@@ -522,8 +552,8 @@ def test_job_archives_real_lab_decision_and_invalidates_changed_evidence(tmp_pat
     assert result["gate"]["status"] == "eligible", result
     assert result["gate"]["firmware"]["status"] == decision
     assert next(step for step in result["gate"]["steps"] if step["id"] == "firmware")["status"] == "pass"
-    submission = jobs.file("project", submitted["id"], "pcbway-submission.zip")
-    review = jobs.file("project", submitted["id"], "pcbway-review.zip")
+    submission = jobs.file("project", submitted["id"], "manufacturing-submission.zip")
+    review = jobs.file("project", submitted["id"], "manufacturing-review.zip")
     for archive_path in (submission, review):
         with zipfile.ZipFile(archive_path) as archive:
             assert all(b"private marker" not in archive.read(name) for name in archive.namelist()
@@ -544,7 +574,7 @@ def test_job_archives_real_lab_decision_and_invalidates_changed_evidence(tmp_pat
     project_paths = ["/api/projects/project", f"/api/projects/project/revisions/{revision}"]
     for path in project_paths:
         assert client.get(path).json()["jobs"][0]["gate"]["status"] == "eligible"
-    download_path = f"/api/projects/project/jobs/{submitted['id']}/files/pcbway-submission.zip"
+    download_path = f"/api/projects/project/jobs/{submitted['id']}/files/manufacturing-submission.zip"
     assert client.get(download_path).status_code == 200
 
     run = ledger.enqueue(revision, digest(design), "U1", "functional", "qualification", "local")
@@ -558,7 +588,7 @@ def test_job_archives_real_lab_decision_and_invalidates_changed_evidence(tmp_pat
         assert result.status_code == 200
         stale = result.json()["jobs"][0]
         assert stale["gate"]["status"] == "blocked"
-        assert "pcbway-submission.zip" not in stale["files"]
+        assert "manufacturing-submission.zip" not in stale["files"]
     with pytest.raises(FileNotFoundError):
-        jobs.file("project", submitted["id"], "pcbway-submission.zip")
+        jobs.file("project", submitted["id"], "manufacturing-submission.zip")
     assert client.get(download_path).status_code == 404

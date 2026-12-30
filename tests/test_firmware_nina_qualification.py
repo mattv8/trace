@@ -5,10 +5,10 @@ import hashlib
 import pytest
 
 from tests.test_firmware_service import Store
+from tracecad.fabrication import _firmware_reasons
 from tracecad.firmware.inventory import inventory, non_programmable
 from tracecad.firmware.qualification import digest, evaluate, release_firmware_summary
 from tracecad.firmware.service import Lab, ledger_for
-from tracecad.pcbway import _firmware_reasons
 
 
 @pytest.mark.parametrize("value", [

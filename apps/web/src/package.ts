@@ -1,17 +1,51 @@
-import type { Finding, Gate, GateAction, GateBlocker, GateFailedCases, GateNativeChecks, GateSkippedGroup, GateStep, GateStepId, GateStepStatus, Job, JobTermination, Project, Release, ReleaseDecisionsView } from './types'
+import type { FabricationProfile, FabricationScope, FabricationTarget, Finding, Gate, GateAction, GateBlocker, GateFailedCases, GateNativeChecks, GateSkippedGroup, GateStep, GateStepId, GateStepStatus, Job, JobTermination, Project, Release, ReleaseDecisionsView, ResolvedFabricationTarget } from './types'
 import type { ProjectReview } from './engineeringReview'
 import type { FirmwareQualification } from './firmwareLive'
 
-const submissionFileName = 'pcbway-submission.zip'
-const firstArticleFileName = 'pcbway-first-article.zip'
-const reviewFileName = 'pcbway-review.zip'
-const packageStepIds: readonly GateStepId[] = ['checks', 'simulation', 'firmware', 'pcbway_rules', 'review_package', 'submission_package']
+export const PROFILE_LABELS: Record<FabricationProfile, string> = { generic: 'Generic', jlcpcb: 'JLCPCB', pcbway: 'PCBWay', oshpark: 'OSH Park' }
+export const SCOPE_LABELS: Record<FabricationScope, string> = { assembly: 'Fabrication & assembly', bare_board: 'Bare board' }
+export const SCOPE_ARIA_LABELS: Record<FabricationScope, string> = { assembly: 'Fabrication and assembly', bare_board: 'Bare board' }
+
+export function resolveFabricationTarget(design?: { fabrication?: FabricationTarget | null }): ResolvedFabricationTarget {
+  const target = design?.fabrication
+  return target
+    ? { profile: target.profile, scope: target.scope, vendor: target.vendor ?? null, is_default: false }
+    : { profile: 'generic', scope: 'assembly', vendor: null, is_default: true }
+}
+
+export function sameFabricationTarget(a: Pick<ResolvedFabricationTarget, 'profile' | 'scope' | 'vendor'>, b: Pick<ResolvedFabricationTarget, 'profile' | 'scope' | 'vendor'>): boolean {
+  return a.profile === b.profile && a.scope === b.scope && a.vendor === b.vendor
+}
+
+/** The vendor that labels a generic target. A named profile carries its own label, so it has none. */
+export function displayVendor(target: Pick<ResolvedFabricationTarget, 'profile' | 'vendor'>): string | null {
+  return target.profile === 'generic' && target.vendor ? target.vendor : null
+}
+
+export function fabricationSummaryItems(target: ResolvedFabricationTarget, options?: { includeDefault?: boolean }): string[] {
+  const vendor = displayVendor(target)
+  return [PROFILE_LABELS[target.profile], ...(vendor ? [vendor] : []), SCOPE_LABELS[target.scope], ...(options?.includeDefault && target.is_default ? ['Default'] : [])]
+}
+
+export function fabricationAriaSummary(target: ResolvedFabricationTarget): string {
+  const vendor = displayVendor(target)
+  return [PROFILE_LABELS[target.profile], ...(vendor ? [vendor] : []), SCOPE_ARIA_LABELS[target.scope]].join(', ')
+}
+
+export function isReservedProfileVendor(vendor: string): boolean {
+  return ['generic', 'jlcpcb', 'pcbway', 'oshpark', 'osh park'].includes(vendor.trim().toLowerCase())
+}
+
+const submissionFileName = 'manufacturing-submission.zip'
+const firstArticleFileName = 'manufacturing-first-article.zip'
+const reviewFileName = 'manufacturing-review.zip'
+const packageStepIds: readonly GateStepId[] = ['checks', 'simulation', 'firmware', 'manufacturing_rules', 'review_package', 'submission_package']
 
 const stepLabels: Record<GateStepId, string> = {
   checks: 'Checks gate',
   simulation: 'Simulation',
   firmware: 'Firmware qualification',
-  pcbway_rules: 'PCBWay rules',
+  manufacturing_rules: 'Manufacturing rules',
   review_package: 'Review package',
   submission_package: 'Submission package',
 }
@@ -118,12 +152,20 @@ export function packageStatus({ view, isStarting, isLocked }: PackageStatusInput
 
 export const PACKAGE_DISCLAIMER = 'Trace places no order. Verify the package before fabrication.'
 
+/** The note under a package: its prototype limit, and the profile it was checked against, which the vendor never confirmed. */
+export function packageDisclaimer(release: Release | undefined, target: Pick<ResolvedFabricationTarget, 'profile'>): string {
+  const prototype = release === 'first_article' ? ' Prototype only — not for production.' : ''
+  const checked = target.profile === 'generic' ? '' : ` Checked against Trace's ${PROFILE_LABELS[target.profile]} profile, not confirmed by ${PROFILE_LABELS[target.profile]}.`
+  return `${PACKAGE_DISCLAIMER}${prototype}${checked}`
+}
+
 export type DisplayStepStatus = GateStepStatus | 'missing' | 'exception'
 export type CopyState = 'idle' | 'copied' | 'failed'
 
 export interface DisplayStep { id: GateStepId; label: string; status: DisplayStepStatus; detail: string; skipped?: GateSkippedGroup[]; failedCases?: GateFailedCases }
 
 export interface PackageView {
+  fabrication?: ResolvedFabricationTarget
   state: PackageState
   release?: 'production' | 'first_article'
   exploratory?: string[]
@@ -336,6 +378,7 @@ function staleView(gate: Gate, current: string, older: boolean): PackageView {
     summary,
     jobId: gate.job_id,
     evidenceRevision: gate.revision,
+    fabrication: gate.fabrication,
     steps: displaySteps(gate),
     blockers: gate.blockers,
     submissionFiles: [],
@@ -396,7 +439,7 @@ export function packageView(project: Project): PackageView {
   const gate = job.gate
   const historical = job.revision !== project.revision
   if (!historical && (isActive(job) || (gate && isInProgress(gate)))) {
-    return { ...emptyView('running', 'Running…'), jobId: gate?.job_id ?? '', steps: gate ? displaySteps(gate) : [], evidenceRevision: gate?.revision }
+    return { ...emptyView('running', 'Running…'), jobId: gate?.job_id ?? '', steps: gate ? displaySteps(gate) : [], evidenceRevision: gate?.revision, fabrication: gate?.fabrication }
   }
   if (!gate) return historical ? notRunView(current, older) : jobWithoutGateView(job, current, older)
   if (older || hasRevisionMismatch(current, gate)) return staleView(gate, current, older)
@@ -404,7 +447,7 @@ export function packageView(project: Project): PackageView {
   const issues = evidenceIssues(job, gate)
   const release = gate.release ?? 'production'
   const missingSubmission = gate.status === 'eligible' && issues.some(item => item.code === 'submission_missing')
-  const base = { jobId: gate.job_id, evidenceRevision: gate.revision, steps: displaySteps(gate), reviewFiles: reviewFilesOf(gate), release, exploratory: gate.exploratory, excluded: gate.excluded, nativeChecks: gate.native_checks, missingSubmission, automaticGate: !!gate.release_decisions, gateDecisions: gate.release_decisions }
+  const base = { jobId: gate.job_id, evidenceRevision: gate.revision, steps: displaySteps(gate), reviewFiles: reviewFilesOf(gate), release, exploratory: gate.exploratory, excluded: gate.excluded, nativeChecks: gate.native_checks, missingSubmission, automaticGate: !!gate.release_decisions, gateDecisions: gate.release_decisions, fabrication: gate.fabrication }
   if (gate.status === 'eligible' && gate.blockers.length === 0 && issues.length === 0) {
     return {
       ...base, state: 'eligible', summary: `${release === 'first_article' ? 'First article package' : 'Package'} ready${gate.firmware?.status === 'exception' ? ' with firmware exceptions' : ''} at revision ${shortRevision(gate.revision)}`,
@@ -510,7 +553,7 @@ export function canDisclosePackageBuild({ review = null, firmware, groupedFindin
   return !hasLivePreBuildBlockers({ review, firmware, groupedFindings, decisions })
 }
 
-export type BlockerGroupId = 'kicad' | 'review' | 'simulation' | 'pcbway' | 'firmware' | 'run'
+export type BlockerGroupId = 'kicad' | 'review' | 'simulation' | 'manufacturing' | 'firmware' | 'run'
 
 interface PackageChecks {
   view: PackageView
@@ -543,7 +586,7 @@ function gateBlockerGroups({ view }: PackageChecks): BlockerGroupId[] {
     view.gateDecisions?.items.some(item => item.kind === 'simulation' && blocker.message === `simulation: ${item.title}`))
   return [
     ...(statusOf('simulation') === 'pass' || onlyLegacyEvidence('simulation') || onlyDecisions || legacyApprovalOnly(view) ? [] : ['simulation' as const]),
-    ...(['pass', 'skipped'].includes(statusOf('pcbway_rules')) || onlyLegacyEvidence('pcbway_rules') ? [] : ['pcbway' as const]),
+    ...(['pass', 'skipped'].includes(statusOf('manufacturing_rules')) || onlyLegacyEvidence('manufacturing_rules') ? [] : ['manufacturing' as const]),
   ]
 }
 
@@ -572,7 +615,7 @@ function groupsOfAction({ step, source_kind }: GateAction): BlockerGroupId[] {
   switch (step) {
     case 'checks': return source_kind === 'decision' ? [] : ['kicad']
     case 'simulation': return ['simulation']
-    case 'pcbway_rules': return ['pcbway']
+    case 'manufacturing_rules': return ['manufacturing']
     case 'firmware': return ['firmware']
     default: return []
   }
@@ -644,7 +687,7 @@ export function packageExceptionCount(view: PackageView): number {
 
 const passedStepWords: Partial<Record<GateStepId, Partial<Record<DisplayStepStatus, string>>>> = {
   simulation: { pass: 'Simulation passed' },
-  pcbway_rules: { pass: 'PCBWay rules passed' },
+  manufacturing_rules: { pass: 'Manufacturing rules passed' },
   firmware: { pass: 'Firmware runs passed, emulated', exception: 'Firmware has recorded exceptions', skipped: 'Firmware not run (optional)' },
 }
 

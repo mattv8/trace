@@ -20,7 +20,7 @@ def test_disposition_requires_a_printable_limit():
 
 
 def test_only_open_explicit_measurements_can_be_deferred():
-    design = {"components": [], "evidence": [entry(), entry("pin-review"), entry("pcbway-stackup"),
+    design = {"components": [], "evidence": [entry(), entry("pin-review"), entry("board-stackup"),
               entry("placement", disposition={"needs": "measurement", "responsible": "A", "action": "measure"}),
               entry("decision", category="decision")]}
     assert deferrals(design) == [{"id": "scope", "responsible": "Engineer",

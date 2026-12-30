@@ -111,7 +111,7 @@ def register_tools(expose, store, *, hosted: bool, upload_store: FirmwareUploadS
         """For chips this design loads no program into, pass {ref: {"reason": ..., "source": ...}}.
         The chip must already have its exact mpn; set it with schematic_apply.
         Open the datasheet first; component_lookup also asks suppliers.
-        This saves a new revision: pin and PCBWay reviews reopen, and firmware does not carry over: see firmware_reuse."""
+        This saves a new revision: pin and manufacturing reviews reopen, and firmware does not carry over: see firmware_reuse."""
         return lab.declare(name, expected, statements)
 
     @expose

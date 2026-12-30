@@ -1,13 +1,30 @@
 import { describe, expect, it } from 'vitest'
-import { canDisclosePackageBuild, copyLabel, failedRunTermination, filterRevisionGroups, groupJobFiles, hasFailedFirmware, hasLivePreBuildBlockers, historyFiles, isRetryableTermination, needsLabel, normalizeGateText, packageActions, packageBlockers, packageRunGuard, packageView, passedChecks, releaseBlockerCount, retryAdvice, revalidatePackageView, revisionFiles, stepDetail } from './package'
+import { canDisclosePackageBuild, copyLabel, displayVendor, failedRunTermination, fabricationAriaSummary, fabricationSummaryItems, filterRevisionGroups, groupJobFiles, hasFailedFirmware, hasLivePreBuildBlockers, historyFiles, isReservedProfileVendor, isRetryableTermination, needsLabel, normalizeGateText, packageActions, packageBlockers, packageDisclaimer, packageRunGuard, packageView, passedChecks, releaseBlockerCount, resolveFabricationTarget, retryAdvice, revalidatePackageView, revisionFiles, sameFabricationTarget, stepDetail } from './package'
 import type { ProjectReview, ReviewItem } from './engineeringReview'
 import type { FirmwareQualification } from './firmwareLive'
 import type { Finding, Gate, GateAction, GateStep, GateStepId, Job, JobTermination, Project, ReleaseDecisionsView } from './types'
 
+it('resolves and compares manufacturing targets and formats their summaries', () => {
+  const fallback = resolveFabricationTarget()
+  expect(fallback).toEqual({ profile: 'generic', scope: 'assembly', vendor: null, is_default: true })
+  const target = resolveFabricationTarget({ fabrication: { profile: 'generic', scope: 'bare_board', vendor: 'Eurocircuits' } })
+  expect(target.is_default).toBe(false)
+  expect(sameFabricationTarget(target, { ...target, vendor: null })).toBe(false)
+  expect(sameFabricationTarget(target, { ...target })).toBe(true)
+  expect(fabricationSummaryItems(target)).toEqual(['Generic', 'Eurocircuits', 'Bare board'])
+  expect(fabricationSummaryItems(fallback, { includeDefault: true })).toEqual(['Generic', 'Fabrication & assembly', 'Default'])
+  expect(fabricationAriaSummary(fallback)).toBe('Generic, Fabrication and assembly')
+  expect(isReservedProfileVendor(' OSH PARK ')).toBe(true)
+  expect(isReservedProfileVendor('Eurocircuits')).toBe(false)
+  for (const vendor of ['generic', 'JLCPCB', 'PCBWay', 'oshpark']) expect(isReservedProfileVendor(vendor)).toBe(true)
+  expect(resolveFabricationTarget({ fabrication: null })).toEqual(fallback)
+  expect(fabricationSummaryItems({ ...target, profile: 'jlcpcb' })).toEqual(['JLCPCB', 'Bare board'])
+})
+
 // Realistic API shape: history is newest-first, history[0] is current, project.revision is the selected one.
 const current = 'a'.repeat(40)
 const older = 'b'.repeat(40)
-const stepIds: GateStepId[] = ['checks', 'simulation', 'firmware', 'pcbway_rules', 'review_package', 'submission_package']
+const stepIds: GateStepId[] = ['checks', 'simulation', 'firmware', 'manufacturing_rules', 'review_package', 'submission_package']
 const shortCurrent = current.slice(0, 12)
 
 describe('stepDetail', () => {
@@ -54,8 +71,8 @@ function gate(overrides: Partial<Gate> = {}): Gate {
     status: 'eligible',
     steps: stepIds.map((id) => step(id)),
     blockers: [],
-    review_files: ['pcbway-review.zip', 'manifest.json'],
-    submission_files: ['pcbway-submission.zip'],
+    review_files: ['manufacturing-review.zip', 'manifest.json'],
+    submission_files: ['manufacturing-submission.zip'],
     job_id: 'job-1',
     ...overrides,
   }
@@ -68,7 +85,7 @@ function job(overrides: Partial<Job> = {}): Job {
     kind: 'manufacturing',
     status: 'ready',
     findings: [],
-    files: ['pcbway-review.zip', 'pcbway-submission.zip', 'simulation.json', 'pcbway-checklist.md'],
+    files: ['manufacturing-review.zip', 'manufacturing-submission.zip', 'simulation.json', 'manufacturing-checklist.md'],
     ...overrides,
   }
 }
@@ -98,11 +115,44 @@ function project(jobs: Job[], selected = current): Project {
   }
 }
 
+it('retains the gate target for current, running and stale views', () => {
+  const fabrication = { profile: 'oshpark' as const, scope: 'bare_board' as const, vendor: null, is_default: false }
+  const savedGate = gate({ fabrication })
+  expect(packageView(project([job({ gate: savedGate })])).fabrication).toEqual(fabrication)
+  expect(packageView(project([job({ status: 'running', gate: savedGate })])).fabrication).toEqual(fabrication)
+  expect(packageView(project([job({ revision: older, gate: { ...savedGate, revision: older } })])).fabrication).toEqual(fabrication)
+})
+
+it('keeps the gate target on a blocked view and passes is_default through', () => {
+  const fabrication = { profile: 'generic' as const, scope: 'assembly' as const, vendor: null, is_default: true }
+  const view = packageView(project([job({ gate: blockedGate({ fabrication }) })]))
+  expect(view.state).toBe('blocked')
+  expect(view.fabrication).toEqual(fabrication)
+})
+
+describe('packageDisclaimer and displayVendor', () => {
+  const base = 'Trace places no order. Verify the package before fabrication.'
+
+  it('adds the prototype limit and the checked profile, never a vendor confirmation', () => {
+    expect(packageDisclaimer(undefined, { profile: 'generic' })).toBe(base)
+    expect(packageDisclaimer('production', { profile: 'generic' })).toBe(base)
+    expect(packageDisclaimer('first_article', { profile: 'generic' })).toBe(`${base} Prototype only — not for production.`)
+    expect(packageDisclaimer('production', { profile: 'pcbway' })).toBe(`${base} Checked against Trace's PCBWay profile, not confirmed by PCBWay.`)
+    expect(packageDisclaimer('first_article', { profile: 'oshpark' })).toBe(`${base} Prototype only — not for production. Checked against Trace's OSH Park profile, not confirmed by OSH Park.`)
+  })
+
+  it('names a vendor only on a generic target', () => {
+    expect(displayVendor({ profile: 'generic', vendor: 'Acme' })).toBe('Acme')
+    expect(displayVendor({ profile: 'generic', vendor: null })).toBeNull()
+    expect(displayVendor({ profile: 'jlcpcb', vendor: 'Acme' })).toBeNull()
+  })
+})
+
 describe('first-article package', () => {
-  const archive = 'pcbway-first-article.zip'
+  const archive = 'manufacturing-first-article.zip'
   const approval = { revision: current, fingerprint: 'fingerprint', approved_by: 'owner', approved_at: '2026-01-01', deferred: [] }
   const prototypeGate = () => gate({ release: 'first_article', first_article: approval, exploratory: ['uncorrelated'], excluded: ['H1'], submission_files: [archive] } as Partial<Gate>)
-  const prototypeJob = () => job({ release: 'first_article', gate: prototypeGate(), files: ['pcbway-review.zip', archive, 'board.gbr'] } as Partial<Job>)
+  const prototypeJob = () => job({ release: 'first_article', gate: prototypeGate(), files: ['manufacturing-review.zip', archive, 'board.gbr'] } as Partial<Job>)
 
   it('permits a validated first-article archive and labels its evidence', () => {
     const source = prototypeJob()
@@ -124,15 +174,15 @@ describe('first-article package', () => {
 
   it('never exposes either archive through review or history', () => {
     const source = prototypeJob()
-    source.gate = { ...prototypeGate(), review_files: [archive, 'pcbway-submission.zip', 'pcbway-review.zip'] }
-    expect(packageView(project([source])).reviewFiles).toEqual(['pcbway-review.zip'])
+    source.gate = { ...prototypeGate(), review_files: [archive, 'manufacturing-submission.zip', 'manufacturing-review.zip'] }
+    expect(packageView(project([source])).reviewFiles).toEqual(['manufacturing-review.zip'])
     expect(historyFiles(source)).not.toContain(archive)
     expect(historyFiles(job({ files: [archive] }))).toEqual([])
     expect(revisionFiles([source], current).groups.flatMap(group => group.files.map(file => file.name))).not.toContain(archive)
   })
 
   it('never exposes prototype archives from a production gate', () => {
-    const source = job({ gate: gate({ submission_files: ['pcbway-submission.zip', archive] }), files: ['pcbway-submission.zip', archive] })
+    const source = job({ gate: gate({ submission_files: ['manufacturing-submission.zip', archive] }), files: ['manufacturing-submission.zip', archive] })
     expect(packageView(project([source])).submissionFiles).not.toContain(archive)
   })
 
@@ -146,14 +196,14 @@ describe('first-article package', () => {
   it('preserves production behavior when release fields are absent', () => {
     const view = packageView(project([job({ gate: gate() })]))
     expect(view.state).toBe('eligible')
-    expect(view.submissionFiles).toContain('pcbway-submission.zip')
+    expect(view.submissionFiles).toContain('manufacturing-submission.zip')
   })
 })
 
 describe('revision files', () => {
   it('merges newest files in run order, excludes submission files and computes source status', () => {
     const jobs = [
-      job({ id: 'new', kind: 'preview', status: 'partial', files: ['pcb.svg', 'schematic.svg', 'pcbway-submission.zip'] }),
+      job({ id: 'new', kind: 'preview', status: 'partial', files: ['pcb.svg', 'schematic.svg', 'manufacturing-submission.zip'] }),
       job({ id: 'old', kind: 'preview', status: 'failed', files: ['pcb.svg', 'board.glb', 'pcb-F_Cu.svg'] }),
     ]
     const result = revisionFiles(jobs, current)
@@ -170,7 +220,7 @@ describe('revision files', () => {
   })
 
   it('falls back to all runs of the newest revision with visible files while retaining pending', () => {
-    const jobs = [job({ status: 'running', files: ['pcbway-submission.zip'] }), job({ id: 'old1', revision: older, files: ['pcb.svg'] }), job({ id: 'old2', revision: older, files: ['schematic.svg'] })]
+    const jobs = [job({ status: 'running', files: ['manufacturing-submission.zip'] }), job({ id: 'old1', revision: older, files: ['pcb.svg'] }), job({ id: 'old2', revision: older, files: ['schematic.svg'] })]
     expect(revisionFiles(jobs, current)).toMatchObject({ revision: older, fallback: true, pending: true, groups: [{ files: [{ name: 'pcb.svg', jobId: 'old1' }, { name: 'schematic.svg', jobId: 'old2' }] }] })
     expect(revisionFiles([job({ status: 'queued', files: [] })], current)).toEqual({ revision: current, fallback: false, pending: true, groups: [], failedRuns: [] })
     expect(revisionFiles([], current)).toEqual({ revision: current, fallback: false, pending: false, groups: [], failedRuns: [] })
@@ -213,8 +263,8 @@ describe('revision files', () => {
 function blockedGate(overrides: Partial<Gate> = {}): Gate {
   return gate({
     status: 'blocked',
-    steps: stepIds.map((id) => step(id, id === 'pcbway_rules' ? { status: 'partial' } : {})),
-    blockers: [{ code: 'pcbway_gap', message: 'Missing stackup note', step: 'pcbway_rules', ref: 'U1' }],
+    steps: stepIds.map((id) => step(id, id === 'manufacturing_rules' ? { status: 'partial' } : {})),
+    blockers: [{ code: 'manufacturing_gap', message: 'Missing stackup note', step: 'manufacturing_rules', ref: 'U1' }],
     ...overrides,
   })
 }
@@ -254,7 +304,7 @@ describe('latest manufacturing job', () => {
     const view = packageView(data)
     expect(view.state).toBe('eligible')
     expect(view.jobId).toBe('job-1')
-    expect(view.submissionFiles).toEqual(['pcbway-submission.zip'])
+    expect(view.submissionFiles).toEqual(['manufacturing-submission.zip'])
   })
 
   it('ignores a newer historical finished job and keeps the current eligible result', () => {
@@ -263,7 +313,7 @@ describe('latest manufacturing job', () => {
     const view = packageView(data)
     expect(view.state).toBe('eligible')
     expect(view.jobId).toBe('job-1')
-    expect(view.submissionFiles).toEqual(['pcbway-submission.zip'])
+    expect(view.submissionFiles).toEqual(['manufacturing-submission.zip'])
   })
 
   it('shows the latest attempt for the displayed revision when it is running', () => {
@@ -282,7 +332,7 @@ describe('latest manufacturing job', () => {
     const view = packageView(project([job({ id: 'job-old', revision: older, gate: olderGate })]))
     expect(view.state).toBe('stale')
     expect(view.submissionFiles).toEqual([])
-    expect(view.reviewFiles).toEqual(['pcbway-review.zip', 'manifest.json'])
+    expect(view.reviewFiles).toEqual(['manufacturing-review.zip', 'manifest.json'])
   })
 
   it('shows the idle explanation when the newest ready job has no gate', () => {
@@ -295,14 +345,14 @@ describe('latest manufacturing job', () => {
 describe('eligibility', () => {
   it('does not count a withheld submission as another blocker', () => {
     const steps = stepIds.map(id => step(id, id === 'submission_package' ? { status: 'skipped' } : {}))
-    const view = packageView(project([job({ status: 'partial', files: ['pcbway-review.zip'], gate: blockedGate({ steps, submission_files: [] }) })]))
-    expect(view.blockers.map(item => item.code)).toEqual(['pcbway_gap'])
+    const view = packageView(project([job({ status: 'partial', files: ['manufacturing-review.zip'], gate: blockedGate({ steps, submission_files: [] }) })]))
+    expect(view.blockers.map(item => item.code)).toEqual(['manufacturing_gap'])
     expect(view.summary).toBe('Blocked')
-    expect(JSON.stringify([view.summary, view.blockers, view.actions])).not.toContain('pcbway-review.zip')
+    expect(JSON.stringify([view.summary, view.blockers, view.actions])).not.toContain('manufacturing-review.zip')
   })
 
   it('flags a missing eligible submission as inconsistent', () => {
-    const view = packageView(project([job({ files: ['pcbway-review.zip'], gate: gate() })]))
+    const view = packageView(project([job({ files: ['manufacturing-review.zip'], gate: gate() })]))
     expect(view.missingSubmission).toBe(true)
     expect(view.blockers.map(item => item.code)).toEqual(expect.arrayContaining(['submission_missing', 'ui_inconsistent_gate']))
   })
@@ -351,7 +401,7 @@ describe('eligibility', () => {
     const live = { ...snapshot, fingerprint: 'consumed', items: [{ ...item, decision: null }] }
     const qualification = { ...evidence, can_review: true } as FirmwareQualification
     expect(revalidatePackageView(data, view, { qualification, error: '' }, null)).toMatchObject({ checkingFirmware: true, submissionFiles: [] })
-    expect(revalidatePackageView(data, view, { qualification, error: '' }, live).submissionFiles).toContain('pcbway-submission.zip')
+    expect(revalidatePackageView(data, view, { qualification, error: '' }, live).submissionFiles).toContain('manufacturing-submission.zip')
     const next = { ...decision, id: 'next', job_id: null }
     const renewed = { ...live, items: [{ ...item, decision: next }], history: [decision, next] }
     expect(revalidatePackageView(data, view, { qualification, error: '' }, renewed).submissionFiles).toEqual([])
@@ -367,7 +417,7 @@ describe('eligibility', () => {
     const steps = stepIds.map(id => step(id, id === 'firmware' ? { status: 'skipped', detail: 'Optional — no failed firmware runs.' } : {}))
     const view = packageView(project([job({ gate: gate({ steps }) })]))
     expect(view.state).toBe('eligible')
-    expect(view.submissionFiles).toEqual(['pcbway-submission.zip'])
+    expect(view.submissionFiles).toEqual(['manufacturing-submission.zip'])
   })
 
   it.each(stepIds.filter(id => id !== 'firmware'))('does not accept a skipped %s step', id => {
@@ -398,7 +448,7 @@ describe('eligibility', () => {
     const view = packageView(project([job({ gate: gate() })]))
     expect(view.state).toBe('eligible')
     expect(view.summary).toBe(`Package ready at revision ${shortCurrent}`)
-    expect(view.submissionFiles).toEqual(['pcbway-submission.zip'])
+    expect(view.submissionFiles).toEqual(['manufacturing-submission.zip'])
   })
 
   it('requires a ready job', () => {
@@ -409,16 +459,16 @@ describe('eligibility', () => {
   })
 
   it('requires the submission ZIP in the job output', () => {
-    const view = packageView(project([job({ files: ['pcbway-review.zip'], gate: gate() })]))
+    const view = packageView(project([job({ files: ['manufacturing-review.zip'], gate: gate() })]))
     expect(view.state).toBe('blocked')
     expect(view.blockers.map((blocker) => blocker.code)).toContain('submission_missing')
   })
 
   it.each(['partial', 'unsupported', 'unverified', 'skipped'] as const)('blocks when the evidence step is %s', (status) => {
-    const steps = stepIds.map((id) => step(id, id === 'pcbway_rules' ? { status } : {}))
+    const steps = stepIds.map((id) => step(id, id === 'manufacturing_rules' ? { status } : {}))
     const view = packageView(project([job({ gate: gate({ steps }) })]))
     expect(view.state).toBe('blocked')
-    expect(view.blockers.map((blocker) => blocker.code)).toEqual(expect.arrayContaining(['step_pcbway_rules', 'ui_inconsistent_gate']))
+    expect(view.blockers.map((blocker) => blocker.code)).toEqual(expect.arrayContaining(['step_manufacturing_rules', 'ui_inconsistent_gate']))
     expect(view.submissionFiles).toEqual([])
   })
 
@@ -437,11 +487,11 @@ describe('eligibility', () => {
   })
 
   it('keeps the review ZIP alone and withholds submission on a blocked gate', () => {
-    const view = packageView(project([job({ gate: blockedGate({ review_files: ['pcbway-review.zip', 'pcbway-submission.zip'] }) })]))
+    const view = packageView(project([job({ gate: blockedGate({ review_files: ['manufacturing-review.zip', 'manufacturing-submission.zip'] }) })]))
     expect(view.state).toBe('blocked')
     expect(view.summary).toBe('Blocked')
     expect(view.submissionFiles).toEqual([])
-    expect(view.reviewFiles).toEqual(['pcbway-review.zip'])
+    expect(view.reviewFiles).toEqual(['manufacturing-review.zip'])
   })
 })
 
@@ -455,9 +505,9 @@ describe('guards, history and checks line', () => {
   })
 
   it('never lists the package ZIPs in job history and dedupes files', () => {
-    const eligibleJob = job({ files: ['pcbway-review.zip', 'pcbway-submission.zip', 'board.gbr', 'board.gbr'], gate: gate() })
+    const eligibleJob = job({ files: ['manufacturing-review.zip', 'manufacturing-submission.zip', 'board.gbr', 'board.gbr'], gate: gate() })
     expect(historyFiles(eligibleJob)).toEqual(['board.gbr'])
-    expect(historyFiles(job({ files: ['pcbway-submission.zip', 'pcbway-review.zip'] }))).toEqual([])
+    expect(historyFiles(job({ files: ['manufacturing-submission.zip', 'manufacturing-review.zip'] }))).toEqual([])
   })
 
   it('summarises a failed latest run on the Checks tab', () => {
@@ -526,10 +576,10 @@ describe('package blocker groups', () => {
     packageView(project([job({ gate: blockedGate({ steps, blockers, ...overrides }) })]))
 
   it('orders the active groups and leaves out what passed or is optional', () => {
-    const steps = stepIds.map(id => step(id, id === 'simulation' || id === 'firmware' ? { status: 'skipped' } : id === 'pcbway_rules' ? { status: 'fail' } : {}))
-    const view = blockedView(steps, [{ code: 'gap', message: 'Gap', step: 'pcbway_rules' }])
+    const steps = stepIds.map(id => step(id, id === 'simulation' || id === 'firmware' ? { status: 'skipped' } : id === 'manufacturing_rules' ? { status: 'fail' } : {}))
+    const view = blockedView(steps, [{ code: 'gap', message: 'Gap', step: 'manufacturing_rules' }])
     const checks = { ...noBlockers, view, review: reviewOf([reviewItem()], 'findings'), firmware: firmware('missing') }
-    expect(packageBlockers(checks)).toEqual({ groups: ['kicad', 'simulation', 'pcbway'], otherActions: [] })
+    expect(packageBlockers(checks)).toEqual({ groups: ['kicad', 'simulation', 'manufacturing'], otherActions: [] })
     expect(packageBlockers({ ...checks, firmware: firmware('fail') }).groups).toContain('firmware')
   })
 
@@ -543,7 +593,7 @@ describe('package blocker groups', () => {
     expect(releaseBlockerCount({ ...noBlockers, view, review: reviewOf([]) })).toBe(1)
     expect(releaseBlockerCount({ ...noBlockers, view: { ...view, state: 'idle' }, review: reviewOf([], 'unknown') })).toBe(1)
     expect(releaseBlockerCount({ ...live, view: { ...view, state: 'eligible' } })).toBe(1)
-    const missing = packageView(project([job({ files: ['pcbway-review.zip'], gate: gate() })]))
+    const missing = packageView(project([job({ files: ['manufacturing-review.zip'], gate: gate() })]))
     expect(releaseBlockerCount({ ...noBlockers, view: missing, review: reviewOf([]) })).toBe(1)
   })
 
@@ -571,9 +621,9 @@ describe('package blocker groups', () => {
     const steps = stepIds.map(id => step(id, id === 'firmware' ? { status: 'skipped' } : {}))
     const view = packageView(project([job({ gate: gate({ steps }) })]))
     const checks = { ...noBlockers, view, review: reviewOf([]) }
-    expect(passedChecks(checks)).toEqual(['KiCad checks clean', 'Simulation passed', 'Firmware not run (optional)', 'PCBWay rules passed'])
+    expect(passedChecks(checks)).toEqual(['KiCad checks clean', 'Simulation passed', 'Firmware not run (optional)', 'Manufacturing rules passed'])
     expect(passedChecks({ ...checks, view: { ...view, state: 'stale' } })).toEqual(['KiCad checks clean'])
-    expect(passedChecks({ ...checks, groupedFindings: [finding('error')], firmware: firmware('fail') })).toEqual(['Simulation passed', 'PCBWay rules passed'])
+    expect(passedChecks({ ...checks, groupedFindings: [finding('error')], firmware: firmware('fail') })).toEqual(['Simulation passed', 'Manufacturing rules passed'])
   })
 })
 describe('gate text', () => {

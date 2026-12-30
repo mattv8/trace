@@ -105,7 +105,7 @@ it('offers retry only for transient non-timeout termination to writable users', 
 })
 
 describe('ReviewSummary', () => {
-  const pkg: PackageView = { state: 'blocked', summary: 'Blocked', jobId: '', steps: [{ id: 'checks', label: 'Checks', status: 'fail', detail: '' }], blockers: [], submissionFiles: ['pcbway-submission.zip'], reviewFiles: [] }
+  const pkg: PackageView = { state: 'blocked', summary: 'Blocked', jobId: '', steps: [{ id: 'checks', label: 'Checks', status: 'fail', detail: '' }], blockers: [], submissionFiles: ['manufacturing-submission.zip'], reviewFiles: [] }
 
   it('shows two tabs without controls inside them', () => {
     const html = summaryHtml({ review: ready(review([item({ id: 'pin-review' })])), pkg, stage: 'package', findingCount: 4, packageProgress: { blockerCount: 2 } })

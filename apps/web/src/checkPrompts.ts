@@ -1,5 +1,5 @@
-import { legacyApprovalCause, statusWord, stepDetail, type DisplayStep } from './package'
-import type { GateAction, ReconciliationCaseStatus, SimulationPrerequisite, SimulationReconciliation } from './types'
+import { PROFILE_LABELS, SCOPE_ARIA_LABELS, displayVendor, legacyApprovalCause, statusWord, stepDetail, type DisplayStep } from './package'
+import type { GateAction, ReconciliationCaseStatus, ResolvedFabricationTarget, SimulationPrerequisite, SimulationReconciliation } from './types'
 
 const PROJECT_PLACEHOLDER = '[project]'
 const SHORT_REVISION_LENGTH = 12
@@ -66,13 +66,31 @@ export function buildSimulationPrompt(project: string, revision: string | undefi
   ].join('\n')
 }
 
-export function buildPcbwayPrompt(project: string, revision: string | undefined, step: DisplayStep, actions: GateAction[]): string {
+/** One line in double quotes; quotes inside it are escaped, so the text cannot end them. */
+function quoted(text: string): string {
+  return JSON.stringify(oneLine(text))
+}
+
+function actionLines({ action, code, evidence_id, responsible, ref, refs = [], details = [], count }: GateAction): string[] {
+  const parts = [...new Set([...(ref ? [ref] : []), ...refs])]
+  const context = [
+    `code ${code}`,
+    ...(evidence_id ? [`record ${evidence_id}`] : []),
+    ...(responsible ? [`responsible: ${responsible}`] : []),
+    ...(parts.length ? [`parts: ${parts.join(', ')}`] : []),
+    ...(count > 1 ? [`${count} times`] : []),
+  ].join('; ')
+  return [`- ${oneLine(action)} (${oneLine(context)})`, ...details.map(detail => `  - ${oneLine(detail)}`)]
+}
+
+export function buildManufacturingPrompt(project: string, revision: string | undefined, actions: GateAction[], target?: Pick<ResolvedFabricationTarget, 'profile' | 'scope' | 'vendor'>): string {
+  const vendor = target ? displayVendor(target) : null
+  const context = target ? ` (${PROFILE_LABELS[target.profile]} profile${vendor ? `, vendor ${quoted(vendor)}` : ''}, ${SCOPE_ARIA_LABELS[target.scope]})` : ''
   return [
-    `Resolve the PCBWay package blockers of my Trace project ${projectLabel(project, revision)}.`,
+    `Resolve the manufacturing rule blockers${context} of my Trace project ${projectLabel(project, revision)}.`,
     '',
-    ...bullet('Detail', stepDetail(step)),
-    ...actions.flatMap(action => bullet('Action', action.action)),
+    ...actions.flatMap(actionLines),
     '',
-    'Read project_notes and pcb_capabilities for the current revision. Investigate the listed PCBWay file blockers and correct their causes. Do not suppress checks or weaken clearances. Run pcb_validate and manufacturing_export, then ask job_status until both finish. Report any remaining blockers; do not place an order.',
+    'Read project_notes, project_review and pcb_capabilities for the current revision first. Tell me which design change closes each blocker, and make it after I agree. Don\'t suppress a check, weaken a clearance or invent an approval. Then run pcb_validate and manufacturing_export, and ask job_status until both have finished. Report what still blocks the package, and don\'t place an order.',
   ].join('\n')
 }

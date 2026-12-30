@@ -6,6 +6,7 @@ import type { useFirmwareQualification } from './FirmwareExceptions'
 import { takeRequest } from './inspectorSections'
 import { MetaRow } from './MetaRow'
 import { Package } from './Package.tsx'
+import type { PackageTargetSession } from './PackageTarget'
 import { ResizeHandle } from './ResizeHandle'
 import { designNotesBounds } from './panelSizes'
 import { useResizablePane } from './useResizablePane'
@@ -55,6 +56,8 @@ interface ChecksProps {
   /** Shows a routed path on Layout. Only the finding's own revision can be shown. */
   onShowRoute: (route: RoutedPathResult) => void
   onChooseRevision?: (revision: string) => void
+  /** The manufacturing target editor, lifted above Checks so it survives revision remounts. */
+  targetSession?: PackageTargetSession
 }
 
 const severityOrder: Record<Finding['severity'], number> = { error: 0, warning: 1, info: 2 }
@@ -117,7 +120,7 @@ export function summarizeRules(items: { finding: Finding; count: number }[]): { 
   return [...summaries.values()].sort((a, b) => severityOrder[a.severity] - severityOrder[b.severity] || b.uniqueCount - a.uniqueCount || a.code.localeCompare(b.code))
 }
 
-export function Checks({ groups, notes, revision, candidateSource, pkg, review, project, api, firmware, decisions, requestedRevision, busy, packageStarting = false, running, readOnly = false, stageRequest, initialRouteRule, onRun, onRetryKicad, onRunPackage, onDownload, onOpenLab, onSelect, onShowRoute, onChooseRevision }: ChecksProps) {
+export function Checks({ groups, notes, revision, candidateSource, pkg, review, project, api, firmware, decisions, requestedRevision, busy, packageStarting = false, running, readOnly = false, stageRequest, initialRouteRule, onRun, onRetryKicad, onRunPackage, onDownload, onOpenLab, onSelect, onShowRoute, onChooseRevision, targetSession }: ChecksProps) {
   const [chosenStage, setChosenStage] = useState<ChecksStage | null>(null)
   const stage = chosenStage ?? defaultChecksStage({ review, pkg, groupedFindings: groups, hasRouteRule: Boolean(initialRouteRule) })
   const [query, setQuery] = useState('')
@@ -179,7 +182,7 @@ export function Checks({ groups, notes, revision, candidateSource, pkg, review, 
     {candidateSource && revision && <BoardCandidatesLoader project={candidateSource.project} revision={revision} load={candidateSource.load} />}
     {stage === 'package' ? project && api && firmware && pkg && <Package project={project} api={api} firmware={firmware} view={pkg} requestedRevision={requestedRevision ?? project.revision}
       busy={packageStarting} disabled={busy} readOnly={readOnly} review={review.review} groupedFindings={groups} decisions={decisions} onRun={release => onRunPackage?.(release)}
-      onDownload={(jobId, file) => onDownload?.(jobId, file)} onSelectRef={onSelect} onOpenStage={openBlockingStage} onOpenLab={onOpenLab} />
+      onDownload={(jobId, file) => onDownload?.(jobId, file)} onSelectRef={onSelect} onOpenStage={openBlockingStage} onOpenLab={onOpenLab} targetSession={targetSession} />
     : <div id="checks-findings-panel" className="panel checks-findings-panel" role="tabpanel" aria-labelledby={`checks-stage-${stage}`}>
       <div id="checks-findings-header" className="pane-header checks-findings-header">
         {groups.length > 0 && <>

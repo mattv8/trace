@@ -96,7 +96,7 @@ def test_native_led_preview_and_fabrication(tmp_path):
     jobs = Jobs(store)
     for kind, files in [
         ("preview", ["schematic.svg", "pcb.svg", "top.png", "iso.png", "board.glb"]),
-        ("manufacturing", ["pcbway-review.zip", "board.step", "bom.csv", "position.csv"]),
+        ("manufacturing", ["manufacturing-review.zip", "board.step", "bom.csv", "position.csv"]),
     ]:
         job = jobs.submit("led-circuit", project["revision"], kind)
         assert jobs.run_once()

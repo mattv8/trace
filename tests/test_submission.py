@@ -13,8 +13,8 @@ from tracecad.store import Store
 
 def passive_design():
     decisions = [
-        "engineering-review", "pin-review", "pcbway-stackup", "pcbway-assembly",
-        "pcbway-pinout", "pcbway-footprints", "pcbway-placement-origin",
+        "engineering-review", "pin-review", "board-stackup", "assembly-process",
+        "pinout-polarity", "land-patterns", "placement-origin",
     ]
     return {
         "name": "passive-divider", "width": 40, "height": 30, "layers": 2,
@@ -266,10 +266,10 @@ def test_real_passive_submission_http_and_staleness(tmp_path):
     assert jobs.run_once()
     result = jobs.get(project["name"], job_id)
     assert result["gate"]["status"] == "eligible", result["gate"]["blockers"][:5]
-    url = f"{base}/{job_id}/files/pcbway-submission.zip"
+    url = f"{base}/{job_id}/files/manufacturing-submission.zip"
     response = client.get(url)
     assert response.status_code == 200
-    archive = store.job_dir(project["name"], job_id) / "files" / "pcbway-submission.zip"
+    archive = store.job_dir(project["name"], job_id) / "files" / "manufacturing-submission.zip"
     original = archive.read_bytes()
     archive.write_bytes(original + b"tampered")
     assert client.get(url).status_code == 404
@@ -283,8 +283,8 @@ def test_real_passive_submission_http_and_staleness(tmp_path):
     assert jobs.run_once()
     result = jobs.get(project["name"], attempt["id"])
     assert result["gate"]["status"] == "eligible", result["gate"]["blockers"]
-    assert "pcbway-submission.zip" in result["files"]
-    assert any("pcbway-footprints" in str(note) for note in result["gate"]["advisories"])
+    assert "manufacturing-submission.zip" in result["files"]
+    assert any("land-patterns" in str(note) for note in result["gate"]["advisories"])
 
 
 def _unverified(project):

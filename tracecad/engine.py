@@ -403,11 +403,35 @@ class SilkscreenText(Record):
         return self
 
 
+FabricationProfile = Literal["generic", "jlcpcb", "pcbway", "oshpark"]
+FabricationScope = Literal["assembly", "bare_board"]
+
+
+class FabricationTarget(Record):
+    profile: FabricationProfile = "generic"
+    scope: FabricationScope = "assembly"
+    vendor: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)] | None = None
+
+    @model_validator(mode="after")
+    def validate_target(self):
+        if self.vendor is not None:
+            if not self.vendor.isprintable():
+                raise ValueError("vendor must contain printable characters only")
+            if self.profile != "generic":
+                raise ValueError("vendor is allowed only for the generic profile")
+            if self.vendor.casefold() in {"generic", "jlcpcb", "pcbway", "oshpark", "osh park"}:
+                raise ValueError("choose the matching manufacturer profile instead of naming it as a generic vendor")
+        if self.profile == "oshpark" and self.scope != "bare_board":
+            raise ValueError("oshpark supports bare_board scope only")
+        return self
+
+
 class Design(Record):
     name: str = Field(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$", max_length=64)
     width: Dimension
     height: Dimension
     layers: Literal[2, 4]
+    fabrication: FabricationTarget | None = None
     simulation: SimulationTarget | None = None
     simulation_spec: SimulationSpec | None = None
     components: list[Component] = Field(min_length=1, max_length=256)
@@ -492,10 +516,13 @@ def prune_orphaned_net_widths(design: dict) -> None:
 
 
 def review_findings(data: dict) -> list[dict]:
+    from .fabrication import waived_on_bare_board
+
     findings = engineering.validate(data)
     findings.extend({"severity": "warning", "code": "open_" + entry["category"],
                      "message": entry["text"], "evidence": entry["id"]}
-                    for entry in data["evidence"] if entry["status"] == "open")
+                    for entry in data["evidence"]
+                    if entry["status"] == "open" and not waived_on_bare_board(data, entry["id"]))
     return findings
 
 

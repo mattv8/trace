@@ -17,6 +17,39 @@ test('reads and records revision-bound release decisions', async () => {
   expect(JSON.parse(fetcher.mock.lastCall![1].body)).toEqual({ expected: 'rev 1', fingerprint: 'fp', withdraw: 'decision' })
 })
 
+test('updates the manufacturing target with a normalized vendor', async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response('{"name":"board"}'))
+  vi.stubGlobal('fetch', fetcher)
+  await createApi('').updateFabrication('a/b', { expected: 'rev', profile: 'generic', scope: 'bare_board', vendor: ' Vendor ' })
+  expect(fetcher).toHaveBeenCalledWith('/api/projects/a%2Fb/fabrication', expect.objectContaining({
+    method: 'POST', body: JSON.stringify({ expected: 'rev', profile: 'generic', scope: 'bare_board', vendor: 'Vendor' }),
+  }))
+})
+
+test('sends a null vendor for a generic target whose vendor is blank or omitted', async () => {
+  const fetcher = vi.fn().mockImplementation(async () => new Response('{}'))
+  vi.stubGlobal('fetch', fetcher)
+  const api = createApi('')
+  const expected = JSON.stringify({ expected: 'rev', profile: 'generic', scope: 'assembly', vendor: null })
+  await api.updateFabrication('board', { expected: 'rev', profile: 'generic', scope: 'assembly', vendor: '   ' })
+  expect(fetcher).toHaveBeenLastCalledWith('/api/projects/board/fabrication', expect.objectContaining({ body: expected }))
+  await api.updateFabrication('board', { expected: 'rev', profile: 'generic', scope: 'assembly' })
+  expect(fetcher).toHaveBeenLastCalledWith('/api/projects/board/fabrication', expect.objectContaining({ body: expected }))
+})
+
+test('clears vendors for named profiles, forwards signals and reports conflicts', async () => {
+  const fetcher = vi.fn().mockResolvedValueOnce(new Response('{}')).mockResolvedValueOnce(new Response('{"detail":"Manufacturing target conflict"}', { status: 409 }))
+  vi.stubGlobal('fetch', fetcher)
+  const signal = new AbortController().signal
+  const api = createApi('')
+  const body = { expected: 'rev', profile: 'jlcpcb' as const, scope: 'assembly' as const, vendor: 'ignored' }
+  await api.updateFabrication('board', body, signal)
+  expect(fetcher).toHaveBeenCalledWith('/api/projects/board/fabrication', expect.objectContaining({
+    signal, body: JSON.stringify({ ...body, vendor: null }),
+  }))
+  await expect(api.updateFabrication('board', body)).rejects.toMatchObject({ status: 409, message: 'Manufacturing target conflict' })
+})
+
 test('retries a job using encoded project and job identifiers', async () => {
   const fetcher = vi.fn().mockResolvedValue(new Response('{"id":"new"}'))
   vi.stubGlobal('fetch', fetcher)

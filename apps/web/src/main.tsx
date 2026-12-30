@@ -13,6 +13,7 @@ import { useLayoutView } from './useLayoutView'
 import { escapeAction } from './inspectorSections'
 import { routeForTab } from './routedPathUi'
 import { Checks } from './Checks'
+import { usePackageTargetSession } from './PackageTarget'
 import { Notes } from './Notes'
 import { SystemNotesPage } from './SystemNotesPage'
 import { DesignTable } from './DesignTable'
@@ -91,6 +92,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const shareClosedByPoll = useRef('')
   const panelOpener = useRef<'menu' | 'share-trigger'>('menu')
   const systemNotesEscape = useRef<() => boolean>(() => false)
+  const packageTargetEscape = useRef<() => boolean>(() => false)
   const [checkingProjects, setCheckingProjects] = useState(false)
   const [onboardingOpen, setOnboardingOpen] = useState(false)
   const [autoWelcome, setAutoWelcome] = useState(false)
@@ -684,6 +686,8 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
           if (accountPanel === 'systemNotes' && systemNotesEscape.current()) return
           if (!target?.closest('input, textarea, select, [contenteditable="true"]')) closeAccountPanel()
         }
+        // The draft outlives its tab, so only a visible draft on Checks may take Escape; a hidden one must not swallow it.
+        else if (tab === 'Checks' && document.getElementById('package-target-form') !== null && packageTargetEscape.current()) return
         else if (onboardingOpen && projects.length > 0) { setOnboardingOpen(false); document.getElementById('menu-trigger')?.focus() }
         else if (tab === 'PCB' && layout.layers.length && layout.measuring) layout.stopMeasure()
         else if (tab === 'PCB' && layout.layers.length && layout.focus) layout.clearFocus()
@@ -777,6 +781,10 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const renderEnabled = canWrite && !!project && !busy && !unreachable && !!currentRevision && !historicalRevision
   const renderInactive = !renderEnabled || state === 'queued' || state === 'running'
   const refreshData = () => setRefresh((value) => value + 1)
+  // Saved at the head: the poll and the 200 response both show the newer project, so a stale poll cannot overwrite it.
+  const handleProjectUpdated = (saved: Project) => { setProject(saved); setChecksStageRequest({ stage: 'package' }); refreshData() }
+  const targetSession = usePackageTargetSession(project, api, historicalRevision, handleProjectUpdated, revision || project?.revision)
+  packageTargetEscape.current = targetSession.handleEscape
   const leftProject = (projectName: string, remainingRole: 'viewer' | 'editor' | null) => {
     if (remainingRole === null && (nameRef.current === projectName || shareClosedByPoll.current === projectName)) {
       shareClosedByPoll.current = ''
@@ -960,6 +968,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     {error && <div id="error-banner" className="banner" data-tone="error" role="alert"><span>{error}</span><button className="btn" data-variant="ghost" onClick={() => setError('')}>Dismiss</button></div>}
     {!!name && <div id="render-status-banner" className={hasRenderNotice(noticeProps) ? 'banner' : 'sr-only'} data-tone={unreachable || state === 'failed' ? 'error' : state === 'ready' ? 'warning' : 'info'} role="status"><RenderNotice {...noticeProps} /></div>}
     {authRequired && <form id="auth-form" className="banner" data-tone="info" onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); dismissAuth() } }} onSubmit={(event) => { event.preventDefault(); setToken(tokenDraft); setAuthRequired(false); setRefresh((n) => n + 1) }}><label>Bearer token <input type="password" value={tokenDraft} onChange={(e) => setTokenDraft(e.target.value)} autoComplete="off" /></label><button className="btn" data-variant="primary" type="submit">Connect</button><button className="btn" data-variant="ghost" type="button" onClick={dismissAuth}>Cancel</button></form>}
+    <span id="package-target-status" className="sr-only" aria-live="polite">{targetSession.statusMessage}</span>
     <main id="workspace" ref={workspaceRef} style={inspectorSplit.hasCustomSize ? { '--inspector-size': `${inspectorSplit.value}px` } as CSSProperties : undefined}>
       <section id="main-view" ref={mainViewRef} style={drawersSplit.hasCustomSize ? { '--drawer-size': `${drawersSplit.value}px` } as CSSProperties : undefined} data-canvas={canvasActive} aria-label={accountPanel ? accountPanelLabels[accountPanel] : showOnboarding ? projects.length ? 'Connect AI harness' : 'Welcome to Trace' : !name ? 'Projects' : `${tab} view`}>
         {!name && projects.length > 0 && <ProjectHome accountMode={!!user} noticeTone={homeNoticeTone} projects={projects} load={loadPreview} focusName={focusName} focusOnMount={focusHome && !accountPanel && !showOnboarding} onFocusConsumed={() => { setFocusName(''); setFocusHome(true) }} notice={homeNotice} hidden={!!accountPanel || showOnboarding} onUpdateRender={startProjectRender} startingRenders={startingHomeRenders} queuedRenders={queuedHomeRenders} renderErrors={homeRenderErrors} renderAnnouncement={homeRenderAnnouncement} unreachable={unreachable} />}
@@ -998,6 +1007,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
             api={api}
             firmware={firmware}
             decisions={decisions}
+            targetSession={targetSession}
             requestedRevision={revision || project.revision}
             busy={busy}
             packageStarting={startingKind === 'manufacturing'}

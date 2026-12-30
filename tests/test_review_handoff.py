@@ -200,3 +200,25 @@ def test_handoff_lists_kicad_violations_under_their_counts():
         "  - DRC: and 3 more",
         "  - Schematic parity warning `lib_footprint_mismatch`: Net &lt;b> ## Forged",
     ]
+
+
+def test_handoff_names_a_changed_manufacturing_target():
+    changes = {"added": [], "removed": [], "changed": [], "other": ["fabrication"], "generated": False}
+    review = {"revision": "c" * 32, "kicad": {"state": "unknown", "job_id": None, "problems": []},
+              "package": {"state": "not_run", "output": None, "firmware": None, "blockers": []},
+              "items": [{"id": "board-stackup", "label": "Board stackup", "state": "open", "why": "reopened",
+                         "resolution": {"revision": "a" * 32, "changes": changes}, "history_complete": True,
+                         "disposition": None, "findings": [], "record": None}]}
+    assert ("Reopened, last resolved in `aaaaaaaaaaaa`: `board-stackup`. Since then also manufacturing target."
+            in handoff("board", review))
+
+
+def test_handoff_groups_manufacturer_questions_under_their_heading():
+    review = {"revision": "rev", "kicad": {"state": "unknown", "job_id": None, "problems": []},
+              "package": {"state": "not_run", "output": None, "firmware": None, "blockers": []},
+              "items": [{"id": "stackup-quote", "label": "Stackup quote", "state": "open", "why": "not_resolved",
+                         "history_complete": True, "resolution": None, "findings": [], "record": None,
+                         "disposition": {"needs": "vendor", "responsible": "Lee",
+                                         "action": "Ask the manufacturer which stackup it can build"}}]}
+    text = handoff("board", review)
+    assert "### Needs a manufacturer answer\n- `stackup-quote` (Lee)" in text

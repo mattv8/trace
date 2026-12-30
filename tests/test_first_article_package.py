@@ -2,9 +2,9 @@ import json
 import zipfile
 
 import pytest
-from test_pcbway import REVISION, make_design, write_artifacts
+from test_fabrication import REVISION, make_design, write_artifacts
 
-from tracecad import manufacturing, pcbway
+from tracecad import fabrication, manufacturing
 
 
 @pytest.fixture
@@ -13,6 +13,7 @@ def first_article_case(tmp_path, monkeypatch):
     write_artifacts(tmp_path, design)
     report = json.loads((tmp_path / "simulation.json").read_text())
     monkeypatch.setattr("tracecad.qualification.simulate", lambda *_: report)
+    monkeypatch.setattr(fabrication, "_firmware_reasons", lambda *args, **kwargs: [])
     approval = {
         "revision": REVISION, "fingerprint": "a" * 64,
         "approved_by": "owner", "approved_at": "2026-01-01T00:00:00Z", "deferred": [],
@@ -24,10 +25,10 @@ def test_first_article_package_is_distinct_and_verifiable(first_article_case):
     directory, design, approval = first_article_case
     gate = manufacturing.qualify(directory, design, REVISION, [], first_article=approval)
     assert gate["status"] == "eligible", gate["blockers"]
-    assert gate["submission_files"] == ["pcbway-first-article.zip"]
-    assert not (directory / "pcbway-submission.zip").exists()
-    with zipfile.ZipFile(directory / "pcbway-first-article.zip") as archive:
-        assert "first article" in archive.read("pcbway-checklist.md").decode().lower()
+    assert gate["submission_files"] == ["manufacturing-first-article.zip"]
+    assert not (directory / "manufacturing-submission.zip").exists()
+    with zipfile.ZipFile(directory / "manufacturing-first-article.zip") as archive:
+        assert "first article" in archive.read("manufacturing-checklist.md").decode().lower()
     manufacturing.verify_first_article(directory, design, REVISION, gate)
     (directory / "simulation.json").write_text("{}")
     with pytest.raises(ValueError):
@@ -43,11 +44,11 @@ def test_first_article_blockers_never_leave_archive(first_article_case, monkeypa
     elif change == "finding":
         findings.append({"severity": "error", "code": "drc", "message": "failed"})
     else:
-        monkeypatch.setattr(pcbway, "_firmware_reasons", lambda *args, **kwargs: ["firmware: missing"])
-    (directory / "pcbway-first-article.zip").write_text("stale")
+        monkeypatch.setattr(fabrication, "_firmware_reasons", lambda *args, **kwargs: ["firmware: missing"])
+    (directory / "manufacturing-first-article.zip").write_text("stale")
     gate = manufacturing.qualify(directory, design, REVISION, findings, first_article=approval)
     assert gate["status"] == "blocked"
-    assert not (directory / "pcbway-first-article.zip").exists()
+    assert not (directory / "manufacturing-first-article.zip").exists()
 
 
 def test_only_structurally_associated_open_measurements_are_deferred(first_article_case, monkeypatch):
@@ -61,17 +62,17 @@ def test_only_structurally_associated_open_measurements_are_deferred(first_artic
     })
     approval["deferred"] = deferrals(design)
     report = json.loads((directory / "simulation.json").read_text())
-    report["design_sha256"] = pcbway.design_digest(design)
+    report["design_sha256"] = fabrication.design_digest(design)
     monkeypatch.setattr("tracecad.qualification.simulate", lambda *_: report)
     finding = {"severity": "warning", "code": "open_task", "evidence": "scope", "message": "Open"}
     gate = manufacturing.qualify(directory, design, REVISION, [finding], first_article=approval)
     assert gate["status"] == "eligible", gate["blockers"]
-    assert "Measure startup" in (directory / "pcbway-checklist.md").read_text()
+    assert "Measure startup" in (directory / "manufacturing-checklist.md").read_text()
     gate = manufacturing.qualify(directory, design, REVISION,
                                  [{k: v for k, v in finding.items() if k != "evidence"}],
                                  first_article=approval)
     assert gate["status"] == "blocked"
-    assert not (directory / "pcbway-first-article.zip").exists()
+    assert not (directory / "manufacturing-first-article.zip").exists()
 
 
 def test_general_release_uses_separate_first_article_evaluator(first_article_case, monkeypatch):

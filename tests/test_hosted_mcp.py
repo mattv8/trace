@@ -44,6 +44,7 @@ def test_silkscreen_requires_write_capability():
     from tracecad.identity.tool_policy import HOSTED_TOOLS
 
     assert HOSTED_TOOLS["pcb_silkscreen"] == "write"
+    assert HOSTED_TOOLS["pcb_fabrication"] == "write"
     assert not any("sign_off" in name for name in HOSTED_TOOLS)
 
 
@@ -162,6 +163,11 @@ def test_system_notes_http_and_hosted_mcp_are_account_scoped(identity_db, tmp_pa
         assert browser.post("/api/projects/led-circuit/members",
                             json={"email": "bob@example.com", "role": "viewer"}, headers=headers).status_code == 200
         assert bob_browser.get("/api/projects/led-circuit").status_code == 200
+        revision = bob_browser.get("/api/projects/led-circuit").json()["revision"]
+        denied = bob_browser.post("/api/projects/led-circuit/fabrication", json={
+            "expected": revision, "profile": "jlcpcb", "scope": "assembly",
+        })
+        assert denied.status_code == 403
         review_url = "/api/projects/led-circuit/review"
         assert bob_browser.get(review_url).status_code == 200
         assert TestClient(app, base_url="http://localhost").get(review_url).status_code == 401

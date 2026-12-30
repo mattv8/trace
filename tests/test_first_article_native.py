@@ -90,20 +90,20 @@ def test_native_first_article_separates_installation_and_built_board_work(tmp_pa
     prototype = jobs.get(name, job_id)
     assert prototype["gate"]["status"] == "eligible", prototype["gate"]["blockers"]
     assert prototype["gate"]["excluded"] == ["FID1", "H1", "TP1"]
-    url = f"{base}/jobs/{job_id}/files/pcbway-first-article.zip"
+    url = f"{base}/jobs/{job_id}/files/manufacturing-first-article.zip"
     assert client.get(url.replace("first-article", "submission")).status_code == 404
     download = client.get(url)
     assert download.status_code == 200
     with zipfile.ZipFile(io.BytesIO(download.content)) as archive:
         names = archive.namelist()
         assert any("silkscreen" in name.lower() for name in names)
-        assert "first article" in archive.read("pcbway-checklist.md").decode().lower()
+        assert "first article" in archive.read("manufacturing-checklist.md").decode().lower()
         assert json.loads(archive.read("first-article.json"))["approval"] == proposal
-        for filename in ("pcbway-bom.csv", "pcbway-cpl.csv"):
+        for filename in ("bom.csv", "positions.csv"):
             rows = list(csv.reader(io.StringIO(archive.read(filename).decode())))
             refs = {ref.strip() for row in rows[1:] for ref in row[0].split(",")}
             assert refs == {"R1", "R2", "R3"}
-            if filename == "pcbway-bom.csv":
+            if filename == "bom.csv":
                 assert any("Project:divider" in row for row in rows)
     approval_path.unlink()
     assert client.get(url).status_code == 404

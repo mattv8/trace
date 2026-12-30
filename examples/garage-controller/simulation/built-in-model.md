@@ -22,7 +22,7 @@ report records each corner's ngspice version and integration method.
 
 Both scenarios count toward the 27-run suite at 20 V / 100 mA and at
 12, 20 and 30 V / 500 mA. An interrupted pulse or failed continuity check
-blocks PCBWay submission. Older packages without the required runs and
+blocks manufacturing submission. Older packages without the required runs and
 checks cannot establish eligibility. The original buck-divider circuit
 still fails: its delayed PR1 decision lets the rail fall to about 1.3 V
 and cuts the nominal 250 ms command to about 101 ms of contact closure.
