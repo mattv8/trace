@@ -61,10 +61,10 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#account-github-choice`, `#account-github-result`,
   `#admin-github-requests` and `#admin-github-request-list`.
 - Lab ids: `#lab-part-switch`, `#lab-firmware-part`, `#lab-circuit-part`, `#lab-new-simulation`,
-  `#lab-result-list`, `#lab-older-results`, `#lab-about-model`, `#firmware-run-list`,
+  `#lab-result-list`, `#lab-current-results`, `#lab-older-results`, `#lab-about-model`, `#firmware-run-list`,
   `#firmware-older-runs`, `#firmware-run-detail`, `#lab-io`, `#lab-board`, `#firmware-serial`,
   `#firmware-gpio-lanes`, `#firmware-readout`, `#firmware-run-list-items`,
-  `#lab-firmware-evidence`, `#lab-firmware-records`, `#lab-header`, `#lab-firmware-bench`,
+  `#lab-firmware-evidence`, `#lab-firmware-records`, `#lab-firmware-bench`,
   `#lab-firmware-instrument`, `#lab-firmware-idle`, `#lab-circuit-sidebar`, `#lab-result-header`,
   `#lab-firmware-devices`, `#firmware-run-columns`.
 - Route hooks: `#route-details`, `#route-supply-details`, `#route-return-details`, `[data-route-rule]`, `[data-route-summary]`, `[data-route-action]`,
@@ -74,13 +74,17 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `[data-bench-purpose]`, `[data-result-purpose]`, `[data-lab-purpose-notice]`,
   `#lab-device-provenance` and `[data-device-provenance]`. Device pins and controls: `[data-device-pins]`,
   `[data-device-pin]`, `[data-device-controls]` and `[data-device-control]`.
-- Result header: `#lab-result-header` holds the one line `.lab-result-line` (`#lab-run-summary`, a live region;
-  `#lab-run-details-toggle`, "Run details", with the count of model corrections; `#lab-run-stress`, a single dot badge
+- Result header: `#lab-result-header` holds one `.lab-result-line`: `#lab-run-summary` (a live region, the
+  source and age), `#lab-run-details-toggle` (a `.btn[data-variant='link']` "Run details" link button that shows the
+  counts of model corrections and neutral parameter notes and opens **Run details** in `#inspector`), and `#lab-run-stress`, a single dot badge
   reading `N stress limit(s) exceeded` in `fail` tone or else `N stress limit(s) not verified` in `warning` tone,
-  absent when every advisory is within its limit). Below it stand in full
-  `[data-lab-purpose-notice]`, `#lab-fault-replay`, the server's adjustments, `#lab-diagnostics` (notes that are not about a model in general),
-  the generator and the stimulus. `#lab-run-details` (closed at first) holds `.kv` facts, `#lab-model-corrections`,
-  `#lab-comparison` and `#lab-limitations` ("All limitations (n)", `#lab-limitations-list`). An unavailable run opens it.
+  absent when every advisory is within its limit. Below it stand in full the compact one-line `.lab-notice` for
+  `[data-lab-purpose-notice="diagnostic"]` and the server's adjustments (`Server adjusted: ...`), the `#lab-fault-replay`
+  warning banner (`.banner[data-tone="warning"]`), the actionable `#lab-diagnostics` (warnings such as `outside_published`,
+  missing and unknown range bases, and every non-`PARAMETER_RANGE` code), the generator and the stimulus. An unavailable run
+  shows its inline open `#lab-limitations` here. `#inspector-lab-run` (**Run details**, Lab → Circuit only) holds `#lab-run-details`:
+  `.kv` facts, `#lab-model-corrections`, `#lab-comparison`, grouped `#lab-parameter-notes`, `#lab-limitations` for runs that are not
+  unavailable (`#lab-limitations-list`), and `#lab-device-provenance`.
 - Checks: `#lab-checks` is the section with its heading; general circuits have the table `#lab-checks-table` (Check,
   Value, Allowed, Margin, Requirement), built-in circuits keep rows. `[data-check-name]` stays on every check.
 - Component stress: `#lab-stress-advisories` is a sibling `.panel` below `#lab-checks`, labelled by
@@ -202,7 +206,7 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   Run checks are promoted to `#firmware-checks`.
 - Field ids. Strip: `#field-strip`, `#field-name`, `#field-legend`, `#field-play`, `#field-time`,
   `#field-peak`, `#field-status`, `#field-show`, `#field-announce`. Inspector sections, each a
-  native `details` with `data-inspector-section`, in this order: `#inspector-simulation` (`#inspector-run`, a select;
+  native `details` with `data-inspector-section`, in this order: `#inspector-lab-run` (Lab → Circuit only, **Run details**, `#lab-run-details`), `#inspector-simulation` (`#inspector-run`, a select;
   `#field-show-lab`), `#inspector-visualization` (`#visualization-shown`, the quantities, the marks, then `#field-opacity`,
   `#field-slice`, `#field-scale`), `#inspector-places`, `#inspector-impedance`, `#inspector-connections`, `#field-validity`
   (Validity and stack; `#field-limit`, `#field-limit-change`), `#route-details` (open by default when a route is active),
@@ -389,7 +393,6 @@ No fallback values inside `var()`.
   Each count badge has `aria-hidden="true"` and accompanying `.sr-only` text, ", N runs" or ", N results".
   `#lab-part-switch:empty` is hidden. At 720–1023px and at 719px and below,
   `#view-tabs:has(#lab-part-switch)` adapts without clipping.
-  `#lab-header` holds only the circuit model name, when Circuit is selected and the label exists.
   The active tab is `--color-tab-active` with strong text
   and a link-coloured icon: neutral, not a solid accent, because the accent is kept for actions.
 - Tool rail: `.icon-btn[data-size='lg']` buttons, the first BOM. Objects and View drawers stack
@@ -397,12 +400,13 @@ No fallback values inside `var()`.
   `.icon-btn`. Only the lists scroll.
 - Inspect in project views: `#inspector` on `--color-panel`, a flex column. Only the body under its
   `.pane-header` scrolls (`scrollbar-gutter: stable`). Sections are native `details`, each with an `h2` in its
-  `summary`, in this order: Simulation, Visualization, Places, Impedance of a net, Connections, Validity and stack
+  `summary`, in this order: Run details (Lab → Circuit only, first), Simulation, Visualization, Places, Impedance of a net, Connections, Validity and stack
   (Layout and 3D View only), component, net, Status, Project, Revisions. Inspector and the `I` shortcut
   work on every tab, including Lab; the shortcut ignores `.lab-serial-terminal, .xterm`.
   Each folds on its own; until a person
   decides, all are open except Connections and Validity, and Status, Project and Revisions are open only without a simulation
-  and without a selected component. Decisions are kept under `trace-inspector-sections`. A folded section says its
+  and without a selected component. On Lab → Circuit, Run details (open by default) counts as `hasSimulation`, so Status, Project and Revisions fold by default.
+  Decisions are kept under `trace-inspector-sections`. A folded section says its
   value (`.inspector-section-value`), with an ellipsis where there is no room. A problem is never cut off, such as a failed check,
   fields that failed or nets without a value: it takes another line.
   "Project" (`#project-details`) holds the facts
@@ -539,9 +543,11 @@ button for its form.
   opaque (`--color-editor`). The `data-reflow='cards'` variant becomes cards on phones and its
   header may use `--color-widget`. Give each cell after the first a `data-label` for its card label.
 - Sort: a `summary` in its `th`, labelled `Sort <Column>`, with an arrow on the sorted column.
-- Lists: `.list-row`, with `aria-pressed`, `aria-current` or `.selected` for the current row. A row of the Lab result
-  list takes two lines: the title, then its badges at the start and its source and age at the end. The list has no
-  "Simulated" badge.
+- Lists: `.list-row`, with `aria-pressed`, `aria-current` or `.selected` for the current row. Lab results are `.record`
+  cards in `#lab-result-list`, both `#lab-current-results` and the older revisions. Open runs under `#lab-result-list`
+  and campaigns get matching flat cards, while `#firmware-run-list` stays flat. A campaign card keeps its cases as
+  plain list lines. A Lab result card takes two lines: the title, then its badges at the start and its source and age at the end.
+  Truncate the source before line two wraps. Tag fills inside `.record` are opaque. The list has no "Simulated" badge.
 - Findings are rows of `#finding-table` (`.data-table`); on phones CSS reflows them into cards.
 - Files puts `#files-package-card` above the design files of the viewed revision, merged from its runs and
   grouped by purpose. A group heading names a failed source status. There is no job picker. The card has one state tag
@@ -705,8 +711,9 @@ button for its form.
   the picture stays and the legend bar is hatched, with a note.
 - The sentence at Connections names up to two of them. With more it counts them, and "Show" opens the list, also when
   nothing in it can be changed.
-- Corrections to a model stand in full in Run details, and their number on `#lab-run-details-toggle`. The note on unverified
-  models stands there too, because the status tag says it already. Every other note concerns this run: it stays in view in
+- Model corrections and neutral parameter notes stand in full in **Run details** (`#inspector-lab-run`), and their counts
+  show on `#lab-run-details-toggle`. The note on unverified models stands there too, because the status tag says it already.
+  Warnings (`Outside published range`, missing or unknown basis) and every other note concern this run: they stay in view in
   full, in `#lab-diagnostics`, also with a code nobody knows yet.
 - Gold pad rings: up to 12 pads that can be probed all have one. On a denser board only pads with a channel, both
   ends of the shown place, pads of the part or net the person chose, and the pad under the pointer or
@@ -770,7 +777,8 @@ hold layout only; delete a leftover control rule rather than out-specify it.
 - Focus: `:focus-visible` is a 2px `--color-focus` outline, inset 2px so a scroller never clips it.
   Around link buttons and primary ones it is outside, or it would run through the letters.
   `.project-render-update:focus-visible .badge` also has an outside focus ring.
-  `.lab-serial-terminal:focus-visible` uses an outside ring with `outline-offset: 2px`.
+  `.lab-serial-terminal:focus-visible` uses an outside ring with `outline-offset: 2px`. Lab result cards (`.lab-result-row`)
+  also use an outside ring with `outline-offset: 1px`, so the light-mode focus ring stays distinct from the selected card border.
 - Contrast: text, status words and focus meet WCAG AA (4.5:1 text, 3:1 non-text). This is why the
   dark focus ring is `#3794ff` and light success and error are darker.
 - Known gaps: the close and add buttons still sit inside `role="tablist"` (deferred, because the

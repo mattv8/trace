@@ -4,7 +4,7 @@ Lab results describe a model under the selected conditions. They are simulations
 
 ## 1. Inspect a simulation
 
-In **Lab → Circuit**, select a result under **Simulation results**. The line above the board names its testbench and corner and counts its checks. Read these and the model limitations under **Run details** first. A completed run doesn’t make failed or unknown checks pass.
+In **Lab → Circuit**, select a result under **Simulation results**. The line above the board names its testbench and corner and counts its checks. Read any warnings or notices above the board first. Then select **Run details** to open the engine, model corrections, parameter notes and model limitations in **Inspect**. A completed run doesn’t make failed or unknown checks pass.
 
 Companion bench results carry a **Diagnostic** tag and do not affect production eligibility. For current and charge checks, read the direction shown before interpreting a sign.
 
