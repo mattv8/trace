@@ -73,8 +73,10 @@ ONBOARDING_GUIDANCE = (
     "Edits require the current head revision as expected; after saving, queue preview_generate or pcb_validate, "
     "poll job_status through completion, and call preview_open for the browser URL. "
     "A new revision starts without firmware: after your last change, copy it with firmware_reuse. "
-    "Firmware emulation is optional: chips without firmware or tests do not block manufacturing, but an unresolved failed "
-    "run does. Use firmware_chips to see what is still open, and component_lookup to find documentation before declaring programmability. "
+    "Firmware emulation is optional; a failed qualification run blocks release unless overridden. "
+    "Check firmware_chips and component_lookup before declaring programmability. "
+    "For automatic releases, editors can inspect release_decisions, use release_decide with a reason for an eligible "
+    "override or waiver, or release_withdraw. Never invent evidence or place orders. "
     "Keep test firmware and deliberate failures out of the user's project: use one scratch project, reuse it instead of "
     "creating more, and say in its notes that it is scratch. When you are done, archive it with project_archive if that "
     "tool is listed, and name it in your report. "
@@ -269,6 +271,30 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None, upload_sto
         instructions. Save dispositions with project_evidence. Before the first export, project_required is set and
         profile_required is null; accepts_sources lists where each accepted constraint came from."""
         return review.read(store, jobs, name, revision)
+
+    @expose
+    def release_decisions(name: str, revision: str | None = None) -> dict:
+        """Read eligible release decision items and their history for a revision."""
+        from . import release_decisions as decisions
+
+        return decisions.read(jobs, name, revision)
+
+    @expose
+    def release_decide(name: str, expected: str, fingerprint: str, item_id: str,
+                       kind: Literal["bypass", "risk", "false_positive", "override"], reason: str) -> dict:
+        """Record a decision on a current release_decisions item: override for a failed firmware qualification,
+        bypass (next build), risk or false_positive for a simulation warning. Supply the current revision, fingerprint
+        and reason. Takes effect immediately and keeps the original result."""
+        from . import release_decisions as decisions
+
+        return decisions.decide(jobs, name, expected, fingerprint, item_id, kind, reason, agent=True)
+
+    @expose
+    def release_withdraw(name: str, expected: str, fingerprint: str, withdraw: str) -> dict:
+        """Withdraw a release decision at the current fingerprint."""
+        from . import release_decisions as decisions
+
+        return decisions.withdraw(jobs, name, expected, fingerprint, withdraw, agent=True)
 
     @expose
     def project_notes(name: str, limit: int = 20, search: str = "") -> dict:

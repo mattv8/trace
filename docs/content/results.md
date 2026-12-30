@@ -6,7 +6,7 @@ Lab results describe a model under the selected conditions. They are simulations
 
 In **Lab → Circuit**, select a result under **Simulation results**. The line above the board names its testbench and corner and counts its checks. Read these and the model limitations under **Run details** first. A completed run doesn’t make failed or unknown checks pass.
 
-Companion bench results carry a **Diagnostic** tag and never gate sign-off. For current and charge checks, read the direction shown before interpreting a sign.
+Companion bench results carry a **Diagnostic** tag and do not affect production eligibility. For current and charge checks, read the direction shown before interpreting a sign.
 
 In **Lab checks**, read **Requirement** beside a failure. **Assumed limit** means a declared target, not a confirmed limit, and it still counts as a failure. Here the converter gives 4.203 V against a 4.9 V minimum. Older results may only name the requirement.
 

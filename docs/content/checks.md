@@ -4,7 +4,7 @@ Find out which connections or parts need attention on the selected revision, and
 
 ## 1. Run checks
 
-Select **Checks**. Three tabs keep separate results: **KiCad checks**, **Engineering review** and **Release package**. Trace opens the tab that needs attention first, and the number beside **Checks** counts what is open.
+Select **Checks**. The two tabs show **KiCad checks** and **Release package**. The badge counts release blockers, including eligible exceptions that still need a decision. Engineering notes do not count.
 
 Open **KiCad checks** and select **Run checks**. The table lists every finding, including Trace’s own design checks, so it can have rows while KiCad is **Clean**. Choose a rule under **All rules** to narrow it.
 
@@ -14,11 +14,11 @@ If a transient KiCad stop shows **Run checks again**, select it to rerun. Any ti
 
 ## 2. Follow up
 
-For example, `generic_symbols` means Trace drew the pins as passive. Ask your agent to compare the pin numbers and types with the datasheet, then rerun the checks after any change. Parts with sourced `pin_roles` also get checks for driver conflicts and undriven inputs. A `pin_driver_uncertain` warning is closed by a pin review in **Engineering review**.
+For example, `generic_symbols` means Trace drew the pins as passive. Compare the pins with the datasheet, then rerun checks after any change. For parts with sourced `pin_roles`, driver conflicts and undriven inputs are errors. A `pin_driver_uncertain` warning is advisory. Check the enable signals and record any findings in the project evidence.
 
 For a `routed_path` finding, read the **Supply route** and **Return path** summary. When available, select **Show route ↗** to inspect the highlighted path on Layout.
 
-**Engineering review** shows what closes each open item and has a prompt for your agent. See [Review engineering warnings](/docs/review/).
+Expand **Engineering notes** to see the recorded context for this revision. See [Review engineering warnings](/docs/review/).
 
 ## 3. Review a proposed edit
 
@@ -30,7 +30,9 @@ Ask the agent to resolve partial or failed checks before applying the edit. Afte
 
 ## 4. See what blocks the package
 
-Open **Release package**. It lists only what still blocks the build, with a button or prompt for the next step. A blocker with a saved engineering decision shows its action, the person responsible and any limit. **Release package** shows `Lab: X of Y match` with an **Exploratory** tag beside a skipped qualification. If a package step stops at its time limit under server load, it advises **Recheck package** once the server is idle. **Post-build bench checks** can list exploratory simulations still open. A prototype approval accepts them open, but an exploratory simulation never counts as qualification. [Download project files](/docs/files/) explains the build.
+Open **Release package** to see automatic checks, blockers and any release decisions. If qualification was skipped, **Exploratory** Lab matches show which cases you have tried. They don’t replace the required runs. If a step timed out under server load, select **Recheck package** once the server is idle.
+
+An editor or editing agent can record a reason for an eligible exception. The original result remains visible. [Download project files](/docs/files/) explains the build.
 
 ## Next
 

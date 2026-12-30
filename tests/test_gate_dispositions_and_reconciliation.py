@@ -1,8 +1,11 @@
 import json
+import shutil
 import sqlite3
 import zlib
 from types import SimpleNamespace
 
+import pytest
+from test_pcbway import write_artifacts
 from test_sim_gate import approval, base_design, packaged_design
 
 from tracecad import engineering, lab_results, manufacturing, review
@@ -83,6 +86,85 @@ def _save_result(store, revision, settings, compiled, *, purpose="release", chec
     lab_results.remember(store, "board", revision, "page", json.dumps(report))
 
 
+def test_automatic_reconciliation_does_not_require_operator_policy(tmp_path, monkeypatch):
+    from tracecad.lab_reconciliation import reconcile_release_simulation
+
+    monkeypatch.delenv("TRACE_SIM_APPROVALS", raising=False)
+    design = packaged_design()
+    result = reconcile_release_simulation(_store(tmp_path), "board", design, "rev")
+    assert result["operator_policy_state"] == "missing"
+    assert not any(row["id"].startswith("operator-") for row in result["prerequisites"])
+    assert result["qualification_state"] == "not_run"
+    paths = {row["id"]: row for row in result["release_paths"]}
+    assert "required" not in paths["operator_approval"]["production"].lower()
+    assert "required" not in paths["model_characterization"]["production"].lower()
+
+
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+def test_passing_solver_matrix_with_undecided_warning_is_blocked_but_qualified(tmp_path):
+    from tracecad.lab_reconciliation import reconcile_release_simulation
+
+    design = packaged_design("tps3808g01", parameters={"release_delay": 0.04})
+    directory = tmp_path / "artifacts"
+    write_artifacts(directory, design)
+    gate = manufacturing.qualify(directory, design, "a" * 32, [])
+    report = json.loads((directory / "simulation.json").read_text())
+    step = next(row for row in gate["steps"] if row["id"] == "simulation")
+    assert report["qualification_state"] == "ran"
+    assert report["passed"] is True
+    assert report["runs"] and all(run["passed"] for run in report["runs"])
+    assert any(item["kind"] == "simulation" and item["decision"] is None
+               for item in gate["release_decisions"]["items"])
+    assert gate["status"] == "blocked"
+    assert step["status"] == "fail"
+    assert step["qualification_status"] == "pass"
+    store = _store(tmp_path)
+    result = reconcile_release_simulation(store, "board", design, "a" * 32, gate)
+    assert result["qualification_state"] == "ran"
+    assert result["qualification_status"] == "pass"
+    assert result["qualification_failed"] == 0
+    stale = reconcile_release_simulation(store, "board", design, "b" * 32, gate)
+    assert stale["qualification_status"] == "not_run"
+
+
+@pytest.mark.parametrize(("state", "runs", "outcome"), [
+    ("ran", [{"passed": False, "settings": {"bench": "dc"}}], "failed"),
+    ("not_run", [], "not_run"),
+])
+def test_general_gate_preserves_failed_and_not_run_outcomes(tmp_path, monkeypatch, state, runs, outcome):
+    from tracecad import qualification as legacy_qualification
+    from tracecad.lab_reconciliation import reconcile_release_simulation
+
+    design = base_design()
+    directory = tmp_path / "artifacts"
+    write_artifacts(directory, design)
+    report = {"qualification_state": state, "passed": False, "blockers": ["simulation unavailable"], "runs": runs}
+    monkeypatch.setattr(legacy_qualification, "simulate", lambda *_: report)
+    gate = manufacturing.qualify(directory, design, "rev", [])
+    step = next(row for row in gate["steps"] if row["id"] == "simulation")
+    assert gate["status"] == "blocked"
+    assert step["qualification_status"] == outcome
+    result = reconcile_release_simulation(_store(tmp_path), "board", design, "rev", gate)
+    assert result["qualification_status"] == outcome
+    assert result["qualification_state"] == state
+    if runs:
+        assert result["failed_cases"] == ["dc/nominal"]
+
+
+def test_automatic_reconciliation_ignores_obsolete_skipped_policy_causes(tmp_path, monkeypatch):
+    from tracecad.lab_reconciliation import reconcile_release_simulation
+
+    monkeypatch.delenv("TRACE_SIM_APPROVALS", raising=False)
+    design = base_design()
+    gate = {"revision": "rev", "steps": [{"id": "simulation", "status": "skipped", "skipped": [
+        {"cause": "No operator approval matches this design revision.", "cases": ["dc/nominal"]},
+        {"cause": "The engineering review is missing or names no source.", "cases": ["dc/nominal"]},
+    ]}]}
+    result = reconcile_release_simulation(_store(tmp_path), "board", design, "rev", gate)
+    assert not {row["id"] for row in result["prerequisites"]} & {"operator-approval", "engineering-review"}
+    assert result["qualification_state"] == "not_run"
+
+
 def test_reconciliation_reports_lab_passes_separately_from_skipped_gate(tmp_path, monkeypatch):
     from tracecad.lab_reconciliation import reconcile_release_simulation
 
@@ -93,7 +175,7 @@ def test_reconciliation_reports_lab_passes_separately_from_skipped_gate(tmp_path
     _save_result(store, revision, {"bench": "dc"}, compiled)
     _save_result(store, revision, {"bench": "dc"}, compiled, purpose="diagnostic")
     monkeypatch.delenv("TRACE_SIM_APPROVALS", raising=False)
-    gate = {"revision": revision, "steps": [{"id": "simulation", "status": "skipped",
+    gate = {"revision": revision, "release": "first_article", "steps": [{"id": "simulation", "status": "skipped",
              "skipped": [{"cause": "The engineering review is missing or names no source.", "cases": ["dc/nominal"]}]}]}
     result = reconcile_release_simulation(store, "board", design, revision, gate)
     assert result["lab_matched_pass"] == 1
@@ -116,7 +198,8 @@ def test_first_article_requires_model_limits_and_matching_operator_policy(tmp_pa
     policy = tmp_path / "policy.json"
     policy.write_text("[]")
     monkeypatch.setenv("TRACE_SIM_APPROVALS", str(policy))
-    result = reconcile_release_simulation(_store(tmp_path), "board", design, "rev")
+    result = reconcile_release_simulation(_store(tmp_path), "board", design, "rev",
+                                          {"revision": "rev", "release": "first_article"})
     prerequisites = {row["id"]: row for row in result["prerequisites"]}
     assert result["operator_policy_state"] == "configured"
     assert prerequisites["operator-approval"]["applies_to"] == "both"
@@ -191,7 +274,7 @@ def test_matching_policy_waives_only_operator_characterization_on_first_article(
     path.write_text(json.dumps([approval(design)]))
     path.chmod(0o600)
     monkeypatch.setenv("TRACE_SIM_APPROVALS", str(path))
-    gate = {"revision": "rev", "steps": [{"id": "simulation", "status": "skipped",
+    gate = {"revision": "rev", "release": "first_article", "steps": [{"id": "simulation", "status": "skipped",
             "skipped": [{"cause": "Packaged models without a characterization in the operator's approval: U7.",
                          "cases": ["dc/nominal"]}]}]}
     result = reconcile_release_simulation(_store(tmp_path), "board", design, "rev", gate)
@@ -202,8 +285,9 @@ def test_matching_policy_waives_only_operator_characterization_on_first_article(
 
 
 def _qualified_gate(design: dict, revision: str) -> dict:
-    report = qualification.qualify(design, revision)
-    return {"revision": revision, "steps": [{"id": "simulation", "status": "skipped", "skipped": report["skipped"]}]}
+    report = qualification.qualify_first_article(design, revision)
+    return {"revision": revision, "release": "first_article",
+            "steps": [{"id": "simulation", "status": "skipped", "skipped": report["skipped"]}]}
 
 
 def _policy(tmp_path, monkeypatch, approvals: list[dict]) -> None:
@@ -390,3 +474,14 @@ def test_qualification_summary_only_uses_matching_revision(tmp_path, monkeypatch
     unmatched = reconcile_release_simulation(store, "board", design, "other", gate)
     assert unmatched["qualification_state"] == "not_run"
     assert unmatched["qualification_failed"] == 0
+
+
+@pytest.mark.parametrize(("outcome", "state"), [("failed", "ran"), ("not_run", "not_run")])
+def test_explicit_qualification_outcome_is_independent_of_gate_status(tmp_path, outcome, state):
+    from tracecad.lab_reconciliation import reconcile_release_simulation
+
+    gate = {"revision": "rev", "steps": [{"id": "simulation", "status": "fail",
+                                           "qualification_status": outcome}]}
+    result = reconcile_release_simulation(_store(tmp_path), "board", base_design(), "rev", gate)
+    assert result["qualification_status"] == outcome
+    assert result["qualification_state"] == state

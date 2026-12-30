@@ -18,7 +18,7 @@ Scroll to **Checks**. Here the firmware drove GPIO27 low about 349 ms after powe
 
 ![Five passing checks with GPIO27’s uncertainty ending before observation](shot:firmware-checks)
 
-A failed qualification run blocks the PCB package until an identical test passes, even after you replace the firmware. Missing or unfinished tests don’t block it, and the package checklist says that the firmware is not verified.
+A failed qualification run blocks the PCB package until an identical test passes or an editor records an override with a reason, even after you replace the firmware. An override leaves the failure visible. Missing or unfinished tests don’t block it, and the package checklist says that the firmware is not verified.
 
 After a design change, ask your agent to reuse the firmware on the new revision. It can also reuse firmware from another project with the same owner. Scenarios with mismatched pins are skipped and reported.
 

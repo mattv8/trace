@@ -115,16 +115,18 @@ def _approval_matches(design: dict, policy: str) -> bool:
         return False
 
 
-def _prerequisites(design: dict, policy: str, skipped: list, names: list[str]) -> list[dict]:
+def _prerequisites(design: dict, policy: str, skipped: list, names: list[str], *, legacy: bool) -> list[dict]:
     grouped = {}
     try:
-        preflight = qualification.preflight(design).get("blockers", [])
+        preflight = (qualification._prototype_static(design)[0] if legacy
+                     else qualification.preflight(design).get("blockers", []))
     except (ValueError, TypeError, KeyError, OSError):
         preflight = ["Simulation prerequisites need attention."]
     causes = [(cause, names) for cause in preflight if isinstance(cause, str)]
-    if not _approval_matches(design, policy):
+    if legacy and not _approval_matches(design, policy):
         causes.append((_NO_MATCH, names))
-    causes.extend((row.get("cause", ""), row.get("cases", names)) for row in skipped if isinstance(row, dict))
+    if legacy:
+        causes.extend((row.get("cause", ""), row.get("cases", names)) for row in skipped if isinstance(row, dict))
     for cause, affected in causes:
         identifier, summary, actor, applies = _prerequisite_kind(str(cause), policy)
         entry = grouped.setdefault(identifier, {"id": identifier, "cause": summary, "cases": [],
@@ -142,14 +144,14 @@ def _release_paths(policy: str) -> list[dict]:
         {"id": "kicad_checks", "label": "KiCad checks", "applies_to": "both",
          "first_article": "Required.", "production": "Required."},
         {"id": "engineering_review", "label": "Engineering review", "applies_to": "both",
-         "first_article": "Required for non-deferred items.", "production": "Required for non-deferred items."},
+         "first_article": "Required for non-deferred items.", "production": "Advisory engineering context."},
         {"id": "built_board_measurements", "label": "Built-board measurements", "applies_to": "production_only",
-         "first_article": "Deferred to post-build bench checks with owner approval.", "production": "Required before package."},
+         "first_article": "Deferred to post-build bench checks with owner approval.", "production": "Not required for package; hardware remains unverified."},
         {"id": "model_characterization", "label": "Model characterization", "applies_to": "both",
          "first_article": "Design operating limits and temperature are required; operator characterization records may be deferred with owner approval and matching operator approval.",
-         "production": "Design operating limits and operator characterization records are required."},
+         "production": "Independent characterization is advisory; model and simulation limits still apply."},
         {"id": "operator_approval", "label": "Operator approval", "applies_to": "both",
-         "first_article": "A matching operator approval is required.", "production": "A matching operator approval is required.",
+         "first_article": "A matching operator approval is required.", "production": "No operator approval is needed.",
          "operator_policy_state": policy},
     ]
 
@@ -210,16 +212,22 @@ def reconcile_release_simulation(store, name: str, design: dict, revision: str, 
         gate = None
     step = next((row for row in (gate or {}).get("steps", []) if row.get("id") == "simulation"), None)
     skipped = step.get("skipped", []) if step else []
-    ran = step is not None and step.get("status") != "skipped"
+    qualification_status = step.get("qualification_status") if step else None
+    if qualification_status not in ("pass", "failed", "not_run"):
+        qualification_status = (("pass" if step.get("status") == "pass" else "failed")
+                                if step and step.get("status") != "skipped" else "not_run")
+    ran = qualification_status != "not_run"
     failed = step.get("failed_cases", {}) if step else {}
     result.update(available=True, release_cases_total=len(inventory),
                   qualification_state="ran" if ran else "not_run",
-                  qualification_status=("pass" if step.get("status") == "pass" else "failed") if ran else "not_run",
+                  qualification_status=qualification_status,
                   qualification_skipped=len({name for row in skipped for name in row.get("cases", [])}) if skipped
                   else (0 if ran else len(inventory)),
                   qualification_failed=failed.get("failed", 0), failed_cases=failed.get("cases", []),
                   changed_benches=_changed_benches(store, name, design, revision),
-                  prerequisites=_prerequisites(design, policy, skipped, names), release_paths=_release_paths(policy))
+                  prerequisites=_prerequisites(design, policy, skipped, names,
+                                               legacy=bool(gate and gate.get("release") == "first_article")),
+                  release_paths=_release_paths(policy))
     try:
         entries = lab_results.list_results(store, name)
         result["unretained_results_count"] = _unretained(store, name)

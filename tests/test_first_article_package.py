@@ -13,7 +13,6 @@ def first_article_case(tmp_path, monkeypatch):
     write_artifacts(tmp_path, design)
     report = json.loads((tmp_path / "simulation.json").read_text())
     monkeypatch.setattr("tracecad.qualification.simulate", lambda *_: report)
-    monkeypatch.setattr(pcbway, "_firmware_reasons", lambda *args: [])
     approval = {
         "revision": REVISION, "fingerprint": "a" * 64,
         "approved_by": "owner", "approved_at": "2026-01-01T00:00:00Z", "deferred": [],
@@ -44,7 +43,7 @@ def test_first_article_blockers_never_leave_archive(first_article_case, monkeypa
     elif change == "finding":
         findings.append({"severity": "error", "code": "drc", "message": "failed"})
     else:
-        monkeypatch.setattr(pcbway, "_firmware_reasons", lambda *args: ["firmware: missing"])
+        monkeypatch.setattr(pcbway, "_firmware_reasons", lambda *args, **kwargs: ["firmware: missing"])
     (directory / "pcbway-first-article.zip").write_text("stale")
     gate = manufacturing.qualify(directory, design, REVISION, findings, first_article=approval)
     assert gate["status"] == "blocked"

@@ -11,12 +11,10 @@ The engineering review also reports `release_coverage` warnings identifying
 release benches whose coverage was reduced. Companion diagnostic runs do not
 gate manufacturing; review the package blockers before ordering.
 
-Open **Checks → Release package** on the current revision. It lists what
-blocks the package and hides the build until those items are resolved. Then
-select **Build PCBWay package**, here or in **Files**. The build can find
-more blockers, because some records are required only once the gate has run.
-**Review N required items** opens the engineering review, which can hold more
-open items than the package needs.
+Open **Checks → Release package** on the current revision. Select **Build
+PCBWay package**, here or in **Files**. The build runs the production checks
+and can find additional blockers. Open engineering review items and historical
+sign-offs are context, not production gates.
 If nothing but the last run blocks the package, **Recheck package** repeats it.
 With MCP, call `manufacturing_export(name, revision)`, then
 `job_status(name, id)` using the returned job ID. An agent can start it while
@@ -32,107 +30,65 @@ items are open. Read the gate and the findings before choosing any files.
    model brings its own qualification. That of the controller example runs
    ngspice at three corners; see [buck-model.md](buck-model.md) for its limits.
    The LED example currently has a partial model. For a design with
-   `simulation_spec`, the blockers name what the design still lacks, even
-   before an operator approval exists.
+   `simulation_spec`, the blockers name what the design still lacks.
 3. Compare the BOM, manufacturer part numbers, fitted quantities and placement
    against the assembly drawing. Confirm the stackup, copper weights, finish,
    tolerances, slots, assembly sides and sourcing choices with
-   [PCBWay](https://www.pcbway.com/capabilities.html). Record the decisions
-   and sources in project evidence. The required IDs are `pcbway-stackup`,
-   `pcbway-assembly`, `pcbway-pinout`, `pcbway-footprints` and
-   `pcbway-placement-origin`. The gate lists these records in
-   `required_evidence`, each marked satisfied or not. A package built by an
-   older Trace release has no such list; build it again. **Checks →
-   Engineering review** and the MCP tool `project_review` show every open item
-   with what can close it. For `pcbway-placement-origin`, confirm the assembler
+   [PCBWay](https://www.pcbway.com/capabilities.html). Record useful decisions
+   and sources in project evidence. **Checks → Engineering notes** and
+   `project_review` show advisory records. For placement origin, confirm the assembler
    accepts KiCad footprint origins in `Mid X` and `Mid Y`. An axial resistor's
    origin, for example, can be pad 1 rather than the body center. Generated
-   passive schematic pins require a separate `pin-review` against datasheets.
+   passive schematic pins do not verify the maker’s pin functions.
    For a design with `simulation_spec`, the findings also name pads that the
-   design does not list, up to 30 per part. This review has to check all of
-   them too. Recording an intended no-connect with an empty net removes its
-   finding, not the review.
-4. Run the package job again after editing evidence. Each edit creates a new
-   revision. Changes outside the evidence list reopen the engineering, pin
-   and PCBWay reviews. Changes to the design's `notes` do not reopen them.
-   Recheck the edited design before resolving them.
+   design does not list, up to 30 per part. Check them too. Recording an
+   intended no-connect with an empty net removes its finding.
+4. Run the package job again after editing the design or evidence. Each edit
+   creates a new revision.
    If a job fails before it can export files, inspect the job error.
    Otherwise, read `pcbway-checklist.md`. The job also writes
    `pcbway-review.zip` for inspection. `job_status` lists it, but the web app
    does not offer it, because it is not a submission.
-5. Only a current, eligible job provides `pcbway-submission.zip` for independent
-   operator review. **Files** and **Release package** then show **Ready** and
+5. Only a current, eligible job provides `pcbway-submission.zip`.
+   **Files** and **Release package** then show **Ready** and
    the download. Verify `SHA256SUMS.txt`, inspect the Gerbers and drill
    data in a separate viewer, and overlay placement on the fabrication outline.
    All three use the top-left board origin in millimetres, positive Y upward.
    Confirm rotation and polarity with the assembler. Trace places no order.
 
-## Required evidence before export
+## Evidence rules before export
 
 Each engineering review item reports where its requirement comes from.
 `project_required` is true when a design rule requires the item. `profile_required`
 is true when the package profile requires it, and `null` until the first export,
 because the profile is not evaluated before then. `required` combines the two.
+These fields describe the evidence record, not automatic production eligibility.
 `accepts_sources` lists which sources can satisfy the item, in order: `project_rule`,
 `circuit_model`, `built_in` and `profile`. Before the first export, the profile's
 category limits still apply, for example `pcbway-placement-origin` accepts only a
 decision. Trace registers no built-in record for `pcbway-*` IDs, so record them
 in project evidence.
 
-## First article
+## Release decisions and legacy first articles
 
-There is one **Build PCBWay package** button and no release to choose. The
-page builds a first article, a package for a prototype only, when a check
-needs the built board or when an operator-approved simulation uses a model
-without a physical characterization. **Post-build bench checks** then appears
-in **Checks → Release package**, and the project owner has to approve it before
-the build. Until then **Check package** runs the production gate on the same
-revision, so you can find other blockers before anyone approves. It cannot
-release the prototype. Otherwise the page builds the production package. The MCP tool
-`manufacturing_export` always builds the production package.
+Production is the default for the web app, API and MCP. Required checks,
+artifact integrity and required simulation runs must pass; a decision cannot
+waive their failures. Selected simulation warnings can be recorded as **Bypass
+once** for the next build, **Accept risk**, or **False positive**. An unresolved
+firmware qualification failure can only be overridden. An editor or editing
+agent records a reason; no second approval is required. The original result,
+decision and attribution remain in the package. A changed revision or relevant
+inputs can invalidate a decision, and a decision can be withdrawn.
 
-After upgrading from single sign-off, rebuild old packages with matching
-web and worker versions. Prior sign-offs remain in job history but do not
-authorize a download under either release policy. Existing `risk` notes
-remain part of their records.
+Use `release_decisions`, `release_decide` and `release_withdraw` through MCP
+to inspect, record and withdraw decisions. Rebuild a package after its decisions
+change. Historical sign-offs do not authorize a production download.
 
-A measurement at the installation is due before ordering. A measurement that
-needs the built board can be proposed with `project_evidence`:
-
-```json
-{"id":"startup-voltage","category":"task","status":"open",
- "text":"Check startup on the first assembly",
- "disposition":{"needs":"built-board","responsible":"Bench engineer",
-                "action":"Scope TP1 during power-up","limit":"Peak below 3.6 V"}}
-```
-
-Only a signed-in project owner can approve the displayed deferrals and
-exploratory simulations, with **Review approval…** and **Approve prototype
-build**. There is no approval by shared token or MCP.
-The approval covers the revision, firmware evidence and exploratory model
-list. A new revision, changed evidence or a newer package attempt invalidates
-the previous download. The owner must review a changed proposal again.
-
-ERC, DRC, parity, failed firmware runs, sourcing, pin mapping, footprint, stackup,
-assembly, placement, decisions and installation measurements still count.
-For a general simulation the operator must review the exact design, models,
-effects, ports, solver and compiled inputs. A packaged model without a
-physical characterization can run as exploratory for this release only.
-Every required run and assertion still has to pass.
-
-The prototype ZIP is `pcbway-first-article.zip`. Read its checklist and
-`first-article.json` before making a first board. The corresponding tasks
-stay open. Replace each with a sourced, resolved `measurement` of the same
-ID and an explicit `result` of `pass` or `fail`. A failed measurement blocks
-release until a new measurement with new evidence passes. Deleting the
-record or restoring an older snapshot cannot settle it.
-
-Before approval you can correct a draft or move a test to an installation
-measurement. Once approved, each deferred test stays with the project.
-Changing the hardware reopens a passing first-board measurement. Repeat
-the test and cite a fresh capture for the changed board. An older passing
-capture cannot clear a later failure, even on the same board. Editing
-notes alone does not invalidate the measurement.
+Legacy first-article builds remain an explicit compatibility path, not the
+default production flow. Their prototype-only archive is
+`pcbway-first-article.zip`, with `first-article.json` and its checklist.
+Keep historical records and measurements; neither a simulation nor an
+emulation is a physical measurement.
 
 ## Geometry and assembly
 
@@ -214,9 +170,9 @@ Firmware qualification is optional. A chip without a statement, a
 microcontroller without firmware and a missing or unfinished test do not block
 the package. An unresolved failed qualification run does, also when its
 firmware is no longer assigned. **Release package** then shows a **Firmware**
-card with the failed runs, a prompt and **Open Firmware Lab →**. An identical
-passing test clears the failure. A qualification that Trace cannot match to the
-current revision blocks too.
+card with the failed runs and **Open Firmware Lab →**. An identical passing
+test clears the failure; an editor or editing agent can instead record an
+override with a reason. The failed result remains visible.
 
 With nothing qualified and nothing failed, the gate step `firmware` is
 `skipped`, never `pass`. **Release package** then says **Firmware not run
@@ -286,8 +242,8 @@ may use them, whatever its name. They are checked on every save:
 
 A rule can name a part that does not exist; the design then gets a finding,
 unless the rule only asks for no connection.
-Rules only add findings, and each such finding blocks the manufacturing
-package. A design whose circuit is one of the Lab's circuit models gets the
+Rules add findings; errors and structural failures can block the manufacturing
+package, while evidence records provide context. A design whose circuit is one of the Lab's circuit models gets the
 evidence rules of that model's example too, with or without rules of its own.
 If a change makes the circuit differ from the model, Trace saves the model's
 evidence rules with the design, so that they stay in force. If the design has
@@ -334,9 +290,9 @@ sourced roles do not remove it, so `pin-review` still applies.
 
 ## Passive circuit targets
 
-For a design with `simulation_spec`, follow the [general simulation review
-contract](simulation.md#qualification). A general design needs independent
-operator evidence; a successful Lab run cannot enable a submission download.
+For a design with `simulation_spec`, follow the [simulation qualification
+contract](simulation.md#qualification). The worker reruns the required matrix;
+a standalone Lab run cannot substitute for the package checks.
 The worker also compares the generated board's pad assignments to the design.
 
 For a legacy resistor/capacitor network, set `simulation` in `design.json`.
@@ -347,6 +303,5 @@ This example expects 2.4–2.6 V at `OUT` after 10 ms with a 5 V supply:
 ```
 
 The worker checks ngspice operating point, DC sweep and transient results.
-The target applies to the final transient sample. Record a sourced, resolved
-`engineering-review` decision for the network and its limits. The gate checks
-the presence of evidence; the reviewer must verify the sources and conclusions.
+The target applies to the final transient sample. Record sources and review the
+network and its limits independently where appropriate.

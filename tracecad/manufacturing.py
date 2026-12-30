@@ -97,9 +97,12 @@ def _native_checks(directory: Path, findings: list[dict]) -> dict:
                 return unknown
         if any(drc[key] != parity[key] for key in ("violations", "unconnected_items", "schematic_parity")):
             return unknown
-        erc_count = len(list(report_findings(erc)))
-        drc_count = len(list(report_findings(drc)))
-        parity_count = len(list(report_findings({"schematic_parity": parity["schematic_parity"]})))
+        def count(report):
+            return sum(row["severity"] != "info" for row in report_findings(report))
+
+        erc_count = count(erc)
+        drc_count = count(drc)
+        parity_count = count({"schematic_parity": parity["schematic_parity"]})
         list(report_findings(parity))
         counts = erc_count, drc_count - parity_count, parity_count
         return {"state": "findings" if any(counts) else "clean",
@@ -181,8 +184,20 @@ def _actions(blockers: list[dict], design: dict, required: list[dict], findings:
     return enriched, list(actions.values())
 
 
+def decision_reasons(decisions: dict | None) -> list[str]:
+    """Return the simulation warnings that have no recorded decision."""
+    if decisions is None:
+        return []
+    items = decisions.get("items") if isinstance(decisions, dict) else None
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        return ["simulation: release decisions are invalid"]
+    return [f"simulation: {item.get('title') or item.get('id', 'warning')}"
+            for item in items if item.get("kind") == "simulation" and not item.get("decision")]
+
+
 def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
-            firmware: dict | None = None, *, first_article: dict | None = None) -> dict:
+            firmware: dict | None = None, *, first_article: dict | None = None,
+            decisions: dict | None = None) -> dict:
     """Produce review evidence even when the simulation or a fabrication check fails."""
     from .pcbway import (
         _evidence_reason,
@@ -197,6 +212,11 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
     (directory / SUBMISSION).unlink(missing_ok=True)
     (directory / FIRST_ARTICLE_SUBMISSION).unlink(missing_ok=True)
     prototype = first_article is not None
+    if not prototype and decisions is None:
+        from .sim.qualification import release_warnings
+        decisions = {"revision": revision, "items": [
+            {**warning, "decision": None} for warning in release_warnings(design)
+        ], "history": []}
     selected_findings = findings
     exploratory = []
     approval_reasons = []
@@ -222,21 +242,32 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
         report = qualify_first_article(design, revision)
     else:
         report = simulate(design, revision)
+        if report.get("excluded_studies"):
+            selected_findings = [*selected_findings, *(
+                {"severity": "warning", "code": "excluded_study",
+                 "message": f"Exploratory study {study} is outside the release matrix and was not qualified."}
+                for study in report["excluded_studies"]
+            )]
     (directory / "simulation.json").write_text(json.dumps(report, allow_nan=False, indent=2) + "\n")
     native_checks = _native_checks(directory, selected_findings)
-    if _has_native_reports(directory) and native_checks["state"] == "unknown":
+    if native_checks["state"] == "unknown" and (not prototype or _has_native_reports(directory)):
         selected_findings = [*selected_findings, {
             "severity": "error", "code": "native_checks_unavailable",
             "message": "Native KiCad ERC, DRC, and parity reports are incomplete or inconsistent.",
         }]
+    elif not prototype and native_checks["state"] == "findings":
+        selected_findings = [*selected_findings, {
+            "severity": "error", "code": "native_checks_failed",
+            "message": "KiCad reported ERC, DRC or schematic parity findings.",
+        }]
     safe_approval = first_article if isinstance(first_article, dict) else {}
     reasons = prepare(directory, design, revision, selected_findings, report=report, firmware=firmware,
-                      first_article=safe_approval if prototype else None,
-                      exploratory=exploratory, approval_reasons=approval_reasons)
-    firmware_reasons = _firmware_reasons(design, revision, firmware)
+                       first_article=safe_approval if prototype else None,
+                       exploratory=exploratory, approval_reasons=approval_reasons, decisions=decisions)
+    firmware_reasons = _firmware_reasons(design, revision, firmware, decisions=decisions)
     finding_reasons = set(reasons)
-    unresolved = [f for f in selected_findings if f["severity"] == "error"
-                  or f"finding {f['code']}: {f['message']}" in finding_reasons]
+    unresolved = [f for f in selected_findings
+                  if f"finding {f['code']}: {f['message']}" in finding_reasons]
     checks = [f for f in unresolved if finding_step(f) == "checks"]
     coverage = [f for f in unresolved if finding_step(f) == "simulation"]
     covered = {f"finding {f['code']}: {f['message']}" for f in unresolved}
@@ -269,10 +300,14 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
             blockers.append({"code": "missing_evidence", "message": "Incomplete submission evidence.",
                              "step": "submission_package"})
     blockers, actions = _actions(blockers, design, required, selected_findings)
+    advisory_findings = [dict(finding, step=finding_step(finding)) for finding in selected_findings
+                         if finding.get("severity") == "warning" and finding not in unresolved]
+    advisories, advisory_actions = _actions(advisory_findings, design, required, selected_findings)
     findings.extend({"severity": "warning", "code": item["code"], "message": item["message"]}
                     for item in blockers if item["step"] != "checks" and item["code"] != "release_coverage")
-    findings.append({"severity": "warning", "code": "review_required",
-                     "message": "Independent fabrication and assembly review required. No order placed."})
+    if prototype:
+        findings.append({"severity": "warning", "code": "review_required",
+                         "message": "First article only. No order placed."})
     package_review(directory, findings)
     steps = [
         ("checks", "Checks gate", not checks),
@@ -287,6 +322,11 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
                     for key, label, ok in steps]
     simulation_step = next(step for step in step_details if step["id"] == "simulation")
     runs = report.get("runs", [])
+    if design.get("simulation_spec") is not None:
+        simulation_step["qualification_status"] = (
+            ("pass" if report.get("passed") is True else "failed")
+            if report.get("qualification_state") == "ran" else "not_run"
+        )
     if report.get("qualification_state") == "not_run" and report.get("skipped") and not runs:
         simulation_step.update(status="skipped", skipped=report.get("skipped", []))
     elif report.get("qualification_state") == "ran" and not simulation_passed:
@@ -294,6 +334,8 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
                   for run in runs if not run.get("passed")]
         simulation_step["failed_cases"] = {"failed": len(failed), "total": len(runs), "cases": failed}
     firmware_step = next(step for step in step_details if step["id"] == "firmware")
+    if not firmware_reasons and _firmware_summary(design, revision, firmware)["status"] == "fail":
+        firmware_step["detail"] = "Recorded firmware failures have release decisions; the original results remain failed."
     if not firmware_reasons and _firmware_summary(design, revision, firmware)["status"] == "skipped":
         firmware_step.update(status="skipped", detail="Optional — no failed firmware runs.")
     submission_step = next(step for step in step_details if step["id"] == "submission_package")
@@ -305,13 +347,16 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
         "simulation_sha256": _digest(directory / "simulation.json"),
         "firmware": firmware.get("evaluation") if isinstance(firmware, dict) else None,
         "firmware_binding": firmware,
+        **({"release_decisions": decisions} if not prototype else {}),
         "steps": step_details,
         "blockers": blockers,
         "actions": actions,
+        "advisories": advisories,
+        "advisory_actions": advisory_actions,
         "native_checks": native_checks,
         "excluded": sorted(component["ref"] for component in design.get("components", [])
                            if component.get("assembly") == "board-only"),
-        "required_evidence": required,
+        "required_evidence": required if prototype else [],
         "review_files": ["pcbway-review.zip", "simulation.json", "pcbway-checklist.md", "manifest.json"]
                         + (["firmware-qualification.json"] if firmware is not None else []),
         "submission_files": [submission_name] if eligible else [],

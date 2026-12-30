@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Icon, capitalizeWord } from './EditorShell'
-import { PACKAGE_DISCLAIMER, blockerCountText, currentRevision, filterRevisionGroups, packageStatus, packageStatusBadges, retryAdvice, revisionFiles } from './package'
+import { PACKAGE_DISCLAIMER, blockerCountText, currentRevision, filterRevisionGroups, packageExceptionCount, packageStatus, packageStatusBadges, retryAdvice, revisionFiles } from './package'
 import { terminationReason } from './engineeringReview'
 import type { PackageView } from './package'
 import type { Project, Release } from './types'
@@ -18,8 +18,6 @@ type PackageCardProps = {
   canBuildPackage?: boolean
   /** Shown beside Locked; it does not decide whether the package is locked. */
   openBlockerCount?: number
-  requiresFirstArticle?: boolean
-  firstArticleApproved?: boolean
   onOpenChecks?: (stage?: 'kicad' | 'review' | 'package') => void
   onRunPackage?: (release: Release) => void | Promise<boolean>
   onDownload: (jobId: string, file: string) => void
@@ -34,27 +32,29 @@ function PackageDownloads({ pkg, onDownload }: Pick<PackageCardProps, 'pkg' | 'o
   </>
 }
 
-function PackageBuild({ project, requestedRevision, disabled, canWrite, requiresFirstArticle, onRunPackage }: PackageCardProps) {
+function PackageBuild({ project, requestedRevision, disabled, canWrite, onRunPackage }: PackageCardProps) {
   const disabledReason = !canWrite ? 'Viewers cannot build packages.'
     : requestedRevision !== currentRevision(project) ? 'Viewing an older revision. Switch to the current revision to build its package.' : undefined
   return <>
-    <div className="files-package-actions"><button id="files-build-package" className="btn" data-variant="primary" type="button" disabled={disabled || Boolean(disabledReason)} aria-describedby={disabledReason && 'files-build-disabled-reason'} onClick={() => void onRunPackage?.(requiresFirstArticle ? 'first_article' : 'production')}>Build PCBWay package</button></div>
+    <div className="files-package-actions"><button id="files-build-package" className="btn" data-variant="primary" type="button" disabled={disabled || Boolean(disabledReason)} aria-describedby={disabledReason && 'files-build-disabled-reason'} onClick={() => void onRunPackage?.('production')}>Build PCBWay package</button></div>
     {disabledReason && <p id="files-build-disabled-reason" className="muted">{disabledReason}</p>}
   </>
 }
 
 function PackageCard(props: PackageCardProps) {
-  const { pkg, busy, canBuildPackage = true, openBlockerCount = 0, requiresFirstArticle = false, firstArticleApproved = false } = props
-  const state = packageStatus({ view: pkg, isStarting: busy, isLocked: !canBuildPackage, awaitsApproval: requiresFirstArticle && !firstArticleApproved })
+  const { pkg, busy, canBuildPackage = true, openBlockerCount = 0 } = props
+  const state = packageStatus({ view: pkg, isStarting: busy, isLocked: !canBuildPackage })
   const { tone, word } = packageStatusBadges[state]
+  const exceptions = state === 'eligible' ? packageExceptionCount(pkg) : 0
   return <section id="files-package-card" className="panel" aria-labelledby="files-package-title" data-package-card-state={state}>
     <div className="panel-header"><div className="files-package-heading">
       <h3 id="files-package-title">PCBWay package</h3>
       <span className="badge" data-status={tone} data-variant="tag">{word}</span>
+      {exceptions > 0 && <span className="muted">{exceptions} {exceptions === 1 ? 'exception' : 'exceptions'}</span>}
       {state === 'locked' && openBlockerCount > 0 && <span id="files-package-open-count" className="muted">{blockerCountText(openBlockerCount)}</span>}
     </div></div>
     {state === 'eligible' && <PackageDownloads pkg={pkg} onDownload={props.onDownload} />}
-    {(state === 'locked' || state === 'sign-off') && <div className="files-package-actions"><button id="files-open-checks" className="btn" data-variant="primary" type="button" onClick={() => props.onOpenChecks?.('package')}>{state === 'locked' ? 'Resolve in Checks' : 'Review in Checks'}</button></div>}
+    {state === 'locked' && <div className="files-package-actions"><button id="files-open-checks" className="btn" data-variant="primary" type="button" onClick={() => props.onOpenChecks?.('package')}>Resolve in Checks</button></div>}
     {state === 'ready' && <PackageBuild {...props} />}
   </section>
 }

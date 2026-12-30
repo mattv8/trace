@@ -25,7 +25,7 @@ import { useResizablePane } from './useResizablePane'
 import { Lab } from './Lab.tsx'
 import { FilesPanel } from './FilesPanel'
 import { useFirmwareQualification } from './FirmwareExceptions'
-import { useFirstArticleState } from './FirstArticle'
+import { useReleaseDecisions } from './ReleaseDecisions'
 import { useEngineeringReview } from './useEngineeringReview'
 import { Onboarding } from './Onboarding.tsx'
 import { ProjectHome } from './ProjectHome.tsx'
@@ -763,15 +763,15 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const findings = currentFindings(project)
   const groupedFindings = groupFindings(findings)
   const firmware = useFirmwareQualification(project, api)
-  const pkg = project ? revalidatePackageView(project, packageView(project), firmware) : null
+  const decisions = useReleaseDecisions(project, api)
+  const rawPackage = project ? revalidatePackageView(project, packageView(project), firmware, decisions.error ? null : decisions.data) : null
+  const pkg = rawPackage ? { ...rawPackage, decisionStatus: decisions.error ? 'error' as const : !decisions.data || decisions.loading ? 'loading' as const : undefined } : null
   const review = useEngineeringReview(project, api, Boolean(project) && !accountPanel && !showOnboarding, checksVisits)
-  const blockerCount = pkg ? releaseBlockerCount({ view: pkg, review: review.review, firmware: firmware.qualification, groupedFindings }) : 0
+  const blockerCount = pkg ? releaseBlockerCount({ view: pkg, review: review.review, firmware: firmware.qualification, groupedFindings, decisions: decisions.data }) : 0
   const badge = checksActionBadge({ review, blockerCount, groupedFindings })
-  const canBuildPackage = !!pkg && canDisclosePackageBuild({ view: pkg, review: review.review, firmware: firmware.qualification, groupedFindings })
+  const canBuildPackage = !!pkg && !pkg.decisionStatus && canDisclosePackageBuild({ view: pkg, review: review.review, firmware: firmware.qualification, groupedFindings, decisions: decisions.data })
   const currentRevision = project?.history[0]
   const historicalRevision = !!currentRevision && (!!revision && revision !== currentRevision || !!project && project.revision !== currentRevision)
-  const offersPackageBuild = canBuildPackage && (pkg?.state === 'idle' || pkg?.state === 'stale') && !historicalRevision
-  const { state: firstArticle, reload: reloadFirstArticle } = useFirstArticleState(project, api, offersPackageBuild && (tab === 'Files' || tab === 'Checks') && !accountPanel && !showOnboarding)
   const state = renderState(project)
   const noticeProps = { state, actionNotice: badge?.noticeText ?? null, unreachable, onChecks: tab === 'Checks' ? undefined : () => activateTab('Checks') }
   const renderEnabled = canWrite && !!project && !busy && !unreachable && !!currentRevision && !historicalRevision
@@ -836,10 +836,9 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       setStartingJobs(next)
     }
   }
-  /** A refused start may mean that the approval no longer holds. */
   async function runPackage(release: Release) {
     const isStarted = await startJob('manufacturing', release)
-    if (!isStarted) reloadFirstArticle()
+    decisions.reload()
     return isStarted
   }
   async function retryKicad(jobId: string) {
@@ -996,9 +995,9 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
             pkg={pkg}
             review={review}
             project={project}
-            projectName={project.name}
             api={api}
             firmware={firmware}
+            decisions={decisions}
             requestedRevision={revision || project.revision}
             busy={busy}
             packageStarting={startingKind === 'manufacturing'}
@@ -1006,17 +1005,15 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
             running={project.jobs.some(job => job.kind === 'checks' && job.revision === project.revision && (job.status === 'queued' || job.status === 'running'))}
             onRun={() => void startJob('checks')}
             onRetryKicad={jobId => void retryKicad(jobId)}
-            awaitsApproval={!!firstArticle?.requiresApproval && !firstArticle.approved}
             onRunPackage={runPackage}
-            onPackageApproved={reloadFirstArticle}
             onDownload={(jobId, file) => void download(jobId, file)}
             onOpenLab={openLabPart}
             onSelect={ref => { selectRef(ref); setTab('PCB') }}
             onShowRoute={showRoute}
             onChooseRevision={chooseRevision}
           />}
-          {tab === 'Files' && <FilesPanel project={project} pkg={pkg} requestedRevision={revision || project.revision} busy={startingKind === 'manufacturing'} disabled={busy || !firstArticle} canWrite={canWrite}
-            canBuildPackage={canBuildPackage} openBlockerCount={blockerCount} requiresFirstArticle={firstArticle?.requiresApproval} firstArticleApproved={firstArticle?.approved} onOpenChecks={openChecksStage} onRunPackage={runPackage} onDownload={(jobId, file) => void download(jobId, file)} />}
+          {tab === 'Files' && <FilesPanel project={project} pkg={pkg} requestedRevision={revision || project.revision} busy={startingKind === 'manufacturing'} disabled={busy} canWrite={canWrite}
+            canBuildPackage={canBuildPackage} openBlockerCount={blockerCount} onOpenChecks={openChecksStage} onRunPackage={runPackage} onDownload={(jobId, file) => void download(jobId, file)} />}
         </>)}
         </>}
         {project && labVisited && <div id="lab-view" hidden={!!accountPanel || tab !== 'Lab' || showOnboarding}><Lab project={project} api={api} onError={handleError} requestedRevision={revision || project.revision} canWrite={canWrite} storageKey={`${name}${suffix}`}

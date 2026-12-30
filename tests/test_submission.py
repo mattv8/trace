@@ -173,7 +173,7 @@ def test_garage_unused_module_pad(tmp_path, net, invalid):
     assert _profile(project["design"])[0] == ("unsupported" if invalid else "garage")
 
 
-def test_garage_assumptions_remain_blocking():
+def test_garage_assumptions_remain_visible():
     from tracecad.cli import example
 
     design = example("garage-controller")
@@ -282,9 +282,9 @@ def test_real_passive_submission_http_and_staleness(tmp_path):
     attempt = jobs.submit(project["name"], changed["revision"], "manufacturing")
     assert jobs.run_once()
     result = jobs.get(project["name"], attempt["id"])
-    assert result["gate"]["status"] == "blocked"
-    assert "pcbway-submission.zip" not in result["files"]
-    assert any("pcbway-footprints" in str(reason) for reason in result["gate"]["blockers"])
+    assert result["gate"]["status"] == "eligible", result["gate"]["blockers"]
+    assert "pcbway-submission.zip" in result["files"]
+    assert any("pcbway-footprints" in str(note) for note in result["gate"]["advisories"])
 
 
 def _unverified(project):

@@ -57,17 +57,36 @@ describe('PCBWay package card', () => {
     const html = renderCard({ pkg: eligible })
     expect(html).toContain('<span class="badge" data-status="pass" data-variant="tag">Ready</span>')
     expect(html).toContain('Download pcbway-submission.zip')
-    expect(html).toContain('For operator review — independent engineering review is still required. Trace places no order.')
+    expect(html).toContain('Trace places no order.')
     expect(html).not.toContain('Prototype only')
     expect(html).not.toContain('pcbway-review.zip')
     expect(html.match(/<button/g)).toHaveLength(1)
     expect(renderCard({ pkg: eligible, disabled: true })).toContain('Download pcbway-submission.zip')
   })
 
+  it('shows the number of exceptions on a ready package', () => {
+    const decision = { id: 'd', item_id: 's', kind: 'risk' as const, reason: 'Known', author: { kind: 'person' as const }, created: '', revision }
+    const gateDecisions = { revision, fingerprint: 'f', history: [decision], items: [{ id: 's', kind: 'simulation' as const, title: 'Warning', detail: '', decision }] }
+    expect(renderCard({ pkg: { ...eligible, gateDecisions } })).toContain('1 exception')
+  })
+
   it('withholds the download without a blocker while the firmware state loads', () => {
     const html = renderCard({ pkg: { ...eligible, submissionFiles: [], checkingFirmware: true } })
     expect(html).toContain('<span class="badge" data-status="info" data-variant="tag">Checking…</span>')
     expect(html).not.toContain('<button')
+  })
+
+  it('withholds build and download while decisions load or fail', () => {
+    for (const state of ['idle', 'eligible'] as const) {
+      const loading = renderCard({ pkg: view({ state, decisionStatus: 'loading', submissionFiles: ['pcbway-submission.zip'] }) })
+      expect(loading).toContain('Checking…')
+      expect(loading).not.toContain('<button')
+      const error = renderCard({ pkg: view({ state, decisionStatus: 'error', submissionFiles: ['pcbway-submission.zip'] }) })
+      expect(error).toContain('Locked')
+      expect(error).toContain('Resolve in Checks')
+      expect(error).not.toContain('Download pcbway-submission.zip')
+      expect(error).not.toContain('Build PCBWay package')
+    }
   })
 
   it('has one primary download when there are several files', () => {
@@ -99,7 +118,7 @@ describe('PCBWay package card', () => {
   it.each<[string, CardOptions, string]>([
     ['a blocked gate', { pkg: view({ state: 'blocked', reviewFiles: ['pcbway-review.zip'] }) }, 'Locked'],
     ['a closed build', { canBuildPackage: false }, 'Locked'],
-    ['blockers', { canBuildPackage: false, openBlockerCount: 3, requiresFirstArticle: true }, 'Locked</span><span id="files-package-open-count" class="muted">3 blockers'],
+    ['blockers', { canBuildPackage: false, openBlockerCount: 3 }, 'Locked</span><span id="files-package-open-count" class="muted">3 blockers'],
     ['one blocker', { canBuildPackage: false, openBlockerCount: 1 }, 'Locked</span><span id="files-package-open-count" class="muted">1 blocker<'],
   ])('only leads to Checks for %s', (_name, options, state) => {
     const html = renderCard(options)
@@ -143,18 +162,15 @@ describe('PCBWay package card', () => {
     expect(older).toContain('Viewing an older revision.')
   })
 
-  it('asks for the post-build sign-off before it builds a first article', () => {
-    const waiting = renderCard({ requiresFirstArticle: true })
-    expect(waiting).toContain('<span class="badge" data-status="warning" data-variant="tag">Post-build sign-off</span>')
-    expect(waiting).toContain('Review in Checks')
-    expect(waiting).not.toContain('Build PCBWay package')
+  it('builds production without a first-article sign-off', () => {
+    expect(renderCard()).not.toContain('Post-build sign-off')
     const onRunPackage = vi.fn()
-    click({ requiresFirstArticle: true, firstArticleApproved: true, onRunPackage }, props => props.id === 'files-build-package')
-    expect(onRunPackage).toHaveBeenCalledExactlyOnceWith('first_article')
+    click({ onRunPackage }, props => props.id === 'files-build-package')
+    expect(onRunPackage).toHaveBeenCalledExactlyOnceWith('production')
   })
 
   it('opens the package stage of Checks', () => {
-    for (const options of [{ canBuildPackage: false }, { requiresFirstArticle: true }]) {
+    for (const options of [{ canBuildPackage: false }, { pkg: view({ state: 'blocked' }) }]) {
       const onOpenChecks = vi.fn()
       click({ ...options, onOpenChecks }, props => props.id === 'files-open-checks')
       expect(onOpenChecks).toHaveBeenCalledExactlyOnceWith('package')

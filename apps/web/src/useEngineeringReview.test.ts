@@ -1,7 +1,7 @@
 import { expect, test, vi } from 'vitest'
 import type { ProjectReview } from './engineeringReview'
 import type { Project, Job } from './types'
-import { chosenFor, initialReviewLoad, loadEngineeringReview, reviewLoadKey, reviewLoadReducer } from './useEngineeringReview'
+import { initialReviewLoad, loadEngineeringReview, reviewLoadKey, reviewLoadReducer } from './useEngineeringReview'
 
 const result = (revision: string) => ({ revision } as ProjectReview)
 const project = (jobs: Project['jobs'] = []): Project => ({
@@ -32,12 +32,6 @@ test('reload key changes with each visit to Checks', () => {
   const board = project([job({ id: 'checks' })])
   expect(reviewLoadKey(board, 0, 1)).not.toEqual(reviewLoadKey(board, 0, 0))
   expect(reviewLoadKey(board, 0, 1)).not.toEqual(reviewLoadKey(board, 1, 0))
-})
-
-test('the chosen item belongs to its project only', () => {
-  expect(chosenFor({ name: 'board', id: 'pin-review' }, 'board')).toBe('pin-review')
-  expect(chosenFor({ name: 'board', id: 'pin-review' }, 'other')).toBeNull()
-  expect(chosenFor(null, 'board')).toBeNull()
 })
 
 test('a same-revision reload retains the last review and a new scope clears it', () => {

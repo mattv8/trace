@@ -1,5 +1,5 @@
-import type { Finding, FirstArticle, Gate, GateAction, GateBlocker, GateFailedCases, GateNativeChecks, GateSkippedGroup, GateStep, GateStepId, GateStepStatus, Job, JobTermination, Project, Release } from './types'
-import type { ProjectReview, ReviewItem } from './engineeringReview'
+import type { Finding, Gate, GateAction, GateBlocker, GateFailedCases, GateNativeChecks, GateSkippedGroup, GateStep, GateStepId, GateStepStatus, Job, JobTermination, Project, Release, ReleaseDecisionsView } from './types'
+import type { ProjectReview } from './engineeringReview'
 import type { FirmwareQualification } from './firmwareLive'
 
 const submissionFileName = 'pcbway-submission.zip'
@@ -94,7 +94,7 @@ export function filterRevisionGroups(groups: RevisionFileGroup[], query: string)
   return groups.map(group => ({ ...group, files: group.files.filter(file => file.name.toLowerCase().includes(term)) })).filter(group => group.files.length > 0)
 }
 
-export type PackageStatus = 'running' | 'checking' | 'eligible' | 'locked' | 'sign-off' | 'ready'
+export type PackageStatus = 'running' | 'checking' | 'eligible' | 'locked' | 'ready'
 
 /** The one wording of the package status for Files and Checks. */
 export const packageStatusBadges: Record<PackageStatus, { tone: 'pass' | 'fail' | 'warning' | 'info'; word: string }> = {
@@ -102,20 +102,21 @@ export const packageStatusBadges: Record<PackageStatus, { tone: 'pass' | 'fail' 
   checking: { tone: 'info', word: 'Checking…' },
   eligible: { tone: 'pass', word: 'Ready' },
   locked: { tone: 'fail', word: 'Locked' },
-  'sign-off': { tone: 'warning', word: 'Post-build sign-off' },
   ready: { tone: 'info', word: 'Ready to build' },
 }
 
-export interface PackageStatusInput { view: PackageView; isStarting: boolean; isLocked: boolean; awaitsApproval: boolean }
+export interface PackageStatusInput { view: PackageView; isStarting: boolean; isLocked: boolean }
 
-export function packageStatus({ view, isStarting, isLocked, awaitsApproval }: PackageStatusInput): PackageStatus {
+export function packageStatus({ view, isStarting, isLocked }: PackageStatusInput): PackageStatus {
   if (isStarting || view.state === 'running') return 'running'
+  if (view.decisionStatus === 'error') return 'locked'
+  if (view.decisionStatus === 'loading') return 'checking'
   if (view.state === 'eligible') return view.checkingFirmware ? 'checking' : 'eligible'
   if (isLocked || view.state === 'blocked') return 'locked'
-  return awaitsApproval ? 'sign-off' : 'ready'
+  return 'ready'
 }
 
-export const PACKAGE_DISCLAIMER = 'For operator review — independent engineering review is still required. Trace places no order.'
+export const PACKAGE_DISCLAIMER = 'Trace places no order. Verify the package before fabrication.'
 
 export type DisplayStepStatus = GateStepStatus | 'missing' | 'exception'
 export type CopyState = 'idle' | 'copied' | 'failed'
@@ -137,6 +138,9 @@ export interface PackageView {
   missingSubmission?: boolean
   /** The package is finished, but the current firmware state has not loaded yet. */
   checkingFirmware?: boolean
+  decisionStatus?: 'loading' | 'error'
+  automaticGate?: boolean
+  gateDecisions?: ReleaseDecisionsView
   submissionFiles: string[]
   reviewFiles: string[]
 }
@@ -400,10 +404,10 @@ export function packageView(project: Project): PackageView {
   const issues = evidenceIssues(job, gate)
   const release = gate.release ?? 'production'
   const missingSubmission = gate.status === 'eligible' && issues.some(item => item.code === 'submission_missing')
-  const base = { jobId: gate.job_id, evidenceRevision: gate.revision, steps: displaySteps(gate), reviewFiles: reviewFilesOf(gate), release, exploratory: gate.exploratory, excluded: gate.excluded, nativeChecks: gate.native_checks, missingSubmission }
+  const base = { jobId: gate.job_id, evidenceRevision: gate.revision, steps: displaySteps(gate), reviewFiles: reviewFilesOf(gate), release, exploratory: gate.exploratory, excluded: gate.excluded, nativeChecks: gate.native_checks, missingSubmission, automaticGate: !!gate.release_decisions, gateDecisions: gate.release_decisions }
   if (gate.status === 'eligible' && gate.blockers.length === 0 && issues.length === 0) {
     return {
-      ...base, state: 'eligible', summary: `Ready for ${release === 'first_article' ? 'first article' : 'operator'} review${gate.firmware?.status === 'exception' ? ' with firmware exceptions' : ''} at revision ${shortRevision(gate.revision)}`,
+      ...base, state: 'eligible', summary: `${release === 'first_article' ? 'First article package' : 'Package'} ready${gate.firmware?.status === 'exception' ? ' with firmware exceptions' : ''} at revision ${shortRevision(gate.revision)}`,
       blockers: [], submissionFiles: unique(gate.submission_files.filter(file => file !== (release === 'first_article' ? submissionFileName : firstArticleFileName))),
     }
   }
@@ -423,13 +427,36 @@ function canonical(value: unknown): string {
 type FirmwareCheck = { qualification: FirmwareQualification | null; error: string }
 
 /** Withholds the downloads until the current firmware is known to match the evidence of the package. */
-export function revalidatePackageView(project: Project, view: PackageView, { qualification, error }: FirmwareCheck): PackageView {
+export function revalidatePackageView(project: Project, view: PackageView, { qualification, error }: FirmwareCheck, decisions?: ReleaseDecisionsView | null): PackageView {
   if (view.state !== 'eligible') return view
   const withheld = (message: string): PackageView => ({
     ...view, summary: message, submissionFiles: [],
     steps: view.steps.map(step => step.id === 'firmware' ? { ...step, status: 'stale', detail: message } : step),
   })
   if (!qualification && !error) return { ...withheld('Checking current firmware qualification.'), checkingFirmware: true }
+  if (view.gateDecisions && decisions !== undefined) {
+    if (!decisions) return { ...withheld('Checking current release decisions.'), checkingFirmware: true }
+    const snapshot = view.gateDecisions
+    // A consumed bypass changes the live item, but its history must still match the build.
+    const valid = snapshot.revision === decisions.revision && snapshot.items.length === decisions.items.length
+      && canonical(snapshot.history) === canonical(decisions.history)
+      && snapshot.items.every(item => {
+        const liveItem = decisions.items.find(candidate => candidate.id === item.id)
+        if (!liveItem || liveItem.kind !== item.kind || (item.kind === 'firmware'
+          ? !item.ref || !item.scenario || !item.image || item.ref !== liveItem.ref || item.scenario !== liveItem.scenario || item.image !== liveItem.image
+          : liveItem.title !== item.title || liveItem.detail !== item.detail)) return false
+        const decision = item.decision
+        if (!decision) return false
+        if (decision.kind === 'bypass') return decision.job_id === view.jobId
+          && decisions.history.some(record => record.id === decision.id && record.kind === 'bypass' && record.revision === snapshot.revision && record.item_id === item.id && record.job_id === view.jobId && !record.withdrawn)
+        const current = liveItem.decision
+        return current?.id === decision.id && !current.withdrawn
+      })
+    if (!valid) {
+      const message = 'Release decisions changed. Run the package again.'
+      return { ...withheld(message), state: 'blocked', blockers: [...view.blockers, blocker('decisions_changed', message, 'submission_package')] }
+    }
+  }
   if (qualification) {
     const { can_review: _canReview, ...evaluation } = qualification
     const evidence = attemptFor(project)?.gate?.firmware
@@ -449,10 +476,6 @@ export function historyFiles(job: Job): string[] {
   return unique(job.files).filter((file) => !hidden.has(file))
 }
 
-export function openRequiredReviewItems(review: ProjectReview | null): ReviewItem[] {
-  return review?.items.filter(item => item.state === 'open' && item.required && item.disposition?.needs !== 'built-board') ?? []
-}
-
 /** Counts every failed run, including failures of firmware that is no longer assigned. */
 export function hasFailedFirmware(qualification: FirmwareQualification | null): boolean {
   return qualification?.rows.some(row => row.status === 'fail') ?? false
@@ -464,23 +487,27 @@ export function errorFindingCount(groupedFindings: GroupedFindings): number {
   return groupedFindings.filter(({ finding }) => finding.severity === 'error').length
 }
 
-/** A review that has not loaded blocks nothing, so a fetch error never locks the build. */
-export function hasLivePreBuildBlockers({ review, firmware, groupedFindings }: { review: ProjectReview | null; firmware: FirmwareQualification | null; groupedFindings: GroupedFindings }): boolean {
+function uncoveredFirmwareRows(firmware: FirmwareQualification | null, decisions?: ReleaseDecisionsView | null): FirmwareQualification['rows'] {
+  return firmware?.rows.filter(row => {
+    if (row.status !== 'fail') return false
+    const item = decisions?.items.find(candidate => firmwareItemMatchesRow(candidate, row))
+    return !item?.decision || item.decision.kind !== 'override' || Boolean(item.decision.withdrawn)
+  }) ?? []
+}
+
+export function firmwareItemMatchesRow(item: ReleaseDecisionsView['items'][number], row: FirmwareQualification['rows'][number]): boolean {
+  return item.kind === 'firmware' && item.ref === row.ref && item.scenario === row.scenario && item.image === row.image
+}
+
+export function hasLivePreBuildBlockers({ review, firmware, groupedFindings, decisions }: { review: ProjectReview | null; firmware: FirmwareQualification | null; groupedFindings: GroupedFindings; decisions?: ReleaseDecisionsView | null }): boolean {
   return errorFindingCount(groupedFindings) > 0
     || review?.kicad.state === 'findings'
-    || openRequiredReviewItems(review).length > 0
-    || hasFailedFirmware(firmware)
+    || uncoveredFirmwareRows(firmware, decisions).length > 0
+    || Boolean(decisions?.items.some(item => !item.decision))
 }
 
-export function canDisclosePackageBuild({ view, review = null, firmware, groupedFindings = [] }: { view: PackageView; review?: ProjectReview | null; firmware: FirmwareQualification | null; groupedFindings?: GroupedFindings }): boolean {
-  return !hasLivePreBuildBlockers({ review, firmware, groupedFindings }) && view.state !== 'blocked'
-}
-
-const missingCharacterization = ': missing characterization'
-
-/** Whether an owner has to accept checks that need the built board before a package can be built. */
-export function requiresFirstArticleApproval({ requires_first_article, deferred, exploratory = [] }: FirstArticle): boolean {
-  return requires_first_article ?? (deferred.length > 0 || exploratory.some(item => item.endsWith(missingCharacterization)))
+export function canDisclosePackageBuild({ review = null, firmware, groupedFindings = [], decisions }: { view: PackageView; review?: ProjectReview | null; firmware: FirmwareQualification | null; groupedFindings?: GroupedFindings; decisions?: ReleaseDecisionsView | null }): boolean {
+  return !hasLivePreBuildBlockers({ review, firmware, groupedFindings, decisions })
 }
 
 export type BlockerGroupId = 'kicad' | 'review' | 'simulation' | 'pcbway' | 'firmware' | 'run'
@@ -490,6 +517,7 @@ interface PackageChecks {
   review: ProjectReview | null
   firmware: FirmwareQualification | null
   groupedFindings: GroupedFindings
+  decisions?: ReleaseDecisionsView | null
 }
 
 /** KiCad results from the loaded review, or from the last package run while there is no review. */
@@ -506,16 +534,43 @@ function isKicadBlocking({ view, review, groupedFindings }: PackageChecks): bool
 function gateBlockerGroups({ view }: PackageChecks): BlockerGroupId[] {
   if (view.state !== 'blocked') return []
   const statusOf = (id: GateStepId) => view.steps.find(step => step.id === id)?.status ?? 'pass'
+  const onlyLegacyEvidence = (id: GateStepId) => {
+    const actions = packageActions(view).filter(action => action.step === id)
+    return view.automaticGate === false && actions.length > 0 && actions.every(action => action.source_kind === 'decision' || Boolean(action.evidence_id))
+  }
+  const simulationBlockers = view.blockers.filter(item => item.step === 'simulation')
+  const onlyDecisions = simulationBlockers.length > 0 && simulationBlockers.every(blocker =>
+    view.gateDecisions?.items.some(item => item.kind === 'simulation' && blocker.message === `simulation: ${item.title}`))
   return [
-    ...(statusOf('simulation') === 'pass' ? [] : ['simulation' as const]),
-    ...(['pass', 'skipped'].includes(statusOf('pcbway_rules')) ? [] : ['pcbway' as const]),
-    ...(statusOf('firmware') === 'fail' ? ['firmware' as const] : []),
+    ...(statusOf('simulation') === 'pass' || onlyLegacyEvidence('simulation') || onlyDecisions || legacyApprovalOnly(view) ? [] : ['simulation' as const]),
+    ...(['pass', 'skipped'].includes(statusOf('pcbway_rules')) || onlyLegacyEvidence('pcbway_rules') ? [] : ['pcbway' as const]),
   ]
+}
+
+export function legacyApprovalCause(text: string): boolean {
+  return /^(Approval missing|Operator approval|Operator setup|Operator policy|No operator approval|No single operator approval|The engineering review is missing|Packaged models without an independent characterization)/i.test(text.replace(/^simulation:\s*/i, ''))
+}
+
+function legacyApprovalOnly(view: PackageView): boolean {
+  if (view.automaticGate !== false) return false
+  const step = view.steps.find(item => item.id === 'simulation')
+  if (step?.status !== 'skipped' || step.failedCases?.failed || !step.skipped?.length) return false
+  const causes = step.skipped.map(group => group.cause.replace(/^simulation: /, ''))
+  if (!causes.every(legacyApprovalCause)) return false
+  const consequences = ['qualification did not run', 'not passed or original blockers present', 'open or skipped cases present']
+  return view.blockers.filter(item => item.step === 'simulation').every(item => {
+    const text = item.message.replace(/^simulation: /, '')
+    return item.code === 'release_coverage' || causes.includes(text) || consequences.includes(text)
+  })
+}
+
+export function hasSimulationGateBlocker(checks: PackageChecks): boolean {
+  return gateBlockerGroups(checks).includes('simulation')
 }
 
 function groupsOfAction({ step, source_kind }: GateAction): BlockerGroupId[] {
   switch (step) {
-    case 'checks': return source_kind === 'decision' ? ['review'] : source_kind === 'kicad' ? ['kicad'] : ['kicad', 'review']
+    case 'checks': return source_kind === 'decision' ? [] : ['kicad']
     case 'simulation': return ['simulation']
     case 'pcbway_rules': return ['pcbway']
     case 'firmware': return ['firmware']
@@ -523,31 +578,68 @@ function groupsOfAction({ step, source_kind }: GateAction): BlockerGroupId[] {
   }
 }
 
+function isFirmwareDecisionReason(message: string, firmware: FirmwareQualification | null, decisions?: ReleaseDecisionsView | null): boolean {
+  return Boolean(firmware?.rows.some(row => row.status === 'fail'
+    && message === `firmware: ${row.ref}: ${row.scenario}: ${row.detail}`
+    && decisions?.items.some(item => firmwareItemMatchesRow(item, row))))
+}
+
 /** The groups that block the package, and the actions of the last run that belong to none of them. */
 export function packageBlockers(checks: PackageChecks): { groups: BlockerGroupId[]; otherActions: GateAction[] } {
-  const { view, review, firmware } = checks
+  const { view, decisions } = checks
   const active = new Set<BlockerGroupId>([
     ...(isKicadBlocking(checks) ? ['kicad' as const] : []),
-    ...(openRequiredReviewItems(review).length > 0 ? ['review' as const] : []),
     ...gateBlockerGroups(checks),
-    ...(hasFailedFirmware(firmware) ? ['firmware' as const] : []),
+    ...(uncoveredFirmwareRows(checks.firmware, decisions).length || decisions?.items.some(item => item.kind === 'firmware' && !item.decision) ? ['firmware' as const] : []),
+    ...(decisions?.items.some(item => item.kind === 'simulation' && !item.decision) ? ['simulation' as const] : []),
   ])
   const missingSubmissionCodes = view.missingSubmission ? ['submission_missing', 'ui_inconsistent_gate'] : []
-  const otherActions = view.state !== 'blocked' ? [] : packageActions(view).filter(action =>
-    !missingSubmissionCodes.includes(action.code) && !groupsOfAction(action).some(group => active.has(group)))
+  const firmwareBlockers = view.blockers.filter(item => item.step === 'firmware')
+  const simulationBlockers = view.blockers.filter(item => item.step === 'simulation')
+  const actions = [
+    ...packageActions(view).filter(action => !(action.step === 'firmware' && firmwareBlockers.length) && !(action.step === 'simulation' && simulationBlockers.length)),
+    ...blockerActions(firmwareBlockers),
+    ...blockerActions(simulationBlockers),
+  ]
+  const skippedForApproval = legacyApprovalOnly(view)
+  const otherActions = view.state !== 'blocked' ? [] : actions.filter(action => {
+    if (action.source_kind === 'decision' || (view.automaticGate === false && action.evidence_id)) return false
+    if (action.step === 'firmware') return !isFirmwareDecisionReason(action.action, checks.firmware, decisions)
+    if (action.step === 'simulation' && (skippedForApproval || view.gateDecisions?.items.some(
+      item => item.kind === 'simulation' && action.action === `simulation: ${item.title}`))) return false
+    return !missingSubmissionCodes.includes(action.code) && !groupsOfAction(action).some(group => active.has(group))
+  })
   return { groups: [...active, ...(otherActions.length ? ['run' as const] : [])], otherActions }
 }
 
 /** The one count of release blockers for Files and Checks: one for each card that Release package shows. */
 export function releaseBlockerCount(checks: PackageChecks): number {
-  const { view } = checks
-  if (view.state === 'eligible' || canDisclosePackageBuild(checks)) return 0
+  const { view, decisions } = checks
+  const decisionOnly = view.blockers.length > 0 && view.blockers.every(blocker =>
+    (blocker.step === 'firmware' && isFirmwareDecisionReason(blocker.message, checks.firmware, decisions))
+    || (blocker.step === 'simulation' && view.gateDecisions?.items.some(item => item.kind === 'simulation' && blocker.message === `simulation: ${item.title}`)))
+  const currentChecks = view.state === 'eligible' && view.submissionFiles.length && view.gateDecisions
+    ? { ...checks, decisions: view.gateDecisions } : checks
+  const pending = currentChecks.decisions?.items.filter(item => !item.decision || item.decision.withdrawn) ?? []
+  const groups = packageBlockers(currentChecks).groups.filter(group => {
+    if (group === 'simulation') return hasSimulationGateBlocker(currentChecks)
+    if (group === 'firmware') return uncoveredFirmwareRows(currentChecks.firmware, currentChecks.decisions)
+      .some(row => !pending.some(item => firmwareItemMatchesRow(item, row)))
+    return true
+  }).length
+  if (groups || pending.length) return groups + pending.length
+  if (view.state === 'eligible') return 0
+  if (decisionOnly && decisions && decisions.items.every(item => item.decision)) return 0
   // A blocked package without a card has one other reason, such as a missing ZIP.
-  return packageBlockers(checks).groups.length || (view.state === 'blocked' ? 1 : 0)
+  return view.state === 'blocked' && (view.missingSubmission || view.automaticGate !== false) ? 1 : 0
 }
 
 export function blockerCountText(count: number): string {
   return `${count} ${count === 1 ? 'blocker' : 'blockers'}`
+}
+
+export function packageExceptionCount(view: PackageView): number {
+  return view.gateDecisions?.items.filter(item => item.decision && !item.decision.withdrawn).length ?? 0
 }
 
 const passedStepWords: Partial<Record<GateStepId, Partial<Record<DisplayStepStatus, string>>>> = {
@@ -562,7 +654,8 @@ export function passedChecks(checks: PackageChecks): string[] {
   const kicad = kicadResults(view, review)?.state === 'clean' && !isKicadBlocking(checks) ? ['KiCad checks clean'] : []
   if (view.state !== 'blocked' && view.state !== 'eligible') return kicad
   const steps = view.steps.flatMap(({ id, status }) => {
-    if (id === 'firmware' && hasFailedFirmware(checks.firmware)) return []
+    if (id === 'firmware' && ((!checks.firmware && status === 'pass') || hasFailedFirmware(checks.firmware) || view.gateDecisions?.items.some(item => item.kind === 'firmware'))) return []
+    if (id === 'simulation' && status === 'pass' && view.gateDecisions?.items.some(item => item.kind === 'simulation' && item.decision)) return ['Simulation passed with accepted warnings']
     return passedStepWords[id]?.[status] ?? []
   })
   return [...kicad, ...steps]

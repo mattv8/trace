@@ -604,9 +604,9 @@ inductance to capacitors and resistors. `bias` and `temperature` take [curves
 from a datasheet](variability.md#describe-real-capacitors-and-inductors)
 instead of one number. An inductor with `saturation_a` needs a `bias` curve
 that reaches this current, otherwise the bench does not compile. These physical
-variations are excluded from manufacturing qualification even with a matching
-approval. A packaged model needs [a characterization](#characterize-a-packaged-part)
-as well.
+variations have qualification limitations. A packaged model's
+[characterization](#characterize-a-packaged-part) provides useful context but
+is not a production sign-off.
 
 A run is refused if a part leaves the data of its model, for example the
 [`bias` curve](variability.md) of a capacitor. The curve has to reach at least
@@ -791,67 +791,34 @@ references, not registry files.
 
 ## Qualification
 
-General designs are blocked by default. Independent engineering review is
-required for the **specific mathematical scope** of the circuit, model
-approximations and requirements. Qualification cannot verify omitted physics.
+Qualification runs the required simulation matrix automatically. It cannot
+verify omitted physics or replace independent engineering judgment about the
+**specific mathematical scope**, model approximations and requirements.
 Private models, digital or mixed benches, firmware replay, closed loops with
 firmware, signal generators and extracted copper are exploratory. So are [studies](variability.md).
 The qualification runs cover the declared corners, which can pass even when a
-study finds a failure between them or beyond them. A declared study blocks
-qualification and the download of a manufacturing submission, even if the
-archived report passed and the operator's approval still matches.
+study finds a failure between them or beyond them. Production lists these
+studies in `excluded_studies` and in the package checklist. Their results
+neither block production nor substitute for a required run.
 The three-corner suite of a built-in circuit model remains separate; the general drive comparison
 in the regression tests covers only a powered LED input.
-
-The worker and service read `TRACE_SIM_APPROVALS`, an absolute operator-owned
-JSON file outside the checkout and store. Protect it from agents and service
-writes. Use a regular file, not a symlink, without group or other write
-permissions, and no key twice in one object. Never store approval records in
-design JSON. The file contains
-an array of independently reviewed records:
-
-- `reviewer`, `source`: reviewer identity and external review reference.
-- `design_sha256`: exact saved design digest including evidence and tests.
-- `models`, `effects`: per-ref locked model digests and reviewed model
-  effects. `boundary_refs` explicitly names all external ports.
-- `compiled_sha256`: ordered list of compiled digests, in testbench order
-  then corner order. Review the values and pin maps from `simulation_compile`.
-- `solver_version`: the exact ngspice version reported by the runner.
-- `characterized`: only for packaged parts, see
-  [below](#characterize-a-packaged-part).
 
 Every binding must pin its model digest. For qualification, take passive
 values from the BOM; a `value` override in a binding or corner blocks the
 gate. Each bench needs assertions, each requirement needs coverage, and each
 assertion needs at least one bound and an explicit `effect` matching the
-analysis. The operator must review the requirements, limits, completeness of the
-matrix, model applicability and port declarations before accepting those
-identifiers. Trace does not infer that a test suite is sufficient from its
-size. `engineering-review` must also be a resolved, sourced decision.
-The manufacturing worker reruns the matrix and checks measured values
+analysis. Trace does not infer that a test suite is sufficient from its size.
+The manufacturing worker reruns the matrix and checks simulated values
 and margins. At download, Trace checks the archived report digest and
 revalidates the runs against the current policy, including solver version.
 A stale, incomplete or failed run blocks submission.
 [PCBWay checks](pcbway.md) remain independent.
 
-For Compose, mount the same operator-managed directory read-only into
-`web` and `worker` so both see revocations. For example, merge this override
-with `docker-compose.yml` in the deployment directory after provisioning
-`/etc/trace/review` on the host:
-
-```yaml
-services:
-  web:
-    environment:
-      TRACE_SIM_APPROVALS: /run/trace-review/approvals.json
-    volumes:
-      - /etc/trace/review:/run/trace-review:ro
-  worker:
-    environment:
-      TRACE_SIM_APPROVALS: /run/trace-review/approvals.json
-    volumes:
-      - /etc/trace/review:/run/trace-review:ro
-```
+Production does not require `TRACE_SIM_APPROVALS` or a characterization
+record. Selected model correction and parameter-range warnings need a release
+decision with a reason: bypass the next build, accept the risk, or mark a false
+positive. An editor or editing agent may record it. The warning remains visible;
+failed or incomplete required simulations cannot be waived.
 
 ### Reconcile release results
 
@@ -867,11 +834,10 @@ qualify a design.
 ### See what is missing
 
 `simulation_inspect` returns `qualification`. Its `blockers` name what the design
-itself lacks, whether or not an approval exists. It compiles and runs nothing, so
-run every bench and corner as well. `packaged` lists the parts that need a
-characterization, with the digests that its record repeats. The package under
-**Files** shows the same rows in the order of the work, followed by what the
-approval lacks.
+itself lacks. It compiles and runs nothing, so
+run every bench and corner as well. `packaged` lists parts and their
+characterization context. The production package reports its checks and any
+release decisions.
 
 Unchanged stimulus defaults are not variations. A source resistance, source
 inductance or load scale that equals the design's own value is listed in a
@@ -887,17 +853,18 @@ no model counts by itself.
 
 ### Characterize a packaged part
 
-A packaged model approximates a datasheet. It counts only if somebody has compared
-exactly this model with the real part, for example with
-[captures from the bench](hardware-correlation.md). The datasheet that the model
-was built from is not independent evidence.
+A packaged model approximates a datasheet. Compare exactly this model with the
+real part, for example with [captures from the bench](hardware-correlation.md).
+The datasheet that the model
+was built from is not independent evidence. Such a comparison is useful
+context, not a prerequisite for the automatic production gate.
 
 1. State `operating_limits` in the binding, no wider than the comparison reached.
 2. Read the part's `limitations` under `models` in `simulation_inspect`. These
    include later corrections that `model_inspect` omits. The comparison has to
    cover what the design relies on.
-3. The operator adds `characterized` to the approval of this design. For example
-   (replace the evidence and digest with the actual record):
+3. For legacy approval records, `characterized` can describe the comparison.
+   For example (replace the evidence and digest with the actual record):
 
 ```json
 {"characterized": {
@@ -917,11 +884,8 @@ was built from is not independent evidence.
 | `parameters` | Covered parameter ranges. Optional; a parameter without a range must keep its model default in every run |
 | `limitations_sha256` | The digest of that exact `limitations` list, returned under `qualification.packaged` in `simulation_inspect` |
 
-The gate stays closed for a model without a part number, a version with a known
-fault, or a corner that opens or shorts the part. It closes again when a later
-release corrects the warnings. A model digest does not cover the code that writes
-the circuit: if compiled digests change after an upgrade, check that the comparison
-still holds before you approve them.
+A model digest does not cover the code that writes the circuit: if compiled
+digests change after an upgrade, check that any comparison still holds.
 
 ### When a part cannot be characterized
 

@@ -4,6 +4,19 @@ import type { Project } from './types'
 import { openRun } from './labOpenRunsTestRuns'
 import { pinTrace } from './labFirmware.fixtures.test-utils'
 
+test('reads and records revision-bound release decisions', async () => {
+  const fetcher = vi.fn().mockImplementation(() => Promise.resolve(new Response('{}')))
+  vi.stubGlobal('fetch', fetcher)
+  const api = createApi('', () => true, true, 'alice')
+  await api.releaseDecisions('a/b', 'rev 1')
+  expect(fetcher.mock.lastCall![0]).toBe('/api/projects/a%2Fb/release-decisions?revision=rev%201')
+  await api.recordReleaseDecision('a/b', { expected: 'rev 1', fingerprint: 'fp', item_id: 'item', kind: 'risk', reason: 'reason' })
+  expect(JSON.parse(fetcher.mock.lastCall![1].body)).toEqual({ expected: 'rev 1', fingerprint: 'fp', item_id: 'item', kind: 'risk', reason: 'reason' })
+  expect(new Headers(fetcher.mock.lastCall![1].headers).get('X-Trace-Account')).toBe('alice')
+  await api.withdrawReleaseDecision('a/b', { expected: 'rev 1', fingerprint: 'fp', withdraw: 'decision' })
+  expect(JSON.parse(fetcher.mock.lastCall![1].body)).toEqual({ expected: 'rev 1', fingerprint: 'fp', withdraw: 'decision' })
+})
+
 test('retries a job using encoded project and job identifiers', async () => {
   const fetcher = vi.fn().mockResolvedValue(new Response('{"id":"new"}'))
   vi.stubGlobal('fetch', fetcher)
@@ -11,17 +24,10 @@ test('retries a job using encoded project and job identifiers', async () => {
   expect(fetcher).toHaveBeenCalledWith('/api/projects/a%2Fb/jobs/job%20%2F1/retry', expect.objectContaining({ method: 'POST' }))
 })
 
-test('binds approval to the signed-in account, revision and exact first-article proposal', async () => {
+test('keeps a legacy release type when retrying an explicit first-article job', async () => {
   const fetcher = vi.fn().mockImplementation(() => Promise.resolve(new Response('{}')))
   vi.stubGlobal('fetch', fetcher)
   const api = createApi('', () => true, true, 'alice')
-  await api.firstArticle('a/b', 'rev 3')
-  expect(fetcher.mock.lastCall![0]).toBe('/api/projects/a%2Fb/first-article?revision=rev%203')
-  await api.approveFirstArticle('a/b', 'rev 3', 'proposal')
-  const [path, init] = fetcher.mock.lastCall!
-  expect(path).toBe('/api/projects/a%2Fb/first-article')
-  expect(new Headers(init.headers).get('X-Trace-Account')).toBe('alice')
-  expect(JSON.parse(init.body)).toEqual({ expected: 'rev 3', fingerprint: 'proposal' })
   await api.startJob('a/b', 'rev 3', 'manufacturing', 'first_article')
   expect(JSON.parse(fetcher.mock.lastCall![1].body).release).toBe('first_article')
 })

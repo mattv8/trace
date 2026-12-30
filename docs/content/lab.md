@@ -16,7 +16,7 @@ On the latest revision, open **New simulation**. Choose the `door-command` testb
 
 For `garage-controller`, choose the door scenario and select **Run scenario** instead.
 
-The **Testbench** picker groups release and diagnostic benches. Diagnostic runs never gate sign-off or change release coverage.
+The **Testbench** picker groups release and diagnostic benches. Diagnostic runs never gate production or change release coverage.
 
 ## 3. Check the result
 

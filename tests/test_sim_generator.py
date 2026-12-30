@@ -302,7 +302,11 @@ def test_a_result_with_a_generator_never_qualifies(tmp_path, monkeypatch):
     report = judged(honest)
     assert report["passed"], report["blockers"]
     assert qualification.reasons(report, design, REVISION) == []
-    assert not judged(replaced)["passed"], "an operator cannot approve the digest of a generator run"
+    # A legacy operator file cannot replace the automatic production run with a generator.
+    automatic = judged(replaced)
+    assert automatic["passed"]
+    assert automatic["runs"][0]["compiled_sha256"] == honest["compiled_sha256"] != replaced["compiled_sha256"]
+    assert not qualification.qualify_first_article(design, REVISION)["passed"]
 
     judged(honest)
     report["runs"][0] |= {"settings": replaced["settings"], "compiled_sha256": replaced["compiled_sha256"]}

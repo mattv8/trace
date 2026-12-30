@@ -667,7 +667,8 @@ def _copy_source(source: Path, work: Path) -> None:
 
 
 def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] | None = None,
-            *, revision: str = "", firmware: dict | None = None, first_article: dict | None = None) -> dict:
+            *, revision: str = "", firmware: dict | None = None, first_article: dict | None = None,
+            decisions: dict | None = None) -> dict:
     """Execute an isolated, finite set of commands and return truthful status."""
     if kind not in {"checks", "preview", "manufacturing", "route_candidate"}:
         return {"status": "failed", "findings": [_finding("error", "unknown_job", f"Unknown job kind: {kind}")]}
@@ -736,6 +737,8 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
                 kwargs = {"firmware": firmware}
                 if first_article is not None:
                     kwargs["first_article"] = first_article
+                elif decisions is not None:
+                    kwargs["decisions"] = decisions
                 gate = qualify(artifacts, design, revision, job.findings, **kwargs)
             for path in artifacts.iterdir():
                 if path.is_symlink() or not path.is_file() or not SAFE_NAME.fullmatch(path.name) or path.stat().st_size > MAX_FILE_BYTES:

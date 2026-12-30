@@ -67,6 +67,29 @@ export interface GateAction { step: string; evidence_id?: string; responsible?: 
 export interface GateStep { id: GateStepId; label: string; status: GateStepStatus; detail: string; revision: string; job_id?: string; skipped?: GateSkippedGroup[]; failed_cases?: GateFailedCases }
 export interface GateBlocker { code: string; message: string; step: string; ref?: string; refs?: string[]; details?: string[]; source_kind?: 'decision' | 'kicad'; evidence_id?: string; responsible?: string; action?: string }
 export type Release = 'production' | 'first_article'
+export type ReleaseDecisionKind = 'bypass' | 'risk' | 'false_positive' | 'override'
+export interface ReleaseDecisionAuthor { kind: 'agent' | 'person'; client?: string | null; name?: string | null }
+export interface ReleaseDecision {
+  id: string
+  item_id: string
+  kind: ReleaseDecisionKind
+  reason: string
+  author: ReleaseDecisionAuthor
+  created: string
+  revision: string
+  withdrawn?: boolean
+  job_id?: string | null
+  title?: string
+  detail?: string
+  withdrawn_by?: ReleaseDecisionAuthor | null
+  withdrawn_at?: string | null
+}
+export interface ReleaseDecisionsView {
+  revision: string
+  fingerprint: string
+  items: { id: string; kind: 'firmware' | 'simulation'; title: string; detail: string; ref?: string; scenario?: string; image?: string; decision: ReleaseDecision | null }[]
+  history: ReleaseDecision[]
+}
 export interface FirstArticle {
   revision: string
   fingerprint: string
@@ -78,6 +101,7 @@ export interface FirstArticle {
   approved_at: string | null
 }
 export interface Gate {
+  release_decisions?: ReleaseDecisionsView
   sign_off?: { name: string | null; at: string; note: string } | null
   release?: Release
   first_article?: Omit<FirstArticle, 'can_approve'>
