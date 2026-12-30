@@ -24,6 +24,7 @@ import { ResizeHandle } from './ResizeHandle'
 import { drawersBounds, inspectorBounds, readTokenPx } from './panelSizes'
 import { useResizablePane } from './useResizablePane'
 import { Lab } from './Lab.tsx'
+import { sameInspectorData, type LabCircuitInspectorData } from './LabCircuitRunDetails'
 import { FilesPanel } from './FilesPanel'
 import { useFirmwareQualification } from './FirmwareExceptions'
 import { useReleaseDecisions } from './ReleaseDecisions'
@@ -56,6 +57,15 @@ const REFRESH_INTERVAL_MS = 5000
 const accountPanelLabels = { account: 'Account', share: 'Share project', archived: 'Project archived', admin: 'Administration', systemNotes: 'System notes' }
 type ViewState = { tab: string; openTabs: string[] }
 const defaultViews: ViewState = { tab: 'Schematic', openTabs: ['Checks', 'Notes'] }
+
+/** Focuses the Lab return target when it is visible, else the Inspector toggle when asked or when a target was set. Clears the target. */
+function restoreInspectorFocus(returnRef: { current: string | null }, fallbackToToggle: boolean) {
+  const targetId = returnRef.current
+  returnRef.current = null
+  const target = targetId ? document.getElementById(targetId) : null
+  const focusTarget = target && !target.closest('[hidden]') ? target : fallbackToToggle || targetId ? document.getElementById('inspector-toggle') : null
+  focusTarget?.focus()
+}
 
 function storedViews(key: string): Record<string, ViewState> {
   try {
@@ -116,7 +126,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const [checksRoute, setChecksRoute] = useState<string | null>(null)
   const [checksVisits, setChecksVisits] = useState(0)
   const [activeChecksStage, setActiveChecksStage] = useState<ChecksStage | null>(null)
-  const setTab = (next: string) => { setChecksRoute(null); if (next === 'Checks' && tab !== 'Checks') setChecksVisits(count => count + 1); setViews(current => ({ ...current, [name]: { ...(current[name] ?? defaultViews), tab: next } })) }
+  const setTab = (next: string) => { inspectorReturnFocusRef.current = null; setChecksRoute(null); if (next === 'Checks' && tab !== 'Checks') setChecksVisits(count => count + 1); setViews(current => ({ ...current, [name]: { ...(current[name] ?? defaultViews), tab: next } })) }
   const setOpenTabs = (next: string[] | ((current: string[]) => string[])) => setViews(current => {
     const state = current[name] ?? defaultViews
     return { ...current, [name]: { ...state, openTabs: typeof next === 'function' ? next(state.openTabs) : next } }
@@ -151,6 +161,23 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     const saved = localStorage.getItem(inspectorKey)
     return window.matchMedia('(min-width: 1024px)').matches && saved !== 'closed'
   })
+  const [labRunInspector, setLabRunInspector] = useState<LabCircuitInspectorData | null>(null)
+  /** Asks the inspector to unfold Run details. Each request is a new object. */
+  const [labRunRequest, setLabRunRequest] = useState<object | null>(null)
+  /** Element id to refocus when the Inspector closes, set only by Lab's Run details link. */
+  const inspectorReturnFocusRef = useRef<string | null>(null)
+  const handleInspectorRun = useCallback((next: LabCircuitInspectorData | null) => {
+    setLabRunInspector(prev => sameInspectorData(prev, next) ? prev : next)
+  }, [])
+  const openLabRunDetails = useCallback(() => {
+    inspectorReturnFocusRef.current = 'lab-run-details-toggle'
+    setInspectorOpen(true)
+    setLabRunRequest({})
+  }, [])
+  const closeInspector = useCallback(() => {
+    setInspectorOpen(false)
+    requestAnimationFrame(() => restoreInspectorFocus(inspectorReturnFocusRef, false))
+  }, [])
   const [addOpen, setAddOpen] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
   const [accountPanel, setAccountPanel] = useState<keyof typeof accountPanelLabels | null>(() => user && githubAccountReturn(window.location.search) ? 'account' : null)
@@ -251,7 +278,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       // Losing access closes Share, which belongs to the project, but not Account or Administration.
       setAccountPanel(current => (nextName || current === 'share') ? null : current)
       nameRef.current = nextName
-      setSearch(''); setRevision(''); setComparisonRevision(''); setSelected(''); setSelectedNet(''); setProject(null); setComparison(null); setGeneratorTarget(null); setLimitRequest(null); setCircuitRequest(null); setFirmwareRequest(null); setChecksStageRequest(null); setVisualizationRequest(null); setProjectRequest(null); setLabVisited(false); setNotesVisited(false); setName(nextName)
+      setSearch(''); setRevision(''); setComparisonRevision(''); setSelected(''); setSelectedNet(''); setProject(null); setComparison(null); setGeneratorTarget(null); setLimitRequest(null); setCircuitRequest(null); setFirmwareRequest(null); setChecksStageRequest(null); setVisualizationRequest(null); setProjectRequest(null); setLabRunInspector(null); setLabRunRequest(null); inspectorReturnFocusRef.current = null; setLabVisited(false); setNotesVisited(false); setName(nextName)
     }
     if (updateHash) window.location.hash = nextName ? `/projects/${encodeURIComponent(nextName)}` : '/projects'
   }, [])
@@ -603,7 +630,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     return () => document.removeEventListener('pointerdown', dismiss)
   }, [menuOpen, addOpen])
   const activateTab = (item: string) => {
-    setAccountPanel(null); setOnboardingOpen(false); setTab(item)
+    setAccountPanel(null); setOnboardingOpen(false); setTab(item); inspectorReturnFocusRef.current = null
     if (window.matchMedia('(max-width: 719px)').matches && !['Schematic', 'PCB', '3D'].includes(item)) {
       const focusWasInInspector = !!document.activeElement?.closest('#inspector')
       setInspectorOpen(false)
@@ -726,7 +753,10 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
           }
           else if (action === 'net') setSelectedNet('')
           else if (action === 'selection') setSelected('')
-          else if (action === 'inspector') { setInspectorOpen(false); document.getElementById('inspector-toggle')?.focus() }
+          else if (action === 'inspector') {
+            setInspectorOpen(false)
+            restoreInspectorFocus(inspectorReturnFocusRef, true)
+          }
         }
         return
       }
@@ -776,7 +806,10 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         event.preventDefault()
         setObjectsOpen(true)
         requestAnimationFrame(() => document.querySelector<HTMLInputElement>('#objects-panel input')?.focus())
-      } else if (event.key.toLowerCase() === 'i') setInspectorOpen(current => !current)
+      } else if (event.key.toLowerCase() === 'i') {
+        inspectorReturnFocusRef.current = null
+        setInspectorOpen(current => !current)
+      }
       else if (event.key.toLowerCase() === 'f' && isCanvas) document.querySelector<HTMLButtonElement>('#zoom-controls button')?.click()
     }
     window.addEventListener('keydown', onKey)
@@ -1006,6 +1039,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       onClose={item => { setAccountPanel(null); setOpenTabs(current => current.filter(value => value !== item)); if (tab === item) setTab('Schematic') }}
       onAddOpen={open => { setAddOpen(open); if (open) requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('#add-view-menu button')?.focus()) }}
       onInspector={() => {
+        inspectorReturnFocusRef.current = null
         if (accountPanel || showOnboarding) {
           setAccountPanel(null); setOnboardingOpen(false); setInspectorOpen(true)
         } else setInspectorOpen(!inspectorOpen)
@@ -1073,13 +1107,13 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         </>)}
         </>}
         {project && labVisited && <div id="lab-view" hidden={!!accountPanel || tab !== 'Lab' || showOnboarding}><Lab project={project} api={api} onError={handleError} requestedRevision={revision || project.revision} canWrite={canWrite} storageKey={`${name}${suffix}`} partSwitchHost={labSwitchHost}
-          active={tab === 'Lab' && !accountPanel && !showOnboarding} field={field} layout={layout} load={load} selected={selected} onSelect={markRef} selectedNet={selectedNet} chosenNet={chosenNet} onNet={markNet} onPlaceNet={markPlaceNet} onOpen={openResultsIn} generatorTarget={generatorTarget} limitRequest={limitRequest} circuitRequest={circuitRequest} firmwareRequest={firmwareRequest} onChangeLimit={changeLimit} /></div>}
+          active={tab === 'Lab' && !accountPanel && !showOnboarding} field={field} layout={layout} load={load} selected={selected} onSelect={markRef} selectedNet={selectedNet} chosenNet={chosenNet} onNet={markNet} onPlaceNet={markPlaceNet} onOpen={openResultsIn} generatorTarget={generatorTarget} limitRequest={limitRequest} circuitRequest={circuitRequest} firmwareRequest={firmwareRequest} onChangeLimit={changeLimit} onInspectorRun={handleInspectorRun} onOpenRunDetails={openLabRunDetails} /></div>}
         {!!name && notesVisited && <div id="notes-view" hidden={!project || !!accountPanel || tab !== 'Notes' || showOnboarding}><Notes key={name} name={name} change={project?.project_notes?.change} history={project?.history ?? []} revisionCreatedAt={project?.revision_created_at} viewed={project?.revision} canWrite={canWrite} api={api} onRevision={chooseRevision} onSystemNotes={() => openAccountPanel('systemNotes')} /></div>}
       </section>
       {inspectorVisible && inspectorSplit.active && <ResizeHandle id="inspector-resize" controls="inspector" direction="horizontal" ariaLabel="Resize Inspector" value={inspectorSplit.value} defaultValue={inspectorSplit.defaultValue} min={inspectorSplit.min} max={inspectorSplit.max} valueUnit="pixels" onResize={inspectorSplit.onResize} onResizeTo={inspectorSplit.onResizeTo} onResizeEnd={inspectorSplit.onResizeEnd} onResizeCancel={inspectorSplit.onResizeCancel} onResizeReset={inspectorSplit.onResizeReset} flexGutter />}
       {inspectorVisible && <Inspector project={inspectorProject} part={part} selected={selected} requestedRevision={revision} storageKey={`trace-inspector-sections${suffix}`}
         selectedNet={selectedNet} nets={nets} comparisonRevision={comparisonRevision}
-        onClose={() => setInspectorOpen(false)} onClear={() => { setSelected(''); setSelectedNet('') }}
+        onClose={closeInspector} labRunDetails={tab === 'Lab' ? labRunInspector : null} labRunRequest={labRunRequest} onClear={() => { setSelected(''); setSelectedNet('') }}
         onNet={selectNet} onSelect={selectRef} onCompare={setComparisonRevision} onRevision={chooseRevision}
         activeTab={tab} statusItems={statusItems} statusSummary={statusSummary} onShowLayout={() => activateTab('PCB')}
         visualizationRequest={visualizationRequest} projectRequest={projectRequest}

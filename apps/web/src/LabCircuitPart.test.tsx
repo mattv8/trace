@@ -1,10 +1,11 @@
-import { act, type ComponentProps } from 'react'
+import { act, useCallback, useState, type ComponentProps } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { createApi } from './api'
 import { testView } from './fieldTestView'
 import type { LabInfo, LabReport, LabResultSummary } from './lab'
 import { LabCircuitPart } from './LabCircuitPart'
+import { sameInspectorData, type LabCircuitInspectorData } from './LabCircuitRunDetails'
 import { createLabRunSession, type LabRunSession } from './labRunSession'
 import { createTestPage } from './reactTestPage'
 import type { Project } from './types'
@@ -37,7 +38,7 @@ beforeEach(() => {
 })
 afterEach(async () => { await act(async () => { root.unmount() }); place.childNodes = []; await someTasks(); vi.unstubAllGlobals() })
 
-async function open(profile: LabInfo['profile'] = 'general', report?: LabReport) {
+async function open(profile: LabInfo['profile'] = 'general', report?: LabReport, configure?: (props: ComponentProps<typeof LabCircuitPart>) => React.ReactNode) {
   const calls: string[] = []
   const api = {
     labInspect: async () => ({ ...info, profile }), labCampaigns: async () => [],
@@ -47,12 +48,12 @@ async function open(profile: LabInfo['profile'] = 'general', report?: LabReport)
   const stored = createLabRunSession({ api: {} as Parameters<typeof createLabRunSession>[0]['api'], project: 'p', storageKey: 'key', onError: () => {}, onShown: () => {} })
   const session: LabRunSession = { ...stored, select: id => { calls.push(`select ${id}`) } }
   const props = {
-    project, api: api as unknown as ReturnType<typeof createApi>, onError: () => {}, revision: 'v1', canWrite: true, firmware: null, onShowTrace: () => {}, onLabel: () => {},
+    project, api: api as unknown as ReturnType<typeof createApi>, onError: () => {}, revision: 'v1', canWrite: true, firmware: null, onShowTrace: () => {},
     storageKey: 'key', onCount: () => {}, limitRequest: null, board: { field } as ComponentProps<typeof LabCircuitPart>['board'], session,
     runs: { ...stored.get(), revision: 'v1', isListLoaded: true, results: [row('a', 'step'), row('b', 'start')], shown: report ? { id: 'a', report, sent: report.settings, isFromRun: false } : null }, whenShown: { current: () => {} }, isOpenPart: true,
   }
   await act(async () => {
-    root.render(<LabCircuitPart {...props} />)
+    root.render(configure ? configure(props) : <LabCircuitPart {...props} />)
   })
   for (let attempt = 0; attempt < 25 && !place.all().some(node => node.handlers?.id as unknown === 'lab-results'); attempt++) {
     await act(async () => { await someTasks() })
@@ -60,6 +61,50 @@ async function open(profile: LabInfo['profile'] = 'general', report?: LabReport)
   const button = (id: string) => place.all().find(node => node.handlers?.['data-lab-result'] as unknown === id)!.handlers
   return { api, calls, field, button }
 }
+
+it('keeps inspector sync stable when parent recreates wrapper objects', async () => {
+  const report: LabReport = { revision: 'v1', status: 'simulated', engine: 'engine', settings: {}, axis: 's', x: [], traces: [], checks: [], limitations: [], events: [] }
+  const emitted: LabCircuitInspectorData[] = []
+  let renders = 0
+  function Parent({ props }: { props: ComponentProps<typeof LabCircuitPart> }) {
+    const [, setData] = useState<LabCircuitInspectorData | null>(null)
+    renders++
+    if (renders > 30) throw new Error('Inspector sync loop')
+    const receive = useCallback((next: LabCircuitInspectorData | null) => {
+      if (next) emitted.push(next)
+      setData(previous => sameInspectorData(previous, next) ? previous : next)
+    }, [])
+    return <LabCircuitPart {...props} board={{ ...props.board }} runs={{ ...props.runs }} onCircuitRun={receive} />
+  }
+  await open('general', report, props => <Parent props={props} />)
+  expect(renders).toBeLessThan(30)
+  expect(emitted.length).toBeGreaterThan(0)
+  expect(emitted.every(item => sameInspectorData(item, emitted[0]))).toBe(true)
+})
+
+it('publishes a pending run and preserves touch propagation', async () => {
+  const received = vi.fn()
+  const touch = vi.fn()
+  await open('general', undefined, props => <LabCircuitPart {...props} runs={{ ...props.runs, selected: 'a' }} session={{ ...props.session, touch }} onCircuitRun={received} />)
+  const pending = received.mock.calls.map(([data]) => data as LabCircuitInspectorData | null).find(data => data?.pending)
+  expect(pending).toMatchObject({ pending: true, notes: { parameterNotes: [] } })
+  pending!.onTouch!()
+  expect(touch).toHaveBeenCalledOnce()
+})
+
+it('moves neutral parameter diagnostics to inspector notes and keeps warnings inline', async () => {
+  const received = vi.fn()
+  const report: LabReport = {
+    revision: 'v1', status: 'simulated', engine: 'engine', settings: {}, axis: 's', x: [], traces: [], checks: [], limitations: [], events: [],
+    diagnostics: [{ code: 'PARAMETER_RANGE', message: 'Neutral note', basis: 'typical_only' }, { code: 'PARAMETER_RANGE', message: 'Warning note', basis: 'outside_published' }],
+  }
+  await open('general', report, props => <LabCircuitPart {...props} onCircuitRun={received} />)
+  const data = received.mock.calls.map(([value]) => value as LabCircuitInspectorData | null).find(value => value?.report)
+  expect(data?.notes.parameterNotes.map(item => item.message)).toEqual(['Neutral note'])
+  const diagnostics = place.all().find(node => node.handlers?.id as unknown === 'lab-diagnostics')!
+  expect(diagnostics.text).toContain('Warning note')
+  expect(diagnostics.text).not.toContain('Neutral note')
+})
 
 it('places stress advisories after checks without changing the check tally', async () => {
   const report: LabReport = {

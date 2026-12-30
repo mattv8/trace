@@ -1,7 +1,5 @@
 #lab-panel { min-width: 0; container-type: size; display: flex; flex-direction: column; gap: var(--gap-panel); }
 #lab-panel:has(.lab-power[data-on="true"]) { scroll-padding-top: calc(var(--h-touch) * 2 + var(--gutter)); }
-#lab-header { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-3); min-height: var(--h-toolbar); padding: 0 var(--space-1); flex: none; }
-.lab-header-meta { margin: 0; }
 #lab-firmware-part, #lab-circuit-part { min-width: 0; }
 .lab-warning { color: var(--color-warning); }
 #lab-firmware, #lab-pin-trace, #lab-stimulus { min-width: 0; }
