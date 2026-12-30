@@ -1,12 +1,12 @@
 # Review checks
 
-Find out which connections or parts need attention on the selected revision, and what still blocks the release package.
+Find which connections or parts need attention and what blocks the release package.
 
 ## 1. Run checks
 
 Select **Checks**. The two tabs show **KiCad checks** and **Release package**. The badge counts release blockers, including eligible exceptions that still need a decision. Engineering notes do not count.
 
-Open **KiCad checks** and select **Run checks**. The table lists every finding, including Trace’s own design checks, so it can have rows while KiCad is **Clean**. Choose a rule under **All rules** to narrow it.
+Open **KiCad checks** and select **Run checks**. The table includes Trace’s design checks, so it can have rows while KiCad is **Clean**. Choose a rule under **All rules** to narrow it.
 
 If a transient KiCad stop shows **Run checks again**, select it to rerun. Any timeout or ordinary process exit needs investigation.
 
@@ -14,7 +14,7 @@ If a transient KiCad stop shows **Run checks again**, select it to rerun. Any ti
 
 ## 2. Follow up
 
-For example, `generic_symbols` means Trace drew the pins as passive. Compare the pins with the datasheet, then rerun checks after any change. For parts with sourced `pin_roles`, driver conflicts and undriven inputs are errors. A `pin_driver_uncertain` warning is advisory. Check the enable signals and record any findings in the project evidence.
+`generic_symbols` means Trace drew the pins as passive. Compare them with the datasheet, then rerun checks after changes. For parts with sourced `pin_roles`, driver conflicts and undriven inputs are errors. A `pin_driver_uncertain` warning is advisory. Check enable signals and record findings in project evidence.
 
 For a `routed_path` finding, read the **Supply route** and **Return path** summary. When available, select **Show route ↗** to inspect the highlighted path on Layout.
 
@@ -31,6 +31,8 @@ Ask the agent to resolve partial or failed checks before applying the edit. Afte
 ## 4. See what blocks the package
 
 Open **Release package** to see automatic checks, blockers and any release decisions. If qualification was skipped, **Exploratory** Lab matches show which cases you have tried. They don’t replace the required runs. If a step timed out under server load, select **Recheck package** once the server is idle.
+
+An oversized simulation names its bench, corner and cap; a matching Lab pass does not clear it.
 
 An editor or editing agent can record a reason for an eligible exception. The original result remains visible. [Download project files](/docs/files/) explains the build.
 

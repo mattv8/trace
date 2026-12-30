@@ -332,13 +332,17 @@ that a model predicts physical temperature behavior.
   too often.
 - Version 2 of the TLV803EA29 and TPS3808G01 takes extra steps to count a
   dip and follow recovery. Even with a local capacitor, a ringing supply
-  can take more than 100,000 samples or 16 MiB of solver output. The Lab has no such
-  limits, but qualification, gates and studies refuse such a run. One of
+  can take more than 100,000 samples. Qualification, gates and studies enforce
+  that sample limit. Studies, gates and closed loops also cap text solver output at
+  16 MiB. Manufacturing qualification streams binary output with per-case limits
+  of 100,000 samples, 16 MiB of declared waveform data, 64 MiB of total binary
+  plot data, 256 MiB of evaluation memory and 120 seconds per run, within a
+  five-minute package simulation budget. The Lab has no such fixed limits. One of
   the 115 leads with a capacitor exceeded the sample limit on both solvers:
   a TLV803EA29 with 100 nF across its supply, a 28.44 µH lead and a pulsed
   130 mA load. On ngspice 45.2 the count rose from 99,823 to 135,378;
-  on 47 it rose from 99,557 to 135,328. With those limits both runs return “Invalid or
-  incomplete simulation output”, with no waveform or verdict.
+  on 47 it rose from 99,557 to 135,328. With those limits both runs are refused,
+  with no waveform or verdict.
   In a separate stress check, all 14 runs on each solver returned results:
   six long pulses and eight sine trains of 100, 200, 300 or 500 cycles.
   Shorten a run only if it still covers the event and the history that
@@ -826,15 +830,18 @@ failed or incomplete required simulations cannot be waived.
 `reconciliation`. It matches the stored Lab results of a revision with the release cases: same
 revision, same bench and corner, `purpose` release, no generator and no fault case. For each case
 it checks the newest candidate's `compiled_sha256` and models. `unretained_results_count` counts
-evicted results. The reconciliation also notes a pass that used an allowance beyond the released
-limits (`case.excess`). Its policy state is `configured`, `missing` or `invalid`, and nothing more:
+evicted results. Before export, `project_review` reports in `simulation_reconciliation` any
+bench/corner whose minimum output bytes, samples or solver steps exceed qualification bounds.
+It names the affected case, limiting stage, estimated size or count and configured cap, and
+marks matching Lab passes with `allowance_exceeded`. Its policy state is `configured`, `missing` or `invalid`, and nothing more:
 no policy contents, paths or reviewer names. It reports the match; a reconciled result does not
 qualify a design.
 
 ### See what is missing
 
 `simulation_inspect` returns `qualification`. Its `blockers` name what the design
-itself lacks. It compiles and runs nothing, so
+itself lacks, including pre-export output, sample and step budget overflows with
+their affected cases, estimated sizes or counts, limiting stages and caps. It compiles and runs nothing, so
 run every bench and corner as well. `packaged` lists parts and their
 characterization context. The production package reports its checks and any
 release decisions.

@@ -339,7 +339,10 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
     elif report.get("qualification_state") == "ran" and not simulation_passed:
         failed = [f"{run.get('settings', {}).get('bench')}/{run.get('settings', {}).get('corner', 'nominal')}"
                   for run in runs if not run.get("passed")]
-        simulation_step["failed_cases"] = {"failed": len(failed), "total": len(runs), "cases": failed}
+        total = len(report.get("inventory") or runs)
+        simulation_step["failed_cases"] = {"failed": len(failed), "total": total, "cases": failed}
+        if report.get("skipped"):
+            simulation_step["skipped"] = report["skipped"]
     firmware_step = next(step for step in step_details if step["id"] == "firmware")
     if not firmware_reasons and _firmware_summary(design, revision, firmware)["status"] == "fail":
         firmware_step["detail"] = "Recorded firmware failures have release decisions; the original results remain failed."
