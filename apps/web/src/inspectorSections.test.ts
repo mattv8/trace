@@ -72,6 +72,12 @@ describe('requests to the inspector', () => {
 })
 
 describe('inspector folds', () => {
+  it('lists Run details first, open in every situation', () => {
+    expect(inspectorSectionNames[0]).toBe('labRun')
+    for (const hasSimulation of [false, true]) for (const hasSelection of [false, true]) {
+      expect(defaultInspectorOpen('labRun', { hasSimulation, hasSelection })).toBe(true)
+    }
+  })
   it('defaults Status like Project in every situation', () => {
     for (const hasSimulation of [false, true]) for (const hasSelection of [false, true]) {
       const situation = { hasSimulation, hasSelection }

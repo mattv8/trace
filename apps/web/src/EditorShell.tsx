@@ -12,6 +12,7 @@ import { useResizablePane } from './useResizablePane'
 import { relativeTime } from './labRuns'
 import type { Component, Project, RoutedPathResult } from './types'
 import { formatMmPair, RoutePair, RoutedReturn, routeReasonText, routeTone, routeWord } from './routedPathUi'
+import { LabCircuitRunDetails, type LabCircuitInspectorData } from './LabCircuitRunDetails'
 
 export const fixedTabs = ['Files', 'Schematic', 'PCB', '3D', 'Lab'] as const
 export const extraTabs = ['Components', 'Nets', 'BOM', 'Checks', 'Notes'] as const
@@ -203,6 +204,8 @@ export function Drawers({ objectsOpen, viewOpen, components, filtered, selected,
 const answeredVisualizationRequests = new WeakSet<object>()
 /** Answers each Project details menu request once, also when the inspector mounts again. */
 const answeredProjectRequests = new WeakSet<object>()
+/** Answers each Run details request once, also when the inspector mounts again. */
+const answeredLabRunRequests = new WeakSet<object>()
 /** Where the focus goes for such a request: the chosen quantity, else one that this run has. A run without fields has no such section, and Simulation says why. */
 const VISUALIZATION_TARGETS = [
   '#inspector-visualization input[name="field-result"]:checked:enabled', '#inspector-visualization input[name="field-result"]:enabled',
@@ -259,7 +262,7 @@ function ShowOnLayoutButton({ onClick }: { onClick: () => void }) {
   return <p className="inspector-jump"><button type="button" className="btn" data-variant="link" data-inspector-jump="layout" onClick={onClick}>Show on Layout</button></p>
 }
 
-export function Inspector({ project, part, selected, selectedNet, nets, comparisonRevision, requestedRevision, onClose, onClear, onNet, onSelect, onCompare, onRevision, fieldDetails, visualizationRequest, projectRequest, route, activeTab, statusItems, statusSummary, onShowLayout, storageKey = 'trace-inspector-sections' }: {
+export function Inspector({ project, part, selected, selectedNet, nets, comparisonRevision, requestedRevision, onClose, onClear, onNet, onSelect, onCompare, onRevision, fieldDetails, visualizationRequest, projectRequest, labRunDetails, labRunRequest, route, activeTab, statusItems, statusSummary, onShowLayout, storageKey = 'trace-inspector-sections' }: {
   project: Project | null; part?: Component; selected: string; selectedNet: string; nets: NetPins
   comparisonRevision: string; requestedRevision?: string; onClose: () => void; onClear: () => void
   onNet: (net: string) => void; onSelect: (ref: string) => void; onCompare: (revision: string) => void; onRevision?: (revision: string) => void
@@ -270,12 +273,16 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
   visualizationRequest?: object | null
   /** Asks to open the Project section and focus its summary. Each request is a new object. */
   projectRequest?: object | null
+  /** Run details of Lab's circuit run, shown in the Run details section while Lab shows results. */
+  labRunDetails?: LabCircuitInspectorData | null
+  /** Asks the inspector to unfold and focus Run details. Each request is a new object. */
+  labRunRequest?: object | null
   /** The route shown on Layout, if any. */
   route?: InspectorRoute | null
   storageKey?: string
 }) {
   const runs = project?.jobs.filter(job => job.revision === project.revision) ?? []
-  const folds = useInspectorFolds(storageKey, { hasSimulation: !!fieldDetails && showsSimulation(fieldDetails.field), hasSelection: !!selected || !!route })
+  const folds = useInspectorFolds(storageKey, { hasSimulation: (!!fieldDetails && showsSimulation(fieldDetails.field)) || !!labRunDetails, hasSelection: !!selected || !!route })
   const revisionToFocus = useRef<{ project: string; revision: string; previous: string; source: Element | null } | null>(null)
   const viewedRevision = project?.revision ?? ''
   const showLayout = onShowLayout && activeTab && !['Schematic', 'PCB', '3D', 'Lab'].includes(activeTab)
@@ -304,6 +311,15 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
     folds.setOpen('project', true)
     requestAnimationFrame(() => document.querySelector<HTMLElement>('#project-details > summary')?.focus())
   }, [projectRequest])
+  useEffect(() => {
+    if (!takeRequest(labRunRequest ?? null, answeredLabRunRequests)) return
+    folds.setOpen('labRun', true)
+    requestAnimationFrame(() => {
+      const summary = document.querySelector<HTMLElement>('#inspector-lab-run > summary')
+      summary?.scrollIntoView({ block: 'nearest' })
+      summary?.focus()
+    })
+  }, [labRunRequest])
   const switchRevision = (revision: string) => {
     if (!onRevision || revision === viewedRevision) return
     if (project) revisionToFocus.current = { project: project.name, revision, previous: viewedRevision, source: document.activeElement }
@@ -312,6 +328,9 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
   return <aside id="inspector">
     <div className="pane-header"><h2>Inspect</h2><button className="icon-btn" aria-label="Close inspector" onClick={onClose}><Icon name="Close" /></button></div>
     <div id="inspector-body">
+    {labRunDetails && <InspectorSection id="inspector-lab-run" name="labRun" folds={folds} title="Run details" value={labRunDetails.title}>
+      <LabCircuitRunDetails {...labRunDetails} />
+    </InspectorSection>}
     {fieldDetails && <FieldDetails {...fieldDetails} revision={viewedRevision} selectedNet={selectedNet} folds={folds} />}
     {route && <RouteDetails {...route} folds={folds} project={project} />}
     {part ? <InspectorSection id="component-details" name="component" folds={folds} title={<span className="mono">{part.ref}</span>} value={part.value} action={<ClearButton label="Clear selection" onClick={onClear} />}>

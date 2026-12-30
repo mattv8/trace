@@ -21,7 +21,7 @@ import { firmwareRunId, type LabRunSession, type LabRunSessionState } from './la
 import { LabRuns } from './LabRuns.tsx'
 import { MetaRow } from './MetaRow'
 import { LabRunView, type BoardState } from './LabRunView.tsx'
-import { GUTTER_PX, labFirmwareBenchBounds, labFirmwareRunsBounds } from './panelSizes'
+import { labFirmwareBenchBounds, labFirmwareRunsBounds } from './panelSizes'
 import { ResizeHandle } from './ResizeHandle'
 import type { UploadPayload } from './labUpload'
 import type { Project } from './types'
@@ -118,9 +118,7 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
     measureCurrent: () => devicesRef.current?.getBoundingClientRect().height ?? 0,
     measureBounds: () => {
       const panel = workbenchRef.current?.closest('#lab-panel')
-      const header = panel?.querySelector('#lab-header')
-      const headerHeight = header instanceof HTMLElement ? header.offsetHeight + GUTTER_PX : 0
-      const budgetHeight = panel instanceof HTMLElement ? Math.max(0, panel.clientHeight - headerHeight) : 0
+      const budgetHeight = panel instanceof HTMLElement ? panel.clientHeight : 0
       return labFirmwareRunsBounds({ containerWidth: workbenchRef.current?.clientWidth ?? 0, budgetHeight })
     },
   })

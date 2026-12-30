@@ -38,12 +38,12 @@ export function coverageRows(coverage: LabCoverage | undefined): CoverageRow[] {
   })
 }
 
-/** Only the notes about a model in general fold away. Every other code, also one this file does not know yet, concerns this run, so it stays in view. */
 export function splitDiagnostics(diagnostics: LabDiagnostic[]) {
   return {
     corrections: diagnostics.filter(item => item.code === 'LIMITATION_CORRECTION'),
     unverified: diagnostics.filter(item => item.code === 'UNVERIFIED'),
-    run: diagnostics.filter(item => item.code !== 'LIMITATION_CORRECTION' && item.code !== 'UNVERIFIED'),
+    parameterNotes: diagnostics.filter(isNeutralParameterNote),
+    run: diagnostics.filter(item => item.code !== 'LIMITATION_CORRECTION' && item.code !== 'UNVERIFIED' && !isNeutralParameterNote(item)),
   }
 }
 
@@ -58,10 +58,18 @@ const RANGE_BADGES: Record<NonNullable<LabDiagnostic['basis']>, DiagnosticBadge>
   no_comparable_fact: { word: 'No comparable fact', status: 'neutral' },
 }
 
+export function parameterRangeBadge(basis: LabDiagnostic['basis']): DiagnosticBadge | undefined {
+  return basis ? RANGE_BADGES[basis] : undefined
+}
+
+export function isNeutralParameterNote(item: LabDiagnostic): boolean {
+  return item.code === 'PARAMETER_RANGE' && parameterRangeBadge(item.basis)?.status === 'neutral'
+}
+
 /** A parameter note says how its value compares with the published range; a note without a basis is outside it. */
 function badgeOf(item: LabDiagnostic): DiagnosticBadge {
   if (item.code !== 'PARAMETER_RANGE') return { word: item.code, status: 'warning' }
-  return RANGE_BADGES[item.basis ?? 'outside_published'] ?? { word: item.code, status: 'warning' }
+  return parameterRangeBadge(item.basis ?? 'outside_published') ?? { word: item.code, status: 'warning' }
 }
 
 /** The notes of a result, each in full. */

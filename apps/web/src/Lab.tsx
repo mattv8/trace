@@ -1,10 +1,11 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ApiError } from './api'
 import type { createApi } from './api'
 import { isCurrentLabRevision } from './firmwareLive'
 import { takeRequest } from './inspectorSections'
 import { LabCircuitPart } from './LabCircuitPart'
+import { sameInspectorData, type LabCircuitInspectorData } from './LabCircuitRunDetails'
 import type { GeneratorTarget } from './FieldPadActions'
 import { LabFirmwarePart } from './LabFirmwarePart'
 import type { LabReport } from './lab'
@@ -50,6 +51,8 @@ type LabProps = {
   /** Asks to open the Firmware part. Each request is a new object. */
   firmwareRequest?: object | null
   onChangeLimit: () => void
+  onInspectorRun?: (data: LabCircuitInspectorData | null) => void
+  onOpenRunDetails?: () => void
 }
 
 // Outlives Lab, which mounts again when the project was gone for a moment: an old request must not change the part then.
@@ -64,7 +67,7 @@ export function takePartRequest({ circuit, firmware }: PartRequests, answered: W
   return newCircuitRequests.length ? 'circuit' : null
 }
 
-export function Lab({ project, api, onError, requestedRevision, canWrite = true, storageKey, active, partSwitchHost, generatorTarget, limitRequest, circuitRequest, firmwareRequest, onChangeLimit, field, layout, load, selected, onSelect, selectedNet, chosenNet, onNet, onPlaceNet, onOpen }: LabProps) {
+export function Lab({ project, api, onError, requestedRevision, canWrite = true, storageKey, active, partSwitchHost, generatorTarget, limitRequest, circuitRequest, firmwareRequest, onChangeLimit, field, layout, load, selected, onSelect, selectedNet, chosenNet, onNet, onPlaceNet, onOpen, onInspectorRun, onOpenRunDetails }: LabProps) {
   const revision = requestedRevision || project.revision
   const identity = `${project.name}\0${revision}`
   const [selection, setSelection] = useState<{ identity: string; part: LabPart | undefined }>(() => ({
@@ -72,7 +75,8 @@ export function Lab({ project, api, onError, requestedRevision, canWrite = true,
   }))
   const part = selection.identity === identity ? selection.part : readLabState(storageKey).part
   const [visited, setVisited] = useState({ firmware: part === 'firmware', circuit: part === 'circuit' })
-  const [label, setLabel] = useState('')
+  const [circuitRun, setCircuitRun] = useState<LabCircuitInspectorData | null>(null)
+  const handleCircuitRun = useCallback((next: LabCircuitInspectorData | null) => setCircuitRun(prev => sameInspectorData(prev, next) ? prev : next), [])
   const [firmwareCount, setFirmwareCount] = useState<number | null>(null)
   const [circuitCount, setCircuitCount] = useState<number | null>(null)
   const [firmwareState, setFirmwareState] = useState<{ identity: string; load: FirmwareLoad } | null>(null)
@@ -98,6 +102,8 @@ export function Lab({ project, api, onError, requestedRevision, canWrite = true,
     return session.close
   }, [session])
   const showsResults = active && part === 'circuit'
+  useLayoutEffect(() => { onInspectorRun?.(showsResults ? circuitRun : null) }, [onInspectorRun, showsResults, circuitRun])
+  useLayoutEffect(() => () => onInspectorRun?.(null), [onInspectorRun])
   // Before the results come into view: whoever asks to see a run uses them, so one that ended meanwhile must not take its place.
   useLayoutEffect(() => { if (circuitRequest && !openedFor.has(circuitRequest)) session.touch() }, [session, circuitRequest])
   useLayoutEffect(() => session.look({ revision, isVisible: active, showsResults, canRun: canWrite }), [session, revision, active, showsResults, canWrite])
@@ -110,7 +116,6 @@ export function Lab({ project, api, onError, requestedRevision, canWrite = true,
     let active = true
     const stored = readLabState(storageKey).part
     setSelection({ identity, part: stored })
-    setLabel('')
     if (!stored) {
       api.firmwareCapabilities(project.name, revision).then((capabilities) => {
         if (!active) return
@@ -185,7 +190,6 @@ export function Lab({ project, api, onError, requestedRevision, canWrite = true,
     <h2 id="lab-title" className="page-title sr-only" tabIndex={-1}>Lab</h2>
     <p id="lab-run-announce" className="sr-only" aria-live="polite">{runs.announcement}</p>
     {active && partSwitchHost ? createPortal(partButtons, partSwitchHost) : null}
-    {part === 'circuit' && label && <div id="lab-header"><p className="muted lab-header-meta">{label}</p></div>}
     {!part && <div className="empty-state" data-inline>Loading firmware…</div>}
     <div id="lab-firmware-part" hidden={part !== 'firmware'}>
       {(visited.firmware || part === 'firmware') && <LabFirmwarePart project={project} api={api} onError={onError} revision={revision} canWrite={canWrite}
@@ -195,7 +199,7 @@ export function Lab({ project, api, onError, requestedRevision, canWrite = true,
     </div>
     <div id="lab-circuit-part" hidden={part !== 'circuit'}>
       {(visited.circuit || part === 'circuit') && <LabCircuitPart project={project} api={api} onError={onError} revision={revision} canWrite={canWrite}
-        firmware={firmware} onShowTrace={showTrace} onLabel={setLabel} storageKey={storageKey} onCount={setCircuitCount}
+        firmware={firmware} onShowTrace={showTrace} onCircuitRun={handleCircuitRun} onOpenRunDetails={onOpenRunDetails} storageKey={storageKey} onCount={setCircuitCount}
         generatorTarget={part === 'circuit' ? generatorTarget : null} limitRequest={part === 'circuit' ? limitRequest : null}
         board={{ field, layout, load, selected, onSelect, selectedNet, chosenNet, onNet, onPlaceNet, onOpen, onChangeLimit, visible: showsResults }}
         session={session} runs={runs} whenShown={whenShown} isOpenPart={part === 'circuit'} />}

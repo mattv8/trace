@@ -9,8 +9,19 @@ describe('lab review rendering', () => {
   it('folds only general model corrections and unverified notes', () => {
     const diagnostics = ['LIMITATION_CORRECTION', 'UNVERIFIED', 'KNOWN_FAULT', 'FUTURE_CODE'].map(code => ({ code, message: code }))
     expect(splitDiagnostics(diagnostics)).toEqual({
-      corrections: [diagnostics[0]], unverified: [diagnostics[1]], run: [diagnostics[2], diagnostics[3]],
+      corrections: [diagnostics[0]], unverified: [diagnostics[1]], parameterNotes: [], run: [diagnostics[2], diagnostics[3]],
     })
+  })
+  it('separates neutral parameter notes from actionable and unknown diagnostics', () => {
+    const bases = ['at_published_bound', 'typical_only', 'assumption', 'independent_characterization', 'no_comparable_fact'] as const
+    const neutral = bases.map(basis => ({ code: 'PARAMETER_RANGE', message: basis, basis }))
+    const run = [
+      { code: 'PARAMETER_RANGE', message: 'outside', basis: 'outside_published' as const },
+      { code: 'PARAMETER_RANGE', message: 'missing' },
+      { code: 'PARAMETER_RANGE', message: 'unknown', basis: 'future_basis' as never },
+      { code: 'FUTURE_CODE', message: 'future', basis: 'assumption' as const },
+    ]
+    expect(splitDiagnostics([...neutral, ...run])).toEqual({ corrections: [], unverified: [], parameterNotes: neutral, run })
   })
   it('renders diagnostics with their code, message and reference as text', () => {
     const html = renderToStaticMarkup(createElement(LabDiagnostics, { diagnostics: [{ code: 'no_model', message: '<b>R1</b> has no model', ref: 'R1' }] }))

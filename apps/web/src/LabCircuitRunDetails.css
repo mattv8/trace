@@ -1,0 +1,10 @@
+.lab-run-details { display: grid; gap: var(--space-3); min-width: 0; overflow-wrap: anywhere; }
+.lab-run-details :is(dl, p) { margin: 0; }
+.lab-run-details .section-title { margin: 0; }
+.lab-parameter-group ul, #lab-model-corrections ul, .lab-limitations ul { margin: 0; padding-inline-start: var(--space-5); color: var(--color-text-secondary); line-height: 1.6; overflow-wrap: anywhere; }
+.lab-pin-map { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-1); }
+.lab-limitations { min-width: 0; }
+.lab-limitations > summary { display: flex; align-items: center; gap: var(--space-1); min-height: var(--h-control); color: var(--color-text-secondary); cursor: pointer; list-style: none; }
+.lab-limitations > summary::-webkit-details-marker { display: none; }
+.lab-limitations:not([open]) > summary svg { transform: rotate(-90deg); }
+@media (pointer: coarse) { .lab-limitations > summary { min-height: var(--h-touch); } }

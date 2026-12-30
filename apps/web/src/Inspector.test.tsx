@@ -15,6 +15,7 @@ vi.mock('./RevisionSelect', async importOriginal => {
 })
 
 const revision = 'revision123456789'
+const labRunDetails = { title: 'Test run', models: [], notes: { corrections: [], unverified: [], parameterNotes: [], run: [] }, limitations: [], comparison: '' }
 const part: Component = { ref: 'R1', value: '10k', footprint: '0603', x: 1, y: 2, rotation: 0, pins: { '1': 'GND' } }
 const job = (id: string, kind: string, status: Job['status'], jobRevision = revision, created_at?: string): Job => ({
   id, kind, status, revision: jobRevision, created_at, findings: [], files: [],
@@ -176,6 +177,56 @@ describe('Inspector', () => {
 })
 
 describe('Inspector sections', () => {
+  it('places run details before component, net, status, project and revisions', () => {
+    const html = renderToStaticMarkup(<Inspector project={project([])} part={part} selected="R1" selectedNet="GND"
+      nets={new Map([['GND', [{ ref: 'R1', pin: '1' }]]])} comparisonRevision="" onClose={() => {}} onClear={() => {}}
+      onNet={() => {}} onSelect={() => {}} onCompare={() => {}} onRevision={() => {}}
+      statusItems={[{ id: 'lab', label: 'Lab', onClick: () => {} }]} labRunDetails={labRunDetails} />)
+    expect(sectionIds(html)).toEqual(['inspector-lab-run', 'component-details', 'net-details', 'project-status', 'project-details', 'project-revisions'])
+    expect(html.match(/<details id="inspector-lab-run"[\s\S]*?<\/details>/)?.[0]).toContain('id="lab-run-details"')
+  })
+
+  it('folds status, project and revisions by default for a Lab run', () => {
+    const html = renderToStaticMarkup(<Inspector project={project([])} selected="" selectedNet="" nets={new Map()}
+      comparisonRevision="" onClose={() => {}} onClear={() => {}} onNet={() => {}} onSelect={() => {}} onCompare={() => {}}
+      onRevision={() => {}} statusItems={[{ id: 'lab', label: 'Lab', onClick: () => {} }]} labRunDetails={labRunDetails} />)
+    for (const id of ['project-status', 'project-details', 'project-revisions']) {
+      const openingTag = html.match(new RegExp(`<details[^>]*id="${id}"[^>]*>`))?.[0]
+      expect(openingTag).toBeDefined()
+      expect(openingTag).not.toContain('open=')
+    }
+  })
+
+  it('unfolds run details and schedules focus when requested', async () => {
+    const { globals, place, someTasks } = createTestPage()
+    const storageKey = 'test-inspector-lab-run-request'
+    const stored = new Map<string, string>([[storageKey, JSON.stringify({ labRun: false })]])
+    const frames: FrameRequestCallback[] = []
+    for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => { stored.set(key, value) },
+    })
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => { frames.push(cb); return frames.length })
+    const root = createRoot(place as unknown as Element)
+    const runDetails = () => place.all().find(node => (node.handlers as { id?: string } | undefined)?.id === 'inspector-lab-run')
+    const view = (labRunRequest: object | null) => <Inspector project={project([])} selected="" selectedNet="" nets={new Map()}
+      comparisonRevision="" onClose={() => {}} onClear={() => {}} onNet={() => {}} onSelect={() => {}} onCompare={() => {}}
+      storageKey={storageKey} labRunDetails={labRunDetails} labRunRequest={labRunRequest} />
+    try {
+      await act(async () => { root.render(view(null)); await someTasks() })
+      expect((runDetails()?.handlers as { open?: boolean } | undefined)?.open).toBe(false)
+      await act(async () => { root.render(view({})); await someTasks() })
+      expect((runDetails()?.handlers as { open?: boolean } | undefined)?.open).toBe(true)
+      expect(JSON.parse(stored.get(storageKey) ?? '{}').labRun).toBe(true)
+      expect(frames.length).toBeGreaterThan(0)
+    } finally {
+      await act(async () => { root.unmount() })
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('stands the field sections before the component on Layout and 3D View', () => {
     expect(sectionIds(render([], { selected: true, revisions: true, field: testView() }))).toEqual([
       'inspector-simulation', 'inspector-visualization', 'inspector-places', 'inspector-connections', 'field-validity',
