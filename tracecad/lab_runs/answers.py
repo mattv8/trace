@@ -99,6 +99,8 @@ async def start(store, order: Callable[[], Order], until: float) -> tuple[Run | 
     run, run_id = await look(accept, within=START_SECONDS)
     if run is None:
         return None, run_id
+    if runs_of(store).remote:
+        return await _remote_answer(store, run, until), run_id
     await _end_of(run, until)
     if run.state != "done" and run.error is None:
         with suppress(Unavailable):
@@ -107,6 +109,25 @@ async def start(store, order: Callable[[], Order], until: float) -> tuple[Run | 
             await look(runs_of(store).is_known, run)
             return None, run_id
     return run, run_id
+
+
+async def _remote_answer(store, run: Run, until: float) -> Run:
+    """Only the offline process owns the run. Fill the caller's answer from its committed state."""
+    name = run.order.name
+    if time.monotonic() >= until:
+        return run
+    row = await look(public_row, store, name, run.id)
+    row = await _follow(store, row, name, until, lambda item: item["state"] not in OPEN_STATES)
+    run.state = row["state"]
+    if run.state == "done" and run.order.kind != ending.SUBMISSION:
+        run.report = await look(report_of, store, name, row)
+        if run.report is None:
+            raise Unavailable
+    elif run.state == "failed" and row["reason"]:
+        reason = json.loads(row["reason"])
+        if reason["code"] == "INVALID":
+            run.error = ValueError(reason["text"])
+    return run
 
 
 async def _end_of(run: Run, until: float) -> None:
@@ -245,6 +266,8 @@ def answer(store, name: str, row: dict, *, hosted: bool, with_report: bool = Fal
 
 
 def _finished(store, name: str, row: dict, *, hosted: bool, with_report: bool) -> dict | None:
+    if row["profile"] == "legacy-passive":
+        return report_of(store, name, row)
     if row["kind"] == ending.SUBMISSION:
         from ..sim import tools
 

@@ -18,6 +18,7 @@ import uuid
 from collections import Counter, deque
 from collections.abc import Callable
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import lru_cache
@@ -118,6 +119,19 @@ def checked_options(options: object) -> dict:
     return checked
 
 
+_worker_store = ContextVar("field_worker_store", default=None)
+
+
+@contextmanager
+def worker_solver(store):
+    """Hosted requests read the same solver version as the offline process without launching ngspice."""
+    token = _worker_store.set(store)
+    try:
+        yield
+    finally:
+        _worker_store.reset(token)
+
+
 @lru_cache(maxsize=1)  # Only an answer is kept: after an error ngspice is asked again.
 def _solver() -> str:
     from .sim.backends.ngspice import _version
@@ -131,9 +145,12 @@ def _solver() -> str:
 
 def _field_methods() -> str:
     from .fields import METHOD as fields_method
+    from .lab_runs.worker import solver_version
     from .sim.record import METHOD as record_method
 
-    return f"{record_method} {fields_method} ngspice-{_solver()}"
+    store = _worker_store.get()
+    version = _solver() if store is None else solver_version(store)
+    return f"{record_method} {fields_method} ngspice-{version}"
 
 
 def _impedance_method() -> str:

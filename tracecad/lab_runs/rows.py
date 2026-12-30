@@ -1,10 +1,11 @@
 """The rows of Lab runs, one database per project, and the locks that tell whether the process of a run still lives.
 
 Only the owner of a row writes its state. Anybody with the right may ask it to stop or to take longer: `stop_by` and
-`max_seconds` are for that. An open row whose owner's lock is free or missing is over.
+`max_seconds` are for that. The queue owns hosted requests until the offline worker takes them.
 """
 
 import fcntl
+import json
 import os
 import sqlite3
 import time
@@ -21,6 +22,9 @@ MAX_ENDED = 20  # In a list, of the runs that left no result.
 MAX_WAITING = 20
 FOLDER_TRIES = 100
 OPEN = "state IN ('waiting', 'running')"
+QUEUE = "queued"
+OFFLINE = 2  # on_server: 0 for a local program, 1 for the combined server, 2 for its separate worker.
+MAX_RESERVATIONS = 3
 _EXPIRED = f"NOT {OPEN} AND ended < ?"
 COLUMNS = {
     "id": "TEXT PRIMARY KEY", "owner": "TEXT NOT NULL", "home": "TEXT NOT NULL", "member": "TEXT", "usage": "TEXT", "kind": "TEXT NOT NULL",
@@ -137,7 +141,7 @@ def raise_limit(store, name: str, run: str | None, max_seconds: float, default: 
         return max(present, max_seconds)
 
 
-def insert(store, name: str, row: dict) -> list[Path]:
+def insert(store, name: str, row: dict, *, payload: str | None = None) -> list[Path]:
     """Add a run. One that has to wait for its first place is refused if too many do so already. Returns the folders of
     runs that nobody can ask for any more."""
     with _created(store, name) as db:
@@ -147,6 +151,9 @@ def insert(store, name: str, row: dict) -> list[Path]:
             if waiting >= MAX_WAITING:
                 raise TooManyWaiting
         db.execute(f"INSERT INTO runs ({', '.join(COLUMNS)}) VALUES ({', '.join('?' * len(COLUMNS))})", tuple(row[column] for column in COLUMNS))
+        if payload is not None:
+            db.execute("CREATE TABLE IF NOT EXISTS dispatch (id TEXT PRIMARY KEY, payload TEXT NOT NULL, attempts INTEGER NOT NULL)")
+            db.execute("INSERT INTO dispatch VALUES (?, ?, 0)", (row["id"], payload))
     return expired
 
 
@@ -193,6 +200,90 @@ def ask_to_stop(store, name: str, run: str, by: str) -> None:
     with existing(store, name) as db:
         if db is not None:
             db.execute(f"UPDATE runs SET stop_by = ? WHERE id = ? AND {OPEN} AND stop_by IS NULL AND result IS NULL", (by, run))
+            _end_waiting(db, run, QUEUE)
+
+
+def _receipt(db: sqlite3.Connection, run: str, succeeded: bool) -> None:
+    from .receipts import record
+
+    row = db.execute("SELECT usage, seconds FROM runs WHERE id = ?", (run,)).fetchone()
+    if row["usage"]:
+        record(db, row["usage"], row["seconds"], succeeded)
+
+
+def _end_waiting(db: sqlite3.Connection, run: str, owner: str) -> bool:
+    """Settle a stop or a lost worker before admission, even when no worker is available."""
+    from . import texts
+
+    row = db.execute(f"SELECT stop_by, created FROM runs WHERE id=? AND owner=? AND started IS NULL AND {OPEN}",
+                     (run, owner)).fetchone()
+    if not row:
+        return True
+    if row["stop_by"]:
+        state, code, text = "stopped", "STOPPED", texts.STOPPED_BEFORE
+    elif row["created"] < time.time() - KEPT_SECONDS:
+        state, code, text = "interrupted", "INTERRUPTED", "No simulation worker took this run within a day."
+    else:
+        return False
+    _end_before_start(db, run, owner, state, code, text)
+    return True
+
+
+def _end_before_start(db, run, owner, state, code, text):
+    values = {"state": state, "ended": time.time(), "reason": json.dumps({"code": code, "text": text})}
+    if change(db, run, owner, values, "started IS NULL"):
+        db.execute("DELETE FROM dispatch WHERE id=?", (run,))
+        _receipt(db, run, False)
+
+
+def reserve(store, name: str, run: str, owner: str) -> dict | None:
+    """Move an order into the worker's fair queue. A reservation is not permission to start its solver."""
+    with existing(store, name, timeout=0.1) as db:
+        if db is None or _end_waiting(db, run, QUEUE):
+            return None
+        row = db.execute("SELECT runs.*, payload, attempts FROM runs JOIN dispatch USING(id) WHERE id=?", (run,)).fetchone()
+        if not row or row["attempts"] >= MAX_RESERVATIONS:
+            _end_before_start(db, run, QUEUE, "failed", "CRASHED", "The simulation worker could not take this run.")
+            return None
+        db.execute("UPDATE dispatch SET attempts=attempts+1 WHERE id=?", (run,))
+        change(db, run, QUEUE, {"owner": owner, "home": owner})
+        return dict(row)
+
+
+def decoded(store, name: str, run: str, owner: str) -> None:
+    """Only a crash *while decoding* consumes a retry. Waiting for a turn may span many restarts."""
+    with existing(store, name, timeout=0.1) as db:
+        if db is not None:
+            db.execute("UPDATE dispatch SET attempts=0 WHERE id=? AND EXISTS (SELECT 1 FROM runs WHERE id=? AND owner=?)",
+                       (run, run, owner))
+
+
+def return_waiting(store, name: str, row: dict) -> None:
+    """Recovery only for orders which never started. A paused solver cannot be restored."""
+    with existing(store, name) as db:
+        if db is not None and not _end_waiting(db, row["id"], row["owner"]):
+            change(db, row["id"], row["owner"], {"owner": QUEUE, "home": QUEUE}, "started IS NULL")
+
+
+def begin(store, name: str, run: str, owner: str, started: float) -> bool:
+    """Persist the point of no replay *before* entering the solver, not on the next progress tick."""
+    with existing(store, name) as db:
+        if db is None or _end_waiting(db, run, owner):
+            return False
+        change(db, run, owner, {"started": started, "state": "running", "ahead": 0})
+        db.execute("DELETE FROM dispatch WHERE id=?", (run,))
+        return True
+
+
+def finish(store, name: str, run: str, owner: str, values: dict, succeeded: bool) -> None:
+    """Record the terminal state and the offline accounting outcome together."""
+    with existing(store, name) as db:
+        # A failed fallback publication also has to clear the owner's earlier result claim.
+        condition = "result IS NULL" if values["state"] == "stopped" else "1"
+        if db is not None and change(db, run, owner, values, condition):
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'").fetchone():
+                db.execute("DELETE FROM dispatch WHERE id=?", (run,))
+            _receipt(db, run, succeeded)
 
 
 def take_over(store, name: str, row: dict, owner: str) -> bool:
