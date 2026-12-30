@@ -5,7 +5,7 @@ import json
 import re
 import unicodedata
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 
 from .sim.parity import UNLISTED_PADS
@@ -105,7 +105,7 @@ def settled_by(finding: dict) -> str | None:
     """Return the record that can accept a warning, if any."""
     if finding.get("severity") != "warning":
         return None
-    if finding.get("code") in ("generic_symbols", UNLISTED_PADS):
+    if finding.get("code") in ("generic_symbols", UNLISTED_PADS, "pin_driver_uncertain"):
         return PIN_REVIEW_ID
     if finding.get("code") == "release_coverage":
         return RELEASE_COVERAGE_REVIEW_ID
@@ -350,6 +350,10 @@ def _physical_findings(evidence_items: list[dict], identifiers: list[str]) -> li
     ]
 
 
+PROJECT_RULE = "project_rule"
+CIRCUIT_MODEL_RULE = "circuit_model"
+
+
 @dataclass(frozen=True)
 class RuleState:
     """Describe whether a rule's record satisfies it."""
@@ -362,6 +366,7 @@ class RuleState:
     is_unverified: bool
     refusal: str | None
     _breaks_limits: bool
+    origin: str = PROJECT_RULE
 
 
 def category_refusal(categories: Sequence[str]) -> str:
@@ -404,8 +409,11 @@ def _rule_states(evidence_items: list[dict], rules: list[dict]) -> list[RuleStat
 
 
 def rule_states(design: dict) -> list[RuleState]:
-    """Return each own and model evidence rule's current state."""
-    return _rule_states(_listed(design.get("evidence")), evidence_rules(design))
+    """Return each own and model evidence rule's current state, tagged with where the rule comes from."""
+    evidence = _listed(design.get("evidence"))
+    own = _rule_states(evidence, _evidence_rows(design.get("rules")))
+    model = _rule_states(evidence, _model_evidence(design))
+    return [*own, *(replace(state, origin=CIRCUIT_MODEL_RULE) for state in model)]
 
 
 def explaining_records(finding: dict, rules: Sequence[RuleState]) -> list[str]:
@@ -448,7 +456,7 @@ def _corners(bench: dict) -> dict[str, dict]:
 
 def _shared_simulation_inputs(spec: dict) -> dict:
     return {key: value for key, value in spec.items()
-            if key not in ("version", "testbenches", "requirements", "studies") and value not in (None, {}, [])}
+            if key not in ("version", "testbenches", "requirements", "studies", "stress_limits") and value not in (None, {}, [])}
 
 
 def _canonical_bench(bench: dict) -> dict:
@@ -583,11 +591,14 @@ def _applicable_profile(design: dict) -> str | None:
 
 def validate(design: dict) -> list[dict]:
     """Check the design's own rules and the rules of its circuit model, without asserting load safety."""
+    from .pin_roles import validate_pin_roles
+
     components = _listed(design.get("components"))
     evidence_items = _listed(design.get("evidence"))
     model_rules = _model_evidence(design)
     rules = [*_evidence_rows(design.get("rules")), *model_rules]
     findings = _wiring_findings(components, design.get("rules"))
+    findings.extend(validate_pin_roles(design))
     findings.extend({"severity": "warning", "code": "failed_measurement", "evidence": entry["id"],
                      "message": f"{entry['id']}: the recorded measurement failed."}
                     for entry in evidence_items if entry.get("category") == "measurement"
