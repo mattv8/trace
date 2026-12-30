@@ -156,3 +156,101 @@ def test_kicad_pin_tokens_survive_any_whitespace(tmp_path, monkeypatch):
     monkeypatch.setenv("KICAD10_SYMBOL_DIR", str(tmp_path))
     result = KiCad().extract_pin_roles("PAIR123", "Package:QFN")
     assert result["pins"] == {"1": {"role": "input", "name": "A"}, "2": {"role": "output", "name": "Y"}}
+
+
+def test_kicad_cr_only_symbol_file(tmp_path, monkeypatch):
+    (tmp_path / "trace-library.json").write_text(json.dumps({"version": "10.0.0", "date": "2026-01-01"}))
+    (tmp_path / "Logic.kicad_sym").write_bytes(
+        b'(kicad_symbol_lib\r\t(symbol "CHILD"\r\t\t(property "Footprint" "Package:QFN")'
+        b'\r\t\t(pin input line (name "A") (number "1")))\r)\r'
+    )
+    monkeypatch.setenv("KICAD10_SYMBOL_DIR", str(tmp_path))
+    kicad = KiCad()
+
+    assert [part.name for part in kicad.search("CHILD", 10)] == ["CHILD"]
+    assert kicad.extract_pin_roles("CHILD", "Package:QFN")["pins"] == {"1": {"role": "input", "name": "A"}}
+
+
+def test_kicad_symbol_paths_and_cross_file_inheritance(tmp_path, monkeypatch):
+    (tmp_path / "trace-library.json").write_text(json.dumps({"version": "10.0.0", "date": "2026-01-01"}))
+    directory = tmp_path / "Logic.kicad_symdir"
+    directory.mkdir()
+    base = directory / "BASE.kicad_sym"
+    child = directory / "CHILD.kicad_sym"
+    base.write_text('(kicad_symbol_lib\n\t(symbol "BASE"\n\t\t(pin input line (name "A") (number "1")))\n)\n')
+    child.write_text('(kicad_symbol_lib\n\t(symbol "CHILD"\n\t\t(extends "BASE")'
+                     '\n\t\t(property "Footprint" "Package:QFN"))\n)\n')
+    monkeypatch.setenv("KICAD10_SYMBOL_DIR", str(tmp_path))
+    kicad = KiCad()
+
+    symbols = {symbol.name: symbol for symbol in kicad.library().symbols}
+    assert {name: symbol.path for name, symbol in symbols.items()} == {"BASE": base, "CHILD": child}
+    assert all(not hasattr(symbol, "body") for symbol in symbols.values())
+    assert kicad.extract_pin_roles("CHILD", "Package:QFN")["pins"] == {"1": {"role": "input", "name": "A"}}
+
+
+@pytest.mark.parametrize("failure", ["deleted", "unreadable", "invalid_utf8"])
+def test_kicad_symbol_file_unavailable_after_cache(tmp_path, monkeypatch, failure):
+    (tmp_path / "trace-library.json").write_text(json.dumps({"version": "10.0.0", "date": "2026-01-01"}))
+    path = tmp_path / "Logic.kicad_sym"
+    path.write_text('(kicad_symbol_lib\n\t(symbol "CHILD"\n\t\t(property "Footprint" "Package:QFN")'
+                    '\n\t\t(pin input line (name "A") (number "1")))\n)\n')
+    monkeypatch.setenv("KICAD10_SYMBOL_DIR", str(tmp_path))
+    kicad = KiCad()
+    kicad.library()
+    if failure == "deleted":
+        path.unlink()
+    elif failure == "invalid_utf8":
+        path.write_bytes(b"\xff")
+    else:
+        original_read_bytes = Path.read_bytes
+
+        def read_bytes(file, *args, **kwargs):
+            if file == path:
+                raise PermissionError("unreadable")
+            return original_read_bytes(file, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    assert kicad.extract_pin_roles("CHILD", "Package:QFN") is None
+
+
+def test_kicad_duplicate_symbol_in_file_after_cache(tmp_path, monkeypatch):
+    (tmp_path / "trace-library.json").write_text(json.dumps({"version": "10.0.0", "date": "2026-01-01"}))
+    path = tmp_path / "Logic.kicad_sym"
+    symbol = '\t(symbol "CHILD"\n\t\t(property "Footprint" "Package:QFN")' \
+             '\n\t\t(pin input line (name "A") (number "1")))\n'
+    path.write_text(f"(kicad_symbol_lib\n{symbol})\n")
+    monkeypatch.setenv("KICAD10_SYMBOL_DIR", str(tmp_path))
+    kicad = KiCad()
+    kicad.library()
+    path.write_text(f"(kicad_symbol_lib\n{symbol}{symbol})\n")
+
+    assert kicad.extract_pin_roles("CHILD", "Package:QFN") is None
+
+
+def test_kicad_duplicate_symbol_in_file_at_load(tmp_path, monkeypatch):
+    (tmp_path / "trace-library.json").write_text(json.dumps({"version": "10.0.0", "date": "2026-01-01"}))
+    path = tmp_path / "Logic.kicad_sym"
+    symbol = '\t(symbol "CHILD"\n\t\t(property "Footprint" "Package:QFN")' \
+             '\n\t\t(pin input line (name "A") (number "1")))\n'
+    other = '\t(symbol "CHILD"\n\t\t(property "Footprint" "Package:OTHER"))\n'
+    path.write_text(f"(kicad_symbol_lib\n{symbol}{other})\n")
+    monkeypatch.setenv("KICAD10_SYMBOL_DIR", str(tmp_path))
+    kicad = KiCad()
+    kicad.library()
+
+    assert kicad.extract_pin_roles("CHILD", "Package:QFN") is None
+
+
+def test_kicad_replaced_symbol_file_rejects_stale_metadata(tmp_path, monkeypatch):
+    (tmp_path / "trace-library.json").write_text(json.dumps({"version": "10.0.0", "date": "2026-01-01"}))
+    path = tmp_path / "Logic.kicad_sym"
+    path.write_text('(kicad_symbol_lib\n\t(symbol "CHILD"\n\t\t(property "Footprint" "Package:QFN")'
+                    '\n\t\t(pin input line (name "A") (number "1")))\n)\n')
+    monkeypatch.setenv("KICAD10_SYMBOL_DIR", str(tmp_path))
+    kicad = KiCad()
+    kicad.library()
+    path.write_text('(kicad_symbol_lib\n\t(symbol "CHILD"\n\t\t(property "Footprint" "Package:OTHER")'
+                    '\n\t\t(pin output line (name "Y") (number "2")))\n)\n')
+
+    assert kicad.extract_pin_roles("CHILD", "Package:QFN") is None
