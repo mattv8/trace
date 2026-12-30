@@ -1,0 +1,152 @@
+From d97a7b4a6ba802733217abda5aaa5fbf2917a724 Mon Sep 17 00:00:00 2001
+From: Trace <trace@example.invalid>
+Date: Tue, 29 Dec 2026 16:00:00 -0700
+Subject: [PATCH] icount: do not skip time inside a virtual timer's callback
+
+timerlist_run_timers() takes a timer out of its list before it calls the
+callback. When the callback arms another timer that becomes the first of the
+list, timerlist_rearm() starts a warp. With sleep=off and every CPU idle the
+clock then steps to that timer's deadline at once, inside the callback, past
+the time for which the callback was about to arm its own timer again.
+
+Seen with the ESP32 lab script: each byte for UART0 arms the receive timeout,
+and the script's timer is armed for the next byte only after that. Of 21 bytes
+at 115200 baud, sent to a sleeping guest with a timeout of 48 bit times, 20
+came 69 to 1649 us late.
+
+Do not start a warp while callbacks of QEMU_CLOCK_VIRTUAL run under the BQL.
+Remember that one was asked for, and start it when the last timer list, nested
+runs included, is done. Record and replay keep their order of checkpoints, and
+timer lists that an iothread runs without the BQL are not counted.
+
+The check is in qemu-timer.c, which tools and unit tests link without
+icount-common.c. Nothing there reaches icount_start_warp_timer() unless icount
+is enabled, as before.
+---
+ accel/tcg/icount-common.c |  8 ++++++++
+ include/qemu/timer.h      | 12 ++++++++++++
+ util/qemu-timer.c         | 40 +++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 60 insertions(+)
+
+diff --git a/accel/tcg/icount-common.c b/accel/tcg/icount-common.c
+index 112ca8d..754b14b 100644
+--- a/accel/tcg/icount-common.c
++++ b/accel/tcg/icount-common.c
+@@ -336,6 +336,14 @@ void icount_start_warp_timer(void)
+         return;
+     }
+ 
++    /*
++     * A timer that is being served is not in its list, so the next deadline
++     * may be later than the one its callback is about to set.
++     */
++    if (qemu_clock_defer_warp()) {
++        return;
++    }
++
+     if (replay_mode != REPLAY_MODE_PLAY) {
+         if (!all_cpu_threads_idle()) {
+             return;
+diff --git a/include/qemu/timer.h b/include/qemu/timer.h
+index cc167bd..8997b76 100644
+--- a/include/qemu/timer.h
++++ b/include/qemu/timer.h
+@@ -225,6 +225,18 @@ void qemu_clock_enable(QEMUClockType type, bool enabled);
+  */
+ bool qemu_clock_run_timers(QEMUClockType type);
+ 
++/**
++ * qemu_clock_defer_warp:
++ *
++ * While callbacks of QEMU_CLOCK_VIRTUAL timers run, the next deadline is not
++ * known: a callback may still arm its own timer again, and other timers may be
++ * due. icount_start_warp_timer() asks here before it moves the clock, and is
++ * called again when the last of these callbacks has returned.
++ *
++ * Returns: true if the warp has to wait.
++ */
++bool qemu_clock_defer_warp(void);
++
+ /**
+  * qemu_clock_run_all_timers:
+  *
+diff --git a/util/qemu-timer.c b/util/qemu-timer.c
+index ffe9a3c..907898e 100644
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -56,6 +56,14 @@ typedef struct QEMUClock {
+ QEMUTimerListGroup main_loop_tlg;
+ static QEMUClock qemu_clocks[QEMU_CLOCK_MAX];
+ 
++/*
++ * With icount: the runs of a QEMU_CLOCK_VIRTUAL timer list that are under way,
++ * and whether a warp waits for their end. Protected by the BQL. Lists that run
++ * without it, in an iothread, are not counted.
++ */
++static unsigned virtual_timer_runs;
++static bool virtual_warp_deferred;
++
+ /* A QEMUTimerList is a list of timers attached to a clock. More
+  * than one QEMUTimerList can be attached to each clock, for instance
+  * used by different AioContexts / threads. Each clock also has
+@@ -488,11 +496,36 @@ bool timer_expired(QEMUTimer *timer_head, int64_t current_time)
+     return timer_expired_ns(timer_head, current_time * timer_head->scale);
+ }
+ 
++bool qemu_clock_defer_warp(void)
++{
++    if (!bql_locked() || !virtual_timer_runs) {
++        return false;
++    }
++    virtual_warp_deferred = true;
++    return true;
++}
++
++/* Record and replay keep the warps their logs were made with */
++static bool timerlist_defers_warp(QEMUTimerList *timer_list)
++{
++    return icount_enabled() && replay_mode == REPLAY_MODE_NONE &&
++           timer_list->clock->type == QEMU_CLOCK_VIRTUAL && bql_locked();
++}
++
++static void virtual_timer_run_end(void)
++{
++    if (--virtual_timer_runs == 0 && virtual_warp_deferred) {
++        virtual_warp_deferred = false;
++        icount_start_warp_timer();
++    }
++}
++
+ bool timerlist_run_timers(QEMUTimerList *timer_list)
+ {
+     QEMUTimer *ts;
+     int64_t current_time;
+     bool progress = false;
++    bool defers_warp;
+     QEMUTimerCB *cb;
+     void *opaque;
+ 
+@@ -500,6 +533,10 @@ bool timerlist_run_timers(QEMUTimerList *timer_list)
+         return false;
+     }
+ 
++    defers_warp = timerlist_defers_warp(timer_list);
++    if (defers_warp) {
++        virtual_timer_runs++;
++    }
+     qemu_event_reset(&timer_list->timers_done_ev);
+     if (!timer_list->clock->enabled) {
+         goto out;
+@@ -572,6 +609,9 @@ bool timerlist_run_timers(QEMUTimerList *timer_list)
+ 
+ out:
+     qemu_event_set(&timer_list->timers_done_ev);
++    if (defers_warp) {
++        virtual_timer_run_end();
++    }
+     return progress;
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+
