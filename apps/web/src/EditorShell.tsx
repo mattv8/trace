@@ -4,6 +4,7 @@ import { FieldDetails, type FieldDetailsProps } from './FieldDetails'
 import { CountMark, InspectorSection } from './InspectorSection'
 import { showsSimulation, takeRequest, useInspectorFolds, type InspectorFolds } from './inspectorSections'
 import { MetaRow } from './MetaRow'
+import { fabricationSummaryItems, resolveFabricationTarget } from './package'
 import { RevisionSelect } from './RevisionSelect'
 import { ResizeHandle } from './ResizeHandle'
 import { viewPanelBounds } from './panelSizes'
@@ -310,7 +311,7 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
       {(nets.get(selectedNet) ?? []).map(entry => <button className="list-row inspector-row mono" key={`${entry.ref}.${entry.pin}`} onClick={() => onSelect(entry.ref)}><span>{entry.ref}.{entry.pin}</span><span>{selectedNet}</span></button>)}
     </InspectorSection>}
     {project && <InspectorSection id="project-details" name="project" folds={folds} title="Project" value={`${project.design.width} × ${project.design.height} mm, ${project.design.layers} layers`}>
-      <dl className="kv" id="project-facts"><dt>Board</dt><dd>{project.design.width} × {project.design.height} mm</dd><dt>Layers</dt><dd>{project.design.layers}</dd><dt>Components</dt><dd>{project.design.components.length}</dd><dt>Revision</dt><dd className="mono">{project.revision.slice(0, 12)}</dd></dl>
+      <dl className="kv" id="project-facts"><dt>Board</dt><dd>{project.design.width} × {project.design.height} mm</dd><dt>Layers</dt><dd>{project.design.layers}</dd><dt>Components</dt><dd>{project.design.components.length}</dd><dt>Manufacturing</dt><dd id="project-manufacturing-target"><MetaRow items={fabricationSummaryItems(resolveFabricationTarget(project.design), { includeDefault: true })} /></dd><dt>Revision</dt><dd className="mono">{project.revision.slice(0, 12)}</dd></dl>
       <section id="project-compare">
       <h2 className="section-title">Compare</h2>
       <label><span className="sr-only">Compare</span><RevisionSelect className="revision-compare-select" project={project} value={comparisonRevision} onChange={onCompare} compare /></label>

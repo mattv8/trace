@@ -1,12 +1,13 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createRoot, type Root } from 'react-dom/client'
 import type { ComponentProps } from 'react'
 import { groupFirmwareRows, pollFirmware } from './FirmwareExceptions'
 import { Package } from './Package.tsx'
 import { packageView } from './package'
-import { createTestPage } from './reactTestPage'
-import type { createApi } from './api'
+import { FakeNode, createTestPage } from './reactTestPage'
+import { ApiError, type createApi } from './api'
+import { usePackageTargetSession, type PackageTargetSession } from './PackageTarget'
 import type { ProjectReview, ReviewItem } from './engineeringReview'
 import type { FirmwareQualification } from './firmwareLive'
 import type { PackageView } from './package'
@@ -45,7 +46,7 @@ describe('package phases', () => {
   it.each([
     ['running', { view: viewOf({ state: 'running' }) }],
     ['busy', { busy: true }],
-    ['busy with a finished package', { busy: true, view: viewOf({ state: 'eligible', submissionFiles: ['pcbway-submission.zip'] }) }],
+    ['busy with a finished package', { busy: true, view: viewOf({ state: 'eligible', submissionFiles: ['manufacturing-submission.zip'] }) }],
   ])('shows only the build state while %s', (_name, overrides) => {
     const html = render({ ...overrides, review: reviewOf([openItem('power')]) })
     expect(html).toContain('data-status="info" data-variant="tag">Building…</span>')
@@ -57,23 +58,23 @@ describe('package phases', () => {
   })
 
   it('offers the download first and a rebuild second when eligible', () => {
-    const html = render({ view: viewOf({ state: 'eligible', submissionFiles: ['pcbway-submission.zip'], reviewFiles: ['pcbway-review.zip'], excluded: ['H1'], steps: [
+    const html = render({ view: viewOf({ state: 'eligible', submissionFiles: ['manufacturing-submission.zip'], reviewFiles: ['manufacturing-review.zip'], excluded: ['H1'], steps: [
       { id: 'simulation', label: 'Simulation', status: 'pass', detail: '' }, { id: 'firmware', label: 'Firmware', status: 'skipped', detail: 'Optional' },
     ] }) })
     expect(html).toContain('data-status="pass" data-variant="tag">Ready</span>')
-    expect(primaryButtons(html)).toEqual(['Download pcbway-submission.zip'])
+    expect(primaryButtons(html)).toEqual(['Download manufacturing-submission.zip'])
     expect(html).toMatch(/id="package-run"[^>]*data-variant="secondary"[^>]*>Rebuild</)
-    expect(html).toContain('Trace places no order.')
+    expect(html).toContain('Trace places no order. Verify the package before fabrication.')
     expect(html).toMatch(/id="package-excluded">Excluded from assembly: <span class="mono">H1/)
     expect(html).toMatch(/id="package-passed"[^>]*>.*Simulation passed.*Firmware not run \(optional\)/)
     expect(html).not.toContain('Prototype only')
-    expect(html).not.toContain('pcbway-review.zip')
+    expect(html).not.toContain('manufacturing-review.zip')
     expect(html).not.toContain('id="package-release"')
   })
 
   it('keeps the download while another job starts, and only withholds the rebuild', () => {
-    const html = render({ disabled: true, view: viewOf({ state: 'eligible', submissionFiles: ['pcbway-submission.zip'] }) })
-    expect(primaryButtons(html)).toEqual(['Download pcbway-submission.zip'])
+    const html = render({ disabled: true, view: viewOf({ state: 'eligible', submissionFiles: ['manufacturing-submission.zip'] }) })
+    expect(primaryButtons(html)).toEqual(['Download manufacturing-submission.zip'])
     expect(html).not.toContain('Building…')
     expect(html).toMatch(/id="package-run"[^>]*aria-disabled="true"[^>]*>Rebuild</)
   })
@@ -101,12 +102,12 @@ describe('package phases', () => {
 
   it('names the missing ZIP of its release and ends with what passed', () => {
     const html = render({ review: reviewOf([]), view: viewOf({ state: 'blocked', release: 'first_article', missingSubmission: true }) })
-    expect(html).toContain('<span class="mono">pcbway-first-article.zip</span>')
+    expect(html).toContain('<span class="mono">manufacturing-first-article.zip</span>')
     expect(html).toMatch(/id="package-run".*id="package-passed"[^>]*>(?:(?!<\/p>).)*<\/p><\/section>$/)
   })
 
   it('warns that a first-article package is a prototype', () => {
-    expect(render({ view: viewOf({ state: 'eligible', release: 'first_article', submissionFiles: ['pcbway-first-article.zip'] }) })).toContain('Prototype only — not for production.')
+    expect(render({ view: viewOf({ state: 'eligible', release: 'first_article', submissionFiles: ['manufacturing-first-article.zip'] }) })).toContain('Prototype only — not for production.')
   })
 
   it.each([
@@ -114,15 +115,15 @@ describe('package phases', () => {
     ['an error finding', { groupedFindings: [errorFinding] }, ['kicad'], ['View KiCad checks →']],
     ['a failed firmware run', { firmware: firmwareOf([row, failedRow]) }, ['firmware'], []],
   ])('locks the build on %s', (_name, overrides, groups, primary) => {
-    const html = render({ ...overrides, view: viewOf({ state: 'blocked', reviewFiles: ['pcbway-review.zip'] }) })
-    expect(html).toContain('<h3>Resolve remaining blockers to unlock PCBWay package</h3>')
+    const html = render({ ...overrides, view: viewOf({ state: 'blocked', reviewFiles: ['manufacturing-review.zip'] }) })
+    expect(html).toContain('<h3>Resolve remaining blockers to unlock the manufacturing package</h3>')
     expect(html).toContain('id="package-about"')
     expect(groupsIn(html)).toEqual(groups)
     expect(primaryButtons(html)).toEqual(primary)
     expect(html).not.toContain('Package build unlocks')
     expect(html).toContain('<p id="package-summary" class="sr-only"')
     expect(html).toContain('>Recheck package<')
-    expect(html).not.toContain('pcbway-review.zip')
+    expect(html).not.toContain('manufacturing-review.zip')
   })
 
   it('names only the failed firmware rows', () => {
@@ -134,7 +135,7 @@ describe('package phases', () => {
   })
 
   it('offers a recheck when only the last gate blocks', () => {
-    const html = render({ review: reviewOf([]), view: viewOf({ state: 'blocked', summary: 'Blocked', steps: [skippedSimulation], reviewFiles: ['pcbway-review.zip'] }) })
+    const html = render({ review: reviewOf([]), view: viewOf({ state: 'blocked', summary: 'Blocked', steps: [skippedSimulation], reviewFiles: ['manufacturing-review.zip'] }) })
     expect(groupsIn(html)).toEqual(['simulation'])
     expect(html).toContain('data-gate-detail="skipped"')
     expect(html).toContain('Open Lab →')
@@ -142,7 +143,7 @@ describe('package phases', () => {
     expect(html).toMatch(/id="package-run"[^>]*data-variant="secondary"[^>]*>Recheck package</)
     expect(html).toContain('1 blocker remaining')
     expect(primaryButtons(html)).toEqual([])
-    expect(html).not.toContain('pcbway-review.zip')
+    expect(html).not.toContain('manufacturing-review.zip')
   })
 
   it('shows decision controls without a duplicate simulation failure card', () => {
@@ -164,10 +165,10 @@ describe('package phases', () => {
     const loading = render({ decisions: { ...base, error: '', loading: true }, view: viewOf({ decisionStatus: 'loading' }) })
     expect(loading).toContain('Checking…')
     expect(loading).not.toContain('id="package-run"')
-    const failed = render({ decisions: { ...base, error: 'Offline', loading: false }, view: viewOf({ state: 'eligible', decisionStatus: 'error', submissionFiles: ['pcbway-submission.zip'] }) })
+    const failed = render({ decisions: { ...base, error: 'Offline', loading: false }, view: viewOf({ state: 'eligible', decisionStatus: 'error', submissionFiles: ['manufacturing-submission.zip'] }) })
     expect(failed).toContain('Offline')
     expect(failed).toContain('Retry')
-    expect(failed).not.toContain('Download pcbway-submission.zip')
+    expect(failed).not.toContain('Download manufacturing-submission.zip')
     expect(failed).not.toContain('id="package-run"')
   })
 
@@ -207,8 +208,8 @@ describe('package phases', () => {
 
   it.each(['idle', 'stale'] as const)('offers the build when %s, whatever optional firmware says', state => {
     const html = render({ view: viewOf({ state }), review: null })
-    expect(html).toContain('<h3>PCBWay package</h3>')
-    expect(primaryButtons(html)).toEqual(['Build PCBWay package'])
+    expect(html).toContain('<h3>Manufacturing package</h3>')
+    expect(primaryButtons(html)).toEqual(['Build manufacturing package'])
     expect(groupsIn(html)).toEqual([])
   })
 
@@ -216,7 +217,7 @@ describe('package phases', () => {
     const view = viewOf({ state })
     const viewer = render({ view, readOnly: true })
     expect(viewer).toMatch(/id="package-run"[^>]*aria-disabled="true"/)
-    expect(viewer).toContain('Viewers cannot build packages.')
+    expect(viewer).toContain('Viewers cannot build packages or change the target.')
     const old = render({ view, project: older })
     expect(old).toMatch(/id="package-run"[^>]*aria-disabled="true" aria-describedby="package-disabled-reason"/)
     expect(old).toContain('Viewing an older revision.')
@@ -266,25 +267,25 @@ describe('blocker details', () => {
     expect(html).not.toContain('data-gate-detail="failed"')
   })
 
-  it('links the parts of a PCBWay rule and repeats no text', () => {
-    const html = render({ view: viewOf({ state: 'blocked', steps: [{ id: 'pcbway_rules', label: 'PCBWay files', status: 'fail', detail: 'Run again.' }],
-      actions: [{ code: 'custom', step: 'pcbway_rules', action: 'Run again.', ref: 'U1', refs: ['U1', 'U2'], details: ['Run again.', 'Run again. Follow-up', 'Extra detail', 'Extra detail'], count: 1 }] }) })
+  it('links the parts of a manufacturing rule and repeats no text', () => {
+    const html = render({ view: viewOf({ state: 'blocked', steps: [{ id: 'manufacturing_rules', label: 'Manufacturing files', status: 'fail', detail: 'Run again.' }],
+      actions: [{ code: 'custom', step: 'manufacturing_rules', action: 'Run again.', ref: 'U1', refs: ['U1', 'U2'], details: ['Run again.', 'Run again. Follow-up', 'Extra detail', 'Extra detail'], count: 1 }] }) })
     expect(html.match(/Run again\./g)).toHaveLength(1)
     expect(html.match(/Follow-up/g)).toHaveLength(1)
     expect(html.match(/Extra detail/g)).toHaveLength(1)
     expect(html.match(/Show U1 on PCB/g)).toHaveLength(1)
     expect(html).toContain('Show U2 on PCB')
-    expect(html).toContain('data-agent-prompt="pcbway"')
+    expect(html).toContain('data-agent-prompt="manufacturing"')
   })
 
   it('names a missing record once, without its machine prefix', () => {
-    const steps = [{ id: 'pcbway_rules' as const, label: 'PCBWay files', status: 'fail' as const, detail: '' }]
+    const steps = [{ id: 'manufacturing_rules' as const, label: 'Manufacturing files', status: 'fail' as const, detail: '' }]
     const actions = [
-      { code: 'evidence', step: 'pcbway_rules', evidence_id: 'pcbway-stackup', action: 'evidence: pcbway-stackup must be resolved with a source', details: ['evidence: pcbway-stackup must be resolved with a source'], count: 1 },
-      { code: 'evidence', step: 'pcbway_rules', evidence_id: 'finish', action: 'Choose a surface', count: 1 },
+      { code: 'evidence', step: 'manufacturing_rules', evidence_id: 'manufacturing-stackup', action: 'evidence: manufacturing-stackup must be resolved with a source', details: ['evidence: manufacturing-stackup must be resolved with a source'], count: 1 },
+      { code: 'evidence', step: 'manufacturing_rules', evidence_id: 'finish', action: 'Choose a surface', count: 1 },
     ]
     const html = render({ view: viewOf({ state: 'blocked', steps, actions }) })
-    expect(html).toContain('<p>pcbway-stackup must be resolved with a source</p></li>')
+    expect(html).toContain('<p>manufacturing-stackup must be resolved with a source</p></li>')
     expect(html).not.toContain('evidence: ')
     expect(html).toContain('<span class="mono">finish</span>')
   })
@@ -318,14 +319,14 @@ describe('building', () => {
     const onRun = vi.fn()
     const firstArticle = vi.fn()
     await show({ onRun, api: apiOf(firstArticle) })
-    page.press('Build PCBWay package')
+    page.press('Build manufacturing package')
     expect(page.place.text).not.toContain('Post-build bench checks')
     expect(onRun).toHaveBeenCalledExactlyOnceWith('production')
     expect(firstArticle).not.toHaveBeenCalled()
   })
 
   it.each([
-    ['nothing has run', idle, 'Build PCBWay package'],
+    ['nothing has run', idle, 'Build manufacturing package'],
     ['a check found more', viewOf({ state: 'blocked', release: 'production', steps: [skippedSimulation] }), 'Recheck package'],
     ['a prototype build was blocked', viewOf({ state: 'blocked', release: 'first_article', steps: [skippedSimulation] }), 'Recheck package'],
   ])('runs production without approval when %s', async (_name, view, label) => {
@@ -340,10 +341,10 @@ describe('building', () => {
     const onRun = vi.fn()
     const api = apiOf(vi.fn().mockResolvedValue({ ...record, can_approve: false }))
     await show({ onRun, api, readOnly: true })
-    page.press('Build PCBWay package')
+    page.press('Build manufacturing package')
     expect(onRun).not.toHaveBeenCalled()
     await show({ onRun, api })
-    page.press('Build PCBWay package')
+    page.press('Build manufacturing package')
     expect(onRun).toHaveBeenCalledExactlyOnceWith('production')
   })
 
@@ -358,7 +359,7 @@ describe('building', () => {
   it('still builds when the bench checks cannot be loaded', async () => {
     const onRun = vi.fn()
     await show({ onRun, api: apiOf(vi.fn().mockRejectedValue(new Error('Offline'))) })
-    page.press('Build PCBWay package')
+    page.press('Build manufacturing package')
     expect(onRun).toHaveBeenCalledExactlyOnceWith('production')
   })
 
@@ -366,24 +367,24 @@ describe('building', () => {
     const firstArticle = vi.fn().mockResolvedValueOnce(approvedRecord).mockResolvedValue(record)
     const onRun = vi.fn().mockResolvedValue(false)
     await show({ onRun, api: apiOf(firstArticle) })
-    page.press('Build PCBWay package')
+    page.press('Build manufacturing package')
     await page.someTasks()
     expect(onRun).toHaveBeenCalledExactlyOnceWith('production')
     expect(firstArticle).not.toHaveBeenCalled()
-    expect(page.place.text).toContain('Build PCBWay package')
+    expect(page.place.text).toContain('Build manufacturing package')
   })
 
   it('offers a production build on a new current revision without approval', async () => {
     const api = apiOf(vi.fn().mockImplementation((_name, revision) => Promise.resolve(revision === 'r' ? approvedRecord : { ...record, revision })))
     await show({ api })
-    expect(page.place.text).toContain('Build PCBWay package')
+    expect(page.place.text).toContain('Build manufacturing package')
     await show({ api, project: { ...project, revision: 'r2', history: ['r2', 'r'] }, requestedRevision: 'r2' })
-    expect(page.place.text).toContain('Build PCBWay package')
+    expect(page.place.text).toContain('Build manufacturing package')
   })
 
   it.each([
-    ['production' as const, 'pcbway-submission.zip'],
-    ['first_article' as const, 'pcbway-first-article.zip'],
+    ['production' as const, 'manufacturing-submission.zip'],
+    ['first_article' as const, 'manufacturing-first-article.zip'],
   ])('rebuilds and downloads a finished %s package', async (release, file) => {
     const onRun = vi.fn()
     const onDownload = vi.fn()
@@ -551,8 +552,8 @@ describe('simulation evidence', () => {
 })
 
 describe('gate actions in words', () => {
-  const action = (overrides: Partial<GateAction>): GateAction => ({ step: 'pcbway_rules', code: 'evidence', action: 'Measure the rail under load.', count: 1, ...overrides })
-  const actionHtml = (...actions: GateAction[]) => render({ view: viewOf({ state: 'blocked', steps: [{ id: 'pcbway_rules', label: 'PCBWay rules', status: 'fail', detail: '' }], actions }) })
+  const action = (overrides: Partial<GateAction>): GateAction => ({ step: 'manufacturing_rules', code: 'evidence', action: 'Measure the rail under load.', count: 1, ...overrides })
+  const actionHtml = (...actions: GateAction[]) => render({ view: viewOf({ state: 'blocked', steps: [{ id: 'manufacturing_rules', label: 'Manufacturing rules', status: 'fail', detail: '' }], actions }) })
 
   it('keeps the whole disposition sentence and folds its facts into one meta row', () => {
     const html = actionHtml(action({ evidence_id: 'bus', responsible: 'Lee', needs: 'measurement', limit: 'Limit: 48 V peak, 0.25 A', source: 'disposition', action: 'Measure the rail under load. Keep the fuse rated for 48 V peak.' }))
@@ -603,5 +604,309 @@ describe('failed package run', () => {
     expect(html).toContain(`data-gate-detail="termination" data-retry="${state}"`)
     expect(html).toContain('parity.json')
     expect(html).toContain('No release checks counted.')
+  })
+})
+
+describe('manufacturing target at rest', () => {
+  it('reads the saved target, and says Default when none is saved', () => {
+    const html = render({ view: idle })
+    expect(html).toMatch(/<section id="package-target"[^>]*data-target-state="rest"[^>]*data-target-profile="generic" data-target-scope="assembly"/)
+    expect(html).toContain('<h4 id="package-target-title" class="package-panel-title">Manufacturing target</h4>')
+    expect(html).toContain('id="package-target-summary"')
+    expect(html).toContain('Default')
+    const change = html.match(/<button[^>]*id="package-target-change"[^>]*>/)?.[0] ?? ''
+    expect(change).not.toContain('aria-controls')
+    expect(change).not.toContain('aria-expanded')
+    expect(change).toContain('aria-label="Change manufacturing target, Generic, Fabrication and assembly"')
+  })
+
+  it('omits the change control for a viewer and for an older revision', () => {
+    expect(render({ readOnly: true })).not.toContain('id="package-target-change"')
+    expect(render({ requestedRevision: 'older' })).not.toContain('id="package-target-change"')
+  })
+
+  it('keeps the change control disabled, and says why, while a build or another job runs', () => {
+    const starting = render({ disabled: true })
+    const change = starting.match(/<button[^>]*id="package-target-change"[^>]*>/)?.[0] ?? ''
+    expect(change).toContain('aria-disabled="true"')
+    expect(change).toContain('aria-describedby="package-target-busy"')
+    expect(starting).toContain('<p id="package-target-busy" class="muted">Wait for the running job to finish before changing the target.</p>')
+    expect(render({ view: viewOf({ state: 'running' }) })).toContain('<p id="package-target-busy" class="muted">Wait for the package build to finish before changing the target.</p>')
+  })
+
+  it('shows the named-profile disclaimer, and the excluded parts only for assembly', () => {
+    const named = (profile: 'jlcpcb' | 'pcbway' | 'oshpark', scope: 'assembly' | 'bare_board') =>
+      ({ ...project, design: { ...project.design, fabrication: { profile, scope, vendor: null } } }) as unknown as Project
+    const eligible = viewOf({ state: 'eligible', submissionFiles: ['manufacturing-submission.zip'], excluded: ['H1'] })
+    for (const [profile, label, scope] of [['jlcpcb', 'JLCPCB', 'assembly'], ['pcbway', 'PCBWay', 'assembly'], ['oshpark', 'OSH Park', 'bare_board']] as const) {
+      const html = render({ project: named(profile, scope), view: eligible })
+      expect(html).toContain(`profile, not confirmed by ${label}.`)
+      expect(html.includes('id="package-excluded"')).toBe(scope === 'assembly')
+    }
+  })
+
+  it('omits the excluded parts and the disclaimer on a generic bare board', () => {
+    const bare = { ...project, design: { ...project.design, fabrication: { profile: 'generic', scope: 'bare_board', vendor: null } } } as unknown as Project
+    const html = render({ project: bare, view: viewOf({ state: 'eligible', submissionFiles: ['manufacturing-submission.zip'], excluded: ['H1'] }) })
+    expect(html).not.toContain('id="package-excluded"')
+    expect(html).not.toContain('not confirmed by')
+  })
+})
+
+describe('manufacturing target editor', () => {
+  // The fake page has no <select> options. React reads select.options to set the value, and an empty list is enough here.
+  beforeAll(() => { Object.defineProperty(FakeNode.prototype, 'options', { value: [], configurable: true }) })
+  afterAll(() => { delete (FakeNode.prototype as unknown as Record<string, unknown>).options })
+
+  type Holder = { session?: PackageTargetSession }
+  type Api = { updateFabrication: ReturnType<typeof vi.fn>; project: ReturnType<typeof vi.fn>; firstArticle: ReturnType<typeof vi.fn> }
+  const notRequired = { revision: 'r', fingerprint: 'f', can_approve: true, approved_by: null, approved_at: null, requires_first_article: false, deferred: [] }
+  const latest = { ...project, revision: 'r2', history: ['r2', 'r'] } as unknown as Project
+  let page: ReturnType<typeof createTestPage>
+  let root: Root
+  let holder: Holder
+  let api: Api
+  let focused: FakeNode[]
+  let focusSpy: ReturnType<typeof vi.spyOn>
+
+  const field = (id: string) => page.place.all().find(node => (node.handlers as unknown as Record<string, unknown> | undefined)?.id === id)
+  const has = (id: string) => field(id) !== undefined
+  const props = (id: string) => (field(id)!.handlers as unknown as Record<string, unknown>)
+  const act = async (action: () => void) => { action(); await page.someTasks() }
+  const press = (label: string) => act(() => page.press(label))
+  const pick = (id: string, value: string) => act(() => (props(id).onChange as (event: unknown) => void)({ target: { value } }))
+  const choose = (id: string) => act(() => (props(id).onChange as () => void)())
+  const escape = () => act(() => { holder.session!.handleEscape() })
+  const primaryCount = () => page.place.all().filter(node => (node.handlers as unknown as Record<string, unknown> | undefined)?.['data-variant'] === 'primary').length
+  const focusedId = () => (focused[focused.length - 1]?.handlers as unknown as Record<string, unknown> | undefined)?.id
+
+  // The page keeps the session and its live region above Checks, so the status outlives the remount of a revision.
+  type HarnessProps = Omit<Props, 'project'> & { project: Project | null; holder: Holder; onProjectUpdated: (saved: Project) => void; isHistorical?: boolean }
+  function Harness({ holder: sessionHolder, onProjectUpdated, isHistorical = false, project: current, ...rest }: HarnessProps) {
+    const session = usePackageTargetSession(current, rest.api, isHistorical, onProjectUpdated, rest.requestedRevision)
+    sessionHolder.session = session
+    if (!current) return null
+    return <>
+      <Package {...rest} project={current} targetSession={session} />
+      <span id="package-target-status" className="sr-only" aria-live="polite">{session.statusMessage}</span>
+    </>
+  }
+
+  const mount = async (overrides: Partial<Props> = {}, options: { isHistorical?: boolean; onProjectUpdated?: (saved: Project) => void } = {}) => {
+    root.render(<Harness holder={holder} onProjectUpdated={options.onProjectUpdated ?? vi.fn()} isHistorical={options.isHistorical}
+      project={project} api={api as unknown as ReturnType<typeof createApi>} firmware={firmwareOf([row])} view={idle} requestedRevision="r" busy={false}
+      onRun={() => undefined} onDownload={() => undefined} onSelectRef={() => undefined} onOpenStage={() => undefined} onOpenLab={() => undefined} {...overrides} />)
+    await page.someTasks()
+  }
+  const openEditor = async (overrides: Partial<Props> = {}, options: Parameters<typeof mount>[1] = {}) => {
+    await mount(overrides, options)
+    await press('Change…')
+  }
+
+  beforeEach(() => {
+    page = createTestPage()
+    for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+    root = createRoot(page.place as unknown as Element)
+    holder = {}
+    focused = []
+    focusSpy = vi.spyOn(FakeNode.prototype, 'focus').mockImplementation(function (this: FakeNode) { focused.push(this) })
+    api = { updateFabrication: vi.fn(), project: vi.fn(), firstArticle: vi.fn().mockResolvedValue(notRequired) }
+  })
+  afterEach(async () => { root.unmount(); await page.someTasks(); focusSpy.mockRestore(); vi.unstubAllGlobals() })
+
+  it('opens on the profile, holds the build while editing, and keeps the download', async () => {
+    const onRun = vi.fn()
+    await mount({ onRun, view: viewOf({ state: 'eligible', submissionFiles: ['manufacturing-submission.zip'] }) })
+    await press('Change…')
+    expect(focusedId()).toBe('package-target-profile')
+    expect(has('package-target-form')).toBe(true)
+    expect(has('package-target-vendor')).toBe(true)
+    expect(has('package-target-scope-bare-board')).toBe(true)
+    expect(page.place.text).toContain('Save or cancel the target change first.')
+    expect(props('package-run')['aria-disabled']).toBe(true)
+    expect(props('package-run')['aria-describedby']).toContain('package-target-pending')
+    await press('Rebuild')
+    expect(onRun).not.toHaveBeenCalled()
+    const download = page.place.all().find(node => node.nodeName === 'BUTTON' && node.text === 'Download manufacturing-submission.zip')!
+    expect((download.handlers as Record<string, unknown>)['aria-disabled']).toBeUndefined()
+  })
+
+  it('locks bare board for OSH Park, and restores the previous scope when it leaves', async () => {
+    await openEditor()
+    await pick('package-target-profile', 'oshpark')
+    expect(props('package-target-scope-assembly').disabled).toBe(true)
+    expect(props('package-target-scope-bare-board').checked).toBe(true)
+    expect(props('package-target-scope-assembly')['aria-describedby']).toBe('package-target-scope-hint')
+    expect(page.place.text).toContain('OSH Park makes bare boards only.')
+    expect(has('package-target-vendor')).toBe(false)
+    await pick('package-target-profile', 'generic')
+    expect(props('package-target-scope-assembly').checked).toBe(true)
+    expect(props('package-target-scope-assembly').disabled).toBe(false)
+    expect(has('package-target-scope-hint')).toBe(false)
+  })
+
+  it('keeps a typed generic vendor across profile switches, and sends none for a named profile', async () => {
+    api.updateFabrication.mockResolvedValue(latest)
+    await openEditor()
+    await pick('package-target-vendor', 'Acme Boards')
+    await pick('package-target-profile', 'jlcpcb')
+    expect(has('package-target-vendor')).toBe(false)
+    await pick('package-target-profile', 'generic')
+    expect(props('package-target-vendor').value).toBe('Acme Boards')
+    await pick('package-target-profile', 'jlcpcb')
+    await press('Save as new revision')
+    expect(api.updateFabrication).toHaveBeenCalledWith('board', { profile: 'jlcpcb', scope: 'assembly', vendor: null, expected: 'r' }, expect.any(AbortSignal))
+  })
+
+  it('blocks Save for a manufacturer name typed as a generic vendor', async () => {
+    await openEditor()
+    await pick('package-target-vendor', 'OSH Park')
+    expect(page.place.text).toContain('Choose the matching manufacturer profile instead of naming it as a generic vendor.')
+    expect(props('package-target-error').role).toBe('alert')
+    expect(props('package-target-save')['aria-disabled']).toBe(true)
+    await press('Save as new revision')
+    expect(api.updateFabrication).not.toHaveBeenCalled()
+  })
+
+  it('says what a dirty save does, and adds the bare-board note only when moving to bare board', async () => {
+    await openEditor()
+    expect(has('package-target-consequence')).toBe(false)
+    await pick('package-target-vendor', 'Acme')
+    const consequence = () => field('package-target-consequence')!.text
+    expect(consequence()).toContain('Saving creates a new revision. Its package has to be built again, and review items about fabrication and assembly reopen.')
+    expect(consequence()).not.toContain('Assembly review items no longer apply.')
+    await choose('package-target-scope-bare-board')
+    expect(consequence()).toContain('Assembly review items no longer apply.')
+  })
+
+  it('keeps one primary action at rest and while editing', async () => {
+    await mount()
+    expect(primaryCount()).toBe(1)
+    await press('Change…')
+    expect(primaryCount()).toBe(1)
+  })
+
+  it('saves a new revision, hands it to the page, announces it, and returns focus to Change', async () => {
+    const saved = { ...project, revision: 'abcdef1234567890', history: ['abcdef1234567890', 'r'] } as unknown as Project
+    api.updateFabrication.mockResolvedValue(saved)
+    const onProjectUpdated = vi.fn()
+    await openEditor({}, { onProjectUpdated })
+    await pick('package-target-profile', 'jlcpcb')
+    await press('Save as new revision')
+    expect(onProjectUpdated).toHaveBeenCalledWith(saved)
+    expect(has('package-target-form')).toBe(false)
+    expect(field('package-target-status')!.text).toBe('Target saved as revision abcdef123456.')
+    expect(focusedId()).toBe('package-target-change')
+  })
+
+  it('retries once quietly when a conflicting save changed no target', async () => {
+    const saved = { ...latest, revision: 'r3' } as unknown as Project
+    api.updateFabrication.mockRejectedValueOnce(new ApiError(409, 'conflict')).mockResolvedValueOnce(saved)
+    api.project.mockResolvedValue(latest)
+    const onProjectUpdated = vi.fn()
+    await openEditor({}, { onProjectUpdated })
+    await pick('package-target-profile', 'jlcpcb')
+    await press('Save as new revision')
+    expect(api.project).toHaveBeenCalledWith('board')
+    expect(api.updateFabrication).toHaveBeenLastCalledWith('board', { profile: 'jlcpcb', scope: 'assembly', vendor: null, expected: 'r2' }, expect.any(AbortSignal))
+    expect(has('package-target-conflict')).toBe(false)
+    expect(onProjectUpdated).toHaveBeenCalledWith(saved)
+  })
+
+  it('keeps the choice and shows the conflict when the newer revision changed the target', async () => {
+    const newer = { ...project, revision: 'r2', history: ['r2', 'r'], design: { components: [], fabrication: { profile: 'jlcpcb', scope: 'assembly' } } } as unknown as Project
+    api.updateFabrication.mockRejectedValue(new ApiError(409, 'conflict'))
+    api.project.mockResolvedValue(newer)
+    const onProjectUpdated = vi.fn()
+    await openEditor({}, { onProjectUpdated })
+    await pick('package-target-profile', 'pcbway')
+    await press('Save as new revision')
+    expect(onProjectUpdated).toHaveBeenCalledWith(newer)
+    expect(api.updateFabrication).toHaveBeenCalledTimes(1)
+    expect(field('package-target-conflict')!.text).toContain('The target changed to JLCPCB, Fabrication and assembly in a newer revision. Your choice is kept; check it and save again.')
+    expect(props('package-target-conflict').role).toBe('alert')
+    expect(has('package-target-form')).toBe(true)
+    expect(props('package-target-profile').value).toBe('pcbway')
+  })
+
+  it('keeps the draft and shows the error for another failed save', async () => {
+    api.updateFabrication.mockRejectedValue(new Error('The server is busy.'))
+    await openEditor()
+    await pick('package-target-profile', 'pcbway')
+    await press('Save as new revision')
+    expect(field('package-target-error')!.text).toContain('The server is busy.')
+    expect(has('package-target-form')).toBe(true)
+    expect(props('package-target-profile').value).toBe('pcbway')
+  })
+
+  it('closes a clean editor on Escape, and asks before discarding a dirty one', async () => {
+    await openEditor()
+    await escape()
+    expect(has('package-target-form')).toBe(false)
+    expect(has('package-target-change')).toBe(true)
+    await press('Change…')
+    await pick('package-target-vendor', 'Acme')
+    await escape()
+    expect(has('package-target-discard')).toBe(true)
+    expect(has('package-target-form')).toBe(true)
+    await escape()
+    expect(has('package-target-discard')).toBe(false)
+    await escape()
+    await press('Discard change')
+    expect(has('package-target-form')).toBe(false)
+    expect(api.updateFabrication).not.toHaveBeenCalled()
+  })
+
+  it('keeps the draft through a background poll, and closes it on a historical revision', async () => {
+    await openEditor()
+    await pick('package-target-profile', 'jlcpcb')
+    await mount({ project: latest, requestedRevision: 'r2' })
+    expect(has('package-target-form')).toBe(true)
+    expect(props('package-target-profile').value).toBe('jlcpcb')
+    await mount({ project: latest, requestedRevision: 'r' }, { isHistorical: true })
+    expect(has('package-target-form')).toBe(false)
+    expect(has('package-target-change')).toBe(false)
+  })
+
+  it('drops the draft when the project changes, even through none', async () => {
+    await openEditor()
+    await pick('package-target-vendor', 'Acme')
+    await mount({ project: null as unknown as Project })
+    await mount({ project: { ...project, name: 'other' } as unknown as Project })
+    expect(has('package-target-form')).toBe(false)
+    expect(has('package-target-change')).toBe(true)
+  })
+
+  it('clears the saved status when the project changes, even through none', async () => {
+    api.updateFabrication.mockResolvedValue({ ...project, revision: 'abcdef1234567890' } as unknown as Project)
+    await openEditor()
+    await pick('package-target-profile', 'jlcpcb')
+    await press('Save as new revision')
+    expect(field('package-target-status')!.text).toBe('Target saved as revision abcdef123456.')
+    await mount({ project: null as unknown as Project })
+    await mount({ project: { ...project, name: 'other' } as unknown as Project })
+    expect(field('package-target-status')!.text).toBe('')
+  })
+
+  it('does not save while the discard confirmation is open, even by Enter', async () => {
+    await openEditor()
+    await pick('package-target-vendor', 'Acme')
+    await escape()
+    expect(has('package-target-discard')).toBe(true)
+    await press('Save as new revision')
+    expect(api.updateFabrication).not.toHaveBeenCalled()
+    expect(has('package-target-discard')).toBe(true)
+  })
+
+  it('says the target is unchanged when a second conflict repeats it', async () => {
+    api.updateFabrication.mockRejectedValue(new ApiError(409, 'conflict'))
+    api.project.mockResolvedValue(latest)
+    await openEditor()
+    await pick('package-target-profile', 'jlcpcb')
+    await press('Save as new revision')
+    expect(api.updateFabrication).toHaveBeenCalledTimes(2)
+    expect(field('package-target-error')!.text).toBe('Another revision was saved while updating. Check the current revision and try again.')
+    expect(has('package-target-conflict')).toBe(false)
+    expect(has('package-target-form')).toBe(true)
   })
 })

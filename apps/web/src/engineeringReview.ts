@@ -117,7 +117,7 @@ const UNCOUNTED_WHEN_SKIPPED: ReadonlySet<string> = new Set(['firmware', 'submis
 export interface PackageProgress { blockerCount: number; isStarting?: boolean }
 export function packagePart(view: PackageView | null, { blockerCount, isStarting = false }: PackageProgress): SummaryPart & { output: 'submission' | 'first article' | null } {
   if (!view) return { ...unloaded('loading'), output: null }
-  const firstArticle = view.release === 'first_article' || view.submissionFiles.includes('pcbway-first-article.zip')
+  const firstArticle = view.release === 'first_article' || view.submissionFiles.includes('manufacturing-first-article.zip')
   const output = view.submissionFiles.length ? firstArticle ? 'first article' : 'submission' : null
   const notRun = view.state === 'running' ? 0 : view.steps.filter(step => step.status === 'skipped' && !UNCOUNTED_WHEN_SKIPPED.has(step.id)).length
   const status = packageStatus({ view, isStarting, isLocked: blockerCount > 0 })

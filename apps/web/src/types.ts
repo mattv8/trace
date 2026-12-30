@@ -29,7 +29,11 @@ export interface RoutedPathResult {
   revision: string | null
 }
 export interface Finding { severity: 'error' | 'warning' | 'info'; code: string; message: string; ref?: string; evidence?: string; rule_id?: string; routed_path?: RoutedPathResult }
-export type GateStepId = 'checks' | 'simulation' | 'firmware' | 'pcbway_rules' | 'review_package' | 'submission_package'
+export type FabricationProfile = 'generic' | 'jlcpcb' | 'pcbway' | 'oshpark'
+export type FabricationScope = 'assembly' | 'bare_board'
+export interface FabricationTarget { profile: FabricationProfile; scope: FabricationScope; vendor?: string | null }
+export interface ResolvedFabricationTarget { profile: FabricationProfile; scope: FabricationScope; vendor: string | null; is_default: boolean }
+export type GateStepId = 'checks' | 'simulation' | 'firmware' | 'manufacturing_rules' | 'review_package' | 'submission_package'
 export type GateStepStatus = 'pass' | 'fail' | 'partial' | 'unsupported' | 'stale' | 'unverified' | 'skipped' | 'queued' | 'running'
 export interface JobTermination { kind: 'timeout' | 'memory' | 'signal' | 'cancelled' | 'exit'; step: string; transient: boolean; signal?: number; exit_code?: number; contended?: boolean; retry_advised?: boolean; elapsed_ms?: number }
 export interface GateSkippedGroup { cause: string; cases: string[] }
@@ -102,6 +106,7 @@ export interface FirstArticle {
 }
 export interface Gate {
   release_decisions?: ReleaseDecisionsView
+  fabrication?: ResolvedFabricationTarget
   sign_off?: { name: string | null; at: string; note: string } | null
   release?: Release
   first_article?: Omit<FirstArticle, 'can_approve'>
@@ -128,7 +133,7 @@ export interface SystemNotesGuide { topics: SystemNotesTopic[]; setup_prompt: st
 export interface SystemNotes { version: number; saved: string | null; writer: SystemNotesWriter | null; text: string; versions: SystemNotesVersion[]; guide: SystemNotesGuide }
 export interface ProjectNote { id: string; text: string; revision: string; version: number; created: string; edited: string | null; author: NoteWriter; editor: NoteWriter | null }
 export interface NotesSummary { count: number; change: number }
-export interface Project { name: string; revision: string; design: { name: string; width: number; height: number; layers: number; components: Component[]; constraints?: Record<string, unknown>; notes?: string[] }; findings: Finding[]; history: string[]; revision_created_at?: Record<string, string | null>; jobs: Job[]; project_notes?: NotesSummary }
+export interface Project { name: string; revision: string; design: { name: string; width: number; height: number; layers: number; components: Component[]; constraints?: Record<string, unknown>; notes?: string[]; fabrication?: FabricationTarget }; findings: Finding[]; history: string[]; revision_created_at?: Record<string, string | null>; jobs: Job[]; project_notes?: NotesSummary }
 export interface ProjectPreview {
   job_id: string | null
   revision: string | null

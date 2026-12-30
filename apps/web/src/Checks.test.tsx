@@ -107,7 +107,7 @@ describe('Checks', () => {
     expect(selectedStage(html)).toBe('package')
     expect(html).not.toContain('checks-stage-review')
     expect(html).not.toContain('Blocks package')
-    expect(html).toContain('Build PCBWay package')
+    expect(html).toContain('Build manufacturing package')
   })
 
   it('shows the package beside the summary when nothing else is open', () => {

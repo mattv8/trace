@@ -36,7 +36,7 @@ LAB_RUNS = {f"{BASE_URL}/api/projects/{name}/lab" for name in ("garage-controlle
 FIELD_TIMEOUT_MS = 180_000
 RUN_TIMEOUT_MS = 60_000
 CHECKS_STAGES = ("kicad", "package")
-REVIEW_ARCHIVE = "pcbway-review.zip"
+REVIEW_ARCHIVE = "manufacturing-review.zip"
 LAB_RUN_ROUTES = re.compile(r"/api/projects/garage-controller/lab/(runs|limit)")
 
 
@@ -526,6 +526,7 @@ def exercise_package_stage(page: Page) -> None:
     expect(page.locator("#checks-package-status")).to_have_text("Ready to build")
     expect_package_panel(page)
     exercise_package_about(page)
+    exercise_package_target(page)
 
 
 def exercise_package_about(page: Page) -> None:
@@ -542,6 +543,48 @@ def exercise_package_about(page: Page) -> None:
     page.keyboard.press("Escape")
     expect(about).to_be_hidden()
     expect(about_button).to_be_focused()
+
+
+def expect_at_most_one_primary(page: Page) -> None:
+    primary = page.locator('#package-panel .btn[data-variant="primary"]')
+    assert primary.count() <= 1, f"Expected at most one primary action in the package, found {primary.count()}"
+
+
+def exercise_package_target(page: Page) -> None:
+    """The target editor opens from its change link, closes clean at once and asks before it drops a changed draft."""
+    target = page.locator("#package-target")
+    change = page.locator("#package-target-change")
+    form = page.locator("#package-target-form")
+    expect(target).to_be_visible()
+    expect(form).to_have_count(0)
+    expect_at_most_one_primary(page)
+    change.click()
+    expect(form).to_be_visible()
+    expect(change).to_have_count(0)
+    expect_at_most_one_primary(page)
+    expect_no_sideways_scroll(page, "#package-panel")
+    page.keyboard.press("Escape")
+    expect(form).to_have_count(0)
+    expect(change).to_be_focused()
+    change.click()
+    expect(form).to_be_visible()
+    page.locator("#package-target-profile").select_option("oshpark")
+    expect(page.locator("#package-target-scope-assembly")).to_be_disabled()
+    expect(page.locator("#package-target-scope-hint")).to_be_visible()
+    expect(page.locator("#package-target-consequence")).to_be_visible()
+    expect_at_most_one_primary(page)
+    expect_no_sideways_scroll(page, "#package-panel")
+    page.keyboard.press("Escape")
+    discard = page.locator("#package-target-discard")
+    expect(discard).to_be_visible()
+    expect(discard.get_by_role("button", name="Keep editing")).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(discard).to_have_count(0)
+    expect(form).to_be_visible()
+    page.locator("#package-target-cancel").click()
+    expect(form).to_have_count(0)
+    expect(change).to_be_focused()
+    expect_package_panel(page)
 
 
 def choose_rule(page: Page, rule: str) -> None:
@@ -580,6 +623,8 @@ def exercise_files(page: Page) -> None:
     expect_files_panel(page)
     expect(page.locator("#files-package-card .panel-header .badge")).to_have_text("Ready to build")
     expect(page.locator("#files-build-package")).to_be_enabled()
+    expect(page.locator("#files-package-card")).to_have_attribute("data-package-scope", re.compile(r"^(assembly|bare_board)$"))
+    expect(page.locator("#files-package-target")).to_be_visible()
     schematic = page.locator('#job-files [data-file-name="schematic.svg"]')
     pcb = page.locator('#job-files [data-file-name="pcb.svg"]')
     for file in (schematic, pcb):
@@ -593,6 +638,11 @@ def exercise_files(page: Page) -> None:
     expect(schematic).to_be_hidden()
     files_filter.fill("")
     expect(schematic).to_be_visible()
+    open_inspector(page)
+    set_fold(page.locator("#project-details"), True)
+    expect(page.locator("#project-manufacturing-target")).to_be_visible()
+    if page.viewport_size and page.viewport_size["width"] < 720:
+        close_inspector(page)
 
 
 def exercise_tables(page: Page) -> None:

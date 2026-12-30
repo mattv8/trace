@@ -105,7 +105,7 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#lab-settings`, so that Enter in the input starts no simulation). `Lab` keeps one session for both parts. A part mounts
   the list and the limit only while it is open, so these ids exist once.
 - Files hooks: `#files-package-card` (`[data-package-card-state]` running, checking, eligible, locked, sign-off or
-  ready),
+  ready, `[data-package-scope]` assembly or bare_board), `#files-package-target` (the target summary),
   `#files-open-checks`, `#files-build-package`, `#files-build-disabled-reason`, `#files-package-downloads`,
   `#files-package-disclaimer`, `#files-package-open-count`, `#job-history`, `#job-files`, `#job-files-filter`, `#job-files-fallback`, `#job-files-pending`,
   `[data-file-group]`, `[data-files-layout]`, `[data-info-tip]` (each (i) popover). `[data-job-id]` on each file button
@@ -123,9 +123,10 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#checks-review-empty`, `#checks-rules`, `[data-rule-filter]`, `[data-rule-list-toggle]`. The parameter-range
   section of the detail is `[data-review-section="parameter-ranges"]`.
 - Release package hooks, all in the package stage of Checks: `#package-panel` (`[data-package-state]`,
-  `[data-package-phase]` running, checking, eligible, locked, recheck or ready), `#package-overview`, `#package-about`,
-  `#package-summary`, `#package-blocker-groups` (`[data-blocker-group]` kicad, review, simulation, pcbway, firmware or
-  run), `[data-open-stage]`, `[data-gate-detail]`, `[data-action-*]`, `#package-passed`,
+  `[data-package-phase]` running, checking, eligible, locked, recheck or ready, `[data-package-profile]`,
+  `[data-package-scope]`), `#package-overview`, `#package-about`,
+  `#package-summary`, `#package-blocker-groups` (`[data-blocker-group]` kicad, review, simulation, manufacturing, firmware or
+  run; `[data-rules-profile]` names the profile of its rules), `[data-open-stage]`, `[data-gate-detail]`, `[data-action-*]`, `#package-passed`,
   `#package-run`, `#package-disabled-reason`, `#package-read-only`, `#package-submission-files`,
   `#package-submission-missing`, `#package-disclaimer`, `#package-excluded`, `#package-first-article`,
   `#package-firmware-qualification`, `#package-open-circuit-lab` and `#package-open-firmware-lab`.
@@ -133,8 +134,16 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `[data-prerequisite]`, `[data-acts]`, `#package-release-paths` (`[data-gate-detail="release-paths"]`),
   `[data-gate-detail="termination"]` (its retry button is `[data-retry]`), `[data-action-needs]` and `[data-action-source]`
   (where a gate action's responsible person and source come from; a saved engineering disposition is `source` "disposition").
+  The manufacturing target editor is `#package-target` (`[data-target-state]` rest, editing or saving,
+  `[data-target-profile]`, `[data-target-scope]`, `#package-target-title`, `#package-target-about`,
+  `#package-target-summary`, `#package-target-change`, `#package-target-busy`, `#package-target-pending`,
+  `#package-target-error`, `#package-target-conflict`). Its form is `#package-target-form`
+  (`#package-target-profile`, `#package-target-vendor`, `#package-target-vendor-hint`, `#package-target-scope`,
+  `#package-target-scope-assembly`, `#package-target-scope-bare-board`, `#package-target-scope-hint`,
+  `#package-target-consequence`, `#package-target-unchanged`, `#package-target-save`, `#package-target-cancel` and `#package-target-discard`).
+  `#package-target-status` is an `sr-only` polite live span mounted in the app shell outside `Checks`, so it survives revision remounts.
 - Agent prompt hooks (`AgentPrompt.tsx`): `[data-agent-prompt]` (the wrapper), `[data-prompt-toggle]` ("Show prompt" or
-  "Hide prompt") and `[data-prompt]` (the open text), each with the kind of prompt: item, simulation, pcbway or
+  "Hide prompt") and `[data-prompt]` (the open text), each with the kind of prompt: item, simulation, manufacturing or
   firmware. System notes uses `[data-prompt]` too, for its "Show prompt" buttons, so scope the selector to
   `[data-agent-prompt]` or `#system-notes-page`.
 - Notes hooks: `#notes-view`, `#notes-panel`, `#notes-title`, `#notes-status`, `#notes-toolbar`,
@@ -372,7 +381,7 @@ No fallback values inside `var()`.
   value (`.inspector-section-value`), with an ellipsis where there is no room. A problem is never cut off, such as a failed check,
   fields that failed or nets without a value: it takes another line.
   "Project" (`#project-details`) holds the facts
-  (`#project-facts`), Compare (`#project-compare`) and Runs (`#project-runs`): read-only
+  (`#project-facts`, with the manufacturing target in `#project-manufacturing-target`), Compare (`#project-compare`) and Runs (`#project-runs`): read-only
   `[data-run-id]` rows for the viewed
   revision. "Open Files" appears only off the Files tab. The app bar and mobile menu show "Rev." with
   the accessible name "Revision". Its select and Compare show at most ten revisions, newest first, with a selected
@@ -409,6 +418,9 @@ No fallback values inside `var()`.
   holding focus, route, net, selection, drawers, then inspector. When a route clears from inside
   Inspector, focus returns to `#inspector-toggle`.
 - An open note form handles Escape itself, before that order: it closes when unchanged and asks when changed.
+- An open manufacturing target form (`#package-target-form`, on the Checks tab) handles Escape before that order too: it
+  closes when unchanged and opens `#package-target-discard` when changed, with "Keep editing" focused. Escape closes
+  that confirmation, and Cancel closes the form.
 - View drawer holds only what the board has. On Layout: presets (All, Copper, Top, Bottom), then the grouped layer
   list `#layer-list`, then `#display-options`. Groups follow the panel order: Board, Top, Inner copper, Bottom,
   Documentation. On 3D View: Copper (visibility and focus shared with Layout) and KiCad model (`ModelPanel.tsx`).
@@ -491,9 +503,9 @@ button for its form.
 - Files puts `#files-package-card` above the design files of the viewed revision, merged from its runs and
   grouped by purpose. A group heading names a failed source status. There is no job picker. The card has one state tag
   and at most one primary button: "Resolve in Checks" (Locked), "Review in Checks" (Post-build sign-off),
-  "Build PCBWay package" (Ready to build) or "Download <zip>" (Ready). Beside "Locked" it says "1 blocker" or
+  "Build manufacturing package" (Ready to build) or "Download <zip>" (Ready). Beside "Locked" it says "1 blocker" or
   "N blockers", the number of blocker cards in Release package, not the Checks count. It never lists
-  blockers, and Files never offers `pcbway-review.zip`. The Release package tab uses the same words, from
+  blockers, and Files never offers `manufacturing-review.zip`. The Release package tab uses the same words, from
   `packageStatusBadges`; add no second wording. "Building…" stands for a build, "Checking…" while an eligible package
   waits for the current firmware qualification, without a download or a button.
 - Checks has three stages behind the tabs in `#checks-summary`: KiCad checks, Engineering review and Release package.
@@ -507,7 +519,7 @@ button for its form.
 - Release package discloses only the next step. While something blocks it, it shows the cards of the active blockers
   and no build button; what passed is one quiet line at the bottom. The review card counts only what the package
   requires ("1 required") and its jump says "Review 1 required item" or "Review N required items". The one primary
-  button is the jump to the first blocker, then "Build PCBWay package", then the download. "Recheck package" and
+  button is the jump to the first blocker, then "Build manufacturing package", then the download. "Recheck package" and
   "Rebuild" are secondary, and so is "Check package", which stands in place of the build while the owner's sign-off is
   missing and runs the production gate. There is no choice of release: "Post-build bench checks" appears only when the server asks for the owner's approval. `#package-panel` is a
   direct child of `#checks-panel`, never inside another panel. Its stage tab has no "review only" tag, because the web

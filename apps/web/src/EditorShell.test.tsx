@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { Drawers, ViewTabs, extraTabs, orderedTabs } from './EditorShell'
+import { Drawers, Inspector, ViewTabs, extraTabs, orderedTabs } from './EditorShell'
+import type { Project } from './types'
 
 const tabProps = {
   tab: 'Schematic', openTabs: ['Checks', 'Notes'], checksBadge: null, addOpen: false, inspectorOpen: false,
@@ -40,6 +41,32 @@ describe('project view tabs', () => {
     const html = renderToStaticMarkup(<ViewTabs {...tabProps} />)
     expect(html).toContain('id="tab-Checks"')
     expect(html).not.toContain('class="badge"')
+  })
+})
+
+describe('project facts', () => {
+  const projectWith = (fabrication?: Project['design']['fabrication']): Project => ({
+    name: 'board', revision: 'revision123456789', history: ['revision123456789'], findings: [], jobs: [],
+    design: { name: 'board', width: 40, height: 30, layers: 4, components: [], ...(fabrication && { fabrication }) },
+  })
+  const inspect = (project: Project) => renderToStaticMarkup(
+    <Inspector project={project} part={undefined} selected="" selectedNet="" nets={new Map()} comparisonRevision=""
+      requestedRevision={project.revision} onClose={() => {}} onClear={() => {}} onNet={() => {}} onSelect={() => {}} onCompare={() => {}} />,
+  )
+  const manufacturingTarget = (html: string) => html.match(/<dd id="project-manufacturing-target">([\s\S]*?)<\/dd>/)?.[1] ?? ''
+
+  it('shows the default manufacturing target when none is saved', () => {
+    const target = manufacturingTarget(inspect(projectWith()))
+    expect(target).toContain('<span>Generic</span>')
+    expect(target).toContain('<span>Fabrication &amp; assembly</span>')
+    expect(target).toContain('<span>Default</span>')
+  })
+
+  it('shows an explicit manufacturing target without the default marker', () => {
+    const target = manufacturingTarget(inspect(projectWith({ profile: 'oshpark', scope: 'bare_board' })))
+    expect(target).toContain('<span>OSH Park</span>')
+    expect(target).toContain('<span>Bare board</span>')
+    expect(target).not.toContain('Default')
   })
 })
 
