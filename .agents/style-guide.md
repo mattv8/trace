@@ -186,6 +186,13 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `[data-firmware-run]`, `[data-firmware-workbench]`, `[data-firmware-devices]`, `[data-lab-result]`,
   `[data-lab-run]` with `[data-run-kind]` (own, other, ended, live) and `[data-run-state]` (each open or ended simulation, each open firmware run),
   `[data-run-action]` (stop, raise, again, dismiss, show), `[data-io-ref]`, `[data-io-mark]`, `[data-upload-for]`.
+- Live firmware hooks: `[data-firmware-workbench][data-live]`, `[data-io-control]` (`press`,
+  `restart`, `analog`), `[data-linked]`, `#lab-io-reason-<ref>` and `#lab-io-analog-<ref>`.
+  While live, Board I/O uses whole-card press and restart buttons and analog controls; serial
+  output is flat, and `#lab-pin-span` offers Show: Last 10 s and Last 60 s. The live bench
+  expands across the workbench, with the sticky power bar and without Scenarios or Runs.
+  Idle and replay keep their layout when `!current` or the live MCU is absent.
+  Run checks are promoted to `#firmware-checks`.
 - Field ids. Strip: `#field-strip`, `#field-name`, `#field-legend`, `#field-play`, `#field-time`,
   `#field-peak`, `#field-status`, `#field-show`, `#field-announce`. Inspector sections, each a
   native `details` with `data-inspector-section`, in this order: `#inspector-simulation` (`#inspector-run`, a select;
@@ -264,6 +271,8 @@ Colour tokens use `light-dark(light, dark)`. `tokens.css` is the authority for v
 | `--overlay-mark` | canvas overlay ring |
 | `--route-supply`, `--route-return` | supply route and return path highlights |
 | `--scope-1` to `--scope-4`, `--scope-lane` | Lab traces in order; Lab plot background (`--color-editor`) |
+| `--term-background` | firmware serial terminal background (`var(--color-panel)`) |
+| `--lab-lamp-red`, `--lab-lamp-green`, `--lab-lamp-blue`, `--lab-lamp-amber` | firmware Board I/O lamp colours |
 | `--field-seq-0` to `--field-seq-8` | results from low to high; dark ground runs dark to bright, light ground the other way |
 | `--field-div-neg-3` to `--field-div-pos-3`, `--field-div-mid` | results on both sides of a reference |
 | `--field-flow` | moving dashes and arrowheads of the current flow on coloured copper |
@@ -727,6 +736,7 @@ hold layout only; delete a leftover control rule rather than out-specify it.
 - Focus: `:focus-visible` is a 2px `--color-focus` outline, inset 2px so a scroller never clips it.
   Around link buttons and primary ones it is outside, or it would run through the letters.
   `.project-render-update:focus-visible .badge` also has an outside focus ring.
+  `.lab-serial-terminal:focus-visible` uses an outside ring with `outline-offset: 2px`.
 - Contrast: text, status words and focus meet WCAG AA (4.5:1 text, 3:1 non-text). This is why the
   dark focus ring is `#3794ff` and light success and error are darker.
 - Known gaps: the close and add buttons still sit inside `role="tablist"` (deferred, because the
