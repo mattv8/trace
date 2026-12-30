@@ -79,6 +79,49 @@ def test_review_route_reads_a_real_project(tmp_path):
     assert response.json()["kicad"]["state"] == "unknown"
 
 
+def test_stale_target_conflicts_before_unchanged_check(tmp_path):
+    from tracecad.cli import example
+    from tracecad.store import Store
+
+    store = Store(tmp_path)
+    original = store.save(example("led-circuit"), None)["revision"]
+    client = TestClient(create_app(store, "secret"), base_url="http://localhost")
+    headers = {"Authorization": "Bearer secret"}
+    path = "/api/projects/led-circuit/fabrication"
+    client.post(path, headers=headers, json={"expected": original, "profile": "jlcpcb", "scope": "assembly"})
+    stale = client.post(path, headers=headers, json={"expected": original, "profile": "generic", "scope": "assembly"})
+    assert stale.status_code == 409
+    assert stale.json()["detail"] == "Manufacturing target conflict"
+
+
+def test_fabrication_target_save_and_validation(tmp_path):
+    from tracecad.cli import example
+    from tracecad.store import Store
+
+    store = Store(tmp_path)
+    revision = store.save(example("led-circuit"), None)["revision"]
+    client = TestClient(create_app(store, "secret"), base_url="http://localhost")
+    headers = {"Authorization": "Bearer secret"}
+    path = "/api/projects/led-circuit/fabrication"
+    target = {"expected": revision, "profile": "jlcpcb", "scope": "assembly"}
+    saved = client.post(path, headers=headers, json=target)
+    assert saved.status_code == 200
+    new_revision = saved.json()["revision"]
+    assert new_revision != revision
+    assert store.inspect("led-circuit")["design"]["fabrication"] == {"profile": "jlcpcb", "scope": "assembly"}
+    stale = client.post(path, headers=headers, json={**target, "profile": "pcbway"})
+    assert stale.status_code == 409
+    assert stale.json()["detail"] == "Manufacturing target conflict"
+    for changes in (
+        {"profile": "oshpark", "scope": "assembly"},
+        {"profile": "jlcpcb", "vendor": "Other"},
+        {"profile": "generic", "vendor": "PCBWay"},
+        {},
+    ):
+        response = client.post(path, headers=headers, json={**target, "expected": new_revision, **changes})
+        assert response.status_code == 400
+
+
 def test_api_requires_token_but_health_is_public(client):
     assert client.get("/api/health/ready").status_code == 200
     assert client.get("/api/projects").status_code == 401
@@ -143,8 +186,8 @@ def test_project_http_refreshes_a_superseded_package(tmp_path):
     folder = store.job_dir("led-circuit", identifier)
     folder.mkdir(parents=True)
     job = {"id": identifier, "kind": "manufacturing", "revision": created["revision"],
-           "created_at": "2020-01-01", "status": "ready", "files": ["pcbway-submission.zip"],
-           "gate": {"status": "eligible", "submission_files": ["pcbway-submission.zip"]}}
+           "created_at": "2020-01-01", "status": "ready", "files": ["manufacturing-submission.zip"],
+           "gate": {"status": "eligible", "submission_files": ["manufacturing-submission.zip"]}}
     (folder / "job.json").write_text(json.dumps(job))
     design = created["design"]
     design["notes"].append("A new revision")
@@ -155,7 +198,7 @@ def test_project_http_refreshes_a_superseded_package(tmp_path):
     package = next(row for row in response.json()["jobs"] if row["id"] == identifier)
     assert package["gate"]["status"] == "blocked"
     assert package["gate"]["submission_files"] == []
-    assert "pcbway-submission.zip" not in package["files"]
+    assert "manufacturing-submission.zip" not in package["files"]
 
 
 def test_artifact_is_authenticated_and_sandboxed(client):

@@ -258,7 +258,7 @@ def test_checked_board_edit_keeps_project_footprint_review_open(tmp_path, monkey
 
 
 def test_failed_measurement_blocks_manufacturing_but_allows_a_checked_repair(board, monkeypatch):
-    from tracecad.pcbway import _finding_reasons
+    from tracecad.fabrication import _finding_reasons
 
     store, server, request = board
     failure = {"id": "startup", "category": "measurement", "status": "resolved",

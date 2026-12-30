@@ -21,7 +21,7 @@ def _stackup(stack, edge, ground, own):
 
 def rules(pending_jobs: dict) -> dict:
     """Describe the routing rules and current job limits."""
-    from . import board_import, engine, repair
+    from . import board_import, engine, fabrication, repair
 
     return {
         "coordinates": "mm from the board's top-left corner, y down; rotation turns a part clockwise, seen from the front",
@@ -50,6 +50,7 @@ def rules(pending_jobs: dict) -> dict:
                        "widths": "Set net_widths_mm per net or add a seventh width_mm field to a segment; segment width overrides the net default. Widths must be 0.20..10.0 mm.",
                        "note": "Every net with two or more pads needs copper except GND when all its pads are through-hole and connected by the plane; only GND may use In1.Cu, and only four layers are supported."},
         "pending_jobs": pending_jobs,
+        "manufacturing_profiles": fabrication.capabilities_summary(),
     }
 
 
