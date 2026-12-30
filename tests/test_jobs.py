@@ -484,11 +484,10 @@ def test_layer_files_are_served_and_generation_findings_passed(tmp_path, monkeyp
     jobs = Jobs(store)
     original = store.inspect
     finding = {"severity": "warning", "code": "generation", "message": "assumption"}
-    monkeypatch.setattr(store, "inspect", lambda name, revision=None: {**original(name, revision), "findings": [finding]})
+    monkeypatch.setattr(store, "inspect", lambda name, revision=None: {
+        **original(name, revision), "design": {}, "findings": [finding]})
 
-    monkeypatch.setattr(jobs, "_firmware", lambda name, revision: {})
-
-    def worker(source, out, kind, generation_findings, *, revision, firmware):
+    def worker(source, out, kind, generation_findings, *, revision, firmware, decisions):
         assert revision == store.revision
         assert generation_findings == [finding]
         (out / "pcb-In1_Cu.svg").write_text("layer")

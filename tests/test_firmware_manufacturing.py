@@ -325,7 +325,7 @@ def test_unresolved_failed_run_blocks_manufacturing(manufacturing_case, tmp_path
     assert gate["status"] == "blocked"
     assert firmware_step(gate)["status"] == "fail"
     assert firmware_step(gate)["detail"] == f"firmware: U1: functional: {detail}"
-    assert f"unresolved:\n- U1: functional: {detail}\n" in (directory / "pcbway-checklist.md").read_text()
+    assert f"\n- U1: functional: {detail}\n" in (directory / "pcbway-checklist.md").read_text()
     assert not (directory / "pcbway-submission.zip").exists()
 
 

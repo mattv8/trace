@@ -22,7 +22,7 @@ SIMULATION = "simulation.json"
 CHECKLIST = "pcbway-checklist.md"
 SUBMISSION = "pcbway-submission.zip"
 # Design findings that the Simulation step shows, rather than the engineering checks.
-SIMULATION_FINDINGS = frozenset({"release_coverage"})
+SIMULATION_FINDINGS = frozenset({"release_coverage", "excluded_study"})
 ReleaseCase = tuple[str, str, frozenset[str]]
 FIRST_ARTICLE_SUBMISSION = "pcbway-first-article.zip"
 REQUIRED_EVIDENCE = {
@@ -60,7 +60,7 @@ LINKS = (
 FIRMWARE_NOTES = {
     "pass": "Passed in emulation. This is not a measurement on hardware.",
     "exception": "Passed with reviewer exceptions. The excepted coverage was not verified.",
-    "fail": "Failed. These firmware runs are unresolved:",
+    "fail": "These firmware qualification runs failed. Release exceptions, if any, are listed separately:",
     "skipped": "Optional: not run or not complete, so the firmware is not verified. No failed firmware runs.",
     "invalid": "Blocked: the firmware qualification is not trusted or not current.",
 }
@@ -68,7 +68,7 @@ COORDINATE_NOTES = (
     "- Origin: the board's top-left corner, shared by the Gerber, drill and placement (CPL) files (design 0,0).",
     "- Units: mm. X increases to the right; Y increases upward (Y = -design y).",
     "- Rotation: degrees as KiCad's position export writes it (Rotation = -design rotation, modulo 360).",
-    "- Mid X and Mid Y are KiCad footprint anchor coordinates, not necessarily component centers; off-center anchors can cause misplacement. Resolving the sourced pcbway-placement-origin decision affirms the assembler accepts these anchors, including off-center anchors, as its placement datum for every footprint.",
+    "- Mid X and Mid Y are KiCad footprint anchor coordinates, not necessarily component centers; off-center anchors can cause misplacement.",
 )
 FIXED_GERBER_EXTENSIONS = {
     "F_Mask": "gts",
@@ -86,6 +86,7 @@ def prepare(
     report: dict | None = None, firmware: dict | None = None,
     *, first_article: dict | None = None, exploratory: list[str] | None = None,
     approval_reasons: list[str] | None = None,
+    decisions: dict | None = None,
 ) -> list[str]:
     """Write the PCBWay checklist; return blocking reasons and archive only when eligible.
 
@@ -95,16 +96,35 @@ def prepare(
     if first_article is not None and approval_reasons is None:
         from .manufacturing import _approval_reasons
         approval_reasons = _approval_reasons(design, revision, first_article)
+    if first_article is None and decisions is None:
+        from .sim.qualification import release_warnings
+        decisions = {"revision": revision, "items": [
+            {**warning, "decision": None} for warning in release_warnings(design)
+        ], "history": []}
     resolved = _resolved_evidence(design)
     reasons = [
         *_simulation_reasons(directory, design, revision, report, first_article=first_article is not None),
-        *_firmware_reasons(design, revision, firmware),
-        *_evidence_reasons(resolved),
-        *_finding_reasons(findings, resolved),
+        *_firmware_reasons(design, revision, firmware, decisions=decisions),
+        *(_evidence_reasons(resolved) if first_article is not None else []),
+        *_finding_reasons(findings, resolved, automatic=first_article is None),
         *_artifact_reasons(directory, design),
         *(approval_reasons or []),
     ]
+    if first_article is None:
+        from .manufacturing import decision_reasons
+        reasons.extend(decision_reasons(decisions))
     checklist = _checklist(design, revision, reasons, firmware)
+    if first_article is None:
+        advisory = [f"{item['code']}: {item['message']}" for item in findings
+                    if isinstance(item, dict) and item.get("severity") == "warning"
+                    and "message" in item and "code" in item
+                    and f"finding {item['code']}: {item['message']}" not in reasons]
+        advisory.extend(f"{identifier}: {label} has no verified record in this design."
+                        for identifier, label in REQUIRED_EVIDENCE.items() if identifier not in resolved)
+        checklist += "\n## Advisory evidence and findings\n\n"
+        checklist += "\n".join(f"- {_markdown_text(item)}" for item in advisory) or "- None."
+        checklist += "\n\n## Release decisions\n\n"
+        checklist += _decision_lines(decisions) + "\n"
     if first_article is not None:
         checklist = ("# First article only — not for production\n\n"
                      + checklist.replace(SUBMISSION, FIRST_ARTICLE_SUBMISSION))
@@ -132,7 +152,7 @@ def prepare(
     (directory / SUBMISSION).unlink(missing_ok=True)
     (directory / FIRST_ARTICLE_SUBMISSION).unlink(missing_ok=True)
     if not reasons:
-        _write_submission(directory, design, first_article, exploratory)
+        _write_submission(directory, design, first_article, exploratory, decisions)
     return reasons
 
 
@@ -152,8 +172,17 @@ def _firmware_summary(design: dict, revision: str, firmware: dict | None) -> dic
     return release_firmware_summary(firmware.get("evaluation") if is_current else None)
 
 
-def _firmware_reasons(design: dict, revision: str, firmware: dict | None) -> list[str]:
-    return _firmware_summary(design, revision, firmware)["reasons"]
+def _firmware_reasons(design: dict, revision: str, firmware: dict | None, *,
+                      decisions: dict | None = None) -> list[str]:
+    summary = _firmware_summary(design, revision, firmware)
+    items = decisions.get("items") if isinstance(decisions, dict) else None
+    if (summary["status"] == "fail" and isinstance(items, list)
+            and any(isinstance(item, dict) and item.get("kind") == "firmware" and item.get("decision")
+                    for item in items)):
+        from .release_decisions import firmware_overridden
+        if firmware_overridden(firmware, decisions):
+            return []
+    return summary["reasons"]
 
 
 def _nonempty_text(value: object) -> bool:
@@ -478,13 +507,26 @@ def required_evidence(design: dict) -> list[dict]:
              "satisfied": identifier in resolved} for identifier, about in REQUIRED_EVIDENCE.items()]
 
 
-def _finding_reasons(findings: list[dict], resolved: set[str]) -> list[str]:
+def _finding_reasons(findings: list[dict], resolved: set[str], *, automatic: bool = False) -> list[str]:
     reasons = []
     for finding in findings:
         if not isinstance(finding, dict):
             reasons.append("finding: malformed entry")
             continue
         code = str(finding.get("code", "unknown"))
+        if automatic:
+            if finding.get("severity") == "info":
+                continue
+            if finding.get("severity") == "warning" and (
+                code.startswith("open_") or code in SIMULATION_FINDINGS or code in {
+                    WARNING_ONLY_CODE, "generic_symbols", "unlisted_pads", "footprint_review",
+                    "unverified_assumptions", "no_validation_profile", "courtyard_overhang",
+                    "mask_web_narrow", "thermal_holes_under_paste", "pcbway_blocked", "failed_measurement",
+                }
+            ):
+                continue
+            reasons.append(f"finding {code}: {finding.get('message', 'no message')}")
+            continue
         if code == WARNING_ONLY_CODE and finding.get("severity") == "warning":
             continue
         if engineering.accepts(finding, resolved):
@@ -818,12 +860,12 @@ def _checklist(design: dict, revision: str, reasons: list[str], firmware: dict |
         "",
         f"- Revision: `{revision or 'missing'}`",
         f"- Design digest: `{design_digest(design)}`",
-        f"- Status: **{'eligible for operator review' if eligible else 'blocked'}**",
+        f"- Status: **{'eligible for submission' if eligible else 'blocked'}**",
         f"- Submission archive: `{SUBMISSION}`"
         if eligible
         else "- Submission archive: not created",
         "",
-        "No order has been placed. Trace never submits. Final independent fabrication and assembly review is required.",
+        "No order has been placed. Trace never submits. Unverified fabrication and assembly evidence remains advisory.",
         "",
         "## Blockers",
         "",
@@ -867,8 +909,22 @@ def _markdown_text(text: str) -> str:
     return "".join(f"&#{ord(char)};" if char in string.punctuation else char for char in text)
 
 
+def _decision_lines(decisions: dict) -> str:
+    lines = []
+    for item in decisions["items"]:
+        decision = item.get("decision")
+        if not decision:
+            continue
+        author = decision["author"]
+        who = " ".join(filter(None, (author["kind"], author.get("client"), author.get("name"))))
+        reason = " ".join(decision["reason"].splitlines())
+        description = f"{item['title']}: {decision['kind']} by {who} at {decision['created']}. {reason}"
+        lines.append(f"- {_markdown_text(description)}")
+    return "\n".join(lines) or "- None."
+
+
 def _write_submission(directory: Path, design: dict, first_article: dict | None = None,
-                      exploratory: list[str] | None = None) -> None:
+                      exploratory: list[str] | None = None, decisions: dict | None = None) -> None:
     sources = [
         *_gerber_names(design["layers"]),
         *_drill_names(directory),
@@ -883,6 +939,13 @@ def _write_submission(directory: Path, design: dict, first_article: dict | None 
             "release": "first_article", "approval": first_article, "exploratory": exploratory or [],
             "production_blockers": [item["id"] for item in first_article["deferred"]] + (exploratory or []),
         }, indent=2, sort_keys=True).encode()
+    elif decisions is not None:
+        # Withdrawn reasons are project history, not instructions for the manufacturer.
+        manifest = {key: value for key, value in decisions.items() if key != "history"}
+        files["release-decisions.json"] = json.dumps(manifest, indent=2, sort_keys=True).encode()
+    simulation = directory / SIMULATION
+    if first_article is None and simulation.is_file():
+        files[SIMULATION] = simulation.read_bytes()
     firmware = directory / "firmware-qualification.json"
     if firmware.is_file():
         files[firmware.name] = firmware.read_bytes()

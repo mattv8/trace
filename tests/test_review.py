@@ -171,6 +171,15 @@ def test_violation_counts_are_separate_and_not_duplicated_as_items(project):
     assert all(f["code"] != "overlap" for item in result["items"] for f in item["findings"])
 
 
+def test_informational_exclusions_do_not_count_as_actionable_kicad_violations(project):
+    from tracecad.review import read
+
+    store, jobs, revision = project
+    reports(save_job(store, revision), erc={"sheets": [{"violations": [{"type": "pin", "severity": "exclusion"}]}]})
+    state = read(store, jobs, "board")["kicad"]
+    assert (state["state"], state["erc"]) == ("clean", 0)
+
+
 def test_violation_details_are_grouped_by_check_with_errors_first(project):
     from tracecad.review import read
 

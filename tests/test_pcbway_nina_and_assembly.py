@@ -112,7 +112,7 @@ def test_nina_assembly_decision_and_pcbway(tmp_path):
                                "status": "open", "text": "Review thermal holes"})
     assert any(item.get("evidence") == "assembly-holes-u1" for item in engine.review_findings(design))
     reasons = prepare_qualified(tmp_path, design, REVISION, findings)
-    assert any("finding thermal_holes_under_paste" in reason for reason in reasons)
+    assert not any("finding thermal_holes_under_paste" in reason for reason in reasons)
     assert not any(reason.startswith("firmware:") for reason in reasons), reasons
     design["evidence"][-1].update(status="resolved", source="Assembler approval", text="Plug and fill holes")
     assert not any(item.get("evidence") == "assembly-holes-u1" for item in engine.review_findings(design))

@@ -57,6 +57,8 @@ EXPECTED_ARCHIVE = {
     "pcbway-cpl.csv",
     "pcbway-checklist.md",
     "firmware-qualification.json",
+    "simulation.json",
+    "release-decisions.json",
     "SHA256SUMS.txt",
 }
 RESOLVED_EVIDENCE = [
@@ -285,6 +287,10 @@ def write_artifacts(directory, design):
                 ]
             )
     write_simulation(directory, design)
+    (directory / "erc.json").write_text(json.dumps({"sheets": [{"violations": []}]}))
+    native = {"violations": [], "unconnected_items": [], "schematic_parity": []}
+    for name in ("drc.json", "parity.json"):
+        (directory / name).write_text(json.dumps(native))
 
 
 def archive_text(directory, name):
@@ -757,7 +763,7 @@ def test_blank_paste_layer_is_allowed(ready):
     assert prepare_qualified(directory, design, REVISION, []) == []
 
 
-def test_placement_origin_requires_sourced_decision(ready):
+def test_missing_placement_origin_is_advisory(ready):
     directory, design = ready
     design["evidence"] = [
         entry
@@ -765,27 +771,22 @@ def test_placement_origin_requires_sourced_decision(ready):
         if entry["id"] != "pcbway-placement-origin"
     ]
     write_simulation(directory, design)
-    assert any(
-        "pcbway-placement-origin" in reason
-        for reason in prepare_qualified(directory, design, REVISION, [])
-    )
+    assert prepare_qualified(directory, design, REVISION, []) == []
+    assert "pcbway&#45;placement&#45;origin" in (directory / "pcbway-checklist.md").read_text()
 
 
 @pytest.mark.parametrize(
     "field,value",
     [("source", ""), ("status", "open"), ("category", "fact"), ("text", "")],
 )
-def test_placement_origin_must_be_a_sourced_resolved_decision(ready, field, value):
+def test_incomplete_placement_origin_is_advisory(ready, field, value):
     directory, design = ready
     entry = next(
         item for item in design["evidence"] if item["id"] == "pcbway-placement-origin"
     )
     entry[field] = value
     write_simulation(directory, design)
-    assert any(
-        "pcbway-placement-origin" in reason
-        for reason in prepare_qualified(directory, design, REVISION, [])
-    )
+    assert prepare_qualified(directory, design, REVISION, []) == []
 
 
 def test_checklist_explains_footprint_anchor_datum(ready):
@@ -887,20 +888,17 @@ def test_component_outside_board_blocks(ready):
     )
 
 
-def test_missing_or_unsourced_evidence_blocks(ready):
+def test_missing_or_unsourced_evidence_is_advisory(ready):
     directory, design = ready
     design["evidence"] = [
         entry for entry in design["evidence"] if entry["id"] != "pcbway-pinout"
     ]
-    assert "evidence: pcbway-pinout must be resolved with a source" in prepare_qualified(
-        directory, design, REVISION, []
-    )
+    write_simulation(directory, design)
+    assert prepare_qualified(directory, design, REVISION, []) == []
     design = make_design()
     design["evidence"][0]["source"] = " "
     write_simulation(directory, design)
-    assert "evidence: pcbway-stackup must be resolved with a source" in prepare_qualified(
-        directory, design, REVISION, []
-    )
+    assert prepare_qualified(directory, design, REVISION, []) == []
 
 
 def test_review_required_warning_does_not_block(ready):
@@ -917,32 +915,30 @@ def test_review_required_that_is_not_a_warning_blocks(ready):
     ]
 
 
-def test_pcbway_blocked_is_never_ignored(ready):
+def test_prior_pcbway_warning_is_advisory(ready):
     directory, design = ready
     findings = [
         {"severity": "warning", "code": "pcbway_blocked", "message": "earlier blocker"}
     ]
-    assert prepare_qualified(directory, design, REVISION, findings) == [
-        "finding pcbway_blocked: earlier blocker"
-    ]
+    assert prepare_qualified(directory, design, REVISION, findings) == []
 
 
-def test_engineering_and_job_findings_block(ready):
+@pytest.mark.parametrize("code", ["route_blocked", "routing_stale", "route_unsupported", "routed_path",
+                                  "assembly_export_mismatch", "plane_cutout", "ground_plane"])
+def test_machine_detected_routing_or_artifact_issues_remain_blocking(ready, code):
     directory, design = ready
     findings = [
         {
             "severity": "warning",
-            "code": "route_blocked",
+            "code": code,
             "message": "Net ACC_IN: no route",
         }
     ]
-    assert prepare_qualified(directory, design, REVISION, findings) == [
-        "finding route_blocked: Net ACC_IN: no route"
-    ]
+    assert any(code in reason for reason in prepare_qualified(directory, design, REVISION, findings))
 
 
 @pytest.mark.parametrize("code", ["generic_symbols", "unlisted_pads"])
-def test_findings_about_pins_require_a_resolved_pin_review(ready, code):
+def test_pin_warnings_do_not_require_a_review(ready, code):
     directory, design = ready
     finding = [
         {"severity": "warning", "code": code, "message": "passive pins"}
@@ -952,9 +948,7 @@ def test_findings_about_pins_require_a_resolved_pin_review(ready, code):
         evidence=[entry for entry in RESOLVED_EVIDENCE if entry["id"] != "pin-review"]
     )
     write_simulation(directory, design)
-    assert prepare_qualified(directory, design, REVISION, finding) == [
-        f"finding {code}: passive pins"
-    ]
+    assert prepare_qualified(directory, design, REVISION, finding) == []
 
 
 @pytest.mark.parametrize("code", ["generic_symbols", "unlisted_pads"])
@@ -964,7 +958,7 @@ def test_a_pin_review_does_not_accept_an_error(ready, code):
     assert prepare_qualified(directory, design, REVISION, finding) == [f"finding {code}: wrong pin"]
 
 
-def test_unsourced_pin_review_does_not_acknowledge_generic_symbols(ready):
+def test_unsourced_pin_review_does_not_block_generic_symbol_warning(ready):
     directory, design = ready
     for entry in design["evidence"]:
         if entry["id"] == "pin-review":
@@ -974,26 +968,24 @@ def test_unsourced_pin_review_does_not_acknowledge_generic_symbols(ready):
     finding = [
         {"severity": "warning", "code": "generic_symbols", "message": "passive pins"}
     ]
-    assert "finding generic_symbols: passive pins" in prepare_qualified(
-        directory, design, REVISION, finding
-    )
+    assert prepare_qualified(directory, design, REVISION, finding) == []
 
 
 @pytest.mark.parametrize(
-    "changes, finding_changes, accepted",
+    "changes, finding_changes",
     [
-        ({}, {}, True),
-        ({"id": "overhang-u2"}, {}, False),
-        ({"category": "datasheet"}, {}, False),
-        ({"status": "open"}, {}, False),
-        ({"source": " "}, {}, False),
-        ({"text": " "}, {}, False),
-        ({}, {"severity": "error"}, False),
-        ({}, {"ref": ""}, False),
-        ({}, {"ref": None}, False),
+        ({}, {}),
+        ({"id": "overhang-u2"}, {}),
+        ({"category": "datasheet"}, {}),
+        ({"status": "open"}, {}),
+        ({"source": " "}, {}),
+        ({"text": " "}, {}),
+        ({}, {"severity": "error"}),
+        ({}, {"ref": ""}),
+        ({}, {"ref": None}),
     ],
 )
-def test_overhang_requires_matching_sourced_decision(ready, changes, finding_changes, accepted):
+def test_overhang_warning_is_advisory_but_error_blocks(ready, changes, finding_changes):
     directory, design = ready
     evidence = {"id": "overhang-u1", "category": "decision", "text": "Intentional",
                 "status": "resolved", "source": "Manufacturer guidance"}
@@ -1004,7 +996,9 @@ def test_overhang_requires_matching_sourced_decision(ready, changes, finding_cha
                "message": "Courtyard extends beyond board"}
     finding.update(finding_changes)
     reasons = prepare_qualified(directory, design, REVISION, [finding])
-    assert ("finding courtyard_overhang: Courtyard extends beyond board" not in reasons) is accepted
+    assert ("finding courtyard_overhang: Courtyard extends beyond board" in reasons) == (
+        finding["severity"] == "error"
+    )
 
 
 def test_checklist_written_when_artifacts_missing(tmp_path):
@@ -1165,6 +1159,67 @@ def test_release_coverage_requires_its_own_record():
     assert not pcbway._finding_reasons([finding], {"release-coverage"})
 
 
+def test_automatic_findings_keep_errors_but_make_review_warnings_advisory():
+    findings = [
+        {"severity": "warning", "code": "generic_symbols", "message": "Review pins"},
+        {"severity": "warning", "code": "release_coverage", "message": "Coverage changed"},
+        {"severity": "error", "code": "drc_clearance", "message": "Clearance violation"},
+    ]
+    assert pcbway._finding_reasons(findings, set(), automatic=True) == [
+        "finding drc_clearance: Clearance violation"
+    ]
+
+
+def test_decision_reasons_only_require_undecided_simulation_warnings():
+    from tracecad.manufacturing import decision_reasons
+
+    decisions = {"items": [
+        {"id": "simulation:one", "kind": "simulation", "title": "One", "decision": None},
+        {"id": "simulation:two", "kind": "simulation", "title": "Two",
+         "decision": {"kind": "risk"}},
+        {"id": "firmware:one", "kind": "firmware", "title": "Firmware", "decision": None},
+    ]}
+    assert decision_reasons(decisions) == ["simulation: One"]
+
+
+def test_automatic_gate_rejects_missing_native_reports(ready, monkeypatch):
+    from tracecad import manufacturing
+
+    directory, design = ready
+    for name in ("erc.json", "drc.json", "parity.json"):
+        (directory / name).unlink()
+    gate = manufacturing.qualify(directory, design, REVISION, [])
+    assert any(item["code"] == "native_checks_unavailable" for item in gate["blockers"])
+
+
+def test_automatic_gate_does_not_drop_unreported_native_violations(ready, monkeypatch):
+    from tracecad import manufacturing, qualification
+
+    directory, design = ready
+    report = json.loads((directory / pcbway.SIMULATION).read_text())
+    monkeypatch.setattr(qualification, "simulate", lambda *_: report)
+    (directory / "erc.json").write_text(json.dumps({"sheets": [{"violations": [
+        {"severity": "warning", "type": "pin_not_connected", "description": "Unconnected pin"}
+    ]}]}))
+    gate = manufacturing.qualify(directory, design, REVISION, [])
+    assert gate["status"] == "blocked"
+    assert not (directory / manufacturing.SUBMISSION).exists()
+
+
+def test_native_exclusions_are_informational(ready, monkeypatch):
+    from tracecad import manufacturing, qualification
+
+    directory, design = ready
+    report = json.loads((directory / pcbway.SIMULATION).read_text())
+    monkeypatch.setattr(qualification, "simulate", lambda *_: report)
+    (directory / "erc.json").write_text(json.dumps({"sheets": [{"violations": [
+        {"severity": "exclusion", "type": "excluded", "description": "Excluded pin"}
+    ]}]}))
+    gate = manufacturing.qualify(directory, design, REVISION,
+                                 [{"severity": "info", "code": "excluded", "message": "Excluded pin"}])
+    assert gate["status"] == "eligible", gate["blockers"]
+
+
 def test_native_checks_reject_disagreeing_parity_reports(tmp_path):
     from tracecad.manufacturing import _native_checks
 
@@ -1249,7 +1304,7 @@ def test_release_rejects_contradictory_qualification_state(tmp_path, monkeypatch
     assert pcbway._simulation_reasons(tmp_path, design, REVISION, report)
 
 
-def test_release_coverage_blocks_the_simulation_step(ready, monkeypatch):
+def test_release_coverage_is_advisory(ready, monkeypatch):
     from tracecad import qualification
     from tracecad.manufacturing import qualify
 
@@ -1261,8 +1316,8 @@ def test_release_coverage_blocks_the_simulation_step(ready, monkeypatch):
     findings = [finding]
     gate = qualify(directory, design, REVISION, findings)
     assert any(item["code"] == "release_coverage" and item["step"] == "simulation"
-               and item["benches"] == ["power"] for item in gate["blockers"])
-    assert next(step for step in gate["steps"] if step["id"] == "simulation")["status"] == "fail"
+               and item["benches"] == ["power"] for item in gate["advisories"])
+    assert next(step for step in gate["steps"] if step["id"] == "simulation")["status"] == "pass"
     assert findings.count(finding) == 1
 
 
@@ -1344,12 +1399,12 @@ def test_gate_groups_skipped_and_distinguishes_native_checks(ready, monkeypatch)
     assert steps["simulation"]["status"] == "skipped"
     assert steps["simulation"]["skipped"] == report["skipped"]
     assert gate["status"] == "blocked"
-    assert any(item["code"] == "release_coverage" for item in gate["blockers"])
-    assert any(item["code"] == "release_coverage" for item in gate["actions"])
+    assert any(item["code"] == "release_coverage" for item in gate["advisories"])
+    assert any(item["code"] == "release_coverage" for item in gate["advisory_actions"])
     assert next(item for item in gate["blockers"] if item["code"] == "drc_clearance")["source_kind"] == "kicad"
     assert next(item for item in gate["actions"] if item["code"] == "drc_clearance")["source_kind"] == "kicad"
     assert steps["submission_package"]["status"] == "skipped"
-    assert any(action["count"] == 2 for action in gate["actions"])
+    assert any(action["count"] == 2 for action in gate["advisory_actions"])
     messages = [blocker["message"] for blocker in gate["blockers"] if blocker["step"] == "simulation"]
     assert messages.count("simulation: operator approval is missing") == 1
     native["violations"].append({"type": "clearance"})
@@ -1395,7 +1450,6 @@ def test_post_publication_native_report_disagreement_blocks_download(ready, tmp_
     report = json.loads((directory / pcbway.SIMULATION).read_text())
     monkeypatch.setattr(qualification, "simulate", lambda *_: report)
     monkeypatch.setattr(manufacturing, "_approval_reasons", lambda *_: [])
-    monkeypatch.setattr(pcbway, "_firmware_reasons", lambda *_: [])
 
     erc = {"sheets": [{"violations": []}]}
     native = {"violations": [], "unconnected_items": [], "schematic_parity": []}
@@ -1439,8 +1493,12 @@ def test_post_publication_native_report_disagreement_blocks_download(ready, tmp_
     binding = _firmware_binding(design, REVISION, snapshot)
     assert binding["evaluation"] == firmware_eval
     approval = {"fingerprint": "a" * 64, "approved_by": "owner", "approved_at": "2026-01-01T00:00:00Z", "deferred": []}
+    from tracecad import release_decisions
+
+    decisions = release_decisions.view(files_dir.parent.parent, design, REVISION, binding, job_id=queued["id"])
     gate = manufacturing.qualify(files_dir, design, REVISION, [], firmware=binding,
-                                 first_article=approval if first_article else None)
+                                 first_article=approval if first_article else None,
+                                 decisions=None if first_article else decisions)
     assert gate["status"] == "eligible", gate["blockers"]
     gate["job_id"] = queued["id"]
     filename = manufacturing.FIRST_ARTICLE_SUBMISSION if first_article else manufacturing.SUBMISSION

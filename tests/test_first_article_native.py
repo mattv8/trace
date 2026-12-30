@@ -66,8 +66,8 @@ def test_native_first_article_separates_installation_and_built_board_work(tmp_pa
     installation.update(status="resolved", source="Synthetic installation measurement", result="pass")
     project = store.save(updated, project["revision"])
     production = run(project, "production", prototype=False)
-    assert production["gate"]["status"] == "blocked", production
-    assert any("built-board" in str(item) for item in production["gate"]["blockers"])
+    assert production["gate"]["status"] == "eligible", production
+    assert any("built-board" in str(item) for item in production["gate"]["advisories"])
 
     name, revision = project["name"], project["revision"]
     jobs = Jobs(store)

@@ -1101,20 +1101,16 @@ def test_general_design_clears_no_validation_profile_with_review():
     )
 
 
-def test_manufacturing_gate_names_required_evidence_and_file_blockers(tmp_path, monkeypatch):
+def test_manufacturing_gate_names_file_blockers(tmp_path, monkeypatch):
     from tracecad import manufacturing, pcbway, qualification
 
     design = base_design()
     monkeypatch.setattr(qualification, "simulate", lambda *_: {"blockers": [], "passed": True})
-    monkeypatch.setattr(pcbway, "prepare", lambda *_args, **_kwargs: [
-        "evidence: pcbway-stackup must be resolved with a source", "file: missing board",
-    ])
-    monkeypatch.setattr(pcbway, "_firmware_reasons", lambda *_: [])
+    monkeypatch.setattr(pcbway, "prepare", lambda *_args, **_kwargs: ["file: missing board"])
+    monkeypatch.setattr(pcbway, "_firmware_reasons", lambda *_, **__: [])
     result = manufacturing.qualify(tmp_path, design, "revision", [])
-    assert next(item for item in result["required_evidence"] if item["id"] == "pcbway-stackup")["satisfied"] is False
-    evidence, file = [item for item in result["blockers"] if item["step"] == "pcbway_rules"]
-    assert evidence["evidence"] == "pcbway-stackup"
-    assert "evidence" not in file
+    [file] = [item for item in result["blockers"] if item["step"] == "pcbway_rules"]
+    assert "missing board" in file["message"]
 
 
 def test_binding_cannot_override_bom_passive_value(policy, service):
@@ -1389,7 +1385,20 @@ def test_package_status_withdraws_changed_general_report(policy, service, tmp_pa
     assert archive.name not in result["files"]
 
 
-def test_open_submission_refuses_archive_approved_before_studies_were_blocked(policy, service, tmp_path):
+def test_package_discloses_studies_outside_the_required_inventory(service, tmp_path):
+    from html import unescape
+
+    from tracecad import manufacturing, pcbway
+
+    design = base_design()
+    design["simulation_spec"]["studies"] = [supply_study()]
+    result = manufacturing.qualify(tmp_path, design, REVISION, [])
+    assert any(item["code"] == "excluded_study" and "supply-range" in item["message"]
+               for item in result["advisories"])
+    assert "supply-range" in unescape((tmp_path / pcbway.CHECKLIST).read_text())
+
+
+def test_open_submission_refuses_archive_that_omits_the_declared_study_exclusion(policy, service, tmp_path):
     design = base_design()
     policy([approval(design)])
     archived_report = gate.qualify(design, REVISION)

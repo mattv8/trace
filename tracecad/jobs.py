@@ -77,7 +77,7 @@ def _lock(path: Path, blocking: bool = True):
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def _write_job(path: Path, job: dict) -> None:
+def _write_job(path: Path, job: dict | list[dict]) -> None:
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
         temporary = Path(handle.name)
         try:
@@ -316,6 +316,7 @@ class Jobs:
                 release: str = "production", changes: dict | None = None,
                 generation_findings: list[dict] | None = None, expected_digests: dict | None = None) -> dict:
         from .identity.accounting import submit_job
+        from .release_decisions import cancel_reservation, pending_bypass, reserve
 
         self._revision(name, revision)
         root = self._project_jobs(name)
@@ -338,6 +339,9 @@ class Jobs:
                 if revision != project["revision"] or not approval:
                     raise RuntimeError("First-article approval is missing or stale")
                 job.update(release=release, first_article=approval)
+            claim = None
+            if kind == "manufacturing" and release == "production" and pending_bypass(root, revision):
+                claim = (self.store.inspect(name, revision)["design"], self._firmware(name, revision))
             created = False
             try:
                 with submit_job(self.store, name, job):
@@ -356,10 +360,14 @@ class Jobs:
                         }
                         if expected_digests is not None and job["source_digests"] != expected_digests:
                             raise ValueError("route candidate inputs changed")
+                    if claim:
+                        reserve(root, claim[0], revision, claim[1], job_id)
                     _write_job(directory / "job.json", job)
             except BaseException:
                 if created:
                     shutil.rmtree(directory)
+                    if claim:
+                        cancel_reservation(root, revision, job_id)
                 raise
             return job
 
@@ -450,13 +458,11 @@ class Jobs:
                         for other in self._jobs(directory.parent))
             try:
                 from .manufacturing import _has_native_reports, _native_checks
-                from .pcbway import _firmware_reasons, _simulation_reasons
+                from .pcbway import _simulation_reasons
 
                 current = self._firmware(name, job["revision"])
                 design = self.store.inspect(name, job["revision"])["design"]
-                evidence_stale = (gate.get("firmware_binding") != current
-                                  or gate.get("firmware") != current.get("evaluation")
-                                  or bool(_firmware_reasons(design, job["revision"], current)))
+                evidence_stale = not self._current_evidence(directory, job, design, current)
                 files_dir = directory / "files"
                 if _has_native_reports(files_dir) and _native_checks(files_dir, [])["state"] == "unknown":
                     raise FileNotFoundError(FIRST_ARTICLE_SUBMISSION if job.get("release") == "first_article" else SUBMISSION)
@@ -514,6 +520,27 @@ class Jobs:
             raise ValueError("firmware qualification changed during evaluation")
         return binding
 
+    @staticmethod
+    def _current_evidence(directory: Path, job: dict, design: dict, firmware: dict) -> bool:
+        """Recompute the live decision set, including any bypass reserved for this job alone."""
+        from .manufacturing import _native_checks, decision_reasons
+        from .pcbway import _firmware_reasons
+        from .release_decisions import view
+
+        gate = job["gate"]
+        if gate.get("firmware_binding") != firmware or gate.get("firmware") != firmware.get("evaluation"):
+            return False
+        revision = job["revision"]
+        if job.get("release") == "first_article":
+            return not _firmware_reasons(design, revision, firmware)
+        decisions = view(directory.parent, design, revision, firmware, job_id=job["id"])
+        if "release_decisions" in gate:
+            if gate["release_decisions"] != decisions or _native_checks(directory / "files", [])["state"] != "clean":
+                return False
+        elif decisions["items"] or decisions["history"]:
+            return False
+        return not (decision_reasons(decisions) or _firmware_reasons(design, revision, firmware, decisions=decisions))
+
     def file(self, name: str, job_id: str, filename: str) -> Path:
         """Return an artifact path; serving the submission must use open_submission."""
         if filename in SUBMISSIONS:
@@ -532,7 +559,6 @@ class Jobs:
     def open_submission(self, name: str, job_id: str, filename: str = SUBMISSION):
         """Open an authorized submission; published job files are never written in place."""
         from .firmware.service import ledger_for
-        from .pcbway import _firmware_reasons
 
         if filename not in SUBMISSIONS:
             raise FileNotFoundError(filename)
@@ -603,9 +629,7 @@ class Jobs:
                         verify_first_article(directory / "files", design, revision, gate, archive_digest=archive_digest)
                     except ValueError:
                         raise FileNotFoundError(filename) from None
-                if (newer or gate.get("firmware_binding") != current
-                        or gate.get("firmware") != current["evaluation"]
-                        or _firmware_reasons(design, revision, current)):
+                if newer or not self._current_evidence(directory, job, design, current):
                     raise FileNotFoundError(filename)
             handle.seek(0)
             return handle
@@ -663,7 +687,7 @@ class Jobs:
 
         directory = self._directory(name, job_id)
         report = self._read_general_report(directory, gate, filename)
-        # The full re-derivation first: an approval that is revoked while it compiles must still count.
+        # Recompile before locking the latest design, firmware and decisions for the final check.
         if recheck(design) or _simulation_reasons(directory / "files", design, job["revision"], report):
             raise FileNotFoundError(filename)
 
@@ -693,6 +717,30 @@ class Jobs:
                     self._run(name, directory, job)
                     return True
         return False
+
+    def _publish(self, name: str, directory: Path, job: dict) -> None:
+        """No withdrawal may slip between the final evidence check and publication."""
+        from .firmware.service import ledger_for
+
+        if job.get("gate", {}).get("status") != "eligible" or job.get("release") == "first_article":
+            _write_job(directory / "job.json", job)
+            return
+        revision = job["revision"]
+        try:
+            ledger = ledger_for(self.store, name)
+            with (_lock(directory.parent / ".queue.lock"),
+                  self.store.release_read(name, revision) as design,
+                  ledger.frozen(revision) as snapshot):
+                current = _firmware_binding(design, revision, snapshot)
+                if self._current_evidence(directory, job, design, current):
+                    _write_job(directory / "job.json", job)
+                    return
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            logger.warning("Release inputs unavailable for job %s", job["id"], exc_info=True)
+        (directory / "files" / SUBMISSION).unlink(missing_ok=True)
+        job.update(_withdraw(job, "Release inputs changed during the build. Recheck the package."))
+        job["status"] = "partial"
+        _write_job(directory / "job.json", job)
 
     def _run(self, name: str, directory: Path, job: dict) -> None:
         started = time.monotonic()
@@ -728,7 +776,8 @@ class Jobs:
                 self._revision(name, job["revision"])
                 options = {}
                 if job["kind"] == "manufacturing":
-                    findings = _judged_today(self.store.inspect(name, job["revision"]))
+                    project = self.store.inspect(name, job["revision"])
+                    findings = _judged_today(project)
                     firmware = self._firmware(name, job["revision"])
                     if job.get("release") == "first_article":
                         project = self.store.inspect(name)
@@ -740,6 +789,10 @@ class Jobs:
                         options["first_article"] = approval
                     elif job.get("release", "production") != "production" or "first_article" in job:
                         raise ValueError("Invalid manufacturing release")
+                    else:
+                        from .release_decisions import view
+                        options["decisions"] = view(directory.parent, project["design"], job["revision"],
+                                                    firmware, job_id=job["id"])
                     options.update(generation_findings=findings, revision=job["revision"], firmware=firmware)
 
                 with _lock(Path(self.store.root) / "locks" / KICAD_LOCK):
@@ -784,7 +837,7 @@ class Jobs:
             _write_job(directory / "job.json", job)
             raise
         job.update(finished_at=int(time.time()), duration_ms=int((time.monotonic() - started) * 1000))
-        _write_job(directory / "job.json", job)
+        self._publish(name, directory, job)
         level = {"ready": logging.INFO, "partial": logging.WARNING, "failed": logging.ERROR}[job["status"]]
         if error_type:
             logger.log(level, "Job %s finished: status=%s duration_ms=%s error=%s",

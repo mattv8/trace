@@ -349,7 +349,7 @@ def test_manufacturing_rechecks_a_revision_saved_under_the_old_review_policy(tmp
     monkeypatch.setattr(store, "inspect", lambda *args: {**original(*args), "findings": [prior_warning]})
     seen = []
 
-    def worker(source, output, kind, *, generation_findings, revision, firmware):
+    def worker(source, output, kind, *, generation_findings, revision, firmware, decisions):
         seen.extend(generation_findings)
         return {"status": "partial", "findings": generation_findings}
 

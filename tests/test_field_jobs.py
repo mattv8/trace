@@ -115,7 +115,6 @@ def test_of_31_runs_in_a_row_only_the_last_request_waits_and_jobs_go_first(proje
     started = []
     monkeypatch.setattr("tracecad.jobs.run_job", lambda source, out, kind, **_: started.append(kind) or
                         {"status": "ready", "findings": []})
-    monkeypatch.setattr(Jobs, "_firmware", lambda *_: {})
     jobs = Jobs(project)
     jobs.submit(NAME, project.revision, "preview")
     jobs.submit(NAME, project.revision, "manufacturing")

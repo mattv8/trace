@@ -62,9 +62,12 @@ def _kicad(jobs, name: str, job: dict | None) -> tuple[dict, list[dict]]:
         for key in ("violations", "unconnected_items", "schematic_parity"):
             if not isinstance(drc[key], list):
                 raise TypeError("invalid DRC report")
-        erc_findings = list(report_findings(erc))
-        drc_findings = list(report_findings({key: value for key, value in drc.items() if key != "schematic_parity"}))
-        parity_findings = list(report_findings({"schematic_parity": drc["schematic_parity"]}))
+        def actionable(report):
+            return [row for row in report_findings(report) if row["severity"] != "info"]
+
+        erc_findings = actionable(erc)
+        drc_findings = actionable({key: value for key, value in drc.items() if key != "schematic_parity"})
+        parity_findings = actionable({"schematic_parity": drc["schematic_parity"]})
         violations = erc_findings + drc_findings + parity_findings
         if not any(finding.get("code") in {"parity_unavailable", "invalid_report"} for finding in findings):
             result.update(state="findings" if violations else "clean", erc=len(erc_findings), drc=len(drc_findings),
@@ -331,6 +334,9 @@ def _package(store, name: str, revision: str, job: dict | None, items: list[dict
     result["state"] = "eligible" if gate.get("status") == "eligible" else "blocked"
     if "actions" in gate:
         result["actions"] = list(gate.get("actions", []))
+    if "advisories" in gate:
+        result["advisories"] = list(gate.get("advisories", []))
+        result["advisory_actions"] = list(gate.get("advisory_actions", []))
     files = gate.get("submission_files") or []
     first_article = gate.get("release") == "first_article" or "pcbway-first-article.zip" in files
     result["output"] = ("first article" if first_article else "submission") if files else (
@@ -345,12 +351,12 @@ def _package(store, name: str, revision: str, job: dict | None, items: list[dict
                     for finding in item["findings"] if not finding["accepted"])
     shown.update(_key(finding) for finding in violations)
     for blocker in gate.get("blockers", []):
-        if blocker.get("step") == "checks":
+        if "release_decisions" not in gate and blocker.get("step") == "checks":
             key = _key(blocker)
             if shown[key]:
                 shown[key] -= 1
                 continue
-        elif blocker.get("evidence") in open_ids:
+        elif "release_decisions" not in gate and blocker.get("evidence") in open_ids:
             continue
         result["blockers"].append({"step": labels.get(blocker.get("step"), blocker.get("step", "")),
                                    "message": blocker["message"]})
