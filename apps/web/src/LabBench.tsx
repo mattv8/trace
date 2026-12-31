@@ -3,14 +3,16 @@ import { FieldBoard } from './FieldBoard'
 import { FieldStatus } from './FieldStatus'
 import type { FieldBoardProps } from './FieldBoard'
 import type { LabReport, TraceDisplayMeta } from './lab'
+import { benchLayout, type BenchLayout } from './labBenchLayout'
 import { areFieldsPending } from './labCircuitState'
 import { readLabState, writeLabState } from './labPart'
 import type { BoardMode } from './labPart'
 import { LabScope } from './LabScope.tsx'
-import { labBenchBoardFloor, labBenchBounds, labBenchEventsBounds, labBenchHeightBounds, labBoardHeightBounds, labPlacesHeightBounds, labScopeHeightBounds } from './panelSizes'
+import { BENCH_ULTRAWIDE_PX, labBenchBounds, labBenchEventsBounds, labBenchHeightBounds, labBoardHeightBounds, labPlacesHeightBounds, labScopeHeightBounds, readPanelSize } from './panelSizes'
 import { ResizeHandle } from './ResizeHandle'
 import { useMedia } from './useMedia'
-import { useContainerWidthBand, useResizablePane, type ResizablePaneState } from './useResizablePane'
+import { useContainerWidthBand, useIsomorphicLayoutEffect, useResizablePane, type ResizablePaneState } from './useResizablePane'
+import { hasWebGl } from './webGl'
 import './LabBench.css'
 
 /** What Lab hands through to the board of its bench. */
@@ -36,39 +38,62 @@ const SIDE_BY_SIDE_PX = 960
 const STATUS_LINE = '#lab-field-status .field-status'
 
 /** The dividers of a bench: board and scope, the board and what is below it, places and scope, the bench and what follows, and the events. */
-function useBenchDividers(hasEvents: boolean, isVisible: boolean, showsPlaces: boolean) {
+function useBenchDividers(layout: BenchLayout, hasEvents: boolean, isVisible: boolean, showsPlaces: boolean, boardHasNote: boolean, report: LabReport) {
   const grid = useRef<HTMLDivElement>(null)
   const board = useRef<HTMLElement>(null)
   const placesPane = useRef<HTMLDivElement>(null)
   const eventsPane = useRef<HTMLDivElement>(null)
   const band = useContainerWidthBand(grid, SIDE_BY_SIDE_PX)
+  const wideBand = useContainerWidthBand(grid, BENCH_ULTRAWIDE_PX)
   const isSideBySide = band === 'wide'
+  const isUltrawide = wideBand === 'wide'
   const isStacked = band === 'narrow'
+  const isA5 = isUltrawide && (layout === 'band' || layout === 'paired')
+  const naturalA5Height = useRef(0)
+  const lastA5Key = useRef('')
+  const lastReportRef = useRef(report)
+  const isHeightResizedRef = useRef(readPanelSize('lab-scope-height-resize:row') !== undefined)
+  const a5Key = isA5 ? layout : ''
+  if (lastA5Key.current !== a5Key || lastReportRef.current !== report) {
+    naturalA5Height.current = 0
+    lastA5Key.current = a5Key
+    lastReportRef.current = report
+  }
+  const isCompactSideBySide = isSideBySide && layout === 'compact'
+  const isRowSplitInside = isSideBySide && !isUltrawide && (layout === 'band' || layout === 'paired')
+  const isEventsInGrid = isSideBySide && layout === 'paired'
   const isPhone = useMedia('(max-width: 719px)')
   const containerWidth = () => grid.current?.clientWidth ?? 0
   const room = () => ({ containerWidth: containerWidth(), viewportWidth: window.innerWidth, viewportHeight: window.innerHeight })
   const scopeHeight = () => grid.current?.querySelector('#lab-scope-grid')?.getBoundingClientRect().height ?? 0
   const boardCanvasHeight = () => board.current?.querySelector('.field-board-canvas > .viewer-canvas')?.getBoundingClientRect().height ?? 0
-  const boardChrome = () => Math.max(0, (board.current?.offsetHeight ?? 0) - boardCanvasHeight())
-  const boardBounds = (benchHeight?: number) => labBoardHeightBounds({ ...room(), boardChrome: boardChrome(), benchHeight, hasPlaces: showsPlaces })
-  // The board's divider needs its range in every bench height. Without it the divider would go away, the board
-  // would take its own height, the bench would grow, and the divider would come back, without end.
-  const boardFloor = () => labBenchBoardFloor({ boardHeight: board.current?.offsetHeight ?? 0, boardChrome: boardChrome(), hasPlaces: showsPlaces, boardVisible: isVisible })
+  const boardChrome = () => [...(board.current?.children ?? [])].reduce((sum, el) => {
+    if (el.classList.contains('field-board-canvas')) return sum
+    const style = getComputedStyle(el)
+    return sum + (el as HTMLElement).offsetHeight + (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0)
+  }, 2)
   const columns = useResizablePane({
     id: 'lab-bench-resize', unit: 'percent', enabled: true, containerRef: grid,
-    measureBounds: () => labBenchBounds({ containerWidth: containerWidth() }),
+    measureKey: String(isA5), measureBounds: () => labBenchBounds({ containerWidth: containerWidth(), hasPlacesColumn: isA5 }),
   })
   const height = useResizablePane({
-    id: 'lab-scope-height-resize', storageId: isSideBySide ? 'lab-scope-height-resize' : 'lab-scope-height-resize:scope',
-    unit: 'pixels', enabled: true, containerRef: grid, observeRef: board, measureKey: `${isVisible}:${showsPlaces}:${isSideBySide}`,
-    measureCurrent: () => isSideBySide ? grid.current?.getBoundingClientRect().height ?? 0 : scopeHeight(),
-    measureBounds: () => isSideBySide ? labBenchHeightBounds({ ...room(), boardHeight: boardFloor(), hasPlaces: showsPlaces }) : labScopeHeightBounds(room()),
+    id: 'lab-scope-height-resize', storageId: isSideBySide ? 'lab-scope-height-resize:row' : 'lab-scope-height-resize:scope',
+    unit: 'pixels', enabled: !isCompactSideBySide, containerRef: grid, observeRef: board, measureKey: `${isVisible}:${layout}:${isSideBySide}:${isUltrawide}:${boardHasNote}`,
+    measureCurrent: () => isA5 ? grid.current?.getBoundingClientRect().height ?? 0 : isSideBySide ? Math.max(board.current?.getBoundingClientRect().height ?? 0, scopeHeight()) : scopeHeight(),
+    measureBounds: () => {
+      const gridHeight = isA5 ? grid.current?.getBoundingClientRect().height ?? 0 : 0
+      if (isA5 && !isHeightResizedRef.current) naturalA5Height.current = Math.max(naturalA5Height.current, gridHeight)
+      return isSideBySide ? labBenchHeightBounds({ ...room(), boardChrome: boardChrome(), boardVisible: isVisible, hasStackedEventsColumn: isA5 && layout === 'paired', benchHeight: isA5 ? Math.max(naturalA5Height.current, gridHeight) : 0 }) : labScopeHeightBounds(room())
+    },
   })
+  const wasHeightResized = isHeightResizedRef.current
+  isHeightResizedRef.current = height.active ? height.hasCustomSize : readPanelSize(isSideBySide ? 'lab-scope-height-resize:row' : 'lab-scope-height-resize:scope') !== undefined
+  if (wasHeightResized && !isHeightResizedRef.current) naturalA5Height.current = 0
   const boardHeight = useResizablePane({
-    id: 'lab-board-height-resize', unit: 'pixels', enabled: isVisible && (showsPlaces || isStacked), containerRef: grid, observeRef: board,
-    measureKey: `${isVisible}:${showsPlaces}:${isSideBySide}:${height.hasCustomSize ? Math.round(height.value) : 0}`,
+    id: 'lab-board-height-resize', unit: 'pixels', enabled: isVisible && (isStacked || isCompactSideBySide), containerRef: grid, observeRef: board,
+    measureKey: `${isVisible}:${layout}:${isSideBySide}`,
     measureCurrent: boardCanvasHeight,
-    measureBounds: () => boardBounds(isSideBySide && height.hasCustomSize ? height.value : undefined),
+    measureBounds: () => labBoardHeightBounds({ ...room(), isCompactSideBySide }),
   })
   const placesHeight = useResizablePane({
     id: 'lab-places-height-resize', unit: 'pixels', enabled: showsPlaces && isStacked, containerRef: grid, observeRef: placesPane,
@@ -77,11 +102,11 @@ function useBenchDividers(hasEvents: boolean, isVisible: boolean, showsPlaces: b
     measureBounds: () => labPlacesHeightBounds(room()),
   })
   const events = useResizablePane({
-    id: 'lab-events-stack-resize', unit: 'pixels', enabled: hasEvents, containerRef: grid,
+    id: 'lab-events-stack-resize', unit: 'pixels', enabled: hasEvents && !isEventsInGrid, containerRef: grid,
     measureCurrent: () => (eventsPane.current?.querySelector('#lab-events') ?? eventsPane.current)?.getBoundingClientRect().height ?? 0,
     measureBounds: () => labBenchEventsBounds({ containerWidth: containerWidth(), viewportWidth: window.innerWidth }),
   })
-  return { grid, board, placesPane, eventsPane, isSideBySide, isPhone, columns, height, boardHeight, placesHeight, events }
+  return { grid, board, placesPane, eventsPane, isSideBySide, isCompactSideBySide, isStacked, isPhone, isRowSplitInside, isEventsInGrid, columns, height, boardHeight, placesHeight, events }
 }
 
 const handleProps = ({ value, defaultValue, min, max, onResize, onResizeTo, onResizeEnd, onResizeCancel, onResizeReset }: ResizablePaneState) =>
@@ -90,13 +115,35 @@ const handleProps = ({ value, defaultValue, min, max, onResize, onResizeTo, onRe
 export function LabBench({ board, report, traceMeta, canHaveFields, isStarting, storageKey, project, canRun, onConnectGenerator }: LabBenchProps) {
   const { field } = board
   const [mode, setMode] = useState<BoardMode>(() => readLabState(storageKey).boardMode ?? 'traces')
-  const [placesHost, setPlacesHost] = useState<HTMLElement | null>(null)
+  const [placesHost] = useState<HTMLDivElement | null>(() => {
+    if (typeof document === 'undefined') return null
+    const host = document.createElement('div')
+    host.className = 'lab-bench-places-body'
+    return host
+  })
+  const placesSlot = useRef<HTMLDivElement>(null)
   const [eventsHost, setEventsHost] = useState<HTMLElement | null>(null)
   const hasPlaces = !!field.shown
   const isPending = canHaveFields && !hasPlaces && areFieldsPending(field.state)
   const showsPlaces = hasPlaces || isPending
   const hasEvents = report.events.length > 0
-  const { grid, board: boardPane, placesPane, eventsPane, isSideBySide, isPhone, columns, height, boardHeight, placesHeight, events } = useBenchDividers(hasEvents, board.visible, showsPlaces)
+  const layout = benchLayout({ report, showsPlaces })
+  const shownMode = hasWebGl() ? mode : 'traces'
+  const boardHasNote = (!!field.result && field.result.revision !== project.revision) || (!project.jobs.some(item => item.revision === project.revision && item.kind === 'preview' && item.files.length > 0) && shownMode === 'traces')
+  const { grid, board: boardPane, placesPane, eventsPane, isSideBySide, isCompactSideBySide, isStacked, isPhone, isRowSplitInside, isEventsInGrid, columns, height, boardHeight, placesHeight, events } = useBenchDividers(layout, hasEvents, board.visible, showsPlaces, boardHasNote, report)
+  const placesInPair = isStacked && !isPhone
+  const active = typeof document === 'undefined' ? null : document.activeElement as HTMLElement | null
+  const focusedPlace = placesHost?.contains(active) ? active : null
+  const isHeightHandleFocused = active?.id === 'lab-scope-height-resize'
+  useIsomorphicLayoutEffect(() => {
+    if (placesSlot.current && placesHost) {
+      if (placesHost.parentNode !== placesSlot.current) placesSlot.current.appendChild(placesHost)
+      if (focusedPlace && document.activeElement !== focusedPlace) focusedPlace.focus({ preventScroll: true })
+    }
+  }, [placesHost, placesInPair])
+  useIsomorphicLayoutEffect(() => {
+    if (isHeightHandleFocused) document.getElementById('lab-scope-height-resize')?.focus({ preventScroll: true })
+  }, [isRowSplitInside])
   const stackedHeightLabel = hasEvents ? 'Resize scope and events' : 'Resize scope and checks'
   const sizes = {
     ...(columns.hasCustomSize && { '--lab-bench-board': `${columns.value}` }),
@@ -113,33 +160,39 @@ export function LabBench({ board, report, traceMeta, canHaveFields, isStarting, 
     setMode(next)
     writeLabState(storageKey, { boardMode: next })
   }
-  // The Tab order follows the layout: places stand before the scope, but on a phone below the pair with the sticky board.
+  // Stacked desktop puts places before scope; all other layouts put them after scope.
   const places = <>
     <div id="lab-bench-places" ref={placesPane} className="panel" hidden={!showsPlaces}>
       {isPending && <div className="lab-bench-pending"><h3>Places</h3><p className="muted">They appear when the fields are calculated.</p></div>}
-      <div ref={setPlacesHost} />
+      <div ref={placesSlot} className="lab-bench-places-slot" />
     </div>
     {placesHeight.active && <ResizeHandle id="lab-places-height-resize" controls="lab-bench-places" direction="vertical" ariaLabel="Resize places and scope" valueUnit="pixels" {...handleProps(placesHeight)} heir={STATUS_LINE} />}
   </>
+  const eventsContainer = <div id="lab-bench-events" ref={showEventsHost} data-resized={(!isEventsInGrid && events.hasCustomSize) || undefined}
+    style={!isEventsInGrid && events.hasCustomSize ? { '--lab-events-stack-height': `${events.value}px` } as CSSProperties : undefined} />
   return <>
-    <div id="lab-bench-grid" className="lab-bench-grid" ref={grid} data-resizable={columns.active || undefined}
+    <div id="lab-bench-grid" className="lab-bench-grid" ref={grid} data-bench-layout={layout} data-resizable={columns.active || undefined}
+      data-height-resizable={(isRowSplitInside && height.active) || undefined}
       data-columns-resized={columns.hasCustomSize || undefined} data-height-resized={height.hasCustomSize || undefined}
       data-has-places={showsPlaces || undefined} data-board-resizable={boardHeight.active || undefined} data-board-resized={boardHeight.hasCustomSize || undefined}
       data-places-resizable={placesHeight.active || undefined} data-places-resized={placesHeight.hasCustomSize || undefined} style={sizes}>
       <div className="lab-bench-pair">
-        <FieldBoard {...board} project={project} canRun={canRun} onConnectGenerator={onConnectGenerator}
-          mode={mode} onMode={changeMode} placesHost={placesHost} paneRef={boardPane}
-          statusLine={canHaveFields ? <FieldStatus field={field} canRun={canRun} isStarting={isStarting} /> : <p className="muted">This result is not stored, so it has no fields.</p>} />
-        {boardHeight.active && <ResizeHandle id="lab-board-height-resize" controls="lab-bench-board" direction="vertical" ariaLabel={showsPlaces ? 'Resize board and places' : 'Resize board and scope'} valueUnit="pixels" {...handleProps(boardHeight)} heir={STATUS_LINE} />}
-        {!isPhone && places}
+        <div className="lab-bench-board-col">
+          <FieldBoard {...board} project={project} canRun={canRun} onConnectGenerator={onConnectGenerator}
+            mode={mode} onMode={changeMode} placesHost={placesHost} paneRef={boardPane}
+            statusLine={canHaveFields ? <FieldStatus field={field} canRun={canRun} isStarting={isStarting} /> : <p className="muted">This result is not stored, so it has no fields.</p>} />
+          {boardHeight.active && <ResizeHandle id="lab-board-height-resize" controls="lab-bench-board" direction="vertical" ariaLabel={isCompactSideBySide ? 'Resize board height' : showsPlaces ? 'Resize board and places' : 'Resize board and scope'} valueUnit="pixels" {...handleProps(boardHeight)} heir={STATUS_LINE} />}
+        </div>
+        {placesInPair && places}
         {columns.active && <ResizeHandle id="lab-bench-resize" controls="lab-bench-board" direction="horizontal" ariaLabel="Resize board and scope" valueUnit="percent" {...handleProps(columns)} stickyGrip />}
         <LabScope report={report} traceMeta={traceMeta} field={field} general eventsHost={eventsHost} />
       </div>
-      {isPhone && places}
+      {isRowSplitInside && height.active && <ResizeHandle id="lab-scope-height-resize" controls="lab-bench-grid" direction="vertical" ariaLabel="Resize board and scope row" valueUnit="pixels" {...handleProps(height)} heir={STATUS_LINE} />}
+      {!placesInPair && places}
+      {isEventsInGrid && eventsContainer}
     </div>
-    {height.active && <ResizeHandle id="lab-scope-height-resize" controls={isSideBySide ? 'lab-bench-grid' : 'lab-scope-grid'} direction="vertical" ariaLabel={isSideBySide ? 'Resize bench height' : stackedHeightLabel} valueUnit="pixels" {...handleProps(height)} flexGutter />}
-    <div id="lab-bench-events" ref={showEventsHost} data-resized={events.hasCustomSize || undefined}
-      style={events.hasCustomSize ? { '--lab-events-stack-height': `${events.value}px` } as CSSProperties : undefined} />
-    {events.active && <ResizeHandle id="lab-events-stack-resize" controls="lab-events" direction="vertical" ariaLabel="Resize events and checks" valueUnit="pixels" {...handleProps(events)} flexGutter />}
+    {!isRowSplitInside && height.active && <ResizeHandle id="lab-scope-height-resize" controls={isSideBySide ? 'lab-bench-grid' : 'lab-scope-grid'} direction="vertical" ariaLabel={isSideBySide ? 'Resize bench height' : stackedHeightLabel} valueUnit="pixels" {...handleProps(height)} heir={STATUS_LINE} flexGutter />}
+    {!isEventsInGrid && eventsContainer}
+    {!isEventsInGrid && events.active && <ResizeHandle id="lab-events-stack-resize" controls="lab-events" direction="vertical" ariaLabel="Resize events and checks" valueUnit="pixels" {...handleProps(events)} flexGutter />}
   </>
 }

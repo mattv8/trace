@@ -53,9 +53,8 @@ describe('panel sizing', () => {
   });
 
   it('bounds the board height when stacked', () => {
-    const params = { containerWidth: 959, viewportWidth: 720, viewportHeight: 1000, boardChrome: 40, hasPlaces: false };
+    const params = { containerWidth: 959, viewportWidth: 720, viewportHeight: 1000 };
     expect(labBoardHeightBounds(params)).toEqual({ active: true, min: 160, max: 700, defaultValue: 280, spanPx: 1000 });
-    expect(labBoardHeightBounds({ ...params, benchHeight: 500 }).max).toBe(700);
     expect(labBoardHeightBounds({ ...params, viewportHeight: 2000 }).max).toBe(720);
     expect(labBoardHeightBounds({ ...params, viewportWidth: 719 }).active).toBe(false);
     expect(labBoardHeightBounds({ ...params, containerWidth: 0 }).active).toBe(false);
@@ -64,13 +63,11 @@ describe('panel sizing', () => {
     expect(labBoardHeightBounds({ ...params, viewportHeight: 318 }).active).toBe(false);
   });
 
-  it('leaves 120px for the places when the board is side by side', () => {
-    const params = { containerWidth: 960, viewportWidth: 1440, viewportHeight: 1000, boardChrome: 40, hasPlaces: true };
-    expect(labBoardHeightBounds(params)).toMatchObject({ active: true, max: 700 });
-    expect(labBoardHeightBounds({ ...params, hasPlaces: false }).active).toBe(false);
-    expect(labBoardHeightBounds({ ...params, benchHeight: 600 })).toMatchObject({ active: true, min: 160, max: 600 - 40 - 9 - 120 });
-    expect(labBoardHeightBounds({ ...params, benchHeight: 393 })).toMatchObject({ active: true, max: 224, defaultValue: 224 });
-    expect(labBoardHeightBounds({ ...params, benchHeight: 392 }).active).toBe(false);
+  it('allows board resizing side by side only in the compact layout', () => {
+    const params = { containerWidth: 960, viewportWidth: 1440, viewportHeight: 1000 };
+    expect(labBoardHeightBounds(params).active).toBe(false);
+    expect(labBoardHeightBounds({ ...params, isCompactSideBySide: false }).active).toBe(false);
+    expect(labBoardHeightBounds({ ...params, isCompactSideBySide: true })).toMatchObject({ active: true, min: 160, max: 700 });
   });
 
   it('bounds the places height only when stacked', () => {

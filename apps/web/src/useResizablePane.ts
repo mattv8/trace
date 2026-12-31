@@ -31,7 +31,7 @@ export interface ResizablePaneState {
 }
 
 const EMPTY_BOUNDS: SplitBounds = { active: false, defaultValue: 0, min: 0, max: 0, spanPx: 0 };
-const useIsomorphicLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect;
+export const useIsomorphicLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect;
 
 function sameBounds(a: SplitBounds, b: SplitBounds): boolean {
   return a.active === b.active && a.defaultValue === b.defaultValue && a.min === b.min && a.max === b.max && a.spanPx === b.spanPx;

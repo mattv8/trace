@@ -1,5 +1,9 @@
 export const PANEL_SIZES_STORAGE_KEY = 'trace-panel-sizes';
 export const GUTTER_PX = 9;
+export const BENCH_PLACES_COL_PX = 300;
+/** From this width on, band and paired add a 300px Places column. The same number is in LabBench.css. */
+export const BENCH_ULTRAWIDE_PX = 1360;
+const BENCH_STACKED_EVENTS_MIN_PX = 180 + 120 + GUTTER_PX;
 export const MIN_USABLE_RESIZE_RANGE_PX = 64;
 const EVENTS_MIN_PX = 140;
 const EVENTS_MAX_PX = 480;
@@ -177,42 +181,33 @@ export function labEventsStackBounds({ containerWidth, viewportWidth }: { contai
 /** The board gets 0.8 parts and the scope 1 part, until the person moves the divider. */
 const BENCH_BOARD_PERCENT = 100 * 0.8 / 1.8;
 
-export function labBenchBounds({ containerWidth }: { containerWidth: number }): SplitBounds {
-  const spanPx = containerWidth - GUTTER_PX;
-  const bounds = percentBounds({ available: containerWidth >= 960, spanPx, minPx: 360, maxPx: spanPx - 520 });
+export function labBenchBounds({ containerWidth, hasPlacesColumn = false }: {
+  containerWidth: number; hasPlacesColumn?: boolean;
+}): SplitBounds {
+  const spanPx = hasPlacesColumn ? containerWidth - BENCH_PLACES_COL_PX - GUTTER_PX * 2 : containerWidth - GUTTER_PX;
+  const bounds = percentBounds({ available: containerWidth >= (hasPlacesColumn ? BENCH_ULTRAWIDE_PX : 960), spanPx, minPx: 360, maxPx: spanPx - 520 });
   return { ...bounds, defaultValue: clampSize(BENCH_BOARD_PERCENT, bounds.min, bounds.max) };
 }
 
-/** The board height a bench must hold: a visible board above its places keeps enough room to be resized. */
-export function labBenchBoardFloor({ boardHeight, boardChrome, hasPlaces, boardVisible }: {
-  boardHeight: number; boardChrome: number; hasPlaces: boolean; boardVisible: boolean;
-}): number {
-  return boardVisible && hasPlaces
-    ? Math.max(boardHeight, Math.round(boardChrome) + BOARD_MIN_CANVAS_PX + MIN_USABLE_RESIZE_RANGE_PX)
-    : boardHeight;
-}
-
-/** A bench beside its board: the board stays whole, and the places below it, if any, keep at least 120px. */
-export function labBenchHeightBounds({ boardHeight, containerWidth, viewportWidth, viewportHeight, hasPlaces }: {
-  boardHeight: number; containerWidth: number; viewportWidth: number; viewportHeight: number; hasPlaces: boolean;
+/** A bench row beside its board: keeps invariant room for the board chrome and canvas (and stacked events in ultrawide A5). */
+export function labBenchHeightBounds({ boardChrome, boardVisible, containerWidth, viewportWidth, viewportHeight, hasStackedEventsColumn = false, benchHeight = 0 }: {
+  boardChrome: number; boardVisible: boolean; containerWidth: number; viewportWidth: number; viewportHeight: number; hasStackedEventsColumn?: boolean; benchHeight?: number;
 }): SplitBounds {
   const bounds = labScopeHeightBounds({ containerWidth, viewportWidth, viewportHeight });
-  const floor = Math.round(boardHeight) + (hasPlaces ? GUTTER_PX + 120 : 0);
+  const boardFloor = boardVisible ? Math.round(boardChrome) + BOARD_MIN_CANVAS_PX : 0;
+  const floor = Math.max(boardFloor, hasStackedEventsColumn ? BENCH_STACKED_EVENTS_MIN_PX : 0);
   const min = Math.max(bounds.min, floor);
-  const rawMax = Math.max(bounds.max, min + 360);
+  const rawMax = Math.max(bounds.max, min + 360, Math.round(benchHeight));
   return pixelBounds({ available: bounds.active, min, rawMax, defaultValue: clampSize(bounds.defaultValue, min, rawMax), spanPx: viewportHeight });
 }
 
-export function labBoardHeightBounds({ containerWidth, viewportWidth, viewportHeight, boardChrome, benchHeight, hasPlaces }: {
-  containerWidth: number; viewportWidth: number; viewportHeight: number; boardChrome: number; benchHeight?: number; hasPlaces: boolean;
+export function labBoardHeightBounds({ containerWidth, viewportWidth, viewportHeight, isCompactSideBySide = false }: {
+  containerWidth: number; viewportWidth: number; viewportHeight: number; isCompactSideBySide?: boolean;
 }): SplitBounds {
   const isSideBySide = containerWidth >= 960;
-  const available = viewportWidth >= 720 && containerWidth > 0 && viewportHeight > 0 && (!isSideBySide || hasPlaces);
+  const available = viewportWidth >= 720 && containerWidth > 0 && viewportHeight > 0 && (!isSideBySide || isCompactSideBySide);
   const min = BOARD_MIN_CANVAS_PX;
-  let rawMax = Math.min(720, Math.round(viewportHeight * 0.7));
-  if (isSideBySide && benchHeight !== undefined && benchHeight > 0) {
-    rawMax = Math.min(rawMax, Math.round(benchHeight) - Math.round(boardChrome) - GUTTER_PX - 120);
-  }
+  const rawMax = Math.min(720, Math.round(viewportHeight * 0.7));
   return pixelBounds({ available, min, rawMax, defaultValue: clampSize(280, min, Math.max(min, rawMax)), spanPx: viewportHeight });
 }
 

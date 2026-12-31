@@ -5,7 +5,7 @@ import { createFieldClock } from './fieldClock'
 import type { LabReport, TraceDisplayMeta } from './lab'
 import type { FieldChannel } from './fieldApi'
 import { channelOf, differenceOf, differences, firstOfEachUnit, freeNumber, groupLanes, initialSetup, isSameSignal, shownSignals, toggleOther, toggleUnnumbered, tracesOfOtherUnits, withoutBrokenDifferences, type ScopeSetup } from './labChannels'
-import { ascendingRecord, groupTraces, initialTraceNames, nearestIndex, partWith, perDivision, quantity, scopeUnits, shortestSpan, shownPart, type Shown, type Trigger } from './labScope'
+import { ascendingRecord, groupTraces, initialTraceNames, isOperatingPointTable, nearestIndex, partWith, perDivision, quantity, scopeUnits, shortestSpan, shownPart, type Shown, type Trigger } from './labScope'
 import { ScopeChannels } from './LabScopeChannels.tsx'
 import { ScopeChart, type ScopeLimit, type ScopeView } from './LabScopeChart.tsx'
 import { TimeBase, TRIGGER_PLACES, TriggerControl } from './LabScopeControls.tsx'
@@ -179,7 +179,7 @@ export function LabScope({ report, traceMeta, field, general = false, eventsHost
   const others = traces.filter(trace => pads ? !reported.has(trace.name) && (!isShownByPad.has(trace.name) || besidePads.includes(trace.name)) : !setup.channels.some(channel => channel.trace === trace.name))
   const stateOf = ({ trace }: FieldChannel) => pads && !differenceOf(trace) ? records.stateOf(trace).status : 'ready'
 
-  const isTable = general && x.length === 1
+  const isTable = isOperatingPointTable({ x }, general)
   const hasChart = x.length > 0 && !isTable
   const hasTimeControls = hasChart && units.isTime && whole[1] > whole[0]
   const isSpectrum = hasTimeControls && mode === 'spectrum'
