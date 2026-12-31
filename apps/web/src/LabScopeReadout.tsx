@@ -30,13 +30,13 @@ export function ScopeReadout({ signals, clock, cursorB, view, units, hint, waiti
     return signalText(signal, value, units, traceMeta)
   }
   const direction = (signal: ScopeSignal) => traceMeta?.[signal.name]?.direction && <span className="muted"> {traceMeta[signal.name].direction}</span>
-  return <div id="lab-readout">
-    <div className="toolbar"><h3>Cursor readout</h3><span className="muted">{hint}</span><span className="muted lab-scope-key-hint">← → to step</span></div>
-    {cursorB === null ? <dl id="lab-cursor-values" className="kv">
-      <dt>Position</dt><dd className="num">{live(cursor => position(cursor, span, units))}</dd>
+  return <div id="lab-readout" className="lab-readout">
+    <div className="lab-readout-header"><h3>Cursor readout</h3><span className="muted">{hint}</span><span className="muted lab-scope-key-hint">← → to step</span></div>
+    {cursorB === null ? <dl id="lab-cursor-values" className="lab-cursor-values">
+      <div className="lab-cursor-row" data-lab-position><dt>Position</dt><dd className="num">{live(cursor => position(cursor, span, units))}</dd></div>
       {signals.map(signal => {
         const boardHint = hintStore ? hintOf?.(signal.id, signal.number ?? undefined) ?? null : null
-        return <div key={signal.id} className="lab-cursor-row" data-lab-signal={signal.id} data-board-linked={!!boardHint || undefined} {...boardHintProps(hintStore, () => boardHint, { trackRef })}><dt>{signal.name}</dt><dd className="num">{live(cursor => text(signal, cursor))}{direction(signal)}</dd></div>
+        return <div key={signal.id} className="lab-cursor-row" data-lab-signal={signal.id} data-board-linked={!!boardHint || undefined} data-has-direction={traceMeta?.[signal.name]?.direction ? 'true' : undefined} {...boardHintProps(hintStore, () => boardHint, { trackRef })}><dt>{signal.name}</dt><dd className="num">{live(cursor => text(signal, cursor))}{direction(signal)}</dd></div>
       })}
       {waiting.map(({ number, label, trace }) => {
         const boardHint = hintStore ? hintOf?.(trace, number) ?? null : null

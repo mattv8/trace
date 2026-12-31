@@ -54,7 +54,13 @@ describe('scope signal visibility', () => {
     expect(html).toContain('6 more signals')
     expect(html).toContain('signal-0')
     expect(html).not.toContain('signal-1')
-    expect(html.indexOf('id="lab-channel-add"')).toBeLessThan(html.indexOf('signal-0'))
+    expect(html.indexOf('id="lab-channel-add"')).toBeLessThan(html.indexOf('id="lab-more-signals"'))
+    expect(html.indexOf('id="lab-more-signals"')).toBeLessThan(html.indexOf('id="lab-signal-group"'))
+    expect(html.indexOf('id="lab-signal-group"')).toBeLessThan(html.indexOf('signal-0'))
+    expect(html).toContain('<span class="lab-signal-name">signal-0</span>')
+    expect(html).toContain('id="lab-signal-group" class="lab-signal-group">')
+    expect(html).toContain('<div id="lab-channel-grid" class="lab-channel-grid"><span class="muted lab-channel-hint">Choose a pad</span></div>')
+    expect(html.slice(html.indexOf('data-lab-signal-controls'))).not.toContain('lab-channel-hint')
   })
   it('does not offer a fold when every signal is on', () => {
     expect(render(2, 2)).not.toContain('id="lab-more-signals"')
@@ -132,6 +138,10 @@ describe('probe metadata', () => {
       clock: {}, whole: [0, 1], units: {}, traceMeta: { i: { direction: 'Positive into U1' } },
     } as unknown as ComponentProps<typeof ScopeChannels>
     const html = renderToStaticMarkup(<ScopeChannels {...props} />)
+    expect(html).toMatch(/<b class="lab-channel-number" style="--channel-color:[^"]+">1<\/b>/)
+    expect(html).toContain('class="lab-channel-reading"')
+    expect(html).toContain('class="icon-btn lab-channel-settings"')
+    expect(html).toContain('class="icon-btn lab-channel-remove"')
     expect(html).toMatch(/data-channel-trace="i"[^>]*aria-describedby="([^"]+)"[^>]*><b[^>]*>1<\/b> <span>VOUT<\/span>/)
     expect(html).not.toContain('aria-label="Hide VOUT')
     expect(html).toContain('class="sr-only">Positive into U1</span>')

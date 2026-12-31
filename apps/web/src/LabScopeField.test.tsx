@@ -168,7 +168,7 @@ describe('LabScope beside a board', () => {
   it('keeps traces of the report that no pad shows', () => {
     expect(html).toContain('1 more signal')
     expect(signalButtons(scopeChannels.others, scopeChannels.setup.others, true).traces.map(item => item.name)).toEqual(['inner'])
-    expect(html).not.toMatch(/<\/svg>load</)
+    expect(html).not.toMatch(/<\/svg>(?:<span[^>]*>)?load</)
     expect(scopeChannels.hintOf?.('load')).toMatchObject({ kind: 'pads', pins: [['J2', '1']] })
     expect(scopeChannels.hintOf?.('inner')).toBeNull()
   })
