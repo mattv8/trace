@@ -22,7 +22,7 @@ beforeEach(() => {
   mockState.error = null
   mockState.resources = {}
 })
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
 test.each(['conflict', 'error'])('shows an alert for authenticated GitHub %s callbacks', result => {
   vi.stubGlobal('window', { location: { search: `?github=${result}` } })

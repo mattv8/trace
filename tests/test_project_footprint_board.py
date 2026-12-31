@@ -1,6 +1,5 @@
 import hashlib
 import json
-import shutil
 from copy import deepcopy
 
 import pytest
@@ -139,7 +138,6 @@ def test_sot666_rotated_pad_clearance_and_board_roundtrip(tmp_path):
     assert routed.validate(route, [{**pad, "shape": sharp}, other], [], 20, 20)[2]
 
 
-@pytest.mark.skipif(not shutil.which("kicad-cli"), reason="KiCad CLI unavailable")
 @pytest.mark.kicad
 @pytest.mark.parametrize("mask_margin", [None, 0.05], ids=["default", "footprint-mask-margin"])
 def test_sot666_native_kicad_parity(tmp_path, mask_margin):
@@ -365,7 +363,6 @@ def test_worker_library_follows_the_fab_artwork_of_the_stored_board(tmp_path, mo
         assert _items(library, tag) == _items(expected, tag)
 
 
-@pytest.mark.skipif(not shutil.which("kicad-cli"), reason="KiCad CLI unavailable")
 @pytest.mark.kicad
 @pytest.mark.parametrize("rotation", [0, 90])
 @pytest.mark.parametrize("drifted", [False, True], ids=["same-pads", "changed-pads"])
@@ -389,7 +386,6 @@ def test_native_checks_accept_a_board_stored_before_fab_artwork(tmp_path, monkey
         assert assembly_findings(data, output / "board.kicad_pcb", output) == []
 
 
-@pytest.mark.skipif(not shutil.which("kicad-cli"), reason="KiCad CLI unavailable")
 @pytest.mark.kicad
 @pytest.mark.parametrize(("rotation", "drill"), [(0, None), (90, 0.4)], ids=["smd", "rotated-through-hole"])
 def test_native_checks_accept_project_footprint(tmp_path, rotation, drill):
@@ -409,7 +405,6 @@ def test_native_checks_accept_project_footprint(tmp_path, rotation, drill):
     assert report["violations"] == report["unconnected_items"] == report["schematic_parity"] == []
 
 
-@pytest.mark.skipif(not shutil.which("kicad-cli"), reason="KiCad CLI unavailable")
 @pytest.mark.kicad
 def test_native_checks_report_project_footprint_geometry_drift(tmp_path):
     source, output = tmp_path / "source", tmp_path / "output"

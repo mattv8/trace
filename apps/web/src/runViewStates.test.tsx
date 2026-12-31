@@ -78,7 +78,7 @@ describe('a live view', () => {
     expect(textOf('firmware-serial')).not.toMatch(/Complete text|As the firmware prints it|Nothing printed/)
     expect(isBusy('firmware-serial')).toBe(true)
     expect(place.text).not.toContain('Unknown')
-    expect(place.text.match(/Loading…/g)).toHaveLength(1)
+    await vi.waitFor(() => expect(place.text.match(/Loading…/g)).toHaveLength(1))
 
     await answer({ events: [{ at_ns: 1, kind: 'gpio', gpio: 5, level: 1 }], next: 1, serial: { data: btoa('ready'), next: 5, bytes: 5, truncated: false } })
     expect(textOf('firmware-gpio-lanes')).toContain('High')

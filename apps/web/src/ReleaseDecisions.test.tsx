@@ -95,7 +95,7 @@ describe('release decision interactions', () => {
     page = installTestPage()
     root = createRoot(page.place as unknown as Element)
   })
-  afterEach(async () => { root.unmount(); await page.someTasks(); vi.unstubAllGlobals() })
+  afterEach(async () => { try { root.unmount(); await page.someTasks() } finally { vi.unstubAllGlobals(); vi.restoreAllMocks() } })
 
   test('limits decision choices by finding and withdraws a consumed bypass by its id', async () => {
     const withdraw = vi.fn().mockResolvedValue(true)

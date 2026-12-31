@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { LayerPanel } from './LayerPanel'
 import { layerGroups, type LayoutLayer } from './layoutView'
 import type { LayoutView } from './useLayoutView'
+import { testLayout } from './layoutTestView'
 
 const layers: LayoutLayer[] = [
   { name: 'Edge.Cuts', file: 'edge', group: 'board' },
@@ -14,13 +15,13 @@ const layers: LayoutLayer[] = [
 ]
 
 function fakeView(overrides: Partial<LayoutView> = {}): LayoutView {
-  return {
+  return testLayout({
     layers, groups: layerGroups(layers), legacy: false, isVisible: () => true, setVisible: vi.fn(),
     preset: 'copper', applyPreset: vi.fn(), fillShown: () => false, setFills: vi.fn(), fillLayers: ['F.Cu', 'In1.Cu'],
     focus: null, toggleFocus: vi.fn(), stepFocus: vi.fn(), clearFocus: vi.fn(), canFlip: true, flipped: false, setFlipped: vi.fn(),
     labels: true, setLabels: vi.fn(), measuring: false, points: [], startMeasure: vi.fn(), addPoint: vi.fn(),
     stopMeasure: vi.fn(), reset: vi.fn(), ...overrides,
-  }
+  })
 }
 
 function render(view = fakeView(), states = {}, latest = true) {

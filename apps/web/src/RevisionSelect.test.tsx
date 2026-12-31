@@ -1,7 +1,9 @@
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { formatRevision, formatRevisionDate, RevisionSelect, RevisionText, revisionLabel, revisionName, revisionOptions } from './RevisionSelect'
 import type { Project } from './types'
+
+afterEach(() => vi.useRealTimers())
 
 const history = Array.from({ length: 15 }, (_, index) => `abcdef0123456789abcdef01234567${index.toString(16).padStart(2, '0')}`)
 const project: Project = {
@@ -24,6 +26,8 @@ describe('revision options', () => {
   })
 
   it('distinguishes missing, unavailable and localized creation times', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 6, 1))
     expect(formatRevisionDate()).toBeNull()
     expect(formatRevisionDate(null)).toBe('Creation time unavailable')
     expect(formatRevisionDate('invalid')).toBe('Creation time unavailable')

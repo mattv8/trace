@@ -15,6 +15,8 @@ import { createReadingStore } from './scopeReading'
 import { scopeUnits } from './labScope'
 import type { LaneFrame } from './laneFrames'
 
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks() })
+
 const hooks = vi.hoisted(() => ({ active: false }))
 vi.mock('react', async importOriginal => {
   const actual = await importOriginal<typeof import('react')>()

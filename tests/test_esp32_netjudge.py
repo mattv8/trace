@@ -7,7 +7,7 @@ import pytest
 from tracecad import pintrace
 from tracecad.esp32 import netjudge, netrun, suite, tap
 
-SOURCE = Path("tests/data/network_suite")
+SOURCE = Path(__file__).resolve().parent / "data" / "network_suite"
 DRIVER = "d" * 64
 
 

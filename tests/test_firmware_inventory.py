@@ -18,6 +18,8 @@ from tracecad.firmware.inventory import (
 from tracecad.firmware.ledger import Ledger
 from tracecad.firmware.qualification import circuit_digest, digest, evaluate
 
+ROOT = Path(__file__).resolve().parents[1]
+
 STATEMENT = {"mpn": "LM358", "reason": "Analog amplifier", "source": "https://example.com/lm358.pdf"}
 
 
@@ -554,7 +556,7 @@ def test_non_programmable_classification_and_refusals():
 
 
 def test_non_programmable_schema_validation():
-    design = json.loads(Path("examples/garage-controller/design.json").read_text())
+    design = json.loads((ROOT / "examples/garage-controller/design.json").read_text())
     part = design["components"][0]
     part.pop("mcu", None)
     part["non_programmable"] = STATEMENT
@@ -576,7 +578,7 @@ def test_non_programmable_schema_validation():
 
 
 def test_existing_design_digest_is_unchanged():
-    design = json.loads(Path("examples/garage-controller/design.json").read_text())
+    design = json.loads((ROOT / "examples/garage-controller/design.json").read_text())
     design["components"][0].pop("mcu", None)
     for part in design["components"]:
         part.pop("non_programmable", None)
@@ -641,7 +643,7 @@ def test_explicit_mapping_must_match_reviewed_target():
 
 
 def test_mcu_metadata_round_trips_and_absent_metadata_is_omitted():
-    design = json.loads(Path("examples/garage-controller/design.json").read_text())
+    design = json.loads((ROOT / "examples/garage-controller/design.json").read_text())
     design["components"][0]["mcu"] = {
         "target": "esp32-mini-1-n4", "pads": {"32": "11"}, "required": ["functional"]
     }

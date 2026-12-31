@@ -140,19 +140,15 @@ def _principal():
 
 
 def _call(server, tool, user_id=None, **arguments):
+    from tests.support.mcp_helpers import unwrap_mcp_text
+
     async def invoke():
         if user_id is None:
             return await server.call_tool(tool, arguments)
         with bind(Principal(db="", user_id=user_id, site_role="member", source="mcp")):
             return await server.call_tool(tool, arguments)
 
-    result = anyio.run(invoke)
-    if isinstance(result, tuple):
-        structured = result[1]
-        return structured.get("result", structured)
-    if isinstance(result, dict):
-        return result
-    return json.loads(result[0].text)
+    return unwrap_mcp_text(anyio.run(invoke))
 
 
 # #167: model_inspect ACL on hosted MCP and in the default-deny map.

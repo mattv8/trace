@@ -1,9 +1,11 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { expect, test, vi } from 'vitest'
+import { beforeEach, expect, test, vi } from 'vitest'
 import { FirmwareStorage, selectionAfterToggle } from './FirmwareStorage'
 
 const state = vi.hoisted(() => ({ data: null as unknown }))
+
+beforeEach(() => { state.data = null })
 vi.mock('./shared', async importOriginal => ({
   ...await importOriginal<typeof import('./shared')>(),
   useResource: () => ({ data: state.data, error: null, loading: false, reload: () => {} }),

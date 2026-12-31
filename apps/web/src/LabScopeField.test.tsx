@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createElement, type PointerEvent } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import * as boardHint from './boardHint'
@@ -151,7 +151,8 @@ describe('LabScope beside a board', () => {
   const channels = [{ number: 1 as const, trace: 'v:J2.1', label: 'V5 at J2.1', unit: 'V', shown: true }, { number: 2 as const, trace: 'v:J1.1', label: 'V5 at J1.1', unit: 'V', shown: true }]
   const field = testView({ traces: [trace('v:J2.1', 'load'), trace('v:J1.1', null)], channels, moments: [{ check: 'dip', trace: 'v:J2.1', at: 1e-6, limit: 4.75, bound: 'minimum' }] })
   field.clock.set(1e-6)
-  const html = renderToStaticMarkup(<LabScope report={report} field={field} general />)
+  let html: string
+  beforeEach(() => { html = renderToStaticMarkup(<LabScope report={report} field={field} general />) })
 
   it('shows the moment, the channels and the limit of the field view, and the coarse trace at once', () => {
     expect(plain(html)).toContain('cursor at 1 µs')

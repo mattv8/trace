@@ -12,6 +12,8 @@ from tracecad.firmware import coupled, presence
 from tracecad.mcp_server import create_server
 from tracecad.store import Store
 
+ROOT = Path(__file__).resolve().parents[1]
+
 
 def call(server, tool, **args):
     result = anyio.run(server.call_tool, tool, args)
@@ -40,7 +42,7 @@ def test_uart_only_growth_does_not_reparse_traces(tmp_path, monkeypatch):
 @pytest.fixture
 def guest(tmp_path, monkeypatch):
     store = Store(tmp_path)
-    design = json.loads(Path("examples/coupling/oscillator.json").read_text())
+    design = json.loads((ROOT / "examples/coupling/oscillator.json").read_text())
     head = store.save(design, None)
     server = create_server(store, hosted=True)
     args = {"name": design["name"], "expected": head["revision"], "ref": "U1"}

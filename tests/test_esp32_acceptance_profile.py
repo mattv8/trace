@@ -6,9 +6,11 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+REPO = Path(__file__).resolve().parents[1]
+
 
 def example():
-    return json.loads(Path("firmware/esp32_profile_example/acceptance.json").read_bytes())
+    return json.loads((REPO / "firmware/esp32_profile_example/acceptance.json").read_bytes())
 
 
 def parse(value):
@@ -209,7 +211,7 @@ def test_maximum_profile_fault_evidence_fits_storage():
     interventions.append(evidence.Intervention(id="build-record", kind="environment",
                                                 description="fixture build " + "a" * 512))
     item = evidence.FirmwareEvidence(schema="trace.firmware-evidence/1", method="emulated-peripheral",
-                                     subject=subject, emulator=emulator, models=accept.models_for(Path("tools/esp32/qemu")),
+                                     subject=subject, emulator=emulator, models=accept.models_for(REPO / "tools/esp32/qemu"),
                                      scenarios=scenarios,
                                      interventions=interventions, not_evidence_for=[], created_at="2026-01-01T00:00:00Z",
                                      acceptance_profile=profile, acceptance_profile_sha256=profile.sha256,

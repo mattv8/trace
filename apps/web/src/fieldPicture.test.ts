@@ -10,6 +10,8 @@ import { remembered, withKisi } from './fieldKisi'
 import { testColours as colours } from './fieldTestColours'
 import { plainHeader, TestFile, type TestBlock } from './fieldTestFile'
 
+afterEach(() => vi.restoreAllMocks())
+
 type Header = Record<string, unknown> & {
   pads: { ref: string; pad: string; net: string; at_mm: number[]; layers: string[]; voltage?: string | null; current?: string | null }[]
   copper: ({ net: string; density?: TestBlock; potential?: TestBlock; highest?: number } & Record<string, unknown>)[]

@@ -273,15 +273,15 @@ def paused_and_then_ended():
     return on_tick
 
 
-@pytest.mark.parametrize("on_tick, share", [
-    (ends_when(lambda reached, _: True), None),
-    (ends_when(lambda reached, _: reached and reached.share > 0.3), 0.3),
-    (paused_and_then_ended(), 0.1),
-    (ends_when(lambda reached, _: reached and reached.share == 1), 1),
+@pytest.mark.parametrize("on_tick_factory, share", [
+    (lambda: ends_when(lambda reached, _: True), None),
+    (lambda: ends_when(lambda reached, _: reached and reached.share > 0.3), 0.3),
+    (paused_and_then_ended, 0.1),
+    (lambda: ends_when(lambda reached, _: reached and reached.share == 1), 1),
 ], ids=["start", "running", "paused", "evaluation"])
-def test_a_run_that_is_ended_leaves_nothing(tmp_path, started, on_tick, share):
+def test_a_run_that_is_ended_leaves_nothing(tmp_path, started, on_tick_factory, share):
     with pytest.raises(Ended) as ended:
-        service.run(filter_design(600_000, 4), {}, Allowed(tmp_path, on_tick), record=True)
+        service.run(filter_design(600_000, 4), {}, Allowed(tmp_path, on_tick_factory()), record=True)
     assert all(map(is_gone, started))
     assert list(tmp_path.iterdir()) == []
     assert ended.value.code == "STOPPED"

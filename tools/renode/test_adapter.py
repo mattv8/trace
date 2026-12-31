@@ -115,26 +115,19 @@ def build_fixture(tmp_path):
     return elf
 
 
-@pytest.mark.skipif(os.environ.get("TRACE_RENODE_TEST") != "1", reason="requires local Renode image")
-def test_fixture_runs_in_renode(tmp_path):
+@pytest.mark.parametrize("backend", [
+    pytest.param("docker", marks=pytest.mark.skipif(
+        os.environ.get("TRACE_RENODE_TEST") != "1", reason="requires Renode Docker image")),
+    pytest.param("native", marks=pytest.mark.skipif(
+        not os.environ.get("TRACE_RENODE_NATIVE"), reason="native Renode is a local-only opt-in")),
+])
+def test_fixture_runs_in_renode(tmp_path, backend):
     elf = build_fixture(tmp_path)
+    command = [sys.executable, str(ADAPTER), str(elf), "--duration-ms", "10"]
+    if backend == "native":
+        command += ["--renode-native", os.environ["TRACE_RENODE_NATIVE"]]
     result = subprocess.run(
-        [sys.executable, str(ADAPTER), str(elf), "--duration-ms", "10"],
-        capture_output=True, text=True, check=True,
-    )
-    report = json.loads(result.stdout)
-    assert report["target"] == "STM32F4 GPIO PA5"
-    assert [event["level"] for event in report["events"][:2]] == [1, 0]
-    assert all(0 <= event["time_ms"] <= 10 for event in report["events"])
-
-
-@pytest.mark.skipif(not os.environ.get("TRACE_RENODE_NATIVE"), reason="requires native Renode executable")
-def test_fixture_runs_in_native_renode(tmp_path):
-    elf = build_fixture(tmp_path)
-    result = subprocess.run(
-        [sys.executable, str(ADAPTER), str(elf), "--duration-ms", "10",
-         "--renode-native", os.environ["TRACE_RENODE_NATIVE"]],
-        capture_output=True, text=True, check=True,
+        command, capture_output=True, text=True, check=True,
     )
     report = json.loads(result.stdout)
     assert report["target"] == "STM32F4 GPIO PA5"

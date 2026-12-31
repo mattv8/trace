@@ -1,6 +1,9 @@
 import pytest
 from esp32_fixtures import initial_pads
-from firmware_fakes import folder
+from firmware_fakes import (
+    cleanup_folders,  # noqa: F401 - pytest discovers the autouse fixture
+    folder,
+)
 
 from tracecad.firmware.adapter import lab_events
 from tracecad.firmware.models import Scenario, evaluate

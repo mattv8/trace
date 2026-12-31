@@ -42,6 +42,7 @@ async function show(part: number, { text = `text of part ${part}`, allowed = tru
   const shown: SerialPages = { part, count: 5, wanted: null, hasProblem: false, onPart: next => asked.push(next), ...pages }
   root.render(<LabSerial text={text} live={false} caption="" allowed={allowed} resolvedTheme="light" pages={shown} />)
   await someTasks()
+  if (allowed) await vi.waitFor(() => expect(terminal.text).toBe(text))
 }
 
 it('opens at the end, where the reason of an end stands', async () => {

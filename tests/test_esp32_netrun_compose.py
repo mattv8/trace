@@ -17,7 +17,7 @@ from tracecad.esp32 import netrun, suite
 COMPOSE_FILE = Path(__file__).resolve().parents[1] / "tools" / "esp32" / "netsim" / "compose.yml"
 IMAGE = "sha256:" + "a" * 64
 DOCKER = shutil.which("docker")
-SUITE = Path("tests/data/network_suite").resolve()
+SUITE = (Path(__file__).resolve().parent / "data" / "network_suite").resolve()
 
 
 def _compose_available() -> bool:

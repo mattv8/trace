@@ -1,28 +1,19 @@
 import json
 
-import anyio
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
 
+from tests.support.kicad_fixtures import write_single_pad_library
+from tests.support.mcp_helpers import call_tool as call
+from tests.support.worker_fakes import patch_native_checks
 from tracecad.jobs import Jobs
 from tracecad.mcp_server import create_server
 from tracecad.store import Store
 
 
-def call(server, tool, **arguments):
-    result = anyio.run(server.call_tool, tool, arguments)
-    return result[1] if isinstance(result, tuple) else json.loads(result[0].text)
-
-
 @pytest.fixture
 def workspace(tmp_path, monkeypatch):
-    library = tmp_path / "X.pretty"
-    library.mkdir()
-    (library / "Y.kicad_mod").write_text(
-        '(footprint "Y" (layer "F.Cu") '
-        '(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))'
-    )
-    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(tmp_path))
+    write_single_pad_library(tmp_path, monkeypatch)
     store = Store(tmp_path)
     server = create_server(store)
     part = {"ref": "J1", "value": "Test", "footprint": "X:Y", "x": 5, "y": 5, "pins": {"1": "A"}}
@@ -100,7 +91,7 @@ def test_copper_readback_includes_generated_vias(workspace, monkeypatch):
                "vias": [["A", 6.5, 5], ["A", 8.5, 5]]}
     candidate = call(server, "pcb_route_check", name="test", expected=revision, upsert=[], remove=[], routing=routing)
     assert candidate["status"] != "rejected"
-    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args, **kwargs: {"status": "ready", "findings": []})
+    patch_native_checks(monkeypatch)
     assert Jobs(store).run_once()
     saved = call(server, "pcb_route_apply", name="test", expected=revision, id=candidate["id"])
     result = call(server, "pcb_geometry", name="test", revision=saved["revision"], include_copper=True)
@@ -167,7 +158,7 @@ def test_resize_marks_checked_copper_stale_and_keeps_history(workspace, monkeypa
     revision = call(server, "project_create", design=design)["revision"]
     routing = {"segments": [["A", 5, 5, 10, 5, "F.Cu"]], "vias": []}
     candidate = call(server, "pcb_route_check", name="test", expected=revision, upsert=[], remove=[], routing=routing)
-    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args, **kwargs: {"status": "ready", "findings": []})
+    patch_native_checks(monkeypatch)
     assert Jobs(store).run_once()
     routed = call(server, "pcb_route_apply", name="test", expected=revision, id=candidate["id"])
     with pytest.raises(ToolError, match="own copper"):

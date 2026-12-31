@@ -8,7 +8,11 @@ from functools import partial
 from pathlib import Path
 
 import pytest
-from firmware_fakes import FakeBackend, folder
+from firmware_fakes import (
+    FakeBackend,
+    cleanup_folders,  # noqa: F401 - pytest discovers the autouse fixture
+    folder,
+)
 
 from tracecad.firmware import execution
 from tracecad.firmware.execution import DockerBackend, Interlock

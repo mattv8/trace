@@ -3,7 +3,7 @@ import { channelFlags, channelPlace, connectionMarks, impedanceLabels, padRings,
 import type { BoardView } from './boardView'
 import type { FieldChannel } from './fieldApi'
 import type { FieldConnection, FieldPad } from './fieldData'
-import type { FieldPicture } from './fieldPicture'
+import type { ImpedancePiece } from './fieldPicture'
 import { testPlace } from './fieldTestView'
 
 const view: BoardView = { width: 1000, height: 400, scale: 20, x: 0, y: 0, mirrored: false }
@@ -59,8 +59,11 @@ describe('marks on the board', () => {
 })
 
 describe('impedance values', () => {
-  const piece = (layer: string, from: number, to: number, label: string) => ({ net: 'V5', layer, from_mm: [from, 10], to_mm: [to, 10], label })
-  const labels = (...pieces: ReturnType<typeof piece>[]) => impedanceLabels({ pieces, impedanceNet: 'V5' } as unknown as FieldPicture, ['F.Cu', 'B.Cu'], view)
+  const piece = (layer: string, from: number, to: number, label: string): ImpedancePiece => ({
+    net: 'V5', layer, from_mm: [from, 10], to_mm: [to, 10], label,
+    width_mm: 0.2, ohm: 50, source: 'formula', uncertainty_pct: 5, position: 0.5, ratio: 1,
+  })
+  const labels = (...pieces: ReturnType<typeof piece>[]) => impedanceLabels({ pieces, impedanceNet: 'V5' }, ['F.Cu', 'B.Cu'], view)
   it('stand above the front and below copper behind it', () => {
     const [front, behind] = labels(piece('F.Cu', 1, 20, '54.8 Ω'), piece('B.Cu', 25, 35, '118 Ω'))
     expect(front.at[1]).toBeLessThan(200)
@@ -68,7 +71,7 @@ describe('impedance values', () => {
   })
   it('name the most unusual pieces first while no net is chosen', () => {
     const pieces = Array.from({ length: 14 }, (_, index) => ({ ...piece('F.Cu', 1 + index * 3, 3 + index * 3, `${60 + index} Ω`), net: `N${index}`, ratio: 1.2 + index / 10 }))
-    const shown = impedanceLabels({ pieces: [...pieces, { ...pieces[0], ratio: 1.05, label: '50 Ω' }], impedanceNet: null } as unknown as FieldPicture, ['F.Cu'], view)
+    const shown = impedanceLabels({ pieces: [...pieces, { ...pieces[0], ratio: 1.05, label: '50 Ω' }], impedanceNet: null }, ['F.Cu'], view)
     expect(shown).toHaveLength(12)
     expect(shown[0].text).toBe('73 Ω')
     expect(shown.map(label => label.text)).not.toContain('50 Ω')

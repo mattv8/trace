@@ -16,10 +16,10 @@ NAME = "led-circuit"
 PATIENCE_S = 20
 
 
-def until(condition, seconds=PATIENCE_S):
+def until(condition, seconds=PATIENCE_S, *, what=None):
     deadline = time.monotonic() + seconds
     while not (found := condition()):
-        assert time.monotonic() < deadline, "it did not happen"
+        assert time.monotonic() < deadline, f"timed out after {seconds}s waiting for {what or condition!r}"
         time.sleep(0.01)
     return found
 

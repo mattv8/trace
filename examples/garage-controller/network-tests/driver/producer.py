@@ -60,12 +60,14 @@ def produce(out: Path, scenario_id: str) -> None:
     world = World(end_at=end_s, silent_time=scenario_id == "silent-time-server")
     world.mute_windows = [(0.0, 3.0)]  # the first readiness stretch: the first probe goes unanswered
     ctx = build(out, world, scenario_id)
-    ctx.observer.start(scenario_id, FIXTURE_SUITE_SHA256, FIXTURE_DRIVER_SHA256)
-    with _fixture_hooks(world):
-        script.SCENARIOS[scenario_id](ctx)
-    ctx.pump()
-    ctx.observer.end_complete(at=ctx.pump())
-    ctx.observer.close()
+    try:
+        ctx.observer.start(scenario_id, FIXTURE_SUITE_SHA256, FIXTURE_DRIVER_SHA256)
+        with _fixture_hooks(world):
+            script.SCENARIOS[scenario_id](ctx)
+        ctx.pump()
+        ctx.observer.end_complete(at=ctx.pump())
+    finally:
+        ctx.observer.close()
     start_boot, configure_boot = world.boot_times[0], world.boot_times[1]
     (out / f"{scenario_id}-tap.txt").write_text(
         tap_text(boot_start_ns=int(start_boot * 1e9), boot_configure_ns=int(configure_boot * 1e9),

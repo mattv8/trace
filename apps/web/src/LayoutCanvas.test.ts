@@ -6,6 +6,7 @@ import type { LayoutView } from './useLayoutView'
 import type { BoardGeometry } from './boardGeometry'
 import type { RoutedPathResult, RoutedPathSegment } from './types'
 import { planAssetEntries } from './useLayerAssets'
+import { testLayout } from './layoutTestView'
 
 const segment = (layer: string, kind?: 'overlap_bridge'): RoutedPathSegment => ({ from_mm: [1, 1], to_mm: [4, 1], layer, width_mm: 0.2, ...(kind ? { kind } : {}) })
 const routeOf = (changes: Partial<RoutedPathResult> = {}): RoutedPathResult => ({
@@ -73,11 +74,11 @@ describe('layout canvas rendering', () => {
     tracks: [{ net: 'GND', layer: 'B.Cu', width: 0.3, d: 'M 1 1 L 2 2' }],
     pads: [], vias: [], zones: [], parts: [],
   }
-  const makeView = (changes: Partial<LayoutView> = {}) => ({
+  const makeView = (changes: Partial<LayoutView> = {}) => testLayout({
     layers, isVisible: (name: string) => name !== 'B.Cu', fillShown: () => false,
     focus: null, flipped: false, labels: false, measuring: false, points: [],
     ...changes,
-  } as LayoutView)
+  })
   const asset = { url: 'blob:test', empty: false, adapted: false }
   const render = (view: LayoutView, selectedNet: string | null = null, withBoard = true) => renderToStaticMarkup(createElement(LayoutCanvas, {
     view, selectedNet, selected: 'R1', showSelection: true, highlightedRefs: [], zoom: 1,
@@ -116,11 +117,11 @@ describe('route highlight', () => {
     { name: 'Edge.Cuts', file: 'edge.svg', group: 'board' as const },
   ]
   const asset = { url: 'blob:test', empty: false, adapted: false }
-  const makeView = (changes: Partial<LayoutView> = {}) => ({
+  const makeView = (changes: Partial<LayoutView> = {}) => testLayout({
     layers, isVisible: (name: string) => name !== 'B.Cu', fillShown: () => false,
     focus: null, flipped: false, labels: false, measuring: false, points: [],
     ...changes,
-  } as LayoutView)
+  })
   const renderRoute = (view: LayoutView, route: RoutedPathResult | null, selectedNet: string | null = null, outline = false) => renderToStaticMarkup(createElement(LayoutCanvas, {
     view, route, selectedNet, selected: '', showSelection: false, highlightedRefs: [], zoom: 1,
     marksOnly: outline, routeOutline: outline,
@@ -199,7 +200,7 @@ it('highlights through-hole pads in the colour of a visible copper layer', () =>
       { net: 'N', ref: 'R1', number: '1', layers: ['F.Cu', 'F.Mask'], x: 0, y: 0, d: 'M 0 0' },
     ],
   }
-  const showing = (visible: string[]) => ({ layers, focus: null, isVisible: (name: string) => visible.includes(name), fillShown: () => false }) as unknown as LayoutView
+  const showing = (visible: string[]) => testLayout({ layers, focus: null, isVisible: (name: string) => visible.includes(name), fillShown: () => false })
   expect(netShapes(board, 'N', showing(['B.Cu'])).pads.map(pad => [pad.ref, pad.layer])).toEqual([['J1', 'B.Cu']])
   expect(netShapes(board, 'N', showing([])).pads.map(pad => [pad.ref, pad.anyLayer])).toEqual([['J1', 'F.Cu'], ['R1', 'F.Cu']])
 })

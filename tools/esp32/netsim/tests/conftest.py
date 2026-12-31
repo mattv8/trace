@@ -32,10 +32,13 @@ def own_driver_package():
     the modules a test added are removed afterwards, and the ones that were loaded before are put back as they were
     (the helpers keep references to their classes)."""
     before = {name: sys.modules[name] for name in _driver_modules()}
+    path, bytecode = sys.path[:], sys.dont_write_bytecode
     yield
     for name in _driver_modules() - before.keys():
         del sys.modules[name]
     sys.modules.update(before)
+    sys.path[:] = path
+    sys.dont_write_bytecode = bytecode
 
 
 REQUIRE_ALL = os.environ.get("NETSIM_REQUIRE_ALL_TESTS") == "1"

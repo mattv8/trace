@@ -11,7 +11,8 @@ from tracecad.store import SOURCE_FILES
 
 
 def git(root, *args):
-    return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True).stdout
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+    return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, env=env).stdout
 
 
 @pytest.fixture

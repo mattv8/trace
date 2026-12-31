@@ -33,6 +33,7 @@ export class FakeNode {
   childNodes: FakeNode[] = []
   parentNode: FakeNode | null = null
   style: Record<string, string> = {}
+  private attributes = new Map<string, string>()
   namespaceURI = 'http://www.w3.org/1999/xhtml'
   ownerDocument: unknown
   tagName: string
@@ -43,9 +44,9 @@ export class FakeNode {
   remove() { this.parentNode?.removeChild(this) }
   set textContent(text: string) { this.childNodes = []; if (text) this.appendChild(new FakeNode(3, '#text', text)) }
   set nodeValue(text: string) { this.data = text }
-  setAttribute() {}
-  removeAttribute() {}
-  hasAttribute() { return false }
+  setAttribute(name: string, value: string) { this.attributes.set(name, value) }
+  removeAttribute(name: string) { this.attributes.delete(name) }
+  hasAttribute(name: string) { return this.attributes.has(name) }
   addEventListener() {}
   removeEventListener() {}
   focus() {}
@@ -56,13 +57,19 @@ export class FakeNode {
   get text(): string { return this.data + this.childNodes.map(child => child.text).join('') }
   get handlers(): Handlers { return (this as unknown as Record<string, Handlers>)[Object.keys(this).find(key => key.startsWith('__reactProps$'))!] }
 }
-export const fakePage: Record<string, unknown> = {
+const pageDefaults = () => ({
   nodeType: 9, activeElement: null, addEventListener: () => {},
   createElement: (name: string) => new FakeNode(1, name.toUpperCase()), createElementNS: (_namespace: string, name: string) => new FakeNode(1, name),
   createTextNode: (text: string) => new FakeNode(3, '#text', text),
+})
+export const fakePage: Record<string, unknown> = pageDefaults()
+
+export function resetFakePage() {
+  for (const key of Object.keys(fakePage)) delete fakePage[key]
+  Object.assign(fakePage, pageDefaults())
 }
 
-export const someTasks = (delay = 40) => new Promise(done => { setTimeout(done, delay) })
+export const someTasks = (delay = 40) => new Promise<void>(done => { setTimeout(done, delay) })
 
 export function installTestPage(): ReturnType<typeof createTestPage>
 export function installTestPage<T extends Pick<ReturnType<typeof createTestPage>, 'globals'>>(page: T): T
@@ -73,6 +80,7 @@ export function installTestPage(page: Pick<ReturnType<typeof createTestPage>, 'g
 
 /** Lets a test render a component with its effects and refs, and press what it draws. */
 export function createTestPage() {
+  resetFakePage()
   const globals = {
     window: { document: fakePage, HTMLIFrameElement: class {}, setTimeout, clearTimeout, addEventListener: () => {}, removeEventListener: () => {}, matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }) },
     document: fakePage, requestAnimationFrame: () => 0, cancelAnimationFrame: () => {},
@@ -80,14 +88,21 @@ export function createTestPage() {
     ResizeObserver: class { observe() {} disconnect() {} },
   }
   const place = new FakeNode(1, 'DIV')
-  const find = (test: (node: FakeNode) => boolean) => place.all().find(test)!
+  const find = (description: string, test: (node: FakeNode) => boolean) => {
+    const node = place.all().find(test)
+    if (!node) throw new Error(`Could not find ${description}`)
+    return node
+  }
   return {
     globals, place, someTasks,
-    press: (name: string) => find(node => node.nodeName === 'BUTTON' && node.text === name).handlers.onClick(),
+    press: (name: string) => {
+      const button = find(`button "${name}"`, node => node.nodeName === 'BUTTON' && node.text === name)
+      if (!(button.handlers as unknown as { disabled?: boolean }).disabled && !button.hasAttribute('disabled')) button.handlers.onClick()
+    },
     async type(value: string) {
-      find(node => node.nodeName === 'INPUT').handlers.onChange({ target: { value } })
+      find('input', node => node.nodeName === 'INPUT').handlers.onChange({ target: { value } })
       await someTasks()
-      find(node => node.nodeName === 'FORM').handlers.onSubmit({ preventDefault: () => {} })
+      find('form', node => node.nodeName === 'FORM').handlers.onSubmit({ preventDefault: () => {} })
       await someTasks()
     },
   }

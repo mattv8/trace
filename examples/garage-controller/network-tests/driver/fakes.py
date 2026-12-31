@@ -56,8 +56,8 @@ RECONNECT_DELAY_S = 20.0  # the broker session after a start request (the first 
 AVAILABILITY_ONLINE_DELAY_S = 3.3  # the real run: offline at discovery, online 3.3 s later, offline at the end
 
 
-def discovery_messages() -> list[Message]:
-    messages = []
+def discovery_configs() -> dict:
+    configs = {}
     for topic, entity in ENTITIES.items():
         kind = topic.split("/")[1]
         name = entity.removeprefix("garage_controller_")
@@ -70,9 +70,15 @@ def discovery_messages() -> list[Message]:
         else:
             config.update(device_class="firmware", state_topic="garage/controller/update/1.2.3/state",
                           command_topic="garage/controller/command/update", payload_install="INSTALL:1.2.3")
-        qos = 1 if kind == "update" else 0  # real: discovery is QoS 0, the update entity's config is QoS 1
-        messages.append(Message(topic, json.dumps(config).encode(), qos, True))
-    return messages
+        configs[topic] = config
+    return configs
+
+
+def discovery_messages() -> list[Message]:
+    return [
+        Message(topic, json.dumps(config).encode(), 1 if topic.split("/")[1] == "update" else 0, True)
+        for topic, config in discovery_configs().items()
+    ]
 
 
 class World:

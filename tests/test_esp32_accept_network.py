@@ -156,6 +156,7 @@ def default_network_run(tmp_path_factory):
     runs_root.mkdir()
     shared_world = build_world(root)
     with pytest.MonkeyPatch.context() as patch:
+        patch.delenv(runs.RUNS_ENVIRONMENT, raising=False)
         patch.setattr(runs, "RUNS_ROOT", runs_root)
         seen = _record_evaluations(patch)
         result = accept(shared_world)
@@ -168,6 +169,7 @@ def runs_root_under_the_test(tmp_path, monkeypatch):
     purpose (a removal that is refused) never reaches the user's runs root."""
     root = tmp_path / "runs-root"
     root.mkdir()
+    monkeypatch.delenv(runs.RUNS_ENVIRONMENT, raising=False)
     monkeypatch.setattr(runs, "RUNS_ROOT", root)
 
 

@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { takePartRequest } from './Lab.tsx'
 import { defaultPart, readLabState, writeLabState } from './labPart'
 
+afterEach(() => vi.unstubAllGlobals())
+
 const values = new Map<string, string>()
 
 beforeEach(() => {

@@ -10,7 +10,7 @@ function run(target, firmware, ...args) {
   try {
     const path = join(directory, 'firmware.bin');
     writeFileSync(path, firmware);
-    return spawnSync(process.execPath, ['cli.js', target, path, ...args], { encoding: 'utf8' });
+    return spawnSync(process.execPath, ['cli.js', target, path, ...args], { cwd: __dirname, encoding: 'utf8' });
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

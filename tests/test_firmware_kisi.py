@@ -14,7 +14,10 @@ import time
 from pathlib import Path
 
 import pytest
-from firmware_fakes import folder
+from firmware_fakes import (
+    cleanup_folders,  # noqa: F401 - pytest discovers the autouse fixture
+    folder,
+)
 from firmware_stub import STUB, alive
 from kisi_stub import ROOT, Stub, start_service
 

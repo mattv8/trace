@@ -39,6 +39,7 @@ def clean_fault_run(tmp_path_factory):
     shared_world = build_world(root)
     clean_taps(shared_world)
     with pytest.MonkeyPatch.context() as patch:
+        patch.delenv(accept.runs.RUNS_ENVIRONMENT, raising=False)
         patch.setattr(accept.runs, "RUNS_ROOT", runs_root)
         result = run_faults(shared_world)
     return shared_world, result, read_record(shared_world, result.record_sha256)

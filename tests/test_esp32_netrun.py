@@ -16,7 +16,7 @@ from tracecad.esp32 import netrun, runs, suite
 
 IMAGE = "sha256:" + "a" * 64
 SIMULATOR = "sha256:" + "b" * 64
-SUITE = Path("tests/data/network_suite")
+SUITE = Path(__file__).resolve().parent / "data" / "network_suite"
 
 
 def test_network_plan_accepts_general_scenario_and_controls():
@@ -335,6 +335,7 @@ def runs_root_under_the_test(tmp_path, monkeypatch):
     purpose (a removal that is refused) never reaches the user's runs root."""
     root = tmp_path / "runs-root"
     root.mkdir()
+    monkeypatch.delenv(runs.RUNS_ENVIRONMENT, raising=False)
     monkeypatch.setattr(runs, "RUNS_ROOT", root)
 
 

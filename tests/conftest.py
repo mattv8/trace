@@ -2,6 +2,8 @@
 
 import os
 import shutil
+import sys
+import warnings
 from copy import deepcopy
 from pathlib import Path
 from uuid import uuid4
@@ -13,6 +15,27 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 _TESTS_DIR = Path(__file__).resolve().parent
+
+
+@pytest.fixture(autouse=True)
+def cleanup_lab_runs():
+    module = sys.modules.get("tracecad.lab_runs")
+    existing = set(module._runs) if module else set()
+    yield
+    module = sys.modules.get("tracecad.lab_runs")
+    if module is not None:
+        for key in set(module._runs) - existing:
+            runs = module._runs.pop(key)
+            try:
+                try:
+                    with runs._lock:
+                        open_runs = list(runs._open)
+                    for name, run_id in open_runs:
+                        runs.stop(name, run_id)
+                finally:
+                    runs.release()
+            except Exception as error:  # noqa: BLE001 - clean the remaining entries too
+                warnings.warn(f"Could not release lab runs for {key}: {error}", stacklevel=1)
 
 
 def pytest_runtest_setup(item):

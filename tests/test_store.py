@@ -501,15 +501,11 @@ def test_restore_ignores_unusable_coverage_findings(store):
 def test_real_engine_coverage_survives_native_change_and_checked_route(tmp_path, monkeypatch):
     import hashlib
 
+    from tests.support.kicad_fixtures import write_single_pad_library
     from tracecad.engine import generate_route_candidate
     from tracecad.store import SOURCE_FILES
 
-    library = tmp_path / "X.pretty"
-    library.mkdir()
-    (library / "Y.kicad_mod").write_text(
-        '(footprint "Y" (layer "F.Cu") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))'
-    )
-    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(tmp_path))
+    write_single_pad_library(tmp_path, monkeypatch)
     store = Store(tmp_path / "store")
     design = {
         "name": "board", "width": 20, "height": 20, "layers": 4,
@@ -525,7 +521,7 @@ def test_real_engine_coverage_survives_native_change_and_checked_route(tmp_path,
     reviewed = reduced["design"]
     reviewed["evidence"][0]["status"] = "resolved"
     reviewed_result = store.save(reviewed, reduced["revision"])
-    (library / "Y.kicad_mod").write_text(
+    (tmp_path / "X.pretty" / "Y.kicad_mod").write_text(
         '(footprint "Y" (layer "F.Cu") (pad "1" smd rect (at 0.2 0) (size 1 1) (layers "F.Cu")))'
     )
     regenerated = store.save(reviewed_result["design"], reviewed_result["revision"])

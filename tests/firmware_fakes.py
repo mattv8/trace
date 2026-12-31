@@ -2,20 +2,36 @@
 
 import inspect
 import json
-import os
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
+import pytest
+
 from tracecad.firmware import runner
-from tracecad.firmware.execution import RunFolder
+from tracecad.firmware.execution import RunFolder, open_directory
 from tracecad.sim.allowance import Reached
+
+_folders = None
+
+
+@pytest.fixture(autouse=True)
+def cleanup_folders():
+    global _folders
+    with ExitStack() as stack:
+        _folders = stack
+        try:
+            yield
+        finally:
+            _folders = None
 
 
 def folder(path: Path) -> RunFolder:
     """A run folder whose files are the files of `path`; the descriptor stays open for the test."""
-    return RunFolder(os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW), Path(path))
+    if _folders is None:
+        raise RuntimeError("folder requires the cleanup_folders fixture")
+    return RunFolder(_folders.enter_context(open_directory(path)), Path(path))
 
 
 class Alone:

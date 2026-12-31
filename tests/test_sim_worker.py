@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -44,7 +45,10 @@ def web(store):
 def offline(store, command=None):
     from tracecad.lab_runs.worker import available
 
-    process = subprocess.Popen(command or ["tracecad", "sim-worker"], env={"PATH": os.environ["PATH"], "TRACE_HOME": str(store.root)})
+    pythonpath = os.pathsep.join(filter(None, (str(Path(__file__).resolve().parents[1]), os.environ.get("PYTHONPATH"))))
+    process = subprocess.Popen(command or [sys.executable, "-c", "from tracecad.cli import main; main()", "sim-worker"],
+                               env={"PATH": os.environ["PATH"], "TRACE_HOME": str(store.root),
+                                    "PYTHONPATH": pythonpath})
     try:
         until(lambda: available(store) or process.poll() is not None)
         assert process.poll() is None
@@ -221,7 +225,8 @@ host.solver_lanes = lambda: 1
 worker.work(Store(Path(os.environ["TRACE_HOME"])))
 """
     first, second = ("a" * 32, "b" * 32)
-    with offline(store, [sys.executable, "-c", "import sys; sys.path.insert(0, 'tests')\n" + program]) as process:
+    with offline(store, [sys.executable, "-c",
+                         f"import sys; sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n" + program]) as process:
         with web(store) as client:
             for run_id in (first, second):
                 assert client.post(f"{URL}?wait=0", json=request(store, id=run_id)).status_code == 202

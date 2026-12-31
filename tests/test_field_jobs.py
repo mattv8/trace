@@ -809,7 +809,9 @@ def test_wrong_options_are_refused_over_http_mcp_and_the_command_line(project, r
     unnamed = client.post(url(result), content=json.dumps({HALF: 1}))
     assert unnamed.status_code == 400 and "option" in unnamed.json()["detail"]
     nested = client.post(url(result), content=b"[" * 60_000)
-    assert (nested.status_code, nested.json()) == (400, {"detail": "options: nested too deeply"})
+    # Python 3.15's iterative JSON decoder raises JSONDecodeError (a ValueError) instead of RecursionError.
+    assert nested.status_code == 400
+    assert nested.json()["detail"] in {"options: nested too deeply", "Invalid request"}
     assert field_store.query(project, NAME, "SELECT * FROM fields") == before
     assert field_store.query(project, NAME, "SELECT * FROM remembered") == []
 

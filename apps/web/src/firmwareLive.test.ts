@@ -1,6 +1,8 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApi } from './api'
 import * as live from './firmwareLive'
+
+afterEach(() => vi.restoreAllMocks())
 
 describe('firmware API', () => {
   it('sends a revision-bound qualification request', async () => {

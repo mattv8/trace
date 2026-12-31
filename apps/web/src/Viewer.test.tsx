@@ -1,7 +1,7 @@
 // @ts-expect-error Node types are not installed in the web package.
 import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { parseFieldData } from './fieldData'
 import { FieldBoard } from './FieldBoard'
 import { FieldTraces, olderNote } from './FieldTraces'
@@ -68,6 +68,7 @@ it('announces a route clear only within the same project and revision without a 
 
 describe('a result of an older revision', () => {
   beforeAll(() => { vi.stubGlobal('window', { matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }) }) })
+  afterAll(() => vi.unstubAllGlobals())
 
   it('is named once in Layout and 3D View, with and without renders', () => {
     for (const html of [viewer('PCB', {}, []), viewer('PCB', {}, undefined, withRenders), viewer('3D', {}, []), viewer('PCB', { data: null, state: 'waiting' }, [])]) expect(times(html, older)).toBe(1)

@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApi } from './api'
 import { decodeTrace } from './fieldApi'
 
+afterEach(() => vi.unstubAllGlobals())
+
 function traceBytes(axis: number[], values: number[]) {
   const buffer = new ArrayBuffer(axis.length * 8 + values.length * 4)
   new Float64Array(buffer, 0, axis.length).set(axis)

@@ -4,6 +4,8 @@ import { testView } from './fieldTestView'
 import { createRunChoice, showRunIn, SimulationRuns, SimulationValue } from './SimulationRuns'
 import type { FieldRun } from './useFieldView'
 
+afterEach(() => vi.useRealTimers())
+
 const run = (id: string, fields: FieldRun['fields'], fail = 0): FieldRun => ({
   id, revision: 'v1', created: '2026-01-01T12:00:00Z', settings: { bench: 'same' }, checks: { pass: 0, fail, unknown: 0 }, fields,
 })

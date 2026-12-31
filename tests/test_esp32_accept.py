@@ -978,6 +978,7 @@ def test_a_test_key_record_gives_a_test_key_subject_and_is_named_by_one_interven
 
 def test_the_pulse_run_directories_are_under_the_runs_root(world, monkeypatch, tmp_path):
     root = tmp_path / "runs-root"
+    monkeypatch.delenv(runs.RUNS_ENVIRONMENT, raising=False)
     monkeypatch.setattr(runs, "RUNS_ROOT", root)
     seen = []
     real_run = accept.emulator.run

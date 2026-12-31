@@ -16,7 +16,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from firmware_fakes import folder
+from firmware_fakes import (
+    cleanup_folders,  # noqa: F401 - pytest discovers the autouse fixture
+    folder,
+)
 from firmware_stub import ROOT, STUB, alive, start_service, wait_for_pid
 
 from tracecad.firmware import emulator_service as protocol

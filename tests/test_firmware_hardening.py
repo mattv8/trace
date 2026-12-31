@@ -17,7 +17,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from firmware_fakes import folder
+from firmware_fakes import (
+    cleanup_folders,  # noqa: F401 - pytest discovers the autouse fixture
+    folder,
+)
 from firmware_stub import ROOT, STUB, start_service
 
 from tracecad.firmware import emulator_service as protocol

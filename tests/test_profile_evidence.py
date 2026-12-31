@@ -12,9 +12,11 @@ from tracecad import evidence
 from tracecad.esp32.acceptance_profile import parse_profile
 from tracecad.esp32.scenarios import pulse_checks
 
+ROOT = Path(__file__).resolve().parents[1]
+
 
 def test_generic_evidence_has_no_direct_garage_import():
-    tree = ast.parse(Path("tracecad/evidence.py").read_text())
+    tree = ast.parse((ROOT / "tracecad/evidence.py").read_text())
     assert not any(isinstance(node, ast.ImportFrom) and (node.module or "").startswith("tracecad.circuits.garage")
                    for node in ast.walk(tree))
 
@@ -32,11 +34,11 @@ def test_legacy_policy_import_order_and_exports(first):
         "{name: action.split('=')[0] for name, action in firmware.FAULT_CASES}; "
         "assert evidence.GATES['firmware-faults'].scenarios == tuple(name for name, _ in firmware.FAULT_CASES)"
     )
-    subprocess.run([sys.executable, "-c", script], check=True)
+    subprocess.run([sys.executable, "-c", script], check=True, cwd=ROOT)
 
 
 def profile():
-    return parse_profile(Path("firmware/esp32_profile_example/acceptance.json").read_bytes())
+    return parse_profile((ROOT / "firmware/esp32_profile_example/acceptance.json").read_bytes())
 
 
 def pulse_record():

@@ -8,7 +8,7 @@ import pytest
 
 from tracecad.esp32 import suite
 
-SOURCE = Path("tests/data/network_suite")
+SOURCE = Path(__file__).resolve().parent / "data" / "network_suite"
 
 
 def test_load_snapshots_and_judges(tmp_path):

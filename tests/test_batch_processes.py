@@ -4,8 +4,10 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import sys
 import time
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -27,7 +29,10 @@ def test_offline_worker_publishes_claimed_batch_result(tmp_path):
     case = book.claim(batch_id, "owner", "a" * 32)
     design = batch_spec.verify(store, "amplifier", source)
     order = batch_orders.make(book, "amplifier", batch_id, case, source, design)
-    process = subprocess.Popen(["tracecad", "sim-worker"], env={**os.environ, "TRACE_HOME": str(store.root)})
+    pythonpath = os.pathsep.join(filter(None, (str(Path(__file__).resolve().parents[1]), os.environ.get("PYTHONPATH"))))
+    process = subprocess.Popen([sys.executable, "-c", "from tracecad.cli import main; main()", "sim-worker"],
+                               env={**os.environ, "TRACE_HOME": str(store.root),
+                                    "PYTHONPATH": pythonpath})
     runs = Runs(store)
     runs.remote = True
     try:
@@ -63,8 +68,9 @@ def test_resume_reattaches_queued_order_after_worker_restart(tmp_path):
     case = book.claim(batch_id, owner.id, "b" * 32)
     order = batch_orders.make(book, "amplifier", batch_id, case, source,
                               batch_spec.verify(store, "amplifier", source))
-    command = ["tracecad", "sim-worker"]
-    env = {**os.environ, "TRACE_HOME": str(store.root)}
+    command = [sys.executable, "-c", "from tracecad.cli import main; main()", "sim-worker"]
+    pythonpath = os.pathsep.join(filter(None, (str(Path(__file__).resolve().parents[1]), os.environ.get("PYTHONPATH"))))
+    env = {**os.environ, "TRACE_HOME": str(store.root), "PYTHONPATH": pythonpath}
     process = subprocess.Popen(command, env=env)
     runs = runs_of(store)
     runs.remote = True

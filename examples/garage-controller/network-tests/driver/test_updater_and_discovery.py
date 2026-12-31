@@ -11,35 +11,14 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from driver.entities import SUBSCRIPTIONS, discovery, validate_discovery
 from driver.standin import STANDIN_TARGET
 from driver.updater import Fault, OtaUploader, manifest
+from fakes import discovery_configs
 from netsim import pki, secrets
 from netsim.peer import BrokerPeer, Message
 
 
 @pytest.fixture
 def configs():
-    result = {}
-    for kind, names in {
-        "button": ["door", "light", "lock"],
-        "sensor": ["rssi", "uptime", "firmware", "ip", "reset_reason"],
-        "update": ["firmware"],
-    }.items():
-        for name in names:
-            uid = "garage_controller_" + ("update" if kind == "update" else name)
-            config = {
-                "name": "Garage " + name,
-                "unique_id": uid,
-                "availability_topic": "garage/controller/availability",
-                "device": {"identifiers": ["garage_controller"], "name": "Garage controller"},
-            }
-            if kind == "button":
-                config.update(command_topic=f"garage/controller/command/{name}", payload_press="PRESS")
-            elif kind == "sensor":
-                config.update(state_topic=f"garage/controller/diagnostics/{name}", entity_category="diagnostic")
-            else:
-                config.update(device_class="firmware", state_topic="garage/controller/update/1.2.3/state",
-                              command_topic="garage/controller/command/update", payload_install="INSTALL:1.2.3")
-            result[f"homeassistant/{kind}/garage_controller_{name}/config"] = config
-    return result
+    return discovery_configs()
 
 
 def test_discovery_validation(configs):

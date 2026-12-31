@@ -2,6 +2,7 @@ import { createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useSession } from './useSession'
+import { createTestPage, someTasks } from './reactTestPage'
 
 function createSession(state: string) {
   const listeners = new Set<() => void>()
@@ -13,14 +14,7 @@ function createSession(state: string) {
   }
 }
 
-/** Nothing is put into the page, so React needs no more of it than this. */
-const page = { nodeType: 9, addEventListener: () => {}, activeElement: null }
-const place = { nodeType: 1, addEventListener: () => {}, ownerDocument: page, tagName: 'DIV', namespaceURI: 'http://www.w3.org/1999/xhtml' }
-
 const allMicrotasks = async () => { for (let i = 0; i < 20; i++) await Promise.resolve() }
-import { someTasks as waitForTasks } from './reactTestPage'
-
-const someTasks = () => waitForTasks(30)
 
 describe('useSession', () => {
   let root: Root
@@ -29,8 +23,8 @@ describe('useSession', () => {
   const show = async (session: ReturnType<typeof createSession>) => { root.render(createElement(Reader, { session })); await someTasks() }
 
   beforeEach(() => {
-    vi.stubGlobal('window', { document: page, HTMLIFrameElement: class {} })
-    vi.stubGlobal('document', page)
+    const { globals, place } = createTestPage()
+    for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
     drawn.length = 0
     root = createRoot(place as unknown as Element)
   })

@@ -1,5 +1,4 @@
 import { createRoot, type Root } from 'react-dom/client'
-import { someTasks as waitForTasks } from './reactTestPage'
 import { flushSync } from 'react-dom'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -11,19 +10,24 @@ import { loadOverview, type RecordSource } from './pinRecord'
 import { busyRecord, recordServer } from './recordTestServer'
 import type { RunRecord } from './runData'
 import { useRunPins, type RunPins } from './useRunPins'
+import { createTestPage, someTasks } from './reactTestPage'
 
 const S = 1_000_000_000
 const events = [{ at_ns: 0, kind: 'gpio', gpio: 5, level: 0 }, { at_ns: 6 * S, kind: 'gpio', gpio: 5, level: 1 }]
 const api = createApi('')
 
 describe('live axis', () => {
-  const page = { nodeType: 9, hidden: false, addEventListener: () => {}, removeEventListener: () => {}, activeElement: null }
-  const place = { nodeType: 1, addEventListener: () => {}, ownerDocument: page, tagName: 'DIV', namespaceURI: 'http://www.w3.org/1999/xhtml' }
   let root: Root
+  let page: Record<string, unknown>
+  let place: ReturnType<typeof createTestPage>['place']
   let frame: FrameRequestCallback | undefined
   let pins: RunPins
 
   beforeEach(() => {
+    const testPage = createTestPage()
+    const { globals } = testPage
+    place = testPage.place
+    page = Object.assign(globals.document, { hidden: false, removeEventListener: () => {} })
     vi.stubGlobal('document', page)
     vi.stubGlobal('window', { document: page, HTMLIFrameElement: class {}, matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }) })
     vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { frame = callback; return 1 })
@@ -128,17 +132,15 @@ describe('a record of which nothing is loaded', () => {
 })
 
 describe('a part of a long record', () => {
-  /** Nothing is put into the page, so React needs no more of it than this. */
-  const page = { nodeType: 9, addEventListener: () => {}, activeElement: null }
-  const place = { nodeType: 1, addEventListener: () => {}, ownerDocument: page, tagName: 'DIV', namespaceURI: 'http://www.w3.org/1999/xhtml' }
   const END = 1200 * S
   const PART = 100 * S
   const all = busyRecord(12_000, END)
-  const someTasks = () => waitForTasks(30)
   type Shown = { reachedNs: number; status?: string; position?: number; partNs?: number }
   let root: Root
 
   beforeEach(() => {
+    const { globals, place } = createTestPage()
+    const page = globals.document
     vi.stubGlobal('window', { document: page, HTMLIFrameElement: class {} })
     vi.stubGlobal('document', page)
     root = createRoot(place as unknown as Element)

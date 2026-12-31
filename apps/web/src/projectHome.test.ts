@@ -37,8 +37,9 @@ describe('project home helpers', () => {
   })
   it('labels relative dates and clock skew', () => {
     const now = new Date('2024-01-03T12:00:00Z')
-    expect(modifiedLabel('2024-01-03T11:48:00Z', now)).toBe('12 minutes ago')
-    expect(modifiedLabel('2024-01-02T12:00:00Z', now)).toBe('yesterday')
+    const relative = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' })
+    expect(modifiedLabel('2024-01-03T11:48:00Z', now)).toBe(relative.format(-12, 'minute'))
+    expect(modifiedLabel('2024-01-02T12:00:00Z', now)).toBe(relative.format(-1, 'day'))
     expect(modifiedLabel('2024-01-04T12:00:00Z', now)).toBe('just now')
     expect(modifiedLabel(null, now)).toBe('')
   })

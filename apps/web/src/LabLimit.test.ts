@@ -2,11 +2,7 @@ import { createElement, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useSharedLimit } from './LabLimit'
-
-/** Nothing is put into the page, so React needs no more of it than this. */
-const page = { nodeType: 9, addEventListener: () => {}, activeElement: null }
-const place = { nodeType: 1, addEventListener: () => {}, ownerDocument: page, tagName: 'DIV', namespaceURI: 'http://www.w3.org/1999/xhtml' }
-import { someTasks } from './reactTestPage'
+import { createTestPage, someTasks } from './reactTestPage'
 
 describe('the limit that runs and fields share', () => {
   let root: Root
@@ -23,8 +19,8 @@ describe('the limit that runs and fields share', () => {
     return null
   }
   beforeEach(async () => {
-    vi.stubGlobal('window', { document: page, HTMLIFrameElement: class {} })
-    vi.stubGlobal('document', page)
+    const { globals, place } = createTestPage()
+    for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
     root = createRoot(place as unknown as Element)
     root.render(createElement(Reader))
     await someTasks()

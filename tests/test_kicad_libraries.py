@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 import sexpdata
@@ -9,6 +10,8 @@ from tracecad.kicad_libraries import (
     edge_footprint,
     prepare_libraries,
 )
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_libraries_are_derived_from_trusted_roots_and_embedded_symbols(tmp_path, monkeypatch):
@@ -202,9 +205,7 @@ def test_untrusted_schematic_symbol_names_are_not_used_as_paths(tmp_path, monkey
 
 
 def test_esp_edge_variant_preserves_non_silkscreen_geometry():
-    from pathlib import Path
-
-    source = Path("tracecad/footprints/Espressif.pretty/ESP32-MINI-1.kicad_mod")
+    source = ROOT / "tracecad/footprints/Espressif.pretty/ESP32-MINI-1.kicad_mod"
     original = sexpdata.loads(source.read_text())
     variant = edge_footprint(EDGE_ESP)
 
