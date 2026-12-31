@@ -1,4 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent } from 'react'
+import { flushSync } from 'react-dom'
 import type { FieldClock } from './fieldClock'
 import type { LabEvent, TraceDisplayMeta } from './lab'
 import type { Lane } from './labChannels'
@@ -12,6 +13,7 @@ import { createReadingStore, type ReadingStore } from './scopeReading'
 import { wheelPan, type Swipe } from './scopeWheel'
 import { dragReadingFor, readingFor, sampleInWindow } from './scopeHover'
 import { ScopeReading } from './LabScopeReading'
+import { ScopeTraceEnds } from './LabScopeTraceEnds'
 const TICK_DIGITS = 4
 /** Longer labels, of a signal that hardly moves, do not fit beside the plot and stand in it. */
 const MARGIN_LETTERS = 9
@@ -154,7 +156,7 @@ export function ScopeChart(props: ChartProps) {
   const [store] = useState(createReadingStore)
   const next = useMemo(() => laneFrames({ lanes, limits, window, columns: plotWidth, units }), [lanes, limits, window, plotWidth, units])
   const frames = useLaneFrames(next, isHeld)
-  const pointers = useScopePointers(chart, props, store, setHeld)
+  const pointers = useScopePointers(chart, props, store, isHeld, setHeld)
 
   function onKeyDown(event: KeyboardEvent<SVGSVGElement>) {
     if (event.ctrlKey || event.metaKey || event.altKey) return
@@ -221,6 +223,7 @@ export function ScopeChart(props: ChartProps) {
     role="group" tabIndex={0} aria-label={label()}
     data-zoomed={view.isZoomed} onKeyDown={onKeyDown} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) store.set(null) }} {...pointers}>
     <ScopeLanes frames={frames} window={window} width={width} units={units} />
+    <ScopeTraceEnds frames={frames} window={window} width={width} units={units} isHeld={isHeld} store={store} />
     {events.filter(({ at }) => isInside(at)).map(({ at, event }, index) =>
       <line key={index} x1={place(at)} x2={place(at)} y1={bottom + 2} y2={bottom + 9} className="lab-scope-event"><title>{event.message}</title></line>)}
     <g ref={cursorA} data-lab-cursor="A">
@@ -245,6 +248,7 @@ function useScopePointers(
   chart: React.RefObject<SVGSVGElement | null>,
   props: ChartProps,
   store: ReadingStore,
+  isHeld: boolean,
   setHeld: (held: boolean) => void,
 ) {
   const { x, view, width, units, clock, isPinned, followsMouse, cursorB, onView, onPin, onCursorB } = props
@@ -265,11 +269,14 @@ function useScopePointers(
   const timeAt = (clientX: number) => scale.back(scale.on(window[0]) + fraction(clientX) * (scale.on(window[1]) - scale.on(window[0])))
   const sampleAt = (clientX: number) => sampleInWindow(x, window, timeAt(clientX))
 
+  function startHold() {
+    if (!isHeld) flushSync(() => setHeld(true))
+    store.set(null)
+  }
   function wheelZoom(event: WheelEvent) {
     event.preventDefault()
     if (scale.isLog) return false
-    store.set(null)
-    setHeld(true)
+    startHold()
     const part = Math.min(1, Math.max(0, fraction(event.clientX)))
     onView(([from, to]) => zoomed([from, to], Math.max(shortest, (to - from) * Math.exp(event.deltaY * WHEEL_SPEED)), from + part * (to - from), whole))
     return true
@@ -280,8 +287,7 @@ function useScopePointers(
     swipe.current = result.swipe
     if (result.swipe === 'pan') {
       event.preventDefault()
-      store.set(null)
-      setHeld(true)
+      startHold()
       onView(([from, to]) => {
         const currentScale = axisScale(units.axis, [from, to])
         if (currentScale.isLog) {
@@ -355,8 +361,7 @@ function useScopePointers(
       }
       if (fingers.current.size > 1) {
         didPan.current = true
-        store.set(null)
-        setHeld(true)
+        startHold()
         return pinch()
       }
       if (drag.current.holdsB) {
@@ -370,8 +375,7 @@ function useScopePointers(
         const { span, moved } = drag.current
         if (moved) {
           didPan.current = true
-          store.set(null)
-          setHeld(true)
+          startHold()
           onView(() => shownPart(finger.at - fraction(finger.clientX) * span, span, whole))
         }
         return

@@ -12,7 +12,7 @@ import './LabScopeReading.css'
 
 const MOUSE_REACH = 12
 const TOUCH_REACH = 22
-const LIMIT_STRIP = 90
+export const LIMIT_STRIP = 90
 const CARD_TOP = 2
 const MANUAL_CARD_TOP = 20
 const TIME_TAG_BOTTOM = 22

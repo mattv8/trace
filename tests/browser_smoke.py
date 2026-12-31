@@ -1058,6 +1058,7 @@ def exercise_scope_readings(page: Page) -> None:
     chart.hover(position={"x": chart.bounding_box()["width"] / 2, "y": 40})
     expect(overlay).to_be_visible()
     expect(page.locator("[data-lab-reading]").first).to_be_visible()
+    expect(chart.locator("[data-lab-trace-end]").first).to_be_hidden()
     expect(page.locator("#lab-reading-time")).not_to_be_empty()
     page.wait_for_function("""() => [...document.querySelectorAll('[data-reading-signal]')].some(value => {
         const row = [...document.querySelectorAll('#lab-cursor-values [data-lab-signal]')]
@@ -1067,6 +1068,7 @@ def exercise_scope_readings(page: Page) -> None:
     })""")
     page.mouse.move(0, 0)
     expect(overlay).to_be_hidden()
+    expect(chart.locator("[data-lab-trace-end]").first).to_be_visible()
     if page.viewport_size["width"] == 390:
         open_inspector(page)
     chart.hover(position={"x": chart.bounding_box()["width"] / 2, "y": 40})
