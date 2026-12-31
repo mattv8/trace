@@ -34,6 +34,16 @@ export function groupTraces(x: number[], traces: ScopeTrace[]) {
   return { groups, omitted }
 }
 
+/** Whether a general report is a single finite operating point. */
+export function isOperatingPointTable(report: { x: number[] }, general: boolean): boolean {
+  return general && report.x.length === 1 && Number.isFinite(report.x[0])
+}
+
+/** Counts the traces that the operating-point table can show. */
+export function operatingPointTraceCount(report: { x: number[]; traces: ScopeTrace[] }): number {
+  return groupTraces(report.x, report.traces).groups.reduce((total, group) => total + group.traces.length, 0)
+}
+
 /** On an axis that never falls. */
 export function nearestIndex(x: Series, value: number): number {
   const after = lowerBound(x, value)

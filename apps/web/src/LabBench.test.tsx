@@ -13,13 +13,14 @@ import { readFileSync } from 'node:fs'
 vi.mock('./webGl', () => ({ hasWebGl: () => false }))
 
 const styles = readFileSync(new URL('./LabBench.css', import.meta.url), 'utf8') as string
+const boardStyles = readFileSync(new URL('./FieldBoard.css', import.meta.url), 'utf8') as string
 const scopeStyles = readFileSync(new URL('./LabScope.css', import.meta.url), 'utf8') as string
 const source = readFileSync(new URL('./LabBench.tsx', import.meta.url), 'utf8') as string
 const report = { revision: 'r', settings: { bench: 'a' }, status: 'simulated', axis: 's', x: [0, 1e-6], traces: [{ name: 'out', unit: 'V', values: [0, 1] }], checks: [], events: [], limitations: [] } as unknown as LabReport
 const project = { name: 'p', revision: 'r', history: [], jobs: [], design: { components: [], width: 50, height: 18 } } as unknown as Project
-function render(view: TestView, canHaveFields = true, visible = false) {
+function render(view: TestView, canHaveFields = true, visible = false, result = report) {
   const board: BenchBoard = { field: testView(view), layout: { layers: [], points: [], isVisible: () => true, fillShown: () => true } as unknown as LayoutView, load: () => new Promise(() => {}), selected: '', onSelect: () => {}, selectedNet: '', chosenNet: '', onNet: () => {}, onPlaceNet: () => {}, onOpen: () => {}, onChangeLimit: () => {}, visible }
-  return renderToStaticMarkup(<LabBench board={board} report={report} canHaveFields={canHaveFields} isStarting={false} storageKey="p" project={project} canRun onConnectGenerator={() => {}} />)
+  return renderToStaticMarkup(<LabBench board={board} report={result} canHaveFields={canHaveFields} isStarting={false} storageKey="p" project={project} canRun onConnectGenerator={() => {}} />)
 }
 const placesPanel = (html: string) => /<div id="lab-bench-places"[^>]*>/.exec(html)![0]
 const benchGrid = (html: string) => /<div id="lab-bench-grid"[^>]*>/.exec(html)![0]
@@ -55,11 +56,23 @@ describe('LabBench', () => {
     expect(html).not.toMatch(/id="(lab-bench-board|field-)/)
     expect(html).toContain('id="lab-scope"')
   })
-  it('puts the places before the scope on a desktop, as the Tab order needs', () => {
+  it('puts the scope before the places before the width is measured', () => {
     const html = render({ data: null, summary: testSummary, state: 'ready' })
     const placesIndex = html.indexOf('id="lab-bench-places"')
     expect(placesIndex).toBeGreaterThan(-1)
-    expect(placesIndex).toBeLessThan(html.indexOf('id="lab-scope"'))
+    expect(html.indexOf('id="lab-scope"')).toBeLessThan(placesIndex)
+  })
+  it('classifies layouts from report data and field availability', () => {
+    const ready = { data: null, summary: testSummary, state: 'ready' } as const
+    const dc = (count: number) => ({ ...report, x: [0], traces: Array.from({ length: count }, (_, i) => ({ name: `v${i}`, unit: 'V', values: [1] })) })
+    for (const result of [dc(3), dc(8), { ...report, x: [] }]) {
+      expect(benchGrid(render(ready, true, false, result))).toContain('data-bench-layout="compact"')
+    }
+    for (const result of [report, dc(9)]) expect(benchGrid(render(ready, true, false, result))).toContain('data-bench-layout="band"')
+    expect(benchGrid(render(ready, true, false, { ...report, events: [{ time_ms: 0, message: 'event' }] } as LabReport))).toContain('data-bench-layout="paired"')
+    for (const state of ['none', 'refused', 'failed'] as const) {
+      expect(benchGrid(render({ ...nothingYet, state }))).toContain('data-bench-layout="plain"')
+    }
   })
   it('marks the grid only while the places are shown', () => {
     expect(benchGrid(render({ ...nothingYet, state: 'waiting' }))).toContain('data-has-places')
@@ -92,5 +105,42 @@ describe('LabBench', () => {
       expect(handle).toBeDefined()
       expect(handle).not.toContain('flexGutter')
     }
+    const scopeHandles = source.split('\n').filter(line => line.includes('<ResizeHandle id="lab-scope-height-resize"'))
+    expect(scopeHandles).toHaveLength(2)
+    expect(scopeHandles[0]).not.toContain('flexGutter')
+    expect(scopeHandles[1]).toContain('flexGutter')
+    for (const handle of scopeHandles) expect(handle).toContain('heir={STATUS_LINE}')
+    expect(source).toContain("isCompactSideBySide ? 'Resize board height'")
+  })
+  it('uses separate row and scope height storage', () => {
+    expect(source).toContain("'lab-scope-height-resize:row'")
+    expect(source).toContain("'lab-scope-height-resize:scope'")
+  })
+  it('passes resized board height through the inner container', () => {
+    expect(styles).toMatch(/\[data-height-resized\] #lab-bench-board \{[^}]*--h-board-canvas: 100%;/)
+    expect(boardStyles).toContain('height: var(--h-board-canvas, clamp(')
+    expect(boardStyles).toMatch(/@media \(max-width: 719px\)[\s\S]*height: clamp\(160px/)
+  })
+  it('captures focus during render before moving places or the height handle', () => {
+    expect(source).toContain("const active = typeof document === 'undefined' ? null : document.activeElement as HTMLElement | null")
+    expect(source).toContain('const focusedPlace = placesHost?.contains(active) ? active : null')
+    expect(source).toContain("const isHeightHandleFocused = active?.id === 'lab-scope-height-resize'")
+    expect(source).toContain('if (focusedPlace && document.activeElement !== focusedPlace) focusedPlace.focus({ preventScroll: true })')
+    expect(source).toContain("if (isHeightHandleFocused) document.getElementById('lab-scope-height-resize')?.focus({ preventScroll: true })")
+  })
+  it('defines responsive bento layouts and sticky board', () => {
+    for (const layout of ['compact', 'band', 'paired', 'plain']) expect(styles).toContain(`data-bench-layout='${layout}'`)
+    expect(styles).toContain('@container (min-width: 1360px)')
+    expect(styles).toContain('--lab-places-col: 300px')
+    expect(styles).toContain('.lab-bench-places-body')
+    const desktop = styles.slice(styles.indexOf('@container (min-width: 960px)'), styles.indexOf('@container (min-width: 1360px)'))
+    expect(desktop).toMatch(/\.lab-bench-grid:is\([^\n]+\) \.lab-bench-board-col \{ display: block; grid-area: board; align-self: stretch; min-width: 0; min-height: 0; \}/)
+    expect(desktop).toMatch(/\[data-height-resized\] \.lab-bench-board-col \{ height: 100%; \}/)
+    expect(desktop).toMatch(/\[data-bench-layout='compact'\] \.lab-bench-board-col \{[^}]*position: sticky/)
+    expect(desktop).toMatch(/:not\(\[data-height-resized\]\) #lab-bench-board \{[^}]*position: sticky/)
+    expect(styles).toMatch(/\.field-places \{[^}]*align-self: stretch; align-content: start;/)
+    expect(styles).toContain('#lab-bench-places { min-height: 300px; }')
+    expect(styles).toContain('.lab-bench-pending { min-height: 258px; }')
+    expect(styles).toContain("[data-bench-layout='paired'] #lab-bench-places { min-height: 380px; }")
   })
 })

@@ -5,7 +5,7 @@
 .field-board-quantity { width: auto; margin-inline-start: auto; }
 /* The height follows the board, so that the panel keeps its size while results load. */
 .field-board-canvas { container-type: inline-size; display: flex; background: var(--color-canvas); }
-.field-board-canvas > .viewer-canvas { flex: 1; min-width: 0; height: clamp(200px, calc(100cqi / var(--board-aspect) + 28px), min(420px, var(--h-board-limit, 420px))); touch-action: pan-y; cursor: default; }
+.field-board-canvas > .viewer-canvas { flex: 1; min-width: 0; height: var(--h-board-canvas, clamp(200px, calc(100cqi / var(--board-aspect) + 28px), min(420px, var(--h-board-limit, 420px)))); touch-action: pan-y; cursor: default; }
 .field-board-canvas > .viewer-canvas[data-zoomed] { cursor: grab; }
 .field-board-canvas > .viewer-canvas[data-zoomed]:active { cursor: grabbing; }
 .field-board-note { margin: var(--space-2) var(--space-3); }

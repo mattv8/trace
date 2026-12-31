@@ -3,9 +3,26 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { LabScope } from './LabScope.tsx'
 import type { LabReport } from './lab'
-import { formatSi, groupTraces, initialTraceNames, nearestIndex, tracePoints } from './labScope'
+import { formatSi, groupTraces, initialTraceNames, isOperatingPointTable, nearestIndex, operatingPointTraceCount, tracePoints } from './labScope'
 
 describe('scope data', () => {
+  it('identifies only finite single-point general reports as operating-point tables', () => {
+    expect(isOperatingPointTable({ x: [0] }, true)).toBe(true)
+    expect(isOperatingPointTable({ x: [0] }, false)).toBe(false)
+    for (const x of [[], [NaN], [Infinity], [0, 1]]) {
+      expect(isOperatingPointTable({ x }, true)).toBe(false)
+    }
+  })
+
+  it('counts valid operating-point traces across units', () => {
+    expect(operatingPointTraceCount({ x: [0], traces: [
+      { name: 'rail', unit: 'V', values: [3] },
+      { name: 'current', unit: 'A', values: [1] },
+      { name: 'short', unit: 'V', values: [] },
+      { name: 'invalid', unit: 'A', values: [NaN] },
+    ] })).toBe(2)
+  })
+
   it('omits malformed traces and groups valid traces by unit', () => {
     const result = groupTraces([0, 1], [
       { name: 'rail', unit: 'V', values: [0, 3] },
