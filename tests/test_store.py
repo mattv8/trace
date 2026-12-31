@@ -91,6 +91,14 @@ def test_routing_recovers_through_no_connect_history(tmp_path, monkeypatch):
     assert second["design"]["routing"]["fingerprint"] == fingerprints.current
     first_board = (store.source("board", first["revision"]) / "board.kicad_pcb").read_text()
     second_board = (store.source("board", second["revision"]) / "board.kicad_pcb").read_text()
+    board_nodes = sexpdata.loads(first_board)
+    [segment] = [part for part in board_nodes if isinstance(part, list) and str(part[0]) == "segment"]
+    fields = {str(part[0]): part[1:] for part in segment[1:] if isinstance(part, list)}
+    assert fields["start"] == [5, 5]
+    assert fields["end"] == [7, 5]
+    assert fields["layer"] == ["F.Cu"]
+    [net] = [part for part in board_nodes if isinstance(part, list) and str(part[0]) == "net" and part[2] == "A"]
+    assert fields["net"] == [net[1]]
     for node in ("segment", "via"):
         assert [part for part in sexpdata.loads(first_board) if isinstance(part, list) and str(part[0]) == node] == [
             part for part in sexpdata.loads(second_board) if isinstance(part, list) and str(part[0]) == node
@@ -255,15 +263,20 @@ def test_revision_creation_time_rejects_symlinks(tmp_path, entry):
 
     directory = tmp_path / "revision"
     directory.mkdir()
-    (directory / "manifest.json").write_text('{"digests": {}, "findings": []}')
+    manifest = {"digests": {}, "findings": []}
+    if entry != "attribution.json":
+        manifest["created_at"] = "2020-09-13T12:26:40+00:00"
+    (directory / "manifest.json").write_text(json.dumps(manifest))
+    if entry == "attribution.json":
+        (directory / entry).write_text('{"created_at": 1600000000}')
+    assert _revision_created_at(directory) == "2020-09-13T12:26:40+00:00"
     target = tmp_path / "target"
     if entry == "directory":
         directory.rename(target)
         directory.symlink_to(target, target_is_directory=True)
     else:
-        target.write_text('{"digests": {}, "findings": [], "created_at": 1600000000}')
         path = directory / entry
-        path.unlink(missing_ok=True)
+        path.rename(target)
         path.symlink_to(target)
     assert _revision_created_at(directory) is None
 
@@ -501,15 +514,11 @@ def test_restore_ignores_unusable_coverage_findings(store):
 def test_real_engine_coverage_survives_native_change_and_checked_route(tmp_path, monkeypatch):
     import hashlib
 
+    from tests.support.kicad_fixtures import write_single_pad_library
     from tracecad.engine import generate_route_candidate
     from tracecad.store import SOURCE_FILES
 
-    library = tmp_path / "X.pretty"
-    library.mkdir()
-    (library / "Y.kicad_mod").write_text(
-        '(footprint "Y" (layer "F.Cu") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))'
-    )
-    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(tmp_path))
+    write_single_pad_library(tmp_path, monkeypatch)
     store = Store(tmp_path / "store")
     design = {
         "name": "board", "width": 20, "height": 20, "layers": 4,
@@ -525,7 +534,7 @@ def test_real_engine_coverage_survives_native_change_and_checked_route(tmp_path,
     reviewed = reduced["design"]
     reviewed["evidence"][0]["status"] = "resolved"
     reviewed_result = store.save(reviewed, reduced["revision"])
-    (library / "Y.kicad_mod").write_text(
+    (tmp_path / "X.pretty" / "Y.kicad_mod").write_text(
         '(footprint "Y" (layer "F.Cu") (pad "1" smd rect (at 0.2 0) (size 1 1) (layers "F.Cu")))'
     )
     regenerated = store.save(reviewed_result["design"], reviewed_result["revision"])
@@ -617,12 +626,17 @@ def test_concurrent_compare_and_swap(store):
         barrier.wait()
         try:
             return store.save({"name": "example", "width": width}, revision)
-        except RuntimeError:
+        except RevisionConflict:
             return None
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(save, [1, 2]))
     assert sum(result is not None for result in results) == 1
+    [winner] = [result for result in results if result is not None]
+    head = store.inspect("example")
+    assert head["revision"] == winner["revision"]
+    assert head["design"] == winner["design"]
+    assert head["history"] == [winner["revision"], revision]
 
 
 def test_failed_generation_preserves_head(store, monkeypatch):

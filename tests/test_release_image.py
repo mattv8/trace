@@ -23,13 +23,14 @@ def run(tmp_path):
             '  [ -z "$INSPECT_ERROR" ] || { echo "$INSPECT_ERROR" >&2; exit 1; }\n'
             '  echo "$DIGEST" ;;\nesac',
         )
-        executable("cosign", f"exit {cosign_exit}")
+        executable("cosign", f'echo "cosign $*" >> "$LOG"\nprintf "%s\\n" "$@" > "$COSIGN_LOG"\nexit {cosign_exit}')
         log, github_env = tmp_path / "log", tmp_path / "env"
         github_env.touch()
         env = {
             **os.environ,
             "PATH": f"{tmp_path}:{os.environ['PATH']}",
             "LOG": str(log),
+            "COSIGN_LOG": str(tmp_path / "cosign-log"),
             "GITHUB_ENV": str(github_env),
             "INSPECT_ERROR": inspect_error,
             "DIGEST": DIGEST,
@@ -41,6 +42,14 @@ def run(tmp_path):
         process = subprocess.run(
             ["bash", str(SCRIPT)], check=False, env=env, capture_output=True, text=True
         )
+        if not inspect_error:
+            assert (tmp_path / "cosign-log").read_text().splitlines() == [
+                "verify", f"{IMAGE}@{DIGEST}",
+                "--certificate-identity",
+                "https://github.com/mattv8/trace/.github/workflows/release.yml@refs/tags/v1.0.0",
+                "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com",
+                "--certificate-github-workflow-sha", "b" * 40,
+            ]
         return process, github_env.read_text(), log.read_text()
 
     return _run
@@ -50,7 +59,10 @@ def test_reuses_a_signed_image(run):
     process, github_env, calls = run()
     assert process.returncode == 0, process.stderr
     assert github_env == f"IMAGE_DIGEST={IMAGE}@{DIGEST}\n"
-    assert f"tag {IMAGE}@{DIGEST} {IMAGE}:v1.0.0" in calls
+    lines = calls.splitlines()
+    verify = next(i for i, line in enumerate(lines) if line.startswith("cosign verify "))
+    tag = lines.index(f"tag {IMAGE}@{DIGEST} {IMAGE}:v1.0.0")
+    assert verify < tag
 
 
 @pytest.mark.parametrize(
@@ -59,9 +71,10 @@ def test_reuses_a_signed_image(run):
     ids=["absent", "unsigned"],
 )
 def test_builds_when_nothing_was_signed(run, outcome):
-    process, github_env, _ = run(**outcome)
+    process, github_env, calls = run(**outcome)
     assert process.returncode == 0, process.stderr
     assert github_env == ""
+    assert not any(line.startswith("tag ") for line in calls.splitlines())
 
 
 @pytest.mark.parametrize(
@@ -70,6 +83,7 @@ def test_builds_when_nothing_was_signed(run, outcome):
     ids=["registry error", "verification error"],
 )
 def test_stops_when_the_answer_is_unclear(run, outcome):
-    process, github_env, _ = run(**outcome)
+    process, github_env, calls = run(**outcome)
     assert process.returncode != 0
     assert github_env == ""
+    assert not any(line.startswith("tag ") for line in calls.splitlines())

@@ -227,8 +227,14 @@ def test_a_finer_mesh_changes_no_ranked_value_by_more_than_the_stated_error(feed
     mesh = picture[1]["limits"]["mesh"]
     finer = engine._values(_solution(feed, mesh["pitch_mm"] / 2, 2 * mesh["cells_across_track"]))
     chosen = engine._values(_solution(feed, mesh["pitch_mm"], mesh["cells_across_track"]))
-    difference, unsure = engine._compared(chosen, finer)
-    assert 100 * difference <= mesh["error_pct"] and not unsure
+    largest = {kind: max(value for (category, _), value in (*chosen.items(), *finer.items()) if category == kind)
+               for kind, _ in chosen.keys() | finer.keys()}
+    ranked = {key for key in chosen.keys() | finer.keys()
+              if max(chosen.get(key, 0), finer.get(key, 0)) > 0.1 * largest[key[0]]}
+    assert ranked <= chosen.keys() & finer.keys()
+    differences = [abs(chosen[key] - finer[key]) /
+                   (finer[key] if finer[key] > 0.1 * largest[key[0]] else chosen[key]) for key in ranked]
+    assert differences and 100 * max(differences) <= mesh["error_pct"]
 
 
 ONE_HEIGHT, PICTURES_S = Options(heights_mm=(1.0,)), 5.0

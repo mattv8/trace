@@ -272,7 +272,9 @@ def test_switching_time_that_nothing_tries_is_known_to_the_length_of_its_band():
     pin = [(0, 0.0), (0.05, 0.0), (0.05 + 1 * US, 3.3), (HORIZON_S, 3.3)]
     view = boundary(enable=None).observe(waves(STEADY, pin=pin))
     rise = view.exchanges[-1]
-    assert (rise.earliest_s, rise.latest_s) == (pytest.approx(0.05 + 0.25 * US), pytest.approx(0.05 + 0.75 * US))
+    assert (rise.earliest_s - 0.05, rise.latest_s - 0.05) == pytest.approx(
+        (0.25 * US, 0.75 * US), rel=1e-6, abs=0
+    )
     assert not view.uncertain
 
 

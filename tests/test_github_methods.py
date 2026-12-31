@@ -124,17 +124,20 @@ def test_approval_email_collision_and_rejection_are_safe(account):
     assert client.get("/api/admin/github-requests").json() == []
 
 
-@pytest.mark.parametrize("change", ["disabled", "revoked", "demoted"])
+@pytest.mark.parametrize("change", ["disabled", "revoked", "demoted", "expired", "idle"])
 def test_stale_administrator_cannot_enable_account(account, change):
     client, db, user_id = account
     with connect(db, write=True) as conn:
         if change == "disabled":
             conn.execute("UPDATE users SET status='disabled' WHERE id=%s", (user_id,))
-            conn.execute("UPDATE sessions SET revoked_at=%s WHERE user_id=%s", (now(), user_id))
         elif change == "revoked":
             conn.execute("UPDATE sessions SET revoked_at=%s WHERE user_id=%s", (now(), user_id))
-        else:
+        elif change == "demoted":
             conn.execute("UPDATE users SET site_role='member' WHERE id=%s", (user_id,))
+        elif change == "expired":
+            conn.execute("UPDATE sessions SET expires_at=0 WHERE user_id=%s", (user_id,))
+        else:
+            conn.execute("UPDATE sessions SET last_seen_at=0 WHERE user_id=%s", (user_id,))
     response = client.post(f"/api/admin/users/{user_id}/status", json={"status": "active"})
     assert response.status_code in (401, 403)
     with connect(db) as conn:

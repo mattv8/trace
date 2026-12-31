@@ -1,4 +1,5 @@
 import asyncio
+import threading
 import time
 from types import SimpleNamespace
 
@@ -188,19 +189,24 @@ def test_interrupted_unstored_run_recovers_from_staged_summary_without_rerun(tmp
 
 
 def test_preparation_obeys_deadline_and_does_not_block_event_loop(monkeypatch):
-    monkeypatch.setattr(campaigns.answers, "MAX_WAIT_SECONDS", 0.03)
+    monkeypatch.setattr(campaigns.answers, "MAX_WAIT_SECONDS", 1)
+    entered, release = threading.Event(), threading.Event()
 
     def slow(*args):
-        time.sleep(0.2)
+        entered.set()
+        assert release.wait(10), "preparation was not released"
 
     monkeypatch.setattr(campaigns, "_prepare", slow)
 
     async def run():
         task = asyncio.create_task(campaigns.run_batch(None, "p", "c"))
-        await asyncio.sleep(0.01)
-        assert not task.done()
-        with pytest.raises(campaigns.answers.Unavailable):
-            await task
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            assert not task.done()
+            with pytest.raises(campaigns.answers.Unavailable):
+                await asyncio.wait_for(task, timeout=10)
+        finally:
+            release.set()
 
     asyncio.run(run())
 

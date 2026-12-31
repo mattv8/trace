@@ -3,6 +3,8 @@ import type { FieldChannel } from './fieldApi'
 import { readLabState, writeLabState } from './labPart'
 import { defaultFieldDisplay, parseSavedView } from './layoutView'
 
+afterEach(() => vi.unstubAllGlobals())
+
 const values = new Map<string, string>()
 beforeEach(() => {
   values.clear()

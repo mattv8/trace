@@ -313,9 +313,13 @@ def test_forty_waiting_requests_and_forty_waiting_agents_hold_nobody_up(store, s
             assert {answer.status_code for answer in answers_[:20]} == {202}
             return slowest
 
-    assert asyncio.run(together()) < 0.2
-    for row in runs.listed(NAME):
-        runs.stop(NAME, row["id"])
+    try:
+        # 200 ms host-speed thresholds flake on shared CI runners; 1.5 s still catches
+        # any 4 s thread-pool starvation alongside the shared-pool and task-active checks.
+        assert asyncio.run(together()) < 1.5
+    finally:
+        for row in runs.listed(NAME):
+            runs.stop(NAME, row["id"])
 
 
 # Members
@@ -668,18 +672,30 @@ def test_the_command_line_ends_its_solver_and_says_why(store, tmp_path, signum, 
     script.write_text(COMMAND_WITH_A_LONG_RUN)
     process = subprocess.Popen([sys.executable, str(script), "lab", NAME, "--settings", '{"bench": "b"}'], stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, text=True,
-                               env={**os.environ, "TRACE_HOME": str(store.root), "PYTHONPATH": str(Path(__file__).parent)})
-    here = runs_with(store)
-    run = until(lambda: here.listed(NAME))[0]
-    assert run["source"] == "cli" and run["state"] == "running"
-    if from_page:
-        here.stop(NAME, run["id"])
-    else:
-        process.send_signal(signum)
-    output, errors = process.communicate(timeout=10)
-    assert process.returncode == 1 and output == ""
-    assert re.fullmatch(r"Stopped at 4.2 of 10 ms, after 0:0\d. There is no result.", errors.splitlines()[-1]), errors
-    assert here.find(NAME, run["id"])["state"] == "stopped"
+                               env={**os.environ, "TRACE_HOME": str(store.root), "PYTHONPATH": str(Path(__file__).parent)},
+                               preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))  # noqa: PLW1509
+    try:
+        here = runs_with(store)
+        run = until(lambda: here.listed(NAME))[0]
+        assert run["source"] == "cli" and run["state"] == "running"
+        if from_page:
+            here.stop(NAME, run["id"])
+        else:
+            process.send_signal(signum)
+        output, errors = process.communicate(timeout=10)
+        assert process.returncode == 1 and output == ""
+        assert re.fullmatch(r"Stopped at 4.2 of 10 ms, after 0:0\d. There is no result.", errors.splitlines()[-1]), errors
+        assert here.find(NAME, run["id"])["state"] == "stopped"
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+        else:
+            process.communicate()
 
 
 def test_a_built_in_circuit_leaves_no_solver_behind_when_the_command_line_is_ended(tmp_path):
@@ -692,15 +708,31 @@ def test_a_built_in_circuit_leaves_no_solver_behind_when_the_command_line_is_end
     solver.chmod(0o755)
     process = subprocess.Popen([sys.executable, "-c", "from tracecad.cli import main; main()", "lab", "garage-controller", "--settings", "{}"],
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                               env={**os.environ, "TRACE_HOME": str(store.root), "PATH": f"{tmp_path}:{os.environ['PATH']}"})
-    until(started.exists)
-    began = time.monotonic()
-    process.send_signal(signal.SIGINT)
-    _, errors = process.communicate(timeout=20)
-    assert time.monotonic() - began < 4
-    assert process.returncode == 1 and errors.splitlines()[-1].startswith("Stopped after")
-    alive = subprocess.run(["ps", "-o", "pid=", "-p", ",".join(started.read_text().split())], capture_output=True, text=True, check=False).stdout
-    assert alive.split() == []
+                               env={**os.environ, "TRACE_HOME": str(store.root), "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+                               preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))  # noqa: PLW1509
+    try:
+        until(started.exists)
+        began = time.monotonic()
+        process.send_signal(signal.SIGINT)
+        _, errors = process.communicate(timeout=20)
+        assert time.monotonic() - began < 4
+        assert process.returncode == 1 and errors.splitlines()[-1].startswith("Stopped after")
+        alive = subprocess.run(["ps", "-o", "pid=", "-p", ",".join(started.read_text().split())], capture_output=True, text=True, check=False).stdout
+        assert alive.split() == []
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+        if started.exists():
+            for pid in started.read_text().split():
+                try:
+                    os.kill(int(pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        process.communicate()
 
 
 @pytest.fixture

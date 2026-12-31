@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 from netsim.context import Context, PollWindowUnavailable, StepTimeout
 from netsim.observations import Observer
+from netsim.peer import Message
 from netsim.uart import UartLine, classify_line
 
 
@@ -99,6 +100,19 @@ def test_ask_refuses_an_answer_after_its_window(tmp_path):
         context.ask(b"?", sent_cls="question", answer_cls="a", window_s=2.0, what="question")
 
 
+@pytest.mark.parametrize("arrival,accepted", [(2.0, True), (2.01, False)])
+def test_ask_checks_arrival_timestamp_after_poll_overshoots(tmp_path, arrival, accepted):
+    context, _ = _context(tmp_path, {b"?": (arrival, b"A")})
+    context.sleep = lambda _: context.clock.sleep(2.1)
+    if accepted:
+        line = context.ask(b"?", sent_cls="question", answer_cls="a", window_s=2.0, what="question")
+        assert line.received_at == arrival
+    else:
+        with pytest.raises(StepTimeout):
+            context.ask(b"?", sent_cls="question", answer_cls="a", window_s=2.0, what="question")
+        assert context.lines[-1].received_at == arrival
+
+
 def test_ask_times_out_without_an_answer(tmp_path):
     context, _ = _context(tmp_path, {})
     with pytest.raises(StepTimeout):
@@ -147,11 +161,16 @@ def test_publish_is_written_with_its_topic_label(tmp_path):
 
 
 def test_pump_writes_received_lines_in_order(tmp_path):
-    context, observer = _context(tmp_path, {b"?": (0.5, b"B")})
+    context, observer = _context(tmp_path, {b"?": (0.5, b"B"), b"!": (0.25, b"A")})
     context.send(b"?", "question")
+    context.send(b"!", "question")
+    context.peer.drain_arrivals = lambda: [
+        ("message", Message("state", b"up", 0, False, received_at=0.75))
+    ]
     context.sleep(1.0)
     context.pump()
     observer.close()
-    uart_rows = [row for row in _rows(tmp_path) if row["kind"] == "uart"]
-    assert [row["class"] for row in uart_rows] == ["b"]
-    assert uart_rows[0]["t_ns"] == 500_000_000
+    rows = [row for row in _rows(tmp_path) if row["kind"] in ("uart", "mqtt")]
+    assert [row["kind"] for row in rows] == ["uart", "uart", "mqtt"]
+    assert [row["t_ns"] for row in rows] == [250_000_000, 500_000_000, 750_000_000]
+    assert [row["class"] for row in rows[:2]] == ["a", "b"]

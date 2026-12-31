@@ -140,26 +140,29 @@ def test_repeated_syn_resends_same_syn_ack_without_losing_partial_request():
 
 def test_new_port_syn_replaces_half_open_connection():
     lan = VirtualLan(Peer("peer.test", "hello", "/", 80))
-    assert lan.receive(ip(6, GUEST, PEER, tcp(100, 0, 2)))
+    first = lan.receive(ip(6, GUEST, PEER, tcp(100, 0, 2)))[0]
+    ack, seq = struct.unpack("!II", first[38:46])
     response = lan.receive(ip(6, GUEST, PEER, tcp(200, 0, 2, port=12346)))
     assert len(response) == 1
     assert response[0][47] == 0x12
     assert struct.unpack("!I", response[0][42:46])[0] == 201
-    assert lan.receive(ip(6, GUEST, PEER, tcp(101, 2, 0x18, b"old"))) == []
+    assert lan.receive(ip(6, GUEST, PEER, tcp(seq, ack + 1, 0x18, b"old"))) == []
 
 
 def test_unrelated_or_out_of_order_close_does_not_release_connection():
     lan = VirtualLan(Peer("peer.test", "hello", "/", 80))
     syn = ip(6, GUEST, PEER, tcp(100, 0, 2))
     first = lan.receive(syn)
-    assert lan.receive(ip(6, GUEST, PEER, tcp(101, 2, 0x14, port=12346))) == []
-    assert lan.receive(ip(6, GUEST, PEER, tcp(102, 2, 0x11))) == []
+    ack, seq = struct.unpack("!II", first[0][38:46])
+    assert lan.receive(ip(6, GUEST, PEER, tcp(seq, ack + 1, 0x14, port=12346))) == []
+    assert lan.receive(ip(6, GUEST, PEER, tcp(seq + 1, ack + 1, 0x11))) == []
     assert lan.receive(syn) == first
 
 
 @pytest.mark.parametrize("flags", [0x01, 0x11, 0x04, 0x14])
 def test_premature_close_releases_connection(flags):
     lan = VirtualLan(Peer("peer.test", "hello", "/", 80))
-    assert lan.receive(ip(6, GUEST, PEER, tcp(100, 0, 2)))
-    lan.receive(ip(6, GUEST, PEER, tcp(101, 2, flags, window=0)))
+    syn_ack = lan.receive(ip(6, GUEST, PEER, tcp(100, 0, 2)))[0]
+    ack, seq = struct.unpack("!II", syn_ack[38:46])
+    lan.receive(ip(6, GUEST, PEER, tcp(seq, ack + 1, flags, window=0)))
     assert lan.receive(ip(6, GUEST, PEER, tcp(200, 0, 2)))

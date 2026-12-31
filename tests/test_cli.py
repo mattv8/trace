@@ -11,9 +11,15 @@ from tracecad import cli
 from tracecad.store import Store
 
 
-def invoke(directory, *args):
-    return subprocess.run(["tracecad", *args], env={**os.environ, "TRACE_HOME": str(directory),
-                          "TRACE_TOKEN": ""}, timeout=30, capture_output=True, text=True, check=False)
+def invoke(directory, *args, env_overrides=None):
+    env = os.environ.copy()
+    for name in ("TRACE_IDENTITY_DB", "TRACE_IDENTITY_DB_FILE", "TRACE_TOKEN_FILE", "TRACE_TOKEN"):
+        env.pop(name, None)
+    pythonpath = os.pathsep.join(filter(None, (str(Path(__file__).resolve().parents[1]), env.get("PYTHONPATH"))))
+    env.update({"TRACE_HOME": str(directory), "PYTHONPATH": pythonpath})
+    env.update(env_overrides or {})
+    return subprocess.run([sys.executable, "-c", "from tracecad.cli import main; main()", *args], env=env,
+                          timeout=30, capture_output=True, text=True, check=False)
 
 
 def test_demo_integrates_power_and_usb_without_overwriting(tmp_path):
@@ -40,10 +46,9 @@ def test_accounts_requires_database(tmp_path):
     assert "TRACE_IDENTITY_DB" in result.stderr
 
 
-def test_serve_rejects_mixed_credentials(tmp_path, monkeypatch):
-    monkeypatch.setenv("TRACE_IDENTITY_DB", "postgresql://localhost/trace")
-    monkeypatch.setenv("TRACE_TOKEN_FILE", str(tmp_path / "token"))
-    result = invoke(tmp_path, "serve")
+def test_serve_rejects_mixed_credentials(tmp_path):
+    result = invoke(tmp_path, "serve", env_overrides={
+        "TRACE_IDENTITY_DB": "postgresql://localhost/trace", "TRACE_TOKEN_FILE": str(tmp_path / "token")})
     assert result.returncode != 0
     assert "TRACE_TOKEN" in result.stderr
 

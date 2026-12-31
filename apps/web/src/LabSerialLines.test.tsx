@@ -45,8 +45,10 @@ it('shows the first of 30,000 short lines at the top of a later part', async () 
   await show(1, 'short')
   press('Later')
   await show(2, numbered(30_000))
-  const { viewportY, length } = shown.terminal!.buffer.active
-  expect([viewportY, lineAt(viewportY), lineAt(length - 2)]).toEqual([0, 'A0', 'A29999'])
+  await vi.waitFor(() => {
+    const { viewportY, length } = shown.terminal!.buffer.active
+    expect([viewportY, lineAt(viewportY), lineAt(length - 2)]).toEqual([0, 'A0', 'A29999'])
+  })
 })
 
 it('shows the first line of a text that moves the cursor to make its lines', async () => {

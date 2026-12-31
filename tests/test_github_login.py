@@ -114,6 +114,14 @@ def test_stale_tab_cannot_cancel_new_login(browser):
     assert_redirect(callback(browser, latest), "/?github=waiting")
 
 
+def test_callback_state_is_bound_to_browser(browser):
+    state = start(browser)
+    other = TestClient(browser.app, base_url=ORIGIN, follow_redirects=False)
+    start(other)
+    assert_redirect(callback(other, state), "/?github=error")
+    assert_redirect(callback(browser, state), "/?github=waiting")
+
+
 def test_provider_response_cannot_expire_a_newer_attempt(browser, monkeypatch):
     from tracecad.identity import github
 

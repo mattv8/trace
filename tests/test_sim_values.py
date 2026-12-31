@@ -10,6 +10,7 @@ def resolve_value(kind, value):
 
 @pytest.mark.parametrize(("kind", "value", "expected"), [
     ("capacitor", "4.7uF 100V", 4.7e-6),
+    ("capacitor", "1fF 100V", 1e-15),
     ("inductor", "22uH 3.5A", 22e-6),
     ("resistor", "220 Ω ±1%", 220),
     ("resistor", "10kΩ 1%", 10000),
@@ -17,7 +18,7 @@ def resolve_value(kind, value):
     ("resistor", "1m", 1e-3),
 ])
 def test_rated_values_use_only_nominal_value(kind, value, expected):
-    assert resolve_value(kind, value)["parameters"]["value"] == pytest.approx(expected)
+    assert resolve_value(kind, value)["parameters"]["value"] == pytest.approx(expected, rel=1e-6, abs=0)
 
 
 @pytest.mark.parametrize(("kind", "value"), [

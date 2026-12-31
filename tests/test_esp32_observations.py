@@ -39,6 +39,10 @@ def test_line_and_step_boundaries_are_strict(data):
     b'{"t_ns":1,"kind":"uart","v":NaN}\n',
     b'{"t_ns":1,"kind":"uart","v":"\\u0001"}\n',
     b'{"t_ns":1,"kind":"uart","v":1,"v":2}\n',
+    line(t_ns=True, kind="uart"),
+    line(t_ns=False, kind="uart"),
+    line(t_ns=1.0, kind="uart"),
+    line(t_ns="1", kind="uart"),
     line(t_ns=2, kind="uart") + line(t_ns=1, kind="uart"),
     line(t_ns=1, kind="end", status="complete") + line(t_ns=2, kind="uart"),
 ])

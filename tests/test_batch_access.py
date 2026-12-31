@@ -32,6 +32,10 @@ def test_hosted_access_tracks_grant_user_and_effective_role(identity_db, tmp_pat
             "INSERT INTO oauth_grants VALUES ('grant','editor','client','https://localhost/mcp','mcp',%s,NULL)",
             (timestamp,),
         )
+        conn.execute(
+            "INSERT INTO oauth_grants VALUES ('other-grant','other','client','https://localhost/mcp','mcp',%s,NULL)",
+            (timestamp,),
+        )
     store = ScopedStore(Store(tmp_path))
     with bind(Principal(identity_db, "owner", "member", "web")):
         store.save(example("led-circuit"), None)
@@ -42,6 +46,13 @@ def test_hosted_access_tracks_grant_user_and_effective_role(identity_db, tmp_pat
     with bind(Principal(identity_db, "editor", "member", "unknown", grant_id="grant")), pytest.raises(PermissionError):
         check(store, "led-circuit")
     principal = Principal(identity_db, "editor", "member", "mcp", grant_id="grant")
+    with bind(Principal(identity_db, "other", "member", "mcp", grant_id="other-grant")):
+        with connect(identity_db, write=True) as conn:
+            conn.execute("UPDATE projects SET general_access='private' WHERE slug='led-circuit'")
+        with pytest.raises(FileNotFoundError):
+            check(store, "led-circuit")
+        with connect(identity_db, write=True) as conn:
+            conn.execute("UPDATE projects SET general_access='editor' WHERE slug='led-circuit'")
     with bind(principal):
         check(store, "led-circuit")
         with connect(identity_db, write=True) as conn:
@@ -84,6 +95,20 @@ def test_web_session_is_rechecked(identity_db, tmp_path):
     store = ScopedStore(Store(tmp_path))
     with bind(Principal(identity_db, "owner", "member", "web", session_id="session")):
         store.save(example("led-circuit"), None)
+        check(store, "led-circuit")
+        with connect(identity_db, write=True) as conn:
+            conn.execute("UPDATE sessions SET expires_at=%s WHERE id='session'", (timestamp - 1,))
+        with pytest.raises(PermissionError):
+            check(store, "led-circuit")
+        with connect(identity_db, write=True) as conn:
+            conn.execute(
+                "UPDATE sessions SET expires_at=%s, last_seen_at=%s WHERE id='session'",
+                (timestamp + 3600, 0),
+            )
+        with pytest.raises(PermissionError):
+            check(store, "led-circuit")
+        with connect(identity_db, write=True) as conn:
+            conn.execute("UPDATE sessions SET last_seen_at=%s WHERE id='session'", (timestamp,))
         check(store, "led-circuit")
         with connect(identity_db, write=True) as conn:
             conn.execute("UPDATE sessions SET revoked_at=%s WHERE id='session'", (now(),))

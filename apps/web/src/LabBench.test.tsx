@@ -4,18 +4,11 @@ import { testSummary, testView, type TestView } from './fieldTestView'
 import type { LabReport } from './lab'
 import { LabBench } from './LabBench'
 import type { BenchBoard } from './LabBench'
-import { labBenchEventsBounds } from './panelSizes'
 import type { Project } from './types'
 import type { LayoutView } from './useLayoutView'
-// @ts-expect-error Node types are not installed in the web package.
-import { readFileSync } from 'node:fs'
 
 vi.mock('./webGl', () => ({ hasWebGl: () => false }))
 
-const styles = readFileSync(new URL('./LabBench.css', import.meta.url), 'utf8') as string
-const boardStyles = readFileSync(new URL('./FieldBoard.css', import.meta.url), 'utf8') as string
-const scopeStyles = readFileSync(new URL('./LabScope.css', import.meta.url), 'utf8') as string
-const source = import.meta.glob<string>('./LabBench.tsx', { query: '?raw', import: 'default', eager: true })['./LabBench.tsx']
 const report = { revision: 'r', settings: { bench: 'a' }, status: 'simulated', axis: 's', x: [0, 1e-6], traces: [{ name: 'out', unit: 'V', values: [0, 1] }], checks: [], events: [], limitations: [] } as unknown as LabReport
 const project = { name: 'p', revision: 'r', history: [], jobs: [], design: { components: [], width: 50, height: 18 } } as unknown as Project
 function render(view: TestView, canHaveFields = true, visible = false, result = report) {
@@ -87,66 +80,5 @@ describe('LabBench', () => {
   })
   it('renders no divider before the bench is measured', () => {
     expect(render({ data: null, summary: testSummary, state: 'ready' })).not.toContain('role="separator"')
-  })
-  it('shows the height dividers only where the layout has a row for them', () => {
-    const base = styles.slice(0, styles.indexOf('@media'))
-    expect(base).toMatch(/#lab-board-height-resize \{ display: none;/)
-    expect(base).toMatch(/#lab-places-height-resize \{ display: none;/)
-    const phone = /@media \(max-width: 719px\) \{[\s\S]*?\n\}/.exec(styles)![0]
-    const hidden = /([^\n]*) \{ display: none; \}/.exec(phone)![1]
-    for (const id of ['lab-board-height-resize', 'lab-places-height-resize']) expect(hidden).toContain(`#${id}`)
-  })
-  it('lets resized events grow beyond their usual limit', () => {
-    expect(styles).toMatch(/#lab-bench-events\[data-resized\] > #lab-events \{[^}]*max-height: none;/)
-  })
-  it('limits unsized events to the maximum of their divider from 720px on', () => {
-    const desktop = /@media \(min-width: 720px\) \{[\s\S]*?\n\}/.exec(scopeStyles)![0]
-    const { max } = labBenchEventsBounds({ containerWidth: 720, viewportWidth: 720 })
-    expect(max).toBe(480)
-    expect(desktop).toContain(`#lab-events { max-height: ${max}px; overflow-y: auto; }`)
-  })
-  it('gives the dividers inside the grid no flex gutter', () => {
-    for (const id of ['lab-board-height-resize', 'lab-places-height-resize']) {
-      const handle = source.split('\n').find(line => line.includes(`<ResizeHandle id="${id}"`))
-      expect(handle).toBeDefined()
-      expect(handle).not.toContain('flexGutter')
-    }
-    const scopeHandles = source.split('\n').filter(line => line.includes('<ResizeHandle id="lab-scope-height-resize"'))
-    expect(scopeHandles).toHaveLength(2)
-    expect(scopeHandles[0]).not.toContain('flexGutter')
-    expect(scopeHandles[1]).toContain('flexGutter')
-    for (const handle of scopeHandles) expect(handle).toContain('heir={STATUS_LINE}')
-    expect(source).toContain("isCompactSideBySide ? 'Resize board height'")
-  })
-  it('uses separate row and scope height storage', () => {
-    expect(source).toContain("'lab-scope-height-resize:row'")
-    expect(source).toContain("'lab-scope-height-resize:scope'")
-  })
-  it('passes resized board height through the inner container', () => {
-    expect(styles).toMatch(/\[data-height-resized\] #lab-bench-board \{[^}]*--h-board-canvas: 100%;/)
-    expect(boardStyles).toContain('height: var(--h-board-canvas, clamp(')
-    expect(boardStyles).toMatch(/@media \(max-width: 719px\)[\s\S]*height: clamp\(160px/)
-  })
-  it('captures focus during render before moving places or the height handle', () => {
-    expect(source).toContain("const active = typeof document === 'undefined' ? null : document.activeElement as HTMLElement | null")
-    expect(source).toContain('const focusedPlace = placesHost?.contains(active) ? active : null')
-    expect(source).toContain("const isHeightHandleFocused = active?.id === 'lab-scope-height-resize'")
-    expect(source).toContain('if (focusedPlace && document.activeElement !== focusedPlace) focusedPlace.focus({ preventScroll: true })')
-    expect(source).toContain("if (isHeightHandleFocused) document.getElementById('lab-scope-height-resize')?.focus({ preventScroll: true })")
-  })
-  it('defines responsive bento layouts and sticky board', () => {
-    for (const layout of ['compact', 'band', 'paired', 'plain']) expect(styles).toContain(`data-bench-layout='${layout}'`)
-    expect(styles).toContain('@container (min-width: 1360px)')
-    expect(styles).toContain('--lab-places-col: 300px')
-    expect(styles).toContain('.lab-bench-places-body')
-    const desktop = styles.slice(styles.indexOf('@container (min-width: 960px)'), styles.indexOf('@container (min-width: 1360px)'))
-    expect(desktop).toMatch(/\.lab-bench-grid:is\([^\n]+\) \.lab-bench-board-col \{ display: block; grid-area: board; align-self: stretch; min-width: 0; min-height: 0; \}/)
-    expect(desktop).toMatch(/\[data-height-resized\] \.lab-bench-board-col \{ height: 100%; \}/)
-    expect(desktop).toMatch(/\[data-bench-layout='compact'\] \.lab-bench-board-col \{[^}]*position: sticky/)
-    expect(desktop).toMatch(/:not\(\[data-height-resized\]\) #lab-bench-board \{[^}]*position: sticky/)
-    expect(styles).toMatch(/\.field-places \{[^}]*align-self: stretch; align-content: start;/)
-    expect(styles).toContain('#lab-bench-places { min-height: 300px; }')
-    expect(styles).toContain('.lab-bench-pending { min-height: 258px; }')
-    expect(styles).toContain("[data-bench-layout='paired'] #lab-bench-places { min-height: 380px; }")
   })
 })

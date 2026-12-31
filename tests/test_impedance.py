@@ -118,7 +118,7 @@ def test_boards_with_numbered_nets_and_arcs_are_cut_too(board):
 
 def test_large_boards_get_longer_pieces(board, monkeypatch):
     monkeypatch.setattr(impedance, "MAX_PIECES", 4)
-    assert len(impedance.read_board(board(), frozenset(["A"])).pieces) <= 5
+    assert 1 <= len(impedance.read_board(board(), frozenset(["A"])).pieces) <= 5
 
 
 # --- pairs ---------------------------------------------------------------------------------------

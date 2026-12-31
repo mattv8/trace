@@ -54,8 +54,8 @@ def inspect_duplicate_source(node):
 
 
 def test_edit_rejects_unknown_fields():
-    with pytest.raises(ValueError):
-        ArtworkEdit.model_validate({"ref": "D1", "source": "x", "mark": "y", "hide": True})
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+        ArtworkEdit.model_validate({"ref": "D1", "source": "x", "mark": "y", "at": [1, 2], "hide": True})
 
 
 def test_edited_rotated_footprint_and_package_documentation_are_consistent(tmp_path, monkeypatch):

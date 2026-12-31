@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -21,8 +22,13 @@ def test_extracts_gpio_transitions_and_ignores_renode_logs():
 
 
 def test_rejects_unbounded_duration(tmp_path):
+    sys.path.insert(0, str(ADAPTER.parent))
+    import adapter
+
     firmware = tmp_path / "firmware.elf"
     firmware.write_bytes(b"elf")
+    with pytest.raises(ValueError, match="duration"):
+        adapter.run(firmware, 0)
     result = subprocess.run(
         [sys.executable, str(ADAPTER), str(firmware), "--duration-ms", "0"],
         capture_output=True,
@@ -66,8 +72,17 @@ def test_native_executable_times_out(tmp_path, monkeypatch):
     renode.write_text("#!/bin/sh\nexec sleep 10\n")
     renode.chmod(0o755)
     monkeypatch.setattr(adapter, "TIMEOUT_SECONDS", 0.1)
+    killpg = os.killpg
+    signals = []
+
+    def record_kill(pid, sig):
+        signals.append(sig)
+        killpg(pid, sig)
+
+    monkeypatch.setattr(adapter.os, "killpg", record_kill)
     with pytest.raises(subprocess.TimeoutExpired):
         adapter.run(firmware, 10, renode)
+    assert signals == [signal.SIGKILL]
 
 
 @pytest.mark.parametrize("backend", ["native", "docker"])
@@ -81,6 +96,14 @@ def test_firmware_scratch_is_private(tmp_path, backend):
         "args = sys.argv[1:]\n"
         "if 'run' in args:\n"
         "    mount = args[args.index('--mount') + 1]\n"
+        "    assert mount.endswith(',dst=/work,readonly')\n"
+        "    for option, value in [('--network', 'none'), ('--pull', 'never'), "
+        "('--memory', '512m'), ('--cpus', '1'), ('--pids-limit', '256'), "
+        "('--platform', 'linux/amd64')]:\n"
+        "        assert args[args.index(option) + 1] == value\n"
+        "    assert '--rm' in args\n"
+        "    assert {args[i + 1] for i, arg in enumerate(args) if arg == '--env'} == "
+        "{'HOME=/tmp', 'DOTNET_EnableHWIntrinsic=0', 'DOTNET_EnableAVX=0'}\n"
         "    scratch = pathlib.Path(mount.split('src=', 1)[1].split(',dst=', 1)[0])\n"
         "    assert args[args.index('--user') + 1] == f'{os.getuid()}:{os.getgid()}'\n"
         "else:\n"
@@ -115,26 +138,19 @@ def build_fixture(tmp_path):
     return elf
 
 
-@pytest.mark.skipif(os.environ.get("TRACE_RENODE_TEST") != "1", reason="requires local Renode image")
-def test_fixture_runs_in_renode(tmp_path):
+@pytest.mark.parametrize("backend", [
+    pytest.param("docker", marks=pytest.mark.skipif(
+        os.environ.get("TRACE_RENODE_TEST") != "1", reason="requires Renode Docker image")),
+    pytest.param("native", marks=pytest.mark.skipif(
+        not os.environ.get("TRACE_RENODE_NATIVE"), reason="native Renode is a local-only opt-in")),
+])
+def test_fixture_runs_in_renode(tmp_path, backend):
     elf = build_fixture(tmp_path)
+    command = [sys.executable, str(ADAPTER), str(elf), "--duration-ms", "10"]
+    if backend == "native":
+        command += ["--renode-native", os.environ["TRACE_RENODE_NATIVE"]]
     result = subprocess.run(
-        [sys.executable, str(ADAPTER), str(elf), "--duration-ms", "10"],
-        capture_output=True, text=True, check=True,
-    )
-    report = json.loads(result.stdout)
-    assert report["target"] == "STM32F4 GPIO PA5"
-    assert [event["level"] for event in report["events"][:2]] == [1, 0]
-    assert all(0 <= event["time_ms"] <= 10 for event in report["events"])
-
-
-@pytest.mark.skipif(not os.environ.get("TRACE_RENODE_NATIVE"), reason="requires native Renode executable")
-def test_fixture_runs_in_native_renode(tmp_path):
-    elf = build_fixture(tmp_path)
-    result = subprocess.run(
-        [sys.executable, str(ADAPTER), str(elf), "--duration-ms", "10",
-         "--renode-native", os.environ["TRACE_RENODE_NATIVE"]],
-        capture_output=True, text=True, check=True,
+        command, capture_output=True, text=True, check=True,
     )
     report = json.loads(result.stdout)
     assert report["target"] == "STM32F4 GPIO PA5"

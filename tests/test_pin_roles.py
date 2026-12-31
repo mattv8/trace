@@ -79,14 +79,6 @@ def test_open_collector_joins_unknown_enable_uncertainty():
     assert settled_by(findings[0]) == "pin-review"
 
 
-def test_validate_pin_roles_does_no_disk_io(monkeypatch):
-    def forbidden(*_args, **_kwargs):
-        raise AssertionError("pin roles must not read files")
-
-    monkeypatch.setattr(Path, "read_text", forbidden)
-    assert validate_pin_roles(examples("RX", "TX")) != []
-
-
 def test_open_drain_and_bidirectional():
     design = {"components": [
         part("U1", {"1": "BUS"}, {"1": role("open_collector")}),

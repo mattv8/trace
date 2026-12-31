@@ -7,8 +7,10 @@ from itertools import pairwise
 import numpy as np
 import parasitics_reference as reference
 import pytest
+from parasitics_boards import TWO_LAYERS, BoardText
 
 from tracecad.sim.parasitics.crowding import crowding
+from tracecad.sim.parasitics.extraction import extract
 from tracecad.sim.parasitics.layout import Track
 from tracecad.sim.parasitics.linear import least_ratio
 from tracecad.sim.parasitics.loops import Conductors
@@ -155,24 +157,29 @@ CLOSE_PAIRS = [((0.15, 0.15), 0.35, 0.0), ((0.3, 0.3), 0.5, 0.0), ((0.3, 0.3), 2
 
 @pytest.mark.parametrize("thickness", [0.0175, 0.035, 0.07])
 @pytest.mark.parametrize("widths, lateral, depth", CLOSE_PAIRS)
-def test_gathered_current_bounds_inductance_and_loss_of_close_tracks(widths, lateral, depth, thickness):
+def test_gathered_current_bounds_inductance_of_close_tracks(widths, lateral, depth, thickness):
     """Against copper divided into resistive filaments, whose current finds its own place at every frequency."""
-    if thickness > min(widths) / 2:
-        pytest.skip("copper thicker than half the track is refused")
     bars = [reference._split(reference.Strip(x - width / 2, x + width / 2, y, y + thickness), 30, 6)
             for width, x, y in zip(widths, (0.0, lateral), (0.0, depth))]
-    (_, slow), (ohm, middle), (_, fast) = reference.line_impedance(bars[:1], bars[1:], COPPER_OHM_M, [1e3, 1e7, 1e8])
+    (_, slow), (_, middle), (_, fast) = reference.line_impedance(bars[:1], bars[1:], COPPER_OHM_M, [1e3, 1e7, 1e8])
     gathered, even = _pair(widths, lateral, depth, thickness)
     assert even == pytest.approx(slow, rel=0.01, abs=0)
     assert gathered.inductance[0] * 0.97 * even < min(middle, fast)
-    # The routed-return model combines both loss factors in this way.
-    surface = math.sqrt(math.pi * 1e7 * reference.MU0 * COPPER_OHM_M)
-    estimate = 0.0
-    for width, against_even, against_alone in zip(widths, gathered.against_even, gathered.against_alone):
-        direct = COPPER_OHM_M / (width * thickness * 1e-6)
-        alone = (1 / math.pi + math.log(4 * math.pi * width / thickness) / math.pi**2) / (width * 1e-3)
-        estimate += max(math.hypot(direct, surface * alone * against_alone), direct * against_even)
-    assert 0.95 * ohm < estimate < 1.7 * ohm
+
+
+def test_extracted_routed_pair_loss_matches_filaments(tmp_path):
+    width, thickness, spacing, length = 0.3, 0.035, 2.5, 36.0
+    board = BoardText(("F.Cu", "B.Cu")).part("J1", p1=("OUT", 2, 2), p2=("GND", 2, 2 + spacing))
+    board.part("C4", p1=("OUT", 2 + length, 2), p2=("GND", 2 + length, 2 + spacing))
+    board.track("OUT", (2, 2), (2 + length, 2), width=width)
+    board.track("GND", (2, 2 + spacing), (2 + length, 2 + spacing), width=width)
+    result = extract(board.design, board.write(tmp_path), "OUT", [("J1", "1"), ("C4", "1")],
+                     TWO_LAYERS, return_net="GND")
+    strips = [reference._split(reference.Strip(y - width / 2, y + width / 2, 0, thickness), 30, 6)
+              for y in (0, spacing)]
+    (ohm, _), = reference.line_impedance(strips[:1], strips[1:], COPPER_OHM_M, [result.highest_hz])
+    actual = result.fast_resistance_ohm[0][0] / (length * 1e-3)
+    assert 0.95 * ohm < actual < 1.7 * ohm
 
 
 def test_gathered_current_of_two_loops_follows_from_each_alone():

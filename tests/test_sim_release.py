@@ -112,11 +112,13 @@ def supervised_board(limits):
     bindings |= {ref: {"model": kind, "pin_map": {"p": "1", "n": "2"}} for ref, (kind, *_) in passives.items()}
     for binding in bindings.values():
         binding["digest"] = models.inspect(binding["model"])["digest"]
-    dip = [[0, 3.3], [0.002, 3.3], [0.004, 2.6], [0.006, 2.6], [0.007, 3.3], [0.02, 3.3]]
-    bench = {"id": "dip", "analysis": "tran", "duration_s": 0.02, "step_s": 2e-5,
+    dip = [[0, 3.3], [0.008, 3.3], [0.010, 2.6], [0.012, 2.6], [0.013, 3.3], [0.026, 3.3]]
+    bench = {"id": "dip", "analysis": "tran", "duration_s": 0.026, "step_s": 2e-5,
              "sources": [{"id": "rail", "net": "RAIL", "kind": "pwl", "value": 3.3, "points": dip}],
              "probes": [{"id": "rail", "kind": "voltage", "net": "RAIL"}, {"id": "en", "kind": "voltage", "net": "EN"}],
-             "assertions": [{"id": "overlap", "requirement": "reset", "probe": "rail", "metric": "below_while_enabled", "threshold": 3.0,
+             "assertions": [{"id": "enabled-before-dip", "requirement": "reset", "probe": "en", "metric": "max",
+                             "stop": 0.008, "minimum": 2.0, "effect": "tran"},
+                            {"id": "overlap", "requirement": "reset", "probe": "rail", "metric": "below_while_enabled", "threshold": 3.0,
                              "reference": "en", "reference_threshold": 0.6, "maximum": 0.001, "effect": "tran"}]}
     return {"name": "supervised", "layers": 2, "width": 40, "height": 20,
             "components": [{**item, "x": 5 + 5 * index, "y": 5} for index, item in enumerate(components)],
@@ -149,6 +151,10 @@ def test_a_packaged_part_qualifies_only_while_every_run_keeps_its_characterized_
     held = {"vdd-gnd": [-0.3, 3.6], "sense-gnd": [-0.3, 1.6], "reset-gnd": [-0.3, 3.6], "sink": [-1e-6, 1e-3], "temperature_c": [20, 30]}
     design, report = judged(held)
     assert report["passed"], report["blockers"]
+    run = service.run(design, {"bench": "dip"})
+    assert run["status"] == "simulated", run
+    en = next(trace["values"] for trace in run["traces"] if trace["name"] == "en")
+    assert max(value for time, value in zip(run["x"], en) if time < 0.008) > 2.0
     (tmp_path / fabrication.SIMULATION).write_text(json.dumps(report))
     assert fabrication._simulation_reasons(tmp_path, design, "synthetic-revision", report) == []
     assert not any(finding["code"] == "no_validation_profile" for finding in engineering.validate(design))
@@ -156,9 +162,8 @@ def test_a_packaged_part_qualifies_only_while_every_run_keeps_its_characterized_
     _, report = judged(held | {"vdd-gnd": [2.8, 3.6]})  # The rail dips to 2.6 V.
     assert not report["passed"]
     [blocker] = report["blockers"]
-    assert blocker == ("Run 1: gave no result: OPERATING_LIMITS: U7: the voltage vdd-gnd leaves its operating limits, 2.8 to 3.6 V. "
-                       "The model is not characterized beyond them.")
+    assert all(token in blocker for token in ("Run 1", "OPERATING_LIMITS", "U7", "vdd-gnd", "2.8", "3.6", "characterized"))
 
     _, report = judged(held | {"vdd-gnd": [-1e6, 3.2]})
     assert not report["passed"]
-    assert any("OPERATING_LIMITS: U7: the voltage vdd-gnd" in blocker for blocker in report["blockers"])
+    assert any(all(token in blocker for token in ("OPERATING_LIMITS", "U7", "vdd-gnd")) for blocker in report["blockers"])

@@ -56,8 +56,8 @@ RECONNECT_DELAY_S = 20.0  # the broker session after a start request (the first 
 AVAILABILITY_ONLINE_DELAY_S = 3.3  # the real run: offline at discovery, online 3.3 s later, offline at the end
 
 
-def discovery_messages() -> list[Message]:
-    messages = []
+def discovery_configs() -> dict:
+    configs = {}
     for topic, entity in ENTITIES.items():
         kind = topic.split("/")[1]
         name = entity.removeprefix("garage_controller_")
@@ -70,9 +70,15 @@ def discovery_messages() -> list[Message]:
         else:
             config.update(device_class="firmware", state_topic="garage/controller/update/1.2.3/state",
                           command_topic="garage/controller/command/update", payload_install="INSTALL:1.2.3")
-        qos = 1 if kind == "update" else 0  # real: discovery is QoS 0, the update entity's config is QoS 1
-        messages.append(Message(topic, json.dumps(config).encode(), qos, True))
-    return messages
+        configs[topic] = config
+    return configs
+
+
+def discovery_messages() -> list[Message]:
+    return [
+        Message(topic, json.dumps(config).encode(), 1 if topic.split("/")[1] == "update" else 0, True)
+        for topic, config in discovery_configs().items()
+    ]
 
 
 class World:
@@ -460,19 +466,6 @@ class FakeUploader:
         return UploadResult(status, body, None)
 
 
-def add_discovery(world: World, at: float = 5.0) -> None:
-    """The discovery of a world with no join (the silent-NTP profile publishes none, so this is for tests of a stand-alone
-    discovery set)."""
-    for message in discovery_messages():
-        world.schedule(at, message)
-    world.schedule(at, Message(AVAILABILITY, b"offline", 0, False))  # real: offline at discovery, then online
-    world.schedule(at + AVAILABILITY_ONLINE_DELAY_S, Message(AVAILABILITY, b"online", 0, False))
-    for topic, payload in DIAGNOSTICS.items():
-        world.schedule(at + 0.01, Message(topic, payload, 0, False))
-    world.schedule(at + 0.02, Message("garage/controller/update/1.1.0/state", UPDATE_STATE[0], 1, False))
-    world.schedule(world.end_at - 0.5, Message(AVAILABILITY, b"offline", 0, False))  # real: offline at the end
-
-
 def build(tmp_path: Path, world: World, scenario_id: str = "provisioning",
           manifest_target: str = "some-board.v2") -> Context:
     observer = Observer(tmp_path / "observations.jsonl", forbidden=(SSID, PASSWORD), view_message=view_message,
@@ -501,10 +494,6 @@ def _line(raw: bytes, at: float) -> UartLine:
 
 def read_observations(tmp_path: Path) -> list[dict]:
     return [json.loads(line) for line in (tmp_path / "observations.jsonl").read_text().splitlines()]
-
-
-def steps(records: list[dict]) -> list[str]:
-    return [record["name"] for record in records if record["kind"] == "step"]
 
 
 def _delayed_upload(original):

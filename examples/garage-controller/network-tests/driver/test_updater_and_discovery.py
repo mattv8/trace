@@ -2,7 +2,6 @@ import base64
 import hashlib
 import json
 import threading
-import time
 
 import pytest
 from cryptography.exceptions import InvalidSignature
@@ -10,36 +9,15 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from driver.entities import SUBSCRIPTIONS, discovery, validate_discovery
 from driver.standin import STANDIN_TARGET
-from driver.updater import Fault, OtaUploader, manifest
+from driver.updater import OTA_SLOT_BYTES, Fault, OtaUploader, manifest
+from fakes import discovery_configs
 from netsim import pki, secrets
 from netsim.peer import BrokerPeer, Message
 
 
 @pytest.fixture
 def configs():
-    result = {}
-    for kind, names in {
-        "button": ["door", "light", "lock"],
-        "sensor": ["rssi", "uptime", "firmware", "ip", "reset_reason"],
-        "update": ["firmware"],
-    }.items():
-        for name in names:
-            uid = "garage_controller_" + ("update" if kind == "update" else name)
-            config = {
-                "name": "Garage " + name,
-                "unique_id": uid,
-                "availability_topic": "garage/controller/availability",
-                "device": {"identifiers": ["garage_controller"], "name": "Garage controller"},
-            }
-            if kind == "button":
-                config.update(command_topic=f"garage/controller/command/{name}", payload_press="PRESS")
-            elif kind == "sensor":
-                config.update(state_topic=f"garage/controller/diagnostics/{name}", entity_category="diagnostic")
-            else:
-                config.update(device_class="firmware", state_topic="garage/controller/update/1.2.3/state",
-                              command_topic="garage/controller/command/update", payload_install="INSTALL:1.2.3")
-            result[f"homeassistant/{kind}/garage_controller_{name}/config"] = config
-    return result
+    return discovery_configs()
 
 
 def test_discovery_validation(configs):
@@ -103,44 +81,81 @@ def test_manifest_and_signature(uploader):
         key.public_key().verify(signature, expected + b"x", ec.ECDSA(hashes.SHA256()))
 
 
-@pytest.mark.parametrize("fault", list(Fault))
-def test_faults_change_one_semantic(uploader, fault):
+@pytest.mark.parametrize(("fault", "expected"), [
+    (Fault.WRONG_TOKEN, {"token"}),
+    (Fault.BAD_SIGNATURE, {"signature"}),
+    (Fault.DIGEST_MISMATCH, {"digest"}),
+    (Fault.SIZE_MISMATCH, {"signed-size"}),
+    (Fault.CUT_UPLOAD, {"cut"}),
+    (Fault.OVERSIZE, {"oversize"}),
+    (Fault.MISSING_HEADERS, {"missing-headers"}),
+])
+def test_faults_change_one_semantic(uploader, fault, expected):
     sender, key = uploader
-    image = b"sample image"
+    image = bytes(OTA_SLOT_BYTES + 1) if fault == Fault.OVERSIZE else b"sample image"
     request = sender._prepare(image, "1.2.3", fault, STANDIN_TARGET)
+    baseline = sender._prepare(image, "1.2.3", None, STANDIN_TARGET)
     headers = request.headers
-    digest = hashlib.sha256(image).hexdigest()
-    if fault == Fault.MISSING_HEADERS:
-        assert not {"X-Version", "X-SHA256", "X-Signature"} & set(headers)
-        return
-    assert (headers["Authorization"] != "Bearer " + sender.token) == (fault == Fault.WRONG_TOKEN)
-    assert (headers["X-SHA256"] != digest) == (fault == Fault.DIGEST_MISMATCH)
-    assert request.body == image
-    assert request.cut == (fault == Fault.CUT_UPLOAD)
-    signature = base64.b64decode(headers["X-Signature"])
-    signed = f"standin\n1.2.3\n{len(image) + (fault == Fault.SIZE_MISMATCH)}\n{headers['X-SHA256']}\n".encode()
-    if fault == Fault.BAD_SIGNATURE:
-        with pytest.raises(InvalidSignature):
-            key.public_key().verify(signature, signed, ec.ECDSA(hashes.SHA256()))
+    delta = set()
+    if headers["Authorization"] != baseline.headers["Authorization"]:
+        delta.add("token")
+    if request.cut != baseline.cut:
+        delta.add("cut")
+    assert request.body == baseline.body == image
+    assert headers["Content-Length"] == str(len(image))
+    if len(request.body) > OTA_SLOT_BYTES:
+        delta.add("oversize")
+    if set(headers) != set(baseline.headers):
+        assert set(baseline.headers) - set(headers) == {"X-Version", "X-SHA256", "X-Signature"}
+        delta.add("missing-headers")
     else:
-        key.public_key().verify(signature, signed, ec.ECDSA(hashes.SHA256()))
+        assert headers["X-Version"] == baseline.headers["X-Version"]
+        assert headers["Content-Type"] == baseline.headers["Content-Type"]
+        if headers["X-SHA256"] != baseline.headers["X-SHA256"]:
+            delta.add("digest")
+        signature = base64.b64decode(headers["X-Signature"])
+        signed = manifest("1.2.3", len(image), headers["X-SHA256"], STANDIN_TARGET)
+        try:
+            key.public_key().verify(signature, signed, ec.ECDSA(hashes.SHA256()))
+        except InvalidSignature:
+            larger = manifest("1.2.3", len(image) + 1, headers["X-SHA256"], STANDIN_TARGET)
+            try:
+                key.public_key().verify(signature, larger, ec.ECDSA(hashes.SHA256()))
+                delta.add("signed-size")
+            except InvalidSignature:
+                delta.add("signature")
+    assert delta == expected
 
 
-def test_discovery_collects_late_extra(tmp_path, configs):
+def test_discovery_collects_late_extra(tmp_path, configs, monkeypatch):
     pki.generate(tmp_path, "TraceNet")
     state = secrets.load(tmp_path)
     ha = BrokerPeer("broker", 8883, state.ca, state.ha, topics=SUBSCRIPTIONS)
     ha._messages.extend(Message(topic, json.dumps(config).encode(), 0, True) for topic, config in configs.items())
 
+    waiting = threading.Event()
+    wait = ha._condition.wait
+
+    def observe_wait(timeout=None):
+        waiting.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(ha._condition, "wait", observe_wait)
+
     def later():
-        time.sleep(0.05)
+        if not waiting.wait(5):
+            return
         with ha._condition:
             ha._messages.append(Message("homeassistant/button/extra/config", b"{}", 0, True))
             ha._condition.notify_all()
 
     thread = threading.Thread(target=later)
     thread.start()
-    result = discovery(ha, 0.15)
-    thread.join()
+    try:
+        result = discovery(ha, 0.15)
+    finally:
+        waiting.set()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
     assert len(result) == 10
     assert any("extra" in problem for problem in validate_discovery(result))

@@ -28,21 +28,6 @@ def archive_pins_commit(url: str, commit: str) -> bool:
     return match is not None and match.group(1) == commit
 
 
-def split_series(data: bytes) -> list[str] | None:
-    """Return the series lines, or None where apply-series.sh would reject the bytes."""
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
-    lines = text.split("\n")
-    if lines[-1] == "":
-        lines.pop()
-    for line in lines:
-        if not line or "\r" in line or line != line.strip():
-            return None
-    return lines
-
-
 def test_source_lock_has_full_commits_and_sha256():
     sources = json.loads((ROOT / "source.lock").read_text())
     assert set(sources) == {
@@ -103,8 +88,9 @@ def test_archive_urls_must_pin_commit_in_path():
 
 def test_patch_series_lists_every_patch_once():
     directory = ROOT / "patches"
-    lines = split_series((directory / "series").read_bytes())
-    assert lines is not None
+    lines = (directory / "series").read_bytes().decode("utf-8").split("\n")
+    if lines[-1] == "":
+        lines.pop()
     assert all(
         re.fullmatch(r"#[^\r\n]*\S|#|[A-Za-z0-9][A-Za-z0-9._+-]*\.patch", line)
         for line in lines
@@ -118,7 +104,7 @@ def test_patch_series_lists_every_patch_once():
 def test_live_analog_patch_is_listed_and_defines_opt_in_property():
     name = "0032-esp32-live-analog-control.patch"
     directory = ROOT / "patches"
-    assert name in split_series((directory / "series").read_bytes())
+    assert name in (directory / "series").read_text().splitlines()
     raw = (directory / name).read_bytes()
     assert b"\r" not in raw
     patch = raw.decode("utf-8")
@@ -134,49 +120,47 @@ def test_live_analog_patch_is_listed_and_defines_opt_in_property():
     assert patch.count("diff --git ") == len(paths)
 
 
-def test_series_rejects_crlf_and_padded_entries():
-    assert split_series(b"") == []
-    assert split_series(b"# note\na.patch\n") == ["# note", "a.patch"]
-    assert split_series(b"a.patch") == ["a.patch"]
-    assert split_series(b"a.patch\r\nb.patch\r\n") is None
-    assert split_series(b"a.patch \n") is None
-    assert split_series(b" a.patch\n") is None
-    assert split_series(b"a.patch\n\nb.patch\n") is None
-    assert split_series(b"a.patch\n\n") is None
+def test_series_runner_handles_real_input(tmp_path):
+    patches = tmp_path / "patches"
+    patches.mkdir()
+    patch = "--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n"
+    (patches / "case.patch").write_text(patch)
+    for series, succeeds in [
+        (b"# note\n\ncase.patch", True),
+        (b"case.patch\r\n", False),
+        (b"case.patch \n", False),
+        (b" case.patch\n", False),
+        (b"../case.patch\n", False),
+    ]:
+        (tmp_path / "file").write_text("old\n")
+        (patches / "series").write_bytes(series)
+        result = subprocess.run(["sh", str(ROOT / "apply-series.sh"), str(patches)],
+                                cwd=tmp_path, capture_output=True, check=False)
+        assert (result.returncode == 0) is succeeds, result.stderr
+        assert (tmp_path / "file").read_text() == ("new\n" if succeeds else "old\n")
 
 
 TEST_LISTS = ("qtests.txt", "unittests.txt")
 TEST_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
 
 
-def list_names(data: bytes) -> list[str] | None:
-    """Return the test names in a test list, or None where the list breaks the format."""
-    names = split_series(data)
-    if names is None or any(TEST_NAME.fullmatch(name) is None for name in names):
-        return None
-    return names
-
-
-def test_test_list_format_rules():
-    assert list_names(b"") == []
-    assert list_names(b"test-a\ntest-b\n") == ["test-a", "test-b"]
-    assert list_names(b"test-a\n\ntest-b\n") is None
-    assert list_names(b"test-a \n") is None
-    assert list_names(b"test-a\r\n") is None
-    assert list_names(b"-test\n") is None
-    assert list_names(b"tests/unit/test-a\n") is None
+def valid_test_list(data):
+    if b"\r" in data or (data and not data.endswith(b"\n")):
+        return False
+    names = data.decode("ascii").split("\n")[:-1] if data else []
+    return all(TEST_NAME.fullmatch(entry) for entry in names) and len(names) == len(set(names))
 
 
 def test_test_lists_are_well_formed():
+    assert not valid_test_list(b"one\r\n")
     assert (ROOT / "qtests.txt").is_file()
     for name in TEST_LISTS:
         path = ROOT / name
         if name == "unittests.txt" and not path.exists():
             # The Dockerfile treats a missing unittests.txt as no unit tests.
             continue
-        names = list_names(path.read_bytes())
-        assert names is not None, name
-        assert len(names) == len(set(names)), name
+        data = path.read_bytes()
+        assert valid_test_list(data), name
 
 
 def test_added_files_have_licence_header():
@@ -227,8 +211,8 @@ class TestPatchRunner(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(result.returncode == 0, expected, result.stdout + result.stderr)
-            if not expected:
-                self.assertEqual((tree / "file").read_text(), original)
+            contents = "a\nB\nc\n" if expected and patch_text else original
+            self.assertEqual((tree / "file").read_text(), contents)
 
     def test_clean_and_empty_series(self):
         patch = "--- a/file\n+++ b/file\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n"

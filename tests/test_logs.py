@@ -181,10 +181,15 @@ def add_probe_route(app, path, endpoint):
 def test_concurrent_request_ids_are_isolated_and_reset(tmp_path):
     app = create_app(Store(tmp_path), None)
     seen = []
+    arrivals = []
+    all_entered = asyncio.Event()
 
     async def probe():
         before = request_id.get()
-        await asyncio.sleep(0.01)
+        arrivals.append(before)
+        if len(arrivals) == 4:
+            all_entered.set()
+        await asyncio.wait_for(all_entered.wait(), timeout=5)
         seen.append((before, request_id.get()))
         return {"id": before}
 
@@ -237,16 +242,16 @@ def test_real_uvicorn_logs_include_ids_for_rejected_and_crashed_requests(tmp_pat
         deadline = time.monotonic() + 5
         while not server.started and thread.is_alive() and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert server.started
-        assert httpx.get(f"http://127.0.0.1:{port}/missing", headers={"host": "evil.example"}).status_code == 400
-        assert httpx.get(f"http://127.0.0.1:{port}/missing").status_code == 404
-        assert httpx.get(f"http://127.0.0.1:{port}/crash").status_code == 500
-        assert httpx.get(f"http://127.0.0.1:{port}/missing").status_code == 404
+        assert server.started, "uvicorn failed to start within 5 seconds"
+        assert httpx.get(f"http://127.0.0.1:{port}/missing", headers={"host": "evil.example"}, trust_env=False).status_code == 400
+        assert httpx.get(f"http://127.0.0.1:{port}/missing", trust_env=False).status_code == 404
+        assert httpx.get(f"http://127.0.0.1:{port}/crash", trust_env=False).status_code == 500
+        assert httpx.get(f"http://127.0.0.1:{port}/missing", trust_env=False).status_code == 404
     finally:
         server.should_exit = True
         thread.join(timeout=5)
         sock.close()
-    assert not thread.is_alive()
+    assert not thread.is_alive(), "uvicorn failed to stop within 5 seconds"
     lines = stream.getvalue().splitlines()
     access = [line for line in lines if "uvicorn.access" in line]
     ids = [re.search(r"request_id=([0-9a-f]{32})", line).group(1) for line in access]

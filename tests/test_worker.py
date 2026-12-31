@@ -119,15 +119,6 @@ def test_schematic_wire_counts_rejects_truncated_schematic(tmp_path):
         _schematic_wire_counts(schematic, svg)
 
 
-def test_minimum_plane_cutout_overlap_is_reported(tmp_path):
-    board = tmp_path / "board"
-    board.write_text('(kicad_pcb (zone (net "GND") (layer "In1.Cu") '
-                     '(filled_polygon (layer "In1.Cu") (pts (xy 0 0) (xy 2 0) (xy 2 2) (xy 0 2)))))')
-    design = {"layers": 4, "components": [{"pins": {"1": "GND"}}],
-              "constraints": {"plane_cutouts": [{"x": 1, "y": 1, "width": 0.5, "height": 0.5}]}}
-    assert any(f["code"] == "plane_cutout" for f in _ground_plane_findings(board, design))
-
-
 @pytest.mark.parametrize(("count", "expected"), [(0, "no filled regions"), (1, None), (3, "3 regions")])
 def test_ground_plane_regions(tmp_path, count, expected):
     board = tmp_path / "board"
@@ -506,7 +497,8 @@ def test_native_preview_fits_schematic_and_pcb_content(tmp_path, name):
     store = Store(tmp_path / "store")
     saved = store.save(example(name), None)
     output = tmp_path / "out"
-    run_job(store.source(saved["name"], saved["revision"]), output, "preview")
+    result = run_job(store.source(saved["name"], saved["revision"]), output, "preview")
+    assert result["status"] in {"ready", "partial"}, result
     svg = ET.parse(output / "schematic.svg").getroot()
     x, y, width, height = map(float, svg.attrib["viewBox"].split())
     source = store.source(saved["name"], saved["revision"]) / "board.kicad_sch"

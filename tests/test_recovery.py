@@ -14,9 +14,12 @@ from tracecad.store import Store
 def recovery_client(identity_db, tmp_path, monkeypatch):
     from tracecad.identity import mail, recovery
 
+    workers = []
+
     class JoiningThread(threading.Thread):
         def start(self):
             super().start()
+            workers.append(self)
             self.join(timeout=5)
             assert not self.is_alive()
 
@@ -29,7 +32,12 @@ def recovery_client(identity_db, tmp_path, monkeypatch):
     monkeypatch.setattr(mail, "send_reset", lambda settings, recipient, url, expires_at: messages.put((recipient, url, expires_at)))
     bootstrap(identity_db, "owner@example.com", "correct horse battery staple", "Owner")
     client = TestClient(create_app(Store(tmp_path), None, identity_db=identity_db), base_url="http://localhost")
-    return client, messages
+    try:
+        yield client, messages
+    finally:
+        for worker in workers:
+            worker.join(timeout=5)
+            assert not worker.is_alive()
 
 
 def request(client, email):
@@ -202,10 +210,11 @@ def test_account_lookup_does_not_block_response(recovery_client, monkeypatch):
         assert messages.empty()
     finally:
         release.set()
+        for worker in workers:
+            worker.join(timeout=5)
+            assert not worker.is_alive()
     assert finished.wait(5)
     assert messages.get(timeout=5)[0] == "owner@example.com"
-    workers[0].join(timeout=5)
-    assert not workers[0].is_alive()
 
 
 def test_invalid_mail_settings_logged_once(recovery_client, monkeypatch, caplog):
@@ -241,6 +250,7 @@ def test_work_is_bounded_when_workers_are_busy(recovery_client, monkeypatch):
     client, _ = recovery_client
     workers = []
     release = threading.Event()
+    entered = threading.Event()
     original_connect = recovery.connect
 
     def thread(*args, **kwargs):
@@ -249,6 +259,7 @@ def test_work_is_bounded_when_workers_are_busy(recovery_client, monkeypatch):
         return worker
 
     def blocked_connect(*args, **kwargs):
+        entered.set()
         release.wait(5)
         return original_connect(*args, **kwargs)
 
@@ -257,6 +268,7 @@ def test_work_is_bounded_when_workers_are_busy(recovery_client, monkeypatch):
     try:
         for _ in range(5):
             assert request(client, "missing@example.com").status_code == 202
+        assert entered.wait(5)
         assert len(workers) == 4
     finally:
         release.set()

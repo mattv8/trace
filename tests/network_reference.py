@@ -48,11 +48,11 @@ class Circuit:
     def network(self, entry: dict) -> None:
         """An extracted interconnect. Damping carries what a branch's current exceeds its magnetizing current by."""
         ohm = {(branch["id"], branch["id"]): branch["resistance_ohm"] for branch in entry["branches"]}
-        henry = {(branch["id"], branch["id"]): branch["inductance_h"] for branch in entry["branches"]}
+        henry = {(branch["id"], branch["id"]): branch.get("inductance_h") or 0.0 for branch in entry["branches"]}
         damping = {branch["id"]: branch.get("damping_ohm") for branch in entry["branches"]}
-        for item in entry["couplings"]:
+        for item in entry.get("couplings", []):
             for pair in ((item["first"], item["second"]), (item["second"], item["first"])):
-                ohm[pair], henry[pair] = item["resistance_ohm"], item["inductance_h"]
+                ohm[pair], henry[pair] = item.get("resistance_ohm") or 0.0, item.get("inductance_h") or 0.0
         for branch in entry["branches"]:
             self._branch(f"i({branch['id']})", branch["start"], branch["end"])
         for name, loss in damping.items():

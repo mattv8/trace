@@ -120,8 +120,8 @@ def test_sample_memory_counts_retained_and_interpolated_arrays_once():
     _, sliced = scoped_inputs(board, record, Options(time_window_s=(2.5, 8.5)))
     run = Run(board, sliced, (), {}, {}, retained=record)
     solution = SimpleNamespace(course=np.empty((0, len(sliced.x))), axis=sliced.x)
-    assert memory._for_samples(run, solution) == memory._held([record, sliced, run.amperes])
-    assert memory._for_samples(run, solution) > memory._held([sliced, run.amperes])
+    expected = samples.nbytes + sliced.x.nbytes + sliced.nets["A"].nbytes
+    assert memory._for_samples(run, solution) == expected
 
 
 def test_missing_current_and_return_are_reported_truthfully():

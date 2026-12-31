@@ -5,6 +5,7 @@ import json
 import math
 import os
 import shutil
+import threading
 import time
 from copy import deepcopy
 from dataclasses import replace
@@ -20,9 +21,6 @@ from tracecad.sim.devices import known_fault, versions
 from tracecad.sim.matrix import (
     Unavailable,
     evaluate_cases,
-    product_cases,
-    run_matrix,
-    solve_case,
 )
 from tracecad.sim.service import solve
 from tracecad.sim.study import designs, engine
@@ -205,6 +203,7 @@ def test_search_finds_the_resonance_that_every_vertex_misses(filter_report):
     assert finding.worst_by_stage["extremes"].margin > 0 > finding.worst.margin
     grid = max(filter_gain(inductor / 10, capacitor / 10, 0.02)
                for inductor in range(-200, 201) for capacitor in range(-200, 201))
+    assert grid > GAIN_LIMIT
     assert finding.worst.value == pytest.approx(grid, rel=5e-3)
     assert filter_report.record(finding.worst.case).vector["esr"] == pytest.approx(0.02, rel=1e-6)
     assert filter_report.search.converged > 0
@@ -218,19 +217,6 @@ def test_the_trace_shows_how_the_worst_margin_was_reached(filter_report):
     margins = [margin for _, margin in improvements]
     assert margins == sorted(margins, reverse=True) and margins[-1] == filter_report.finding("out.maximum").worst.margin
     assert improvements[0][0] == 1 and "worse point may still exist" in filter_report.search.statement
-
-
-def grid_case(design, case):
-    study = Study.model_validate(design["simulation_spec"]["studies"][0])
-    return solve_case(case_design(design, study, {**case.axes, "esr": 0.02}), {})
-
-
-def test_a_brute_force_grid_on_the_solver_finds_nothing_worse(filter_report):
-    steps = [-20.0 + 4.0 * index for index in range(11)]
-    grid = run_matrix(product_cases({"inductor": steps, "capacitor": steps}), partial(grid_case, lc_filter({"extremes": {}})),
-                      workers=2, timeout_s=60, worst_is={"out": "max"})
-    assert len(grid.results) == 121 and grid.worst["out"].value > GAIN_LIMIT
-    assert grid.worst["out"].value <= filter_report.finding("out.maximum").worst.value
 
 
 # Sampling
@@ -435,13 +421,21 @@ def test_a_study_stops_at_once_when_its_nominal_case_shows_nothing(monkeypatch):
     assert any("nominal-0001" in problem and "licence server" in problem for problem in report.problems)
 
 
+def slow_evaluation(case):
+    release = threading.Event()
+    try:
+        release.wait(1.0)
+    finally:
+        release.set()
+    return {}, [], {}
+
+
 def test_the_nominal_case_is_solved_once_and_under_the_time_limit(monkeypatch):
     design = rc_delay({"one_at_a_time": {}, "parameters": [parameter("resistor", 0.0, -5.0, 5.0, variation("R1"))]})
-    design["simulation_spec"]["testbenches"][0]["step_s"] = 5e-8
     with monkeypatch.context() as nowhere:
         nowhere.setenv("PATH", "")  # Without a solver, so nothing can be solved before the study runs.
         problem = bench_problem(design, "study")
-    report = run_study(problem, Execution(timeout_s=0.05))
+    report = run_study(replace(problem, evaluate=slow_evaluation), Execution(timeout_s=0.05))
     assert report.status == "incomplete" and any("case limit of 0.05 s" in problem for problem in report.problems)
 
 

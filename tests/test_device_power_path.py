@@ -73,14 +73,23 @@ def test_mux_uses_low_mode_truth_table_at_specified_limit(priority, expected):
 
 
 def test_mux_blocks_reverse_current():
-    first, second = solve(
+    first, second, source_first, source_second = solve(
         TPS2116, ("0", "out", "in1", "pr", "mode", "in2", "out"),
         ["v1 in1 0 5", "v2 in2 0 4", "vp pr 0 2", "vm mode 0 5",
          "vo out 0 5.5"],
-        "rload out 0 1meg", ["i(vprimaryz0)", "i(vsecondaryz0)"],
+        "rload out 0 1meg", ["i(vprimaryz0)", "i(vsecondaryz0)", "i(v1)", "i(v2)"],
     )
     assert first >= -1e-5
     assert second >= -1e-5
+    assert source_first < 1e-5
+    assert source_second < 1e-5
+    out, primary = solve(
+        TPS2116, ("0", "out", "in1", "pr", "mode", "in2", "out"),
+        ["v1 in1 0 5", "v2 in2 0 4", "vp pr 0 2", "vm mode 0 5"],
+        "rload out 0 100", ["v(out)", "i(vprimaryz0)"],
+    )
+    assert out > 4.0
+    assert primary > 0.04
 
 
 @pytest.mark.parametrize("version", ["1", "2"])

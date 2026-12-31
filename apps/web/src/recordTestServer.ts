@@ -1,5 +1,5 @@
 import type { FirmwareEvent, FirmwareMark } from './firmwareLive'
-import { lastEvents, type RecordSource } from './pinRecord'
+import type { RecordSource } from './pinRecord'
 
 const EVENTS_PER_PAGE = 512
 const EVENTS_PER_MARK = 4096
@@ -15,12 +15,24 @@ export function recordServer(events: FirmwareEvent[]): RecordSource & { requests
     const index = events.findIndex(event => event.at_ns >= ns)
     return index < 0 ? events.length : index
   }
+  const addLevel = (state: Map<string, FirmwareEvent>, event: FirmwareEvent) => {
+    const key = event.kind === 'reset' ? 'reset'
+      : ['gpio', 'input', 'feedback', 'analog'].includes(event.kind) ? `${event.kind}:${event.gpio ?? event.pin}` : null
+    if (key !== null) { state.delete(key); state.set(key, event) }
+  }
+  const stateBefore = (end: number): FirmwareEvent[] => {
+    const state = new Map<string, FirmwareEvent>()
+    for (const event of events.slice(0, end)) addLevel(state, event)
+    return [...state.values()]
+  }
   const marks = (): FirmwareMark[] => {
     const result: FirmwareMark[] = []
-    let state: FirmwareEvent[] = []
-    for (let seq = EVENTS_PER_MARK; seq <= events.length; seq += EVENTS_PER_MARK) {
-      state = lastEvents(events.slice(seq - EVENTS_PER_MARK, seq), state)
-      result.push({ seq, at_ns: events[seq - 1].at_ns, state })
+    const state = new Map<string, FirmwareEvent>()
+    for (let index = 0; index < events.length; index++) {
+      const event = events[index]
+      addLevel(state, event)
+      const seq = index + 1
+      if (seq % EVENTS_PER_MARK === 0) result.push({ seq, at_ns: event.at_ns, state: [...state.values()] })
     }
     return result
   }
@@ -30,7 +42,7 @@ export function recordServer(events: FirmwareEvent[]): RecordSource & { requests
     from: async ns => {
       requests.push(`from ${ns}`)
       const start = firstAt(ns)
-      return { ...page(start), state: lastEvents(events.slice(0, start)) }
+      return { ...page(start), state: stateBefore(start) }
     },
     marks: async ({ fromNs, toNs }) => {
       requests.push(`marks ${fromNs} ${toNs}`)

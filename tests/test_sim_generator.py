@@ -269,8 +269,11 @@ def test_benches_say_what_a_generator_needs_to_know():
 def test_settings_without_generator_compile_to_the_same_digest():
     design = json.loads((EXAMPLES / "amplifier/design.json").read_text())
     report = service.compile_report(design, {"bench": "operating-point"})
+    explicit = service.compile_report(design, {"bench": "operating-point", "corner": "nominal"})
     assert "generator" not in report
     assert set(report["settings"]) == {"bench", "corner"}
+    assert report["compiled_sha256"] == explicit["compiled_sha256"]
+    assert len(report["compiled_sha256"]) == 64
 
 
 def test_a_generator_never_repeats_the_digest_of_the_declared_bench():

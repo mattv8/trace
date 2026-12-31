@@ -332,6 +332,8 @@ def test_short_peak_converges_under_finer_solver_steps():
         }
         _, traces = _run_bench(design, bench)
         peaks.append(max(traces["ipath"]))
+        assert max(traces["vout"]) > 1.0
+        assert peaks[-1] > 0.1
     assert abs(peaks[2] - peaks[1]) < 0.25
     assert abs(peaks[2] - peaks[1]) <= abs(peaks[1] - peaks[0]) + 0.05
 

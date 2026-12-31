@@ -3,6 +3,7 @@ import io
 import json
 import logging
 import subprocess
+import sys
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -51,15 +52,27 @@ def test_command_failure_diagnostics(tmp_path, monkeypatch, caplog, code, counts
 
 
 def test_timeout(tmp_path, monkeypatch):
-    job = worker._Job("kicad", tmp_path, tmp_path)
-    monkeypatch.setattr(worker.subprocess, "Popen", lambda *a, **kw: Process())
+    job = worker._Job(sys.executable, tmp_path, tmp_path)
+    processes = []
+    popen = subprocess.Popen
 
-    def timeout(process):
-        raise subprocess.TimeoutExpired(process.args, 1)
+    def spawn(*args, **kwargs):
+        process = popen(*args, **kwargs)
+        processes.append(process)
+        return process
 
-    monkeypatch.setattr(job, "_wait", timeout)
-    assert not job.command([], "parity.json")
-    assert job.termination == {"kind": "timeout", "step": "parity.json", "transient": False}
+    monkeypatch.setattr(worker.subprocess, "Popen", spawn)
+    monkeypatch.setattr(worker, "TIMEOUT_SECONDS", 0.1)
+    try:
+        assert not job.command(["-c", "import time; time.sleep(60)"], "parity.json")
+        assert job.termination == {"kind": "timeout", "step": "parity.json", "transient": False}
+        assert len(processes) == 1
+        assert processes[0].returncode is not None
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
 
 
 def test_nontransient_failure_overrides_prior_signal(tmp_path, monkeypatch):
@@ -312,11 +325,21 @@ def test_retry_candidate_rejects_digest_drift(tmp_path, monkeypatch):
 def test_retry_rejects_full_queue(tmp_path, monkeypatch):
     from tracecad.jobs import PENDING_LIMIT
 
+    root = tmp_path / "project"
+    job_id = "f" * 32
+    record = {"id": job_id, "status": "failed", "kind": "checks", "revision": "a" * 32,
+              "termination": {"transient": True}}
+    for item in [record, *({"id": f"{i:032x}", "status": "queued"} for i in range(PENDING_LIMIT))]:
+        directory = root / item["id"]
+        directory.mkdir(parents=True)
+        (directory / "job.json").write_text(json.dumps(item))
     jobs = Jobs(SimpleNamespace(job_dir=lambda name, ident: tmp_path / name / ident))
     monkeypatch.setattr(jobs, "_revision", lambda *args: tmp_path)
-    monkeypatch.setattr(jobs, "_jobs", lambda root: [{"status": "queued"}] * PENDING_LIMIT)
+    before = {path.name for path in root.iterdir()}
     with pytest.raises(RuntimeError, match="too many pending jobs"):
-        jobs.submit("project", "a" * 32, "checks")
+        jobs.retry_transient("project", job_id)
+    assert {path.name for path in root.iterdir() if path.is_dir()} == before
+    assert json.loads((root / job_id / "job.json").read_text()) == record
 
 
 @pytest.mark.parametrize("kind", ["checks", "manufacturing"])

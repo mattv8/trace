@@ -1,29 +1,18 @@
-import json
-
-import anyio
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
 
+from tests.support.kicad_fixtures import write_single_pad_library
+from tests.support.mcp_helpers import call_tool as call
+from tests.support.worker_fakes import patch_native_checks
 from tracecad.cli import example
 from tracecad.jobs import Jobs
 from tracecad.mcp_server import create_server
 from tracecad.store import Store
 
 
-def call(server, tool, **arguments):
-    result = anyio.run(server.call_tool, tool, arguments)
-    return result[1] if isinstance(result, tuple) else json.loads(result[0].text)
-
-
 @pytest.fixture
 def board(tmp_path, monkeypatch):
-    library = tmp_path / "X.pretty"
-    library.mkdir()
-    (library / "Y.kicad_mod").write_text(
-        '(footprint "Y" (layer "F.Cu") '
-        '(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))'
-    )
-    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(tmp_path))
+    write_single_pad_library(tmp_path, monkeypatch)
     store = Store(tmp_path)
     pad = {"ref": "J1", "value": "Test", "footprint": "X:Y", "x": 5, "y": 5, "pins": {"1": "A"}}
     head = store.save({"name": "test", "width": 20, "height": 20, "layers": 4,
@@ -51,7 +40,7 @@ def test_outline_and_constraints_are_checked_with_component_edits(board, monkeyp
     job = call(server, "pcb_route_check", **request)
     assert "id" in job, [f for f in job["findings"] if f["severity"] == "error"]
     assert store.inspect("test")["history"] == [request["expected"]]
-    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args, **kwargs: {"status": "ready", "findings": []})
+    patch_native_checks(monkeypatch)
     assert Jobs(store).run_once()
     saved = call(server, "pcb_route_apply", name="test", expected=request["expected"], id=job["id"])
     assert (saved["design"]["width"], saved["design"]["height"]) == (30, 25)
@@ -79,7 +68,7 @@ def test_checked_project_footprint_replacement_and_clear(board, monkeypatch):
     assert store.inspect("test")["history"] == [request["expected"]]
     with pytest.raises(ToolError):
         call(server, "pcb_route_apply", name="test", expected=request["expected"], id=job["id"])
-    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args, **kwargs: {"status": "ready", "findings": []})
+    patch_native_checks(monkeypatch)
     assert Jobs(store).run_once()
     saved = call(server, "pcb_route_apply", name="test", expected=request["expected"], id=job["id"])
     assert saved["design"]["project_footprints"] == definitions
@@ -111,7 +100,7 @@ def test_checked_project_footprint_invalid_never_publishes(board):
 def test_saved_copper_requires_resubmission_after_resize(board, monkeypatch):
     store, server, request = board
     job = call(server, "pcb_route_check", **request)
-    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args, **kwargs: {"status": "ready", "findings": []})
+    patch_native_checks(monkeypatch)
     assert Jobs(store).run_once()
     saved = call(server, "pcb_route_apply", name="test", expected=request["expected"], id=job["id"])
     rejected = call(server, "pcb_route_check", name="test", expected=saved["revision"],
@@ -148,7 +137,7 @@ def test_non_explicit_outline_edit_publishes_exactly_the_checked_sources(board, 
     prior = store.inspect("test")
     head = store.save({**prior["design"], "layers": layers}, prior["revision"])["revision"]
     job = call(server, "pcb_route_check", name="test", expected=head, upsert=[], remove=[], width=32)
-    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args: {"status": "ready", "findings": []})
+    patch_native_checks(monkeypatch)
     assert Jobs(store).run_once()
     result = call(server, "pcb_route_apply", name="test", expected=head, id=job["id"])
     assert result["design"]["width"] == 32
@@ -176,7 +165,7 @@ def test_only_checked_copper_can_replace_the_expected_head(board, monkeypatch):
     with pytest.raises(ToolError):
         call(server, "pcb_route_apply", **apply)
     assert store.inspect("test")["history"] == [request["expected"]]
-    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args, **kwargs: {"status": "ready", "findings": []})
+    patch_native_checks(monkeypatch)
     assert Jobs(store).run_once()
     assert store.inspect("test")["history"] == [request["expected"]]
     assert store.inspect("test")["jobs"] == []
@@ -197,7 +186,7 @@ def test_mixed_widths_round_trip_through_candidate_and_native_board(board, monke
                                        ["A", 9, 5, 10, 5, "F.Cu", 0.2]], "vias": []}
     candidate = call(server, "pcb_route_check", **request)
     assert candidate["status"] != "rejected"
-    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args, **kwargs: {"status": "ready", "findings": []})
+    patch_native_checks(monkeypatch)
     assert Jobs(store).run_once()
     saved = call(server, "pcb_route_apply", name="test", expected=request["expected"], id=candidate["id"])
     copper = call(server, "pcb_geometry", name="test", revision=saved["revision"], include_copper=True)["copper"]
@@ -248,7 +237,7 @@ def test_checked_board_edit_keeps_project_footprint_review_open(tmp_path, monkey
     target = {"name": prior["name"], "expected": prior["revision"]}
     job = call(server, "pcb_route_check", **target, upsert=[], remove=[], width=32)
     assert job["status"] == "queued", job["findings"]
-    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args: {"status": "ready", "findings": []})
+    patch_native_checks(monkeypatch)
     assert Jobs(store).run_once()
     saved = call(server, "pcb_route_apply", **target, id=job["id"])
     assert saved["design"]["width"] == 32
@@ -268,7 +257,7 @@ def test_failed_measurement_blocks_manufacturing_but_allows_a_checked_repair(boa
     request.update(expected=failed["revision"], width=30)
     job = call(server, "pcb_route_check", **request)
     assert job["status"] == "queued"
-    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args: {"status": "ready", "findings": []})
+    patch_native_checks(monkeypatch)
     assert Jobs(store).run_once()
     saved = call(server, "pcb_route_apply", name="test", expected=failed["revision"], id=job["id"])
     assert saved["design"]["evidence"] == [failure]
@@ -278,7 +267,7 @@ def test_failed_measurement_blocks_manufacturing_but_allows_a_checked_repair(boa
 def test_changed_footprint_after_native_check_blocks_publication(board, monkeypatch, tmp_path):
     store, server, request = board
     job = call(server, "pcb_route_check", **request)
-    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args, **kwargs: {"status": "ready", "findings": []})
+    patch_native_checks(monkeypatch)
     assert Jobs(store).run_once()
     footprint = tmp_path / "X.pretty" / "Y.kicad_mod"
     footprint.write_text(footprint.read_text().replace("size 1 1", "size 2 2"))

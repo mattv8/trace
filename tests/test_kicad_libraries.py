@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 import sexpdata
@@ -6,9 +7,19 @@ import sexpdata
 from tracecad.kicad_libraries import (
     EDGE_ESP,
     EDGE_USB,
+    _referenced_footprints,
     edge_footprint,
     prepare_libraries,
 )
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_deeply_nested_schematic_footprint():
+    node = [sexpdata.Symbol("symbol"), [sexpdata.Symbol("property"), "Footprint", "Parts:Deep"]]
+    for _ in range(2000):
+        node = [sexpdata.Symbol("nested"), node]
+    assert _referenced_footprints({}, [], node) == {"Parts": {"Deep"}}
 
 
 def test_libraries_are_derived_from_trusted_roots_and_embedded_symbols(tmp_path, monkeypatch):
@@ -60,15 +71,6 @@ def test_libraries_are_derived_from_trusted_roots_and_embedded_symbols(tmp_path,
     symbol = next(item for item in symbols if isinstance(item, list) and str(item[0]) == "symbol")
     assert symbol[1] == "R1"
     assert "${KIPRJMOD}/Trace.kicad_sym" in (work / "sym-lib-table").read_text()
-
-
-def test_deeply_nested_schematic_footprint_collection():
-    from tracecad.kicad_libraries import _referenced_footprints
-
-    node = [sexpdata.Symbol("symbol"), [sexpdata.Symbol("property"), "Footprint", "Parts:Deep"]]
-    for _ in range(2000):
-        node = [node]
-    assert _referenced_footprints({}, [], node) == {"Parts": {"Deep"}}
 
 
 def test_stock_footprint_names_with_parentheses_and_missing_parts(tmp_path, monkeypatch):
@@ -202,9 +204,7 @@ def test_untrusted_schematic_symbol_names_are_not_used_as_paths(tmp_path, monkey
 
 
 def test_esp_edge_variant_preserves_non_silkscreen_geometry():
-    from pathlib import Path
-
-    source = Path("tracecad/footprints/Espressif.pretty/ESP32-MINI-1.kicad_mod")
+    source = ROOT / "tracecad/footprints/Espressif.pretty/ESP32-MINI-1.kicad_mod"
     original = sexpdata.loads(source.read_text())
     variant = edge_footprint(EDGE_ESP)
 

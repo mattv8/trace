@@ -3,6 +3,8 @@ import { createPresser, MIN_HOLD_MS } from './labPress'
 import type { HumanIoPart } from './firmwareLive'
 import { ApiError } from './api'
 
+afterEach(() => vi.useRealTimers())
+
 const part: HumanIoPart = { ref: 'SW1', kind: 'button', label: 'Button', mcu: 'U1', gpio: 0, net: null, active: 0, released: 1, pull: null, via: null, strap: false, traced: true, reason: null }
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve() }
 
@@ -25,7 +27,9 @@ describe('createPresser', () => {
     expect(onChange.mock.calls.map(([set]) => [...set])).toEqual([['SW1'], []])
     await flush()
     expect(send.mock.calls).toEqual([[0, 0]])
-    await vi.advanceTimersByTimeAsync(MIN_HOLD_MS)
+    await vi.advanceTimersByTimeAsync(MIN_HOLD_MS - 1)
+    expect(send.mock.calls).toEqual([[0, 0]])
+    await vi.advanceTimersByTimeAsync(1)
     expect(send.mock.calls).toEqual([[0, 0], [0, 1]])
   })
   it('suppresses releases after a failed press and reports errors', async () => {

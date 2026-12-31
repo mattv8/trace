@@ -97,15 +97,6 @@ def test_invalid_json(body):
     assert error.value.status == "unavailable"
 
 
-def test_json_recursion_error(monkeypatch):
-    def fail(_body):
-        raise RecursionError("too deep")
-    monkeypatch.setattr("tracecad.parts.client.json.loads", fail)
-    with pytest.raises(SourceError) as error:
-        client(lambda request: httpx.Response(200, content=b"{}")).request("GET", "/")
-    assert error.value.status == "unavailable"
-
-
 @pytest.mark.parametrize("size", [1048576, 1048577])
 def test_size_limit(size):
     body = b'{"x":"' + b"a" * (size - 8) + b'"}'
@@ -189,6 +180,14 @@ def test_retry_after_boundaries(header, delay):
 
 def test_request_configuration_and_no_cookies(monkeypatch):
     monkeypatch.setenv("HTTPS_PROXY", "http://invalid.example:1234")
+    real_client = httpx.Client
+    configurations = []
+
+    def configured_client(*args, **kwargs):
+        configurations.append(kwargs)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", configured_client)
     def handler(request):
         assert request.url.host == "supplier.example"
         assert request.headers["accept-encoding"] == "identity"
@@ -198,6 +197,8 @@ def test_request_configuration_and_no_cookies(monkeypatch):
     instance = client(handler)
     assert instance.request("GET", "/") == {}
     assert instance.request("GET", "/") == {}
+    assert len(configurations) == 2
+    assert all(config["trust_env"] is False for config in configurations)
 
 
 def test_drip_deadline():

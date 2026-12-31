@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-spec = importlib.util.spec_from_file_location("verify", Path("docker/scripts/verify.py"))
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("verify", ROOT / "docker/scripts/verify.py")
 verify = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verify)
 
@@ -32,10 +33,13 @@ def release(tmp_path):
 
 def test_success_prints_only_image_and_verifies_snapshot(release, monkeypatch, capsys):
     manifest, bundle = release
+    original = manifest.read_bytes()
 
     def run(command, **kwargs):
         assert command[:2] == ["cosign", "verify-blob"]
-        assert Path(command[2]).read_bytes() == manifest.read_bytes()
+        manifest.write_text("changed after validation")
+        assert Path(command[2]) != manifest
+        assert Path(command[2]).read_bytes() == original
         assert command[command.index("--bundle") + 1] == str(bundle)
         assert command[command.index("--certificate-identity") + 1] == (
             "https://github.com/mattv8/trace/.github/workflows/release.yml@refs/tags/v0.1.0"

@@ -1,9 +1,20 @@
-import { createElement } from 'react'
+import { act, createElement } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { LayerPanel } from './LayerPanel'
 import { layerGroups, type LayoutLayer } from './layoutView'
 import type { LayoutView } from './useLayoutView'
+import { testLayout } from './layoutTestView'
+import { createTestPage } from './reactTestPage'
+import { afterEach } from 'vitest'
+
+let mountedRoot: Root | undefined
+afterEach(async () => {
+  if (mountedRoot) await act(async () => { mountedRoot?.unmount() })
+  mountedRoot = undefined
+  vi.unstubAllGlobals()
+})
 
 const layers: LayoutLayer[] = [
   { name: 'Edge.Cuts', file: 'edge', group: 'board' },
@@ -14,13 +25,13 @@ const layers: LayoutLayer[] = [
 ]
 
 function fakeView(overrides: Partial<LayoutView> = {}): LayoutView {
-  return {
+  return testLayout({
     layers, groups: layerGroups(layers), legacy: false, isVisible: () => true, setVisible: vi.fn(),
     preset: 'copper', applyPreset: vi.fn(), fillShown: () => false, setFills: vi.fn(), fillLayers: ['F.Cu', 'In1.Cu'],
     focus: null, toggleFocus: vi.fn(), stepFocus: vi.fn(), clearFocus: vi.fn(), canFlip: true, flipped: false, setFlipped: vi.fn(),
     labels: true, setLabels: vi.fn(), measuring: false, points: [], startMeasure: vi.fn(), addPoint: vi.fn(),
     stopMeasure: vi.fn(), reset: vi.fn(), ...overrides,
-  }
+  })
 }
 
 function render(view = fakeView(), states = {}, latest = true) {
@@ -32,6 +43,20 @@ describe('LayerPanel', () => {
     const html = render()
     expect(html).not.toContain('<h3>Layers</h3>')
     expect(html).toContain('Reset view')
+  })
+  it('forwards layer visibility and fill changes', async () => {
+    const page = createTestPage()
+    for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    const setVisible = vi.fn()
+    const setFills = vi.fn()
+    mountedRoot = createRoot(page.place as unknown as Element)
+    await act(async () => { mountedRoot!.render(createElement(LayerPanel, { view: fakeView({ setVisible, setFills }), states: {}, latest: true, onRetry: vi.fn() })) })
+    const input = (label: string) => page.place.all().find(node => (node.handlers as unknown as { 'aria-label'?: string } | undefined)?.['aria-label'] === label)!
+    await act(async () => { input('Show F.Cu').handlers.onChange({ target: { checked: false } }) })
+    expect(setVisible).toHaveBeenCalledWith(['F.Cu'], false)
+    await act(async () => { input('Show F.Cu plane fill').handlers.onChange({ target: { checked: true } }) })
+    expect(setFills).toHaveBeenCalledWith(['F.Cu'], true)
   })
   it('renders presets, ordered groups, hooks and display controls', () => {
     const html = render()

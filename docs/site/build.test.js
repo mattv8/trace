@@ -26,7 +26,10 @@ test('builds canonical pages and theme-aware screenshots', () => {
     assert.match(page, /href="\/docs\/assets\/connect-light\.webp"/)
     assert.match(page, /aria-label="Open full-size: Connection guide"/)
     assert.match(page, /aria-current="page"/)
-    assert.ok(readFileSync(join(root, 'dist/docs/index.html')))
+    assert.match(readFileSync(join(root, 'dist/docs/index.html'), 'utf8'), /<title>Guides/)
+    for (const mode of ['light', 'dark']) {
+      assert.equal(readFileSync(join(root, `dist/docs/assets/connect-${mode}.webp`), 'utf8'), 'fixture')
+    }
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
@@ -42,6 +45,8 @@ test('navigation accepts safe new slugs and rejects traversal or reserved slugs'
       writeFileSync(join(root, 'nav.json'), JSON.stringify({ Guides: [slug] }))
       assert.throws(() => build(root), /navigation/i)
     }
+    writeFileSync(join(root, 'nav.json'), JSON.stringify({ Guides: ['connect', 'connect'] }))
+    assert.throws(() => build(root), /navigation/i)
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
@@ -63,13 +68,37 @@ test('rejects links outside the public pages', () => {
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
-test('rejects missing screenshot files and empty alt', () => {
+test('rejects missing screenshot files', () => {
   const root = fixture()
   try {
-    rmSync(join(root, 'shots/connect-dark.webp'))
-    assert.throws(() => build(root), /shot/i)
+    for (const mode of ['light', 'dark']) {
+      const path = join(root, `shots/connect-${mode}.webp`)
+      rmSync(path)
+      assert.throws(() => build(root), new RegExp(`Missing shot: connect-${mode}\\.webp`))
+      writeFileSync(path, 'fixture')
+    }
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('rejects empty screenshot alt', () => {
+  const root = fixture()
+  try {
     writeFileSync(join(root, 'content/connect.md'), '# Connect\n\n![](shot:connect)\n')
     assert.throws(() => build(root), /alt/i)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('escapes untrusted text in generated HTML', () => {
+  const root = fixture()
+  try {
+    writeFileSync(join(root, 'nav.json'), JSON.stringify({ 'Guides "<script>': ['connect'] }))
+    writeFileSync(join(root, 'content/connect.md'), '# Connect\n\n![x" onerror="alert(1)](shot:connect)\n\n```\n<script>alert("x")</script>\n```\n')
+    build(root)
+    const page = readFileSync(join(root, 'dist/docs/connect/index.html'), 'utf8')
+    assert.match(page, /Guides &quot;&lt;script&gt;/)
+    assert.match(page, /alt="x&quot; onerror=&quot;alert\(1\)"/)
+    assert.match(page, /&lt;script&gt;alert\(&quot;x&quot;\)&lt;\/script&gt;/)
+    assert.doesNotMatch(page, /<script>alert/)
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 

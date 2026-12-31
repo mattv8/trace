@@ -8,6 +8,7 @@ import errno
 import json
 import os
 import platform
+import queue
 import re
 import shutil
 import signal
@@ -259,6 +260,36 @@ def test_a_service_that_does_not_react_is_unhealthy_in_time(folders, serve, monk
     with pytest.raises(TimeoutError):
         emulator_health.check(*folders)
     assert time.monotonic() - started >= 0.2
+
+
+def test_health_answer_deadline_is_not_extended(monkeypatch, tmp_path):
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def settimeout(self, timeout):
+            timeouts.append(timeout)
+
+        def connect(self, path):
+            pass
+
+        def sendall(self, data):
+            pass
+
+        def recv(self, size):
+            return b"x"
+
+    timeouts = []
+    clock = iter([100.0, 100.1, 100.21])
+    monkeypatch.setattr(emulator_health, "ANSWER_SECONDS", 0.2)
+    monkeypatch.setattr(emulator_health.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(emulator_health.socket, "socket", lambda *args: Connection())
+    with pytest.raises(TimeoutError):
+        emulator_health._ask(tmp_path / "seat.sock", NAME)
+    assert timeouts == pytest.approx([0.2, 0.1])
 
 
 def test_an_answer_in_small_pieces_does_not_extend_the_time(folders, monkeypatch):
@@ -846,14 +877,36 @@ def test_a_run_of_the_real_service_stays_inside_its_walls(emulators):
     first, second = emulators.start(), emulators.start()
     assert (emulators.seat(first), emulators.seat(second)) == ("2", "1")
     with subprocess.Popen(["docker", "exec", "-i", emulators.worker, "python", "-c", RUN, "2"], text=True,
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as run:
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as run:
+        lines = queue.Queue()
+
+        def read_lines():
+            for line in run.stdout:
+                lines.put(line)
+            lines.put("")
+
+        reader = threading.Thread(target=read_lines, daemon=True)
+        reader.start()
+
+        def next_line(timeout=30):
+            try:
+                line = lines.get(timeout=timeout)
+            except queue.Empty:
+                raise AssertionError("timed out waiting for the firmware run") from None
+            if not line:
+                if run.poll() is None:
+                    run.kill()
+                run.wait(timeout=30)
+                raise AssertionError(f"unexpected EOF from firmware run: returncode={run.returncode}, stderr={run.stderr.read()}")
+            return line
+
         try:
-            reach, change = json.loads(run.stdout.readline()), json.loads(run.stdout.readline())
+            reach, change = json.loads(next_line()), json.loads(next_line())
             assert set(reach["pid one"].values()) <= {"EPERM", "EACCES"}
             assert set(reach["sockets"].values()) == {"EPERM"}
             assert (change.pop("list"), change.pop("bind")) == ("works", "EPERM")
             assert set(change.values()) == {"EROFS"}
-            assert run.stdout.readline() == "locked\n"
+            assert next_line() == "locked\n"
             assert emulators.is_healthy(first)
             # The run holds a lock on the shared folder. A new reception and the other emulator do not care.
             emulators.end_reception()
@@ -862,12 +915,19 @@ def test_a_run_of_the_real_service_stays_inside_its_walls(emulators):
             assert emulators.seat(second) == "2"
             run.stdin.write("go on\n")
             run.stdin.flush()
-            while run.stdout.readline() != "changed\n":
-                pass
+            deadline = time.monotonic() + 30
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AssertionError("timed out waiting for firmware run to change")
+                if next_line(remaining) == "changed\n":
+                    break
             assert not emulators.is_healthy(first)
             assert emulators.is_healthy(second)
         finally:
             run.kill()
+            run.wait(timeout=30)
+            reader.join(timeout=30)
 
 
 @IN_IMAGE

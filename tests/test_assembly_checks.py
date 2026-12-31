@@ -59,7 +59,14 @@ def test_position_reference_column_and_board_only(tmp_path, assembly, csv, expec
     (tmp_path / "position.csv").write_text(csv)
     design = {"project_footprints": {"p": {"outline": {"x": -0.5, "y": -0.5, "width": 1, "height": 1}}},
               "components": [{"ref": "U1", "footprint": "Project:p", "rotation": 90, "assembly": assembly}]}
-    assert bool(assembly_findings(design, board, tmp_path)) is expected
+    findings = assembly_findings(design, board, tmp_path)
+    if expected:
+        assert len(findings) == 1
+        assert findings[0]["code"] == "assembly_export_mismatch"
+        assert "U1" in findings[0]["message"]
+        assert "position" in findings[0]["message"]
+    else:
+        assert findings == []
 
 
 def test_corrupt_position_export_is_reported(tmp_path):
@@ -135,7 +142,10 @@ def test_invalid_existing_export_is_reported(tmp_path, filename, content):
     board.write_text('''(kicad_pcb (footprint "p" (at 0 0) (property "Reference" "U1")
       (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Paste" "F.Mask"))))''')
     (tmp_path / filename).write_bytes(content)
-    assert any(item["code"] == "assembly_export_mismatch" for item in assembly_findings({}, board, tmp_path))
+    findings = assembly_findings({}, board, tmp_path)
+    assert [(item["code"], item["message"]) for item in findings] == [
+        ("assembly_export_mismatch", f"Assembly export {filename} is unreadable, empty or incomplete.")
+    ]
 
 
 def test_clean_web_and_valid_exports(tmp_path):

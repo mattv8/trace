@@ -16,7 +16,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from firmware_fakes import folder
+from firmware_fakes import (
+    cleanup_folders,  # noqa: F401 - pytest discovers the autouse fixture
+    folder,
+)
 from firmware_stub import ROOT, STUB, alive, start_service, wait_for_pid
 
 from tracecad.firmware import emulator_service as protocol
@@ -322,10 +325,6 @@ def test_service_refuses_a_missing_binary(volume, tmp_path, monkeypatch):
     monkeypatch.setattr(protocol, "_harden", lambda: True)
     monkeypatch.setattr(protocol.signal, "signal", lambda *_args: None)
     assert protocol.main([]) == 1
-
-
-def test_stop_container_processes_is_a_no_op_outside_pid_one():
-    assert protocol.stop_container_processes() is True
 
 
 @pytest.fixture
@@ -710,17 +709,25 @@ def test_entries_that_vanish_before_their_clean_up_are_not_errors(tmp_path, monk
     base = tmp_path / "vol"
     base.mkdir()
     (base / "gone").write_text("x")
+    (base / "remaining").write_text("x")
+    (base / "also-remaining").write_text("x")
     real_listdir = os.listdir
+    vanished = False
 
-    def listdir(descriptor):
-        names = real_listdir(descriptor)
-        (base / "gone").unlink()
+    def listdir(path_or_fd):
+        nonlocal vanished
+        names = real_listdir(path_or_fd)
+        if not vanished and path_or_fd == descriptor:
+            vanished = True
+            (base / "gone").unlink()
         return names
 
-    monkeypatch.setattr(protocol.os, "listdir", listdir)
     descriptor = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        protocol.clear_entries(descriptor, older_than=time.time())
+        monkeypatch.setattr(protocol.os, "listdir", listdir)
+        assert protocol.clear_entries(descriptor, older_than=time.time() + 60) is True
+        assert vanished
+        assert not real_listdir(base)
     finally:
         os.close(descriptor)
 

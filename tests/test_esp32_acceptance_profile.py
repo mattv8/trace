@@ -6,9 +6,11 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+REPO = Path(__file__).resolve().parents[1]
+
 
 def example():
-    return json.loads(Path("firmware/esp32_profile_example/acceptance.json").read_bytes())
+    return json.loads((REPO / "firmware/esp32_profile_example/acceptance.json").read_bytes())
 
 
 def parse(value):
@@ -42,10 +44,17 @@ def test_rejects_invalid_values(field, value):
 def test_rejects_duplicates_and_malformed_json():
     from tracecad.esp32.acceptance_profile import parse_profile
 
-    with pytest.raises(ValueError):
-        parse_profile(b'{"version":1,"version":1}')
-    with pytest.raises(ValueError):
-        parse_profile(b'{"x":NaN}')
+    valid = json.dumps(example()).encode()
+    parse_profile(valid)
+    duplicate = b'{"version":1,' + valid[1:]
+    with pytest.raises(ValueError) as error:
+        parse_profile(duplicate)
+    assert str(error.value.__cause__) == "duplicate JSON key"
+    nonfinite = valid.replace(b'"version": 1', b'"version": NaN')
+    assert nonfinite != valid
+    with pytest.raises(ValueError) as error:
+        parse_profile(nonfinite)
+    assert str(error.value.__cause__) == "invalid JSON constant: NaN"
     with pytest.raises(ValueError):
         parse_profile(b" " * 100_000)
 
@@ -209,7 +218,7 @@ def test_maximum_profile_fault_evidence_fits_storage():
     interventions.append(evidence.Intervention(id="build-record", kind="environment",
                                                 description="fixture build " + "a" * 512))
     item = evidence.FirmwareEvidence(schema="trace.firmware-evidence/1", method="emulated-peripheral",
-                                     subject=subject, emulator=emulator, models=accept.models_for(Path("tools/esp32/qemu")),
+                                     subject=subject, emulator=emulator, models=accept.models_for(REPO / "tools/esp32/qemu"),
                                      scenarios=scenarios,
                                      interventions=interventions, not_evidence_for=[], created_at="2026-01-01T00:00:00Z",
                                      acceptance_profile=profile, acceptance_profile_sha256=profile.sha256,
@@ -309,16 +318,6 @@ def test_rejects_intervention_delimiter_in_fault_id():
     data["faults"][0]["id"] = "bad-fault-case"
     with pytest.raises(ValueError):
         parse(data)
-
-
-@pytest.mark.parametrize("count", [0, 2])
-def test_requires_exactly_one_parsed_fault(monkeypatch, count):
-    from tracecad.esp32 import faults
-
-    original = faults.parse
-    monkeypatch.setattr(faults, "parse", lambda text: original(text) * count)
-    with pytest.raises(ValueError):
-        parse(example())
 
 
 def test_does_not_load_faults_or_evidence_on_module_import():

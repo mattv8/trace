@@ -1,28 +1,27 @@
 import signal
 import subprocess
 import sys
+import threading
 import types
-from contextlib import contextmanager
 
 import pytest
 
-from tracecad import cli, field_jobs
+from tracecad import cli
 from tracecad.firmware import health, worker
 from tracecad.store import Store
 
 
 def test_cad_worker_only_starts_field_lane(tmp_path, monkeypatch):
-    started = []
+    def stop_after_check(self):
+        names = {thread.name for thread in threading.enumerate()}
+        assert "FieldLane" in names
+        assert "ImpedanceLane" not in names
+        raise KeyboardInterrupt
 
-    @contextmanager
-    def lanes(store, *, field=True, impedance=True):
-        started.append((field, impedance))
-        yield
-
-    monkeypatch.setattr(field_jobs, "lanes", lanes)
-    monkeypatch.setattr(cli.Jobs, "work", lambda self, **kwargs: None)
-    cli.run_cad_worker(Store(tmp_path))
-    assert started == [(True, False)]
+    monkeypatch.setattr(cli.Jobs, "run_once", stop_after_check)
+    with pytest.raises(KeyboardInterrupt):
+        cli.run_cad_worker(Store(tmp_path))
+    assert "FieldLane" not in {thread.name for thread in threading.enumerate()}
 
 
 def test_firmware_worker_requires_emulator_directory(tmp_path, monkeypatch, capsys):

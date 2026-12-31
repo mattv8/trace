@@ -28,8 +28,8 @@ def test_selected_net_is_repaired_without_changing_usb_copper(board):
                "vias": [["USB_D+", 10, 11]]}
     result = repair(board, routing, ["SENSOR"])
     assert not result["findings"]
-    assert result["routing"]["segments"][:2] == routing["segments"]
-    assert result["routing"]["vias"][:1] == routing["vias"]
+    assert sorted(segment for segment in result["routing"]["segments"] if segment[0] != "SENSOR") == sorted(routing["segments"])
+    assert sorted(via for via in result["routing"]["vias"] if via[0] != "SENSOR") == sorted(routing["vias"])
     assert any(segment[0] == "SENSOR" for segment in result["routing"]["segments"])
 
 

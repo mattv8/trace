@@ -53,29 +53,6 @@ def test_batch_tool_roles():
     assert HOSTED_TOOLS["simulation_campaign_status"] == "read"
 
 
-def test_diagnostic_suite_hosted_acl(monkeypatch):
-    from tracecad.identity import tool_policy
-
-    role = {"value": "viewer"}
-
-    def authorize(name, capability):
-        assert name == "board"
-        if role["value"] == "viewer" and capability == "write":
-            raise PermissionError("denied")
-
-    monkeypatch.setattr(tool_policy, "authorize", authorize)
-    for tool in ("diagnostic_suite_read", "diagnostic_suite_history"):
-        assert tool_policy.HOSTED_TOOLS[tool] == "read"
-        tool_policy.authorize_call(tool, {"name": "board"})
-    for tool in ("diagnostic_suite_apply", "diagnostic_suite_copy", "diagnostic_suite_restore"):
-        assert tool_policy.HOSTED_TOOLS[tool] == "write"
-        with pytest.raises(PermissionError):
-            tool_policy.authorize_call(tool, {"name": "board"})
-        role["value"] = "editor"
-        tool_policy.authorize_call(tool, {"name": "board"})
-        role["value"] = "viewer"
-
-
 def test_diagnostic_suite_copy_refuses_private_source(tmp_path, monkeypatch):
     from tracecad.sim import diagnostic_suite, models
 
@@ -537,19 +514,15 @@ def _user(dsn: str, email: str) -> str:
 
 
 def _call_as(server, dsn: str, user_id: str | None, tool: str, **arguments):
+    from tests.support.mcp_helpers import unwrap_mcp_text
+
     async def invoke():
         if user_id is None:
             return await server.call_tool(tool, arguments)
         with bind(Principal(db=dsn, user_id=user_id, site_role="member", source="mcp")):
             return await server.call_tool(tool, arguments)
 
-    result = anyio.run(invoke)
-    if isinstance(result, tuple):
-        structured = result[1]
-        return structured.get("result", structured)
-    if isinstance(result, dict):
-        return result
-    return json.loads(result[0].text)
+    return unwrap_mcp_text(anyio.run(invoke))
 
 
 def test_job_retry_redacts_storage_errors(tmp_path, monkeypatch, caplog):
@@ -567,25 +540,6 @@ def test_job_retry_redacts_storage_errors(tmp_path, monkeypatch, caplog):
         _call_as(server, "", None, "job_retry", name="project", job_id="a" * 32)
     assert "/secret/host/path" not in str(error.value)
     assert "/secret/host/path" not in caplog.text
-
-
-def test_job_retry_guard_uses_write_capability(tmp_path, monkeypatch):
-    from tracecad.identity import tool_policy
-
-    role = {"value": "viewer"}
-
-    def authorize(name, capability):
-        assert name == "amplifier" and capability == "write"
-        if role["value"] == "viewer":
-            raise PermissionError("denied")
-
-    monkeypatch.setattr(tool_policy, "authorize", authorize)
-    assert "job_retry" in _tool_names(create_server(Store(tmp_path), hosted=True))
-    assert tool_policy.HOSTED_TOOLS["job_retry"] == "write"
-    with pytest.raises(PermissionError):
-        tool_policy.authorize_call("job_retry", {"name": "amplifier"})
-    for role["value"] in ("editor", "owner"):
-        tool_policy.authorize_call("job_retry", {"name": "amplifier"})
 
 
 def test_job_retry_hosted_permissions(identity_db, tmp_path):
@@ -645,17 +599,14 @@ def test_hosted_calls_are_isolated_by_request_principal(identity_db, tmp_path):
 
 
 def test_route_candidates_share_hosted_job_quota_and_revision_ownership(identity_db, tmp_path, monkeypatch):
+    from tests.support.kicad_fixtures import write_single_pad_library
+    from tests.support.worker_fakes import patch_native_checks
     from tracecad.identity.db import connect
     from tracecad.jobs import Jobs
 
     owner = _user(identity_db, "owner@example.test")
     other = _user(identity_db, "other@example.test")
-    library = tmp_path / "X.pretty"
-    library.mkdir()
-    (library / "Y.kicad_mod").write_text(
-        '(footprint "Y" (layer "F.Cu") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))'
-    )
-    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(tmp_path))
+    write_single_pad_library(tmp_path, monkeypatch)
     store = Store(tmp_path)
     server = create_server(ScopedStore(store), hosted=True)
     pad = {"ref": "J1", "value": "Test", "footprint": "X:Y", "x": 5, "y": 5, "pins": {"1": "A"}}
@@ -670,7 +621,7 @@ def test_route_candidates_share_hosted_job_quota_and_revision_ownership(identity
     _call_as(server, identity_db, owner, "pcb_validate", name="test")
     with pytest.raises(Exception, match="too many pending"):
         _call_as(server, identity_db, owner, "pcb_route_check", **request)
-    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args: {"status": "ready", "findings": []})
+    patch_native_checks(monkeypatch)
     jobs = Jobs(store)
     assert jobs.run_once() and jobs.run_once()
     _call_as(server, identity_db, owner, "pcb_validate", name="test")

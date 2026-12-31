@@ -28,6 +28,12 @@ def test_generated_identities_and_provision(tmp_path):
     assert broker.public_key().public_numbers() == broker_key.public_key().public_numbers()
     assert broker.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName) == ["broker.netsim.test"]
     device = x509.load_pem_x509_certificate((tmp_path / "device.crt").read_bytes())
+    assert ca.extensions.get_extension_for_class(x509.BasicConstraints).value.ca is True
+    for leaf in (broker, device):
+        assert leaf.extensions.get_extension_for_class(x509.BasicConstraints).value.ca is False
+    assert broker.issuer == ca.subject
+    assert device.issuer == device.subject
+    device.public_key().verify(device.signature, device.tbs_certificate_bytes, ec.ECDSA(hashes.SHA256()))
     key = serialization.load_pem_private_key((tmp_path / "device.key").read_bytes(), None)
     assert isinstance(key.curve, ec.SECP256R1)
     assert device.public_key().public_numbers() == key.public_key().public_numbers()
@@ -65,6 +71,29 @@ def test_generated_identities_and_provision(tmp_path):
             pytest.fail("invalid OTA field length", pytrace=False)
     assert len(config["ntp"].encode()) <= 253
     assert (tmp_path / "ready").is_file()
+    result = secrets.load(tmp_path)
+    assert result.board.user == "device"
+    assert result.ha.user == "observer"
+    if result.provision["mqtt"]["password"] != result.board.password:
+        pytest.fail("loaded password differs from provisioning", pytrace=False)
+    if "password=" in repr(result.board):
+        pytest.fail("account representation exposes password", pytrace=False)
+    if "ota_token=" in repr(result) or "provision=" in repr(result):
+        pytest.fail("secrets representation exposes credentials", pytrace=False)
+    for path in (result.ca, result.broker_cert, result.broker_key, result.device_cert,
+                 result.device_key, result.signing_key, result.signing_public_key):
+        assert path.is_file()
+    if result.ota_token != (tmp_path / "ota.token").read_text():
+        pytest.fail("loaded OTA token differs from source", pytrace=False)
+
+
+def test_generation_preserves_umask(tmp_path):
+    original = os.umask(0o077)
+    try:
+        pki.generate(tmp_path, "TraceNet")
+        assert os.umask(0o077) == 0o077
+    finally:
+        os.umask(original)
 
 
 def test_failure_does_not_leave_ready(tmp_path, monkeypatch):
@@ -91,14 +120,8 @@ def test_invalid_ssid_removes_previous_ready(tmp_path):
     assert not (tmp_path / "ready").exists()
 
 
-def test_umask_is_unchanged_and_files_are_group_readable(tmp_path):
-    original = os.umask(0o077)
-    try:
-        pki.generate(tmp_path, "TraceNet")
-        current = os.umask(0o077)
-        assert current == 0o077
-        assert (tmp_path / "broker.key").stat().st_mode & 0o777 == 0o640
-        assert (tmp_path / "emqx").stat().st_mode & 0o777 == 0o750
-        assert (tmp_path / "ready").stat().st_mode & 0o777 == 0o640
-    finally:
-        os.umask(original)
+def test_generated_file_permissions(tmp_path):
+    pki.generate(tmp_path, "TraceNet")
+    for name in ("broker.key", "device.key", "signing.pem", "ready"):
+        assert (tmp_path / name).stat().st_mode & 0o777 == 0o640
+    assert (tmp_path / "emqx").stat().st_mode & 0o777 == 0o750

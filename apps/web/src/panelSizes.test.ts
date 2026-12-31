@@ -156,6 +156,8 @@ describe('panel sizing', () => {
   });
 
   it('safely reads without browser storage', () => {
+    vi.stubGlobal('window', undefined);
+    vi.stubGlobal('localStorage', undefined);
     expect(readPanelSizes()).toEqual({});
     expect(readTokenPx('--example', 9)).toBe(9);
   });

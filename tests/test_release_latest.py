@@ -22,26 +22,38 @@ def test_forward_only_promotion(tmp_path, current, tag, result):
     docker.write_text(
         """#!/bin/sh
 case "$*" in
-  *"Manifest.Digest"*) echo "$DIGEST" ;;
+  *"Manifest.Digest"*)
+    for arg in "$@"; do target="$arg"; done
+    cat "$REGISTRY/${target##*:}" ;;
   *"inspect --format"*latest*)
     case "$CURRENT" in
       NOT_FOUND) echo 'ERROR: manifest unknown' >&2; exit 1 ;;
       ERROR) echo 'ERROR: access denied' >&2; exit 1 ;;
       *) echo "$CURRENT" ;;
     esac ;;
-  *"inspect --format"*) echo "$DIGEST" ;;
-  *"imagetools create"*) echo "$*" >> "$LOG" ;;
+  *"imagetools create"*)
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "--tag" ]; then shift; target="$1"; fi
+      source="$1"
+      shift
+    done
+    printf '%s\\n' "${source##*@}" > "$REGISTRY/${target##*:}"
+    echo "$target" >> "$LOG" ;;
 esac
 """
     )
     docker.chmod(0o755)
     output = tmp_path / "output"
+    registry = tmp_path / "registry"
+    registry.mkdir()
+    (registry / "latest").write_text("sha256:old\n")
     env = {
         **os.environ,
         "PATH": f"{tmp_path}:{os.environ['PATH']}",
         "CURRENT": current,
         "DIGEST": DIGEST,
         "LOG": str(tmp_path / "log"),
+        "REGISTRY": str(registry),
         "GITHUB_OUTPUT": str(output),
         "IMAGE": "registry/example",
         "IMAGE_DIGEST": f"registry/example@{DIGEST}",
@@ -53,6 +65,7 @@ esac
     assert process.returncode == 0, process.stderr
     assert output.read_text().strip() == f"latest={result}"
     assert (tmp_path / "log").exists() == (result == "true")
+    assert (registry / "latest").read_text().strip() == (DIGEST if result == "true" else "sha256:old")
 
 
 @pytest.mark.parametrize("current", ["ERROR", "", "<no value>", "v01.0.0"])

@@ -39,7 +39,7 @@ def test_rc_transient():
 def test_spice_backend_receives_normalized_values(monkeypatch):
     def analyze(design, settings):
         assert design["components"][0]["value"] == 1000
-        assert design["components"][1]["value"] == pytest.approx(10e-9, abs=0)
+        assert design["components"][1]["value"] == pytest.approx(10e-9, rel=1e-6, abs=0)
         return {"status": "simulated", "points": [{"x": 0, "voltage_v": 2}]}
 
     monkeypatch.setattr("tracecad.simulation.analyze", analyze)

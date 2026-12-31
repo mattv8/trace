@@ -1,17 +1,15 @@
 import os
 import sys
-from pathlib import Path
 
 import pytest
 from netsim import suite
 
-FIXTURE = Path(__file__).resolve().parent / "suite"
-# The digest of the fixture suite: the sorted relative paths and contents, each part length-prefixed.
-FIXTURE_DIGEST = "073e4dcb62fd17c45d4d56ce8fc672e5e6e09cda8f1f7844dc0ee8522c4de197"
 
-
-def test_fixture_digest_is_pinned():
-    assert suite.tree_digest(suite.read_tree(FIXTURE)) == FIXTURE_DIGEST
+def test_tree_digest_is_stable_and_sorted():
+    files = {"a": b"hello", "b": b"world"}
+    expected = "e2372d5ab04119f1aeb61dd7586a4e48f37c54f826c7036f1218766bb0d6425d"
+    assert suite.tree_digest(files) == expected
+    assert suite.tree_digest(dict(reversed(list(files.items())))) == expected
 
 
 def test_tree_digest_is_length_prefixed():

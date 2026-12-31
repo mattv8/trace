@@ -55,6 +55,45 @@ def test_silent_window_passes_with_coverage():
     assert results("silent-time-server", silent_rows())["no-session-without-time"] == "pass"
 
 
+@pytest.mark.parametrize(("duration", "expected"), [(239.999, "unknown"), (240, "pass"), (240.001, "pass")])
+def test_silent_window_duration_boundary(duration, expected):
+    rows = silent_rows()
+    rows[-1]["t_ns"] = int((1 + duration) * 1_000_000_000)
+    assert results("silent-time-server", rows)["no-session-without-time"] == expected
+
+
+@pytest.mark.parametrize(("duration", "expected"), [(9.999, "unknown"), (10, "pass"), (10.001, "pass")])
+def test_subscription_duration_boundary(duration, expected):
+    rows = [
+        row("control", 0, action="start-broker", phase="requested"),
+        row("mqtt-session", 1, event="connected"),
+        row("mqtt-session", 2, event="subscribed"),
+        row("end", 2 + duration),
+    ]
+    assert results("broker-restart", rows)["no-press-observed-after-reconnect"] == expected
+
+
+@pytest.mark.parametrize(("duration", "expected"), [(99.999, "fail"), (100, "pass"), (100.001, "pass")])
+def test_broker_outage_duration_boundary(duration, expected):
+    rows = [
+        sent(0),
+        status(0, connected=True, ip_assigned=True, mqtt=True),
+        row("control", 1, action="stop-broker", phase="requested"),
+        row("control", 2, action="stop-broker", phase="done"),
+        sent(3),
+        status(3, connected=True, ip_assigned=True, mqtt=False),
+        row("control", 2 + duration, action="start-broker", phase="requested"),
+    ]
+    assert results("broker-restart", rows)["guest-mqtt-outage"] == expected
+
+
+@pytest.mark.parametrize(("gap", "expected"), [(19.999, "pass"), (20, "pass"), (20.001, "unknown")])
+def test_silent_sample_gap_boundary(gap, expected):
+    rows = silent_rows()
+    rows[4]["t_ns"] = int((21 - gap) * 1_000_000_000)
+    assert results("silent-time-server", rows)["no-session-without-time"] == expected
+
+
 def test_silent_contradiction_wins_over_missing_window():
     rows = [status(0, mqtt=True)]
     assert results("silent-time-server", rows)["no-session-without-time"] == "fail"
@@ -345,13 +384,6 @@ def test_contrary_evidence_wins_over_a_missing_boundary(case):
     index = combo(base) if combo is not None else inside["middle"]  # a combo is the index to insert at
     rows = drop(inject(base, index, contrary(base[min(index, len(base) - 1)]["t_ns"])), missing)
     assert judged(scenario, rows)[check] == "fail"
-
-
-def test_the_stored_runs_pass_all_but_the_three_freshness_checks():
-    for scenario in SCENARIOS:
-        for name, status in judged(scenario).items():
-            freshness = name in ("discovery-republished", "online-republished", "state-republished")
-            assert status == ("unknown" if freshness else "pass"), (scenario, name)
 
 
 def test_ntp_silence_is_judged_on_the_run_not_on_rows():

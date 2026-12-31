@@ -7,6 +7,7 @@ from test_device_supervisor import _supervised
 from test_sim_allowance import Allowed
 
 from tracecad.sim import service
+from tracecad.sim.backends import ngspice
 
 pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 FAST = {"glitch_immunity": 1e-6, "assertion_delay": 3e-6}  # Decides within 0.38 ns.
@@ -29,8 +30,15 @@ def test_a_bench_with_very_long_steps_names_the_part_and_the_step_that_it_needs(
 
 
 @pytest.mark.parametrize("metered", [False, True])
-def test_a_run_that_stopped_still_shows_the_note(tmp_path, metered):
-    report = _with_steps(4.5, Allowed(tmp_path) if metered else None)
+def test_a_run_that_stopped_still_shows_the_note(tmp_path, monkeypatch, metered):
+    def fail(*args, **kwargs):
+        raise ngspice.TimestepTooSmall()
+
+    if metered:
+        monkeypatch.setattr("tracecad.sim.metered._Solver.run", fail)
+    else:
+        monkeypatch.setattr(ngspice, "run_sensed", fail)
+    report = _with_steps(0.5, Allowed(tmp_path) if metered else None)
     assert report["status"] == "unavailable"
     assert report["diagnostics"][-1]["code"] == "CONVERGENCE"
     assert "Timestep too small" in report["diagnostics"][-1]["message"]

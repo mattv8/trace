@@ -13,21 +13,20 @@ import { useFirstChannel } from './FieldStrip.tsx'
 import { testShown, testSummary, testView } from './fieldTestView'
 import { prepareShown, useFieldPicture, type ShownPicture } from './useFieldPicture'
 import { useFieldView, type FieldResult, type FieldView } from './useFieldView'
+import { createTestPage, someTasks } from './reactTestPage'
 
-/** Nothing is put into the page, so React needs no more of it than this. */
-const page = { nodeType: 9, addEventListener: () => {}, activeElement: null }
-const place = { nodeType: 1, addEventListener: () => {}, ownerDocument: page, tagName: 'DIV', namespaceURI: 'http://www.w3.org/1999/xhtml' }
-const someTasks = () => new Promise(done => { setTimeout(done, 40) })
 const impedance: ImpedanceAnswer = { state: 'ready', net: 'V5', precise: false, segments: [], pairs: [], crosstalk: [], vias: [], reason: null, elapsed_s: null }
 
 let root: Root
+let page: Record<string, unknown>
 async function draw(use: () => void) {
   root.render(createElement(() => { use(); return null }))
   await someTasks()
 }
 beforeEach(() => {
-  vi.stubGlobal('window', { document: page, HTMLIFrameElement: class {} })
-  vi.stubGlobal('document', page)
+  const { globals, place } = createTestPage()
+  page = globals.document
+  for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {} })
   root = createRoot(place as unknown as Element)
 })
@@ -70,7 +69,7 @@ async function open(api: object) {
   return views
 }
 
-it('keeps a board pick while Lab reports no result and drops it when the revision changes', async () => {
+it('keeps a board pick while Lab reports no result', async () => {
   const labFields = vi.fn(async () => answerOf('none', { code: 'STOPPED' }))
   const layout = { fieldDisplay: {}, setFieldDisplay: () => {}, flipped: false } as unknown as Parameters<typeof useFieldView>[0]['layout']
   const options = {
@@ -85,11 +84,6 @@ it('keeps a board pick while Lab reports no result and drops it when the revisio
   view.selectResult(null)
   await someTasks()
   expect(view.result?.id).toBe('picked')
-  options.revision = 'r2'
-  await render()
-  options.revision = 'r1'
-  await render()
-  expect(view.pickedRun).toBeNull()
 })
 
 describe('picking a run across views', () => {

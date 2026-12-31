@@ -6,6 +6,8 @@ import { formatRevisionDate, type RevisionMeta } from './RevisionSelect'
 import type { LabResultSummary } from './lab'
 import { createTestPage, installTestPage } from './reactTestPage'
 
+afterEach(() => vi.unstubAllGlobals())
+
 const row = (id: string, revision: string, source: LabResultSummary['source']): LabResultSummary => ({
   id, revision, source, created: '2026-01-01T00:00:00Z', status: 'simulated', engine: 'engine', axis: 's',
   settings: { scenario: id }, checks: { pass: 1, fail: 0, unknown: 0 }, check_status: {}, traces: [], points: 0, waveform_sha256: null,

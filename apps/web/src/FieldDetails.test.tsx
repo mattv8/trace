@@ -1,7 +1,9 @@
 import { renderToStaticMarkup } from 'react-dom/server'
-import { type ReactElement, type ReactNode } from 'react'
+import { act } from 'react'
+import { createRoot } from 'react-dom/client'
 import { describe, expect, it, vi } from 'vitest'
-import { createBoardHintStore, hintForConnection, hintForPin, hintForPlace } from './boardHint'
+import { createBoardHintStore, hintForPin } from './boardHint'
+import { createTestPage, FakeNode } from './reactTestPage'
 import type { FieldOptions, ImpedanceVia } from './fieldApi'
 import type { FieldData, FieldImpedance } from './fieldData'
 import { FieldConnections } from './FieldConnections.tsx'
@@ -9,49 +11,10 @@ import { FieldDetails } from './FieldDetails.tsx'
 import { crosstalkNote, impedanceQuality, segmentRows, viaRows } from './FieldImpedance.tsx'
 import { FieldPlaces } from './FieldPlaces.tsx'
 import { FieldStatus } from './FieldStatus.tsx'
-import { findElement as findTestElement } from './reactTestPage'
 import { testShown, testSummary, testView, type TestView } from './fieldTestView'
 import { detailNote, meshText, otherNotes, stackAsked, validityValue } from './FieldValidity.tsx'
 import type { InspectorFolds } from './inspectorSections'
 import type { FieldRun, FieldRunState } from './useFieldView'
-
-const hooks = vi.hoisted(() => ({ active: false, choosing: false, cleanups: [] as (() => void)[] }))
-vi.mock('react', async importOriginal => {
-  const actual = await importOriginal<typeof import('react')>()
-  return {
-    ...actual,
-    useId: () => hooks.active ? 'test-id' : actual.useId(),
-    useRef: (value: unknown) => hooks.active ? { current: value } : actual.useRef(value),
-    useEffect: (effect: () => void | (() => void), deps: unknown[]) => {
-      if (!hooks.active) return actual.useEffect(effect, deps)
-      const cleanup = effect()
-      if (cleanup) hooks.cleanups.push(cleanup)
-    },
-    useState: (initial: unknown) => hooks.active
-      ? [typeof initial === 'boolean' ? hooks.choosing : typeof initial === 'function' ? initial() : initial, () => {}]
-      : actual.useState(initial),
-  }
-})
-
-type ElementProps = Record<string, unknown> & {
-  children: ReactNode[]
-  row: typeof testSummary.connections[number]
-  onPointerEnter: (event: unknown) => void
-  onPointerLeave: (event: unknown) => void
-  onFocus: (event: unknown) => void
-  onBlur: (event: unknown) => void
-  onClick: () => void
-  onChange: () => void
-  onCancel: () => void
-}
-const findElement = (node: ReactNode, predicate: (element: ReactElement<ElementProps>) => boolean) => findTestElement<ElementProps>(node, predicate)
-
-function withHooks<T>(run: () => T, choosing = false): T {
-  hooks.active = true
-  hooks.choosing = choosing
-  hooks.cleanups = []
-  try { return run() } finally { hooks.active = false }
-}
 
 const text = (html: string) => html.replace(/<[^>]+>/g, '').replace(/\u00a0/g, ' ')
 const places = (more: TestView = {}, net = '') => renderToStaticMarkup(<FieldPlaces field={testView(more)} selectedNet={net} onNet={() => {}} />)
@@ -91,38 +54,31 @@ describe('FieldStatus', () => {
 })
 
 describe('FieldPlaces', () => {
-  it('hints on mouse, pen and visible focus, and clears only its own hint', () => withHooks(() => {
-    vi.useFakeTimers()
+  it('keeps another hint on unmount of the mounted details', () => {
+    const page = createTestPage()
+    Object.assign(page.globals.document, { createElement: (name: string) => {
+      const node = new FakeNode(1, name.toUpperCase())
+      if (name === 'select') Object.assign(node, { options: [] })
+      return node
+    } })
+    for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    const root = createRoot(page.place as unknown as Element)
+    const hint = createBoardHintStore()
+    const other = hintForPin(['X', '1'])
     try {
-      const hint = createBoardHintStore()
       const field = testView({ hint })
-      const tree = FieldPlaces({ field, selectedNet: '', onNet: () => {} })
-      const button = findElement(tree, element => element.props['data-field-place'] === testSummary.places[0].id)!
-      const expected = hintForPlace(testSummary.places[0], { impedance: testSummary.impedance, pads: [] })
-      const currentTarget = { matches: () => true }
-      button.props.onPointerEnter({ pointerType: 'touch', currentTarget })
-      expect(hint.get()).toBeNull()
-      for (const pointerType of ['mouse', 'pen']) {
-        button.props.onPointerEnter({ pointerType, currentTarget })
-        expect(hint.get()).toEqual(expected)
-        button.props.onPointerLeave({ pointerType, currentTarget })
-        vi.runAllTimers()
-        expect(hint.get()).toBeNull()
-      }
-      button.props.onFocus({ currentTarget: { matches: () => false } })
-      expect(hint.get()).toBeNull()
-      button.props.onFocus({ currentTarget })
-      expect(hint.get()).toEqual(expected)
-      button.props.onBlur({ currentTarget })
-      vi.runAllTimers()
-      expect(hint.get()).toBeNull()
-      button.props.onPointerEnter({ pointerType: 'mouse', currentTarget })
-      const other = hintForPin(['X', '1'])
+      act(() => root.render(<FieldDetails field={field} tab="PCB" revision="v1" hasKicad={false} canRun selectedNet="V5" folds={openFolds} onPlaceNet={() => {}} onOpenLab={() => {}} onChangeLimit={() => {}} />))
+      expect(page.place.text).toContain('Places')
+      const place = page.place.all().find(node => (node.handlers as unknown as Record<string, unknown> | undefined)?.['data-field-place'] === testSummary.places[0].id)!
+      act(() => place.handlers.onPointerEnter({ pointerType: 'mouse', currentTarget: place }))
+      expect(hint.get()).not.toBeNull()
       hint.set(other)
-      hooks.cleanups.forEach(cleanup => cleanup())
-      expect(hint.get()).toBe(other)
-    } finally { vi.useRealTimers() }
-  }))
+    } finally {
+      try { act(() => root.unmount()) } finally { vi.unstubAllGlobals() }
+    }
+    expect(hint.get()).toBe(other)
+  })
   it('lists five as full sentences and offers the rest', () => {
     const html = places()
     expect(html.match(/data-field-place=/g)).toHaveLength(5)
@@ -152,65 +108,6 @@ describe('FieldPlaces', () => {
 })
 
 describe('FieldConnections', () => {
-  it('hints the row and keyboard focus, and gives the chooser priority', () => withHooks(() => {
-    vi.useFakeTimers()
-    try {
-      const hint = createBoardHintStore()
-      const field = testView({ hint })
-      const list = FieldConnections({ field, canRun: true })
-      const connection = findElement(list, element => typeof element.type === 'function' && element.props.row?.id === testSummary.connections[0].id)!
-      hooks.choosing = false
-      const row = (connection.type as (props: typeof connection.props) => ReactNode)(connection.props)
-      const li = findElement(row, element => element.type === 'li')!
-      const button = findElement(row, element => element.type === 'button')!
-      const rowTarget = {}
-      const buttonTarget = { matches: () => true }
-      li.props.onPointerEnter({ pointerType: 'mouse', currentTarget: rowTarget })
-      expect(hint.get()).toEqual(hintForConnection(connection.props.row))
-      button.props.onClick()
-      expect(hint.get()).toBeNull()
-      button.props.onFocus({ currentTarget: buttonTarget })
-      expect(hint.get()).toEqual(hintForConnection(connection.props.row))
-      button.props.onBlur({ currentTarget: buttonTarget })
-      vi.runAllTimers()
-      expect(hint.get()).toBeNull()
-      hooks.choosing = true
-      const open = (connection.type as (props: typeof connection.props) => ReactNode)(connection.props)
-      const chooser = findElement(open, element => typeof element.type === 'function' && element.props.hintStore === hint)!
-      const chooserTree = (chooser.type as (props: typeof chooser.props) => ReactNode)(chooser.props)
-      const label = findElement(chooserTree, element => element.type === 'label')!
-      const radio = findElement(label, element => element.type === 'input')!
-      const pin = connection.props.row.candidates[0]
-      const labelTarget = {}
-      const radioTarget = { matches: () => true }
-      expect(hint.get()).toEqual(hintForPin(pin, pin.join('.')))
-      label.props.onPointerEnter({ pointerType: 'touch', currentTarget: labelTarget })
-      expect(hint.get()).toEqual(hintForPin(pin, pin.join('.')))
-      label.props.onPointerEnter({ pointerType: 'pen', currentTarget: labelTarget })
-      expect(hint.get()).toEqual(hintForPin(pin, pin.join('.')))
-      findElement(open, element => element.type === 'li')!.props.onPointerEnter({ pointerType: 'mouse', currentTarget: rowTarget })
-      expect(hint.get()).toEqual(hintForPin(pin, pin.join('.')))
-      label.props.onPointerLeave({ pointerType: 'pen', currentTarget: labelTarget })
-      vi.runAllTimers()
-      expect(hint.get()).toBeNull()
-      radio.props.onFocus({ currentTarget: radioTarget })
-      expect(hint.get()).toEqual(hintForPin(pin, pin.join('.')))
-      radio.props.onBlur({ currentTarget: radioTarget })
-      vi.runAllTimers()
-      expect(hint.get()).toBeNull()
-      const labels = findElement(chooserTree, element => element.props.className === 'field-connection-pads')!.props.children
-      const secondRadio = findElement(labels[1], element => element.type === 'input')!
-      const secondPin = connection.props.row.candidates[1]
-      secondRadio.props.onChange()
-      expect(hint.get()).toEqual(hintForPin(secondPin, secondPin.join('.')))
-      label.props.onPointerEnter({ pointerType: 'mouse', currentTarget: labelTarget })
-      chooser.props.onCancel()
-      expect(hint.get()).toBeNull()
-      label.props.onPointerEnter({ pointerType: 'mouse', currentTarget: labelTarget })
-      hooks.cleanups.forEach(cleanup => cleanup())
-      expect(hint.get()).toBeNull()
-    } finally { vi.useRealTimers() }
-  }, true))
   it('has the sentence of the approved page', () => {
     expect(text(connections())).toBe('Current enters at J1.1 (chosen automatically) and leaves at J2.1 (set by the bench). Change connections')
   })

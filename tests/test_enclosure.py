@@ -56,6 +56,30 @@ def test_wall_cutout_and_obstacle_intersections():
     assert result["findings"][0]["ref"] == "J1"
 
 
+def test_cutout_splits_wall_intersection_into_multiple_pieces():
+    data = design()
+    data["enclosure"]["walls"] = [box("wall", [5, 21, 5], [7, 22, 6])]
+    data["enclosure"]["cutouts"] = [box("hole", [5.5, 21, 5], [6.5, 22, 6])]
+    findings = report(data)["findings"]
+    assert [item["intersection"] for item in findings] == [
+        {"min": [5, 21, 5], "max": [5.5, 22, 6]},
+        {"min": [6.5, 21, 5], "max": [7, 22, 6]},
+    ]
+
+
+@pytest.mark.parametrize(("part_count", "incomplete"), [(64, False), (65, True)])
+def test_interference_findings_cap(part_count, incomplete):
+    data = design()
+    data["enclosure"]["obstacles"] = [box(f"obstacle{i}", [5, 21, 5], [7, 22, 6]) for i in range(64)]
+    data["enclosure"]["parts"] = [
+        box(f"part{i}", [0, 0, 0], [2, 1, 1], ref="J1", kind="component")
+        for i in range(part_count)
+    ]
+    result = report(data)
+    assert len(result["findings"]) == 4096
+    assert result["incomplete"] is incomplete
+
+
 def test_missing_component_envelope_is_unknown():
     data = design()
     data["components"].append({"ref": "R1", "x": 1, "y": 1, "rotation": 0})

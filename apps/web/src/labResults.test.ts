@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { LabCheck } from './lab'
-import { changedChecks, checkWords, comparisonLine, faultReplayNotice, fieldWords, groupResults, previousResult, resultBadges, resultTitle, SOURCE_WORDS, tallyChecks } from './labResults'
+import { changedChecks, checkWords, comparisonLine, faultReplayNotice, fieldWords, groupResults, previousResult, resultBadges, resultTitle, tallyChecks } from './labResults'
 
 describe('the words of fields in the list', () => {
   it('says why a result has no fields, and keeps the plain words for the rest', () => {
@@ -10,6 +10,13 @@ describe('the words of fields in the list', () => {
     expect(fieldWords({ status: 'simulated', fields: 'none', fields_code: 'STOPPED' })).toBe('Fields stopped')
     expect(fieldWords({ status: 'simulated', fields: 'none' })).toBe('No fields')
     expect(fieldWords({ status: 'simulated', fields: 'ready' })).toBe('')
+    expect(fieldWords({ status: 'simulated', fields: 'waiting' })).toBe('Fields waiting')
+    expect(fieldWords({ status: 'simulated', fields: 'recording' })).toBe('Calculating fields')
+    expect(fieldWords({ status: 'simulated', fields: 'calculating' })).toBe('Calculating fields')
+    expect(fieldWords({ status: 'simulated', fields: 'failed' })).toBe('Fields failed')
+    expect(fieldWords({ status: 'simulated', fields: 'refused' })).toBe('No fields')
+    expect(fieldWords({ status: 'simulated', fields: undefined })).toBe('')
+    expect(fieldWords({ status: 'unavailable', fields: 'refused' })).toBe('')
   })
 })
 
@@ -31,16 +38,6 @@ describe('the tally of checks', () => {
     ]
     expect(tallyChecks(checks)).toEqual({ pass: 1, fail: 1, unknown: 1, failed: ['duration'] })
     expect(tallyChecks([])).toEqual({ pass: 0, fail: 0, unknown: 0, failed: [] })
-  })
-})
-
-describe('source words', () => {
-  it.each([
-    ['page', 'From the page'],
-    ['agent', 'From an agent'],
-    ['cli', 'From the command line'],
-  ])('%s', (source, expected) => {
-    expect(SOURCE_WORDS[source as 'page' | 'agent' | 'cli']).toBe(expected)
   })
 })
 
@@ -98,7 +95,6 @@ describe('result badges', () => {
     ['a fail count', 'simulated', { pass: 4, fail: 2, unknown: 1 }, [{ word: '2 fail', tone: 'fail' }]],
     ['an unknown count', 'simulated', { pass: 4, fail: 0, unknown: 1 }, [{ word: '1 not verified', tone: 'warning' }]],
     ['a pass count', 'simulated', { pass: 4, fail: 0, unknown: 0 }, [{ word: '4 pass', tone: 'pass' }]],
-    ['no count', 'simulated', clean, []],
     ['a partial run with a pass count', 'partial', { pass: 4, fail: 0, unknown: 0 }, [{ word: 'Partial', tone: 'warning' }, { word: '4 pass', tone: 'pass' }]],
   ])('%s', (_label, status, checks, expected) => {
     expect(resultBadges({ status, checks })).toEqual(expected)

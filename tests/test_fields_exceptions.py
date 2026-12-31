@@ -216,8 +216,14 @@ def test_small_drops_on_a_high_voltage_are_stored_in_full(tmp_path):
     """16 bits of 5 kV are 0.15 V. The drop of SIG is a few millivolts."""
     record = _record(_pads(STEP))
     record.nets["SIG"] = 5e3 * np.ones(len(AXIS))
-    header, _ = _drawn(tmp_path, record, mesh_mm=0.4)
-    assert _entry(header, "SIG:F.Cu:tracks")["potential"]["type"] == "f4"
+    header, values = _drawn(tmp_path, record, mesh_mm=0.4)
+    tracks = _entry(header, "SIG:F.Cu:tracks")
+    assert tracks["potential"]["type"] == "f4"
+    positions = values(tracks["positions"])
+    potentials = values(tracks["potential"]).T @ values(header["bases"]["voltage"]["coefficients"])
+    source = np.linalg.norm(positions - [3, 5], axis=1).argmin()
+    sink = np.linalg.norm(positions - [27, 5], axis=1).argmin()
+    assert 0.001 < potentials[source, -1] - potentials[sink, -1] < 0.1
     assert _entry(header, "GND:F.Cu:tracks")["density"]["type"] == "i2"
 
 
@@ -275,6 +281,7 @@ def test_no_shown_moment_exceeds_the_highest_value(tmp_path):
     assert {entry["id"] for entry in meshes} == {"SIG:F.Cu:tracks", "LOOP:F.Cu:tracks"}
     assert all(entry["form"] == "mesh" for entry in meshes)
     assert all(entry["density"] and entry["highest"] > 0 for entry in meshes)
+    assert np.abs(values(_entry(header, "SIG:F.Cu:tracks")["density"])).max() > 0
     for entry in meshes:
         sizes = np.linalg.norm(np.einsum("qvc,qt->vct", values(entry["density"]), course), axis=1)
         assert sizes.max() <= 1.001 * entry["highest"]

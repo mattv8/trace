@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 from tracecad.review_handoff import handoff
@@ -104,8 +106,7 @@ def test_prompt_matches_the_published_text():
     from tracecad.review_prompt import REVIEW_PROMPT
 
     docs = (Path(__file__).resolve().parents[1] / "docs/content/prompts.md").read_text()
-    text = docs.split("Review the engineering warnings", 1)[1].split("```text\n", 1)[1].split("\n```", 1)[0]
-    assert REVIEW_PROMPT == text
+    assert REVIEW_PROMPT in re.findall(r"```text\s*\n(.*?)\n```", docs, re.DOTALL)
 
 
 def test_handoff_describes_changes_and_measurements_without_extra_headings():
@@ -150,9 +151,10 @@ def test_handoff_groups_shared_history_and_uses_plain_words():
     assert "Reopened, last resolved in `aaaaaaaaaaaa`: `pin-review`, `isolation`. Since then U7 was added." in text
     assert "Reopened, last resolved in `bbbbbbbbbbbb`: `other`. Since then C1 was added." in text
     assert text.count("U7 was added") == 1
-    assert "- `pin-review` (reopened): Pin-Review." in text
-    assert "- `missing`: Missing. No record yet." in text
-    assert "- `bad`: 1 finding. Bad." in text
+    items = [re.sub(r"^\s*[-*]\s+", "", line) for line in text.splitlines()]
+    assert "`pin-review` (reopened): Pin-Review." in items
+    assert "`missing`: Missing. No record yet." in items
+    assert "`bad`: 1 finding. Bad." in items
     assert "`finding:bad`" not in text
 
 
@@ -163,7 +165,7 @@ def test_handoff_groups_shared_history_and_uses_plain_words():
 def test_handoff_names_each_firmware_status(status, words):
     review = {"revision": "a" * 32, "kicad": {"state": "unknown", "job_id": None, "problems": []},
               "package": {"state": "not_run", "output": None, "firmware": status, "blockers": []}, "items": []}
-    assert f"- Firmware qualification: {words}\n" in handoff("board", review)
+    assert re.search(rf"(?m)^\s*[-*] Firmware qualification: {re.escape(words)}$", handoff("board", review))
 
 
 def test_open_headline_uses_first_sentence_and_limits_long_text():
@@ -175,10 +177,10 @@ def test_open_headline_uses_first_sentence_and_limits_long_text():
                         {**base, "id": "long", "label": "Long", "record": {"text": "word " * 70}},
                         {**base, "id": "solid", "label": "Solid", "record": {"text": "测" * 300}}]}
     text = handoff("board", review)
-    assert "- `supply`: Check 3.3 V." in text
+    assert re.search(r"(?m)^\s*[-*] `supply`: Check 3\.3 V\.$", text)
     assert "Then measure" not in text
     for identifier in ("long", "solid"):
-        line = next(line for line in text.splitlines() if line.startswith(f"- `{identifier}`"))
+        line = next(line for line in text.splitlines() if re.match(rf"\s*[-*] `{identifier}`", line))
         assert line.endswith("…") and 200 < len(line.split(": ", 1)[1]) <= 240
 
 
@@ -191,7 +193,7 @@ def test_handoff_lists_kicad_violations_under_their_counts():
                         "violations": {"erc": [], "drc": [row("Differs", 3), *(row(f"Part {n}") for n in range(14))],
                                        "parity": [row("Net <b>\n## Forged", severity="warning")]}},
               "package": {"state": "not_run", "output": None, "firmware": None, "blockers": []}, "items": []}
-    lines = handoff("board", review).splitlines()
+    lines = [re.sub(r"^(\s*)\* ", r"\1- ", line) for line in handoff("board", review).splitlines()]
     start = lines.index("- KiCad: ERC 0, DRC 17, schematic parity 1")
     end = next(index for index, line in enumerate(lines) if line.startswith("- Firmware qualification"))
     assert lines[start + 1:end] == [

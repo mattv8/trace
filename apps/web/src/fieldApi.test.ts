@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApi } from './api'
 import { decodeTrace } from './fieldApi'
 
+afterEach(() => vi.unstubAllGlobals())
+
 function traceBytes(axis: number[], values: number[]) {
   const buffer = new ArrayBuffer(axis.length * 8 + values.length * 4)
   new Float64Array(buffer, 0, axis.length).set(axis)
@@ -47,16 +49,19 @@ it('uses the field routes with encoded names', async () => {
   expect(fetcher).toHaveBeenLastCalledWith(`${base}/impedance?net=CLK&data_id=k%2F1`, expect.anything())
   await api.labImpedanceRun('a/b', 'id', 'CLK', 'k/1')
   expect(fetcher).toHaveBeenLastCalledWith(`${base}/impedance?net=CLK&data_id=k%2F1`, expect.objectContaining({ method: 'POST' }))
-  await api.labTrace('a/b', 'id', { id: 'v', points: 1, complex: false }, 'k/1').catch(() => {})
+  await expect(api.labTrace('a/b', 'id', { id: 'v', points: 1, complex: false }, 'k/1')).rejects.toThrow('incomplete')
   expect(fetcher).toHaveBeenLastCalledWith(`${base}/traces/v?data_id=k%2F1`, expect.anything())
   fetcher.mockResolvedValue(new Response(traceBytes([0], [5])))
   const { signal } = new AbortController()
-  await expect(api.labTrace('a/b', 'id', { id: 'v:J2.1', points: 1, complex: false }, null, signal)).resolves.toMatchObject({ values: Float32Array.of(5) })
+  await expect(api.labTrace('a/b', 'id', { id: 'v:J2.1', points: 1, complex: false }, null, signal)).resolves.toEqual({ x: Float64Array.of(0), values: Float32Array.of(5), imaginary: null })
   expect(fetcher).toHaveBeenLastCalledWith(`${base}/traces/v%3AJ2.1`, expect.objectContaining({ signal }))
 })
 
 it('keeps viewers from starting anything', async () => {
+  const fetcher = vi.fn()
+  vi.stubGlobal('fetch', fetcher)
   const api = createApi('', () => false)
   await expect(api.labFieldsRun('board', 'id', {})).rejects.toMatchObject({ status: 403 })
   await expect(api.labImpedanceRun('board', 'id', 'CLK')).rejects.toMatchObject({ status: 403 })
+  expect(fetcher).not.toHaveBeenCalled()
 })

@@ -47,10 +47,12 @@ def test_envelope_and_core_rows_have_the_contract_keys(tmp_path):
                        "suite_sha256": SUITE, "driver_sha256": DRIVER}
     assert rows[2] == {"t_ns": 1_500_000_000, "kind": "uart", "class": "reply", "virtual_ms": 7,
                        "fields": {"ok": True}, "len": 3}
-    assert rows[4]["topic"] == "acme/widget/state" and rows[4]["payload"] == "up"
-    assert rows[5]["reason_code"] is None and "payload" not in rows[5]
+    assert rows[4]["topic"] == "acme/widget/state"
+    assert rows[4]["payload"] == "up"
+    assert rows[5]["reason_code"] is None
+    assert "payload" not in rows[5]
     assert rows[6] == {"t_ns": 3_500_000_000, "kind": "mqtt-session", "event": "connected", "reason_code": None}
-    assert "role" not in json.dumps(rows)
+    assert all("role" not in row for row in rows)
     assert rows[-1] == {"t_ns": 5_000_000_000, "kind": "end", "status": "complete"}
 
 
@@ -155,14 +157,18 @@ def test_mqtt_rows_take_the_label_and_value_of_the_view(tmp_path):
     observer.mqtt(Message("anything/at/all", b"secret-looking", 0, False, received_at=ORIGIN + 1))
     observer.close()
     row = _rows(tmp_path)[1]
-    assert row["topic"] == "other" and row["payload"] is None and row["payload_len"] == 14
+    assert row["topic"] == "other"
+    assert row["payload"] is None
+    assert row["payload_len"] == 14
 
 
 def test_the_default_view_writes_other_and_null(tmp_path):
     observer = _started(tmp_path)
     observer.mqtt(Message("x/y", b"z", 0, False, received_at=ORIGIN + 1))
     observer.close()
-    assert _rows(tmp_path)[1]["topic"] == "other"
+    row = _rows(tmp_path)[1]
+    assert row["topic"] == "other"
+    assert row["payload"] is None
 
 
 def test_the_file_is_created_exclusively(tmp_path):

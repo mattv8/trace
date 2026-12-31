@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createRoot } from 'react-dom/client'
 import { act } from 'react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BoardCandidates, BoardCandidatesLoader } from './BoardCandidates'
 import { createApi } from './api'
 import { createTestPage, installTestPage } from './reactTestPage'
@@ -44,64 +44,46 @@ describe('BoardCandidates', () => {
 })
 
 describe('proposal loading', () => {
-  const { globals, place, someTasks } = createTestPage()
+  let globals: ReturnType<typeof createTestPage>['globals']
+  let place: ReturnType<typeof createTestPage>['place']
+  beforeEach(() => { ({ globals, place } = createTestPage()) })
   afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
   it('ignores an older project response and refreshes pending proposals', async () => {
     installTestPage({ globals })
     vi.stubGlobal('document', { ...globals.document, removeEventListener: () => {} })
-    const timers: (() => void)[] = []
-    const originalSetTimeout = globalThis.setTimeout
-    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, delay?: number) => {
-      if (delay !== 3000) return originalSetTimeout(callback, delay)
-      timers.push(callback)
-      return 1
-    }) as typeof setTimeout)
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    vi.useFakeTimers()
     let resolveOld!: (value: never[]) => void
     const old = new Promise<never[]>(resolve => { resolveOld = resolve })
     const pending = { id: 'new', revision: 'r2', status: 'running' as const, findings: [], changes: { moved: [], nets: [], added: [], removed: [] } }
     const load = vi.fn().mockReturnValueOnce(old).mockResolvedValueOnce([pending]).mockResolvedValueOnce([{ ...pending, status: 'ready' }])
     const root = createRoot(place as unknown as Element)
-    root.render(<BoardCandidatesLoader project="old" revision="r1" load={load} />)
-    await someTasks()
-    root.render(<BoardCandidatesLoader project="new" revision="r2" load={load} />)
-    await someTasks()
-    resolveOld([])
-    await someTasks()
+    await act(async () => { root.render(<BoardCandidatesLoader project="old" revision="r1" load={load} />) })
+    await act(async () => { root.render(<BoardCandidatesLoader project="new" revision="r2" load={load} />) })
+    await act(async () => { resolveOld([]) })
     expect(place.text).toContain('running')
-    expect(timers).toHaveLength(1)
-    timers[0]()
-    await someTasks()
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
     expect(place.text).toContain('ready')
-    root.unmount()
-    await someTasks()
+    await act(async () => { root.unmount() })
   })
 
   it('retains proposals and reports a failed refresh, then retries', async () => {
     installTestPage({ globals })
     vi.stubGlobal('document', { ...globals.document, removeEventListener: () => {} })
-    const timers: (() => void)[] = []
-    const originalSetTimeout = globalThis.setTimeout
-    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, delay?: number) => {
-      if (delay !== 3000) return originalSetTimeout(callback, delay)
-      timers.push(callback)
-      return 1
-    }) as typeof setTimeout)
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    vi.useFakeTimers()
     const pending = { id: 'proposal', revision: 'rev', status: 'queued' as const, findings: [], changes: { moved: [], nets: [], added: [], removed: [] } }
     const load = vi.fn().mockResolvedValueOnce([pending]).mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce([{ ...pending, status: 'failed' }])
     const root = createRoot(place as unknown as Element)
-    root.render(<BoardCandidatesLoader project="board" revision="rev" load={load} />)
-    await someTasks()
-    timers.shift()!()
-    await someTasks()
+    await act(async () => { root.render(<BoardCandidatesLoader project="board" revision="rev" load={load} />) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
     expect(place.text).toContain('proposal')
     expect(place.text).toContain('Could not refresh')
-    place.all().find(node => node.nodeName === 'BUTTON' && node.text === 'Retry')!.handlers.onClick()
-    await someTasks()
+    await act(async () => { place.all().find(node => node.nodeName === 'BUTTON' && node.text === 'Retry')!.handlers.onClick() })
     expect(place.text).toContain('Proposal checks failed')
     expect(place.text).not.toContain('Could not refresh')
-    root.unmount()
-    await someTasks()
+    await act(async () => { root.unmount() })
   })
 
   it('polls idle and active results and resumes after hiding', async () => {

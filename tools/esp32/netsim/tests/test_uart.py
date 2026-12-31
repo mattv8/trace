@@ -152,17 +152,27 @@ def test_a_line_is_stamped_under_the_lock_it_is_appended_under():
     near, far = socket.socketpair()
     lock = threading.RLock()
     classified = threading.Event()
+    attempting_lock = threading.Event()
+
+    class ObservedLock:
+        def __enter__(self):
+            if threading.current_thread() is not threading.main_thread():
+                attempting_lock.set()
+            lock.acquire()
+
+        def __exit__(self, *args):
+            lock.release()
 
     def classify(raw):
         classified.set()
         return "reply", {}
 
-    link = UartLink(near, classify, arrival_lock=lock)
+    link = UartLink(near, classify, arrival_lock=ObservedLock())
     try:
         with lock:
             far.sendall(b"OK\n")
             assert classified.wait(5)
-            time.sleep(0.05)  # the reader has classified the line and waits for the arrival lock
+            assert attempting_lock.wait(5)
             cutoff = time.monotonic()
             assert link.drain() == []
         lines = _collect(link, 1)

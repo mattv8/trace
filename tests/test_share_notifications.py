@@ -74,14 +74,17 @@ def test_queue_delivery(identity_db, delivery, monkeypatch, kind):
 
     monkeypatch.setattr(notifications, "Thread", thread)
     monkeypatch.setattr(mail, "send_message", send)
-    if kind == "shared":
-        result = notifications.queue_project_shared(identity_db, **delivery, role="editor")
-    else:
-        result = notifications.queue_project_transferred(identity_db, **delivery)
-    assert result == "queued"
-    assert delivered.wait(5)
-    workers[0].join(5)
-    assert not workers[0].is_alive()
+    try:
+        if kind == "shared":
+            result = notifications.queue_project_shared(identity_db, **delivery, role="editor")
+        else:
+            result = notifications.queue_project_transferred(identity_db, **delivery)
+        assert result == "queued"
+        assert delivered.wait(5)
+    finally:
+        for worker in workers:
+            worker.join(5)
+            assert not worker.is_alive()
     assert messages[0][0] == delivery["recipient_email"]
     assert "https://example.com/#/projects/Board%20one" in messages[0][1].text
     with connect(identity_db) as conn:
@@ -103,12 +106,39 @@ def test_unconfigured_invalid_recipient_and_role(identity_db, delivery, monkeypa
 
 @pytest.mark.parametrize("limit", ["actor", "recipient"])
 def test_rate_limits(identity_db, delivery, monkeypatch, limit):
+    workers = []
+    messages = []
+
+    def thread(*args, **kwargs):
+        worker = threading.Thread(*args, **kwargs)
+        workers.append(worker)
+        return worker
+
+    monkeypatch.setattr(notifications, "Thread", thread)
+    monkeypatch.setattr(mail, "send_message", lambda *args: messages.append(args))
     monkeypatch.setattr(notifications, "ACTOR_LIMIT" if limit == "actor" else "RECIPIENT_LIMIT", 2)
     with connect(identity_db, write=True) as conn:
-        for _ in range(2):
-            audit(conn, delivery["actor_id"], "project.notification.queue", project_id="project",
-                  target_id=delivery["recipient_id"])
+        for index in range(2):
+            actor = delivery["actor_id"] if limit == "actor" else f"actor-{index}"
+            recipient = f"recipient-{index}" if limit == "actor" else delivery["recipient_id"]
+            if limit == "recipient":
+                email = f"{actor}@example.com"
+                conn.execute(
+                    "INSERT INTO users (id,email,email_normalized,display_name,password_hash,site_role,status,"
+                    "created_at,updated_at) SELECT %s,%s,%s,display_name,password_hash,site_role,status,"
+                    "created_at,updated_at FROM users WHERE id=%s",
+                    (actor, email, email, delivery["actor_id"]),
+                )
+            audit(conn, actor, "project.notification.queue", project_id="project", target_id=recipient)
     assert notifications.queue_project_shared(identity_db, **delivery, role="viewer") == "skipped"
+    for worker in workers:
+        worker.join(5)
+        assert not worker.is_alive()
+    assert messages == []
+    with connect(identity_db) as conn:
+        assert conn.execute(
+            "SELECT count(*) AS n FROM audit_events WHERE action='project.notification.queue'"
+        ).fetchone()["n"] == 2
 
 
 def test_delivery_failure_releases_slot(identity_db, delivery, monkeypatch, caplog):
@@ -127,10 +157,13 @@ def test_delivery_failure_releases_slot(identity_db, delivery, monkeypatch, capl
 
     monkeypatch.setattr(notifications, "Thread", thread)
     monkeypatch.setattr(mail, "send_message", fail)
-    assert notifications.queue_project_transferred(identity_db, **delivery) == "queued"
-    assert finished.wait(5)
-    workers[0].join(5)
-    assert not workers[0].is_alive()
+    try:
+        assert notifications.queue_project_transferred(identity_db, **delivery) == "queued"
+        assert finished.wait(5)
+    finally:
+        for worker in workers:
+            worker.join(5)
+            assert not worker.is_alive()
     assert "Project notification email delivery failed" in caplog.text
     assert "secret credential" not in caplog.text
     for _ in range(4):
@@ -157,6 +190,16 @@ def test_notification_slots_are_separate(identity_db, delivery):
 
 def test_bookkeeping_database_error_releases_slot(identity_db, delivery, monkeypatch, caplog):
     slots = threading.BoundedSemaphore(1)
+    workers = []
+    messages = []
+
+    def thread(*args, **kwargs):
+        worker = threading.Thread(*args, **kwargs)
+        workers.append(worker)
+        return worker
+
+    monkeypatch.setattr(notifications, "Thread", thread)
+    monkeypatch.setattr(mail, "send_message", lambda *args: messages.append(args))
     monkeypatch.setattr(notifications, "_delivery_slots", slots)
 
     def fail(*args, **kwargs):
@@ -164,6 +207,10 @@ def test_bookkeeping_database_error_releases_slot(identity_db, delivery, monkeyp
 
     monkeypatch.setattr(notifications, "connect", fail)
     assert notifications.queue_project_transferred(identity_db, **delivery) == "skipped"
+    for worker in workers:
+        worker.join(5)
+        assert not worker.is_alive()
+    assert messages == []
     assert slots.acquire(timeout=5)
     slots.release()
     assert "secret recipient and credentials" not in caplog.text

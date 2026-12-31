@@ -6,9 +6,35 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tracecad.api import create_app
+from tracecad.cli import example
 from tracecad.identity.tool_policy import HOSTED_TOOLS
 from tracecad.mcp_server import create_server
 from tracecad.store import RevisionConflict, Store
+
+
+def test_http_persists_decision_and_withdrawal(tmp_path, monkeypatch):
+    from tracecad.sim import qualification
+
+    warning = {"id": "simulation:parameter:U6:delay", "kind": "simulation",
+               "title": "Reset delay", "detail": "Above limit"}
+    monkeypatch.setattr(qualification, "release_warnings", lambda design: [warning])
+    store = Store(tmp_path)
+    project = store.save(example("led-circuit"), None)
+    client = TestClient(create_app(store, "secret"), base_url="http://localhost")
+    headers = {"Authorization": "Bearer secret"}
+    url = f"/api/projects/{project['name']}/release-decisions"
+    state = client.get(url, headers=headers).json()
+    proposal = {"expected": project["revision"], "fingerprint": state["fingerprint"],
+                "item_id": warning["id"], "kind": "false_positive", "reason": "Reviewed"}
+    response = client.post(url, json=proposal, headers=headers)
+    assert response.status_code == 200, response.text
+    decision = response.json()["items"][0]["decision"]
+    assert client.get(url, headers=headers).json()["items"][0]["decision"]["id"] == decision["id"]
+    assert client.post(url, json=proposal, headers=headers).status_code == 409
+    response = client.post(url, headers=headers, json={
+        "expected": project["revision"], "fingerprint": response.json()["fingerprint"], "withdraw": decision["id"]})
+    assert response.status_code == 200, response.text
+    assert client.get(url, headers=headers).json()["history"][0]["withdrawn"] is True
 
 
 @pytest.fixture

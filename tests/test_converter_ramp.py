@@ -99,13 +99,14 @@ def test_correction_appears_once_in_live_archived_and_study_results(converter, o
         assert shown[:index] == original[:index] and shown[index + 1:] == original[index + 1:]
 
 
-@pytest.mark.parametrize(("converter", "version"), [
-    (REGULATOR, "3"), (switching(REGULATOR, 0.5), "1")], ids=["averaged-3", "switching-1"])
-def test_an_older_result_that_names_no_models_is_still_recognised(converter, version):
+@pytest.mark.parametrize(("converter", "version", "digest"), [
+    (REGULATOR, "3", "c9d8196bceaef8c47cb4c35598d5cfe799d695e56802d63ea6432cda07dceac9"),
+    (switching(REGULATOR, 0.5), "1", "60e30148c654578127ac38b970910f3e53bf4ff85124364f0b5ebf5ca6daaeb3"),
+], ids=["averaged-3", "switching-1"])
+def test_an_older_result_that_names_no_models_is_still_recognised(converter, version, digest):
     circuit = pinned(converter, version)
-    compiled = service.compile_report(circuit, {})
     del circuit["simulation_spec"]["bindings"]["U4"]["digest"]
-    result = {"settings": compiled["settings"], "compiled_sha256": compiled["compiled_sha256"]}
+    result = {"settings": {"bench": "bench", "corner": "nominal"}, "compiled_sha256": digest}
     [notice] = service.archived_diagnostics(result, circuit)
     assert notice["code"] == "LIMITATION_CORRECTION" and f"version {version}:" in notice["message"]
 

@@ -660,11 +660,11 @@ def test_the_worker_takes_only_the_empty_files_of_a_run(made, tmp_path, wrong):
 
 @pytest.mark.skipif(not LINUX, reason="tmpfs is of Linux")
 def test_files_must_lie_in_a_small_tmpfs(tmp_path):
-    for path in (tmp_path / "x", Path("/dev/shm/trace-count-room")):
-        with path.open("w+b") as file:
-            path.unlink()
+    with (tempfile.NamedTemporaryFile(dir="/dev/shm", prefix="trace-count-room-", delete=True) as shared,
+          (tmp_path / "x").open("w+b") as local):
+        for file in (local, shared):
             room = os.fstatvfs(file.fileno())
-            if room.f_blocks * room.f_frsize > seats.MOST_ROOM or path.parent == tmp_path:
+            if room.f_blocks * room.f_frsize > seats.MOST_ROOM or file is local:
                 with pytest.raises(ProtocolError, match="small tmpfs"):
                     ROOM_CHECK(file.fileno())
 
@@ -1020,10 +1020,13 @@ def test_health_idle_and_during_a_run(shared, reception, emulator):
     ends = threading.Event()
     running = threading.Thread(target=lambda: _until(ends, backend, shared))
     running.start()
-    wait_for_pid(emulator)
-    wait_until(lambda: is_healthy(shared, process))
-    ends.set()
-    running.join(timeout=20)
+    try:
+        wait_for_pid(emulator)
+        wait_until(lambda: is_healthy(shared, process))
+    finally:
+        ends.set()
+        running.join(timeout=20)
+    assert not running.is_alive()
 
 
 def _until(ends, backend, shared):

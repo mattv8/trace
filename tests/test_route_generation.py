@@ -2,17 +2,12 @@ import json
 
 import pytest
 
+from tests.support.kicad_fixtures import write_single_pad_library
 from tracecad.engine import generate, generate_route_candidate
 
 
 def candidate_design(tmp_path, monkeypatch):
-    library = tmp_path / "library" / "X.pretty"
-    library.mkdir(parents=True)
-    (library / "Y.kicad_mod").write_text(
-        '(footprint "Y" (layer "F.Cu") '
-        '(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))'
-    )
-    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(library.parent))
+    write_single_pad_library(tmp_path / "library", monkeypatch)
     return {
         "name": "candidate", "width": 30, "height": 30, "layers": 4,
         "autoroute": True,

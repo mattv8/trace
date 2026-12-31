@@ -46,6 +46,9 @@ describe('scope trace ends', () => {
   })
   it('never steps right into the limit labels on a narrow plot', () => {
     const marks = traceEnds(frame(Array.from({ length: 9 }, (_, i) => signal(`${i}`, null)), [0.5]), 0, window, 180, units)
+    expect(marks).toHaveLength(9)
+    expect(marks[0].x).toBe(72)
+    expect(marks.every(mark => mark.x === 72)).toBe(true)
     expect(marks.every(mark => mark.x <= marks[0].x)).toBe(true)
   })
 })

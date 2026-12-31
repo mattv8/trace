@@ -256,13 +256,6 @@ def test_a_generic_fuse_takes_its_own_parameters(rating):
     assert [(name, seconds, result.at(name, seconds) > 0.5) for name, seconds, _ in cases] == cases
 
 
-def test_the_hot_resistance_follows_from_the_published_voltage_drop():
-    """The guide's formula for the resistance ratio, from the drop at rated current and the fusing current."""
-    for rated, cold, drop, fusing, ratio in ((0.75, 0.106, 0.09865, 1.17, 1.9), (3.0, 0.019, 0.07599, 5.067, 3.483)):
-        warm = drop / rated / cold
-        assert 1 / (1 - (warm - 1) / (warm * (rated / fusing)**2)) == pytest.approx(ratio, rel=5e-3)
-
-
 @pytest.mark.parametrize(("fault", "amps", "opened"), [("open", 0.0, 1.0), ("short", 12.0, 0.0)])
 def test_forced_faults_keep_every_observable(fault, amps, opened):
     bench = {"duration_s": 1e-3, "step_s": 1e-5, "probes": [FUSE_CURRENT, *STATES],

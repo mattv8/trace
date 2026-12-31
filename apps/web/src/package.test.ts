@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { canDisclosePackageBuild, copyLabel, displayVendor, failedRunTermination, fabricationAriaSummary, fabricationSummaryItems, filterRevisionGroups, groupJobFiles, hasFailedFirmware, hasLivePreBuildBlockers, historyFiles, isReservedProfileVendor, isRetryableTermination, needsLabel, normalizeGateText, packageActions, packageBlockers, packageDisclaimer, packageRunGuard, packageView, passedChecks, releaseBlockerCount, resolveFabricationTarget, retryAdvice, revalidatePackageView, revisionFiles, sameFabricationTarget, stepDetail } from './package'
+import { canDisclosePackageBuild, displayVendor, failedRunTermination, fabricationAriaSummary, fabricationSummaryItems, filterRevisionGroups, groupJobFiles, hasFailedFirmware, hasLivePreBuildBlockers, historyFiles, isReservedProfileVendor, isRetryableTermination, needsLabel, normalizeGateText, packageActions, packageBlockers, packageDisclaimer, packageRunGuard, packageView, passedChecks, releaseBlockerCount, resolveFabricationTarget, retryAdvice, revalidatePackageView, revisionFiles, sameFabricationTarget, stepDetail } from './package'
 import type { ProjectReview, ReviewItem } from './engineeringReview'
 import type { FirmwareQualification } from './firmwareLive'
 import type { Finding, Gate, GateAction, GateStep, GateStepId, Job, JobTermination, Project, ReleaseDecisionsView } from './types'
@@ -525,14 +525,6 @@ describe('guards, history and checks line', () => {
     const view = packageView(data)
     expect(view.state).toBe('blocked')
     expect(view.summary).toBe('Blocked')
-  })
-})
-
-describe('copy', () => {
-  it('labels copy feedback', () => {
-    expect(copyLabel('idle')).toBe('Copy')
-    expect(copyLabel('copied')).toBe('Copied')
-    expect(copyLabel('failed')).toBe('Copy failed')
   })
 })
 

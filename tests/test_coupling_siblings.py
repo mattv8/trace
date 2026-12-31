@@ -94,15 +94,18 @@ def test_concurrent_sibling_closure_overlaps_guest_runs_on_worker_threads():
         )
         return couple_corners({"nominal": setup}, HORIZON_S), seen_sides, guest_threads
 
-    threads_before = threading.active_count()
     serial, _, _ = run_for(1, use_barrier=False)
     reports = {1: serial}
     for solvers in (2, 4):
         report, seen_sides, guest_threads = run_for(solvers, use_barrier=True)
-        assert seen_sides == {"early", "late"}
-        assert caller_thread not in guest_threads and len(guest_threads) == 2
-        reports[solvers] = report
-    assert threading.active_count() <= threads_before
+        try:
+            assert seen_sides == {"early", "late"}
+            assert caller_thread not in guest_threads and len(guest_threads) == 2
+            assert all(not thread.is_alive() for thread in guest_threads)
+            reports[solvers] = report
+        finally:
+            for thread in guest_threads:
+                thread.join(timeout=WAIT_TIMEOUT_S)
     assert serial["status"] == "closed"
     assert _serialized(reports[1]) == _serialized(reports[2]) == _serialized(reports[4])
 
@@ -458,15 +461,26 @@ def test_standalone_loops_methods_leave_no_worker_threads():
         shortest_pulse_s=3 * US,
         budget={"solvers": 4, "chips": 0},
     )
+    worker_threads = set()
+
+    class ThreadTrackingCircuit(ExactCircuit):
+        def solve(self, run, inputs):
+            worker_threads.add(threading.current_thread())
+            return super().solve(run, inputs)
+
     setup = Setup(
         device,
         ScriptedGuest(device, lambda _: [PadChange(200_000, 18, "1", "N")]),
-        lambda variant: ExactCircuit(device, HORIZON_S, lambda _: {"supply": STEADY, 34: _ramp(100 * US, 160 * US)}, variant, checks=_always),
+        lambda variant: ThreadTrackingCircuit(device, HORIZON_S, lambda _: {"supply": STEADY, 34: _ramp(100 * US, 160 * US)}, variant, checks=_always),
     )
-    before = threading.active_count()
     loops = Loops(setup, HORIZON_S)
     variants = [replace(loops.nominal.variant, name=f"v{index}") for index in range(3)]
     loops.guest.fresh = False
-    assert len(loops.compare(variants, loops.nominal)) == 3
-    assert loops._pool is None
-    assert threading.active_count() <= before
+    try:
+        assert len(loops.compare(variants, loops.nominal)) == 3
+        assert loops._pool is None
+        workers = worker_threads - {threading.current_thread()}
+        assert workers and all(not thread.is_alive() for thread in workers)
+    finally:
+        for thread in worker_threads - {threading.current_thread()}:
+            thread.join(timeout=WAIT_TIMEOUT_S)

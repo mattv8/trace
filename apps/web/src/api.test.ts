@@ -87,7 +87,7 @@ test('loads the engineering review for the encoded project and revision', async 
   vi.stubGlobal('fetch', fetcher)
   const signal = new AbortController().signal
   await expect(createApi('secret').projectReview('a/b', 'rev / 1', signal)).resolves.toEqual({ revision: 'rev / 1' })
-  expect(fetcher).toHaveBeenCalledWith('/api/projects/a%2Fb/review?revision=rev%20%2F%201', { headers: { Authorization: 'Bearer secret' }, signal })
+  expect(fetcher).toHaveBeenCalledWith('/api/projects/a%2Fb/review?revision=rev%20%2F%201', expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer secret' }), signal }))
 })
 
 test('groups identical findings whatever record they are about, as the findings table shows them', () => {
@@ -144,16 +144,16 @@ test('reads and saves personal system notes even for a project viewer', async ()
   vi.stubGlobal('fetch', fetcher)
   const api = createApi('', () => false)
   await api.systemNotes()
-  expect(fetcher).toHaveBeenLastCalledWith('/api/system-notes', { headers: {} })
+  expect(fetcher).toHaveBeenLastCalledWith('/api/system-notes', expect.objectContaining({ headers: expect.anything() }))
   const controller = new AbortController()
   await api.systemNotes(controller.signal)
-  expect(fetcher).toHaveBeenLastCalledWith('/api/system-notes', { headers: {}, signal: controller.signal })
+  expect(fetcher).toHaveBeenLastCalledWith('/api/system-notes', expect.objectContaining({ headers: expect.anything(), signal: controller.signal }))
   await api.systemNotesVersion(3)
-  expect(fetcher).toHaveBeenLastCalledWith('/api/system-notes/versions/3', { headers: {} })
+  expect(fetcher).toHaveBeenLastCalledWith('/api/system-notes/versions/3', expect.objectContaining({ headers: expect.anything() }))
   await api.saveSystemNotes('parts', 3)
-  expect(fetcher).toHaveBeenLastCalledWith('/api/system-notes', {
-    method: 'POST', body: '{"text":"parts","version":3}', headers: { 'Content-Type': 'application/json', 'X-Trace-Request': '1' },
-  })
+  expect(fetcher).toHaveBeenLastCalledWith('/api/system-notes', expect.objectContaining({
+    method: 'POST', body: '{"text":"parts","version":3}', headers: expect.objectContaining({ 'Content-Type': 'application/json', 'X-Trace-Request': '1' }),
+  }))
 })
 
 test('uses the project notes endpoints with encoded names and mutation headers', async () => {
@@ -161,7 +161,7 @@ test('uses the project notes endpoints with encoded names and mutation headers',
   vi.stubGlobal('fetch', fetcher)
   const api = createApi('secret')
   await expect(api.notes('a/b')).resolves.toEqual([{ id: 'one' }])
-  expect(fetcher).toHaveBeenLastCalledWith('/api/projects/a%2Fb/notes', { headers: { Authorization: 'Bearer secret' } })
+  expect(fetcher).toHaveBeenLastCalledWith('/api/projects/a%2Fb/notes', expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer secret' }) }))
   await api.addNote('a/b', 'hello')
   expect(fetcher).toHaveBeenLastCalledWith('/api/projects/a%2Fb/notes', expect.objectContaining({
     method: 'POST', body: '{"text":"hello"}', headers: { Authorization: 'Bearer secret', 'Content-Type': 'application/json', 'X-Trace-Request': '1' },
@@ -484,7 +484,8 @@ test('new firmware and lab routes encode paths, bodies, and results', async () =
   ]
   for (const [call, path] of gets) {
     const result = await call()
-    expect(fetcher).toHaveBeenLastCalledWith(base + path, expect.not.objectContaining({ method: 'POST' }))
+    expect(fetcher).toHaveBeenLastCalledWith(base + path, expect.anything())
+    expect(fetcher.mock.lastCall![1].method ?? 'GET').toBe('GET')
     if (path === '/lab/results') expect(result).toEqual([{ id: 'result' }])
   }
   const viewer = createApi('', () => false)

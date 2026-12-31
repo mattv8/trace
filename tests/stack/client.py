@@ -4,8 +4,10 @@ import base64
 import http.cookiejar
 import json
 import os
+import queue
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -238,13 +240,34 @@ class ImpedanceRequest:
     def __init__(self, command):
         with Path(__file__).with_name("impedance.py").open() as script:
             self.process = subprocess.Popen(command, stdin=script, stdout=subprocess.PIPE, text=True)
+        self.lines = queue.Queue()
+        threading.Thread(target=self._read, daemon=True).start()
 
-    def next(self, event):
-        line = self.process.stdout.readline()
-        said = json.loads(line) if line else {"event": f"its end with code {self.process.wait()}"}
+    def _read(self):
+        try:
+            for line in self.process.stdout:
+                self.lines.put(line)
+        finally:
+            self.lines.put(None)
+
+    def next(self, event, timeout=150):
+        try:
+            line = self.lines.get(timeout=timeout)
+        except queue.Empty:
+            self.process.kill()
+            self.process.wait()
+            raise TimeoutError(f"impedance: timed out after {timeout}s waiting for {event}") from None
+        said = json.loads(line) if line else {"event": f"its end with code {self.process.wait(timeout=10)}"}
         if said["event"] != event:
             raise RuntimeError(f"impedance: expected {event}, got {said}")
         return said
+
+    def expect_waiting(self, timeout):
+        try:
+            line = self.lines.get(timeout=timeout)
+        except queue.Empty:
+            return
+        raise RuntimeError(f"impedance: expected to wait, got {line!r}")
 
 
 def seconds(moment):
@@ -398,7 +421,7 @@ def take_turns(name, command):
     wait_for(first, lambda value: value["run"]["reached"])
     asking = ImpedanceRequest(command)
     asked = asking.next("asked")["at"]
-    time.sleep(IMPEDANCE_WAITS_SECONDS)
+    asking.expect_waiting(IMPEDANCE_WAITS_SECONDS)
     request(first + "/stop", {})
     works = asking.next("works")["at"]
     second = start(name, LONG_RUN_NS)

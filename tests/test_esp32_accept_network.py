@@ -1,11 +1,12 @@
-import dataclasses
 import hashlib
+import importlib.util
 import json
 import re
 import shutil
 import struct
 import sys
 import tempfile
+import types
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,6 +28,7 @@ EXAMPLE_NETWORK = TESTS.parent / "examples" / "garage-controller" / "network"
 PROJECT = "garage-controller"
 IMAGE = "trace-emulator:local"
 IMAGE_ID = "sha256:" + "e" * 64
+SIMULATOR_ID = "sha256:" + "b" * 64
 SOURCE = "c" * 40
 NOW = datetime(2026, 12, 21, tzinfo=UTC)
 EMQX = "emqx:5.8.8@sha256:" + "b" * 64
@@ -123,7 +125,7 @@ def build_world(root: Path):
               "observations": observation_bytes(suite_digest(root)).decode("utf-8"),
               "driver_exit": 0, "done_wait_s": 3, "image_id": IMAGE_ID, "ps_output": {}, "ps_exit": 0,
               "driver_tap": None, "driver_stderr": None, "efuse_write": None, "emulator_image": None,
-              "emulator_cmd": None, "driver_image": IMAGE_ID, "stderr_extra": None, "driver_logs": None,
+              "emulator_cmd": None, "driver_image": SIMULATOR_ID, "stderr_extra": None, "driver_logs": None,
               "hash_line": "%s  /usr/local/bin/qemu-system-xtensa" % ("a" * 64)}
     (standin / "config.json").write_text(json.dumps(config), encoding="utf-8")
     result = {"store": store, "build": build, "qemu": qemu, "compose": compose, "client": client,
@@ -156,6 +158,7 @@ def default_network_run(tmp_path_factory):
     runs_root.mkdir()
     shared_world = build_world(root)
     with pytest.MonkeyPatch.context() as patch:
+        patch.delenv(runs.RUNS_ENVIRONMENT, raising=False)
         patch.setattr(runs, "RUNS_ROOT", runs_root)
         seen = _record_evaluations(patch)
         result = accept(shared_world)
@@ -168,6 +171,7 @@ def runs_root_under_the_test(tmp_path, monkeypatch):
     purpose (a removal that is refused) never reaches the user's runs root."""
     root = tmp_path / "runs-root"
     root.mkdir()
+    monkeypatch.delenv(runs.RUNS_ENVIRONMENT, raising=False)
     monkeypatch.setattr(runs, "RUNS_ROOT", root)
 
 
@@ -335,26 +339,69 @@ def test_every_launch_and_the_profile_use_the_resolved_image_id(default_network_
                        ["image", "inspect", "--format", "{{.Id}}", "trace-netsim:local"]]
 
 
+def test_netsim_writer_observations_are_readable_by_acceptance(tmp_path, monkeypatch):
+    peer = types.ModuleType("netsim.peer")
+    peer.Message = type("Message", (), {})
+    uart = types.ModuleType("netsim.uart")
+    uart.UartLine = type("UartLine", (), {})
+    monkeypatch.setitem(sys.modules, "netsim", types.ModuleType("netsim"))
+    monkeypatch.setitem(sys.modules, "netsim.peer", peer)
+    monkeypatch.setitem(sys.modules, "netsim.uart", uart)
+    path = TESTS.parent / "tools" / "esp32" / "netsim" / "netsim" / "observations.py"
+    spec = importlib.util.spec_from_file_location("netsim_observation_contract", path)
+    writer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(writer)
+    output = tmp_path / "observations.jsonl"
+    observer = writer.Observer(output, clock=lambda: 0)
+    try:
+        observer.start(SCENARIO, "a" * 64, DRIVER)
+        observer.record("greeting", at=1, value="hello")
+        observer.end_complete(at=2)
+    finally:
+        observer.close()
+    parsed = observations.parse(output.read_bytes(), scenario=SCENARIO)
+    assert parsed.complete
+    assert parsed.suite_sha256 == "a" * 64
+    assert parsed.driver_sha256 == DRIVER
+    assert parsed.rows[1]["value"] == "hello"
+
+
 def test_a_run_is_launched_with_the_plan_the_manifest_gives(world, monkeypatch):
     plans = []
+    images = []
     real = netrun.run
 
     def capturing(plan, loaded, **kwargs):
         plans.append(plan)
+        images.append((kwargs["image"], kwargs["simulator_image"]))
         return real(plan, loaded, **kwargs)
 
     monkeypatch.setattr(netrun, "run", capturing)
     write_build_record(world, manifest_target="demo-sensor")
     accept(world)
     assert len(plans) == 3
+    assert images == [(IMAGE_ID, SIMULATOR_ID)] * 3
     assert all(plan.scenario == SCENARIO and plan.end_ns == 1_000_000_000 and plan.controls == ()
                and plan.device_host == "demo-sensor.local" and plan.manifest_target == "demo-sensor"
                and plan.ntp_silent is False for plan in plans)
 
 
-def test_observation_files_store_the_canonical_form_in_their_own_directory(world):
-    configure(world, observations=loose(world["config"]["observations"].encode("utf-8")).decode("utf-8"))
-    result = accept(world)
+@pytest.fixture(scope="module")
+def loose_observation_run(tmp_path_factory):
+    root = tmp_path_factory.mktemp("loose-observation-run")
+    runs_root = root / "runs-root"
+    runs_root.mkdir()
+    shared_world = build_world(root)
+    configure(shared_world, observations=loose(shared_world["config"]["observations"].encode("utf-8")).decode("utf-8"))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.delenv(runs.RUNS_ENVIRONMENT, raising=False)
+        patch.setattr(runs, "RUNS_ROOT", runs_root)
+        result = accept(shared_world)
+    return shared_world, result
+
+
+def test_observation_files_store_the_canonical_form_in_their_own_directory(loose_observation_run):
+    world, result = loose_observation_run
     canonical = observation_bytes(suite_digest_of_world(world))
     digest = hashlib.sha256(canonical).hexdigest()
     observations = world["home"] / "projects" / PROJECT / "firmware-observations"
@@ -369,9 +416,8 @@ def suite_digest_of_world(world):
     return suite_digest(world["build"].parent)
 
 
-def test_each_scenario_lists_one_observation_digest_per_run(world):
-    configure(world, observations=loose(world["config"]["observations"].encode("utf-8")).decode("utf-8"))
-    result = accept(world)
+def test_each_scenario_lists_one_observation_digest_per_run(loose_observation_run):
+    world, result = loose_observation_run
     digest = hashlib.sha256(observation_bytes(suite_digest_of_world(world))).hexdigest()
     assert stored_record(world, result)["scenarios"][0]["observations_sha256"] == [digest] * 3
 
@@ -841,14 +887,3 @@ def test_the_shipped_suite_gives_each_run_one_control_intervention_naming_its_ac
     assert "run 1" in interventions["control-broker-restart-1"]
     assert "stop-broker (exit 0), start-broker (exit 0)" in interventions["control-broker-restart-1"]
     assert not any(re.fullmatch(r"control-broker-restart-\d+-\d+", key) for key in interventions)
-
-
-def test_the_observation_digest_the_record_lists_is_the_one_the_parser_gives(world, monkeypatch):
-    real_parse = observations.parse
-
-    def parse(data, *, scenario):
-        return dataclasses.replace(real_parse(data, scenario=scenario), digest="f" * 64)
-
-    monkeypatch.setattr(observations, "parse", parse)
-    result = accept(world)
-    assert stored_record(world, result)["scenarios"][0]["observations_sha256"] == ["f" * 64] * 3

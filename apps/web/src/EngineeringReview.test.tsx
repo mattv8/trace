@@ -142,7 +142,6 @@ describe('ReviewSummary', () => {
     expect(html).not.toContain('1 open')
     expect(html).toContain('id="checks-package-status" class="badge checks-summary-badge" data-status="fail"')
     expect(html).toContain('>submission<')
-    expect(html).not.toContain('checks-review-caveat')
   })
 
   it('announces the KiCad state once, outside the tabs', () => {

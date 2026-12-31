@@ -30,17 +30,6 @@ def project_names_for_test_stores(monkeypatch):
     monkeypatch.setattr(worker, "_project_names", project_names)
 
 
-def test_run_one_returns_false_when_queue_empty(tmp_path, monkeypatch):
-    class EmptyLedger:
-        root = tmp_path
-
-        def claim(self, origin, run_id, *, timeout):
-            assert origin == "local"
-
-    monkeypatch.setattr(runner, "ledger_for", lambda store, name: EmptyLedger())
-    assert run_one(object(), "project", "local", FakeBackend()) is False
-
-
 class Store:
     revision = "a" * 32
 

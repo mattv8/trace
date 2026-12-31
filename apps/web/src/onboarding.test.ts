@@ -51,6 +51,23 @@ test('generates transport-specific configurations for all clients', () => {
   }
 })
 
+test('generates structured OpenCode remote and local configurations', () => {
+  const guide = (transport: 'http' | 'stdio') => buildHarnessGuide({
+    clientId: 'opencode', transport, mcpUrl: 'https://example.test/mcp', browserOrigin: 'http://localhost:8300/',
+  })
+  expect(JSON.parse(guide('http').primarySnippet!)).toEqual({
+    $schema: 'https://opencode.ai/config.json',
+    mcp: { servers: { trace: { type: 'remote', url: 'https://example.test/mcp', oauth: false, headers: { Authorization: 'Bearer {env:TRACE_MCP_TOKEN}' } } } },
+  })
+  expect(JSON.parse(guide('stdio').primarySnippet!)).toEqual({
+    $schema: 'https://opencode.ai/config.json',
+    mcp: { servers: { trace: {
+      type: 'local', command: ['uv', 'run', '--directory', '/ABSOLUTE/PATH/TO/trace', '--frozen', 'tracecad', 'mcp'],
+      environment: { TRACE_HOME: '/ABSOLUTE/PATH/TO/trace/.trace', TRACE_URL: 'http://localhost:8300' },
+    } } },
+  })
+})
+
 test('sign-in guides exist only for supported HTTP clients and contain no credentials', () => {
   expect(HARNESS_CLIENTS.map(client => client.id)).toEqual(['claude-desktop', 'claude-code', 'cursor', 'chatgpt', 'cline', 'continue', 'opencode', 'codex'])
   expect(harnessClients(false).some(client => client.id === 'chatgpt')).toBe(false)

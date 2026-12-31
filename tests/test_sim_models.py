@@ -180,7 +180,7 @@ def test_active_polarity_and_native_parameters():
 ])
 def test_ideal_passive_characterization(kind, value, expected):
     manifest = models.resolve(component(value=value), {"model": kind, "pin_map": {"p": "1", "n": "2"}})
-    assert manifest["parameters"]["value"] == pytest.approx(expected)
+    assert manifest["parameters"]["value"] == pytest.approx(expected, rel=1e-6, abs=0)
     assert manifest["qualification_eligible"] is False
 
 
@@ -193,7 +193,7 @@ def test_ideal_passive_characterization(kind, value, expected):
 ])
 def test_design_values_use_engineering_units(kind, value, expected):
     manifest = models.resolve(component(value=value), {"model": kind, "pin_map": {"p": "1", "n": "2"}})
-    assert manifest["parameters"]["value"] == pytest.approx(expected)
+    assert manifest["parameters"]["value"] == pytest.approx(expected, rel=1e-6, abs=0)
 
 
 @pytest.mark.parametrize(("kind", "value"), [

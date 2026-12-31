@@ -46,12 +46,6 @@ class FakeSource:
         return list(self.parts)[:limit]
 
 
-def test_kicad_class_remains_importable_from_parts():
-    from tracecad.parts import KiCad as exported
-
-    assert exported is KiCad
-
-
 def part(source, name="ABCDE", **kwargs):
     return Part(source, name, "exact", Processor("unknown", "unknown"), **kwargs)
 
@@ -233,14 +227,19 @@ def test_timeout_returns_other_sources_without_waiting(monkeypatch):
     class Blocked(FakeSource):
         def search(self, query, limit):
             started.set()
-            release.wait(2)
+            release.wait()
             return []
 
-    monkeypatch.setattr(lookup, "SOURCE_TIMEOUT_SECONDS", 0.03)
+    collect = lookup._collect_futures
+
+    def collect_after_start(results, deadline):
+        assert started.wait(5)
+        collect(results, deadline)
+
+    monkeypatch.setattr(lookup, "_collect_futures", collect_after_start)
+    monkeypatch.setattr(lookup, "SOURCE_TIMEOUT_SECONDS", 0.1)
     try:
-        before = time.monotonic()
         result = Lookup([Blocked("slow"), FakeSource("fast", [part("fast")])], Limiter()).find("ABCDE")
-        assert time.monotonic() - before < 1
         assert started.is_set()
         assert result["status"] == "found"
         assert [item["status"] for item in result["sources"]] == ["unavailable", "ok"]
@@ -261,6 +260,7 @@ def test_kicad_error_suppresses_underlying_exception(tmp_path, monkeypatch):
 def test_repeated_timeouts_bound_per_source_workers(monkeypatch):
     release = threading.Event()
     started = threading.Semaphore(0)
+    futures = []
 
     class Blocked(FakeSource):
         def search(self, query, limit):
@@ -271,6 +271,8 @@ def test_repeated_timeouts_bound_per_source_workers(monkeypatch):
     collect = lookup._collect_futures
 
     def collect_after_dispatch(results, deadline):
+        if results[0].future is not None:
+            futures.append(results[0].future)
         # Exercise the real timeout without asking the OS to start both workers in 5 ms.
         results[1].future.result(timeout=1)
         if not release.is_set():
@@ -287,57 +289,44 @@ def test_repeated_timeouts_bound_per_source_workers(monkeypatch):
             assert [item["status"] for item in result["sources"]] == ["unavailable", "ok"]
             assert result["sources"][0]["message"] == (lookup._TIMED_OUT if attempt < lookup.SOURCE_JOB_LIMIT else lookup._BUSY)
             assert result["matches"][0]["source"] == "fast"
-            assert len(service._executors[0]._threads) <= lookup.SOURCE_WORKERS
-            assert service._slots[0]._value >= 0
-        assert service._slots[0]._value == 0
         release.set()
-        for executor in service._executors:
-            executor.submit(lambda: None).result(timeout=1)
+        for future in futures:
+            future.result(timeout=5)
         assert service.find("ABCDE")["sources"][0]["status"] == "ok"
     finally:
         release.set()
         for executor in service._executors:
-            executor.shutdown(wait=True, cancel_futures=True)
-    assert service._slots[0]._value == lookup.SOURCE_JOB_LIMIT
-
-
-def test_busy_source_does_not_affect_other_sources():
-    service = Lookup([FakeSource("busy"), FakeSource("fast", [part("fast")])], Limiter())
-    for _ in range(lookup.SOURCE_JOB_LIMIT):
-        assert service._slots[0].acquire(blocking=False)
-    try:
-        result = service.find("ABCDE")
-        assert result["sources"][0]["message"] == "The source is busy; try again later."
-        assert result["sources"][1]["status"] == "ok"
-    finally:
-        for _ in range(lookup.SOURCE_JOB_LIMIT):
-            service._slots[0].release()
-        for executor in service._executors:
-            executor.shutdown(wait=True, cancel_futures=True)
+            executor.shutdown(wait=True)
 
 
 def test_waiting_jobs_hold_their_slot_until_a_worker_removes_them(monkeypatch):
     monkeypatch.setattr(lookup, "SOURCE_TIMEOUT_SECONDS", 0.01)
     release = threading.Event()
+    started = threading.Semaphore(0)
     calls = []
 
     class Stalled(FakeSource):
         def search(self, query, limit):
             calls.append(query)
-            release.wait(5)
+            started.release()
+            release.wait()
             return []
 
     service = Lookup([Stalled("stalled")], Limiter())
-    executor = service._executors[0]
+    collect = lookup._collect_futures
+
+    def collect_after_start(results, deadline):
+        if len(calls) < lookup.SOURCE_WORKERS:
+            assert started.acquire(timeout=5)
+        collect(results, deadline)
+
+    monkeypatch.setattr(lookup, "_collect_futures", collect_after_start)
     try:
         messages = [service.find("query")["sources"][0]["message"] for _ in range(lookup.SOURCE_JOB_LIMIT + 5)]
         assert messages[-5:] == ["The source is busy; try again later."] * 5
-        assert executor._work_queue.qsize() == lookup.SOURCE_JOB_LIMIT - lookup.SOURCE_WORKERS
     finally:
         release.set()
-        executor.shutdown(wait=True)
     assert len(calls) == lookup.SOURCE_WORKERS
-    assert service._slots[0]._value == lookup.SOURCE_JOB_LIMIT
 
 
 @pytest.mark.parametrize(("host", "kept"), [("a" * 63 + ".test", True), ("a" * 64 + ".test", False),

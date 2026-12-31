@@ -216,6 +216,7 @@ def test_real_part_change_reopens_review_and_lists_changed_part(resolved_board):
     for identifier in ("engineering-review", "independent"):
         assert found[identifier].revision == first["revision"]
         assert found[identifier].changes.changed == [ref]
+    assert next(record for record in second["design"]["evidence"] if record["id"] == "engineering-review")["status"] == "open"
     assert next(record for record in second["design"]["evidence"] if record["id"] == "independent")["status"] == "resolved"
 
 

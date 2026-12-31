@@ -931,6 +931,21 @@ FAMILIES = (pulses, slow_edges, slow_and_fast, coinciding, three_inputs, moved_p
             pulled_outputs, partly_known_pads, chained_errors, late_answers, near_levels, resting_beside_a_level, clear_distances,
             opposite_errors, not_there_yet, errors_add_up, values_off, two_in_a_row, three_in_a_row,
             beside_a_level_from_the_start, in_one_loop_only, wavering_loops)
+SEED_IDS = {
+    pulses: "pulses", slow_edges: "slow_edges", slow_and_fast: "slow_and_fast", coinciding: "coinciding",
+    three_inputs: "three_inputs", moved_pairs: "moved_pairs", met_in_the_middle: "met_in_the_middle",
+    answered_in_between: "answered_in_between", nudged_before: "nudged_before", feedback: "feedback",
+    late_feedback: "late_feedback", power_and_enable: "power_and_enable", unsettled_starts: "unsettled_starts",
+    short_lows: "short_lows", last_moments: "last_moments", dented: "dented", unknown_pads: "unknown_pads",
+    leftover_charge: "leftover_charge", two_unknown_pads: "two_unknown_pads", unknown_until_an_edge: "unknown_until_an_edge",
+    close_outcomes: "close_outcomes", quick_edges: "quick_edges", pulled_outputs: "pulled_outputs",
+    partly_known_pads: "partly_known_pads", chained_errors: "chained_errors", late_answers: "late_answers",
+    near_levels: "near_levels", resting_beside_a_level: "resting_beside_a_level", clear_distances: "clear_distances",
+    opposite_errors: "opposite_errors", not_there_yet: "not_there_yet", errors_add_up: "errors_add_up",
+    values_off: "values_off", two_in_a_row: "two_in_a_row", three_in_a_row: "three_in_a_row",
+    beside_a_level_from_the_start: "beside_a_level_from_the_start", in_one_loop_only: "in_one_loop_only",
+    wavering_loops: "wavering_loops",
+}
 
 
 # The solver
@@ -1070,8 +1085,9 @@ def dissenters(check: Check, chips: list[Pads]) -> int:
 @cache
 def drawn(family: Callable[[Random], Case], number: int) -> Case:
     """A case whose check, as a rule, has another status for a few valid chips or solvers. Such a case has no closed verdict."""
-    draw = Random(f"{family.__name__}/{number}")
-    case = replace(family(draw), hysteresis=Random(f"{family.__name__}/{number}/points").choice([0.0, 0.0, 0.2, 0.5, 0.9]))
+    seed_id = SEED_IDS[family]
+    draw = Random(f"{seed_id}/{number}")
+    case = replace(family(draw), hysteresis=Random(f"{seed_id}/{number}/points").choice([0.0, 0.0, 0.2, 0.5, 0.9]))
     if draw.random() < case.solver_errs:
         case = as_solved(draw, case)
     if case.check:
@@ -1341,10 +1357,10 @@ def test_no_valid_chip_contradicts_a_verdict(family):
         corner = verdict(case)
         if number < 4 and corner["status"] == "closed":
             baseline_closed.add(number)
-        if family.__name__ == "late_feedback" and number == 2:
+        if SEED_IDS[family] == "late_feedback" and number == 2:
             assert corner["status"] == "closed", corner["reasons"]
             assert corner["reasons"] == []
-        judge(tally, f"{family.__name__}/{number}", case, corner, Random(number))
+        judge(tally, f"{SEED_IDS[family]}/{number}", case, corner, Random(number))
     print(family.__name__, tally)
     assert not tally.wrong and not tally.changed, str(tally)
     assert not tally.unsaid and not tally.needless, str(tally)
@@ -1354,7 +1370,7 @@ def test_no_valid_chip_contradicts_a_verdict(family):
                     "power_and_enable": {1}, "last_moments": {3}, "pulled_outputs": {0, 3},
                     "late_answers": {3}, "clear_distances": {0, 1, 2, 3}}
         # These closed before events were matched by cause. A closed result may be gained, never lost.
-        assert baseline.get(family.__name__, set()) <= baseline_closed
+        assert baseline.get(SEED_IDS[family], set()) <= baseline_closed
 
 
 def test_two_chips_that_were_written_apart_do_the_same():

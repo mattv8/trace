@@ -98,9 +98,73 @@ def test_explicit_targets_and_ignore_flags_respect_shards(project):
     assert all("test_a.py" not in item for item in kept)
 
 
+def _backend_job_block(text: str) -> list[str]:
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if line == "  backend:")
+    end = next(
+        (i for i in range(start + 1, len(lines)) if lines[i] and not lines[i].startswith("    ") and not lines[i].lstrip().startswith("#")),
+        len(lines),
+    )
+    return lines[start + 1 : end]
+
+
+def _backend_steps(block: list[str]) -> list[dict[str, str]]:
+    start = next(i for i, line in enumerate(block) if line == "    steps:")
+    steps: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+    active_key: str | None = None
+    for line in block[start + 1 :]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent <= 4:
+            break
+        if line.startswith("      - "):
+            current = {}
+            steps.append(current)
+            active_key = None
+            rest = line[8:]
+            if ":" in rest:
+                key, val = rest.split(":", 1)
+                current[key.strip()] = val.strip()
+                active_key = key.strip() if val.strip() in {"|", ">", "|-", ">-"} else None
+        elif current is not None and indent == 8 and ":" in line:
+            key, val = line.strip().split(":", 1)
+            current[key.strip()] = val.strip()
+            active_key = key.strip() if val.strip() in {"|", ">", "|-", ">-"} else None
+        elif current is not None and active_key is not None and indent > 8:
+            current[active_key] = f"{current[active_key]}\n{line.strip()}"
+    return steps
+
+
+def _runs_sharded_pytest(script):
+    shard = "--shard ${{ matrix.shard }}/${{ strategy.job-total }}"
+    return any(line.startswith("uv run pytest ") and shard in line
+               for raw in script.splitlines() if (line := raw.strip()) and not line.startswith("#"))
+
+
+@pytest.mark.parametrize("script", [
+    "# uv run pytest --shard ${{ matrix.shard }}/${{ strategy.job-total }}",
+    "echo uv run pytest --shard ${{ matrix.shard }}/${{ strategy.job-total }}",
+])
+def test_sharded_pytest_must_be_an_executable_command(script):
+    assert not _runs_sharded_pytest(script)
+
+
 def test_ci_runs_every_part():
     """A repeated or forgotten number in the list would lose a part without a failing job."""
-    backend = re.search(r"^  backend:\n(.*?)^  \w", WORKFLOW.read_text(), re.DOTALL | re.MULTILINE)[1]
-    parts = [int(number) for number in re.search(r"shard: \[([\d, ]+)\]", backend)[1].split(",")]
+    block = _backend_job_block(WORKFLOW.read_text())
+    job_keys = {line.strip().split(":", 1)[0] for line in block if line.startswith("    ") and not line.startswith("     ") and ":" in line}
+    assert "if" not in job_keys
+    text = "\n".join(block)
+    flow = re.search(r"^\s+shard:\s*\[([^\]]+)\]", text, re.MULTILINE)
+    if flow is not None:
+        parts = [int(number.strip()) for number in flow[1].split(",")]
+    else:
+        shard_block = re.search(r"^\s+shard:\n((?:\s+-\s*\d+\n?)+)", text, re.MULTILINE)
+        assert shard_block is not None
+        parts = [int(match) for match in re.findall(r"-\s*(\d+)", shard_block[1])]
     assert parts == list(range(1, len(parts) + 1))
-    assert "uv run pytest --shard ${{ matrix.shard }}/${{ strategy.job-total }}" in backend
+    steps = [step for step in _backend_steps(block) if _runs_sharded_pytest(step.get("run", ""))]
+    assert len(steps) == 1
+    assert "if" not in steps[0]

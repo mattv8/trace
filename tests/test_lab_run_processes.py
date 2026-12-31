@@ -1,6 +1,7 @@
 """Lab runs of several processes on one store: Stop and more time from outside, and what is found after kill -9."""
 
 import json
+import select
 import signal
 import subprocess
 import sys
@@ -32,7 +33,13 @@ def program(store):
         process = subprocess.Popen([sys.executable, str(SCRIPT), str(store.root), store.revision, killed_at, kind],
                                    stdout=subprocess.PIPE, text=True)
         started.append(process)
-        return process, process.stdout.readline().strip()
+        ready, _, _ = select.select([process.stdout], [], [], 30)
+        assert ready, "child did not report its run ID within 30 seconds"
+        line = process.stdout.readline()
+        assert line or killed_at == "after the take-over", (
+            f"child exited before reporting its run ID (returncode={process.poll()})"
+        )
+        return process, line.strip()
 
     yield start
     for process in started:
@@ -132,17 +139,24 @@ def test_two_settlers_do_the_steps_once(store, program, monkeypatch):
     monkeypatch.setattr(field_store, "follow", lambda *_: (steps.append("follow"), time.sleep(0.1)))
     row = rows.read(store, NAME, "id = ?", (run_id,))[0]
     owners = [rows.Owner(store) for _ in range(4)]
-    together = threading.Barrier(4)
+    together = threading.Barrier(4, timeout=30)
 
     def settle(owner):
         together.wait()
         ending.settle(store, NAME, row, owner.id, lambda *_: steps.append("usage"), lambda: False)
 
     threads = [threading.Thread(target=settle, args=(owner,)) for owner in owners]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert all(not thread.is_alive() for thread in threads), "settlers did not finish"
+    finally:
+        together.abort()
+        for thread in threads:
+            if thread.ident is not None:
+                thread.join(timeout=30)
     assert steps == ["record", "follow"]
     assert rows.read(store, NAME, "id = ?", (run_id,))[0]["state"] == "done"
 

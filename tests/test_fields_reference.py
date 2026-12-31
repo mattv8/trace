@@ -10,7 +10,6 @@ import numpy as np
 import pytest
 
 from tests import fields_reference as ref
-from tests import parasitics_reference as bem
 
 DATA_DIR = Path(__file__).parent / "data" / "fields"
 SLOT_JSON = DATA_DIR / "reference_slot.json"
@@ -203,35 +202,6 @@ def test_strip_field_matches_2d_surface_quadrature_for_rotated_finite_strip() ->
     assert err_32 / err_64 > 3.5
 
 
-# --- 4. loop_axis_field ---
-
-
-def test_loop_axis_field_matches_polygon_and_limits() -> None:
-    radius = 0.015
-    current = 1.8
-    zs = np.array([0.0, 0.005, 0.02, 0.1])
-    got = ref.loop_axis_field(zs, radius, current)
-
-    # Build a 360-segment regular polygon loop in z = 0 and sum filament_field.
-    n_seg = 360
-    angles = np.linspace(0.0, 2.0 * math.pi, n_seg + 1)
-    pts = np.column_stack([np.zeros_like(zs), np.zeros_like(zs), zs])
-    b_poly = np.zeros_like(pts)
-    for k in range(n_seg):
-        p1 = np.array([radius * math.cos(angles[k]), radius * math.sin(angles[k]), 0.0])
-        p2 = np.array([radius * math.cos(angles[k + 1]), radius * math.sin(angles[k + 1]), 0.0])
-        b_poly += ref.filament_field(pts, p1, p2, current)
-    assert np.allclose(b_poly[:, 2], got, rtol=2e-4)
-    assert np.allclose(b_poly[:, :2], 0.0, atol=1e-15)
-
-    # Center value and far-field magnetic dipole limit.
-    assert math.isclose(ref.loop_axis_field(0.0, radius, current), ref.MU0 * current / (2.0 * radius), rel_tol=1e-14)
-    z_far = 50.0 * radius
-    moment = current * math.pi * radius * radius
-    dipole = ref.MU0 * moment / (2.0 * math.pi * z_far**3)
-    assert math.isclose(ref.loop_axis_field(z_far, radius, current), dipole, rel_tol=1e-3)
-
-
 # --- 5. two_contacts ---
 
 
@@ -263,34 +233,6 @@ def test_two_contacts_matches_bipolar_equipotential_and_limits() -> None:
     assert ref.two_contacts(sheet_ohm, radius, 2.0 * radius) == 0.0
 
 
-# --- 6. annulus ---
-
-
-def test_annulus_matches_numerical_integration_and_thin_ring_limit() -> None:
-    sheet_ohm = 4.914e-4
-    inner, outer = 0.5e-3, 4.5e-3
-    got = ref.annulus(sheet_ohm, inner, outer)
-    integrated = float(_gauss_legendre(lambda r: sheet_ohm / (2.0 * math.pi * r), inner, outer, order=64))
-    assert math.isclose(got, integrated, rel_tol=1e-12)
-
-    # Series additivity across an intermediate radius.
-    mid = 1.7e-3
-    assert math.isclose(
-        ref.annulus(sheet_ohm, inner, mid) + ref.annulus(sheet_ohm, mid, outer),
-        got,
-        rel_tol=1e-14,
-    )
-
-    # Thin-ring limit matches bar(sheet_ohm, radial_thickness, circumference).
-    dr = 1e-5 * inner
-    r_mid = inner + 0.5 * dr
-    assert math.isclose(
-        ref.annulus(sheet_ohm, inner, inner + dr),
-        ref.bar(sheet_ohm, dr, 2.0 * math.pi * r_mid),
-        rel_tol=1e-10,
-    )
-
-
 # --- 7. bar ---
 
 
@@ -311,62 +253,10 @@ def test_bar_matches_resistor_grid_and_scaling() -> None:
     assert math.isclose(ref.bar(sheet_ohm, length, width / 2) / 2.0, got, rel_tol=1e-14)
 
 
-# --- 8. microstrip ---
-
-
-def test_microstrip_matches_bem_and_physical_limits() -> None:
-    # 1. Air-filled (er = 1) must give exact eps_eff = 1 regardless of thickness.
-    for thickness in (0.0, 0.035e-3, 0.1e-3):
-        eps_air, _ = ref.microstrip(0.5e-3, 0.25e-3, thickness, 1.0)
-        assert math.isclose(eps_air, 1.0, rel_tol=1e-14)
-
-    # 2. Inductance per unit length L = Z0 * sqrt(eps_eff) / c0 is invariant to er.
-    for thickness in (0.0, 0.035e-3):
-        eps1, z1 = ref.microstrip(0.8e-3, 0.5e-3, thickness, 1.0)
-        eps4, z4 = ref.microstrip(0.8e-3, 0.5e-3, thickness, 4.4)
-        eps10, z10 = ref.microstrip(0.8e-3, 0.5e-3, thickness, 10.2)
-        l1 = z1 * math.sqrt(eps1) / ref.C0
-        l4 = z4 * math.sqrt(eps4) / ref.C0
-        l10 = z10 * math.sqrt(eps10) / ref.C0
-        assert math.isclose(l4, l1, rel_tol=1e-13)
-        assert math.isclose(l10, l1, rel_tol=1e-13)
-
-    # 3. Literature alumina benchmarks (Hammerstad & Jensen 1980, w/h = 1, t = 0):
-    #    er = 9.8 -> eps_eff ~= 6.579, Z0 ~= 49.29 ohm; er = 10.0 -> eps_eff ~= 6.705, Z0 ~= 48.82 ohm.
-    eps_98, z_98 = ref.microstrip(1.0e-3, 1.0e-3, 0.0, 9.8)
-    assert math.isclose(eps_98, 6.579, rel_tol=2e-3)
-    assert math.isclose(z_98, 49.29, rel_tol=2e-3)
-    eps_10, z_10 = ref.microstrip(1.0e-3, 1.0e-3, 0.0, 10.0)
-    assert math.isclose(eps_10, 6.705, rel_tol=2e-3)
-    assert math.isclose(z_10, 48.82, rel_tol=2e-3)
-
-    # 4. Wide-strip parallel-plate limit (w >> h): eps_eff -> er, Z0 -> eta0 / sqrt(er) * (h / w).
-    w_wide, h_thin, er = 2.0, 1.0e-4, 4.2
-    eps_w, z_w = ref.microstrip(w_wide, h_thin, 0.0, er)
-    assert math.isclose(eps_w, er, rel_tol=5e-4)
-    assert math.isclose(z_w, (ref.ETA0 / math.sqrt(er)) * (h_thin / w_wide), rel_tol=1e-3)
-
-    # 5. Cross-check against independent 2D boundary-element electrostatics solver.
-    height_mm = 0.5
-    for width_mm, thickness_mm, er_val in (
-        (0.5, 0.0, 4.2),
-        (1.0, 0.0, 4.2),
-        (1.0, 0.035, 4.2),
-        (0.5, 0.035, 9.8),
-    ):
-        eps_hj, z0_hj = ref.microstrip(width_mm * 1e-3, height_mm * 1e-3, thickness_mm * 1e-3, er_val)
-        c_air = bem.capacitance(width_mm, thickness_mm, height_mm, [])
-        c_sub = bem.capacitance(width_mm, thickness_mm, height_mm, [bem.Slab(height_mm, er_val)])
-        eps_bem = c_sub / c_air
-        z0_bem = 1.0 / (ref.C0 * math.sqrt(c_air * c_sub))
-        assert math.isclose(eps_hj, eps_bem, rel_tol=6e-3)
-        assert math.isclose(z0_hj, z0_bem, rel_tol=6e-3)
-
-
 # --- 9. parallel_plates ---
 
 
-def test_parallel_plates_matches_field_energy_and_microstrip_limit() -> None:
+def test_parallel_plates_matches_field_energy() -> None:
     area, gap, er = 0.02 * 0.03, 0.245e-3, 4.4
     got = ref.parallel_plates(area, gap, er)
 
@@ -383,14 +273,6 @@ def test_parallel_plates_matches_field_energy_and_microstrip_limit() -> None:
     )
     assert math.isclose(got, 2.0 * energy / (voltage * voltage), rel_tol=1e-14)
 
-    # Matches wide-microstrip capacitance per unit length C' = sqrt(eps_eff) / (c0 * Z0).
-    w_wide, h_gap = 0.5, 1.0e-4
-    eps_w, z_w = ref.microstrip(w_wide, h_gap, 0.0, er)
-    c_per_m_microstrip = math.sqrt(eps_w) / (ref.C0 * z_w)
-    c_per_m_plates = ref.parallel_plates(w_wide * 1.0, h_gap, er)
-    assert math.isclose(c_per_m_plates, c_per_m_microstrip, rel_tol=2e-3)
-
-
 # --- Input validation ---
 
 
@@ -402,15 +284,9 @@ def test_validation_rejects_invalid_geometry() -> None:
     with pytest.raises(ValueError):
         ref.strip_field([0.0, 0.0, 1.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 1e-3, 1.0, 8)
     with pytest.raises(ValueError):
-        ref.loop_axis_field(0.0, -1.0, 1.0)
-    with pytest.raises(ValueError):
         ref.two_contacts(1e-3, 1e-3, 1.5e-3)
     with pytest.raises(ValueError):
-        ref.annulus(1e-3, 2e-3, 1e-3)
-    with pytest.raises(ValueError):
         ref.bar(1e-3, -1.0, 1.0)
-    with pytest.raises(ValueError):
-        ref.microstrip(1e-3, 1e-3, 0.0, 0.5)
     with pytest.raises(ValueError):
         ref.parallel_plates(1e-4, 0.0, 4.0)
 

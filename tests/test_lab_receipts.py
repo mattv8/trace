@@ -55,10 +55,15 @@ def test_reconcile_replays_after_ack_failure(tmp_path, account, monkeypatch):
 def test_outage_preserves_receipt_and_wrong_project_does_not_close(tmp_path, account):
     from tracecad.identity.accounting import open_usage
     from tracecad.identity.context import bind
-    from tracecad.identity.db import connect
+    from tracecad.identity.db import connect, now
     from tracecad.lab_runs import receipts
 
     store, path = _store(tmp_path, "other")
+    with connect(account.db, write=True) as db:
+        db.execute(
+            "INSERT INTO projects (id,slug,owner_id,state,created_at,updated_at) VALUES (%s,%s,%s,'active',%s,%s)",
+            ("other-id", "other", account.user_id, now(), now()),
+        )
     with bind(account):
         usage = open_usage("project", "lab")
     with sqlite3.connect(path) as db:
@@ -66,6 +71,7 @@ def test_outage_preserves_receipt_and_wrong_project_does_not_close(tmp_path, acc
     receipts.reconcile(store, "postgresql://postgres@127.0.0.1:1/missing")
     assert receipts.pending(store, "other") == {usage.job_id}
     receipts.reconcile(store, account.db)
+    assert receipts.pending(store, "other") == {usage.job_id}
     with connect(account.db) as db:
         assert db.execute("SELECT status FROM job_usage WHERE job_id=%s", (usage.job_id,)).fetchone()["status"] == "running"
 

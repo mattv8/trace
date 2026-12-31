@@ -25,10 +25,15 @@ pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ng
 FORMS = pytest.mark.parametrize("form", ["averaged", "switching"])
 
 
+@pytest.fixture(scope="module")
+def grounded_waveforms():
+    return {}
+
+
 @FORMS
 @pytest.mark.parametrize("converter", [GENERIC, REGULATOR], ids=["12-1.8V", "24-5V"])
 @pytest.mark.parametrize("volts", [0.25, 0.5, -0.5, 1.0, -12.0, 48.0])
-def test_the_potential_of_the_return_does_not_matter(form, converter, volts):
+def test_the_potential_of_the_return_does_not_matter(form, converter, volts, grounded_waveforms):
     period, load = converter.period, 0.5 * converter.rated_a
     bench = {"analysis": "tran", "duration_s": 150 * period, "probes": PROBES, "sources": [converter.supply()],
              "loads": [load_step(converter, load, 2 * load, 60 * period, 1.0)]}
@@ -37,7 +42,10 @@ def test_the_potential_of_the_return_does_not_matter(form, converter, volts):
     else:
         circuit = design(switching(converter, load), {
             **bench, "step_s": period / 50, "initial_v": {"RAIL": converter.output_v}})
-    grounded, raised = waveforms(circuit), waveforms(raised_return(circuit, volts))
+    key = (form, id(converter))
+    if key not in grounded_waveforms:
+        grounded_waveforms[key] = waveforms(circuit)
+    grounded, raised = grounded_waveforms[key], waveforms(raised_return(circuit, volts))
     for name in ("output", "inductor"):
         moments = np.linspace(period, 149 * period, 400)
         expected, found = (np.interp(moments, wave["x"], wave[name]) for wave in (grounded, raised))

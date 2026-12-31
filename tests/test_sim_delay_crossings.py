@@ -3,6 +3,18 @@ import pytest
 from tracecad.sim.bench import evaluate
 
 
+def test_delay_selects_shorter_later_pair():
+    wave = {"axis": "s", "x": [0, 1, 2, 3, 4, 5], "traces": [
+        {"name": "ref", "values": [0, 1, 0, 0, 1, 0]},
+        {"name": "v", "values": [0, 0, 1, 0, 0, 2]},
+    ]}
+    assertion = {"id": "a", "probe": "v", "reference": "ref", "metric": "delay",
+                 "threshold": 0.5, "maximum": 1}
+    result = evaluate({"analysis": "tran", "assertions": [assertion]}, wave, [])[0]
+    assert result["status"] == "pass"
+    assert result["value"] == pytest.approx(0.75)
+
+
 def test_delay_reports_effective_crossings_and_window():
     assertion = {"id": "a", "probe": "v", "reference": "ref", "metric": "delay",
                  "threshold": 0.0, "minimum": 0, "start": 0.25, "stop": 2.5}

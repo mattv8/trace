@@ -118,6 +118,8 @@ def test_budget_batch_eviction_is_terminal_and_retains_error(project, run, tmp_p
     assert final["status"] == "completed", final
     assert final["counts"]["evicted"] == 10
     assert all(case["has_summary"] and case["error_pct"] == 4.25 for case in final["cases"])
+    assert {case["state"] for case in final["cases"]} == {"ready", "evicted"}
+    assert all(case["scope"] is None for case in final["cases"])
     assert field_batch.advance(project, NAME) == 0
 
 
@@ -134,9 +136,13 @@ def test_budget_batch_explicit_resume_requeues_stopped_item(project, run):  # no
 
 def test_budget_batch_rejects_invalid_inputs(project, run):  # noqa: F811
     result = run()
-    for results in ([], [result, result], ["invalid"], [result] * 65):
+    for results in ([], ["invalid"]):
         with pytest.raises(ValueError):
             field_batch.submit_or_resume(project, NAME, results)
+    with pytest.raises(ValueError, match="results must be unique"):
+        field_batch.submit_or_resume(project, NAME, [result, result])
+    with pytest.raises(ValueError, match="results must contain 1 to 64"):
+        field_batch.submit_or_resume(project, NAME, [f"{index:064x}" for index in range(65)])
     with pytest.raises(ValueError):
         field_batch.submit_or_resume(project, NAME, [result], options=[])
     with pytest.raises(ValueError):
@@ -347,6 +353,7 @@ def test_completed_item_that_is_evicted_stays_evicted_on_resume(project, run, mo
     resumed = field_batch.submit_or_resume(project, NAME, batch_id=batch["id"])
     assert resumed["counts"]["evicted"] == 1
     assert resumed["counts"]["waiting"] == 0
+    assert resumed["cases"][0] == seen["cases"][0]
     assert not lane.run_once()
     assert field_store.state(project, NAME, first)["state"] == "evicted"
 
@@ -356,7 +363,7 @@ def test_budget_unstarted_batch_records_survive_pruning_with_zero_reruns(project
     monkeypatch.setenv("FIELD_RUNS", str(calls))
     results = [run() for _ in range(11)]
     spare = run()
-    for result in [spare, *results]:  # The newest record always stays, so the spare is not the newest.
+    for result in [*results, spare]:
         field_store.keep_record(project, NAME, result, field_calculation.left_record(tmp_path / result))
     for result in [*results[8:], spare]:
         field_store.stop(project, NAME, result, None)  # Their fields wait for a slot or nothing at all.
@@ -364,12 +371,17 @@ def test_budget_unstarted_batch_records_survive_pruning_with_zero_reruns(project
     total = sum(path.stat().st_size for path in records.glob("*") if path.is_file())
     spare_size = sum(path.stat().st_size for path in records.glob(f"{spare}.*"))
     monkeypatch.setattr(field_store, "HANDOVER_SECONDS", 0)
-    monkeypatch.setattr(field_store, "MAX_RECORD_BYTES", total - spare_size)  # Exactly what the batch needs fits.
+    batch = field_batch.submit_or_resume(project, NAME, results)
+    assert batch["counts"]["queued_for_slot"] == 3
+    # Keep a still newer record so the spare is not protected as the newest.
+    newest = run()
+    field_store.stop(project, NAME, newest, None)
+    field_store.keep_record(project, NAME, newest, field_calculation.left_record(tmp_path / newest))
+    newest_size = sum(path.stat().st_size for path in records.glob(f"{newest}.*"))
+    monkeypatch.setattr(field_store, "MAX_RECORD_BYTES", total - spare_size + newest_size)
     field_store.prune(project, NAME)
     assert not (records / f"{spare}.raw").exists()
     assert all((records / f"{result}.raw").exists() for result in results)
-    batch = field_batch.submit_or_resume(project, NAME, results)
-    assert batch["counts"]["queued_for_slot"] == 3
     lane = field_jobs.FieldLane(project)
     for _ in range(11):
         assert lane.run_once()

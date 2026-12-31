@@ -7,7 +7,7 @@ import pytest
 from tracecad import pintrace
 from tracecad.esp32 import netjudge, netrun, suite, tap
 
-SOURCE = Path("tests/data/network_suite")
+SOURCE = Path(__file__).resolve().parent / "data" / "network_suite"
 DRIVER = "d" * 64
 
 
@@ -173,6 +173,13 @@ def test_two_boots_accepts_firmware_restart_group(loaded):
     ])
     runs = [run(loaded, n, decoded=trace, ap_handshake_ns=[40]) for n in range(3)]
     assert checks(netjudge.evaluate(loaded, "hello", runs, driver_sha256=DRIVER))["resets"].status == "pass"
+
+
+@pytest.mark.parametrize(("moment", "status"), [(30, "fail"), (31, "fail"), (32, "pass")])
+def test_handshake_must_follow_last_reset(loaded, moment, status):
+    reset = pintrace.ResetEvent(t_ns=31, scope="app-cpu", cause="SW_CPU", injected_by="firmware")
+    verdict = netjudge._handshake(run(loaded, 1, decoded=decoded([reset]), ap_handshake_ns=[moment]))
+    assert verdict[0] == status
 
 
 def test_first_missing_trace_is_not_replaced_by_later_run(loaded):

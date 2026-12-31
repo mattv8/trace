@@ -1,7 +1,9 @@
 import fcntl
 import os
+import select
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -66,10 +68,21 @@ def test_lock_is_released_when_the_holder_process_dies(tmp_path):
     process = subprocess.Popen([sys.executable, "-c", code, str(tmp_path)], stdout=subprocess.PIPE, text=True,
                                env={**os.environ, "PYTHONPATH": os.getcwd()})
     try:
-        assert process.stdout.readline().strip() == "held"
+        deadline = time.monotonic() + 10
+        output = bytearray()
+        while b"\n" not in output:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0 and select.select([process.stdout], [], [], remaining)[0], (
+                f"worker did not announce readiness: output={bytes(output)!r}, exit={process.poll()}"
+            )
+            chunk = os.read(process.stdout.fileno(), 4096)
+            assert chunk, f"worker exited before readiness: output={bytes(output)!r}, exit={process.poll()}"
+            output.extend(chunk)
+        assert bytes(output).strip() == b"held"
         assert presence.available(tmp_path, "hosted") is True
         process.kill()
         process.wait(timeout=10)
+        process.stdout.close()
         assert presence.available(tmp_path, "hosted") is False
     finally:
         process.kill()

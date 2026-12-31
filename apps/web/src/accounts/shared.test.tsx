@@ -1,7 +1,7 @@
 import { createElement, type ReactElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test, vi } from 'vitest'
-import { ConfirmAction, CopyButton, InlineConfirm, PageShell, Panel, ResourceStatus, SecretBanner, formatDate, formatTime } from './shared'
+import { ConfirmAction, CopyButton, InlineConfirm, PageShell, Panel, ResourceStatus, SecretBanner, formatTime } from './shared'
 
 test('page and panel expose labelled, focusable headings and panel errors', () => {
   const html = renderToStaticMarkup(createElement(PageShell, {
@@ -42,12 +42,8 @@ test('secret and confirmation expose their initial controls', () => {
   expect(confirmation).not.toContain('Access ends.')
 })
 
-test('dates use localized short dates and times without seconds', () => {
-  const seconds = 1_800_000_000
-  const date = new Date(seconds * 1000)
+test('a missing time is never', () => {
   expect(formatTime(null)).toBe('Never')
-  expect(formatDate(seconds)).toBe(new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric' }).format(date))
-  expect(formatTime(seconds)).toBe(new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(date))
 })
 
 test('copy and inline confirmation expose customizable controls', () => {

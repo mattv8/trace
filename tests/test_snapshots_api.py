@@ -28,6 +28,7 @@ def test_snapshot_authentication_cas_and_body_limit():
     assert client.post("/api/snapshots", json={**payload, "expected": "next"}, headers=headers).status_code == 200
     assert client.post("/api/snapshots", content=b"x" * (1024 * 1024 + 1), headers=headers).status_code == 413
     assert client.post("/api/snapshots", json={"design": {}, "expected": 4}, headers=headers).status_code == 400
+    assert client.post("/api/snapshots", content=b'{"design":', headers=headers).status_code == 400
     local = TestClient(create_app(store, None), base_url="http://localhost")
     assert local.post("/api/snapshots", json=payload).status_code == 404
     empty = TestClient(create_app(store, ""), base_url="http://localhost")
@@ -54,5 +55,8 @@ def test_snapshot_uses_real_store_validation_and_cas(tmp_path, monkeypatch):
     assert client.post("/api/snapshots", json=payload, headers=headers).status_code == 409
     invalid = {"design": {"name": "demo", "invalid": True}, "expected": revision}
     assert client.post("/api/snapshots", json=invalid, headers=headers).status_code == 400
-    assert client.get("/api/projects/demo", headers=headers).json()["revision"] == revision
+    assert client.post("/api/snapshots", content=b'{"design":', headers=headers).status_code == 400
+    unchanged = client.get("/api/projects/demo", headers=headers).json()
+    assert unchanged["revision"] == revision
+    assert unchanged["history"] == [revision]
     assert client.post("/api/snapshots", json={**payload, "expected": revision}, headers=headers).status_code == 200

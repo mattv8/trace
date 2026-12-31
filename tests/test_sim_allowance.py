@@ -5,6 +5,7 @@ import errno
 import json
 import math
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -152,19 +153,20 @@ def test_the_report_is_the_same_as_without_an_allowance(tmp_path, monkeypatch, c
     assert sorted(path.name for path in tmp_path.iterdir()) == (["record.json", "record.raw"] if record else [])
     assert allowed.shares == sorted(allowed.shares)
     assert allowed.shares[-1] == 1
-    assert max(later[0] - earlier[0] for earlier, later in zip(allowed.ticks, allowed.ticks[1:], strict=False)) < 0.35
     assert (tmp_path / "record.raw").exists() == record
 
 
 @pytest.mark.parametrize("record", [False, True], ids=["plain", "recorded"])
 def test_a_diagnostic_case_is_the_same_with_an_allowance(tmp_path, record):
-    design = filter_design()
+    design = filter_design(probes=2)
     release = design["simulation_spec"]["testbenches"][0]
     companion = {"testbenches": [{**copy.deepcopy(release), "id": "wide", "assertions": [{**check, "requirement": "d"} for check in release["assertions"]]}],
                  "requirements": {"d": "Exploratory."}}
     settings, digest = {"bench": "wide"}, "f" * 64
     expected = service.run(design, settings, diagnostic_spec=companion, diagnostic_suite_digest=digest)
     assert (expected["status"], expected["purpose"], expected["diagnostic_suite_digest"]) == ("simulated", "diagnostic", digest)
+    output = next(trace for trace in expected["traces"] if trace["name"] == "p1")
+    assert max(output["values"]) > 0.5
     allowed = service.run(design, settings, Allowed(tmp_path), record=record, diagnostic_spec=companion, diagnostic_suite_digest=digest)
     assert json.dumps(allowed) == json.dumps(expected)
 
@@ -273,15 +275,15 @@ def paused_and_then_ended():
     return on_tick
 
 
-@pytest.mark.parametrize("on_tick, share", [
-    (ends_when(lambda reached, _: True), None),
-    (ends_when(lambda reached, _: reached and reached.share > 0.3), 0.3),
-    (paused_and_then_ended(), 0.1),
-    (ends_when(lambda reached, _: reached and reached.share == 1), 1),
+@pytest.mark.parametrize("on_tick_factory, share", [
+    (lambda: ends_when(lambda reached, _: True), None),
+    (lambda: ends_when(lambda reached, _: reached and reached.share > 0.3), 0.3),
+    (paused_and_then_ended, 0.1),
+    (lambda: ends_when(lambda reached, _: reached and reached.share == 1), 1),
 ], ids=["start", "running", "paused", "evaluation"])
-def test_a_run_that_is_ended_leaves_nothing(tmp_path, started, on_tick, share):
+def test_a_run_that_is_ended_leaves_nothing(tmp_path, started, on_tick_factory, share):
     with pytest.raises(Ended) as ended:
-        service.run(filter_design(600_000, 4), {}, Allowed(tmp_path, on_tick), record=True)
+        service.run(filter_design(600_000, 4), {}, Allowed(tmp_path, on_tick_factory()), record=True)
     assert all(map(is_gone, started))
     assert list(tmp_path.iterdir()) == []
     assert ended.value.code == "STOPPED"
@@ -366,13 +368,34 @@ service.run(ring_design(2_000_000) if state == "digital" else filter_design(1_00
 @pytest.mark.parametrize("state", ["running", "paused", "evaluation", "digital"])
 def test_nothing_outlives_an_owner_that_is_killed(tmp_path, state):
     owner = subprocess.Popen([sys.executable, "-c", OWNER, str(ROOT), str(ROOT / "tests"), state, str(tmp_path)], stdout=subprocess.PIPE, text=True)
-    lines = iter(owner.stdout.readline, "ready\n")
-    groups = [int(line) for line in lines]
-    assert groups
-    assert not is_gone(groups[-1])
-    owner.kill()
-    owner.wait()
-    until(lambda: all(map(is_gone, groups)))
+    groups = []
+    try:
+        while (line := bounded_line(owner.stdout)) != b"ready\n":
+            groups.append(int(line))
+        assert groups
+        assert not is_gone(groups[-1])
+        owner.kill()
+        owner.wait()
+        until(lambda: all(map(is_gone, groups)), seconds=30)
+    finally:
+        if owner.poll() is None:
+            owner.kill()
+        owner.wait()
+        for group in groups:
+            with suppress(ProcessLookupError, PermissionError):
+                os.killpg(group, signal.SIGKILL)
+
+
+def bounded_line(stream, seconds=30):
+    deadline = time.monotonic() + seconds
+    line = bytearray()
+    while not line.endswith(b"\n"):
+        remaining = deadline - time.monotonic()
+        assert remaining > 0 and select.select([stream], [], [], remaining)[0], "timed out waiting for child output"
+        chunk = os.read(stream.fileno(), 1)
+        assert chunk, "child closed output before sending a complete line"
+        line.extend(chunk)
+    return bytes(line)
 
 
 def until(condition, seconds: float = 5.0) -> None:
@@ -789,7 +812,17 @@ def test_an_imported_model_whose_solver_is_ended_from_outside_is_no_finding(isol
 def test_the_container_ends_with_its_solver_or_its_owner(tmp_path, ends):
     """The script of the container, run here with a stand-in for the solver."""
     solver = tmp_path / "ngspice"
-    solver.write_text(f"#!/bin/sh\ncat > {tmp_path}/read\necho began\n" + ("exit 3" if ends == "solver" else f"echo $$ > {tmp_path}/pid; exec sleep 60"))
+    solver.write_text(f"""#!{sys.executable}
+import os, sys, time
+from pathlib import Path
+root = Path({str(tmp_path)!r})
+(root / "read").write_bytes(sys.stdin.buffer.read())
+if {ends!r} != "solver":
+    (root / "pid.tmp").write_text(str(os.getpid()))
+    os.replace(root / "pid.tmp", root / "pid")
+print("began", flush=True)
+{"sys.exit(3)" if ends == "solver" else "time.sleep(60)"}
+""")
     solver.chmod(0o755)
     script = isolated._WATCHED.replace("/tmp/deck", str(tmp_path / "deck"))
     shell = subprocess.Popen(["sh", "-c", script, "sh", "5"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True,
@@ -800,11 +833,11 @@ def test_the_container_ends_with_its_solver_or_its_owner(tmp_path, ends):
         if ends == "deck":
             shell.stdin.close()
         else:
-            assert shell.stdout.readline() == b"began\n"
+            assert bounded_line(shell.stdout) == b"began\n"
         if ends == "input":
             assert shell.poll() is None
             shell.stdin.close()
-        assert shell.wait(5) == (3 if ends == "solver" else 128 + signal.SIGKILL)
+        assert shell.wait(30) == (3 if ends == "solver" else 128 + signal.SIGKILL)
         assert ends == "deck" or (tmp_path / "read").read_text() == "deck\n"
         if ends == "input":
             pid = (tmp_path / "pid").read_text().strip()

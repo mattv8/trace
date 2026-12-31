@@ -11,7 +11,7 @@ import { usePackageTargetSession, type PackageTargetSession } from './PackageTar
 import type { ProjectReview, ReviewItem } from './engineeringReview'
 import type { FirmwareQualification } from './firmwareLive'
 import type { PackageView } from './package'
-import type { FirstArticle, GateAction, JobTermination, Project, SimulationReconciliation } from './types'
+import type { GateAction, JobTermination, Project, SimulationReconciliation } from './types'
 import { buildSimulationPrompt } from './checkPrompts'
 
 const row: FirmwareQualification['rows'][number] = {
@@ -69,7 +69,6 @@ describe('package phases', () => {
     expect(html).toMatch(/id="package-passed"[^>]*>.*Simulation passed.*Firmware not run \(optional\)/)
     expect(html).not.toContain('Prototype only')
     expect(html).not.toContain('manufacturing-review.zip')
-    expect(html).not.toContain('id="package-release"')
   })
 
   it('keeps the download while another job starts, and only withholds the rebuild', () => {
@@ -236,18 +235,27 @@ describe('blocker details', () => {
   const simulation = (step: Partial<PackageView['steps'][number]>, actions: PackageView['actions'] = []) =>
     render({ view: viewOf({ state: 'blocked', actions, steps: [{ ...skippedSimulation, skipped: undefined, ...step }] }) })
 
-  it('renders skipped simulation causes without duplicate keys or redundant detail', () => {
+  it('renders skipped simulation causes without duplicate keys or redundant detail', async () => {
     const cause = 'Corners that change a BOM value: references/low.'
+    const step = { ...skippedSimulation, detail: `simulation: ${cause}`, skipped: [{ cause, cases: ['bench/single'] }, { cause, cases: [] }, { cause: 'Simulation unavailable.', cases: ['a/1', 'a/2', 'a/3'] }] }
+    const html = simulation(step)
+    expect(html).toContain('1 release case not run: <span class="mono">bench/single</span>')
+    expect(html).toContain('3 release cases not run: <span class="mono">a/1</span>, <span class="mono">a/2</span> and 1 more')
+    expect(html).not.toContain('0 release cases not run')
+    expect(html).not.toContain(`simulation: ${cause}`)
+    const page = createTestPage()
+    for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+    const root = createRoot(page.place as unknown as Element)
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
-      const html = simulation({ detail: `simulation: ${cause}`, skipped: [{ cause, cases: ['bench/single'] }, { cause, cases: [] }, { cause: 'Simulation unavailable.', cases: ['a/1', 'a/2', 'a/3'] }] })
-      expect(html).toContain('1 release case not run: <span class="mono">bench/single</span>')
-      expect(html).toContain('3 release cases not run: <span class="mono">a/1</span>, <span class="mono">a/2</span> and 1 more')
-      expect(html).not.toContain('0 release cases not run')
-      expect(html).not.toContain(`simulation: ${cause}`)
+      root.render(panel({ view: viewOf({ state: 'blocked', steps: [step] }) }))
+      await page.someTasks()
       expect(spy.mock.calls.filter(args => String(args[0]).includes('same key'))).toHaveLength(0)
     } finally {
+      root.unmount()
+      await page.someTasks()
       spy.mockRestore()
+      vi.unstubAllGlobals()
     }
   })
 
@@ -300,10 +308,6 @@ describe('blocker details', () => {
 })
 
 describe('building', () => {
-  const deferred = [{ id: 'scope', responsible: 'Lee', action: 'Measure output', limit: '3 V' }]
-  const record: FirstArticle = { revision: 'r', fingerprint: 'f', can_approve: true, approved_by: null, approved_at: null, requires_first_article: true, deferred }
-  const approvedRecord = { ...record, approved_by: 'Lee', approved_at: 'now' }
-  const apiOf = (firstArticle: ReturnType<typeof vi.fn>, approveFirstArticle = vi.fn()) => ({ firstArticle, approveFirstArticle }) as unknown as ReturnType<typeof createApi>
   let page: ReturnType<typeof createTestPage>
   let root: Root
   const show = async (overrides: Partial<Props>) => { root.render(panel(overrides)); await page.someTasks() }
@@ -316,12 +320,9 @@ describe('building', () => {
 
   it('builds for production without waiting for a bench approval', async () => {
     const onRun = vi.fn()
-    const firstArticle = vi.fn()
-    await show({ onRun, api: apiOf(firstArticle) })
+    await show({ onRun })
     page.press('Build manufacturing package')
-    expect(page.place.text).not.toContain('Post-build bench checks')
     expect(onRun).toHaveBeenCalledExactlyOnceWith('production')
-    expect(firstArticle).not.toHaveBeenCalled()
   })
 
   it.each([
@@ -330,55 +331,19 @@ describe('building', () => {
     ['a prototype build was blocked', viewOf({ state: 'blocked', release: 'first_article', steps: [skippedSimulation] }), 'Recheck package'],
   ])('runs production without approval when %s', async (_name, view, label) => {
     const onRun = vi.fn()
-    await show({ view, onRun, api: apiOf(vi.fn().mockResolvedValue(record)) })
-    expect(page.place.text).not.toContain('Post-build bench checks')
+    await show({ view, onRun })
     page.press(label)
     expect(onRun).toHaveBeenLastCalledWith('production')
   })
 
   it('lets an editor build but not a viewer', async () => {
     const onRun = vi.fn()
-    const api = apiOf(vi.fn().mockResolvedValue({ ...record, can_approve: false }))
-    await show({ onRun, api, readOnly: true })
+    await show({ onRun, readOnly: true })
     page.press('Build manufacturing package')
     expect(onRun).not.toHaveBeenCalled()
-    await show({ onRun, api })
+    await show({ onRun })
     page.press('Build manufacturing package')
     expect(onRun).toHaveBeenCalledExactlyOnceWith('production')
-  })
-
-  it('never asks for bench approval while blockers change', async () => {
-    const firstArticle = vi.fn().mockResolvedValue(record)
-    await show({ api: apiOf(firstArticle), firmware: firmwareOf([failedRow]) })
-    expect(firstArticle).not.toHaveBeenCalled()
-    await show({ api: apiOf(firstArticle) })
-    expect(firstArticle).not.toHaveBeenCalled()
-  })
-
-  it('still builds when the bench checks cannot be loaded', async () => {
-    const onRun = vi.fn()
-    await show({ onRun, api: apiOf(vi.fn().mockRejectedValue(new Error('Offline'))) })
-    page.press('Build manufacturing package')
-    expect(onRun).toHaveBeenCalledExactlyOnceWith('production')
-  })
-
-  it('does not ask for approval after a refused build', async () => {
-    const firstArticle = vi.fn().mockResolvedValueOnce(approvedRecord).mockResolvedValue(record)
-    const onRun = vi.fn().mockResolvedValue(false)
-    await show({ onRun, api: apiOf(firstArticle) })
-    page.press('Build manufacturing package')
-    await page.someTasks()
-    expect(onRun).toHaveBeenCalledExactlyOnceWith('production')
-    expect(firstArticle).not.toHaveBeenCalled()
-    expect(page.place.text).toContain('Build manufacturing package')
-  })
-
-  it('offers a production build on a new current revision without approval', async () => {
-    const api = apiOf(vi.fn().mockImplementation((_name, revision) => Promise.resolve(revision === 'r' ? approvedRecord : { ...record, revision })))
-    await show({ api })
-    expect(page.place.text).toContain('Build manufacturing package')
-    await show({ api, project: { ...project, revision: 'r2', history: ['r2', 'r'] }, requestedRevision: 'r2' })
-    expect(page.place.text).toContain('Build manufacturing package')
   })
 
   it.each([
@@ -474,7 +439,6 @@ describe('simulation evidence', () => {
 
   it('shows nothing extra without reconciliation or release cases', () => {
     expect(simulationHtml(null)).not.toContain('data-gate-detail="lab-evidence"')
-    expect(simulationHtml(null)).not.toContain('id="package-release-paths"')
     expect(simulationHtml(reconciliation({ release_cases_total: 0, lab_matched_pass: 0 }))).not.toContain('data-gate-detail="lab-evidence"')
   })
 
@@ -492,18 +456,6 @@ describe('simulation evidence', () => {
     expect(html).not.toContain('Operator approval')
     expect(html).not.toContain('Operator setup:')
     expect(html).not.toContain('Repeated')
-  })
-
-  it('does not present historical release paths or approval policies', () => {
-    const paths: SimulationReconciliation['release_paths'] = [
-      { id: 'lab', label: 'Circuit simulation', applies_to: 'both', first_article: 'Required before package.', production: 'Required before package.' },
-      { id: 'built-board', label: 'Built-board measurements', applies_to: 'production_only', first_article: 'Deferred to post-build bench checks with owner approval.', production: 'Required before package.' },
-    ]
-    const html = simulationHtml(reconciliation({ operator_policy_state: 'missing', release_paths: paths }))
-    expect(html).not.toContain('package-release-paths')
-    expect(html).not.toContain('First article')
-    expect(html).not.toContain('Operator approval')
-    expect(html).not.toContain('Built-board measurements')
   })
 
   it('keeps the remaining action when all skipped causes are legacy approvals', () => {
@@ -666,8 +618,7 @@ describe('manufacturing target editor', () => {
   afterAll(() => { delete (FakeNode.prototype as unknown as Record<string, unknown>).options })
 
   type Holder = { session?: PackageTargetSession }
-  type Api = { updateFabrication: ReturnType<typeof vi.fn>; project: ReturnType<typeof vi.fn>; firstArticle: ReturnType<typeof vi.fn> }
-  const notRequired = { revision: 'r', fingerprint: 'f', can_approve: true, approved_by: null, approved_at: null, requires_first_article: false, deferred: [] }
+  type Api = { updateFabrication: ReturnType<typeof vi.fn>; project: ReturnType<typeof vi.fn> }
   const latest = { ...project, revision: 'r2', history: ['r2', 'r'] } as unknown as Project
   let page: ReturnType<typeof createTestPage>
   let root: Root
@@ -716,7 +667,7 @@ describe('manufacturing target editor', () => {
     holder = {}
     focused = []
     focusSpy = vi.spyOn(FakeNode.prototype, 'focus').mockImplementation(function (this: FakeNode) { focused.push(this) })
-    api = { updateFabrication: vi.fn(), project: vi.fn(), firstArticle: vi.fn().mockResolvedValue(notRequired) }
+    api = { updateFabrication: vi.fn(), project: vi.fn() }
   })
   afterEach(async () => { root.unmount(); await page.someTasks(); focusSpy.mockRestore(); vi.unstubAllGlobals() })
 

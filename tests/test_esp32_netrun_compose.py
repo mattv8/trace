@@ -17,7 +17,7 @@ from tracecad.esp32 import netrun, suite
 COMPOSE_FILE = Path(__file__).resolve().parents[1] / "tools" / "esp32" / "netsim" / "compose.yml"
 IMAGE = "sha256:" + "a" * 64
 DOCKER = shutil.which("docker")
-SUITE = Path("tests/data/network_suite").resolve()
+SUITE = (Path(__file__).resolve().parent / "data" / "network_suite").resolve()
 
 
 def _compose_available() -> bool:
@@ -70,8 +70,10 @@ def test_the_emulator_entry_point_is_the_guard_that_refuses_an_empty_command(tmp
     config, _, _ = config_of(tmp_path)
     entrypoint = config["services"]["emulator"]["entrypoint"]
     assert entrypoint[:2] == ["/bin/sh", "-c"]
-    # Compose prints a literal dollar sign as `$$`; both spellings are the same guard.
-    assert re.search(r"test \$+# -gt 0 \|\| exit 2", entrypoint[2])
+    script = entrypoint[2].replace("$$", "$")
+    assert subprocess.run(["sh", "-n", "-c", script], check=False).returncode == 0
+    empty = subprocess.run([*entrypoint[:2], script, *entrypoint[3:]], check=False)
+    assert empty.returncode == 2
 
 
 def test_both_services_carry_the_firmware_profile(tmp_path):
@@ -148,7 +150,7 @@ def test_the_launchers_private_copy_renders_the_same_project_as_the_original(tmp
         netrun._launch(the_plan, loaded, image=IMAGE, simulator_image=IMAGE, docker=DOCKER, compose=compose,
                        flash_dir=tmp_path, parent=parent, wall_timeout_s=2.0, launch_id="a" * 32,
                        running_version="1.2.0", project="trace-net-1a2b3c4d")
-    launched = commands[0][:-7]
+    launched = commands[0][:commands[0].index("up")]
     override = parent / netrun.OVERRIDE_NAME
     profile = ["--profile", netrun.PROFILE, "config", "--format", "json"]
     # Today's rendering: the original file, its own directory as the project directory.

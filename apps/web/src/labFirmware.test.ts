@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { gateBadge, gateReproducibilityLine, mockPassReason, physicalBadge, recordHeadingLead, scenarioBadge } from './labFirmware'
+import { gateBadge, gateReproducibilityLine, guestStateSentence, mockPassReason, physicalBadge, recordHeadingLead, scenarioBadge } from './labFirmware'
 import { gate, record, scenario } from './labFirmware.fixtures.test-utils'
 
 describe('record heading', () => {
@@ -51,7 +51,14 @@ describe('scenario badges', () => {
   it('reads a passed scenario with passing checks as a pass, and a failed check as a fail', () => {
     expect(scenarioBadge(scenario())).toEqual({ status: 'info', word: 'Pass' })
     expect(scenarioBadge(scenario({ checks: [{ name: 'x', status: 'fail', detail: '' }] }))).toEqual({ status: 'fail', word: 'Fail' })
+    expect(scenarioBadge(scenario({ passed: false }))).toEqual({ status: 'fail', word: 'Fail' })
+    expect(scenarioBadge(scenario({ checks: [{ name: 'x', status: 'unknown', detail: '' }] }))).toEqual({ status: 'warning', word: 'Not verified' })
   })
+})
+
+it('does not report an empty confirmation as independent confirmation', () => {
+  expect(guestStateSentence({ id: 'write', kind: 'guest-state', description: '', count: 1, image_sha256: null, confirmed_by: '' }))
+    .toBe('Written once, image not recorded. No independent confirmation recorded.')
 })
 
 describe('repeatability line', () => {
@@ -59,6 +66,11 @@ describe('repeatability line', () => {
     const passed = gate({ passed: true, blockers: [], reproducibility: 'shape', runs: 3 })
     expect(gateReproducibilityLine(passed, 'emulated-peripheral')).toBe(
       'Same pin-trace shape and peripheral-timed widths over 3 runs. CPU-timed edges can differ between runs, and 3 runs do not cover every timing.')
+  })
+
+  it('uses singular wording for one run', () => {
+    expect(gateReproducibilityLine(gate({ passed: true, blockers: [], reproducibility: 'shape', runs: 1 }), 'emulated-peripheral'))
+      .toBe('Same pin-trace shape and peripheral-timed widths over 1 run. CPU-timed edges can differ between runs, and one run does not cover every timing.')
   })
 
   it('says same outcome for a gate whose requirement is outcome', () => {

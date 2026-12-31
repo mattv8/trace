@@ -1,6 +1,7 @@
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from urllib.parse import parse_qs
 
 import httpx
@@ -67,7 +68,7 @@ def test_request_and_mapping(credentials, monkeypatch):
 
 def test_token_reuse_expiry_and_credentials(credentials, monkeypatch):
     now = [100.0]
-    monkeypatch.setattr("tracecad.parts.digikey.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("tracecad.parts.digikey.time", SimpleNamespace(monotonic=lambda: now[0]))
     tokens = []
 
     def handler(request):

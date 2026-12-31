@@ -167,7 +167,7 @@ describe('system notes store', () => {
     store.type('mine')
     api.saveSystemNotes.mockRejectedValueOnce(new Error('offline'))
     await store.save()
-    expect(store.getState().draft?.error).toBeTruthy()
+    expect(store.getState().draft?.error).toBe("Couldn't save. offline")
     api.systemNotes.mockResolvedValueOnce({ ...notes(4, 'last'), writer: agent })
     await store.load()
     expect(store.getState().draft).toMatchObject({ text: 'mine', error: null })

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildManufacturingPrompt, buildSimulationPrompt, REVIEW_PROMPT_TEMPLATE } from './checkPrompts'
+import { buildManufacturingPrompt, buildSimulationPrompt } from './checkPrompts'
 import type { SimulationReconciliation } from './types'
 
 it('includes decided PCBWay choices in the manufacturing prompt', () => {
@@ -22,16 +22,6 @@ it('omits the vendor of a named profile and works without a target', () => {
 })
 
 const revision = '0123456789abcdef0123456789abcdef'
-
-describe('REVIEW_PROMPT_TEMPLATE', () => {
-  it('matches the published release prompt exactly', () => {
-    expect(REVIEW_PROMPT_TEMPLATE).toBe(`Review the release checks for my Trace project [project].
-
-Read project_notes, project_review and release_decisions for the current revision. Report automatic failures, eligible exceptions and advisory engineering notes separately. Explain each result using its source. An open note does not block the package.
-
-Only record an authorized exception with release_decide and a specific reason. Keep failed results visible. Do not weaken design rules or assertions, report simulations or emulation as measurements, or place an order.`)
-  })
-})
 
 describe('buildSimulationPrompt', () => {
   it('names failed and skipped cases', () => {

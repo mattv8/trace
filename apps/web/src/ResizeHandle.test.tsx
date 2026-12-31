@@ -1,11 +1,9 @@
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { describe, expect, it, vi } from 'vitest';
 import { ResizeHandle, type ResizeHandleProps } from './ResizeHandle';
-import { tokensCss as tokens } from './fieldTestColours';
-// @ts-expect-error Node types are not installed in the web package.
-import { readFileSync } from 'node:fs';
-
-const primitives = readFileSync(new URL('./styles/primitives.css', import.meta.url), 'utf8') as string;
+import { createTestPage } from './reactTestPage';
 
 const props: ResizeHandleProps = {
   id: 'test-resize', direction: 'horizontal', ariaLabel: 'Resize panel', value: 42.4,
@@ -36,20 +34,34 @@ describe('ResizeHandle', () => {
     expect(html).toContain('aria-valuetext="42%"');
   });
 
-  it('keeps sash CSS within its accessibility contracts', () => {
-    for (const token of ['--sash-size', '--sash-bar', '--sash-hit-coarse', '--color-sash-hover', '--z-sash', '--sash-dot']) expect(tokens).toContain(`${token}:`);
-    for (const token of ['var(--z-sash)', 'var(--sash-dot)', '--resize-gutter']) expect(primitives).toContain(token);
-    const rules = primitives.split('\n').filter(line => line.includes('.resize-handle')).join('\n');
-    expect(rules).not.toMatch(/var\([^)]*,/);
-    expect(rules).not.toMatch(/outline:\s*none/);
-    expect(primitives).not.toMatch(/scrollbar-(?:width|color|gutter)|::-webkit-scrollbar/);
-    const coarse = primitives.match(/@media \(pointer: coarse\) \{\s*\.resize-handle::before[\s\S]*?\n  \}/)?.[0] ?? '';
-    expect(coarse).toContain('.resize-handle::before');
-    expect(coarse).toContain(".resize-handle:focus-visible:where(:not(:hover):not([data-dragging='true']))::after { opacity: 0.55; }");
-    expect(primitives.replace(coarse, '')).not.toMatch(/\.resize-handle(?:-horizontal|-vertical)?::before/);
-    const forcedColors = primitives.match(/@media \(forced-colors: active\) \{[\s\S]*?\n  \}/)?.[0] ?? '';
-    expect(forcedColors).toMatch(/\.resize-handle \{ forced-color-adjust: none/);
-    expect(forcedColors).toMatch(/\.resize-handle:focus-visible::after \{ background: Highlight; opacity: 1; \}/);
-    expect(primitives).toMatch(/@media \(prefers-reduced-motion: reduce\) \{ \.resize-handle::after \{ transition: none;/);
+  it('resizes with keyboard and pointer input', () => {
+    const page = createTestPage();
+    for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value);
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const body = { style: { cursor: '', userSelect: '' } };
+    Object.assign(page.globals.document, { body });
+    Object.assign(page.globals.window, { requestAnimationFrame: () => 1, cancelAnimationFrame: () => {} });
+    const onResize = vi.fn(), onResizeTo = vi.fn(), onResizeEnd = vi.fn();
+    const root = createRoot(page.place as unknown as Element);
+    try {
+      act(() => root.render(<ResizeHandle {...props} onResize={onResize} onResizeTo={onResizeTo} onResizeEnd={onResizeEnd} />));
+      const handle = page.place.all().find(node => (node.handlers as unknown as { role?: string } | undefined)?.role === 'separator')!;
+      const keyboard = { key: 'ArrowRight', shiftKey: false, preventDefault: vi.fn(), stopPropagation: vi.fn(), nativeEvent: { stopPropagation: vi.fn() } };
+      act(() => handle.handlers.onKeyDown(keyboard));
+      expect(onResize).toHaveBeenCalledWith(8);
+      act(() => handle.handlers.onKeyDown({ ...keyboard, key: 'End' }));
+      expect(onResizeTo).toHaveBeenCalledWith(props.max);
+      const target = { setPointerCapture: vi.fn(), hasPointerCapture: () => true, releasePointerCapture: vi.fn() };
+      const pointer = { pointerId: 1, clientX: 10, currentTarget: target, preventDefault: vi.fn(), stopPropagation: vi.fn() };
+      act(() => handle.handlers.onPointerDown(pointer));
+      act(() => handle.handlers.onPointerMove({ ...pointer, clientX: 25 }));
+      act(() => handle.handlers.onPointerUp({ ...pointer, clientX: 25 }));
+      expect(onResize).toHaveBeenLastCalledWith(15);
+      expect(onResizeEnd).toHaveBeenCalledTimes(3);
+      expect(body.style.cursor).toBe('');
+    } finally {
+      act(() => root.unmount());
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -513,7 +513,8 @@ def test_project_rules_refuses_invalid_rules_and_stale_revisions(tmp_path):
         call(server, "project_rules", name="led-circuit", expected=first, rules={"values": {"R1": "47k"}})
 
 
-def test_tools_jobs_and_catalog(server):
+def test_tools_jobs_and_catalog(server, monkeypatch):
+    monkeypatch.delenv("TRACE_URL", raising=False)
     result = call(server, "project_create", design={"name": "demo", "components": []})
     job = call(server, "schematic_validate", name="demo", revision=result["revision"])
     assert job["kind"] == "checks"

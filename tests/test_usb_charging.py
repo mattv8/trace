@@ -115,7 +115,7 @@ def test_usb100_regulates_weak_input_while_cell_current_changes_sign(load, cell_
     assert_band(tail["pgood"], 0, 0.4)
     assert_band(tail["charge"], cell_current - 0.002, cell_current + 0.002)
     for input_current, battery_current, system_v in zip(tail["charger_input"], tail["charge"], tail["system"], strict=True):
-        assert input_current - battery_current == pytest.approx(system_v / load, abs=1e-4)
+        assert input_current - battery_current == pytest.approx(system_v / load, rel=0.005, abs=0)
     if cell_current < 0:
         for bat_v, system_v in zip(tail["bat"], tail["system"], strict=True):
             assert 0.04 < bat_v - system_v < 0.05

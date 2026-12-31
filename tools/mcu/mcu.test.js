@@ -10,7 +10,7 @@ function run(target, firmware, ...args) {
   try {
     const path = join(directory, 'firmware.bin');
     writeFileSync(path, firmware);
-    return spawnSync(process.execPath, ['cli.js', target, path, ...args], { encoding: 'utf8' });
+    return spawnSync(process.execPath, ['cli.js', target, path, ...args], { cwd: __dirname, encoding: 'utf8' });
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -40,12 +40,19 @@ test('RP2040 instructions drive GPIO0 high then low', () => {
 });
 
 test('requires an explicit firmware file and rejects invalid bounds', () => {
-  const missing = spawnSync(process.execPath, ['cli.js', 'avr'], { encoding: 'utf8' });
+  const missing = spawnSync(process.execPath, ['cli.js', 'avr'], { cwd: __dirname, encoding: 'utf8' });
   assert.notEqual(missing.status, 0);
-  assert.notEqual(run('avr', Buffer.alloc(2), '--steps', '0').status, 0);
-  assert.notEqual(run('avr', Buffer.alloc(2), '--time-ms', 'NaN').status, 0);
-  assert.notEqual(run('avr', Buffer.alloc(2), '--steps', '1000001').status, 0);
-  assert.notEqual(run('avr', Buffer.alloc(2), '--time-ms', '1001').status, 0);
+  assert.match(missing.stderr, /Usage: node cli\.js/);
+  for (const [flag, value, error] of [
+    ['--steps', '0', /Invalid option: --steps/],
+    ['--time-ms', 'NaN', /Invalid option: --time-ms/],
+    ['--steps', '1000001', /Invalid step limit/],
+    ['--time-ms', '1001', /Invalid time limit/],
+  ]) {
+    const result = run('avr', Buffer.alloc(2), flag, value);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, error);
+  }
 });
 
 test('step and simulated-time bounds stop execution before later transitions', () => {

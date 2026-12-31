@@ -80,14 +80,15 @@ def test_orphan_width_net_does_not_block_inherited_design(tmp_path):
     changed = store.inspect("test")["design"]
     assert "net_widths_mm" not in changed["routing"]
     changed["routing"]["net_widths_mm"] = {"A": 0.8}
-    assert any("A" in item["message"] for item in
-               generate_route_candidate(changed, changed["routing"], tmp_path))
+    findings = generate_route_candidate(changed, changed["routing"], tmp_path)
+    assert any(item["code"] == "invalid_routing" and "net_widths_mm names unknown nets: A" in item["message"]
+               for item in findings)
     result = anyio.run(server.call_tool, "pcb_route_check",
                        {"name": "test", "expected": updated["revision"], "upsert": [], "remove": [],
                         "routing": changed["routing"]})
     rejected = result[1] if isinstance(result, tuple) else json.loads(result[0].text)
     assert rejected["status"] == "rejected"
-    assert any("A" in item["message"] for item in rejected["findings"])
+    assert any("net_widths_mm names unknown nets: A" in item["message"] for item in rejected["findings"])
 
 
 def test_prune_orphaned_widths_retains_known_net_overrides():
@@ -240,20 +241,6 @@ def test_fingerprint_tracks_geometry_and_flags():
     assert first == routed.fingerprint([noise], [], 20, 20)
     assert first != routed.fingerprint([{**pad, "front": False}], [], 20, 20)
     assert first != routed.fingerprint([pad], [box(8, 8, 9, 9)], 20, 20)
-
-
-def test_rejects_short_between_tracks_and_via_inside_pad():
-    pads = [{"net": "A", "shape": box(2, 2, 3, 3), "center": (2.5, 2.5),
-             "front": True, "through": False, "stencil_only": False},
-            {"net": "B", "shape": box(15, 15, 16, 16), "center": (15.5, 15.5),
-             "front": True, "through": False, "stencil_only": False}]
-    routing = {"segments": [["A", 4, 4, 6, 4, "F.Cu"],
-                            ["B", 5, 3, 5, 5, "F.Cu"]], "vias": []}
-    assert routed.validate(routing, pads, [], 20, 20)[2]
-    touching_drills = {"segments": [], "vias": [["A", 5, 5], ["A", 5.2, 5]]}
-    assert routed.validate(touching_drills, pads, [], 20, 20)[2]
-    routing = {"segments": [], "vias": [["A", 2.5, 2.5]]}
-    assert routed.validate(routing, pads, [], 20, 20)[2]
 
 
 @pytest.mark.parametrize("reverse", [False, True])

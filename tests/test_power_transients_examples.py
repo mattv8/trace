@@ -42,8 +42,14 @@ def load(name: str) -> dict:
 
 
 def solved(name: str, bench: str, corner: str) -> tuple[Run, dict[str, dict]]:
-    result = run(load(name), corner, bench)
-    return result, {check["name"]: check for check in result.solution.checks()}
+    design = load(name)
+    declared = next(item for item in design["simulation_spec"]["testbenches"] if item["id"] == bench)
+    expected = {check["id"] for check in declared["assertions"]}
+    assert expected
+    result = run(design, corner, bench)
+    checks = {check["name"]: check for check in result.solution.checks()}
+    assert checks.keys() == expected
+    return result, checks
 
 
 def test_every_case_in_the_files_is_listed():
@@ -189,7 +195,11 @@ def _checks(case: tuple[str, str, str], step: float = 1.0, **solver) -> dict[str
     item = next(item for item in design["simulation_spec"]["testbenches"] if item["id"] == bench)
     item["step_s"] *= step
     item["solver"] = item.get("solver", {}) | solver
-    return {check["name"]: check for check in run(design, corner, bench).solution.checks()}
+    expected = {check["id"] for check in item["assertions"]}
+    assert expected
+    checks = {check["name"]: check for check in run(design, corner, bench).solution.checks()}
+    assert checks.keys() == expected
+    return checks
 
 
 @pytest.mark.parametrize("change", [{"step": 0.5}, {"step": 4.0, "reltol": 1e-2}, {"method": "gear"}], ids=["half-step", "coarse", "gear"])

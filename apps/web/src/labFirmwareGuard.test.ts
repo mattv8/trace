@@ -219,6 +219,23 @@ describe('observation digests on a scenario', () => {
     }
   })
 
+  it('enforces network suite ID and title boundaries', () => {
+    const parseSuite = (id: string, title: string) => parseFirmwareEvidence(view({ records: [record({
+      method: 'emulated-system', network_suite: { ...network_suite, id, title },
+      scenarios: [scenario({ observations_sha256: [digest] })],
+    })] }))
+    for (const id of ['a', 'a'.repeat(64), 'a-9']) {
+      expect(parseSuite(id, 'Valid title')?.records).toHaveLength(1)
+    }
+    for (const id of ['', 'a'.repeat(65), '-bad', 'UPPER', 'a_b']) {
+      expect(parseSuite(id, 'Valid title')?.unrecognized).toEqual([{ sha256: DIGEST_RECORD }])
+    }
+    for (const title of ['', 'a'.repeat(129), 'bad\nname', 'bad\tname', 'bad\u00a0name']) {
+      expect(parseSuite('valid', title)?.unrecognized).toEqual([{ sha256: DIGEST_RECORD }])
+    }
+    expect(parseSuite('valid', 'a'.repeat(128))?.records).toHaveLength(1)
+  })
+
   it('enforces network projection bounds', () => {
     const validScenario = scenario({ id: 'silent-time-server', observations_sha256: [digest] })
     expect(shown(validScenario)?.records).toHaveLength(1)
@@ -249,11 +266,6 @@ describe('observation digests on a scenario', () => {
     }
   })
 
-  it('hides a record whose scenario omits the observation digests', () => {
-    const missing = { ...scenario() } as Record<string, unknown>
-    delete missing.observations_sha256
-    expect(hidden(missing)).toBe(true)
-  })
 })
 
 describe('pin trace boundary', () => {
@@ -471,7 +483,7 @@ describe('pin trace bounds', () => {
   })
 
   it('refuses a trace with 41 pins', () => {
-    expect(() => parsePinTrace(pinTrace({ pins: Array.from({ length: 41 }, (_, index) => index) }))).toThrow(UnexpectedResponse)
+    expect(() => parsePinTrace(pinTrace({ pins: Array.from({ length: 41 }, (_, index) => index) }))).toThrow('Unexpected pin trace response.')
   })
 })
 

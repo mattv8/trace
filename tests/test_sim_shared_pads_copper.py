@@ -38,7 +38,9 @@ def test_pad_currents_are_shared_and_balance(design):
 
 
 def test_placement_alias_uses_terminal_name(design):
+    design["simulation_spec"]["bindings"]["U1"] = {"pin_map": {"vin": "3"}, "shared_pads": {"vin": ["4"]}}
     board = SimpleNamespace(_bindings=design["simulation_spec"]["bindings"])
+    assert _Board._fit(board, (("U1", "3"),), "source")[0] == 2
     assert _Board._fit(board, (("U1", "3"),), "source") == _Board._fit(
         board, (("U1", "4"),), "source"
     )

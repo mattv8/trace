@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tracecad.firmware.ledger import MAX_PENDING, MAX_TRACE_BYTES, Ledger
+from tracecad.firmware.ledger import MAX_PENDING, MAX_TRACE_BYTES, Capacity, Ledger
 from tracecad.identity import accounting
 
 REV = "a" * 32
@@ -97,6 +97,21 @@ def test_trace_bytes_prevents_overflow_without_summing_event_rows(tmp_path):
         assert db.execute("SELECT trace_bytes FROM runs WHERE id=?", (run["id"],)).fetchone()[0] == before
     assert before == 10 * len(json.dumps(event, sort_keys=True, separators=(",", ":")).encode())
     assert before < MAX_TRACE_BYTES
+
+
+def test_record_rejects_byte_overflow_atomically(tmp_path):
+    ledger = ready_ledger(tmp_path)
+    run = ledger.enqueue(REV, DESIGN, "U1", "functional", "qualification", "local")
+    ledger.claim("local")
+    event = {"message": "hello"}
+    size = len(json.dumps(event, sort_keys=True, separators=(",", ":")).encode())
+    capacity = Capacity(events=10, trace_bytes=size)
+    ledger.record(run["id"], [event], b"", capacity=capacity)
+    with pytest.raises(ValueError, match="trace capacity"):
+        ledger.record(run["id"], [event], b"", capacity=capacity)
+    with sqlite3.connect(ledger.path) as db:
+        assert db.execute("SELECT trace_bytes FROM runs WHERE id=?", (run["id"],)).fetchone()[0] == size
+        assert db.execute("SELECT count(*) FROM events WHERE run_id=?", (run["id"],)).fetchone()[0] == 1
 
 
 def test_reclaim_insufficient_space_preserves_experiments_and_images(tmp_path):
@@ -194,28 +209,43 @@ def test_full_project_queue_refuses_a_run_before_reclaiming(tmp_path, monkeypatc
     assert unused.exists()
 
 
-def test_transfer_refusal_preserves_stale_queued_runs(tmp_path, monkeypatch):
+def test_transfer_refusal_preserves_stale_queued_runs(tmp_path, monkeypatch, identity_db):
     from tracecad.firmware.refusals import Conflict
+    from tracecad.identity.auth import bootstrap
+    from tracecad.identity.db import connect, now
 
-    destination = ready_ledger(tmp_path / "destination" / "firmware-lab")
-    source = ready_ledger(tmp_path / "source" / "firmware-lab")
-    runs = [ledger.enqueue(REV, DESIGN, "U1", "functional", "qualification", "local")
+    user_id = bootstrap(identity_db, "owner@example.com", "correct horse battery staple", "Owner")
+    destination = ready_ledger(tmp_path / "projects" / "destination")
+    source = ready_ledger(tmp_path / "projects" / "source")
+    runs = [ledger.enqueue(REV, DESIGN, "U1", "functional", "qualification", "hosted")
             for ledger in (destination, source)]
     for ledger in (destination, source):
         with ledger._db() as db:
             db.execute("UPDATE runs SET submitted=0")
 
-    class Connection:
-        def execute(self, query, parameters):
-            projects = [] if "job_usage" in query else [{"slug": "destination"}, {"slug": "source"}]
-            return SimpleNamespace(fetchall=lambda: projects)
-
-    store = SimpleNamespace(_project=lambda name: tmp_path / name)
-    account = accounting._FirmwareAccount(Connection(), store, SimpleNamespace(user_id="user"),
-                                          owner_id="user", revision=REV, name="destination")
+    store = SimpleNamespace(_project=lambda name: tmp_path / "projects" / name)
+    with connect(identity_db, write=True) as conn:
+        for name, run in zip(("destination", "source"), runs):
+            conn.execute(
+                "INSERT INTO projects (id,slug,owner_id,state,created_at,updated_at) VALUES (%s,%s,%s,'active',%s,%s)",
+                (name, name, user_id, now(), now()),
+            )
+            conn.execute(
+                "INSERT INTO job_usage (id,job_kind,job_id,project_id,user_id,submitted_at,status) "
+                "VALUES (%s,'firmware:qualification',%s,%s,%s,%s,'queued')",
+                (name, run["id"], name, user_id, now()),
+            )
     monkeypatch.setattr(accounting, "FIRMWARE_BUDGET_BYTES", 0)
-    with pytest.raises(Conflict, match="storage"):
-        account.admit_bytes(destination, 1, preserve_source=True)
+    with connect(identity_db, write=True) as conn:
+        account = accounting._FirmwareAccount(conn, store, SimpleNamespace(user_id=user_id),
+                                              owner_id=user_id, revision=REV, name="destination")
+        with pytest.raises(Conflict, match="storage"):
+            account.admit_bytes(destination, 1, preserve_source=True)
     assert [ledger.get(run["id"])["status"] for ledger, run in zip((destination, source), runs)] == [
         "queued", "queued",
+    ]
+    with connect(identity_db, write=True) as conn:
+        accounting._reconcile_firmware(conn, store, user_id, user_id)
+    assert [ledger.get(run["id"])["status"] for ledger, run in zip((destination, source), runs)] == [
+        "error", "error",
     ]

@@ -5,6 +5,7 @@ from itertools import pairwise
 import pytest
 
 from tracecad.sim import evaluation, service
+from tracecad.sim.backends import ngspice
 
 
 def test_display_keeps_spikes_even_samples_and_metadata():
@@ -71,26 +72,22 @@ def test_descending_empty_and_digital_waves():
             assert set(shown["traces"][0]["values"]) == {0, 1, 2, 3}
 
 
-def _report(monkeypatch, wave, extra=""):
-    bench = {"id": "bench", "analysis": "tran"}
-    compiled = {"models": {}}
-    checks = [{"status": "pass", "detail": extra}]
-    def full_wave_checks(_bench, _compiled, checked_wave):
-        assert checked_wave is wave
-        return checks
-
-    monkeypatch.setattr(evaluation, "checks", full_wave_checks)
-    monkeypatch.setattr(evaluation.device_loading, "evaluate_loading", lambda *args: [])
-    verdict = evaluation.judge(bench, compiled, wave)
-    monkeypatch.setattr(service, "_judged", lambda *args: (bench, {"id": "nominal"}, compiled, verdict))
-    monkeypatch.setattr(service, "_inspect", lambda *args: {"coverage": {"unverified": []}, "diagnostics": []})
-    monkeypatch.setattr(service, "_bench_coverage", lambda *args: ({}, []))
-    monkeypatch.setattr(service, "check_case_overrides", lambda *args: [])
-    monkeypatch.setattr(service, "_bench_elements", lambda *args: [])
-    monkeypatch.setattr(service, "_echo", lambda *args: {})
-    monkeypatch.setattr(service, "_device_provenance", lambda *args: {})
-    report = service.run({"simulation_spec": {}}, {})
-    return report, verdict, checks
+def _report(monkeypatch, wave):
+    bench = {"id": "bench", "analysis": "tran", "duration_s": wave["x"][-1], "step_s": 1,
+             "sources": [{"id": "source", "net": "IN", "kind": "dc", "value": 2}],
+             "probes": [{"id": "v", "kind": "voltage", "net": "OUT"}],
+             "assertions": [{"id": "spike", "requirement": "r", "probe": "v", "metric": "max", "minimum": 4}]}
+    design = {"components": [
+        {"ref": "R1", "value": "1k", "pins": {"1": "IN", "2": "OUT"}},
+        {"ref": "R2", "value": "1k", "pins": {"1": "OUT", "2": "GND"}}],
+        "simulation_spec": {"version": 1, "ground": "GND", "requirements": {"r": "Observe the spike"},
+                            "bindings": {ref: {"model": "resistor", "pin_map": {"p": "1", "n": "2"}}
+                                         for ref in ("R1", "R2")},
+                            "testbenches": [bench]}}
+    monkeypatch.setattr(ngspice, "run_sensed", lambda *args, **kwargs: (wave, {}))
+    report = service.run(design, {})
+    assert report["status"] == "simulated", report
+    return report
 
 
 def _wave(count):
@@ -103,32 +100,33 @@ def _wave(count):
 @pytest.mark.parametrize("count,reduced", [(2001, False), (10_000, True)])
 def test_report_reduction_note_and_full_wave_results(monkeypatch, count, reduced):
     wave = _wave(count)
-    report, verdict, checks = _report(monkeypatch, wave)
+    report = _report(monkeypatch, wave)
     assert ("Display samples reduced; checks use full solver data." in report["limitations"]) == reduced
-    assert report["checks"] == checks
+    assert report["checks"][0]["status"] == "pass"
+    assert report["checks"][0]["value"] == 5.0
     assert report["probe_summaries"] == evaluation.summarize_probes({"id": "bench", "analysis": "tran"}, wave)
-    assert verdict.waveform_sha256 == evaluation.waveform_digest(wave)
+    assert report["waveform_sha256"] == evaluation.waveform_digest(wave)
 
 
 def test_report_size_falls_back_to_old_samples(monkeypatch):
     from tracecad import lab_results
 
     wave = _wave(10_000)
-    report, verdict, _ = _report(monkeypatch, wave)
+    report = _report(monkeypatch, wave)
     assert len(report["x"]) > 2000
     assert 123 in report["x"]
     non_numbers = {**report, "x": [], "traces": [{**trace, "values": []} for trace in report["traces"]]}
     estimate = len(json.dumps(non_numbers).encode()) + 26 * len(report["x"]) * (len(report["traces"]) + 1)
     monkeypatch.setattr(lab_results, "MAX_REPORT", estimate + 65536)
-    kept, _, _ = _report(monkeypatch, wave)
+    kept = _report(monkeypatch, wave)
     assert 123 in kept["x"]
     monkeypatch.setattr(lab_results, "MAX_REPORT", estimate + 65535)
-    fallback, _, _ = _report(monkeypatch, wave)
+    fallback = _report(monkeypatch, wave)
     indices = [index * (len(wave["x"]) - 1) // 1999 for index in range(2000)]
     assert fallback["x"] == [wave["x"][index] for index in indices]
     assert fallback["traces"][0]["values"] == [wave["traces"][0]["values"][index] for index in indices]
     assert "Display samples reduced; checks use full solver data." in fallback["limitations"]
-    assert verdict.checks == fallback["checks"]
+    assert report["checks"] == fallback["checks"]
 
 
 def test_report_size_fallback_adds_note_for_previously_whole_display(monkeypatch):
@@ -136,6 +134,6 @@ def test_report_size_fallback_adds_note_for_previously_whole_display(monkeypatch
 
     wave = _wave(2001)
     monkeypatch.setattr(lab_results, "MAX_REPORT", 1)
-    report, _, _ = _report(monkeypatch, wave)
+    report = _report(monkeypatch, wave)
     assert len(report["x"]) == 2000
     assert "Display samples reduced; checks use full solver data." in report["limitations"]

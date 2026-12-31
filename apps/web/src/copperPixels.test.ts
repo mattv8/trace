@@ -24,13 +24,13 @@ describe('the pixels of copper', () => {
   })
   it('leaves the gaps of dashes free', () => {
     const gaps = new Uint8Array(100).fill(1, 0, 40)
-    expect(places(coveredPixels(square, view, gaps).pixels).every(pixel => pixel >= 40)).toBe(true)
+    expect(places(coveredPixels(square, view, gaps).pixels)).toEqual([42, 43, 44, 45, 52, 53, 54, 55])
   })
   it('keeps one colour exact and applies the opacity', () => {
     const image = new Uint32Array(100)
     shade(image, coveredPixels(square, view, null), [2, 2, 2, 2], { words: Uint32Array.of(0, 0, 0, RED), perValue: 1, zero: 1 }, 0.25)
     expect(image[33] >>> 0 & 0xffffff).toBe(0xff)
-    expect(image[33] >>> 24).toBe(63)
+    expect(Math.abs((image[33] >>> 24) - 255 * 0.25)).toBeLessThanOrEqual(1)
     expect(image[0]).toBe(0)
   })
   it.each(['linear', 'log'] as const)('has the legend colour of the value in the middle of a long triangle, on a %s scale', kind => {
@@ -59,8 +59,8 @@ describe('the pixels of copper', () => {
   })
   it('finds the outer edges only', () => {
     const outline = outlineOf(square), pairs = []
-    for (let i = 0; i < outline.length; i += 2) pairs.push(`${outline[i]}-${outline[i + 1]}`)
-    expect(pairs.sort()).toEqual(['0-1', '1-2', '2-3', '3-0'])
+    for (let i = 0; i < outline.length; i += 2) pairs.push([outline[i], outline[i + 1]].sort((a, b) => a - b).join('-'))
+    expect(pairs.sort()).toEqual(['0-1', '0-3', '1-2', '2-3'])
   })
   it('finds them too when the triangles run in different directions', () => {
     expect(outlineOf({ ...square, triangles: Uint32Array.of(0, 1, 2, 0, 3, 2) })).toHaveLength(8)

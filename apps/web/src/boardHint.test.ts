@@ -181,8 +181,14 @@ describe('hint geometry', () => {
     const data = { header: { impedance: [piece] }, copper: [mesh] } as FieldData
     const track = { net: 'V5', from: [0, 0] as [number, number], to: [4, 0] as [number, number], layer: 'B.Cu', widthMm: 1 }
     expect(netHintSegments('V5', [track], data)).toEqual([track])
-    expect(netHintSegments('V5', [], data)).toMatchObject([{ widthMm: 0.4 }])
-    expect(netHintSegments('V5', [], { ...data, header: { ...data.header, impedance: [] } })).toHaveLength(3)
+    expect(netHintSegments('V5', [], data)).toEqual([{ from: [0, 0], to: [2, 0], layer: 'F.Cu', widthMm: 0.4 }])
+    const edges = netHintSegments('V5', [], { ...data, header: { ...data.header, impedance: [] } })
+    expect(edges).toHaveLength(3)
+    expect(edges).toEqual(expect.arrayContaining([
+      { from: [0, 0], to: [1, 0], layer: 'F.Cu', widthMm: 0 },
+      { from: [1, 0], to: [0, 1], layer: 'F.Cu', widthMm: 0 },
+      { from: [0, 1], to: [0, 0], layer: 'F.Cu', widthMm: 0 },
+    ]))
     expect(netHintSegments('missing', [], data)).toEqual([])
   })
 })

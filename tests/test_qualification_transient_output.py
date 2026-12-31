@@ -93,14 +93,14 @@ def test_qualification_preserves_full_timing_windows_and_fails_closed_on_short_d
     early = power_transition_design()
     early["simulation_spec"]["testbenches"][0]["assertions"][0]["minimum"] = 2.05
     for design, failed in ((early, "dip"), (power_transition_design(late_dip=True), "tail")):
-        report = qualification.qualify(design, REVISION)
+        artifacts = tmp_path / failed
+        write_artifacts(artifacts, design)
+        gate = manufacturing.qualify(artifacts, design, REVISION, [])
+        report = json.loads((artifacts / "simulation.json").read_text())
         assert report["passed"] is False
         assert any(failed in blocker for blocker in report["blockers"]), report
         [run] = report["runs"]
         assert any(check["name"] == failed and check["status"] == "fail" for check in run["checks"])
-        artifacts = tmp_path / failed
-        write_artifacts(artifacts, design)
-        gate = manufacturing.qualify(artifacts, design, REVISION, [])
         assert gate["status"] == "blocked" and gate["submission_files"] == []
         assert failed in json.dumps(gate)
 
@@ -132,7 +132,9 @@ def test_passing_lab_results_never_substitute_for_qualification_and_caps_report_
     assert "slow-brownout/nominal" in text
     assert "solver plot precheck" in text or "solver binary plot stream" in text
     assert "2.0 MiB" in text and "2097152 bytes" in text
-    assert re.search(r"\d+\.\d+ MiB \(\d+ bytes\)", text)
+    actual = re.search(r"actual/estimated (\d+\.\d+) MiB \((\d+) bytes\)", text)
+    assert actual is not None, text
+    assert int(actual.group(2)) > 2097152
 
     bench = design["simulation_spec"]["testbenches"][0]
     bench["probes"].extend({"id": f"v{i}", "kind": "voltage", "net": f"N{i}"} for i in range(11, 31))

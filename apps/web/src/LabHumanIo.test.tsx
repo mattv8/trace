@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { LabHumanIo } from './LabHumanIo.tsx'
 import type { HumanIoPart } from './firmwareLive'
@@ -33,61 +33,90 @@ describe('LabHumanIo', () => {
     expect(off).not.toContain('class="lab-io-halo"')
   })
 
-  it('does not send an analog value at mount and flushes a dragged value', async () => {
-    const page = createTestPage()
-    const createElement = fakePage.createElement
-    fakePage.createElement = (name: string) => {
-      const node = new FakeNode(1, name.toUpperCase())
-      Object.assign(node.style, { setProperty: () => {} })
-      return node
+  describe('analog interaction', () => {
+    let page: ReturnType<typeof createTestPage>
+    let root: ReturnType<typeof createRoot>
+    let createElement: typeof fakePage.createElement
+    let send: ReturnType<typeof vi.fn<(part: HumanIoPart, mv: number) => void>>
+    let drag: ReturnType<typeof vi.fn<(state: { pin: number; mv: number } | null) => void>>
+    let slider: FakeNode
+    const renderAnalog = (mv = 1650, injectableAnalog = [32]) => {
+      flushSync(() => root.render(<LabHumanIo {...base} readings={[{ ...analogReading, mv }]} live injectableAnalog={injectableAnalog} onAnalog={send} onDragAnalog={drag} />))
     }
-    installTestPage(page)
-    const send = vi.fn()
-    const drag = vi.fn()
-    vi.useFakeTimers()
-    const root = createRoot(page.place as unknown as Element)
-    try {
-      flushSync(() => root.render(<LabHumanIo {...base} readings={[analogReading]} live injectableAnalog={[32]} onAnalog={send} onDragAnalog={drag} />))
-      expect(send).not.toHaveBeenCalled()
-      const slider = page.place.all().find(node => node.nodeName === 'INPUT')!
-      flushSync(() => slider.handlers.onChange({ target: { value: '1800' } }))
-      flushSync(() => slider.handlers.onPointerUp())
-      expect(send).toHaveBeenLastCalledWith(analog, 1800)
-      expect(drag).toHaveBeenLastCalledWith(null)
-      flushSync(() => root.render(<LabHumanIo {...base} readings={[{ ...analogReading, mv: 1700 }]} live injectableAnalog={[32]} onAnalog={send} onDragAnalog={drag} />))
-      expect(page.place.text).toContain('1800 mV')
-      expect(page.place.text).toContain('Setting…')
-      flushSync(() => root.render(<LabHumanIo {...base} readings={[{ ...analogReading, mv: 1800 }]} live injectableAnalog={[32]} onAnalog={send} onDragAnalog={drag} />))
-      expect(page.place.text).not.toContain('Setting…')
-      flushSync(() => slider.handlers.onChange({ target: { value: '1810' } }))
-      flushSync(() => slider.handlers.onPointerUp())
-      flushSync(() => root.render(<LabHumanIo {...base} readings={[{ ...analogReading, mv: 1700 }]} live injectableAnalog={[32]} onAnalog={send} onDragAnalog={drag} />))
-      expect(page.place.text).toContain('1810 mV')
-      flushSync(() => vi.advanceTimersByTime(1500))
-      expect(page.place.text).toContain('1700 mV')
-      flushSync(() => slider.handlers.onChange({ target: { value: '1900' } }))
-      flushSync(() => slider.handlers.onChange({ target: { value: '2000' } }))
-      flushSync(() => slider.handlers.onPointerUp())
-      expect(send).toHaveBeenCalledTimes(3)
-      flushSync(() => vi.advanceTimersByTime(100))
-      expect(send).toHaveBeenCalledTimes(4)
-      expect(send).toHaveBeenLastCalledWith(analog, 2000)
-      flushSync(() => slider.handlers.onChange({ target: { value: '2100' } }))
-      flushSync(() => root.render(<LabHumanIo {...base} readings={[analogReading]} live injectableAnalog={[]} onAnalog={send} onDragAnalog={drag} />))
-      flushSync(() => vi.advanceTimersByTime(100))
-      expect(send).toHaveBeenCalledTimes(4)
-      flushSync(() => root.render(<LabHumanIo {...base} readings={[analogReading]} live injectableAnalog={[32]} onAnalog={send} onDragAnalog={drag} />))
-      flushSync(() => slider.handlers.onChange({ target: { value: '2200' } }))
-      flushSync(() => slider.handlers.onChange({ target: { value: '2300' } }))
-      flushSync(() => root.unmount())
-      expect(send).toHaveBeenLastCalledWith(analog, 2300)
-    } finally {
+    const change = (value: number) => flushSync(() => slider.handlers.onChange({ target: { value: String(value) } }))
+    const release = () => flushSync(() => slider.handlers.onPointerUp())
+
+    beforeEach(() => {
+      page = createTestPage()
+      createElement = fakePage.createElement
+      fakePage.createElement = (name: string) => {
+        const node = new FakeNode(1, name.toUpperCase())
+        Object.assign(node.style, { setProperty: () => {} })
+        return node
+      }
+      installTestPage(page)
+      send = vi.fn<(part: HumanIoPart, mv: number) => void>()
+      drag = vi.fn<(state: { pin: number; mv: number } | null) => void>()
+      vi.useFakeTimers()
+      root = createRoot(page.place as unknown as Element)
+      renderAnalog()
+      slider = page.place.all().find(node => node.nodeName === 'INPUT')!
+    })
+    afterEach(async () => {
       flushSync(() => root.unmount())
       vi.useRealTimers()
       await page.someTasks()
       fakePage.createElement = createElement
       vi.unstubAllGlobals()
-    }
+    })
+
+    it('does not send on mount and flushes a dragged value on release', () => {
+      expect(send).not.toHaveBeenCalled()
+      change(1800)
+      release()
+      expect(send).toHaveBeenLastCalledWith(analog, 1800)
+      expect(drag).toHaveBeenLastCalledWith(null)
+    })
+    it('keeps the requested value until the device acknowledges it', () => {
+      change(1800)
+      release()
+      renderAnalog(1700)
+      expect(page.place.text).toContain('1800 mV')
+      expect(page.place.text).toContain('Setting…')
+      renderAnalog(1800)
+      expect(page.place.text).not.toContain('Setting…')
+    })
+    it('returns to the device value after acknowledgement times out', () => {
+      change(1810)
+      release()
+      renderAnalog(1700)
+      expect(page.place.text).toContain('1810 mV')
+      flushSync(() => vi.advanceTimersByTime(1500))
+      expect(page.place.text).toContain('1700 mV')
+    })
+    it('throttles rapid changes and sends the latest value', () => {
+      change(1900)
+      change(2000)
+      release()
+      expect(send).toHaveBeenCalledTimes(1)
+      flushSync(() => vi.advanceTimersByTime(100))
+      expect(send).toHaveBeenCalledTimes(2)
+      expect(send).toHaveBeenLastCalledWith(analog, 2000)
+    })
+    it('cancels a pending change when injection becomes unavailable', () => {
+      change(2000)
+      change(2100)
+      renderAnalog(1650, [])
+      flushSync(() => vi.advanceTimersByTime(100))
+      expect(send).toHaveBeenCalledTimes(1)
+      expect(send).toHaveBeenLastCalledWith(analog, 2000)
+    })
+    it('flushes the latest pending change on unmount', () => {
+      change(2200)
+      change(2300)
+      flushSync(() => root.unmount())
+      expect(send).toHaveBeenLastCalledWith(analog, 2300)
+    })
   })
   it('shows finished state without a press control', () => {
     const html = renderToStaticMarkup(<LabHumanIo {...base} />)

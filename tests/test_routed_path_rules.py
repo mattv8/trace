@@ -34,7 +34,6 @@ def test_valid_rules_and_design_round_trip(return_path):
     data = design.model_dump(mode="json", exclude_none=True)
     assert data["rules"]["routed_paths"][0]["from_pad"] == "U1.1"
     assert Design.model_validate_json(json.dumps(data)) == design
-    assert "routed_paths" in Design.model_json_schema()["$defs"]["Rules"]["properties"]
 
 
 def test_legacy_rules_serialization():

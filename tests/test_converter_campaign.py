@@ -790,7 +790,7 @@ def test_short_circuit_pulse_by_pulse(seed):
         assert (1 - TIME) * converter.hiccup_on - waits - period <= last - start <= (1 + TIME) * converter.hiccup_on + period
 
 
-@pytest.mark.parametrize(("seed", "mode"), cases(9500, 1, ["rated", "no load", "dropout", "overload", "forced", "start"], ["dropout"]))
+@pytest.mark.parametrize(("seed", "mode"), cases(9500, 1, ["rated", "dropout", "overload", "forced", "start"], ["dropout"]))
 def test_pulses_keep_their_declared_times(seed, mode):
     """At the switch pin no high or low time is shorter than its minimum, and no high time longer than its maximum."""
     rng = random.Random(f"{seed} {mode}")
@@ -805,9 +805,9 @@ def test_pulses_keep_their_declared_times(seed, mode):
     def slack(declared: float) -> float:
         return max(0.015 * declared, 0.0015 * converter.period)
 
-    assert seen or mode == "no load"
-    assert min((pulse.high_s for pulse in seen), default=math.inf) >= converter.minimum_on - slack(converter.minimum_on)
-    assert min((pulse.low_s for pulse in seen), default=math.inf) >= converter.minimum_off - slack(converter.minimum_off)
-    assert max((pulse.high_s for pulse in seen), default=0) <= converter.maximum_on + slack(converter.maximum_on)
+    assert seen
+    assert min(pulse.high_s for pulse in seen) >= converter.minimum_on - slack(converter.minimum_on)
+    assert min(pulse.low_s for pulse in seen) >= converter.minimum_off - slack(converter.minimum_off)
+    assert max(pulse.high_s for pulse in seen) <= converter.maximum_on + slack(converter.maximum_on)
     if mode == "forced":
         assert all(pulse.high_s + pulse.low_s == pytest.approx(converter.period, rel=0.01) for pulse in seen)

@@ -1,19 +1,13 @@
-import json
-
-import anyio
 import pytest
 import sexpdata
 from mcp.server.fastmcp.exceptions import ToolError
 
+from tests.support.mcp_helpers import call_tool as call
+from tests.support.worker_fakes import patch_native_checks
 from tracecad.firmware.qualification import circuit_digest
 from tracecad.jobs import Jobs
 from tracecad.mcp_server import create_server
 from tracecad.store import Store
-
-
-def call(server, tool, **arguments):
-    result = anyio.run(server.call_tool, tool, arguments)
-    return result[1] if isinstance(result, tuple) else json.loads(result[0].text)
 
 
 @pytest.fixture
@@ -53,7 +47,7 @@ def test_import_changes_only_placement_and_connected_copper(board, monkeypatch):
     assert job["changes"]["nets"] == ["SIGNAL"]
     assert Jobs(store).candidates("sensor", args["expected"])[0]["changes"]["nets"] == ["SIGNAL"]
     assert store.inspect("sensor")["revision"] == args["expected"]
-    monkeypatch.setattr("tracecad.jobs.run_job", lambda *_: {"status": "ready", "findings": []})
+    patch_native_checks(monkeypatch)
     assert Jobs(store).run_once()
     saved = call(server, "pcb_route_apply", **args, id=job["id"])
     assert saved["design"]["components"][1]["x"] == 17
@@ -83,7 +77,7 @@ def test_artwork_repair_and_fit_share_one_unpublished_candidate(board, monkeypat
     box = {"origin": [0, 0, 0], "rotation": 0, "thickness": 1.6, "walls": [], "parts": []}
     job = call(server, "pcb_edit_check", **args, artwork=[edit], nets=["SIGNAL"], enclosure=box)
     assert job["status"] == "queued"
-    monkeypatch.setattr("tracecad.jobs.run_job", lambda *_: {"status": "ready", "findings": []})
+    patch_native_checks(monkeypatch)
     assert Jobs(store).run_once()
     original = store.inspect("sensor")["design"]
     saved = call(server, "pcb_route_apply", **args, id=job["id"])
@@ -98,7 +92,7 @@ def test_enclosure_collision_survives_native_check_without_changing_native_verdi
                  "walls": [{"id": "case", "min": [5, 4, 0], "max": [7, 6, 3]}],
                  "parts": [{"id": "jack", "ref": "J1", "kind": "component", "min": [-1, -1, 0], "max": [1, 1, 2]}]}
     job = call(server, "pcb_edit_check", **args, enclosure=enclosure)
-    monkeypatch.setattr("tracecad.jobs.run_job", lambda *_: {"status": "ready", "findings": []})
+    patch_native_checks(monkeypatch)
     assert Jobs(store).run_once()
     result = call(server, "job_status", name="sensor", id=job["id"])
     assert result["status"] == "ready"
@@ -114,7 +108,7 @@ def test_artwork_follows_placement_but_not_replacement_or_removal(board, monkeyp
         marks = call(server, "pcb_artwork", name="sensor", ref=ref)
         edits.append({"ref": ref, "source": marks["source"], "mark": marks["marks"][0]["mark"], "at": [0, -3]})
     job = call(server, "pcb_edit_check", **args, artwork=edits)
-    monkeypatch.setattr("tracecad.jobs.run_job", lambda *_: {"status": "ready", "findings": []})
+    patch_native_checks(monkeypatch)
     assert Jobs(store).run_once()
     saved = call(server, "pcb_route_apply", **args, id=job["id"])
     part = saved["design"]["components"][0]
@@ -131,7 +125,7 @@ def test_artwork_follows_placement_but_not_replacement_or_removal(board, monkeyp
 
 def test_checked_fit_after_placement_preserves_the_actual_autoroute(board, monkeypatch):
     store, server, args, native = board
-    monkeypatch.setattr("tracecad.jobs.run_job", lambda *_: {"status": "ready", "findings": []})
+    patch_native_checks(monkeypatch)
     first = call(server, "pcb_edit_check", **args, board=moved(native))
     assert Jobs(store).run_once()
     saved = call(server, "pcb_route_apply", **args, id=first["id"])
@@ -181,7 +175,7 @@ def test_clear_artwork_rejects_changed_library_and_accepts_original(board, tmp_p
     marks = call(server, "pcb_artwork", name="sensor", ref="J1")
     edit = {"ref": "J1", "source": marks["source"], "mark": marks["marks"][0]["mark"], "at": [0, -3]}
     job = call(server, "pcb_edit_check", **args, artwork=[edit])
-    monkeypatch.setattr("tracecad.jobs.run_job", lambda *_: {"status": "ready", "findings": []})
+    patch_native_checks(monkeypatch)
     assert Jobs(store).run_once()
     saved = call(server, "pcb_route_apply", **args, id=job["id"])
     args["expected"] = saved["revision"]
@@ -227,7 +221,7 @@ def test_only_changed_project_geometry_retires_fit_boxes(tmp_path, monkeypatch, 
     if checked:
         job = call(server, "pcb_route_check", **args, upsert=[], remove=[], project_footprints=definitions)
         assert job["status"] == "queued", job.get("findings")
-        monkeypatch.setattr("tracecad.jobs.run_job", lambda *_: {"status": "ready", "findings": []})
+        patch_native_checks(monkeypatch)
         assert Jobs(store).run_once()
         saved = call(server, "pcb_route_apply", **args, id=job["id"])
     else:
@@ -252,7 +246,7 @@ def test_repair_uses_project_pad_and_drill_geometry(tmp_path, monkeypatch):
     args = {"name": data["name"], "expected": project["revision"]}
     job = call(server, "pcb_edit_check", **args, nets=["N"])
     assert job["status"] == "queued", job.get("findings")
-    monkeypatch.setattr("tracecad.jobs.run_job", lambda *_: {"status": "ready", "findings": []})
+    patch_native_checks(monkeypatch)
     assert Jobs(store).run_once()
     saved = call(server, "pcb_route_apply", **args, id=job["id"])
     segments = saved["design"]["routing"]["segments"]

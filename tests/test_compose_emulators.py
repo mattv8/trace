@@ -1,6 +1,7 @@
 """One emulator block in the Compose files, its number from .env, and its limits."""
 
 import re
+import shlex
 from pathlib import Path
 
 import pytest
@@ -19,8 +20,6 @@ LIMITS = """\
     network_mode: none
     read_only: true
       - /tmp:size=16m,noexec,nosuid
-    cap_drop: [ALL]
-      - no-new-privileges:true
     mem_limit: 512m
     cpus: 2
     pids_limit: 128
@@ -43,6 +42,23 @@ def _block(text: str, section: str, name: str) -> list[str]:
     return [line for line in lines[start:end] if line.strip() and not line.lstrip().startswith("#")]
 
 
+def _list(block: list[str], key: str) -> list[str]:
+    index = next(i for i, line in enumerate(block) if line.startswith(f"    {key}:"))
+    value = block[index].split(":", 1)[1].strip()
+    if value:
+        assert value.startswith("[") and value.endswith("]")
+        lexer = shlex.shlex(value[1:-1], posix=True)
+        lexer.whitespace = ","
+        lexer.whitespace_split = True
+        return [item.strip() for item in lexer]
+    values = []
+    for line in block[index + 1:]:
+        if not line.startswith("      - "):
+            break
+        values.append(line.strip()[2:].strip().strip("\"'"))
+    return values
+
+
 @pytest.fixture(params=FILES)
 def compose(request) -> str:
     return _read(request.param)
@@ -50,9 +66,11 @@ def compose(request) -> str:
 
 def test_there_is_one_emulator_block_and_one_volume_for_it(compose):
     assert compose.count("tracecad.firmware.emulator_service") == 1
-    assert re.findall(r"^  (emulator[^:]*):", compose, re.MULTILINE) == ["emulator", "emulators"]
+    assert sorted(re.findall(r"^  (emulator[^:]*):", compose, re.MULTILINE)) == ["emulator", "emulators"]
     assert "firmware-runs" not in compose
-    assert re.findall(r"^ *- (emulators:.*)$", compose, re.MULTILINE) == [f"emulators:{SOCKETS}", f"emulators:{SOCKETS}:ro"]
+    mounts = [mount for role in ("firmware-worker", "emulator") for mount in
+              _list(_block(compose, "services", role), "volumes") if mount.startswith("emulators:")]
+    assert sorted(mounts) == sorted([f"emulators:{SOCKETS}", f"emulators:{SOCKETS}:ro"])
 
 
 def test_env_sets_the_number_for_the_worker_and_the_emulators(compose):
@@ -62,8 +80,8 @@ def test_env_sets_the_number_for_the_worker_and_the_emulators(compose):
 
 
 def test_only_the_worker_may_change_the_shared_folder(compose):
-    assert f"      - emulators:{SOCKETS}" in _block(compose, "services", "firmware-worker")
-    assert f"      - emulators:{SOCKETS}:ro" in _block(compose, "services", "emulator")
+    assert f"emulators:{SOCKETS}" in _list(_block(compose, "services", "firmware-worker"), "volumes")
+    assert f"emulators:{SOCKETS}:ro" in _list(_block(compose, "services", "emulator"), "volumes")
     for service in ("firmware-worker", "emulator"):
         assert f"      TRACE_EMULATOR_DIR: {SOCKETS}" in _block(compose, "services", service)
     options = next(line for line in _block(compose, "volumes", "emulators") if line.startswith("      o: "))
@@ -76,10 +94,10 @@ def test_worker_roles_are_isolated(compose):
         command = "cad-worker" if role == "worker" else role
         assert f'    command: ["tracecad", "{command}"]' in block
         assert "    network_mode: none" in block
-        assert "      - trace-data:/data" in block
+        assert "trace-data:/data" in _list(block, "volumes")
         assert "    read_only: true" in block
-        assert "    cap_drop: [ALL]" in block
-        assert "      - no-new-privileges:true" in block
+        assert _list(block, "cap_drop") == ["ALL"]
+        assert "no-new-privileges:true" in _list(block, "security_opt")
         if role != "firmware-worker":
             assert not any("TRACE_EMULATOR" in line or "emulators:" in line for line in block)
         assert not any("SECRET" in line or "/run/secrets" in line for line in block)
@@ -109,6 +127,8 @@ def test_the_files_of_a_run_stay_in_its_container_with_the_limits_of_the_former_
 def test_an_emulator_has_the_limits_that_it_had_with_seven_blocks(name):
     emulator = _block(_read(name), "services", "emulator")
     assert [line for line in LIMITS if line not in emulator] == []
+    assert _list(emulator, "cap_drop") == ["ALL"]
+    assert "no-new-privileges:true" in _list(emulator, "security_opt")
     settings = {line.split(":")[0].strip() for line in emulator if re.match(r"    \S", line)}
     assert settings - DEVELOPMENT_SETTINGS <= SETTINGS
 

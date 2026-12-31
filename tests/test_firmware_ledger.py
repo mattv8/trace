@@ -616,10 +616,17 @@ def test_concurrent_first_access_adds_each_column_once(tmp_path):
 
     with ThreadPoolExecutor(8) as pool:
         for attempt in range(20):
+            root = tmp_path / str(attempt)
+            old = Ledger(root)
+            with sqlite3.connect(old.path) as db:
+                db.execute("ALTER TABLE runs DROP COLUMN submitted")
             barrier = Barrier(8)
-            opened = [pool.submit(first_access, tmp_path / str(attempt), barrier) for _ in range(8)]
+            opened = [pool.submit(first_access, root, barrier) for _ in range(8)]
             for result in opened:
-                result.result()
+                ledger = result.result()
+                with sqlite3.connect(ledger.path) as db:
+                    columns = [row[1] for row in db.execute("PRAGMA table_info(runs)")]
+                    assert columns.count("submitted") == 1
 
 
 def test_abandon_and_usage_record_finished_run(tmp_path, monkeypatch):

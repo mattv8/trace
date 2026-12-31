@@ -1,18 +1,26 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, createApi, NetworkError } from './api'
 import type { FieldAnswer, FieldOptions, FieldRunState, FieldSummary, FieldTrace } from './fieldApi'
-import type { FieldData } from './fieldData'
+import { parseFieldData, type FieldData } from './fieldData'
 import { createFieldSession, type FieldSessionApi } from './fieldSession'
+import { plainHeader, TestFile } from './fieldTestFile'
 
-const readable = { axis: Float64Array.of(0, 1, 2) } as FieldData
+const file = new TestFile()
+const axis = file.add('f4', [3], [0, 1, 2])
+const current = file.add('f4', [1, 3], [1, 2, 3])
+const voltage = file.add('f4', [1, 3], [1, 2, 3])
+const volume = (values: number[]) => ({
+  origin_mm: [0, 0], pitch_mm: 1, size: [1, 1], heights_mm: [0.5],
+  values: file.add('f4', [1, 1, 1, 1, 3], values),
+})
+const fieldFile = file.pack({ ...plainHeader, axis: { unit: 's', values: axis },
+  bases: { current: { coefficients: current }, voltage: { coefficients: voltage } },
+  magnetic: volume([3, 4, 0]), electric: volume([0, 0, 2]),
+})
+const parsed = parseFieldData(fieldFile)
+if (!parsed.ok) throw new Error(parsed.error)
+const readable = parsed.data
 const samples = { x: Float64Array.of(0), values: Float32Array.of(5), imaginary: null }
-
-vi.mock('./fieldData', () => ({
-  parseFieldData: (buffer: ArrayBuffer) => buffer.byteLength ? { ok: true, data: readable } : { ok: false, error: 'damaged' },
-}))
-vi.mock('./fieldPicture', () => ({
-  fieldTrace: (_: FieldData, kind: string, [x, y]: number[], height: number) => x < 100 ? Float32Array.of(kind === 'magnetic' ? 1 : 2, x + y, height) : null,
-}))
 
 const answer = (state: FieldRunState, more: Partial<FieldAnswer> = {}): FieldAnswer =>
   ({ state, code: null, reason: null, ended_by: null, needs_seconds: null, elapsed_s: null, progress: 0, limit_s: 600, project_limit_s: 600, ahead: null, options: {}, summary: null, data_id: state === 'ready' ? 'data 1' : null, ...more })
@@ -26,7 +34,7 @@ function setup(states: FieldAnswer[] = [answer('ready')]) {
     labFieldsRun: vi.fn<FieldSessionApi['labFieldsRun']>(next),
     labFieldsStop: vi.fn<FieldSessionApi['labFieldsStop']>(next),
     labLimit: vi.fn<FieldSessionApi['labLimit']>(async (_, { max_seconds }) => ({ max_seconds })),
-    labFieldsData: vi.fn<FieldSessionApi['labFieldsData']>(async () => new ArrayBuffer(8)),
+    labFieldsData: vi.fn<FieldSessionApi['labFieldsData']>(async () => fieldFile),
     labTraces: vi.fn<FieldSessionApi['labTraces']>(async () => ({ traces: [pad('v:J2.1')], moments: [] })),
     labTrace: vi.fn<FieldSessionApi['labTrace']>(async () => samples),
   }
@@ -51,7 +59,7 @@ const wait = (milliseconds: number) => vi.advanceTimersByTimeAsync(milliseconds)
 const settle = () => vi.advanceTimersByTimeAsync(0)
 
 beforeEach(() => { vi.useFakeTimers() })
-afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
 describe('asking for the state', () => {
   it('asks each second while waiting, recording and calculating, then loads the data and stops', async () => {
@@ -389,7 +397,7 @@ describe('changing the result', () => {
     const { api, session } = setup()
     session.select('one')
     await settle()
-    expect(session.get().shown?.data).toBe(readable)
+    expect(session.get().shown?.data).toEqual(readable)
     const late = deferred<FieldAnswer>()
     api.labFields.mockReturnValueOnce(late.promise).mockResolvedValueOnce(answer('refused'))
     session.select('two')
@@ -538,14 +546,14 @@ describe('earlier fields during a recalculation', () => {
     const seen: string[] = []
     session.subscribe(() => {
       const { shown, options } = session.get()
-      seen.push(`${shown?.id} ${shown?.options.detail} ${shown?.summary?.bytes} ${shown?.data === readable} ${shown?.isEarlier} ${options?.detail}`)
+      seen.push(`${shown?.id} ${shown?.options.detail} ${shown?.summary?.bytes} ${!!shown?.data} ${shown?.isEarlier} ${options?.detail}`)
     })
     const download = deferred<ArrayBuffer>()
     api.labFieldsData.mockReturnValueOnce(download.promise)
     session.calculate(fine)
     await wait(3000)
     expect(session.get()).toMatchObject({ state: 'ready', options: fine, shown: { ...shownBefore, data: readable, isEarlier: true } })
-    download.resolve(new ArrayBuffer(8))
+    download.resolve(fieldFile)
     await settle()
     expect(session.get().shown).toMatchObject({ id: 'data 2', options: fine, summary: summaryOf(2), data: readable, isEarlier: false })
     expect(new Set(seen)).toEqual(new Set(['data 1 standard 1 true false fine', 'data 1 standard 1 true true fine', 'data 2 fine 2 true false fine']))
@@ -797,7 +805,7 @@ describe('the published data', () => {
     await wait(60_000)
     expect(session.get()).toMatchObject({ state: 'ready', dataFailed: true })
     expect(api.labFieldsData).toHaveBeenCalledTimes(2)
-    api.labFieldsData.mockResolvedValue(new ArrayBuffer(8))
+    api.labFieldsData.mockResolvedValue(fieldFile)
     session.retryData()
     await settle()
     expect(session.get()).toMatchObject({ shown: { data: readable }, dataFailed: false })
@@ -869,8 +877,8 @@ describe('loading', () => {
     api.labFieldsData.mockResolvedValueOnce(new ArrayBuffer(0))
     session.select('one')
     await settle()
-    expect(session.get()).toMatchObject({ state: 'ready', dataFailed: true, reason: 'damaged' })
-    expect(log).toHaveBeenCalledExactlyOnceWith('damaged')
+    expect(session.get()).toMatchObject({ state: 'ready', dataFailed: true, reason: expect.stringContaining('The field data cannot be used') })
+    expect(log).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('The field data cannot be used'))
     log.mockRestore()
   })
 
@@ -937,11 +945,11 @@ describe('loading', () => {
 
   it('takes a probe in the field from the data set', async () => {
     const { api, session } = setup()
-    await expect(session.trace('b:24,9.5,0.5')).rejects.toThrow('no value')
+    await expect(session.trace('b:0.5,0.5,0.5')).rejects.toThrow('no value')
     session.select('one')
     await settle()
-    await expect(session.trace('b:24,9.5,0.5')).resolves.toEqual({ x: readable.axis, values: Float32Array.of(1, 33.5, 0.5), imaginary: null })
-    await expect(session.trace('e:1,2,-1')).resolves.toMatchObject({ values: Float32Array.of(2, 3, -1) })
+    await expect(session.trace('b:0.5,0.5,0.5')).resolves.toEqual({ x: readable.axis, values: Float32Array.of(5, 10, 15), imaginary: null })
+    await expect(session.trace('e:0.5,0.5,0.5')).resolves.toMatchObject({ values: Float32Array.of(2, 4, 6) })
     await expect(session.trace('e:100,2,1')).rejects.toThrow('no value')
     expect(api.labTrace).not.toHaveBeenCalled()
   })

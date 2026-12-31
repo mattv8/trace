@@ -1,7 +1,7 @@
-import { act } from 'react'
+import { act, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Inspector } from './EditorShell'
 import type { InspectorChecksProps, InspectorBomProps } from './InspectorMiniPanels'
 import { formatRevisionDate } from './RevisionSelect'
@@ -9,11 +9,6 @@ import { testView } from './fieldTestView'
 import { createTestPage, FakeNode, installTestPage } from './reactTestPage'
 import type { Component, Job, Project } from './types'
 import type { FieldView } from './useFieldView'
-
-vi.mock('./RevisionSelect', async importOriginal => {
-  const actual = await importOriginal<typeof import('./RevisionSelect')>()
-  return { ...actual, RevisionSelect: () => null }
-})
 
 const revision = 'revision123456789'
 const labRunDetails = { title: 'Test run', models: [], notes: { corrections: [], unverified: [], parameterNotes: [], run: [] }, limitations: [], comparison: '' }
@@ -69,11 +64,6 @@ describe('Inspector', () => {
 
   it('shows the empty state when no run belongs to the viewed revision', () => {
     expect(render([job('other', 'preview', 'ready', 'older')])).toContain('No runs for this revision.')
-  })
-
-  it('does not offer Open Files in runs', () => {
-    expect(render([])).not.toContain('Open Files')
-    expect(render([])).not.toContain('project-open-files')
   })
 
   it('offers layout jumps for component and net only on non-canvas tabs', () => {
@@ -167,13 +157,8 @@ describe('Inspector', () => {
     expect(html.match(/<details[^>]*id="project-revisions"[^>]*>/)?.[0]).not.toContain('open=')
   })
 
-  it('limits compare choices while retaining an older comparison and full navigation history', async () => {
-    const { RevisionSelect } = await vi.importActual<typeof import('./RevisionSelect')>('./RevisionSelect')
+  it('retains an older comparison in the full navigation history', () => {
     const history = Array.from({ length: 15 }, (_, index) => `revision-${String(index).padStart(2, '0')}`)
-    const compare = renderToStaticMarkup(<RevisionSelect project={{ ...project([]), revision: history[0], history }} value={history[14]} onChange={() => {}} compare />)
-    expect(compare.match(/<option /g)).toHaveLength(12)
-    expect(compare).toContain('value="revision-14"')
-    expect(compare).not.toContain('value="revision-10"')
     const html = renderToStaticMarkup(<Inspector project={{ ...project([]), revision: history[0], history }} selected="" selectedNet="" nets={new Map()}
       comparisonRevision={history[14]} onClose={() => {}} onClear={() => {}} onNet={() => {}} onSelect={() => {}}
       onCompare={() => {}} onRevision={() => {}} />)
@@ -186,6 +171,11 @@ describe('Inspector', () => {
 })
 
 describe('Inspector sections', () => {
+  beforeEach(() => {
+    Object.defineProperty(FakeNode.prototype, 'options', { configurable: true, get() { return this.all().filter((node: FakeNode) => node.nodeName === 'OPTION') } })
+  })
+  afterEach(() => { Reflect.deleteProperty(FakeNode.prototype, 'options') })
+
   it('places folded mini panels between net and status with clean summaries', () => {
     for (const selected of [false, true]) for (const simulation of [false, true]) {
       const html = renderToStaticMarkup(<Inspector project={project([])} part={selected ? part : undefined} selected={selected ? 'R1' : ''}
@@ -208,7 +198,6 @@ describe('Inspector sections', () => {
     const stored = new Map<string, string>([['simulation-test', '{"simulation":false}']])
     const frames: FrameRequestCallback[] = []
     const focus = vi.fn(), scrollIntoView = vi.fn()
-    Object.defineProperty(FakeNode.prototype, 'options', { configurable: true, get() { return this.childNodes } })
     installTestPage({ globals })
     vi.stubGlobal('document', { ...globals.document, querySelector: () => ({ focus, scrollIntoView }) })
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
@@ -234,7 +223,6 @@ describe('Inspector sections', () => {
       expect(frames).toHaveLength(1)
     } finally {
       await act(async () => { root.unmount() })
-      delete (FakeNode.prototype as unknown as { options?: unknown }).options
       vi.unstubAllGlobals()
     }
   })
@@ -266,6 +254,36 @@ describe('Inspector sections', () => {
       top = 200
       await act(async () => { root.render(view(false)) })
       expect((body as unknown as { scrollTop: number }).scrollTop).toBe(75)
+    } finally {
+      await act(async () => { root.unmount() })
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('routes component, net, comparison and revision interactions', async () => {
+    const page = createTestPage()
+    installTestPage(page)
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    const onNet = vi.fn(), onSelect = vi.fn(), onRevision = vi.fn(), onCompare = vi.fn()
+    function View() {
+      const [comparison, setComparison] = useState('')
+      return <Inspector project={project([])} part={part} selected="R1" selectedNet="GND" nets={new Map([['GND', [{ ref: 'R1', pin: '1' }]]])}
+        comparisonRevision={comparison} onClose={() => {}} onClear={() => {}} onNet={onNet} onSelect={onSelect}
+        onRevision={onRevision} onCompare={value => { onCompare(value); setComparison(value) }} />
+    }
+    const root = createRoot(page.place as unknown as Element)
+    try {
+      await act(async () => { root.render(<View />) })
+      const byProp = (key: string, value: string) => page.place.all().find(node => (node.handlers as unknown as Record<string, unknown> | undefined)?.[key] === value)!
+      await act(async () => { byProp('aria-label', 'Trace net GND, pin 1').handlers.onClick() })
+      expect(onNet).toHaveBeenCalledWith('GND')
+      await act(async () => { page.press('R1.1GND') })
+      expect(onSelect).toHaveBeenCalledWith('R1')
+      await act(async () => { byProp('data-compare-revision', 'older').handlers.onClick() })
+      await act(async () => { byProp('data-compare-revision', 'older').handlers.onClick() })
+      expect(onCompare.mock.calls).toEqual([['older'], ['']])
+      await act(async () => { byProp('data-revision', 'older').handlers.onClick() })
+      expect(onRevision).toHaveBeenCalledWith('older')
     } finally {
       await act(async () => { root.unmount() })
       vi.unstubAllGlobals()

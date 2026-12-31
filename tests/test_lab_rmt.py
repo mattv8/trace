@@ -57,7 +57,7 @@ def test_capture_actual_firmware(tmp_path):
     ],
     ids=["low-gap", "early-zero", "zero-first-half"],
 )
-def test_capture_rejects_invalid_waveform(tmp_path, mutation):
+def test_capture_rejects_invalid_waveform(tmp_path, mutation, capfd):
     firmware = Path(__file__).resolve().parents[2] / "garage-door-opener"
     if not firmware.exists():
         pytest.skip("adjacent firmware checkout unavailable")
@@ -70,5 +70,7 @@ def test_capture_rejects_invalid_waveform(tmp_path, mutation):
     marker = "  return rmt_write_items(output.channel, waveform, count, false) == ESP_OK;"
     assert original.count(marker) == 1
     controller.write_text(original.replace(marker, f"  {mutation}\n{marker}"))
-    with pytest.raises(subprocess.CalledProcessError):
+    with pytest.raises(subprocess.CalledProcessError) as error:
         garage_rmt.capture(tmp_path / "firmware", tmp_path)
+    assert error.value.cmd == [str(tmp_path / "relay_capture")]
+    assert "invalid RMT waveform: expected contiguous high followed by terminator" in capfd.readouterr().err

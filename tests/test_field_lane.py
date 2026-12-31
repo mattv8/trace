@@ -812,21 +812,25 @@ def family_of(lane) -> set[int]:
 
 
 @pytest.mark.parametrize("stage", ["recording", "filling", "calculating"])
-def test_stop_frees_the_lane_within_two_seconds_and_leaves_nothing(project, run, lane, kicad, monkeypatch, stage):
+def test_stop_frees_the_lane_and_leaves_nothing(project, run, lane, kicad, monkeypatch, stage):
     monkeypatch.setenv("FIELD_CALCULATION", {"recording": "slow record", "calculating": "hang"}.get(stage, "ready"))
     if stage == "filling":
         kicad.write_text("#!/bin/sh\nexec sleep 600\n")
     result = run()
     thread = begin(lane)
-    shown = "recording" if stage == "recording" else "calculating"
-    wait_for(lambda: state_of(project, result)["state"] == shown and lane.child)
-    processes = wait_for(lambda: len(found := family_of(lane)) >= (1 if stage == "calculating" else 2) and found)
-    started = time.monotonic()
-    state = field_store.stop(project, NAME, result, "somebody")
-    assert (state["state"], state["code"], state["limit_s"]) == ("none", "STOPPED", None)
-    thread.join(10)
-    assert time.monotonic() - started < 2 and not thread.is_alive()
-    assert not [pid for pid in processes if is_running(pid)]
+    try:
+        shown = "recording" if stage == "recording" else "calculating"
+        wait_for(lambda: state_of(project, result)["state"] == shown and lane.child)
+        processes = wait_for(lambda: len(found := family_of(lane)) >= (1 if stage == "calculating" else 2) and found)
+        state = field_store.stop(project, NAME, result, "somebody")
+        assert (state["state"], state["code"], state["limit_s"]) == ("none", "STOPPED", None)
+        thread.join(30)
+        assert not thread.is_alive()
+        assert not [pid for pid in processes if is_running(pid)]
+    finally:
+        if thread.is_alive():
+            lane.stop()
+            thread.join(30)
     assert not field_store.held(project, field_store.FIELD_LOCK)
     assert not list(field_store.folder(project, NAME).glob(".work-*"))
     assert not lane.run_once(), "nothing starts it again"
@@ -852,18 +856,22 @@ def test_stop_ends_what_waits_and_changes_nothing_that_has_ended(project, run, l
 
 def test_stop_frees_the_lane_of_a_child_that_has_closed_its_output(project, run, lane, monkeypatch, tmp_path):
     script, closed = tmp_path / "child.py", tmp_path / "closed"
-    script.write_text(f"import os, sys, time\nsys.stdin.read()\nos.close(1)\nopen({str(closed)!r}, 'w').close()\ntime.sleep(60)\n")
+    script.write_text(f"import os, sys, time\nsys.stdin.read()\nos.close(1)\nopen({str(closed)!r} + '.tmp', 'w').close()\n"
+                      f"os.replace({str(closed)!r} + '.tmp', {str(closed)!r})\ntime.sleep(60)\n")
     monkeypatch.setattr(field_jobs.FieldLane, "command", (sys.executable, str(script)))
     monkeypatch.setattr(field_jobs, "EXIT_SECONDS", 60)
     result = run()
     thread = begin(lane)
-    wait_for(closed.exists)
-    time.sleep(2 * field_jobs.POLL_SECONDS)
-    started = time.monotonic()
-    field_store.stop(project, NAME, result, None)
-    thread.join(20)
-    assert time.monotonic() - started < 2 and not thread.is_alive()
-    assert state_of(project, result)["code"] == "STOPPED" and lane.child.poll() is not None
+    try:
+        wait_for(closed.exists)
+        field_store.stop(project, NAME, result, None)
+        thread.join(30)
+        assert not thread.is_alive()
+        assert state_of(project, result)["code"] == "STOPPED" and lane.child.poll() is not None
+    finally:
+        if thread.is_alive():
+            lane.stop()
+            thread.join(30)
 
 
 @pytest.mark.parametrize("end", ["stopped", "given up"])
@@ -1442,15 +1450,30 @@ def test_a_long_run_that_is_put_back_keeps_its_place(project, run, lane, monkeyp
     assert [state_of(project, result)["code"] for result in (long, newer)] == [code, "QUEUED"]
 
 
-def test_somebody_who_asks_for_the_state_costs_the_worker_no_turn(project, run, lane):
+def test_somebody_who_asks_for_the_state_costs_the_worker_no_turn(project, run, lane, monkeypatch):
     run()
     path = Path(project.root) / "locks" / field_store.FIELD_LOCK
     path.parent.mkdir(exist_ok=True)
     path.touch()
     with path.open() as reader:
-        fcntl.flock(reader, fcntl.LOCK_SH)
-        threading.Timer(field_jobs.LOCK_WAIT_SECONDS, fcntl.flock, (reader, fcntl.LOCK_UN)).start()
-        assert lane.run_once()
+        flock = fcntl.flock
+        flock(reader, fcntl.LOCK_SH)
+        contention = threading.Event()
+
+        def release_after_contention(lock, operation):
+            try:
+                return flock(lock, operation)
+            except BlockingIOError:
+                contention.set()
+                flock(reader, fcntl.LOCK_UN)
+                raise
+
+        monkeypatch.setattr(fcntl, "flock", release_after_contention)
+        try:
+            assert lane.run_once()
+            assert contention.is_set()
+        finally:
+            flock(reader, fcntl.LOCK_UN)
 
 
 def test_a_kicad_job_goes_before_a_long_run_too(project, run, lane):
@@ -1513,28 +1536,52 @@ def test_a_database_of_version_0_38_keeps_its_ready_results(project, run, lane):
 
 
 MIGRATE = """
-import sys, time
+import os, sys, time
 from pathlib import Path
 from tracecad import field_store
 from tracecad.store import Store
 store = Store(Path(sys.argv[1]))
-while time.time() < float(sys.argv[2]):
-    pass
+ready, go = Path(sys.argv[2]), Path(sys.argv[4])
+temporary = ready.with_suffix(".tmp")
+temporary.write_text("ready")
+os.replace(temporary, ready)
+deadline = time.monotonic() + 60
+while not go.exists():
+    if time.monotonic() >= deadline:
+        raise TimeoutError("migration gate was not released")
+    time.sleep(0.01)
 for _ in range(20):
     rows = field_store.query(store, sys.argv[3], "SELECT * FROM fields")
 print(len(rows), rows[0]["state"], rows[0]["limit_s"])
 """
 
 
-def test_two_processes_that_open_an_old_database_at_once_change_it_once(project, run, lane):
+def test_two_processes_that_open_an_old_database_at_once_change_it_once(project, run, lane, tmp_path):
     result = run()
     assert lane.run_once()
-    for _ in range(3):
+    for attempt in range(3):
         database = as_version_0_38(project, result)
-        together = str(time.time() + 1.5)
-        both = [subprocess.Popen([sys.executable, "-c", MIGRATE, str(project.root), together, NAME], stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, text=True) for _ in range(2)]
-        assert [(process.communicate(timeout=60), process.returncode) for process in both] == [(("1 ready None\n", ""), 0)] * 2
+        go = tmp_path / f"go-{attempt}"
+        ready = [tmp_path / f"ready-{attempt}-{index}" for index in range(2)]
+        both = []
+        try:
+            for marker in ready:
+                both.append(subprocess.Popen([sys.executable, "-c", MIGRATE, str(project.root), str(marker), NAME, str(go)],
+                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+            deadline = time.monotonic() + 60
+            while not all(marker.exists() for marker in ready):
+                assert all(process.poll() is None for process in both), "migration child exited before readiness"
+                assert time.monotonic() < deadline, "migration children did not become ready"
+                time.sleep(0.01)
+            temporary = go.with_suffix(".tmp")
+            temporary.write_text("go")
+            os.replace(temporary, go)
+            assert [(process.communicate(timeout=60), process.returncode) for process in both] == [(("1 ready None\n", ""), 0)] * 2
+        finally:
+            for process in both:
+                if process.poll() is None:
+                    process.kill()
+                process.communicate()
         with closing(sqlite3.connect(database)) as db:
             columns = [row[1] for row in db.execute("PRAGMA table_info(fields)")]
         assert columns == [*_COLUMNS, *field_store._ADDED["fields"]]

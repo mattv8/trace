@@ -1,6 +1,9 @@
 import pytest
 from esp32_fixtures import initial_pads
-from firmware_fakes import folder
+from firmware_fakes import (
+    cleanup_folders,  # noqa: F401 - pytest discovers the autouse fixture
+    folder,
+)
 
 from tracecad.firmware.adapter import lab_events
 from tracecad.firmware.models import Scenario, evaluate
@@ -382,12 +385,10 @@ def test_poll_after_finish_uses_verified_bytes(tmp_path):
     assert stream.poll() == []
 
 
-def test_poll_unchanged_skips_decoding_and_reports_sizes(tmp_path, monkeypatch):
+def test_poll_unchanged_emits_nothing_and_reports_sizes(tmp_path):
     scenario = fixture(tmp_path)
     stream = Stream(folder(tmp_path), scenario, {4})
     stream.poll()
-    monkeypatch.setattr(stream, '_tap', lambda *_: pytest.fail('decoded unchanged tap'))
-    monkeypatch.setattr(stream, '_lab', lambda *_: pytest.fail('decoded unchanged lab'))
     assert stream.poll() == []
     assert stream.sizes() == {name: (tmp_path / name).stat().st_size for name in ('tap.txt', 'lab.events', 'uart.log')}
 

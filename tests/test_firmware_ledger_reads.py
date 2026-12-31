@@ -128,21 +128,16 @@ def test_evidence_and_existing_schema(ledger):
     before = ledger.snapshot(REVISION)
     ledger.assign(OTHER, "U1", "target", IMAGE, from_revision=REVISION)
     assert ledger.snapshot(REVISION) == before
-    expected = {
-        "assignments": "revision ref target image",
-        "scenarios": "revision ref id digest scenario",
-        "runs": ("seq id revision design_sha256 ref target image scenario digest kind origin status checks engine "
-                 "claimed circuit_sha256 finished trace_bytes submitted"),
-        "events": "run_id seq event",
-        "serial": "run_id content bytes",
-        "commands": "seq run_id command dispatched",
-        "exceptions": "seq revision record",
-        "run_transitions": "seq run_id transition",
-        "command_faults": "run_id",
-    }
-    with ledger._db() as db:
-        for table, columns in expected.items():
-            assert [row["name"] for row in db.execute(f"PRAGMA table_info({table})")] == columns.split()
+    run = enqueue(ledger)
+    ledger.claim("local")
+    ledger.append(run["id"], [{"kind": "gpio", "gpio": 3, "level": 1}])
+    ledger.finish(run["id"], "pass", [], "engine")
+    reopened = Ledger(ledger.root)
+    assert reopened.snapshot(REVISION) == ledger.snapshot(REVISION)
+    assert reopened.get(run["id"])["status"] == "pass"
+    assert module.Reader(ledger.root).levels(run["id"]) == {3: 1}
+
+
 def test_reader_handles_special_characters_in_path(tmp_path):
     from tracecad.firmware.ledger import Ledger, Reader
 

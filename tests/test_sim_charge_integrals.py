@@ -88,13 +88,17 @@ def test_matrix_provenance_keeps_charge_conventions(monkeypatch):
 
     from tracecad.sim import matrix
 
-    check = {"name": "q", "metric": "excess_charge", "probe": "i", "status": "pass", "value": 1.0,
-             "positive_direction": "reverse", "threshold": 0.1, "window_s": [0.0, 1.0]}
-    solution = SimpleNamespace(checks=lambda: [check], wave={"engine": "digital", "version": "1", "x": [0, 1]},
+    bench = {"analysis": "tran", "assertions": [
+        {"id": "q", "metric": "excess_charge", "probe": "i", "maximum": 1,
+         "positive_direction": "reverse", "threshold": 0.1}]}
+    wave = {"axis": "s", "engine": "fixture", "version": "1", "x": [0.0, 1.0],
+            "traces": [{"name": "i", "unit": "A", "values": [-0.2, -0.2]}]}
+    verdict = judge(bench, {"models": {}}, wave)
+    solution = SimpleNamespace(checks=lambda: verdict.checks, wave=wave,
                                compiled={}, compiled_sha256="a", waveform_sha256="b")
     monkeypatch.setattr(matrix.service, "solve", lambda *args: solution)
     metrics, _, provenance = matrix.solve_case({}, {})
-    assert metrics == {"q": 1.0}
+    assert metrics["q"] == pytest.approx(0.1, abs=0)
     assert provenance["charge_conventions"] == "q:reverse:0.1@0.0..1.0"
 
 

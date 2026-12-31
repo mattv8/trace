@@ -29,8 +29,19 @@ from tracecad.circuits.garage.rmt import pulses
 from tracecad.cli import example
 from tracecad.cosim import Drive
 
-pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 SCENARIOS = ("startup", "door", "light", "lock", "brownout", "reset", "sweep", "usb", "both", "crash", "decay", "handover")
+
+
+@pytest.fixture(autouse=True)
+def require_ngspice_for_solver_tests(request):
+    if request.node.originalname in {
+        "test_scenario_options_match_qualification_scenarios",
+        "test_no_drive_deck_matches_pre_change_baseline",
+        "test_equivalent_drive_deck_matches_capture",
+    }:
+        return
+    if not shutil.which("ngspice"):
+        pytest.skip("requires ngspice")
 
 
 def test_scenario_options_match_qualification_scenarios():
@@ -332,7 +343,11 @@ def test_power_transition_stimuli(scenario, stop, usb):
     assert garage._duration(scenario, None, {}) == pytest.approx(stop)
     stimulus = garage._stimulus(settings, {}, stop)
     assert (max(value for _, value in stimulus["usb"]) > 0) is usb
-    assert stimulus["accessory"][-2] == pytest.approx((0.75 if scenario == "decay" else 0.600001, 0))
+    if scenario == "decay":
+        assert stimulus["accessory"][-2] == pytest.approx((0.75, 0))
+    else:
+        assert stimulus["accessory"][-2][0] - 0.6 == pytest.approx(1e-6, rel=1e-6, abs=0)
+        assert stimulus["accessory"][-2][1] == 0
     assert all(max(value for _, value in stimulus[name]) == 0 for name in garage._CHANNELS)
 
 
@@ -661,7 +676,7 @@ def test_solver_failures_are_unavailable(monkeypatch, failure):
         def fake_run(*args, **kwargs):
             if failure == "timeout":
                 raise subprocess.TimeoutExpired("ngspice", 1)
-            if failure in {"wrong_header", "late_start", "negative_start", "oversized_gap"}:
+            if failure in {"timestep", "aborted", "error", "wrong_header", "late_start", "negative_start", "oversized_gap"}:
                 names = ["time", *garage._VECTORS]
                 if failure == "wrong_header":
                     names[1], names[2] = names[2], names[1]
@@ -692,7 +707,7 @@ def test_solver_failures_are_unavailable(monkeypatch, failure):
                 Path(kwargs["cwd"], "out.txt").write_text("\n".join(rows))
             stdout = {"timestep": "Timestep too small", "aborted": "aborted", "error": "Error: solver failed"}
             kwargs["stdout"].write(stdout.get(failure, "").encode())
-            return SimpleNamespace(returncode=0)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
 
         monkeypatch.setattr(garage.subprocess, "run", fake_run)
     report = run()

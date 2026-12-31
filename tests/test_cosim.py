@@ -471,6 +471,14 @@ def test_extreme_time_raises_value_error():
         drive_from_trace(trace(pulse()), "door", 1e308, 0.1)
 
 
+@pytest.mark.parametrize("bad", [True, False, "1", None, float("nan"), float("inf"), -1, 61])
+@pytest.mark.parametrize("field", ["command_s", "lead_out_s"])
+def test_invalid_time_types_and_bounds_are_rejected(bad, field):
+    values = {"command_s": 0.5, "lead_out_s": 0.1, field: bad}
+    with pytest.raises(ValueError, match=field):
+        drive_from_trace(trace(pulse()), "door", **values)
+
+
 def test_initial_high_is_not_a_rising_edge():
     value = trace([event(25, 250_000_000, "hiz")], initial={25: "high"})
     with pytest.raises(ValueError, match="rising edge"):
@@ -553,9 +561,8 @@ def test_cpu_reset_inside_window_is_accepted_with_limitation(scope):
     value = trace(pulse(), resets=[reset(500_000_000, scope)])
     drive = drive_from_trace(value, "door", 0.5, 0.25)
     assert drive.pulse_ms == {"door": 250.0}
-    assert cpu_limitations(drive) == [
-        (f"A CPU reset ({scope}) at 500000000 ns lies inside the window; "
-         "CPU resets do not reset the pads in this model.")]
+    [limitation] = cpu_limitations(drive)
+    assert all(token in limitation for token in (scope, "500000000", "window", "do not reset", "pads"))
 
 
 @pytest.mark.parametrize("scope", ["digital", "power-on", "mask-5"])
@@ -574,9 +581,8 @@ def test_cpu_reset_with_digital_reset_inside_window_is_refused():
 def test_two_cpu_resets_inside_window_share_one_limitation():
     value = trace(pulse(), resets=[reset(600_000_000, "app-cpu"), reset(500_000_000, "pro-cpu")])
     drive = drive_from_trace(value, "door", 0.5, 0.25)
-    assert cpu_limitations(drive) == [
-        ("CPU resets (pro-cpu at 500000000 ns, app-cpu at 600000000 ns) lie inside the window; "
-         "CPU resets do not reset the pads in this model.")]
+    [limitation] = cpu_limitations(drive)
+    assert all(token in limitation for token in ("pro-cpu", "500000000", "app-cpu", "600000000", "window", "do not reset", "pads"))
 
 
 @pytest.mark.parametrize("time", [1_500_000_000, 100_000_000])

@@ -12,7 +12,7 @@ export const testPlace = (more: Partial<FieldPlace> = {}): FieldPlace => ({
   title: 'V5 from J1.1 to J2.1', detail: 'Mostly inductance', text: 'V5 from J1.1 to J2.1: 203 mV at 550 ns.', ...more,
 })
 
-export const testSummary: FieldSummary = {
+export const testSummary: FieldSummary = Object.freeze<FieldSummary>({
   analysis: 'tran', bytes: 1, impedance: [],
   places: [testPlace(), ...Array.from({ length: 6 }, (_, index) => testPlace({ id: `drop-${index + 2}`, net: 'GND', title: `Place ${index + 2}`, text: `Place ${index + 2}: 1 mV.` }))],
   nets: { V5: { state: 'ok' }, GND: { state: 'approximate' }, LOST: { state: 'missing', reason: 'U1 has no model.' } },
@@ -25,7 +25,7 @@ export const testSummary: FieldSummary = {
     { id: 'source:supply', kind: 'source', net: 'V5', pads: [['J1', '1']], return_pads: [], chosen: 'automatic', candidates: [['J1', '1'], ['C1', '1']] },
     { id: 'load:device', kind: 'load', net: 'V5', pads: [['J2', '1']], return_pads: [], chosen: 'bench', candidates: [['J2', '1']] },
   ],
-}
+})
 
 export const testShown = (more: Partial<ShownFields> = {}): ShownFields => ({ id: 'data 1', options: {}, summary: testSummary, limitS: 600, data: null, isEarlier: false, ...more })
 
@@ -37,12 +37,12 @@ export function testView({ summary = testSummary, data = null, ...more }: TestVi
   const nothing = () => {}
   const result = more.result === undefined ? { id: 'r1', label: 'load-step, nominal', revision: 'v1', bench: 'load-step', axis: { unit: 's', from: 0, to: 4 * MICRO } } : more.result
   return {
-    runs: [], shownRun: more.runs?.find(run => run.id === result?.id) ?? null, pickedRun: null, pickRun: nothing, result, selectResult: nothing,
+    runs: [], shownRun: more.runs?.find(run => run.id === result?.id) ?? null, pickedRun: null, pickRun: nothing, selectResult: nothing,
     state: 'ready', code: '', reason: '', endedBy: null, needsS: null, elapsedS: 5, progress: 1, limitS: 600, projectLimitS: 600, ahead: null, isStopping: false, options: {}, shown: summary || data ? testShown({ summary, data }) : null, dataFailed: false, retryData: nothing,
     calculate: nothing, recalculateWith: nothing, stop: nothing, limitChanged: nothing, traces: [], moments: [], tracesState: 'ready', tracesReason: '', retryTraces: nothing, trace: () => Promise.reject(new Error('no trace')),
     quantity: 'voltage-drop', setQuantity: nothing, scale: 'auto', setScale: nothing, peak: false, setPeak: nothing, sliceMm: 0.5, setSliceMm: nothing,
     display: { flow: true, places: true, probes: true, kicadOpacity: 0.35, modelOpacity: 0.85, board: true, components: true }, setDisplay: nothing,
-    place: null, setPlace: nothing, hint: createBoardHintStore(), kisiNets: {}, impedance: () => new Promise(() => {}), impedanceRun: () => new Promise(() => {}), channels: [], setChannels: nothing, probe: () => 'added', replaceChannel: nothing, window: null, setWindow: nothing,
-    clock: createFieldClock(), shownIn: () => true, setShownIn: nothing, ...more,
-  } as FieldView
+    place: null, isPlaceChosen: false, setPlace: nothing, hint: createBoardHintStore(), kisiNets: {}, impedance: () => new Promise(() => {}), impedanceRun: () => new Promise(() => {}), channels: [], setChannels: nothing, probe: () => 'added', replaceChannel: nothing, window: null, setWindow: nothing,
+    clock: createFieldClock(), shownIn: () => true, setShownIn: nothing, ...more, result,
+  } satisfies FieldView
 }
