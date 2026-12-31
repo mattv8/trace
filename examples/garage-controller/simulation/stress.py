@@ -163,11 +163,8 @@ def powered_bridge() -> dict:
     return bench
 
 
-def load_design(releases: dict[str, str] | None = None) -> dict:
-    """The stress fixture; `releases` selects released device models as in the core fixture."""
-    releases = releases or {}
-    design = core_design(releases)
-    spec = design["simulation_spec"]
+def _add_stress_requirements(spec: dict) -> None:
+    """Name the stress checks, and what each one assumes, beside the core fixture's requirements."""
     spec["assumed_requirements"].extend([
         "stress-handover", "stress-fuse", "stress-reverse", "stress-usb", "stress-clamp", "stress-start", "stress-relay",
     ])
@@ -205,6 +202,49 @@ def load_design(releases: dict[str, str] | None = None) -> dict:
         "Documents how long an unloaded BUCK_3V3 keeps its charge: 1 V is reached within 6 s, not within the "
         "150 ms assumed for usb-handover."
     )
+    spec["requirements"]["stress-start"] = "3V3 has reached 3.0 V 90 ms after a supply behind 100 ohm is up."
+    spec["requirements"]["stress-relay"] = (
+        "Assumed GPIO pulse levels 3.0–3.6 V and illustrative 12–30 V panel sources; "
+        "panel impedance 1.2–5 kilohm is not measured."
+    )
+
+
+def _supply_stress_bench(name: str, accessory: list[list[float]], usb: list[list[float]], load: str, resistance: float) -> dict:
+    """One accessory and USB profile under either the heavy or the light 3V3 load."""
+    bench = power_bench(f"{name}-{load}", accessory, usb)
+    remove_idle_relay_observations(bench)
+    bench["duration_s"] = accessory[-1][0]
+    for item in bench["loads"]:
+        if item["net"] == "3V3":
+            item["resistance_ohm"] = resistance
+    bench["corners"] = [{
+        "id": "low-threshold",
+        "parameters": {"U6": {"threshold": 2.871},
+                       "U2": {"uvlo_rising": 3.6, "uvlo_falling": 3.1}},
+        "source_resistance_ohm": {"accessory": 0.5, "usb": 0.5},
+        "variations": bulk_storage_derating("low" if load == "heavy" else "nominal"),
+    }]
+    bench["assertions"].append({
+        "id": "fuse-peak", "requirement": "stress-fuse", "probe": "fuse",
+        "metric": "peak_abs", "maximum": 2.0,
+    })
+    if name == "usb-transitions":
+        bench["assertions"].append({
+            "id": "handover-minimum", "requirement": "stress-handover", "probe": "rail",
+            "metric": "min", "start": 0.2, "minimum": 3.0,
+        })
+    else:
+        # An unpowered board would spend zero time below minimum with EN high.
+        bench["assertions"].append({
+            "id": "rail-before-cutoff", "requirement": "supply", "probe": "rail",
+            "metric": "at", "at": 0.24, "minimum": 3.0, "maximum": 3.6,
+        })
+    check_controller(bench, stays_on=False)
+    return bench
+
+
+def _supply_stress_benches() -> list[dict]:
+    """The decay and USB transition profiles, each under a heavy and a light load."""
     off = [[0.0, 0.0], [1.0, 0.0]]
     stresses = []
     for voltage in (12, 30):
@@ -218,39 +258,13 @@ def load_design(releases: dict[str, str] | None = None) -> dict:
          [0.300001, 0.0], [0.32, 0.0], [0.320001, 5.0], [0.65, 5.0],
          [0.650001, 0.0], [0.8, 0.0]],
     ))
-    benches = []
-    for name, accessory, usb in stresses:
-        for load, resistance in (("heavy", 6.6), ("light", 33.0)):
-            bench = power_bench(f"{name}-{load}", accessory, usb)
-            remove_idle_relay_observations(bench)
-            bench["duration_s"] = accessory[-1][0]
-            for item in bench["loads"]:
-                if item["net"] == "3V3":
-                    item["resistance_ohm"] = resistance
-            bench["corners"] = [{
-                "id": "low-threshold",
-                "parameters": {"U6": {"threshold": 2.871},
-                               "U2": {"uvlo_rising": 3.6, "uvlo_falling": 3.1}},
-                "source_resistance_ohm": {"accessory": 0.5, "usb": 0.5},
-                "variations": bulk_storage_derating("low" if load == "heavy" else "nominal"),
-            }]
-            bench["assertions"].append({
-                "id": "fuse-peak", "requirement": "stress-fuse", "probe": "fuse",
-                "metric": "peak_abs", "maximum": 2.0,
-            })
-            if name == "usb-transitions":
-                bench["assertions"].append({
-                    "id": "handover-minimum", "requirement": "stress-handover", "probe": "rail",
-                    "metric": "min", "start": 0.2, "minimum": 3.0,
-                })
-            else:
-                # An unpowered board would spend zero time below minimum with EN high.
-                bench["assertions"].append({
-                    "id": "rail-before-cutoff", "requirement": "supply", "probe": "rail",
-                    "metric": "at", "at": 0.24, "minimum": 3.0, "maximum": 3.6,
-                })
-            check_controller(bench, stays_on=False)
-            benches.append(bench)
+    return [_supply_stress_bench(name, accessory, usb, load, resistance)
+            for name, accessory, usb in stresses
+            for load, resistance in (("heavy", 6.6), ("light", 33.0))]
+
+
+def _usb_only_bench() -> dict:
+    """USB alone: the CC pull-ups, the VBUS divider and the reverse limit of the multiplexer."""
     usb_only = power_bench("usb-only", [[0, 0], [0.4, 0]], [[0, 0], [0.002, 5], [0.4, 5]])
     remove_idle_relay_observations(usb_only)
     usb_only["corners"] = [{"id": "nominal"}]
@@ -275,7 +289,11 @@ def load_design(releases: dict[str, str] | None = None) -> dict:
         "metric": "min", "minimum": -0.001,
     })
     check_controller(usb_only)
-    benches.append(usb_only)
+    return usb_only
+
+
+def _tvs_disturbance_bench() -> dict:
+    """A 60 V pulse on the accessory input, which the TVS diode clamps."""
     clamp = power_bench(
         "tvs-disturbance",
         [[0, 0], [0.01, 20], [0.25, 20], [0.250001, 60], [0.251001, 60], [0.251002, 20], [0.4, 20]],
@@ -294,12 +312,12 @@ def load_design(releases: dict[str, str] | None = None) -> dict:
     ])
     # Through 100 ohm the controller starts later, and the surge has passed by then.
     check_controller(clamp, released_by=0.3)
-    spec["requirements"]["stress-start"] = "3V3 has reached 3.0 V 90 ms after a supply behind 100 ohm is up."
-    benches.append(clamp)
-    spec["requirements"]["stress-relay"] = (
-        "Assumed GPIO pulse levels 3.0–3.6 V and illustrative 12–30 V panel sources; "
-        "panel impedance 1.2–5 kilohm is not measured."
-    )
+    return clamp
+
+
+def _door_stress_benches() -> list[dict]:
+    """The door relay under a stress, weak and strong GPIO drive, each with its panel and resistor tolerances."""
+    benches = []
     for name, drive, panel, panel_resistance, gpio_resistance, tolerance in (
         ("stress", 3.3, 24.0, 2400.0, 25.0, 0.0),
         ("weak", 3.0, 12.0, 5000.0, 33.0, 1.0),
@@ -317,7 +335,26 @@ def load_design(releases: dict[str, str] | None = None) -> dict:
         relay["corners"] = [{"id": "nominal", "variations": {"R1": {"tolerance_pct": tolerance}}}]
         relay["assertions"][0]["requirement"] = "stress-relay"
         benches.append(relay)
+    return benches
+
+
+def _stress_benches(releases: dict[str, str]) -> list[dict]:
+    """Every stress testbench, in the order the report lists them."""
+    benches = _supply_stress_benches()
+    benches.append(_usb_only_bench())
+    benches.append(_tvs_disturbance_bench())
+    benches += _door_stress_benches()
     benches += [weak_start(releases), idle_decay(), accessory_insertion(), usb_retention(), powered_bridge()]
+    return benches
+
+
+def load_design(releases: dict[str, str] | None = None) -> dict:
+    """The stress fixture; `releases` selects released device models as in the core fixture."""
+    releases = releases or {}
+    design = core_design(releases)
+    spec = design["simulation_spec"]
+    _add_stress_requirements(spec)
+    benches = _stress_benches(releases)
     apply_winding_resistance(benches)
     if releases.get("fuse0466") != "1":
         check_fuse_heating(benches, spec["requirements"])

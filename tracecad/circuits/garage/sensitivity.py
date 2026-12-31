@@ -8,9 +8,7 @@ import argparse
 import hashlib
 import json
 import math
-import re
 import time
-from array import array
 from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -40,11 +38,14 @@ from .model import (
     DRIVE_COMMAND_S,
     GARAGE,
     HYSTERESIS_FLOOR_V,
+    RELTOL_VALUE_PATTERN,
+    TRANSIENT_PATTERN,
     USB_SCENARIOS,
     GarageSettings,
     LabUnavailable,
     _parameters,
     _solve_robustly,
+    _waveform_sha256,
     netlist,
     solve,
 )
@@ -146,7 +147,7 @@ def predict(design: dict, settings: dict, pulses: dict[str, float], inputs: list
     if lab.circuit_model(design) is not GARAGE:
         raise ValueError("circuit does not match the built-in garage model")
     settings = GarageSettings.model_validate(settings).model_dump()
-    if corner not in ("nominal", "low", "high"):
+    if corner not in CORNERS:
         raise ValueError("invalid corner")
     base = _parameters(design, settings, corner)
     resolved = {}
@@ -225,10 +226,9 @@ def solve_transfer(design: dict, settings: dict, case: Case) -> Outcome:
     start = bisect_left(vectors["time"], DRIVE_COMMAND_S)
     rail, running = vectors["v(3V3)"][start:], vectors["v(run)"][start:]
     findings = [] if min(running) > 0.5 else ["the MCU stops during the command or the transfer"]
-    waveform = b"".join(name.encode() + b"\0" + array("d", vectors[name]).tobytes() for name in sorted(vectors))
     return {"rail-lowest": min(rail), "rail-highest": max(rail)}, findings, {
         "solver": f"{vectors.version} {solver_build()}", "method": vectors.method,
-        "compiled_sha256": _sha256(deck), "waveform_sha256": hashlib.sha256(waveform).hexdigest()}
+        "compiled_sha256": _sha256(deck), "waveform_sha256": _waveform_sha256(vectors)}
 
 
 def _transfer_deck(design: dict, settings: dict, values: Mapping[str, float]) -> tuple[str, float]:
@@ -241,8 +241,8 @@ def _transfer_deck(design: dict, settings: dict, values: Mapping[str, float]) ->
 
 def _refined(deck: str, divisor: float) -> str:
     """The deck with a shorter longest step and a tenth of the tolerance, to tell the circuit from its numerics."""
-    deck, steps = re.subn(r"(?m)^(tran \S+ \S+ 0 )(\S+)( uic)$", lambda line: f"{line[1]}{float(line[2]) / divisor:.9g}{line[3]}", deck)
-    deck, tolerances = re.subn(r"(?<= reltol=)\S+", lambda value: f"{float(value[0]) / 10:.9g}", deck)
+    deck, steps = TRANSIENT_PATTERN.subn(lambda line: f"{line[1]}{float(line[2]) / divisor:.9g}{line[3]}", deck)
+    deck, tolerances = RELTOL_VALUE_PATTERN.subn(lambda value: f"{float(value[0]) / 10:.9g}", deck)
     if (steps, tolerances) != (1, 1):
         raise ValueError("the garage deck does not state one longest step and one tolerance")
     return deck

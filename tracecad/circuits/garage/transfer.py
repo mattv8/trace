@@ -7,7 +7,6 @@ samples by the Lab checks plus the checks below. See examples/garage-controller/
 import hashlib
 import math
 import time
-from array import array
 from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -18,6 +17,7 @@ from tracecad.evidence import digest
 from tracecad.sim import matrix
 
 from . import model as garage
+from .model import _waveform_sha256
 from .parts import ASSUMPTIONS, PARTS
 from .rmt import pulses
 
@@ -444,13 +444,6 @@ def _lab_findings(transfer: Transfer, run: garage._Run) -> list[str]:
 def _executed_deck_sha256(transfer: Transfer, method: str) -> str:
     """Digest the deck as the Lab hands it to the solver for this integration method."""
     return hashlib.sha256(deck(transfer).replace(garage._INTEGRATION[0], method).encode()).hexdigest()
-
-
-def _waveform_sha256(data: Mapping[str, list[float]]) -> str:
-    waveform = hashlib.sha256()
-    for name in sorted(data):
-        waveform.update(name.encode() + b"\0" + array("d", data[name]).tobytes())
-    return waveform.hexdigest()
 
 
 if __name__ == "__main__":

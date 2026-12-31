@@ -16,7 +16,9 @@ import pytest
 from tracecad.circuits.garage.model import (
     _CHANNELS,
     _INTEGRATION,
+    _SCENARIOS,
     CORNERS,
+    GARAGE_FIELDS,
     GarageSettings,
     netlist,
     run_garage,
@@ -29,6 +31,12 @@ from tracecad.cosim import Drive
 
 pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 SCENARIOS = ("startup", "door", "light", "lock", "brownout", "reset", "sweep", "usb", "both", "crash", "decay", "handover")
+
+
+def test_scenario_options_match_qualification_scenarios():
+    scenario_field = next(field for field in GARAGE_FIELDS if field["key"] == "scenario")
+    assert len(_SCENARIOS) == 13
+    assert {value for value, _ in scenario_field["options"]} == set(_SCENARIOS)
 
 
 def test_observed_pads_preserve_reactivation_after_handover(original_garage):
@@ -683,7 +691,8 @@ def test_solver_failures_are_unavailable(monkeypatch, failure):
                     rows += [f"{i * step} " + "0 " * len(garage._VECTORS) for i in range(9)]
                 Path(kwargs["cwd"], "out.txt").write_text("\n".join(rows))
             stdout = {"timestep": "Timestep too small", "aborted": "aborted", "error": "Error: solver failed"}
-            return SimpleNamespace(stdout=stdout.get(failure, ""), stderr="")
+            kwargs["stdout"].write(stdout.get(failure, "").encode())
+            return SimpleNamespace(returncode=0)
 
         monkeypatch.setattr(garage.subprocess, "run", fake_run)
     report = run()
@@ -700,7 +709,7 @@ def test_solver_rejects_first_row_later_than_maximum_step(monkeypatch):
         rows = [" ".join(["time", *garage._VECTORS])]
         rows += [f"{t} " + "0 " * len(garage._VECTORS) for t in times]
         Path(kwargs["cwd"], "out.txt").write_text("\n".join(rows))
-        return SimpleNamespace(stdout="", stderr="")
+        return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(garage.subprocess, "run", fake_run)
     with pytest.raises(garage.LabUnavailable, match="whole run"):
@@ -723,7 +732,7 @@ def test_solver_rejects_incomplete_vectors(monkeypatch, defect):
                 values[0] = "nan"
             rows.append(" ".join([str(i / 10), *values]))
         Path(kwargs["cwd"], "out.txt").write_text("\n".join(rows))
-        return SimpleNamespace(stdout="", stderr="")
+        return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(garage.subprocess, "run", fake_run)
     with pytest.raises(garage.LabUnavailable, match="incomplete data"):
@@ -754,7 +763,8 @@ def test_singular_matrix_warning_is_nonfatal(monkeypatch):
     def fake_run(*args, **kwargs):
         rows = [" ".join(["time", *garage._VECTORS])] + [f"{i / 10} " + "0 " * len(garage._VECTORS) for i in range(11)]
         Path(kwargs["cwd"], "out.txt").write_text("\n".join(rows))
-        return SimpleNamespace(stdout="Warning: singular matrix", stderr="")
+        kwargs["stdout"].write(b"Warning: singular matrix")
+        return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(garage.subprocess, "run", fake_run)
     assert garage.solve("tran 0.01 1 0 0.1 uic", 1)["time"][-1] == 1

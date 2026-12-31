@@ -17,9 +17,11 @@ import subprocess
 import sys
 import tempfile
 import time
+from array import array
+from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, get_args
 
 from pydantic import Field
 
@@ -45,6 +47,9 @@ from .parts import (
 from .rmt import CAPTURE, PINS, validate
 
 CORNERS = ("nominal", "low", "high")
+TRANSIENT_PATTERN = re.compile(r"(?m)^(tran \S+ \S+ 0 )(\S+)( uic)$")
+RELTOL_PATTERN = re.compile(r"(options reltol=)(\S+)()")
+RELTOL_VALUE_PATTERN = re.compile(r"(?<= reltol=)\S+")
 _CHANNELS = ("door", "light", "lock")
 _SERIES = {"door": "R1", "light": "R2", "lock": "R3"}
 _PULLDOWN = {"door": "R4", "light": "R5", "lock": "R6"}
@@ -676,7 +681,7 @@ def solve(deck: str, stop: float, timeout: float = _TIMEOUT_S) -> dict[str, list
                     cwd=directory,
                     env={"HOME": directory, "LC_ALL": "C", "PATH": os.defpath},
                 )
-            if getattr(result, "returncode", 0) != 0:
+            if result.returncode != 0:
                 raise LabUnavailable("ngspice failed or timed out")
             if diagnostic_path.exists() and diagnostic_path.stat().st_size > _MAX_DIAGNOSTIC_BYTES:
                 raise LabUnavailable("ngspice failed or timed out")
@@ -685,8 +690,6 @@ def solve(deck: str, stop: float, timeout: float = _TIMEOUT_S) -> dict[str, list
                 if diagnostic_path.exists()
                 else ""
             )
-            if not diagnostics and (getattr(result, "stdout", None) or getattr(result, "stderr", None)):
-                diagnostics = (getattr(result, "stdout", "") or "") + (getattr(result, "stderr", "") or "")
             output = Path(directory, "out.txt")
             if output.exists() and output.stat().st_size > _MAX_OUTPUT_BYTES:
                 raise LabUnavailable("ngspice failed or timed out")
@@ -1446,6 +1449,13 @@ def _capture_sha256() -> str:
     return capture_identity()["sha256"]
 
 
+def _waveform_sha256(data: Mapping[str, list[float]]) -> str:
+    waveform = hashlib.sha256()
+    for name in sorted(data):
+        waveform.update(name.encode() + b"\0" + array("d", data[name]).tobytes())
+    return waveform.hexdigest()
+
+
 GARAGE_FIELDS = (
     select("scenario", "Scenario", [
         ("startup", "Startup"), ("door", "Door pulse"), ("light", "Light pulse"), ("lock", "Lock pulse"),
@@ -1460,8 +1470,7 @@ GARAGE_FIELDS = (
     number("temperature_c", "Temperature", -20, 80, 1, "°C"),
     select("fault", "Fault", [("none", "None"), ("open_led", "Open LED"), ("open_fuse", "Open fuse")]),
 )
-_SCENARIOS = ("startup", "door", "light", "lock", "brownout", "reset", "sweep", "usb", "both", "crash", "decay",
-              "handover", "handover_command")
+_SCENARIOS = get_args(GarageSettings.model_fields["scenario"].annotation)
 # Garage qualification also covers the stated accessory input range and the ESP32's required supply current.
 _INPUT_RANGE_V = (12, 30)
 _PEAK_LOAD_MA = 500
