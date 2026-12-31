@@ -9,10 +9,14 @@ const tabProps = {
 }
 
 describe('project view tabs', () => {
-  it('places the Lab switch in the actions tray and leaves Inspector enabled', () => {
+  it('places the Lab switch between the tabs and the enabled Inspector', () => {
     const lab = renderToStaticMarkup(<ViewTabs {...tabProps} tab="Lab" />)
-    expect(lab).toContain('id="view-tabs-actions"><div id="lab-part-switch"')
-    expect(lab.match(/<button id="inspector-toggle"[^>]*>/)?.[0]).not.toContain('disabled')
+    expect(lab).not.toContain('id="view-tabs-actions"')
+    expect(lab).toMatch(/<\/span><\/div><div id="lab-part-switch"[^>]*><\/div><button id="inspector-toggle"/)
+    const inspector = lab.match(/<button id="inspector-toggle"[^>]*>/)?.[0]
+    expect(inspector).toContain('class="icon-btn inspector-toggle"')
+    expect(inspector).not.toContain('tray-chip')
+    expect(inspector).not.toContain('disabled')
     expect(lab).not.toContain('id="share-trigger"')
     expect(renderToStaticMarkup(<ViewTabs {...tabProps} tab="Lab" overlayActive />)).not.toContain('id="lab-part-switch"')
     expect(renderToStaticMarkup(<ViewTabs {...tabProps} />)).not.toContain('id="lab-part-switch"')

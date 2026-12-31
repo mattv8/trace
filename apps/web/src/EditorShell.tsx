@@ -142,10 +142,8 @@ export function ViewTabs(props: ViewTabsProps) {
           ))}</div>}
         </span>
       </div>
-      <div id="view-tabs-actions">
       {props.tab === 'Lab' && !props.overlayActive && <div id="lab-part-switch" className="lab-part-tray" role="group" aria-label="Lab part" ref={props.onLabSwitchHost} />}
-      <button id="inspector-toggle" className="icon-btn tray-chip" aria-label="Inspector" aria-controls="inspector" aria-expanded={props.inspectorOpen} onClick={props.onInspector}><Icon name="Inspect" /> <span>Inspect</span></button>
-      </div>
+      <button id="inspector-toggle" type="button" className="icon-btn inspector-toggle" aria-label="Inspector" aria-controls="inspector" aria-expanded={props.inspectorOpen} onClick={props.onInspector}><Icon name="Inspect" /> <span>Inspect</span></button>
     </nav>
   )
 }
