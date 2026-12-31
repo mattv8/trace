@@ -22,7 +22,7 @@ The peaks are calculated from this run’s simulated waveforms. They are not mea
 
 ## 3. Explore copper results
 
-Open **3D View**. In **Inspect**, choose a run under **Simulation** and **Voltage drop** under **Visualization**. Drag the time slider to see the drop change during the run. Copper Fields are calculated for diagnostic and release runs, not measured. If a run has no copper results yet, choosing it starts their calculation, which can take several minutes.
+Open **3D View**. Use **Layers** in the upper right to turn on the **Simulation overlay**, pick a quantity or mark, show or hide the KiCad **Board** and **Components**, and toggle calculated copper layers. For full opacity, slice and scale settings, open **Inspect → Visualization**. In **Inspect**, choose a run under **Simulation** and **Voltage drop** under **Visualization**. Drag the time slider to see the drop change during the run. Copper Fields are calculated for diagnostic and release runs, not measured. If a run has no copper results yet, choosing it starts their calculation, which can take several minutes.
 
 If memory runs short, a quantity that cannot fit says "Not calculated: not enough memory." Other quantities without data still say "Not in this result." A check of one net or one time window uses less memory. When a picture expires, its places and checks stay readable. For many results at once, ask your agent to use `lab_fields_batch`.
 

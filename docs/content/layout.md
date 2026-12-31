@@ -6,6 +6,8 @@ Inspect the copper and parts on the selected revision.
 
 Select **Layout** to inspect the board. Use **Measure** when you need a distance.
 
+In the upper right of the board, **Layers** toggles layers and presets, and **Objects** finds parts and nets.
+
 Look for unrouted connections, clearance problems and footprints that need verification. A rendered layout doesn't prove complete routing or that a board is ready for manufacture.
 
 ## 2. Label the board
@@ -34,7 +36,7 @@ Ask for **board-only** mounting holes, bare test pads or fiducials to keep them 
 
 For a drill clearance error, use the reported pad and gap to move the track or via. Rerun native checks.
 
-For a missing footprint, give your agent the maker’s drawing and page. Compare the project footprint’s dimensions and pin numbers with the drawing before recording a decision under **Checks → Review** through your agent.
+For a missing footprint, give your agent the maker’s drawing and page. Compare the project footprint’s dimensions and pin numbers with the drawing before recording a decision under **Checks** through your agent.
 
 ## 5. Improve placement and routing
 
