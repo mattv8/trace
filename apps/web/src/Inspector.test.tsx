@@ -171,6 +171,11 @@ describe('Inspector', () => {
 })
 
 describe('Inspector sections', () => {
+  beforeEach(() => {
+    Object.defineProperty(FakeNode.prototype, 'options', { configurable: true, get() { return this.all().filter((node: FakeNode) => node.nodeName === 'OPTION') } })
+  })
+  afterEach(() => { Reflect.deleteProperty(FakeNode.prototype, 'options') })
+
   it('places folded mini panels between net and status with clean summaries', () => {
     for (const selected of [false, true]) for (const simulation of [false, true]) {
       const html = renderToStaticMarkup(<Inspector project={project([])} part={selected ? part : undefined} selected={selected ? 'R1' : ''}
@@ -193,7 +198,6 @@ describe('Inspector sections', () => {
     const stored = new Map<string, string>([['simulation-test', '{"simulation":false}']])
     const frames: FrameRequestCallback[] = []
     const focus = vi.fn(), scrollIntoView = vi.fn()
-    Object.defineProperty(FakeNode.prototype, 'options', { configurable: true, get() { return this.childNodes } })
     installTestPage({ globals })
     vi.stubGlobal('document', { ...globals.document, querySelector: () => ({ focus, scrollIntoView }) })
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
@@ -219,7 +223,6 @@ describe('Inspector sections', () => {
       expect(frames).toHaveLength(1)
     } finally {
       await act(async () => { root.unmount() })
-      delete (FakeNode.prototype as unknown as { options?: unknown }).options
       vi.unstubAllGlobals()
     }
   })
@@ -261,7 +264,6 @@ describe('Inspector sections', () => {
     const page = createTestPage()
     installTestPage(page)
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-    Object.defineProperty(FakeNode.prototype, 'options', { configurable: true, get() { return this.all().filter((node: FakeNode) => node.nodeName === 'OPTION') } })
     const onNet = vi.fn(), onSelect = vi.fn(), onRevision = vi.fn(), onCompare = vi.fn()
     function View() {
       const [comparison, setComparison] = useState('')
@@ -284,7 +286,6 @@ describe('Inspector sections', () => {
       expect(onRevision).toHaveBeenCalledWith('older')
     } finally {
       await act(async () => { root.unmount() })
-      Reflect.deleteProperty(FakeNode.prototype, 'options')
       vi.unstubAllGlobals()
     }
   })

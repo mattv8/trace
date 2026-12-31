@@ -712,17 +712,22 @@ def test_entries_that_vanish_before_their_clean_up_are_not_errors(tmp_path, monk
     (base / "remaining").write_text("x")
     (base / "also-remaining").write_text("x")
     real_listdir = os.listdir
+    vanished = False
 
-    def listdir(descriptor):
-        names = real_listdir(descriptor)
-        (base / "gone").unlink()
+    def listdir(path_or_fd):
+        nonlocal vanished
+        names = real_listdir(path_or_fd)
+        if not vanished and path_or_fd == descriptor:
+            vanished = True
+            (base / "gone").unlink()
         return names
 
-    monkeypatch.setattr(protocol.os, "listdir", listdir)
     descriptor = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        assert protocol.clear_entries(descriptor, older_than=time.time()) is True
-        assert not list(base.iterdir())
+        monkeypatch.setattr(protocol.os, "listdir", listdir)
+        assert protocol.clear_entries(descriptor, older_than=time.time() + 60) is True
+        assert vanished
+        assert not real_listdir(base)
     finally:
         os.close(descriptor)
 
