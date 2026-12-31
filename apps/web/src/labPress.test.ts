@@ -1,10 +1,16 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createPresser, MIN_HOLD_MS } from './labPress'
 import type { HumanIoPart } from './firmwareLive'
 import { ApiError } from './api'
 
 const part: HumanIoPart = { ref: 'SW1', kind: 'button', label: 'Button', mcu: 'U1', gpio: 0, net: null, active: 0, released: 1, pull: null, via: null, strap: false, traced: true, reason: null }
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve() }
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
 
 describe('createPresser', () => {
   it('serializes actions and holds after acknowledgement', async () => {
@@ -21,7 +27,6 @@ describe('createPresser', () => {
     expect(send.mock.calls).toEqual([[0, 0]])
     await vi.advanceTimersByTimeAsync(MIN_HOLD_MS)
     expect(send.mock.calls).toEqual([[0, 0], [0, 1]])
-    vi.useRealTimers()
   })
   it('suppresses releases after a failed press and reports errors', async () => {
     const send = vi.fn().mockRejectedValue(new ApiError(409, 'failed'))
@@ -171,7 +176,6 @@ describe('createPresser', () => {
     expect(send.mock.calls).toEqual([[0, 0], [0, 1]])
     expect(onChange).toHaveBeenCalledTimes(1)
     expect(onError).not.toHaveBeenCalled()
-    vi.useRealTimers()
   })
   it('drops an unsent press and its release on disposal', async () => {
     let answer!: () => void

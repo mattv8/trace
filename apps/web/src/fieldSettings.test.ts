@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { FieldChannel } from './fieldApi'
 import { readLabState, writeLabState } from './labPart'
 import { defaultFieldDisplay, parseSavedView } from './layoutView'
@@ -7,6 +7,11 @@ const values = new Map<string, string>()
 beforeEach(() => {
   values.clear()
   vi.stubGlobal('localStorage', { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => values.set(key, value) })
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
 })
 
 const channel: FieldChannel = { number: 2, trace: 'v:J2.1', label: 'V5 at J2.1', unit: 'V', shown: false }

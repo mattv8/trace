@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { Inspector } from './EditorShell'
 import { formatRevisionDate } from './RevisionSelect'
 import { testView } from './fieldTestView'
-import { createTestPage } from './reactTestPage'
+import { createTestPage, installTestPage } from './reactTestPage'
 import type { Component, Job, Project } from './types'
 import type { FieldView } from './useFieldView'
 
@@ -202,7 +202,7 @@ describe('Inspector sections', () => {
     const storageKey = 'test-inspector-lab-run-request'
     const stored = new Map<string, string>([[storageKey, JSON.stringify({ labRun: false })]])
     const frames: FrameRequestCallback[] = []
-    for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+    installTestPage({ globals })
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
     vi.stubGlobal('localStorage', {
       getItem: (key: string) => stored.get(key) ?? null,
@@ -250,7 +250,7 @@ describe('Inspector sections', () => {
     const storageKey = 'test-inspector-project-request'
     const stored = new Map<string, string>([[storageKey, JSON.stringify({ project: false })]])
     const frames: FrameRequestCallback[] = []
-    for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+    installTestPage({ globals })
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
     vi.stubGlobal('localStorage', {
       getItem: (key: string) => stored.get(key) ?? null,

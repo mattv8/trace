@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createRoot, type Root } from 'react-dom/client'
 import { SystemNotes, SystemNotesView } from './SystemNotes.tsx'
-import { createTestPage } from './reactTestPage'
+import { createTestPage, installTestPage } from './reactTestPage'
 import type { SystemNotesState, SystemNotesStore } from './systemNotes'
 
 const store = { retry: vi.fn(), startOutline: vi.fn(), dismissError: vi.fn() } as unknown as SystemNotesStore
@@ -148,7 +148,7 @@ describe('System notes interactions', () => {
     preventDefault: vi.fn(), stopPropagation: vi.fn(),
   })
   beforeEach(() => {
-    for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+    installTestPage(page)
     vi.clearAllMocks()
     root = createRoot(page.place as unknown as Element)
   })
@@ -240,7 +240,7 @@ describe('System notes container', () => {
   const find = (id: string) => elementIn(page, id)
   beforeEach(() => {
     vi.clearAllMocks()
-    for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+    installTestPage(page)
     Object.assign(page.globals.document, {
       visibilityState: 'visible',
       getElementById: () => null,

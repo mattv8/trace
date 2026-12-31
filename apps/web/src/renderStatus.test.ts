@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { hasRenderNotice, RenderNotice, UpdateRendersButton } from './RenderStatus.tsx'
 import type { RenderNoticeProps } from './RenderStatus.tsx'
-import { createTestPage, fakePage } from './reactTestPage'
+import { createTestPage, installTestPage, fakePage } from './reactTestPage'
 import { needsRender, renderState, updateRendersTitle } from './renderStatus'
 import type { RenderState } from './renderStatus'
 import type { Job, Project } from './types'
@@ -29,7 +29,7 @@ describe('mounted render status', () => {
   const { globals, place, someTasks } = createTestPage()
   let root: Root
   beforeEach(() => {
-    for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+    installTestPage({ globals })
     fakePage.activeElement = null
     root = createRoot(place as unknown as Element)
   })

@@ -3,16 +3,23 @@ import {
   axisPosition, coefficientsAt, distinctSamples, evaluate, evaluateSample, fieldWork, parseFieldData, patternsAt, patternsAtHeight, peakOverRun, spotAt,
   type FieldAnalysis, type FieldData, type FieldPatterns, type FieldSource, type Point,
 } from './fieldData'
-import { plainHeader, TestFile } from './fieldTestFile'
+import { plainHeader, TestFile, type TestBlock } from './fieldTestFile'
 
-type Header = Record<string, any>
+type Header = Record<string, unknown> & {
+  axis: { values: TestBlock }
+  bases: { current?: unknown; voltage?: unknown }
+  copper: ({ density: TestBlock; potential?: TestBlock; triangles?: TestBlock; layer: string } & Record<string, unknown>)[]
+  places: ({ at_mm: number[] } & Record<string, unknown>)[]
+  nets: { V5: Record<string, unknown> }
+  magnetic: { highest?: number[]; [key: string]: unknown } | unknown[]
+}
 
 /** One triangle on F.Cu and 2 x 3 cells on In1.Cu, whose cell (0, 1) is a hole. The odd first byte leaves everything unaligned. */
 function small(change: (header: Header, file: TestFile) => void = () => {}, analysis: FieldAnalysis = 'tran'): ArrayBuffer {
   const file = new TestFile()
   const complex = analysis === 'ac'
   file.add('u1', [1], [0])
-  const header: Header = {
+  const header = {
     ...plainHeader, analysis,
     axis: { unit: complex ? 'Hz' : 's', values: file.add('f4', [3], [0, 1, 5]) },
     bases: {
@@ -41,7 +48,7 @@ function small(change: (header: Header, file: TestFile) => void = () => {}, anal
     },
     nets: { V5: { state: 'ok', reason: null } },
     places: [{ id: 'p', kind: 'gap', net: 'V5', other_net: 'GND', layer: null, at_mm: [1, 1], value: 25, unit: 'V/mm', at: null, text: 'Sentence' }],
-  }
+  } as unknown as Header
   change(header, file)
   return file.pack(header)
 }
@@ -96,7 +103,7 @@ describe('reading a file', () => {
     }))
     expect(data.magnetic!.map(volume => [volume.pitch_mm, volume.heights_mm])).toEqual([[1, [0.5, -0.5]], [2, [5]]])
     expect(parsed(small(header => { header.magnetic = [] })).magnetic).toBeNull()
-    expect(errorOf(small(header => { header.magnetic = [header.magnetic, { ...header.magnetic, pitch_mm: 0 }] }))).toContain('magnetic[1].pitch_mm')
+    expect(errorOf(small(header => { header.magnetic = [header.magnetic, { ...(header.magnetic as Record<string, unknown>), pitch_mm: 0 }] }))).toContain('magnetic[1].pitch_mm')
   })
 
   it('accepts a data set without copper or fields', () => {
@@ -120,7 +127,7 @@ describe('reading a file', () => {
     ['copper on an unknown layer', header => { header.copper[0].layer = 'In9.Cu' }, 'In9.Cu'],
     ['a place without coordinates', header => { header.places[0].at_mm = [1] }, 'places[0].at_mm'],
     ['a range that is not a pair', header => { header.nets.V5.drop_range = [1] }, 'nets.V5.drop_range'],
-    ['ranked heights that do not match', header => { header.magnetic.highest = [1e-6] }, 'magnetic.highest does not match'],
+    ['ranked heights that do not match', header => { (header.magnetic as { highest?: number[] }).highest = [1e-6] }, 'magnetic.highest does not match'],
     ['a net without a state', header => { header.nets.V5 = {} }, 'nets.V5.state'],
     ['an impedance of zero', header => {
       header.impedance = [{ net: 'V5', layer: 'F.Cu', from_mm: [0, 0], to_mm: [1, 0], width_mm: 0.3, ohm: 0, source: 'formula', uncertainty_pct: 2 }]
@@ -174,7 +181,9 @@ describe('moments', () => {
     expect(valuesAt(plain(track.density!), 1)).toEqual([Math.fround(Math.hypot(6, 4)), Math.fround(Math.hypot(6, 4)), 12])
     // Sample 1: 2 V times 1, 2, 4, seen from the second point, in mV
     const drop = { patterns: track.potential!, reference: Float64Array.of(2), gain: 1000 }
-    valuesAt(drop, 1).forEach((value, index) => expect(value).toBeCloseTo([2000, 0, -4000][index], 3))
+    const values = valuesAt(drop, 1)
+    expect(values).toHaveLength(3)
+    values.forEach((value, index) => expect(value).toBeCloseTo([2000, 0, -4000][index], 3))
   })
 
   it('gives for ac the longest half axis of the turning vector', () => {

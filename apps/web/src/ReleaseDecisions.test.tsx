@@ -5,7 +5,7 @@ import { ReleaseDecisions, useReleaseDecisions } from './ReleaseDecisions'
 import type { ReleaseDecisionsState } from './ReleaseDecisions'
 import type { createApi } from './api'
 import type { Project, ReleaseDecisionsView } from './types'
-import { createTestPage, FakeNode } from './reactTestPage'
+import { createTestPage, installTestPage, FakeNode } from './reactTestPage'
 
 test('connects active visuals to decision buttons but not history', () => {
   const state = {
@@ -92,8 +92,7 @@ describe('release decision interactions', () => {
   let page: ReturnType<typeof createTestPage>
   let root: Root
   beforeEach(() => {
-    page = createTestPage()
-    for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+    page = installTestPage()
     root = createRoot(page.place as unknown as Element)
   })
   afterEach(async () => { root.unmount(); await page.someTasks(); vi.unstubAllGlobals() })

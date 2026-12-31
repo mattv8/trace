@@ -2,7 +2,7 @@ import { flushSync } from 'react-dom'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { LabSerial, type SerialPages } from './LabSerial.tsx'
-import { createTestPage } from './reactTestPage'
+import { createTestPage, installTestPage } from './reactTestPage'
 
 const terminal = vi.hoisted(() => ({ place: '', text: '' }))
 /** Like the real one: writes later, ends at the newest line, and tells when it has written. */
@@ -31,7 +31,7 @@ let root: Root
 let asked: number[]
 
 beforeEach(() => {
-  for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+  installTestPage({ globals })
   Object.assign(terminal, { place: '', text: '' })
   asked = []
   root = createRoot(place as unknown as Element)

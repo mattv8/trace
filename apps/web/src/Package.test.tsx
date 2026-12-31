@@ -5,7 +5,7 @@ import type { ComponentProps } from 'react'
 import { groupFirmwareRows, pollFirmware } from './FirmwareExceptions'
 import { Package } from './Package.tsx'
 import { packageView } from './package'
-import { FakeNode, createTestPage } from './reactTestPage'
+import { FakeNode, createTestPage, installTestPage } from './reactTestPage'
 import { ApiError, type createApi } from './api'
 import { usePackageTargetSession, type PackageTargetSession } from './PackageTarget'
 import type { ProjectReview, ReviewItem } from './engineeringReview'
@@ -309,8 +309,7 @@ describe('building', () => {
   const show = async (overrides: Partial<Props>) => { root.render(panel(overrides)); await page.someTasks() }
 
   beforeEach(() => {
-    page = createTestPage()
-    for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+    page = installTestPage()
     root = createRoot(page.place as unknown as Element)
   })
   afterEach(async () => { root.unmount(); await page.someTasks(); vi.unstubAllGlobals() })
@@ -704,8 +703,7 @@ describe('manufacturing target editor', () => {
   }
 
   beforeEach(() => {
-    page = createTestPage()
-    for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+    page = installTestPage()
     root = createRoot(page.place as unknown as Element)
     holder = {}
     focused = []

@@ -1,3 +1,32 @@
+import { vi } from 'vitest'
+import { isValidElement, type ReactElement, type ReactNode } from 'react'
+
+export function findElement<P extends object>(
+  node: ReactNode,
+  predicate: (element: ReactElement<P>) => boolean,
+  options: { expand?: boolean; skip?: string[]; matchComponents?: boolean } = {},
+): ReactElement<P> | undefined {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findElement(child, predicate, options)
+      if (found) return found
+    }
+    return undefined
+  }
+  if (!isValidElement<P>(node)) return undefined
+  const component: unknown = node.type
+  const isComponent = typeof component === 'function' || (typeof component === 'object' && component !== null && 'type' in component && typeof component.type === 'function')
+  if ((!isComponent || options.matchComponents !== false) && predicate(node)) return node
+  if (options.expand && typeof component === 'object' && component && 'type' in component && typeof component.type === 'function') {
+    return findElement((component.type as (props: P) => ReactNode)(node.props), predicate, options)
+  }
+  if (options.expand && typeof component === 'function') {
+    if (options.skip?.includes(component.name)) return undefined
+    return findElement((component as (props: P) => ReactNode)(node.props), predicate, options)
+  }
+  return findElement((node.props as { children?: ReactNode }).children, predicate, options)
+}
+
 type Handlers = Record<string, (event?: unknown) => void> & { children?: unknown }
 /** As much of a page as React needs to put this component into it. */
 export class FakeNode {
@@ -33,7 +62,14 @@ export const fakePage: Record<string, unknown> = {
   createTextNode: (text: string) => new FakeNode(3, '#text', text),
 }
 
-const someTasks = () => new Promise(done => { setTimeout(done, 40) })
+export const someTasks = (delay = 40) => new Promise(done => { setTimeout(done, delay) })
+
+export function installTestPage(): ReturnType<typeof createTestPage>
+export function installTestPage<T extends Pick<ReturnType<typeof createTestPage>, 'globals'>>(page: T): T
+export function installTestPage(page: Pick<ReturnType<typeof createTestPage>, 'globals'> = createTestPage()) {
+  for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+  return page
+}
 
 /** Lets a test render a component with its effects and refs, and press what it draws. */
 export function createTestPage() {

@@ -1,10 +1,10 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createRoot } from 'react-dom/client'
 import { LabResultList } from './LabResultList'
 import { formatRevisionDate, type RevisionMeta } from './RevisionSelect'
 import type { LabResultSummary } from './lab'
-import { createTestPage } from './reactTestPage'
+import { createTestPage, installTestPage } from './reactTestPage'
 
 const row = (id: string, revision: string, source: LabResultSummary['source']): LabResultSummary => ({
   id, revision, source, created: '2026-01-01T00:00:00Z', status: 'simulated', engine: 'engine', axis: 's',
@@ -25,6 +25,11 @@ const props: {
   onRetry: () => void
 } = { revisionMeta: { history: ['current', '1234567890123456'], revision_created_at: { '1234567890123456': null } }, results: [] as LabResultSummary[], revision: 'current', selected: '', fresh: new Set<string>(), loading: false, error: '', unsupported: false, hasRuns: false, showsFields: false, onSelect: (_id: string) => {}, onRetry: () => {} }
 const render = (overrides: Partial<typeof props> = {}) => renderToStaticMarkup(<LabResultList {...props} {...overrides} />)
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
 
 describe('LabResultList', () => {
   it('shows the appropriate loading, error, empty and unsupported states', () => {
@@ -85,7 +90,7 @@ describe('LabResultList', () => {
     const list = <LabResultList {...props} results={results} rowHintProps={({ id }) => handlersOf.get(id)} />
     expect(renderToStaticMarkup(list)).toBe(render({ results }))
     const { globals, place, someTasks } = createTestPage()
-    for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+    installTestPage({ globals })
     const root = createRoot(place as unknown as Element)
     root.render(list)
     await someTasks()
@@ -95,6 +100,5 @@ describe('LabResultList', () => {
     }
     root.unmount()
     await someTasks()
-    vi.unstubAllGlobals()
   })
 })

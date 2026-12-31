@@ -2,7 +2,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AgentPrompt } from './AgentPrompt'
-import { createTestPage } from './reactTestPage'
+import { createTestPage, installTestPage } from './reactTestPage'
 
 const prompt = <AgentPrompt target="simulation" name="simulation" text="Fix the run." promptKind="simulation" />
 
@@ -19,8 +19,7 @@ describe('the prompt text', () => {
   let page: ReturnType<typeof createTestPage>
   let root: Root
   beforeEach(() => {
-    page = createTestPage()
-    for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+    page = installTestPage()
     root = createRoot(page.place as unknown as Element)
   })
   afterEach(async () => { root.unmount(); await page.someTasks(); vi.unstubAllGlobals() })

@@ -1,6 +1,4 @@
-// @ts-expect-error Node types are not installed in the web package.
-import { readFileSync } from 'node:fs'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { FieldQuantity, ImpedanceAnswer } from './fieldApi'
 import { parseFieldData, type FieldData } from './fieldData'
 import {
@@ -10,9 +8,16 @@ import {
 } from './fieldPicture'
 import { remembered, withKisi } from './fieldKisi'
 import { testColours as colours } from './fieldTestColours'
-import { plainHeader, TestFile } from './fieldTestFile'
+import { plainHeader, TestFile, type TestBlock } from './fieldTestFile'
 
-type Header = Record<string, any>
+type Header = Record<string, unknown> & {
+  pads: { ref: string; pad: string; net: string; at_mm: number[]; layers: string[]; voltage?: string | null; current?: string | null }[]
+  copper: ({ net: string; density?: TestBlock; potential?: TestBlock; highest?: number } & Record<string, unknown>)[]
+  nets: Record<string, { state: string; reference?: string[]; return?: { net: string; [key: string]: unknown }; [key: string]: unknown }>
+  magnetic: { highest?: number[]; [key: string]: unknown } | unknown[]
+  impedance: ReturnType<typeof piece>[]
+  stack: { assumed: boolean; via_plating_mm?: number }
+}
 
 const MICRO = 1e-6
 const piece = (net: string, layer: string, ohm: number, from: number, to: number) => ({
@@ -32,7 +37,7 @@ function board(change: (header: Header, file: TestFile) => void = () => {}, anal
     positions: file.add('f4', [4, 2], [0, -0.5, 10, -0.5, 10, 0.5, 0, 0.5]),
     triangles: file.add('u2', [2, 3], [0, 1, 2, 0, 2, 3]),
   }
-  const header: Header = {
+  const header = {
     ...plainHeader, analysis,
     axis: { unit: isAc ? 'Hz' : 's', values: file.add('f4', [3], isAc ? [1e6, 1e7, 1e8] : [0, 1 * MICRO, 3 * MICRO]) },
     bases: {
@@ -79,7 +84,7 @@ function board(change: (header: Header, file: TestFile) => void = () => {}, anal
         from: { ref: null, pad: null, at_mm: [0, 1] }, to: { ref: null, pad: null, at_mm: [2, 1] } },
       { id: 'g2', kind: 'gap', net: 'V5', other_net: 'GND', layer: 'In1.Cu', at_mm: [9, 1], value: 25, unit: 'V/mm', at: null, text: 'high' },
     ],
-  }
+  } as unknown as Header
   change(header, file)
   const result = parseFieldData(file.pack(header))
   if (!result.ok) throw new Error(result.error)
@@ -226,7 +231,7 @@ describe('Return path', () => {
 
   it('names a plane that is not ground', () => {
     const shown = picture('return-path', {}, board(header => {
-      header.nets.V5.return.net = 'V3'
+      header.nets.V5.return!.net = 'V3'
       header.copper[2].net = 'V3'
     }))
     expect(spaced(shown.legend.high)).toBe('8 A/mm² in the V3 plane')
@@ -376,7 +381,7 @@ describe('ranked ends in the data set', () => {
     header.nets.V5.drop_range = [-0.121, 0.18]
     header.copper[0].highest = 16
     header.copper[2].highest = 7
-    header.magnetic.highest = [12e-6, 3.2e-6]
+    ;(header.magnetic as { highest?: number[] }).highest = [12e-6, 3.2e-6]
   }
 
   it('set the scale instead of the peaks of the picture', () => {
@@ -417,10 +422,16 @@ describe('ranked ends in the data set', () => {
   })
 })
 
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
+
 describe('a long search', () => {
   it('gives way between slices and stops when it is aborted', async () => {
     let now = 0
-    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now += 100)
+    vi.spyOn(performance, 'now').mockImplementation(() => now += 100)
     const pauses = vi.spyOn(globalThis, 'setTimeout')
     const shown = picture('return-path')
     const other = picture('return-path', {}, board(header => { header.copper[2].highest = 8 }))
@@ -432,8 +443,6 @@ describe('a long search', () => {
     showPeak(other)
     showPeak(shown)
     expect([...other.surfaces[0].values]).toEqual([...shown.surfaces[0].values])
-    clock.mockRestore()
-    pauses.mockRestore()
   })
 })
 

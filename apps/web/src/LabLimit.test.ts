@@ -6,7 +6,7 @@ import { useSharedLimit } from './LabLimit'
 /** Nothing is put into the page, so React needs no more of it than this. */
 const page = { nodeType: 9, addEventListener: () => {}, activeElement: null }
 const place = { nodeType: 1, addEventListener: () => {}, ownerDocument: page, tagName: 'DIV', namespaceURI: 'http://www.w3.org/1999/xhtml' }
-const someTasks = () => new Promise(done => { setTimeout(done, 40) })
+import { someTasks } from './reactTestPage'
 
 describe('the limit that runs and fields share', () => {
   let root: Root

@@ -217,7 +217,10 @@ test('keeps two routed rules with the same message as two rows', () => {
   expect(groups.map(group => [group.finding.rule_id, group.count])).toEqual([['decouple', 1], ['filter', 2]])
 })
 
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
 test('loads onboarding details with bearer authentication', async () => {
   const payload = { mode: 'local', project_count: null }
   const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify(payload)))
@@ -313,8 +316,8 @@ test('hands the parts of an answer on as they arrive', async () => {
   await expect(createApi('').labFieldsData('board', 'one', 'data', request.signal)).resolves.toHaveProperty('byteLength', PART_COUNT * 1000)
   expect(heard).toBe(PART_COUNT)
   expect(mostAhead).toBeLessThan(5)
+  expect(constructed).toHaveBeenCalled()
   for (const [body] of constructed.mock.calls) expect(body).toBeInstanceOf(ReadableStream)
-  constructed.mockRestore()
 })
 test('says that a whole answer without JSON is a fault of the server, not of the connection', async () => {
   vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => new Response('<html>')))

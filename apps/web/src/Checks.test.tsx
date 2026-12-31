@@ -6,7 +6,7 @@ import type { createApi } from './api'
 import { Checks, summarizeRules } from './Checks'
 import { Inspector } from './EditorShell'
 import type { ProjectReview, ReviewItem } from './engineeringReview'
-import { createTestPage } from './reactTestPage'
+import { createTestPage, installTestPage } from './reactTestPage'
 import { formatMm } from './routedPathUi'
 import type { Finding, Project, RoutedPathResult } from './types'
 import type { PackageView } from './package'
@@ -192,8 +192,7 @@ describe('Checks stage choice', () => {
   let page: ReturnType<typeof createTestPage>
   let root: Root
   beforeEach(() => {
-    page = createTestPage()
-    for (const [name, value] of Object.entries(page.globals)) vi.stubGlobal(name, value)
+    page = installTestPage()
     root = createRoot(page.place as unknown as Element)
   })
   afterEach(async () => { root.unmount(); await page.someTasks(); vi.unstubAllGlobals() })

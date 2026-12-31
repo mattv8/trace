@@ -1,6 +1,6 @@
 import type { ComponentProps, FocusEvent, PointerEvent } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as boardHint from './boardHint'
 import { createFieldClock } from './fieldClock'
 import { ScopeChannels, signalButtons } from './LabScopeChannels'
@@ -26,14 +26,36 @@ vi.mock('react', async importOriginal => {
   }
 })
 
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
+
+function channelProps(overrides: Partial<ComponentProps<typeof ScopeChannels>>): ComponentProps<typeof ScopeChannels> {
+  return {
+    setup: { channels: [], settings: {}, others: [] },
+    onSetup: () => {}, offersFor: () => [], others: [], onOther: () => {}, traces: [], signals: [],
+    pads: null, isBesideBoard: false, stateOf: () => 'ready', onRetry: () => {}, hint: '',
+    clock: createFieldClock(), whole: [0, 1], units: {} as ComponentProps<typeof ScopeChannels>['units'],
+    ...overrides,
+  }
+}
+
+function readoutProps(overrides: Pick<ComponentProps<typeof ScopeReadout>, 'signals' | 'traceMeta'>): ComponentProps<typeof ScopeReadout> {
+  return {
+    clock: createFieldClock(), cursorB: null, view: { whole: [0, 1], window: [0, 1], shortest: 1, isZoomed: false },
+    units: { axis: 's', si: false, isTime: true }, hint: '', waiting: [],
+    ...overrides,
+  }
+}
+
 function render(shown: number, count: number) {
   const traces = Array.from({ length: count }, (_, index) => ({ name: `signal-${index}`, unit: 'V', values: [0, 1] }))
-  const props = {
+  const props = channelProps({
     setup: { channels: [], settings: {}, others: traces.slice(0, shown).map(trace => trace.name) },
-    onSetup: () => {}, offersFor: () => [], others: traces, onOther: () => {}, traces, signals: [],
-    pads: null, isBesideBoard: true, stateOf: () => 'ready', onRetry: () => {}, hint: 'Choose a pad',
-    clock: {}, whole: [0, 1], units: {},
-  } as unknown as ComponentProps<typeof ScopeChannels>
+    others: traces, traces, isBesideBoard: true, hint: 'Choose a pad',
+  })
   return renderToStaticMarkup(<ScopeChannels {...props} />)
 }
 
@@ -42,8 +64,7 @@ describe('scope signal visibility', () => {
     const traces = Array.from({ length: 21 }, (_, index) => ({ name: `signal-${index}`, unit: 'V', values: [0, 1] }))
     const setup = { channels: [], settings: {}, others: [traces[4].name, traces[20].name] }
     const signals = shownSignals(setup, { x: [0, 1], traces, axis: 's' })
-    const props = { setup, onSetup: () => {}, offersFor: () => [], others: traces, onOther: () => {}, traces, signals: [],
-      pads: null, isBesideBoard: true, stateOf: () => 'ready', onRetry: () => {}, hint: '', clock: {}, whole: [0, 1], units: {} } as unknown as ComponentProps<typeof ScopeChannels>
+    const props = channelProps({ setup, others: traces, traces, isBesideBoard: true })
     const frame: LaneFrame = { lane: { key: 'V', unit: 'V', signals, settings: AUTOMATIC }, isManual: false, range: [0, 1], labels: [0, 1], limits: [], lines: [] }
     const window: [number, number] = [0, 1]
     const store = createReadingStore()
@@ -102,7 +123,7 @@ it('wires channel and offer pointer and keyboard hints', () => {
   vi.useFakeTimers()
   const actual = boardHint.boardHintProps
   const handlers: ReturnType<typeof actual>[] = []
-  const spy = vi.spyOn(boardHint, 'boardHintProps').mockImplementation((...args) => {
+  vi.spyOn(boardHint, 'boardHintProps').mockImplementation((...args) => {
     const result = actual(...args)
     handlers.push(result)
     return result
@@ -135,8 +156,6 @@ it('wires channel and offer pointer and keyboard hints', () => {
   handlers[2].onPointerEnter(pointer('pen'))
   expect(hintOf).toHaveBeenLastCalledWith('v:J2.1')
   expect(store.get()).toBe(hint)
-  spy.mockRestore()
-  vi.useRealTimers()
 })
 
 it('clears the active offer hint when the popover closes', () => {
@@ -157,12 +176,10 @@ it('clears the active offer hint when the popover closes', () => {
 
 describe('probe metadata', () => {
   it('keeps the visible channel name and describes its direction', () => {
-    const props = {
+    const props = channelProps({
       setup: { channels: [{ number: 1, label: 'VOUT', trace: 'i', shown: true, unit: 'A' }], settings: {}, others: [] },
-      onSetup: () => {}, offersFor: () => [], others: [], onOther: () => {}, traces: [], signals: [],
-      pads: null, isBesideBoard: false, stateOf: () => 'ready', onRetry: () => {}, hint: '',
-      clock: {}, whole: [0, 1], units: {}, traceMeta: { i: { direction: 'Positive into U1' } },
-    } as unknown as ComponentProps<typeof ScopeChannels>
+      traceMeta: { i: { direction: 'Positive into U1' } },
+    })
     const html = renderToStaticMarkup(<ScopeChannels {...props} />)
     expect(html).toMatch(/<b class="lab-channel-number" style="--channel-color:[^"]+">1<\/b>/)
     expect(html).toContain('class="lab-channel-reading"')
@@ -182,13 +199,11 @@ describe('probe metadata', () => {
         { id: 'branch', kind: 'current', source: 'V1' },
       ] }], models: [],
     } as unknown as LabInfo
-    const props = {
+    const props = channelProps({
       setup: { channels: [], settings: {}, others: traces.map(trace => trace.name) },
-      onSetup: () => {}, offersFor: () => [], others: traces, onOther: () => {}, traces, signals: [],
-      pads: null, isBesideBoard: false, stateOf: () => 'ready', onRetry: () => {}, hint: '',
-      clock: {}, whole: [0, 1], units: {},
+      others: traces, traces,
       traceMeta: probeMetadata(info, 'bench'),
-    } as unknown as ComponentProps<typeof ScopeChannels>
+    })
     const html = renderToStaticMarkup(<ScopeChannels {...props} />)
     for (const direction of directions) {
       expect(html).toContain(`title="${traces[directions.indexOf(direction)].name}. ${direction}"`)
@@ -203,14 +218,11 @@ describe('probe metadata', () => {
       benches: [{ id: 'bench', probes: [{ id: 'state', kind: 'device_state', ref: 'U1', observable: 'state' }] }],
       models: [{ ref: 'U1', model: 'protected_path' }],
     } as unknown as LabInfo
-    const clock = createFieldClock()
     for (const [code, label] of labels.entries()) {
-      const props = {
-        signals: [{ id: 'state', name: 'state', unit: '', x: [0, 1], values: [code, code], number: null }],
-        clock, cursorB: null, view: { whole: [0, 1], window: [0, 1] },
-        units: { axis: 's', si: false, isTime: true }, hint: '', waiting: [],
+      const props = readoutProps({
+        signals: [{ id: 'state', name: 'state', unit: '', x: [0, 1], values: [code, code], number: null, color: '#888', settings: AUTOMATIC }],
         traceMeta: probeMetadata(info, 'bench'),
-      } as unknown as ComponentProps<typeof ScopeReadout>
+      })
       expect(renderToStaticMarkup(<ScopeReadout {...props} />)).toContain(`${code} (${label})`)
     }
   })

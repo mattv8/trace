@@ -18,7 +18,9 @@ const page = { nodeType: 9, addEventListener: () => {}, activeElement: null }
 const place = { nodeType: 1, addEventListener: () => {}, ownerDocument: page, tagName: 'DIV', namespaceURI: 'http://www.w3.org/1999/xhtml' }
 
 const allMicrotasks = async () => { for (let i = 0; i < 20; i++) await Promise.resolve() }
-const someTasks = () => new Promise(done => { setTimeout(done, 30) })
+import { someTasks as waitForTasks } from './reactTestPage'
+
+const someTasks = () => waitForTasks(30)
 
 describe('useSession', () => {
   let root: Root

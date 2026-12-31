@@ -7,7 +7,7 @@ import { testPlace, testShown, testSummary, testView } from './fieldTestView'
 import type { LabBench, LabResultSummary } from './lab'
 import { writeLabState } from './labPart'
 import { createLabResultHintController, useLabResultHints, type LabResultHintController, type LabResultHintOptions } from './labResultHint'
-import { createTestPage } from './reactTestPage'
+import { createTestPage, installTestPage } from './reactTestPage'
 import type { FieldResult } from './useFieldView'
 
 const DELAY_MS = 120
@@ -541,7 +541,7 @@ describe('useLabResultHints', () => {
   it('keeps one controller, forgets what belongs to another revision and stops when it goes', async () => {
     vi.useRealTimers()
     const { globals, place, someTasks } = createTestPage()
-    for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
+    installTestPage({ globals })
     const field = testView({ result: null, shown: null })
     const labFields = vi.fn(async () => readyAnswer())
     const options: LabResultHintOptions = { enabled: true, projectName: 'p', revision: 'v1', info: { benches: [bench] }, field, api: { labFields, labTraces: async () => traceList }, storageKey: 'key', results: [row('b')] }
