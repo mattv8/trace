@@ -7,6 +7,7 @@ import { benchLayout, type BenchLayout } from './labBenchLayout'
 import { areFieldsPending } from './labCircuitState'
 import { readLabState, writeLabState } from './labPart'
 import type { BoardMode } from './labPart'
+import { isOperatingPointTable } from './labScope'
 import { LabScope } from './LabScope.tsx'
 import { BENCH_ULTRAWIDE_PX, labBenchBounds, labBenchEventsBounds, labBenchHeightBounds, labBoardHeightBounds, labPlacesHeightBounds, labScopeHeightBounds, readPanelSize } from './panelSizes'
 import { ResizeHandle } from './ResizeHandle'
@@ -172,6 +173,7 @@ export function LabBench({ board, report, traceMeta, canHaveFields, isStarting, 
     style={!isEventsInGrid && events.hasCustomSize ? { '--lab-events-stack-height': `${events.value}px` } as CSSProperties : undefined} />
   return <>
     <div id="lab-bench-grid" className="lab-bench-grid" ref={grid} data-bench-layout={layout} data-resizable={columns.active || undefined}
+      data-field-operating-point={isOperatingPointTable(report, true) || undefined}
       data-height-resizable={(isRowSplitInside && height.active) || undefined}
       data-columns-resized={columns.hasCustomSize || undefined} data-height-resized={height.hasCustomSize || undefined}
       data-has-places={showsPlaces || undefined} data-board-resizable={boardHeight.active || undefined} data-board-resized={boardHeight.hasCustomSize || undefined}

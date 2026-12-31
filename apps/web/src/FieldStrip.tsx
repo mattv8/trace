@@ -40,9 +40,11 @@ function ShownStrip({ field, tab, selectedNet, canRun, onOpenResults, ground }: 
   const { shown, quantity, dataFailed } = field
   const picture = useFieldPicture(field, selectedNet)
   const { name } = fieldResults[quantity]
+  const analysis = shown?.data?.header.analysis ?? shown?.summary?.analysis
+  const reserveControls = !!field.result?.axis && analysis !== 'op' && !!picture?.still
   // Lab's board has the state on a line of its own above this strip, and its scope needs the time before the fields are there.
   const status = tab !== 'Lab' && <div id="field-status"><FieldStatus field={field} canRun={canRun} heir="field-name" /></div>
-  return <section id="field-strip" className="field-strip" aria-label="Simulation result">
+  return <section id="field-strip" className="field-strip" data-reserve-controls={reserveControls || undefined} aria-label="Simulation result">
     {shown?.data && (shown.isEarlier || dataFailed) && status}
     <div className="field-strip-row" data-field-legend-row>
       {tab === 'Lab'
@@ -51,9 +53,9 @@ function ShownStrip({ field, tab, selectedNet, canRun, onOpenResults, ground }: 
       {picture && <Legend picture={picture} field={field} selectedNet={selectedNet} ground={ground} />}
       {dataFailed && field.reason && <span className="field-strip-note">{field.reason}</span>}
     </div>
-    <div className="field-strip-row">
-      {status && !shown?.data ? status : <TimeRow field={field} still={picture?.still ?? null} />}
-    </div>
+    {status && !shown?.data
+      ? <div className="field-strip-row">{status}</div>
+      : <TimeRow field={field} still={picture?.still ?? null} />}
     <Announcer field={field} canRun={canRun} />
   </section>
 }
@@ -139,10 +141,10 @@ function useTimeAxis(field: FieldView, wave: FieldSamples | null): { samples: Fl
 function TimeRow({ field, still }: { field: FieldView; still: string | null }) {
   const wave = useFirstChannel(field)
   const time = useTimeAxis(field, wave)
-  if (still) return <span className="field-strip-note">{still}</span>
-  if (!time) return null
-  if (time.range.analysis === 'op') return <span className="field-strip-note">Operating point, no time axis</span>
-  return <TimeControl field={field} samples={time.samples} range={time.range} wave={wave} />
+  if (still || !time || time.range.analysis === 'op') return null
+  return <div className="field-strip-row" data-field-controls-row>
+    <TimeControl field={field} samples={time.samples} range={time.range} wave={wave} />
+  </div>
 }
 
 function TimeControl({ field, samples, range, wave }: { field: FieldView; samples: Float64Array; range: TimeRange; wave: FieldSamples | null }) {

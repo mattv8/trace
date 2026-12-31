@@ -97,9 +97,8 @@
   --text-xs: 11px; --text-sm: 12px; --text-base: 13px; --text-lg: 16px;
   --z-rail: 5; --z-drawer: 4; --z-overlay: 6; --z-menu: 15;
   --w-rail: 40px; --w-drawer: 274px; --w-inspector: 275px;
-  --h-field-strip: 56px;
   --h-zoombar: 36px;   /* zoom bar: control height + 2 x 4px padding */
 }
 :root[data-theme='light'] { color-scheme: light; }
 :root[data-theme='dark'] { color-scheme: dark; }
-@media (pointer: coarse) { :root { --h-titlebar: var(--h-touch); --h-tab: var(--h-touch); --h-zoombar: calc(var(--h-touch) + 8px); --h-field-strip: calc(var(--h-touch) * 2); --w-rail: 48px; --sash-dot: 3px; } }
+@media (pointer: coarse) { :root { --h-titlebar: var(--h-touch); --h-tab: var(--h-touch); --h-zoombar: calc(var(--h-touch) + 8px); --w-rail: 48px; --sash-dot: 3px; } }
