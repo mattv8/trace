@@ -303,7 +303,6 @@ Colour tokens use `light-dark(light, dark)`. `tokens.css` is the authority for v
 | `--field-flow` | moving dashes and arrowheads of the current flow on coloured copper |
 | `--field-quiet`, `--field-none` | under 2% of the scale; no value, always as a cross-hatch |
 | `--field-quiet-model` | under 2% of the scale on KiCad's 3D board and in the legend beside it, because that board is dark in both modes |
-| `--h-field-strip` | least height of the strip; its real height is `--field-strip-height` on `#workspace` |
 | `--scrollbar-thumb`, `--scrollbar-thumb-hover` | secondary text at 70% and 90% |
 | `--shadow-overlay` | menus and overlays; same geometry in both modes, only the alpha differs |
 | `--scrollbar-size` | scrollbar width and height, 10px (not a colour) |
@@ -470,7 +469,16 @@ No fallback values inside `var()`.
   matching the dashboard pills, without a reload icon and with a spinner only while updating. Guard
   its pointer events from canvas gestures; when it disappears, restore focus to `#zoom-controls button`.
 - Field strip: `#field-strip` is docked at the foot of the viewer pane, below `[data-viewer-stage]`. It
-  has a 1px top border and no shadow, and never floats over the canvas. On Layout and 3D View, the name is the button
+  has a 1px top border and no shadow, and never floats over the canvas. Its rows hold only real content: the legend row
+  (`.field-strip-row[data-field-legend-row]`, with the name, legend, notes and warnings), the status line when the result is
+  earlier, failed or waiting, and the time row `[data-field-controls-row]` (Play, the time slider and the peak). The time row
+  appears only when the visualization varies over time or along a sweep. A static result has no time row and no geometry note:
+  a DC operating point ends at its legend, and so does Impedance on a time, frequency or sweep run, which uses board geometry.
+  `[data-field-operating-point]` on `#lab-bench-grid` marks a single finite-point Lab report; the grid then reserves the legend
+  lines and no control row (`--h-field-strip-lab`). `[data-reserve-controls]` on `#field-strip` is set when
+  the result has an axis, is not `op` and has a still picture; its `::after` reserves the control row height (`--h-control`, or
+  `--h-touch` under `pointer: coarse`) without an empty row, so the strip keeps its height when the view changes.
+  On Layout and 3D View, the name is the button
   `#field-name`: it opens the inspector with Visualization unfolded. Below 480px of its own width the
   name, tags and place stand above the bar, and the ends are numbers with a sign ("−203 mV", "from J1.1").
 - Layout hint: `#layout-hint` is bottom centre. It exists while measuring, focusing a layer, or showing
