@@ -15,7 +15,7 @@ from tracecad.firmware.inventory import inventory
 from tracecad.firmware.qualification import digest as firmware_digest
 from tracecad.firmware.qualification import evaluate
 from tracecad.jobs import Jobs
-from tracecad.store import Store
+from tracecad.store import RevisionConflict, Store
 
 
 def prepare_qualified(directory, design, revision, findings):
@@ -1558,6 +1558,49 @@ def test_save_target_saves_and_rejects_unchanged_targets(tmp_path):
     assert fabrication.target_of(saved["design"])["profile"] == "jlcpcb"
     with pytest.raises(ValueError, match="Manufacturing target is unchanged"):
         fabrication.save_target(store, jobs, "garage-test", saved["revision"], "jlcpcb", "assembly")
+
+
+def test_pcbway_choices_merge_and_clear(tmp_path):
+    from tracecad.engine import PcbwayChoices
+
+    store = Store(tmp_path)
+    jobs = Jobs(store)
+    design = make_design()
+    for part in design["components"]:
+        part.setdefault("pins", {"1": "SIGNAL"})
+    revision = store.save(design, None)["revision"]
+    saved = fabrication.save_target(store, jobs, "garage-test", revision, "pcbway", "assembly",
+                                    pcbway=PcbwayChoices(process="standard", solder_mask_color="black"))
+    assert saved["design"]["fabrication"]["pcbway"] == {"process": "standard", "solder_mask_color": "black"}
+    with pytest.raises(ValueError, match="unchanged"):
+        fabrication.save_target(store, jobs, "garage-test", saved["revision"], "pcbway", "assembly")
+    with pytest.raises(ValueError, match="unchanged"):
+        fabrication.save_target(store, jobs, "garage-test", saved["revision"], "pcbway", "assembly", pcbway=None)
+    saved = fabrication.save_target(store, jobs, "garage-test", saved["revision"], "pcbway", "assembly",
+                                    pcbway=PcbwayChoices(solder_mask_color="green"))
+    assert saved["design"]["fabrication"]["pcbway"] == {"process": "standard", "solder_mask_color": "green"}
+    saved = fabrication.save_target(store, jobs, "garage-test", saved["revision"], "pcbway", "assembly",
+                                    pcbway=PcbwayChoices(process=None, solder_mask_color=None))
+    assert "pcbway" not in saved["design"]["fabrication"]
+    assert saved["design"]["fabrication"] == {"profile": "pcbway", "scope": "assembly"}
+
+
+def test_invalid_target_is_named_before_a_stale_revision(tmp_path):
+    from tracecad.engine import PcbwayChoices
+
+    store = Store(tmp_path)
+    design = make_design()
+    for part in design["components"]:
+        part.setdefault("pins", {"1": "SIGNAL"})
+    store.save(design, None)
+    stale = "0" * 32
+    with pytest.raises(ValueError, match="at most 60"):
+        fabrication.save_target(store, Jobs(store), "garage-test", stale, "generic", "assembly", "x" * 61)
+    with pytest.raises(ValueError, match="only for the pcbway profile"):
+        fabrication.save_target(store, Jobs(store), "garage-test", stale, "generic", "assembly",
+                                pcbway=PcbwayChoices(process="standard"))
+    with pytest.raises(RevisionConflict):
+        fabrication.save_target(store, Jobs(store), "garage-test", stale, "pcbway", "assembly")
 
 
 @pytest.mark.parametrize(("profile", "scope", "width", "blocked"), [

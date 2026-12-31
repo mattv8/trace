@@ -18,9 +18,22 @@ from tracecad.store import Store
 
 def test_fabrication_target_defaults_and_vendor_normalization():
     assert engine.FabricationTarget().model_dump() == {
-        "profile": "generic", "scope": "assembly", "vendor": None,
+        "profile": "generic", "scope": "assembly", "vendor": None, "pcbway": None,
     }
     assert engine.FabricationTarget(vendor="  Board house  ").vendor == "Board house"
+
+
+@pytest.mark.parametrize("weight", [True, 1.0, 1.5, "1", 4])
+def test_pcbway_rejects_invalid_copper_weight(weight):
+    with pytest.raises(ValidationError):
+        engine.FabricationTarget(profile="pcbway", pcbway={"outer_copper_oz": weight})
+
+
+def test_pcbway_choices_require_profile_and_normalize_empty():
+    with pytest.raises(ValidationError):
+        engine.FabricationTarget(profile="generic", pcbway={"process": "standard"})
+    target = engine.FabricationTarget(profile="pcbway", pcbway={"process": None})
+    assert "pcbway" not in target.model_dump(exclude_none=True)
 
 
 @pytest.mark.parametrize("vendor", ["", " ", "x\nx", "x" * 61, "Generic", "JLCPCB", "PCBWay", "OSHPARK", "Osh Park"])

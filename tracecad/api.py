@@ -20,7 +20,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictBool
 from starlette.concurrency import run_in_threadpool
 
 from . import fabrication, field_batch, lab, lab_evidence, lab_runs, review
-from .engine import FabricationProfile, FabricationScope
+from .engine import FabricationProfile, FabricationScope, PcbwayChoices
 from .http_body import read_limited_body
 from .identity.context import current
 from .lab_runs import answers
@@ -57,6 +57,7 @@ class FabricationEdit(BaseModel):
     profile: FabricationProfile
     scope: FabricationScope
     vendor: str | None = None
+    pcbway: PcbwayChoices | None = None
 
 
 class LabLimit(BaseModel):
@@ -394,7 +395,8 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
             try:
                 if identity_db is not None:
                     project_identity.authorize(name, "write")
-                fabrication.save_target(store, jobs, name, payload.expected, payload.profile, payload.scope, payload.vendor)
+                fabrication.save_target(store, jobs, name, payload.expected, payload.profile, payload.scope,
+                                        payload.vendor, payload.pcbway)
                 return inspected_project(name)
             except RevisionConflict:
                 raise HTTPException(status_code=409, detail="Manufacturing target conflict") from None
