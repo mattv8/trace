@@ -71,11 +71,6 @@ describe('Inspector', () => {
     expect(render([job('other', 'preview', 'ready', 'older')])).toContain('No runs for this revision.')
   })
 
-  it('does not offer Open Files in runs', () => {
-    expect(render([])).not.toContain('Open Files')
-    expect(render([])).not.toContain('project-open-files')
-  })
-
   it('offers layout jumps for component and net only on non-canvas tabs', () => {
     expect(render([], { selected: true, activeTab: 'Files' }).match(/data-inspector-jump="layout"/g)).toHaveLength(2)
     for (const activeTab of ['Schematic', 'PCB', '3D', 'Lab']) {
@@ -167,13 +162,8 @@ describe('Inspector', () => {
     expect(html.match(/<details[^>]*id="project-revisions"[^>]*>/)?.[0]).not.toContain('open=')
   })
 
-  it('limits compare choices while retaining an older comparison and full navigation history', async () => {
-    const { RevisionSelect } = await vi.importActual<typeof import('./RevisionSelect')>('./RevisionSelect')
+  it('retains an older comparison in the full navigation history', () => {
     const history = Array.from({ length: 15 }, (_, index) => `revision-${String(index).padStart(2, '0')}`)
-    const compare = renderToStaticMarkup(<RevisionSelect project={{ ...project([]), revision: history[0], history }} value={history[14]} onChange={() => {}} compare />)
-    expect(compare.match(/<option /g)).toHaveLength(12)
-    expect(compare).toContain('value="revision-14"')
-    expect(compare).not.toContain('value="revision-10"')
     const html = renderToStaticMarkup(<Inspector project={{ ...project([]), revision: history[0], history }} selected="" selectedNet="" nets={new Map()}
       comparisonRevision={history[14]} onClose={() => {}} onClear={() => {}} onNet={() => {}} onSelect={() => {}}
       onCompare={() => {}} onRevision={() => {}} />)

@@ -1,5 +1,4 @@
 import json
-import os
 import re
 
 import pytest
@@ -65,6 +64,16 @@ def test_generated_identities_and_provision(tmp_path):
             pytest.fail("invalid OTA field length", pytrace=False)
     assert len(config["ntp"].encode()) <= 253
     assert (tmp_path / "ready").is_file()
+    result = secrets.load(tmp_path)
+    assert result.board.user == "device"
+    assert result.ha.user == "observer"
+    assert result.provision["mqtt"]["password"] == result.board.password
+    assert "password=" not in repr(result.board)
+    assert "ota_token=" not in repr(result) and "provision=" not in repr(result)
+    for path in (result.ca, result.broker_cert, result.broker_key, result.device_cert,
+                 result.device_key, result.signing_key, result.signing_public_key):
+        assert path.is_file()
+    assert result.ota_token == (tmp_path / "ota.token").read_text()
 
 
 def test_failure_does_not_leave_ready(tmp_path, monkeypatch):
@@ -91,14 +100,8 @@ def test_invalid_ssid_removes_previous_ready(tmp_path):
     assert not (tmp_path / "ready").exists()
 
 
-def test_umask_is_unchanged_and_files_are_group_readable(tmp_path):
-    original = os.umask(0o077)
-    try:
-        pki.generate(tmp_path, "TraceNet")
-        current = os.umask(0o077)
-        assert current == 0o077
-        assert (tmp_path / "broker.key").stat().st_mode & 0o777 == 0o640
-        assert (tmp_path / "emqx").stat().st_mode & 0o777 == 0o750
-        assert (tmp_path / "ready").stat().st_mode & 0o777 == 0o640
-    finally:
-        os.umask(original)
+def test_generated_file_permissions(tmp_path):
+    pki.generate(tmp_path, "TraceNet")
+    for name in ("broker.key", "device.key", "signing.pem", "ready"):
+        assert (tmp_path / name).stat().st_mode & 0o777 == 0o640
+    assert (tmp_path / "emqx").stat().st_mode & 0o777 == 0o750

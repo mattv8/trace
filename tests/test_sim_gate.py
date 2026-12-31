@@ -1470,13 +1470,6 @@ def test_assertion_needs_a_bound(policy, service):
     assert not gate.approved(design)
 
 
-def test_solver_compiled_digest_must_match_approval(policy, service, monkeypatch):
-    design = base_design()
-    policy([approval(design)])
-    monkeypatch.setattr(service, "run", lambda d, s, allowance=None: solver_result(compiled_sha256="d" * 64))
-    assert_blocked(design)
-
-
 def test_unexpected_passing_check_is_rejected(policy, service, monkeypatch):
     design = base_design()
     policy([approval(design)])

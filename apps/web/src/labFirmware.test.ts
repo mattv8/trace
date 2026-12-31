@@ -61,6 +61,11 @@ describe('repeatability line', () => {
       'Same pin-trace shape and peripheral-timed widths over 3 runs. CPU-timed edges can differ between runs, and 3 runs do not cover every timing.')
   })
 
+  it('uses singular wording for one run', () => {
+    expect(gateReproducibilityLine(gate({ passed: true, blockers: [], reproducibility: 'shape', runs: 1 }), 'emulated-peripheral'))
+      .toBe('Same pin-trace shape and peripheral-timed widths over 1 run. CPU-timed edges can differ between runs, and one run does not cover every timing.')
+  })
+
   it('says same outcome for a gate whose requirement is outcome', () => {
     expect(gateReproducibilityLine(gate({ passed: true, reproducibility: 'outcome', runs: 3 }), 'emulated-peripheral'))
       .toBe('Same outcome over 3 runs.')

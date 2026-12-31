@@ -249,11 +249,6 @@ describe('observation digests on a scenario', () => {
     }
   })
 
-  it('hides a record whose scenario omits the observation digests', () => {
-    const missing = { ...scenario() } as Record<string, unknown>
-    delete missing.observations_sha256
-    expect(hidden(missing)).toBe(true)
-  })
 })
 
 describe('pin trace boundary', () => {

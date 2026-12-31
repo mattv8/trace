@@ -9,7 +9,7 @@ from driver.observe import (
     problem_codes,
     view_message,
 )
-from driver.updater import Fault, UploadResult
+from driver.updater import UploadResult
 from netsim.peer import Message
 
 
@@ -106,7 +106,3 @@ def test_problem_codes_are_closed():
     ], ["x"])
     assert codes == ["invalid-json", "missing-entity", "missing-field", "not-retained", "other",
                      "unexpected-entity", "wrong-value"]
-
-
-def test_every_fault_is_a_known_fault():
-    assert {fault.value for fault in Fault} >= {"wrong_token", "cut_upload"}

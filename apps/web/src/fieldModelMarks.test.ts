@@ -3,7 +3,6 @@ import * as THREE from 'three'
 import type { FieldData, FieldPad } from './fieldData'
 import type { FieldPicture } from './fieldPicture'
 import { BoardMarks, type MarksHintContext, type MarksLens, type MarksShown } from './fieldModelMarks'
-import { hatchMaterial } from './fieldModelMaterials'
 // @ts-expect-error Node types are not installed in the web package.
 import { readFileSync } from 'node:fs'
 import { hintConnectionTriangle, hintTrackHalfWidthPx, type BoardHint, type TagBox } from './boardHint'
@@ -395,11 +394,4 @@ describe('marks over the model', () => {
       expect(svg.children).toHaveLength(1)
     })
   })
-})
-
-it('hatches in CSS pixels, whatever the screen', () => {
-  const shared = { uPixelRatio: { value: 1 }, uCanvasHeight: { value: 1 }, uMmPerPixel: { value: 1 } }
-  const { uniforms } = hatchMaterial(shared, new THREE.Color())
-  shared.uPixelRatio.value = 2
-  expect(uniforms.uPixelRatio.value).toBe(2)
 })

@@ -157,8 +157,6 @@ CLOSE_PAIRS = [((0.15, 0.15), 0.35, 0.0), ((0.3, 0.3), 0.5, 0.0), ((0.3, 0.3), 2
 @pytest.mark.parametrize("widths, lateral, depth", CLOSE_PAIRS)
 def test_gathered_current_bounds_inductance_and_loss_of_close_tracks(widths, lateral, depth, thickness):
     """Against copper divided into resistive filaments, whose current finds its own place at every frequency."""
-    if thickness > min(widths) / 2:
-        pytest.skip("copper thicker than half the track is refused")
     bars = [reference._split(reference.Strip(x - width / 2, x + width / 2, y, y + thickness), 30, 6)
             for width, x, y in zip(widths, (0.0, lateral), (0.0, depth))]
     (_, slow), (ohm, middle), (_, fast) = reference.line_impedance(bars[:1], bars[1:], COPPER_OHM_M, [1e3, 1e7, 1e8])

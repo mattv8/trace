@@ -43,11 +43,6 @@ describe('project home helpers', () => {
     expect(modifiedLabel('2024-01-04T12:00:00Z', now)).toBe('just now')
     expect(modifiedLabel(null, now)).toBe('')
   })
-  it('formats older dates with an abbreviated month', () => {
-    const date = new Date('2023-01-03T12:00:00Z')
-    expect(modifiedLabel(date.toISOString(), new Date('2024-01-03T12:00:00Z')))
-      .toBe(date.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }))
-  })
   it('chooses role and render state over schematic', () => {
     const base: ProjectSummary = { name: 'a', revision: 'r', role: 'viewer', preview: { job_id: 'j', revision: 'r', file: 'schematic.svg', state: 'outdated' } }
     expect(statusPills(base)).toEqual([{ text: 'Viewer', tone: 'neutral' }, { text: 'Render out of date', tone: 'warning', kind: 'render-status', actionable: false, renderState: 'outdated' }])

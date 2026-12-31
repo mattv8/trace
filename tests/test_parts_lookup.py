@@ -46,12 +46,6 @@ class FakeSource:
         return list(self.parts)[:limit]
 
 
-def test_kicad_class_remains_importable_from_parts():
-    from tracecad.parts import KiCad as exported
-
-    assert exported is KiCad
-
-
 def part(source, name="ABCDE", **kwargs):
     return Part(source, name, "exact", Processor("unknown", "unknown"), **kwargs)
 

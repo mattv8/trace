@@ -4,7 +4,6 @@ The judge's expectations are read from its source, and each one is produced thro
 and HTTP and discovery builders. The end-to-end press case also runs the judge itself, with a stub for the host's
 Check type, since the driver's environment has no host package."""
 
-import ast
 import json
 import sys
 import types
@@ -13,8 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from driver import entities, observe, script
-from driver.updater import UploadResult
+from driver import entities, observe
 from netsim.context import RESET_BANNER
 from netsim.observations import Observer
 from netsim.peer import Message
@@ -69,60 +67,9 @@ def test_each_discovery_topic_keeps_its_label(tmp_path, topic):
     assert rows[1]["topic"] == topic
 
 
-@pytest.mark.parametrize(("raw", "expected"), [
-    (b'{"ok":true}', "reply-ok"),
-    (b'{"error":"invalid"}', "reply-error"),
-    (b'{"connected":true,"ip":"10.0.0.5","mqtt":true,"version":"1.1.0"}', "status"),
-])
-def test_the_reply_and_status_classes_are_the_judge_classes(raw, expected):
-    assert observe.classify_uart(raw)[0] == expected
-
-
 def test_the_reset_banner_is_the_boot_class_the_judge_reads():
     cls, _, fields = classify_line(b"rst:0x1 (POWERON_RESET)", observe.classify_uart)
     assert (cls, fields) == ("boot", {"marker": RESET_BANNER})
-
-
-def test_the_session_events_and_controls_are_written_as_the_judge_reads_them(tmp_path):
-    def produce(observer):
-        observer.control("stop-broker", "requested", 1, at=0.1)
-        observer.control("stop-broker", "done", 1, at=0.2)
-        observer.mqtt_session("connected", None, 0.3)
-        observer.mqtt_session("subscribed", None, 0.4)
-        observer.mqtt_session("disconnected", 7, 0.5)
-
-    rows = written(tmp_path, produce)
-    assert [(row["kind"], row.get("action", row.get("event")), row.get("phase")) for row in rows[1:6]] == [
-        ("control", "stop-broker", "requested"), ("control", "stop-broker", "done"),
-        ("mqtt-session", "connected", None), ("mqtt-session", "subscribed", None),
-        ("mqtt-session", "disconnected", None)]
-
-
-@pytest.mark.parametrize(("case", "body", "body_class"), [
-    ("wrong-token", "Unauthorized", "unauthorized"),
-    ("missing-headers", "Invalid manifest", "invalid-manifest"),
-    ("foreign-signature", "Invalid manifest", "invalid-manifest"),
-])
-def test_the_refusal_rows_carry_the_judge_body_classes(tmp_path, case, body, body_class):
-    fields = observe.http_fields(case, UploadResult(400 if body_class != "unauthorized" else 401, body, None))
-    rows = written(tmp_path, lambda observer: observer.record("http", at=0.1, **fields))
-    assert (rows[1]["case"], rows[1]["body_class"]) == (case, body_class)
-
-
-def test_the_steps_the_judge_reads_are_written_by_the_driver_names(tmp_path):
-    names = sorted(judge_steps())
-    rows = written(tmp_path, lambda observer: [observer.step(name, at=0.1) for name in names])
-    assert [row["name"] for row in rows[1:-1]] == names  # the first row is start, the last is end
-
-
-def judge_steps():
-    tree = ast.parse((SUITE / "judge.py").read_text(encoding="utf-8"))
-    names = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "step" and len(node.args) == 2 \
-                and isinstance(node.args[1], ast.Constant):
-            names.add(node.args[1].value)
-    return names | {name for first, last, _, _ in judge_constants()["REFUSALS"].values() for name in (first, last)}
 
 
 def test_a_real_press_after_the_reconnect_fails_no_press_observed(tmp_path, monkeypatch):
@@ -137,14 +84,3 @@ def test_a_real_press_after_the_reconnect_fails_no_press_observed(tmp_path, monk
     run = SimpleNamespace(rows=rows, ntp_silent=False, actions=(), firmware_version="1.1.0")
     checks = {check.name: check.status for check in judge.judge("broker-restart", run)}
     assert checks["no-press-observed-after-reconnect"] == "fail"
-
-
-def test_the_refusal_script_writes_the_http_case_names_the_judge_uses():
-    assert set(judge_constants()["REFUSALS"]) == set(observe.HTTP_CASES)
-    assert script.production_negatives("2.0.0")[0][0] == "wrong-token"
-
-
-@pytest.mark.parametrize("cls", ["configure", "status", *[case for case, _, _, _ in script.NEGATIVE_PROVISION]])
-def test_the_request_classes_the_judge_reads_are_the_driver_sent_classes(tmp_path, cls):
-    rows = written(tmp_path, lambda observer: observer.uart_sent(cls, 4, at=0.1))
-    assert (rows[1]["kind"], rows[1]["class"]) == ("uart-sent", cls)

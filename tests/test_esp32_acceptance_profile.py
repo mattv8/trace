@@ -313,16 +313,6 @@ def test_rejects_intervention_delimiter_in_fault_id():
         parse(data)
 
 
-@pytest.mark.parametrize("count", [0, 2])
-def test_requires_exactly_one_parsed_fault(monkeypatch, count):
-    from tracecad.esp32 import faults
-
-    original = faults.parse
-    monkeypatch.setattr(faults, "parse", lambda text: original(text) * count)
-    with pytest.raises(ValueError):
-        parse(example())
-
-
 def test_does_not_load_faults_or_evidence_on_module_import():
     import subprocess
     import sys

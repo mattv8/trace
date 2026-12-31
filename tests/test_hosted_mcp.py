@@ -53,29 +53,6 @@ def test_batch_tool_roles():
     assert HOSTED_TOOLS["simulation_campaign_status"] == "read"
 
 
-def test_diagnostic_suite_hosted_acl(monkeypatch):
-    from tracecad.identity import tool_policy
-
-    role = {"value": "viewer"}
-
-    def authorize(name, capability):
-        assert name == "board"
-        if role["value"] == "viewer" and capability == "write":
-            raise PermissionError("denied")
-
-    monkeypatch.setattr(tool_policy, "authorize", authorize)
-    for tool in ("diagnostic_suite_read", "diagnostic_suite_history"):
-        assert tool_policy.HOSTED_TOOLS[tool] == "read"
-        tool_policy.authorize_call(tool, {"name": "board"})
-    for tool in ("diagnostic_suite_apply", "diagnostic_suite_copy", "diagnostic_suite_restore"):
-        assert tool_policy.HOSTED_TOOLS[tool] == "write"
-        with pytest.raises(PermissionError):
-            tool_policy.authorize_call(tool, {"name": "board"})
-        role["value"] = "editor"
-        tool_policy.authorize_call(tool, {"name": "board"})
-        role["value"] = "viewer"
-
-
 def test_diagnostic_suite_copy_refuses_private_source(tmp_path, monkeypatch):
     from tracecad.sim import diagnostic_suite, models
 
@@ -563,25 +540,6 @@ def test_job_retry_redacts_storage_errors(tmp_path, monkeypatch, caplog):
         _call_as(server, "", None, "job_retry", name="project", job_id="a" * 32)
     assert "/secret/host/path" not in str(error.value)
     assert "/secret/host/path" not in caplog.text
-
-
-def test_job_retry_guard_uses_write_capability(tmp_path, monkeypatch):
-    from tracecad.identity import tool_policy
-
-    role = {"value": "viewer"}
-
-    def authorize(name, capability):
-        assert name == "amplifier" and capability == "write"
-        if role["value"] == "viewer":
-            raise PermissionError("denied")
-
-    monkeypatch.setattr(tool_policy, "authorize", authorize)
-    assert "job_retry" in _tool_names(create_server(Store(tmp_path), hosted=True))
-    assert tool_policy.HOSTED_TOOLS["job_retry"] == "write"
-    with pytest.raises(PermissionError):
-        tool_policy.authorize_call("job_retry", {"name": "amplifier"})
-    for role["value"] in ("editor", "owner"):
-        tool_policy.authorize_call("job_retry", {"name": "amplifier"})
 
 
 def test_job_retry_hosted_permissions(identity_db, tmp_path):

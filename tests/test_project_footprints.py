@@ -51,13 +51,6 @@ def test_sot666_roundrect_native_pad_geometry(sot666):
     assert not geometry.covers(Point(-1.294, -0.649))
 
 
-@pytest.mark.parametrize("ratio", [0, -0.1, 0.6, None])
-def test_sot666_rejects_invalid_roundrect_ratio(sot666, ratio):
-    sot666["pads"][0]["roundrect_rratio"] = ratio
-    with pytest.raises(ValidationError):
-        ProjectFootprint.model_validate(sot666)
-
-
 def test_native_node_roundtrip_and_geometry(definition):
     node = footprint_node("example", definition)
     assert sexpdata.loads(sexpdata.dumps(node)) == node

@@ -466,19 +466,6 @@ class FakeUploader:
         return UploadResult(status, body, None)
 
 
-def add_discovery(world: World, at: float = 5.0) -> None:
-    """The discovery of a world with no join (the silent-NTP profile publishes none, so this is for tests of a stand-alone
-    discovery set)."""
-    for message in discovery_messages():
-        world.schedule(at, message)
-    world.schedule(at, Message(AVAILABILITY, b"offline", 0, False))  # real: offline at discovery, then online
-    world.schedule(at + AVAILABILITY_ONLINE_DELAY_S, Message(AVAILABILITY, b"online", 0, False))
-    for topic, payload in DIAGNOSTICS.items():
-        world.schedule(at + 0.01, Message(topic, payload, 0, False))
-    world.schedule(at + 0.02, Message("garage/controller/update/1.1.0/state", UPDATE_STATE[0], 1, False))
-    world.schedule(world.end_at - 0.5, Message(AVAILABILITY, b"offline", 0, False))  # real: offline at the end
-
-
 def build(tmp_path: Path, world: World, scenario_id: str = "provisioning",
           manifest_target: str = "some-board.v2") -> Context:
     observer = Observer(tmp_path / "observations.jsonl", forbidden=(SSID, PASSWORD), view_message=view_message,
@@ -507,10 +494,6 @@ def _line(raw: bytes, at: float) -> UartLine:
 
 def read_observations(tmp_path: Path) -> list[dict]:
     return [json.loads(line) for line in (tmp_path / "observations.jsonl").read_text().splitlines()]
-
-
-def steps(records: list[dict]) -> list[str]:
-    return [record["name"] for record in records if record["kind"] == "step"]
 
 
 def _delayed_upload(original):

@@ -1,20 +1,11 @@
 import { tokensCss } from './fieldTestColours'
 import { describe, expect, it } from 'vitest'
-import { fromBase64, plainText, serialNote, splitUnfinishedEscape, terminalTheme, TERMINAL_TOKENS } from './labSerial'
+import { fromBase64, plainText, serialNote, splitUnfinishedEscape } from './labSerial'
 
 describe('serial text', () => {
   it('strips terminal controls without interpreting markup', () => {
     expect(plainText('\x1b[31mred\x1b[0m \x1b]8;;https://example.org\x07link\x1b]8;;\x1b\\ \x1b]52;c;secret\x07end\x1b\r\n\0<b>x</b>'))
       .toBe('red link end\n<b>x</b>')
-  })
-
-  it('maps every theme key through the reader', () => {
-    const theme = terminalTheme(token => `read:${token}`)
-    expect(Object.keys(theme)).toHaveLength(20)
-    for (const [key, token] of Object.entries(TERMINAL_TOKENS)) expect(theme[key]).toBe(`read:${token}`)
-    expect(theme.brightRed).toBe('read:--term-red')
-    expect(theme.cursor).toBe('read:--term-foreground')
-    expect(theme.selectionBackground).toBe('read:--color-accent-soft')
   })
 
   it('decodes base64', () => {

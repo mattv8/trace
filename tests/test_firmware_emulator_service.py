@@ -327,10 +327,6 @@ def test_service_refuses_a_missing_binary(volume, tmp_path, monkeypatch):
     assert protocol.main([]) == 1
 
 
-def test_stop_container_processes_is_a_no_op_outside_pid_one():
-    assert protocol.stop_container_processes() is True
-
-
 @pytest.fixture
 def pid_one(monkeypatch):
     monkeypatch.setattr(protocol.os, "getpid", lambda: 1)

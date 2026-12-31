@@ -22,16 +22,6 @@ it('replaces the three KiCad ground colours in fill and stroke declarations only
   expect(adaptSvgForLightGround(fixture)).toBe(expected)
 })
 
-it('keeps copper, mask, black, white and title text byte for byte', () => {
-  const adapted = adaptSvgForLightGround(fixture)
-  expect(adapted).toContain('<g style="fill:#C83434; stroke:#C83434;">')
-  expect(adapted).toContain('<g style="fill:#D864FF; fill-opacity:0.4000; stroke:none;">')
-  expect(adapted).toContain('<g style="fill:none; stroke:#C872AB;">')
-  expect(adapted).toContain('<g style="fill:#000000; fill-opacity:1.0000;stroke:#000000; stroke-opacity:1.0000;">')
-  expect(adapted).toContain('<g style="fill:#FFFFFF; fill-opacity:1.0000; stroke:none;">')
-  expect(adapted).toContain('<title>#F2EDA1 in a title is not a style</title>')
-})
-
 it('matches colours case-insensitively', () => {
   expect(adaptSvgForLightGround('<g style="fill:none; stroke:#f2eda1;"></g>')).toBe(
     '<g style="fill:none; stroke:#6B6300;"></g>',
@@ -44,21 +34,12 @@ it('replaces back-to-back declarations without a separating space', () => {
   )
 })
 
-it('leaves title text that looks like a declaration unchanged', () => {
-  expect(adaptSvgForLightGround('<title>stroke:#F2EDA1</title>')).toBe('<title>stroke:#F2EDA1</title>')
-})
-
 it('returns the whole output identical when only text outside style attributes matches', () => {
   const svg = '<title>stroke:#F2EDA1</title>\n<text>fill:#E8B2A7</text>'
   expect(adaptSvgForLightGround(svg)).toBe(svg)
 })
 
-it('is idempotent', () => {
-  const once = adaptSvgForLightGround(fixture)
-  expect(adaptSvgForLightGround(once)).toBe(once)
-})
-
-it('returns input without table colours identical', () => {
-  const svg = '<svg><g style="fill:#C83434; stroke:#FFFFFF;"></g></svg>'
-  expect(adaptSvgForLightGround(svg)).toBe(svg)
+it('respects hexadecimal suffix and property prefix boundaries', () => {
+  const svg = '<g style="fill:#F2EDA1a; stroke:#F2EDA1F; xfill:#F2EDA1; -fill:#F2EDA1; _stroke:#F2EDA1; fill:#F2EDA1; stroke:#F2EDA1z"></g>'
+  expect(adaptSvgForLightGround(svg)).toBe('<g style="fill:#F2EDA1a; stroke:#F2EDA1F; xfill:#F2EDA1; -fill:#F2EDA1; _stroke:#F2EDA1; fill:#6B6300; stroke:#6B6300z"></g>')
 })

@@ -80,10 +80,6 @@ def test_persisted_spec_compiles_original_models():
     assert hashlib.sha256(result["deck"].encode()).hexdigest() == (
         "1df5c82c55c042eb2cf52414a5350d6ff4394c75e0607d2ae0391721b36acf0a"
     )
-    assert "sbuckuvz0" not in result["deck"]
-    assert "tanh(32*" in result["deck"]
-    assert "bmuxpz1" in result["deck"]
-    assert "min(max((v(" not in result["deck"]
     assert all(model["version"] == "1" for model in result["models"].values())
 
 

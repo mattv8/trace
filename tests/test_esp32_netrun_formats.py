@@ -55,13 +55,6 @@ def test_no_inspect_output_is_no_state():
     assert "no such object" in real("inspect-missing.stderr.txt")
 
 
-def test_the_real_outputs_are_the_shapes_the_stand_in_writes():
-    # The stand-in prints an identifier with a newline and `status code` with a newline; the real output has the same
-    # shape, so the stand-in's answers are the real ones in form.
-    assert re.fullmatch(r"[0-9a-f]{64}\n", real("ps-running.txt"))
-    assert re.fullmatch(r"(running|exited) -?[0-9]+\n", real("inspect-nonzero.txt"))
-
-
 def test_the_real_identity_line_is_the_image_id_and_the_command():
     image, command = netrun.parse_identity(real("inspect-identity.txt"))
     assert re.fullmatch(r"sha256:[0-9a-f]{64}", image)

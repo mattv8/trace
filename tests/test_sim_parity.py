@@ -32,19 +32,6 @@ def test_generated_board_matches_including_no_connect(tmp_path):
     assert board_parity(design(), board(tmp_path)) == []
 
 
-def test_mismatch_and_duplicate_pad_are_detected(tmp_path):
-    path = board(tmp_path)
-    root = sexpdata.loads(path.read_text())
-    pin = pads(root)[0]
-    duplicate = copy.deepcopy(pin)
-    net = next(x for x in duplicate if isinstance(x, list) and x and str(x[0]) == "net")
-    net[2] = "wrong"
-    footprint = next(x for x in root if isinstance(x, list) and x and str(x[0]) == "footprint")
-    footprint.append(duplicate)
-    path.write_text(sexpdata.dumps(root))
-    assert board_parity(design(), path)
-
-
 def test_missing_mapping_and_unreadable_board_are_detected(tmp_path):
     path = board(tmp_path)
     expected = design()

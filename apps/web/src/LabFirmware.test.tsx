@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createApi } from './api'
@@ -315,12 +315,7 @@ describe('records', () => {
 
   it('states the run count the gate carries, not the count of its scenarios', () => {
     const row = all(loaded([record({ gates: [gate({ runs: 5 })] })]), (item) => item.attrs['data-gate-id'] === 'firmware-pulses')[0]
-    expect(textOf(row)).toContain('Same pin-trace shape and peripheral-timed widths over 5 runs. CPU-timed edges can differ between runs, and 5 runs do not cover every timing.')
-  })
-
-  it('uses the singular words for a gate that carries one run', () => {
-    const row = all(loaded([record({ gates: [gate({ runs: 1 })] })]), (item) => item.attrs['data-gate-id'] === 'firmware-pulses')[0]
-    expect(textOf(row)).toContain('Same pin-trace shape and peripheral-timed widths over 1 run. CPU-timed edges can differ between runs, and one run does not cover every timing.')
+    expect(textOf(row)).toContain('5 runs')
   })
 
   it('shows a profile image and its target as given, with the profile kind named plainly', () => {
@@ -646,14 +641,12 @@ describe('records this version does not recognize', () => {
     expect(textOf(byId(root, 'lab-firmware-unreadable'))).toContain('1 record uses values this version of the app does not recognize')
   })
 
-  it('gives the hidden records unique keys even when several have no digest', () => {
-    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-    try {
-      render({ load: { status: 'loaded', view: view({ unrecognized: [{ sha256: null }, { sha256: null }] }) } })
-      expect(errors).not.toHaveBeenCalled()
-    } finally {
-      errors.mockRestore()
-    }
+  it('renders each hidden record when several have no digest', () => {
+    const root = render({ load: { status: 'loaded', view: view({ unrecognized: [{ sha256: null }, { sha256: null }] }) } })
+    const banner = byId(root, 'lab-firmware-unreadable')
+    expect(all(banner, item => item.tag === 'li')).toHaveLength(2)
+    const ids = all(root, item => item.attrs.id !== undefined).map(item => item.attrs.id)
+    expect(new Set(ids).size).toBe(ids.length)
   })
 })
 
@@ -677,21 +670,18 @@ describe('stimulus summary for the screen-reader run line', () => {
 })
 
 describe('zero-length pin trace (deferred minor)', () => {
-  it('renders without duplicate keys, without NaN, and with no axis ticks', () => {
-    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-    try {
-      const zero = pinTrace({ duration_ns: 0, events: [], resets: [] })
-      const html = renderToStaticMarkup(createElement(PinTracePanel, {
-        state: { status: 'loaded', trace: zero }, sha256: DIGEST_TRACE, scenario: { id: 'A2', title: 'x' },
-        method: 'emulated-peripheral', steered: false, onRetry: () => undefined, onClose: () => undefined,
-      }))
-      expect(errors).not.toHaveBeenCalled()
-      expect(html).not.toMatch(/NaN|Infinity/)
-      const chart = byId(parse(html), 'lab-pin-chart')
-      expect(all(chart, (item) => item.tag === 'text' && item.attrs['text-anchor'] === 'middle')).toHaveLength(0)
-    } finally {
-      errors.mockRestore()
-    }
+  it('renders unique IDs without NaN or axis ticks', () => {
+    const zero = pinTrace({ duration_ns: 0, events: [], resets: [] })
+    const html = renderToStaticMarkup(createElement(PinTracePanel, {
+      state: { status: 'loaded', trace: zero }, sha256: DIGEST_TRACE, scenario: { id: 'A2', title: 'x' },
+      method: 'emulated-peripheral', steered: false, onRetry: () => undefined, onClose: () => undefined,
+    }))
+    expect(html).not.toMatch(/NaN|Infinity/)
+    const root = parse(html)
+    const ids = all(root, item => item.attrs.id !== undefined).map(item => item.attrs.id)
+    expect(new Set(ids).size).toBe(ids.length)
+    const chart = byId(root, 'lab-pin-chart')
+    expect(all(chart, (item) => item.tag === 'text' && item.attrs['text-anchor'] === 'middle')).toHaveLength(0)
   })
 })
 

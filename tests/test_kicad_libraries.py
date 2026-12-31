@@ -65,15 +65,6 @@ def test_libraries_are_derived_from_trusted_roots_and_embedded_symbols(tmp_path,
     assert "${KIPRJMOD}/Trace.kicad_sym" in (work / "sym-lib-table").read_text()
 
 
-def test_deeply_nested_schematic_footprint_collection():
-    from tracecad.kicad_libraries import _referenced_footprints
-
-    node = [sexpdata.Symbol("symbol"), [sexpdata.Symbol("property"), "Footprint", "Parts:Deep"]]
-    for _ in range(2000):
-        node = [node]
-    assert _referenced_footprints({}, [], node) == {"Parts": {"Deep"}}
-
-
 def test_stock_footprint_names_with_parentheses_and_missing_parts(tmp_path, monkeypatch):
     stock = tmp_path / "stock"
     library = stock / "Connector_Hirose_DF40.pretty"

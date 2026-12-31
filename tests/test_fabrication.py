@@ -1243,16 +1243,6 @@ def test_native_exclusions_are_informational(ready, monkeypatch):
     assert gate["status"] == "eligible", gate["blockers"]
 
 
-def test_native_checks_reject_disagreeing_parity_reports(tmp_path):
-    from tracecad.manufacturing import _native_checks
-
-    (tmp_path / "erc.json").write_text(json.dumps({"sheets": [{"violations": []}]}))
-    empty = {"violations": [], "unconnected_items": [], "schematic_parity": []}
-    (tmp_path / "drc.json").write_text(json.dumps(empty))
-    (tmp_path / "parity.json").write_text(json.dumps({**empty, "schematic_parity": [{}]}))
-    assert _native_checks(tmp_path, []) == {"state": "unknown", "erc": None, "drc": None, "parity": None}
-
-
 @pytest.mark.parametrize("first_article", [False, True])
 def test_disagreeing_native_reports_withhold_package(ready, monkeypatch, first_article):
     from tracecad import manufacturing, qualification

@@ -163,12 +163,6 @@ def test_injectable_latest_levels_beyond_one_page(setup):
     assert _injectable(ledger.root, ledger.get(run["id"]), inventory(design)[0]["pins"]) == [32]
 
 
-def test_injectable_requires_root_and_pins():
-    import inspect
-
-    assert inspect.signature(_injectable).parameters["root"].annotation is __import__("pathlib").Path
-
-
 def test_analog_injection_payload_requires_exactly_one_valid_value():
     from pydantic import ValidationError
 

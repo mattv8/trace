@@ -193,6 +193,9 @@ def test_multi_via_detour_fails_with_exact_supply_geometry():
     assert "2 vias" in finding["message"]
     assert "straight" not in finding["message"].lower()
     assert finding["routed_path"] is item
+    via_limited = only_result(text, rule(max_length_mm=10.0, max_vias=1))
+    assert via_limited["status"] == "fail"
+    assert via_limited["via_count"] == 2
 
 
 def test_return_path_direct_pad_trace_reports_routed_length():
@@ -354,13 +357,6 @@ def test_open_supply_is_warning_without_euclidean_length_or_geometry():
     assert "straight" not in finding["message"].lower()
 
 
-def test_pass_and_unknown_statuses_map_to_findings_correctly():
-    assert (
-        finding_for_result({"status": "pass", "rule_id": "r", "from_pad": "U1.1"})
-        is None
-    )
-
-
 def test_empty_rules_return_digest_without_parsing_the_board():
     text = "not a kicad board"
 
@@ -386,11 +382,6 @@ def test_evaluate_file_hashes_raw_bytes_and_records_revision(tmp_path):
     assert result["revision"] == "rev-7"
     assert result["rules"][0]["revision"] == "rev-7"
     assert result["rules"][0]["status"] == "pass"
-
-
-def test_public_evaluate_board_does_not_accept_a_digest_override():
-    with pytest.raises(TypeError):
-        evaluate_board("x", design(), board_sha256="0" * 64)
 
 
 def test_near_limit_length_keeps_its_digits_in_payload_and_message():

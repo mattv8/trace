@@ -35,9 +35,6 @@ describe('result summary', () => {
     expect(live).not.toContain('model correction')
     expect(html).toContain('1 model correction')
     expect(html).toContain('1 parameter note')
-    expect(html).not.toContain('aria-expanded')
-    expect(html).not.toContain('aria-controls')
-    expect(html).not.toContain('id="lab-run-details"')
   })
 
   it('keeps pre-run design notes visible and mounts the empty live region', () => {

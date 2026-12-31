@@ -1080,6 +1080,7 @@ def test_firmware_reconcile_fails_missing_runs_regardless_of_age(firmware_projec
         _reconcile_firmware(conn, firmware_projects._store)
         rows = conn.execute("SELECT id,status FROM job_usage ORDER BY id").fetchall()
     assert {row["id"]: row["status"] for row in rows} == {"fresh": "failed", "old": "failed"}
+    assert not (firmware_projects._store._project("project") / "firmware-lab" / "ledger.sqlite3").exists()
 
 
 def test_committed_unpublished_firmware_run_reserves_owner_bytes(firmware_projects, account, monkeypatch):
@@ -1365,20 +1366,6 @@ def test_paused_publisher_keeps_old_missing_usage_queued(firmware_projects, acco
         thread.join(5)
     assert not thread.is_alive()
     assert not errors
-
-
-def test_reconcile_fails_fresh_missing_run_when_publish_lock_is_free(firmware_projects, account):
-    from tracecad.identity.accounting import _reconcile_firmware
-    from tracecad.identity.db import connect, now
-
-    with connect(account.db, write=True) as conn:
-        conn.execute(
-            """INSERT INTO job_usage (id, job_kind, job_id, project_id, user_id, submitted_at, status)
-               VALUES ('fresh', 'firmware:qualification', 'fresh', 'project-id', 'user', %s, 'queued')""", (now(),),
-        )
-        _reconcile_firmware(conn, firmware_projects._store)
-        assert conn.execute("SELECT status FROM job_usage").fetchone()["status"] == "failed"
-    assert not (firmware_projects._store._project("project") / "firmware-lab" / "ledger.sqlite3").exists()
 
 
 def test_reconcile_fails_missing_run_after_publisher_dies(firmware_projects, account):

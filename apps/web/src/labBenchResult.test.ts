@@ -1,8 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { LabReport, LabResultSummary } from './lab'
 import { areFieldsPending, benchResult, expectedSummary, matchRun, storedCopies, withExpected } from './labCircuitState'
-import { fieldWords } from './labResults'
-import { firstMoment } from './useFieldView'
 
 const settings = { bench: 'load-step', corner: 'nominal' }
 const report: LabReport = {
@@ -23,12 +21,6 @@ describe('the result whose fields the bench shows', () => {
     expect(benchResult('', report)).toBeNull()
     expect(benchResult('a', undefined)).toBeNull()
     expect(benchResult('a', { ...report, status: 'unavailable' })).toBeNull()
-  })
-  it('starts at the tightest check when it has no fields, and at the start of the axis without one', () => {
-    const start = benchResult('a', { ...report, x: [1e-6, 4e-6] })?.axis?.from
-    const moment = { check: 'range', trace: 'v:J2.1', at: 5.5e-7, limit: 4.75, bound: 'minimum' as const }
-    expect(firstMoment({ state: 'refused', moments: [moment], places: undefined }) ?? start).toBe(5.5e-7)
-    expect(firstMoment({ state: 'refused', moments: [], places: undefined }) ?? start).toBe(1e-6)
   })
 })
 
@@ -64,14 +56,5 @@ describe('the state of the fields', () => {
   it('is pending until the first answer and while something runs', () => {
     expect([null, 'waiting', 'recording', 'calculating'].every(state => areFieldsPending(state as null))).toBe(true)
     expect((['none', 'ready', 'failed', 'refused'] as const).some(areFieldsPending)).toBe(false)
-  })
-  it('is named in the list unless the fields are ready', () => {
-    const words = (fields: LabResultSummary['fields'], status = 'simulated') => fieldWords({ status, fields })
-    expect((['none', 'waiting', 'recording', 'calculating', 'ready', 'failed', 'refused'] as const).map(state => words(state)))
-      .toEqual(['No fields', 'Fields waiting', 'Calculating fields', 'Calculating fields', '', 'Fields failed', 'No fields'])
-    expect(words(undefined)).toBe('')
-    expect(fieldWords({ status: 'simulated', fields: 'none', fields_code: 'STOPPED' })).toBe('Fields stopped')
-    expect(fieldWords({ status: 'simulated', fields: 'none', fields_code: 'REPLACED' })).toBe('Fields replaced')
-    expect(words('refused', 'unavailable')).toBe('')
   })
 })

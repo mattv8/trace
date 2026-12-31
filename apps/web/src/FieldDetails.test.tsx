@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { type ReactElement, type ReactNode } from 'react'
 import { describe, expect, it, vi } from 'vitest'
-import { createBoardHintStore, hintForConnection, hintForPin, hintForPlace } from './boardHint'
+import { createBoardHintStore, hintForConnection, hintForPin } from './boardHint'
 import type { FieldOptions, ImpedanceVia } from './fieldApi'
 import type { FieldData, FieldImpedance } from './fieldData'
 import { FieldConnections } from './FieldConnections.tsx'
@@ -91,31 +91,14 @@ describe('FieldStatus', () => {
 })
 
 describe('FieldPlaces', () => {
-  it('hints on mouse, pen and visible focus, and clears only its own hint', () => withHooks(() => {
+  it('clears only its own hint on unmount', () => withHooks(() => {
     vi.useFakeTimers()
     try {
       const hint = createBoardHintStore()
       const field = testView({ hint })
       const tree = FieldPlaces({ field, selectedNet: '', onNet: () => {} })
       const button = findElement(tree, element => element.props['data-field-place'] === testSummary.places[0].id)!
-      const expected = hintForPlace(testSummary.places[0], { impedance: testSummary.impedance, pads: [] })
       const currentTarget = { matches: () => true }
-      button.props.onPointerEnter({ pointerType: 'touch', currentTarget })
-      expect(hint.get()).toBeNull()
-      for (const pointerType of ['mouse', 'pen']) {
-        button.props.onPointerEnter({ pointerType, currentTarget })
-        expect(hint.get()).toEqual(expected)
-        button.props.onPointerLeave({ pointerType, currentTarget })
-        vi.runAllTimers()
-        expect(hint.get()).toBeNull()
-      }
-      button.props.onFocus({ currentTarget: { matches: () => false } })
-      expect(hint.get()).toBeNull()
-      button.props.onFocus({ currentTarget })
-      expect(hint.get()).toEqual(expected)
-      button.props.onBlur({ currentTarget })
-      vi.runAllTimers()
-      expect(hint.get()).toBeNull()
       button.props.onPointerEnter({ pointerType: 'mouse', currentTarget })
       const other = hintForPin(['X', '1'])
       hint.set(other)

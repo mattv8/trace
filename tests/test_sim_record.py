@@ -13,7 +13,7 @@ from tracecad.sim import record as records
 from tracecad.sim import service
 from tracecad.sim.backends import recording
 from tracecad.sim.placement import place
-from tracecad.sim.record import METHOD, moments, traces
+from tracecad.sim.record import moments, traces
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
@@ -618,8 +618,3 @@ def test_reading_a_long_run_needs_little_more_than_its_record(tmp_path, garage, 
     assert peak < 2.5 * held_bytes(found)
     assert held_bytes(found) / rows <= foreseen < 1.3 * held_bytes(found) / rows
     assert peak < foreseen * rows + 12 * recording.PIECE_BYTES
-
-
-def test_method_is_a_name_for_the_cache():
-    assert isinstance(METHOD, str)
-    assert METHOD

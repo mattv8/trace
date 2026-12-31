@@ -3,7 +3,6 @@ import hashlib
 import json
 
 import pytest
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from tracecad.firmware.service import ledger_for
@@ -133,18 +132,6 @@ def test_hosted_private_snapshot_does_not_read_corrupt_suite_index(tmp_path):
     assert result["manifest"] == manifest
     assert "diagnostic_suite" not in manifest
     assert "diagnostic-suite.json" not in result["files"]
-
-
-def test_installed_route_returns_snapshot(tmp_path):
-    from tracecad.git_tracking import install
-
-    store = Store(tmp_path)
-    revision = make_revision(store, {"name": "demo", "components": []})
-    app = FastAPI()
-    install(app, store)
-    response = TestClient(app).get(f"/api/projects/demo/revisions/{revision}/snapshot")
-    assert response.status_code == 200
-    assert response.json()["manifest"]["project"] == "demo"
 
 
 @pytest.mark.parametrize("hosted", [False, True])

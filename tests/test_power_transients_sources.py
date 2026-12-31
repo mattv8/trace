@@ -74,14 +74,6 @@ def test_a_hundredth_of_the_ring_period_is_a_fine_enough_step(method):
     assert overshoot == pytest.approx(SeriesRlc(12.0, ohm, HENRY, FARAD).peak_voltage()[1] - 12.0, rel=2e-3)
 
 
-@pytest.mark.parametrize(("millimetres", "microhenry", "milliohm"), [(1.024, 0.69, 42), (0.812, 0.74, 67), (0.644, 0.80, 106)])
-def test_the_starting_values_for_a_lead_follow_from_its_wire(millimetres, microhenry, milliohm):
-    """AWG 18, 20 and 22, two wires side by side with 0.6 mm of insulation: Rosa's formula, and copper at 20 °C."""
-    radius = millimetres / 2
-    assert 0.4 * (math.log((millimetres + 2 * 0.6) / radius) + 0.25) == pytest.approx(microhenry, abs=5e-3)
-    assert 2 * 1.724e-8 / (math.pi * (radius * 1e-3)**2) * 1e3 == pytest.approx(milliohm, abs=0.5)
-
-
 def test_insertion_converges_with_a_finer_step_and_does_not_depend_on_the_method():
     expected = SeriesRlc(12.0, 0.15 * CRITICAL_OHM, HENRY, FARAD).peak_voltage()[1]
     errors = [abs(run(_hot_plug(0.15 * CRITICAL_OHM, step)).peak("VIN")[1] - expected) / expected

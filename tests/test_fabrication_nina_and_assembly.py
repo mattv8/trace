@@ -60,14 +60,6 @@ def test_fabrication_profile_bare_board_omits_assembly_artifacts(profile):
     assert not any("Paste" in name for name in fabrication._gerber_names(2, "bare_board"))
 
 
-def test_vendor_is_escaped_in_checklist():
-    design = {"fabrication": {"profile": "generic", "scope": "bare_board", "vendor": "*shop*"},
-              "components": []}
-    checklist = fabrication._checklist(design, "revision", [])
-    assert "- Profile: Generic" in checklist
-    assert "- Vendor: &#42;shop&#42;" in checklist
-
-
 @pytest.mark.parametrize(
     ("code", "prefix"),
     [

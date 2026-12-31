@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { ApiError } from './api'
 import { UnexpectedResponse } from './labFirmwareGuard'
 import type { PinDrive, PinTraceView } from './labFirmware'
-import { PULL_WORDS, auditSentence, driveRuns, pinIntervals, pinsLabel, resetKey, resetScopeWord, traceFailure } from './labPinTrace'
+import { auditSentence, driveRuns, pinIntervals, pinsLabel, resetKey, resetScopeWord, traceFailure } from './labPinTrace'
 
 describe('reset keys', () => {
   it('keeps two resets at one time apart when only their scope differs', () => {
@@ -175,8 +175,7 @@ describe('pin audits and labels', () => {
 })
 
 describe('unknown pull', () => {
-  it('is shown as Unknown in the table and never as None', () => {
-    expect(PULL_WORDS.unknown).toBe('Unknown')
+  it('preserves an unknown pull in intervals', () => {
     const [interval] = pinIntervals(trace({ initial: { '25': { drive: 'hiz', pull: 'unknown' } } }))
     expect(interval.pull).toBe('unknown')
   })

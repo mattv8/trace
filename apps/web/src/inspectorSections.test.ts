@@ -3,11 +3,10 @@ import { createRoot } from 'react-dom/client'
 import { describe, expect, it, vi } from 'vitest'
 import { canShowFields, defaultInspectorOpen, escapeAction, inspectorSectionNames, readInspectorSections, showsSimulation, showsVisualization, takeRequest, useInspectorFolds } from './inspectorSections'
 import { testView } from './fieldTestView'
-import { someTasks } from './reactTestPage'
-import type { FieldRun } from './useFieldView'
+import { createTestPage, someTasks } from './reactTestPage'
 import { routeForTab } from './routedPathUi'
 import type { RoutedPathResult } from './types'
-import { createTestPage, someTasks } from './reactTestPage'
+import type { FieldRun } from './useFieldView'
 
 const listed = (fields: FieldRun['fields']): FieldRun => ({ id: 'r1', revision: 'v1', created: '2026-01-01T12:00:00Z', settings: { bench: 'same' }, checks: { pass: 0, fail: 0, unknown: 0 }, fields })
 
@@ -18,7 +17,6 @@ it('only lets the Layout route participate in Escape and Inspector', () => {
   expect(escapeAction({ ...state, hasRoute: !!routeForTab('Checks', route) })).toBeNull()
   expect(routeForTab('PCB', route)).toBe(route)
 })
-
 it('dismisses the focused panel, route, net, selection, then drawers and inspector', () => {
   const all = { focusedObjects: true, hasRoute: true, hasSelectedNet: true, hasSelection: true, objectsOpen: true, closeInspector: true }
   expect(escapeAction(all)).toBe('objects')

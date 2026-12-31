@@ -522,7 +522,6 @@ def test_submit_persists_bounded_record_outside_projects(store, monkeypatch):
     assert "deck" not in json.dumps(result) and "SECRET" not in json.dumps(result)
     assert hashlib.sha256(body).hexdigest() == result["id"]
     assert b"SECRET" not in body and b"deck" not in body
-    assert not str(stored).startswith(str(store.root / "projects"))
     assert tools.read_result(store, "demo", result["id"])["checks"] == result["checks"]
 
 

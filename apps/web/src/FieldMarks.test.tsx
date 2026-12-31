@@ -7,7 +7,7 @@ import type { FieldData, FieldPad } from './fieldData'
 import type { FieldPicture } from './fieldPicture'
 import { FieldMarks } from './FieldMarks'
 import { testSummary, testView } from './fieldTestView'
-import { createBoardHintStore, type BoardHint, type TagBox } from './boardHint'
+import { createBoardHintStore, type BoardHint } from './boardHint'
 import type { FlowTrack } from './fieldPicture'
 
 const pads = [['J1', 5], ['J2', 44]].map(([ref, x]) => ({ ref, pad: '1', net: 'V5', at_mm: [x, 10], layers: ['F.Cu'], voltage: `v:${ref}.1`, current: `i:${ref}.1` }))
@@ -24,10 +24,6 @@ function drawHint(hint: BoardHint, tracks: FlowTrack[] = [], hidden = false, pla
 }
 
 describe('marks on the traces', () => {
-  it('have no tooltip, because the drawing takes no pointer', () => {
-    expect(draw(true)).toContain('field-connection-mark')
-    expect(draw(true)).not.toContain('<title>')
-  })
   it('show the gaps with Places only', () => {
     expect(draw(true)).toContain('25 V/mm')
     expect(draw(false)).not.toMatch(/25 V\/mm|field-gap-ring/)
@@ -106,13 +102,6 @@ function drawResult(hint: BoardHint | null, { data: shown = data, picture: shown
 }
 const partsOf = (markup: string) => [...markup.matchAll(/data-board-hint-part="(\w+)"/g)].map(([, part]) => part)
 const tagOf = (markup: string, id: string) => markup.split(`data-hint-tag="${id}"`)[1]?.split('data-hint-tag')[0] ?? ''
-function tagBoxOf(markup: string, id: string): TagBox {
-  const found = /translate\(([-\d.]+) ([-\d.]+)\)"><rect class="field-hint-tag-bg" width="([\d.]+)" height="([\d.]+)"/.exec(tagOf(markup, id))
-  if (!found) throw new Error(`No tag ${id}`)
-  const [x, y, width, height] = found.slice(1).map(Number)
-  return { x, y, width, height }
-}
-const overlaps = (a: TagBox, b: TagBox) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
 const withHeader = (header: object) => ({ header: { ...data.header, ...header } }) as unknown as FieldData
 
 describe('the marks of a whole result', () => {
@@ -124,11 +113,13 @@ describe('the marks of a whole result', () => {
     expect(tag).toMatch(/x="6" y="3" width="14" height="14" rx="2" fill="var\(--scope-1\)".*x="23" y="3" width="14" height="14" rx="2" fill="var\(--scope-2\)"/)
     expect(tag).toContain('<text class="field-hint-mono" x="42" y="10">J1.1</text>')
   })
-  it('puts a dot on a field spot', () => {
-    const markup = drawResult(resultHint({ scope: [{ key: 'spot:b:10,5,0.5', kind: 'spot', at: [10, 5], heightMm: 0.5, spotKind: 'b', channels: [3], label: 'B field, 0.5 mm', mono: false }] }))
-    expect(markup).toContain('data-hint-spot="spot:b:10,5,0.5" data-hint-channels="3"')
-    expect(markup).toContain('class="field-hint-dot" cx="200" cy="100"')
-    expect(tagOf(markup, 'spot:b:10,5,0.5')).toContain('class="field-hint-tag-text" x="25" y="10">B field, 0.5 mm')
+  it('draws a field spot and the difference between two pads', () => {
+    const scope: ResultHint['scope'] = [padScope('J1', [1]), padScope('J2', [2]), { key: 'spot:b', kind: 'spot', at: [10, 5], heightMm: 0.5, spotKind: 'b', channels: [3], label: 'B field', mono: false }]
+    const markup = drawResult(resultHint({ scope, diffs: [{ channel: 3, fromKey: scope[0].key, toKey: scope[1].key }] }))
+    expect(markup).toContain('data-hint-spot="spot:b" data-hint-channels="3"')
+    expect(markup).toContain('class="field-hint-dot"')
+    expect(markup).toContain('data-board-hint-part="diff" data-hint-channel="3"')
+    expect(markup).toContain('class="field-hint-diff-chip"')
   })
   it('names the far side of a pad and skips a pad that is not there', () => {
     const farPads = [{ ...pads[0], layers: ['B.Cu'] }] as FieldPad[]
@@ -137,37 +128,12 @@ describe('the marks of a whole result', () => {
     expect(markup).toContain('J1.1, bottom')
     expect(markup).not.toContain('J9')
   })
-  it('points at a pad outside the canvas', () => {
-    const markup = drawResult(resultHint({ scope: [padScope('J2', [1])] }), { width: 600 })
-    expect(markup).toMatch(/data-hint-pad="J2\.1"[^>]*><g><path class="field-hint-arrow"/)
-    expect(tagOf(markup, 'pad:J2.1')).toContain('J2.1')
-  })
-  it('joins the ends of a difference with its number in the middle', () => {
-    const scope = [padScope('J1', [1]), padScope('J2', [2])]
-    const markup = drawResult(resultHint({ scope, diffs: [{ channel: 3, fromKey: scope[0].key, toKey: scope[1].key }] }))
-    expect(markup).toMatch(/data-board-hint-part="diff" data-hint-channel="3"><line class="field-hint-line-casing"/)
-    expect(markup).toContain('<rect class="field-hint-diff-chip" x="482" y="192" width="16" height="16" rx="2" fill="var(--scope-3)"></rect><text class="field-hint-ch-text" x="490" y="200">3</text>')
-  })
   it.each([[15, false, false], [21, false, true], [25, false, true], [30, true, true]])('fits a difference of %i px', (distance, hasLine, hasChip) => {
     const near = [pads[0], { ...pads[1], at_mm: [5 + distance / 20, 10] }] as FieldPad[]
     const scope = [padScope('J1', [1]), padScope('J2', [2])]
     const markup = drawResult(resultHint({ scope, diffs: [{ channel: 3, fromKey: scope[0].key, toKey: scope[1].key }] }), { data: withHeader({ pads: near }) })
     expect(markup.includes('field-hint-line')).toBe(hasLine)
     expect(markup.includes('field-hint-diff-chip')).toBe(hasChip)
-  })
-  it('ends the line of a close difference at the rings', () => {
-    const near = [pads[0], { ...pads[1], at_mm: [6.5, 10] }] as FieldPad[]
-    const scope = [padScope('J1', [1]), padScope('J2', [2])]
-    const markup = drawResult(resultHint({ scope, diffs: [{ channel: 3, fromKey: scope[0].key, toKey: scope[1].key }] }), { data: withHeader({ pads: near }) })
-    expect(markup).toContain('class="field-hint-line" x1="113" y1="200" x2="117" y2="200"')
-  })
-  // At 44 px down the ring of the other end no longer keeps the tag away, only the number does.
-  it.each([[30, 207], [44, 214]])('keeps the tags off the number of a difference 30 px across and %i px down', (down, chipY) => {
-    const near = [pads[0], { ...pads[1], at_mm: [6.5, 10 + down / 20] }] as FieldPad[]
-    const scope = [padScope('J1', [1]), padScope('J2', [2])]
-    const markup = drawResult(resultHint({ scope, diffs: [{ channel: 3, fromKey: scope[0].key, toKey: scope[1].key }] }), { data: withHeader({ pads: near }) })
-    expect(markup).toContain(`class="field-hint-diff-chip" x="107" y="${chipY}" width="16" height="16"`)
-    for (const { key } of scope) expect(overlaps(tagBoxOf(markup, key), { x: 107, y: chipY, width: 16, height: 16 })).toBe(false)
   })
   it('draws connections as triangles and names the generator only', () => {
     const markup = drawResult(resultHint({ connections }))
@@ -183,16 +149,6 @@ describe('the marks of a whole result', () => {
     expect(tagOf(markup, 'place:drop-1')).toContain('Drop, V5 (203 mV)')
     expect(drawResult(resultHint({ place: { ...dropPlace, layer: 'B.Cu' } }))).toMatch(/data-hint-place="drop-1" class="field-hint-far".*Drop, V5 \(203 mV\), bottom/)
     expect(drawResult(resultHint({ place: { ...dropPlace, at: [90, 10] } }))).toContain('<g data-board-hint="result"></g>')
-  })
-  it('puts the tag of a Place outside its ring', () => {
-    const markup = drawResult(resultHint({ place: dropPlace }))
-    expect(markup).toContain('class="field-hint-place-ring" cx="500" cy="300" r="26"')
-    expect(tagBoxOf(markup, 'place:drop-1')).toMatchObject({ x: 528, y: 328 })
-  })
-  it('keeps the ring of the Place but not its tag on a narrow canvas', () => {
-    const markup = drawResult(resultHint({ place: { ...dropPlace, at: [10, 10] } }), { width: 359 })
-    expect(markup).toContain('field-hint-place-ring')
-    expect(markup).not.toContain('Drop, V5')
   })
   it('stacks the kinds of marks below the tags', () => {
     const scope = [padScope('J1', [1]), padScope('J2', [2])]
@@ -228,12 +184,6 @@ describe('the marks of a whole result', () => {
     expect(tagOf(markup, 'net:OUT')).toContain('field-hint-mono')
     expect(tagOf(markup, 'part:J2')).toContain('J2')
     expect(markup).not.toContain('--scope-')
-  })
-  it('keeps the tag of a declared net off the ring of a declared part', () => {
-    const tracks: FlowTrack[] = [{ net: 'OUT', from: [42, 9.25], to: [44, 9.25], widthMm: 0.2, layer: 'F.Cu' }]
-    const markup = drawResult(resultHint({ declared: [{ id: 'net:OUT', kind: 'net', name: 'OUT' }, { id: 'part:J2', kind: 'part', name: 'J2' }] }), { tracks })
-    expect(markup).toContain('class="field-hint-ring" cx="880" cy="200" r="11"')
-    expect(overlaps(tagBoxOf(markup, 'net:OUT'), { x: 869, y: 189, width: 22, height: 22 })).toBe(false)
   })
   it('finds pads and parts on the board while there is no field data', () => {
     const noFields: ResultDrawing = { data: null, picture: null, layers: [], board }

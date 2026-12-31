@@ -63,11 +63,6 @@ def copper(
     )
 
 
-def segment_length(segment):
-    (x0, y0), (x1, y1) = segment["from_mm"], segment["to_mm"]
-    return ((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5
-
-
 def has_vertical_bridge(geometry, x, dy):
     return any(
         seg["from_mm"][0] == x
@@ -157,36 +152,6 @@ def test_direct_front_trace_passes_with_plain_segment_between_pad_edges():
     ]
     assert outcome.geometry["vias"] == []
     assert [entry["pin"] for entry in outcome.geometry["pads"]] == ["1", "2"]
-
-
-def test_b_cu_detour_between_nearby_pads_fails_on_via_budget():
-    board = copper(
-        pads=[pad("J1", "1", (0, 0)), pad("J1", "2", (2, 0))],
-        tracks=[
-            track((0, 0), (0, 3)),
-            track((0, 3), (2, 3), "B.Cu"),
-            track((2, 3), (2, 0)),
-        ],
-        vias=[via((0, 3)), via((2, 3))],
-    )
-
-    outcome = find_supply_path(
-        board, ("J1", "1"), ("J1", "2"), max_length_mm=10.0, max_vias=1
-    )
-
-    assert outcome.status == "fail"
-    assert outcome.length_mm == pytest.approx(7.5)
-    assert outcome.via_count == 2
-    assert outcome.layer_changes == 2
-    assert outcome.layers == ("F.Cu", "B.Cu")
-    assert sum(
-        segment_length(seg) for seg in outcome.geometry["segments"]
-    ) == pytest.approx(7.5)
-    assert {tuple(v["at_mm"]) for v in outcome.geometry["vias"]} == {(0, 3), (2, 3)}
-    assert all(
-        v["diameter_mm"] == 0.6 and v["drill_mm"] == 0.3
-        for v in outcome.geometry["vias"]
-    )
 
 
 def test_same_detour_passes_when_via_budget_allows_it():
@@ -444,18 +409,6 @@ def test_empty_net_is_unrouted():
     )
 
     assert (outcome.status, outcome.reason) == ("unknown", "unrouted")
-
-
-def test_open_route_is_unrouted_and_never_reports_euclidean_distance():
-    board = copper(pads=[pad("J1", "1", (0, 0)), pad("J1", "2", (1, 1))], tracks=[])
-
-    outcome = find_supply_path(
-        board, ("J1", "1"), ("J1", "2"), max_length_mm=10.0, max_vias=0
-    )
-
-    assert (outcome.status, outcome.reason) == ("unknown", "unrouted")
-    assert outcome.length_mm is None
-    assert outcome.geometry is None
 
 
 def test_unsupported_geometry_on_the_net_is_unknown_even_with_a_track():

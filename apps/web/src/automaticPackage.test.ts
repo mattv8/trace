@@ -13,11 +13,6 @@ const decisions: ReleaseDecisionsView = {
 }
 
 describe('automatic release blockers', () => {
-  it('does not count historical engineering items', () => {
-    expect(canDisclosePackageBuild(checks)).toBe(true)
-    expect(releaseBlockerCount(checks)).toBe(0)
-  })
-
   it('counts unresolved decisions and permits a new build once decided', () => {
     const pending = { ...checks, decisions }
     expect(canDisclosePackageBuild(pending)).toBe(false)

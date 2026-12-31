@@ -69,7 +69,7 @@ async function open(api: object) {
   return views
 }
 
-it('keeps a board pick while Lab reports no result and drops it when the revision changes', async () => {
+it('keeps a board pick while Lab reports no result', async () => {
   const labFields = vi.fn(async () => answerOf('none', { code: 'STOPPED' }))
   const layout = { fieldDisplay: {}, setFieldDisplay: () => {}, flipped: false } as unknown as Parameters<typeof useFieldView>[0]['layout']
   const options = {
@@ -84,11 +84,6 @@ it('keeps a board pick while Lab reports no result and drops it when the revisio
   view.selectResult(null)
   await someTasks()
   expect(view.result?.id).toBe('picked')
-  options.revision = 'r2'
-  await render()
-  options.revision = 'r1'
-  await render()
-  expect(view.pickedRun).toBeNull()
 })
 
 describe('picking a run across views', () => {

@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 from firmware_fakes import (
-    FakeBackend,
     cleanup_folders,  # noqa: F401 - pytest discovers the autouse fixture
     folder,
 )
@@ -417,12 +416,6 @@ def test_stop_cleans_docker_and_requires_outputs(tmp_path, monkeypatch, missing)
         command = instances[0].command
         assert command[command.index("-icount") + 1] == "shift=3,align=off,sleep=on"
     assert instances[0].killed and removed == [CONTAINER] and len(calls) == 1
-
-
-def test_fake_backend_records_options(tmp_path):
-    fake = FakeBackend(lambda *args: "identity")
-    assert fake.execute(RUN, folder(tmp_path), 100, list, realtime=True) == "identity"
-    assert fake.options == [{"realtime": True}]
 
 
 def test_the_docker_command_of_evidence_is_the_one_of_before(tmp_path):

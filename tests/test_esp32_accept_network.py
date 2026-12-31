@@ -1,4 +1,3 @@
-import dataclasses
 import hashlib
 import json
 import re
@@ -15,7 +14,7 @@ from test_esp32_accept import write_build_metadata
 from test_esp32_netrun import STANDIN
 
 from tracecad.cli import example
-from tracecad.esp32 import accept_network, netjudge, netrun, observations, runs, suite
+from tracecad.esp32 import accept_network, netjudge, netrun, runs, suite
 from tracecad.esp32 import record as records
 from tracecad.lab_evidence import firmware_view
 from tracecad.store import Store
@@ -843,14 +842,3 @@ def test_the_shipped_suite_gives_each_run_one_control_intervention_naming_its_ac
     assert "run 1" in interventions["control-broker-restart-1"]
     assert "stop-broker (exit 0), start-broker (exit 0)" in interventions["control-broker-restart-1"]
     assert not any(re.fullmatch(r"control-broker-restart-\d+-\d+", key) for key in interventions)
-
-
-def test_the_observation_digest_the_record_lists_is_the_one_the_parser_gives(world, monkeypatch):
-    real_parse = observations.parse
-
-    def parse(data, *, scenario):
-        return dataclasses.replace(real_parse(data, scenario=scenario), digest="f" * 64)
-
-    monkeypatch.setattr(observations, "parse", parse)
-    result = accept(world)
-    assert stored_record(world, result)["scenarios"][0]["observations_sha256"] == ["f" * 64] * 3

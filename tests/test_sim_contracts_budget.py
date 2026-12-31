@@ -125,15 +125,6 @@ def test_dc_output_estimate():
     assert contracts.qualification_budget_issue(bench) is None
 
 
-def test_dc_rounding_does_not_overestimate_output():
-    bench = {"analysis": "dc", "sweep": {"start": -1.0, "stop": 1.0, "points": 99_865},
-             "probes": [{"kind": "voltage", "net": f"n{i}"} for i in range(20)]}
-    assert contracts.fewest_samples(bench) == 1
-    assert contracts.qualification_budget_issue(bench) is None
-    bench["sweep"]["points"] = 99_866
-    assert contracts.qualification_budget_issue(bench) is None
-
-
 @pytest.mark.parametrize("record_from", [0, 99_999.999999])
 def test_extreme_transient_ratio_has_json_safe_estimates(record_from):
     bench = {"analysis": "tran", "duration_s": 1e5, "step_s": 1e-308,

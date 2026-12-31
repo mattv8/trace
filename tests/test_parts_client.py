@@ -97,15 +97,6 @@ def test_invalid_json(body):
     assert error.value.status == "unavailable"
 
 
-def test_json_recursion_error(monkeypatch):
-    def fail(_body):
-        raise RecursionError("too deep")
-    monkeypatch.setattr("tracecad.parts.client.json.loads", fail)
-    with pytest.raises(SourceError) as error:
-        client(lambda request: httpx.Response(200, content=b"{}")).request("GET", "/")
-    assert error.value.status == "unavailable"
-
-
 @pytest.mark.parametrize("size", [1048576, 1048577])
 def test_size_limit(size):
     body = b'{"x":"' + b"a" * (size - 8) + b'"}'

@@ -68,7 +68,6 @@ def test_stale_snapshot_keeps_generic_conflict(store, design):
 def test_refusal_types_and_messages():
     refusal = Refusal("demo", "Demo sentence.")
     conflict = Conflict("demo", "Demo sentence.")
-    assert isinstance(refusal, ValueError)
     assert isinstance(conflict, RuntimeError)
     assert str(refusal) == str(conflict) == "Demo sentence."
 

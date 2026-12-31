@@ -312,11 +312,21 @@ def test_retry_candidate_rejects_digest_drift(tmp_path, monkeypatch):
 def test_retry_rejects_full_queue(tmp_path, monkeypatch):
     from tracecad.jobs import PENDING_LIMIT
 
+    root = tmp_path / "project"
+    job_id = "f" * 32
+    record = {"id": job_id, "status": "failed", "kind": "checks", "revision": "a" * 32,
+              "termination": {"transient": True}}
+    for item in [record, *({"id": f"{i:032x}", "status": "queued"} for i in range(PENDING_LIMIT))]:
+        directory = root / item["id"]
+        directory.mkdir(parents=True)
+        (directory / "job.json").write_text(json.dumps(item))
     jobs = Jobs(SimpleNamespace(job_dir=lambda name, ident: tmp_path / name / ident))
     monkeypatch.setattr(jobs, "_revision", lambda *args: tmp_path)
-    monkeypatch.setattr(jobs, "_jobs", lambda root: [{"status": "queued"}] * PENDING_LIMIT)
+    before = {path.name for path in root.iterdir()}
     with pytest.raises(RuntimeError, match="too many pending jobs"):
-        jobs.submit("project", "a" * 32, "checks")
+        jobs.retry_transient("project", job_id)
+    assert {path.name for path in root.iterdir() if path.is_dir()} == before
+    assert json.loads((root / job_id / "job.json").read_text()) == record
 
 
 @pytest.mark.parametrize("kind", ["checks", "manufacturing"])

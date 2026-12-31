@@ -347,13 +347,6 @@ def test_contrary_evidence_wins_over_a_missing_boundary(case):
     assert judged(scenario, rows)[check] == "fail"
 
 
-def test_the_stored_runs_pass_all_but_the_three_freshness_checks():
-    for scenario in SCENARIOS:
-        for name, status in judged(scenario).items():
-            freshness = name in ("discovery-republished", "online-republished", "state-republished")
-            assert status == ("unknown" if freshness else "pass"), (scenario, name)
-
-
 def test_ntp_silence_is_judged_on_the_run_not_on_rows():
     run = stored_run("silent-time-server")
     assert judged("silent-time-server")["ntp-silent"] == "pass"

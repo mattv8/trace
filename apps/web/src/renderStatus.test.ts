@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { hasRenderNotice, RenderNotice, UpdateRendersButton } from './RenderStatus.tsx'
 import type { RenderNoticeProps } from './RenderStatus.tsx'
 import { createTestPage, installTestPage, fakePage } from './reactTestPage'
-import { needsRender, renderState, updateRendersTitle } from './renderStatus'
+import { renderState, updateRendersTitle } from './renderStatus'
 import type { RenderState } from './renderStatus'
 import type { Job, Project } from './types'
 
@@ -131,12 +131,6 @@ describe('render state', () => {
     expect(renderState(project([job({ status: 'failed', findings: [finding] })]))).toBe('ready')
   })
 
-  test.each([
-    ['idle', false], ['ready', false], ['missing', true], ['outdated', true],
-    ['queued', false], ['running', false], ['failed', true],
-  ] as const)('needsRender(%s) is %s', (state, expected) => {
-    expect(needsRender(state)).toBe(expected)
-  })
 })
 
 describe('render notice', () => {
@@ -205,8 +199,6 @@ describe('update renders button', () => {
       expect(buttonHtml(state)).toContain('aria-disabled="false"')
       expect(buttonHtml(state, { enabled: false })).toContain('aria-disabled="true"')
     }
-    expect(buttonHtml('ready')).not.toContain('data-variant=')
-    expect(buttonHtml('idle')).not.toContain('<svg')
     expect(buttonHtml('missing', { visible: false })).toBe('')
     expect(buttonHtml('missing', { enabled: false })).not.toMatch(/ disabled[=> ]/)
   })

@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { Drawers, Inspector, ViewTabs, extraTabs, orderedTabs } from './EditorShell'
+import { Drawers, Inspector, ViewTabs, orderedTabs } from './EditorShell'
 import type { Project } from './types'
 
 const tabProps = {
@@ -22,14 +22,12 @@ describe('project view tabs', () => {
     expect(renderToStaticMarkup(<ViewTabs {...tabProps} />)).not.toContain('id="lab-part-switch"')
   })
   it('offers Notes after Checks, as a closable view', () => {
-    expect(extraTabs).toEqual(['Components', 'Nets', 'BOM', 'Checks', 'Notes'])
     expect(orderedTabs(['Checks', 'Notes'])).toEqual(['Files', 'Schematic', 'PCB', '3D', 'Lab', 'Checks', 'Notes'])
   })
 
   it('renders the Notes tab with its icon and a count badge', () => {
     const html = renderToStaticMarkup(<ViewTabs {...tabProps} noteCount={3} />)
     expect(html).toContain('id="tab-Notes"')
-    expect(html).toContain('d="M4 3h12v9l-5 5H4z M11 17v-5h5 M7 7h6 M7 10h3"')
     expect(html).toContain('<span class="badge" data-variant="count" data-status="neutral" aria-label="3 notes">3</span>')
   })
 

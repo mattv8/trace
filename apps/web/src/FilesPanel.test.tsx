@@ -179,7 +179,6 @@ describe('Manufacturing package card', () => {
   })
 
   it('builds production without a first-article sign-off', () => {
-    expect(renderCard()).not.toContain('Post-build sign-off')
     const onRunPackage = vi.fn()
     click({ onRunPackage }, props => props.id === 'files-build-package')
     expect(onRunPackage).toHaveBeenCalledExactlyOnceWith('production')
@@ -242,7 +241,6 @@ describe('FilesPanel', () => {
     expect(html).toContain('data-file-name="schematic.svg" data-job-id="old"')
     expect(html.match(/data-file-name="pcb.svg"/g)).toHaveLength(1)
     expect(html).not.toContain('manufacturing-submission.zip')
-    for (const hook of ['popovertarget', 'id="job-list"', 'data-job-list-toggle', 'id="job-about"', 'data-job-row', 'data-job-kind']) expect(html).not.toContain(hook)
     const design = html.match(/<section class="job-file-group" data-file-group="design">[\s\S]*?<\/section>/)?.[0] ?? ''
     expect(design).toContain('schematic.svg')
     expect(design).toContain('pcb.svg')

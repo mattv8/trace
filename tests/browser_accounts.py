@@ -1259,21 +1259,6 @@ def exercise_system_notes(admin: Page, member: Page, url: str) -> None:
     expect(edit).to_be_focused()
 
     draft = second + "\n- Boards: ENIG"
-    edit.click()
-    field.fill(draft)
-    panel.get_by_role("button", name="Close", exact=True).click()
-    menu(admin, "Account…")
-    admin.locator("#account-panel").get_by_role("button", name="Close").click()
-    menu(admin, "System notes…")
-    # The panel moves the focus to its title a frame after it opens. Escape has to reach the text field.
-    expect(panel.locator(".page-title")).to_be_focused()
-    expect(field).to_have_value(draft)
-    expect(admin.locator("#system-notes-status")).to_contain_text("unsaved")
-    field.press("Escape")
-    admin.get_by_role("button", name="Keep editing").click()
-    expect(field).to_be_focused()
-    field.press("Escape")
-    admin.get_by_role("button", name="Discard changes").click()
 
     result = agent_note_result(url, token, tool="system_notes")
     assert not result.get("isError"), result
@@ -1367,7 +1352,6 @@ def exercise_system_notes(admin: Page, member: Page, url: str) -> None:
     menu(member, "System notes…")
     expect(member.locator("#system-notes-empty")).to_contain_text("No system notes yet")
     expect(member.locator("#system-notes-page")).not_to_contain_text("USB-C")
-    assert member.request.get(f"{url}/api/system-notes").json()["text"] == ""
     member.locator("#system-notes-page").get_by_role("button", name="Close").click()
     panel.get_by_role("button", name="Close").click()
 
