@@ -7,6 +7,38 @@ const report = (events: LabReport['events']) => ({ revision: 'r', settings: {}, 
 const events = [{ time_ms: 1, message: 'MCU running' }] as LabReport['events']
 const grid = (html: string) => /<div id="lab-scope-grid"[^>]*>/.exec(html)![0]
 
+describe('the scope layout', () => {
+  it('places time controls and a legend around the stage', () => {
+    const html = renderToStaticMarkup(<LabScope report={report([])} />)
+    expect(html).toContain('id="lab-scope-tools"')
+    expect(html).toContain('id="lab-scope-controls"')
+    expect(html).toMatch(/<div id="lab-scope-body"[^>]*data-has-legend="true"/)
+    expect(html).toContain('id="lab-scope-stage"')
+    expect(html).toContain('class="lab-trigger-prefix"')
+  })
+
+  it('keeps the stage without a legend for empty and operating-point reports', () => {
+    for (const { report, general } of [operatingPoint([], true), operatingPoint([1.5], true)]) {
+      const html = renderToStaticMarkup(<LabScope report={report} general={general} />)
+      expect(html).toContain('id="lab-scope-stage"')
+      expect(html).not.toContain('data-has-legend')
+    }
+  })
+
+  it('omits time controls for frequency sweeps', () => {
+    const html = renderToStaticMarkup(<LabScope report={{ ...report([]), axis: 'Hz' }} />)
+    expect(html).not.toContain('id="lab-scope-tools"')
+    expect(html).not.toContain('id="lab-scope-controls"')
+  })
+
+  it('keeps the no-edge trigger label whole', () => {
+    const flat = { ...report([]), traces: [{ name: 'out', unit: 'V', values: [1, 1, 1] }] }
+    const html = renderToStaticMarkup(<LabScope report={flat} />)
+    expect(html).toContain('>Trigger: no edge</span>')
+    expect(html).not.toContain('lab-trigger-prefix')
+  })
+})
+
 describe('the column of the events', () => {
   it('is there only with events beside the scope', () => {
     expect(grid(renderToStaticMarkup(<LabScope report={report(events)} />))).toContain('data-with-events')

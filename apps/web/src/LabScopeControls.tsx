@@ -14,11 +14,13 @@ export function TimeBase({ view, units, clock, onView }: { view: ScopeView; unit
   const shorter = nextSpan(window, 'shorter', view)
   const zoomTo = (span: number | null) => { if (span !== null) onView(current => zoomed(current, span, clock.get().value, whole)) }
   const step = perDivision(window)
-  return <div id="lab-timebase" className="lab-scope-group" role="group" aria-label="Time per division">
-    <button type="button" className="btn lab-scope-step" data-variant="secondary" aria-label="More time per division" title="More time per division" aria-disabled={longer === null} onClick={() => zoomTo(longer)}>−</button>
-    <span className="num lab-scope-division-value">{units.si ? formatSi(step, units.axis, 3) : `${format(step, 3)} ${units.axis}`}/div</span>
-    <button type="button" className="btn lab-scope-step" data-variant="secondary" aria-label="Less time per division" title="Less time per division" aria-disabled={shorter === null} onClick={() => zoomTo(shorter)}>+</button>
-    <button type="button" className="btn" data-variant="secondary" aria-disabled={!isZoomed} onClick={() => onView(() => null)}>Whole run</button>
+  return <div id="lab-timebase" className="lab-scope-timebase" role="group" aria-label="Time per division">
+    <span className="lab-scope-stepper">
+      <button type="button" className="lab-scope-step-btn" aria-label="More time per division" title="More time per division" aria-disabled={longer === null} onClick={() => zoomTo(longer)}>−</button>
+      <span className="num lab-scope-step-value lab-scope-division-value">{units.si ? formatSi(step, units.axis, 3) : `${format(step, 3)} ${units.axis}`}/div</span>
+      <button type="button" className="lab-scope-step-btn" aria-label="Less time per division" title="Less time per division" aria-disabled={shorter === null} onClick={() => zoomTo(shorter)}>+</button>
+    </span>
+    <button type="button" className="btn" data-variant="ghost" aria-disabled={!isZoomed} onClick={() => onView(() => null)}>Whole run</button>
   </div>
 }
 
@@ -44,8 +46,8 @@ export function TriggerControl({ signals, chosen, place, units, clock, whole, on
   const { edge, level } = trigger ?? {}
   const hits = useMemo(() => source && edge && level !== undefined ? matches(source.x, source.values, { edge, level }) : [], [source, edge, level])
   const text = trigger && source ? `Trigger: ${source.name} ${trigger.edge}, ${quantity(trigger.level, source.unit, units)}` : 'Trigger: no edge'
-  return <div className="lab-scope-group">
-    <button id="lab-trigger" type="button" className="btn" data-variant="secondary" popoverTarget="lab-trigger-settings" title={text}><span>{text}</span></button>
+  return <div className="lab-scope-trigger">
+    <button id="lab-trigger" type="button" className="btn lab-scope-trigger-btn" data-variant="secondary" popoverTarget="lab-trigger-settings" title={text}>{trigger && source ? <span><span className="lab-trigger-prefix">Trigger: </span>{`${source.name} ${trigger.edge}, ${quantity(trigger.level, source.unit, units)}`}</span> : <span>Trigger: no edge</span>}</button>
     <Matches hits={hits} clock={clock} whole={whole} onMatch={onMatch} />
     <div id="lab-trigger-settings" popover="auto" role="dialog" aria-label="Trigger settings" className="popover lab-scope-popover">
       <p className="muted">This run is one record, so the trigger finds matching edges in it.</p>
@@ -77,9 +79,9 @@ function Matches({ hits, clock, whole, onMatch }: { hits: number[]; clock: Field
   }
   const next = () => hits[upperBound(hits, cursorAt(clock, whole)) % hits.length]
   const previous = () => hits.at(lowerBound(hits, cursorAt(clock, whole)) - 1)!
-  return <span className="lab-scope-group" role="group" aria-label="Matches">
-    <button type="button" className="btn lab-scope-step" data-variant="secondary" aria-label="Previous match" title="Previous match" onClick={() => onMatch(previous())}>‹</button>
-    <ClockText clock={clock} read={count} className="num lab-scope-matches" role="status" />
-    <button type="button" className="btn lab-scope-step" data-variant="secondary" aria-label="Next match" title="Next match" onClick={() => onMatch(next())}>›</button>
+  return <span className="lab-scope-stepper" role="group" aria-label="Matches">
+    <button type="button" className="lab-scope-step-btn" aria-label="Previous match" title="Previous match" onClick={() => onMatch(previous())}>‹</button>
+    <ClockText clock={clock} read={count} className="num lab-scope-step-value lab-scope-matches" role="status" />
+    <button type="button" className="lab-scope-step-btn" aria-label="Next match" title="Next match" onClick={() => onMatch(next())}>›</button>
   </span>
 }

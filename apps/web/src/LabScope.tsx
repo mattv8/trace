@@ -94,6 +94,7 @@ export function LabScope({ report, traceMeta, field, general = false, eventsHost
   const [isMeasuring, setMeasuring] = useState(false)
   const [triggerPlace, setTriggerPlace] = useState(TRIGGER_PLACES[0])
   const scope = useRef<HTMLElement>(null)
+  const stage = useRef<HTMLDivElement>(null)
   // Whoever gives the events another place has the divider to them itself.
   const hasEvents = events.length > 0 && eventsHost === undefined
   const gridRef = useRef<HTMLDivElement>(null)
@@ -104,7 +105,7 @@ export function LabScope({ report, traceMeta, field, general = false, eventsHost
   const [width, setWidth] = useState(FIRST_WIDTH)
   useEffect(() => {
     const observer = new ResizeObserver(([entry]) => setWidth(Math.max(LEAST_WIDTH, entry.contentRect.width)))
-    observer.observe(scope.current!)
+    observer.observe(stage.current!)
     return () => observer.disconnect()
   }, [])
 
@@ -181,8 +182,8 @@ export function LabScope({ report, traceMeta, field, general = false, eventsHost
   const stateOf = ({ trace }: FieldChannel) => pads && !differenceOf(trace) ? records.stateOf(trace).status : 'ready'
 
   const isTable = isOperatingPointTable({ x }, general)
-  const hasChart = x.length > 0 && !isTable
-  const hasTimeControls = hasChart && units.isTime && whole[1] > whole[0]
+  const hasLegend = x.length > 0 && !isTable
+  const hasTimeControls = hasLegend && units.isTime && whole[1] > whole[0]
   const isSpectrum = hasTimeControls && mode === 'spectrum'
   const eventList = events.length > 0 && <section id="lab-events" className="panel" aria-label="Events">
     <h2 className="section-title">Events</h2>
@@ -206,36 +207,43 @@ export function LabScope({ report, traceMeta, field, general = false, eventsHost
     style={eventsSplit.hasCustomSize ? { '--lab-events-size': `${eventsSplit.value}px` } as CSSProperties : undefined}>
     <section id="lab-scope" className="panel" ref={scope} aria-label="Waveform scope">
       <div id="lab-scope-header" className="lab-scope-header">
-        <h2 className="section-title">Scope</h2>
-        {hasTimeControls && <>
+        <div className="lab-scope-title-row">
+          <h2 className="section-title">Scope</h2>
+          {hasTimeControls && <div id="lab-scope-tools" className="lab-scope-tools" role="group" aria-label="Scope tools">
+            {!isSpectrum && <button id="lab-cursor-b" type="button" className="btn lab-scope-toggle" data-variant="ghost" aria-pressed={cursorB !== null} onClick={toggleCursorB}>Cursor B</button>}
+            <button id="lab-measure" type="button" className="btn lab-scope-toggle" data-variant="ghost" aria-pressed={isMeasuring} onClick={() => setMeasuring(!isMeasuring)}>Measure</button>
+            <button id="lab-spectrum" type="button" className="btn lab-scope-toggle" data-variant="ghost" aria-pressed={isSpectrum} onClick={() => setMode(isSpectrum ? 'time' : 'spectrum')}>Spectrum</button>
+          </div>}
+        </div>
+        {hasTimeControls && <div id="lab-scope-controls" className="lab-scope-controls" role="group" aria-label="Time base and trigger">
           <TimeBase view={view} units={units} clock={clock} onView={onView} />
-          {!isSpectrum && <button id="lab-cursor-b" type="button" className="btn lab-scope-toggle" data-variant="secondary" aria-pressed={cursorB !== null} onClick={toggleCursorB}>Cursor B</button>}
-          <div className="lab-scope-actions">
-            <TriggerControl signals={signals} chosen={trigger} place={triggerPlace} units={units} clock={clock} whole={whole}
-              onTrigger={next => change({ trigger: next })}
-              onPlace={next => { setTriggerPlace(next); place(clock.get().value, next) }}
-              onMatch={at => { goTo(at); place(at, triggerPlace) }} />
-            <button id="lab-measure" type="button" className="btn lab-scope-toggle" data-variant="secondary" aria-pressed={isMeasuring} onClick={() => setMeasuring(!isMeasuring)}>Measure</button>
-            <button id="lab-spectrum" type="button" className="btn lab-scope-toggle" data-variant="secondary" aria-pressed={isSpectrum} onClick={() => setMode(isSpectrum ? 'time' : 'spectrum')}>Spectrum</button>
-          </div>
-        </>}
+          <span className="lab-scope-divider" aria-hidden="true" />
+          <TriggerControl signals={signals} chosen={trigger} place={triggerPlace} units={units} clock={clock} whole={whole}
+            onTrigger={next => change({ trigger: next })}
+            onPlace={next => { setTriggerPlace(next); place(clock.get().value, next) }}
+            onMatch={at => { goTo(at); place(at, triggerPlace) }} />
+        </div>}
       </div>
-      {omitted.map((item, index) => <p className="muted" key={`${item.name}-${index}`}>Omitted {item.name}: {item.reason}.</p>)}
-      {!x.length ? <p className="empty-state" data-inline>{report.x.length ? 'Invalid waveform axis.' : 'No waveform for this run.'}</p> : isTable ? <table id="lab-op-values" className="data-table">
-        <thead><tr><th>Trace</th><th>Value</th></tr></thead>
-        <tbody>{traces.map(trace => <tr key={trace.name} data-lab-trace={trace.name} {...boardHintProps(hintStore, () => hintOf(trace.name), { trackRef })}><td>{trace.name}</td><td className="num">{quantity(trace.values[0], trace.unit, units)}</td></tr>)}</tbody>
-      </table> : <>
-        <ScopeChannels traceMeta={traceMeta} setup={setup} onSetup={onSetup} offersFor={offersFor} others={others} traces={traces} signals={signals} clock={clock} whole={whole} units={units} hintStore={hintStore} hintOf={hintOf}
+      <div id="lab-scope-body" className="lab-scope-body" data-has-legend={hasLegend || undefined}>
+        {hasLegend && <ScopeChannels traceMeta={traceMeta} setup={setup} onSetup={onSetup} offersFor={offersFor} others={others} traces={traces} signals={signals} clock={clock} whole={whole} units={units} hintStore={hintStore} hintOf={hintOf}
           onOther={trace => onSetup(pads ? toggleUnnumbered(setup, trace.name) : toggleOther(setup, trace))}
-          pads={linked ?? null} isBesideBoard={!!field} stateOf={stateOf} onRetry={records.retry} hint={pads && freeNumber(setup.channels) ? 'Click a pad on the board to add a channel' : ''} />
-        {!lanes.length ? <p className="empty-state" data-inline>{setup.channels.some(channel => channel.shown) ? 'No samples to show.' : 'All traces hidden.'}</p> : <>
-          {isSpectrum ? <ScopeSpectrum signals={signals} window={measured} width={width} units={units} hintStore={hintStore} hintOf={hintOf} />
-            : <ScopeChart x={samples} lanes={lanes} limits={limits} followsMouse={!field} view={view} width={width} units={units} traceMeta={traceMeta} clock={clock} isPinned={isPinned} cursorB={cursorB} events={placed}
-              onView={onView} onPin={next => change({ isPinned: next })} onCursorB={at => change({ cursorB: at })} />}
-          {hasTimeControls && isMeasuring && <ScopeMeasurements signals={signals} window={measured} units={units} hintStore={hintStore} hintOf={hintOf} />}
-          {!isSpectrum && <ScopeReadout traceMeta={traceMeta} signals={signals} clock={clock} cursorB={cursorB} view={view} units={units} waiting={waiting} hintStore={hintStore} hintOf={hintOf} hint={field ? 'Click or drag to move the cursor' : isPinned ? 'Cursor pinned, click to release' : 'Click to pin the cursor'} />}
+          pads={linked ?? null} isBesideBoard={!!field} stateOf={stateOf} onRetry={records.retry} hint={pads && freeNumber(setup.channels) ? 'Click a pad on the board to add a channel' : ''} />}
+        <div id="lab-scope-stage" className="lab-scope-stage" ref={stage}>
+        {omitted.map((item, index) => <p className="muted" key={`${item.name}-${index}`}>Omitted {item.name}: {item.reason}.</p>)}
+        {!x.length ? <p className="empty-state" data-inline>{report.x.length ? 'Invalid waveform axis.' : 'No waveform for this run.'}</p> : isTable ? <table id="lab-op-values" className="data-table">
+          <thead><tr><th>Trace</th><th>Value</th></tr></thead>
+          <tbody>{traces.map(trace => <tr key={trace.name} data-lab-trace={trace.name} {...boardHintProps(hintStore, () => hintOf(trace.name), { trackRef })}><td>{trace.name}</td><td className="num">{quantity(trace.values[0], trace.unit, units)}</td></tr>)}</tbody>
+        </table> : <>
+          {!lanes.length ? <p className="empty-state" data-inline>{setup.channels.some(channel => channel.shown) ? 'No samples to show.' : 'All traces hidden.'}</p> : <>
+            {isSpectrum ? <ScopeSpectrum signals={signals} window={measured} width={width} units={units} hintStore={hintStore} hintOf={hintOf} />
+              : <ScopeChart x={samples} lanes={lanes} limits={limits} followsMouse={!field} view={view} width={width} units={units} traceMeta={traceMeta} clock={clock} isPinned={isPinned} cursorB={cursorB} events={placed}
+                onView={onView} onPin={next => change({ isPinned: next })} onCursorB={at => change({ cursorB: at })} />}
+            {hasTimeControls && isMeasuring && <ScopeMeasurements signals={signals} window={measured} units={units} hintStore={hintStore} hintOf={hintOf} />}
+            {!isSpectrum && <ScopeReadout traceMeta={traceMeta} signals={signals} clock={clock} cursorB={cursorB} view={view} units={units} waiting={waiting} hintStore={hintStore} hintOf={hintOf} hint={field ? 'Click or drag to move the cursor' : isPinned ? 'Cursor pinned, click to release' : 'Click to pin the cursor'} />}
+          </>}
         </>}
-      </>}
+        </div>
+      </div>
     </section>
     {eventsSplit.active && <ResizeHandle id="lab-events-resize" controls="lab-events" direction="horizontal" ariaLabel="Resize scope and events" value={eventsSplit.value} defaultValue={eventsSplit.defaultValue} min={eventsSplit.min} max={eventsSplit.max} valueUnit="pixels" onResize={eventsSplit.onResize} onResizeTo={eventsSplit.onResizeTo} onResizeEnd={eventsSplit.onResizeEnd} onResizeCancel={eventsSplit.onResizeCancel} onResizeReset={eventsSplit.onResizeReset} stickyGrip />}
     {eventsHost ? createPortal(eventList, eventsHost) : eventList}

@@ -1009,6 +1009,7 @@ def exercise_lab(page: Page, label: str) -> None:
     expect(page.locator('[data-lab-trace="LOCK LED current"]')).to_have_count(1)
     expect(page.locator('[data-lab-trace="LOCK contact"]')).to_have_count(1)
     exercise_more_signals(page)
+    exercise_scope_layout(page)
     exercise_scope_readings(page)
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     assert page.locator("#lab-panel").evaluate("el => el.scrollWidth <= el.clientWidth")
@@ -1323,6 +1324,146 @@ def exercise_bench_special_layouts(page: Page) -> None:
         other.close()
 
 
+def exercise_scope_layout(page: Page) -> None:
+    """Exercise the same scope nodes across compact and docked layouts."""
+    original = page.viewport_size
+    assert original
+    cursor = page.locator("#lab-cursor-b")
+    try:
+        page.set_viewport_size({"width": 1400, "height": 900})
+        page.wait_for_function("() => window.innerWidth === 1400")
+        if page.locator("#inspector").count():
+            close_inspector(page)
+        scope = page.locator("#lab-scope")
+        expect(page.locator("#lab-legend")).to_be_visible()
+        page.evaluate("window.smokeScopeLegend = document.querySelector('#lab-legend')")
+        channel = page.locator("#lab-channel-grid .lab-channel-name").first
+        if channel.count():
+            channel.click()
+            expect(channel).to_have_attribute("aria-pressed", "false")
+            decorations = channel.evaluate("""button => ({
+                number: getComputedStyle(button.querySelector('.lab-channel-number')).textDecorationLine,
+                label: getComputedStyle(button.querySelector(':scope > span')).textDecorationLine,
+            })""")
+            print(f"hidden channel decorations: {decorations}")
+            assert decorations["number"] == "none"
+            assert "line-through" in decorations["label"]
+            channel.click()
+            expect(channel).to_have_attribute("aria-pressed", "true")
+        expect(cursor).to_have_attribute("aria-pressed", "false")
+        cursor.click()
+        expect(cursor).to_have_attribute("aria-pressed", "true")
+        if page.locator("#lab-bench-grid").count():
+            page.locator("#lab-bench-grid").evaluate("""grid => {
+                for (let parent = grid.parentElement; parent; parent = parent.parentElement) parent.scrollTop = 0;
+                window.scrollTo(0, 0);
+            }""")
+        seen_modes = set()
+        for width in (1400, 850, 390, 550, 620, 760, 900):
+            page.set_viewport_size({"width": width, "height": 900})
+            page.wait_for_function("width => window.innerWidth === width", arg=width)
+            if width == 1400 and page.locator("#lab-bench-grid").count():
+                page.wait_for_function("""() => document.querySelector('#lab-bench-grid').clientWidth >= 960
+                    || document.querySelector('#inspector')""")
+                if page.locator("#inspector").count():
+                    close_inspector(page)
+                page.wait_for_function("() => document.querySelector('#lab-bench-grid').clientWidth >= 960")
+            page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+            page.wait_for_function("""() => {
+                const stage = document.querySelector('#lab-scope-stage');
+                const wave = document.querySelector('#lab-waveforms');
+                if (!stage || !wave) return false;
+                const style = getComputedStyle(stage);
+                const content = stage.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+                return Math.abs(wave.viewBox.baseVal.width - content) <= 4;
+            }""")
+            geometry = page.evaluate("""() => {
+                const rect = selector => {
+                    const r = document.querySelector(selector).getBoundingClientRect();
+                    return {left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width};
+                };
+                const stage = document.querySelector('#lab-scope-stage');
+                const style = getComputedStyle(stage);
+                return {
+                    scopeWidth: document.querySelector('#lab-scope').clientWidth,
+                    legend: rect('#lab-legend'), stage: rect('#lab-scope-stage'),
+                    stageContent: stage.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),
+                    waveWidth: document.querySelector('#lab-waveforms').viewBox.baseVal.width,
+                    channels: [...document.querySelectorAll('#lab-channel-grid [data-lab-channel]')].map(el => {
+                        const r = el.getBoundingClientRect();
+                        return {left: r.left, top: r.top, bottom: r.bottom};
+                    }),
+                    sameLegend: window.smokeScopeLegend === document.querySelector('#lab-legend'),
+                    title: document.querySelector('#lab-bench-board .field-board-title')
+                        ? rect('#lab-bench-board .field-board-title') : null,
+                    scopeTitle: rect('#lab-scope-header .lab-scope-title-row'),
+                    documentWidth: document.documentElement.scrollWidth, viewportWidth: window.innerWidth,
+                    controlsWidth: document.querySelector('#lab-scope-controls').clientWidth,
+                    controlsScrollWidth: document.querySelector('#lab-scope-controls').scrollWidth,
+                };
+            }""")
+            print(f"scope viewport={width}: {geometry}")
+            assert geometry["sameLegend"]
+            expect(cursor).to_have_attribute("aria-pressed", "true")
+            assert geometry["documentWidth"] <= geometry["viewportWidth"]
+            assert geometry["controlsScrollWidth"] <= geometry["controlsWidth"] + 1
+            legend, stage = geometry["legend"], geometry["stage"]
+            channels = geometry["channels"]
+            if geometry["scopeWidth"] >= 760:
+                seen_modes.add("wide")
+                assert legend["right"] <= stage["left"] + 1
+                assert 235 <= legend["width"] <= 245
+                assert geometry["waveWidth"] <= geometry["scopeWidth"] - 240
+                assert abs(geometry["waveWidth"] - geometry["stageContent"]) <= 4
+            else:
+                seen_modes.add("narrow")
+                assert legend["bottom"] <= stage["top"] + 1
+                handle = page.locator("#lab-scope-height-resize")
+                if width == 1400 and handle.is_visible():
+                    before_legend_h = legend["bottom"] - legend["top"]
+                    before_scope_h = scope.bounding_box()["height"]
+                    handle.focus()
+                    handle.press("End")
+                    page.wait_for_function(
+                        "height => document.querySelector('#lab-scope').getBoundingClientRect().height > height + 10",
+                        arg=before_scope_h,
+                    )
+                    after_scope_h = scope.bounding_box()["height"]
+                    after_legend_h = page.locator("#lab-legend").bounding_box()["height"]
+                    print(f"scope resize: {before_scope_h} -> {after_scope_h}; "
+                          f"legend: {before_legend_h} -> {after_legend_h}")
+                    assert abs(after_legend_h - before_legend_h) <= 2
+                    handle.dblclick()
+                    page.wait_for_function(
+                        "height => Math.abs(document.querySelector('#lab-scope').getBoundingClientRect().height - height) <= 2",
+                        arg=before_scope_h,
+                    )
+                    if page.locator("#lab-bench-grid").count():
+                        assert page.evaluate("""() => !('lab-scope-height-resize:row' in
+                            JSON.parse(localStorage.getItem('trace-panel-sizes') || '{}'))""")
+                if len(channels) >= 2:
+                    first, second = channels[:2]
+                    if geometry["scopeWidth"] < 500:
+                        assert second["top"] >= first["bottom"] - 1
+                    else:
+                        assert abs(first["top"] - second["top"]) <= 1 and second["left"] > first["left"]
+                if width == 1400 and geometry["title"]:
+                    assert abs(geometry["scopeTitle"]["bottom"] - geometry["title"]["bottom"]) <= 2
+            if width == 1400 and geometry["title"]:
+                assert geometry["scopeWidth"] < 760
+            if width == 390:
+                expect(page.locator("#lab-channel-grid .lab-channel-remove").first).to_be_visible()
+            if 500 <= geometry["scopeWidth"] < 600:
+                expect(page.locator("#lab-channel-grid .lab-channel-remove").first).to_be_hidden()
+        assert seen_modes == {"narrow", "wide"}
+        assert scope.is_visible()
+    finally:
+        if cursor.get_attribute("aria-pressed") == "true":
+            cursor.click()
+        page.set_viewport_size(original)
+        page.evaluate("delete window.smokeScopeLegend")
+
+
 def exercise_bench_layout(page: Page) -> None:
     """A waveform and its calculated places follow the available results width."""
     original = page.viewport_size
@@ -1334,6 +1475,7 @@ def exercise_bench_layout(page: Page) -> None:
     try:
         if page.locator("#inspector").count():
             close_inspector(page)
+        exercise_scope_layout(page)
         for width in (1400, 2000, 850, 390):
             page.set_viewport_size({"width": width, "height": 900})
             page.wait_for_function(

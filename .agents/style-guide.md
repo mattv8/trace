@@ -67,6 +67,15 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#lab-firmware-evidence`, `#lab-firmware-records`, `#lab-firmware-bench`,
   `#lab-firmware-instrument`, `#lab-firmware-idle`, `#lab-circuit-sidebar`, `#lab-result-header`,
   `#lab-firmware-devices`, `#firmware-run-columns`.
+- Scope hooks: `#lab-scope-header`, `#lab-scope-tools`, `#lab-scope-controls`, `#lab-scope-body`
+  (`[data-has-legend]`), `#lab-scope-stage`, `#lab-channel-grid`, and `#lab-signal-group`
+  (`[data-open]`). Readout rows use `[data-lab-position]` and `[data-has-direction]`.
+- The named `lab-scope` container uses a 240px docked left channel rail at 760px and wider;
+  600–759px uses a two-column instrument deck above the chart. At 500–599px the deck stays
+  two-column, hides `.lab-channel-remove`, and visually clips `.lab-trigger-prefix`. Below 500px
+  it becomes one column with two-row controls. Coarse pointers use 44px touch targets, hide
+  `.lab-channel-remove` at 500–759px, and wrap controls below 700px. The 45px title strip
+  matches `#lab-bench-board .field-board-title`.
 - Route hooks: `#route-details`, `#route-supply-details`, `#route-return-details`, `[data-route-rule]`, `[data-route-summary]`, `[data-route-action]`,
   `[data-route-highlight]`, `[data-route-halo]`, `[data-route-via]`,
   `[data-route-endpoint]` and `[data-route-outline]`.
@@ -666,8 +675,10 @@ button for its form.
   checks. Backends, package steps and blockers are `.record-row`, with a badge close to the name.
   The Lab models table is `.data-table`; "Not modeled" is a neutral badge. `#lab-stress-advisories-table` reuses the
   `.lab-checks-*` classes and is always labelled as calculated from simulated waveforms, never a measurement or rating.
-- Key and value pairs: `.kv` on a `dl`, with `overflow-wrap: anywhere`. `.lab-cursor-row` is a local subgrid row
-  inside `#lab-cursor-values`; `.lab-cursor-row[data-board-linked='true']` gates hover fill to linked rows. It does not alter `.kv`.
+- Key and value pairs: `.kv` on a `dl`, with `overflow-wrap: anywhere`. `.lab-cursor-values` lays out
+  `.lab-cursor-row` items in a compact grid of `minmax(min(100%, 230px), 1fr)` columns, with full-width
+  `[data-lab-position]` and `[data-has-direction="true"]` rows. Hover fill is gated to
+  `[data-board-linked='true']`; this does not alter `.kv`.
 - System notes render headings as `h4` (levels 1 and 2) and `h5` (deeper levels); Notes shows the same headings as
   bold paragraphs.
 - Filters: base fields at 220px (full width at 719px or less), or a `.segmented` group.

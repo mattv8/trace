@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState, type CSSProperties } from 'react'
 import { boardHintProps, type BoardHint, type BoardHintStore } from './boardHint'
 import { flushSync } from 'react-dom'
 import { Icon } from './EditorShell'
@@ -87,48 +87,52 @@ export function ScopeChannels({ traceMeta, setup, onSetup, offersFor, others, on
     heir?.focus()
   }
   return <>
-    <div id="lab-legend" className="toolbar" role="group" aria-label="Trace visibility" data-beside-board={isBesideBoard || undefined}>
-      {setup.channels.map(channel => {
-        const { number, label, shown, trace } = channel
-        const signal = signals.find(item => item.number === number)
-        const bandwidth = setup.settings[trace]?.bandwidthHz
-        const focusProps = boardHintProps(hintStore, () => hintOf?.(trace, number) ?? null, { focusable: true, trackRef })
-        const onFocus = 'onFocus' in focusProps ? focusProps.onFocus : undefined
-        const onBlur = 'onBlur' in focusProps ? focusProps.onBlur : undefined
-        const direction = traceMeta?.[signal?.name ?? trace]?.direction
-        const directionId = `${directionPrefix}-channel-${number}`
-        const buttonLabel = `${shown ? 'Hide' : 'Show'} ${label}${direction ? `. ${direction}` : ''}`
-        return <span key={number} className="lab-channel" data-lab-channel={number} {...boardHintProps(hintStore, () => hintOf?.(trace, number) ?? null, { trackRef })}>
-          <button type="button" className="lab-channel-name" data-channel-trace={trace} aria-pressed={shown} title={buttonLabel} aria-describedby={direction ? directionId : undefined} onFocus={onFocus} onBlur={onBlur} onClick={() => onSetup(toggleChannel(setup, number))}>
-            <b style={{ color: channelColor(number) }}>{number}</b>{' '}<span>{label}</span></button>
-          {direction && <span id={directionId} className="sr-only">{direction}</span>}
-          {bandwidth && <span className="badge" data-status="neutral" data-variant="tag">{formatSi(bandwidth, 'Hz')}</span>}
-          {shown ? <ChannelState status={stateOf(channel)} label={label} onRetry={() => onRetry(trace)} /> : <span className="muted lab-channel-value">Hidden</span>}
-          {signal && <CursorValue signal={signal} clock={clock} whole={whole} units={units} />}
-          <button type="button" className="icon-btn" popoverTarget="lab-channel-settings" aria-label={`Settings for channel ${number}`} title={`Settings for channel ${number}`}
-            onClick={() => flushSync(() => setOpened(number))}><Icon name="Chevron" /></button>
-          <button type="button" className="icon-btn" aria-label={`Remove channel ${number}`} title={`Remove channel ${number}`} onClick={() => remove(number)}><Icon name="Close" /></button>
-        </span>
-      })}
+    <div id="lab-legend" className="lab-legend" role="group" aria-label="Trace visibility" data-beside-board={isBesideBoard || undefined}>
+      <div id="lab-channel-grid" className="lab-channel-grid">
+        {setup.channels.map(channel => {
+          const { number, label, shown, trace } = channel
+          const signal = signals.find(item => item.number === number)
+          const bandwidth = setup.settings[trace]?.bandwidthHz
+          const focusProps = boardHintProps(hintStore, () => hintOf?.(trace, number) ?? null, { focusable: true, trackRef })
+          const onFocus = 'onFocus' in focusProps ? focusProps.onFocus : undefined
+          const onBlur = 'onBlur' in focusProps ? focusProps.onBlur : undefined
+          const direction = traceMeta?.[signal?.name ?? trace]?.direction
+          const directionId = `${directionPrefix}-channel-${number}`
+          const buttonLabel = `${shown ? 'Hide' : 'Show'} ${label}${direction ? `. ${direction}` : ''}`
+          return <span key={number} className="lab-channel" data-lab-channel={number} {...boardHintProps(hintStore, () => hintOf?.(trace, number) ?? null, { trackRef })}>
+            <button type="button" className="lab-channel-name" data-channel-trace={trace} aria-pressed={shown} title={buttonLabel} aria-describedby={direction ? directionId : undefined} onFocus={onFocus} onBlur={onBlur} onClick={() => onSetup(toggleChannel(setup, number))}>
+              <b className="lab-channel-number" style={{ '--channel-color': channelColor(number) } as CSSProperties}>{number}</b>{' '}<span>{label}</span></button>
+            {direction && <span id={directionId} className="sr-only">{direction}</span>}
+            <span className="lab-channel-reading">
+            {bandwidth && <span className="badge" data-status="neutral" data-variant="tag">{formatSi(bandwidth, 'Hz')}</span>}
+            {shown ? <ChannelState status={stateOf(channel)} label={label} onRetry={() => onRetry(trace)} /> : <span className="muted lab-channel-value">Hidden</span>}
+            {signal && <CursorValue signal={signal} clock={clock} whole={whole} units={units} />}
+            </span>
+            <button type="button" className="icon-btn lab-channel-settings" popoverTarget="lab-channel-settings" aria-label={`Settings for channel ${number}`} title={`Settings for channel ${number}`}
+              onClick={() => flushSync(() => setOpened(number))}><Icon name="Chevron" /></button>
+            <button type="button" className="icon-btn lab-channel-remove" aria-label={`Remove channel ${number}`} title={`Remove channel ${number}`} onClick={() => remove(number)}><Icon name="Close" /></button>
+          </span>
+        })}
+        {hint && <span className="muted lab-channel-hint">{hint}</span>}
+      </div>
       <div className="lab-legend-others" data-lab-signal-controls>
-        <button id="lab-channel-add" type="button" className="btn" data-variant="ghost" popoverTarget="lab-channel-list"><Icon name="Plus" />Add channel</button>
-        <span id="lab-signal-group" className="lab-signal-group">
+        <button id="lab-channel-add" type="button" className="btn lab-legend-action" data-variant="ghost" popoverTarget="lab-channel-list"><Icon name="Plus" />Add channel</button>
+        {buttons.label && <button id="lab-more-signals" type="button" className="btn lab-legend-action lab-more-signals" data-variant="ghost" aria-expanded={moreSignals} aria-controls="lab-signal-group" onClick={() => setMoreSignals(!moreSignals)}>
+          <Icon name="Chevron" /><span>{buttons.label}</span>
+        </button>}
+        <span id="lab-signal-group" className="lab-signal-group" data-open={moreSignals || undefined}>
         {buttons.traces.map(trace => {
           const isShown = setup.others.includes(trace.name)
           const { color, shape } = otherStyle(traces, trace.name)
           const direction = traceMeta?.[trace.name]?.direction
           const label = direction ? `${trace.name}. ${direction}` : undefined
           const directionId = `${directionPrefix}-signal-${encodeURIComponent(trace.name)}`
-          return <span key={trace.name}><button className="btn lab-legend-button" data-variant="secondary" type="button" aria-pressed={isShown} title={label} aria-describedby={direction ? directionId : undefined} onClick={event => press(trace, event.currentTarget)}>
+          return <span key={trace.name}><button className="btn lab-legend-button" data-variant="ghost" type="button" aria-pressed={isShown} title={label} aria-describedby={direction ? directionId : undefined} onClick={event => press(trace, event.currentTarget)}>
             <svg aria-hidden="true" width="24" height="12"><line x1="0" x2="24" y1="6" y2="6" style={{ stroke: color }} strokeWidth="2" /><SignalMark signal={{ number: null, color, shape }} x={12} y={6} /></svg>
-            {trace.name}
+            <span className="lab-signal-name">{trace.name}</span>
           </button>{direction && <span id={directionId} className="sr-only">{direction}</span>}</span>
         })}
         </span>
-        {buttons.label && <button id="lab-more-signals" type="button" className="btn" data-variant="secondary" aria-expanded={moreSignals} aria-controls="lab-signal-group" onClick={() => setMoreSignals(!moreSignals)}>
-          {buttons.label}<Icon name="Chevron" />
-        </button>}
-        {hint && <span className="muted">{hint}</span>}
       </div>
     </div>
     <AddChannel setup={setup} offersFor={offersFor} pads={pads} onSetup={onSetup} hintStore={hintStore} hintOf={hintOf} />
