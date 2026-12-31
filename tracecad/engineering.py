@@ -98,6 +98,8 @@ FOOTPRINT_PREFIX = "footprint-"
 ASSEMBLY_MASK_PREFIX = "assembly-mask-"
 ASSEMBLY_HOLES_PREFIX = "assembly-holes-"
 ASSEMBLY_EXPORT_PREFIX = "assembly-export-"
+PAD_SPACING_PREFIX = "pad-spacing-"
+PAD_SPACING_CODE = "pcbway_pad_spacing"
 REVIEW_CODES = frozenset({"wiring_rule", "physical_only_evidence", "unverified_assumptions", "no_validation_profile"})
 
 
@@ -112,6 +114,7 @@ def settled_by(finding: dict) -> str | None:
     ref = finding.get("ref")
     assembly_prefix = {
         "mask_web_narrow": ASSEMBLY_MASK_PREFIX,
+        PAD_SPACING_CODE: PAD_SPACING_PREFIX,
         "thermal_holes_under_paste": ASSEMBLY_HOLES_PREFIX,
         "assembly_export_mismatch": ASSEMBLY_EXPORT_PREFIX,
     }.get(finding.get("code"))
@@ -129,7 +132,8 @@ def accepted_records(design: dict) -> set[str]:
         if entry.get("status") == "resolved"
         and isinstance(entry.get("source"), str) and entry["source"].strip()
         and (not (str(entry.get("id", "")).startswith((OVERHANG_PREFIX, ASSEMBLY_MASK_PREFIX,
-                                                        ASSEMBLY_HOLES_PREFIX, ASSEMBLY_EXPORT_PREFIX))
+                                                        ASSEMBLY_HOLES_PREFIX, ASSEMBLY_EXPORT_PREFIX,
+                                                        PAD_SPACING_PREFIX))
                   or entry.get("id") == RELEASE_COVERAGE_REVIEW_ID)
              or (entry.get("category") == "decision" and isinstance(entry.get("text"), str) and entry["text"].strip()))
     }
@@ -157,6 +161,7 @@ def built_in_review(identifier: str) -> BuiltInReview | None:
     if identifier == RELEASE_COVERAGE_REVIEW_ID:
         return BuiltInReview("Release simulation coverage changed", ("decision",))
     for prefix, label in (
+        (PAD_SPACING_PREFIX, "Pad spacing for a solder mask bridge"),
         (ASSEMBLY_MASK_PREFIX, "Solder mask web confirmation"),
         (ASSEMBLY_HOLES_PREFIX, "Plated footprint holes beneath solder paste"),
         (ASSEMBLY_EXPORT_PREFIX, "Assembly export verification"),

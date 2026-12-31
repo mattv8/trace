@@ -1603,6 +1603,52 @@ def test_invalid_target_is_named_before_a_stale_revision(tmp_path):
         fabrication.save_target(store, Jobs(store), "garage-test", stale, "pcbway", "assembly")
 
 
+@pytest.mark.parametrize("first_article_release,record,status", [
+    (False, None, "eligible"), (True, None, "blocked"), (True, "assembly-mask-u1", "blocked"),
+    (True, "pad-spacing-u1", "eligible"),
+])
+def test_pad_spacing_is_advice_for_production_and_a_decision_for_a_first_article(
+        tmp_path, monkeypatch, first_article_release, record, status):
+    from tracecad import first_article, manufacturing
+
+    directory, design = make_directory(tmp_path, fabrication={"profile": "pcbway", "scope": "assembly"})
+    if record:
+        design["evidence"].append({"id": record, "category": "decision", "status": "resolved",
+                                   "text": "PCBWay keeps the bridge", "source": "PCBWay quote"})
+    write_artifacts(directory, design)
+    report = fabrication._read_json(directory / "simulation.json")
+    monkeypatch.setattr("tracecad.qualification.simulate", lambda *args, **kwargs: report)
+    approval = ({**first_article.proposal(design, REVISION, {}), "approved_by": "owner", "approved_at": "today"}
+                if first_article_release else None)
+    finding = {"severity": "warning", "code": "pcbway_pad_spacing", "ref": "U1", "evidence": "pad-spacing-u1",
+               "message": "Pads too close"}
+    gate = manufacturing.qualify(directory, design, REVISION, [finding], first_article=approval)
+    assert gate["status"] == status
+    assert [row["code"] for row in gate["advisories"]].count("pcbway_pad_spacing") == (status == "eligible")
+    assert [row["code"] for row in gate["blockers"]] == (["pcbway_pad_spacing"] if status == "blocked" else [])
+
+
+def test_pcbway_checklist_and_warning_gate():
+    design = make_design(fabrication={"profile": "pcbway", "scope": "assembly"})
+    assert fabrication.target_of(design) == {
+        "profile": "pcbway", "scope": "assembly", "vendor": None, "is_default": False,
+    }
+    checklist = fabrication._checklist(design, REVISION, [])
+    assert "- PCBWay process: Not decided" in checklist
+    assert "- Outer copper: Not decided" in checklist
+    assert "- Solder mask color: Not decided" in checklist
+    design["fabrication"]["pcbway"] = {"process": "standard", "outer_copper_oz": 1, "solder_mask_color": "black"}
+    checklist = fabrication._checklist(design, REVISION, [])
+    assert "- PCBWay process: Standard PCB" in checklist
+    assert "- Outer copper: 1 oz" in checklist
+    assert "- Solder mask color: Black" in checklist
+    finding = {"severity": "warning", "code": "pcbway_pad_spacing", "ref": "U1", "evidence": "pad-spacing-u1",
+               "message": "Pads too close"}
+    assert fabrication._finding_reasons([finding], set(), automatic=True) == []
+    assert fabrication._finding_reasons([finding], set())
+    assert fabrication._finding_reasons([finding], {"pad-spacing-u1"}) == []
+
+
 @pytest.mark.parametrize(("profile", "scope", "width", "blocked"), [
     ("jlcpcb", "assembly", 9.0, True),
     ("jlcpcb", "assembly", 10.0, False),

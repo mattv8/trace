@@ -23,8 +23,11 @@ from shapely.geometry import Polygon, box
 
 from . import routed_paths
 from .assembly_checks import assembly_findings
+from .engineering import PAD_SPACING_CODE
+from .fabrication import target_of
 from .kicad_libraries import prepare_libraries
 from .manufacturing import qualify
+from .pad_spacing import pad_spacing_findings
 from .sim import host
 from .sim.parasitics.board_check import board_findings
 from .sim.parity import board_parity, manufacturing_parity
@@ -735,6 +738,9 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
             elif kind == "manufacturing" and job.board_filled:
                 job.manufacturing(layers)
                 job.findings.extend(assembly_findings(design, board_path, artifacts))
+                # The findings stored with the revision came in with generation_findings.
+                job.findings = [row for row in job.findings if row.get("code") != PAD_SPACING_CODE]
+                job.findings.extend(pad_spacing_findings(design, board_path))
                 if job.failed and not any(item.get("severity") == "error" for item in job.findings):
                     job.findings.append(_finding("error", "job_failed", "Native manufacturing job failed"))
                 kwargs = {"firmware": firmware}
@@ -750,8 +756,13 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
             status = "failed" if job.failed else "partial" if job.findings else "ready"
             # Optional: advisory warnings about assembly and simulated copper change neither the status nor any file.
             advisory = assembly_findings(design, board_path, None) if kind == "checks" and job.board_filled and not job.failed else []
+            if kind == "checks" and job.board_filled:
+                # This one does not depend on the DRC, so it also stands beside its errors.
+                advisory.extend(pad_spacing_findings(design, board_path))
             copper = board_findings(design, work / "board.kicad_pcb") if job.board_filled and not job.failed else []
             result = {"status": status, "findings": [*job.findings, *advisory, *copper]}
+            if kind in {"checks", "manufacturing"} and job.board_filled and target_of(design)["profile"] == "pcbway":
+                result["pad_spacing_checked"] = True
             if job.termination is not None:
                 result["termination"] = job.termination
             if routed is not None:

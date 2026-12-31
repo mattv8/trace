@@ -32,6 +32,7 @@ from .multilayer import (
     VIA_DRILL_MM,
     VIA_RADIUS_MM,
 )
+from .pad_spacing import pad_spacing_findings
 from .pcb import write_board
 from .pcbway_mask import CopperWeight, MaskColor, Process
 from .pin_roles import PinRoles
@@ -596,6 +597,7 @@ def _generate(design: Design, dest: Path, earlier_no_connects, *, strict_routing
         data["routing"]["fingerprint"] = board.restamped
     (dest / "design.json").write_text(json.dumps(data, indent=2) + "\n")
     findings = board.findings
+    findings.extend(pad_spacing_findings(data, dest / "board.kicad_pcb"))
     if design.enclosure:
         from .enclosure import report
 

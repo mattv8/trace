@@ -629,7 +629,8 @@ def _finding_reasons(findings: list[dict], resolved: set[str], *, automatic: boo
                 code.startswith("open_") or code in SIMULATION_FINDINGS or code in {
                     WARNING_ONLY_CODE, "generic_symbols", "unlisted_pads", "footprint_review", "pin_driver_uncertain",
                     "unverified_assumptions", "no_validation_profile", "courtyard_overhang",
-                    "mask_web_narrow", "thermal_holes_under_paste", "manufacturing_blocked", "failed_measurement",
+                    "mask_web_narrow", engineering.PAD_SPACING_CODE, "thermal_holes_under_paste",
+                    "manufacturing_blocked", "failed_measurement",
                 }
             ):
                 continue

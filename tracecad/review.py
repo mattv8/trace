@@ -20,7 +20,7 @@ PROBLEMS = frozenset({"kicad_unavailable", "kicad_command_failed", "missing_outp
 FINISHED = frozenset({"ready", "partial", "failed"})
 CHECK = "finding:"
 MAX_VIOLATIONS = 50
-SHOWN_KEYS = ("severity", "code", "message", "ref", "rule_id", "routed_path", "benches")
+SHOWN_KEYS = ("severity", "code", "message", "ref", "rule_id", "routed_path", "benches", "pad_spacing")
 
 
 def _time(job: dict | None) -> str | None:
@@ -147,6 +147,12 @@ def _job_findings(project: dict, job: dict | None, violations: list[dict]) -> li
         else:
             findings.append(dict(row))
     return findings
+
+
+def _pad_spacing_findings(project: dict, jobs: list[dict]) -> list[dict]:
+    """The result of the latest job that checked pad spacing, also when it found nothing; else what the revision stored."""
+    checked = next((job for job in jobs if job.get("pad_spacing_checked")), project)
+    return [dict(row) for row in checked["findings"] if row.get("code") == engineering.PAD_SPACING_CODE]
 
 
 def _owners(finding: dict, rules: list[engineering.RuleState]) -> list[str]:
@@ -385,6 +391,10 @@ def _package(store, name: str, revision: str, job: dict | None, items: list[dict
                     for finding in item["findings"] if not finding["accepted"])
     shown.update(_key(finding) for finding in violations)
     for blocker in gate.get("blockers", []):
+        if blocker.get("code") == engineering.PAD_SPACING_CODE and engineering.settled_by(
+            {"severity": "warning", **blocker}
+        ) in open_ids:
+            continue
         if "release_decisions" not in gate and blocker.get("step") == "checks":
             key = _key(blocker)
             if shown[key]:
@@ -410,6 +420,8 @@ def read(store, jobs, name: str, revision: str | None = None) -> dict:
     manufacturing = next((job for job in same_revision if job.get("kind") == "manufacturing"), None)
     kicad, violations = _kicad(jobs, name, finished)
     findings = _stored_findings(project) + _job_findings(project, finished, violations)
+    findings = [row for row in findings if row.get("code") != engineering.PAD_SPACING_CODE]
+    findings.extend(_pad_spacing_findings(project, same_revision))
     manufacturing = jobs.get(name, manufacturing["id"]) if manufacturing else None
     gate = _gate(manufacturing) if manufacturing and manufacturing.get("status") in FINISHED else None
     histories, complete = evidence_history.resolutions(store.designs(name, revision))

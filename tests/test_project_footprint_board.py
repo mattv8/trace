@@ -51,6 +51,26 @@ def test_board_uses_project_geometry(tmp_path):
                and node[1] == "Project:part" for node in board)
 
 
+def test_sot666_pad_spacing_on_generated_board(tmp_path):
+    from tracecad.pad_spacing import pad_spacing_findings
+
+    data = design()
+    data["fabrication"] = {"profile": "pcbway", "pcbway": {
+        "process": "standard", "outer_copper_oz": 1, "solder_mask_color": "black"}}
+    data["components"][0].update(rotation=90, pins={str(i): f"N{i}" for i in range(1, 7)})
+    data["project_footprints"]["part"]["pads"] = [
+        {"number": str(i + 1), "x": -0.8 if i < 3 else 0.8, "y": (i % 3 - 1) * 0.5,
+         "width": 0.99, "height": 0.30, "shape": "roundrect", "roundrect_rratio": 0.25}
+        for i in range(6)
+    ]
+    path = tmp_path / "board.kicad_pcb"
+    write_board(data, path)
+    finding = pad_spacing_findings(data, path)[0]
+    assert finding["ref"] == "R1"
+    assert len(finding["pad_spacing"]["pairs"]) == 4
+    assert {pair["gap_mm"] for pair in finding["pad_spacing"]["pairs"]} == {0.2}
+
+
 def test_roundrect_rotated_placement_roundtrip(tmp_path):
     from tracecad import board_import
 
