@@ -52,6 +52,10 @@ An unavailable run has no usable measurements. `CONVERGENCE: Timestep too
 small` means ngspice stopped before it could solve the transient. Even if it
 wrote samples, Lab returns no waveform or checks for that run. For a completed
 run, checks use the full solver waveform; the chart may show fewer points.
+A long record keeps 2,000 samples evenly spaced by row number, and when the report
+size allows it, the lowest and highest sample of each trace in up to 1,500 stretches.
+Very dense signals can still be simplified. Stored results keep the samples
+they have.
 
 ## Stored results
 

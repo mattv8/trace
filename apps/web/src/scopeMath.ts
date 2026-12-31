@@ -4,7 +4,7 @@ export type ScopeWindow = [from: number, to: number]
 export type TriggerEdge = 'rising' | 'falling'
 
 const BLOCK = 64
-const MAX_RAW_SAMPLES_PER_COLUMN = 4
+export const MAX_RAW_SAMPLES_PER_COLUMN = 4
 /** A signal that moves less than this share of its size is constant: the rest is the simulator's rounding. */
 const FLAT_SHARE = 1e-6
 const LEVEL_BINS = 256
@@ -51,7 +51,7 @@ export function valueAt(x: Series, y: Series, at: number): number | null {
   return after < x.length ? between(x, y, after - 1, at) : null
 }
 
-type Extremes = { low: Float64Array; high: Float64Array }
+type Extremes = { low: Float64Array; high: Float64Array; lowIndex: Uint32Array; highIndex: Uint32Array }
 const extremesOfRecord = new WeakMap<object, Extremes>()
 
 /** Lowest and highest value of every 64 samples, kept with the record, so that a redraw need not read each sample again. */
@@ -59,14 +59,14 @@ function blockExtremes(y: Series): Extremes {
   const known = extremesOfRecord.get(y)
   if (known) return known
   const count = Math.floor(y.length / BLOCK)
-  const extremes = { low: new Float64Array(count), high: new Float64Array(count) }
+  const extremes = { low: new Float64Array(count), high: new Float64Array(count), lowIndex: new Uint32Array(count), highIndex: new Uint32Array(count) }
   for (let block = 0; block < count; block++) {
     let low = Infinity
     let high = -Infinity
     for (let index = block * BLOCK; index < (block + 1) * BLOCK; index++) {
       const value = y[index]
-      if (value < low) low = value
-      if (value > high) high = value
+      if (value < low) { low = value; extremes.lowIndex[block] = index }
+      if (value > high) { high = value; extremes.highIndex[block] = index }
     }
     extremes.low[block] = low
     extremes.high[block] = high
@@ -78,8 +78,8 @@ function blockExtremes(y: Series): Extremes {
 export type Outline = { x: number[]; y: number[]; low: number; high: number }
 
 /**
- * The line of a record at a given width. A column with few samples keeps all of them; a full one becomes first, lowest, highest and
- * last sample, so no spike is lost at any zoom. The record must not change after the first call.
+ * Whole axis-aligned columns keep all sparse samples or the first, lowest, highest and last dense samples at their own positions.
+ * The range covers only the visible window. The record must not change after the first call.
  */
 export function outline(x: Series, y: Series, [from, to]: ScopeWindow, columns: number): Outline {
   const line: Outline = { x: [], y: [], low: Infinity, high: -Infinity }
@@ -89,56 +89,76 @@ export function outline(x: Series, y: Series, [from, to]: ScopeWindow, columns: 
     if (value < line.low) line.low = value
     if (value > line.high) line.high = value
   }
-  const end = upperBound(x, to)
-  let index = lowerBound(x, from)
-  if (index > 0 && index < x.length && x[index] > from) add(from, between(x, y, index - 1, from))
   if (!(to > from)) {
+    const end = upperBound(x, to)
+    let index = lowerBound(x, from)
+    if (index > 0 && index < x.length && x[index] > from) add(from, between(x, y, index - 1, from))
     for (; index < end; index++) add(x[index], y[index])
     return line
   }
+  if (!x.length || to < x[0] || from > x[x.length - 1]) return line
   const extremes = blockExtremes(y)
   const columnWidth = (to - from) / columns
+  const start = Math.floor(from / columnWidth) * columnWidth
+  const finish = Math.ceil(to / columnWidth) * columnWidth
+  const end = upperBound(x, finish)
+  let index = lowerBound(x, start)
+  if (index > 0 && index < x.length && x[index] > start) add(start, between(x, y, index - 1, start))
   while (index < end) {
-    const column = Math.min(columns - 1, Math.floor((x[index] - from) / columnWidth))
-    const next = column === columns - 1 ? end : Math.min(end, Math.max(index + 1, lowerBound(x, from + (column + 1) * columnWidth, index)))
+    const column = Math.floor(x[index] / columnWidth)
+    let low = index + 1
+    let high = end
+    while (low < high) {
+      const middle = (low + high) >>> 1
+      if (Math.floor(x[middle] / columnWidth) <= column) low = middle + 1
+      else high = middle
+    }
+    const next = low
     if (next - index <= MAX_RAW_SAMPLES_PER_COLUMN) {
       for (; index < next; index++) add(x[index], y[index])
       continue
     }
-    const [low, high] = rangeExtremes(y, extremes, index, next)
-    const middle = from + (column + 0.5) * columnWidth
-    const first = y[index]
-    const last = y[next - 1]
-    add(middle, first)
-    if (low !== high) {
-      add(middle, last < first ? high : low)
-      add(middle, last < first ? low : high)
-      add(middle, last)
+    const [, , lowIndex, highIndex] = rangeExtremes(y, extremes, index, next)
+    const selected = [index, lowIndex, highIndex, next - 1].sort((a, b) => a - b)
+    for (let part = 0; part < selected.length; part++) {
+      if (part === 0 || selected[part] !== selected[part - 1]) add(x[selected[part]], y[selected[part]])
     }
     index = next
   }
-  if (end > 0 && end < x.length && x[end - 1] < to) add(to, between(x, y, end - 1, to))
+  if (end > 0 && end < x.length && x[end - 1] < finish) add(finish, between(x, y, end - 1, finish))
+  const visibleStart = lowerBound(x, from)
+  const visibleEnd = upperBound(x, to)
+  ;[line.low, line.high] = rangeExtremes(y, extremes, visibleStart, visibleEnd)
+  for (const at of [from, to]) {
+    const value = valueAt(x, y, at)
+    if (value !== null) {
+      line.low = Math.min(line.low, value)
+      line.high = Math.max(line.high, value)
+    }
+  }
   return line
 }
 
-function rangeExtremes(y: Series, blocks: Extremes, from: number, to: number): [low: number, high: number] {
+function rangeExtremes(y: Series, blocks: Extremes, from: number, to: number): [low: number, high: number, lowIndex: number, highIndex: number] {
   let low = Infinity
   let high = -Infinity
+  let lowIndex = from
+  let highIndex = from
   let index = from
   while (index < to) {
     if (index % BLOCK === 0 && index + BLOCK <= to) {
       const block = index / BLOCK
-      if (blocks.low[block] < low) low = blocks.low[block]
-      if (blocks.high[block] > high) high = blocks.high[block]
+      if (blocks.low[block] < low) { low = blocks.low[block]; lowIndex = blocks.lowIndex[block] }
+      if (blocks.high[block] > high) { high = blocks.high[block]; highIndex = blocks.highIndex[block] }
       index += BLOCK
     } else {
       const value = y[index]
-      if (value < low) low = value
-      if (value > high) high = value
+      if (value < low) { low = value; lowIndex = index }
+      if (value > high) { high = value; highIndex = index }
       index += 1
     }
   }
-  return [low, high]
+  return [low, high, lowIndex, highIndex]
 }
 
 /** Where the signal crosses the level. After a hit it must first move back beyond the level by the hysteresis. */
@@ -187,7 +207,8 @@ function largestStep(x: Series, y: Series, { reach, direction }: { reach: number
 
 /** The lowest and the highest value of a whole record. */
 export function valueRange(y: Series): ScopeWindow {
-  return rangeExtremes(y, blockExtremes(y), 0, y.length)
+  const [low, high] = rangeExtremes(y, blockExtremes(y), 0, y.length)
+  return [low, high]
 }
 
 export type ScopeMeasurements = {

@@ -151,14 +151,17 @@ def test_unavailable_measurements_do_not_pass(case):
 
 
 def test_judge_integrates_samples_omitted_from_display():
-    x = [index * 1e-6 for index in range(4001)]
+    x = [index * 1e-6 for index in range(12001)]
     y = [0.0] * len(x)
-    y[1] = 0.2
+    # Row 2 is neither an even sample nor an extreme of the first stretch.
+    y[1:3] = [2.0, 1.0]
     wave = {"axis": "s", "x": x, "traces": [{"name": "i", "unit": "A", "values": y}]}
     bench = {"analysis": "tran", "assertions": [{"id": "a", "probe": "i", "metric": "positive_charge", "minimum": 0}]}
     verdict = judge(bench, {"models": {}}, wave)
-    assert max(verdict.wave["traces"][0]["values"]) == pytest.approx(0, abs=0)
-    assert verdict.checks[0]["value"] == pytest.approx(0.2e-6, abs=0)
+    assert x[2] not in verdict.wave["x"]
+    displayed = evaluate(bench, verdict.wave, [])[0]["value"]
+    assert displayed != pytest.approx(3e-6, abs=0)
+    assert verdict.checks[0]["value"] == pytest.approx(3e-6, abs=0)
 
 
 @pytest.mark.skipif(shutil.which("ngspice") is None, reason="ngspice unavailable")

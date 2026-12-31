@@ -1009,6 +1009,7 @@ def exercise_lab(page: Page, label: str) -> None:
     expect(page.locator('[data-lab-trace="LOCK LED current"]')).to_have_count(1)
     expect(page.locator('[data-lab-trace="LOCK contact"]')).to_have_count(1)
     exercise_more_signals(page)
+    exercise_scope_readings(page)
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     assert page.locator("#lab-panel").evaluate("el => el.scrollWidth <= el.clientWidth")
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-lab.png"))
@@ -1044,6 +1045,163 @@ def exercise_lab(page: Page, label: str) -> None:
     expect(page.locator("#lab-run-summary")).to_contain_text("Simulated")
     expect(page.locator("#lab-result-header #lab-limitations-list")).to_have_count(0)
     expect(details).to_be_hidden()
+
+
+def exercise_scope_readings(page: Page) -> None:
+    chart = page.locator("#lab-waveforms")
+    overlay = page.locator("[data-reading-of]")
+    chart.scroll_into_view_if_needed()
+    expect(chart.locator("[data-lab-trace][stroke-dasharray]")).to_have_count(0)
+    expect(page.locator("#lab-signal-group button [data-signal-mark]").first).to_be_attached()
+    if chart.locator('[data-lab-cursor="A"] line').get_attribute("data-pinned") == "true":
+        chart.click(position={"x": chart.bounding_box()["width"] / 3, "y": 40})
+    chart.hover(position={"x": chart.bounding_box()["width"] / 2, "y": 40})
+    expect(overlay).to_be_visible()
+    expect(page.locator("[data-lab-reading]").first).to_be_visible()
+    expect(page.locator("#lab-reading-time")).not_to_be_empty()
+    page.wait_for_function("""() => [...document.querySelectorAll('[data-reading-signal]')].some(value => {
+        const row = [...document.querySelectorAll('#lab-cursor-values [data-lab-signal]')]
+            .find(item => item.dataset.labSignal === value.dataset.readingSignal);
+        const text = value.querySelector('.lab-scope-reading-value')?.textContent;
+        return row && text && !text.includes(' to ') && text === row.querySelector('dd')?.textContent;
+    })""")
+    page.mouse.move(0, 0)
+    expect(overlay).to_be_hidden()
+    if page.viewport_size["width"] == 390:
+        open_inspector(page)
+    chart.hover(position={"x": chart.bounding_box()["width"] / 2, "y": 40})
+    expect(overlay).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(overlay).to_be_hidden()
+    if page.viewport_size["width"] == 390:
+        expect(page.locator("#inspector")).to_be_visible()
+        close_inspector(page)
+    field = page.locator('[data-lab-field="voltage"] input')
+    field.focus()
+    field.evaluate("""el => {
+        window.smokeFieldEscape = false;
+        el.addEventListener('keydown', event => {
+            if (event.key === 'Escape') window.smokeFieldEscape = true;
+        }, {once: true});
+    }""")
+    chart.hover(position={"x": chart.bounding_box()["width"] / 2, "y": 40})
+    expect(overlay).to_be_visible()
+    expect(field).to_be_focused()
+    page.keyboard.press("Escape")
+    assert page.evaluate("window.smokeFieldEscape")
+    chart.focus()
+    chart.press("ArrowRight")
+    expect(page.locator('[data-reading-of="A"]')).to_be_visible()
+    exercise_scope_gestures(page)
+    exercise_scope_edges(page)
+    chart.press("End")
+
+
+def exercise_scope_gestures(page: Page) -> None:
+    chart = page.locator("#lab-waveforms")
+    chart.press("Home")
+    page.get_by_role("button", name="Less time per division").click()
+    chart.scroll_into_view_if_needed()
+    box = chart.bounding_box()
+    x, y = box["x"] + box["width"] * 0.7, box["y"] + 40
+    page.mouse.move(x, y)
+    ticks = chart.locator(":scope > text")
+    before = ticks.first.text_content()
+    page.mouse.wheel(0, 120)
+    page.wait_for_function("""() => new Promise(resolve => setTimeout(resolve, 250))""")
+    assert ticks.first.text_content() == before
+    chart.scroll_into_view_if_needed()
+    box = chart.bounding_box()
+    x, y = box["x"] + box["width"] * 0.7, box["y"] + 40
+    page.mouse.move(x, y)
+    page.keyboard.down("Shift")
+    page.mouse.wheel(0, 120)
+    page.keyboard.up("Shift")
+    expect(ticks.first).not_to_have_text(before)
+    page.evaluate("""() => {
+        window.scopeLabels = [];
+        const labels = () => [...document.querySelectorAll('#lab-waveforms [data-lab-lane]')]
+            .map(lane => [...lane.querySelectorAll(':scope > text')].map(text => text.textContent).join('|'));
+        window.scopeLabels.push(labels());
+        window.scopeObserver = new MutationObserver(() => window.scopeLabels.push(labels()));
+        window.scopeObserver.observe(document.querySelector('#lab-waveforms'), {subtree: true, childList: true, characterData: true});
+    }""")
+    page.mouse.move(x, y)
+    page.mouse.down()
+    for step in range(1, 9):
+        page.mouse.move(x - step * 12, y)
+        expect(page.locator("[data-reading-of]")).to_be_hidden()
+    changes = page.evaluate("""() => {
+        window.scopeObserver.disconnect();
+        return window.scopeLabels[0].map((_, i) =>
+            window.scopeLabels.slice(1).reduce((count, row, n) =>
+                count + (row[i] !== window.scopeLabels[n][i] ? 1 : 0), 0));
+    }""")
+    page.mouse.up()
+    assert all(count <= 1 for count in changes), changes
+    page.get_by_role("button", name="Whole run").click()
+
+
+def exercise_scope_edges(page: Page) -> None:
+    original = page.viewport_size
+    try:
+        page.set_viewport_size({"width": 390, "height": 844})
+        chart = page.locator("#lab-waveforms")
+        page.wait_for_function("""() => {
+            const plot = document.querySelector('#lab-scope-plot');
+            const wave = document.querySelector('#lab-waveforms');
+            return Math.abs(wave.viewBox.baseVal.width - plot.clientWidth) <= 1;
+        }""")
+        chart.scroll_into_view_if_needed()
+        box = chart.bounding_box()
+        for fraction in (0.02, 0.98):
+            page.mouse.move(box["x"] + box["width"] * fraction, box["y"] + 40)
+            expect(page.locator("[data-lab-reading]").first).to_be_visible()
+            assert page.evaluate("""() => {
+                const plot = document.querySelector('#lab-scope-plot').getBoundingClientRect();
+                return document.documentElement.scrollWidth <= innerWidth &&
+                    [...document.querySelectorAll('[data-lab-reading]')].every(card => {
+                        const rect = card.getBoundingClientRect();
+                        return rect.left >= plot.left - 1 && rect.right <= plot.right + 1;
+                    });
+            }""")
+    finally:
+        page.set_viewport_size(original)
+
+
+def exercise_board_reading(page: Page) -> None:
+    chart = page.locator("#lab-waveforms")
+    if chart.get_attribute("data-zoomed") == "true":
+        page.get_by_role("button", name="Whole run").click()
+    chart.press("Home")
+    chart.scroll_into_view_if_needed()
+    cursor = page.locator('[data-lab-cursor="A"]')
+    board_time = page.locator("#lab-bench-board #field-time")
+    before_cursor = cursor.get_attribute("transform")
+    before_time = board_time.input_value()
+    box = chart.bounding_box()
+    x, y = box["x"] + box["width"] * 0.8, box["y"] + 40
+    page.mouse.move(x, y)
+    expect(page.locator('[data-reading-of="pointer"]')).to_be_visible()
+    assert cursor.get_attribute("transform") == before_cursor
+    assert board_time.input_value() == before_time
+    page.mouse.click(x, y)
+    expect(cursor).not_to_have_attribute("transform", before_cursor)
+    before_cursor = cursor.get_attribute("transform")
+    before_time = board_time.input_value()
+    page.mouse.move(x, y)
+    page.mouse.down()
+    for step in range(1, 9):
+        page.mouse.move(x - box["width"] * 0.6 * step / 8, y)
+    expect(cursor).not_to_have_attribute("transform", before_cursor)
+    expect(board_time).not_to_have_value(before_time)
+    page.mouse.up()
+    before_cursor = cursor.get_attribute("transform")
+    before_time = board_time.input_value()
+    page.mouse.move(box["x"] + box["width"] * 0.6, y)
+    expect(page.locator('[data-reading-of="pointer"]')).to_be_visible()
+    assert cursor.get_attribute("transform") == before_cursor
+    assert board_time.input_value() == before_time
 
 
 def exercise_calm_lab(page: Page) -> None:
@@ -1907,6 +2065,7 @@ def exercise_fields(context: BrowserContext, label: str, desktop: bool) -> None:
     page.locator('[data-lab-field="corner"] select').select_option("nominal")
     run_bench(page)
     expect_fields(page)
+    exercise_board_reading(page)
     exercise_bench_layout(page)
     expect(page.locator("#field-places button").first).to_contain_text("V5 from J1.1 to J2.1")
     page.locator("#lab-bench-board #field-time").press("End")

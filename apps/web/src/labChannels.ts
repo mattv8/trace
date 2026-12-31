@@ -1,9 +1,10 @@
 import type { FieldChannel } from './fieldApi'
-import type { ScopeTrace } from './labScope'
-import { limitBandwidth, valueAt, type ScopeWindow, type Series } from './scopeMath'
+import { withoutNoise, type ScopeTrace } from './labScope'
+import { limitBandwidth, valueAt, valueRange, type ScopeWindow, type Series } from './scopeMath'
 import { channelFor, putChannel } from './useFieldView'
 
 export type ChannelNumber = FieldChannel['number']
+export type SignalShape = 'circle' | 'square' | 'triangle' | 'diamond'
 export type ChannelSettings = {
   /** Null: automatic. */
   perDivision: number | null
@@ -31,12 +32,20 @@ export type ScopeSignal = {
   unit: string
   number: ChannelNumber | null
   color: string
-  dash?: string
+  shape?: SignalShape
   settings: ChannelSettings
   x: Series
   values: Series
 }
 export type Lane = { key: string; unit: string; signals: ScopeSignal[]; settings: ChannelSettings }
+
+/** The value under a cursor. */
+export function signalValue(signal: ScopeSignal, at: number): number | null {
+  const value = valueAt(signal.x, signal.values, at)
+  if (value === null) return null
+  const [low, high] = valueRange(signal.values)
+  return withoutNoise(value, Math.max(Math.abs(low), Math.abs(high)))
+}
 
 export const CHANNEL_NUMBERS: ChannelNumber[] = [1, 2, 3, 4]
 export const AUTOMATIC: ChannelSettings = { perDivision: null, offset: null, bandwidthHz: null }
@@ -122,9 +131,10 @@ export function toggleOther(setup: ScopeSetup, trace: ScopeTrace): ScopeSetup {
 export const channelColor = (number: number) => `var(--scope-${number})`
 
 /** Further traces keep their look while channels come and go. */
-export function otherStyle(traces: ScopeTrace[], name: string): { color: string; dash: string } {
+export function otherStyle(traces: ScopeTrace[], name: string): { color: string; shape: SignalShape } {
   const index = traces.findIndex(trace => trace.name === name)
-  return { color: channelColor(index % CHANNEL_NUMBERS.length + 1), dash: `${6 + Math.floor(index / CHANNEL_NUMBERS.length) * 2} 4` }
+  const shapes: SignalShape[] = ['circle', 'square', 'triangle', 'diamond']
+  return { color: channelColor(5 + index % 4), shape: shapes[(index + Math.floor(index / 4)) % 4] }
 }
 
 function hasSameAxis(a: Series, b: Series): boolean {
@@ -201,8 +211,10 @@ export function shownSignals(setup: ScopeSetup, { x, traces, axis, recordOf }: S
     const record = finalRecord(number)
     return record?.x.length ? [{ id: trace, name: label, unit, number, color: channelColor(number), settings: setup.settings[trace] ?? AUTOMATIC, ...record }] : []
   })
-  const others = traces.filter(trace => setup.others.includes(trace.name)).map(({ name, unit, values }): ScopeSignal =>
-    ({ id: name, name, unit, number: null, ...otherStyle(traces, name), settings: AUTOMATIC, x, values }))
+  const others = traces.filter(trace => setup.others.includes(trace.name)).map(({ name, unit, values }): ScopeSignal => {
+    const { color, shape } = otherStyle(traces, name)
+    return { id: name, name, unit, number: null, color, shape, settings: AUTOMATIC, x, values }
+  })
   return [...channels, ...others]
 }
 

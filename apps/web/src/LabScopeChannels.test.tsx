@@ -59,6 +59,11 @@ describe('scope signal visibility', () => {
   it('does not offer a fold when every signal is on', () => {
     expect(render(2, 2)).not.toContain('id="lab-more-signals"')
   })
+  it('draws a further trace with its shape and a solid line', () => {
+    const html = render(1, 2)
+    expect(html).toContain('data-signal-mark="circle"')
+    expect(html).not.toContain('stroke-dasharray')
+  })
 })
 
 it('wires channel and offer pointer and keyboard hints', () => {

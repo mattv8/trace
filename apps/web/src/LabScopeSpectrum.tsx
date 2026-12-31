@@ -3,7 +3,8 @@ import { boardHintProps, type BoardHint, type BoardHintStore } from './boardHint
 import type { TraceHintFn } from './LabScopeChannels'
 import { AUTOMATIC, groupLanes, type Lane, type ScopeSignal } from './labChannels'
 import { decadesBetween, formatSi, hertz, quantity, tracePoints, type ScopeUnits } from './labScope'
-import { CHART_LEFT, chartHeight, DECADE_LABEL_WIDTH, LANE_HEIGHT, LANE_PITCH, LANE_TOP, plotColumns } from './LabScopeChart.tsx'
+import { DECADE_LABEL_WIDTH } from './LabScopeChart.tsx'
+import { CHART_LEFT, chartHeight, LANE_HEIGHT, LANE_PITCH, LANE_TOP, plotColumns } from './scopeGeometry'
 import { SignalName } from './LabScopeReadout.tsx'
 import { outline, spectrum, strongestLines, type ScopeWindow, type Spectrum } from './scopeMath'
 
@@ -70,7 +71,7 @@ function SpectrumLane({ lane, spectra, top, width, range, decades, units }: Spec
       <text x={CHART_LEFT - 6} y={top + LANE_HEIGHT - 1} textAnchor="end">{quantity(Number((10 ** (upper - SHOWN_DECADES)).toPrecision(3)), lane.unit, units)}</text>
       <svg x={CHART_LEFT} y={top} width={plotWidth} height={LANE_HEIGHT} viewBox="0 0 100 100" preserveAspectRatio="none" overflow="hidden">
         {drawn.map(({ signal, found }) => <polyline key={signal.id} points={spectrumPoints(found, range, [upper - SHOWN_DECADES, upper], plotWidth)}
-          fill="none" style={{ stroke: signal.color }} strokeWidth="1.5" strokeDasharray={signal.dash} vectorEffect="non-scaling-stroke" />)}
+          fill="none" style={{ stroke: signal.color }} strokeWidth="1.5" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />)}
       </svg>
     </>}
   </g>

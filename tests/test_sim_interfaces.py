@@ -186,7 +186,7 @@ def test_port_coverage_distinguishes_boundary_and_explicit_load(monkeypatch):
     assert any(item["code"] == "PORT_ONLY_PROBED" and "(U1)" in item["message"] for item in compiled["diagnostics"])
     assert any(item["id"] == "demand" and item["kind"] == "load" for item in compiled["bench_elements"])
     bench, corner, raw = service._compile(design, {})
-    verdict = SimpleNamespace(wave={"limitations": []}, checks=[{"status": "pass"}], samples=0, waveform_sha256="a" * 64)
+    verdict = SimpleNamespace(wave={"limitations": [], "x": []}, checks=[{"status": "pass"}], samples=0, waveform_sha256="a" * 64)
     monkeypatch.setattr(service, "_judged", lambda *args: (bench, corner, raw, verdict))
     report = service.run(design, {})
     assert report["compiled_sha256"] == compiled["compiled_sha256"]
