@@ -1,6 +1,5 @@
 // @ts-expect-error Node types are not installed in the web package.
 import { readFileSync } from 'node:fs'
-import type { ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { parseFieldData } from './fieldData'
@@ -10,12 +9,10 @@ import { testView, type TestView } from './fieldTestView'
 import { testLayout } from './layoutTestView'
 import type { Project } from './types'
 import type { Assets } from './useLayerAssets'
-import Viewer, { routeAnnouncement } from './Viewer'
+import Viewer, { overlayInsets, routeAnnouncement } from './Viewer'
 import type { RoutedPathResult } from './types'
 
 vi.mock('./webGl', () => ({ hasWebGl: () => true }))
-// The drawer is portaled into the page; without a page the portal is drawn in place.
-vi.mock('react-dom', async original => ({ ...await original<object>(), createPortal: (children: ReactNode) => children }))
 
 const file = readFileSync(new URL('../../../tests/data/fields/plane-feed.trcf', import.meta.url))
 const parsed = parseFieldData(file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength) as ArrayBuffer)
@@ -30,7 +27,25 @@ const viewer = (tab: string, more: TestView = {}, layers = testLayout().layers, 
   renderToStaticMarkup(<Viewer {...shared} project={shown} tab={tab} latest layout={testLayout({ layers })} field={testView({ data, ...more })} />)
 const board = (more: TestView = {}) => renderToStaticMarkup(<FieldBoard {...shared} field={testView({ data, ...more })} layout={testLayout({ layers: [] })} visible mode="traces" onMode={() => {}} onPlaceNet={() => {}} onOpen={() => {}} onChangeLimit={() => {}} placesHost={null} />)
 const times = (html: string, text: string) => html.split(text).length - 1
-const drawer = (tab: string, more: TestView = {}) => renderToStaticMarkup(<Viewer {...shared} project={project} tab={tab} latest layout={testLayout({ layers: [] })} field={testView({ data, ...more })} viewPanel={{} as HTMLElement} />)
+const drawer = (tab: string, more: TestView = {}) => renderToStaticMarkup(<Viewer {...shared} project={project} tab={tab} latest layersOpen layout={testLayout({ layers: [] })} field={testView({ data, ...more })} />)
+
+it('reserves layers at the right on tablet and at the bottom on phone', () => {
+  const canvas = { left: 0, top: 0, right: 768, bottom: 600, width: 768, height: 600 } as DOMRect
+  const overlay = { left: 350, top: 80, right: 730, bottom: 500, width: 380, height: 420 } as DOMRect
+  vi.stubGlobal('document', { getElementById: (id: string) => id === 'canvas-layers' ? { getBoundingClientRect: () => overlay } : null })
+  try {
+    vi.stubGlobal('window', { matchMedia: () => ({ matches: false }) })
+    expect(overlayInsets(canvas)).toEqual({ top: 0, left: 0, right: 418, bottom: 0 })
+    vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) })
+    expect(overlayInsets(canvas)).toEqual({ top: 0, left: 0, right: 0, bottom: 520 })
+  } finally { vi.unstubAllGlobals() }
+})
+
+it('uses a compact model hidden note instead of an empty state', () => {
+  const source = readFileSync(new URL('./Viewer.tsx', import.meta.url), 'utf8') as string
+  expect(source).toContain('id="model-hidden-note" className="model-hidden-note"')
+  expect(source).not.toContain('id="model-hidden-note" className="empty-state"')
+})
 
 it('keeps the phone route badge outside the metadata row', () => {
   vi.stubGlobal('window', { matchMedia: () => ({ matches: true, addEventListener: () => {}, removeEventListener: () => {} }) })
@@ -151,7 +166,7 @@ describe('the drawer of Layout and 3D View', () => {
     for (const tab of ['PCB', '3D']) {
       const html = drawer(tab)
       expect(html).toContain('id="view-open-visualization"')
-      expect(html).toContain('Open Visualization in Inspect')
+      expect(html).toContain('Visualization settings in Inspect')
     }
   })
   it.each([
@@ -160,5 +175,20 @@ describe('the drawer of Layout and 3D View', () => {
     ['for a run that can have none', { state: 'refused', data: null, summary: undefined }],
   ] as [string, TestView][])('has no link %s, as the inspector has no such section', (_, view) => {
     expect(drawer('3D', view)).not.toContain('view-open-visualization')
+  })
+})
+
+describe('canvas tools', () => {
+  it('renders the controls, status, and open layers panel', () => {
+    const html = drawer('3D')
+    for (const id of ['canvas-tools', 'objects-trigger', 'layers-trigger', 'canvas-layers', 'canvas-status', 'view-open-visualization']) expect(html).toContain(`id="${id}"`)
+    expect(html.indexOf('id="canvas-layers"')).toBeGreaterThan(html.indexOf('data-viewer-canvas='))
+  })
+  it('offers schematic layers for a fallback diagram but not a KiCad SVG', () => {
+    const fallback = renderToStaticMarkup(<Viewer {...shared} tab="Schematic" latest layersOpen layout={testLayout({ layers: [] })} />)
+    const rendered = { ...project, jobs: [{ id: 'j', revision: 'v2', kind: 'preview', files: ['schematic.svg'] }] } as unknown as Project
+    const loading = renderToStaticMarkup(<Viewer {...shared} project={rendered} tab="Schematic" latest layersOpen layout={testLayout({ layers: [] })} />)
+    expect(fallback).toContain('id="layers-trigger"')
+    expect(loading).not.toContain('id="layers-trigger"')
   })
 })

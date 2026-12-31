@@ -19,7 +19,8 @@ import { SystemNotesPage } from './SystemNotesPage'
 import { DesignTable } from './DesignTable'
 import { MetaRow } from './MetaRow'
 import { formatRevision, RevisionSelect } from './RevisionSelect'
-import { Drawers, Icon, Inspector, ToolRail, ViewTabs, extraTabs, fixedTabs, orderedTabs, tabLabel, type InspectorStatusItem } from './EditorShell'
+import { Drawers, Icon, Inspector, ViewTabs, extraTabs, fixedTabs, orderedTabs, tabLabel, type InspectorStatusItem } from './EditorShell'
+import { DRAG_THRESHOLD_PX } from './geometry'
 import { ResizeHandle } from './ResizeHandle'
 import { drawersBounds, inspectorBounds, readTokenPx } from './panelSizes'
 import { useResizablePane } from './useResizablePane'
@@ -51,7 +52,6 @@ import { SharePanel } from './accounts/SharePanel'
 import { ArchivedPanel } from './accounts/ArchivedPanel'
 import './style.css'
 
-const DEFAULT_RAIL_WIDTH_PX = 40
 const DEFAULT_DRAWER_WIDTH_PX = 274
 
 const REFRESH_INTERVAL_MS = 5000
@@ -151,8 +151,10 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   /** Asks the inspector to open Project details. Each request is a new object. */
   const [projectRequest, setProjectRequest] = useState<object | null>(null)
   const [objectsOpen, setObjectsOpen] = useState(false)
-  const [viewOpen, setViewOpen] = useState(false)
-  const [viewPanel, setViewPanel] = useState<HTMLElement | null>(null)
+  const [layersOpen, setLayersOpen] = useState(false)
+  const [layersAvailable, setLayersAvailable] = useState(false)
+  const [simulationRequest, setSimulationRequest] = useState<object | null>(null)
+  const suppressInspectorScrollRef = useRef(false)
   const [inspectorOpen, setInspectorOpen] = useState(() => {
     const saved = localStorage.getItem(inspectorKey)
     return window.matchMedia('(min-width: 1024px)').matches && saved !== 'closed'
@@ -462,6 +464,10 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     setSelected(ref)
     if (!nets.get(selectedNet)?.some(pin => pin.ref === ref)) setSelectedNet('')
   }
+  const selectRefInPlace = (ref: string) => {
+    if (ref !== selected || (!!selectedNet && !nets.get(selectedNet)?.some(pin => pin.ref === ref))) suppressInspectorScrollRef.current = true
+    markRef(ref)
+  }
   const markNet = (net: string) => {
     if (net && !nets.get(net)?.some(pin => pin.ref === selected)) setSelected('')
     setSelectedNet(net)
@@ -490,12 +496,12 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const showRouteLayer = (layer: string) => layout.setVisible([layer], true)
   const backToChecks = () => {
     const rule = activeRoute?.rule_id
-    activateTab('Checks')
+    activateTab('Checks', Boolean(rule))
     setChecksRoute(rule ?? '')
   }
   /** Opens Inspect at its route section, opened if it was folded. */
   const openRouteDetails = () => {
-    setInspectorOpen(true)
+    openInspectorPanel()
     requestAnimationFrame(() => {
       const details = document.getElementById('route-details') as HTMLDetailsElement | null
       if (!details) return
@@ -508,9 +514,10 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     markNet(net)
     setNetOfPlace(true)
   }
-  const selectRef = (ref: string) => { markRef(ref); setInspectorOpen(true) }
-  const selectNet = (net: string) => { markNet(net); setInspectorOpen(true) }
+  const selectRef = (ref: string) => { markRef(ref); openInspectorPanel() }
+  const selectNet = (net: string) => { markNet(net); openInspectorPanel() }
   useEffect(() => {
+    if (suppressInspectorScrollRef.current) { suppressInspectorScrollRef.current = false; return }
     if (!inspectorOpen) return
     const target = selectedNet ? 'net-details' : 'component-details'
     document.getElementById(target)?.scrollIntoView({ block: 'nearest' })
@@ -525,7 +532,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     document.addEventListener('pointerdown', dismiss)
     return () => document.removeEventListener('pointerdown', dismiss)
   }, [menuOpen, addOpen])
-  const activateTab = (item: string) => {
+  const activateTab = (item: string, keepTargetFocus = false) => {
     setAccountPanel(null); setOnboardingOpen(false); setTab(item); inspectorReturnFocusRef.current = null
     if (window.matchMedia('(max-width: 719px)').matches && !['Schematic', 'PCB', '3D'].includes(item)) {
       const focusWasInInspector = !!document.activeElement?.closest('#inspector')
@@ -534,7 +541,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         Files: 'files-title', Checks: 'checks-title', Notes: 'notes-title', Lab: 'lab-title',
         Components: 'design-table-title-components', Nets: 'design-table-title-nets', BOM: 'design-table-title-bom',
       }
-      if (focusWasInInspector) requestAnimationFrame(() => document.getElementById(headingIds[item])?.focus())
+      if (focusWasInInspector && !keepTargetFocus) requestAnimationFrame(() => document.getElementById(headingIds[item])?.focus())
     }
     if ((extraTabs as readonly string[]).includes(item)) setOpenTabs(current => current.includes(item) ? current : [...current, item])
     if (item === 'Lab') setLabVisited(true)
@@ -555,15 +562,67 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     setCircuitRequest({})
     activateTab('Lab')
   }
-  /** Opens the inspector at Visualization. On phones the drawers are sheets in the same place, so they close. */
-  const openVisualization = () => {
-    if (window.matchMedia('(max-width: 719px)').matches) { setObjectsOpen(false); setViewOpen(false) }
+  const openObjectsPanel = (next = !objectsOpen) => {
+    setObjectsOpen(next)
+    if (!next) return
+    if (window.matchMedia('(max-width: 1023px)').matches) setLayersOpen(false)
+    if (window.matchMedia('(max-width: 719px)').matches) setInspectorOpen(false)
+    requestAnimationFrame(() => document.querySelector<HTMLInputElement>('#objects-panel input')?.focus())
+  }
+  const openLayersPanel = (next = !layersOpen) => {
+    setLayersOpen(next)
+    if (!next) return
+    if (window.matchMedia('(max-width: 1023px)').matches) setObjectsOpen(false)
+    if (window.matchMedia('(max-width: 719px)').matches) setInspectorOpen(false)
+  }
+  const openInspectorPanel = () => {
+    if (window.matchMedia('(max-width: 719px)').matches) { setObjectsOpen(false); setLayersOpen(false) }
     setInspectorOpen(true)
+  }
+  const openVisualization = () => {
+    openInspectorPanel()
     setVisualizationRequest({})
   }
+  const openSimulation = () => { openInspectorPanel(); setSimulationRequest({}) }
   const isCanvas = ['Schematic', 'PCB', '3D'].includes(tab)
   const canvasActive = !!name && isCanvas && !showOnboarding && !accountPanel
-  const drawersOpen = canvasActive && (objectsOpen || viewOpen)
+  const loadedCanvas = canvasActive && !!project
+  const drawersOpen = loadedCanvas && objectsOpen
+  const effectiveLayersOpen = loadedCanvas && layersOpen && layersAvailable
+  useEffect(() => { setLayersOpen(false) }, [tab, name, revision])
+  useEffect(() => {
+    const tablet = window.matchMedia('(max-width: 1023px)')
+    const phone = window.matchMedia('(max-width: 719px)')
+    const onTablet = () => { if (tablet.matches && objectsOpen && layersOpen) setLayersOpen(false) }
+    const onPhone = () => { if (phone.matches && inspectorOpen) { setObjectsOpen(false); setLayersOpen(false) } }
+    tablet.addEventListener('change', onTablet)
+    phone.addEventListener('change', onPhone)
+    return () => { tablet.removeEventListener('change', onTablet); phone.removeEventListener('change', onPhone) }
+  }, [objectsOpen, layersOpen, inspectorOpen])
+  useEffect(() => {
+    if (!effectiveLayersOpen) return
+    const pointers = new Set<number>()
+    let pending: { id: number; x: number; y: number; exempt: boolean } | null = null
+    const down = (event: PointerEvent) => {
+      pointers.add(event.pointerId)
+      if (pointers.size > 1 || event.button !== 0) { pending = null; return }
+      pending = { id: event.pointerId, x: event.clientX, y: event.clientY, exempt: event.target instanceof Element && !!event.target.closest('#canvas-layers, #layers-trigger, #objects-trigger, #drawers, #zoom-controls, #field-strip, #layout-hint, #inspector, #model-hidden-note') }
+    }
+    const cancel = (event: PointerEvent) => { pointers.delete(event.pointerId); if (pending?.id === event.pointerId) pending = null }
+    const move = (event: PointerEvent) => {
+      if (pending && pending.id === event.pointerId && !pending.exempt && Math.hypot(event.clientX - pending.x, event.clientY - pending.y) >= DRAG_THRESHOLD_PX) pending = null
+    }
+    const up = (event: PointerEvent) => {
+      pointers.delete(event.pointerId)
+      if (pending && pending.id === event.pointerId && !pending.exempt && Math.hypot(event.clientX - pending.x, event.clientY - pending.y) < DRAG_THRESHOLD_PX) setLayersOpen(false)
+      pending = null
+    }
+    document.addEventListener('pointerdown', down)
+    document.addEventListener('pointermove', move)
+    document.addEventListener('pointercancel', cancel)
+    document.addEventListener('pointerup', up)
+    return () => { document.removeEventListener('pointerdown', down); document.removeEventListener('pointermove', move); document.removeEventListener('pointercancel', cancel); document.removeEventListener('pointerup', up) }
+  }, [effectiveLayersOpen])
   const inspectorVisible = Boolean(name && inspectorOpen && !accountPanel && !showOnboarding)
   const workspaceRef = useRef<HTMLElement>(null)
   const mainViewRef = useRef<HTMLElement>(null)
@@ -571,7 +630,6 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     id: 'drawers-resize', unit: 'pixels', enabled: drawersOpen, containerRef: mainViewRef,
     measureBounds: () => drawersBounds({
       mainViewWidth: mainViewRef.current?.clientWidth ?? 0, viewportWidth: window.innerWidth,
-      railWidth: mainViewRef.current?.querySelector('#tool-rail')?.getBoundingClientRect().width || readTokenPx('--w-rail', DEFAULT_RAIL_WIDTH_PX),
     }),
   })
   const inspectorSplit = useResizablePane({
@@ -580,7 +638,6 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     measureBounds: () => inspectorBounds({
       workspaceWidth: workspaceRef.current?.clientWidth ?? 0, viewportWidth: window.innerWidth,
       isCanvas: canvasActive, drawersOpen,
-      railWidth: mainViewRef.current?.querySelector('#tool-rail')?.getBoundingClientRect().width || readTokenPx('--w-rail', DEFAULT_RAIL_WIDTH_PX),
       drawerWidth: drawersSplit.hasCustomSize ? drawersSplit.value : readTokenPx('--w-drawer', DEFAULT_DRAWER_WIDTH_PX),
     }),
   })
@@ -598,8 +655,6 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     setAccountPanel(panel); setMenuOpen(false)
     requestAnimationFrame(() => document.querySelector<HTMLElement>(panel === 'systemNotes' ? '#system-notes-page .page-title' : `#${panel}-panel .page-title`)?.focus())
   }
-  // Drawers and Inspect are both bottom sheets on phones, so opening a drawer replaces Inspect.
-  const clearPhoneSheet = () => { if (window.matchMedia('(max-width: 719px)').matches) setInspectorOpen(false) }
   useEffect(() => { sessionStorage.setItem(viewsKey, JSON.stringify(views)) }, [views, viewsKey])
   useEffect(() => { if (tab === 'Lab') setLabVisited(true) }, [tab, name])
   useEffect(() => { if (tab === 'Notes') setNotesVisited(true) }, [tab, name])
@@ -631,15 +686,15 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         else if (tab === 'Checks' && document.getElementById('package-target-form') !== null && packageTargetEscape.current()) return
         else if (onboardingOpen && projects.length > 0) { setOnboardingOpen(false); document.getElementById('menu-trigger')?.focus() }
         else if (tab === 'PCB' && layout.layers.length && layout.measuring) layout.stopMeasure()
-        else if (tab === 'PCB' && layout.layers.length && layout.focus) layout.clearFocus()
+        else if ((tab === 'PCB' && layout.layers.length && layout.focus) || (tab === '3D' && hasResults(field) && field.shownIn('3D') && layout.focus)) layout.clearFocus()
         else {
           const action = escapeAction({
-            focusedObjects: !!target?.closest('#objects-panel'), focusedView: !!target?.closest('#view-panel'),
+            focusedObjects: !!target?.closest('#objects-panel'), layersOpen: effectiveLayersOpen,
             hasRoute: !!layoutRoute, hasSelectedNet: !!selectedNet, hasSelection: !!selected,
-            viewOpen, objectsOpen, closeInspector: inspectorOpen && window.matchMedia('(max-width: 1023px)').matches,
+            objectsOpen: drawersOpen, closeInspector: inspectorOpen && window.matchMedia('(max-width: 1023px)').matches,
           })
-          if (action === 'objects') { setObjectsOpen(false); document.getElementById('objects-trigger')?.focus() }
-          else if (action === 'view') { setViewOpen(false); document.getElementById('view-trigger')?.focus() }
+          if (action === 'objects') { setObjectsOpen(false); (document.getElementById('objects-trigger') ?? document.getElementById('inspector-toggle'))?.focus() }
+          else if (action === 'layers') { setLayersOpen(false); document.getElementById('layers-trigger')?.focus() }
           else if (action === 'route') {
             const inInspector = !!target?.closest('#inspector')
             const inHint = !!target?.closest('#layout-hint')
@@ -682,7 +737,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         if (key === 'b' && layout.canFlip) { layout.setFlipped(!layout.flipped); return }
         if (key === 'm') { layout.measuring ? layout.stopMeasure() : layout.startMeasure(); return }
         if (key === ',' || key === '.') { layout.stepFocus(key === ',' ? -1 : 1); return }
-        if ((key === 'pageup' || key === 'pagedown') && !target?.closest('#drawers, #inspector')) {
+        if ((key === 'pageup' || key === 'pagedown') && !target?.closest('#drawers, #inspector, #canvas-layers')) {
           event.preventDefault()
           const layer = key === 'pageup' ? 'F.Cu' : 'B.Cu'
           if (layout.layers.some(item => item.name === layer) && layout.focus !== layer) layout.toggleFocus(layer)
@@ -700,17 +755,16 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         activateTab(tabs[(tabs.indexOf(tab) + offset + tabs.length) % tabs.length])
       } else if (event.key === '/' && isCanvas) {
         event.preventDefault()
-        setObjectsOpen(true)
-        requestAnimationFrame(() => document.querySelector<HTMLInputElement>('#objects-panel input')?.focus())
+        openObjectsPanel(true)
       } else if (event.key.toLowerCase() === 'i') {
         inspectorReturnFocusRef.current = null
-        setInspectorOpen(current => !current)
+        if (inspectorOpen) setInspectorOpen(false); else openInspectorPanel()
       }
       else if (event.key.toLowerCase() === 'f' && isCanvas) document.querySelector<HTMLButtonElement>('#zoom-controls button')?.click()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [selected, selectedNet, layoutRoute, objectsOpen, viewOpen, addOpen, menuOpen, inspectorOpen, tab, openTabs, name, isCanvas, layout, field, showOnboarding, onboardingOpen, projects.length, accountPanel])
+  }, [selected, selectedNet, layoutRoute, objectsOpen, layersOpen, effectiveLayersOpen, drawersOpen, addOpen, menuOpen, inspectorOpen, tab, openTabs, name, isCanvas, layout, field, showOnboarding, onboardingOpen, projects.length, accountPanel])
   const findings = currentFindings(project)
   const groupedFindings = groupFindings(findings)
   const firmware = useFirmwareQualification(project, api)
@@ -726,7 +780,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const shownChecksStage = activeChecksStage ?? defaultChecksStage({ review, pkg, groupedFindings })
   const kicadStatus = kicadPart({ review: review.review, status: review.status, running: !!checksRunning, now: new Date(), findingCount: groupedFindings.length, errorFindingCount: errorCount })
   const packageStatus = packagePart(pkg, { blockerCount, isStarting: startingKind === 'manufacturing' })
-  const statusItems: InspectorStatusItem[] = [
+  const allStatusItems: InspectorStatusItem[] = [
     { id: 'checks', label: 'KiCad checks', badge: { text: kicadStatus.word, tone: kicadStatus.tone }, active: tab === 'Checks' && shownChecksStage !== 'package', onClick: () => openChecksStage('kicad') },
     { id: 'package', label: 'Release package', badge: { text: packageStatus.word, tone: packageStatus.tone }, active: tab === 'Checks' && shownChecksStage === 'package', onClick: () => openChecksStage('package') },
     { id: 'lab', label: 'Lab', badge: hasFailedFirmware(qualification) ? { tone: 'fail', text: 'Failed' }
@@ -739,8 +793,15 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     { id: 'bom', label: 'BOM', active: tab === 'BOM', onClick: () => activateTab('BOM') },
   ]
   const priority = ['fail', 'warning', 'info', 'pass']
-  const top = statusItems.slice(0, 3).map(item => item.badge).filter(badge => badge && priority.includes(badge.tone)).sort((a, b) => priority.indexOf(a!.tone) - priority.indexOf(b!.tone))[0]
+  const top = allStatusItems.slice(0, 3).map(item => item.badge).filter(badge => badge && priority.includes(badge.tone)).sort((a, b) => priority.indexOf(a!.tone) - priority.indexOf(b!.tone))[0]
   const statusSummary: ReactNode = top ? <span className="badge" data-status={top.tone}>{top.text}</span> : undefined
+  const statusItems = isCanvas ? allStatusItems.filter(item => !['checks', 'package', 'bom'].includes(item.id)) : allStatusItems
+  const checksMini = isCanvas && project ? {
+    kicadStatus, packageStatus, blockerCount, errorCount, groupedFindings, running: !!checksRunning,
+    hasRun: Boolean(review.review?.kicad.job_id || project.jobs.some(job => job.revision === project.revision && job.kind === 'checks') || groupedFindings.length > 0),
+    viewedRevision: project.revision, selected, onOpenStage: openChecksStage, onSelectInPlace: selectRefInPlace, onShowRoute: showRoute,
+  } : undefined
+  const bomMini = isCanvas && project ? { components, selected, onSelectInPlace: selectRefInPlace, onOpenBom: () => activateTab('BOM') } : undefined
   const badge = checksActionBadge({ blockerCount, groupedFindings })
   const canBuildPackage = !!pkg && !pkg.decisionStatus && canDisclosePackageBuild({ view: pkg, review: review.review, firmware: firmware.qualification, groupedFindings, decisions: decisions.data })
   const currentRevision = project?.history[0]
@@ -869,7 +930,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
               <button className="menu-item" disabled={renderInactive} title={renderTitle} onClick={() => { void startJob('preview'); setMenuOpen(false) }}>Update renders</button>
               <button className="menu-item" disabled={!canWrite || !project || busy} onClick={() => { void startJob('checks'); setMenuOpen(false) }}>Run checks</button>
               <button className="menu-item" onClick={() => { activateTab('Files'); setMenuOpen(false); requestAnimationFrame(() => document.querySelector<HTMLElement>('#files-package-card button, #job-files-filter')?.focus()) }}>Manufacturing files</button>
-              <button className="menu-item" onClick={() => { setAccountPanel(null); setOnboardingOpen(false); setSelected(''); setSelectedNet(''); setInspectorOpen(true); setProjectRequest({}); setMenuOpen(false) }}>Project details</button>
+              <button className="menu-item" onClick={() => { setAccountPanel(null); setOnboardingOpen(false); setSelected(''); setSelectedNet(''); openInspectorPanel(); setProjectRequest({}); setMenuOpen(false) }}>Project details</button>
               {user && <button className="menu-item" onClick={() => openAccountPanel('share')}>Share project…</button>}
             </div>
           </>}
@@ -917,8 +978,8 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       onInspector={() => {
         inspectorReturnFocusRef.current = null
         if (accountPanel || showOnboarding) {
-          setAccountPanel(null); setOnboardingOpen(false); setInspectorOpen(true)
-        } else setInspectorOpen(!inspectorOpen)
+          setAccountPanel(null); setOnboardingOpen(false); openInspectorPanel()
+        } else if (inspectorOpen) setInspectorOpen(false); else openInspectorPanel()
       }} />}
     {error && <div id="error-banner" className="banner" data-tone="error" role="alert"><span>{error}</span><button className="btn" data-variant="ghost" onClick={() => setError('')}>Dismiss</button></div>}
     {!!name && <div id="render-status-banner" className={hasRenderNotice(noticeProps) ? 'banner' : 'sr-only'} data-tone={unreachable || state === 'failed' ? 'error' : state === 'ready' ? 'warning' : 'info'} role="status"><RenderNotice {...noticeProps} /></div>}
@@ -933,19 +994,15 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         {accountPanel === 'archived' && <ArchivedPanel name={archivedProject} onClose={closeAccountPanel} onRestored={restoreArchivedProject} />}
         {systemNotesVisited && <div id="system-notes-view" hidden={accountPanel !== 'systemNotes'}><SystemNotesPage api={api} isOpen={accountPanel === 'systemNotes'} hasAccounts={!!user} onClose={closeAccountPanel} escapeRef={systemNotesEscape} /></div>}
         {!accountPanel && <>
-        {canvasActive && <ToolRail objectsOpen={objectsOpen} viewOpen={viewOpen}
-          onObjects={() => { setObjectsOpen(!objectsOpen); clearPhoneSheet(); if (!objectsOpen) requestAnimationFrame(() => document.querySelector<HTMLInputElement>('#objects-panel input')?.focus()) }}
-          onView={() => { setViewOpen(!viewOpen); clearPhoneSheet(); if (!viewOpen) requestAnimationFrame(() => document.querySelector<HTMLElement>('#view-options select, #view-options input, #view-options button')?.focus()) }}
-          onBom={() => activateTab('BOM')} onReview={() => activateTab('Checks')} />}
-        {canvasActive && <Drawers objectsOpen={objectsOpen} viewOpen={viewOpen} components={components}
+        {loadedCanvas && <Drawers objectsOpen={objectsOpen} components={components}
           filtered={filtered} selected={selected} selectedNet={selectedNet} search={search} nets={nets} onSearch={setSearch}
-          onSelect={selectRef} onNet={selectNet} onViewPanel={setViewPanel} onCloseObjects={() => { setObjectsOpen(false); document.getElementById('objects-trigger')?.focus() }} onCloseView={() => { setViewOpen(false); document.getElementById('view-trigger')?.focus() }} />}
+          onSelect={selectRef} onNet={selectNet} onCloseObjects={() => { setObjectsOpen(false); (document.getElementById('objects-trigger') ?? document.getElementById('inspector-toggle'))?.focus() }} />}
         {drawersOpen && drawersSplit.active && <ResizeHandle id="drawers-resize" controls="drawers" direction="horizontal" ariaLabel="Resize drawers" value={drawersSplit.value} defaultValue={drawersSplit.defaultValue} min={drawersSplit.min} max={drawersSplit.max} valueUnit="pixels" onResize={drawersSplit.onResize} onResizeTo={drawersSplit.onResizeTo} onResizeEnd={drawersSplit.onResizeEnd} onResizeCancel={drawersSplit.onResizeCancel} onResizeReset={drawersSplit.onResizeReset} />}
         {showOnboarding && <>{!projects.length && homeNotice && <div className="banner" data-tone={homeNoticeTone} role="status">{homeNotice}</div>}<Onboarding info={onboardingInfo} infoStatus={onboardingInfoStatus} signInAvailable={!!user} checkingProjects={checkingProjects} browserOrigin={window.location.origin} onRetryInfo={() => setOnboardingRetry(value => value + 1)} onRefreshProjects={() => void checkProjectsSilently(true)} onClose={onboardingOpen && !autoOnboarding && projects.length > 0 ? () => { setOnboardingOpen(false); requestAnimationFrame(() => document.getElementById('menu-trigger')?.focus()) } : undefined} /></>}
         {!showOnboarding && !(!name && projects.length > 0) && (loading && !project ? <div className="empty-state">{name ? 'Loading project…' : 'Loading projects…'}</div> : !project ? error || unreachable ? <div className="empty-state"><strong className="empty-state-title">Could not load projects</strong><span>Check the connection and try again.</span><button className="btn" data-variant="secondary" onClick={refreshData}>Retry</button></div> : <div className="empty-state">{projects.length ? 'Select a project to begin.' : 'No projects available.'}</div> : <>
           {historicalRevision && <div className="banner" data-tone="warning">Viewing {formatRevision(project, project.revision)}. <button className="btn" data-variant="link" onClick={() => { desktopRevisionFocus.current = { project: name, revision: '', source: document.activeElement, target: window.matchMedia('(max-width: 719px)').matches ? 'menu' : 'revision' }; chooseRevision('') }}>Return to latest</button></div>}
           {activeComparison && <div id="comparison-summary" className="banner" data-tone="info"><span>Compared with {formatRevision(inspectorProject, activeComparison.revision)}: {added.length} added, {removed.length} removed, {changed.length} changed</span>{([...added, ...removed, ...changed].length > 0) && <span>{[...added, ...removed, ...changed].map((item) => item.ref).join(', ')}</span>}</div>}
-          {canvasActive && <Viewer tab={tab} project={viewerProject(project)} selected={selected} onSelect={selectRef} onMark={markRef} selectedNet={selectedNet} chosenNet={chosenNet} onNet={selectNet} layout={layout} latest={!historicalRevision} load={load} highlightedRefs={highlightedRefs} viewPanel={viewOpen ? viewPanel : null} field={field} canRun={canWrite} onConnectGenerator={connectGenerator} onOpenResults={openVisualization} route={activeRoute} inspectorOpen={inspectorOpen} onRouteDetails={openRouteDetails} onClearRoute={clearRoute} renderState={state} renderStarting={startingKind === 'preview'} unreachable={unreachable} onUpdateRenders={() => void startJob('preview')} />}
+          {canvasActive && <Viewer tab={tab} project={viewerProject(project)} selected={selected} onSelect={selectRef} onMark={markRef} selectedNet={selectedNet} chosenNet={chosenNet} onNet={selectNet} layout={layout} latest={!historicalRevision} load={load} highlightedRefs={highlightedRefs} objectsOpen={drawersOpen} layersOpen={effectiveLayersOpen} onToggleObjects={() => openObjectsPanel()} onToggleLayers={() => openLayersPanel()} onCloseLayers={() => { setLayersOpen(false); document.getElementById('layers-trigger')?.focus() }} onLayersAvailableChange={setLayersAvailable} onOpenLab={() => openLabPart('circuit')} onOpenSimulation={openSimulation} field={field} canRun={canWrite} onConnectGenerator={connectGenerator} onOpenResults={openVisualization} route={activeRoute} inspectorOpen={inspectorOpen} onRouteDetails={openRouteDetails} onClearRoute={clearRoute} renderState={state} renderStarting={startingKind === 'preview'} unreachable={unreachable} onUpdateRenders={() => void startJob('preview')} />}
           {(tab === 'Components' || tab === 'Nets' || tab === 'BOM') &&
             <DesignTable key={`${name}:${tab}`} projectName={`${name}${suffix}`} kind={tab} components={components} onSelect={(ref) => { selectRef(ref); setTab('PCB') }} onNet={selectNet} />}
           {tab === 'Checks' && <Checks
@@ -992,7 +1049,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         onClose={closeInspector} labRunDetails={tab === 'Lab' ? labRunInspector : null} labRunRequest={labRunRequest} onClear={() => { setSelected(''); setSelectedNet('') }}
         onNet={selectNet} onSelect={selectRef} onCompare={setComparisonRevision} onRevision={chooseRevision}
         activeTab={tab} statusItems={statusItems} statusSummary={statusSummary} onShowLayout={() => activateTab('PCB')}
-        visualizationRequest={visualizationRequest} projectRequest={projectRequest}
+        visualizationRequest={visualizationRequest} projectRequest={projectRequest} simulationRequest={simulationRequest} checksMini={checksMini} bomMini={bomMini}
         route={layoutRoute ? {
           route: layoutRoute,
           hiddenLayers: hiddenRouteLayers(layoutRoute, layout),
@@ -1004,7 +1061,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
           field, tab, canRun: canWrite, onPlaceNet: markPlaceNet, onOpenLab: showInLab, onChangeLimit: changeLimit,
           hasKicad: tab === '3D' || (layout.layers.length > 0 && !!field.result && field.result.revision === project?.revision),
         } : undefined} />}
-      {!inspectorOpen && canvasActive && project && <button id="inspector-peek" className="icon-btn" aria-label="Open inspector" onClick={() => setInspectorOpen(true)}><Icon name="Inspect" /> <MetaRow items={[project.name, `${project.design.width} × ${project.design.height} mm`, `${project.design.layers} layers`]} /></button>}
+      {!inspectorOpen && canvasActive && project && <button id="inspector-peek" className="icon-btn" aria-label="Open inspector" onClick={openInspectorPanel}><Icon name="Inspect" /> <MetaRow items={[project.name, `${project.design.width} × ${project.design.height} mm`, `${project.design.layers} layers`]} /></button>}
     </main>
   </div>
 }

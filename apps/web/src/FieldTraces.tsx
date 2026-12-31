@@ -1,4 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent, type PointerEvent } from 'react'
+import { createPortal } from 'react-dom'
 import { boardTracks, boardView, resultTracks, shownCopper, toScreen, type Size } from './boardView'
 import { FieldCopper, FieldFlow } from './FieldCopper'
 import { FieldMarks } from './FieldMarks'
@@ -32,6 +33,7 @@ const SUMMARY_DELAY_MS = 300
 const NO_VIAS: never[] = []
 
 export interface FieldTracesProps {
+  noteHost?: HTMLElement | null
   field: FieldView
   picture: FieldPicture | null
   assets: Assets
@@ -123,6 +125,11 @@ export function FieldTraces(props: FieldTracesProps) {
   const note = noteFor(picture, layers)
   const { chooseNet, clearNote, note: netNote } = useNetChoice({ components: props.components, onNet: props.onNet, scope: data })
   const flows = !!drawn && display.flow && !field.peak && drawn.quantity !== 'impedance' && drawn.quantity !== 'electric-stress'
+  const notes = (revisionNote || note || netNote) && <div className="field-note">
+    {revisionNote && <p className="banner" data-tone="info">{revisionNote}</p>}
+    {note && <p className="banner" data-tone="info">{note}</p>}
+    {netNote && <p className="banner" data-tone="info" role="status">{netNote}</p>}
+  </div>
 
   useEffect(() => { setTarget(null) }, [data])
 
@@ -174,11 +181,7 @@ export function FieldTraces(props: FieldTracesProps) {
         showSelection={props.showSelection} zoom={viewport.zoom} onSelect={props.onSelect} onNet={props.onNet} marksOnly route={isOlder ? null : props.route} routeOutline={!!drawn} describedBy={summary ? summaryId : undefined} />
     </div>
     <p id={summaryId} className="sr-only">{summary}</p>
-    {(revisionNote || note || netNote) && <div className="field-note">
-      {revisionNote && <p className="banner" data-tone="info">{revisionNote}</p>}
-      {note && <p className="banner" data-tone="info">{note}</p>}
-      {netNote && <p className="banner" data-tone="info" role="status">{netNote}</p>}
-    </div>}
+    {props.noteHost ? createPortal(notes, props.noteHost) : notes}
     {target && <FieldPadActions key={`${target.x} ${target.y}`} field={field} target={target} canRun={props.canRun} onClose={() => setTarget(null)} onConnectGenerator={props.onConnectGenerator} />}
   </>
 }

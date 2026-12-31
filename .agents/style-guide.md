@@ -14,8 +14,9 @@ Resolve conflicts in this order: the implementation and its tests (`apps/web/src
 `tests/browser_smoke.py`), then `styles/tokens.css`, then `styles/base.css` and
 `styles/primitives.css`, then this guide. The shell has one full-bleed 35px chrome `#app-bar` and a
 desk-row `#view-tabs` with a centred inset-chip `.tab-group` tray, an optional standalone
-`#lab-part-switch` tray beside it on Lab, and a flat right-aligned `#inspector-toggle` on `--color-desk`. Rounded `#tool-rail`, separate `#objects-panel` and `#view-panel`, view
-pane and `#inspector` sit on `--color-desk` with 9px (`--gutter`) gutters. Copy no
+`#lab-part-switch` tray beside it on Lab, and a flat right-aligned `#inspector-toggle` on `--color-desk`. Rounded `#objects-panel` (docked flush left, with no tool rail), the view
+pane and `#inspector` sit on `--color-desk` with 9px (`--gutter`) gutters. `#canvas-tools` and the floating
+`#canvas-layers` sit over the canvas. Copy no
 vendor's assets or branding, except the monochrome agent icons with their notice in
 `apps/web/public/licenses/agent-icons.txt`, and the 16px monochrome GitHub Octicon on the
 "Continue with GitHub" and "Link GitHub account" buttons, with its notice in
@@ -35,18 +36,16 @@ vendor's assets or branding, except the monochrome agent icons with their notice
 ## Fixed hooks
 
 - Names: "Project views" holds every tab and "Add view". Tabs: "Files", "Schematic", "Layout",
-  "3D View", "Components", "Nets", "BOM", "Lab", "Checks…", "Notes…". Buttons "Inspector", "Objects", "View"
-  and "Update renders" are fixed; no new control may take the exact name "View", "Objects" or
+  "3D View", "Components", "Nets", "BOM", "Lab", "Checks…", "Notes…". Buttons "Inspector", "Objects", "Layers"
+  and "Update renders" are fixed; no new control may take the exact name "Layers", "Objects" or
   "Inspector". Share opens from `#app-menu` → "Share project…".
 - "Lab" is a fixed tab, after "3D View" and before "Checks…"; it is not offered in "Add view".
 - "Checks…" and "Notes…" carry their counts after the name. Checks and Notes are open by default,
   closable and offered in "Add view". The Checks count is what is open and needs an action (`checksActionBadge`):
-  open review items first, then release blockers, then error findings. While the review loads or cannot load,
-  it falls back to the number of findings so the phone notice banner keeps its height. Its accessible name says what it counts, and it is hidden at 0. A count of review items
-  is always a warning, also beside error findings; blockers and errors are fail. The notice in the app bar names the same
-  count, for example "3 open review items", "2 blockers" or "1 error".
+  release blockers first, then error findings. Its accessible name says what it counts, and it is hidden at 0.
+  Blockers and errors are fail. The notice in the app bar names the same count, for example "2 blockers" or "1 error".
 - Ids: `#app-bar`, `#brand-home`, `#project-home`, `#project-home-status`, `#project-list`, `#view-tabs`, `#app-menu`, `#revision-picker`, `#theme-switch`, `#inspector`, `#inspector-peek`,
-  `#objects-panel`, `#net-list`, `#view-panel`, `#zoom-controls`, `#finding-table`,
+  `#objects-panel`, `#net-list`, `#canvas-tools`, `#canvas-layers`, `#canvas-status`, `#zoom-controls`, `#finding-table`,
   `#finding-list`, `#lab-panel`, `#lab-title`, `#files-title`, `#checks-title`, `#checks-master-detail`,
   `#job-history-body`, `#error-banner`, `#render-status`, `#render-status-banner`,
   `#update-renders`, `#layer-list`, `#display-options`, `#layout-hint`, `#layout-status`,
@@ -60,6 +59,12 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#project-revisions`, `#project-revision-list`, `#project-status`, `#project-status-list`,
   `#account-github-choice`, `#account-github-result`,
   `#admin-github-requests` and `#admin-github-request-list`.
+- Canvas and Inspect mini-panel hooks: `#objects-trigger` and `#layers-trigger` in `#canvas-tools`; `#canvas-layers` with
+  `#layers-simulation-shown`, `#layers-quantity`, `[data-canvas-layer-mark]` (each Simulation mark), `#view-open-visualization`,
+  `#layers-open-lab` and `#layers-open-simulation`; `[data-model-layer]` (`board`, `components`) and `#model-hidden-note` with
+  `#model-show-both`; `#canvas-status` (the status line at the top left of the canvas); `#inspector-checks` and `#inspector-bom`
+  (canvas tabs only), with `#inspector-open-checks`, `#inspector-open-bom`, `#inspector-bom-filter`, `#inspector-bom-list`,
+  `[data-mini-finding]`, `[data-bom-line]` and `[data-bom-ref]`.
 - Lab ids: `#lab-part-switch`, `#lab-firmware-part`, `#lab-circuit-part`, `#lab-new-simulation`,
   `#lab-result-list`, `#lab-current-results`, `#lab-older-results`, `#lab-about-model`, `#firmware-run-list`,
   `#firmware-older-runs`, `#firmware-run-detail`, `#lab-io`, `#lab-board`, `#firmware-serial`,
@@ -125,9 +130,9 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `[data-file-group]`, `[data-files-layout]`, `[data-info-tip]` (each (i) popover). `[data-job-id]` on each file button
   names its source job.
 - Checks hooks: `#checks-summary` holds the `tablist` "Checks stages" with the tabs `#checks-stage-kicad`,
-  `#checks-stage-review` and `#checks-stage-package`, each in its `[data-summary-part]` (kicad, review, package);
+  `#checks-stage-package`, each in its `[data-summary-part]` (kicad, package);
   `#checks-package-status`. Each tab has `aria-controls` for the panel of its stage: `#checks-findings-panel` for
-  kicad and review, `#package-panel` for package. That panel is the `role="tabpanel"`, with
+  kicad, `#package-panel` for package. That panel is the `role="tabpanel"`, with
   `aria-labelledby="checks-stage-<stage>"` for the open stage. `#checks-kicad-retry` is a sibling of its tab,
   never inside it. One `sr-only` polite live span outside the `tablist` announces the KiCad result.
   `#checks-findings-header`, `#checks-review-header`, `#checks-review-title`, `#checks-read-only`,
@@ -259,7 +264,7 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#lab-bench-resize` (board and scope, 0.8 to 1 until it is moved; in `band` and `paired` it sits in Row 1, and from 1360px it stops before the 300px Places column).
   - `#lab-io-resize` is active in `row-bento` from 720px (minimum 334px, which keeps two tile columns). From 1360px its bounds
     exclude `--lab-pins-col` (`clamp(460px, 55% - 290px, 760px)`). It is hidden in every other layout.
-- Horizontal dividers (11): `#view-panel-resize`, `#design-notes-resize`, `#notes-composer-resize`, `#lab-firmware-runs-resize`,
+- Horizontal dividers (10): `#design-notes-resize`, `#notes-composer-resize`, `#lab-firmware-runs-resize`,
   `#lab-run-columns-resize`, `#lab-new-simulation-resize`, `#lab-scope-height-resize`,
   `#lab-events-stack-resize`, `#lab-board-height-resize`, `#lab-places-height-resize`,
   `#lab-result-list-resize`.
@@ -313,7 +318,7 @@ Colour tokens use `light-dark(light, dark)`. `tokens.css` is the authority for v
 
 | Token | Role |
 |---|---|
-| `--color-chrome`, `--color-panel` | app bar and rail; docked panes, section panels, drawers and Inspect |
+| `--color-chrome`, `--color-panel` | app bar; docked panes, section panels, drawers and Inspect |
 | `--color-desk` | ground of `#trace-app`, `#workspace`, ProjectHome, Onboarding, Files, Checks, Notes, Lab and management pages |
 | `--color-editor` | DesignTable pages and `#checks-scroll` table surface |
 | `--color-tray`, `--color-tray-hover`, `--color-tab-active` | `.tab-group` tray, `#lab-part-switch` tray; hovered chip and flat `#inspector-toggle` hover; active inset chip |
@@ -346,7 +351,7 @@ Colour tokens use `light-dark(light, dark)`. `tokens.css` is the authority for v
 | `--h-tag` | tag badge height, 18px |
 
 Touch overrides on `:root` under `@media (pointer: coarse)`: `--h-titlebar: var(--h-touch)`,
-`--h-zoombar: calc(var(--h-touch) + 8px)`, `--w-rail: 48px`.
+`--h-zoombar: calc(var(--h-touch) + 8px)`.
 
 Hex, `rgb()` and named colours belong only in `tokens.css`. Approved exceptions: the three.js light
 colours in `Viewer.tsx`, the colour arithmetic in `kicadColors.ts`, the two `theme-color` metas
@@ -364,13 +369,13 @@ No fallback values inside `var()`.
 
 - Heights: title bar 35px (`--h-titlebar`), toolbar 32px, control 28px, tag 18px (`--h-tag`), touch 44px (`--h-touch`).
 - Radii: 4px (`--radius-control`) for controls, inset tab chips and tag badges; 8px
-  (`--radius-pane`) for workspace panes (`#tool-rail`, `#objects-panel`, `#view-panel`,
+  (`--radius-pane`) for workspace panes (`#objects-panel`, `#canvas-layers`,
   `.trace-viewer`, editor `.page` panes and `#inspector`), `.panel`, `.details-panel`, `.record`,
   rounded banners, trays and phone bottom sheets. Trays have 3px internal padding. Panes and panels
   sit 9px apart (`--gutter` / `--gap-panel`); desk scrollers have zero padding and inherit their
   9px edge inset from `#workspace`, without double padding. Other spacing uses `--space-1` to `--space-6`.
-- Widths: rail 40px (`--w-rail`), drawers 274px (`--w-drawer`), Inspect 275px (`--w-inspector`),
-  zoom bar `--h-zoombar` (36px). Z-index: rail 5, drawer 4, overlay 6, menu 15, all as tokens.
+- Widths: drawers 274px (`--w-drawer`), Layers 274px (`#canvas-layers`), Inspect 275px (`--w-inspector`),
+  zoom bar `--h-zoombar` (36px). Z-index: `--z-rail` 5 (tab strip and Lab), drawer 4, overlay 6, menu 15, all as tokens.
   Views size bars and offsets from tokens, never from literals.
 
 ## Type
@@ -450,17 +455,50 @@ No fallback values inside `var()`.
   order. On other tabs, the flat icon-only `#inspector-toggle` stays on row 1.
   The active tab is `--color-tab-active` with strong text
   and a link-coloured icon: neutral, not a solid accent, because the accent is kept for actions.
-- Tool rail: `.icon-btn[data-size='lg']` buttons, the first BOM. Objects and View drawers stack
-  beside it. Each opens with a `.pane-header`: an `h2` title (Objects with its count) and a close
-  `.icon-btn`. Only the lists scroll.
+- Canvas tools: `#canvas-tools` (`role="toolbar"`, "Canvas tools") is a row in the upper right of `.viewer-stage`, a sibling of
+  `.viewer-canvas`. It holds `#objects-trigger` ("Objects") and, where the tab has layers, `#layers-trigger` ("Layers").
+  Layout, 3D View and fallback diagrams show both with their text labels; Schematic KiCad SVG renders show Objects only.
+  Below 560px of stage width (container query on `.viewer-stage`) the labels hide and the buttons stay icon-only, named by
+  their `aria-label`.
+- Objects panel: `#objects-panel` docks flush left, with no tool rail, and is resizable with `#drawers-resize` at 1024px and
+  wider. At 720–1023px it is an overlay, and at 719px and below a bottom sheet. It opens with a `.pane-header` (an `h2` title
+  with its count and a close `.icon-btn`), and only its lists scroll.
+- Canvas status: `#canvas-status` sits top left inside `.canvas-top-stack`, above `.field-note`. It wraps
+  `#viewer-render-update` and the source line. At 720–1023px, `--canvas-tools-right`, `--canvas-status-left` and
+  `--canvas-status-top` keep it clear of `#canvas-tools`; `--canvas-status-top` moves it below the tools when `#drawers` and
+  `#inspector` are both open. The "no renders" banner `.field-board-note` sits above `.viewer-stage`, never under the tools.
+- Canvas layers: `#canvas-layers` is a 274px floating panel anchored below `#canvas-tools`, with the same right offset. It is a
+  sibling of `.viewer-canvas`, so its wheel and scroll never reach the canvas. It stays open during pan, rotate and zoom and while
+  `#zoom-controls`, `#field-strip`, `#drawers` or `#inspector` are in use. It closes on a click outside it that is not a drag
+  (`DRAG_THRESHOLD_PX`, tracked on `pointermove` so an out-and-back drag is not a click), on its trigger, on its × button,
+  on Escape or on a tab change. On a phone it is a bottom sheet. Its
+  header is `h2` "Layers" with a "Close Layers" button, and its body scrolls on its own.
+- Layers contents: on 3D View, the KiCad model group (`data-layer-group="model"`) has "Show Board" and "Show Components"
+  (`[data-model-layer]`); on Layout it holds the presets and the grouped layer list. The Simulation overlay section, on Layout
+  and 3D View, holds "Simulation overlay" (`#layers-simulation-shown`), the quantity select (`#layers-quantity`) and, while
+  the overlay is on, the indented marks Current flow, Places and Probes (`[data-canvas-layer-mark]`).
+  `#view-open-visualization` ("Visualization settings in Inspect") opens Inspect's Visualization section. With no runs or
+  only refused runs (`!showsSimulation(field)`), `#layers-open-lab` says "Open Lab"; when a Simulation section exists without
+  fields (`showsSimulation(field)`), `#layers-open-simulation` says "Open Simulation in Inspect". Fallback design diagrams on
+  any canvas tab, including 3D View, offer Net lines, Ref labels and Selection highlight.
+  When results are off and both board and components are hidden in the GLB view, `#model-hidden-note` offers "Show both"
+  (`#model-show-both`); the recovery note is sized to its content, never the full canvas.
+- Breakpoints: at 1023px and below Objects and Layers are mutually exclusive. At 719px and below Objects, Layers and Inspect
+  are mutually exclusive bottom sheets. Crossing 1024px or 720px resolves any conflict.
 - Inspect in project views: `#inspector` on `--color-panel`, a flex column. Only the body under its
   `.pane-header` scrolls (`scrollbar-gutter: stable`). Sections are native `details`, each with an `h2` in its
   `summary`, in this order: Run details (Lab → Circuit only, first), Simulation, Visualization, Places, Impedance of a net, Connections, Validity and stack
-  (Layout and 3D View only), component, net, Status, Project, Revisions. Inspector and the `I` shortcut
+  (Layout and 3D View only), component, net, Checks, BOM, Status, Project, Revisions. Inspector and the `I` shortcut
   work on every tab, including Lab; the shortcut ignores `.lab-serial-terminal, .xterm`.
   Each folds on its own; until a person
-  decides, all are open except Connections and Validity, and Status, Project and Revisions are open only without a simulation
+  decides, all are open except Connections, Validity, Checks and BOM, and Status, Project and Revisions are open only without a simulation
   and without a selected component. On Lab → Circuit, Run details (open by default) counts as `hasSimulation`, so Status, Project and Revisions fold by default.
+  Checks (`#inspector-checks`) and BOM (`#inspector-bom`) appear on the canvas tabs only, each with an
+  "Open Checks" or "Open BOM" footer. Both are folded by default, whatever the selection or simulation, and they keep the
+  scroll position when a ref is picked in place. The folded Checks summary prioritizes blockers (`fail`), errors (`fail`),
+  warnings (`warning`), "KiCad clean" (`pass`), then the KiCad status word. `[data-mini-finding]` and `[data-bom-line]`
+  carry durable identifying values; error text is not clamped. On canvas tabs Status drops its "KiCad checks", "Release package" and "BOM"
+  rows, which the two mini panels show; `statusSummary` still counts all status items. Non-canvas tabs keep all of them.
   Decisions are kept under `trace-inspector-sections`. A folded section says its
   value (`.inspector-section-value`), with an ellipsis where there is no room. A problem is never cut off, such as a failed check,
   fields that failed or nets without a value: it takes another line.
@@ -525,18 +563,20 @@ No fallback values inside `var()`.
   name, tags and place stand above the bar, and the ends are numbers with a sign ("−203 mV", "from J1.1").
 - Layout hint: `#layout-hint` is bottom centre. It exists while measuring, focusing a layer, or showing
   a route with Inspector closed or the viewport at most 719px. Priority is measurement, focus, then route.
-- Escape closes an open combobox list first, then the topmost thing only, in this order: open menus, measuring, layer focus, the panel
-  holding focus, route, net, selection, drawers, then inspector. When a route clears from inside
+- Escape closes an open combobox list first, then the topmost thing only, in this order: open menus, measuring, layer focus (on Layout, and on 3D View
+  while results are shown), a focused `#objects-panel`, an open `#canvas-layers`, route, net, selection, an open
+  `#objects-panel`, then an overlay `#inspector`. When a route clears from inside
   Inspector, focus returns to `#inspector-toggle`.
 - An open note form handles Escape itself, before that order: it closes when unchanged and asks when changed.
 - An open manufacturing target form (`#package-target-form`, on the Checks tab) handles Escape before that order too: it
   closes when unchanged and opens `#package-target-discard` when changed, with "Keep editing" focused. Escape closes
   that confirmation, and Cancel closes the form.
-- View drawer holds only what the board has. On Layout: presets (All, Copper, Top, Bottom), then the grouped layer
+- `#canvas-layers` holds only what the canvas has. On Layout: presets (All, Copper, Top, Bottom), then the grouped layer
   list `#layer-list`, then `#display-options`. Groups follow the panel order: Board, Top, Inner copper, Bottom,
-  Documentation. On 3D View: Copper (visibility and focus shared with Layout) and KiCad model (`ModelPanel.tsx`).
-  While Inspect has the section Visualization, both start with the link `#view-open-visualization` ("Open Visualization in
-  Inspect"). It and `#field-name` put the focus on the chosen quantity.
+  Documentation. On 3D View: the KiCad model group, then Copper (visibility and focus shared with Layout). It lives in
+  `CanvasLayers.tsx`; there is no separate view panel or `#view-options`.
+  The `#view-open-visualization` link ("Visualization settings in Inspect") and `#field-name` both put the focus on the
+  chosen quantity in Inspect.
 - Visualization (inspector): "Show on board" (`#visualization-shown`) turns the picture on or off in this tab. The six
   quantities are native radios named `field-result` in the group "Visualization"; choosing one turns the picture on. A
   quantity without data says "Not in this result." under its disabled name. A quantity left out because memory ran short says "Not calculated: not enough memory." instead. Current flow, Places and Probes are
@@ -621,13 +661,13 @@ button for its form.
   blockers, and Files never offers `manufacturing-review.zip`. The Release package tab uses the same words, from
   `packageStatusBadges`; add no second wording. "Building…" stands for a build, "Checking…" while an eligible package
   waits for the current firmware qualification, without a download or a button.
-- Checks has three stages behind the tabs in `#checks-summary`: KiCad checks, Engineering review and Release package.
+- Checks has two stages behind the tabs in `#checks-summary`: KiCad checks (`#checks-stage-kicad`) and Release package
+  (`#checks-stage-package`). There is no separate Engineering review stage tab.
   Until a person chooses, it opens the stage that needs attention. ArrowLeft, ArrowRight, ArrowUp, ArrowDown, Home and
   End move between the tabs; ArrowUp and ArrowDown are there because the tabs can stack. With a design error the KiCad tab says "1 error", never "Clean". The
   summary stacks by the width of the Checks page, so a docked Inspect counts. KiCad checks keeps the rule-family
   master-detail and a 78ch finding measure, and lists every finding, also those of Trace's own design checks.
-  Engineering review is a grouped list beside a detail that scrolls on its own. The chosen item is kept per project,
-  and the list scrolls itself to it. The sibling `#design-notes` panel labelled "Board notes" stays in every stage and
+  The sibling `#design-notes` panel labelled "Board notes" stays in every stage and
   never shrinks.
 - Release package discloses only the next step. While something blocks it, it shows the cards of the active blockers
   and no build button; what passed is one quiet line at the bottom. The review card counts only what the package

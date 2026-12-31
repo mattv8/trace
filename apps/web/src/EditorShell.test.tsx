@@ -85,23 +85,17 @@ describe('project facts', () => {
 describe('drawers', () => {
   const props = {
     components: [], filtered: [], selected: '', selectedNet: '', search: '', nets: new Map(),
-    onSearch: () => {}, onSelect: () => {}, onNet: () => {}, onViewPanel: () => {},
-    onCloseObjects: () => {}, onCloseView: () => {},
+    onSearch: () => {}, onSelect: () => {}, onNet: () => {}, onCloseObjects: () => {},
   }
 
-  it.each([
-    { objectsOpen: true, viewOpen: false },
-    { objectsOpen: false, viewOpen: true },
-    { objectsOpen: true, viewOpen: true },
-  ])('renders cleanly with objects=$objectsOpen and view=$viewOpen', ({ objectsOpen, viewOpen }) => {
-    const html = renderToStaticMarkup(<Drawers {...props} objectsOpen={objectsOpen} viewOpen={viewOpen} />)
+  it('renders Objects with unique ids', () => {
+    const html = renderToStaticMarkup(<Drawers {...props} objectsOpen />)
     const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1])
     expect(ids.filter(id => id === 'drawers')).toHaveLength(1)
-    expect(ids.includes('objects-panel')).toBe(objectsOpen)
-    expect(ids.includes('view-panel')).toBe(viewOpen)
+    expect(ids.includes('objects-panel')).toBe(true)
     expect(new Set(ids).size).toBe(ids.length)
-    expect(html).not.toContain('data-view-resized')
-    expect(html).not.toContain('--view-panel-height')
-    expect(html).not.toContain('id="view-panel-resize"')
+  })
+  it('renders nothing when Objects is closed', () => {
+    expect(renderToStaticMarkup(<Drawers {...props} objectsOpen={false} />)).toBe('')
   })
 })

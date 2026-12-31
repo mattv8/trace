@@ -1,8 +1,7 @@
 .layer-panel { min-width: 0; }
 .layer-presets { display: flex; width: 100%; }
 .layer-presets > button { flex: 1; min-width: 0; padding: 0 var(--space-1); }
-.layer-panel-heading { display: flex; justify-content: space-between; align-items: center; gap: var(--space-2); margin: var(--space-4) 0 var(--space-2); }
-.layer-panel-heading h3 { font-size: var(--text-base); color: var(--color-text-strong); }
+.layer-panel-heading { display: flex; justify-content: flex-end; align-items: center; gap: var(--space-2); margin: var(--space-4) 0 var(--space-2); }
 .layer-legacy { color: var(--color-text-secondary); margin: 0 0 var(--space-2); font-size: var(--text-sm); }
 .layer-group-header, .layer-row { display: flex; align-items: center; min-width: 0; height: var(--h-control); }
 .layer-disclosure { display: flex; align-items: center; gap: var(--space-1); flex: 1; min-width: 0; height: 100%; text-align: left; font-weight: 700; }
@@ -31,6 +30,7 @@
 .layer-display-options { display: grid; gap: var(--space-2); margin-top: var(--space-4); }
 .layer-display-options label { display: flex; align-items: center; gap: var(--space-2); }
 @media (pointer: coarse) {
+  .layer-panel-heading .btn[data-variant='link'], .layer-display-options label { min-height: var(--h-touch); }
   .layer-group-header, .layer-row { height: var(--h-touch); }
   .layer-icon-check, .layer-group-check { width: var(--h-touch); height: var(--h-touch); }
 }

@@ -6,7 +6,7 @@ import { BoardMarks, type MarksHintContext } from './fieldModelMarks'
 import { BoardScene, boxDistance } from './fieldModelScene'
 import type * as FlowMarks from './flowMarks'
 
-const frame = vi.hoisted(() => ({ draw: (_now: number): unknown => undefined }))
+const frame = vi.hoisted(() => ({ draw: (_now: number): unknown => undefined, wake: vi.fn() }))
 
 vi.mock('three', async importOriginal => ({
   ...await importOriginal<object>(),
@@ -20,7 +20,7 @@ vi.mock('three', async importOriginal => ({
 }))
 vi.mock('./flowMarks', async importOriginal => ({
   ...await importOriginal<typeof FlowMarks>(),
-  framesInView: (_host: unknown, draw: typeof frame.draw) => { frame.draw = draw; return { wake: () => {}, stop: () => {} } },
+  framesInView: (_host: unknown, draw: typeof frame.draw) => { frame.draw = draw; return { wake: frame.wake, stop: () => {} } },
 }))
 vi.mock('three/examples/jsm/controls/OrbitControls.js', async () => {
   const three = await import('three')
@@ -109,5 +109,51 @@ describe('hints over the model alone', () => {
     frame.draw(400)
     expect(place).toHaveBeenCalledTimes(2)
     expect(place.mock.lastCall?.[0].side).toBe('bottom')
+  })
+
+  it('changes original model node visibility without merging or replacing materials', () => {
+    const original = new Group()
+    const board = new Mesh(new BoxGeometry(0.05, 0.0016, 0.03), new MeshBasicMaterial())
+    const component = new Mesh(new BoxGeometry(0.01, 0.01, 0.01), new MeshBasicMaterial())
+    board.name = 'board_PCB'
+    component.name = 'U1'
+    original.add(board, component)
+    const materials = [board.material, component.material]
+    const host = { clientWidth: 600, clientHeight: 400, append: () => {} } as unknown as HTMLElement
+    const scene = new BoardScene(host, { scene: original } as unknown as GLTF, { onPart: () => {}, onNet: () => {}, onPad: () => {} }, 'top')
+    scene.show(null)
+    frame.draw(0)
+    const parent = original.parent!
+    const children = [...parent.children]
+
+    scene.setModelVisibility({ board: true, components: false })
+    frame.draw(1)
+    expect([original.visible, board.visible, component.visible]).toEqual([true, true, false])
+    expect(parent.children).toEqual(children)
+    expect([board.material, component.material]).toEqual(materials)
+    expect(board.material).toBe(materials[0])
+    expect(component.material).toBe(materials[1])
+    expect(materials.every(material => !material.transparent && material.opacity === 1)).toBe(true)
+
+    scene.setModelVisibility({ board: false, components: false })
+    frame.draw(2)
+    expect([original.visible, board.visible, component.visible]).toEqual([false, false, false])
+    scene.setModelVisibility({ board: false, components: true })
+    frame.draw(3)
+    expect([original.visible, board.visible, component.visible]).toEqual([true, false, true])
+    scene.setModelVisibility({ board: true, components: true })
+    frame.draw(4)
+    expect([original.visible, board.visible, component.visible]).toEqual([true, true, true])
+
+    scene.setModelVisibility({ board: true, components: false })
+    scene.show(null)
+    frame.draw(5)
+    frame.wake.mockClear()
+    scene.setModelVisibility({ board: true, components: true })
+    expect(frame.wake).toHaveBeenCalledTimes(1)
+    scene.setModelVisibility({ board: true, components: true })
+    expect(frame.wake).toHaveBeenCalledTimes(1)
+    frame.draw(6)
+    expect(component.visible).toBe(true)
   })
 })

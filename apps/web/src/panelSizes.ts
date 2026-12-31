@@ -99,20 +99,18 @@ function percentBounds({ available, spanPx, minPx, maxPx }: {
   return { active: available && spanPx > 0 && hasUsableRange(minPx, maxPx), min, max, defaultValue: clampSize(41.7, min, max), spanPx };
 }
 
-export function inspectorBounds({ workspaceWidth, viewportWidth, isCanvas, drawersOpen, railWidth, drawerWidth }: {
-  workspaceWidth: number; viewportWidth: number; isCanvas: boolean; drawersOpen: boolean; railWidth: number; drawerWidth: number;
+export function inspectorBounds({ workspaceWidth, viewportWidth, isCanvas, drawersOpen, drawerWidth }: {
+  workspaceWidth: number; viewportWidth: number; isCanvas: boolean; drawersOpen: boolean; drawerWidth: number;
 }): SplitBounds {
-  const mainMin = isCanvas ? railWidth + (drawersOpen ? GUTTER_PX + drawerWidth + GUTTER_PX : GUTTER_PX) + 360 : 480;
+  const mainMin = isCanvas
+    ? (drawersOpen ? drawerWidth + GUTTER_PX : 0) + 360
+    : 480;
   return pixelBounds({ available: workspaceWidth > 0 && (viewportWidth >= 1024 || (viewportWidth >= 720 && !isCanvas)), min: 240, rawMax: Math.min(560, workspaceWidth - GUTTER_PX * 3 - mainMin), defaultValue: 275, spanPx: workspaceWidth });
 }
 
-export function drawersBounds({ mainViewWidth, viewportWidth, railWidth }: { mainViewWidth: number; viewportWidth: number; railWidth: number }): SplitBounds {
-  return pixelBounds({ available: viewportWidth >= 1024 && mainViewWidth > 0, min: 220, rawMax: Math.min(440, mainViewWidth - railWidth - GUTTER_PX * 2 - 360), defaultValue: 274, spanPx: mainViewWidth });
-}
-
-export function viewPanelBounds({ drawersHeight, viewportWidth }: { drawersHeight: number; viewportWidth: number }): SplitBounds {
-  const max = drawersHeight - GUTTER_PX - 180;
-  return pixelBounds({ available: viewportWidth >= 720 && drawersHeight > 0, min: 120, rawMax: max, defaultValue: clampSize(Math.round(drawersHeight * 0.5), 120, max), spanPx: drawersHeight });
+export function drawersBounds({ mainViewWidth, viewportWidth }: { mainViewWidth: number; viewportWidth: number }): SplitBounds {
+  const rawMax = Math.min(440, mainViewWidth - GUTTER_PX - 360);
+  return pixelBounds({ available: viewportWidth >= 1024 && mainViewWidth > 0, min: 220, rawMax, defaultValue: 274, spanPx: mainViewWidth });
 }
 
 /** `keptHeights` are the panels above the notes that keep their height, each followed by its gutter. */

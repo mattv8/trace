@@ -11,7 +11,7 @@ import { FieldPlaces } from './FieldPlaces'
 import { FieldStrip } from './FieldStrip'
 import { FieldTraces, olderNote } from './FieldTraces'
 import { FieldValidity } from './FieldValidity'
-import { zoomAt, type Viewport } from './geometry'
+import { DRAG_THRESHOLD_PX, zoomAt, type Viewport } from './geometry'
 import type { BoardMode } from './labPart'
 import { useTheme } from './theme'
 import type { Project } from './types'
@@ -54,7 +54,6 @@ export interface FieldBoardProps {
 
 const HOME: Viewport = { zoom: 1, x: 0, y: 0 }
 const ZOOM_LIMITS = { min: 1, max: 40 }
-const DRAG_PX = 4
 const NO_WEBGL = '3D needs WebGL, which is not available here.'
 const NO_RENDERS = 'No renders for this revision. Update renders is available from the top bar on the latest revision.'
 
@@ -168,7 +167,7 @@ function useBoardGestures(canvas: React.RefObject<HTMLDivElement | null>) {
       }
       const start = drag.current
       if (!start) return
-      if (!start.moved && Math.hypot(now.x - start.x, now.y - start.y) < DRAG_PX) return
+      if (!start.moved && Math.hypot(now.x - start.x, now.y - start.y) < DRAG_THRESHOLD_PX) return
       start.moved = wasDragged.current = true
       if (viewport.zoom > 1) move(value => ({ ...value, x: value.x + now.x - before.x, y: value.y + now.y - before.y }))
     },
