@@ -102,6 +102,8 @@ export function outline(x: Series, y: Series, [from, to]: ScopeWindow, columns: 
   const start = Math.floor(from / columnWidth) * columnWidth
   const finish = Math.ceil(to / columnWidth) * columnWidth
   const end = upperBound(x, finish)
+  const visibleStart = lowerBound(x, from)
+  const visibleEnd = upperBound(x, to)
   let index = lowerBound(x, start)
   if (index > 0 && index < x.length && x[index] > start) add(start, between(x, y, index - 1, start))
   while (index < end) {
@@ -118,16 +120,24 @@ export function outline(x: Series, y: Series, [from, to]: ScopeWindow, columns: 
       for (; index < next; index++) add(x[index], y[index])
       continue
     }
-    const [, , lowIndex, highIndex] = rangeExtremes(y, extremes, index, next)
-    const selected = [index, lowIndex, highIndex, next - 1].sort((a, b) => a - b)
-    for (let part = 0; part < selected.length; part++) {
-      if (part === 0 || selected[part] !== selected[part - 1]) add(x[selected[part]], y[selected[part]])
+    // A cut edge column keeps only its visible samples, so an outside sample cannot hide their extremes or bend the line at the edge.
+    const seenFrom = Math.max(index, visibleStart)
+    const seenTo = Math.min(next, visibleEnd)
+    if (seenFrom < seenTo) {
+      const [, , lowIndex, highIndex] = rangeExtremes(y, extremes, seenFrom, seenTo)
+      if (seenFrom > index && x[seenFrom] > from) add(from, between(x, y, seenFrom - 1, from))
+      const selected = [seenFrom, lowIndex, highIndex, seenTo - 1].sort((a, b) => a - b)
+      for (let part = 0; part < selected.length; part++) {
+        if (part === 0 || selected[part] !== selected[part - 1]) add(x[selected[part]], y[selected[part]])
+      }
+      if (seenTo < next && x[seenTo - 1] < to) add(to, between(x, y, seenTo - 1, to))
+    } else {
+      add(x[index], y[index])
+      if (next - 1 > index) add(x[next - 1], y[next - 1])
     }
     index = next
   }
   if (end > 0 && end < x.length && x[end - 1] < finish) add(finish, between(x, y, end - 1, finish))
-  const visibleStart = lowerBound(x, from)
-  const visibleEnd = upperBound(x, to)
   ;[line.low, line.high] = rangeExtremes(y, extremes, visibleStart, visibleEnd)
   for (const at of [from, to]) {
     const value = valueAt(x, y, at)

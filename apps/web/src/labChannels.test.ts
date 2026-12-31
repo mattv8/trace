@@ -35,6 +35,34 @@ describe('channels', () => {
     expect(signals.map(({ color, shape }) => ({ color, shape }))).toEqual(styles.map(({ color, shape }) => ({ color, shape })))
   })
 
+  it('gives all 128 supported report traces stable distinct marks', () => {
+    const all = Array.from({ length: 128 }, (_, index) => ({ name: `trace-${index}`, unit: 'V', values: [0] }))
+    const styles = all.map(trace => otherStyle(all, trace.name))
+    expect(new Set(styles.map(style => JSON.stringify(style))).size).toBe(128)
+    expect([16, 20, 71, 72, 127].map(index => styles[index])).toEqual([
+      { color: 'var(--scope-5)', shape: 'circle', letter: 'C' },
+      { color: 'var(--scope-5)', shape: 'circle', letter: 'D' },
+      { color: 'var(--scope-8)', shape: 'circle', letter: 'Y' },
+      { color: 'var(--scope-5)', shape: 'square', letter: 'C' },
+      { color: 'var(--scope-8)', shape: 'square', letter: 'Y' },
+    ])
+  })
+
+  it('distinguishes sparse traces and restores their mark after channel promotion', () => {
+    const all = Array.from({ length: 21 }, (_, index) => ({ name: `trace-${index}`, unit: 'V', values: [0] }))
+    const source = { x: [0], traces: all, axis: 's' }
+    const state = { channels: [], settings: {}, others: [all[4].name, all[20].name] }
+    const mark = (signal: ReturnType<typeof shownSignals>[number]) => [signal.color, signal.shape, signal.letter]
+    const both = shownSignals(state, source)
+    expect(mark(both[0])).not.toEqual(mark(both[1]))
+    const alone = { ...state, others: [all[20].name] }
+    expect(mark(shownSignals(alone, source)[0])).toEqual(mark(both[1]))
+    const promoted = setChannel(alone, channelOf(all[20], 1))
+    expect(shownSignals(promoted, source)[0]).toMatchObject({ number: 1 })
+    expect(shownSignals(promoted, source)[0].letter).toBeUndefined()
+    expect(mark(shownSignals({ ...removeChannel(promoted, 1), others: [all[20].name] }, source)[0])).toEqual(mark(both[1]))
+  })
+
   it('keeps the number of a hidden channel, and frees that of a removed one', () => {
     expect(shownSignals(toggleChannel(setup, 2), record).map(signal => signal.number)).toEqual([1, 3, 4, null])
     const removed = removeChannel(setup, 2)

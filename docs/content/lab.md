@@ -25,7 +25,7 @@ Open the completed run under **Simulation results**. The line above the board co
 On a wide screen, a waveform puts **Board** beside **Scope**, with **Places** below them; on a very wide screen all three sit side by side. A compact operating-point result puts **Places** below **Scope**, beside **Board**. On a narrower screen the panels stack.
 Within **Scope**, channels dock to the left of the chart when there is room and stack above it when space is tighter.
 
-Hover the chart to read every signal in **Scope** at that moment, and click to pin the cursor. Where many samples share one pixel, a card shows their range; the readout below shows the single sample at the cursor. Zoom in with **+**, then drag, swipe sideways, or hold Shift and use the wheel to scroll. The shape at the right names a trace; it does not mark a value.
+Hover the chart to read every signal in **Scope** at that moment, and click to pin the cursor. Where many samples share one pixel, a card shows their range; the readout below shows the single sample at the cursor. Zoom in with **+**, then drag, swipe sideways, or hold Shift and use the wheel to scroll. The shape or letter at the right names a trace; it does not mark a value.
 
 In **Run details**, check **Packaged device models** and the **Models** table for provenance.
 Each packaged device lists its **Pins**. A terminal can cover several pads on one net, and

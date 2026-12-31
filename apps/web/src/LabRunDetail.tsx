@@ -156,7 +156,7 @@ export function LabRunDetail({ run, times, now, revision, revisionMeta, history,
     {run.kind === 'experiment' && (run.scenario.coupled || run.scenario.network || run.scenario.uart?.length) && <section id="firmware-experiment-provenance" className="panel">
       <h3 className="section-title">Experiment provenance</h3>
       <p>These are experiment inputs, not a replay of a physical measurement or qualification evidence.</p>
-      <div className="lab-provenance-grid">
+      <div id="firmware-experiment-provenance-grid" className="lab-provenance-grid">
       {run.scenario.coupled && <div id="firmware-experiment-coupled">
         <strong>Closed loop</strong>
         <p>Coupling {run.scenario.coupled.coupling}, corner {run.scenario.coupled.corner}</p>
@@ -200,7 +200,7 @@ export function LabRunDetail({ run, times, now, revision, revisionMeta, history,
     {hasChecks && <section id="firmware-checks" className="panel">
       <h3 className="section-title">Checks</h3>
       {!!driveNames.length && <p className="muted">Scenario drives: {driveNames.join(', ')}.</p>}
-      <div className="lab-checks-list">{checks.length ? checks.map((check, index) => {
+      <div id="firmware-checks-list" className="lab-checks-list">{checks.length ? checks.map((check, index) => {
         const tone = check.status === 'pass' ? 'pass' : check.status === 'fail' || check.status === 'error' ? 'fail' : 'warning'
         const word = check.status === 'pass' ? 'Pass' : check.status === 'fail' ? 'Failed' : check.status === 'error' ? 'Error' : 'Not verified'
         const scenarioCheck = run.scenario.checks?.[index]

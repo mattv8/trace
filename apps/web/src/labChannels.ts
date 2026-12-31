@@ -33,6 +33,7 @@ export type ScopeSignal = {
   number: ChannelNumber | null
   color: string
   shape?: SignalShape
+  letter?: string
   settings: ChannelSettings
   x: Series
   values: Series
@@ -131,10 +132,16 @@ export function toggleOther(setup: ScopeSetup, trace: ScopeTrace): ScopeSetup {
 export const channelColor = (number: number) => `var(--scope-${number})`
 
 /** Further traces keep their look while channels come and go. */
-export function otherStyle(traces: ScopeTrace[], name: string): { color: string; shape: SignalShape } {
+export function otherStyle(traces: ScopeTrace[], name: string): { color: string; shape: SignalShape; letter?: string } {
   const index = traces.findIndex(trace => trace.name === name)
+  const color = channelColor(5 + index % 4)
+  if (index >= 16) {
+    const letters = 'CDEFHKLNPRTUXY'
+    const group = Math.floor((index - 16) / 4)
+    return { color, shape: Math.floor(group / letters.length) % 2 ? 'square' : 'circle', letter: letters[group % letters.length] }
+  }
   const shapes: SignalShape[] = ['circle', 'square', 'triangle', 'diamond']
-  return { color: channelColor(5 + index % 4), shape: shapes[(index + Math.floor(index / 4)) % 4] }
+  return { color, shape: shapes[(index + Math.floor(index / 4)) % 4] }
 }
 
 function hasSameAxis(a: Series, b: Series): boolean {
@@ -212,8 +219,8 @@ export function shownSignals(setup: ScopeSetup, { x, traces, axis, recordOf }: S
     return record?.x.length ? [{ id: trace, name: label, unit, number, color: channelColor(number), settings: setup.settings[trace] ?? AUTOMATIC, ...record }] : []
   })
   const others = traces.filter(trace => setup.others.includes(trace.name)).map(({ name, unit, values }): ScopeSignal => {
-    const { color, shape } = otherStyle(traces, name)
-    return { id: name, name, unit, number: null, color, shape, settings: AUTOMATIC, x, values }
+    const style = otherStyle(traces, name)
+    return { id: name, name, unit, number: null, ...style, settings: AUTOMATIC, x, values }
   })
   return [...channels, ...others]
 }
