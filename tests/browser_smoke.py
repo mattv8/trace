@@ -173,7 +173,7 @@ def expect_picture_ready(page: Page) -> None:
 
 def open_layers(page: Page) -> None:
     if not page.locator("#layer-list").is_visible():
-        page.get_by_role("button", name="View", exact=True).click()
+        page.get_by_role("button", name="Layers", exact=True).click()
     expect(page.locator("#layer-list [data-layer]").first).to_be_visible()
 
 
@@ -479,6 +479,11 @@ def exercise_layers(page: Page) -> None:
     expect(page.locator("#layout-hint")).to_be_visible()
     page.keyboard.press("Escape")
     expect(page.locator("#layout-hint")).to_be_hidden()
+    expect(page.locator("#canvas-layers")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.locator("#canvas-layers")).to_have_count(0)
+    expect(page.locator("#layers-trigger")).to_be_focused()
+    open_layers(page)
 
     flip = page.locator("#flip-board")
     flip.scroll_into_view_if_needed()
@@ -491,7 +496,7 @@ def exercise_layers(page: Page) -> None:
     measure.scroll_into_view_if_needed()
     measure.click()
     if page.viewport_size and page.viewport_size["width"] < 720:
-        page.get_by_role("button", name="Close View", exact=True).click()
+        page.get_by_role("button", name="Close Layers", exact=True).click()
     box = board.bounding_box()
     assert box, "Board render has no bounding box"
     board.click(position={"x": box["width"] * 0.35, "y": box["height"] * 0.4})
@@ -525,6 +530,8 @@ def exercise_workspace(page: Page, label: str) -> None:
     expect(page.locator("#app-bar")).to_contain_text("Trace")
     assert page.url.endswith("#/projects/led-circuit")
     expect_render(page, "Schematic")
+    expect(page.locator("#canvas-tools #objects-trigger")).to_be_visible()
+    expect(page.locator("#layers-trigger")).to_have_count(0)
     expect(page.locator("#update-renders")).to_have_count(0)
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-schematic.png"))
@@ -554,12 +561,69 @@ def exercise_workspace(page: Page, label: str) -> None:
     page.get_by_role("tab", name="Layout", exact=True).click()
     board = page.get_by_role("group", name="Interactive KiCad PCB render")
     expect(board).to_be_visible()
+    expect(page.locator("#canvas-tools #objects-trigger")).to_be_visible()
+    expect(page.locator("#canvas-tools #layers-trigger")).to_be_visible()
+    expect_canvas_status_clear_of_tools(page)
     board.locator('[data-component-ref="D1"]').click()
     open_inspector(page)
     expect(page.locator("#component-details")).to_contain_text("D1")
+    for section in ("checks", "bom"):
+        expect(page.locator(f"#inspector-{section}")).not_to_have_attribute("open", "")
+    status = page.locator("#project-status")
+    for name in ("checks", "package", "bom"):
+        expect(status.locator(f'[data-status-row="{name}"]')).to_have_count(0)
+    bom = page.locator("#inspector-bom")
+    set_fold(bom, True)
+    ref = bom.locator("[data-bom-ref]").first
+    selected_ref = ref.get_attribute("data-bom-ref")
+    ref.click()
+    expect(page.locator("#component-details")).to_contain_text(selected_ref or "")
+    expect(bom).to_have_attribute("open", "")
+    expect(page.get_by_role("tab", name="Layout", exact=True)).to_have_attribute("aria-selected", "true")
+    if page.viewport_size and page.viewport_size["width"] >= 1360:
+        original_viewport = page.viewport_size
+        page.set_viewport_size({"width": 768, "height": 1024})
+        expect(page.locator("#inspector")).to_have_count(0)
+        open_inspector(page)
+        tools = page.locator("#canvas-tools").bounding_box()
+        inspector = page.locator("#inspector").bounding_box()
+        assert tools and inspector and tools["x"] + tools["width"] <= inspector["x"]
+        page.locator("#layers-trigger").click()
+        expect(page.locator("#canvas-layers")).to_be_visible()
+        layers_box = page.locator("#canvas-layers").bounding_box()
+        assert layers_box and layers_box["x"] + layers_box["width"] <= inspector["x"]
+        board_box = board.bounding_box()
+        assert board_box and board_box["width"] >= 80 and board_box["height"] >= 80
+        page.locator("#objects-trigger").click()
+        expect(page.locator("#canvas-layers")).to_have_count(0)
+        objects = page.locator("#objects-panel").bounding_box()
+        status_box = page.locator("#canvas-status").bounding_box()
+        assert objects and status_box
+        assert status_box["x"] >= objects["x"] + objects["width"]
+        assert status_box["x"] + status_box["width"] <= inspector["x"]
+        assert status_box["y"] >= tools["y"] + tools["height"]
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        page.locator("#objects-trigger").click()
+        page.set_viewport_size(original_viewport)
+        open_inspector(page)
     if page.viewport_size and page.viewport_size["width"] < 720:
         close_inspector(page)
-    page.get_by_role("button", name="View", exact=True).click()
+    page.get_by_role("button", name="Layers", exact=True).click()
+    expect(page.locator("#canvas-layers")).to_be_visible()
+    if page.viewport_size and page.viewport_size["width"] >= 720:
+        expect_unique_ids(page)
+        box = board.bounding_box()
+        assert box
+        x, y = box["x"] + box["width"] * 0.5, box["y"] + box["height"] * 0.5
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.mouse.move(x + 30, y + 30, steps=4)
+        page.mouse.move(x, y, steps=4)
+        page.mouse.up()
+        expect(page.locator("#canvas-layers")).to_be_visible()
+        page.locator("#app-bar").click(position={"x": 5, "y": 5})
+        expect(page.locator("#canvas-layers")).to_have_count(0)
+        open_layers(page)
     expect(page.locator("#layer-list [data-layer]").first).to_be_visible()
     exercise_layers(page)
 
@@ -567,6 +631,9 @@ def exercise_workspace(page: Page, label: str) -> None:
     page.get_by_placeholder("Search components…").fill("R1")
     expect(page.locator("#component-list [data-component-ref]")).to_have_count(1)
     page.locator('#component-list [data-component-ref="R1"]').click()
+    if page.viewport_size and page.viewport_size["width"] < 720:
+        expect(page.locator("#drawers")).to_have_count(0)
+        expect(page.locator("#inspector")).to_be_visible()
     expect(page.locator("#component-details")).to_contain_text("330")
     expect(page.locator("#component-details")).to_contain_text("LED_A")
     expect(board.locator('[data-component-ref="R1"]')).to_have_class(re.compile(r"\bselected\b"))
@@ -576,7 +643,9 @@ def exercise_workspace(page: Page, label: str) -> None:
     expect(board.locator('[data-component-ref="R1"]')).to_have_class(re.compile(r"\bselected\b"))
     expect(page.locator("[data-net-highlight]")).to_have_count(1)
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-pcb.png"))
-    page.get_by_placeholder("Search components…").fill("")
+    search = page.get_by_placeholder("Search components…")
+    if search.is_visible():
+        search.fill("")
 
     page.get_by_role("tab", name="3D View", exact=True).click()
     page.wait_for_function(
@@ -587,6 +656,27 @@ def exercise_workspace(page: Page, label: str) -> None:
             viewer.querySelector('.viewer-notice'));
         }"""
     )
+    expect_canvas_status_clear_of_tools(page)
+    if page.evaluate("!!document.createElement('canvas').getContext('webgl2')"):
+        page.locator("#layers-trigger").click()
+        for name in ("board", "components"):
+            checkbox = page.locator(f'[data-model-layer="{name}"] input')
+            expect(checkbox).to_be_visible()
+            expect(checkbox).to_be_enabled()
+            checkbox.uncheck()
+        expect(page.locator("#model-hidden-note")).to_contain_text("Board and components are hidden.")
+        note_box = page.locator("#model-hidden-note").bounding_box()
+        canvas_box = page.locator('.viewer-canvas[data-viewer-canvas="3d"]').bounding_box()
+        assert note_box and canvas_box
+        assert note_box["width"] < canvas_box["width"] * 0.8
+        assert note_box["height"] < canvas_box["height"] * 0.5
+        page.locator("#model-show-both").click()
+        for name in ("board", "components"):
+            expect(page.locator(f'[data-model-layer="{name}"] input')).to_be_checked()
+        status = page.locator("#canvas-status")
+        expect(status).to_be_visible()
+        assert status.evaluate("el => el.scrollWidth <= el.clientWidth")
+        page.locator("#layers-trigger").click()
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-3d.png"))
 
     open_view(page, "Checks")
@@ -599,6 +689,16 @@ def exercise_workspace(page: Page, label: str) -> None:
     exercise_files(page)
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-files.png"))
     exercise_tables(page)
+
+
+def expect_canvas_status_clear_of_tools(page: Page) -> None:
+    status_box = page.locator("#canvas-status").bounding_box()
+    tools_box = page.locator("#canvas-tools").bounding_box()
+    assert status_box and tools_box
+    assert (
+        status_box["x"] + status_box["width"] <= tools_box["x"]
+        or status_box["y"] >= tools_box["y"] + tools_box["height"]
+    )
 
 
 def expect_no_sideways_scroll(page: Page, selector: str) -> None:
@@ -1733,10 +1833,18 @@ def exercise_field_layers(page: Page, tab: str, label: str, desktop: bool = Fals
     time_control.press("End")
     expect(time_control).not_to_have_attribute("aria-valuetext", start or "")
     if tab == "3D View":
-        page.get_by_role("button", name="View", exact=True).click()
+        page.get_by_role("button", name="Layers", exact=True).click()
+        for selector in (
+            "#layers-simulation-shown", "#layers-quantity", '[data-canvas-layer-mark="flow"]',
+            '[data-layer-group="copper"]', '[data-layer-group="model"]', "#view-open-visualization",
+        ):
+            expect(page.locator(selector)).to_be_visible()
         page.locator("#view-open-visualization").click()
         expect(visualization).to_be_visible()
         expect(visualization.locator('[data-field-layer="voltage-drop"] input')).to_be_focused()
+        if page.viewport_size and page.viewport_size["width"] >= 720:
+            expect(page.locator("#canvas-layers")).to_be_visible()
+            expect_unique_ids(page)
         close_inspector(page)
     expect_unique_ids(page)
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
@@ -3408,7 +3516,7 @@ def exercise_onboarding(page: Page, label: str) -> None:
     panel = page.locator("#onboarding-panel")
     expect(panel).to_be_visible()
     expect(page.locator("#onboarding-title")).to_be_focused()
-    for selector in ("#tool-rail", "#drawers", "#inspector"):
+    for selector in ("#canvas-tools", "#canvas-layers", "#drawers", "#inspector"):
         expect(page.locator(selector)).to_have_count(0)
     expect(page.locator("#onboarding-close")).to_be_visible()
     for selector in ("#onboarding-welcome", "#onboarding-first-board", "#onboarding-listening", "#onboarding-guide"):
@@ -3460,7 +3568,8 @@ def exercise_empty_onboarding(page: Page, label: str) -> None:
         expect(fresh.locator("#onboarding-panel")).to_be_visible()
         expect(fresh.locator("#onboarding-listening")).to_be_visible()
         expect(fresh.locator("#onboarding-close")).to_have_count(0)
-        expect(fresh.locator("#tool-rail")).to_have_count(0)
+        for selector in ("#canvas-tools", "#canvas-layers", "#drawers", "#inspector"):
+            expect(fresh.locator(selector)).to_have_count(0)
         expect(fresh.locator("#onboarding-hint")).to_be_visible()
         image = fresh.locator("#onboarding-first-board img")
         fresh.wait_for_function("(image) => image.complete && image.naturalWidth > 0", arg=image.element_handle())
