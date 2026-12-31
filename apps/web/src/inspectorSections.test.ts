@@ -12,25 +12,36 @@ const listed = (fields: FieldRun['fields']): FieldRun => ({ id: 'r1', revision: 
 
 it('only lets the Layout route participate in Escape and Inspector', () => {
   const route = {} as RoutedPathResult
-  const state = { focusedObjects: false, focusedView: false, hasRoute: false, hasSelectedNet: false, hasSelection: false, viewOpen: false, objectsOpen: false, closeInspector: false }
+  const state = { focusedObjects: false, hasRoute: false, hasSelectedNet: false, hasSelection: false, objectsOpen: false, closeInspector: false }
   expect(escapeAction({ ...state, hasRoute: !!routeForTab('PCB', route) })).toBe('route')
   expect(escapeAction({ ...state, hasRoute: !!routeForTab('Checks', route) })).toBeNull()
   expect(routeForTab('PCB', route)).toBe(route)
 })
 
 it('dismisses the focused panel, route, net, selection, then drawers and inspector', () => {
-  const all = { focusedObjects: true, focusedView: true, hasRoute: true, hasSelectedNet: true, hasSelection: true, viewOpen: true, objectsOpen: true, closeInspector: true }
+  const all = { focusedObjects: true, hasRoute: true, hasSelectedNet: true, hasSelection: true, objectsOpen: true, closeInspector: true }
   expect(escapeAction(all)).toBe('objects')
-  expect(escapeAction({ ...all, focusedObjects: false })).toBe('view')
-  const unfocused = { ...all, focusedObjects: false, focusedView: false }
+  const unfocused = { ...all, focusedObjects: false }
   expect(escapeAction(unfocused)).toBe('route')
   expect(escapeAction({ ...unfocused, hasRoute: false })).toBe('net')
   expect(escapeAction({ ...unfocused, hasRoute: false, hasSelectedNet: false })).toBe('selection')
   const noSelection = { ...unfocused, hasRoute: false, hasSelectedNet: false, hasSelection: false }
-  expect(escapeAction(noSelection)).toBe('view')
-  expect(escapeAction({ ...noSelection, viewOpen: false })).toBe('objects')
-  expect(escapeAction({ ...noSelection, viewOpen: false, objectsOpen: false })).toBe('inspector')
-  expect(escapeAction({ ...noSelection, viewOpen: false, objectsOpen: false, closeInspector: false })).toBeNull()
+  expect(escapeAction(noSelection)).toBe('objects')
+  expect(escapeAction({ ...noSelection, objectsOpen: false })).toBe('inspector')
+  expect(escapeAction({ ...noSelection, objectsOpen: false, closeInspector: false })).toBeNull()
+})
+
+it('dismisses Layers after focused Objects and before other canvas state', () => {
+  const all = { focusedObjects: true, layersOpen: true, hasRoute: true, hasSelectedNet: true, hasSelection: true, objectsOpen: true, closeInspector: true }
+  expect(escapeAction(all)).toBe('objects')
+  expect(escapeAction({ ...all, focusedObjects: false })).toBe('layers')
+  const withoutLayers = { ...all, focusedObjects: false, layersOpen: false }
+  expect(escapeAction(withoutLayers)).toBe('route')
+  expect(escapeAction({ ...withoutLayers, hasRoute: false })).toBe('net')
+  expect(escapeAction({ ...withoutLayers, hasRoute: false, hasSelectedNet: false })).toBe('selection')
+  const noSelection = { ...withoutLayers, hasRoute: false, hasSelectedNet: false, hasSelection: false }
+  expect(escapeAction(noSelection)).toBe('objects')
+  expect(escapeAction({ ...noSelection, objectsOpen: false })).toBe('inspector')
 })
 
 describe('field sections', () => {
@@ -73,6 +84,14 @@ describe('requests to the inspector', () => {
 })
 
 describe('inspector folds', () => {
+  it('lists Checks and BOM between Net and Status, folded in every situation', () => {
+    const order: readonly string[] = inspectorSectionNames
+    expect(order.slice(order.indexOf('net'), order.indexOf('status') + 1)).toEqual(['net', 'checks', 'bom', 'status'])
+    for (const hasSimulation of [false, true]) for (const hasSelection of [false, true]) {
+      expect(defaultInspectorOpen('checks', { hasSimulation, hasSelection })).toBe(false)
+      expect(defaultInspectorOpen('bom', { hasSimulation, hasSelection })).toBe(false)
+    }
+  })
   it('lists Run details first, open in every situation', () => {
     expect(inspectorSectionNames[0]).toBe('labRun')
     for (const hasSimulation of [false, true]) for (const hasSelection of [false, true]) {

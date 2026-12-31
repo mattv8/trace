@@ -28,6 +28,11 @@ function render(view = fakeView(), states = {}, latest = true) {
 }
 
 describe('LayerPanel', () => {
+  it('omits the heading in embedded mode while retaining reset', () => {
+    const html = render()
+    expect(html).not.toContain('<h3>Layers</h3>')
+    expect(html).toContain('Reset view')
+  })
   it('renders presets, ordered groups, hooks and display controls', () => {
     const html = render()
     expect(html).toContain('aria-pressed="true">Copper')

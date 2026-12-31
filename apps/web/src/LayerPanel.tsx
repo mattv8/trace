@@ -1,4 +1,4 @@
-import { useState, type CSSProperties, type InputHTMLAttributes } from 'react'
+import { useState, type CSSProperties, type InputHTMLAttributes, type ReactNode } from 'react'
 import { Icon } from './EditorShell'
 import { presetLayers, type LayerGroup, type LayerState, type LayoutLayer, type LayoutPreset } from './layoutView'
 import type { LayoutView } from './useLayoutView'
@@ -50,23 +50,32 @@ export function LayerRow({ layer, view, state, onRetry }: { layer: LayoutLayer; 
   </div>
 }
 
-function Group({ group, view, states, onRetry }: { group: LayerGroup; view: LayoutView; states: Record<string, LayerState>; onRetry: (name: string) => void }) {
-  const [open, setOpen] = useState(() => group.id !== 'inner' || group.layers.length <= 4)
-  const names = group.layers.map(layer => layer.name)
-  const visible = names.filter(view.isVisible).length
-  return <div data-layer-group={group.id} className="layer-group">
+export function LayerGroupDisclosure({ id, label, count, defaultOpen = true, headerEnd, children }: {
+  id: string; label: string; count?: number; defaultOpen?: boolean; headerEnd?: ReactNode; children: ReactNode
+}) {
+  const [open, setOpen] = useState(defaultOpen)
+  return <div data-layer-group={id} className="layer-group">
     <div className="layer-group-header">
-      <button className="layer-disclosure" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <button type="button" className="layer-disclosure" aria-expanded={open} onClick={() => setOpen(!open)}>
         <span className="layer-chevron" data-open={open}><Icon name="Chevron" /></span>
-        <span>{group.label}</span>{group.id === 'inner' && <span className="layer-count">{group.layers.length}</span>}
+        <span>{label}</span>{count !== undefined && <span className="layer-count">{count}</span>}
       </button>
-      <label className="layer-group-check"><MixedCheckbox aria-label={`Show ${group.label} layers`} checked={visible === names.length}
-        mixed={visible > 0 && visible < names.length} onChange={event => view.setVisible(names, event.target.checked)} /></label>
+      {headerEnd}
     </div>
-    {open && group.layers.map(layer => <LayerRow key={layer.name} layer={layer} view={view} state={states[layer.name]} onRetry={onRetry} />)}
+    {open && children}
   </div>
 }
 
+function Group({ group, view, states, onRetry }: { group: LayerGroup; view: LayoutView; states: Record<string, LayerState>; onRetry: (name: string) => void }) {
+  const names = group.layers.map(layer => layer.name)
+  const visible = names.filter(view.isVisible).length
+  return <LayerGroupDisclosure id={group.id} label={group.label} count={group.id === 'inner' ? group.layers.length : undefined}
+    defaultOpen={group.id !== 'inner' || group.layers.length <= 4}
+    headerEnd={<label className="layer-group-check"><MixedCheckbox aria-label={`Show ${group.label} layers`} checked={visible === names.length}
+      mixed={visible > 0 && visible < names.length} onChange={event => view.setVisible(names, event.target.checked)} /></label>}>
+    {group.layers.map(layer => <LayerRow key={layer.name} layer={layer} view={view} state={states[layer.name]} onRetry={onRetry} />)}
+  </LayerGroupDisclosure>
+}
 const presets: { id: LayoutPreset; label: string }[] = [
   { id: 'all', label: 'All' }, { id: 'copper', label: 'Copper' }, { id: 'top', label: 'Top' }, { id: 'bottom', label: 'Bottom' },
 ]
@@ -78,7 +87,7 @@ export function LayerPanel({ view, states, latest, onRetry }: LayerPanelProps) {
       {presets.filter(preset => presetLayers(preset.id, view.layers).length > 0).map(preset =>
         <button key={preset.id} aria-pressed={view.preset === preset.id} onClick={() => view.applyPreset(preset.id)}>{preset.label}</button>)}
     </div>
-    <div className="layer-panel-heading"><h3>Layers</h3><button className="btn" data-variant="link" onClick={view.reset}>Reset view</button></div>
+    <div className="layer-panel-heading"><button className="btn" data-variant="link" onClick={view.reset}>Reset view</button></div>
     {view.legacy && <p className="layer-legacy">{latest ? 'This render has fewer layers. Update renders to see them all.' : 'Renders for this revision have fewer layers.'}</p>}
     <div id="layer-list">{view.groups.map(group => <Group key={group.id} group={group} view={view} states={states} onRetry={onRetry} />)}</div>
     <div id="display-options" className="layer-display-options">

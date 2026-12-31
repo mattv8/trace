@@ -8,7 +8,7 @@ import './Visualization.css'
 type Tab = 'PCB' | '3D'
 const NOT_IN_RESULT = 'Not in this result.'
 const NOT_CALCULATED_MEMORY = 'Not calculated: not enough memory.'
-const MARKS = [['flow', 'Current flow'], ['places', 'Places'], ['probes', 'Probes']] as const
+export const FIELD_MARKS = [['flow', 'Current flow'], ['places', 'Places'], ['probes', 'Probes']] as const
 const SCALES: readonly FieldScale[] = ['auto', 'linear', 'log']
 const SCALE_NAMES: Record<FieldScale, string> = { auto: 'Auto', linear: 'Linear', log: 'Log' }
 
@@ -46,7 +46,7 @@ export function Visualization({ field, tab, hasKicad }: { field: FieldView; tab:
     <div className="visualization-quantities" data-shown={shown || undefined} role="radiogroup" aria-label="Visualization">
       {fieldQuantities.map(quantity => <Quantity key={quantity} field={field} tab={tab} quantity={quantity} available={available.includes(quantity)} />)}
     </div>
-    <div className="visualization-marks">{MARKS.map(([name, label]) => <label key={name} className="visualization-check" data-field-layer={name}>
+    <div className="visualization-marks">{FIELD_MARKS.map(([name, label]) => <label key={name} className="visualization-check" data-field-layer={name}>
       <input type="checkbox" aria-label={`Show ${label}`} checked={field.display[name]} disabled={!shown} onChange={event => field.setDisplay({ [name]: event.target.checked })} /> {label}
     </label>)}</div>
     {shown && <div className="visualization-settings">

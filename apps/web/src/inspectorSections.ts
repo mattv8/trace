@@ -2,15 +2,14 @@ import { useState } from 'react'
 import type { FieldRunState, FieldView } from './useFieldView'
 
 export function escapeAction(state: {
-  focusedObjects: boolean; focusedView: boolean; hasRoute: boolean; hasSelectedNet: boolean
-  hasSelection: boolean; viewOpen: boolean; objectsOpen: boolean; closeInspector: boolean
-}): 'objects' | 'view' | 'route' | 'net' | 'selection' | 'inspector' | null {
+  focusedObjects: boolean; layersOpen?: boolean; hasRoute: boolean; hasSelectedNet: boolean
+  hasSelection: boolean; objectsOpen: boolean; closeInspector: boolean
+}): 'objects' | 'layers' | 'route' | 'net' | 'selection' | 'inspector' | null {
   if (state.focusedObjects) return 'objects'
-  if (state.focusedView) return 'view'
+  if (state.layersOpen) return 'layers'
   if (state.hasRoute) return 'route'
   if (state.hasSelectedNet) return 'net'
   if (state.hasSelection) return 'selection'
-  if (state.viewOpen) return 'view'
   if (state.objectsOpen) return 'objects'
   if (state.closeInspector) return 'inspector'
   return null
@@ -19,7 +18,7 @@ export function escapeAction(state: {
 /** The views that show results on a board: Layout and 3D View. */
 export type ResultTab = 'PCB' | '3D'
 /** The independently remembered folds of the inspector. */
-export const inspectorSectionNames = ['labRun', 'simulation', 'visualization', 'places', 'impedance', 'connections', 'validity', 'route', 'component', 'net', 'status', 'project', 'revisions'] as const
+export const inspectorSectionNames = ['labRun', 'simulation', 'visualization', 'places', 'impedance', 'connections', 'validity', 'route', 'component', 'net', 'checks', 'bom', 'status', 'project', 'revisions'] as const
 /** A section whose fold can be remembered. */
 export type InspectorSectionName = typeof inspectorSectionNames[number]
 /** The page facts that determine undecided defaults. */
@@ -34,6 +33,7 @@ export interface InspectorFolds {
 
 /** Returns the default until the person decides otherwise. */
 export function defaultInspectorOpen(name: InspectorSectionName, situation: InspectorSituation): boolean {
+  if (name === 'checks' || name === 'bom') return false
   if (name === 'status' || name === 'project' || name === 'revisions') return !situation.hasSimulation && !situation.hasSelection
   return name !== 'connections' && name !== 'validity'
 }

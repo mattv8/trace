@@ -1,10 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { applyResizeDelta, clampSize, clearPanelSize, designNotesBounds, drawersBounds, firmwarePinsColPx, hasUsableRange, inspectorBounds, labCircuitSidebarBounds, labEventsBounds, labFirmwareBenchBounds, labIoBounds, labNewSimulationBounds, PANEL_SIZES_STORAGE_KEY, readPanelSize, readPanelSizes, viewPanelBounds, writePanelSize } from './panelSizes';
+import { applyResizeDelta, clampSize, clearPanelSize, designNotesBounds, drawersBounds, firmwarePinsColPx, hasUsableRange, inspectorBounds, labCircuitSidebarBounds, labEventsBounds, labFirmwareBenchBounds, labIoBounds, labNewSimulationBounds, PANEL_SIZES_STORAGE_KEY, readPanelSize, readPanelSizes, writePanelSize } from './panelSizes';
 import { labBenchEventsBounds, labBoardHeightBounds, labPlacesHeightBounds, labResultListBounds, notesComposerBounds, labFirmwareRunsBounds, labRunColumnsBounds, labScopeHeightBounds, labEventsStackBounds, readTokenPx } from './panelSizes';
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe('panel sizing', () => {
+  it('reserves canvas and drawer space without a rail', () => {
+    const params = { workspaceWidth: 1000, viewportWidth: 1024, isCanvas: true, drawersOpen: false, drawerWidth: 274 };
+    expect(inspectorBounds(params).max).toBe(560);
+    expect(inspectorBounds({ ...params, workspaceWidth: 800 }).max).toBe(413);
+    expect(inspectorBounds({ ...params, drawersOpen: true }).max).toBe(330);
+    expect(drawersBounds({ mainViewWidth: 700, viewportWidth: 1024 }).max).toBe(331);
+  });
+
   it('clamps the firmware pins column to its CSS bounds', () => {
     expect(firmwarePinsColPx(1000)).toBe(460);
     expect(firmwarePinsColPx(1360)).toBe(460);
@@ -200,7 +208,7 @@ describe('panel sizing', () => {
   });
 
   it('resizes the inspector from 720 pixels outside the canvas', () => {
-    const params = { viewportWidth: 720, workspaceWidth: 811, isCanvas: false, drawersOpen: false, railWidth: 40, drawerWidth: 274 };
+    const params = { viewportWidth: 720, workspaceWidth: 811, isCanvas: false, drawersOpen: false, drawerWidth: 274 };
     expect(inspectorBounds(params)).toMatchObject({ active: true, min: 240, max: 304, defaultValue: 275 });
     expect(inspectorBounds({ ...params, viewportWidth: 1023 }).active).toBe(true);
     expect(inspectorBounds({ ...params, workspaceWidth: 810 }).active).toBe(false);
@@ -210,14 +218,13 @@ describe('panel sizing', () => {
   });
 
   it('enforces responsive thresholds and actual usable range', () => {
-    const inspector = (viewportWidth: number, workspaceWidth: number) => inspectorBounds({ viewportWidth, workspaceWidth, isCanvas: false, drawersOpen: false, railWidth: 40, drawerWidth: 274 });
-    const drawers = (viewportWidth: number, mainViewWidth: number) => drawersBounds({ viewportWidth, mainViewWidth, railWidth: 40 });
-    const view = (viewportWidth: number, drawersHeight: number) => viewPanelBounds({ viewportWidth, drawersHeight });
+    const inspector = (viewportWidth: number, workspaceWidth: number) => inspectorBounds({ viewportWidth, workspaceWidth, isCanvas: false, drawersOpen: false, drawerWidth: 274 });
+    const drawers = (viewportWidth: number, mainViewWidth: number) => drawersBounds({ viewportWidth, mainViewWidth });
     const notes = (viewportWidth: number, panelHeight: number) => designNotesBounds({ viewportWidth, panelHeight, keptHeights: [40], notesSummaryHeight: 40 });
     const simulation = (containerWidth: number, budgetHeight: number) => labNewSimulationBounds({ containerWidth, budgetHeight, summaryHeight: 40, viewportWidth: 0, viewportHeight: 0, contentHeight: 0 });
-    for (const bounds of [inspector(719, 1600), drawers(1023, 1200), view(719, 1000), notes(719, 1000), simulation(959, 1000), labFirmwareBenchBounds({ containerWidth: 959 }), labCircuitSidebarBounds({ containerWidth: 959 }), labEventsBounds({ containerWidth: 879 })]) expect(bounds.active).toBe(false);
-    for (const bounds of [inspector(720, 1600), drawers(1024, 1200), view(720, 1000), notes(720, 1000), simulation(960, 1000), labFirmwareBenchBounds({ containerWidth: 960 }), labCircuitSidebarBounds({ containerWidth: 960 }), labEventsBounds({ containerWidth: 880 }), labIoBounds({ containerWidth: 720 })]) expect(bounds.active).toBe(true);
-    for (const bounds of [inspector(1024, 700), drawers(1024, 700), view(720, 300), notes(720, 400), simulation(960, 300), labIoBounds({ containerWidth: 500 })]) {
+    for (const bounds of [inspector(719, 1600), drawers(1023, 1200), notes(719, 1000), simulation(959, 1000), labFirmwareBenchBounds({ containerWidth: 959 }), labCircuitSidebarBounds({ containerWidth: 959 }), labEventsBounds({ containerWidth: 879 })]) expect(bounds.active).toBe(false);
+    for (const bounds of [inspector(720, 1600), drawers(1024, 1200), notes(720, 1000), simulation(960, 1000), labFirmwareBenchBounds({ containerWidth: 960 }), labCircuitSidebarBounds({ containerWidth: 960 }), labEventsBounds({ containerWidth: 880 }), labIoBounds({ containerWidth: 720 })]) expect(bounds.active).toBe(true);
+    for (const bounds of [inspector(1024, 700), drawers(1024, 650), notes(720, 400), simulation(960, 300), labIoBounds({ containerWidth: 500 })]) {
       expect(bounds.active).toBe(false);
       expect(bounds.max).toBeGreaterThanOrEqual(bounds.min);
     }
@@ -225,9 +232,8 @@ describe('panel sizing', () => {
 
   it('checks the 63-to-64 pixel boundary for each adjustable pixel range', () => {
     for (const [narrow, exact] of [
-      [inspectorBounds({ workspaceWidth: 810, viewportWidth: 1024, isCanvas: false, drawersOpen: false, railWidth: 40, drawerWidth: 274 }), inspectorBounds({ workspaceWidth: 811, viewportWidth: 1024, isCanvas: false, drawersOpen: false, railWidth: 40, drawerWidth: 274 })],
-      [drawersBounds({ mainViewWidth: 701, viewportWidth: 1024, railWidth: 40 }), drawersBounds({ mainViewWidth: 702, viewportWidth: 1024, railWidth: 40 })],
-      [viewPanelBounds({ drawersHeight: 372, viewportWidth: 720 }), viewPanelBounds({ drawersHeight: 373, viewportWidth: 720 })],
+      [inspectorBounds({ workspaceWidth: 810, viewportWidth: 1024, isCanvas: false, drawersOpen: false, drawerWidth: 274 }), inspectorBounds({ workspaceWidth: 811, viewportWidth: 1024, isCanvas: false, drawersOpen: false, drawerWidth: 274 })],
+      [drawersBounds({ mainViewWidth: 652, viewportWidth: 1024 }), drawersBounds({ mainViewWidth: 653, viewportWidth: 1024 })],
       [designNotesBounds({ panelHeight: 503, keptHeights: [40], notesSummaryHeight: 0, viewportWidth: 720 }), designNotesBounds({ panelHeight: 504, keptHeights: [40], notesSummaryHeight: 0, viewportWidth: 720 })],
       [labNewSimulationBounds({ containerWidth: 960, budgetHeight: 432, summaryHeight: 40, viewportWidth: 0, viewportHeight: 0, contentHeight: 0 }), labNewSimulationBounds({ containerWidth: 960, budgetHeight: 433, summaryHeight: 40, viewportWidth: 0, viewportHeight: 0, contentHeight: 0 })],
     ]) {

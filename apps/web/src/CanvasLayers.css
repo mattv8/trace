@@ -1,0 +1,17 @@
+.canvas-layers { position: absolute; top: calc(var(--gutter) + var(--h-zoombar) + var(--space-1)); right: var(--canvas-tools-right); z-index: var(--z-overlay); width: var(--w-drawer); max-height: calc(100% - var(--h-zoombar) * 2 - var(--gutter) * 3 - var(--space-1)); display: flex; flex-direction: column; background: var(--color-widget); border: 1px solid var(--color-border); border-radius: var(--radius-pane); box-shadow: var(--shadow-overlay); overflow: hidden; }
+.canvas-layers-body { min-height: 0; overflow-y: auto; }
+.canvas-layers-section { padding: var(--space-3); }
+.canvas-layers-section + .canvas-layers-section { border-top: 1px solid var(--color-border); }
+.canvas-layers-section h3 { font-size: var(--text-base); }
+.canvas-layers-note { color: var(--color-text-secondary); font-size: var(--text-sm); margin: var(--space-2) 0; }
+.canvas-layers-select { min-width: 0; width: 100%; }
+.canvas-layers-marks { margin-top: var(--space-2); padding-inline-start: var(--space-4); }
+.canvas-layers-check, .model-row { display: flex; align-items: center; gap: var(--space-2); min-height: var(--h-control); border-radius: var(--radius-control); cursor: pointer; }
+.canvas-layers-check:has(input:disabled), .model-row:has(input:disabled) { opacity: 0.55; cursor: default; }
+#view-open-visualization, [data-layer-group='copper'] { margin-top: var(--space-2); }
+.model-row > span { flex: 1; min-width: 0; }
+.canvas-layers-check input, .model-row input { flex: none; margin: 0; }
+.canvas-layers-check:has(:focus-visible), .model-row:has(:focus-visible) { outline: 2px solid var(--color-focus); outline-offset: -2px; }
+@media (hover: hover) { .canvas-layers-check:hover:not(:has(input:disabled)), .model-row:hover:not(:has(input:disabled)) { background: var(--color-hover); } }
+@media (pointer: coarse) { .canvas-layers-check, .model-row { min-height: var(--h-touch); } }
+@media (max-width: 719px) { .canvas-layers { top: auto; left: var(--gutter); right: var(--gutter); bottom: calc(var(--h-zoombar) + var(--gutter) * 2); width: auto; max-height: 55%; } }

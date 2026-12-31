@@ -1,0 +1,22 @@
+.inspector-mini { display: grid; justify-items: start; gap: var(--space-2); min-width: 0; }
+.inspector-mini-status, .inspector-mini-findings, #inspector-bom-list { width: 100%; min-width: 0; }
+.inspector-mini-status .project-status-row { padding-inline: 0; align-items: center; }
+.inspector-mini-note { margin: 0; overflow-wrap: anywhere; }
+.inspector-mini-finding, .inspector-bom-line { display: grid; gap: var(--space-1); min-width: 0; padding-block: var(--space-2); border-bottom: 1px solid var(--color-border); }
+.inspector-mini-finding-meta, .inspector-mini-actions, .inspector-bom-refs, .inspector-bom-metadata { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); min-width: 0; }
+.inspector-mini-message { overflow-wrap: anywhere; }
+.inspector-mini-message[data-clamped] { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.inspector-bom-filter { width: 100%; min-width: 0; }
+#inspector-bom-list { max-height: min(40vh, 320px); overflow-y: auto; overflow-x: hidden; }
+.inspector-bom-heading { display: flex; gap: var(--space-2); min-width: 0; justify-content: space-between; }
+.inspector-bom-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.inspector-bom-metadata { overflow-wrap: anywhere; }
+.inspector-mini-actions .btn[aria-pressed], .inspector-bom-refs .btn[aria-pressed] { min-height: 24px; min-width: 24px; padding: 0 var(--space-1); display: inline-flex; align-items: center; justify-content: center; border-radius: var(--radius-control); }
+.inspector-mini button[aria-pressed='true'] { background: var(--color-accent-soft); color: var(--color-text-strong); text-decoration: none; }
+@media (max-width: 719px) {
+  #inspector-bom-list { max-block-size: none; overflow: visible; }
+}
+@media (pointer: coarse) {
+  .inspector-mini .btn[data-variant='link'] { min-height: var(--h-touch); }
+  .inspector-mini-actions .btn[aria-pressed], .inspector-bom-refs .btn[aria-pressed] { min-height: var(--h-touch); min-width: var(--h-touch); }
+}

@@ -3,9 +3,10 @@ import { createRoot } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { Inspector } from './EditorShell'
+import type { InspectorChecksProps, InspectorBomProps } from './InspectorMiniPanels'
 import { formatRevisionDate } from './RevisionSelect'
 import { testView } from './fieldTestView'
-import { createTestPage, installTestPage } from './reactTestPage'
+import { createTestPage, FakeNode, installTestPage } from './reactTestPage'
 import type { Component, Job, Project } from './types'
 import type { FieldView } from './useFieldView'
 
@@ -17,6 +18,14 @@ vi.mock('./RevisionSelect', async importOriginal => {
 const revision = 'revision123456789'
 const labRunDetails = { title: 'Test run', models: [], notes: { corrections: [], unverified: [], parameterNotes: [], run: [] }, limitations: [], comparison: '' }
 const part: Component = { ref: 'R1', value: '10k', footprint: '0603', x: 1, y: 2, rotation: 0, pins: { '1': 'GND' } }
+const status = { tone: 'pass' as const, word: 'Clean', details: [] }
+const checksMini: InspectorChecksProps = {
+  kicadStatus: status, packageStatus: status, blockerCount: 2, errorCount: 0,
+  groupedFindings: [{ finding: { severity: 'error', code: 'x', message: 'Problem', ref: 'R1' }, count: 1 }],
+  running: false, hasRun: true, viewedRevision: revision, selected: '',
+  onOpenStage: () => {}, onSelectInPlace: () => {}, onShowRoute: () => {},
+}
+const bomMini: InspectorBomProps = { components: [part], selected: '', onSelectInPlace: () => {}, onOpenBom: () => {} }
 const job = (id: string, kind: string, status: Job['status'], jobRevision = revision, created_at?: string): Job => ({
   id, kind, status, revision: jobRevision, created_at, findings: [], files: [],
 })
@@ -177,6 +186,92 @@ describe('Inspector', () => {
 })
 
 describe('Inspector sections', () => {
+  it('places folded mini panels between net and status with clean summaries', () => {
+    for (const selected of [false, true]) for (const simulation of [false, true]) {
+      const html = renderToStaticMarkup(<Inspector project={project([])} part={selected ? part : undefined} selected={selected ? 'R1' : ''}
+        selectedNet="GND" nets={new Map()} comparisonRevision="" onClose={() => {}} onClear={() => {}} onNet={() => {}}
+        onSelect={() => {}} onCompare={() => {}} checksMini={checksMini} bomMini={bomMini}
+        labRunDetails={simulation ? labRunDetails : undefined} statusItems={[{ id: 'lab', label: 'Lab', onClick: () => {} }]} />)
+      const ids = sectionIds(html)
+      expect(ids.slice(ids.indexOf('net-details'), ids.indexOf('project-status') + 1)).toEqual(['net-details', 'inspector-checks', 'inspector-bom', 'project-status'])
+      for (const id of ['inspector-checks', 'inspector-bom']) {
+        expect(html.match(new RegExp(`<details id="${id}"[^>]*>`))?.[0]).not.toContain('open=')
+      }
+      expect(html.match(/<details id="inspector-checks"[\s\S]*?<\/summary>/)?.[0]).toContain('2 blockers')
+      expect(html.match(/<details id="inspector-bom"[\s\S]*?<\/summary>/)?.[0]).toContain('1 line, 1 part')
+    }
+    expect(render([], { activeTab: 'Files', net: true })).not.toMatch(/id="inspector-(checks|bom)"/)
+  })
+
+  it('unfolds simulation and schedules its summary focus once per request', async () => {
+    const { globals, place, someTasks } = createTestPage()
+    const stored = new Map<string, string>([['simulation-test', '{"simulation":false}']])
+    const frames: FrameRequestCallback[] = []
+    const focus = vi.fn(), scrollIntoView = vi.fn()
+    Object.defineProperty(FakeNode.prototype, 'options', { configurable: true, get() { return this.childNodes } })
+    installTestPage({ globals })
+    vi.stubGlobal('document', { ...globals.document, querySelector: () => ({ focus, scrollIntoView }) })
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    vi.stubGlobal('localStorage', { getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => stored.set(key, value) })
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => { frames.push(cb); return frames.length })
+    const root = createRoot(place as unknown as Element)
+    const view = (request: object | null) => <Inspector project={project([])} selected="" selectedNet="" nets={new Map()} comparisonRevision=""
+      onClose={() => {}} onClear={() => {}} onNet={() => {}} onSelect={() => {}} onCompare={() => {}}
+      storageKey="simulation-test" simulationRequest={request}
+      fieldDetails={{ field: testView(), tab: 'PCB', canRun: true, hasKicad: false, onPlaceNet: () => {}, onOpenLab: () => {}, onChangeLimit: () => {} }} />
+    try {
+      await act(async () => { root.render(view(null)); await someTasks() })
+      const section = () => place.all().find(node => (node.handlers as { id?: string } | undefined)?.id === 'inspector-simulation')
+      expect((section()?.handlers as { open?: boolean }).open).toBe(false)
+      const request = {}
+      await act(async () => { root.render(view(request)); await someTasks() })
+      expect((section()?.handlers as { open?: boolean }).open).toBe(true)
+      expect(frames).toHaveLength(1)
+      frames[0](0)
+      expect(scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' })
+      expect(focus).toHaveBeenCalledOnce()
+      await act(async () => { root.render(view(request)); await someTasks() })
+      expect(frames).toHaveLength(1)
+    } finally {
+      await act(async () => { root.unmount() })
+      delete (FakeNode.prototype as unknown as { options?: unknown }).options
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it.each(['checks', 'bom'])('preserves scroll position when a %s selection mounts component details', async panel => {
+    const { globals, place } = createTestPage()
+    installTestPage({ globals })
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    const root = createRoot(place as unknown as Element)
+    const delegate = vi.fn()
+    const view = (selected: boolean) => <Inspector project={project([])} part={selected ? part : undefined} selected={selected ? 'R1' : ''}
+      selectedNet="" nets={new Map()} comparisonRevision="" onClose={() => {}} onClear={() => {}} onNet={() => {}}
+      onSelect={() => {}} onCompare={() => {}} checksMini={{ ...checksMini, onSelectInPlace: delegate }}
+      bomMini={{ ...bomMini, onSelectInPlace: delegate }} />
+    try {
+      await act(async () => { root.render(view(false)) })
+      const body = place.all().find(node => (node.handlers as { id?: string } | undefined)?.id === 'inspector-body')!
+      const anchors = place.all().filter(node => node.nodeName === 'BUTTON' && node.text === 'R1')
+      const anchor = anchors[panel === 'checks' ? 0 : 1]
+      let top = 100
+      Object.assign(body, { scrollTop: 20, contains: (node: unknown) => node === anchor })
+      Object.assign(anchor, { isConnected: true, getBoundingClientRect: () => ({ top }) })
+      await act(async () => { anchor.handlers.onClick({ currentTarget: anchor }) })
+      expect(delegate).toHaveBeenCalledWith('R1', anchor)
+      top = 155
+      await act(async () => { root.render(view(true)) })
+      expect((body as unknown as { scrollTop: number }).scrollTop).toBe(75)
+      await act(async () => { anchor.handlers.onClick({ currentTarget: anchor }) })
+      top = 200
+      await act(async () => { root.render(view(false)) })
+      expect((body as unknown as { scrollTop: number }).scrollTop).toBe(75)
+    } finally {
+      await act(async () => { root.unmount() })
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('places run details before component, net, status, project and revisions', () => {
     const html = renderToStaticMarkup(<Inspector project={project([])} part={part} selected="R1" selectedNet="GND"
       nets={new Map([['GND', [{ ref: 'R1', pin: '1' }]]])} comparisonRevision="" onClose={() => {}} onClear={() => {}}
