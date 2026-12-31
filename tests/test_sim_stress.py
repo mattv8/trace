@@ -13,6 +13,40 @@ def test_shared_pads_preserve_single_pin_map():
     assert binding.shared_pads == {"a": ["2"]}
 
 
+def test_supply_paths_keep_tied_reverse_branch_order(monkeypatch):
+    from tracecad.sim.compiler import supplies
+
+    reverse_one = supplies._Way("D", "A", 1, True)
+    reverse_two = supplies._Way("D", "A", 1, True)
+    ways = [
+        supplies._Way("A", "B", 1, False),
+        supplies._Way("B", "D", 1, False),
+        supplies._Way("A", "C", 1, False),
+        supplies._Way("C", "D", 1, False),
+        reverse_one,
+        reverse_two,
+    ]
+    solved = supplies._solved
+    snapshots = []
+    minimum_calls = []
+
+    def record_solve(net, driven, names, current_ways, ends):
+        snapshots.append(current_ways)
+        return solved(net, driven, names, current_ways, ends)
+
+    def minimum(*args, **kwargs):
+        minimum_calls.append(1)
+        return min(*args, **kwargs)
+
+    monkeypatch.setattr(supplies, "_solved", record_solve)
+    monkeypatch.setattr(supplies, "min", minimum, raising=False)
+    assert supplies._passed("A", 1, ways, {"D": 1}) == {"A", "B", "C", "D"}
+    assert len(snapshots) == 3
+    assert all(way is not reverse_one for way in snapshots[1])
+    assert any(way is reverse_two for way in snapshots[1])
+    assert len(minimum_calls) == 2
+
+
 def test_shared_pads_and_control_pins_in_provenance():
     binding = {"pin_map": {"p": "1"}, "shared_pads": {"p": ["2"]}}
     model = {"kind": "resistor", "id": "resistor", "version": "1", "digest": "x",

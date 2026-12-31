@@ -284,14 +284,16 @@ class _Exploration:
             least = most = sum(any(margin < -error for margin, error in sample) for sample in margins)
             if self._problem.refinable:
                 most = sum(any(margin <= error for margin, error in sample) for sample in margins)
-            return fraction(least, most, len(samples))
+            count = len(samples)
+            if summary.kind == "monte_carlo":
+                return fraction(least, most, count)
+            return Fraction(least, most, count, (least / count, most / count))
 
         assertions = dict.fromkeys(objective.assertion for objective in errors)
         failing = broken(list(errors))
         by_assertion = {name: broken([objective for objective in errors if objective.assertion == name]) for name in assertions}
         metrics = {name: moments([sample[name] for sample in samples]) for name in assertions}
         if summary.kind != "monte_carlo":
-            failing, by_assertion = _bare(failing), {name: _bare(share) for name, share in by_assertion.items()}
             metrics = {name: replace(found, mean_error=None) for name, found in metrics.items()}
         return replace(summary, failing=failing, failing_by_assertion=by_assertion, metrics=metrics)
 
@@ -522,7 +524,3 @@ class _Exploration:
     def _identity(self, nominal: Record) -> dict[str, str]:
         provenance = nominal.result.provenance
         return {**self._problem.identity, **{key: provenance[key] for key in OBSERVED if key in provenance}}
-
-
-def _bare(share: Fraction) -> Fraction:
-    return Fraction(share.least, share.most, share.samples, share.estimate)

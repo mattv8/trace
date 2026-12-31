@@ -174,12 +174,18 @@ def fault_timeline(trace: PinTrace, declared: StimulusInput, scenario: evidence.
               if reset.t_ns >= start]
     if any(reset.scope not in (*CPU_RESET_SCOPES, "digital", "power-on") for reset in resets):
         raise ValueError("A reset has an unknown scope in the fault window.")
+    events_by_time = {}
+    for index, event in enumerate(events):
+        events_by_time.setdefault(event.t_ns, []).append((index, event))
+    reset_counts = {}
     for reset in resets:
-        coincident = [(index, event) for index, event in enumerate(events) if event.t_ns == reset.t_ns]
+        reset_counts[reset.t_ns] = reset_counts.get(reset.t_ns, 0) + 1
+    for reset in resets:
+        coincident = events_by_time.get(reset.t_ns, [])
         if not coincident:
             continue
         owned = (isinstance(fault.action, faults.Reset) and reset.t_ns == action_ns - start
-                 and reset.injected_by == "test" and sum(item.t_ns == reset.t_ns for item in resets) == 1
+                 and reset.injected_by == "test" and reset_counts[reset.t_ns] == 1
                  and any(event.gpio in channels.values() for _, event in coincident)
                  and all(action_event_index <= index < action_event_index + inside
                          and (event.gpio not in channels.values() or event.drive in ("low", "hiz"))
@@ -189,7 +195,7 @@ def fault_timeline(trace: PinTrace, declared: StimulusInput, scenario: evidence.
             and trace.producer.backend == "qemu-esp32" and not trace.limitations
             and reset.t_ns > action_ns - start and reset.scope == "digital"
             and reset.cause in ("TG0WDT_SYS", "TG1WDT_SYS", "RTCWDT_SYS")
-            and reset.injected_by == "firmware" and sum(item.t_ns == reset.t_ns for item in resets) == 1
+            and reset.injected_by == "firmware" and reset_counts[reset.t_ns] == 1
             and len({event.gpio for _, event in coincident}) == len(coincident)
             and any(event.gpio in channels.values() for _, event in coincident)
             and all(event.gpio in tap._RESET_PADS and event.source == "reset-pad"

@@ -474,6 +474,14 @@ class _Builder:
             line.buffer(track.width_mm / 2)
             for line, track in zip(self.lines, self.tracks)
         ]
+        by_layer: dict[str, list[int]] = {}
+        for index, track in enumerate(self.tracks):
+            by_layer.setdefault(track.layer, []).append(index)
+        self.track_indices = {
+            layer: (indices, shapely.STRtree([self.lines[index] for index in indices]),
+                    max(max(0.0, self.tracks[index].width_mm / 2) for index in indices))
+            for layer, indices in by_layer.items()
+        }
         self.splits: list[list[Xy]] = [
             [track.start, track.end] for track in self.tracks
         ]
@@ -615,9 +623,8 @@ class _Builder:
                 node = ("pad", ref, pin, index)
                 self.graph.pads[node] = pad
                 self.graph.pad_nodes.setdefault((ref, pin), []).append(node)
-                for i, track in enumerate(self.tracks):
-                    if track.layer not in pad.layers:
-                        continue
+                for i in self._near_tracks(pad.layers, pad.polygon, 0):
+                    track = self.tracks[i]
                     for point in self._contacts(i, pad.polygon):
                         self.splits[i].append(point)
                         self.attachments.append((node, track.layer, point))
@@ -627,7 +634,8 @@ class _Builder:
             hub = ("via", index)
             center = Point(via.at)
             for layer in via.layers:
-                for i, track in enumerate(self.tracks):
+                for i in self._near_tracks((layer,), center, via.diameter_mm / 2):
+                    track = self.tracks[i]
                     reach = via.diameter_mm / 2 + track.width_mm / 2
                     if track.layer == layer and self.lines[i].distance(center) <= reach:
                         point = _on_line(self.lines[i], via.at)
@@ -646,9 +654,7 @@ class _Builder:
         if layer is None:
             return
         for index, polygon in enumerate(polygons):
-            for i, track in enumerate(self.tracks):
-                if track.layer != layer:
-                    continue
+            for i in self._near_tracks((layer,), polygon, 0):
                 for point in self._contacts(i, polygon):
                     # The centreline point stays the node, so routed length is unchanged.
                     # The copper itself lands in the overlap of its width envelope.
@@ -677,6 +683,25 @@ class _Builder:
                 if landing != via.at:
                     self.attachments.append((("via", hub), layer, landing))
                 self.polygon_points.append((layer, landing, index, landing))
+
+    def _near_tracks(self, layers: Sequence[str], geometry: BaseGeometry, extra: float) -> list[int]:
+        if geometry.is_empty:
+            return []
+        x1, y1, x2, y2 = geometry.bounds
+        found = set()
+        for layer in layers:
+            if layer not in self.track_indices:
+                continue
+            indices, tree, width = self.track_indices[layer]
+            reach = max(0.0, extra + width) + _EPS_MM
+            bounds = shapely.box(
+                math.nextafter(x1 - reach, -math.inf),
+                math.nextafter(y1 - reach, -math.inf),
+                math.nextafter(x2 + reach, math.inf),
+                math.nextafter(y2 + reach, math.inf),
+            )
+            found.update(indices[int(hit)] for hit in tree.query(bounds))
+        return sorted(found)
 
     def _contacts(self, i: int, geometry: BaseGeometry) -> list[Xy]:
         """Centreline points where track i's copper meets geometry.

@@ -245,7 +245,7 @@ def test_a_plane_above_the_route_mirrors_one_below(tmp_path):
     assert above.resistance_ohm[0] == pytest.approx(below.resistance_ohm[0], rel=1e-9)
     assert above.inductance_h[0] == pytest.approx(below.inductance_h[0], rel=1e-9, abs=0)
     assert above.capacitance_f == pytest.approx(below.capacitance_f, rel=1e-9, abs=0)
-    assert above.inductance.high == pytest.approx(below.inductance.high, rel=1e-9)
+    assert above.inductance.high == pytest.approx(below.inductance.high, rel=1e-9, abs=0)
     # Above, the pin of the net carries the current beside a ground pin, which may be closed. Below, it is the other way round,
     # and the net's own pin ends in the board.
     assert 0.98 * below.inductance.low < above.inductance.low < below.inductance.low
@@ -994,3 +994,39 @@ def test_sheet_mesh_extraction_is_symmetric_under_terminal_permutation(tmp_path)
     assert forward.resistance_ohm[0][0] == swapped.resistance_ohm[1][1]
     assert forward.resistance_ohm[1][1] == swapped.resistance_ohm[0][0]
     assert forward.resistance_ohm[0][1] == swapped.resistance_ohm[1][0]
+def test_sparse_junctions_and_ambiguous_pairs_keep_order(monkeypatch):
+    from itertools import islice
+
+    from tracecad.sim.parasitics import network
+    from tracecad.sim.parasitics.layout import Track
+
+    tracks = [
+        Track((0, 0), (2, 0), "F.Cu", 0.2),
+        Track((1, 0), (1, 1), "F.Cu", 0.2),
+        Track((0, 0.1), (2, 0.1), "F.Cu", 0.2),
+        *[Track((100 + i * 3, 0), (101 + i * 3, 0), "F.Cu", 0.2) for i in range(100)],
+    ]
+    original = network._distance
+    calls = []
+
+    def counted(*args):
+        calls.append(1)
+        return original(*args)
+
+    monkeypatch.setattr(network, "_distance", counted)
+    pieces, grazed = network.split_at_junctions(tracks, [])
+    nodes = network.nodes_of(tracks, [])
+    pairs = list(network.unclear_tracks(tracks, nodes))
+    assert pieces == [
+        Track((0, 0), (1, 0), "F.Cu", 0.2),
+        Track((1, 0), (2, 0), "F.Cu", 0.2),
+        *tracks[1:],
+    ]
+    assert grazed == []
+    assert pairs == [
+        ("ambiguous segment intersection", tracks[0], tracks[1]),
+        ("ambiguous segment intersection", tracks[0], tracks[2]),
+        ("ambiguous segment intersection", tracks[1], tracks[2]),
+    ]
+    assert list(islice(network.unclear_tracks(tracks, nodes), 2)) == pairs[:2]
+    assert len(calls) < 100

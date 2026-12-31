@@ -31,6 +31,28 @@ def corner_vectors(space):
     return [space.vector(position) for position in designs.vertices(space.axes)]
 
 
+def test_latin_estimate_matches_previous_report_without_confidence_bounds(monkeypatch):
+    from dataclasses import asdict, replace
+    from types import SimpleNamespace
+
+    from tracecad.sim.study import engine, statistics
+    from tracecad.sim.study.report import SampleSummary
+    from tracecad.sim.study.verdict import Objective
+
+    summary = SampleSummary("latin_hypercube", 7, 4, 0, False, 0, ())
+    objective = Objective("voltage", "minimum", 0)
+    samples = [{"voltage": value} for value in (-2, -1, 1, 2)]
+    previous = statistics.fraction(2, 2, 4)
+    bare = statistics.Fraction(previous.least, previous.most, previous.samples, previous.estimate)
+    expected = replace(summary, failing=bare, failing_by_assertion={"voltage": bare},
+                       metrics={"voltage": replace(statistics.moments([-2, -1, 1, 2]), mean_error=None)})
+    monkeypatch.setattr(statistics, "_crossing", lambda *args: pytest.fail("confidence bound calculated"))
+    result = engine._Exploration._estimate(SimpleNamespace(_problem=SimpleNamespace(refinable=False)),
+                                           summary, samples, {objective: 0.0})
+    assert asdict(result) == asdict(expected)
+    assert result.statement == expected.statement
+
+
 # Inputs and their dependencies
 
 def test_position_maps_bounds_exactly_and_scales_between_them():

@@ -98,10 +98,15 @@ def _ways(design: dict, corner: dict, parameters: dict[str, dict]) -> list[_Way]
 def _passed(net: str, driven: int, ways: list[_Way], ends: dict[str, float]) -> set[str]:
     """The nets that a current of 1 A into this net, or -1 A out of it, passes on its way between here and the ends."""
     while True:
+        adjacency = defaultdict(list)
+        for way in ways:
+            adjacency[way.start].extend((way.start, way.end))
+            if way.end != way.start:
+                adjacency[way.end].extend((way.start, way.end))
         reached, todo = {net}, [net]
         while todo:
             here = todo.pop()
-            beside = {other for way in ways if here in (way.start, way.end) for other in (way.start, way.end)} - reached
+            beside = {other for other in adjacency[here]} - reached
             reached |= beside
             todo += beside
         if reached.isdisjoint(ends):
@@ -111,7 +116,8 @@ def _passed(net: str, driven: int, ways: list[_Way], ends: dict[str, float]) -> 
         backwards = [way for way in used if way.is_one_way and amperes[way] < -_SUPPLY_SHARE]
         if not backwards:
             break
-        ways = [way for way in ways if way is not min(backwards, key=amperes.__getitem__)]
+        selected = min(backwards, key=amperes.__getitem__)
+        ways = [way for way in ways if way is not selected]
     through = {name: abs(volts[name]) * ends.get(name, 0) for name in reached}
     for way in used:
         for name in (way.start, way.end):

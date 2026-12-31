@@ -29,6 +29,28 @@ def test_unreadable_history_does_not_stop_search_for_unresolved_records():
     assert found["x"].revision == "a"
 
 
+def test_shared_revision_computes_changes_once_without_sharing_lists(monkeypatch):
+    from tracecad import evidence_history
+
+    records = [{"id": name, "status": "resolved", "text": name} for name in ("x", "y")]
+    current = {"evidence": [{**record, "status": "open"} for record in records],
+               "components": [{"ref": "R2"}, {"ref": "R1"}]}
+    old = {"evidence": records, "components": []}
+    original = evidence_history._changes
+    calls = []
+
+    def counted(*args):
+        calls.append(args)
+        return original(*args)
+
+    monkeypatch.setattr(evidence_history, "_changes", counted)
+    found, complete = resolutions([("current", current, {}), ("old", old, {})])
+    assert complete and len(calls) == 1
+    assert found["x"].changes == found["y"].changes == original(current, old, {}, {})
+    found["x"].changes.added.clear()
+    assert found["y"].changes.added == ["R1", "R2"]
+
+
 def test_changes_and_early_stop():
     record = {"id": "x", "status": "resolved", "category": "decision", "text": "ok"}
     old = {"evidence": [record], "components": [{"ref": "R10"}, {"ref": "R9", "value": "old"}], "width": 10}
